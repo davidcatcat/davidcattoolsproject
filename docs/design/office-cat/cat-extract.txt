@@ -1,0 +1,143 @@
+Extract from office-sim.html (the simulation), for reading only. Not production code.
+
+==== CSS ====
+@keyframes breathe { 0%,100% { transform: scale(1,1); } 50% { transform: scale(1.04,.96); } }
+@keyframes float { 0% { opacity: 0; transform: translate(0,4px); } 30% { opacity: 1; } 100% { opacity: 0; transform: translate(6px,-12px); } }
+.cat { position: absolute; left: 0; top: 0; width: 0; height: 0; z-index: 7; background: none; border: 0; padding: 0; min-height: 0; cursor: pointer; overflow: visible; }
+.cat:hover { background: none; }
+.cat .in { position: absolute; left: 0; bottom: 0; transform: translateX(-50%); }
+.cat .in { display: block; width: max-content; }
+.cat .flip { display: block; position: relative; width: max-content; transform: scaleX(var(--dir, 1)); transform-origin: 50% 100%; }
+.cat canvas { display: none; }
+.cat[data-pose=sit] .cp-sit, .cat[data-pose=happy] .cp-happy, .cat[data-pose=sleep] .cp-sleep, .cat[data-pose=stretch] .cp-walk1,
+.cat[data-pose=groom] .cp-lick1, .cat[data-pose=scratch] .cp-scr1, .cat[data-pose=walk] .cp-walk1, .cat[data-pose=lie] .cp-lie { display: block; }
+.cat[data-pose=groom] .cp-lick2, .cat[data-pose=scratch] .cp-scr2, .cat[data-pose=walk] .cp-walk2 { display: block; position: absolute; left: 0; bottom: 0; }
+.cat[data-pose=walk] .cp-walk1 { animation: fa .44s steps(1) infinite; } .cat[data-pose=walk] .cp-walk2 { animation: fb .44s steps(1) infinite; }
+.cat[data-pose=groom] .cp-lick1 { animation: fa .7s steps(1) infinite; } .cat[data-pose=groom] .cp-lick2 { animation: fb .7s steps(1) infinite; }
+.cat[data-pose=scratch] .cp-scr1 { animation: fa .22s steps(1) infinite; } .cat[data-pose=scratch] .cp-scr2 { animation: fb .22s steps(1) infinite; }
+.cat.run[data-pose=walk] .cp-walk1, .cat.run[data-pose=walk] .cp-walk2 { animation-duration: .2s; }
+@keyframes fa { 0%,49% { opacity: 1; } 50%,100% { opacity: 0; } }
+@keyframes fb { 0%,49% { opacity: 0; } 50%,100% { opacity: 1; } }
+.cat[data-pose=sit] .flip { animation: catidle 2.4s ease-in-out infinite; }
+.cat[data-pose=sleep] .flip { animation: breathe 3.2s ease-in-out infinite; }
+.cat[data-pose=stretch] .flip { animation: catstretch 1.6s ease-in-out; }
+.cat[data-pose=happy] .flip { animation: purr .18s steps(2) infinite; }
+@keyframes catidle { 0%,100% { transform: scaleX(var(--dir,1)) scaleY(1); } 50% { transform: scaleX(var(--dir,1)) scaleY(.96); } }
+@keyframes catstretch { 0%,100% { transform: scaleX(var(--dir,1)) scale(1,1); } 45%,65% { transform: scaleX(var(--dir,1)) scale(1.25,.72); } }
+@keyframes purr { 50% { transform: scaleX(var(--dir,1)) translateY(-2px) rotate(-3deg); } }
+.cat .zz, .cat .meow, .cat .hearts { position: absolute; left: 0; pointer-events: none; display: none; white-space: nowrap; }
+.cat .zz { bottom: 22px; left: 14px; font-size: 12px; font-weight: 700; color: #6b5f7a; }
+.cat[data-pose=sleep] .zz { display: block; animation: float 2.4s ease-out infinite; }
+.cat .meow { bottom: 44px; transform: translateX(-50%); background: #fff; border: 3px solid var(--ink); padding: 0 6px; font-size: 11px; }
+.cat .hearts { bottom: 30px; width: 0; }
+.cat.pet .hearts { display: block; }
+.cat .hearts i { position: absolute; font-style: normal; color: #ff5c8a; font-size: 14px; text-shadow: 0 0 2px #fff; opacity: 0; animation: heart 1.4s ease-out infinite; }
+.cat .hearts i:nth-child(1) { left: -22px; } .cat .hearts i:nth-child(2) { left: -2px; animation-delay: .35s; } .cat .hearts i:nth-child(3) { left: 16px; animation-delay: .7s; }
+@keyframes heart { 0% { opacity: 0; transform: translateY(0) scale(.6); } 25% { opacity: 1; } 100% { opacity: 0; transform: translateY(-30px) scale(1.2); } }
+
+==== JS (cat block) ====
+  // ---------- pet cat: a small tabby that wanders, naps, grooms and rides the lift ----------
+  const CATPAL = { f: "#e9a95f", d: "#9c5a24", w: "#fff3dc", e: INK, p: "#ff8fa3", t: "#ff5c8a", r: "#d63b3b", y: "#f5c542" };
+  const CATPOSE = {
+    sit: ["....oo........oo....", "...ofpo......opfo...", "...ofpfoooooofpfo...", "...offfdfddfdfffo...", "..offffffffffffffo..", "..offeeffffffeeffo..", "..offeefwwwwfeeffo..", "..odffwwwppwwwffdo..", "..offwwwwowowwwffo..", "...offwwwwwwwwffo...", "....orrrryyrrrro....", "...offfwwwwwwfffo...", "..offdfwwwwwwfdffo..", "..offffwwwwwwffffo..", ".oofdffwwwwwwffdfo..", "odofffowwoowwofffo..", "ofofffowwoowwofffo..", "odoffoowwoowwooffo..", "ofooowwowwoowwowwo..", ".ooooooooooooooooo.."],
+    happy: ["....oo........oo....", "...ofpo......opfo...", "...ofpfoooooofpfo...", "...offfdfddfdfffo...", "..offffffffffffffo..", "..offeeffffffeeffo..", "..ofeffewwwweffefo..", "..opffwwwppwwwffpo..", "..offwwwwottowwffo..", "...offwwwttwwwffo...", "....orrrryyrrrro....", "...offfwwwwwwfffo...", "..offdfwwwwwwfdffo..", "..offffwwwwwwffffo..", ".oofdffwwwwwwffdfo..", "odofffowwoowwofffo..", "ofofffowwoowwofffo..", "odoffoowwoowwooffo..", "ofooowwowwoowwowwo..", ".ooooooooooooooooo.."],
+    lick1: ["....oo........oo....", "...ofpo......opfo...", "...ofpfoooooofpfo...", "...offfdfddfdfffo...", "..offffffffffffffo..", "..offffffffffffffo..", "..ofeeefwwwwfeeefo..", "..odffwwwppwwwffdo..", "..offwwwwottowwffo..", "...offwwwttwooooo...", "....orrrryyrowwo....", "...offfwwwwwowwoo...", "..offdfwwwwwowwofo..", "..offffwwwwwoffofo..", ".oofdffwwwwwwffdfo..", "odofffowwoowwofffo..", "ofofffowwoowwofffo..", "odoffoowwoowwooffo..", "ofooowwowwoowwowwo..", ".ooooooooooooooooo.."],
+    lick2: ["....oo........oo....", "...ofpo......opfo...", "...ofpfoooooofpfo...", "...offfdfddfdfffo...", "..offffffffffffffo..", "..offffffffffffffo..", "..ofeeefwwwwfeeefo..", "..odffwwwppwoooodo..", "..offwwwwowoowwofo..", "...offwwwwwwowwoo...", "....orrrryyrowwo....", "...offfwwwwwoffoo...", "..offdfwwwwwwfdffo..", "..offffwwwwwwffffo..", ".oofdffwwwwwwffdfo..", "odofffowwoowwofffo..", "ofofffowwoowwofffo..", "odoffoowwoowwooffo..", "ofooowwowwoowwowwo..", ".ooooooooooooooooo.."],
+    scr1: [".....oo........oo...", "....ofpo......opfo..", "....ofpfoooooofpfo..", "....offfdfddfdfffo..", ".oooffffffffffffffo.", "owwoffeeffffffeeffo.", "owpofeffewwwweffefo.", "offopffwwwppwwwffpo.", ".offofwwwwottowwffo.", ".offoffwwwttwwwffo..", ".offforrryyrrrro....", ".ofdfffwwwwwwfffo...", ".offfffwwwwwwfdffo..", ".ofdfffwwwwwwffffo..", ".offfffwwwwwwffdfo..", "..offfowwoowwofffo..", "..offfowwoowwofffo..", "..offoowwoowwooffo..", "..offfoowwoowwowwo..", "..oooooooooooooooo.."],
+    scr2: ["....oo........oo....", "...ofpo......opfo...", "...ofpfoooooofpfo...", "...offfdfddfdfffo...", "..offffffffffffffo..", "..offeeffffffeeffo..", ".oooeffewwwweffefo..", "owwoffwwwppwwwffpo..", "owpofwwwwottowwffo..", "offoffwwwttwwwffo...", ".offforrryyrrrro....", ".ofdfffwwwwwwfffo...", ".offfffwwwwwwfdffo..", ".ofdfffwwwwwwffffo..", ".offfffwwwwwwffdfo..", "..offfowwoowwofffo..", "..offfowwoowwofffo..", "..offoowwoowwooffo..", "..offfoowwoowwowwo..", "..oooooooooooooooo.."],
+    lie: [".............oo....oo...", "............ofpo..opfo..", "............offooooffo..", "...........offdfdfdfffo.", "...........offfffeefffo.", "...ooooooooofffffeewwwo.", "...oofdfdfdrfffffwwwwpo.", "..offdfdfdfrfffffwwwwwo.", "..offffffffrfffffwwwwo..", "..offffffffywwooooooo...", ".oofffffffffwwwwo.......", "odofffffwwoofwwwwo......", ".ooooooooooooooooo......"],
+    sleep: [".............oo....oo...", "............ofpo..opfo..", "...ooooooooooffooooffo..", "..ofdfdfdfdoffdfdfdfffo.", ".ofdfdfdfdfrffffffffffo.", "offffffffffrfffffoowwwo.", "odfffffffffrfffffwwwwpo.", "oddffffwwffyffffwwwwwwo.", ".oooooooooooooooooooooo."],
+    walk1: [".............oo....oo...", "............ofpo..opfo..", ".oo.........offooooffo..", "ofdo.......offdfdfdfffo.", "ofo........offfffeefffo.", "odo..ooooooofffffeewwwo.", ".ofoofdfdfdrfffffwwwwpo.", "..offdfdfdfrfffffwwwwwo.", "..offffffffrfffffwwwwo..", "..offffffffywwooooooo...", "..offfffffffwwwo........", "..offoooooooofwo........", "..owwo......owwo........", "..owwo......owwo........", "..oooo......oooo........"],
+    walk2: [".............oo....oo...", "............ofpo..opfo..", ".oo.........offooooffo..", "ofdo.......offdfdfdfffo.", "ofo........offfffeefffo.", "odo..ooooooofffffeewwwo.", ".ofoofdfdfdrfffffwwwwpo.", "..offdfdfdfrfffffwwwwwo.", "..offffffffrfffffwwwwo..", "..offffffffywwooooooo...", "..offfffffffwwwo........", "..ooooffoooffooo........", ".....owwo.owwo..........", ".....oooo.oooo..........", "........................"]
+  };
+  const MEOW = ["喵～", "呼嚕呼嚕", "蹭蹭", "喵嗚♪", "摸摸我"];
+  const cat = { el: el("button", "cat"), x: 0, y: 0, floor: 2, state: "sit", until: 0, clock: 0, path: [], dir: 1, pets: 0, call: null, happyUntil: 0, naps: 0 };
+  {
+    cat.el.type = "button"; cat.el.setAttribute("aria-label", "小虎紋貓，點一下摸摸牠");
+    const inn = el("span", "in"), flip = el("span", "flip");
+    for (const k in CATPOSE) { const c = sprite(CATPOSE[k], CATPAL, 2.5); c.classList.add("cp-" + k); flip.appendChild(c); }
+    inn.appendChild(flip); cat.el.appendChild(inn);
+    cat.el.appendChild(el("span", "zz", "z"));
+    cat.meow = el("span", "meow", "喵～"); cat.el.appendChild(cat.meow);
+    const h = el("span", "hearts"); for (let i = 0; i < 3; i++) h.appendChild(el("i", "", "♥")); cat.el.appendChild(h);
+    stage.appendChild(cat.el);
+    cat.el.addEventListener("click", () => {
+      cat.pets++; cat.happyUntil = cat.clock + 2600;
+      cat.meow.textContent = MEOW[Math.floor(Math.random() * MEOW.length)];
+      cat.el.classList.remove("pet"); void cat.el.offsetWidth; cat.el.classList.add("pet");
+      if (cat.state === "sleep") { cat.state = "sit"; cat.until = cat.clock + 2600 + 1500; }
+    });
+  }
+  const catLane = f => FLOORS[f].belt + 3;
+  function catReset() {
+    Object.assign(cat, { floor: 2, state: "sleep", clock: 0, path: [], call: null, happyUntil: 0, pets: 0, naps: 0, dir: 1 });
+    cat.x = R.rest.x + 150; cat.y = R.rest.y + R.rest.h - 18; cat.until = 8000;
+  }
+  // It strolls in a straight line to a nearby point of its floor, in any direction; walls do not stop a cat.
+  function catStroll(far) {
+    const top = FLOORS[cat.floor].top + 64, bottom = catLane(cat.floor), reach = far ? 520 : 40 + Math.random() * Math.random() * 600;
+    const tx = Math.max(176, Math.min(1410, cat.x + (Math.random() * 2 - 1) * reach));
+    const ty = Math.max(top, Math.min(bottom, cat.y + (Math.random() * 2 - 1) * 110));
+    cat.path = [[tx, ty]]; cat.goal = "spot"; cat.state = "walk"; cat.run = !far && Math.random() < 0.22;
+  }
+  function catGoLift() {
+    const others = [1, 2, 3].filter(f => f !== cat.floor);
+    cat.dest = others[Math.floor(Math.random() * others.length)];
+    cat.path = [[116, catLane(cat.floor)]]; cat.goal = "lobby"; cat.state = "walk"; cat.run = false;
+  }
+  // Lazy by nature: mostly naps and lies about, sometimes grooms, rarely gets up.
+  function catIdle() {
+    const here = regionOf(cat.x, cat.y - 6), night = stage._tod === "n", cozy = here && here.id === "rest";
+    const r = Math.random(), pSleep = Math.min(0.6, 0.12 + (night ? 0.25 : 0) + (cozy ? 0.15 : 0));
+    if (r < pSleep) { cat.state = "sleep"; cat.until = cat.clock + 15000 + Math.random() * 20000; cat.naps++; }
+    else if (r < pSleep + 0.13) { cat.state = "lie"; cat.until = cat.clock + 6000 + Math.random() * 8000; }
+    else if (r < pSleep + 0.27) { cat.state = "groom"; cat.until = cat.clock + 3000 + Math.random() * 3000; }
+    else if (r < pSleep + 0.37) { cat.state = "scratch"; cat.until = cat.clock + 2200 + Math.random() * 1800; }
+    else { cat.state = "sit"; cat.until = cat.clock + 5000 + Math.random() * 6000; }
+  }
+  function catUpdate(dt) {
+    const k = Math.min(speed, 3), c = S.car;
+    cat.clock += dt * k;
+    const happy = cat.clock < cat.happyUntil;
+    if (cat.state === "ride") {
+      cat.x = 40; cat.y = c.shown + 90;
+      if (c.target == null && c.floor !== cat.from && Math.abs(c.y - c.shown) < 1) {
+        cat.floor = c.floor; cat.call = null; cat.x = 116; cat.y = catLane(cat.floor); catStroll(true);
+      }
+    } else if (!happy) {
+      if (cat.state === "walk") {
+        let budget = (cat.run ? 0.12 : 0.04) * dt * k;
+        while (budget > 0 && cat.path.length) {
+          const [px, py] = cat.path[0], dx = px - cat.x, dy = py - cat.y, dist = Math.hypot(dx, dy);
+          if (Math.abs(dx) > 6) cat.dir = dx > 0 ? 1 : -1;
+          if (dist <= budget) { cat.x = px; cat.y = py; budget -= dist; cat.path.shift(); }
+          else { cat.x += dx / dist * budget; cat.y += dy / dist * budget; budget = 0; }
+        }
+        if (!cat.path.length) {
+          if (cat.goal === "lobby") { cat.state = "wait"; cat.until = cat.clock + 30000; cat.call = cat.floor; }
+          else catIdle();
+        }
+      } else if (cat.state === "wait") {
+        if (c.floor === cat.floor && c.target == null && Math.abs(c.y - c.shown) < 1) { cat.state = "ride"; cat.from = cat.floor; cat.call = cat.dest; }
+        else if (cat.clock > cat.until) { cat.call = null; catStroll(true); }
+      } else if (cat.clock > cat.until) {
+        if (cat.state === "sleep") { cat.state = "stretch"; cat.until = cat.clock + 1600; }
+        else {
+          const r = Math.random();
+          if (r < 0.34) catStroll(Math.random() < 0.2); else if (r < 0.39) catGoLift(); else catIdle();
+        }
+      }
+    }
+    const pose = happy ? "happy" : cat.state === "wait" || cat.state === "ride" ? "sit" : cat.state;
+    if (cat.el.dataset.pose !== pose) cat.el.dataset.pose = pose;
+    if (!happy) cat.el.classList.remove("pet");
+    cat.el.style.setProperty("--dir", cat.dir); cat.el.classList.toggle("run", cat.state === "walk" && !!cat.run);
+    cat.el.style.zIndex = cat.state === "ride" ? 6 : 7;
+    place(cat.el, cat.x, cat.y);
+  }
+
+
+==== JS (hooks elsewhere) ====
+end of move(dt):  catUpdate(dt);
+reset():          catReset();
+elevator, when the car is idle:  if (c.target == null && cat.call != null && cat.call !== c.floor) c.target = cat.call;

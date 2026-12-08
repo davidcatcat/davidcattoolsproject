@@ -1,0 +1,1447 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llmtool 三層樓辦公室模擬</title>
+<style>
+/* VOICE: playful pixel office, but every rule shown matches the repo's code
+   IDEA: a cut-away three-floor building; tickets ride belts and a lift
+   PICTURE: the building itself, 1440x820 logical px, scaled to the window
+   COLOUR and TYPE: office.js palette on warm walls; system monospace
+   LAYOUT: controls, stats, legend, then the building, then rules and log */
+:root { --ink: #3b2f3a; --muted: #6b5f66; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #f4efe8; color: var(--ink);
+  font: 13px/1.4 ui-monospace, "SF Mono", Menlo, "PingFang TC", "Noto Sans TC", monospace; }
+header { padding: 10px 14px 6px; display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: baseline; }
+h1 { font-size: 17px; margin: 0; font-weight: 700; }
+.note { color: var(--muted); font-size: 12px; }
+.bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 0 14px 8px; }
+button { font: inherit; background: #fff; color: var(--ink); border: 3px solid var(--ink); padding: 4px 10px; cursor: pointer; min-height: 36px; }
+button:hover { background: #fff6dc; }
+button.on { background: var(--ink); color: #fff; }
+button:focus-visible, input:focus-visible { outline: 3px solid #5b61d6; outline-offset: 2px; }
+.ctl { display: flex; align-items: center; gap: 6px; background: #fff; border: 3px solid var(--ink); padding: 3px 8px; min-height: 36px; }
+.ctl input { width: 110px; accent-color: #5b61d6; }
+.ctl output { min-width: 34px; text-align: right; }
+.stats { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 14px 8px; }
+.stat { background: #fff; border: 3px solid var(--ink); padding: 2px 8px; }
+.stat b { font-size: 15px; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 0 14px 8px; font-size: 12px; color: var(--muted); }
+.sw { display: inline-block; width: 10px; height: 10px; border: 2px solid var(--ink); vertical-align: -1px; margin-right: 3px; }
+.ch { display: inline-block; color: #fff; padding: 0 3px; font-size: 11px; font-style: normal; }
+#wrap { padding: 0 14px; }
+#scaler { position: relative; overflow: hidden; }
+#scaler.zoom { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+#sizer { position: relative; }
+#stage { position: absolute; left: 0; top: 0; width: 1440px; height: 820px; transform-origin: 0 0; background: #8a6a4a; border: 4px solid var(--ink); }
+/* building */
+.floor { position: absolute; left: 150px; right: 0; border-bottom: 10px solid #6e5236;
+  background-image: linear-gradient(90deg, rgba(0,0,0,.04) 2px, transparent 2px); background-size: 60px 100%; }
+.flabel { position: absolute; left: 86px; color: #fff; font-weight: 700; font-size: 15px; z-index: 2; line-height: 1.1; padding-top: 6px; }
+.flabel small { display: block; font-size: 10px; font-weight: 400; opacity: .85; }
+.shaft { position: absolute; left: 0; top: 0; width: 80px; height: 812px; background: #4c4351; border-right: 4px solid var(--ink); }
+.shaft::before, .shaft::after { content: ""; position: absolute; top: 0; bottom: 0; width: 3px; background: #6f6577; }
+.shaft::before { left: 14px; } .shaft::after { right: 14px; }
+.lobby { position: absolute; left: 80px; width: 70px; background: rgba(255,255,255,.12); }
+.lobby .door { position: absolute; left: 0; width: 6px; background: #ffe08a; border: 2px solid var(--ink); }
+.lobby .lamp { position: absolute; left: 12px; width: 10px; height: 10px; border: 2px solid var(--ink); background: #6f6577; }
+.lobby .lamp.lit { background: #ffe08a; box-shadow: 0 0 6px #ffe08a; }
+#car { position: absolute; left: 5px; top: 0; width: 70px; height: 92px; background: #ffe08a; border: 3px solid var(--ink); z-index: 5; }
+#car .lbl { font-size: 10px; text-align: center; border-bottom: 2px solid var(--ink); background: #ffd25a; }
+#car::after { content: ""; position: absolute; left: 31px; top: -400px; width: 3px; height: 400px; background: #2c262e; }
+.belt { position: absolute; left: 80px; width: 1356px; height: 22px; border: 3px solid var(--ink); z-index: 3;
+  background: repeating-linear-gradient(90deg, #6b7890 0 10px, #8994a8 10px 12px, #6b7890 12px 22px); }
+.belt::before, .belt::after { content: ""; position: absolute; left: 0; right: 0; height: 3px; background: #3f4656; }
+.belt::before { top: 0; } .belt::after { bottom: 0; }
+.belt.on { animation: belt .5s linear infinite; }
+@keyframes belt { to { background-position: 22px 0; } }
+.hatch { position: absolute; width: 26px; height: 12px; background: #2c262e; border: 2px solid var(--ink); z-index: 2; }
+.room { position: absolute; border: 4px solid rgba(59,47,58,.25); overflow: hidden;
+  background-image: linear-gradient(rgba(255,255,255,.25) 2px, transparent 2px), linear-gradient(90deg, rgba(255,255,255,.25) 2px, transparent 2px);
+  background-size: 32px 32px; }
+.room .head { position: absolute; left: 8px; top: 6px; display: flex; gap: 6px; align-items: center; white-space: nowrap; z-index: 2; }
+.room .tag { background: #fff; border: 3px solid var(--ink); padding: 0 6px; font-weight: 700; font-size: 12px; }
+.room .tag i { display: inline-block; width: 8px; height: 8px; margin-right: 5px; }
+.room .cnt { background: var(--ink); color: #fff; font-size: 11px; padding: 1px 6px; }
+.room .cap { position: absolute; left: 8px; bottom: 4px; right: 8px; font-size: 10px; color: var(--muted); z-index: 2; }
+.lab { position: absolute; font-size: 10px; white-space: nowrap; transform: translateX(-50%); z-index: 2; background: rgba(255,255,255,.6); padding: 0 3px; }
+.win { position: absolute; border: 3px solid var(--ink); z-index: 1; overflow: hidden; background: #bfe6ff; }
+.win .sk { position: absolute; inset: 0; opacity: 0; transition: opacity 2.5s linear; }
+.sk.m { background: linear-gradient(180deg, #9fd0f5, #ffe9c9 70%, #ffd9b0); }
+.sk.d { background: linear-gradient(180deg, #8fcdfb, #dff3ff); }
+.sk.e { background: linear-gradient(180deg, #5b5aa6, #f28c6a 60%, #ffcf7a); }
+.sk.n { background: linear-gradient(180deg, #161a3a, #2d3561); }
+.tod-m .sk.m, .tod-d .sk.d, .tod-e .sk.e, .tod-n .sk.n { opacity: 1; }
+.win .stars { position: absolute; left: 6px; top: 5px; width: 2px; height: 2px; background: #fff; opacity: 0; transition: opacity 2.5s;
+  box-shadow: 14px 9px 0 #ffe9a8, 30px 2px 0 #fff, 47px 12px 0 #fff, 62px 4px 0 #ffe9a8, 76px 14px 0 #fff, 22px 17px 0 #fff, 55px 19px 0 #ffe9a8;
+  animation: twk 2.4s steps(2) infinite; }
+.tod-n .win .stars { opacity: 1; }
+@keyframes twk { 50% { filter: brightness(.55); } }
+.win .orb { position: absolute; width: 12px; height: 12px; border-radius: 50%; transition: left 2.5s ease, top 2.5s ease, background 2.5s, box-shadow 2.5s; }
+.tod-m .orb { left: 8%; top: 15px; background: #ffd76b; box-shadow: 0 0 0 3px rgba(255,215,107,.35); }
+.tod-d .orb { left: 62%; top: 3px; background: #fff3a6; box-shadow: 0 0 0 3px rgba(255,243,166,.45); }
+.tod-e .orb { left: 78%; top: 16px; background: #ff7a45; box-shadow: 0 0 0 4px rgba(255,122,69,.35); }
+.tod-n .orb { left: 22%; top: 4px; background: #f4f1d0; box-shadow: inset -4px -1px 0 #c9c6a4; }
+.win .cloud { position: absolute; left: 0; width: 14px; height: 4px; background: var(--cl); box-shadow: 4px -3px 0 var(--cl), 9px 0 0 var(--cl);
+  animation: drift var(--dur) linear infinite; animation-delay: var(--dl); transition: background 2.5s; }
+.tod-m { --cl: #fff6ea; } .tod-d { --cl: #ffffff; } .tod-e { --cl: #ffc7a8; } .tod-n { --cl: #4a5288; }
+@keyframes drift { from { transform: translateX(-30px); } to { transform: translateX(var(--w)); } }
+.win .mull { position: absolute; left: 50%; top: 0; bottom: 0; width: 3px; margin-left: -1px; background: var(--ink); }
+.win .glare { position: absolute; inset: 0; background: linear-gradient(120deg, rgba(255,255,255,.25) 0 18%, transparent 18% 100%); }
+.clock { position: absolute; width: 26px; height: 26px; border: 3px solid var(--ink); background: #fff; border-radius: 50%; z-index: 1; }
+.clock::after { content: ""; position: absolute; left: 10px; top: 3px; width: 2px; height: 9px; background: var(--ink); transform-origin: 1px 9px; animation: spin 6s steps(12) infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.rug { position: absolute; border-radius: 50%; z-index: 0; }
+.board { position: absolute; background: #fff; border: 3px solid var(--ink); z-index: 1; font-size: 9px; padding: 2px 4px; color: var(--muted); line-height: 1.3; white-space: pre; }
+/* tickets */
+.ticket { position: absolute; left: 0; top: 0; display: flex; align-items: stretch; background: #fff; border: 2px solid var(--ink);
+  font: 10px/14px ui-monospace, "SF Mono", Menlo, "PingFang TC", monospace; white-space: nowrap; z-index: 6; will-change: transform;
+  transition: opacity .3s; padding: 0; min-height: 0; overflow: hidden; color: var(--ink); text-align: left; }
+.ticket:hover { background: #fff6dc; }
+.ticket .bar { width: 5px; flex: none; padding: 0; display: block; }
+[hidden] { display: none !important; }
+.ticket .n { padding: 0 3px; }
+.ticket .c { color: #fff; padding: 0 2px; }
+.ticket.mini .c, .ticket.mini .lb { display: none; }
+.ticket.moving { box-shadow: 2px 2px 0 rgba(0,0,0,.25); }
+.ticket.fade, .ticket.hid { opacity: 0; pointer-events: none; }
+.ticket.sel { outline: 3px solid #5b61d6; z-index: 9; }
+.fold { position: absolute; z-index: 7; min-height: 0; padding: 0 6px; font-size: 10px; line-height: 14px; border: 2px solid var(--ink);
+  background: #fff; box-shadow: 3px -3px 0 #fff, 3px -3px 0 2px var(--ink), 6px -6px 0 #fff, 6px -6px 0 2px var(--ink); white-space: nowrap; }
+.fold.open { background: var(--ink); color: #fff; box-shadow: none; }
+.qpanel { position: absolute; z-index: 8; background: rgba(255,255,255,.96); border: 3px solid var(--ink); overflow-y: auto;
+  display: flex; flex-wrap: wrap; align-content: flex-start; gap: 3px; padding: 3px; }
+.qpanel button { font-size: 10px; line-height: 14px; min-height: 0; padding: 0 4px; border-width: 2px; border-left-width: 6px; white-space: nowrap; }
+/* figures */
+.fig { position: absolute; left: 0; top: 0; z-index: 4; transition: opacity .25s; background: none; border: 0; padding: 0; min-height: 0; cursor: pointer; }
+.fig:hover { background: none; filter: brightness(1.06); }
+.fig.sel { outline: 3px dashed #5b61d6; outline-offset: 2px; }
+.fig .bd { position: relative; animation: idle 2.6s ease-in-out infinite; transform-origin: 50% 100%; }
+.fig .bk { position: absolute; left: 0; top: 0; opacity: 0; animation: blink 4.5s steps(1) infinite; }
+.fig .fc { position: absolute; left: 0; top: 0; display: none; }
+.fig[data-face=normal] .f-normal, .fig[data-face=happy] .f-happy, .fig[data-face=focus] .f-focus,
+.fig[data-face=worry] .f-worry, .fig[data-face=sleep] .f-sleep, .fig[data-face=wow] .f-wow { display: block; }
+.fig[data-face=happy] .bk, .fig[data-face=sleep] .bk, .fig[data-face=wow] .bk { display: none; }
+.fig[data-face=happy] .bd { animation: cheer .4s steps(4) infinite; }
+@keyframes cheer { 0%,100% { transform: translateY(0) rotate(-4deg); } 50% { transform: translateY(-6px) rotate(4deg); } }
+.fig .hat { position: absolute; left: 0; top: -12px; }
+.fig.small .bd { scale: .78; }
+.fig.small .shadow { scale: .78; }
+.fig .shadow { position: absolute; left: 6px; bottom: -3px; width: 36px; height: 6px; border-radius: 50%; background: rgba(59,47,58,.18); }
+.fig.poofout .shadow { opacity: 0; }
+.fig.busy .bd { animation: hop .55s steps(4) infinite; }
+.fig.sleep .bd { animation: breathe 3s ease-in-out infinite; }
+.fig.poofout .bd { animation: poofout .38s ease-in forwards; }
+.fig.poofin .bd { animation: poofin .52s cubic-bezier(.3,1.6,.5,1) both; }
+@keyframes poofout { 0% { transform: scale(1) rotate(0); } 30% { transform: scale(1.15,.85); } 100% { transform: scale(0) rotate(200deg) translateY(-10px); opacity: 0; } }
+@keyframes poofin { 0% { transform: scale(0) rotate(-160deg); opacity: 0; } 60% { transform: scale(1.2,.85) rotate(0); opacity: 1; } 100% { transform: scale(1); } }
+.magic { position: absolute; width: 0; height: 0; z-index: 8; pointer-events: none; }
+.magic i { position: absolute; left: -6px; top: -8px; font-style: normal; font-size: 13px; color: var(--c); text-shadow: 0 0 2px #fff, 0 0 4px #fff;
+  animation: burst .8s ease-out forwards; }
+.magic i:nth-child(odd) { color: #ffd76b; }
+.magic.in i { animation-name: gather; }
+.magic b { position: absolute; left: -26px; top: -26px; width: 52px; height: 52px; border-radius: 50%; border: 3px dotted var(--c);
+  animation: ring .7s ease-out forwards; }
+@keyframes burst { 0% { transform: translate(0,0) scale(.4); opacity: 1; } 100% { transform: translate(var(--dx), var(--dy)) scale(1.1) rotate(90deg); opacity: 0; } }
+@keyframes gather { 0% { transform: translate(var(--dx), var(--dy)) scale(1.1); opacity: 0; } 40% { opacity: 1; } 100% { transform: translate(0,0) scale(.3) rotate(-90deg); opacity: 0; } }
+@keyframes ring { 0% { transform: scale(.2) rotate(0); opacity: 1; } 100% { transform: scale(1.3) rotate(120deg); opacity: 0; } }
+.fig .fx { position: absolute; font-size: 12px; font-weight: 700; display: none; pointer-events: none; }
+.fig.busy .fx.work, .fig.sleep .fx.zz { display: block; }
+.fig.walk .fx { display: none !important; }
+.fx.work { right: -12px; top: -6px; color: #e8a12d; animation: twinkle .7s steps(2) infinite; }
+.fx.zz { right: -12px; top: -10px; color: #6b5f7a; animation: float 2.2s ease-out infinite; }
+@keyframes idle { 0%,100% { transform: translateY(0) scale(1,1); } 50% { transform: translateY(-1px) scale(1.02,.98); } }
+@keyframes hop { 0% { transform: translateY(0) scale(1.08,.92); } 30% { transform: translateY(-5px) scale(.95,1.05); } 60% { transform: translateY(-2px) scale(1,1); } 100% { transform: translateY(0) scale(1.08,.92); } }
+@keyframes breathe { 0%,100% { transform: scale(1,1); } 50% { transform: scale(1.04,.96); } }
+@keyframes squash { 0% { transform: scale(1.1,.9); } 100% { transform: scale(.94,1.06); } }
+@keyframes blink { 0%,93% { opacity: 0; } 94%,100% { opacity: 1; } }
+@keyframes twinkle { 50% { opacity: .2; transform: translateY(-3px); } }
+@keyframes float { 0% { opacity: 0; transform: translate(0,4px); } 30% { opacity: 1; } 100% { opacity: 0; transform: translate(6px,-12px); } }
+.spr { image-rendering: pixelated; display: block; }
+.dec { position: absolute; z-index: 1; }
+.dec.swing.on { animation: swing .6s steps(2) infinite; transform-origin: 20% 80%; }
+@keyframes swing { 50% { transform: rotate(-18deg) translate(-4px, 2px); } }
+/* pet cat */
+.cat { position: absolute; left: 0; top: 0; width: 0; height: 0; z-index: 7; background: none; border: 0; padding: 0; min-height: 0; cursor: pointer; overflow: visible; }
+.cat:hover { background: none; }
+.cat .in { position: absolute; left: 0; bottom: 0; transform: translateX(-50%); }
+.cat .in { display: block; width: max-content; }
+.cat .flip { display: block; position: relative; width: max-content; transform: scaleX(var(--dir, 1)); transform-origin: 50% 100%; }
+.cat canvas { display: none; }
+.cat[data-pose=sit] .cp-sit, .cat[data-pose=happy] .cp-happy, .cat[data-pose=sleep] .cp-sleep, .cat[data-pose=stretch] .cp-walk1,
+.cat[data-pose=groom] .cp-lick1, .cat[data-pose=scratch] .cp-scr1, .cat[data-pose=walk] .cp-walk1, .cat[data-pose=lie] .cp-lie { display: block; }
+.cat[data-pose=groom] .cp-lick2, .cat[data-pose=scratch] .cp-scr2, .cat[data-pose=walk] .cp-walk2 { display: block; position: absolute; left: 0; bottom: 0; }
+.cat[data-pose=walk] .cp-walk1 { animation: fa .44s steps(1) infinite; } .cat[data-pose=walk] .cp-walk2 { animation: fb .44s steps(1) infinite; }
+.cat[data-pose=groom] .cp-lick1 { animation: fa .7s steps(1) infinite; } .cat[data-pose=groom] .cp-lick2 { animation: fb .7s steps(1) infinite; }
+.cat[data-pose=scratch] .cp-scr1 { animation: fa .22s steps(1) infinite; } .cat[data-pose=scratch] .cp-scr2 { animation: fb .22s steps(1) infinite; }
+.cat.run[data-pose=walk] .cp-walk1, .cat.run[data-pose=walk] .cp-walk2 { animation-duration: .2s; }
+@keyframes fa { 0%,49% { opacity: 1; } 50%,100% { opacity: 0; } }
+@keyframes fb { 0%,49% { opacity: 0; } 50%,100% { opacity: 1; } }
+.cat[data-pose=sit] .flip { animation: catidle 2.4s ease-in-out infinite; }
+.cat[data-pose=sleep] .flip { animation: breathe 3.2s ease-in-out infinite; }
+.cat[data-pose=stretch] .flip { animation: catstretch 1.6s ease-in-out; }
+.cat[data-pose=happy] .flip { animation: purr .18s steps(2) infinite; }
+@keyframes catidle { 0%,100% { transform: scaleX(var(--dir,1)) scaleY(1); } 50% { transform: scaleX(var(--dir,1)) scaleY(.96); } }
+@keyframes catstretch { 0%,100% { transform: scaleX(var(--dir,1)) scale(1,1); } 45%,65% { transform: scaleX(var(--dir,1)) scale(1.25,.72); } }
+@keyframes purr { 50% { transform: scaleX(var(--dir,1)) translateY(-2px) rotate(-3deg); } }
+.cat .zz, .cat .meow, .cat .hearts { position: absolute; left: 0; pointer-events: none; display: none; white-space: nowrap; }
+.cat .zz { bottom: 22px; left: 14px; font-size: 12px; font-weight: 700; color: #6b5f7a; }
+.cat[data-pose=sleep] .zz { display: block; animation: float 2.4s ease-out infinite; }
+.cat .meow { bottom: 44px; transform: translateX(-50%); background: #fff; border: 3px solid var(--ink); padding: 0 6px; font-size: 11px; }
+
+.cat .hearts { bottom: 30px; width: 0; }
+.cat.pet .hearts { display: block; }
+.cat .hearts i { position: absolute; font-style: normal; color: #ff5c8a; font-size: 14px; text-shadow: 0 0 2px #fff; opacity: 0; animation: heart 1.4s ease-out infinite; }
+.cat .hearts i:nth-child(1) { left: -22px; } .cat .hearts i:nth-child(2) { left: -2px; animation-delay: .35s; } .cat .hearts i:nth-child(3) { left: 16px; animation-delay: .7s; }
+@keyframes heart { 0% { opacity: 0; transform: translateY(0) scale(.6); } 25% { opacity: 1; } 100% { opacity: 0; transform: translateY(-30px) scale(1.2); } }
+/* robots */
+.robot { position: absolute; z-index: 2; background: none; border: 0; padding: 0; min-height: 0; cursor: pointer; }
+.robot:hover { background: none; }
+.robot .scr { position: absolute; left: 8px; top: 8px; width: 40px; height: 12px; }
+.robot.work { animation: jig .3s steps(2) infinite; }
+.robot.work .scr { animation: scr .4s steps(2) infinite; }
+.robot .gear { position: absolute; right: -16px; top: -4px; font-size: 16px; display: none; color: #3b2f3a; }
+.robot.work .gear { display: block; animation: spin 1s steps(8) infinite; }
+.robot .led { position: absolute; left: 6px; bottom: -8px; width: 44px; height: 5px; background: repeating-linear-gradient(90deg, #55d98a 0 6px, transparent 6px 10px); opacity: .25; }
+.robot.work .led { opacity: 1; animation: twinkle .5s steps(2) infinite; }
+@keyframes jig { 50% { transform: translateY(-2px) rotate(-2deg); } }
+@keyframes scr { 50% { background: rgba(255,255,255,.7); } }
+.ibelt { position: absolute; height: 10px; border: 3px solid var(--ink); background: repeating-linear-gradient(90deg, #6b7890 0 12px, #9aa6bb 12px 24px); z-index: 1; }
+.ibelt.on { animation: belt .6s linear infinite; }
+.big { position: absolute; font-size: 18px; font-weight: 700; z-index: 2; }
+.truck { position: absolute; z-index: 3; }
+.truck.go { animation: drive 1.6s steps(16) forwards; }
+@keyframes drive { 0% { transform: translateX(0); } 8% { transform: translate(0,-3px); } 60% { transform: translateX(150px); opacity: 1; }
+  61% { transform: translateX(150px); opacity: 0; } 62% { transform: translateX(-120px); opacity: 0; } 70% { opacity: 1; } 100% { transform: translateX(0); opacity: 1; } }
+.truck .load { position: absolute; left: 2px; top: -10px; width: 26px; height: 12px; background: #e0b36a; border: 2px solid var(--ink); display: none; }
+.truck.go .load { display: block; }
+.puff { position: absolute; z-index: 3; font-size: 11px; color: #2f7a2f; font-weight: 700; opacity: 0; pointer-events: none; }
+.puff.on { animation: puff 1.4s ease-out; }
+@keyframes puff { 0% { opacity: 0; transform: translateY(0); } 20% { opacity: 1; } 100% { opacity: 0; transform: translateY(-24px); } }
+/* detail panel */
+#detail { position: fixed; right: 12px; bottom: 12px; width: min(380px, calc(100vw - 24px)); max-height: min(70vh, 560px); overflow: auto; z-index: 50;
+  background: #fff; border: 3px solid var(--ink); box-shadow: 6px 6px 0 rgba(59,47,58,.3); padding: 10px 12px; display: none; }
+#detail.open { display: block; }
+#detail h2 { font-size: 15px; margin: 0 34px 6px 0; }
+#detail .x { position: absolute; right: 6px; top: 6px; min-height: 32px; padding: 0 9px; }
+#detail .kv { display: grid; grid-template-columns: 7.5em minmax(0,1fr); gap: 2px 8px; font-size: 12px; }
+#detail .kv div:nth-child(odd) { color: var(--muted); }
+#detail h3 { font-size: 12px; margin: 10px 0 4px; }
+#detail ul { margin: 0; padding-left: 16px; font-size: 12px; }
+#detail li { margin: 1px 0; }
+#log { margin: 8px 14px 16px; background: #fff; border: 3px solid var(--ink); padding: 6px 10px; height: 150px; overflow: auto; font-size: 12px; }
+#log div { padding: 1px 0; border-bottom: 1px dashed #e4dcd6; }
+#log .t { color: var(--muted); margin-right: 6px; }
+#log .dbg { color: #9b2c87; font-weight: 700; }
+#log .adv { color: #1f7a6e; font-weight: 700; }
+#log .id { color: #2f6fb0; }
+details { margin: 0 14px 8px; background: #fff; border: 3px solid var(--ink); padding: 6px 10px; font-size: 12px; }
+summary { cursor: pointer; font-weight: 700; }
+details li { margin: 2px 0; }
+@media (max-width: 600px) { button { padding: 2px 8px; } .bar { gap: 6px; } .ctl { padding: 2px 6px; } h1 { font-size: 15px; } .note { font-size: 11px; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>llmtool 三層樓辦公室・模擬</h1>
+  <span class="note">規則照 repo main 的程式；單號、標題、時間、機率都是模擬的。點單子或小圓球看狀態。</span>
+</header>
+<div class="bar">
+  <button id="play" class="on" aria-label="暫停">❚❚ 暫停</button>
+  <span class="ctl" role="group" aria-label="速度">速度
+    <button data-sp="1" class="on">1×</button><button data-sp="2">2×</button><button data-sp="4">4×</button><button data-sp="8">8×</button>
+  </span>
+  <span class="ctl" role="group" aria-label="畫面大小">畫面
+    <button data-zoom="fit" class="on">整棟</button><button data-zoom="big">放大（左右滑）</button>
+  </span>
+  <span class="ctl" role="group" aria-label="時段">窗外
+    <button data-tod="auto" class="on">自動</button><button data-tod="m">早上</button><button data-tod="d">白天</button><button data-tod="e">黃昏</button><button data-tod="n">晚上</button>
+  </span>
+  <span class="ctl" role="group" aria-label="每個 AI 同時幾張">每個 AI 同時
+    <button data-par="1" class="on">1 張</button><button data-par="2">2 張</button><button data-par="3">3 張</button>
+  </span>
+  <button id="reset">重來</button>
+  <button id="hard">丟一張難搞單</button>
+  <button id="pick">Owner 指定給顧問</button>
+</div>
+<div id="wrap"><div id="scaler"><div id="sizer"><div id="stage"></div></div></div></div>
+<div style="height:8px"></div>
+<div class="stats" id="stats"></div>
+<div class="legend">
+  <span>單子顏色＝誰寫的：</span>
+  <span><i class="sw" style="background:#b9aec0"></i>還沒派</span>
+  <span><i class="sw" style="background:#ff9a5a"></i>Claude</span><span><i class="sw" style="background:#5aa9ff"></i>AGY</span>
+  <span><i class="sw" style="background:#5fcf9a"></i>OpenCode</span><span><i class="sw" style="background:#a98bff"></i>家用 LLM</span>
+  <span>#3601＝Issue／任務　PR #3712＝已開 PR　1/2＝大 Issue 拆的第幾段</span>
+  <span><i class="ch" style="background:#3b2f3a">修3</i> 修了幾次</span>
+  <span><i class="ch" style="background:#5b3fa8">D2</i> Debug 幾次</span>
+  <span><i class="ch" style="background:#d9831a">測2</i> 測試出錯幾次</span>
+  <span><i class="ch" style="background:#2f9e58">✓</i> 病因已確認</span>
+  <span><i class="ch" style="background:#5b61d6">子</i> 子單 <i class="ch" style="background:#9b4dca">重</i> 重規劃</span>
+  <span>▤ +N＝摺起來的單，點一下攤開</span>
+</div>
+<details class="params" id="params" open>
+  <summary>調整參數</summary>
+  <div class="bar" style="padding:8px 0 2px">
+  <label class="ctl">新 Issue <input id="rate" type="range" min="0" max="6" step="0.5" value="1.5"><output id="rateO"></output></label>
+  <label class="ctl">審查通過率 <input id="pass" type="range" min="0.1" max="0.95" step="0.05" value="0.5"><output id="passO"></output></label>
+  <label class="ctl">測試出錯率 <input id="tfail" type="range" min="0" max="0.6" step="0.05" value="0.15"><output id="tfailO"></output></label>
+  <label class="ctl">Debug 找到病因 <input id="rca" type="range" min="0.1" max="1" step="0.05" value="0.7"><output id="rcaO"></output></label>
+  </div>
+</details>
+<details>
+  <summary>模擬照的規則（點開看）</summary>
+  <ul>
+    <li>單子身分：GitHub Issue（#號碼）→ PM 建任務 → 開發寫完開 PR（PR #號碼，跟 Issue 共用同一串號碼）→ 合併後 Issue 關閉。大 Issue 有時 PM 先拆成 2–3 段，每段各開一張 PR，全部合併才關 Issue。</li>
+    <li>審查沒過：前 3 次 → 修復區，由原本寫的 AI 修，修在同一張 PR。</li>
+    <li>已修 3 次、還沒確認病因 → Debug 診所。Debug 只讀不改，寫診斷書；找到病因（✓）才准再修，最多修 5 次。</li>
+    <li>Debug 整條線（主單＋子單）共用 3 次；用完，或審查沒過滿 6 次，就送 3F 會診室：主單的 PR 關閉、拆成最多 3 張子單各開新 PR；子單由 PM 決定，可重規劃 1 次；重規劃單再失敗＝最終失敗。</li>
+    <li>測試因程式出錯 → 回修復；滿 5 次就停下來送會診。</li>
+    <li>「每個 AI 同時」可以調 1–3 張：一張單一個小圓球，多出來的單由魔法分身處理，做完分身就消失（正式版辦公室也是一張進行中的單畫一個小圓球）。</li>
+    <li>死結（你的設計，repo 還沒有）：不是看次數。走到盡頭的單先上會診室，PM 和獨立開發顧問各自判斷；兩邊都判定沒有路才算死結，通知 Owner 並由顧問接手。只有 PM 覺得沒路、顧問覺得還有路時，不算死結，交 Owner 決定。</li>
+    <li>顧問室：接死結單和 Owner 指定的工作，自己開發、測試、審核，通過後直接送合併貨車。</li>
+    <li>審查先派 codex；家用 LLM 寫的單一律給 claude 審。開發 AI 有開發單就坐桌前，在修就去修復區，都沒有就去休息。</li>
+    <li>單子在每層樓的輸送帶上走；跨樓層搭電梯（一次最多 4 張）。單子到了才開始做。開發 AI 小圓球用魔法瞬間移動。</li>
+    <li>辦公室有一隻小虎紋貓：很懶，大多在睡覺或趴著（晚上和在休息區更愛睡），偶爾坐著發呆、舔毛，睡醒伸懶腰；想動的時候在同一層樓隨意走幾步，上下左右斜著走都可以，不跟輸送帶；偶爾自己去等電梯換樓層。點牠一下會開心撒嬌。牠不影響任何單子。</li>
+    <li>畫面是固定 1440×820 的邏輯尺寸，依視窗寬度縮放；手機可切「放大」左右滑。</li>
+  </ul>
+</details>
+<div id="log" aria-live="polite"></div>
+<div id="detail" role="dialog" aria-label="狀態"></div>
+
+<script>
+{
+  const INK = "#3b2f3a";
+  const stage = document.getElementById("stage");
+  function shade(c, f) {
+    const r = parseInt(c.slice(1, 3), 16), g = parseInt(c.slice(3, 5), 16), b = parseInt(c.slice(5, 7), 16);
+    const m = v => f >= 1 ? Math.round(v + (255 - v) * Math.min(f - 1, 1) * 0.6) : Math.round(v * f);
+    return "rgb(" + m(r) + "," + m(g) + "," + m(b) + ")";
+  }
+  function body(c) { return { b: c, h: shade(c, 1.55), s: shade(c, 0.82), e: INK, c: "#ff8fa3", w: "#fff", l: "#fff", k: "#ff6b81" }; }
+  const AWAKE = ["....oooo....", "..oobbbboo..", ".obhhbbbbbo.", ".obhbbbbbbo.", "obbbebbebbbo", "obbbebbebbbo",
+    "obcbbbbbbcbo", "obbbbbbbbsso", ".obbbbbbsso.", "..oooooooo.."];
+  const BLINK = AWAKE.slice(0, 4).concat(["obbbbbbbbbbo", "obbeebbeebbo"], AWAKE.slice(6));
+  const DOCTOR = ["...oooooo...", "..owwkwwwo..", "..owkkkwwo..", "..owwkwwwo..", "..oooooooo.."].concat(AWAKE.slice(3));
+  const DOCBLINK = DOCTOR.slice(0, 6).concat(["obbbbbbbbbbo", "obbeebbeebbo"], DOCTOR.slice(8));
+  const ROBOT = ["..oooooooooo..", ".obbbbbbbbbbo.", ".obwwwwwwwwbo.", ".obwkwwwwkwbo.", ".obwwwwwwwwbo.", ".obbbbbbbbbbo.",
+    ".obbllllllbbo.", ".obbbbbbbbbbo.", ".obssssssssbo.", ".obbbbbbbbbbo.", "..oooooooooo..", "...oo....oo..."];
+  const ART = {
+    desk: [["oooooooooooooooooo", "owwwwwwwwwwwwwwwwo", "oooooooooooooooooo", ".o..............o."], { w: "#f1c98f" }],
+    bench: [["oooooooooooooo", "owwwwwwwwwwwwo", "oooooooooooooo", ".o..........o."], { w: "#e0b36a" }],
+    monitor: [["oooooooo", "osssssso", "osssssso", "oooooooo", "...oo...", "..oooo.."], { s: "#7fb7ff" }],
+    bed: [["o............o", "oooooooooooooo", "owwwwwPPPPPPPo", "oooooooooooooo", "o............o"], { w: "#fff", P: "#c9b8f2" }],
+    sofa: [["..oooooooooo..", ".oSSSSSSSSSSo.", "ooSSSSSSSSSSoo", "osooooooooooso", "osssssssssssso", "oooooooooooooo", ".oo........oo."], { s: "#ffb3c7", S: "#ffd0dc" }],
+    truck: [["......oooooo..", "......owwwbbo.", "ooooooowwwbbbo", "occccccwwwwwwo", "occccccwwwwwwo", "oooooooooooooo", ".okko....okko.", "..oo......oo.."], { c: "#ffd76b", w: "#fff", b: "#8fd3ff", k: "#8b93a6" }],
+    mailbox: [["oooooooo..", "owwwwwwo..", "orrrrrrooo", "orrrrrrokk", "orrrrrrooo", "oooooooo..", "...oo.....", "...oo.....", "..oooo...."], { w: "#fff", r: "#ff8fa3", k: "#ffd76b" }],
+    table: [["..oooooooo..", ".owwwwwwwwo.", "owwwwwwwwwwo", ".owwwwwwwwo.", "..oooooooo..", ".....oo.....", "....oooo...."], { w: "#c9b8f2" }],
+    shelf: [["oooooooooooo", "owwwwwwwwwwo", "orrbyygbbrro", "orrbyygbbrro", "owwwwwwwwwwo", "obbgrryyggbo", "obbgrryyggbo", "owwwwwwwwwwo", "oooooooooooo"], { w: "#c9955e", r: "#ff8fa3", b: "#7fb7ff", y: "#ffd76b", g: "#8ddba0" }],
+    books: [["oooooooooooo", "orrbyygbbrro", "orrbyygbbrro", "owwwwwwwwwwo", "obbgrryyggbo", "obbgrryyggbo", "oooooooooooo"], { w: "#c9955e", r: "#ff8fa3", b: "#7fb7ff", y: "#ffd76b", g: "#8ddba0" }],
+    sign: [["oooooooooo", "oyyyyyyyyo", "oyyyyyyyyo", "oooooooooo", "....oo....", "....oo....", "...oooo..."], { y: "#ffe08a" }],
+    plant: [["..gg.g..", ".gGgggG.", "gggGgggg", ".gGgggG.", "..gggg..", "...tt...", ".oooooo.", ".oPPPPo.", "..oPPo..", "..oooo.."], { g: "#7ad68c", G: "#3f9d57", t: "#8a5a3b", P: "#f0c6d0" }],
+    tall: [["...g....", "..gGg.g.", ".gGggGg.", "..gGgg..", ".ggGgGg.", "..gggg..", "...tt...", "...tt...", ".oooooo.", ".oPPPPo.", ".oPPPPo.", "..oooo.."], { g: "#7ad68c", G: "#3f9d57", t: "#8a5a3b", P: "#c9b8f2" }],
+    glass: [[".oooo...", "owwwwo..", "owbwwo..", "owwwwo..", ".oooooo.", ".....oo.", "......oo"], { w: "#dff4ff", b: "#fff" }],
+    cooler: [[".oooo.", "oBBBBo", "oBbBBo", "oBBBBo", "oooooo", "owwwwo", "owkwwo", "owwwwo", "owwwwo", "oooooo", "o....o"], { B: "#8fd3ff", b: "#e3f5ff", w: "#fff", k: "#ff6b81" }],
+    coffee: [["oooooo", "owwwwo", "ookkoo", "o....o", "o.cc.o", "oooooo"], { w: "#c98f5a", k: "#3b2f3a", c: "#fff" }],
+    cabinet: [["ooooooo", "ogggggo", "oggdggo", "ooooooo", "ogggggo", "oggdggo", "ooooooo", "ogggggo", "oggdggo", "ooooooo"], { g: "#b9c4d6", d: "#6b7890" }],
+    lamp: [["..oooo..", ".oyyyyo.", "oyyyyyyo", "oooooooo", "...oo...", "...oo...", "...oo...", "..oooo.."], { y: "#ffe08a" }],
+    rack: [["oooooooo", "osgsrsso", "oooooooo", "osgsssso", "oooooooo", "ossgsrso", "oooooooo", "osssgsso", "oooooooo", ".o....o."], { s: "#55606f", g: "#55d98a", r: "#ff6b81" }],
+    boxes: [["..oooooo..", "..obbbbo..", "..obddbo..", "oooooooooo", "obbbbobbbo", "obddbobddo", "oooooooooo"], { b: "#e0b36a", d: "#c48d43" }],
+    toolbox: [["..oooo..", ".o....o.", "oooooooo", "orrrrrro", "orrkkrro", "oooooooo"], { r: "#ff6b81", k: "#ffd76b" }],
+    medbox: [["oooooooo", "owwwwwwo", "owwrrwwo", "owrrrrwo", "owwrrwwo", "owwwwwwo", "oooooooo"], { w: "#fff", r: "#ff6b81" }],
+    stamp: [["..oo..", ".oooo.", "..oo..", "oooooo", "orrrro", "oooooo"], { r: "#8a55e0" }],
+    bench2: [["oooooooooooooo", "owwwwwwwwwwwwo", "oooooooooooooo", ".o..........o."], { w: "#9aa3b5" }]
+  };
+  function sprite(rows, pal, px) {
+    let w = 0;
+    for (const r of rows) w = Math.max(w, r.length);
+    const c = document.createElement("canvas");
+    c.width = w; c.height = rows.length; c.className = "spr";
+    c.style.width = w * px + "px"; c.style.height = rows.length * px + "px";
+    const g = c.getContext("2d");
+    rows.forEach((row, y) => { for (let x = 0; x < row.length; x++) { const ch = row[x]; if (ch === ".") continue; g.fillStyle = ch === "o" ? INK : (pal[ch] || INK); g.fillRect(x, y, 1, 1); } });
+    c.setAttribute("aria-hidden", "true");
+    return c;
+  }
+
+  function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+  function put(node, x, y) { node.style.left = x + "px"; node.style.top = y + "px"; stage.appendChild(node); return node; }
+  function box(cls, x, y, w, h) { const d = put(el("div", cls), x, y); d.style.width = w + "px"; d.style.height = h + "px"; return d; }
+  function dec(name, x, y, px) { const d = el("div", "dec"); d.appendChild(sprite(ART[name][0], ART[name][1], px || 4)); return put(d, x, y); }
+  function label(text, x, y) { return put(el("div", "lab", text), x, y); }
+
+  // ---------- building ----------
+  const FLOORS = { 3: { top: 0, h: 250, wall: "#f3e3cf", name: "3F", sub: "企劃層", belt: 222 },
+                   2: { top: 260, h: 260, wall: "#e3eef3", name: "2F", sub: "生產層", belt: 490 },
+                   1: { top: 530, h: 282, wall: "#efe6f3", name: "1F", sub: "品管層", belt: 782 } };
+  const CAR_Y = { 3: 118, 2: 384, 1: 668 };
+  const belts = {};
+  for (const k of [3, 2, 1]) {
+    const f = FLOORS[k];
+    const fl = el("div", "floor"); fl.style.top = f.top + "px"; fl.style.height = f.h + "px"; fl.style.backgroundColor = f.wall; stage.appendChild(fl);
+    const lb = el("div", "lobby"); lb.style.top = f.top + "px"; lb.style.height = f.h + "px";
+    const door = el("div", "door"); door.style.top = (CAR_Y[k] - f.top) + "px"; door.style.height = "92px"; lb.appendChild(door);
+    const lamp = el("div", "lamp"); lamp.style.top = (CAR_Y[k] - f.top - 14) + "px"; lb.appendChild(lamp); f.lamp = lamp;
+    stage.appendChild(lb);
+    const fn = el("div", "flabel"); fn.style.top = f.top + "px"; fn.textContent = f.name; fn.appendChild(el("small", "", f.sub)); stage.appendChild(fn);
+    belts[k] = box("belt", 80, f.belt - 3, 1356, 22);
+  }
+  stage.appendChild(el("div", "shaft"));
+  const car = el("div"); car.id = "car"; car.appendChild(el("div", "lbl", "電梯")); stage.appendChild(car);
+
+  // qa = queue area [dx, dy, w, h, colWidth] inside the room; nothing else is drawn there
+  const R = {
+    inbox: { f: 3, x: 160, y: 12, w: 200, h: 200, t: "收件區", bg: "#e3d3b3", tag: "#c08a2b", qa: [10, 38, 180, 76, 88], cap: "GitHub 開著、還沒建任務的 Issue" },
+    pm: { f: 3, x: 370, y: 12, w: 290, h: 200, t: "PM 派工台", bg: "#ffc48c", tag: "#f2643c", qa: [110, 40, 172, 98, 86], cap: "建任務（大 Issue 先拆段），派給有空的 AI" },
+    consult: { f: 3, x: 670, y: 12, w: 300, h: 200, t: "會診室", bg: "#b7c3ff", tag: "#5b61d6", qa: [150, 40, 142, 80, 142], cap: "走到盡頭的單：PM 和顧問一起判斷" },
+    advisor: { f: 3, x: 980, y: 12, w: 230, h: 200, t: "顧問室", bg: "#8fdcc9", tag: "#2a9d8f", qa: [112, 46, 110, 38, 110], cap: "死結單、Owner 指定：自己寫測審送" },
+    owner: { f: 3, x: 1220, y: 12, w: 212, h: 200, t: "Owner 信箱", bg: "#ff9f9f", tag: "#e0466e", qa: [82, 40, 124, 118, 124], cap: "等你決定、沒成功收尾的通知" },
+    dev: { f: 2, x: 160, y: 272, w: 540, h: 206, t: "開發區", bg: "#a6d6ff", tag: "#2f8fe0", cap: "有開發單就坐桌前；寫完開 PR" },
+    rest: { f: 2, x: 710, y: 272, w: 278, h: 206, t: "休息區", bg: "#cfee9c", tag: "#2f9e58", cap: "沒事做就來休息" },
+    test: { f: 2, x: 998, y: 272, w: 300, h: 206, t: "測試機房", bg: "#c5cede", tag: "#169e8e", qa: [10, 156, 282, 20, 94], cap: "程式出錯回修復，錯 5 次停單" },
+    ext: { f: 2, x: 1308, y: 272, w: 124, h: 206, t: "等外部", bg: "#d8d0c8", tag: "#7a7a7a", qa: [10, 40, 104, 100, 104], cap: "等 CI・EC2・額度" },
+    review: { f: 1, x: 160, y: 542, w: 300, h: 228, t: "審查區", bg: "#d2b5ff", tag: "#8a55e0", qa: [10, 168, 240, 40, 120], cap: "先派 codex；家用 LLM 的單給 claude" },
+    repair: { f: 1, x: 470, y: 542, w: 380, h: 228, t: "修復區", bg: "#ffe066", tag: "#d9920f", qa: [10, 174, 360, 36, 120], cap: "原作者來修同一張 PR；修好重跑測試再審" },
+    clinic: { f: 1, x: 860, y: 542, w: 340, h: 228, t: "Debug 診所", bg: "#f7a6e3", tag: "#c0369b", qa: [10, 172, 318, 40, 106], cap: "只讀不改，寫診斷書" },
+    ship: { f: 1, x: 1210, y: 542, w: 222, h: 228, t: "出貨口", bg: "#9be3a0", tag: "#3c9a3c", qa: [10, 40, 200, 76, 100], cap: "審查 PASS，合併後上車出貨" }
+  };
+  for (const k in R) {
+    const r = R[k], d = el("div", "room");
+    Object.assign(d.style, { left: r.x + "px", top: r.y + "px", width: r.w + "px", height: r.h + "px", backgroundColor: r.bg });
+    const head = el("div", "head"), tg = el("span", "tag"), sq = el("i");
+    sq.style.background = r.tag; tg.appendChild(sq); tg.appendChild(document.createTextNode(r.t));
+    r.cnt = el("span", "cnt", "0"); head.appendChild(tg); head.appendChild(r.cnt); d.appendChild(head);
+    d.appendChild(el("div", "cap", r.cap)); stage.appendChild(d);
+    r.door = r.x + 16; r.key = k;
+    box("hatch", r.door - 4, r.y + r.h - 6, 26, 12);
+  }
+  let winN = 0;
+  function win(room, dx, w) {
+    const r = R[room], d = box("win", r.x + r.w - dx, r.y + 6, w, 30);
+    d.style.setProperty("--w", (w + 10) + "px");
+    for (const c of ["sk m", "sk d", "sk e", "sk n", "stars", "orb"]) d.appendChild(el("div", c));
+    for (let i = 0; i < 2; i++) {
+      const c = el("div", "cloud"), dur = 16 + ((winN * 7 + i * 11) % 13);
+      c.style.top = (6 + i * 11 + (winN % 3) * 2) + "px";
+      c.style.setProperty("--dur", dur + "s"); c.style.setProperty("--dl", (-((winN * 5 + i * 9) % dur)) + "s");
+      d.appendChild(c);
+    }
+    d.appendChild(el("div", "glare")); d.appendChild(el("div", "mull")); winN++;
+  }
+
+  // ---------- furniture (kept out of every queue area) ----------
+  win("pm", 76, 64); win("consult", 96, 84); win("advisor", 62, 52); win("dev", 100, 88); win("dev", 196, 88);
+  win("rest", 70, 60); win("review", 80, 68); win("repair", 74, 62); win("clinic", 74, 64); win("ship", 60, 50);
+  box("clock", R.inbox.x + 164, R.inbox.y + 6, 26, 26);
+  dec("shelf", R.inbox.x + 14, R.inbox.y + 120, 4); dec("plant", R.inbox.x + 150, R.inbox.y + 136, 4);
+  dec("desk", R.pm.x + 8, R.pm.y + 100, 4); dec("tall", R.pm.x + 252, R.pm.y + 144, 3);
+  const wb = box("board", R.pm.x + 110, R.pm.y + 146, 128, 30); wb.textContent = "今日派工\n大 Issue 先拆段";
+  const rug = box("rug", R.consult.x + 14, R.consult.y + 92, 120, 60); rug.style.background = "#9fadf5";
+  dec("table", R.consult.x + 26, R.consult.y + 96, 6); dec("tall", R.consult.x + 140, R.consult.y + 134, 3);
+  dec("mailbox", R.owner.x + 16, R.owner.y + 50, 5); dec("cabinet", R.owner.x + 24, R.owner.y + 116, 4);
+  dec("desk", R.advisor.x + 20, R.advisor.y + 110, 4); dec("shelf", R.advisor.x + 150, R.advisor.y + 90, 4); dec("lamp", R.advisor.x + 104, R.advisor.y + 100, 4);
+  dec("tall", R.advisor.x + 196, R.advisor.y + 150, 3);
+  const advNote = box("board", R.advisor.x + 12, R.advisor.y + 142, 150, 30); advNote.textContent = "開發 ▸ 測試 ▸ 審核 ▸ 送車";
+  const ROUTES = [
+    { key: "claude", name: "Claude", color: "#ff9a5a", model: "claude 開發" }, { key: "agy", name: "AGY", color: "#5aa9ff", model: "AGY 開發" },
+    { key: "opencode", name: "OpenCode", color: "#5fcf9a", model: "OpenCode 開發" }, { key: "gw", name: "家用 LLM", color: "#a98bff", model: "gw-agent 開發" }];
+  ROUTES.forEach((r, i) => {
+    r.desk = [R.dev.x + 26 + i * 126, R.dev.y];
+    r.bench = [R.repair.x + 24 + (i % 2) * 180, R.repair.y]; r.brow = Math.floor(i / 2) * 72;
+    dec("desk", r.desk[0] - 6, R.dev.y + 112, 4); dec("monitor", r.desk[0] + 46, R.dev.y + 92, 3);
+    label(r.name, r.desk[0] + 30, R.dev.y + 152);
+    dec("bench", r.bench[0] - 4, R.repair.y + 76 + r.brow, 4); label(r.name, r.bench[0] + 24, R.repair.y + 94 + r.brow);
+  });
+  dec("tall", R.dev.x + 506, R.dev.y + 128, 3);
+  const pst = box("board", R.dev.x + 170, R.dev.y + 6, 110, 30); pst.textContent = "小 PR・先跑測試\n不改 main";
+  dec("sofa", R.rest.x + 16, R.rest.y + 70, 6); dec("sofa", R.rest.x + 150, R.rest.y + 70, 6);
+  dec("cooler", R.rest.x + 20, R.rest.y + 130, 3); dec("coffee", R.rest.x + 60, R.rest.y + 150, 4); dec("plant", R.rest.x + 232, R.rest.y + 138, 4); dec("books", R.rest.x + 150, R.rest.y + 160, 3);
+  const rrug = box("rug", R.rest.x + 100, R.rest.y + 136, 110, 44); rrug.style.background = "#b4dc7c";
+  dec("rack", R.test.x + 262, R.test.y + 40, 4);
+  dec("sign", R.ext.x + 76, R.ext.y + 150, 4); dec("bench2", R.ext.x + 10, R.ext.y + 160, 4);
+  dec("lamp", R.review.x + 262, R.review.y + 118, 4); dec("stamp", R.review.x + 136, R.review.y + 100, 3);
+  dec("toolbox", R.repair.x + 150, R.repair.y + 40, 4);
+  dec("medbox", R.clinic.x + 150, R.clinic.y + 46, 4);
+  dec("boxes", R.ship.x + 158, R.ship.y + 124, 4);
+  const truck = el("div", "truck"); truck.appendChild(el("div", "load")); truck.appendChild(sprite(ART.truck[0], ART.truck[1], 5));
+  put(truck, R.ship.x + 70, R.ship.y + 166);
+  const puff = put(el("div", "puff", "合併 ✓"), R.ship.x + 80, R.ship.y + 146);
+  const TRUCK_DOCK = [R.ship.x + 78, R.ship.y + 160];
+
+  const MACH = [{ name: "EC2", c: "#8fd3ff" }, { name: "Linux CI", c: "#c9f0a0" }, { name: "Mac CI", c: "#e2d4ff" }];
+  MACH.forEach((m, i) => {
+    m.pos = [R.test.x + 16 + i * 84, R.test.y + 36];
+    const rb = el("button", "robot"); rb.type = "button"; rb.setAttribute("aria-label", m.name);
+    rb.appendChild(sprite(ROBOT, body(m.c), 4)); rb.appendChild(el("div", "scr"));
+    rb.appendChild(el("div", "led")); rb.appendChild(el("span", "gear", "⚙"));
+    m.node = put(rb, m.pos[0], m.pos[1]); label(m.name, m.pos[0] + 28, m.pos[1] + 58); m.task = null; m.done = 0;
+    rb.addEventListener("click", () => showMachine(m));
+  });
+  const ibelt = box("ibelt", R.test.x + 10, R.test.y + 138, R.test.w - 28, 10);
+  const REV = [{ key: "codex", name: "codex 審查", color: "#9aa3b5", x: 30, note: "正式審查順序排第一（formal_reviewer_order）" },
+               { key: "claude", name: "claude 審查", color: "#c7b6ff", x: 172, note: "排第二；家用 LLM（gw-agent）寫的單一律由它審" }];
+  REV.forEach(r => { r.pos = [R.review.x + r.x, R.review.y]; dec("desk", r.pos[0] - 10, R.review.y + 108, 4); label(r.name, r.pos[0] + 26, R.review.y + 146); r.task = null; r.done = 0; });
+  const DOC = [{ key: "codex", name: "codex debug", color: "#9aa3b5", x: 24 }, { key: "claude", name: "claude debug", color: "#ff9a5a", x: 190 }];
+  DOC.forEach(d => {
+    d.pos = [R.clinic.x + d.x, R.clinic.y];
+    dec("bed", d.pos[0] - 6, R.clinic.y + 118, 5);
+    d.glass = dec("glass", d.pos[0] + 52, R.clinic.y + 72, 3); d.glass.classList.add("swing");
+    label(d.name, d.pos[0] + 28, R.clinic.y + 152); d.task = null; d.done = 0;
+  });
+
+  // ---------- figures ----------
+  // 16x13 blob at 3px: body, then one face layer per expression, then a blink layer
+  const BODY16 = ["....oooooooo....", "..oobbbbbbbboo..", ".obhhhbbbbbbbbo.", ".obhhbbbbbbbbbo.", "obhbbbbbbbbbbbbo", "obbbbbbbbbbbbbbo",
+    "obbbbbbbbbbbbbbo", "obbbbbbbbbbbbbbo", "obbbbbbbbbbbbbso", "obbbbbbbbbbbbsso", ".obbbbbbbbbbsso.", "..oosssssssoo...", "....ooooooo....."];
+  const FACES = {
+    normal: { 5: "....we....we....", 6: "....ee....ee....", 7: "....ee....ee....", 8: "..cc........cc.." },
+    happy: { 5: "....ee....ee....", 6: "...e..e..e..e...", 8: ".ccc........ccc.", 9: "..c..........c.." },
+    focus: { 3: "...e........e...", 4: "....ee....ee....", 6: "....we....we....", 7: "....ee....ee....", 8: "..cc........cc.." },
+    worry: { 2: ".............d..", 3: ".....e....e.dd..", 4: "...ee......ee...", 6: "....we....we....", 7: "....ee....ee....", 8: "..cc........cc.." },
+    sleep: { 6: "...e..e..e..e...", 7: "....ee....ee....", 8: "..cc........cc.." },
+    wow: { 4: "....ee....ee....", 5: "...ewwe..ewwe...", 6: "...ewee..ewee...", 7: "...eeee..eeee...", 8: "....ee....ee....", 9: "..cc........cc.." }
+  };
+  const BLINK16 = { 5: "....bb....bb....", 6: "....bb....bb....", 7: "....ee....ee...." };
+  const HAT = ["....oooooooo....", "...owwwkkwwwo...", "...owwkkkkwwo...", "...owwwkkwwwo...", "...oooooooooo..."];
+  function faceRows(spec) { const out = []; for (let i = 0; i < 13; i++) out.push(spec[i] || "................"); return out; }
+  function figure(color, name, hat) {
+    const pal = Object.assign(body(color), { m: "#5a2a3a", t: "#ff8fa3", d: "#8fd3ff" });
+    const f = el("button", "fig"), bd = el("div", "bd");
+    f.type = "button"; f.setAttribute("aria-label", name); f.dataset.face = "normal";
+    bd.appendChild(sprite(BODY16, pal, 3));
+    for (const k in FACES) { const c = sprite(faceRows(FACES[k]), pal, 3); c.classList.add("fc", "f-" + k); bd.appendChild(c); }
+    const bk = sprite(faceRows(BLINK16), pal, 3); bk.classList.add("bk");
+    bk.style.animationDelay = (-Math.random() * 4.5).toFixed(2) + "s"; bd.appendChild(bk);
+    if (hat) { const h = sprite(HAT, pal, 3); h.classList.add("hat"); bd.appendChild(h); }
+    bd.style.animationDelay = (-Math.random() * 2).toFixed(2) + "s";
+    f.appendChild(el("i", "shadow")); f.appendChild(bd); f.appendChild(el("span", "fx work", "✦")); f.appendChild(el("span", "fx zz", "z"));
+    stage.appendChild(f); return f;
+  }
+  function flash(f, face, ms) { f._flash = { face, until: performance.now() + (ms || 1800) }; }
+  function setFace(f, face) { const fl = f._flash, v = fl && fl.until > performance.now() ? fl.face : face; if (f.dataset.face !== v) f.dataset.face = v; }
+  function place(node, x, y) { const v = "translate(" + Math.round(x) + "px," + Math.round(y) + "px)"; if (node._t !== v) { node.style.transform = v; node._t = v; } }
+  // Each AI has up to 3 figures: itself, plus magic doubles that exist only while they hold a ticket
+  // (the real office draws one figure per ticket in progress).
+  const MAXPAR = 3, WORKERS = [];
+  let par = 1;
+  ROUTES.forEach((r, ri) => {
+    r.done = 0; r.workers = [];
+    for (let k = 0; k < MAXPAR; k++) {
+      const w = { route: r, ri, idx: k, color: r.color, fig: figure(r.color, r.name + (k ? " 分身 " + k : "")), task: null, mode: null,
+        m: { x: 0, y: 0, init: false }, shown: k === 0 };
+      if (k) w.fig.hidden = true;
+      w.fig.addEventListener("click", () => showRoute(r));
+      r.workers.push(w); WORKERS.push(w);
+    }
+    r.fig = r.workers[0].fig;
+  });
+  const freeWorker = r => r.workers.find(w => w.idx < par && !w.task) || null;
+  const busyCount = r => r.workers.filter(w => w.task).length;
+  const ADV = { name: "獨立開發顧問", fig: null, done: 0, advice: 0 };
+  const ADV_STAGE = ["獨立開發", "獨立測試", "獨立審核"];
+  const PMS = [{ name: "PM", where: "PM 派工台", x: R.pm.x + 26, y: R.pm.y + 54 }, { name: "PM（會診）", where: "會診室", x: R.consult.x + 96, y: R.consult.y + 60 }];
+  PMS.forEach((p, i) => { p.fig = figure("#f7a07a", p.name); place(p.fig, p.x, p.y); p.fig.addEventListener("click", () => showPM(i)); });
+  REV.forEach(r => { r.fig = figure(r.color, r.name); place(r.fig, r.pos[0], R.review.y + 66); r.fig.addEventListener("click", () => showReviewer(r)); });
+  DOC.forEach(d => { d.fig = figure(d.color, d.name, true); place(d.fig, d.pos[0], R.clinic.y + 62); d.fig.addEventListener("click", () => showDoctor(d)); });
+  ADV.fig = figure("#58c4b0", ADV.name); place(ADV.fig, R.advisor.x + 34, R.advisor.y + 68); ADV.fig.addEventListener("click", showAdvisor);
+  const shipBig = put(el("div", "big"), R.ship.x + 12, R.ship.y + 126);
+
+  // ---------- pet cat: a small tabby that wanders, naps, grooms and rides the lift ----------
+  const CATPAL = { f: "#e9a95f", d: "#9c5a24", w: "#fff3dc", e: INK, p: "#ff8fa3", t: "#ff5c8a", r: "#d63b3b", y: "#f5c542" };
+  const CATPOSE = {
+    sit: ["....oo........oo....", "...ofpo......opfo...", "...ofpfoooooofpfo...", "...offfdfddfdfffo...", "..offffffffffffffo..", "..offeeffffffeeffo..", "..offeefwwwwfeeffo..", "..odffwwwppwwwffdo..", "..offwwwwowowwwffo..", "...offwwwwwwwwffo...", "....orrrryyrrrro....", "...offfwwwwwwfffo...", "..offdfwwwwwwfdffo..", "..offffwwwwwwffffo..", ".oofdffwwwwwwffdfo..", "odofffowwoowwofffo..", "ofofffowwoowwofffo..", "odoffoowwoowwooffo..", "ofooowwowwoowwowwo..", ".ooooooooooooooooo.."],
+    happy: ["....oo........oo....", "...ofpo......opfo...", "...ofpfoooooofpfo...", "...offfdfddfdfffo...", "..offffffffffffffo..", "..offeeffffffeeffo..", "..ofeffewwwweffefo..", "..opffwwwppwwwffpo..", "..offwwwwottowwffo..", "...offwwwttwwwffo...", "....orrrryyrrrro....", "...offfwwwwwwfffo...", "..offdfwwwwwwfdffo..", "..offffwwwwwwffffo..", ".oofdffwwwwwwffdfo..", "odofffowwoowwofffo..", "ofofffowwoowwofffo..", "odoffoowwoowwooffo..", "ofooowwowwoowwowwo..", ".ooooooooooooooooo.."],
+    lick1: ["....oo........oo....", "...ofpo......opfo...", "...ofpfoooooofpfo...", "...offfdfddfdfffo...", "..offffffffffffffo..", "..offffffffffffffo..", "..ofeeefwwwwfeeefo..", "..odffwwwppwwwffdo..", "..offwwwwottowwffo..", "...offwwwttwooooo...", "....orrrryyrowwo....", "...offfwwwwwowwoo...", "..offdfwwwwwowwofo..", "..offffwwwwwoffofo..", ".oofdffwwwwwwffdfo..", "odofffowwoowwofffo..", "ofofffowwoowwofffo..", "odoffoowwoowwooffo..", "ofooowwowwoowwowwo..", ".ooooooooooooooooo.."],
+    lick2: ["....oo........oo....", "...ofpo......opfo...", "...ofpfoooooofpfo...", "...offfdfddfdfffo...", "..offffffffffffffo..", "..offffffffffffffo..", "..ofeeefwwwwfeeefo..", "..odffwwwppwoooodo..", "..offwwwwowoowwofo..", "...offwwwwwwowwoo...", "....orrrryyrowwo....", "...offfwwwwwoffoo...", "..offdfwwwwwwfdffo..", "..offffwwwwwwffffo..", ".oofdffwwwwwwffdfo..", "odofffowwoowwofffo..", "ofofffowwoowwofffo..", "odoffoowwoowwooffo..", "ofooowwowwoowwowwo..", ".ooooooooooooooooo.."],
+    scr1: [".....oo........oo...", "....ofpo......opfo..", "....ofpfoooooofpfo..", "....offfdfddfdfffo..", ".oooffffffffffffffo.", "owwoffeeffffffeeffo.", "owpofeffewwwweffefo.", "offopffwwwppwwwffpo.", ".offofwwwwottowwffo.", ".offoffwwwttwwwffo..", ".offforrryyrrrro....", ".ofdfffwwwwwwfffo...", ".offfffwwwwwwfdffo..", ".ofdfffwwwwwwffffo..", ".offfffwwwwwwffdfo..", "..offfowwoowwofffo..", "..offfowwoowwofffo..", "..offoowwoowwooffo..", "..offfoowwoowwowwo..", "..oooooooooooooooo.."],
+    scr2: ["....oo........oo....", "...ofpo......opfo...", "...ofpfoooooofpfo...", "...offfdfddfdfffo...", "..offffffffffffffo..", "..offeeffffffeeffo..", ".oooeffewwwweffefo..", "owwoffwwwppwwwffpo..", "owpofwwwwottowwffo..", "offoffwwwttwwwffo...", ".offforrryyrrrro....", ".ofdfffwwwwwwfffo...", ".offfffwwwwwwfdffo..", ".ofdfffwwwwwwffffo..", ".offfffwwwwwwffdfo..", "..offfowwoowwofffo..", "..offfowwoowwofffo..", "..offoowwoowwooffo..", "..offfoowwoowwowwo..", "..oooooooooooooooo.."],
+    lie: [".............oo....oo...", "............ofpo..opfo..", "............offooooffo..", "...........offdfdfdfffo.", "...........offfffeefffo.", "...ooooooooofffffeewwwo.", "...oofdfdfdrfffffwwwwpo.", "..offdfdfdfrfffffwwwwwo.", "..offffffffrfffffwwwwo..", "..offffffffywwooooooo...", ".oofffffffffwwwwo.......", "odofffffwwoofwwwwo......", ".ooooooooooooooooo......"],
+    sleep: [".............oo....oo...", "............ofpo..opfo..", "...ooooooooooffooooffo..", "..ofdfdfdfdoffdfdfdfffo.", ".ofdfdfdfdfrffffffffffo.", "offffffffffrfffffoowwwo.", "odfffffffffrfffffwwwwpo.", "oddffffwwffyffffwwwwwwo.", ".oooooooooooooooooooooo."],
+    walk1: [".............oo....oo...", "............ofpo..opfo..", ".oo.........offooooffo..", "ofdo.......offdfdfdfffo.", "ofo........offfffeefffo.", "odo..ooooooofffffeewwwo.", ".ofoofdfdfdrfffffwwwwpo.", "..offdfdfdfrfffffwwwwwo.", "..offffffffrfffffwwwwo..", "..offffffffywwooooooo...", "..offfffffffwwwo........", "..offoooooooofwo........", "..owwo......owwo........", "..owwo......owwo........", "..oooo......oooo........"],
+    walk2: [".............oo....oo...", "............ofpo..opfo..", ".oo.........offooooffo..", "ofdo.......offdfdfdfffo.", "ofo........offfffeefffo.", "odo..ooooooofffffeewwwo.", ".ofoofdfdfdrfffffwwwwpo.", "..offdfdfdfrfffffwwwwwo.", "..offffffffrfffffwwwwo..", "..offffffffywwooooooo...", "..offfffffffwwwo........", "..ooooffoooffooo........", ".....owwo.owwo..........", ".....oooo.oooo..........", "........................"]
+  };
+  const MEOW = ["喵～", "呼嚕呼嚕", "蹭蹭", "喵嗚♪", "摸摸我"];
+  const cat = { el: el("button", "cat"), x: 0, y: 0, floor: 2, state: "sit", until: 0, clock: 0, path: [], dir: 1, pets: 0, call: null, happyUntil: 0, naps: 0 };
+  {
+    cat.el.type = "button"; cat.el.setAttribute("aria-label", "小虎紋貓，點一下摸摸牠");
+    const inn = el("span", "in"), flip = el("span", "flip");
+    for (const k in CATPOSE) { const c = sprite(CATPOSE[k], CATPAL, 2.5); c.classList.add("cp-" + k); flip.appendChild(c); }
+    inn.appendChild(flip); cat.el.appendChild(inn);
+    cat.el.appendChild(el("span", "zz", "z"));
+    cat.meow = el("span", "meow", "喵～"); cat.el.appendChild(cat.meow);
+    const h = el("span", "hearts"); for (let i = 0; i < 3; i++) h.appendChild(el("i", "", "♥")); cat.el.appendChild(h);
+    stage.appendChild(cat.el);
+    cat.el.addEventListener("click", () => {
+      cat.pets++; cat.happyUntil = cat.clock + 2600;
+      cat.meow.textContent = MEOW[Math.floor(Math.random() * MEOW.length)];
+      cat.el.classList.remove("pet"); void cat.el.offsetWidth; cat.el.classList.add("pet");
+      if (cat.state === "sleep") { cat.state = "sit"; cat.until = cat.clock + 2600 + 1500; }
+    });
+  }
+  const catLane = f => FLOORS[f].belt + 3;
+  function catReset() {
+    Object.assign(cat, { floor: 2, state: "sleep", clock: 0, path: [], call: null, happyUntil: 0, pets: 0, naps: 0, dir: 1 });
+    cat.x = R.rest.x + 150; cat.y = R.rest.y + R.rest.h - 18; cat.until = 8000;
+  }
+  // It strolls in a straight line to a nearby point of its floor, in any direction; walls do not stop a cat.
+  function catStroll(far) {
+    const top = FLOORS[cat.floor].top + 64, bottom = catLane(cat.floor), reach = far ? 520 : 40 + Math.random() * Math.random() * 600;
+    const tx = Math.max(176, Math.min(1410, cat.x + (Math.random() * 2 - 1) * reach));
+    const ty = Math.max(top, Math.min(bottom, cat.y + (Math.random() * 2 - 1) * 110));
+    cat.path = [[tx, ty]]; cat.goal = "spot"; cat.state = "walk"; cat.run = !far && Math.random() < 0.22;
+  }
+  function catGoLift() {
+    const others = [1, 2, 3].filter(f => f !== cat.floor);
+    cat.dest = others[Math.floor(Math.random() * others.length)];
+    cat.path = [[116, catLane(cat.floor)]]; cat.goal = "lobby"; cat.state = "walk"; cat.run = false;
+  }
+  // Lazy by nature: mostly naps and lies about, sometimes grooms, rarely gets up.
+  function catIdle() {
+    const here = regionOf(cat.x, cat.y - 6), night = stage._tod === "n", cozy = here && here.id === "rest";
+    const r = Math.random(), pSleep = Math.min(0.6, 0.12 + (night ? 0.25 : 0) + (cozy ? 0.15 : 0));
+    if (r < pSleep) { cat.state = "sleep"; cat.until = cat.clock + 15000 + Math.random() * 20000; cat.naps++; }
+    else if (r < pSleep + 0.13) { cat.state = "lie"; cat.until = cat.clock + 6000 + Math.random() * 8000; }
+    else if (r < pSleep + 0.27) { cat.state = "groom"; cat.until = cat.clock + 3000 + Math.random() * 3000; }
+    else if (r < pSleep + 0.37) { cat.state = "scratch"; cat.until = cat.clock + 2200 + Math.random() * 1800; }
+    else { cat.state = "sit"; cat.until = cat.clock + 5000 + Math.random() * 6000; }
+  }
+  function catUpdate(dt) {
+    const k = Math.min(speed, 3), c = S.car;
+    cat.clock += dt * k;
+    const happy = cat.clock < cat.happyUntil;
+    if (cat.state === "ride") {
+      cat.x = 40; cat.y = c.shown + 90;
+      if (c.target == null && c.floor !== cat.from && Math.abs(c.y - c.shown) < 1) {
+        cat.floor = c.floor; cat.call = null; cat.x = 116; cat.y = catLane(cat.floor); catStroll(true);
+      }
+    } else if (!happy) {
+      if (cat.state === "walk") {
+        let budget = (cat.run ? 0.12 : 0.04) * dt * k;
+        while (budget > 0 && cat.path.length) {
+          const [px, py] = cat.path[0], dx = px - cat.x, dy = py - cat.y, dist = Math.hypot(dx, dy);
+          if (Math.abs(dx) > 6) cat.dir = dx > 0 ? 1 : -1;
+          if (dist <= budget) { cat.x = px; cat.y = py; budget -= dist; cat.path.shift(); }
+          else { cat.x += dx / dist * budget; cat.y += dy / dist * budget; budget = 0; }
+        }
+        if (!cat.path.length) {
+          if (cat.goal === "lobby") { cat.state = "wait"; cat.until = cat.clock + 30000; cat.call = cat.floor; }
+          else catIdle();
+        }
+      } else if (cat.state === "wait") {
+        if (c.floor === cat.floor && c.target == null && Math.abs(c.y - c.shown) < 1) { cat.state = "ride"; cat.from = cat.floor; cat.call = cat.dest; }
+        else if (cat.clock > cat.until) { cat.call = null; catStroll(true); }
+      } else if (cat.clock > cat.until) {
+        if (cat.state === "sleep") { cat.state = "stretch"; cat.until = cat.clock + 1600; }
+        else {
+          const r = Math.random();
+          if (r < 0.34) catStroll(Math.random() < 0.2); else if (r < 0.39) catGoLift(); else catIdle();
+        }
+      }
+    }
+    const pose = happy ? "happy" : cat.state === "wait" || cat.state === "ride" ? "sit" : cat.state;
+    if (cat.el.dataset.pose !== pose) cat.el.dataset.pose = pose;
+    if (!happy) cat.el.classList.remove("pet");
+    cat.el.style.setProperty("--dir", cat.dir); cat.el.classList.toggle("run", cat.state === "walk" && !!cat.run);
+    cat.el.style.zIndex = cat.state === "ride" ? 6 : 7;
+    place(cat.el, cat.x, cat.y);
+  }
+
+  // ---------- simulation ----------
+  const TITLES = ["監控頁加 Debug 診所", "EC2 測試逾時重試", "白板欄位對齊終端", "派工檔格式檢查", "審查紀錄去重", "修正 D6 工作樹清理",
+    "Telegram 通知精簡", "Mac CI 標籤等待", "PM 收件匣排序", "額度用完自動暫停", "合併列車上限檢查", "診斷書欄位驗證",
+    "lineage 計數修正", "Owner 信箱摘要", "設定檔覆寫說明", "敏感路徑掃描", "測試輸出節錄長度", "路由失敗暫停門檻"];
+  let S, tickets = [], seq, nextHard;
+  const cfg = { rate: 1.5, pass: 0.5, tfail: 0.15, rca: 0.7 };
+  const POLICY = { repair_max: 5, debug_max: 3, child_max: 3, replan_max: 1, test_fail_max: 5, review_fail_max: 6, repairs_without_debug: 3 };
+  const rnd = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+  const hex8 = () => Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, "0");
+  const logBox = document.getElementById("log");
+  function log(msg, cls, t) {
+    const d = el("div"); d.appendChild(el("span", "t", "t" + S.t));
+    if (t) { const a = el("span", "id", label2(t) + " "); d.appendChild(a); }
+    d.appendChild(el("span", cls || "", msg));
+    logBox.insertBefore(d, logBox.firstChild);
+    while (logBox.childNodes.length > 80) logBox.removeChild(logBox.lastChild);
+    if (t) { t.events.push("t" + S.t + " " + msg); if (t === sel) showTicket(t); }
+  }
+  const ADVR = { key: "adv", name: "獨立開發顧問", color: "#58c4b0" };
+  const routeOf = k => k === "adv" ? ADVR : ROUTES.find(r => r.key === k);
+  function label2(t) {
+    if (t.pr) return "PR #" + t.pr;
+    return "#" + t.issue + (t.part ? " " + t.part : "");
+  }
+
+  function mkTicket(kind, lineage, x, y, from) {
+    const t = { kind, lineage: lineage || { debug: 0, replan: 0, children: 0 }, route: null,
+      d: Math.random() < 0.35 ? 0.85 + Math.random() * 0.15 : Math.random() * 0.6, hard: false,
+      fails: 0, repairs: 0, tfails: 0, debugs: 0, rca: false, task: null, pr: null, part: null, events: [],
+      phase: "inbox", room: "inbox", until: 0, node: el("button", "ticket"),
+      x, y, path: [], goal: null, goalKey: null, arrived: true, born: S.t };
+    if (from) { t.issue = from.issue; t.title = from.title; } else { t.issue = seq++; t.title = TITLES[t.issue % TITLES.length]; }
+    t.node.type = "button";
+    t.node.addEventListener("click", () => showTicket(t));
+    t.node.classList.add("fade");
+    tickets.push(t); stage.appendChild(t.node);
+    requestAnimationFrame(() => requestAnimationFrame(() => t.node.classList.remove("fade")));
+    return t;
+  }
+  function newIssue(hard) {
+    const t = mkTicket("root", null, R.inbox.x + 60, R.inbox.y + 60);
+    t.big = Math.random() < 0.18;
+    S.issueOpen[t.issue] = 1;
+    if (hard) { t.hard = true; t.d = 1; t.big = false; log("難搞單進收件區", "", t); }
+    else log("GitHub 開了新 Issue：" + t.title + (t.big ? "（大 Issue）" : ""), "", t);
+    return t;
+  }
+
+  function go(t, room, phase, until) {
+    t.arrived = false;
+    if (R[room].f === R[t.room].f) { t.room = room; t.phase = phase; t.until = until || 0; return; }
+    t.trip = { to: R[room].f, room, phase, until: until || 0 };
+    t.phase = "lobby"; t.lobby = R[t.room].f; t.since = S.t;
+    S.waiting[t.lobby].push(t);
+  }
+  function freeRoute() {
+    const owed = {};
+    for (const t of tickets) if (t.phase === "repairQ" || (t.trip && t.trip.phase === "repairQ")) owed[t.route] = (owed[t.route] || 0) + 1;
+    const room = r => r.workers.filter(w => w.idx < par && !w.task).length - (owed[r.key] || 0);
+    const f = ROUTES.filter(r => room(r) > 0);
+    if (!f.length) return null;
+    const least = Math.min(...f.map(busyCount)), g = f.filter(r => busyCount(r) === least);
+    return g[Math.floor(Math.random() * g.length)];
+  }
+
+  // Owner's design (not in the repo yet): hitting a limit is not a dead loop by itself. A ticket that runs
+  // out of road goes to the consult room, where the PM and the independent advisor each judge it.
+  // Only when BOTH say there is no way forward is it a dead loop, and then the advisor takes it over.
+  function finish(t, kind, text) {
+    if (kind === "stopped") S.stopped++; else if (kind === "failed") S.failed++;
+    t.escalation = "JUDGE"; t.endText = text;
+    log(text + " → 上 3F 會診：PM 和顧問一起判斷還有沒有路", "", t);
+    go(t, "consult", "consultQ");
+  }
+  function judge(t, why) {
+    const agree = Math.random() < (t.hard ? 0.9 : 0.7);
+    if (agree) {
+      S.dead++; S.notices++; S.advTaken++; t.label = "死結";
+      log(why + "；PM 判定沒有路，顧問也判定沒有路 → 死結，通知 Owner，顧問接手", "adv", t);
+      go(t, "advisor", "advQ");
+    } else {
+      t.label = "等你決定"; t.judgeWait = true;
+      log(why + "；PM 判定沒有路，但顧問認為還有路 → 不算死結，交 Owner 決定", "adv", t);
+      go(t, "owner", "ownerWait", S.t + 40);
+    }
+  }
+  const ESC = { root: "SPLIT", child: "PM_DECIDE", replan: "FAILED_FINAL" };
+  // repair_policy_lineage.review_action + admit_repair + admit_debug
+  function afterReviewFail(t) {
+    t.fails++;
+    if (t.fails >= POLICY.review_fail_max) return escalate(t, "審查沒過滿 6 次");
+    if (t.repairs < POLICY.repairs_without_debug || t.rca) {
+      if (t.repairs >= POLICY.repair_max) return escalate(t, "已修滿 5 次");
+      log("審查沒過（第 " + t.fails + " 次）→ 修復區", "", t);
+      return go(t, "repair", "repairQ");
+    }
+    if (t.lineage.debug >= POLICY.debug_max) return escalate(t, "這條線 Debug 已用完 3 次");
+    log("審查沒過，已修 " + t.repairs + " 次還沒確認病因 → Debug 診所", "dbg", t);
+    go(t, "clinic", "debugQ");
+  }
+  function escalate(t, why) {
+    const what = ESC[t.kind];
+    t.rca = false;
+    log(why + " → " + (what === "SPLIT" ? "上 3F 拆單" : what === "PM_DECIDE" ? "上 3F 由 PM 決定" : "最終失敗"), "", t);
+    if (what === "FAILED_FINAL") return finish(t, "failed", "最終失敗");
+    t.escalation = what;
+    go(t, "consult", "consultQ");
+  }
+  function due(t) { if (!t.arrived) { t.until++; return false; } return S.t >= t.until; }
+  function issueDone(t, closed) {
+    if (!(t.issue in S.issueOpen)) return;
+    S.issueOpen[t.issue]--;
+    if (S.issueOpen[t.issue] <= 0) { delete S.issueOpen[t.issue]; if (closed) log("Issue #" + t.issue + " 全部合併，關閉", "", null); }
+  }
+
+  function reset() {
+    tickets.forEach(t => t.node.remove());
+    tickets = []; seq = 3600; nextHard = false;
+    S = { t: 0, shipped: 0, prs: 0, stopped: 0, failed: 0, dropped: 0, splits: 0, debugs: 0, trips: 0, ownerList: [], issueOpen: {}, notices: 0, dead: 0, advTaken: 0, advShipped: 0, advTask: null,
+      waiting: { 1: [], 2: [], 3: [] }, car: { floor: 1, y: CAR_Y[1], shown: CAR_Y[1], target: null, riders: [], doors: 0 },
+      pmTask: null, consultTask: null, loading: null, truckBusy: 0, open: {} };
+    ROUTES.forEach(r => { r.done = 0; }); WORKERS.forEach(w => { w.task = null; w.mode = null; });
+    ADV.done = 0; ADV.advice = 0; MACH.forEach(m => { m.task = null; m.done = 0; }); REV.forEach(r => { r.task = null; r.done = 0; }); DOC.forEach(d => { d.task = null; d.done = 0; });
+    logBox.textContent = ""; closeDetail(); catReset();
+    for (let i = 0; i < 3; i++) newIssue(false);
+    const demo = mkTicket("root", null, R.review.x + 20, R.review.y + 180);
+    Object.assign(demo, { room: "review", phase: "reviewQ", route: "agy", fails: 3, repairs: 3, d: 0.95, hard: true, task: hex8(), pr: seq++ });
+    S.issueOpen[demo.issue] = 1; S.prs++;
+    log("示範單：已修 3 次，在 1F 等審查（再沒過就會進 Debug 診所）", "", demo);
+  }
+
+  function tick() {
+    S.t++;
+    if (Math.random() < cfg.rate / 100) newIssue(false);
+    if (nextHard) { newIssue(true); nextHard = false; }
+
+    if (!S.pmTask) {
+      const iss = tickets.find(t => t.phase === "inbox");
+      if (iss) { S.pmTask = iss; go(iss, "pm", "pmMake", S.t + 8); }
+    } else if (due(S.pmTask)) {
+      const pt = S.pmTask; S.pmTask = null;
+      pt.task = hex8(); flash(PMS[0].fig, "happy", 1200);
+      if (pt.big) {
+        const n = Math.random() < 0.5 ? 2 : 3;
+        pt.part = "1/" + n; S.issueOpen[pt.issue] = n;
+        const ids = [pt.task];
+        for (let i = 2; i <= n; i++) {
+          const s = mkTicket("root", null, pt.x + i * 4, pt.y, pt); s.room = "pm"; s.phase = "queued"; s.part = i + "/" + n; s.task = hex8();
+          s.d = Math.max(0, pt.d - 0.3); ids.push(s.task);
+          s.events.push("t" + S.t + " PM 從 Issue #" + pt.issue + " 拆出第 " + i + " 段，任務 " + s.task);
+        }
+        pt.d = Math.max(0, pt.d - 0.3);
+        log("大 Issue 拆成 " + n + " 段任務，每段各自開 PR", "", pt);
+      } else log("PM 建好任務 " + pt.task, "", pt);
+      go(pt, "pm", "queued");
+    }
+
+    for (const t of tickets) if (t.phase === "repairQ" && t.arrived) {
+      const w = freeWorker(routeOf(t.route));
+      if (w) { w.task = t; w.mode = "repair"; t.w = w; t.phase = "repair"; t.until = S.t + rnd(20, 34); }
+    }
+    for (const t of tickets) if (t.phase === "queued" && t.arrived) {
+      const r = t.route ? routeOf(t.route) : freeRoute();
+      const w = r && freeWorker(r);
+      if (!w) continue;
+      t.route = r.key; w.task = t; w.mode = "dev"; t.w = w;
+      log("派給 " + r.name + " → 搭電梯下 2F", "", t);
+      go(t, "dev", "dev", 0);
+    }
+
+    for (const t of tickets) {
+      const r = t.route && routeOf(t.route);
+      switch (t.phase) {
+        case "dev":
+          if (!t.until) t.until = S.t + rnd(30, 56);
+          if (due(t)) {
+            t.w.task = null; t.w.mode = null; r.done++; t.until = 0; flash(t.w.fig, "happy"); t.w = null;
+            t.pr = seq++; S.prs++;
+            log(r.name + " 寫完，開 PR #" + t.pr + "（Issue #" + t.issue + (t.part ? " 第 " + t.part + " 段" : "") + "）→ 測試機房", "", t);
+            go(t, "test", "testQ");
+          }
+          break;
+        case "repair":
+          if (due(t)) {
+            t.w.task = null; t.w.mode = null; r.done++; flash(t.w.fig, "happy"); t.w = null;
+            if (t.fixTest) { t.fixTest = false; log(r.name + " 修好測試錯誤，推到同一張 PR → 回 2F 重跑測試", "", t); }
+            else { t.repairs++; log(r.name + " 修好（第 " + t.repairs + " 次修），推到同一張 PR → 回 2F 重跑測試", "", t); }
+            go(t, "test", "testQ");
+          }
+          break;
+        case "testQ": {
+          if (!t.arrived) break;
+          const m = MACH.find(x => !x.task);
+          if (m) { m.task = t; t.mach = m; t.phase = "test"; t.until = S.t + rnd(16, 28); }
+          break;
+        }
+        case "test":
+          if (due(t)) {
+            t.mach.task = null; t.mach.done++; t.mach = null;
+            const roll = Math.random();
+            if (roll < 0.07 && !t.waitedExt) { t.waitedExt = true; log("等 CI 時段 → 等外部（沒人需要動手）", "", t); go(t, "ext", "ext", S.t + 24); }
+            else if (roll < 0.07 + cfg.tfail) {
+              t.tfails++;
+              if (t.tfails >= POLICY.test_fail_max) { finish(t, "stopped", "測試出錯滿 5 次停單"); }
+              else { log("測試因程式出錯（第 " + t.tfails + " 次）→ 搭電梯下 1F 修復區", "", t); t.fixTest = true; go(t, "repair", "repairQ"); }
+            } else { t.waitedExt = false; log("測試過了 → 搭電梯下 1F 審查", "", t); go(t, "review", "reviewQ"); }
+          }
+          break;
+        case "ext":
+          if (due(t)) go(t, "test", "testQ");
+          break;
+        case "reviewQ": {
+          if (!t.arrived) break;
+          const pool = t.route === "gw" ? [REV[1]] : REV;
+          const rv = pool.find(x => !x.task);
+          if (rv) { rv.task = t; t.rev = rv; t.lastRev = rv.name; t.phase = "review"; t.until = S.t + rnd(14, 24); }
+          break;
+        }
+        case "review":
+          if (due(t)) {
+            const who = t.rev; who.task = null; who.done++; t.rev = null;
+            if (Math.random() < 0.03 && !t.askedOwner) { t.askedOwner = true; t.label = "等你決定"; log("審查卡在要 Owner 決定 → 搭電梯上 3F 信箱", "", t); go(t, "owner", "ownerWait", S.t + 40); break; }
+            let p = cfg.pass * (1 - 0.7 * t.d) + (t.rca ? 0.35 : 0);
+            if (t.hard) p = Math.min(p, t.rca ? 0.45 : 0.05);
+            if (Math.random() < Math.min(p, 0.95)) { t.verdict = "PASS"; flash(who.fig, "happy"); log(who.name + " PASS → 出貨口等合併", "", t); go(t, "ship", "ship", S.t + rnd(12, 20)); }
+            else { t.verdict = "FAIL"; flash(who.fig, "worry"); afterReviewFail(t); }
+          }
+          break;
+        case "debugQ": {
+          if (!t.arrived) break;
+          const fd = DOC.filter(x => !x.task);
+          if (fd.length) { const dc = fd[Math.floor(Math.random() * fd.length)]; dc.task = t; t.doc = dc; t.phase = "debug"; t.until = S.t + rnd(24, 38); log(dc.name + " 開始看診（只讀）", "dbg", t); }
+          break;
+        }
+        case "debug":
+          if (due(t)) {
+            const doc = t.doc; doc.task = null; doc.done++; t.doc = null;
+            t.debugs++; t.lineage.debug++; S.debugs++;
+            if (Math.random() < (t.hard ? cfg.rca * 0.6 : cfg.rca)) { t.rca = true; flash(doc.fig, "happy"); log(doc.name + " 找到病因 ✓，交診斷書 → 修復區", "dbg", t); go(t, "repair", "repairQ"); }
+            else if (t.lineage.debug < POLICY.debug_max) { flash(doc.fig, "worry"); log(doc.name + " 沒找到病因，再看一次（這條線已用 " + t.lineage.debug + "/3）", "dbg", t); t.phase = "debugQ"; }
+            else escalate(t, "Debug 用完 3 次還沒找到病因");
+          }
+          break;
+        case "consultQ":
+          if (t.arrived && !S.consultTask) { S.consultTask = t; t.phase = "consult"; t.until = S.t + 18; ADV.advice++; }
+          break;
+        case "consult":
+          if (due(t)) {
+            S.consultTask = null;
+            const cp = [R.consult.x + 40, R.consult.y + 150];
+            const pmGivesUp = t.hard && Math.random() < 0.3;
+            if (t.escalation === "JUDGE") judge(t, t.endText);
+            else if (pmGivesUp) judge(t, "PM 看過後覺得拆或重規劃都沒用");
+            else if (t.escalation === "SPLIT") {
+              const n = Math.min(POLICY.child_max - t.lineage.children, Math.random() < 0.5 ? 2 : 3);
+              if (n < 1) { judge(t, "子單已滿 3 張，不能再拆"); break; }
+              S.splits++; t.lineage.children += n;
+              const ids = [];
+              for (let i = 0; i < n; i++) {
+                const c = mkTicket("child", t.lineage, cp[0] + i * 6, cp[1], t); c.room = "consult"; c.phase = "x";
+                c.task = hex8(); c.part = t.part; c.hard = t.hard && Math.random() < 0.3; c.d = Math.max(0, t.d - 0.4);
+                c.events.push("t" + S.t + " 從 PR #" + t.pr + " 拆出來的子單 " + (i + 1) + "/" + n + "，任務 " + c.task);
+                go(c, "pm", "queued"); ids.push(c.task);
+              }
+              S.issueOpen[t.issue] = (S.issueOpen[t.issue] || 1) - 1 + n;
+              log("PR #" + t.pr + " 關閉，拆成 " + n + " 張子單（各自開新 PR，共用剩下的 Debug 次數）→ 回 PM 派工", "", t);
+              t.phase = "gone";
+            } else if (t.lineage.replan < POLICY.replan_max) {
+              t.lineage.replan++;
+              const rp = mkTicket("replan", t.lineage, cp[0], cp[1], t); rp.room = "consult"; rp.phase = "x"; rp.d = Math.max(0, t.d - 0.5);
+              rp.task = hex8(); rp.part = t.part;
+              rp.events.push("t" + S.t + " 取代子單 PR #" + t.pr + " 的重規劃任務 " + rp.task);
+              go(rp, "pm", "queued");
+              log("PM 決定重規劃（這條線唯一 1 次）：PR #" + t.pr + " 關閉，改派新任務", "", t);
+              t.phase = "gone";
+            } else judge(t, "重規劃已用過");
+          }
+          break;
+        case "advQ":
+          if (t.arrived && !S.advTask) {
+            S.advTask = t; t.phase = "adv"; t.advStage = 0; t.until = S.t + rnd(26, 40); t.label = null;
+            if (t.pr) log("舊的 PR #" + t.pr + " 關閉；顧問從頭自己做", "adv", t);
+            t.pr = null; t.route = "adv"; t.rca = false;
+          }
+          break;
+        case "adv":
+          if (due(t)) {
+            if (t.advStage === 0) { t.pr = seq++; S.prs++; t.advStage = 1; t.until = S.t + rnd(14, 22); log("顧問寫完，自己開 PR #" + t.pr + " → 自己跑測試", "adv", t); }
+            else if (t.advStage === 1) {
+              if (Math.random() < 0.2) { t.advStage = 0; t.until = S.t + rnd(14, 22); flash(ADV.fig, "worry"); log("顧問自己測出問題，回頭再改", "adv", t); }
+              else { t.advStage = 2; t.until = S.t + rnd(10, 16); log("顧問測試過了 → 自己審核", "adv", t); }
+            } else {
+              S.advTask = null; ADV.done++; S.advShipped++; t.verdict = "PASS"; t.lastRev = "顧問自審"; flash(ADV.fig, "happy");
+              log("顧問審核通過，不經過審查區，直接送合併貨車", "adv", t);
+              go(t, "ship", "ship", S.t + 2);
+            }
+          }
+          break;
+        case "ownerWait":
+          if (due(t)) {
+            if (t.judgeWait) {
+              t.judgeWait = false;
+              if (Math.random() < 0.6) { S.advTaken++; t.label = "Owner 指定"; log("Owner 決定：指定給獨立開發顧問", "adv", t); go(t, "advisor", "advQ"); }
+              else { S.dropped++; S.notices++; t.label = "Owner 放棄"; log("Owner 決定：這張不做了", "", t); t.phase = "owner"; S.ownerList.push(t); issueDone(t, false); }
+            } else { t.label = null; log("Owner 回覆了 → 搭電梯回 1F 審查", "", t); go(t, "review", "reviewQ"); }
+          }
+          break;
+        case "ship":
+          if (S.t >= t.until && t.arrived && !S.loading && !S.truckBusy) { S.loading = t; t.phase = "load"; }
+          break;
+        case "load":
+          if (t.arrived && t.atTruck) {
+            S.loading = null; S.shipped++; t.phase = "gone"; t.node.classList.add("hid");
+            log("PR #" + t.pr + " 合併，上車出貨", "", t);
+            truck.classList.remove("go"); void truck.offsetWidth; truck.classList.add("go");
+            puff.classList.remove("on"); void puff.offsetWidth; puff.classList.add("on");
+            S.truckBusy = 12;
+            issueDone(t, true);
+          }
+          break;
+      }
+    }
+    if (S.truckBusy) S.truckBusy--;
+    elevator();
+    while (S.ownerList.length > 8) S.ownerList.shift().phase = "gone";
+    tickets = tickets.filter(t => {
+      if (t.phase !== "gone") return true;
+      t.goneAt = t.goneAt || S.t; t.node.classList.add("fade");
+      if (S.t - t.goneAt > 4) { t.node.remove(); if (sel === t) closeDetail(); return false; }
+      return true;
+    });
+  }
+
+  function elevator() {
+    const c = S.car;
+    if (c.doors > 0) { c.doors--; return; }
+    if (c.target == null) {
+      let changed = false;
+      c.riders = c.riders.filter(t => {
+        if (t.trip.to !== c.floor) return true;
+        const tr = t.trip; t.trip = null; t.room = tr.room; t.phase = tr.phase; t.until = tr.until; changed = true;
+        return false;
+      });
+      const w = S.waiting[c.floor];
+      while (w.length && c.riders.length < 4 && w[0].arrived) { const t = w.shift(); t.phase = "ride"; c.riders.push(t); changed = true; }
+      if (changed) { c.doors = 3; return; }
+      if (c.riders.length) {
+        let best = null;
+        for (const t of c.riders) if (best == null || Math.abs(t.trip.to - c.floor) < Math.abs(best - c.floor)) best = t.trip.to;
+        c.target = best;
+      } else {
+        let oldest = null, of = null;
+        for (const f of [1, 2, 3]) { const q = S.waiting[f].filter(t => t.arrived); if (q.length && (oldest == null || q[0].since < oldest)) { oldest = q[0].since; of = f; } }
+        if (of != null && of !== c.floor) c.target = of;
+      }
+      if (c.target == null && cat.call != null && cat.call !== c.floor) c.target = cat.call;   // the cat called the lift
+      if (c.target != null) S.trips++;
+      return;
+    }
+    const goal = CAR_Y[c.target], step = 44;
+    if (Math.abs(goal - c.y) <= step) { c.y = goal; c.floor = c.target; c.target = null; }
+    else c.y += goal > c.y ? step : -step;
+  }
+
+  // ---------- targets, folding, belt paths ----------
+  const QUEUED = ["inbox", "queued", "testQ", "reviewQ", "repairQ", "debugQ", "consultQ", "ext", "ship", "owner", "ownerWait", "advQ"];
+  const folds = {};
+  function foldFor(key, x, y) {
+    let f = folds[key];
+    if (!f) {
+      f = folds[key] = { btn: el("button", "fold"), panel: null, key };
+      f.btn.type = "button";
+      f.btn.addEventListener("click", () => { S.open[key] = !S.open[key]; render(); });
+      stage.appendChild(f.btn);
+    }
+    place(f.btn, x, y); f.btn.style.left = "0"; f.btn.style.top = "0"; f.btn.hidden = false;
+    return f;
+  }
+  function layoutQueue(key, list, ax, ay, aw, ah, colW) {
+    const cols = Math.max(1, Math.floor(aw / colW)), rows = Math.max(1, Math.floor((ah + 2) / 19)), slots = cols * rows;
+    const FOLD_AT = 8, cap = Math.min(slots, FOLD_AT);
+    const fold = list.length > cap;
+    const show = fold ? cap - 1 : list.length;
+    list.forEach((t, i) => {
+      const j = Math.min(i, show);
+      t.tx = ax + (j % cols) * colW; t.ty = ay + Math.floor(j / cols) * 19; t.key = key; t.maxW = colW - 6;
+      t.hidden = i >= show;
+    });
+    const f = folds[key];
+    if (!fold) { if (f) { f.btn.hidden = true; if (f.panel) f.panel.hidden = true; } S.open[key] = false; return; }
+    const fx = ax + (show % cols) * colW, fy = ay + Math.floor(show / cols) * 19;
+    const fo = foldFor(key, fx, fy);
+    const open = !!S.open[key];
+    fo.btn.textContent = open ? "▲ 摺回" : "▤ +" + (list.length - show);
+    fo.btn.classList.toggle("open", open);
+    fo.btn.setAttribute("aria-expanded", open ? "true" : "false");
+    fo.btn.setAttribute("aria-label", open ? "摺回" : "還有 " + (list.length - show) + " 張，點一下攤開");
+    if (open) {
+      if (!fo.panel) { fo.panel = el("div", "qpanel"); stage.appendChild(fo.panel); }
+      const p = fo.panel; p.hidden = false;
+      // the panel stays inside the queue area, under the fold button's row
+      const top = fy + 18, h = Math.max(ay + ah - top, 0);
+      if (h < 20) { Object.assign(p.style, { left: ax + "px", top: ay + "px", width: (fx - ax - 4 > 60 ? fx - ax - 4 : aw) + "px", height: ah + "px" }); }
+      else Object.assign(p.style, { left: ax + "px", top: top + "px", width: aw + "px", height: h + "px" });
+      const sigk = list.map(t => t.id + label2(t)).join(",");
+      if (p._k !== sigk) {
+        p._k = sigk; p.textContent = "";
+        list.slice(show).forEach(t => {
+          const b = el("button", "", label2(t)); b.type = "button"; b.style.borderLeftColor = t.route ? routeOf(t.route).color : "#b9aec0";
+          b.addEventListener("click", () => showTicket(t)); p.appendChild(b);
+        });
+      }
+      if (h < 20) fo.btn.style.zIndex = 9;
+    } else if (fo.panel) fo.panel.hidden = true;
+  }
+  function targets() {
+    for (const f of [1, 2, 3]) {
+      const list = S.waiting[f];
+      layoutQueue("lobby" + f, list, 84, FLOORS[f].top + 44, 64, 57, 64);
+      list.forEach(t => { t.maxW = 62; });
+    }
+    S.car.riders.forEach((t, i) => { t.key = "car"; t.slot = i; t.hidden = false; });
+    const lists = {};
+    for (const k in R) if (R[k].qa) lists[k] = [];
+    for (const t of tickets) if (QUEUED.includes(t.phase)) (lists[t.room] = lists[t.room] || []).push(t);
+    for (const room in lists) {
+      const r = R[room], q = r.qa;
+      layoutQueue(room, lists[room], r.x + q[0], r.y + q[1], q[2], q[3], q[4]);
+    }
+    for (const t of tickets) {
+      const r = t.route && routeOf(t.route);
+      const spot = {
+        pmMake: () => [R.pm.x + 12, R.pm.y + 124],
+        dev: () => par === 1 ? [r.desk[0] - 4, R.dev.y + 132] : [figTarget(t.w)[0] - 2, R.dev.y + (t.w.idx === 1 ? 37 : 53)],
+        repair: () => par === 1 ? [r.bench[0] + 56, R.repair.y + 44 + r.brow] : [r.bench[0] + par * 38 - 2, R.repair.y + 30 + r.brow + t.w.idx * 15],
+        test: () => [t.mach.pos[0] - 4, R.test.y + 104 + (MACH.indexOf(t.mach) % 2) * 16],
+        review: () => [t.rev.pos[0] - 6, R.review.y + 44],
+        debug: () => [t.doc.pos[0] + 4, R.clinic.y + 124],
+        consult: () => [R.consult.x + 30, R.consult.y + 150],
+        adv: () => [R.advisor.x + 12, R.advisor.y + 44],
+        load: () => TRUCK_DOCK
+      }[t.phase];
+      if (spot) {
+        [t.tx, t.ty] = spot(); t.key = t.phase === "load" ? "truck" : t.room; t.hidden = false; t.maxW = 150; t.short = false;
+        if (par > 1 && t.phase === "dev" && t.w.idx !== 1) t.maxW = 72;
+        if (par > 1 && t.phase === "repair") { t.maxW = 166 - par * 38; t.short = par > 2; }
+      } else t.short = false;
+    }
+  }
+  const floorOfY = y => y < 255 ? 3 : y < 525 ? 2 : 1;
+  function doorX(key, x) {
+    if (!key) return x;
+    if (key.startsWith("lobby") || key === "car") return 100;
+    if (key === "truck") return R.ship.door;
+    return R[key] ? R[key].door : x;
+  }
+  // Where a point is: a room, a lift lobby, the lift car, or the belt / door columns between them.
+  function regionOf(x, y) {
+    if (x < 80) return { id: "car", door: 100 };
+    const f = floorOfY(y);
+    if (x < 150) return y < FLOORS[f].belt - 4 ? { id: "lobby" + f, door: 100 } : null;
+    for (const k in R) { const r = R[k]; if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h - 4) return { id: k, door: r.door }; }
+    return null;
+  }
+  // Every move between two places goes out through a door, along the belt, and in through a door.
+  // Only a move inside one room (a queue shuffling up) goes straight.
+  function plan(t) {
+    if (t.phase === "ride") { t.path = []; t.goal = null; return; }
+    if (t.goal && t.goal[0] === t.tx && t.goal[1] === t.ty) return;
+    t.goal = [t.tx, t.ty]; t.goalKey = t.key;
+    t.atTruck = false;
+    const cur = regionOf(t.x + 4, t.y + 4), dest = regionOf(t.tx + 4, t.ty + 4);
+    if (cur && dest && cur.id === dest.id) { t.path = [[t.tx, t.ty]]; return; }
+    const B = FLOORS[floorOfY(t.ty)].belt;
+    const path = [];
+    if (cur) path.push([cur.door, t.y], [cur.door, B]);
+    else path.push([t.x, B]);
+    const dx = dest ? dest.door : t.tx;
+    path.push([dx, B], [dx, t.ty], [t.tx, t.ty]);
+    t.path = path;
+  }
+
+  // developers hop between desk, repair bench and sofa; across floors they use the lift door
+  function figTarget(w) {
+    const r = w.route, off = par > 1 ? w.idx * 38 - 10 : 0;
+    if (w.mode === "dev") return [r.desk[0] + off, R.dev.y + 72];
+    if (w.mode === "repair") return [r.bench[0] + off + (par > 1 ? 4 : 0), R.repair.y + 32 + r.brow];
+    return [R.rest.x + 20 + (w.ri % 2) * 34 + Math.floor(w.ri / 2) * 130, R.rest.y + 46];
+  }
+  function roomOfPoint(x, y) { for (const k in R) { const r = R[k]; if (x >= r.x - 4 && x <= r.x + r.w && y >= r.y - 4 && y <= r.y + r.h) return r; } return null; }
+  // developers teleport by magic: a sparkle puff where they leave, a pop where they land
+  function sparkle(x, y, color, kind) {
+    const fx = el("div", "magic " + kind); fx.setAttribute("aria-hidden", "true");
+    fx.style.setProperty("--c", color);
+    for (let i = 0; i < 8; i++) {
+      const st = el("i", "", i % 2 ? "✦" : "✧");
+      const a = i / 8 * Math.PI * 2;
+      st.style.setProperty("--dx", Math.round(Math.cos(a) * 30) + "px");
+      st.style.setProperty("--dy", Math.round(Math.sin(a) * 26) + "px");
+      fx.appendChild(st);
+    }
+    fx.appendChild(el("b"));
+    put(fx, x + 24, y + 20);
+    setTimeout(() => fx.remove(), 900);
+  }
+  function planFig(r, x, y) {
+    const m = r.m;
+    if (!m.init) { m.x = x; m.y = y; m.init = true; place(r.fig, x, y); return; }
+    if (m.x === x && m.y === y) return;
+    clearTimeout(m.t1); clearTimeout(m.t2);
+    const k = Math.min(speed, 4);
+    sparkle(m.x, m.y, r.color, "out");
+    r.fig.classList.remove("poofin"); r.fig.classList.add("poofout");
+    m.x = x; m.y = y;
+    m.t1 = setTimeout(() => {
+      place(r.fig, x, y);
+      sparkle(x, y, r.color, "in");
+      r.fig.classList.remove("poofout"); void r.fig.offsetWidth; r.fig.classList.add("poofin"); flash(r.fig, "wow", 700);
+      m.t2 = setTimeout(() => r.fig.classList.remove("poofin"), 520 / k);
+    }, 380 / k);
+  }
+
+  // ---------- drawing ----------
+  const CH = { fix: "#3b2f3a", dbg: "#5b3fa8", tf: "#d9831a", ok: "#2f9e58", child: "#5b61d6", replan: "#9b4dca" };
+  function drawTicket(t) {
+    const n = t.node;
+    const key = [label2(t), t.short, t.phase === "ride" || t.phase === "lobby", t.route, t.repairs, t.debugs, t.tfails, t.rca, t.kind, t.label, t.phase === "ext" || t.phase === "ownerWait", t.maxW].join("|");
+    if (n._k === key) return;
+    n._k = key; n.textContent = "";
+    const b = el("span", "bar"); b.style.background = t.route ? routeOf(t.route).color : "#b9aec0"; n.appendChild(b);
+    const mini = t.phase === "ride" || t.phase === "lobby" || t.short;
+    n.appendChild(el("span", "n", mini ? "#" + (t.pr || t.issue) : label2(t)));
+    const chip = (txt, col) => { const c = el("span", "c", txt); c.style.background = col; n.appendChild(c); };
+    if (t.route === "adv") chip("顧", "#2a9d8f"); if (t.kind === "child") chip("子", CH.child); if (t.kind === "replan") chip("重", CH.replan);
+    if (t.repairs) chip("修" + t.repairs, CH.fix); if (t.debugs) chip("D" + t.debugs, CH.dbg);
+    if (t.tfails) chip("測" + t.tfails, CH.tf); if (t.rca) chip("✓", CH.ok);
+    if (t.phase === "ext" || t.phase === "ownerWait") chip("⏳", "#8c7f86");
+    if (t.label) { const l = el("span", "n lb", t.label); l.style.color = "#9f1239"; n.appendChild(l); }
+    n.style.maxWidth = (t.maxW || 150) + "px";
+    n.setAttribute("aria-label", label2(t) + " " + t.title);
+  }
+  function render() {
+    targets();
+    for (const t of tickets) {
+      plan(t); drawTicket(t);
+      t.node.classList.toggle("mini", t.phase === "ride" || t.phase === "lobby");
+      t.node.classList.toggle("hid", !!t.hidden && !t.path.length);
+    }
+    WORKERS.forEach(w => {
+      const [x, y] = figTarget(w);
+      w.fig.classList.toggle("small", par > 1);
+      if (w.idx === 0) planFig(w, x, y);
+      else if (w.task && !w.shown) {            // a double pops in where its ticket is
+        w.shown = true; clearTimeout(w.m.t1); w.fig.hidden = false; w.m.x = x; w.m.y = y; w.m.init = true; place(w.fig, x, y);
+        sparkle(x, y, w.color, "in"); w.fig.classList.remove("poofout"); void w.fig.offsetWidth; w.fig.classList.add("poofin"); flash(w.fig, "wow", 700);
+        w.m.t2 = setTimeout(() => w.fig.classList.remove("poofin"), 520);
+      } else if (!w.task && w.shown) {          // and vanishes when the ticket is done
+        w.shown = false; sparkle(w.m.x, w.m.y, w.color, "out"); w.fig.classList.remove("poofin"); w.fig.classList.add("poofout");
+        w.m.t1 = setTimeout(() => { w.fig.hidden = true; w.fig.classList.remove("poofout"); }, 900);
+      } else if (w.task) planFig(w, x, y);
+      const working = !!(w.task && w.task.arrived && (w.task.phase === "dev" || w.task.phase === "repair"));
+      w.fig.classList.toggle("busy", working);
+      w.fig.classList.toggle("sleep", !w.task && w.idx === 0);
+      setFace(w.fig, !w.task ? (w.idx ? "happy" : "sleep") : !working ? "normal" : w.mode === "repair" ? "worry" : "focus");
+    });
+    REV.forEach(r => { const on = !!(r.task && r.task.arrived); r.fig.classList.toggle("busy", on); setFace(r.fig, on ? "focus" : "normal"); });
+    DOC.forEach(d => { const on = !!(d.task && d.task.arrived); d.fig.classList.toggle("busy", on); setFace(d.fig, on ? "focus" : "normal"); d.glass.classList.toggle("on", on); });
+    PMS[0].fig.classList.toggle("busy", !!S.pmTask); PMS[1].fig.classList.toggle("busy", !!S.consultTask);
+    setFace(PMS[0].fig, S.pmTask ? "focus" : "normal"); setFace(PMS[1].fig, S.consultTask ? "worry" : "normal");
+    let anyTest = false;
+    MACH.forEach(m => { const on = !!(m.task && m.task.arrived); m.node.classList.toggle("work", on); anyTest = anyTest || on; });
+    ibelt.classList.toggle("on", anyTest);
+    const cnt = (room, phases) => tickets.filter(t => t.room === room && phases.includes(t.phase)).length;
+    R.inbox.cnt.textContent = "待建 " + cnt("inbox", ["inbox"]);
+    R.pm.cnt.textContent = "待派工 " + cnt("pm", ["queued", "pmMake"]);
+    R.consult.cnt.textContent = cnt("consult", ["consult", "consultQ"]);
+    R.owner.cnt.textContent = "等你" + cnt("owner", ["ownerWait"]) + "・通知" + S.notices;
+    R.dev.cnt.textContent = "開發中 " + cnt("dev", ["dev"]);
+    R.rest.cnt.textContent = ROUTES.filter(r => !r.workers[0].task).length;
+    R.test.cnt.textContent = "測試中 " + cnt("test", ["test", "testQ"]);
+    R.ext.cnt.textContent = cnt("ext", ["ext"]);
+    const at = S.advTask, aOn = !!(at && at.arrived), aq = cnt("advisor", ["advQ"]);
+    R.advisor.cnt.textContent = (at ? ADV_STAGE[at.advStage] : "待命") + (aq ? "・排隊 " + aq : "");
+    ADV.fig.classList.toggle("busy", aOn); setFace(ADV.fig, aOn ? "focus" : "normal");
+    advNote.textContent = "開發 ▸ 測試 ▸ 審核 ▸ 送車\n" + (at ? "現在：" + ADV_STAGE[at.advStage] : "現在：沒有單");
+    R.review.cnt.textContent = "審查中 " + cnt("review", ["review", "reviewQ"]);
+    R.repair.cnt.textContent = "修 " + cnt("repair", ["repair"]) + "・等人 " + cnt("repair", ["repairQ"]);
+    R.clinic.cnt.textContent = "看診 " + cnt("clinic", ["debug"]) + "・候診 " + cnt("clinic", ["debugQ"]);
+    R.ship.cnt.textContent = cnt("ship", ["ship", "load"]);
+    shipBig.textContent = "已出貨 " + S.shipped;
+    for (const f of [1, 2, 3]) FLOORS[f].lamp.classList.toggle("lit", S.car.floor === f && S.car.target == null);
+    const tod = todMode === "auto" ? todAt(S.t) : todMode;
+    if (stage._tod !== tod) { stage.classList.remove("tod-" + stage._tod); stage.classList.add("tod-" + tod); stage._tod = tod; }
+    const st = document.getElementById("stats"); st.textContent = "";
+    [["時間", "t" + S.t], ["窗外", TOD_NAME[tod]], ["開過 PR", S.prs], ["出貨", S.shipped], ["Debug 用掉", S.debugs], ["拆單", S.splits], ["死結", S.dead], ["顧問接手", S.advTaken], ["Owner 放棄", S.dropped], ["顧問出貨", S.advShipped], ["電梯趟數", S.trips]]
+      .forEach(p => { const s = el("span", "stat", p[0] + " "); s.appendChild(el("b", "", String(p[1]))); st.appendChild(s); });
+    if (S.t % 4 === 0) { if (sel && sel.events) showTicket(sel, true); else if (selFn) selFn(); }
+  }
+
+  function move(dt) {
+    const c = S.car, vCar = 44 / TICK * speed;
+    const dy = c.y - c.shown;
+    c.shown += Math.sign(dy) * Math.min(Math.abs(dy), vCar * dt);
+    place(car, 5, c.shown);
+    const v = 0.22 * Math.min(speed, 4) * (speed > 4 ? 1.6 : 1);
+    const beltOn = { 1: false, 2: false, 3: false };
+    for (const t of tickets) {
+      if (t.phase === "ride") {
+        t.x = 8; t.y = c.shown + 18 + (t.slot || 0) * 18; t.arrived = false;
+      } else if (t.path.length) {
+        let budget = v * dt;
+        while (budget > 0 && t.path.length) {
+          const [px, py] = t.path[0], ddx = px - t.x, ddy = py - t.y, dist = Math.hypot(ddx, ddy);
+          if (dist <= budget) { t.x = px; t.y = py; budget -= dist; t.path.shift(); }
+          else { t.x += ddx / dist * budget; t.y += ddy / dist * budget; budget = 0; }
+        }
+        if (Math.abs(t.y - FLOORS[floorOfY(t.y)].belt) < 2) beltOn[floorOfY(t.y)] = true;
+        t.arrived = !t.path.length;
+        if (t.arrived && t.key === "truck") t.atTruck = true;
+        if (t.arrived && t.hidden) t.node.classList.add("hid");
+      } else { t.arrived = true; if (t.key === "truck") t.atTruck = true; }
+      t.node.classList.toggle("moving", t.path.length > 0 || t.phase === "ride");
+      place(t.node, t.x, t.y);
+    }
+    for (const f of [1, 2, 3]) belts[f].classList.toggle("on", beltOn[f]);
+    catUpdate(dt);
+  }
+
+  // ---------- status panel ----------
+  const detail = document.getElementById("detail");
+  let sel = null, selFn = null, selNode = null;
+  const PHASE = {
+    inbox: ["Issue", "GitHub 上開啟中，還沒建任務"], pmMake: ["QUEUED", "PM 建任務中"], queued: ["QUEUED", "已建立，尚未派工"],
+    dev: ["DEVELOPER_RUNNING", "Developer 執行中"], testQ: ["RUN_REMOTE_TEST", "待 EC2／CI 測試"], test: ["RUN_REMOTE_TEST", "測試執行中"],
+    ext: ["（等外部）", "等 CI・EC2 時段・額度，沒人需要動手"], reviewQ: ["DISPATCH_REVIEW", "待派審查"], review: ["RECORD_REVIEW_RESULT", "審查中"],
+    repairQ: ["REPAIR_REVIEW", "審查 FAIL，待修復"], repair: ["WAITING_REPAIR", "修復執行中"],
+    debugQ: ["High Debug", "等 Debug 看診（白板目前沒有這個步驟碼，只記 Debug 次數）"], debug: ["High Debug", "Debug 看診中：只讀，寫診斷書"],
+    consultQ: ["SPLIT／PM_DECIDE", "等會診"], consult: ["SPLIT／PM_DECIDE", "會診中"], ship: ["READY_FOR_INTEGRATION", "審查 PASS，待合併"],
+    load: ["READY_FOR_INTEGRATION", "合併中，上車出貨"], advQ: ["（新設計）", "等獨立開發顧問接手"], adv: ["（新設計）", "獨立開發顧問處理中"], ownerWait: ["WAITING_OWNER", "等 Owner 決定"], owner: ["結束", "已通知 Owner"],
+    lobby: ["（移動中）", "在電梯口等電梯"], ride: ["（移動中）", "搭電梯中"]
+  };
+  function open(title, rows, list, node) {
+    if (selNode && selNode !== node) selNode.classList.remove("sel");
+    selNode = node; if (node) node.classList.add("sel");
+    detail.textContent = "";
+    const x = el("button", "x", "✕"); x.type = "button"; x.setAttribute("aria-label", "關閉"); x.addEventListener("click", closeDetail); detail.appendChild(x);
+    detail.appendChild(el("h2", null, title));
+    const kv = el("div", "kv");
+    rows.forEach(([k, v]) => { kv.appendChild(el("div", null, k)); kv.appendChild(el("div", null, v)); });
+    detail.appendChild(kv);
+    if (list && list[1].length) {
+      detail.appendChild(el("h3", null, list[0]));
+      const ul = el("ul"); list[1].slice().reverse().slice(0, 14).forEach(s => ul.appendChild(el("li", null, s))); detail.appendChild(ul);
+    }
+    detail.classList.add("open");
+  }
+  function closeDetail() { detail.classList.remove("open"); if (selNode) selNode.classList.remove("sel"); sel = null; selFn = null; selNode = null; }
+  document.addEventListener("keydown", e => { if (e.key === "Escape") closeDetail(); });
+  function whereOf(t) {
+    if (t.phase === "ride") return "電梯裡，往 " + t.trip.to + "F " + R[t.trip.room].t;
+    if (t.phase === "lobby") return t.lobby + "F 電梯口，要去 " + t.trip.to + "F " + R[t.trip.room].t;
+    return R[t.room].f + "F " + R[t.room].t + (t.path.length ? "（輸送帶上）" : "");
+  }
+  function showTicket(t, quiet) {
+    sel = t; selFn = null;
+    const ph = PHASE[t.phase] || ["", t.phase];
+    const kind = { root: "主單", child: "子單（拆單後）", replan: "重規劃單" }[t.kind];
+    open(label2(t) + "　" + t.title + (t.part ? "（第 " + t.part + " 段）" : ""), [
+      ["位置", whereOf(t)],
+      ["下一步", ph[1] + (ph[0] ? "（" + ph[0] + "）" : "")],
+      ["Issue", "#" + t.issue + (S.issueOpen[t.issue] ? "（開啟中）" : "")],
+      ["Task", t.task || "還沒建"],
+      ["PR", t.pr ? "#" + t.pr : "尚未發布"],
+      ["種類", kind + (t.part ? "・大 Issue 第 " + t.part + " 段" : "")],
+      ["Developer", t.route ? routeOf(t.route).name : "還沒派"],
+      ["審查者", t.lastRev || "尚無"],
+      ["最新審查", t.verdict || "尚無"],
+      ["審查沒過", t.fails + " 次（滿 6 次送會診）"],
+      ["修復次數", t.repairs + " 次（3 次後要先 Debug；最多 5 次）"],
+      ["病因", t.rca ? "已確認 ✓" : "未確認"],
+      ["Debug", t.debugs + " 次；整條線已用 " + t.lineage.debug + "/3"],
+      ["測試出錯", t.tfails + " 次（滿 5 次停單）"]
+    ], ["工作紀錄", t.events], t.node);
+  }
+  function showRoute(r) {
+    sel = null; selFn = () => showRoute(r);
+    const jobs = r.workers.filter(w => w.task).map(w => (w.idx ? "分身 " + w.idx : "本尊") + (w.mode === "dev" ? " 寫 " : " 修 ") + label2(w.task) + (w.task.arrived ? "" : "（單子還在路上）"));
+    open(r.name + "（開發 AI）", [
+      ["在做", jobs.length ? jobs.join("；") : "休息中"],
+      ["同時上限", par + " 張" + (par > 1 ? "（多的用分身）" : "")],
+      ["今天完成", r.done + " 件（開發＋修復）"],
+      ["規則", "一張單一個小圓球；有開發單坐桌前；自己寫的單被退回，由自己去修復區修；都沒有就休息"]
+    ], null, r.fig);
+  }
+  function showReviewer(r) {
+    sel = null; selFn = () => showReviewer(r);
+    open(r.name, [["在做", r.task ? "審 " + label2(r.task) : "等單"], ["今天審完", r.done + " 張"], ["規則", r.note]], null, r.fig);
+  }
+  function showDoctor(d) {
+    sel = null; selFn = () => showDoctor(d);
+    open(d.name + "（Debug）", [["在做", d.task ? "看診 " + label2(d.task) : "沒有病人"], ["今天看完", d.done + " 張"],
+      ["規則", "修了 3 次還沒找到病因才會來；只讀不改，寫出病因和要改哪裡；整條線最多 3 次"]], null, d.fig);
+  }
+  function showPM(i) {
+    sel = null; selFn = () => showPM(i);
+    const p = PMS[i];
+    const t = i === 0 ? S.pmTask : S.consultTask;
+    open(p.name, [["在做", t ? (i === 0 ? "幫 Issue #" + t.issue + " 建任務" : "會診 " + label2(t)) : "等工作"], ["位置", "3F " + p.where],
+      ["規則", i === 0 ? "把 Issue 變成任務；大 Issue 先拆段；派給有空的開發 AI" : "主單拆成最多 3 張子單；子單可重規劃 1 次；再不行就通知 Owner"]], null, p.fig);
+  }
+  function showAdvisor() {
+    sel = null; selFn = showAdvisor;
+    const t = S.advTask;
+    open(ADV.name, [["在做", t ? ADV_STAGE[t.advStage] + "：" + label2(t) + (t.arrived ? "" : "（單子還在路上）") : "待命"],
+      ["排隊", tickets.filter(x => x.phase === "advQ").length + " 張"],
+      ["今天獨立出貨", ADV.done + " 張"], ["給 PM 意見", ADV.advice + " 次"],
+      ["規則", "接兩種單：PM 和顧問都判定沒有路的死結單，和 Owner 指定的工作。自己開發、自己測試、自己審核，通過後不經過審查區，直接送合併貨車。"]], null, ADV.fig);
+  }
+  function showMachine(m) {
+    sel = null; selFn = () => showMachine(m);
+    open(m.name + "（測試機器人）", [["在跑", m.task ? label2(m.task) : "閒置"], ["今天跑完", m.done + " 次"], ["規則", "程式出錯回修復；同一張單錯 5 次停單"]], null, m.node);
+  }
+
+  // ---------- time of day (windows only): one day = 480 time units ----------
+  const TOD_NAME = { m: "早上", d: "白天", e: "黃昏", n: "晚上" };
+  let todMode = "auto";
+  function todAt(t) { const h = t % 480; return h < 100 ? "m" : h < 280 ? "d" : h < 360 ? "e" : "n"; }
+  document.querySelectorAll("[data-tod]").forEach(b => b.addEventListener("click", () => {
+    todMode = b.dataset.tod; document.querySelectorAll("[data-tod]").forEach(x => x.classList.toggle("on", x === b)); render();
+  }));
+
+  document.querySelectorAll("[data-par]").forEach(b => b.addEventListener("click", () => {
+    par = +b.dataset.par; document.querySelectorAll("[data-par]").forEach(x => x.classList.toggle("on", x === b)); render();
+  }));
+
+  // ---------- controls & loop ----------
+  let speed = 1, playing = true, acc = 0, last = performance.now();
+  const TICK = 140;
+  function loop(now) {
+    const dt = Math.min(now - last, 100); last = now;
+    if (playing) {
+      acc += dt * speed;
+      let steps = 0;
+      while (acc >= TICK && steps < 16) { tick(); acc -= TICK; steps++; }
+      if (steps) render();
+      move(dt);
+    }
+    requestAnimationFrame(loop);
+  }
+  const play = document.getElementById("play");
+  play.addEventListener("click", () => {
+    playing = !playing; play.textContent = playing ? "❚❚ 暫停" : "▶ 繼續"; play.classList.toggle("on", playing);
+    play.setAttribute("aria-label", playing ? "暫停" : "繼續");
+  });
+  document.querySelectorAll("[data-sp]").forEach(b => b.addEventListener("click", () => {
+    speed = +b.dataset.sp; document.querySelectorAll("[data-sp]").forEach(x => x.classList.toggle("on", x === b));
+  }));
+  document.getElementById("reset").addEventListener("click", () => { reset(); render(); });
+  document.getElementById("hard").addEventListener("click", () => { nextHard = true; });
+  document.getElementById("pick").addEventListener("click", () => {
+    const t = mkTicket("root", null, R.owner.x + 90, R.owner.y + 60); t.room = "owner"; t.phase = "x"; t.label = "Owner 指定"; t.byOwner = true;
+    S.issueOpen[t.issue] = 1;
+    log("Owner 指定工作：" + t.title + " → 直接交給獨立開發顧問", "adv", t);
+    go(t, "advisor", "advQ"); render();
+  });
+  const pct = v => Math.round(v * 100) + "%";
+  [["rate", v => v + "%"], ["pass", pct], ["tfail", pct], ["rca", pct]].forEach(([id, fmt]) => {
+    const i = document.getElementById(id), o = document.getElementById(id + "O");
+    const upd = () => { cfg[id] = +i.value; o.textContent = fmt(+i.value); };
+    i.addEventListener("input", upd); upd();
+  });
+
+  // fit: whole building scaled to the width, or a bigger view that scrolls sideways
+  const scaler = document.getElementById("scaler"), sizer = document.getElementById("sizer");
+  let zoom = "fit";
+  function fit() {
+    const w = document.getElementById("wrap").clientWidth - 28;
+    const k = zoom === "fit" ? Math.min(1, w / 1448) : Math.max(0.62, Math.min(1, w / 1448));
+    stage.style.transform = "scale(" + k + ")";
+    sizer.style.width = Math.ceil(1448 * k) + "px"; sizer.style.height = Math.ceil(828 * k) + "px";
+    scaler.classList.toggle("zoom", zoom !== "fit");
+  }
+  document.querySelectorAll("[data-zoom]").forEach(b => b.addEventListener("click", () => {
+    zoom = b.dataset.zoom; document.querySelectorAll("[data-zoom]").forEach(x => x.classList.toggle("on", x === b)); fit();
+  }));
+  const ro = new ResizeObserver(fit); ro.observe(document.getElementById("wrap"));
+  window.addEventListener("resize", fit); fit();
+
+  if (window.innerWidth < 600) document.getElementById("params").open = false;
+  window.__llmsim = { tickets: () => tickets, regionOf };
+  reset(); render(); move(0);
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
