@@ -1,9 +1,7 @@
 """Hold new Developer dispatches while this machine's load is high.
 
 Owner rule (2026-12-07, PM-relayed; hold figure changed to 50 by the Owner
-2026-12-08, #289 c7506521945,
-https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-7506521945):
-when the 1-minute load average (the leftmost load figure) reads 50 or more, no
+2026-12-08, #289 c7506521945, relay link in AGENTS.md): when the 1-minute load average (the leftmost load figure) reads 50 or more, no
 new dispatch starts; new dispatches start again only after it reads below 20.
 Between the two figures the state stays as it was. Only the Owner changes the
 two figures.
