@@ -286,10 +286,28 @@ class SecurityDispatchAfterPassTests(unittest.TestCase):
         self.assertEqual(second['head_sha'], NEW_HEAD)
         self.assertEqual(second['version'], 92)
 
-    def test_lost_security_attempt_after_pass_still_refuses(self):
-        self._dispatch_security(version=91, verdict='PASS')
+    def _append_claim_via_claimed(self, final_claim):
         stored = self.store.get(TASK)
         claims = list(stored['review_dispatch_claim'])
+        claimed = {
+            k: v for k, v in final_claim.items()
+            if k not in ('review_result', 'usage', 'usage_unknown')
+        }
+        claimed['state'] = 'CLAIMED'
+        claimed['native_session_id'] = None
+        updated = self.store.compare_and_update(
+            TASK,
+            expected={'record_sha256': stored['record_sha256']},
+            review_dispatch_claim=claims + [claimed],
+        )
+        self.store.compare_and_update(
+            TASK,
+            expected={'record_sha256': updated['record_sha256']},
+            review_dispatch_claim=claims + [final_claim],
+        )
+
+    def test_lost_security_attempt_after_pass_still_refuses(self):
+        self._dispatch_security(version=91, verdict='PASS')
         lost_attempt = {
             'executor_task': EXECUTOR,
             'pr': PR,
@@ -304,11 +322,7 @@ class SecurityDispatchAfterPassTests(unittest.TestCase):
             'rules_sha256': 'e' * 64,
             'review_kind': 'security',
         }
-        self.store.compare_and_update(
-            TASK,
-            expected={'record_sha256': stored['record_sha256']},
-            review_dispatch_claim=claims + [lost_attempt],
-        )
+        self._append_claim_via_claimed(lost_attempt)
 
         with patch.object(self.store, 'compare_and_update', wraps=self.store.compare_and_update) as write_spy:
             with self.assertRaises(LLMToolError) as err:
@@ -329,17 +343,13 @@ class SecurityDispatchAfterPassTests(unittest.TestCase):
         classify_spy.assert_called_once_with(claims[0])
 
         # A PASS followed by a COMPLETED FAIL has FAIL as its newest claim, so a retry is admitted.
-        fail_claim = dict(claims[0], version=92)
+        fail_claim = dict(claims[0], version=92, reviewer_task='reviewer-fail-92')
         fail_claim['review_result'] = dict(
             claims[0]['review_result'],
             verdict='FAIL',
             review_text=_security_verdict_text(digest=self.digest, verdict='FAIL', version=92),
         )
-        self.store.compare_and_update(
-            TASK,
-            expected={'record_sha256': stored['record_sha256']},
-            review_dispatch_claim=claims + [fail_claim],
-        )
+        self._append_claim_via_claimed(fail_claim)
         retried = self._dispatch_security(version=93, verdict='PASS')
         self.assertEqual(retried['state'], 'COMPLETED')
         self.assertEqual(retried['version'], 93)
