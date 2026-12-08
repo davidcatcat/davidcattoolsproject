@@ -80,6 +80,34 @@ class SecurityClaimNeverPicksTheStepTests(unittest.TestCase):
         self.assertEqual(task_advance.decide(record, d6(), PR, {'events': []}),
                          'REVIEW_OUTCOME_UNKNOWN')
 
+    def test_formal_v1_after_security_review_is_recorded(self):
+        # Tasks ccab3362, c9e0b44e, 94c4483a (2026-12-08): the security
+        # REVIEWER event is stored with no version key at all. A formal v1
+        # claim is then the sole counted claim, and the security event must
+        # not stand in as its legacy first verdict.
+        stored = {key: value for key, value in security_event().items()
+                  if key != 'version'}
+        for state in ('COMPLETED', 'DISPATCHED'):
+            with self.subTest(state=state):
+                record = base_record(review_dispatch_claim=[
+                    security_claim(91), formal_claim(1, state)])
+                pending = {'events': [stored], 'repair_claims': []}
+                self.assertEqual(task_advance.decide(record, d6(), PR, pending),
+                                 'RECORD_REVIEW_RESULT')
+        record = base_record(review_dispatch_claim=[security_claim(91), formal_claim(1)])
+        passed = {'events': [stored, formal_event(1)], 'repair_claims': []}
+        self.assertEqual(task_advance.decide(record, d6(), PR, passed), 'RUN_TASK_COMPLETE')
+        failed = {'events': [stored, formal_event(1, 'REVIEW_FAIL')], 'repair_claims': []}
+        self.assertEqual(task_advance.decide(record, d6(), PR, failed), 'REPAIR_REVIEW')
+
+    def test_legacy_versionless_event_still_serves_sole_v1(self):
+        # #2782 is unchanged: a versionless event without a security kind is
+        # still the sole v1 claim's legacy first verdict.
+        record = base_record(review_dispatch_claim=[formal_claim(1)])
+        legacy = {'source': 'REVIEWER', 'source_sha': HEAD, 'outcome': 'REVIEW_PASS'}
+        related = {'events': [legacy], 'repair_claims': []}
+        self.assertEqual(task_advance.decide(record, d6(), PR, related), 'RUN_TASK_COMPLETE')
+
     def test_security_claims_are_still_non_ruling_claims(self):
         # The merge gate and version naming keep reading security claims.
         claim = security_claim()

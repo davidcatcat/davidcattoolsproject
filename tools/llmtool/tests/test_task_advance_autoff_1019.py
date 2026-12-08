@@ -459,8 +459,70 @@ class FastForwardOverlapTests(_Base):
         self.assertEqual(repos.heads(), before)
         self.assertEqual(repos.read(repos.canon, 'a.txt'), 'local edit\n')
 
-    def test_concurrent_writer_mid_read_tree_dirty_tree_still_succeeds(self):
-        """Review #3768 v2 F1: a second writer arriving mid-read-tree waits and succeeds."""
+    @staticmethod
+    def restat(repos, name, checked):
+        """Give a tracked file a modification time in another second than the index holds.
+
+        checked is the file's os.stat from before it was rewritten, which is
+        what the index recorded. Rewriting a file, even with its own content,
+        changes its stat data; whether git sees that depends on the clock
+        second and on the git build. Moving mtime 7 s from the checked value
+        makes the change certain, so a test never depends on timing.
+        """
+        path = os.path.join(repos.canon, name)
+        os.utime(path, ns=(checked.st_atime_ns, checked.st_mtime_ns - 7 * 10 ** 9))
+
+    def test_a_tracked_file_touched_after_the_check_refuses_the_tree_update(self):
+        """Issue #3834 cause: a stat change after the check fails closed, content unchanged.
+
+        read-tree -m -u refuses an index entry whose file stat no longer
+        matches, without comparing content. With nothing else moving, the
+        refusal stands. The #3768 overlap test once rewrote a.txt this way
+        inside writer A's own runner and so failed when the clock crossed a
+        second; a real second writer never does, it waits on the writer lock.
+        """
+        repos = self.repos()
+        repos.publish_c2()
+        touched = []
+
+        def runner(root, args):
+            if args and args[0] == 'read-tree' and not touched:
+                checked = os.stat(os.path.join(repos.canon, 'a.txt'))
+                original = repos.read(repos.canon, 'a.txt')
+                repos.write(repos.canon, 'a.txt', original)
+                self.restat(repos, 'a.txt', checked)
+                touched.append(original)
+            return repos.run(root, args)
+        before = repos.heads()
+        self.assertEqual(repos.fast_forward(runner), 'WORKTREE_UPDATE_REFUSED')
+        self.assertEqual(touched, ['a0\n'])
+        self.assertEqual(repos.heads(), before)
+        self.assertEqual(repos.read(repos.canon, 'a.txt'), 'a0\n')
+        folder = task_advance._ff_progress_dir(repos.canon)
+        self.assertEqual(os.listdir(folder) if os.path.isdir(folder) else [], [])
+
+    @staticmethod
+    def index_view(repos):
+        """What the index and tree show, read without refreshing or writing the index.
+
+        Plain `git status` refreshes the index and writes the new stat data
+        back, which would repair a stale entry by itself (review #3847 v1 F1).
+        diff-files compares stat data only and never writes the index;
+        `--no-optional-locks` keeps status from writing it either.
+        """
+        stat_dirty = repos.git(repos.canon, 'diff-files', '--name-only')
+        status = repos.git(repos.canon, '--no-optional-locks', 'status', '--porcelain')
+        return stat_dirty, status
+
+    def drive_mid_read_tree_overlap(self, refresh):
+        """Writer A pauses inside its first read-tree; writer B arrives and waits on the lock.
+
+        While A is paused, a.txt holds a simulated partial update. It is then
+        put back to its content with a stat change that is certain (restat).
+        With refresh, the index's stat data is also brought back in line, as
+        a real read-tree leaves it; without refresh the index stays stale.
+        Every check is recorded and asserted on the test thread.
+        """
         repos = self.repos()
         self.merge(repos, 'm1', self.FIRST)
         second = {'b.txt': 'b-m2\n', 'two.txt': 't2\n'}
@@ -471,14 +533,22 @@ class FastForwardOverlapTests(_Base):
         orig_flock = fcntl.flock
 
         def runner_a(root, args):
-            if args and args[0] == 'read-tree':
+            if args and args[0] == 'read-tree' and not a_mid_read_tree.is_set():
                 # Simulate read-tree having modified a working-tree file while
                 # .git/llmtool-ff-progress is active and read-tree has not finished.
+                checked = os.stat(os.path.join(repos.canon, 'a.txt'))
+                original = repos.read(repos.canon, 'a.txt')
                 repos.write(repos.canon, 'a.txt', 'partial-update\n')
                 a_mid_read_tree.set()
-                self.assertTrue(b_waiting_on_lock.wait(timeout=10),
-                                'writer B must reach the writer lock while A is mid-read-tree')
-                repos.write(repos.canon, 'a.txt', 'a0\n')
+                outcome['b_waited'] = b_waiting_on_lock.wait(timeout=10)
+                # Undo the content; the stat change is made certain.
+                repos.write(repos.canon, 'a.txt', original)
+                self.restat(repos, 'a.txt', checked)
+                outcome['content_restored'] = repos.read(repos.canon, 'a.txt') == original
+                outcome['before_refresh'] = self.index_view(repos)
+                if refresh:
+                    repos.git(repos.canon, 'update-index', '-q', '--refresh')
+                outcome['at_read_tree'] = self.index_view(repos)
             return repos.run(root, args)
 
         b_thread = threading.Thread(
@@ -500,9 +570,40 @@ class FastForwardOverlapTests(_Base):
             b_thread.join(timeout=10)
         self.assertFalse(a_thread.is_alive())
         self.assertFalse(b_thread.is_alive())
+        self.assertTrue(outcome.get('b_waited'),
+                        'writer B must reach the writer lock while A is mid-read-tree')
+        self.assertTrue(outcome.get('content_restored'))
+        # The precondition is certain: before any refresh the index entry is
+        # stale (stat only) while the content is A's checked content.
+        self.assertEqual(outcome.get('before_refresh'), ('a.txt', ''))
+        return repos, m2, second, outcome
+
+    def test_concurrent_writer_mid_read_tree_dirty_tree_still_succeeds(self):
+        """Review #3768 v2 F1: a second writer arriving mid-read-tree waits and succeeds.
+
+        Issue #3834: the simulated partial update is undone in full, content
+        and the index's stat data, before A's real read-tree runs. The check
+        that it is undone reads the index without refreshing it, so only the
+        explicit refresh can bring it back in line (review #3847 v1 F1).
+        """
+        repos, m2, second, outcome = self.drive_mid_read_tree_overlap(refresh=True)
+        self.assertEqual(outcome.get('at_read_tree'), ('', ''))
         self.assertIsNone(outcome.get('a'))
         self.assertIsNone(outcome.get('b'))
         self.assert_at_origin_main(repos, m2, second, 'mid-read-tree overlap')
+
+    def test_concurrent_writer_case_without_the_index_refresh_refuses(self):
+        """Issue #3834 cause, in the overlap test itself: the failing case is certain.
+
+        The same run with the simulation's stat change left in the index makes
+        A's read-tree refuse WORKTREE_UPDATE_REFUSED every time. That is the
+        product failing closed on a file touched inside A's own run, which a
+        real second writer never does (it waits on the writer lock); it is the
+        test's simulation, not the product, that the refresh above makes whole.
+        """
+        _repos, _m2, _second, outcome = self.drive_mid_read_tree_overlap(refresh=False)
+        self.assertEqual(outcome.get('at_read_tree'), ('a.txt', ''))
+        self.assertEqual(outcome.get('a'), 'WORKTREE_UPDATE_REFUSED')
 
     def test_writer_lock_acquisition_failure_refuses_without_running_git(self):
         """A symlink lock or OSError from open/flock must fail closed without running git."""

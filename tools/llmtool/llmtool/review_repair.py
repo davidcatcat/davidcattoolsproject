@@ -344,6 +344,29 @@ def _repair_dispatch_guard(store, repair_task_id):
     return stack
 
 
+def _replayed_next_action(*, claim, task_id, executor_task, repair_task_id,
+                          packet_version):
+    """The next action for a replayed live repair claim.
+
+    #3697 part B: an UNKNOWN claim leaves that state only through the #2475
+    recovery, which task drive names as the same ``llmtool task repair``
+    command. A DISPATCHED claim keeps its review and every other live state
+    keeps its delegate.
+    """
+    state = claim.get('state')
+    if state == 'DISPATCHED':
+        return f"review-dispatch --version {packet_version + 1}"
+    if state == 'UNKNOWN':
+        pr_number = claim.get('pr')
+        pr_token = str(pr_number) if type(pr_number) is int and pr_number > 0 else 'N'
+        repair_token = (repair_task_id
+                        if type(repair_task_id) is str and repair_task_id
+                        else 'REPAIR_TASK_ID')
+        return (f"llmtool task repair {task_id} --executor-task {executor_task} "
+                f"--pr {pr_token} --recover-claim {repair_token}")
+    return f"task delegate {repair_task_id}"
+
+
 def _replay_claimed_test_repair(*, store, task_id, existing, developer, packet,
                                 executor_task, profile, dispatch_adapter,
                                 delegate_callable, packet_version,
@@ -374,8 +397,10 @@ def _replay_claimed_test_repair(*, store, task_id, existing, developer, packet,
             dispatched = fresh.get('state') == 'DISPATCHED'
             return {'claim': fresh, 'repair_task_id': repair_task_id,
                     'attempt': fresh.get('attempt'), 'replayed': dispatched,
-                    'next_action': (f"review-dispatch --version {packet_version + 1}"
-                                    if dispatched else f"task delegate {repair_task_id}")}
+                    'next_action': _replayed_next_action(
+                        claim=fresh, task_id=task_id, executor_task=executor_task,
+                        repair_task_id=repair_task_id,
+                        packet_version=packet_version)}
         result = _invoke_claimed_adapter(
             store=store, task_id=task_id, claim=fresh, repair_task=repair_task,
             developer=developer, packet=packet, executor_task=executor_task,
@@ -1230,6 +1255,177 @@ def _read_scope_gate(task, developer, packet, executor_task, text):
         raise error from None
 
 
+# #3775: the test-repair side of #3202. A failing test module that the Task can
+# neither read nor write can never be answered by a repair (#3628, PR #3767), so
+# the repair stops before any claim or count and the PM corrects the spec.
+TEST_REPAIR_SCOPE_MISSING = 'TEST_REPAIR_SCOPE_MISSING'
+TEST_REPAIR_SCOPE_MAX_PATHS = 8
+_TEST_FILE_NAME = re.compile(r'test_[A-Za-z0-9_]{1,120}\.py')
+_DOTTED_MODULE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+')
+_LLMTOOL_SOURCE_PACKAGE = 'tools/llmtool/llmtool/'
+
+
+def _receipt_failing_modules(receipt, details):
+    """#3775: the failing module names of a FAIL receipt, in first-seen order.
+
+    They come from the receipt's own failures and failed module_results, then
+    from the failing_modules of the repair details task advance built for the
+    same receipt. Anything that is not a non-empty string is skipped; an empty
+    result means there is no usable list. Every reported module is kept (#3775
+    security v91 F1): only the file names a refusal returns are capped.
+    """
+    found = []
+    seen = set()
+
+    def add(value):
+        if type(value) is str and value.strip() and len(value) <= 256:
+            value = value.strip()
+            if value not in seen:
+                seen.add(value)
+                found.append(value)
+
+    if type(receipt) is dict:
+        failures = receipt.get('failures')
+        if type(failures) is list:
+            for item in failures:
+                add(item)
+        results = receipt.get('module_results')
+        if type(results) is list:
+            for entry in results:
+                if type(entry) is not dict:
+                    continue
+                final = entry.get('final')
+                if final in ('OK', None) or str(final).startswith('OK ('):
+                    continue
+                add(entry.get('module'))
+    if type(details) is dict and type(details.get('failing_modules')) is list:
+        for item in details['failing_modules']:
+            add(item)
+    return found
+
+
+def _tracked_test_files(tracked):
+    """Tracked test files (test_*.py), outside the llmtool source package."""
+    return [path for path in tracked
+            if type(path) is str and _TEST_FILE_NAME.fullmatch(path.rsplit('/', 1)[-1]) and
+            not path.startswith(_LLMTOOL_SOURCE_PACKAGE)]
+
+
+def _test_module_file(module, tests):
+    """The one tracked test file a failing module name stands for, or None.
+
+    A path (``tests/test_x.py``, ``tools/llmtool/tests/test_x.py``) or a dotted
+    name (``tests.test_x``) maps to the tracked test file it is, or to the one
+    tracked test file ending with it. A bare name (``test_x`` or ``test_x.py``)
+    maps to the one tracked test file of that file name. No match, several
+    matches or an unclear name give None, never a guess.
+    """
+    name = module.strip()
+    while name.startswith('./'):
+        name = name[2:]
+    if '/' not in name and not name.endswith('.py') and _DOTTED_MODULE.fullmatch(name):
+        name = name.replace('.', '/') + '.py'
+    if '/' in name:
+        if (not name.endswith('.py') or '..' in name.split('/') or name.startswith('/') or
+                not _TEST_FILE_NAME.fullmatch(name.rsplit('/', 1)[-1])):
+            return None
+        if name in tests:
+            return name
+        matches = [path for path in tests if path.endswith('/' + name)]
+        return matches[0] if len(matches) == 1 else None
+    if not _TEST_FILE_NAME.fullmatch(name if name.endswith('.py') else name + '.py'):
+        return None
+    file_name = name if name.endswith('.py') else name + '.py'
+    matches = [path for path in tests if path.rsplit('/', 1)[-1] == file_name]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _path_in_scope(path, scope):
+    """True only when one scope entry is exactly this file (#3775 security v91 F2).
+
+    Task read and write entries are exact file paths: completion admits a
+    changed file only when it is itself in write (_worktree_snapshot), and reads
+    each entry as one regular file. So a wildcard or directory entry covers no
+    file but the one it literally names, and an unrelated test file cannot
+    authorize a counted repair through it. A leading ``./`` is ignored.
+    """
+    for raw in scope:
+        entry = raw.strip()
+        while entry.startswith('./'):
+            entry = entry[2:]
+        if entry and path == entry:
+            return True
+    return False
+
+
+def test_repair_scope_missing(task, developer, receipt, details, executor_task, failed_head):
+    """#3775: the failing test files of a FAIL receipt in neither read nor write.
+
+    developer is the Task's own binding, before the repair adds failing modules
+    to its read list. Each failing module of the receipt is mapped to the files
+    tracked at the failed head; a module that maps to exactly one tracked test
+    file in neither read nor write is returned, in first-seen order, without a
+    cap. A file in write, or in read only, is not returned (a production fix may
+    make the existing test pass). No usable module list, a module that maps to
+    no file or to several, an unreadable read or write list, or a D6 whose
+    tracked files cannot be read gives an empty list. It reads only; task
+    advance also calls it before its same-failure and repair-limit shortcuts
+    (#3775 security v93 F1).
+    """
+    from . import read_scope_advice
+    modules = _receipt_failing_modules(receipt, details)
+    if not modules:
+        return []
+    read_paths = developer.get('read_paths') if type(developer) is dict else None
+    write_paths = developer.get('write_paths') if type(developer) is dict else None
+    if (type(read_paths) is not list or type(write_paths) is not list or
+            any(type(path) is not str for path in read_paths + write_paths)):
+        return []
+    try:
+        registration, _snapshot = _registered_d6(task, executor_task)
+        tracked = read_scope_advice.git_tracked_files(registration.root, failed_head)
+    except Exception:
+        return []
+    tests = _tracked_test_files(tracked)
+    missing = []
+    for module in modules:
+        path = _test_module_file(module, tests)
+        if path is None or path in missing:
+            continue
+        if _path_in_scope(path, write_paths) or _path_in_scope(path, read_paths):
+            continue
+        missing.append(path)
+    return missing
+
+
+def ci_failure_scope_details(ci_failure):
+    """#3775: the failing modules of a hosted workflow job failure, as repair details.
+
+    A CI failure has no receipt; its failing_modules list is read the way a
+    receipt's repair details are. No usable list gives None (no refusal).
+    """
+    modules = ci_failure.get('failing_modules') if type(ci_failure) is dict else None
+    if type(modules) is not list:
+        return None
+    return {'failing_modules': list(modules)}
+
+
+def _test_scope_gate(task, developer, receipt, details, executor_task, failed_head):
+    """#3775: refuse a test repair whose failing test module is in neither read nor write.
+
+    The files come from test_repair_scope_missing; any refuses
+    TEST_REPAIR_SCOPE_MISSING before any claim or count, naming at most
+    TEST_REPAIR_SCOPE_MAX_PATHS files. None found: the repair proceeds unchanged.
+    """
+    missing = test_repair_scope_missing(
+        task, developer, receipt, details, executor_task, failed_head)
+    if missing:
+        error = LLMToolError('Review repair refused; details omitted')
+        error.review_repair_code = TEST_REPAIR_SCOPE_MISSING
+        error.review_repair_paths = tuple(missing[:TEST_REPAIR_SCOPE_MAX_PATHS])
+        raise error from None
+
+
 def _review_gate(task, attempts, packet, family, policy, counts=None, *, body=None, inherited=None, debug_used=0):
     """#1502 WP-D (O2, D1, D3): admit one review repair from the valid FAILs per HEAD.
 
@@ -1658,6 +1854,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         # limits; the replacement writer's repair uses its own route default.
         developer = {key: value for key, value in developer.items()
                      if key != 'timeout_seconds'}
+    # #3775: the Task's own read and write, before failing modules are added to read.
+    scope_developer = developer
     if extra_read_paths is None and type(ci_failure) is dict:
         extra_read_paths = ci_failure.get('failing_modules')
     if extra_read_paths is not None:
@@ -1883,6 +2081,24 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                     _refuse('REPAIR_GUIDANCE_MISMATCH')
             elif existing.get('state') == 'CLAIMED':
                 _refuse('REPAIR_GUIDANCE_MISMATCH')
+        if existing.get('state') == 'UNKNOWN':
+            # #3697 part B (review F1): an UNKNOWN claim leaves that state only
+            # through the documented recovery. A recorded replacement Developer,
+            # even one stopped at a PREPARED dispatch boundary, must not be
+            # delegated again; the next action is the same command task drive
+            # names for the claim.
+            if auto and not test_failure:
+                # v91 F1 / #3697 part B F1: the auto replay is admitted under
+                # the chain lock before this action is returned, so a second
+                # review repair claim in the chain still refuses
+                # REVIEW_REPAIR_PM_REQUIRED instead of returning guidance.
+                existing = _auto_replay_claim(store, task, task_id, existing)
+            return {'claim': existing, 'repair_task_id': existing.get('repair_task_id'),
+                    'replayed': False,
+                    'next_action': _replayed_next_action(
+                        claim=existing, task_id=task_id, executor_task=executor_task,
+                        repair_task_id=existing.get('repair_task_id'),
+                        packet_version=packet_version)}
         repair_developer = repair_task.get('developer') if type(repair_task) is dict else None
         history = (repair_developer.get('direct_handoffs') or []
                    if type(repair_developer) is dict else [])
@@ -1933,8 +2149,10 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         dispatched = existing.get('state') == 'DISPATCHED'
         return {'claim': existing, 'repair_task_id': task_id_for_repair,
                 'replayed': dispatched,
-                'next_action': (f"review-dispatch --version {packet_version + 1}"
-                                if dispatched else f"task delegate {task_id_for_repair}")}
+                'next_action': _replayed_next_action(
+                    claim=existing, task_id=task_id, executor_task=executor_task,
+                    repair_task_id=task_id_for_repair,
+                    packet_version=packet_version)}
     if auto:
         require_original_worker()
     # #1502 WP-D: limits from policy.json; review repairs pass the counting gate.
@@ -1958,6 +2176,17 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         # The chain is write-once, so a key that changed is a read in doubt.
         if lineage_counts.chain_key(store, task) != key:
             _refuse('REPAIR_COUNT_UNAVAILABLE')
+        if remote_test_receipt is not None:
+            # #3775: a failing test module in neither read nor write stops here,
+            # before any count is read or claim written, for a PM spec correction.
+            _test_scope_gate(task, scope_developer, remote_test_receipt,
+                             remote_test_details, executor_task, packet['failed_head'])
+        elif ci_failure is not None:
+            # #3775: the same stop for a hosted workflow job failure, on the
+            # failing modules of the validated ci_failure.
+            _test_scope_gate(task, scope_developer, None,
+                             ci_failure_scope_details(ci_failure),
+                             executor_task, packet['failed_head'])
         if auto and not test_failure:
             # Checked only here, under the chain lock, on a fresh read of this
             # Task: a claim committed since the first read is seen.

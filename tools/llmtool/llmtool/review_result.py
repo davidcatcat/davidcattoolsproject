@@ -161,6 +161,50 @@ def _is_security_rule_file(path):
     return None
 
 
+_LOST_ATTEMPT_FAILURE_FIELDS = ('failure_reason', 'bind_failure_reason',
+                                'binding_mismatch_keys', 'review_result',
+                                'comment_result')
+
+
+def is_lost_security_attempt(claims, claim):
+    """True when a security claim is a lost duplicate after a bound PASS (#3820 follow-up).
+
+    The claim is a security claim in state UNKNOWN that never bound a
+    Reviewer session (``native_session_id`` None) and holds no failure or
+    result field, and another security claim at the same PR and head (of any
+    version) is COMPLETED with a stored PASS. Such an attempt recorded nothing:
+    a dispatch that lost its process before the reviewer returned. It is not a
+    verdict, so it neither refuses nor passes. A CLAIMED claim may still be
+    running and is never lost; the same-version review dispatch turns a
+    CLAIMED claim with no process into UNKNOWN. A verdict comment a lost run
+    did post is still read by the exact-head comment check.
+    """
+    try:
+        if (type(claim) is not dict or
+                review_classify.classify_item_kind(claim) != review_classify.KIND_SECURITY or
+                claim.get('state') != 'UNKNOWN' or
+                claim.get('native_session_id') is not None or
+                any(field in claim for field in _LOST_ATTEMPT_FAILURE_FIELDS)):
+            return False
+        version = review_classify.classify_item_version(claim)
+        if version == review_classify.UNKNOWN or type(claims) is not list:
+            return False
+        for item in claims:
+            if (type(item) is dict and item is not claim and
+                    item.get('pr') == claim.get('pr') and
+                    item.get('head_sha') == claim.get('head_sha') and
+                    review_classify.classify_item_kind(item) == review_classify.KIND_SECURITY and
+                    item.get('state') == 'COMPLETED'):
+                item_version = review_classify.classify_item_version(item)
+                if (item_version != review_classify.UNKNOWN and item_version != version and
+                        review_classify.eligible_to_pass(
+                            review_classify.classify_stored_verdict(item))):
+                    return True
+        return False
+    except Exception:
+        return False
+
+
 def security_required(record, number, head, github_get=None):
     """Return True if (number, head) requires security review, False if not, or None if unknown."""
     if type(record) is not dict or type(number) is not int or type(head) is not str:
@@ -460,31 +504,46 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
     comment that review-result bound to a DISPATCHED Claude claim.
 
     #2680: every claim kind, version and stored word comes from review_classify.
-    A candidate is a formal claim, or a ruling claim in the formal version space
-    (1 to 90), with a version review_classify returns; a claim it answers
-    unknown for is skipped by itself and never changes the choice among the
-    others.
+    A candidate is a formal claim with a version review_classify returns; a
+    claim it answers unknown for is skipped by itself and never changes the
+    choice among the others.
+
+    #3812: a dispute ruling claim is never a candidate, whatever its version
+    space. A ruling answers one finding of a formal FAIL and holds no blocking
+    findings of its own, so reading it as the newest candidate hid the FAIL it
+    ruled on (Task 71488b36, PR 3722). A head with only a ruling claim reads
+    as a head with no claim; an explicit version selects that version among
+    the formal (or, below, security) claims only.
 
     #3783: when no such candidate binds the head, a bound security claim at
     the head is the candidate instead. A head that needs security review gets
     no formal review until security passes, so a security FAIL is the only FAIL
     a Debug or an RCA can explain there; formal candidates always win.
     """
+    return _diagnosis_choice(task, head, executor, before=before, pr=pr,
+                             version=version, excerpt=excerpt)[1]
+
+
+def _diagnosis_choice(task, head, executor, *, before, pr, version, excerpt):
+    """(chosen claim, its bound FAIL text) for diagnosis_review_body, or (None, None).
+
+    The claim is returned with the text so diagnosis_findings can read the
+    dispute rulings on that one verdict (#3812). Every kind and version is
+    read through review_classify, as in diagnosis_review_body.
+    """
     claims = task.get('review_dispatch_claim', [])
     if type(claims) is dict:
         claims = [claims]
     if type(claims) is not list:
-        return None
+        return None, None
     matching, security = [], []
     for claim in claims:
         if type(claim) is not dict:
             continue
         kind = review_classify.classify_item_kind(claim)
         claim_version = review_classify.classify_item_version(claim)
-        candidate = (kind == review_classify.KIND_FORMAL or
-                     (kind == review_classify.KIND_RULING and
-                      review_classify.classify_version_space(claim) ==
-                      review_classify.KIND_FORMAL))
+        # #3812: a ruling claim (any version space) is skipped here.
+        candidate = kind == review_classify.KIND_FORMAL
         if ((not candidate and kind != review_classify.KIND_SECURITY) or
                 claim_version == review_classify.UNKNOWN or
                 claim.get('head_sha') != head or claim.get('executor_task') != executor or
@@ -493,13 +552,13 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
             continue
         at = claim.get('updated_at')
         if type(at) is not str:
-            return None
+            return None, None
         if before is None or at <= before:
             (matching if candidate else security).append(claim)
     if not matching:
         matching = security
     if not matching:
-        return None
+        return None, None
     latest = max(matching, key=lambda item: (
         item['updated_at'], review_classify.classify_item_version(item)))
     if 'comment_result' in latest:
@@ -508,7 +567,7 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
         held = latest['comment_result']
         bound_at = held.get('recorded_at') if type(held) is dict else None
         if before is not None and (type(bound_at) is not str or bound_at > before):
-            return None
+            return None, None
         text = _comment_result_text(task, latest)
     else:
         # A Codex Reviewer stores its JSON verdict word: FIX is posted as "Verdict: FAIL"
@@ -518,25 +577,61 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
             latest, 'review_result', review_classify.PLACE_STORED_FORMAL_RESULT)
         if (latest.get('state') != 'COMPLETED' or
                 word not in (review_classify.WORD_FAIL, review_classify.WORD_FIX)):
-            return None
+            return None, None
         result = latest['review_result']
         if result.get('head') != head or result.get('task_id') != task.get('task_id'):
-            return None
+            return None, None
         text = result.get('review_text')
     if excerpt is not None:
         from .review_repair import MAX_EXCERPT_CHARS
         if type(text) is not str or text[:MAX_EXCERPT_CHARS] != excerpt:
-            return None
-    return text if type(text) is str else None
+            return None, None
+    return (latest, text) if type(text) is str else (None, None)
+
+
+def _every_blocking_finding_withdrawn(task, claim, head, text):
+    """#3812: True when dispute rulings WITHDREW every blocking finding of this verdict.
+
+    The same rule as the repair gate's REPAIR_NO_BLOCKING_FINDING (#1502 WP-D
+    D13): the RULED WITHDRAWN entries on this PR head and this claim's review
+    version, read by review_repair.withdrawn_findings, cover every finding that
+    is not deferrable. A verdict with no withdrawn finding, or whose finding
+    IDs are unclear, keeps all its findings (fail closed to the FAIL).
+    """
+    from . import review_repair
+    from .task_store import REVIEW_DISPUTE_DEFERRABLE
+    withdrawn = review_repair.withdrawn_findings(
+        task, claim.get('pr'), head, review_classify.classify_item_version(claim))
+    if not withdrawn:
+        return False
+    findings = review_repair.verdict_findings(text)
+    if not findings:
+        return False
+    blocking = {finding_id for finding_id, severity in findings.items()
+                if severity not in REVIEW_DISPUTE_DEFERRABLE}
+    return blocking <= withdrawn
 
 
 def diagnosis_findings(task, head, executor, *, before=None, pr=None, version=None,
                        excerpt=None):
-    """Return the exact blocking finding descriptions in a bound formal FAIL."""
-    text = diagnosis_review_body(task, head, executor, before=before, pr=pr,
-                                 version=version, excerpt=excerpt)
+    """Return the exact blocking finding descriptions in a bound formal FAIL.
+
+    #3812: a FAIL whose every blocking finding a dispute ruling withdrew is no
+    FAIL to explain, as the repair gate refuses it REPAIR_NO_BLOCKING_FINDING:
+    None. A FAIL with a standing blocking finding keeps all its findings.
+
+    The withdrawal rule applies to a current read only (``before`` is None).
+    A historical read (``before`` set) gives the findings that stood at that
+    time, as before #3812: review_repair, start_failure.inherited_rca and
+    task_submission_cli compare an RCA's recorded findings through it, and a
+    later withdrawal must not change what that RCA explained.
+    """
+    claim, text = _diagnosis_choice(task, head, executor, before=before, pr=pr,
+                                    version=version, excerpt=excerpt)
     blocking = blocking_findings(text)
     if not blocking:
+        return None
+    if before is None and _every_blocking_finding_withdrawn(task, claim, head, text):
         return None
     descriptions = []
     for line in text.splitlines():
