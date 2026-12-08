@@ -1914,6 +1914,12 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             # even one stopped at a PREPARED dispatch boundary, must not be
             # delegated again; the next action is the same command task drive
             # names for the claim.
+            if auto and not test_failure:
+                # v91 F1 / #3697 part B F1: the auto replay is admitted under
+                # the chain lock before this action is returned, so a second
+                # review repair claim in the chain still refuses
+                # REVIEW_REPAIR_PM_REQUIRED instead of returning guidance.
+                existing = _auto_replay_claim(store, task, task_id, existing)
             return {'claim': existing, 'repair_task_id': existing.get('repair_task_id'),
                     'replayed': False,
                     'next_action': _replayed_next_action(
