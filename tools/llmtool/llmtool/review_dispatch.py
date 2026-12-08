@@ -3402,7 +3402,7 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             claim_updated = True
         except Exception:
             pass
-        if (reviewer_key == 'claude-reviewer' and
+        if (reviewer_key in ('claude-reviewer', 'codex-reviewer') and
                 unknown.get('unknown_reason') == 'QUOTA_OR_USAGE_LIMIT'):
             try:
                 worker_availability.observe_reviewer(
