@@ -180,8 +180,9 @@ def _test_repair_no_change(store, claim):
     Fails closed (returns False, so the claim still counts toward test_fails)
     whenever the store or repair Task is missing/unreadable, developer.state or
     the derived repair state is not 'BLOCKED', any diff or changed file is
-    recorded, execution is missing or not BLOCKED with CONFIRMED cleanup, or any
-    committed result head is present.
+    recorded, execution is missing or lacks CONFIRMED cleanup (or has a status
+    other than BLOCKED, except AGY_BLOCKED on profile 'agy' which also accepts
+    DONE), or any committed result head is present.
     """
     if store is None or type(claim) is not dict:
         return False
@@ -216,8 +217,12 @@ def _test_repair_no_change(store, claim):
         if p_head is not None and p_head != source_sha:
             return False
     execution = developer.get('execution')
+    allowed_execution_statuses = ('BLOCKED', 'DONE') if (
+        developer.get('provider_profile') == 'agy' and
+        developer.get('error_code') == 'AGY_BLOCKED'
+    ) else ('BLOCKED',)
     if (type(execution) is not dict or
-            execution.get('status') != 'BLOCKED' or
+            execution.get('status') not in allowed_execution_statuses or
             execution.get('cleanup_status') != 'CONFIRMED'):
         return False
     heads = recorded_result_heads(record)

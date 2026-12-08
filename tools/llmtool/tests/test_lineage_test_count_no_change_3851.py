@@ -41,7 +41,11 @@ def review_claim(family, head, *, pr=17, attempt=1, repair=None, state='FAILED')
 def blocked_no_change_task(task_id, *, profile='agy', error_code='AGY_BLOCKED',
                            cleanup_status='CONFIRMED', artifact=None,
                            artifact_sha256=None, changed_files=None,
-                           result_head=None, progress=None):
+                           result_head=None, progress=None,
+                           execution_status=None):
+    if execution_status is None:
+        execution_status = 'DONE' if (profile == 'agy' and
+                                      error_code == 'AGY_BLOCKED') else 'BLOCKED'
     developer = {
         'provider_profile': profile,
         'backend_session_semantics': 'CLI_REPORTED_SESSION_ID',
@@ -51,7 +55,7 @@ def blocked_no_change_task(task_id, *, profile='agy', error_code='AGY_BLOCKED',
         'artifact': artifact,
         'artifact_sha256': artifact_sha256,
         'execution': {
-            'status': 'BLOCKED',
+            'status': execution_status,
             'native_session_id': None,
             'process_exit_code': 1,
             'stdout_sha256': None,
@@ -200,7 +204,8 @@ class TestLineageTestCountNoChange(unittest.TestCase):
         store = DictStore(
             t1, t2, t3,
             effective_repair_task(r1),
-            blocked_no_change_task(r2, profile='agy', error_code='AGY_BLOCKED'),
+            blocked_no_change_task(r2, profile='agy', error_code='AGY_BLOCKED',
+                                   execution_status='DONE'),
             effective_repair_task(r3),
             blocked_no_change_task(r4, profile='claude', error_code='CLAUDE_NO_CHANGES'),
             effective_repair_task(r5),
@@ -238,6 +243,7 @@ class TestLineageTestCountNoChange(unittest.TestCase):
         none_cleanup_id = tid(214)
         missing_execution_id = tid(215)
         done_execution_id = tid(216)
+        failed_agy_execution_id = tid(217)
 
         wrong_id_record = blocked_no_change_task(tid(299))
         undelegated_record = {'task_id': undelegated_id, 'developer': None, 'completion': None}
@@ -266,8 +272,12 @@ class TestLineageTestCountNoChange(unittest.TestCase):
         outcome_unknown_record['developer']['state'] = 'DEVELOPER_OUTCOME_UNKNOWN'
         missing_execution_record = blocked_no_change_task(missing_execution_id)
         missing_execution_record['developer']['execution'] = None
-        done_execution_record = blocked_no_change_task(done_execution_id)
-        done_execution_record['developer']['execution']['status'] = 'DONE'
+        done_execution_record = blocked_no_change_task(
+            done_execution_id, profile='agy', error_code='AGY_QUOTA_EXHAUSTED',
+            execution_status='DONE')
+        failed_agy_execution_record = blocked_no_change_task(
+            failed_agy_execution_id, profile='agy', error_code='AGY_BLOCKED',
+            execution_status='FAILED')
 
         cases = [
             ('missing repair_task_id in claim', {'executor_task': EXECUTOR, 'pr': 17,
@@ -298,6 +308,9 @@ class TestLineageTestCountNoChange(unittest.TestCase):
             ('BLOCKED with DONE execution status',
              ec2_claim('pr-17-ec2', HEAD, repair=done_execution_id),
              (done_execution_record,)),
+            ('AGY_BLOCKED with FAILED execution status',
+             ec2_claim('pr-17-ec2', HEAD, repair=failed_agy_execution_id),
+             (failed_agy_execution_record,)),
             ('UNAVAILABLE repair outcome', ec2_claim('pr-17-ec2', HEAD, repair=unavailable_id),
              (unavailable_record,)),
             ('OUTPUT_REJECTED repair outcome', ec2_claim('pr-17-ec2', HEAD, repair=output_rejected_id),
