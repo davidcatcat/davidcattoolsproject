@@ -5520,6 +5520,9 @@ _SECURITY_FIX_WORDS = (review_classify.WORD_FIX, review_classify.WORD_FAIL)
 # a security FIX itself (security v91 F1: a later advance never reaches it,
 # because decide() never picks a step from a security claim).
 SECURITY_FIX_RECORDED_NEXT = 'REPAIR_REVIEW'
+# #3842 (security v92 F1): the steps decide() picks once the formal PASS is
+# recorded; a security FIX completed after that PASS is recorded from them too.
+_SECURITY_FIX_LATE_STEPS = frozenset(('RUN_TASK_COMPLETE', 'READY_FOR_INTEGRATION'))
 
 
 def _unrecorded_security_fix_claim(record, number, head, events, store, executor_task):
@@ -10270,6 +10273,25 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             result = _security_merge_refusal(
                 security_code, number=number, head=d6['result_head'],
                 task_id=task_id)['result']
+    if (step in _SECURITY_FIX_LATE_STEPS and security_record_claim is None and
+            number is not None and integration_pr is None and type(pr) is dict and
+            pr.get('state') == 'open' and pr.get('merged') is not True):
+        # #3842 (security v92 F1): a security FIX completed after the formal PASS
+        # was recorded. decide() then picks the completion or integration step,
+        # never DISPATCH_REVIEW, so the check above is not reached. The same
+        # record-only helper decides first (no read when it returns None, so
+        # every other claim plans as before), and the same merge-gate check
+        # must agree the head is NOT_PASS. A merged or integration PR is left alone.
+        late_claim = _unrecorded_security_fix_claim(
+            record, number, d6['result_head'], related['events'], store,
+            executor_task)
+        if (late_claim is not None and
+                _merge_security_claim(record, number, d6['result_head'],
+                                      related['events'], github_get=get) ==
+                'MERGE_SECURITY_REVIEW_NOT_PASS'):
+            security_record_claim = late_claim
+            step = 'RECORD_REVIEW_RESULT'
+            codes, result = [], None
     if (plan and step == 'RECORD_REVIEW_RESULT' and number is not None and
             security_record_claim is None):
         # #3270: the stored result of a COMPLETED claim is read from the Task
