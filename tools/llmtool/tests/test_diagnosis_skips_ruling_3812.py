@@ -8,7 +8,10 @@ formal verdict claims, with the bound security claim fallback (#3783) when no
 formal claim binds the head. An explicit version still selects that version.
 
 The shape of Task 71488b36 (PR 3722): a formal v2 FAIL with two findings, then
-a v3 ruling claim at the same head that withdrew one of them.
+a v3 ruling claim at the same head that withdrew one of them. When the rulings
+withdraw every blocking finding of the FAIL, ``diagnosis_findings`` gives None
+and the AI Debug FAIL requirement is not met, as the repair gate refuses such a
+FAIL REPAIR_NO_BLOCKING_FINDING.
 
 The fixtures are synthetic claim shapes held in memory; nothing is written.
 No string here is credential-shaped: the IDs are readable labels and the hex
@@ -73,9 +76,20 @@ def _ruling(version=3, at=T_RULING, verdict='RULING', text=RULING_TEXT):
     return claim
 
 
-def _task(*claims):
-    return {'task_id': TASK, 'run_id': RUN, 'task_binding': {'contract_digest': 'e' * 64},
+def _dispute(finding_id, outcome='WITHDRAWN', review_version=2, head=HEAD):
+    """A RULED dispute entry on one finding of the formal v2 FAIL."""
+    return {'pr': PR, 'head_sha': head, 'finding_id': finding_id, 'state': 'RULED',
+            'review_version': review_version,
+            'ruling': {'outcome': outcome, 'head_sha': head,
+                       'review_version': review_version, 'path': 'arbitrate'}}
+
+
+def _task(*claims, disputes=None):
+    task = {'task_id': TASK, 'run_id': RUN, 'task_binding': {'contract_digest': 'e' * 64},
             'review_dispatch_claim': list(claims)}
+    if disputes is not None:
+        task['review_disputes'] = list(disputes)
+    return task
 
 
 def _read(task, **kwargs):
@@ -189,6 +203,56 @@ class AiDebugFailRequirementTests(_Base):
             _task(self.ruling(3)), HEAD, EXECUTOR, PR))
         self.assertFalse(high_debug._review_fail_at_head(
             _task(_formal(), self.ruling(3)), OTHER_HEAD, EXECUTOR, PR))
+
+    def test_one_finding_withdrawn_still_satisfies_the_requirement(self):
+        # The 71488b36 record: F2 withdrawn by the ruling, F1 still standing.
+        # The readers keep the whole formal FAIL and all its findings.
+        for version in RULING_VERSIONS:
+            with self.subTest(version=version):
+                task = _task(_formal(), self.ruling(version), disputes=[_dispute('F2')])
+                self.assertTrue(high_debug._review_fail_at_head(task, HEAD, EXECUTOR, PR))
+                self.assertEqual(_read(task), (FORMAL_TEXT, FORMAL_FINDINGS))
+
+
+class EveryFindingWithdrawnTests(_Base):
+    """A ruling withdrew every blocking finding: no FAIL is left to explain.
+
+    Consistent with the repair gate's REPAIR_NO_BLOCKING_FINDING (#1502 WP-D
+    D13): the formal text is still read, but no blocking finding stands.
+    """
+
+    ALL_WITHDRAWN = (_dispute('F1'), _dispute('F2'))
+
+    def test_the_ai_debug_requirement_is_not_met(self):
+        for version in RULING_VERSIONS:
+            with self.subTest(version=version):
+                task = _task(_formal(), self.ruling(version), disputes=self.ALL_WITHDRAWN)
+                self.assertFalse(high_debug._review_fail_at_head(task, HEAD, EXECUTOR, PR))
+                self.assertEqual(_read(task), (FORMAL_TEXT, None))
+                self.assertEqual(_read(task, version=2), (FORMAL_TEXT, None))
+
+    def test_an_upheld_finding_still_stands(self):
+        task = _task(_formal(), self.ruling(3),
+                     disputes=[_dispute('F1'), _dispute('F2', outcome='UPHELD')])
+        self.assertTrue(high_debug._review_fail_at_head(task, HEAD, EXECUTOR, PR))
+        self.assertEqual(_read(task), (FORMAL_TEXT, FORMAL_FINDINGS))
+
+    def test_withdrawals_on_another_version_or_head_do_not_count(self):
+        for disputes in ([_dispute('F1', review_version=1), _dispute('F2', review_version=1)],
+                         [_dispute('F1', head=OTHER_HEAD), _dispute('F2', head=OTHER_HEAD)]):
+            with self.subTest(disputes=disputes):
+                task = _task(_formal(), self.ruling(3), disputes=disputes)
+                self.assertTrue(high_debug._review_fail_at_head(task, HEAD, EXECUTOR, PR))
+                self.assertEqual(_read(task), (FORMAL_TEXT, FORMAL_FINDINGS))
+
+    def test_a_newer_formal_fail_is_read_with_its_own_findings(self):
+        # The withdrawals bind review version 2 only; the newer v4 FAIL stands.
+        task = _task(_formal(), self.ruling(3),
+                     _formal(version=4, at=T_NEWER, text=NEWER_TEXT),
+                     disputes=self.ALL_WITHDRAWN)
+        self.assertTrue(high_debug._review_fail_at_head(task, HEAD, EXECUTOR, PR))
+        self.assertEqual(_read(task), (NEWER_TEXT, NEWER_FINDINGS))
+        self.assertEqual(_read(task, version=2), (FORMAL_TEXT, None))
 
 
 if __name__ == '__main__':

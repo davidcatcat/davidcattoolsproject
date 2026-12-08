@@ -476,11 +476,22 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
     no formal review until security passes, so a security FAIL is the only FAIL
     a Debug or an RCA can explain there; formal candidates always win.
     """
+    return _diagnosis_choice(task, head, executor, before=before, pr=pr,
+                             version=version, excerpt=excerpt)[1]
+
+
+def _diagnosis_choice(task, head, executor, *, before, pr, version, excerpt):
+    """(chosen claim, its bound FAIL text) for diagnosis_review_body, or (None, None).
+
+    The claim is returned with the text so diagnosis_findings can read the
+    dispute rulings on that one verdict (#3812). Every kind and version is
+    read through review_classify, as in diagnosis_review_body.
+    """
     claims = task.get('review_dispatch_claim', [])
     if type(claims) is dict:
         claims = [claims]
     if type(claims) is not list:
-        return None
+        return None, None
     matching, security = [], []
     for claim in claims:
         if type(claim) is not dict:
@@ -497,13 +508,13 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
             continue
         at = claim.get('updated_at')
         if type(at) is not str:
-            return None
+            return None, None
         if before is None or at <= before:
             (matching if candidate else security).append(claim)
     if not matching:
         matching = security
     if not matching:
-        return None
+        return None, None
     latest = max(matching, key=lambda item: (
         item['updated_at'], review_classify.classify_item_version(item)))
     if 'comment_result' in latest:
@@ -512,7 +523,7 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
         held = latest['comment_result']
         bound_at = held.get('recorded_at') if type(held) is dict else None
         if before is not None and (type(bound_at) is not str or bound_at > before):
-            return None
+            return None, None
         text = _comment_result_text(task, latest)
     else:
         # A Codex Reviewer stores its JSON verdict word: FIX is posted as "Verdict: FAIL"
@@ -522,25 +533,55 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
             latest, 'review_result', review_classify.PLACE_STORED_FORMAL_RESULT)
         if (latest.get('state') != 'COMPLETED' or
                 word not in (review_classify.WORD_FAIL, review_classify.WORD_FIX)):
-            return None
+            return None, None
         result = latest['review_result']
         if result.get('head') != head or result.get('task_id') != task.get('task_id'):
-            return None
+            return None, None
         text = result.get('review_text')
     if excerpt is not None:
         from .review_repair import MAX_EXCERPT_CHARS
         if type(text) is not str or text[:MAX_EXCERPT_CHARS] != excerpt:
-            return None
-    return text if type(text) is str else None
+            return None, None
+    return (latest, text) if type(text) is str else (None, None)
+
+
+def _every_blocking_finding_withdrawn(task, claim, head, text):
+    """#3812: True when dispute rulings WITHDREW every blocking finding of this verdict.
+
+    The same rule as the repair gate's REPAIR_NO_BLOCKING_FINDING (#1502 WP-D
+    D13): the RULED WITHDRAWN entries on this PR head and this claim's review
+    version, read by review_repair.withdrawn_findings, cover every finding that
+    is not deferrable. A verdict with no withdrawn finding, or whose finding
+    IDs are unclear, keeps all its findings (fail closed to the FAIL).
+    """
+    from . import review_repair
+    from .task_store import REVIEW_DISPUTE_DEFERRABLE
+    withdrawn = review_repair.withdrawn_findings(
+        task, claim.get('pr'), head, review_classify.classify_item_version(claim))
+    if not withdrawn:
+        return False
+    findings = review_repair.verdict_findings(text)
+    if not findings:
+        return False
+    blocking = {finding_id for finding_id, severity in findings.items()
+                if severity not in REVIEW_DISPUTE_DEFERRABLE}
+    return blocking <= withdrawn
 
 
 def diagnosis_findings(task, head, executor, *, before=None, pr=None, version=None,
                        excerpt=None):
-    """Return the exact blocking finding descriptions in a bound formal FAIL."""
-    text = diagnosis_review_body(task, head, executor, before=before, pr=pr,
-                                 version=version, excerpt=excerpt)
+    """Return the exact blocking finding descriptions in a bound formal FAIL.
+
+    #3812: a FAIL whose every blocking finding a dispute ruling withdrew is no
+    FAIL to explain, as the repair gate refuses it REPAIR_NO_BLOCKING_FINDING:
+    None. A FAIL with a standing blocking finding keeps all its findings.
+    """
+    claim, text = _diagnosis_choice(task, head, executor, before=before, pr=pr,
+                                    version=version, excerpt=excerpt)
     blocking = blocking_findings(text)
     if not blocking:
+        return None
+    if _every_blocking_finding_withdrawn(task, claim, head, text):
         return None
     descriptions = []
     for line in text.splitlines():
