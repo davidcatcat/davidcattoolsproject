@@ -57,6 +57,8 @@ def decide_signin_probe(
     SigninProbeDecision. It never raises. Omitted arguments are treated
     as missing. A missing or wrongly typed fact, or a missing or
     wrongly typed account label, refuses with
+    CLAUDE_ACCOUNT_PROBE_UNKNOWN. The exit status must be exactly an int;
+    a bool or any other int subclass refuses with
     CLAUDE_ACCOUNT_PROBE_UNKNOWN.
     """
     try:
@@ -64,9 +66,9 @@ def decide_signin_probe(
         account = account_label if label_ok else None
         started_is_bool = isinstance(started, bool)
         timed_out_is_bool = isinstance(timed_out, bool)
-        exit_is_int = isinstance(exit_status, int) and not isinstance(
-            exit_status, bool
-        )
+        # Exactly int: bool and every other int subclass are refused, so a
+        # subclass cannot override comparison to fake a zero exit status.
+        exit_is_int = type(exit_status) is int
         auth_is_bool = isinstance(auth_error, bool)
 
         if not (

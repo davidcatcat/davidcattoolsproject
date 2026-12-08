@@ -149,6 +149,42 @@ class DecideSigninProbeTests(unittest.TestCase):
                 self.assertEqual(d.code, _CODE_PROBE_UNKNOWN)
                 self.assertEqual(d.account, _ACCOUNT)
 
+    def test_exit_status_int_subclass_is_never_allowed(self):
+        class PlainIntSubclass(int):
+            pass
+
+        class AlwaysZeroInt(int):
+            def __eq__(self, other):
+                return True
+
+            def __ne__(self, other):
+                return False
+
+            __hash__ = int.__hash__
+
+        cases = (
+            PlainIntSubclass(0),
+            AlwaysZeroInt(0),
+            AlwaysZeroInt(1),
+            False,
+            True,
+        )
+        for index, exit_status in enumerate(cases):
+            with self.subTest(exit_slot=index):
+                d = _f(_ACCOUNT, True, False, exit_status, False)
+                self.assertEqual(d.status, _REFUSED)
+                self.assertEqual(d.code, _CODE_PROBE_UNKNOWN)
+                self.assertEqual(d.account, _ACCOUNT)
+
+    def test_exit_status_not_exactly_int_is_never_allowed(self):
+        for index, exit_status in enumerate(
+            (0.0, "0", b"0", None, [0], (0,), {0: 0}, object(), 0j)
+        ):
+            with self.subTest(exit_slot=index):
+                d = _f(_ACCOUNT, True, False, exit_status, False)
+                self.assertNotEqual(d.status, _ALLOWED)
+                self.assertEqual(d.code, _CODE_PROBE_UNKNOWN)
+
     def test_refused_probe_unknown_for_missing_or_wrongly_typed_account_label(self):
         for index, label in enumerate((None, 1, 3.5, "", ["a"], {"a": 1})):
             with self.subTest(label_slot=index):
