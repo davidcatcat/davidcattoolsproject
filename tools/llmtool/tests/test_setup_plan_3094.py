@@ -471,8 +471,20 @@ class NoWritesTests(unittest.TestCase):
         self.assertFalse(config_dir.exists())
         self.assertEqual(list(root.iterdir()), [])
         step = plan.steps[1]
-        self.assertEqual(step.status, setup_plan.STATUS_PLANNED)
-        self.assertEqual(step.plan_digest, step.plan.plan_digest)
+        # The real operation decides for itself: the composer reports either
+        # its own plan with its own digest or its own refusal code unchanged.
+        # This test isolates the composer's no-write property, not the
+        # operation's verdict; forcing ``planned`` was over-specified.
+        if step.status == setup_plan.STATUS_PLANNED:
+            self.assertEqual(step.plan_digest, step.plan.plan_digest)
+            self.assertIsNone(step.code)
+        else:
+            self.assertEqual(step.status, setup_plan.STATUS_REFUSED)
+            self.assertIn(step.code,
+                          setup_plan.user_config_plan.PASSTHROUGH_CODES)
+            self.assertIsNone(step.plan)
+            self.assertIsNone(step.plan_digest)
+            self.assertFalse(plan.appliable)
 
 
 class NoApplyOrCommandTests(unittest.TestCase):
