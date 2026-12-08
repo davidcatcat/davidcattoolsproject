@@ -199,6 +199,28 @@ class MalformedSettingTest(_TempDirCase):
                 result = rrs.read_route_setting(self.write_raw(raw))
                 self.assertRefused(result, rrs.ROUTE_SETTING_JSON_INVALID)
 
+    def test_nesting_past_the_depth_bound_is_json_invalid(self):
+        depth = rrs.MAX_JSON_DEPTH + 1
+        for raw in (
+                b'[' * depth + b']' * depth,
+                b'{"route": ' + b'[' * depth + b']' * depth + b'}',
+                # Unbalanced deep nesting is refused by the bound, not parsed.
+                b'{' * depth,
+        ):
+            with self.subTest(raw=raw[:40]):
+                result = rrs.read_route_setting(self.write_raw(raw))
+                self.assertRefused(result, rrs.ROUTE_SETTING_JSON_INVALID)
+
+    def test_nesting_at_the_depth_bound_reaches_the_shape_check(self):
+        depth = rrs.MAX_JSON_DEPTH
+        result = rrs.read_route_setting(self.write_raw(b'[' * depth + b']' * depth))
+        self.assertRefused(result, rrs.ROUTE_SETTING_SHAPE_INVALID)
+
+    def test_brackets_inside_strings_do_not_count_toward_depth(self):
+        text = '[' * (rrs.MAX_JSON_DEPTH * 2) + '\\"'
+        result = rrs.read_route_setting(self.write_json({'route': 'mac', 'note': text}))
+        self.assertRefused(result, rrs.ROUTE_SETTING_SHAPE_INVALID)
+
     def test_oversized_file_is_refused(self):
         filler = 'x' * (rrs.MAX_SETTING_BYTES + 1)
         result = rrs.read_route_setting(self.write_json({'route': 'mac', 'pad': filler}))

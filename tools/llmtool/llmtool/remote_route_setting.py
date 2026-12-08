@@ -61,6 +61,8 @@ REFUSAL_CODES = frozenset((
 ))
 
 MAX_SETTING_BYTES = 64 * 1024
+# A valid setting nests three levels (setting, host_entry, config_dirs).
+MAX_JSON_DEPTH = 16
 
 _MAC_KEYS = frozenset(('route',))
 _REMOTE_KEYS = frozenset(('route', 'host_entry'))
@@ -154,9 +156,41 @@ def _reject_constant(_name: str) -> Any:
     raise ValueError('non-finite number')
 
 
+def _check_depth(text: str) -> None:
+    """Refuse JSON nested deeper than ``MAX_JSON_DEPTH`` before parsing.
+
+    The parser's own recursion guard depends on the Python version (newer
+    versions measure the C stack, so deep nesting within the size bound can
+    parse), so the bound is enforced here and is the same everywhere.
+    """
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in '[{':
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                raise _Refused(ROUTE_SETTING_JSON_INVALID)
+        elif char in ']}':
+            depth -= 1
+
+
 def _parse(raw: bytes) -> Any:
     try:
         text = raw.decode('utf-8', errors='strict')
+    except UnicodeError:
+        raise _Refused(ROUTE_SETTING_JSON_INVALID) from None
+    _check_depth(text)
+    try:
         return json.loads(text, object_pairs_hook=_unique_object,
                           parse_constant=_reject_constant)
     except (UnicodeError, ValueError, RecursionError):
