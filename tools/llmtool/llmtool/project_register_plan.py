@@ -67,6 +67,7 @@ from .legacy_operation_separation import (
     RegisteredProjectData,
     check_legacy_operation_separation,
 )
+from .project_checks import PROJECT_CHECKS_REFUSAL_CODES
 from .project_files_read import READER_REFUSAL_CODES
 from .project_github_permissions import GITHUB_PERMISSIONS_UNVERIFIABLE, PASS
 from .project_identity import check_identity_uniqueness
@@ -140,7 +141,12 @@ REGISTER_PLAN_REFUSAL_CODES = frozenset({
     "PROJECT_ROOT_STALE",
     "PROJECT_IDENTITY_STALE",
     "PROJECT_GITHUB_IDENTITY_MISMATCH",
-}) | TRUST_REFUSAL_CODES | READER_REFUSAL_CODES | PERMISSION_REFUSAL_CODES
+}) | (
+    TRUST_REFUSAL_CODES
+    | READER_REFUSAL_CODES
+    | PERMISSION_REFUSAL_CODES
+    | PROJECT_CHECKS_REFUSAL_CODES
+)
 
 
 class RegisterPlanError(TrustError):

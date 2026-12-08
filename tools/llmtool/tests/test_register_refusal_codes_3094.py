@@ -9,11 +9,18 @@ import tempfile
 import types
 import unittest
 
-from llmtool import project_files_read, project_register_plan, trust
+from llmtool import (
+    project_checks,
+    project_files_read,
+    project_register_plan,
+    project_trust_schema,
+    trust,
+)
 from llmtool.github_permission_summary import (
     PERMISSION_REFUSAL_CODES,
     REQUIRED_PROBES,
 )
+from llmtool.project_checks import PROJECT_CHECKS_REFUSAL_CODES
 from llmtool.project_files_read import READER_REFUSAL_CODES
 from llmtool.project_github_permissions import (
     AI_PERMISSION_EXCESSIVE,
@@ -64,21 +71,24 @@ class DeclaredSetTests(unittest.TestCase):
         for name, value in (
             ("TRUST_REFUSAL_CODES", TRUST_REFUSAL_CODES),
             ("READER_REFUSAL_CODES", READER_REFUSAL_CODES),
+            ("PROJECT_CHECKS_REFUSAL_CODES", PROJECT_CHECKS_REFUSAL_CODES),
             ("REGISTER_PLAN_REFUSAL_CODES", REGISTER_PLAN_REFUSAL_CODES),
         ):
             self.assertIsInstance(value, frozenset, name)
             self.assertTrue(value, name)
             self.assertTrue(all(type(item) is str and item for item in value), name)
 
+        self.assertIn("PROJECT_CHECKS_REFUSAL_CODES", project_checks.__all__)
         self.assertIn("READER_REFUSAL_CODES", project_files_read.__all__)
         self.assertIn("REGISTER_PLAN_REFUSAL_CODES", project_register_plan.__all__)
         self.assertLessEqual(TRUST_REFUSAL_CODES, REGISTER_PLAN_REFUSAL_CODES)
         self.assertLessEqual(READER_REFUSAL_CODES, REGISTER_PLAN_REFUSAL_CODES)
         self.assertLessEqual(PERMISSION_REFUSAL_CODES, REGISTER_PLAN_REFUSAL_CODES)
+        self.assertLessEqual(PROJECT_CHECKS_REFUSAL_CODES, REGISTER_PLAN_REFUSAL_CODES)
 
 
 class StaticRefusalCodeTests(unittest.TestCase):
-    """Verify no raise or _fail in the three modules uses an undeclared code."""
+    """Verify no raise or _fail in the registration modules uses an undeclared code."""
 
     def _resolve_code(self, node, module_ns):
         if isinstance(node, ast.Constant) and type(node.value) is str:
@@ -117,12 +127,19 @@ class StaticRefusalCodeTests(unittest.TestCase):
                     )
                     if call_name in ("_config_invalid", "_unverified_uniqueness"):
                         continue
-                    if call_name in ("TrustError", "RegisterPlanError"):
+                    if call_name in ("TrustError", "RegisterPlanError", "ProjectChecksError"):
                         arg = exc.args[0]
                         if (call_name == "RegisterPlanError" and
                                 func_node.name == "_check_permissions" and
                                 isinstance(arg, ast.Name) and
                                 arg.id == "verdict"):
+                            continue
+                        if (call_name == "ProjectChecksError" and
+                                func_node.name == "validate_project_checks" and
+                                isinstance(arg, ast.Attribute) and
+                                isinstance(arg.value, ast.Name) and
+                                arg.value.id == "exc" and
+                                arg.attr == "code"):
                             continue
                         if isinstance(arg, ast.Name) and arg.id in params and func_node.name in allow_param_in:
                             continue
@@ -144,6 +161,12 @@ class StaticRefusalCodeTests(unittest.TestCase):
                     )
                     if name == "_fail" and child.args:
                         arg = child.args[0]
+                        if (func_node.name == "_validate_checks" and
+                                isinstance(arg, ast.Attribute) and
+                                isinstance(arg.value, ast.Name) and
+                                arg.value.id == "error" and
+                                arg.attr == "code"):
+                            continue
                         if isinstance(arg, ast.Name) and arg.id in params and func_node.name in allow_param_in:
                             continue
                         code = self._resolve_code(arg, module_ns)
@@ -191,6 +214,20 @@ class StaticRefusalCodeTests(unittest.TestCase):
             "project_register_plan.py",
             vars(project_register_plan),
             REGISTER_PLAN_REFUSAL_CODES,
+        )
+
+    def test_project_trust_schema_raises_only_declared_codes(self):
+        self._check_module(
+            "project_trust_schema.py",
+            vars(project_trust_schema),
+            TRUST_REFUSAL_CODES | PROJECT_CHECKS_REFUSAL_CODES,
+        )
+
+    def test_project_checks_raises_only_declared_codes(self):
+        self._check_module(
+            "project_checks.py",
+            vars(project_checks),
+            PROJECT_CHECKS_REFUSAL_CODES,
         )
 
 
@@ -402,6 +439,22 @@ class RegisterPlanRefusalPathsTests(unittest.TestCase):
         ))
         self.assert_plan_refusal_in_declared_set(
             "demo", self.config_path, "TRUST_PATHS_OVERLAP"
+        )
+        self.write_config(self.config(checks="not-a-list"))
+        self.assert_plan_refusal_in_declared_set(
+            "demo", self.config_path, "PROJECT_CHECKS_INVALID"
+        )
+        self.write_config(self.config(
+            checks=[{"name": "", "mode": "local", "command": ["echo"]}],
+        ))
+        self.assert_plan_refusal_in_declared_set(
+            "demo", self.config_path, "PROJECT_CHECK_NAME_MISSING"
+        )
+        self.write_config(self.config(
+            checks=[{"name": "unit", "mode": "bogus", "command": ["echo"]}],
+        ))
+        self.assert_plan_refusal_in_declared_set(
+            "demo", self.config_path, "EXECUTION_MODE_INVALID"
         )
 
         # 4. Observer / preflight / permission checks.
