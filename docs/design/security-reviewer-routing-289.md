@@ -17,9 +17,9 @@ implicit default" (2026-11-28, #289 comment 7238827457); `claude-reviewer` and
 
 **Verified against: main commit `3c090b49f1a154fdfa538450571f5a0c61c49399`.**
 Every code location in this note (file and line) is at that commit. The D6
-worktree this note was repaired in is at `02c3c3ea` (Task `source_sha`), whose
-four commits above `3c090b49` (`4436a08f`, `ca09f06e`, `e413f7e0`, `02c3c3ea`)
-change only this note,
+worktree this note was repaired in is at `86c00491` (Task `source_sha`), whose
+five commits above `3c090b49` (`4436a08f`, `ca09f06e`, `e413f7e0`, `02c3c3ea`,
+`86c00491`) change only this note (per the Task statement and commit subjects),
 so the code read is the code of `3c090b49`. Git was not used; the commit
 identity comes from the Task statement. Behaviour is read from the code, not
 observed at run time. No test was run.
@@ -77,6 +77,16 @@ Repair 4 (review v2, findings F1 and F2) changed:
   5.1 now handles the `REVIEWER_VERDICT_WITHHELD` code explicitly, section 5.4
   defines one terminal withheld path, and sections 5.2, 5.3 and 8 and Tasks 1
   to 3 carry it.
+
+Repair 5 (review v3 at `86c00491`, finding F1, section 10) changed: the
+`gw-agent` row of the route table said the route cannot read a file over
+512 KiB. The gateway file tools say otherwise: `read_file` is a line-range
+read of a file up to 4 MiB whose result is shrunk to the per-result cap, `grep`
+scans files up to 1 MiB, and `apply_edit` handles files up to 4 MiB
+(`tools/api-agent-gateway/api_agent_gateway/tools.py`, `confine.py`). The row
+now says "Yes, in line ranges only" with those locations, and keeps the
+32,768-token context cap as a practical limit, not a refusal. The route
+recommendation in section 10 is unchanged and now says why.
 
 ## 1. Principle: no reviewer or model fixed in code
 
@@ -1157,12 +1167,15 @@ Which Developer routes can read `task_submission_cli.py` (and any file over
 | Claude Developer | **Yes**, in line ranges | The route sets no per-file read size limit: `ClaudeRoute.validate_request` (`developer_routes/claude.py:334-358`) checks only the prompt size (`max_prompt_bytes` 5,242,880, `developer-routes.json:26`) and `.claude/` writes, and binds the read scope to `read_paths` (356-357). Its Read tool reads up to 256 KB per call by line range; this run read `task_store.py` (414.1 KB) and `task_advance.py` (505.9 KB) that way. |
 | AGY | **Yes** as far as llmtool goes | `AgyRoute` checks only the prompt size (`developer_routes/agy.py:65-66`); `developer-routes.json:4-15` sets no per-file limit. The AGY CLI reads the file with its own tools in the worktree. |
 | OpenCode | **Yes** as far as llmtool goes | `_screen_sources` reads every `read_paths` file whole with no size cap (`opencode_direct_developer.py:490-567`, 65,536-byte chunks to end of file), and the permission envelope allows `read` on each path (582-583). Auto compaction is off (610), so a whole-file read of this size stays in the model's context; prefer ranged reads or another route. |
-| `gw-agent` | **No** | Each tool result is capped at 262,144 bytes (`max_tool_result_bytes`, `developer-routes.json:51`; bound 1,048,576 at `developer_routes/gw_agent.py:42`), and the model context cap is 32,768 tokens (`context_cap_tokens`, `developer-routes.json:38`). A 787,945-byte file cannot be read whole or held in that context. |
+| `gw-agent` | **Yes**, in line ranges only (not whole) | Gateway file tools (`tools/api-agent-gateway/api_agent_gateway/`): `read_file` takes `start_line` and `max_lines` (at most 2,000, default 400; `tools.py:17-22`, `132-137`). The file itself may be up to `MAX_FILE_BYTES` = 4 MiB (`confine.py:23`, checked in `read_text` at `256-258`), so 787,945 bytes is admitted. Each result is capped at the route's `max_tool_result_bytes` = 262,144 (`developer-routes.json:51`; allowed range 256 to 1,048,576 at `developer_routes/gw_agent.py:42`): `_read_file` halves the range until it fits (`tools.py:138-141`) and reports `truncated` and `total_lines` (143-144), and refuses `RESULT_TOO_LARGE` only for a single line over the cap (145-146). `grep` scans files up to 1 MiB (`confine.py:337-339`), so it searches this file. `apply_edit` reads files up to 4 MiB and writes results up to `MAX_WRITE_BYTES` = 2 MiB (`confine.py:24`, `408-409`, `428-444`), so an edit of `run_task_review_prompt` is possible. Practical limit: the model context cap is 32,768 tokens (`context_cap_tokens`, `developer-routes.json:38`), smaller than one full 262,144-byte result, so the Developer must ask for small ranges (by `grep` line numbers) and cannot hold the whole file at once. |
 
 Recommendation: dispatch Task 2 and Task 4, which read
 `task_submission_cli.py`, to the Claude Developer; Task 1 and Task 3 also to
 the Claude Developer because of `review_dispatch.py` and `task_advance.py`
-size and ranged reading. None of the four Tasks writes under `.claude/`
+size and ranged reading. `gw-agent` can read and edit these files in ranges
+(table above), but its 32,768-token context makes the cross-function reading
+these Tasks need slow and error-prone, so it is not recommended for them;
+that is a recommendation, not a route limit. None of the four Tasks writes under `.claude/`
 (section 9, "Rule-file changes"), so the Claude route's protected-write
 refusal does not apply. A cross-family formal Reviewer reviews each as usual.
 
