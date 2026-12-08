@@ -539,7 +539,7 @@ class ReviewRepairTests(unittest.TestCase):
                 report.encode()).hexdigest()}]
         self.store = TempTaskStore(self.temp.name, record)
 
-    def test_later_prepared_repair_reuses_original_unknown_claim(self):
+    def test_unknown_claim_auto_two_claim_refuses_and_manual_names_recovery(self):
         earlier = self._stored_claim(attempt=1, repair_id='1' * 32, head='1' * 40,
                                      state='DISPATCHED')
         interrupted = self._stored_claim(attempt=2, repair_id='2' * 32, head=HEAD,
@@ -553,19 +553,36 @@ class ReviewRepairTests(unittest.TestCase):
         comment = lambda _path: [_comment(version=2)]
         record['review_dispatch_claim'][0]['version'] = 2
         self.store.put(record)
-        with patch.object(review_repair, '_delegate_repair', return_value=0) as dispatch:
-            result = self.dispatch(auto=True, dispatch_adapter=None, github_get=comment)
-            dispatch.assert_called_once()
-        self.assertTrue(result['replayed'])
-        self.assertEqual(result['repair_task_id'], repair['task_id'])
-        self.assertEqual(self.store.get(TASK)['review_repair_claims'], [earlier, interrupted])
-
-        repair['developer']['dispatch_boundary'] = 'STARTING'
-        self.store.put(repair)
-        with patch.object(review_repair, '_delegate_repair') as dispatch:
-            self._assert_refused('REVIEW_REPAIR_PM_REQUIRED', auto=True, dispatch_adapter=None,
-                                 github_get=comment)
-            dispatch.assert_not_called()
+        expected = (f"llmtool task repair {TASK} --executor-task {EXECUTOR} "
+                    f"--pr {PR} --recover-claim {interrupted['repair_task_id']}")
+        for boundary in ('PREPARED', 'STARTING'):
+            with self.subTest(dispatch_boundary=boundary):
+                repair['developer']['dispatch_boundary'] = boundary
+                self.store.put(repair)
+                # Security F1: an auto replay of this UNKNOWN claim is not
+                # admitted while another review repair claim is in the chain. The
+                # chain-locked gate refuses before any recovery action is named.
+                with patch.object(review_repair, '_delegate_repair') as dispatch:
+                    with self.assertRaises(LLMToolError) as caught:
+                        self.dispatch(auto=True, dispatch_adapter=None,
+                                      github_get=comment)
+                    dispatch.assert_not_called()
+                self.assertEqual(caught.exception.review_repair_code,
+                                 'REVIEW_REPAIR_PM_REQUIRED')
+                self.assertEqual(self.store.get(TASK)['review_repair_claims'],
+                                 [earlier, interrupted])
+                # A manual replay still names the documented recovery, never a
+                # delegate, and never re-launches the recorded replacement.
+                with patch.object(review_repair, '_delegate_repair') as dispatch:
+                    result = self.dispatch(auto=False, dispatch_adapter=None,
+                                           github_get=comment)
+                    dispatch.assert_not_called()
+                self.assertFalse(result['replayed'])
+                self.assertEqual(result['repair_task_id'], repair['task_id'])
+                self.assertEqual(result['next_action'], expected)
+                self.assertNotIn('task delegate', result['next_action'])
+                self.assertEqual(self.store.get(TASK)['review_repair_claims'],
+                                 [earlier, interrupted])
 
     def test_failed_claim_starts_a_new_repair_attempt(self):
         self.dispatch()
@@ -1311,7 +1328,31 @@ class ReviewRepairTests(unittest.TestCase):
         result = self.dispatch()
         self.assertEqual(result['claim']['state'], 'UNKNOWN')
         self.assertFalse(result['replayed'])
-        self.assertTrue(result['next_action'].startswith('task delegate '))
+        # #3697 part B: an UNKNOWN claim can only be recovered, not delegated.
+        self.assertEqual(
+            result['next_action'],
+            f"llmtool task repair {TASK} --executor-task {EXECUTOR} "
+            f"--pr {PR} --recover-claim {result['repair_task_id']}")
+        self.assertNotIn('task delegate', result['next_action'])
+
+    def test_auto_unknown_replay_names_recovery_when_chain_has_one_claim(self):
+        def fail_adapter(**_kwargs):
+            raise RuntimeError('adapter failure')
+        with self.assertRaisesRegex(RuntimeError, 'adapter failure'):
+            review_repair.repair_review(
+                store=self.store, task_id=TASK, executor_task=EXECUTOR,
+                pr_number=PR, github_get=lambda _path: [_comment()],
+                current_head=lambda _task, _executor: HEAD,
+                dispatch_adapter=fail_adapter,
+                repair_task_recorder=lambda **kwargs: {'task_id': kwargs['repair_task_id']})
+        result = self.dispatch(auto=True)
+        self.assertEqual(result['claim']['state'], 'UNKNOWN')
+        self.assertFalse(result['replayed'])
+        self.assertEqual(
+            result['next_action'],
+            f"llmtool task repair {TASK} --executor-task {EXECUTOR} "
+            f"--pr {PR} --recover-claim {result['repair_task_id']}")
+        self.assertNotIn('task delegate', result['next_action'])
 
     def test_pass_event_does_not_dispatch(self):
         with self.assertRaisesRegex(Exception, 'refused'):
