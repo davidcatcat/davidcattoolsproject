@@ -135,7 +135,7 @@ class WebSocket:
         if not self.closed:
             try:
                 self.send(OP_CLOSE, struct.pack(">H", 1000))
-            except OSError:
+            except (OSError, ValueError):                 # ValueError: the handler closed the file
                 pass
             self.closed = True
 

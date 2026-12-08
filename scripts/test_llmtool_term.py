@@ -175,6 +175,9 @@ class HostTests(unittest.TestCase):
         session.resize = lambda c, r: (sizes.append((c, r)), real(c, r))
         back, thread = self.attach(session, self.host)
         self.assertIn(b"end-42", read_until(back, b"end-42"))
+        deadline = time.monotonic() + 5                     # the redraw follows the kept output
+        while len(sizes) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
         self.assertEqual(sizes, [(80, 23), (80, 24)])       # one row smaller and back: a redraw
 
     def test_an_ended_session_without_a_page_is_reaped(self):
