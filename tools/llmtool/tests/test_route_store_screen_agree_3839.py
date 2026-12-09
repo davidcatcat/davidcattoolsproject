@@ -207,21 +207,19 @@ class StoreAgreementTests(unittest.TestCase):
         self.assertIs(route, store)
         self.assertTrue(route)
 
-    def test_route_without_a_record_reads_the_store_decision(self):
+    def test_route_without_a_record_does_not_read_store_evidence(self):
         value = _insert_diff(_SOURCE, 10, [KW + ' = other'])
         added = _added_diff_content(value)
-        developer = self._developer(value)
-        # The reader carries the dispatch revision, so the route can ask the
-        # store's own write decision with the same evidence, with no record
-        # argument. Both a released and an unavailable store evidence agree.
-        for evidence in (_sources, _removed_worktree):
-            with self.subTest(evidence=evidence.__name__):
-                with patch.object(task_store, '_admission_sources',
-                                  return_value=evidence):
-                    route = developer_diff_sensitive(
-                        value, added, _patch_paths, _revision_reader())
-                    store = task_store._artifact_refused_at_write(developer)
-                self.assertIs(route, store)
+        # A source reader alone does not carry the store record. The route
+        # still follows the store's added-line screen, but it must not look up
+        # the store's write evidence: that would read the worktree again and
+        # change the route's earlier source read.
+        with patch.object(task_store, '_admission_sources',
+                          side_effect=AssertionError('route read store evidence')), \
+                patch.object(task_store, '_artifact_refused_at_write',
+                             side_effect=AssertionError('route asked the store write decision')):
+            self.assertIs(developer_diff_sensitive(
+                value, added, _patch_paths, _revision_reader()), False)
 
     def test_route_without_source_evidence_keeps_the_earlier_release(self):
         value = _insert_diff(_SOURCE, 10, [KW + ' = other'])

@@ -44,7 +44,6 @@ import bisect
 import io
 import os
 import re
-import threading
 import tokenize
 import warnings
 
@@ -66,9 +65,6 @@ _STRING_STARTS = frozenset(getattr(tokenize, name) for name in ('FSTRING_START',
                            if hasattr(tokenize, name))
 _STRING_ENDS = frozenset(getattr(tokenize, name) for name in ('FSTRING_END', 'TSTRING_END')
                          if hasattr(tokenize, name))
-# The route must not ask the store's write decision again from inside the
-# store's own release decision, which calls this screen without a record.
-_STORE_DECISION = threading.local()
 
 
 def developer_diff_sensitive(value, added, patch_paths, sources=None, developer=None):
@@ -80,22 +76,21 @@ def developer_diff_sensitive(value, added, patch_paths, sources=None, developer=
     release needs proof and only for ``.py`` files the diff modifies.
     ``developer`` is the store record the artifact will be written to, when
     the caller holds it. When the route would otherwise release a shared-screen
-    match, it asks the store's own write decision with the store's own
-    evidence, so an artifact the store would refuse is never admitted here
-    even when the caller's ``sources`` would release the match.
+    match and the caller also holds that record, it asks the store's own write
+    decision with the store's own evidence, so an artifact the store would
+    refuse is never admitted here even when the caller's ``sources`` would
+    release the match.
 
-    The task store screens the added lines it extracts itself. The route asks
-    the store's own extraction and screen, never a copy of their rules. When
-    that extraction differs from ``added`` and the store's screen refuses, the
-    route refuses too: a caller's narrower ``added`` text cannot hide a match.
-    When the store's screen refuses text that the route's own screen cannot
-    even see, there is nothing the Python release can prove, so the refusal
-    stands when the caller holds no pre-image sources. A source-aware caller
-    without a store record still asks the store's write decision when its
-    pre-image reader carries the dispatched source revision, because that is
-    the same evidence the store binds at write. A reader with no such evidence
-    keeps the earlier release decision, which the store still checks before it
-    writes. Otherwise the earlier route decision is unchanged.
+    The task store screens the added lines it extracts itself. The route
+    always asks the store's own extraction and screen, never a copy of their
+    rules. When that extraction differs from ``added`` and the store's screen
+    refuses, the route refuses too: a caller's narrower ``added`` text cannot
+    hide a match. When the store's screen refuses text that the route's own
+    screen cannot even see, there is nothing the Python release can prove, so
+    the refusal stands when the caller holds no pre-image sources. A caller
+    without the store record keeps the earlier release decision, which the
+    store still checks before it writes. Otherwise the earlier route decision
+    is unchanged.
     """
     store_added = _store_added(value)
     if store_added is None:
@@ -108,15 +103,9 @@ def developer_diff_sensitive(value, added, patch_paths, sources=None, developer=
         return False
     if store_sensitive and not shared_sensitive:
         # The store's screen refuses text the route's release cannot prove.
-        # A source-aware caller keeps the store's write decision as authority.
+        # Without pre-image sources there is nothing to prove, so keep it.
         return sources is None
-    record = developer
-    if record is None:
-        try:
-            record = _store_record(value, sources)
-        except Exception:
-            return True
-    if record is not None and _store_would_refuse(record, value):
+    if developer is not None and _store_would_refuse(developer, value):
         return True
     try:
         return not _all_released(value, added, patch_paths, sources)
@@ -153,56 +142,6 @@ def _store_added_sensitive(store_added):
         return True
 
 
-def _store_record(value, sources):
-    """The store record the route can bind when the caller holds none.
-
-    The dispatcher's pre-image reader carries the source revision the store
-    binds the artifact to. When that evidence is present, the store's own
-    write decision can be read from it. A reader with no such evidence yields
-    None, and the earlier route decision stands. The guard keeps the call from
-    the store's own release decision from asking the store again.
-    """
-    if getattr(_STORE_DECISION, 'active', False):
-        return None
-    source_sha, executor_task_id = _reader_evidence(sources)
-    if source_sha is None:
-        return None
-    record = {'artifact': value, 'source_sha': source_sha}
-    if executor_task_id is not None:
-        record['executor_task_id'] = executor_task_id
-    return record
-
-
-def _reader_evidence(sources):
-    """The source revision and D6 task ID a source reader carries, if any."""
-    strings = []
-    attribute = getattr(sources, 'source_sha', None)
-    if type(attribute) is str:
-        strings.append(attribute)
-    for item in getattr(sources, 'args', ()) or ():
-        if type(item) is str:
-            strings.append(item)
-    keywords = getattr(sources, 'keywords', None)
-    if type(keywords) is dict:
-        strings.extend(item for item in keywords.values() if type(item) is str)
-    for cell in getattr(sources, '__closure__', None) or ():
-        try:
-            item = cell.cell_contents
-        except ValueError:
-            continue
-        if type(item) is str:
-            strings.append(item)
-    source_sha = next((item for item in strings
-                       if re.fullmatch(r'[0-9a-f]{40}', item) is not None), None)
-    if source_sha is None:
-        return None, None
-    executor_task_id = next(
-        (item for item in strings
-         if item != source_sha and
-         re.fullmatch(r'[a-z0-9][a-z0-9-]{0,95}', item) is not None), None)
-    return source_sha, executor_task_id
-
-
 def _store_would_refuse(developer, value):
     """True when the store's own write decision refuses this artifact.
 
@@ -212,16 +151,12 @@ def _store_would_refuse(developer, value):
     different artifact, or any error, keeps the refusal (fail closed).
     """
     from . import task_store
-    previous = getattr(_STORE_DECISION, 'active', False)
-    _STORE_DECISION.active = True
     try:
         if type(developer) is not dict or developer.get('artifact') != value:
             return True
         return bool(task_store._artifact_refused_at_write(developer))
     except Exception:
         return True
-    finally:
-        _STORE_DECISION.active = previous
 
 
 def _all_released(value, added, patch_paths, sources=None):
