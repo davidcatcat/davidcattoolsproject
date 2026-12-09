@@ -9788,8 +9788,23 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             result = execute(route, route_request, gate=route_gate, boundary=GatedBoundary(),
                              snapshot=capture_snapshot)
         else:
-            # #3718 R-4: the same request on the remote host. The outcome kind
-            # and code come from the remote run's own result, never re-derived.
+            # #3718 R-4: a fresh dispatch gate before the remote run starts
+            # admission, a host hold check or the directory preparation: a
+            # revoked dispatch or a changed binding reaches no host at all. It
+            # refuses as run_route's own gate does, through the RouteError
+            # refusal record below; run_route still re-checks it later.
+            try:
+                remote_decision = route_gate()
+            except RouteError:
+                raise
+            except Exception:
+                raise RouteError('CLAUDE_DISPATCH_DENIED') from None
+            if (remote_decision is not True and
+                    getattr(remote_decision, 'allowed', None) is not True):
+                raise RouteError('CLAUDE_DISPATCH_DENIED',
+                                 blocked_reason='OWNER_DISPATCH_DENIED')
+            # The same request on the remote host. The outcome kind and code
+            # come from the remote run's own result, never re-derived.
             remote_run = run_remote_claude(
                 route, route_request, host_entry=remote_entry,
                 account_name=getattr(claude_profile, 'account', None), gate=route_gate,

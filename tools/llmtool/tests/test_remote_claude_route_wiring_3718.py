@@ -143,11 +143,21 @@ class _DirTransport:
 
 
 class _ProcessTransport:
-    """Scripted remote CLI run; every host hold check or cancel claim fails."""
+    """Scripted remote CLI run.
 
-    def __init__(self, *, mode='ok', on_run=None):
+    Every host hold check or cancel claim fails, unless ``cancel`` is set:
+    then a cancel claim answers that the host's launch record was cancelled.
+    A run in mode ``ok`` or ``failed`` carries the host's spawn frame ``S``,
+    the only proof of a launch; ``uncertain`` stops before any spawn or
+    non-spawn frame; ``drop`` loses the connection while the command may
+    already have reached the host; ``refused`` is the host's own complete
+    pre-spawn sandbox refusal.
+    """
+
+    def __init__(self, *, mode='ok', on_run=None, cancel=False):
         self.mode = mode
         self.on_run = on_run
+        self.cancel = cancel
         self.runs = []
         self.host_checks = 0
 
@@ -155,15 +165,24 @@ class _ProcessTransport:
         argv = list(argv)
         if argv[-1] != '-':
             self.host_checks += 1
+            if self.cancel:
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({'ok': True, 'state': 'CANCELLED'}).encode('utf-8'), b'')
             return subprocess.CompletedProcess(argv, 255, b'', b'')
         payload = _payload(script)
         self.runs.append(payload)
         if self.mode == 'uncertain':
             return subprocess.CompletedProcess(argv, 0, STARTED + b'B boot-1\nT 0\n', b'')
+        if self.mode == 'drop':
+            raise OSError('connection dropped')
+        if self.mode == 'refused':
+            return subprocess.CompletedProcess(
+                argv, 0, STARTED + b'B boot-1\nR SANDBOX_UNAVAILABLE\n', b'')
         if self.on_run is not None:
             self.on_run()
         out = _stream(payload['dir'], failed=self.mode == 'failed')
-        frames = (STARTED + b'B boot-1\n' + b'O %d\n' % len(out) + out + b'E 0\n' + b'X 0\n')
+        frames = (STARTED + b'B boot-1\nS\n' + b'O %d\n' % len(out) + out + b'E 0\n' +
+                  b'X 0\n')
         return subprocess.CompletedProcess(argv, 0, frames, b'')
 
 
@@ -614,6 +633,100 @@ class RemoteRunTests(_TmpCase):
         self.assertEqual(held.developer['error_code'], rdr.REMOTE_HOST_HELD)
         self._assert_no_local_run(held)
 
+    def test_an_uncertain_launch_with_confirmed_cleanup_is_unknown_not_blocked(self):
+        # The connection drops after the command may have reached the host;
+        # the cancel claim then confirms cleanup and removal is confirmed. The
+        # route reached its local launch point, but only the remote result's
+        # launch state (UNCERTAIN) decides: unknown, under the remote code.
+        proc_t = _ProcessTransport(mode='drop', cancel=True)
+        run, dir_t, _proc_t = self._remote(process_transport=proc_t)
+        self.assertEqual(run.run(), 1)
+        self.assertEqual(len(proc_t.runs), 1)
+        self.assertEqual(proc_t.host_checks, 1)
+        self.assertEqual(dir_t.ops, ['prepare', 'remove'])
+        developer = run.developer
+        self.assertEqual(developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+        self.assertEqual(developer['error_code'], 'REMOTE_CONNECTION_FAILED')
+        self.assertEqual(developer['error_cause'], cli.CLAUDE_REMOTE_D6_UNCHANGED)
+        self.assertIsNone(developer['artifact'])
+        self._assert_no_local_run(run)
+
+    def test_a_host_refusal_before_the_spawn_is_unavailable(self):
+        # The host's own complete pre-spawn report: not launched, cleanup
+        # confirmed, so unavailable under the remote code, though the route
+        # reached its local launch point.
+        proc_t = _ProcessTransport(mode='refused')
+        run, dir_t, _proc_t = self._remote(process_transport=proc_t)
+        self.assertEqual(run.run(), 1)
+        self.assertEqual(len(proc_t.runs), 1)
+        self.assertEqual(dir_t.ops, ['prepare', 'remove'])
+        self.assertEqual(run.developer['state'], 'DEVELOPER_UNAVAILABLE')
+        self.assertEqual(run.developer['error_code'], 'REMOTE_SANDBOX_UNAVAILABLE')
+        self.assertEqual(run.developer['error_cause'], cli.CLAUDE_REMOTE_D6_UNCHANGED)
+        self._assert_no_local_run(run)
+
+    def _revoke_after_dispatching(self, run):
+        """Allow the first dispatch check, then deny once the run is dispatching."""
+        allowed = SimpleNamespace(allowed=True, reason_code='OWNER_ASSIGNMENT_MATCHED')
+        denied = SimpleNamespace(allowed=False, reason_code='OWNER_POLICY_DENIED')
+
+        def evaluate(*_args, **_kwargs):
+            developer = run.store.task.get('developer')
+            if type(developer) is dict and developer.get('state') == 'DEVELOPER_DISPATCHING':
+                return denied
+            return allowed
+        run.patches.append(mock.patch.object(cli.worker_dispatch, 'evaluate',
+                                             side_effect=evaluate))
+
+    def _assert_denied_before_any_host_call(self, run, dir_t, proc_t):
+        self.assertEqual(run.run(), 1)
+        self.assertEqual(dir_t.ops, [])
+        self.assertEqual(proc_t.runs, [])
+        self.assertEqual(proc_t.host_checks, 0)
+        developer = run.developer
+        self.assertEqual(developer['state'], 'BLOCKED')
+        self.assertEqual(developer['error_code'], 'CLAUDE_DISPATCH_DENIED')
+        self.assertEqual(developer['blocked_reason'], 'OWNER_DISPATCH_DENIED')
+        self.assertIsNone(developer['artifact'])
+        self.assertIsNone(developer['execution'])
+        self._assert_no_local_run(run)
+
+    def test_a_revoked_dispatch_reaches_no_host(self):
+        run, dir_t, proc_t = self._remote()
+        self._revoke_after_dispatching(run)
+        self._assert_denied_before_any_host_call(run, dir_t, proc_t)
+
+    def test_a_revoked_dispatch_does_not_inspect_a_held_host(self):
+        first, _dir_t, _proc_t = self._remote(
+            process_transport=_ProcessTransport(mode='uncertain'))
+        self.assertEqual(first.run(), 1)
+        self.assertEqual(first.developer['error_code'], rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED)
+
+        # The host is now held; a revoked dispatch must not even run the
+        # host's hold check over the process transport.
+        run, dir_t, proc_t = self._remote(name='b')
+        self._revoke_after_dispatching(run)
+        self._assert_denied_before_any_host_call(run, dir_t, proc_t)
+
+    def test_a_failing_dispatch_check_reaches_no_host(self):
+        run, dir_t, proc_t = self._remote()
+        allowed = SimpleNamespace(allowed=True, reason_code='OWNER_ASSIGNMENT_MATCHED')
+
+        def evaluate(*_args, **_kwargs):
+            developer = run.store.task.get('developer')
+            if type(developer) is dict and developer.get('state') == 'DEVELOPER_DISPATCHING':
+                raise OSError('policy unreadable')
+            return allowed
+        run.patches.append(mock.patch.object(cli.worker_dispatch, 'evaluate',
+                                             side_effect=evaluate))
+        self.assertEqual(run.run(), 1)
+        self.assertEqual(dir_t.ops, [])
+        self.assertEqual(proc_t.runs, [])
+        self.assertEqual(proc_t.host_checks, 0)
+        self.assertEqual(run.developer['state'], 'BLOCKED')
+        self.assertEqual(run.developer['error_code'], 'CLAUDE_DISPATCH_DENIED')
+        self._assert_no_local_run(run)
+
     def test_a_busy_host_ends_before_any_provider_call(self):
         busy, busy_dir, busy_proc = self._remote(name='b')
         outer_dir = _DirTransport(entries=[])
@@ -650,42 +763,128 @@ class RemoteRunTests(_TmpCase):
 
 
 class RemoteOutcomeTests(unittest.TestCase):
-    def _kind(self, remote, launched=False):
-        return claude_route.remote_outcome(remote, launched=launched)
+    """remote_outcome classifies from the remote result's own launch_state."""
+
+    def _kind(self, remote):
+        return claude_route.remote_outcome(remote)
 
     def test_each_remote_result_gives_its_kind_under_the_remote_code(self):
         unknown, unavailable = (claude_route.REMOTE_OUTCOME_UNKNOWN,
                                 claude_route.REMOTE_OUTCOME_UNAVAILABLE)
+        launched, not_launched, uncertain = (rdr.LAUNCH_STATE_LAUNCHED,
+                                             rdr.LAUNCH_STATE_NOT_LAUNCHED,
+                                             rdr.LAUNCH_STATE_UNCERTAIN)
+        clean = {'removal_confirmed': True, 'process_cleanup_confirmed': True}
         cases = [
-            ({'ok': True, 'code': rdr.REMOTE_RUN_ACCEPTED, 'removal_confirmed': True,
-              'process_cleanup_confirmed': True}, True, claude_route.REMOTE_OUTCOME_ACCEPTED),
-            ({'ok': False, 'code': rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED,
-              'removal_confirmed': True, 'process_cleanup_confirmed': False}, True, unknown),
-            ({'ok': False, 'code': rdr.REMOTE_REMOVAL_UNCONFIRMED, 'removal_confirmed': False,
-              'process_cleanup_confirmed': True}, False, unknown),
-            ({'ok': False, 'code': 'CONNECTION_FAILED', 'removal_confirmed': True,
-              'process_cleanup_confirmed': True}, False, unavailable),
+            ({'ok': True, 'code': rdr.REMOTE_RUN_ACCEPTED, **clean, 'launch_state': launched},
+             claude_route.REMOTE_OUTCOME_ACCEPTED),
+            ({'ok': False, 'code': 'CLAUDE_STATUS_FAILED', **clean, 'launch_state': launched},
+             claude_route.REMOTE_OUTCOME_FAILED),
+            ({'ok': False, 'code': 'CONNECTION_FAILED', **clean, 'launch_state': not_launched},
+             unavailable),
+            ({'ok': False, 'code': 'REMOTE_SANDBOX_UNAVAILABLE', **clean,
+              'launch_state': not_launched}, unavailable),
+            # Pre-admission results name no process cleanup.
             ({'ok': False, 'code': rdr.REMOTE_HOST_BUSY, 'removal': None,
-              'removal_confirmed': True}, False, unavailable),
+              'removal_confirmed': True, 'launch_state': not_launched}, unavailable),
+            ({'ok': False, 'code': rdr.REMOTE_ACCOUNT_MISSING, 'removal': None,
+              'removal_confirmed': True, 'launch_state': not_launched}, unavailable),
+            # A held host: this run launched nothing; the cleanup flag is the
+            # earlier holding run's.
             ({'ok': False, 'code': rdr.REMOTE_HOST_HELD, 'removal': None,
-              'removal_confirmed': True, 'process_cleanup_confirmed': False}, False, unavailable),
-            ({'ok': False, 'code': 'CLAUDE_STATUS_FAILED', 'removal_confirmed': True,
-              'process_cleanup_confirmed': True}, True, claude_route.REMOTE_OUTCOME_FAILED),
-            # Any doubt the result reports is unknown, even with no launch.
+              'removal_confirmed': True, 'process_cleanup_confirmed': False,
+              'launch_state': not_launched}, unavailable),
+            # An uncertain launch is unknown, even with confirmed cleanup and
+            # removal and an ordinary failure code.
+            ({'ok': False, 'code': 'REMOTE_CONNECTION_FAILED', **clean,
+              'launch_state': uncertain}, unknown),
+            ({'ok': False, 'code': 'CLAUDE_STATUS_FAILED', **clean,
+              'launch_state': uncertain}, unknown),
+            ({'ok': True, 'code': rdr.REMOTE_RUN_ACCEPTED, **clean,
+              'launch_state': uncertain}, unknown),
+            # A missing or invalid launch state is unknown, before acceptance.
+            ({'ok': True, 'code': rdr.REMOTE_RUN_ACCEPTED, **clean}, unknown),
+            ({'ok': False, 'code': 'CONNECTION_FAILED', **clean}, unknown),
+            ({'ok': False, 'code': 'CLAUDE_STATUS_FAILED', **clean,
+              'launch_state': 'launched'}, unknown),
+            ({'ok': False, 'code': 'CLAUDE_STATUS_FAILED', **clean, 'launch_state': True},
+             unknown),
+            # Any unconfirmed removal or cleanup is unknown, whatever the launch.
+            ({'ok': False, 'code': rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED,
+              'removal_confirmed': True, 'process_cleanup_confirmed': False,
+              'launch_state': launched}, unknown),
+            ({'ok': False, 'code': rdr.REMOTE_REMOVAL_UNCONFIRMED, 'removal_confirmed': False,
+              'process_cleanup_confirmed': True, 'launch_state': not_launched}, unknown),
             ({'ok': False, 'code': 'CLAUDE_TIMEOUT', 'removal_confirmed': True,
-              'process_cleanup_confirmed': False}, False, unknown),
-            ({'ok': True, 'code': rdr.REMOTE_RUN_ACCEPTED, 'removal_confirmed': True},
-             True, unknown),
+              'process_cleanup_confirmed': False, 'launch_state': not_launched}, unknown),
+            ({'ok': False, 'code': 'CLAUDE_TIMEOUT', 'removal_confirmed': True,
+              'process_cleanup_confirmed': False, 'launch_state': launched}, unknown),
+            ({'ok': True, 'code': rdr.REMOTE_RUN_ACCEPTED, 'removal_confirmed': True,
+              'launch_state': launched}, unknown),
+            # Contradictory results are unknown.
+            ({'ok': True, 'code': rdr.REMOTE_RUN_ACCEPTED, **clean,
+              'launch_state': not_launched}, unknown),
+            ({'ok': True, 'code': 'CLAUDE_STATUS_FAILED', **clean, 'launch_state': launched},
+             unknown),
         ]
-        for remote, launched, kind in cases:
-            with self.subTest(code=remote['code'], launched=launched):
-                self.assertEqual(self._kind(remote, launched), (kind, remote['code']))
+        for remote, kind in cases:
+            with self.subTest(code=remote['code'], launch_state=remote.get('launch_state'),
+                              ok=remote['ok']):
+                self.assertEqual(self._kind(remote), (kind, remote['code']))
+
+    def test_a_prepare_that_may_have_run_is_judged_by_the_remote_result(self):
+        # A prepare call may have run on the host before the connection
+        # dropped: with removal unconfirmed the result is unknown; with
+        # removal confirmed and no launch it is unavailable. The code stays
+        # the remote run's own.
+        self.assertEqual(
+            self._kind({'ok': False, 'code': rdr.REMOTE_REMOVAL_UNCONFIRMED,
+                        'removal': 'HOST_FAILED', 'removal_confirmed': False,
+                        'process_cleanup_confirmed': True,
+                        'launch_state': rdr.LAUNCH_STATE_NOT_LAUNCHED}),
+            (claude_route.REMOTE_OUTCOME_UNKNOWN, rdr.REMOTE_REMOVAL_UNCONFIRMED))
+        self.assertEqual(
+            self._kind({'ok': False, 'code': 'CONNECTION_FAILED', 'removal': 'ALREADY_GONE',
+                        'removal_confirmed': True, 'process_cleanup_confirmed': True,
+                        'launch_state': rdr.LAUNCH_STATE_NOT_LAUNCHED}),
+            (claude_route.REMOTE_OUTCOME_UNAVAILABLE, 'CONNECTION_FAILED'))
 
     def test_a_result_without_a_fixed_code_is_unknown(self):
-        self.assertEqual(self._kind({'ok': False, 'code': 'not fixed', 'removal_confirmed': True}),
+        self.assertEqual(self._kind({'ok': False, 'code': 'not fixed', 'removal_confirmed': True,
+                                     'launch_state': rdr.LAUNCH_STATE_NOT_LAUNCHED}),
                          (claude_route.REMOTE_OUTCOME_UNKNOWN,
                           claude_route.REMOTE_OUTCOME_CODE_INVALID))
         self.assertEqual(self._kind(None)[0], claude_route.REMOTE_OUTCOME_UNKNOWN)
+
+    def test_run_remote_claude_reports_the_remote_launch_state(self):
+        remote = {'ok': False, 'code': 'REMOTE_CONNECTION_FAILED', 'removal': 'REMOVED',
+                  'removal_confirmed': True, 'process_cleanup_confirmed': True,
+                  'launch_state': rdr.LAUNCH_STATE_UNCERTAIN}
+
+        def fake_remote(*, run_fn, **_kwargs):
+            # The route reaches its own launch point and the runner fails, as
+            # a dropped connection does: that local fact decides nothing.
+            def runner(_argv, _cwd, _env, _timeout):
+                raise RouteError('REMOTE_CONNECTION_FAILED')
+            try:
+                run_fn(runner, lambda _path: None)
+            except RouteError:
+                pass
+            return dict(remote)
+
+        def fake_run_route(_route, request, *, gate, runner, boundary, snapshot):
+            runner(['claude'], request['root'], {}, request['timeout'])
+        request = {'root': '/local/d6', 'expected_head': HEAD, 'expected_branch': BRANCH,
+                   'write_paths': ['src.py'], 'timeout': 5}
+        with mock.patch.object(rdr, 'run_remote_developer', side_effect=fake_remote):
+            outcome = claude_route.run_remote_claude(
+                object(), request, host_entry=_host_entry(), account_name='acct-alpha',
+                gate=lambda: True, snapshot=None, run_route_fn=fake_run_route)
+        self.assertEqual(outcome['kind'], claude_route.REMOTE_OUTCOME_UNKNOWN)
+        self.assertEqual(outcome['code'], 'REMOTE_CONNECTION_FAILED')
+        self.assertEqual(outcome['launch_state'], rdr.LAUNCH_STATE_UNCERTAIN)
+        self.assertEqual(outcome['error'].code, 'REMOTE_CONNECTION_FAILED')
+        self.assertNotIn('launched', outcome)
 
 
 class StreamMappingTests(unittest.TestCase):

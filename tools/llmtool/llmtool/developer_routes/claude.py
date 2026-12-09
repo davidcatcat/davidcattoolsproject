@@ -657,21 +657,25 @@ def map_remote_stream(stdout, mapper, root):
                       for line in stdout.split(b'\n'))
 
 
-def remote_outcome(remote, *, launched):
+def remote_outcome(remote):
     """Return ``(kind, code)`` of a remote Claude run from the remote run's result.
 
-    ``code`` is always the remote run's own code. ``kind`` is:
+    ``code`` is always the remote run's own code. Whether the CLI launched is
+    taken only from the result's own ``launch_state`` (#3897), never from a
+    local observation: a local launch point proves only that the route got as
+    far as calling the runner, not that the host started the CLI. ``kind`` is:
 
-    * REMOTE_OUTCOME_ACCEPTED for an accepted run with confirmed removal and
-      confirmed process cleanup;
-    * REMOTE_OUTCOME_UNKNOWN for every uncertain launch or removal the result
-      reports (process cleanup or removal unconfirmed);
-    * REMOTE_OUTCOME_UNAVAILABLE when the result reports confirmed cleanup and
-      the CLI was never launched (``launched`` is whether the route runner
-      reached its launch point). A held host is unavailable: this run launched
-      nothing, and its cleanup flag is the earlier holding run's;
-    * REMOTE_OUTCOME_FAILED for a launched run that ended with a known
-      failure and confirmed cleanup.
+    * REMOTE_OUTCOME_UNKNOWN for an ``UNCERTAIN``, missing or invalid launch
+      state, and for every unconfirmed removal or process cleanup the result
+      reports, before any other rule (an accepted result included);
+    * REMOTE_OUTCOME_ACCEPTED for an accepted, ``LAUNCHED`` run with
+      confirmed removal and confirmed process cleanup;
+    * REMOTE_OUTCOME_FAILED for a ``LAUNCHED`` run that ended with a known
+      failure, confirmed removal and confirmed process cleanup;
+    * REMOTE_OUTCOME_UNAVAILABLE for a ``NOT_LAUNCHED`` failure with confirmed
+      removal and no unconfirmed process cleanup (a result from before
+      admission names no process cleanup). A held host is unavailable: this
+      run launched nothing, and its cleanup flag is the earlier holding run's.
     """
     from .. import remote_developer_run as remote_run
     if type(remote) is not dict:
@@ -679,22 +683,31 @@ def remote_outcome(remote, *, launched):
     code = remote.get('code')
     if type(code) is not str or _FIXED_CODE.fullmatch(code) is None:
         return REMOTE_OUTCOME_UNKNOWN, REMOTE_OUTCOME_CODE_INVALID
-    if (remote.get('ok') is True and code == remote_run.REMOTE_RUN_ACCEPTED and
-            remote.get('removal_confirmed') is True and
-            remote.get('process_cleanup_confirmed') is True):
-        return REMOTE_OUTCOME_ACCEPTED, code
+    launch_state = remote.get('launch_state')
+    if type(launch_state) is not str or launch_state not in (
+            remote_run.LAUNCH_STATE_LAUNCHED, remote_run.LAUNCH_STATE_NOT_LAUNCHED):
+        return REMOTE_OUTCOME_UNKNOWN, code
     if code in (remote_run.REMOTE_PROCESS_CLEANUP_UNCONFIRMED,
                 remote_run.REMOTE_REMOVAL_UNCONFIRMED):
         return REMOTE_OUTCOME_UNKNOWN, code
-    if remote.get('ok') is not False or remote.get('removal_confirmed') is not True:
+    if remote.get('removal_confirmed') is not True:
         return REMOTE_OUTCOME_UNKNOWN, code
-    if code == remote_run.REMOTE_HOST_HELD:
+    ok = remote.get('ok')
+    if launch_state == remote_run.LAUNCH_STATE_NOT_LAUNCHED:
+        if ok is not False:
+            return REMOTE_OUTCOME_UNKNOWN, code
+        if code == remote_run.REMOTE_HOST_HELD:
+            return REMOTE_OUTCOME_UNAVAILABLE, code
+        if remote.get('process_cleanup_confirmed') is False:
+            return REMOTE_OUTCOME_UNKNOWN, code
         return REMOTE_OUTCOME_UNAVAILABLE, code
-    if remote.get('process_cleanup_confirmed') is False:
+    if remote.get('process_cleanup_confirmed') is not True:
         return REMOTE_OUTCOME_UNKNOWN, code
-    if launched:
+    if ok is True and code == remote_run.REMOTE_RUN_ACCEPTED:
+        return REMOTE_OUTCOME_ACCEPTED, code
+    if ok is False and code != remote_run.REMOTE_RUN_ACCEPTED:
         return REMOTE_OUTCOME_FAILED, code
-    return REMOTE_OUTCOME_UNAVAILABLE, code
+    return REMOTE_OUTCOME_UNKNOWN, code
 
 
 def run_remote_claude(route, request, *, host_entry, account_name, gate, snapshot,
@@ -709,17 +722,16 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
     returned files to the D6 and removes its directory.
 
     Returns a dict: ``remote`` (the remote run's result), ``kind`` and ``code``
-    (remote_outcome), ``result`` (the RouteResult when run_route returned
-    one), ``error`` (the RouteError run_route raised, else None) and
-    ``launched`` (whether run_route reached its launch point).
+    (remote_outcome, from the remote result alone), ``result`` (the
+    RouteResult when run_route returned one), ``error`` (the RouteError
+    run_route raised, else None) and ``launch_state`` (the remote result's
+    own launch state, else None). No local launch observation is made: only
+    the remote result says whether the host started the CLI.
     """
     from .. import remote_developer_run as remote_run
     execute = run_route if run_route_fn is None else run_route_fn
-    observed = {'launched': False, 'result': None, 'error': None}
+    observed = {'result': None, 'error': None}
     boundary = RemoteRunBoundary(gate)
-
-    def on_launch():
-        observed['launched'] = True
 
     def run_fn(runner, mapper):
         def mapped_runner(argv, cwd, env, timeout):
@@ -733,7 +745,7 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
         mapped_runner.last_cleanup_status = getattr(runner, 'last_cleanup_status', 'UNKNOWN')
         try:
             result = execute(route, request, gate=gate, runner=mapped_runner,
-                             boundary=boundary, snapshot=snapshot, on_launch=on_launch)
+                             boundary=boundary, snapshot=snapshot)
         except RouteError as exc:
             observed['error'] = exc
             raise
@@ -745,6 +757,7 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
         ref=request['expected_branch'], write_paths=tuple(request['write_paths']),
         account_name=account_name, run_fn=run_fn, timeout=request['timeout'],
         dir_transport=dir_transport, process_transport=process_transport)
-    kind, code = remote_outcome(remote, launched=observed['launched'])
+    kind, code = remote_outcome(remote)
+    launch_state = remote.get('launch_state') if type(remote) is dict else None
     return {'remote': remote, 'kind': kind, 'code': code, 'result': observed['result'],
-            'error': observed['error'], 'launched': observed['launched']}
+            'error': observed['error'], 'launch_state': launch_state}
