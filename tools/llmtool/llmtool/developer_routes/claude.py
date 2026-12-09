@@ -539,6 +539,13 @@ class ClaudeRoute(DeveloperRoute):
     def quota_exhausted(self, parsed, stderr):
         if parsed.get('status') == 'DONE':
             return False
+        # #3840 (v91 F1): a structured 401/403 auth refusal takes precedence
+        # over quota words in the result or stderr text. run_route asks this
+        # classifier before validate_status, so without this a login failure
+        # with quota text became an expiring quota hold instead of the auth
+        # hold that stays until a recovery is recorded.
+        if self.provider_auth_refused(parsed):
+            return False
         raw = parsed.get('raw')
         if type(raw) is not dict:
             raw = {}

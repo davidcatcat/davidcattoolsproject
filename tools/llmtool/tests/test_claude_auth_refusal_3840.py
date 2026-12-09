@@ -3,7 +3,8 @@
 Covers:
 - the route records the fixed CLAUDE_AUTH_REFUSED code only from the CLI
   result's structured api_error_status (401 or 403), never from text; every
-  other status, no status and a quota stop keep their codes;
+  other status, no status and a quota stop keep their codes; a structured
+  401/403 takes precedence over quota words in its reply or stderr (v91 F1);
 - the real delegate path (fake CLI process, real run_route, real TaskStore in a
   temporary directory) stores and prints no provider reply text for it, and
   the worker observation holds none either;
@@ -140,6 +141,31 @@ class RouteAuthClassificationTests(unittest.TestCase):
         self.assertFalse(self.route.quota_exhausted(parsed, b''))
         self.assertFalse(self.route.provider_quota_reported(parsed))
 
+    def test_v91_f1_auth_status_takes_precedence_over_quota_text(self):
+        # A structured 401/403 whose result or stderr also carries quota words
+        # is an auth refusal, never a quota stop (run_route asks quota first).
+        for status in (401, 403):
+            for result, stderr in (('usage limit reached', b''),
+                                   (f'{PROSE} sign in again', b'rate limit'),
+                                   ('quota exceeded', b'usage limit reached')):
+                with self.subTest(status=status, result=result, stderr=stderr):
+                    parsed = self.route.parse_output(
+                        _envelope(api_error_status=status, result=result), stderr, '')
+                    self.assertFalse(self.route.quota_exhausted(parsed, stderr))
+                    self.assertFalse(self.route.provider_quota_reported(parsed))
+                    exc = self.refusal(_envelope(api_error_status=status, result=result),
+                                       stderr)
+                    self.assertEqual(exc.code, AUTH)
+                    self.assertEqual(exc.stderr_excerpt, '')
+        # Control: the same quota text with any other or no status stays a quota stop.
+        for fields in ({'api_error_status': 500}, {'api_error_status': 429}, {}):
+            with self.subTest(control=repr(fields)):
+                parsed = self.route.parse_output(
+                    _envelope(result='usage limit reached', **fields), b'', '')
+                self.assertTrue(self.route.quota_exhausted(parsed, b''))
+                parsed = self.route.parse_output(_envelope(**fields), b'rate limit', '')
+                self.assertTrue(self.route.quota_exhausted(parsed, b'rate limit'))
+
     def test_the_kept_reply_is_dropped(self):
         route = cli._DiagnosedClaudeRoute({'executable': 'claude'})
         parsed = route.parse_output(_envelope(api_error_status=401), b'', '')
@@ -188,6 +214,34 @@ class DelegateAuthRecordTests(evidence.ClaudeFailureEvidenceTests):
                                  ('BLOCKED', AUTH))
                 self.assertEqual(developer['execution']['status'], 'BLOCKED')
                 self.assertEqual(developer[evidence._EVIDENCE], AUTH_EVIDENCE)
+
+    def test_v91_f1_auth_with_quota_text_is_recorded_as_the_auth_hold(self):
+        # The real run_route path: quota words in the reply and stderr do not
+        # turn a structured 401/403 into an expiring quota hold.
+        for status in (401, 403):
+            with self.subTest(status=status):
+                process = evidence._process(
+                    1, evidence._cli(subtype='success', is_error=True, num_turns=1,
+                                     duration_ms=1800, api_error_status=status,
+                                     result=f'{PROSE} usage limit reached'),
+                    f'{PROSE} rate limit'.encode())
+                code, store, printed = self._run(process)
+                self.assertEqual(code, 1)
+                record = store.get(evidence._TASK_ID)
+                developer = record['developer']
+                self.assertEqual((developer['state'], developer['error_code']),
+                                 ('BLOCKED', AUTH))
+                self.assertNotIn('reported', developer)
+                self.assertFalse(developer.get('stderr_excerpt'))
+                self.assertEqual(wa.observe(store, record), AUTH)
+                entry = store.get_worker_observations()[WORKER][wa.QUOTA_LAYER]
+                self.assertTrue(start_failure.is_auth_hold(entry, WORKER))
+                self.assertEqual(waq._parse_strict_utc(entry['fresh_until']) -
+                                 waq._parse_strict_utc(entry['observed_at']),
+                                 wa.MAX_RESET_WINDOW)
+                sidecar = (store.root / task_store.WORKER_AVAILABILITY_NAME).read_text()
+                for text in (json.dumps(record), printed, sidecar):
+                    self.assertNotIn(PROSE, text)
 
     def test_no_provider_text_is_stored_observed_or_printed(self):
         code, store, printed = self._auth_run(401)
