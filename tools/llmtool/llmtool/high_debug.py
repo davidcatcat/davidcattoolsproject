@@ -1439,7 +1439,8 @@ _D6_NAME_PROBES = 16
 
 
 # #3900 F1: an oversized Claude stream is never decoded or JSON-parsed whole.
-# Usage, when present, is taken from at most these many bytes at either end.
+# The stream is searched for the usage marker, but only these many bytes from
+# a marker are ever decoded, so usage anywhere stays readable with bounded work.
 _CLAUDE_USAGE_SCAN_LIMIT = 65536
 
 
@@ -1471,20 +1472,26 @@ def _claude_usage_in_window(window):
 
 
 def _bounded_claude_usage(stdout):
-    """#3900 F1: read usage from a bounded head/tail of an oversized stream.
+    """#3900 F1: read usage from a bounded window around any usage marker.
 
-    Only a fixed-size prefix and suffix are inspected, so a very large provider
+    The raw stream is searched for the marker, but only a fixed-size window
+    from each marker is decoded and JSON-parsed, so a very large provider
     output cannot cause whole-stream decoding or JSON parsing before refusal.
+    Usage anywhere in the output is found, not only at either end.
     """
     if type(stdout) is not bytes:
         return 'UNKNOWN'
-    windows = [stdout[:_CLAUDE_USAGE_SCAN_LIMIT]]
-    if len(stdout) > _CLAUDE_USAGE_SCAN_LIMIT:
-        windows.append(stdout[-_CLAUDE_USAGE_SCAN_LIMIT:])
-    for window in windows:
+    marker = b'"usage"'
+    cursor = 0
+    while cursor < len(stdout):
+        start = stdout.find(marker, cursor)
+        if start == -1:
+            return 'UNKNOWN'
+        window = stdout[start:start + _CLAUDE_USAGE_SCAN_LIMIT]
         usage = _claude_usage_in_window(window)
         if usage != 'UNKNOWN':
             return usage
+        cursor = start + len(marker)
     return 'UNKNOWN'
 
 

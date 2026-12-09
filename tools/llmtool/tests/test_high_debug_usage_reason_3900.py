@@ -243,6 +243,27 @@ class HighDebugUsageReasonTests(unittest.TestCase):
                          {'input': 100, 'cached': 20, 'output': 50, 'reasoning': 0})
         self.assertNotIn('usage_reason', entry)
 
+    def test_claude_oversized_output_finds_usage_outside_both_windows(self):
+        model = high_debug._debug_default_model('claude-debug')
+        payload = json.dumps({
+            'type': 'result', 'subtype': 'success', 'is_error': False,
+            'session_id': SESSION, 'result': REPORT,
+            'padding_before': 'h' * (2 * high_debug._CLAUDE_USAGE_SCAN_LIMIT),
+            'usage': CLAUDE_USAGE,
+            'modelUsage': {model: {'outputTokens': 50}},
+            'padding_after': 't' * (1024 * 1024),
+        }).encode('utf-8')
+        self.assertGreater(len(payload), 1024 * 1024)
+        store = _Store()
+        error, entry = self.refused(
+            store, _claude_runner(stdout=payload), route='claude')
+        self.assertEqual(error.high_debug_code, high_debug._RUN_FAILED_CODE)
+        self.assertTrue(error.high_debug_detail.startswith(
+            'cause=' + high_debug.CAUSE_OUTPUT_TOO_LARGE))
+        self.assertEqual(entry['usage'],
+                         {'input': 100, 'cached': 20, 'output': 50, 'reasoning': 0})
+        self.assertNotIn('usage_reason', entry)
+
     def test_claude_oversized_output_without_readable_usage_records_reason(self):
         error, entry = self.refused(
             _Store(), _claude_runner(stdout=b'x' * (1024 * 1024 + 1)),
