@@ -27,6 +27,15 @@ The Owner's binding working rules for PM runs (2026-11-16 – 2026-11-18), recor
 - 只有需要新增 Owner 授權、變更安全邊界或無法從現有規則判定的政策衝突才升級 Owner（Advisor → Owner）；正常修復與既有程序不送 Owner 裁決。 (Owner date: 2026-11-22, evidence link: [#1817 c7076653433](https://github.com/davidcatcat/davidcattoolsproject/issues/1817#issuecomment-7076653433))
 - 獨立開發同時也是顧問；任何技術上的決策先問顧問，只有不是技術上的決策、顧問也無法回答的，才問 Owner。 (Owner date: 2026-11-22, evidence link: [#1817 c7076921959](https://github.com/davidcatcat/davidcattoolsproject/issues/1817#issuecomment-7076921959))
 
+## Efficiency first (Owner 2026-12-10)
+
+Source: [AGENTS.md](../../../AGENTS.md#efficiency-first).
+
+- Acceptance: the main outcome and the safety points that matter, as few items as carry them. A rare case becomes a follow-up Issue. No item asks for evidence that cannot exist before merge.
+- Before every review repair, send the Advisor the PR, the Task, the verdict link and the repair count. The Advisor marks each finding fix, dispute or defer. EC2 and CI test repairs do not need this.
+- A ruling that changes what acceptance means reaches the Reviewer only as bound acceptance (a `PM_SPEC_CORRECTION` continuation, a split child or a reapply), never as repair guidance or a PR comment.
+- Ask for no test that depends on a real-time margin and for no test of a case the acceptance does not name.
+
 ## Dispatch
 
 - Before every dispatch, reassignment, retry, repair, recovery or Reviewer hand-off, reread [worker-dispatch.json](../../../tools/llmtool/worker-dispatch.json) through the dispatch gate. Refuse if the file is missing or malformed, `schema_version` is not `1`, the entry is missing or `dispatch` is unknown. `PAUSED` binds. `OWNER_ASSIGNMENT_ONLY` needs an Owner reference. `ALLOWED` still passes scope, privacy, budget, availability and review gates.

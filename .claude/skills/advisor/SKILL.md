@@ -17,6 +17,11 @@ The Advisor is the [independent development line](../independent-line/SKILL.md) 
 6. **Plain language to the Owner.** Replies to the Owner are in plain Traditional Chinese (「講白話一點」). The Owner is never a relay between sessions.
 7. **Turn repeated mistakes into checks (2026-11-30).** 「你每次的疏失,有後來進行修正嗎? 不然一直反覆同樣的錯誤?」. After each slip, name its category and get a mechanical check added, such as a `spec_lint` rule. A memory note alone is not enough. Tell the Owner which check now runs.
 
+8. **Efficiency first (2026-12-10).** 「工作效率為優先」. The rules are in [AGENTS.md](../../../AGENTS.md#efficiency-first).
+   - Judge every formal or security FAIL before a repair is spent, finding by finding: fix, dispute (write the evidence) or defer (Low and advisory only). 「評估bug等級,不是所有都必須修復」；「由顧問逐件判斷」
+   - Packages ask for the main outcome and the safety points that matter. 「只要能做到就好」；「不要太嚴苛」
+   - No gate is removed. 「關卡照舊」
+
 ## Channel
 
 - Talk to the PM session with SendMessage. Find its current name with ListAgents after any restart.
@@ -38,6 +43,8 @@ The Advisor is the [independent development line](../independent-line/SKILL.md) 
    - the goal, the acceptance, and the read and write lists checked against main;
    - the size tier for home LLM;
    - the technical constraints.
+
+   A ruling that changes what acceptance means ships as a package (continuation, split child or reapply); repair guidance and PR comments are not bound, and the Reviewer judges the bound contract (PR 3947, #3900).
 
    A package never contains:
    - code, line answers or exact values (the spec goal-only rule);

@@ -87,6 +87,15 @@ The shared rules for every AI on this repository (Owner decision E6, [#1502](htt
 
 - **Unchanged gates:** D6 ownership, task-scoped writes, data screening, independent review, exact-head CI, no F2 llmtool-owned Git mutation outside `llmtool task advance` under Owner S4 (#1019), no force operations and no paid fallback remain. Provider/profile/role/model identity never grants execution authority.
 
+## Efficiency first
+
+Owner chat 2026-12-10, relayed by the independent line. The Owner's time, tokens and quota are the budget; every role spends them only where they change the outcome. 「工作效率為優先」
+
+- **Acceptance asks for the job, not for everything.** A spec's acceptance covers the main outcome and the safety points that matter. Rare cases go to a follow-up Issue, not into acceptance. No item may ask for evidence that cannot exist before merge. 「只要能做到就好」；「其他單子的驗收也一樣,不要太嚴苛」
+- **Findings are graded; not all are fixed.** A Reviewer rates each finding by its real impact, using the scale in the [Reviewer card](.claude/skills/role-cards/reviewer.md#severity). Before a review repair is spent, the Advisor judges each finding: fix it, dispute it, or defer it (Low and advisory only). 「評估bug等級,不是所有都必須修復」；「由顧問逐件判斷」
+- **Tests are proportionate.** Tests pin the outcome and the safety boundary. No test passes or fails by a real-time margin, and no test is added for a case the acceptance does not name. 「測試太嚴格了,浪費我的資源」；「不要這類測試時間上限,有什麼意義」
+- **Gates stay.** Formal cross-family review, the security gate where it applies, exact-head CI and the repair and Debug counts are unchanged. 「關卡照舊」
+
 ## Independent development line
 
 Owner chat, relayed by the independent line. It is an exception, not an llmtool route; only Owner-stated rules belong here.
