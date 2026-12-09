@@ -14,12 +14,14 @@ from llmtool.trust import TrustError
 _MARKER = 'marker-value-q7'
 
 
-def _report(*components):
+def _report(*components, overall=None):
     items = [doctor._component(name, code, status) for name, code, status in components]
+    if overall is None:
+        overall = 'not-ready' if any(item['status'] == 'FAIL' for item in items) else 'ready'
     return {
         'schema_version': 1,
         'offline_only': True,
-        'overall': 'not-ready' if any(item['status'] == 'FAIL' for item in items) else 'ready',
+        'overall': overall,
         'degraded': False,
         'components': items,
         'summary': {},
@@ -320,10 +322,102 @@ class AppliableTests(SetupPlanTestBase):
                                 ('gh', 'GH_AUTH_UNAUTHENTICATED', 'FAIL'))
         with patch.object(doctor, 'doctor_readiness', return_value=required_fail):
             self.assertFalse(self.plan(readiness=True).appliable)
+        # Security finding F1 (v94): an optional failure makes doctor's overall
+        # result not-ready, and a not-ready result never yields an appliable plan.
+        self.assertEqual(optional_fail['overall'], 'not-ready')
         with patch.object(doctor, 'doctor_readiness', return_value=optional_fail):
-            self.assertTrue(self.plan(readiness=True).appliable)
+            self.assertFalse(self.plan(readiness=True).appliable)
         with patch.object(doctor, 'doctor_readiness', return_value=_READY):
             self.assertTrue(self.plan(readiness=True).appliable)
+
+    def test_an_overall_not_ready_result_blocks_apply_without_required_failures(self):
+        # Security finding F1 (v94): gh found but not auth-checked; no
+        # required component fails, yet doctor says not-ready.
+        unverified = _report(('runtime', 'RUNTIME_OK', 'PASS'),
+                             ('git', 'GIT_AVAILABLE', 'PASS'),
+                             ('gh', 'GH_AUTH_NOT_RUN', 'NOT_RUN'),
+                             overall='not-ready')
+        with patch.object(doctor, 'doctor_readiness', return_value=unverified):
+            plan = self.plan(readiness=True)
+        step = plan.steps[2]
+        # The step keeps the report and its digest; only appliable changes.
+        self.assertEqual(step.state, setup_plan.PLANNED)
+        self.assertIs(step.plan, unverified)
+        self.assertEqual(step.digest, setup_plan.readiness_digest(unverified))
+        self.assertIsNone(step.code)
+        self.assertFalse(plan.appliable)
+        self.assertTrue(setup_plan.readiness_blocks(unverified))
+
+    def test_a_missing_or_unknown_overall_blocks_apply(self):
+        missing = dict(_READY)
+        del missing['overall']
+        cases = [('missing', missing)]
+        for value in (None, 'READY', 'degraded', '', True, 1):
+            cases.append((repr(value), dict(_READY, overall=value)))
+        cases.append(('not-a-mapping', ['ready']))
+        cases.append(('no-components', {'overall': 'ready'}))
+        for label, report in cases:
+            with self.subTest(case=label):
+                self.assertTrue(setup_plan.readiness_blocks(report))
+                with patch.object(doctor, 'doctor_readiness', return_value=report):
+                    plan = self.plan(readiness=True)
+                self.assertEqual(plan.steps[2].state, setup_plan.PLANNED)
+                self.assertFalse(plan.appliable)
+
+    def test_a_ready_result_and_unrequested_readiness_do_not_block(self):
+        self.assertFalse(setup_plan.readiness_blocks(_READY))
+        with patch.object(doctor, 'doctor_readiness', return_value=_READY):
+            self.assertTrue(self.plan(readiness=True).appliable)
+        with patch.object(doctor, 'doctor_readiness',
+                          side_effect=AssertionError('readiness not requested')):
+            plan = self.plan()
+        self.assertEqual(plan.steps[2].state, setup_plan.NOT_REQUESTED)
+        self.assertTrue(plan.appliable)
+
+    def test_unverified_gh_auth_through_the_real_doctor_blocks_apply(self):
+        # Security finding F1 (v94), end to end: the real doctor_readiness
+        # and the real planner; only the lower-level observations are mocked.
+        # gh is present on the supplied PATH, every other component passes.
+        planted = self.base / 'gh-bin'
+        planted.mkdir()
+        script = planted / 'gh'
+        script.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
+        script.chmod(0o755)
+
+        def passing(name):
+            return doctor._component(name, name.upper() + '_OK', 'PASS')
+
+        def components(scope=None):
+            others = [passing(name) for name in
+                      ('runtime', 'platform', 'install_mode', 'git', 'agent_clis',
+                       'developer_routes', 'dispatch_policy', 'project_registry')]
+            return others + [doctor._check_gh(scope)]
+
+        results = {}
+        for label, path in (('gh-present', planted), ('gh-absent', self.bin)):
+            self.env = dict(self.env, PATH=str(path))
+            with patch.object(doctor, 'collect_doctor_components', side_effect=components), \
+                    patch.object(doctor, '_doctor_output', return_value=('', False, 'ready')), \
+                    patch('llmtool.doctor.subprocess.run',
+                          side_effect=AssertionError('program executed')), \
+                    patch('llmtool.doctor.subprocess.Popen',
+                          side_effect=AssertionError('program executed')):
+                results[label] = self.plan(readiness=True)
+        present = results['gh-present']
+        step = present.steps[2]
+        self.assertEqual(step.state, setup_plan.PLANNED)
+        by_name = {item['name']: item for item in step.plan['components']}
+        self.assertEqual((by_name['gh']['code'], by_name['gh']['status']),
+                         ('GH_AUTH_NOT_RUN', 'NOT_RUN'))
+        self.assertFalse(any(item['requiredness'] == 'required' and item['status'] == 'FAIL'
+                             for item in step.plan['components']))
+        self.assertEqual(step.plan['overall'], 'not-ready')
+        self.assertEqual(step.digest, setup_plan.readiness_digest(step.plan))
+        self.assertFalse(present.appliable)
+        # Control: gh absent, everything else passing: ready and appliable.
+        absent = results['gh-absent']
+        self.assertEqual(absent.steps[2].plan['overall'], 'ready')
+        self.assertTrue(absent.appliable)
 
     def test_real_readiness_for_the_supplied_home(self):
         # The empty PATH means git is missing, a required component.

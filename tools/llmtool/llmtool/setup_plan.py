@@ -36,8 +36,12 @@ Each step has its name and exactly one of:
 
 One refused step never hides another: every requested step is run and
 reported.  The whole plan is not appliable when any requested step refused or
-when the readiness result has a ``required`` component whose status is
-``FAIL``.
+when a requested readiness result does not establish readiness: its
+``overall`` is not exactly ``'ready'`` (doctor's own complete decision, which
+includes an unverified gh auth status, ``GH_AUTH_NOT_RUN``, for a supplied
+home), or it has a ``required`` component whose status is ``FAIL``, or it is
+malformed.  The readiness step itself stays ``planned`` with its report and
+digest unchanged; only the plan's ``appliable`` reflects the gate.
 
 Combined digest: SHA-256 over the compact, key-sorted JSON of the plan format
 version and, per step in order, its name, its state and its digest (planned)
@@ -281,11 +285,20 @@ def _readiness_step(requested, env, home):
 
 
 def readiness_blocks(report):
-    """True when a ``required`` readiness component has status ``FAIL``."""
+    """True unless the readiness result establishes readiness (fail closed).
+
+    Security finding F1 (v94).  It blocks when ``overall`` is missing or is
+    not exactly ``'ready'`` (so doctor's own not-ready decision, including an
+    unverified gh auth status for a supplied home, is never discarded), when
+    a ``required`` component has status ``FAIL``, or when the result is
+    malformed.
+    """
     try:
+        if report.get('overall') != 'ready':
+            return True
         return any(item['requiredness'] == 'required' and item['status'] == 'FAIL'
                    for item in report['components'])
-    except (KeyError, TypeError):
+    except (AttributeError, KeyError, TypeError):
         return True
 
 
