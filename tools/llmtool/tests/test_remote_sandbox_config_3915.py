@@ -220,11 +220,16 @@ class ExistingBehaviourPathTests(_PlanTestBase):
                 self._assert_protected(run, os.path.realpath(cfg))
 
     def test_symlink_into_another_protected_path_or_system_path_is_allowed(self):
+        # The absolute target uses the resolved config path: an unresolved
+        # temporary path can pass through a host alias (macOS /var ->
+        # /private/var) that the host script rightly refuses as a step it
+        # cannot check.
         _populate(self.config_dir)
-        os.symlink(str(self.config_dir / 'agents'), str(self.config_dir / 'skills' / 'shared-agents'))
-        os.symlink('/usr/bin', str(self.config_dir / 'hooks' / 'system-bin'))
+        cfg_real = os.path.realpath(self.config_dir)
+        os.symlink(os.path.join(cfg_real, 'agents'), os.path.join(cfg_real, 'skills', 'shared-agents'))
+        os.symlink('/usr/bin', os.path.join(cfg_real, 'hooks', 'system-bin'))
         _probe, run = self._launch()
-        self._assert_protected(run, os.path.realpath(self.config_dir))
+        self._assert_protected(run, cfg_real)
 
     def test_link_chain_through_protected_and_system_steps_only_is_allowed(self):
         # Every step of these resolutions is a protected path, a read-only
