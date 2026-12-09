@@ -75,6 +75,10 @@ from .developer_routes.gw_agent import (_GATEWAY_DATA_CLASS, _normalize_gw_agent
                                         GATEWAY_SOURCE_DIR, GATEWAY_STALE_CODE,
                                         cleanup_audit_copies, installed_gateway_stale)
 from .developer_routes.agy import _CONVERSATION as AGY_CONVERSATION
+from .developer_routes.claude import (CLAUDE_ROUTE_MAC, CLAUDE_ROUTE_REMOTE,
+                                      REMOTE_OUTCOME_ACCEPTED, REMOTE_OUTCOME_FAILED,
+                                      REMOTE_OUTCOME_UNKNOWN, claude_route_setting_path,
+                                      run_remote_claude, select_claude_route)
 from . import gw_agent_callsite, gw_agent_wiring
 from .task_verification import (AcceptanceCriterion, CriterionKind, TaskContract)
 from .test_data_rule import TEST_DATA_RULE
@@ -1177,6 +1181,12 @@ def add_task_submission_parsers(actions):
                              help=('caller PM session (native UUID or pm- ID); must own '
                                    'the Task; default: CLAUDE_CODE_SESSION_ID or '
                                    'CODEX_THREAD_ID'))
+    # #3925: a Claude no-change answer of a split child or REPLAN whose read list
+    # missed a needed file; the retry adds read-only paths, nothing else changes.
+    retry_start.add_argument('--add-read-path', action='append', metavar='PATH',
+                             help=('#3925: retry a Claude CLAUDE_NO_CHANGES answer of a split '
+                                   'child or REPLAN Task with this read-only path added '
+                                   '(repeat as needed); write and acceptance are unchanged'))
     # #3471: the delegate repair cap may require a confirmed root cause that the
     # stored repair packet does not carry (the first delegate was admitted through
     # these arguments). The retry hands them to the same unchanged check.
@@ -3222,6 +3232,60 @@ def _post_caller_verdict(store, args, result):
         os.close(fd)
 
 
+def _repair_root_task_refusal(store, task_id):
+    """Refuse a repair Task ID before review-dispatch, advance or drive (#3843).
+
+    Uses the same rule as ``review_repair.repair_review``: a Task that appears
+    as ``repair_task_id`` in another record's ``review_repair_claims`` is
+    refused with ``REPAIR_ROOT_TASK_REQUIRED`` naming the ROOT Task ID.
+    Any read failure while scanning to decide the question fails closed with
+    ``REPAIR_COUNT_UNAVAILABLE``.
+    """
+    if not callable(getattr(store, 'task_ids', None)):
+        return None
+    try:
+        candidate_ids = list(store.task_ids())
+    except Exception:
+        return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
+                'next': 'REFUSED', 'codes': ['REPAIR_COUNT_UNAVAILABLE'], 'acked': []}
+    for other_id in candidate_ids:
+        if other_id == task_id:
+            continue
+        try:
+            other_record = store.get(other_id)
+        except Exception:
+            return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
+                    'next': 'REFUSED', 'codes': ['REPAIR_COUNT_UNAVAILABLE'], 'acked': []}
+        if type(other_record) is not dict:
+            return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
+                    'next': 'REFUSED', 'codes': ['REPAIR_COUNT_UNAVAILABLE'], 'acked': []}
+        if other_record.get('task_id') == task_id:
+            continue
+        other_claims = other_record.get('review_repair_claims')
+        if other_claims is None:
+            continue
+        if (type(other_claims) is not list or
+                any(type(item) is not dict for item in other_claims)):
+            return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
+                    'next': 'REFUSED', 'codes': ['REPAIR_COUNT_UNAVAILABLE'], 'acked': []}
+        if any(item.get('repair_task_id') == task_id for item in other_claims):
+            root_id = other_record.get('task_id')
+            if type(root_id) is not str or not root_id:
+                root_id = other_id
+            return {
+                'task_id': task_id,
+                'root_task_id': root_id,
+                'step': 'REFUSED',
+                'result': None,
+                'next': 'REFUSED',
+                'codes': ['REPAIR_ROOT_TASK_REQUIRED'],
+                'acked': [],
+                'message': (f'REPAIR_ROOT_TASK_REQUIRED: Task {task_id} is a repair Task; '
+                            f'use ROOT Task {root_id}'),
+            }
+    return None
+
+
 def run_task_review_dispatch(args, *, store=None):
     """Thin CLI adapter for the one-shot Reviewer dispatcher.
 
@@ -3241,6 +3305,10 @@ def run_task_review_dispatch(args, *, store=None):
         pm_caller.check_caller(store, args.task_id, getattr(args, 'pm_session', None))
     except pm_caller.PMCallerRefused as exc:
         _print(pm_caller.refusal(args.task_id, exc.code))
+        return 1
+    refusal = _repair_root_task_refusal(store, args.task_id)
+    if refusal is not None:
+        _print(refusal)
         return 1
     from . import review_dispatch
     if not review_dispatch.cli_test_gate_allows(
@@ -3354,6 +3422,10 @@ def run_task_advance(args, *, store=None, **adapters):
     pending = _pending_split_refusal(store, args.task_id)
     if pending is not None:
         _print(pending)
+        return 1
+    refusal = _repair_root_task_refusal(store, args.task_id)
+    if refusal is not None:
+        _print(refusal)
         return 1
     if owner_acceptance is not None:
         adapters = dict(adapters, owner_acceptance=owner_acceptance)
@@ -3490,6 +3562,9 @@ def run_task_drive(args, *, store=None, sleep=None, advance_call=None,
                                             getattr(args, 'pm_session', None))
     except pm_caller.PMCallerRefused as exc:
         return emit(1, pm_caller.refusal(args.task_id, exc.code))
+    refusal = _repair_root_task_refusal(store, args.task_id)
+    if refusal is not None:
+        return emit(1, refusal)
     read_tree = source_freshness.code_tree if code_tree_read is None else code_tree_read
     tree_reads = []
 
@@ -5400,6 +5475,145 @@ def _revision_sources(root, source_sha):
     return read
 
 
+def _has_invalid_text_char(text):
+    return any((ord(char) < 32 and char not in '\t\n\r') or
+               127 <= ord(char) <= 159 or unicodedata.category(char) == 'Cf'
+               for char in text)
+
+
+def _strip_cr(line):
+    return line[:-1] if line.endswith('\r') else line
+
+
+def _invalid_hunk_text(lines, index, *, new_file, deleted_file):
+    hunk_raw = lines[index]
+    hunk = _HUNK_HEADER.fullmatch(_strip_cr(hunk_raw))
+    if _has_invalid_text_char(hunk_raw) or hunk is None:
+        return index, None
+    old_remaining = int(hunk.group(2) or '1')
+    new_remaining = int(hunk.group(4) or '1')
+    if (new_file and old_remaining != 0) or (deleted_file and new_remaining != 0):
+        return index, None
+    index += 1
+    old_seen = new_seen = 0
+    while index < len(lines) and (old_seen < old_remaining or new_seen < new_remaining):
+        body_raw = lines[index]
+        body_line = _strip_cr(body_raw)
+        if body_line.startswith('\\ No newline at end of file'):
+            if _has_invalid_text_char(body_raw):
+                return index, True
+            index += 1
+            continue
+        if body_line.startswith(' '):
+            old_seen += 1
+            new_seen += 1
+        elif body_line.startswith('-') and not new_file:
+            old_seen += 1
+        elif body_line.startswith('+') and not deleted_file:
+            if _has_invalid_text_char(body_raw):
+                return index, True
+            new_seen += 1
+        else:
+            return index, None
+        if old_seen > old_remaining or new_seen > new_remaining:
+            return index, None
+        index += 1
+    if old_seen != old_remaining or new_seen != new_remaining:
+        return index, None
+    while index < len(lines) and _strip_cr(lines[index]).startswith('\\ No newline at end of file'):
+        if _has_invalid_text_char(lines[index]):
+            return index, True
+        index += 1
+    return index, False
+
+
+def _invalid_developer_text(value):
+    """Return True when any screened line of ``value`` has a control or Cf char.
+
+    Context (' ') and removed ('-') lines inside a valid unified-diff hunk
+    are left unscreened for these characters so repository files containing
+    existing format characters (e.g. U+200B) can still be edited nearby.
+    Every other line—file headers, path lines, hunk headers, added lines,
+    no-newline markers, and any line outside a hunk—is screened.
+    """
+    lines = value.split('\n')
+    if value.endswith('\n'):
+        lines.pop()
+    index = 0
+    while index < len(lines):
+        raw_line = lines[index]
+        match = _DIFF_HEADER.fullmatch(_strip_cr(raw_line))
+        if match is None:
+            break
+        left, right = match.groups()
+        if (_has_invalid_text_char(raw_line) or
+                left.startswith('"') or right.startswith('"') or left != right or
+                left == 'dev/null' or right == 'dev/null' or
+                not left or left.startswith('/') or '\\' in left or
+                any(part in ('', '.', '..') for part in left.split('/'))):
+            break
+        path = left
+        index += 1
+
+        new_file = deleted_file = False
+        if index < len(lines):
+            mode_raw = lines[index]
+            mode_line = _strip_cr(mode_raw)
+            if mode_line.startswith('new file mode '):
+                if _has_invalid_text_char(mode_raw) or mode_line != 'new file mode 100644':
+                    break
+                new_file = True
+                index += 1
+            elif mode_line.startswith('deleted file mode '):
+                if _has_invalid_text_char(mode_raw) or mode_line != 'deleted file mode 100644':
+                    break
+                deleted_file = True
+                index += 1
+            elif mode_line.startswith(_MODE_METADATA):
+                break
+
+        index_count = 0
+        while index < len(lines) and _strip_cr(lines[index]).startswith(_INDEX_METADATA):
+            if _has_invalid_text_char(lines[index]):
+                return True
+            index_count += 1
+            index += 1
+
+        if ((new_file or deleted_file) and
+                (index == len(lines) or _strip_cr(lines[index]).startswith('diff --git ')) and
+                index_count == 1):
+            if re.fullmatch(r'index [0-9a-f]+\.\.[0-9a-f]+(?: 100644)?',
+                            _strip_cr(lines[index - 1])):
+                continue
+            break
+
+        if index + 2 >= len(lines):
+            break
+        old_raw, new_raw = lines[index], lines[index + 1]
+        expected_old = '--- /dev/null' if new_file else '--- a/' + path
+        if _has_invalid_text_char(old_raw) or _strip_cr(old_raw) != expected_old:
+            break
+        if not new_file and _strip_cr(new_raw) == '+++ /dev/null':
+            deleted_file = True
+        expected_new = '+++ /dev/null' if deleted_file else '+++ b/' + path
+        if _has_invalid_text_char(new_raw) or _strip_cr(new_raw) != expected_new:
+            break
+        index += 2
+
+        aborted = False
+        while index < len(lines) and not _strip_cr(lines[index]).startswith('diff --git '):
+            index, invalid = _invalid_hunk_text(
+                lines, index, new_file=new_file, deleted_file=deleted_file)
+            if invalid is True:
+                return True
+            if invalid is None:
+                aborted = True
+                break
+        if aborted:
+            break
+    return any(_has_invalid_text_char(item) for item in lines[index:])
+
+
 def _strict_developer_output_rejection(value, write_paths, *, allow_new_files=True,
                                        sources=None):
     """Apply the unchanged envelope, strict diff, and write-scope checks.
@@ -5415,9 +5629,7 @@ def _strict_developer_output_rejection(value, write_paths, *, allow_new_files=Tr
         return 'DEVELOPER_OUTPUT_INVALID_TEXT'
     if len(raw) > RESPONSE_LIMIT:
         return 'DEVELOPER_OUTPUT_TOO_LARGE'
-    if any((ord(char) < 32 and char not in '\t\n\r') or
-           127 <= ord(char) <= 159 or unicodedata.category(char) == 'Cf'
-           for char in value):
+    if _invalid_developer_text(value):
         return 'DEVELOPER_OUTPUT_INVALID_TEXT'
     if developer_diff_sensitive(value, _added_diff_content(value), _patch_paths, sources):
         return 'DEVELOPER_OUTPUT_SENSITIVE'
@@ -7167,6 +7379,9 @@ class _DeveloperProfile(tuple):
     """
     requested_model = None
     model_source = None
+    # #3718 R-4: the Claude role's account name; a remote run selects that
+    # account's config directory on the host. None when the role names none.
+    account = None
 
 
 def _developer_model_source(role):
@@ -7272,7 +7487,10 @@ def _claude_developer_profile(route_config, *, owner_override=None, repository=N
     except RouteError:
         raise LLMToolError('claude-developer role model or effort is invalid') from None
     _require_developer_model('claude-developer', 'claude', route_config, model, role)
-    return _profile_with_provenance((model, effort, config_dir), role, requested)
+    profile = _profile_with_provenance((model, effort, config_dir), role, requested)
+    account = role.get('account')
+    profile.account = account if type(account) is str and account else None
+    return profile
 
 
 _GW_AGENT_EFFORTS = ('minimal', 'low', 'medium', 'high')
@@ -8060,8 +8278,39 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
                 # Parsed step usage travels with the session refusal.
                 execution={**_direct_execution(result, status='UNKNOWN', evidence=True),
                            'usage_source': 'UNKNOWN'})
-        saved = store.compare_and_update(
-            task['task_id'], expected={'developer': expected_developer}, **final_write)
+        try:
+            saved = store.compare_and_update(
+                task['task_id'], expected={'developer': expected_developer}, **final_write)
+        except (KeyboardInterrupt, CLIHostTermination):
+            raise
+        except Exception as exc:
+            if not (getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE' and
+                    type(developer.get('artifact')) is str):
+                raise
+            # #3839: mirror #3450 (Claude route). When the store refuses the
+            # diff's added lines as sensitive, record DEVELOPER_OUTPUT_SENSITIVE
+            # plus the text-free screen record so the #981 disposition applies.
+            # The refused text is kept nowhere: the screen record is written
+            # from it in memory, and no diagnostic capture is made.
+            refused = developer['artifact']
+            observed = copy.deepcopy(developer)
+            try:
+                developer.update(artifact=None, artifact_sha256=None)
+                saved = _persist_developer_output_rejection(
+                    store, task['task_id'], developer, 'DEVELOPER_OUTPUT_SENSITIVE',
+                    developer.get('usage'), refused, provider_type='opencode-cli',
+                    model=model,
+                    max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
+                    expected_developer=expected_developer, capture_output=False)
+            except (KeyboardInterrupt, CLIHostTermination):
+                raise
+            except Exception:
+                # The refusal could not be saved; keep the prior Task record.
+                developer.clear()
+                developer.update(observed)
+                refused = observed = None
+                raise
+            refused = observed = None
     except (KeyboardInterrupt, CLIHostTermination) as exc:
         saved = _persist_opencode_interruption(
             store, task['task_id'], developer, exc, model=model,
@@ -9198,8 +9447,85 @@ def _persist_claude_route_refusal(store, task_id, developer, exc, error_code, *,
     store.update(task_id, developer=developer)
 
 
+def _claude_d6_post_apply_check(registration, snapshot, write_paths, config):
+    """The Claude delegate's post-run D6 checks: binding, diff, size and write scope.
+
+    Returns ``(failure_code, changed_paths, raw)``. ``failure_code`` is
+    CLAUDE_D6_BINDING_CHANGED (``changed_paths`` and ``raw`` are None),
+    CLAUDE_OUTPUT_TOO_LARGE or CLAUDE_WRITE_SCOPE_VIOLATION, else None. An
+    empty diff returns None with the empty diff, so the caller decides what no
+    change means. A failing registry, snapshot or diff read raises.
+    """
+    after_registration = task_completion.read_d6_registration(
+        registration.task_id, registration.common_dir)
+    after = task_completion.collect_git_snapshot(registration.root)
+    if (after_registration != registration or after.root != registration.root or
+            after.common_dir != registration.common_dir or after.branch != registration.branch or
+            after.head != snapshot.head):
+        return 'CLAUDE_D6_BINDING_CHANGED', None, None
+    changed_paths, raw = task_completion._worktree_diff(registration.root, snapshot.head)
+    if not changed_paths or not raw:
+        return None, changed_paths, raw
+    # #1815: the route cap from developer-routes.json (max_diff_bytes).
+    # #2049: use the config bound at dispatch; a merge during the run must not change it.
+    if len(raw) > resolve_route_max_diff_bytes("claude", config=config):
+        return 'CLAUDE_OUTPUT_TOO_LARGE', changed_paths, raw
+    if any(path not in write_paths for path in changed_paths):
+        return 'CLAUDE_WRITE_SCOPE_VIOLATION', changed_paths, raw
+    return None, changed_paths, raw
+
+
+# #3718 R-4: the post-apply D6 check of a remote run that did not end accepted,
+# kept as developer.error_cause beside the remote run's own state and code.
+CLAUDE_REMOTE_D6_UNCHANGED = 'REMOTE_D6_UNCHANGED'
+CLAUDE_REMOTE_D6_CHECK_PASSED = 'REMOTE_D6_CHECK_PASSED'
+CLAUDE_REMOTE_D6_CHECK_UNKNOWN = 'REMOTE_D6_CHECK_UNKNOWN'
+
+
+def _claude_remote_d6_cause(registration, snapshot, write_paths, config):
+    """#3718 R-4: one fixed code for the D6 state after a non-accepted remote run.
+
+    The remote run may have applied files to the D6 before an uncertain
+    removal or cleanup, so the same checks as an accepted run judge the D6:
+    a failing check gives its own code, an empty diff REMOTE_D6_UNCHANGED, a
+    passing one REMOTE_D6_CHECK_PASSED, and a check that could not run
+    REMOTE_D6_CHECK_UNKNOWN. It never changes the outcome's state or code.
+    """
+    try:
+        failure_code, changed_paths, raw = _claude_d6_post_apply_check(
+            registration, snapshot, write_paths, config)
+    except Exception:
+        return CLAUDE_REMOTE_D6_CHECK_UNKNOWN
+    if failure_code is not None:
+        return failure_code
+    if not changed_paths or not raw:
+        return CLAUDE_REMOTE_D6_UNCHANGED
+    return CLAUDE_REMOTE_D6_CHECK_PASSED
+
+
+def _record_claude_remote_outcome(store, task_id, developer, model, state, code,
+                                  error_cause=None):
+    """#3718 R-4: store a Claude run that ended unavailable or with an unknown outcome.
+
+    ``state`` is DEVELOPER_UNAVAILABLE or DEVELOPER_OUTCOME_UNKNOWN and
+    ``code`` the fixed code of the setting refusal or of the remote run's own
+    result. ``error_cause`` is the fixed code of the post-apply D6 check of a
+    remote run (_claude_remote_d6_cause), else absent. No artifact, usage or
+    execution facts are invented.
+    """
+    developer.update(state=state, provider_type='claude-cli', model=model,
+                     error_code=code, artifact=None, artifact_sha256=None)
+    if error_cause is not None:
+        developer['error_cause'] = error_cause
+    store.update(task_id, developer=developer)
+    _print(_task_view(store.get(task_id)))
+    return 1
+
+
 def run_task_claude_delegate(args, *, store, route_runner=None,
-                             expected_failed_developer=None, d6_unchanged=None):
+                             expected_failed_developer=None, d6_unchanged=None,
+                             route_setting_path=None, remote_dir_transport=None,
+                             remote_process_transport=None):
     """Run Claude CLI in its Owner-assigned, registered D6 worktree.
 
     #2188 design section 3: with ``expected_failed_developer`` D (only from
@@ -9210,6 +9536,18 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     entry. ``d6_unchanged`` is the live D6 probe of check 6 (default
     _d6_unchanged_probe). Without D the delegate is unchanged, except that a
     repair packet is also persisted as ``repair_packet`` at the first CAS.
+
+    #3718 R-4: the user setting at ``route_setting_path`` (default
+    claude_route_setting_path()) chooses where the run executes. No setting,
+    or the Mac, runs locally exactly as before. A remote host entry runs the
+    same request through run_remote_claude (``remote_dir_transport`` and
+    ``remote_process_transport`` are the remote run's transports, for tests).
+    A setting refusal is stored as DEVELOPER_UNAVAILABLE under its own code
+    before any provider call; a remote result is stored under the remote
+    run's own code (remote_outcome). A remote result that did not end
+    accepted still has the D6 judged by the same post-apply checks, kept as
+    ``error_cause`` (_claude_remote_d6_cause). There is never a fallback to
+    the Mac.
     """
     retry = expected_failed_developer is not None
     owner_ref = getattr(args, 'owner_ref', None)
@@ -9271,25 +9609,35 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     route_config = dict(route_value)
     claude_profile = _claude_developer_profile(route_config)
     model, effort, config_dir = claude_profile
-    executable = shutil.which('claude')
-    if executable is None:
-        raise LLMToolError('Claude executable is unavailable')
+    # #3718 R-4: the explicit route setting; no file means the Mac.
+    claude_route, remote_entry, setting_refusal = select_claude_route(
+        claude_route_setting_path() if route_setting_path is None else route_setting_path)
+    if claude_route == CLAUDE_ROUTE_MAC:
+        executable = shutil.which('claude')
+        if executable is None:
+            raise LLMToolError('Claude executable is unavailable')
+    elif claude_route == CLAUDE_ROUTE_REMOTE:
+        # The host's own executable; the remote runner accepts only that one.
+        executable = remote_entry['executable']
+    else:
+        executable = None
     route_config.update(executable=executable, config_dir=config_dir)
     route = _DiagnosedClaudeRoute(route_config)
-    try:
-        # #1002's kernel log observed Claude writing <target>.tmp.<pid>.<12 hex>.
-        boundary_impl = for_platform(denied_dirs=route_config['denied_dirs'],
-                                     allow_claude_tmp=True)
-    except Exception:
-        raise LLMToolError('BLOCKED_WRITE_ISOLATION') from None
-    if isinstance(boundary_impl, UnsupportedBoundary):
-        raise LLMToolError('BLOCKED_WRITE_ISOLATION')
-    try:
-        prepared = boundary_impl.prepare(registration.root, write_paths, ())
-    except Exception:
-        raise LLMToolError('BLOCKED_WRITE_ISOLATION') from None
-    if type(prepared) is not tuple or len(prepared) != 2 or not prepared[1]:
-        raise LLMToolError('BLOCKED_WRITE_ISOLATION')
+    if claude_route == CLAUDE_ROUTE_MAC:
+        try:
+            # #1002's kernel log observed Claude writing <target>.tmp.<pid>.<12 hex>.
+            boundary_impl = for_platform(denied_dirs=route_config['denied_dirs'],
+                                         allow_claude_tmp=True)
+        except Exception:
+            raise LLMToolError('BLOCKED_WRITE_ISOLATION') from None
+        if isinstance(boundary_impl, UnsupportedBoundary):
+            raise LLMToolError('BLOCKED_WRITE_ISOLATION')
+        try:
+            prepared = boundary_impl.prepare(registration.root, write_paths, ())
+        except Exception:
+            raise LLMToolError('BLOCKED_WRITE_ISOLATION') from None
+        if type(prepared) is not tuple or len(prepared) != 2 or not prepared[1]:
+            raise LLMToolError('BLOCKED_WRITE_ISOLATION')
     pm_goal = _screen_text(assignment.get('goal'), REQUEST_LIMIT)
     prompt_packet = {
         'task_id': task['task_id'], 'run_id': task['run_id'],
@@ -9388,6 +9736,11 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             raise LLMToolError('START_RETRY_CONFLICT: the Task changed before the retry '
                                'write; nothing was written') from None
         raise LLMToolError('developer assignment already exists; duplicate dispatch refused') from None
+    if setting_refusal is not None:
+        # #3718 R-4: a refused route setting ends the run before any provider
+        # call, with no local run, as an unavailable outcome under its own code.
+        return _record_claude_remote_outcome(store, task['task_id'], developer, model,
+                                             'DEVELOPER_UNAVAILABLE', setting_refusal)
     owner_gate_denied = False
     # Bound before the try: every failure handler asks whether a result returned.
     result = None
@@ -9430,23 +9783,66 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                             'policy_sha256': proof.get('policy_sha256')
                             if hasattr(proof, 'get') else None}
                 return proof
-        execute = run_route if route_runner is None else route_runner
-        result = execute(route, {
+        route_request = {
             'root': registration.root, 'model': model, 'effort': effort,
             'expected_branch': registration.branch, 'expected_head': snapshot.head,
             'read_paths': read_paths, 'write_paths': write_paths, 'executable': executable,
             'prompt': prompt, 'timeout': timeout, 'state_dirs': (),
-        }, gate=route_gate, boundary=GatedBoundary(), snapshot=capture_snapshot)
+        }
+        if claude_route == CLAUDE_ROUTE_MAC:
+            execute = run_route if route_runner is None else route_runner
+            result = execute(route, route_request, gate=route_gate, boundary=GatedBoundary(),
+                             snapshot=capture_snapshot)
+        else:
+            # #3718 R-4: a fresh dispatch gate before the remote run starts
+            # admission, a host hold check or the directory preparation: a
+            # revoked dispatch or a changed binding reaches no host at all. It
+            # refuses as run_route's own gate does, through the RouteError
+            # refusal record below; run_route still re-checks it later.
+            try:
+                remote_decision = route_gate()
+            except RouteError:
+                raise
+            except Exception:
+                raise RouteError('CLAUDE_DISPATCH_DENIED') from None
+            if (remote_decision is not True and
+                    getattr(remote_decision, 'allowed', None) is not True):
+                raise RouteError('CLAUDE_DISPATCH_DENIED',
+                                 blocked_reason='OWNER_DISPATCH_DENIED')
+            # The same request on the remote host. The outcome kind and code
+            # come from the remote run's own result, never re-derived.
+            remote_run = run_remote_claude(
+                route, route_request, host_entry=remote_entry,
+                account_name=getattr(claude_profile, 'account', None), gate=route_gate,
+                snapshot=capture_snapshot, run_route_fn=route_runner,
+                dir_transport=remote_dir_transport,
+                process_transport=remote_process_transport)
+            if remote_run['kind'] == REMOTE_OUTCOME_FAILED:
+                # Launched, ended with a known failure and confirmed cleanup:
+                # the existing Claude refusal record, under the remote run's code.
+                result = remote_run['result']
+                error = remote_run['error']
+                if error is None or error.code != remote_run['code']:
+                    error = RouteError(remote_run['code'])
+                raise error
+            if remote_run['kind'] != REMOTE_OUTCOME_ACCEPTED:
+                # The remote run may have applied files before an uncertain
+                # removal or cleanup: the post-apply D6 checks still judge the
+                # D6, and their result is kept beside the remote state and code.
+                return _record_claude_remote_outcome(
+                    store, task['task_id'], developer, model,
+                    'DEVELOPER_OUTCOME_UNKNOWN'
+                    if remote_run['kind'] == REMOTE_OUTCOME_UNKNOWN
+                    else 'DEVELOPER_UNAVAILABLE', remote_run['code'],
+                    error_cause=_claude_remote_d6_cause(
+                        registration, snapshot, write_paths, config))
+            result = remote_run['result']
         _record_skill_delivery(task, registration, snapshot, 'claude', model,
                                card_prefix_sha256, result)
-        after_registration = task_completion.read_d6_registration(
-            registration.task_id, registration.common_dir)
-        after = task_completion.collect_git_snapshot(registration.root)
-        if (after_registration != registration or after.root != registration.root or
-                after.common_dir != registration.common_dir or after.branch != registration.branch or
-                after.head != snapshot.head):
-            raise RouteError('CLAUDE_D6_BINDING_CHANGED')
-        changed_paths, raw = task_completion._worktree_diff(registration.root, snapshot.head)
+        check_code, changed_paths, raw = _claude_d6_post_apply_check(
+            registration, snapshot, write_paths, config)
+        if check_code == 'CLAUDE_D6_BINDING_CHANGED':
+            raise RouteError(check_code)
         if not changed_paths or not raw:
             carry = _claude_committed_carry(task, store, registration, snapshot, developer,
                                             completion, result, write_paths, test_policy)
@@ -9468,12 +9864,9 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             except Exception:
                 raise RouteError('CLAUDE_NO_CHANGES') from None
             raise _ClaudeCommittedCarry()
-        # #1815: the route cap from developer-routes.json (max_diff_bytes).
-        # #2049: use the config bound at dispatch; a merge during the run must not change it.
-        if len(raw) > resolve_route_max_diff_bytes("claude", config=config):
-            raise RouteError('CLAUDE_OUTPUT_TOO_LARGE')
-        if any(path not in write_paths for path in changed_paths):
-            raise RouteError('CLAUDE_WRITE_SCOPE_VIOLATION')
+        # CLAUDE_OUTPUT_TOO_LARGE (#1815, #2049) or CLAUDE_WRITE_SCOPE_VIOLATION.
+        if check_code is not None:
+            raise RouteError(check_code)
         artifact = raw.decode('utf-8', 'strict')
         usage = _normalize_agy_usage(result.usage)
         _record_provider_model(developer, getattr(result, 'model', None))
@@ -12900,6 +13293,29 @@ def _start_retry_count(record):
         scoped, limit=worker_dispatch.MAX_START_RETRIES_PER_TASK)
 
 
+def _start_retry_added_reads(args, failed, profile):
+    """#3925: the read-only paths ``--add-read-path`` adds, in order, or [] when none.
+
+    Only a Claude developer record is admitted. Each path must be a non-empty
+    string not already in the failed start's read list and not repeated; the
+    delegate validates them as read paths. Anything else refuses before any
+    write.
+    """
+    added = getattr(args, 'add_read_path', None)
+    if added is None:
+        return []
+    if profile != 'claude':
+        raise LLMToolError('START_RETRY_READ_ADD_UNSUPPORTED: --add-read-path retries only a '
+                           'Claude Developer answer; no Task or D6 write was made')
+    current = failed.get('read_paths') if type(failed) is dict else None
+    if (type(added) is not list or not added or type(current) is not list or
+            any(type(path) is not str or not path or path in current for path in added) or
+            len(set(added)) != len(added)):
+        raise LLMToolError('START_RETRY_READ_ADD_INVALID: each --add-read-path must be a new '
+                           'path not already read; no Task or D6 write was made')
+    return list(added)
+
+
 def _not_start_failure(verdict):
     return LLMToolError(f'START_RETRY_NOT_START_FAILURE: check {verdict.failed_check} '
                         'of the #2188 start-failure definition did not pass; '
@@ -12985,7 +13401,12 @@ def _start_retry_claim(args, store, task, failed, developer, completion, registr
     if completion != stored_completion:
         raise LLMToolError('START_RETRY_D6_CHANGED: the D6 binding differs from the stored '
                            'completion; no Task or D6 write was made')
-    if not _start_retry_scope_kept(failed, developer):
+    added_reads = getattr(args, 'start_retry_added_reads', None) or []
+    # #3925: the retry's read list is the failed start's plus the added paths,
+    # sorted as _assignment_paths stores it; every other scope field is unchanged.
+    kept_scope = (dict(failed, read_paths=sorted(list(failed.get('read_paths') or []) + added_reads))
+                  if added_reads else failed)
+    if not _start_retry_scope_kept(kept_scope, developer):
         raise LLMToolError('START_RETRY_CONFLICT: the rebuilt request differs from the '
                            'failed start; no Task or D6 write was made')
     if not _start_retry_callback_kept(failed, developer):
@@ -12995,9 +13416,10 @@ def _start_retry_claim(args, store, task, failed, developer, completion, registr
              else _d6_unchanged_probe(args, (registration, snapshot)))
     # #3495 B2: section 2 checks 1-6 for the failed developer's own route. The
     # re-read developer must equal D, so D's command-level check 1 still holds.
-    classify = {'agy': start_failure.agy_classify,
-                'gw-agent': start_failure.gw_agent_classify}.get(
-                    failed.get('provider_profile'), start_failure.classify)
+    classify = (start_failure.scope_stop_classify if added_reads else
+                {'agy': start_failure.agy_retry_classify,
+                 'gw-agent': start_failure.gw_agent_classify}.get(
+                     failed.get('provider_profile'), start_failure.classify))
 
     def claim():
         current = store.get(task['task_id'])
@@ -13066,13 +13488,21 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
 
     #3495 B2: a failed AGY start (start_failure.agy_record_checks) is retried
     the same way through run_task_agy_delegate, with the AGY dispatch key and
-    quota gate; its D6 is the stored completion's executor Task. A failed
+    quota gate; its D6 is the stored completion's executor Task. #3887: an AGY
+    no-change quota stop (start_failure.agy_retry_checks) is retried the same
+    way, with the same evidence checks as Claude's #3258 retry. A failed
     home LLM start (_gw_agent_retry_checks) is retried through
     run_task_gw_agent_delegate, after the gw-agent hold check and with the
     gw-agent dispatch key and quota gate (keyed by the llmtool Task, as
     run_task_delegate_checked does); its D6 is also the stored completion's
     executor Task and its request keeps the failed start's ``data_class``.
     An OpenCode record is refused at check 1, as before.
+
+    #3925: with ``--add-read-path`` the retry admits only a Claude
+    CLAUDE_NO_CHANGES answer of a split child or REPLAN Task
+    (start_failure.scope_stop_retry_checks, then check 6), and the new
+    assignment reads the failed start's paths plus the added ones; every other
+    scope field, the limit and every refusal stay as above.
     """
     from . import pm_caller
     store = TaskStore() if store is None else store
@@ -13092,7 +13522,9 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
         profile = failed.get('provider_profile') if type(failed) is dict else None
         agy = profile == 'agy'
         gw_agent = profile == 'gw-agent'
-        verdict = (start_failure.agy_record_checks(task) if agy
+        added_reads = _start_retry_added_reads(args, failed, profile)
+        verdict = (start_failure.scope_stop_retry_checks(task) if added_reads
+                   else start_failure.agy_retry_checks(task) if agy
                    else _gw_agent_retry_checks(task) if gw_agent
                    else start_failure.retry_checks(task))
         if not verdict.start_failure:
@@ -13142,9 +13574,12 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
             executor_task=executor_task,
             # The D6 root recorded at the failed start; the binding re-checks it.
             cwd=task['completion']['evidence'].get('root'),
-            read_path=failed.get('read_paths'), write_path=failed.get('write_paths'),
+            read_path=(list(failed.get('read_paths')) + added_reads if added_reads
+                       else failed.get('read_paths')),
+            write_path=failed.get('write_paths'),
             acceptance=acceptance, egress_basis=failed.get('egress_basis'),
             owner_ref=owner_ref, repair_packet=packet, quota_basis=quota_basis,
+            start_retry_added_reads=added_reads,
             timeout=timeout if type(timeout) is int and not isinstance(timeout, bool) else None,
             pm_session=getattr(args, 'pm_session', None),
             # #3471: the caller's High Debug binding, checked by the delegate cap

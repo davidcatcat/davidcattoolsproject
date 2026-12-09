@@ -73,14 +73,16 @@ def _is_prelaunch_coded_refusal(exc, store, repair_task_id):
 def _invoke_claimed_adapter(*, store, task_id, claim, repair_task, developer,
                             packet, executor_task, profile, dispatch_adapter,
                             delegate_callable, high_debug_task=None,
-                            high_debug_ref=None, high_debug_family=None):
+                            high_debug_ref=None, high_debug_family=None,
+                            quota_basis=None):
     adapter = dispatch_adapter
     if adapter is None:
         adapter = lambda **request: _delegate_repair(
             **request, delegate=delegate_callable, store=store,
             high_debug_task=high_debug_task,
             high_debug_ref=high_debug_ref,
-            high_debug_family=high_debug_family)
+            high_debug_family=high_debug_family,
+            quota_basis=quota_basis)
     try:
         result = adapter(task=repair_task, developer=developer, packet=packet,
                          executor_task=executor_task, provider_profile=profile,
@@ -344,11 +346,34 @@ def _repair_dispatch_guard(store, repair_task_id):
     return stack
 
 
+def _replayed_next_action(*, claim, task_id, executor_task, repair_task_id,
+                          packet_version):
+    """The next action for a replayed live repair claim.
+
+    #3697 part B: an UNKNOWN claim leaves that state only through the #2475
+    recovery, which task drive names as the same ``llmtool task repair``
+    command. A DISPATCHED claim keeps its review and every other live state
+    keeps its delegate.
+    """
+    state = claim.get('state')
+    if state == 'DISPATCHED':
+        return f"review-dispatch --version {packet_version + 1}"
+    if state == 'UNKNOWN':
+        pr_number = claim.get('pr')
+        pr_token = str(pr_number) if type(pr_number) is int and pr_number > 0 else 'N'
+        repair_token = (repair_task_id
+                        if type(repair_task_id) is str and repair_task_id
+                        else 'REPAIR_TASK_ID')
+        return (f"llmtool task repair {task_id} --executor-task {executor_task} "
+                f"--pr {pr_token} --recover-claim {repair_token}")
+    return f"task delegate {repair_task_id}"
+
+
 def _replay_claimed_test_repair(*, store, task_id, existing, developer, packet,
                                 executor_task, profile, dispatch_adapter,
                                 delegate_callable, packet_version,
                                 high_debug_task=None, high_debug_ref=None,
-                                high_debug_family=None):
+                                high_debug_family=None, quota_basis=None):
     """Replay the delegation of one CLAIMED claim whose repair Task has no Developer.
 
     #2475 F2: the dispatch lock is taken first and the claim and the repair Task
@@ -374,8 +399,10 @@ def _replay_claimed_test_repair(*, store, task_id, existing, developer, packet,
             dispatched = fresh.get('state') == 'DISPATCHED'
             return {'claim': fresh, 'repair_task_id': repair_task_id,
                     'attempt': fresh.get('attempt'), 'replayed': dispatched,
-                    'next_action': (f"review-dispatch --version {packet_version + 1}"
-                                    if dispatched else f"task delegate {repair_task_id}")}
+                    'next_action': _replayed_next_action(
+                        claim=fresh, task_id=task_id, executor_task=executor_task,
+                        repair_task_id=repair_task_id,
+                        packet_version=packet_version)}
         result = _invoke_claimed_adapter(
             store=store, task_id=task_id, claim=fresh, repair_task=repair_task,
             developer=developer, packet=packet, executor_task=executor_task,
@@ -383,7 +410,8 @@ def _replay_claimed_test_repair(*, store, task_id, existing, developer, packet,
             delegate_callable=delegate_callable,
             high_debug_task=high_debug_task,
             high_debug_ref=high_debug_ref,
-            high_debug_family=high_debug_family)
+            high_debug_family=high_debug_family,
+            quota_basis=quota_basis)
         claim = dict(fresh, state='DISPATCHED')
         return {'result': result, 'attempt': claim['attempt'],
                 'repair_task_id': repair_task_id, 'claim': claim, 'replayed': True,
@@ -437,9 +465,93 @@ def _worker_key(profile):
             'agy': 'agy'}.get(profile)
 
 
+_REPAIR_QUOTA_READ_GUARD = threading.Lock()
+_REPAIR_QUOTA_READ_ORIGINAL = None
+_REPAIR_QUOTA_READ_DEPTH = 0
+_REPAIR_QUOTA_READ_LOCAL = threading.local()
+
+
+class _RepairQuotaRead:
+    """#1019: one repair check's availability reader; it keeps its one view.
+
+    It forwards the check's single read to the shared store and records the
+    view that same read returned. It owns no store attribute, so the store and
+    its class are never changed.
+    """
+
+    def __init__(self, store):
+        self._store = store
+        self.view = None
+
+    def get_worker_observations(self):
+        self.view = self._store.get_worker_observations()
+        return self.view
+
+
+def _captured_fresh_availability(store, worker):
+    """Route one gate's read through its own thread-local capture, else unchanged."""
+    original = _REPAIR_QUOTA_READ_ORIGINAL
+    if original is None or original is _captured_fresh_availability:
+        # A caller that resolved this wrapper just before the last gate restored
+        # the module reader still runs the real read unchanged.
+        from .worker_availability_quota import _fresh_availability as original
+    slot = getattr(_REPAIR_QUOTA_READ_LOCAL, 'current', None)
+    if slot is not None and slot[0] == worker:
+        return original(slot[1], worker)
+    return original(store, worker)
+
+
+@contextlib.contextmanager
+def _repair_quota_read(store, worker):
+    """#1019: give this check a reader it owns for the duration of its read.
+
+    The module's availability reader is wrapped only while a repair gate runs;
+    every thread keeps its own capture, so overlapping checks on the same store
+    each see only the view they read and no thread's capture changes another's.
+    The wrapper is removed when the last check ends. Nothing is set, replaced or
+    deleted on the store or its class.
+    """
+    read = _RepairQuotaRead(store)
+    global _REPAIR_QUOTA_READ_ORIGINAL, _REPAIR_QUOTA_READ_DEPTH
+    with _REPAIR_QUOTA_READ_GUARD:
+        if _REPAIR_QUOTA_READ_DEPTH == 0:
+            _REPAIR_QUOTA_READ_ORIGINAL = worker_availability._fresh_availability
+            worker_availability._fresh_availability = _captured_fresh_availability
+        _REPAIR_QUOTA_READ_DEPTH += 1
+    previous = getattr(_REPAIR_QUOTA_READ_LOCAL, 'current', None)
+    _REPAIR_QUOTA_READ_LOCAL.current = (worker, read)
+    try:
+        yield read
+    finally:
+        _REPAIR_QUOTA_READ_LOCAL.current = previous
+        with _REPAIR_QUOTA_READ_GUARD:
+            _REPAIR_QUOTA_READ_DEPTH -= 1
+            if _REPAIR_QUOTA_READ_DEPTH == 0:
+                worker_availability._fresh_availability = _REPAIR_QUOTA_READ_ORIGINAL
+                _REPAIR_QUOTA_READ_ORIGINAL = None
+
+
+def _repair_quota_gate(store, worker, provider):
+    """#1019: run the unchanged repair quota check and keep the view it read.
+
+    The fresh-quota decision is still worker_availability.fresh_quota_fail on
+    the store and worker key (v93 F1), so the existing single-check contract is
+    unchanged and the check receives the store object itself, never a proxy.
+    The check's one availability read is served by a reader this call owns, so
+    the basis comes from that same view, never a second read: a later read could
+    see a different entry (v91 F1). Nothing is set, replaced or deleted on the
+    store or its class. A read that fails or an entry the store would refuse
+    gives the fixed UNKNOWN basis; recording never refuses the repair.
+    """
+    from . import task_submission_cli
+    with _repair_quota_read(store, worker) as read:
+        failed = worker_availability.fresh_quota_fail(store, worker)
+    return failed, task_submission_cli._quota_basis(provider, read.view)
+
+
 def _delegate_repair(*, task, developer, packet, executor_task, delegate=None,
                      store=None, high_debug_task=None, high_debug_ref=None,
-                     high_debug_family=None, **_route_metadata):
+                     high_debug_family=None, quota_basis=None, **_route_metadata):
     """Resume the original direct Developer route with a bounded repair request."""
     from . import task_submission_cli
 
@@ -484,6 +596,8 @@ def _delegate_repair(*, task, developer, packet, executor_task, delegate=None,
         high_debug_task=high_debug_task,
         high_debug_ref=high_debug_ref,
         high_debug_family=high_debug_family,
+        # #1019: the basis this repair's own quota check read, when it ran.
+        quota_basis=quota_basis,
     )
     # #2503: the repair keeps its read scope; files the findings name outside it are
     # shown and recorded as advice. The advice never changes or blocks the repair.
@@ -698,17 +812,63 @@ def _failed_event(task, *, executor_task, pr_number, github_get, body_holder=Non
     return packet, event
 
 
+def _has_later_security_pass(task, claims, *, executor_task, pr_number, failed_head,
+                             failed_version, store=None):
+    """True when a valid COMPLETED security PASS exists at a later head of the same PR."""
+    for item in claims:
+        if type(item) is not dict:
+            continue
+        item_kind = review_classify.classify_item_kind(item)
+        item_version = review_classify.classify_item_version(item)
+        if (item_kind == review_classify.KIND_SECURITY and
+                item_version != review_classify.UNKNOWN and
+                item_version > failed_version and
+                item.get('state') == 'COMPLETED' and
+                item.get('executor_task') == executor_task and
+                item.get('pr') == pr_number and
+                type(item.get('head_sha')) is str and
+                item.get('head_sha') != failed_head and
+                review_classify.eligible_to_pass(
+                    review_classify.classify_stored_verdict(item))):
+            try:
+                latest, _event_id = review_result._completed_claim_result(
+                    task, item, version=item_version, store=store)
+            except LLMToolError:
+                continue
+            outcome_word = review_classify.classify_verdict_word(
+                latest[2], review_classify.PLACE_EVENT_OUTCOME)
+            if review_classify.eligible_to_pass(outcome_word):
+                return True
+    return False
+
+
 def _failed_security_event(task, *, executor_task, pr_number, body_holder=None,
-                           body_out=None, version=None, store=None):
+                           body_out=None, version=None, store=None,
+                           current_head=None):
     """The repair packet of the newest pending security FAIL event, or of one version.
 
     Security reviews never read GitHub comments; the verdict text and outcome
     come from the bound COMPLETED security claim.
+
+    #3878: when current_head is given and version is None, skip a pending
+    security FAIL event whose failed head is not current_head if a COMPLETED
+    security PASS exists at a later head of the same PR. Skipped events are
+    left unchanged.
     """
     claims = task.get('review_dispatch_claim')
     claims = [claims] if isinstance(claims, dict) else claims
     if type(claims) is not list:
         _refuse('REVIEW_FAIL_EVENT_MISSING')
+    resolved_head = None
+    has_resolved_head = False
+
+    def _d6_head():
+        nonlocal resolved_head, has_resolved_head
+        if not has_resolved_head:
+            resolved_head = current_head() if callable(current_head) else current_head
+            has_resolved_head = True
+        return resolved_head
+
     events = task.get('completion_events', [])
     candidates = []
     for event in events:
@@ -730,6 +890,14 @@ def _failed_security_event(task, *, executor_task, pr_number, body_holder=None,
                 matching_claims.append((claim_version, item))
         if matching_claims:
             claim_version, claim = max(matching_claims, key=lambda pair: pair[0])
+            failed_head = claim.get('head_sha')
+            if (current_head is not None and version is None and
+                    _has_later_security_pass(
+                        task, claims, executor_task=executor_task,
+                        pr_number=pr_number, failed_head=failed_head,
+                        failed_version=claim_version, store=store) and
+                    failed_head != _d6_head()):
+                continue
             candidates.append((event.get('received_at', ''), event, claim_version, claim))
     if not candidates:
         _refuse('REVIEW_FAIL_EVENT_MISSING')
@@ -1230,6 +1398,177 @@ def _read_scope_gate(task, developer, packet, executor_task, text):
         raise error from None
 
 
+# #3775: the test-repair side of #3202. A failing test module that the Task can
+# neither read nor write can never be answered by a repair (#3628, PR #3767), so
+# the repair stops before any claim or count and the PM corrects the spec.
+TEST_REPAIR_SCOPE_MISSING = 'TEST_REPAIR_SCOPE_MISSING'
+TEST_REPAIR_SCOPE_MAX_PATHS = 8
+_TEST_FILE_NAME = re.compile(r'test_[A-Za-z0-9_]{1,120}\.py')
+_DOTTED_MODULE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+')
+_LLMTOOL_SOURCE_PACKAGE = 'tools/llmtool/llmtool/'
+
+
+def _receipt_failing_modules(receipt, details):
+    """#3775: the failing module names of a FAIL receipt, in first-seen order.
+
+    They come from the receipt's own failures and failed module_results, then
+    from the failing_modules of the repair details task advance built for the
+    same receipt. Anything that is not a non-empty string is skipped; an empty
+    result means there is no usable list. Every reported module is kept (#3775
+    security v91 F1): only the file names a refusal returns are capped.
+    """
+    found = []
+    seen = set()
+
+    def add(value):
+        if type(value) is str and value.strip() and len(value) <= 256:
+            value = value.strip()
+            if value not in seen:
+                seen.add(value)
+                found.append(value)
+
+    if type(receipt) is dict:
+        failures = receipt.get('failures')
+        if type(failures) is list:
+            for item in failures:
+                add(item)
+        results = receipt.get('module_results')
+        if type(results) is list:
+            for entry in results:
+                if type(entry) is not dict:
+                    continue
+                final = entry.get('final')
+                if final in ('OK', None) or str(final).startswith('OK ('):
+                    continue
+                add(entry.get('module'))
+    if type(details) is dict and type(details.get('failing_modules')) is list:
+        for item in details['failing_modules']:
+            add(item)
+    return found
+
+
+def _tracked_test_files(tracked):
+    """Tracked test files (test_*.py), outside the llmtool source package."""
+    return [path for path in tracked
+            if type(path) is str and _TEST_FILE_NAME.fullmatch(path.rsplit('/', 1)[-1]) and
+            not path.startswith(_LLMTOOL_SOURCE_PACKAGE)]
+
+
+def _test_module_file(module, tests):
+    """The one tracked test file a failing module name stands for, or None.
+
+    A path (``tests/test_x.py``, ``tools/llmtool/tests/test_x.py``) or a dotted
+    name (``tests.test_x``) maps to the tracked test file it is, or to the one
+    tracked test file ending with it. A bare name (``test_x`` or ``test_x.py``)
+    maps to the one tracked test file of that file name. No match, several
+    matches or an unclear name give None, never a guess.
+    """
+    name = module.strip()
+    while name.startswith('./'):
+        name = name[2:]
+    if '/' not in name and not name.endswith('.py') and _DOTTED_MODULE.fullmatch(name):
+        name = name.replace('.', '/') + '.py'
+    if '/' in name:
+        if (not name.endswith('.py') or '..' in name.split('/') or name.startswith('/') or
+                not _TEST_FILE_NAME.fullmatch(name.rsplit('/', 1)[-1])):
+            return None
+        if name in tests:
+            return name
+        matches = [path for path in tests if path.endswith('/' + name)]
+        return matches[0] if len(matches) == 1 else None
+    if not _TEST_FILE_NAME.fullmatch(name if name.endswith('.py') else name + '.py'):
+        return None
+    file_name = name if name.endswith('.py') else name + '.py'
+    matches = [path for path in tests if path.rsplit('/', 1)[-1] == file_name]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _path_in_scope(path, scope):
+    """True only when one scope entry is exactly this file (#3775 security v91 F2).
+
+    Task read and write entries are exact file paths: completion admits a
+    changed file only when it is itself in write (_worktree_snapshot), and reads
+    each entry as one regular file. So a wildcard or directory entry covers no
+    file but the one it literally names, and an unrelated test file cannot
+    authorize a counted repair through it. A leading ``./`` is ignored.
+    """
+    for raw in scope:
+        entry = raw.strip()
+        while entry.startswith('./'):
+            entry = entry[2:]
+        if entry and path == entry:
+            return True
+    return False
+
+
+def test_repair_scope_missing(task, developer, receipt, details, executor_task, failed_head):
+    """#3775: the failing test files of a FAIL receipt in neither read nor write.
+
+    developer is the Task's own binding, before the repair adds failing modules
+    to its read list. Each failing module of the receipt is mapped to the files
+    tracked at the failed head; a module that maps to exactly one tracked test
+    file in neither read nor write is returned, in first-seen order, without a
+    cap. A file in write, or in read only, is not returned (a production fix may
+    make the existing test pass). No usable module list, a module that maps to
+    no file or to several, an unreadable read or write list, or a D6 whose
+    tracked files cannot be read gives an empty list. It reads only; task
+    advance also calls it before its same-failure and repair-limit shortcuts
+    (#3775 security v93 F1).
+    """
+    from . import read_scope_advice
+    modules = _receipt_failing_modules(receipt, details)
+    if not modules:
+        return []
+    read_paths = developer.get('read_paths') if type(developer) is dict else None
+    write_paths = developer.get('write_paths') if type(developer) is dict else None
+    if (type(read_paths) is not list or type(write_paths) is not list or
+            any(type(path) is not str for path in read_paths + write_paths)):
+        return []
+    try:
+        registration, _snapshot = _registered_d6(task, executor_task)
+        tracked = read_scope_advice.git_tracked_files(registration.root, failed_head)
+    except Exception:
+        return []
+    tests = _tracked_test_files(tracked)
+    missing = []
+    for module in modules:
+        path = _test_module_file(module, tests)
+        if path is None or path in missing:
+            continue
+        if _path_in_scope(path, write_paths) or _path_in_scope(path, read_paths):
+            continue
+        missing.append(path)
+    return missing
+
+
+def ci_failure_scope_details(ci_failure):
+    """#3775: the failing modules of a hosted workflow job failure, as repair details.
+
+    A CI failure has no receipt; its failing_modules list is read the way a
+    receipt's repair details are. No usable list gives None (no refusal).
+    """
+    modules = ci_failure.get('failing_modules') if type(ci_failure) is dict else None
+    if type(modules) is not list:
+        return None
+    return {'failing_modules': list(modules)}
+
+
+def _test_scope_gate(task, developer, receipt, details, executor_task, failed_head):
+    """#3775: refuse a test repair whose failing test module is in neither read nor write.
+
+    The files come from test_repair_scope_missing; any refuses
+    TEST_REPAIR_SCOPE_MISSING before any claim or count, naming at most
+    TEST_REPAIR_SCOPE_MAX_PATHS files. None found: the repair proceeds unchanged.
+    """
+    missing = test_repair_scope_missing(
+        task, developer, receipt, details, executor_task, failed_head)
+    if missing:
+        error = LLMToolError('Review repair refused; details omitted')
+        error.review_repair_code = TEST_REPAIR_SCOPE_MISSING
+        error.review_repair_paths = tuple(missing[:TEST_REPAIR_SCOPE_MAX_PATHS])
+        raise error from None
+
+
 def _review_gate(task, attempts, packet, family, policy, counts=None, *, body=None, inherited=None, debug_used=0):
     """#1502 WP-D (O2, D1, D3): admit one review repair from the valid FAILs per HEAD.
 
@@ -1658,6 +1997,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         # limits; the replacement writer's repair uses its own route default.
         developer = {key: value for key, value in developer.items()
                      if key != 'timeout_seconds'}
+    # #3775: the Task's own read and write, before failing modules are added to read.
+    scope_developer = developer
     if extra_read_paths is None and type(ci_failure) is dict:
         extra_read_paths = ci_failure.get('failing_modules')
     if extra_read_paths is not None:
@@ -1684,6 +2025,16 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
     if kind is not None and (type(kind) is not str or kind not in ('formal', 'security')):
         _refuse('REVIEW_KIND_UNSUPPORTED')
     packet_kind = 'formal'
+    resolved_d6_head = None
+    has_d6_head = False
+
+    def get_d6_head():
+        nonlocal resolved_d6_head, has_d6_head
+        if not has_d6_head:
+            resolved_d6_head = _current_d6_head(task, executor_task, current_head)
+            has_d6_head = True
+        return resolved_d6_head
+
     if completion_test_failure is not None:
         packet, ci_identity_sha = _completion_test_failure(
             task, executor_task=executor_task, pr_number=pr_number,
@@ -1696,7 +2047,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         if kind == 'security':
             packet, _event = _failed_security_event(
                 task, executor_task=executor_task, pr_number=pr_number,
-                body_holder=body_holder, store=store)
+                body_holder=body_holder, store=store,
+                current_head=get_d6_head)
             packet_kind = 'security'
         elif kind == 'formal':
             packet, _event = _failed_event(
@@ -1706,7 +2058,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             try:
                 packet, _event = _failed_security_event(
                     task, executor_task=executor_task, pr_number=pr_number,
-                    body_holder=body_holder, store=store)
+                    body_holder=body_holder, store=store,
+                    current_head=get_d6_head)
                 packet_kind = 'security'
             except LLMToolError as exc:
                 if getattr(exc, 'review_repair_code', None) != 'REVIEW_FAIL_EVENT_MISSING':
@@ -1718,13 +2071,15 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         packet = _remote_test_failure(task, executor_task=executor_task,
                                       pr_number=pr_number, receipt=remote_test_receipt,
                                       details=remote_test_details)
-    if _current_d6_head(task, executor_task, current_head) != packet['failed_head']:
+    if get_d6_head() != packet['failed_head']:
         _refuse('REPAIR_HEAD_MOVED')
     # #1502 WP-D D13: no review repair while a dispute on this PR head is OPEN.
     if not test_failure and dispute_open_on(task, pr_number, packet['failed_head']):
         _refuse('REPAIR_DISPUTE_OPEN')
     policy_task = executor_task if claude_cli else task_id
+    repair_quota_basis = None
     def require_original_worker():
+        nonlocal repair_quota_basis
         decision = worker_dispatch.evaluate(
             worker, developer.get('owner_assignment_ref'), policy_task)
         if not decision.allowed:
@@ -1738,7 +2093,10 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             error.review_repair_code = pause
             error.route_pause_resume_step = worker_availability.route_pause_resume_step(worker)
             raise error from None
-        if worker_availability.fresh_quota_fail(store, worker):
+        # #1019: the basis of the availability view this repair check reads.
+        quota_failed, repair_quota_basis = _repair_quota_gate(
+            store, worker, provider_profile)
+        if quota_failed:
             _refuse(worker_availability.REFUSAL_CODE)
     if not auto:
         require_original_worker()
@@ -1883,6 +2241,24 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                     _refuse('REPAIR_GUIDANCE_MISMATCH')
             elif existing.get('state') == 'CLAIMED':
                 _refuse('REPAIR_GUIDANCE_MISMATCH')
+        if existing.get('state') == 'UNKNOWN':
+            # #3697 part B (review F1): an UNKNOWN claim leaves that state only
+            # through the documented recovery. A recorded replacement Developer,
+            # even one stopped at a PREPARED dispatch boundary, must not be
+            # delegated again; the next action is the same command task drive
+            # names for the claim.
+            if auto and not test_failure:
+                # v91 F1 / #3697 part B F1: the auto replay is admitted under
+                # the chain lock before this action is returned, so a second
+                # review repair claim in the chain still refuses
+                # REVIEW_REPAIR_PM_REQUIRED instead of returning guidance.
+                existing = _auto_replay_claim(store, task, task_id, existing)
+            return {'claim': existing, 'repair_task_id': existing.get('repair_task_id'),
+                    'replayed': False,
+                    'next_action': _replayed_next_action(
+                        claim=existing, task_id=task_id, executor_task=executor_task,
+                        repair_task_id=existing.get('repair_task_id'),
+                        packet_version=packet_version)}
         repair_developer = repair_task.get('developer') if type(repair_task) is dict else None
         history = (repair_developer.get('direct_handoffs') or []
                    if type(repair_developer) is dict else [])
@@ -1905,7 +2281,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                                      store=store,
                                      high_debug_task=high_debug_task,
                                      high_debug_ref=high_debug_ref,
-                                     high_debug_family=high_debug_family)
+                                     high_debug_family=high_debug_family,
+                                     quota_basis=repair_quota_basis)
             saved = store.get(task_id)
             bound = next(claim for claim in saved['review_repair_claims']
                          if claim['repair_task_id'] == existing['repair_task_id'])
@@ -1928,13 +2305,16 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                 packet_version=packet_version,
                 high_debug_task=high_debug_task,
                 high_debug_ref=high_debug_ref,
-                high_debug_family=high_debug_family)
+                high_debug_family=high_debug_family,
+                quota_basis=repair_quota_basis)
         task_id_for_repair = existing.get('repair_task_id')
         dispatched = existing.get('state') == 'DISPATCHED'
         return {'claim': existing, 'repair_task_id': task_id_for_repair,
                 'replayed': dispatched,
-                'next_action': (f"review-dispatch --version {packet_version + 1}"
-                                if dispatched else f"task delegate {task_id_for_repair}")}
+                'next_action': _replayed_next_action(
+                    claim=existing, task_id=task_id, executor_task=executor_task,
+                    repair_task_id=task_id_for_repair,
+                    packet_version=packet_version)}
     if auto:
         require_original_worker()
     # #1502 WP-D: limits from policy.json; review repairs pass the counting gate.
@@ -1958,6 +2338,17 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         # The chain is write-once, so a key that changed is a read in doubt.
         if lineage_counts.chain_key(store, task) != key:
             _refuse('REPAIR_COUNT_UNAVAILABLE')
+        if remote_test_receipt is not None:
+            # #3775: a failing test module in neither read nor write stops here,
+            # before any count is read or claim written, for a PM spec correction.
+            _test_scope_gate(task, scope_developer, remote_test_receipt,
+                             remote_test_details, executor_task, packet['failed_head'])
+        elif ci_failure is not None:
+            # #3775: the same stop for a hosted workflow job failure, on the
+            # failing modules of the validated ci_failure.
+            _test_scope_gate(task, scope_developer, None,
+                             ci_failure_scope_details(ci_failure),
+                             executor_task, packet['failed_head'])
         if auto and not test_failure:
             # Checked only here, under the chain lock, on a fresh read of this
             # Task: a claim committed since the first read is seen.
@@ -2107,7 +2498,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             delegate_callable=delegate_callable,
             high_debug_task=high_debug_task,
             high_debug_ref=high_debug_ref,
-            high_debug_family=high_debug_family)
+            high_debug_family=high_debug_family,
+            quota_basis=repair_quota_basis)
     finally:
         dispatch_guard.close()
     claim['state'] = 'DISPATCHED'

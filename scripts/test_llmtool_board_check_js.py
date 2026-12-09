@@ -78,6 +78,7 @@ function placeSection(sectionName, secVal) {
   if (sectionName === "office_item") { payload.consult = [secVal]; return payload; }
   if (sectionName === "ask") { payload.asks = [secVal]; return payload; }
   if (sectionName === "ci_run") { payload.ci_runs = [secVal]; return payload; }
+  if (sectionName === "service_item") { payload.service = [secVal]; return payload; }
   if (sectionName === "card") { payload.cards = [secVal]; return payload; }
   if (sectionName === "event") {
     const card = validSection("card");

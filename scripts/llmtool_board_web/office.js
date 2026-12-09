@@ -31,15 +31,6 @@
     return Math.floor(sec / 86400) + " 天 " + Math.floor(sec % 86400 / 3600) + " 時";
   }
   function two(n) { return (n < 10 ? "0" : "") + n; }
-  function shade(hex, f) {
-    var out = "#";
-    for (var i = 1; i < 7; i += 2) {
-      var v = parseInt(hex.substr(i, 2), 16);
-      v = Math.max(0, Math.min(255, Math.round(f <= 1 ? v * f : v + (255 - v) * (f - 1))));
-      out += (v < 16 ? "0" : "") + v.toString(16);
-    }
-    return out;
-  }
   function routeIndex(route) {
     for (var i = 0; i < ROUTES.length; i++) if (ROUTES[i][0] === route) return i;
     return -1;
@@ -48,63 +39,8 @@
   function routeTitle(route) { var i = routeIndex(route); return i < 0 ? (route || "UNKNOWN") : ROUTES[i][1]; }
 
   // ---- pixel sprites (drawn on a canvas: the page's CSP has no inline style) --
-  function sprite(rows, pal, px, cls) {
-    var w = 0, y, x;
-    for (y = 0; y < rows.length; y++) w = Math.max(w, rows[y].length);
-    var c = el("canvas", "spr" + (cls ? " " + cls : ""));
-    c.width = w; c.height = rows.length;
-    c.style.width = w * px + "px"; c.style.height = rows.length * px + "px";
-    c.setAttribute("aria-hidden", "true");
-    var g = c.getContext("2d");
-    for (y = 0; y < rows.length; y++) for (x = 0; x < rows[y].length; x++) {
-      var ch = rows[y][x];
-      if (ch === ".") continue;
-      g.fillStyle = ch === "o" ? INK : pal[ch] || INK;
-      g.fillRect(x, y, 1, 1);
-    }
-    return c;
-  }
-  function body(color) {
-    return { b: color, h: shade(color, 1.55), s: shade(color, 0.82), e: INK, c: "#ff8fa3", w: "#ffffff", l: "#ffffff",
-      k: "#ff6b81", d: "#8fd3ff" };
-  }
-  var ROBOT = ["..oooooooooo..", ".obbbbbbbbbbo.", ".obwwwwwwwwbo.", ".obwkwwwwkwbo.", ".obwwwwwwwwbo.", ".obbbbbbbbbbo.",
-    ".obbllllllbbo.", ".obbbbbbbbbbo.", ".obssssssssbo.", ".obbbbbbbbbbo.", "..oooooooooo..", "...oo....oo..."];
-  var ART = {
-    desk: [["oooooooooooooooooo", "owwwwwwwwwwwwwwwwo", "oooooooooooooooooo", ".o..............o."], { w: "#f1c98f" }],
-    bench: [["oooooooooooooo", "owwwwwwwwwwwwo", "oooooooooooooo", ".o..........o."], { w: "#e0b36a" }],
-    monitor: [["oooooooo", "osssssso", "osssssso", "oooooooo", "...oo...", "..oooo.."], { s: "#7fb7ff" }],
-    bed: [["o............o", "oooooooooooooo", "owwwwwPPPPPPPo", "oooooooooooooo", "o............o"], { w: "#ffffff", P: "#c9b8f2" }],
-    sofa: [["..oooooooooo..", ".oSSSSSSSSSSo.", "ooSSSSSSSSSSoo", "osooooooooooso", "osssssssssssso", "oooooooooooooo", ".oo........oo."],
-      { s: "#ffb3c7", S: "#ffd0dc" }],
-    truck: [["......oooooo..", "......owwwbbo.", "ooooooowwwbbbo", "occccccwwwwwwo", "occccccwwwwwwo", "oooooooooooooo", ".okko....okko.", "..oo......oo.."],
-      { c: "#ffd76b", w: "#ffffff", b: "#8fd3ff", k: "#8b93a6" }],
-    mailbox: [["oooooooo..", "owwwwwwo..", "orrrrrrooo", "orrrrrrokk", "orrrrrrooo", "oooooooo..", "...oo.....", "...oo.....", "..oooo...."],
-      { w: "#ffffff", r: "#ff8fa3", k: "#ffd76b" }],
-    table: [["..oooooooo..", ".owwwwwwwwo.", "owwwwwwwwwwo", ".owwwwwwwwo.", "..oooooooo..", ".....oo.....", "....oooo...."], { w: "#c9b8f2" }],
-    shelf: [["oooooooooooo", "owwwwwwwwwwo", "orrbyygbbrro", "orrbyygbbrro", "owwwwwwwwwwo", "obbgrryyggbo", "obbgrryyggbo", "owwwwwwwwwwo", "oooooooooooo"],
-      { w: "#c9955e", r: "#ff8fa3", b: "#7fb7ff", y: "#ffd76b", g: "#8ddba0" }],
-    books: [["oooooooooooo", "orrbyygbbrro", "orrbyygbbrro", "owwwwwwwwwwo", "obbgrryyggbo", "obbgrryyggbo", "oooooooooooo"],
-      { w: "#c9955e", r: "#ff8fa3", b: "#7fb7ff", y: "#ffd76b", g: "#8ddba0" }],
-    sign: [["oooooooooo", "oyyyyyyyyo", "oyyyyyyyyo", "oooooooooo", "....oo....", "....oo....", "...oooo..."], { y: "#ffe08a" }],
-    plant: [["..gg.g..", ".gGgggG.", "gggGgggg", ".gGgggG.", "..gggg..", "...tt...", ".oooooo.", ".oPPPPo.", "..oPPo..", "..oooo.."],
-      { g: "#7ad68c", G: "#3f9d57", t: "#8a5a3b", P: "#f0c6d0" }],
-    tall: [["...g....", "..gGg.g.", ".gGggGg.", "..gGgg..", ".ggGgGg.", "..gggg..", "...tt...", "...tt...", ".oooooo.", ".oPPPPo.", ".oPPPPo.", "..oooo.."],
-      { g: "#7ad68c", G: "#3f9d57", t: "#8a5a3b", P: "#c9b8f2" }],
-    cooler: [[".oooo.", "oBBBBo", "oBbBBo", "oBBBBo", "oooooo", "owwwwo", "owkwwo", "owwwwo", "owwwwo", "oooooo", "o....o"],
-      { B: "#8fd3ff", b: "#e3f5ff", w: "#ffffff", k: "#ff6b81" }],
-    coffee: [["oooooo", "owwwwo", "ookkoo", "o....o", "o.cc.o", "oooooo"], { w: "#c98f5a", k: "#3b2f3a", c: "#ffffff" }],
-    cabinet: [["ooooooo", "ogggggo", "oggdggo", "ooooooo", "ogggggo", "oggdggo", "ooooooo", "ogggggo", "oggdggo", "ooooooo"],
-      { g: "#b9c4d6", d: "#6b7890" }],
-    lamp: [["..oooo..", ".oyyyyo.", "oyyyyyyo", "oooooooo", "...oo...", "...oo...", "...oo...", "..oooo.."], { y: "#ffe08a" }],
-    rack: [["oooooooo", "osgsrsso", "oooooooo", "osgsssso", "oooooooo", "ossgsrso", "oooooooo", "osssgsso", "oooooooo", ".o....o."],
-      { s: "#55606f", g: "#55d98a", r: "#ff6b81" }],
-    boxes: [["..oooooo..", "..obbbbo..", "..obddbo..", "oooooooooo", "obbbbobbbo", "obddbobddo", "oooooooooo"], { b: "#e0b36a", d: "#c48d43" }],
-    toolbox: [["..oooo..", ".o....o.", "oooooooo", "orrrrrro", "orrkkrro", "oooooooo"], { r: "#ff6b81", k: "#ffd76b" }],
-    medbox: [["oooooooo", "owwwwwwo", "owwrrwwo", "owrrrrwo", "owwrrwwo", "owwwwwwo", "oooooooo"], { w: "#ffffff", r: "#ff6b81" }],
-    stamp: [["..oo..", ".oooo.", "..oo..", "oooooo", "orrrro", "oooooo"], { r: "#8a55e0" }],
-    bench2: [["oooooooooooooo", "owwwwwwwwwwwwo", "oooooooooooooo", ".o..........o."], { w: "#9aa3b5" }]
-  };
+  var P = window.Pixel;
+  var shade = P.shade, sprite = P.sprite, body = P.body, ROBOT = P.ROBOT, ART = P.ART;
 
   // ---- the building: fixed geometry on a 1440 x 924 canvas -------------------
   // The roof floor (RF) carries what the old wall carried: today's numbers, the
@@ -335,18 +271,7 @@
   });
 
   // ---- figures: a 16 x 13 blob, one face layer per expression, a blink layer --
-  var BODY16 = ["....oooooooo....", "..oobbbbbbbboo..", ".obhhhbbbbbbbbo.", ".obhhbbbbbbbbbo.", "obhbbbbbbbbbbbbo", "obbbbbbbbbbbbbbo",
-    "obbbbbbbbbbbbbbo", "obbbbbbbbbbbbbbo", "obbbbbbbbbbbbbso", "obbbbbbbbbbbbsso", ".obbbbbbbbbbsso.", "..oosssssssoo...", "....ooooooo....."];
-  var FACES = {
-    normal: { 5: "....we....we....", 6: "....ee....ee....", 7: "....ee....ee....", 8: "..cc........cc.." },
-    happy: { 5: "....ee....ee....", 6: "...e..e..e..e...", 8: ".ccc........ccc.", 9: "..c..........c.." },
-    focus: { 3: "...e........e...", 4: "....ee....ee....", 6: "....we....we....", 7: "....ee....ee....", 8: "..cc........cc.." },
-    worry: { 2: ".............d..", 3: ".....e....e.dd..", 4: "...ee......ee...", 6: "....we....we....", 7: "....ee....ee....", 8: "..cc........cc.." },
-    sleep: { 6: "...e..e..e..e...", 7: "....ee....ee....", 8: "..cc........cc.." },
-    wow: { 4: "....ee....ee....", 5: "...ewwe..ewwe...", 6: "...ewee..ewee...", 7: "...eeee..eeee...", 8: "....ee....ee....", 9: "..cc........cc.." }
-  };
-  var BLINK16 = { 5: "....bb....bb....", 6: "....bb....bb....", 7: "....ee....ee...." };
-  function faceRows(spec) { var out = []; for (var i = 0; i < 13; i++) out.push(spec[i] || "................"); return out; }
+  var BODY16 = P.BODY16, FACES = P.FACES, BLINK16 = P.BLINK16, faceRows = P.faceRows;
   var HAT = ["....oooooooo....", "...owwwkkwwwo...", "...owwkkkkwwo...", "...owwwkkwwwo...", "...oooooooooo..."];
   function figure(color, name, hat) {
     var pal = body(color);
@@ -670,6 +595,8 @@
           if (q.length && (oldest === null || q[0].since < oldest)) { oldest = q[0].since; of = f; }
         });
         if (of !== null && of !== c.floor) c.target = of;
+        // the cat calls the car only when no ticket wants it: tickets always go first
+        else if (of === null && cat.call !== null && cat.call !== c.floor) c.target = cat.call;
       }
       return;
     }
@@ -685,7 +612,7 @@
   }
   var TICK = 140, acc = 0, last = 0;
   function busyNow() {
-    if (lift.riders.length || lift.target !== null || lift.doors) return true;
+    if (lift.riders.length || lift.target !== null || lift.doors || cat.call !== null) return true;
     return order.some(function (t) { return !t.shipped && (t.path.length || t.since); });
   }
   function move(dt) {
@@ -726,7 +653,101 @@
         move(Math.min(dt, 100));
       }
     }
+    if (cat.el) catUpdate(Math.min(dt, 100));
     requestAnimationFrame(loop);
+  }
+
+  // ---- the office cat (#3877): decoration only, no task data -----------------
+  // It sits, naps, lies about, grooms, scratches, strolls its floor in any
+  // direction and now and then rides the lift. A click makes it happy (no words).
+  var OC = window.OfficeCat;
+  var cat = { el: null, x: 0, y: 0, floor: 2, state: "sit", until: 0, clock: 0, path: [], dir: 1, run: false,
+    call: null, dest: 0, from: 0, happyUntil: 0 };
+  // Where a cat may walk on a floor: the rooms' width, from under the room heads down to the belt.
+  function catBox(f) {
+    var top = 1e9;
+    Object.keys(R).forEach(function (k) { if (R[k].f === f) top = Math.min(top, R[k].y); });
+    return [170, 1420, top + 70, FLOORS[f].belt - 8];
+  }
+  function catLobby(f) { return [118, CAR_Y[f] + 88]; }
+  function buildCat() {
+    var c = el("div", "v-cat"), inn = el("span", "v-cin"), flip = el("span", "v-cflip");
+    c.setAttribute("role", "img"); c.setAttribute("aria-label", "小虎紋貓");
+    Object.keys(OC.POSES).forEach(function (k) { flip.appendChild(sprite(OC.POSES[k], OC.PAL, OC.PX, "cp-" + k)); });
+    inn.appendChild(flip); c.appendChild(inn);
+    var zz = el("span", "v-czz", "z"); zz.setAttribute("aria-hidden", "true"); c.appendChild(zz);
+    var h = el("span", "v-chearts"); h.setAttribute("aria-hidden", "true");
+    for (var i = 0; i < 3; i++) h.appendChild(el("i", "", "♥"));
+    c.appendChild(h);
+    c.addEventListener("click", function (e) {
+      e.stopPropagation(); tip.hidden = true;
+      cat.happyUntil = cat.clock + OC.PET;
+      c.classList.remove("pet"); void c.offsetWidth; c.classList.add("pet");
+      if (cat.state === "sleep" || cat.state === "lie") { cat.state = "sit"; cat.until = cat.clock + OC.PET + 1500; }
+    });
+    bldg.appendChild(c);
+    cat.el = c;
+    cat.x = R.rest.x + 150; cat.y = R.rest.y + R.rest.h - 18; cat.floor = 2;
+    cat.state = "sit"; cat.until = 5000 + Math.random() * 6000;
+  }
+  function catStroll(far) {
+    var to = OC.strollTo(cat.x, cat.y, catBox(cat.floor), far, Math.random(), Math.random(), Math.random(), Math.random());
+    cat.path = [[to.x, to.y]]; cat.goal = "spot"; cat.state = "walk"; cat.run = to.run;
+  }
+  function catGoLift() {
+    cat.dest = OC.otherFloor(cat.floor, Math.random());
+    cat.path = [catLobby(cat.floor)]; cat.goal = "lobby"; cat.state = "walk"; cat.run = false;
+  }
+  function catIdle() {
+    var here = regionOf(cat.x, cat.y - 6);
+    var s = OC.pickIdle(Math.random(), Math.random(), bldg._tod === "n", !!here && here.id === "rest");
+    cat.state = s.state; cat.until = cat.clock + s.ms;
+  }
+  function catUpdate(dt) {
+    cat.clock += dt;
+    var c = lift, happy = cat.clock < cat.happyUntil;
+    if (reduce) {
+      // motion off: the cat stays sitting in the rest room; a click only shows the happy frame
+      cat.state = "sit"; cat.call = null;
+    } else if (cat.state === "ride") {
+      cat.x = 40; cat.y = c.shown + 88;
+      if (c.target === null && c.floor !== cat.from && c.floor <= 3 && Math.abs(c.y - c.shown) < 1) {
+        var out = catLobby(c.floor);
+        cat.floor = c.floor; cat.call = null; cat.x = out[0]; cat.y = out[1]; catStroll(true);
+      }
+    } else if (!happy) {
+      if (cat.state === "walk") {
+        var budget = (cat.run ? OC.RUN : OC.WALK) * dt;
+        while (budget > 0 && cat.path.length) {
+          var px = cat.path[0][0], py = cat.path[0][1], dx = px - cat.x, dy = py - cat.y, dist = Math.sqrt(dx * dx + dy * dy);
+          if (Math.abs(dx) > 6) cat.dir = dx > 0 ? 1 : -1;
+          if (dist <= budget) { cat.x = px; cat.y = py; budget -= dist; cat.path.shift(); }
+          else { cat.x += dx / dist * budget; cat.y += dy / dist * budget; budget = 0; }
+        }
+        if (!cat.path.length) {
+          if (cat.goal === "lobby") { cat.state = "wait"; cat.until = cat.clock + OC.WAIT_LIFT; cat.call = cat.floor; cat.dir = -1; }
+          else catIdle();
+        }
+      } else if (cat.state === "wait") {
+        if (c.floor === cat.floor && c.target === null && !c.doors && Math.abs(c.y - c.shown) < 1) {
+          cat.state = "ride"; cat.from = cat.floor; cat.call = cat.dest;
+        } else if (cat.clock > cat.until) { cat.call = null; catStroll(true); }
+      } else if (cat.clock > cat.until) {
+        if (cat.state === "sleep") { cat.state = "stretch"; cat.until = cat.clock + OC.STRETCH; }
+        else {
+          var next = OC.afterStop(Math.random());
+          if (next === "stroll") catStroll(Math.random() < 0.2); else if (next === "lift") catGoLift(); else catIdle();
+        }
+      }
+    }
+    var pose = happy ? "happy" : OC.SHOW[cat.state] ? cat.state : "sit";
+    var n = cat.el;
+    if (n.getAttribute("data-pose") !== pose) n.setAttribute("data-pose", pose);
+    if (!happy && n.classList.contains("pet")) n.classList.remove("pet");
+    if (n._dir !== cat.dir) { n.style.setProperty("--dir", String(cat.dir)); n._dir = cat.dir; }
+    n.classList.toggle("run", cat.state === "walk" && cat.run);
+    n.classList.toggle("riding", cat.state === "ride");
+    place(n, cat.x, cat.y);
   }
 
   // ---- drawing one answer of the board -----------------------------------------
@@ -762,9 +783,11 @@
     });
     order = next;
   }
-  function syncWorkers(m) {
+  function syncWorkers(m, d) {
     DESKS.forEach(function (dk, i) {
       var v = m.devs[i], want = [];
+      // Owner 2026-12-09: a route that cannot take work is drawn half transparent.
+      var off = !!BoardCheck.serviceOf(d, "dev", dk.route);
       v.dev.forEach(function (c) { want.push({ key: "dev:" + c.id, c: c, small: v.dev.length > 1, fix: false }); });
       v.fix.forEach(function (c) { want.push({ key: "fix:" + c.id, c: c, small: v.fix.length > 1, fix: true }); });
       if (!want.length) want.push({ key: "rest", c: null });
@@ -785,6 +808,7 @@
         ask(w.fig, x.c ? "work:" + x.c.id : "rest:" + dk.route);
         if (!x.c) setMood(w.fig, false, true, "sleep");
         else setMood(w.fig, !!x.c.running, false, !x.c.running ? "normal" : x.fix ? "worry" : "focus");
+        w.fig.classList.toggle("unavail", off);
         nextWorkers.push(w);
       });
       free.forEach(vanish);
@@ -839,11 +863,14 @@
     REV.forEach(function (r) {
       var v = m.rev[r.key];
       setMood(r.fig, v.now.length > 0, !v.list.length, v.now.length ? "focus" : v.list.length ? "normal" : "sleep");
+      r.fig.classList.toggle("unavail", !!BoardCheck.serviceOf(d, "rev", r.key));
     });
     var ciPrs = Object.keys(m.ciRunning).length, on = [m.ec2, m.linuxRunning, m.macRunning];
     MACH.forEach(function (mc, i) {
+      var off = BoardCheck.serviceOf(d, "machine", mc.key);
       mc.node.classList.toggle("work", on[i] > 0);
-      mc.lab.textContent = mc.name + (on[i] ? " " + on[i] + " 在跑" : " 閒置");
+      mc.node.classList.toggle("unavail", !!off);
+      mc.lab.textContent = mc.name + (on[i] ? " " + on[i] + " 在跑" : off ? " 暫停" : " 閒置");
     });
     ibelt.classList.toggle("on", m.ec2 + m.linuxRunning > 0);
     R.test.cnt.textContent = "測試中 " + rooms.test.length + (ciPrs ? "・CI " + ciPrs : "");
@@ -864,7 +891,7 @@
     var was = model;
     model = m;
     syncTickets(d, m);
-    syncWorkers(m);
+    syncWorkers(m, d);
     drawRooms(d, m);
     drawClock();
     if (first || reduce || document.hidden) snap(); else layout();
@@ -896,6 +923,12 @@
     tip.style.top = (r.bottom + h + 12 > window.innerHeight ? Math.max(8, r.top - h - 6) : r.bottom + 6) + "px";
   }
   function row(k, v) { tip.appendChild(el("div", "kv", null, el("span", "", k), el("span", "", v))); }
+  // The reason a figure is half transparent (Owner 2026-12-09), when it is.
+  var OFF_NAME = { linux: "Linux CI", mac: "Mac CI" };
+  function offRow(kind, name) {
+    var say = BoardCheck.serviceSay(BoardCheck.serviceOf(data, kind, name));
+    if (say) row(OFF_NAME[name] ? OFF_NAME[name] + " 停止服務" : "停止服務", say);
+  }
   function whereOf(t) {
     if (t.mode === "ride") return "電梯裡，往 " + RNAME[t.room];
     if (t.since) return "電梯口，要去 " + RNAME[t.room];
@@ -1012,10 +1045,12 @@
       row("程序", c.running ? (RUN_SAY[c.running] || c.running) : "沒有觀察到程序在跑");
       row("在此區", (c.since_known ? "" : "約 ") + dur(c.column_seconds) + (c.stuck ? "（超過 30 分鐘）" : ""));
       row("修復次數", String(c.repairs || 0));
+      offRow("dev", c.route);
     } else if (kind === "rest") {
       var mine = data.cards.filter(function (x) { return x.kind !== "issue" && x.route === arg && x.column !== "done"; });
       var quota = mine.some(function (x) { return x.quota; });
       head(routeTitle(arg), quota ? "等額度恢復，沒有程序在跑" : "休息中：沒有開發或修復的程序在跑");
+      offRow("dev", arg);
       many("它的單子", mine.map(line), "目前沒有進行中的單子");
     } else if (kind === "pm") {
       var pm = data.pm || { line: "", state: "UNKNOWN" };
@@ -1027,6 +1062,7 @@
     } else if (kind === "rev") {
       var v = m.rev[arg] || { list: [], now: [] };
       head("審查員 " + arg, v.now.length ? "正在審 " + v.now.map(label).join("、") : v.list.length ? "桌上有單子，沒有審查在跑" : "桌上沒有單子");
+      offRow("rev", arg);
       many("桌上", v.list.map(line), "沒有");
     } else if (kind === "adv") {
       head("顧問（獨立開發線）", !m.advisorKnown ? "讀不到 GitHub，不知道有沒有開著的 PR" :
@@ -1044,6 +1080,7 @@
       var again = test.filter(function (x) { return x.resend; });
       var queue = test.filter(function (x) { return x.step === "RUN_REMOTE_TEST" && x.running !== "ec2" && !x.resend; });
       head("EC2 測試機", run.length ? "正在跑 " + run.length + " 件" : "閒置：沒有測試在跑");
+      offRow("machine", "ec2");
       many("正在跑", run.map(function (x) { return label(x) + "　" + (x.title || ""); }), "沒有");
       many("等 EC2", queue.map(line), "沒有");
       many("等重送", again.map(line), "沒有");
@@ -1060,6 +1097,7 @@
             (typeof r.since === "number" ? "；已 " + dur(Math.max(0, data.now - r.since)) : ""));
         });
         head("GitHub CI", rows.length ? rows.length + " 個 CI 在跑或排隊" : "閒置：沒有 CI 在跑");
+        offRow("machine", "linux"); offRow("machine", "mac");
         if (!rows.length) row("正在跑", "沒有");
         rows.forEach(function (text, i) { row(i ? "" : "正在跑 " + rows.length, text); });
         tip.appendChild(el("div", "hint", "資料來自 GitHub（約每分鐘讀一次）：每一張開著的 PR 和 main，沒有 Task 的 PR 也算"));
@@ -1072,6 +1110,7 @@
         if (names.length) rows.push("PR #" + x.pr + "　" + names.join("、") + " 執行中");
       });
       head("GitHub CI", rows.length ? rows.length + " 個 PR 的檢查在跑" : "閒置：沒有檢查在跑");
+      offRow("machine", "linux"); offRow("machine", "mac");
       many("正在跑", rows, "沒有");
       row("說明", "CI 清單暫時讀不到，只列白板上有卡片的 PR");
     } else return;
@@ -1090,6 +1129,20 @@
     else tip.hidden = true;
   });
   document.addEventListener("keydown", function (e) { if (e.key === "Escape") tip.hidden = true; });
+
+  // ---- the top bar folds up; a mouse over it opens it (CSS). A touch has no
+  // hover: a tap on the bar (not on a link or button) opens or closes it, a
+  // tap elsewhere closes it.
+  var topBar = document.querySelector("body.office-page:not(.home-page) > .bar");
+  if (topBar) {
+    topBar.addEventListener("pointerup", function (e) {
+      if (e.pointerType === "mouse" || (e.target.closest && e.target.closest("a, button"))) return;
+      topBar.classList.toggle("open");
+    });
+    document.addEventListener("pointerdown", function (e) {
+      if (e.pointerType !== "mouse" && !topBar.contains(e.target)) topBar.classList.remove("open");
+    });
+  }
 
   // ---- full screen (the whole page, so the button stays in reach) -----------
   var full = document.getElementById("full");
@@ -1148,8 +1201,10 @@
     }).then(function () { setTimeout(poll, away ? POLL_MS * 4 : POLL_MS); });
   }
   // for checks: the route rule can be tried without a browser window
-  window.__office = { regionOf: regionOf, pathTo: pathTo, rooms: R, floors: FLOORS, tickets: function () { return order; } };
+  window.__office = { regionOf: regionOf, pathTo: pathTo, rooms: R, floors: FLOORS, tickets: function () { return order; },
+    cat: function () { return cat; }, lift: function () { return lift; } };
   build();
+  buildCat();
   drawClock();
   setInterval(drawClock, 20000);
   last = performance.now();

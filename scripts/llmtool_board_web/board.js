@@ -32,6 +32,42 @@
     try { localStorage.setItem("llmtool-board-theme", dark ? "dark" : "light"); } catch (e) { /* none */ }
   });
 
+  // ---- look: office style (default) or plain style (#3867) -----------------
+  // Both looks share the data, the filters and this file; only the CSS and the
+  // card's inner layout differ. The choice is kept in this browser.
+  var BV = window.BoardView;
+  var P = window.Pixel;
+  var savedStyle = null;
+  try { savedStyle = localStorage.getItem(BV.STYLE_KEY); } catch (e) { savedStyle = null; }
+  var office = BV.pickStyle(savedStyle) === "office";
+  var onlyRunning = false;
+  var dense = false;
+  try { dense = localStorage.getItem(BV.DENSE_KEY) === "1"; } catch (e) { dense = false; }
+  var openFold = {};   // column key -> true while its folded cards are spread out
+  root.classList.toggle("office", office);
+  root.classList.toggle("dense", office && dense);
+  var styleSel = document.getElementById("f-style");
+  styleSel.value = office ? "office" : "plain";
+  styleSel.addEventListener("change", function () {
+    office = styleSel.value === "office";
+    try { localStorage.setItem(BV.STYLE_KEY, office ? "office" : "plain"); } catch (e) { /* none */ }
+    root.classList.toggle("office", office);
+    root.classList.toggle("dense", office && dense);
+    restyle();
+  });
+  function pill(id, get, set) {
+    var b = document.getElementById(id);
+    function mark() { b.classList.toggle("on", get()); b.setAttribute("aria-pressed", get() ? "true" : "false"); }
+    mark();
+    b.addEventListener("click", function () { set(!get()); mark(); if (data) render(data); });
+  }
+  pill("f-running", function () { return onlyRunning; }, function (v) { onlyRunning = v; });
+  pill("f-dense", function () { return dense; }, function (v) {
+    dense = v;
+    root.classList.toggle("dense", office && dense);
+    try { localStorage.setItem(BV.DENSE_KEY, dense ? "1" : "0"); } catch (e) { /* none */ }
+  });
+
   // ---- helpers -----------------------------------------------------------
   function el(tag, cls, text) {
     var node = document.createElement(tag);
@@ -56,7 +92,8 @@
   function show(card) {
     return (!filters.project || card.project === filters.project) &&
       (!filters.issue || String(card.issue) === filters.issue) &&
-      (!filters.route || card.route === filters.route);
+      (!filters.route || card.route === filters.route) &&
+      (!office || BV.passesRunning(card, onlyRunning));
   }
 
   // ---- columns -----------------------------------------------------------
@@ -84,16 +121,34 @@
   function buildColumns(columns) {
     columns.forEach(function (c) {
       var col = el("section", "col");
+      col.setAttribute("data-col", c.key);
       var head = el("div", "col-head");
-      head.appendChild(el("span", null, c.title));
+      head.appendChild(el("i", "tag"));   // the office name plate's colour square
+      head.appendChild(el("span", "name", c.title));
       var count = el("span", "count", "0");
       head.appendChild(count);
       if (c.key === "done" || c.key === "issues") addFold(col, head, c);
+      // The office style's room scene under the name plate; the plain style hides it.
+      var scene = el("div", "scene office-only");
+      scene.sig = "";
       var list = el("div", "col-cards");
+      var more = el("button", "more office-only");
+      more.type = "button";
+      more.hidden = true;
+      more.addEventListener("click", function () {
+        openFold[c.key] = !openFold[c.key];
+        if (data) render(data);
+      });
       col.appendChild(head);
+      col.appendChild(scene);
       col.appendChild(list);
+      col.appendChild(more);
       board.appendChild(col);
-      cols[c.key] = { list: list, count: count };
+      cols[c.key] = { list: list, count: count, scene: scene, more: more };
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("[data-art]"), function (n) {
+      var a = P.ART[n.getAttribute("data-art")];
+      if (a && !n.firstChild) n.appendChild(P.sprite(a[0], a[1], 3));
     });
     cols.blocked = { list: document.getElementById("col-blocked"),
       count: document.getElementById("count-blocked") };
@@ -149,13 +204,130 @@
     var on = !document.body.classList.contains("show-ci");
     document.body.classList.toggle("show-ci", on);
     ciNow.setAttribute("aria-pressed", on ? "true" : "false");
-    var first = on ? document.querySelector(".card.ci-run:not(.hidden)") : null;
+    var first = on ? document.querySelector(".card.ci-run:not(.hidden):not(.over)") : null;
     if (first && first.scrollIntoView) first.scrollIntoView({ block: "center", inline: "center" });
   });
   function ciFailed(ci) {
     return !!ci && Object.keys(ci).some(function (k) { return ci[k] === "fail"; });
   }
+  // ---- office-style card: the office's paper ticket, enlarged (#3867) -------
+  // The same facts as the plain card, laid out as: route stripe; label and ids;
+  // title; what happens now; a row of small marks.
+  var ROUTE_SHORT = { claude: "Claude", agy: "AGY", opencode: "OpenCode", "gw-agent": "家用 LLM" };
+  var GEAR = [["ec2", "⚙ EC2", "EC2 測試中"], ["linux", "⚙ Linux CI", "Linux CI 執行中"], ["mac", "⚙ Mac CI", "Mac CI 執行中"]];
+  var RUN_SAY = { developer: "開發程序在跑", drive: "drive 在跑", ec2: "EC2 測試在跑" };
+  function routeColor(route) {
+    for (var i = 0; i < P.ROUTES.length; i++) if (P.ROUTES[i][0] === route) return P.ROUTES[i][2];
+    return P.OTHER;
+  }
+  function blob(color, face, px) {
+    var rows = P.BODY16.map(function (r, i) {
+      var f = (P.FACES[face] || P.FACES.normal)[i];
+      if (!f) return r;
+      return r.split("").map(function (ch, x) { return f[x] !== "." ? f[x] : ch; }).join("");
+    });
+    return P.sprite(rows, P.body(color), px);
+  }
+  // Owner 2026-12-09: why an AI or test machine cannot work now ("" when it can).
+  function offSay(kind, name) { return BoardCheck.serviceSay(BoardCheck.serviceOf(data, kind, name)); }
+  function reviewingNow(c) { return !!c.running || (c.wait || "").indexOf("審查進行中") >= 0; }
+  function stepOf(c) {
+    var step = c.step_text;
+    if (c.wait) step = (c.resend ? "↻ " : "⏳ ") + c.wait + " · 已等 " + dur(c.waiting_seconds);
+    if (c.column === "blocked") step = "⛔ " + c.step_text + "（" + c.step + "）· 已等 " + dur(c.waiting_seconds);
+    return step;
+  }
+  function tag(box, text, cls, title) {
+    var s = el("span", "tag-c" + (cls ? " " + cls : ""), text);
+    if (title) s.title = title;
+    box.appendChild(s);
+    return s;
+  }
+  function fillOffice(node, c) {
+    node.textContent = "";
+    node.dataset.col = c.column;
+    var known = !!ROUTE_SHORT[c.route];
+    var bar = el("span", "tk-bar");
+    bar.style.background = c.kind === "issue" || !known ? P.OTHER : routeColor(c.route);
+    node.appendChild(bar);
+    var inn = el("span", "tk-in");
+    node.appendChild(inn);
+    var l1 = el("span", "tk-l1");
+    inn.appendChild(l1);
+    if (c.kind === "issue") {
+      l1.appendChild(el("b", null, "#" + c.issue));
+      l1.appendChild(el("small", null, "Issue"));
+      inn.appendChild(el("span", "tk-title", c.title));
+      var ib = el("span", "tk-tags");
+      tag(ib, "已開 " + dur(c.waiting_seconds));
+      if (c.merged_open) {
+        if (c.merged_part) tag(ib, "部分合併（" + c.merged_part + "）", "merged-part");
+        else tag(ib, "已有合併，Issue 未關閉", "merged-open");
+      }
+      inn.appendChild(ib);
+      node.classList.toggle("merged-open", !!c.merged_open && !c.merged_part);
+      node.title = c.merged_open && c.merged_part
+        ? "這個 Issue 有部分步驟已合併（最新：" + c.merged_part + "），其餘還沒做"
+        : c.merged_open
+        ? "這個 Issue 已有任務合併到 main，但 GitHub 上仍開著：請 PM 確認是否結案"
+        : "GitHub 上開啟中、還沒有任務在做的 Issue";
+      node.setAttribute("aria-label", "Issue #" + c.issue + " " + c.title);
+      return;
+    }
+    var main = c.pr ? "PR #" + c.pr : c.issue ? "#" + c.issue : c.short;
+    l1.appendChild(el("b", null, main));
+    l1.appendChild(el("small", null, (c.pr && c.issue ? "#" + c.issue + " · " : "") + c.short));
+    inn.appendChild(el("span", "tk-title", c.title));
+    node.classList.toggle("dup", !!c.duplicate);
+    var now = c.column === "blocked" ? "bad" : c.wait ? "wait" : c.ready || c.verdict === "PASS" && c.column === "merging" ? "good" : "";
+    inn.appendChild(el("span", "tk-now" + (now ? " " + now : ""), stepOf(c)));
+    var row = el("span", "tk-tags");
+    inn.appendChild(row);
+    // The Developer: a small figure; it hops with a ✦ while its Developer runs.
+    var busy = c.running === "developer";
+    var who = el("span", "who" + (busy ? " busy" : ""));
+    who.appendChild(blob(known ? routeColor(c.route) : P.OTHER, BV.face(c), 1));
+    who.appendChild(document.createTextNode(ROUTE_SHORT[c.route] || c.route));
+    if (busy) who.appendChild(el("span", "spark", "✦"));
+    var off = offSay("dev", c.route);
+    who.title = "Developer：" + c.route + (busy ? "（執行中）" : "") + (off ? "；停止服務：" + off : "");
+    if (off) who.classList.add("off");
+    row.appendChild(who);
+    tag(row, c.model, "model");
+    if (c.column !== "done") {
+      if (c.running === "ec2") tag(row, GEAR[0][1], "run gear", GEAR[0][2]);
+      if (c.ci && c.ci.linux === "running") tag(row, GEAR[1][1], "run gear", GEAR[1][2]);
+      if (c.ci && c.ci.mac === "running") tag(row, GEAR[2][1], "run gear", GEAR[2][2]);
+    }
+    if (c.running && c.running !== "developer" && c.running !== "ec2")
+      tag(row, "▶ " + (RUN_SAY[c.running] || c.running), "run", "執行中：" + c.running);
+    if (c.column === "reviewing" && c.review_by && reviewingNow(c)) tag(row, "✦ " + BV.reviewer(c.review_by) + " 審查", "run");
+    if (c.stage && STAGE[c.stage]) tag(row, "階段 " + STAGE[c.stage], "stage");
+    if (c.repairs) tag(row, "修×" + c.repairs, "fix", "修復 " + c.repairs + " 次");
+    if (c.debugs || c.debug_now)
+      tag(row, "D×" + (c.debugs || 0) + (c.rca ? " ✓" : "") + (c.debug_now ? " 看診中" : ""), "dbg",
+        "Debug " + (c.debugs || 0) + " 次" + (c.rca ? "，病因已確認" : "") + (c.debug_now ? "；" + c.debug_now + " 診斷中" : ""));
+    var rv = c.review_version ? "v" + c.review_version + "·" + (c.review_by || "UNKNOWN") : "";
+    if (c.verdict === "PASS") tag(row, "PASS", "ok", "審查 " + (rv ? rv + " " : "") + "PASS");
+    else if (c.verdict) tag(row, "審查 " + (rv ? rv + " " : "") + c.verdict, "bad");
+    else if (rv) tag(row, "審查 " + rv);
+    if (c.ci) Object.keys(c.ci).forEach(function (k) {
+      if (c.ci[k] === "running" && c.column !== "done" && (k === "linux" || k === "mac")) return;   // shown as ⚙
+      tag(row, c.ci[k] === "running" ? "CI 執行中：" + (CI_LABEL[k] || k) : (CI_LABEL[k] || k) + " " + (CI_MARK[c.ci[k]] || "?"),
+        "ci ci-" + c.ci[k], (CI_LABEL[k] || k) + " CI：" + (CI_WORD[c.ci[k]] || c.ci[k]));
+    });
+    node.classList.toggle("ci-run", ciRunning(c));
+    if (typeof c.column_seconds === "number" && c.column !== "done") {
+      var here = tag(row, (c.stuck ? "… " : "") + "在此區 " + (c.since_known ? "" : "約 ") + dur(c.column_seconds), c.stuck ? "stuck" : "");
+      here.title = c.since_known ? "這張卡進到這一區的時間" : "白板啟動前就在這一區：從最後一次活動算起";
+    }
+    tag(row, "⏱ " + dur(c.work_seconds), "", "工作時間");
+    node.title = c.step + " · 最後活動 " + clock(c.last);
+    node.setAttribute("aria-label", main + " " + c.title);
+  }
+
   function fill(node, c) {
+    if (office) { fillOffice(node, c); return; }
     node.textContent = "";
     node.dataset.col = c.column;
     if (c.kind === "issue") {
@@ -196,7 +368,10 @@
       here.title = c.since_known ? "這張卡進到這一區的時間" : "白板啟動前就在這一區：從最後一次活動算起";
       chips.appendChild(here);
     }
-    chips.appendChild(chip(c.route, "route " + c.route));
+    var routeChip = chip(c.route, "route " + c.route);
+    var routeOff = offSay("dev", c.route);
+    if (routeOff) { routeChip.classList.add("off"); routeChip.title = "停止服務：" + routeOff; }
+    chips.appendChild(routeChip);
     chips.appendChild(chip(c.model));
     if (c.repairs) chips.appendChild(chip("修復 " + c.repairs, "warn"));
     if (c.verdict) chips.appendChild(chip("審查 " + (c.review_version ? "v" + c.review_version + "·" +
@@ -215,10 +390,10 @@
     node.title = c.step + " · 最後活動 " + clock(c.last);
   }
   function signature(c) {
-    return [c.column, c.step, c.wait, c.merged_open, c.merged_part, c.title, c.issue, c.pr, c.route, c.model, c.repairs, c.verdict,
-      c.running, c.ready, c.stage, c.stuck, c.since_known, c.review_by, c.review_version, c.debugs,
+    return [office, c.column, c.step, c.wait, c.merged_open, c.merged_part, c.title, c.issue, c.pr, c.route, c.model, c.repairs, c.verdict,
+      c.running, c.ready, c.stage, c.stuck, c.since_known, c.review_by, c.review_version, c.debugs, c.debug_now, c.rca, c.duplicate, c.resend, c.short,
       Math.floor((c.column_seconds || 0) / 60), Math.floor((c.work_seconds || 0) / 60), Math.floor((c.waiting_seconds || 0) / 60),
-      JSON.stringify(c.ci || null)].join("|");
+      JSON.stringify(c.ci || null), offSay("dev", c.route)].join("|");
   }
   function feedback(prev, c) {
     if (!prev) return first ? null : "enter";
@@ -304,7 +479,7 @@
         // Still flying from the last poll: start the next move from where it is now.
         rects[id] = entry.ghost.getBoundingClientRect();
         land(entry);
-      } else if (n.isConnected && !n.classList.contains("hidden")) {
+      } else if (n.isConnected && !n.classList.contains("hidden") && !n.classList.contains("over")) {
         rects[id] = n.getBoundingClientRect();
       }
     });
@@ -316,7 +491,9 @@
       var entry = cards[c.id];
       var prev = entry ? entry.data : null;
       if (!entry) {
-        var node = el("article", "card");
+        // The office style's card is a button (keyboard: Tab, Enter); the plain one stays as it was.
+        var node = el(office ? "button" : "article", "card");
+        if (office) node.type = "button";
         node.addEventListener("click", function () { if (!selecting()) openDetail(c.id); });
         entry = cards[c.id] = { el: node, data: null, sig: "" };
       }
@@ -354,12 +531,13 @@
         count.classList.add("bump");
       }
       count.textContent = visible;
+      foldColumn(k, perCol[k]);
     });
     // Owner 2026-12-04: a decision waiting for the Owner is blocked work too. Each
     // open ask is a card at the front of the lane, whatever the filter, and counts.
     var asksUnknown = BoardCheck.unavailable(d.asks);
     var asks = asksUnknown ? [] : d.asks;
-    var askSig = asksUnknown ? "UNKNOWN" : asks.map(function (a) { return [a.ref, a.title, a.text, a.since, a.ungated].join("\u0001"); }).join("\u0002");
+    var askSig = (office ? "o:" : "p:") + (asksUnknown ? "UNKNOWN" : asks.map(function (a) { return [a.ref, a.title, a.text, a.since, a.ungated].join("\u0001"); }).join("\u0002"));
     if (askSig !== asksBox.sig) {
       asksBox.sig = askSig;
       asksBox.textContent = "";
@@ -368,7 +546,8 @@
           "★ 等你決定的事：" + BoardCheck.shown(d.asks) + "（讀不到）"));
       } else {
         asks.slice().reverse().forEach(function (a) {
-          var node = el("article", "card ask");
+          var node = el(office ? "button" : "article", "card ask");
+          if (office) node.type = "button";
           node.title = "點一下看要你決定什麼";
           node.addEventListener("click", function () { if (!selecting()) openAsk(a); });
           node.appendChild(el("div", "top", "★ 等你決定　GitHub " + a.ref));
@@ -387,6 +566,7 @@
     });
     asksBox.hidden = !asksUnknown && !asks.length;
     if (!asksUnknown && asks.length) cols.blocked.count.textContent = Number(cols.blocked.count.textContent) + asks.length;
+    if (office) drawOffice(d, asksUnknown ? 0 : asks.length);
     // Owner 2026-12-04: the lane always shows; empty, it says so.
     var clear = Number(cols.blocked.count.textContent) === 0 && !asksUnknown;
     lane.hidden = false;
@@ -411,7 +591,7 @@
         return;
       }
       entry.moved = false;
-      if (before && !n.classList.contains("hidden")) {
+      if (before && before.width > 0 && !n.classList.contains("hidden") && !n.classList.contains("over")) {
         var after = n.getBoundingClientRect();
         var dx = before.left - after.left, dy = before.top - after.top;
         if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
@@ -429,8 +609,155 @@
       entry.fx = null;
     });
     first = false;
+    laneHeights();
     // Text being selected in the drawer is left alone: a redraw would drop the selection (copying).
     if (openId && cards[openId] && !selecting(drawer)) fillDetail(cards[openId].data);
+  }
+
+  // ---- office style: folding, the wall numbers, the rooms' residents ----------
+  // A column of more than 8 visible cards shows 7 and a cell "▤ 還有 N 張" (the
+  // office page's rule); the plain style never folds this way. The 阻塞 and
+  // 等外部 lanes keep their own fold.
+  function foldColumn(k, nodes) {
+    var col = cols[k];
+    if (!col.more) return;
+    var shown = nodes.filter(function (n) { return !n.classList.contains("hidden"); });
+    var plan = office ? BV.foldPlan(shown.length, !!openFold[k]) : { shown: shown.length, button: "" };
+    nodes.forEach(function (n) { n.classList.remove("over"); });
+    shown.slice(plan.shown).forEach(function (n) { n.classList.add("over"); });
+    col.more.hidden = !plan.button;
+    col.more.textContent = plan.button;
+    col.more.classList.toggle("open", !!openFold[k] && !!plan.button);
+    col.more.setAttribute("aria-expanded", openFold[k] ? "true" : "false");
+  }
+  function wallFill(visible, asks) {
+    var wallBox = document.getElementById("wall");
+    var parts = BV.wall(visible, asks);
+    var sig = JSON.stringify(parts);
+    if (wallBox.sig === sig) return;
+    wallBox.sig = sig;
+    wallBox.textContent = "";
+    parts.forEach(function (p) {
+      var d = el("div", "w-n", p[0] + " ");
+      d.appendChild(el("b", null, String(p[1])));
+      wallBox.appendChild(d);
+    });
+  }
+  // A small figure that hops only while `busy` (the data says its work runs).
+  function figure(color, face, busy, px, title, off) {
+    var w = el("span", "who" + (busy ? " busy" : "") + (off ? " off" : ""));
+    w.appendChild(blob(color, face, px));
+    if (title) w.title = title + (off ? "；停止服務：" + off : "");
+    return w;
+  }
+  function art(name, px) { var a = P.ART[name]; return a ? P.sprite(a[0], a[1], px || 3) : el("span"); }
+  var REVIEWERS = [["codex", "#9aa3b5"], ["claude", "#c7b6ff"]];
+  function sceneOf(key, list, all) {
+    var s = el("div", "scene-in");
+    var busy = list.some(function (c) { return !!c.running; });
+    var say = "";
+    if (key === "issues") { s.appendChild(art("shelf", 4)); say = list.length ? "還沒有人接" : "沒有待建"; }
+    else if (key === "queued") {
+      s.appendChild(figure("#f7a07a", busy ? "focus" : "normal", busy, 3, "PM"));
+      s.appendChild(art("desk", 3));
+      say = list.length ? "等派工 " + list.length + " 張" : "沒有待派";
+    } else if (key === "developing") {
+      var seen = {};
+      list.forEach(function (c) {
+        if (seen[c.route]) return;
+        var mine = list.filter(function (x) { return x.route === c.route; });
+        var on = mine.some(function (x) { return !!x.running; });
+        seen[c.route] = 1;
+        s.appendChild(figure(routeColor(c.route), on ? "focus" : "normal", on, 2,
+          (ROUTE_SHORT[c.route] || c.route) + "：" + mine.length + " 張" + (on ? "，執行中" : ""), offSay("dev", c.route)));
+      });
+      say = busy ? "寫程式中" : list.length ? "等開工" : "沒有在寫的";
+    } else if (key === "testing") {
+      var m = BV.machines(all);
+      [["ec2", "#8fd3ff", "EC2"], ["linux", "#c9f0a0", "Linux CI"], ["mac", "#e2d4ff", "Mac CI"]].forEach(function (x) {
+        var r = P.sprite(P.ROBOT, P.body(x[1]), 3);
+        var off = offSay("machine", x[0]);
+        var box = el("span", "bot" + (m[x[0]] ? " work" : "") + (off ? " off" : ""));
+        box.title = x[2] + (m[x[0]] ? "：有單在跑" : off ? "：停止服務（" + off + "）" : "：閒置");
+        box.appendChild(r);
+        s.appendChild(box);
+      });
+      if (m.ec2 || m.linux || m.mac) s.appendChild(el("i", "belt"));
+      say = m.ec2 || m.linux || m.mac ? "測試在跑" : "機器閒置";
+    } else if (key === "reviewing") {
+      var any = false;
+      REVIEWERS.forEach(function (r) {
+        var on = list.some(function (c) { return BV.reviewer(c.review_by) === r[0] && reviewingNow(c); });
+        any = any || on;
+        s.appendChild(figure(r[1], on ? "focus" : "normal", on, 3, "審查員 " + r[0] + (on ? "：審查中" : ""), offSay("rev", r[0])));
+      });
+      s.appendChild(art("stamp", 3));
+      say = any ? "審查中" : list.length ? "等審查員" : "沒有待審";
+    } else if (key === "repairing") {
+      s.appendChild(figure("#5aa9ff", busy ? "worry" : "normal", busy, 3, busy ? "修復中" : "等原作者"));
+      s.appendChild(art("toolbox", 3));
+      say = busy ? "修復中" : list.length ? "等原作者" : "沒有要修的";
+    } else if (key === "merging") { s.appendChild(art("truck", 4)); say = list.length ? "等上車" : "沒有待合併"; }
+    else if (key === "done") { s.appendChild(art("boxes", 4)); s.appendChild(art("boxes", 3)); say = "已出貨"; }
+    s.appendChild(el("span", "say", say));
+    return s;
+  }
+  function drawOffice(d, asks) {
+    var visible = d.cards.filter(show);
+    wallFill(visible, asks);
+    var m = BV.machines(visible);
+    d.columns.forEach(function (c) {
+      var col = cols[c.key];
+      if (!col || !col.scene) return;
+      var list = visible.filter(function (x) { return x.column === c.key; });
+      var sig = [list.length, m.ec2, m.linux, m.mac, JSON.stringify(d.service || [])].concat(list.map(function (x) {
+        return [x.route, x.running, x.review_by, reviewingNow(x)].join(":");
+      })).join("|");
+      if (col.scene.sig === sig) return;
+      col.scene.sig = sig;
+      col.scene.textContent = "";
+      col.scene.appendChild(sceneOf(c.key, list, visible));
+    });
+  }
+  // Owner 2026-12-09: in the office style the 阻塞 and 等外部 lanes are one card row
+  // high (the tallest card of the first row); the rest scrolls up and down.
+  var laneBoxes = Array.prototype.slice.call(document.querySelectorAll(".lane-scroll"));
+  function laneHeights() {
+    // The lane cards take the width of a column card (phone: the lane's width, in CSS).
+    var colCard = office ? document.querySelector(".col:not(.folded) .col-cards .card:not(.hidden)") : null;
+    var phone = window.matchMedia && window.matchMedia("(max-width: 600px)").matches;
+    var w = colCard && !phone ? colCard.offsetWidth : 0;
+    laneBoxes.forEach(function (box) {
+      box.style.gridTemplateColumns = w ? "repeat(auto-fill, " + w + "px)" : "";
+      if (!office) { box.style.maxHeight = ""; return; }
+      var shown = Array.prototype.filter.call(box.querySelectorAll(".card"), function (n) {
+        return !n.classList.contains("hidden") && n.offsetParent !== null;
+      });
+      if (!shown.length) { box.style.maxHeight = ""; return; }
+      var top = shown[0].offsetTop, bottom = 0;
+      shown.forEach(function (n) {
+        if (Math.abs(n.offsetTop - top) < 2) bottom = Math.max(bottom, n.offsetTop + n.offsetHeight);
+      });
+      // +6: the card's hard shadow and the box's bottom padding stay visible.
+      box.style.maxHeight = Math.max(60, bottom - top + 6) + "px";
+    });
+  }
+  window.addEventListener("resize", function () { laneHeights(); });
+
+  // The look changed: every card is made again in the new layout, without the
+  // move and change animations (nothing about the work changed).
+  function restyle() {
+    Object.keys(cards).forEach(function (id) {
+      land(cards[id]);
+      var n = cards[id].el;
+      if (n.parentNode) n.parentNode.removeChild(n);
+    });
+    cards = {};
+    asksBox.sig = "";
+    Object.keys(cols).forEach(function (k) { if (cols[k].scene) cols[k].scene.sig = ""; });
+    document.getElementById("wall").sig = "";
+    if (openId) closeDetail();
+    if (data) { first = true; render(data); }
   }
 
   // ---- filters -----------------------------------------------------------
@@ -531,7 +858,9 @@
     var box = document.getElementById("detail");
     box.textContent = "";
     box.className = "detail";
-    box.appendChild(el("h2", null, c.title));
+    // The office style's clipboard carries the label in its wooden strip.
+    var lab = c.kind === "issue" ? "#" + c.issue : c.pr ? "PR #" + c.pr : c.issue ? "#" + c.issue : c.short;
+    box.appendChild(el("h2", null, office ? lab + "　" + c.title : c.title));
     var kv = el("div", "kv");
     function row(k, v) { kv.appendChild(el("div", null, k)); kv.appendChild(el("div", null, v)); }
     if (c.kind === "issue") {

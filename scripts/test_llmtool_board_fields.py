@@ -308,6 +308,10 @@ def _build_real_payload(tmp_dir: str, process_source=None) -> dict:
         ci=ci,
         cli_source=lambda procs: {},
         host_source=lambda: {"load": 1.5, "cores": 4, "disk": 42, "free_gb": 100.0},
+        # Owner 2026-12-09: one AI and one test machine that cannot work, from the real builders.
+        service_source=lambda summaries, ci_state: (
+            board.ai_service({"agy": "PAUSED"}, None, {})
+            + board.machine_service(None, (NOW - 60, "SSH_FAILED"), None, None), []),
     )
     return json.loads(b.refresh(NOW))
 

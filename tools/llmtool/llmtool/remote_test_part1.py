@@ -79,6 +79,7 @@ if not R.fullmatch(sha) or not F.fullmatch(ref) or not mods or any(not M.fullmat
 started=datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00","Z"); begin=time.monotonic(); work_deadline=begin+int(tl)-60; deadline=begin+int(tl); log=b""; result="FAIL"; code=1; tree=None; fetch=None; finals=[]; failures=[]; ran=0; uid=None; log_path=None; work=None
 module_results=[]
 def failure_excerpt(outputs,work,home):
+    max_lines=40; max_bytes=4096
     blocks=[]
     def safe_line(line):
         line=line.replace(work,"<REMOTE_WORKDIR>").replace(home,"<REMOTE_HOME>")
@@ -91,11 +92,12 @@ def failure_excerpt(outputs,work,home):
             without_test_id=re.sub(r"\([A-Za-z0-9_.]+\)","()",line)
             if not SENSITIVE.search(without_test_id): return line
         return None
-    for output in outputs:
-        lines=output.decode("utf8","replace").splitlines()
+    def report_lines(lines):
+        found=[]; matched=False
         index=0
         while index<len(lines):
             if not re.match(r"^(?:FAIL|ERROR): ",lines[index]): index+=1; continue
+            matched=True
             block=[]
             header=safe_line(lines[index])
             if header is not None: block.append(header)
@@ -109,12 +111,95 @@ def failure_excerpt(outputs,work,home):
                 line=safe_line(lines[index])
                 if line is not None: block.append(line)
                 index+=1
-            blocks.extend(block)
-    kept=[]; size=0
+            found.extend(block)
+        return found,matched
+    def tail_lines(lines):
+        kept=[]; size=0
+        for line in reversed(lines):
+            safe=safe_line(line)
+            if safe is None: continue
+            encoded=(safe+"\n").encode("utf8")
+            if len(kept)>=max_lines or size+len(encoded)>max_bytes:
+                if kept: break
+                # #3811 F2: a single final line larger than the whole excerpt
+                # must still leave a bounded, filtered representation instead
+                # of producing an empty excerpt.
+                room=max_bytes-size-1
+                if room<=0: break
+                safe=safe.encode("utf8")[:room].decode("utf8","ignore")
+                if not safe: break
+                kept.append(safe); size+=len(safe.encode("utf8"))+1
+                break
+            kept.append(safe); size+=len(encoded)
+        kept.reverse()
+        return kept
+    # failed_outputs holds stdout and stderr for each failed module, in order.
+    # #3811: a module that aborts prints no unittest report block, so keep the
+    # filtered tail of its output instead of returning an empty excerpt. Report
+    # blocks stay first so a module that prints one keeps its earlier excerpt.
+    module_tails=[]
+    for offset in range(0,len(outputs),2):
+        pair=outputs[offset:offset+2]
+        found=[]
+        matched=False
+        for output in pair:
+            excerpt_lines,report=report_lines(output.decode("utf8","replace").splitlines())
+            found.extend(excerpt_lines)
+            matched=matched or report
+        # #3811 F1: a report block that safe_line filters away entirely must
+        # not fall back to unrelated module output; keep the pre-existing
+        # empty result for that module.
+        if matched:
+            blocks.extend(found)
+        else:
+            lines=[]
+            for output in pair:
+                lines.extend(output.decode("utf8","replace").splitlines())
+            module_tails.append(tail_lines(lines))
+    # #3811 F1 (v4): select the report-block excerpt exactly as a report-only
+    # run does, then give aborted-module tails the remaining budget. This keeps
+    # the pre-#3811 excerpt byte for byte whenever a failed module prints a
+    # unittest failure/error block, while a bare traceback still keeps its
+    # newest filtered lines when no report block is present.
+    report_kept=[]; report_size=0
     for line in blocks:
         encoded=(line+"\n").encode("utf8")
-        if len(kept)>=40 or size+len(encoded)>4096: break
-        kept.append(line); size+=len(encoded)
+        if len(report_kept)>=max_lines or report_size+len(encoded)>max_bytes: break
+        report_kept.append(line); report_size+=len(encoded)
+    tails=[]
+    nonempty=[tail for tail in module_tails if tail]
+    remaining_lines=max_lines-len(report_kept)
+    remaining_bytes=max_bytes-report_size
+    if nonempty and remaining_lines>0 and remaining_bytes>1:
+        # #3811 F1: divide the remaining excerpt budget across aborted modules
+        # so an early long tail cannot consume it and hide a later traceback.
+        # Each module keeps its newest lines, as tail_lines did.
+        participants=len(nonempty)
+        line_cap=max(1,remaining_lines//participants)
+        byte_cap=max(1,remaining_bytes//participants)
+        for tail in nonempty:
+            kept_tail=[]; size=0
+            for line in reversed(tail):
+                encoded=(line+"\n").encode("utf8")
+                if len(kept_tail)>=line_cap or size+len(encoded)>byte_cap:
+                    # #3811 F1: a module whose newest line alone exceeds its
+                    # share still keeps a bounded, filtered final line.
+                    if not kept_tail and size==0 and line_cap>0 and byte_cap>1:
+                        line=line.encode("utf8")[:byte_cap-1].decode("utf8","ignore")
+                        if line: kept_tail.append(line)
+                    break
+                kept_tail.append(line); size+=len(encoded)
+            kept_tail.reverse(); tails.extend(kept_tail)
+    kept=report_kept+tails
+    # #3811 F1: keep the hard excerpt bounds even when many aborted modules each
+    # retain their minimum line.
+    if len(kept)>max_lines or sum(len(line.encode("utf8"))+1 for line in kept)>max_bytes:
+        bounded=[]; size=0
+        for line in kept:
+            encoded=(line+"\n").encode("utf8")
+            if len(bounded)>=max_lines or size+len(encoded)>max_bytes: break
+            bounded.append(line); size+=len(encoded)
+        kept=bounded
     return "\n".join(kept)
 def run(argv,limit=None,cleanup=False,**kw):
     end=deadline if cleanup else work_deadline

@@ -24,10 +24,28 @@ import stat
 from typing import NamedTuple
 
 from llmtool import trust
-from llmtool.project_key import check_registry
+from llmtool.project_key import (
+    PROJECT_KEY_INVALID,
+    PROJECT_REGISTRY_INVALID,
+    check_registry,
+)
 from llmtool.project_paths import registry_paths
 
 MAX_FILE_BYTES = trust.MAX_TRUST_BYTES
+
+READER_REFUSAL_CODES = frozenset({
+    "TRUST_ANCESTOR_INVALID",
+    "TRUST_CHANGED_DURING_READ",
+    "TRUST_DIRECTORY_NOT_PRIVATE",
+    "TRUST_FILE_NOT_PRIVATE",
+    "TRUST_HOME_INVALID",
+    "TRUST_INSIDE_WORKTREE",
+    "TRUST_MALFORMED",
+    "TRUST_TOO_LARGE",
+    "TRUST_UNSUPPORTED_PLATFORM",
+    PROJECT_KEY_INVALID,
+    PROJECT_REGISTRY_INVALID,
+})
 
 _FLAGS_DIR = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
               getattr(os, "O_NOFOLLOW", 0))
@@ -281,6 +299,6 @@ def projects_directory_has_entries(home):
                 pass
 
 
-__all__ = ["MAX_FILE_BYTES", "ProjectTrustRead", "RegistryRead",
-           "projects_directory_has_entries", "read_project_trust",
-           "read_registry"]
+__all__ = ["MAX_FILE_BYTES", "ProjectTrustRead", "READER_REFUSAL_CODES",
+           "RegistryRead", "projects_directory_has_entries",
+           "read_project_trust", "read_registry"]

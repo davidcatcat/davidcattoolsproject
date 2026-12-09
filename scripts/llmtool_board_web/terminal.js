@@ -1,14 +1,18 @@
 // GUI Terminal page (#3416): tabs of interactive terminals on this Mac.
-// Each tab is a session of the terminal host (scripts/llmtool_term.py). Owner
-// 2026-12-04 (option C): a tab lives only as long as this page, like a macOS
-// Terminal window; closing or reloading the page ends its terminals.
+// Each tab is a session of the terminal host (scripts/llmtool_term.py).
+// Owner 2026-12-08: a lost connection no longer ends a terminal. The host keeps
+// a terminal for 60 minutes without a page; this page connects again by itself
+// after a drop, and after a reload it lists the terminals and attaches to them.
+// A terminal ends when its tab is closed (term-close) or its shell leaves.
+// While a terminal is open the page holds a Web Lock, so the browser does not
+// freeze or discard it as a sleeping tab.
 (function () {
   "use strict";
   var tabsEl = document.getElementById("tabs");
   var panesEl = document.getElementById("panes");
   var emptyEl = document.getElementById("empty");
   var statusEl = document.getElementById("term-status");
-  var tabs = {};          // id -> {info, tab, pane, term, fit, ws, closing, note}
+  var tabs = {};          // id -> {info, tab, pane, term, fit, ws, closing, note, retry, tries}
   var order = [];
   var active = null;
   var grid = false;       // 並排: all terminals at once
@@ -91,6 +95,7 @@
     order.push(info.id);
     relayout();
     connect(t);
+    keepAwake();
     return t;
   }
 
@@ -112,7 +117,7 @@
     var ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
     t.ws = ws;
-    ws.onopen = function () { note(t, ""); };
+    ws.onopen = function () { t.tries = 0; t.tab.classList.remove("away"); note(t, ""); };
     ws.onmessage = function (ev) {
       if (typeof ev.data === "string") {
         var msg = null;
@@ -126,16 +131,53 @@
       if (t.ws !== ws) return;
       t.ws = null;
       if (t.closing || t.tab.classList.contains("ended")) return;
-      // The terminal ends with its connection (option C); no reconnect.
-      t.tab.classList.add("ended");
-      note(t, "連線已中斷，這個終端已結束；按分頁上的 × 移除");
+      // The host keeps the terminal (Owner 2026-12-08): connect again.
+      t.tab.classList.add("away");
+      note(t, "連線中斷，正在重新連線…（終端在 Mac 上保留 60 分鐘）");
+      later(t);
     };
+  }
+
+  // Connect again after a drop: 1, 2, 4, 8, then every 10 seconds, for as long
+  // as the page is open. Before each try the list says whether the terminal is
+  // still there; a terminal the host no longer has is shown as ended.
+  function later(t) {
+    if (t.retry) return;
+    var wait = Math.min(10000, 1000 * Math.pow(2, t.tries || 0));
+    t.tries = (t.tries || 0) + 1;
+    t.retry = setTimeout(function () { t.retry = null; again(t); }, wait);
+  }
+  function again(t) {
+    if (t.closing || t.ws || t.tab.classList.contains("ended") || !tabs[t.info.id]) return;
+    call("term-list").then(function (a) {
+      if (!a.ok) { later(t); return; }
+      var here = (a.sessions || []).some(function (s) { return s.id === t.info.id; });
+      if (!here) { gone(t); return; }
+      if (!t.ws && !t.closing) connect(t);
+    }).catch(function () { later(t); });
+  }
+  function againAll() {
+    order.forEach(function (k) {
+      var t = tabs[k];
+      if (!t.ws && !t.closing && !t.tab.classList.contains("ended")) {
+        if (t.retry) { clearTimeout(t.retry); t.retry = null; }
+        again(t);
+      }
+    });
   }
 
   function ended(t, code) {
     t.tab.classList.add("ended");
+    t.tab.classList.remove("away");
     note(t, "這個終端的 shell 已結束" + (code !== undefined && code !== null ? "（代碼 " + code + "）" : "") +
       "；按分頁上的 × 移除");
+    keepAwake();
+  }
+  function gone(t) {
+    t.tab.classList.add("ended");
+    t.tab.classList.remove("away");
+    note(t, "這個終端已不在 Mac 上（已結束，或沒有網頁連著超過 60 分鐘）；按分頁上的 × 移除");
+    keepAwake();
   }
 
   function show(id) {
@@ -160,6 +202,7 @@
     var t = tabs[id];
     if (!t) return;
     t.closing = true;
+    if (t.retry) { clearTimeout(t.retry); t.retry = null; }
     if (t.ws) t.ws.close();
     t.term.dispose();
     t.tab.remove();
@@ -169,6 +212,7 @@
     relayout();
     if (active === id) { active = null; if (order.length) show(order[order.length - 1]); }
     emptyEl.hidden = order.length > 0;
+    keepAwake();
   }
 
   // ---- actions ---------------------------------------------------------------
@@ -199,19 +243,45 @@
 
   function closeTab(id) {
     var t = tabs[id];
-    if (!t.tab.classList.contains("ended") &&
-        !window.confirm("關閉「" + t.info.title + "」？裡面正在執行的程式會被結束。")) return;
-    removeTab(id);           // closing the connection ends the terminal on the Mac
-    setStatus(order.length + " 個終端");
+    var over = t.tab.classList.contains("ended");
+    if (!over && !window.confirm("關閉「" + t.info.title + "」？裡面正在執行的程式會被結束。")) return;
+    // The host ends the terminal by name; a lost connection alone no longer does.
+    call("term-close", { id: id }).then(function (a) {
+      if (!a.ok && !over && a.error !== "NO_SUCH_SESSION") {
+        setStatus("關不掉「" + t.info.title + "」：" + (a.error || "UNKNOWN"));
+        return;
+      }
+      removeTab(id);
+      setStatus(order.length + " 個終端");
+    }).catch(function () { setStatus("連不到終端機服務，「" + t.info.title + "」還在"); });
   }
 
   function live() {
     return order.filter(function (k) { return !tabs[k].tab.classList.contains("ended"); }).length;
   }
-  // Closing or reloading the page ends every terminal: ask first.
-  window.addEventListener("beforeunload", function (e) {
-    if (live()) { e.preventDefault(); e.returnValue = ""; }
+
+  // ---- keep the page awake while a terminal is open --------------------------
+  // A page that holds a Web Lock is not frozen or discarded by the browser's
+  // sleeping-tab feature. The lock is let go when no terminal is open.
+  var lockRelease = null;
+  function keepAwake() {
+    var want = live() > 0;
+    if (want && !lockRelease && navigator.locks && navigator.locks.request) {
+      lockRelease = function () {};                 // marks the request as made
+      navigator.locks.request("llmtool-terminal-open", { mode: "shared" }, function () {
+        return new Promise(function (resolve) { lockRelease = resolve; });
+      }).catch(function () { lockRelease = null; });
+    } else if (!want && lockRelease) {
+      lockRelease();
+      lockRelease = null;
+    }
+  }
+  // Back from the background, or out of a freeze: connect again at once.
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "visible") againAll();
   });
+  document.addEventListener("resume", againAll);
+  window.addEventListener("online", againAll);
 
   // ---- layout: 分頁 (one at a time) or 並排 (all at once in a grid) ---------
   function fitAll() {
@@ -260,6 +330,19 @@
   window.addEventListener("resize", relayout);
   if (window.ResizeObserver) new ResizeObserver(refit).observe(panesEl);
   relayout();
-  emptyEl.hidden = false;
-  setStatus("0 個終端");
+
+  // ---- start: attach to the terminals the Mac still has ------------------------
+  function start() {
+    call("term-list").then(function (a) {
+      if (!a.ok) { setStatus("讀不到終端清單：" + (a.error || "UNKNOWN")); emptyEl.hidden = order.length > 0; return; }
+      (a.sessions || []).forEach(function (info) { if (!tabs[info.id]) makeTab(info); });
+      emptyEl.hidden = order.length > 0;
+      if (order.length && !active) show(order[0]);
+      setStatus(order.length + " 個終端");
+    }).catch(function () {
+      emptyEl.hidden = order.length > 0;
+      setStatus("連不到終端機服務");
+    });
+  }
+  start();
 })();

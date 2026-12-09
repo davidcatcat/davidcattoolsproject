@@ -1390,6 +1390,55 @@ class ServerTests(unittest.TestCase):
         self.assertIn("javascript", kind)
         self.assertIn(b"BoardCheck", body)
 
+    def test_board_offers_both_styles_and_shares_the_office_pixel_art(self):
+        # #3867: office style by default, the plain style as an option; one board.js.
+        t = self.token
+        body = self.get(f"/{t}/board")[2]
+        pixel = body.index(b'src="pixel.js"')
+        view = body.index(b'src="board_view.js"')
+        own = body.index(b'src="board.js"')
+        self.assertLess(pixel, own)
+        self.assertLess(view, own)
+        self.assertEqual(body.count(b'src="board.js"'), 1)
+        select = body[body.index(b'id="f-style"'):]
+        select = select[:select.index(b"</select>")]
+        self.assertLess(select.index(b'value="office"'), select.index(b'value="plain"'))
+        for control in (b'id="f-running"', b'id="f-dense"', b'id="wall"', b'id="theme"'):
+            self.assertIn(control, body)
+        office = self.get(f"/{t}/office")[2]
+        self.assertLess(office.index(b'src="pixel.js"'), office.index(b'src="office.js"'))
+        for name in ("pixel.js", "board_view.js"):
+            status, kind, js = self.get(f"/{t}/{name}")
+            self.assertEqual(status, 200, name)
+            self.assertIn("javascript", kind)
+        self.assertIn(b"window.Pixel", self.get(f"/{t}/pixel.js")[2])
+        self.assertIn(b"BoardView", self.get(f"/{t}/board_view.js")[2])
+
+    def test_office_top_bar_folds_up_and_opens_on_hover_focus_tap_or_stale_data(self):
+        # Owner 2026-12-09: the office's top bar folds up; the home page keeps its bar.
+        css = self.get(f"/{self.token}/office.css")[2]
+        page = b"body.office-page:not(.home-page) > .bar"
+        for rule in (b":hover", b":focus-within", b".open", b":has(.beat.stale)"):
+            self.assertIn(page + rule, css, rule)
+        self.assertIn(b"translateY(calc(-100% + 8px))", css)
+        js = self.get(f"/{self.token}/office.js")[2]
+        self.assertIn(b'topBar.classList.toggle("open")', js)
+
+    def test_office_has_the_pet_cat_and_the_board_does_not(self):
+        # #3877: the cat is office decoration only; the board page has none.
+        t = self.token
+        office = self.get(f"/{t}/office")[2]
+        self.assertLess(office.index(b'src="pixel.js"'), office.index(b'src="office_cat.js"'))
+        self.assertLess(office.index(b'src="office_cat.js"'), office.index(b'src="office.js"'))
+        self.assertNotIn(b"office_cat.js", self.get(f"/{t}/board")[2])
+        status, kind, js = self.get(f"/{t}/office_cat.js")
+        self.assertEqual(status, 200)
+        self.assertIn("javascript", kind)
+        self.assertIn(b"OfficeCat", js)
+        # it reads and sends nothing
+        for word in (b"fetch(", b"XMLHttpRequest", b"board.json", b"localStorage"):
+            self.assertNotIn(word, js)
+
     def test_read_only_and_loopback_host(self):
         self.assertEqual(self.get(f"/{self.token}/board.json", method="POST")[0], 405)
         self.assertEqual(self.get(f"/{self.token}/board.json", host="example.test")[0], 403)
@@ -1398,25 +1447,31 @@ class ServerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             board.monitor.StateServer(("0.0.0.0", 0), board.BoardRequestHandler)
 
-    def test_term_list_and_term_close_are_unknown_routes(self):
-        # #3664: the page calls neither, so neither route exists. A request to
-        # either gets the answer of a name the server does not know, from the
-        # page's own origin too, and never reaches the terminal host.
+    def test_term_list_and_term_close_are_same_origin_posts(self):
+        # Owner 2026-12-08: a terminal outlives a lost connection, so the page
+        # lists the terminals to attach again and ends one by name. Both are
+        # POSTs: GET and HEAD get the answer of an unknown name, and a POST
+        # without the page's own Origin never reaches the terminal host.
         same = {"Origin": f"http://127.0.0.1:{self.port}", "Sec-Fetch-Site": "same-origin"}
         with mock.patch.object(board.board_term.term, "ensure_host") as ensure_host, \
                 mock.patch.object(board.board_term.term, "request") as request:
-            for method in ("GET", "HEAD", "POST"):
+            request.return_value = {"ok": True, "sessions": []}
+            for method in ("GET", "HEAD"):
                 unknown = self.get(f"/{self.token}/term-nope", method=method, headers=same)
                 for name in ("term-list", "term-close"):
                     self.assertEqual(self.get(f"/{self.token}/{name}", method=method,
                                               headers=same), unknown, (method, name))
-            self.assertEqual(self.get(f"/{self.token}/term-list", headers=same)[0], 404)
-            self.assertEqual(self.get(f"/{self.token}/term-close", method="POST",
-                                      headers=same)[0], 405)
+            for name in ("term-list", "term-close"):
+                self.assertEqual(self.get(f"/{self.token}/{name}", method="POST")[0], 403, name)
+                self.assertEqual(self.get(f"/{self.token}/{name}", method="POST",
+                                          headers={"Origin": "http://evil.example"})[0], 403, name)
             ensure_host.assert_not_called()
             request.assert_not_called()
-        self.assertFalse(hasattr(board.board_term, "list_sessions"))
-        self.assertEqual(set(board.board_term.POST_OPS), {"term-new", "term-rename"})
+            self.assertEqual(self.get(f"/{self.token}/term-list", method="POST", headers=same)[0], 200)
+            self.assertEqual(request.call_args[0][0], {"op": "list"})
+        self.assertEqual(board.board_term.POST_OPS,
+                         {"term-new": "new", "term-rename": "rename",
+                          "term-list": "list", "term-close": "close"})
 
 
 class PhoneServerTests(unittest.TestCase):

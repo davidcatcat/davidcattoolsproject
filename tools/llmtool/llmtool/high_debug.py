@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import shutil
 import stat
 import subprocess
@@ -15,6 +16,7 @@ from datetime import datetime, timezone
 import functools
 
 from .errors import LLMToolError
+from .codex_event_lines import iter_event_lines
 from . import (ai_github_exec, role_config, skill_manifest, task_completion, task_store, trust,
                worker_dispatch)
 from .resource_locator import (
@@ -252,15 +254,7 @@ def _thread_id_from_events(events_raw):
     return thread_id
 
 
-def _usage_from_events(events_raw):
-    last_usage = None
-    for line in events_raw.decode('utf-8', 'replace').split('\n'):
-        try:
-            event = json.loads(line)
-        except (TypeError, ValueError):
-            continue
-        if type(event) is dict and event.get('type') == 'turn.completed':
-            last_usage = event.get('usage')
+def _usage_fields(last_usage):
     if type(last_usage) is not dict:
         return 'UNKNOWN'
     fields = {
@@ -272,6 +266,130 @@ def _usage_from_events(events_raw):
     if any(type(value) is not int or value < 0 for value in fields.values()):
         return 'UNKNOWN'
     return fields
+
+
+def _usage_from_events(events_raw):
+    last_usage = None
+    for line in events_raw.decode('utf-8', 'replace').split('\n'):
+        try:
+            event = json.loads(line)
+        except (TypeError, ValueError):
+            continue
+        if type(event) is dict and event.get('type') == 'turn.completed':
+            last_usage = event.get('usage')
+    return _usage_fields(last_usage)
+
+
+# #3870: the Codex High Debug run keeps only these facts from its event stream.
+# Each event line is bounded; the facts never hold the stream itself.
+_CODEX_EVENT_LINE_LIMIT = 1024 * 1024
+_CODEX_EVENT_READ_CHUNK = 65536
+_CODEX_EVENT_STREAM_LIMIT = 1024 * 1024
+# #3870 F1: bound the post-exit drain so a descendant that inherited the
+# event pipe cannot hold a High Debug attempt open past its subprocess timeout.
+_CODEX_EVENT_DRAIN_SECONDS = 60
+_CODEX_EVENT_POLL_SECONDS = 0.1
+
+
+class _CodexEventFacts:
+    """Bounded facts read from a Codex event stream while the process runs."""
+
+    __slots__ = ('thread_id', 'thread_conflict', 'last_usage', 'login', 'quota',
+                 'total_bytes', 'saw_newline', 'saw_object_start', 'stats', 'error')
+
+    def __init__(self):
+        self.thread_id = None
+        self.thread_conflict = False
+        self.last_usage = None
+        self.login = False
+        self.quota = False
+        self.total_bytes = 0
+        self.saw_newline = False
+        self.saw_object_start = False
+        self.stats = {}
+        self.error = None
+
+    def consume(self, line):
+        try:
+            event = json.loads(line.decode('utf-8', 'replace'))
+        except (TypeError, ValueError):
+            return
+        if type(event) is not dict:
+            return
+        kind = event.get('type')
+        if kind == 'thread.started':
+            candidate = event.get('thread_id')
+            if type(candidate) is str and candidate:
+                if self.thread_id is not None and self.thread_id != candidate:
+                    self.thread_conflict = True
+                elif self.thread_id is None:
+                    self.thread_id = candidate
+        elif kind == 'turn.completed':
+            self.last_usage = event.get('usage')
+        if kind in ('error', 'turn.failed'):
+            text = json.dumps(event, sort_keys=True)
+            if _CODEX_LOGIN.search(text):
+                self.login = True
+            if _CODEX_QUOTA.search(text):
+                self.quota = True
+
+    def thread(self):
+        return None if self.thread_conflict else self.thread_id
+
+    def usage(self):
+        return _usage_fields(self.last_usage)
+
+
+def _consume_codex_event_chunks(chunks, facts):
+    """Feed chunks through the bounded line reader into ``facts``."""
+
+    def counted():
+        for chunk in chunks:
+            facts.total_bytes += len(chunk)
+            if b'\n' in chunk:
+                facts.saw_newline = True
+            if b'{' in chunk:
+                facts.saw_object_start = True
+            yield chunk
+
+    try:
+        for line in iter_event_lines(counted(), _CODEX_EVENT_LINE_LIMIT, facts.stats):
+            facts.consume(line)
+    except Exception as error:
+        facts.error = error
+
+
+def _codex_event_facts(chunks):
+    facts = _CodexEventFacts()
+    _consume_codex_event_chunks(chunks, facts)
+    return facts
+
+
+def _read_codex_event_chunks(read_fd, stop=None):
+    """Yield chunks until EOF, or until ``stop`` is set while no data is ready."""
+    with os.fdopen(read_fd, 'rb', buffering=0) as stream:
+        while True:
+            if stop is not None:
+                if stop.is_set():
+                    return
+                ready, _, _ = select.select(
+                    [read_fd], [], [], _CODEX_EVENT_POLL_SECONDS)
+                if not ready:
+                    continue
+            chunk = stream.read(_CODEX_EVENT_READ_CHUNK)
+            if not chunk:
+                return
+            yield chunk
+
+
+def _codex_failure_code_from_facts(stderr, facts):
+    """Classify a failed run from stderr and its error/turn.failed events."""
+    text = (stderr or b'')[:65536].decode('utf-8', 'replace')
+    if _CODEX_LOGIN.search(text) or facts.login:
+        return 'HIGH_DEBUG_AUTH_FAILED'
+    if _CODEX_QUOTA.search(text) or facts.quota:
+        return 'HIGH_DEBUG_QUOTA_EXHAUSTED'
+    return 'HIGH_DEBUG_RUN_FAILED'
 
 
 def _session_observed(thread_id, sessions_dir=None, codex_home=None):
@@ -1212,9 +1330,41 @@ def _run_codex(*, prompt, cwd, output_path, model=None, codex_home=None):
         env = codex_direct_developer._environment(tmpdir)
         if codex_home is not None:
             env['CODEX_HOME'] = str(codex_home)
-        return subprocess.run(argv, input=prompt.encode('utf-8'), cwd=cwd,
-            env=env, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, check=False, timeout=timeout)
+        # #3870: drain stdout while the provider runs, keeping only the facts
+        # High Debug needs instead of the whole event stream.
+        read_fd, write_fd = os.pipe()
+        facts = _CodexEventFacts()
+        stop = threading.Event()
+
+        def collect():
+            try:
+                _consume_codex_event_chunks(_read_codex_event_chunks(read_fd, stop), facts)
+            except Exception as error:
+                facts.error = error
+
+        reader = threading.Thread(target=collect, name='high-debug-codex-events',
+                                  daemon=True)
+        reader.start()
+        try:
+            completed = subprocess.run(argv, input=prompt.encode('utf-8'), cwd=cwd,
+                env=env, stdout=write_fd,
+                stderr=subprocess.PIPE, check=False, timeout=timeout)
+        finally:
+            try:
+                os.close(write_fd)
+            except OSError:
+                pass
+            # F1: a descendant may still hold the write end open after Codex
+            # exits, so the reader may never see EOF. Bound the drain, then
+            # tell the reader to stop; either way the facts read so far stay.
+            reader.join(_CODEX_EVENT_DRAIN_SECONDS)
+            if reader.is_alive():
+                if facts.error is None:
+                    facts.error = TimeoutError('Codex event stream drain timed out')
+                stop.set()
+                reader.join(_CODEX_EVENT_POLL_SECONDS * 2)
+        completed.high_debug_event_facts = facts
+        return completed
 
 
 def _run_claude(*, prompt, cwd, output_path, config_dir, model=None):
@@ -2091,8 +2241,15 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
             actual_runner = functools.partial(_run_codex, model=debug_model, codex_home=codex_home)
         result = actual_runner(prompt=prompt, cwd=diagnosis_root or d6, output_path=output_path)
         if route == 'codex':
+            facts = getattr(result, 'high_debug_event_facts', None)
+            if facts is None:
+                facts = _codex_event_facts([getattr(result, 'stdout', b'') or b''])
+            # #3870: usage is read before any size check so a refusal for
+            # another limit still records it.
+            usage = facts.usage()
             if result.returncode != 0:
-                attempt_code = _codex_failure_code(result.stdout, result.stderr)
+                attempt_code = _codex_failure_code_from_facts(
+                    getattr(result, 'stderr', None), facts)
                 # PR #2222 v92: the only place a fallback condition is
                 # recorded: the Codex runner ran and its own output says
                 # quota exhausted or login failed.
@@ -2101,16 +2258,22 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
                 raise _AttemptFailed(attempt_code, CAUSE_EXIT_FAILED
                                      if attempt_code == _RUN_FAILED_CODE else None)
             # From here the provider process ended normally (#3467).
-            events_raw = result.stdout
-            if len(events_raw) > 1024 * 1024 or len(result.stderr) > 65536:
+            thread_id = facts.thread()
+            observed, effort = _session_observed(thread_id, sessions_dir, codex_home=codex_home)
+            if facts.error is not None:
+                raise _AttemptFailed(_RUN_FAILED_CODE, CAUSE_OUTPUT_UNREADABLE)
+            # A stream with neither a line terminator nor a JSON object start
+            # that is over the old read limit is not a readable event stream;
+            # keep that historical refusal. A real event stream is read line by
+            # line, so its size never refuses it.
+            if (len(getattr(result, 'stderr', b'') or b'') > 65536 or
+                    (facts.total_bytes > _CODEX_EVENT_STREAM_LIMIT and
+                     not facts.saw_newline and not facts.saw_object_start)):
                 raise _AttemptFailed(_RUN_FAILED_CODE, CAUSE_OUTPUT_TOO_LARGE)
             try:
                 raw = Path(output_path).read_bytes()
             except Exception:
                 raise _AttemptFailed(_RUN_FAILED_CODE, CAUSE_OUTPUT_UNREADABLE) from None
-            thread_id = _thread_id_from_events(events_raw)
-            observed, effort = _session_observed(thread_id, sessions_dir, codex_home=codex_home)
-            usage = _usage_from_events(events_raw)
             try:
                 report = raw.decode('utf-8')
             except Exception:

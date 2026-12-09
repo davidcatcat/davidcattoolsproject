@@ -174,6 +174,81 @@ def _unknown():
             'test_fails': UNKNOWN}
 
 
+def _test_repair_no_change(store, claim):
+    """True only when claim's stored repair Task proves a BLOCKED no-change run.
+
+    Fails closed (returns False, so the claim still counts toward test_fails)
+    whenever the store or repair Task is missing/unreadable, developer.state or
+    the derived repair state is not 'BLOCKED', any diff or changed file is
+    recorded, execution is missing or lacks CONFIRMED cleanup (or has a status
+    other than BLOCKED, except AGY_BLOCKED on profile 'agy' which also accepts
+    DONE), or any committed result head is present.
+    """
+    if store is None or type(claim) is not dict:
+        return False
+    repair_task_id = claim.get('repair_task_id')
+    if type(repair_task_id) is not str or not repair_task_id:
+        return False
+    try:
+        record = store.get(repair_task_id)
+    except Exception:
+        return False
+    if type(record) is not dict or record.get('task_id') != repair_task_id:
+        return False
+    developer = record.get('developer')
+    if type(developer) is not dict or developer.get('state') != 'BLOCKED':
+        return False
+    if developer.get('artifact') not in (None, ''):
+        return False
+    if developer.get('artifact_sha256') is not None:
+        return False
+    changed_files = developer.get('changed_files')
+    if changed_files is not None and (type(changed_files) is not list or bool(changed_files)):
+        return False
+    progress = developer.get('progress')
+    if progress is not None:
+        if type(progress) is not dict:
+            return False
+        p_changed = progress.get('changed_files')
+        if p_changed is not None and (type(p_changed) is not list or bool(p_changed)):
+            return False
+        p_head = progress.get('head_sha')
+        source_sha = developer.get('source_sha')
+        if p_head is not None and p_head != source_sha:
+            return False
+    execution = developer.get('execution')
+    allowed_execution_statuses = ('BLOCKED', 'DONE') if (
+        developer.get('provider_profile') == 'agy' and
+        developer.get('error_code') == 'AGY_BLOCKED'
+    ) else ('BLOCKED',)
+    if (type(execution) is not dict or
+            execution.get('status') not in allowed_execution_statuses or
+            execution.get('cleanup_status') != 'CONFIRMED'):
+        return False
+    heads = recorded_result_heads(record)
+    if heads is None or heads:
+        return False
+    completion = record.get('completion')
+    if completion is not None:
+        if type(completion) is not dict:
+            return False
+        evidence = completion.get('evidence')
+        if evidence is not None:
+            if type(evidence) is not dict:
+                return False
+            source_sha = evidence.get('source_sha')
+            result = evidence.get('result')
+            result_head = result.get('result_head') if type(result) is dict else None
+            for candidate in (evidence.get('result_head'), result_head):
+                if candidate is not None and candidate != source_sha:
+                    return False
+    from . import task_advance
+    try:
+        return task_advance.derive_repair_state(record) == 'BLOCKED'
+    except Exception:
+        return False
+
+
 def lineage_counts(store, task, *, base_family, include_successors=False):
     """Chain-wide counts for one Task; each value is known or UNKNOWN.
 
@@ -183,7 +258,8 @@ def lineage_counts(store, task, *, base_family, include_successors=False):
     review_heads: {head: 'FAIL'} for those claims, one entry per HEAD.
     test_fails: EC2 and CI repair claims. Every Task of a chain, the Task
       itself included, adds every '-ec2' claim and every legacy EC2 claim, any
-      PR.
+      PR, except claims whose stored repair Task proves a BLOCKED no-change run
+      (fail closed on any doubt).
     chain: the Task IDs of the chain, the Task first.
 
     A Task alone in its chain (no continues and, when include_successors, no
@@ -239,7 +315,7 @@ def lineage_counts(store, task, *, base_family, include_successors=False):
                     heads[head] = 'FAIL'
                 else:
                     heads_known = False
-            if is_test:
+            if is_test and not _test_repair_no_change(store, claim):
                 tests += 1
     return {'chain': [record.get('task_id') for record in records],
             'review_repairs': review,

@@ -205,25 +205,33 @@ class ClaudeReviewerQuotaClassifyTests(unittest.TestCase):
                 self.assertEqual(claim['native_session_id'], expected_sid)
                 self.assertFalse(worker_availability.fresh_quota_fail(store, 'claude-reviewer'))
 
-    def test_observe_reviewer_only_writes_for_claude_reviewer_quota(self):
+    def test_observe_reviewer_writes_only_for_eligible_reviewer_quota(self):
         store = _make_store(Path(self.temp.name) / 'observe_store')
         self.assertIsNone(worker_availability.observe_reviewer(
-            store, 'codex-reviewer', task_id=TASK, reviewer_task=REVIEWER,
+            store, 'agy-reviewer', task_id=TASK, reviewer_task=REVIEWER,
+            reason='QUOTA_OR_USAGE_LIMIT'))
+        self.assertIsNone(worker_availability.observe_reviewer(
+            store, 'codex-developer', task_id=TASK, reviewer_task=REVIEWER,
             reason='QUOTA_OR_USAGE_LIMIT'))
         self.assertIsNone(worker_availability.observe_reviewer(
             store, 'claude-reviewer', task_id=TASK, reviewer_task=REVIEWER,
             reason='CAUSE_NOT_ESTABLISHED'))
-        self.assertEqual(
-            store.get_worker_observations()['claude-reviewer']['quota']['status'],
-            'UNKNOWN',
-        )
-        self.assertEqual(
-            worker_availability.observe_reviewer(
-                store, 'claude-reviewer', task_id=TASK, reviewer_task=REVIEWER,
-                reason='QUOTA_OR_USAGE_LIMIT'),
-            worker_availability.QUOTA_EXHAUSTED,
-        )
-        self.assertTrue(worker_availability.fresh_quota_fail(store, 'claude-reviewer'))
+        self.assertIsNone(worker_availability.observe_reviewer(
+            store, 'codex-reviewer', task_id=TASK, reviewer_task=REVIEWER,
+            reason='CAUSE_NOT_ESTABLISHED'))
+        observations = store.get_worker_observations()
+        self.assertEqual(observations['claude-reviewer']['quota']['status'], 'UNKNOWN')
+        self.assertEqual(observations['codex-reviewer']['quota']['status'], 'UNKNOWN')
+        # agy-reviewer is not a worker-availability key; nothing is kept for it.
+        self.assertNotIn('agy-reviewer', observations)
+        for worker in ('claude-reviewer', 'codex-reviewer'):
+            self.assertEqual(
+                worker_availability.observe_reviewer(
+                    store, worker, task_id=TASK, reviewer_task=REVIEWER,
+                    reason='QUOTA_OR_USAGE_LIMIT'),
+                worker_availability.QUOTA_EXHAUSTED,
+            )
+            self.assertTrue(worker_availability.fresh_quota_fail(store, worker))
 
 
 class ClaudeReviewerBridgeAndBlockTests(unittest.TestCase):

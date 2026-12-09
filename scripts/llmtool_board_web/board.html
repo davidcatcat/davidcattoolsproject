@@ -16,21 +16,27 @@
     <label>Issue<select id="f-issue"><option value="">全部</option></select></label>
     <label>Agent<select id="f-route"><option value="">全部</option></select></label>
     <button id="ci-now" type="button" class="ci-now" title="GitHub CI 正在跑的卡片；按一下標出它們，再按一次取消">CI 執行中 0</button>
+    <button id="f-running" type="button" class="pill office-only" aria-pressed="false" title="只留下有程序在跑或正在 AI Debug 的單">✦ 只看正在跑的</button>
+    <button id="f-dense" type="button" class="pill office-only" aria-pressed="false" title="拿掉卡片上的白話狀態，一欄可以多看幾張">精簡卡片</button>
+    <label>風格<select id="f-style"><option value="office">辦公室風格</option><option value="plain">簡潔風格</option></select></label>
     <button id="theme" type="button" title="切換深色／淺色">◐</button>
   </div>
   <div class="status"><span id="pulse" class="beat"></span><span id="stamp">載入中…</span></div>
 </header>
+<div id="wall" class="wall office-only" aria-label="各區張數（跟著篩選）"></div>
 <div id="problems" class="problems" hidden></div>
 <section id="blocked-lane" class="lane">
-  <div class="lane-head"><span class="dot red"></span>阻塞<span class="count" id="count-blocked">0</span></div>
+  <div class="lane-head"><span class="art office-only" data-art="mailbox"></span><span class="dot red"></span><i class="tag"></i><span class="name">阻塞</span><span class="lane-note office-only">要有人動手的單</span><span class="count" id="count-blocked">0</span></div>
   <div class="lane-empty" id="blocked-empty" hidden>✓ 目前沒有阻塞：沒有需要 PM 或 Owner 出手的工作</div>
+  <div class="lane-scroll">
   <div class="lane-cards asks-row" id="col-asks" hidden></div>
   <div class="lane-cards" id="col-blocked"></div>
+  </div>
 </section>
 <section id="external-lane" class="lane external">
-  <div class="lane-head"><button id="external-fold" type="button" class="fold" aria-expanded="true">▾</button><span class="dot ext"></span>等外部<span class="lane-note">CI、EC2、AI 額度：會自己往下走，不需要處理</span><span class="count" id="count-external">0</span></div>
+  <div class="lane-head"><button id="external-fold" type="button" class="fold" aria-expanded="true">▾</button><span class="art office-only" data-art="sign"></span><span class="dot ext"></span><i class="tag"></i><span class="name">等外部</span><span class="lane-note">CI、EC2、AI 額度：會自己往下走，不需要處理</span><span class="count" id="count-external">0</span></div>
   <div class="lane-empty ext" id="external-empty" hidden>目前沒有在等外部的工作</div>
-  <div class="lane-cards" id="col-external"></div>
+  <div class="lane-scroll"><div class="lane-cards" id="col-external"></div></div>
 </section>
 <main id="board" class="board"></main>
 <footer class="foot" id="foot"></footer>
@@ -41,6 +47,8 @@
 <div id="scrim" class="scrim"></div>
 <script src="board_check.js"></script>
 <script src="nav.js"></script>
+<script src="pixel.js"></script>
+<script src="board_view.js"></script>
 <script src="board.js"></script>
 </body>
 </html>

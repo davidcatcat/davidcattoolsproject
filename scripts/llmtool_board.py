@@ -479,6 +479,8 @@ def summarize(record: dict, step: str) -> dict:
         "reset": _text(reset.group(1).strip(), 40) if reset else "",
         "review_now": _review_now(record, published.get("head_sha")),
         "ec2_unsent": _ec2_unsent(record, published.get("head_sha")),
+        "ec2_last": _ec2_last(record, getattr(monitor._checkout_llmtool_module(
+            "selfdev_test_backend", "attempt_backend"), "attempt_backend", None)),
         "review_by": _review_by(record)[0],
         "review_version": _review_by(record)[1],
         "debugs": len(_list(record, "high_debug")),
@@ -1096,6 +1098,183 @@ def host_status() -> dict:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Who cannot work now (Owner 2026-12-09): an AI that may not or cannot take
+# work, and a test machine out of service, are drawn half transparent on the
+# home page, the office and the board. Only recorded facts count; anything
+# unreadable leaves the figure as it is and says so under problems.
+# ---------------------------------------------------------------------------
+
+# worker-dispatch.json keys of the figures the pages draw.
+SERVICE_AI = ("claude-developer", "agy", "opencode-developer", "gw-agent",
+              "codex-reviewer", "claude-reviewer")
+# An EC2 run that could not reach the runner (task_advance._UNREACHABLE_OUTCOME_CODES).
+EC2_UNREACHABLE = frozenset(("SSH_UNAVAILABLE", "SSH_FAILED"))
+CI_WORKFLOWS = (("linux", ".github/workflows/llmtool-linux-ci.yml"),
+                ("mac", ".github/workflows/llmtool-mac-ci.yml"))
+CI_SWITCH = "HOSTED_CI_ENABLED"
+GW_HELD_SAY = {
+    "WORKER_GW_AGENT_UNAVAILABLE": ("down", "連不上，已暫停"),
+    "WORKER_GW_AGENT_RATE_LIMITED": ("down", "被限流，暫停中"),
+    "WORKER_GW_AGENT_MODEL_PAUSED": ("down", "連續失敗，已暫停"),
+    "WORKER_GW_AGENT_SECURITY_HOLD": ("paused", "安全暫停"),
+    "WORKER_GW_AGENT_HOLD_UNRECORDED": ("down", "失敗後暫停中"),
+}
+BACKEND_SAY = {"github-hosted": "沒在用：測試改走 GitHub", "local": "沒在用：測試改走本機"}
+
+
+def _service(kind: str, key: str, why: str, text: str, until=None) -> dict:
+    return {"kind": kind, "key": key, "why": why, "text": text,
+            "until": until if type(until) is str else None}
+
+
+def dispatch_switches(raw) -> dict | None:
+    """{worker key: dispatch value} from worker-dispatch.json bytes, or None
+    when the file is missing or not a valid version-1 policy."""
+    if not raw:
+        return None
+    try:
+        doc = json.loads(raw, object_pairs_hook=monitor._unique_keys)
+    except (ValueError, RecursionError, UnicodeError):
+        return None
+    workers = doc.get("workers") if type(doc) is dict else None
+    if type(doc.get("schema_version") if type(doc) is dict else None) is not int \
+            or doc["schema_version"] != 1 or type(workers) is not dict:
+        return None
+    return {key: item["dispatch"] for key, item in workers.items()
+            if type(item) is dict and item.get("dispatch") in monitor.DISPATCH_VALUES}
+
+
+class _ObservationView:
+    """A store stand-in that answers llmtool's availability readers from one read."""
+
+    def __init__(self, view):
+        self.view = view
+
+    def get_worker_observations(self):
+        return self.view
+
+
+def ai_service(switches: dict | None, view, modules: dict) -> list:
+    """The AIs that cannot take work, each with why: ``paused`` (the Owner's
+    switch is PAUSED, or a security hold), ``down`` (the route paused itself
+    after failures, or the home LLM gateway is held) or ``quota`` (a fresh
+    quota FAIL; ``until`` is its recorded end). The availability rules are
+    llmtool's own readers (``modules``), never a copy of them."""
+    out = []
+    store = _ObservationView(view) if view is not None else None
+    avail, quota = modules.get("availability"), modules.get("quota")
+    for key in SERVICE_AI:
+        if switches is not None and switches.get(key) == "PAUSED":
+            out.append(_service("ai", key, "paused", "已停止派工"))
+            continue
+        if store is None:
+            continue
+        try:
+            if avail is not None and avail.route_pause_code(store, key):
+                out.append(_service("ai", key, "down", "連續失敗，已暫停"))
+                continue
+            if avail is not None and key == "gw-agent":
+                held = GW_HELD_SAY.get(avail.gw_agent_refusal(store))
+                if held:
+                    out.append(_service("ai", key, held[0], held[1]))
+                    continue
+            until = quota.quota_hold_until(store, key) if quota is not None else None
+        except Exception:
+            continue
+        if until:
+            out.append(_service("ai", key, "quota", "額度用完", until))
+    return out
+
+
+def machine_service(backend, ec2_last, workflows, ci_switch) -> list:
+    """The test machines out of service. EC2: the test backend is set to
+    something else, or its newest recorded run could not reach it (``ec2_last``
+    is (time, code) of the newest EC2 attempt, code "" when it ran). Linux and
+    Mac CI: the hosted CI switch is not "true", or the workflow is not active
+    (``workflows``: path -> state). None means not read; nothing is shown."""
+    out = []
+    if type(backend) is str and backend != "ec2":
+        out.append(_service("machine", "ec2", "stopped", BACKEND_SAY.get(backend, "沒在用")))
+    elif ec2_last and ec2_last[1] in EC2_UNREACHABLE:
+        out.append(_service("machine", "ec2", "down", "連不上（最近一次測試）",
+                            datetime.fromtimestamp(ec2_last[0], timezone.utc).strftime(
+                                "%Y-%m-%dT%H:%M:%SZ")))
+    for key, path in CI_WORKFLOWS:
+        if type(ci_switch) is str and ci_switch != "true":
+            out.append(_service("machine", key, "stopped", "CI 總開關已關"))
+        elif workflows is not None and workflows.get(path, "active") != "active":
+            out.append(_service("machine", key, "stopped", "工作流程已停用"))
+    return out
+
+
+def newest_ec2(summaries: dict) -> tuple | None:
+    """(time, code) of the newest EC2 attempt across the scanned Task records."""
+    rows = [s["ec2_last"] for s in summaries.values()
+            if type(s.get("ec2_last")) in (list, tuple) and len(s["ec2_last"]) == 2]
+    return tuple(max(rows, key=lambda r: r[0])) if rows else None
+
+
+def _ec2_last(record: dict, backend_of) -> list | None:
+    """[time, code] of this record's newest EC2 attempt: code "" for a receipt
+    (it ran), else the outcome's code. ``backend_of`` is llmtool's
+    selfdev_test_backend.attempt_backend; without it nothing is read."""
+    if backend_of is None:
+        return None
+    newest = None
+    for key, stamp in (("remote_test_outcomes", "at"), ("remote_test_receipts", "ended_at")):
+        for entry in _list(record, key):
+            at = _ts(entry.get(stamp))
+            try:
+                ec2 = backend_of(entry) == "ec2"
+            except Exception:
+                ec2 = False
+            if at is None or not ec2 or (newest is not None and at < newest[0]):
+                continue
+            newest = [at, _code(entry.get("code")) if key == "remote_test_outcomes" else ""]
+    return newest
+
+
+def service_modules() -> dict:
+    """llmtool's availability readers from this checkout ({} when unavailable)."""
+    found = {
+        "availability": monitor._checkout_llmtool_module("worker_availability", "route_pause_code"),
+        "quota": monitor._checkout_llmtool_module("worker_availability_quota", "quota_hold_until"),
+        "store": monitor._checkout_llmtool_module("task_store", "TaskStore"),
+        "backend": monitor._checkout_llmtool_module("selfdev_test_backend", "read_setting"),
+    }
+    return {k: v for k, v in found.items() if v is not None}
+
+
+def read_service(summaries: dict, ci_state) -> tuple[list, list]:
+    """(the service list for board.json, problems) from this Mac's records:
+    the dispatch file of the canonical checkout, the worker availability
+    record, the test backend setting and the scanned Task records; and from
+    ``ci_state`` (workflows, ci_switch) that CiSource read from GitHub."""
+    problems = []
+    modules = service_modules()
+    raw, _where = monitor.load_dispatch(monitor.canonical_root())
+    switches = dispatch_switches(raw)
+    if switches is None:
+        problems.append("DISPATCH_FILE_UNREADABLE：哪些 AI 被停止派工暫時看不出來")
+    view = None
+    if "store" in modules:
+        try:
+            view = modules["store"].TaskStore().get_worker_observations()
+        except Exception as exc:
+            problems.append(f"WORKER_AVAILABILITY_UNREADABLE ({type(exc).__name__})："
+                            "額度和連線狀態暫時看不出來")
+    backend = None
+    if "backend" in modules:
+        try:
+            backend = modules["backend"].read_setting()["backend"]
+        except Exception:
+            problems.append("TEST_BACKEND_SETTING_INVALID：EC2 是否在用暫時看不出來")
+    workflows, ci_switch = ci_state if ci_state else (None, None)
+    return (ai_service(switches, view, modules)
+            + machine_service(backend, newest_ec2(summaries), workflows, ci_switch)), problems
+
+
 def pm_status(cards: list, clis: dict | None) -> dict:
     """{"line", "state"} for the office page's PM figure.
 
@@ -1328,7 +1507,14 @@ class CiSource:
     GitHub. ``badges`` is None until the first read and after a failed one."""
 
     def __init__(self, read=None, interval: float = CI_REFRESH, read_extra=None, read_stats=None,
-                 read_asks=None, read_advisor=None):
+                 read_asks=None, read_advisor=None, read_ci_state=None):
+        # Whether hosted CI is switched on and its workflows are active (Owner
+        # 2026-12-09: a stopped test machine shows half transparent). Like the
+        # daily numbers, only the real source reads it unless a reader is given.
+        self.read_ci_state = read_ci_state or (self._read_ci_state if read is None
+                                               and read_extra is None else None)
+        self.ci_state: tuple | None = None   # (workflows, switch); None: not read
+        self.ci_state_due = 0.0
         # The independent line's PRs (#3617 batch 3). Like the asks, only the
         # real source reads them unless a reader is given.
         self.read_advisor = read_advisor or (self._read_advisor if read is None
@@ -1388,6 +1574,13 @@ class CiSource:
     def _read_advisor(self):
         return owner_prs(self._graphql(OWNER_PRS_QUERY))
 
+    def _read_ci_state(self):
+        if self.github is None:
+            self.github = _AskSource(monitor.DEFAULT_GITHUB_REPO)
+        repo = monitor.DEFAULT_GITHUB_REPO
+        return ci_state(self.github._get(f"repos/{repo}/actions/workflows?per_page=100"),
+                        self.github._get(f"repos/{repo}/actions/variables/{CI_SWITCH}"))
+
     def _read_stats(self):
         query, days = stats_query(time.time())
         return github_stats(self._graphql(query), days)
@@ -1426,6 +1619,14 @@ class CiSource:
             except Exception as exc:
                 self.stats = None    # the home page then shows UNKNOWN, never old numbers
                 problems.append(f"GITHUB_STATS_UNAVAILABLE ({type(exc).__name__})：主頁的每日統計暫不顯示")
+        if self.read_ci_state is not None and time.monotonic() >= self.ci_state_due:
+            self.ci_state_due = time.monotonic() + SERVICE_REFRESH
+            try:
+                self.ci_state = self.read_ci_state()
+            except Exception as exc:
+                self.ci_state = None   # the test robots then show as they are
+                problems.append(f"GITHUB_CI_STATE_UNAVAILABLE ({type(exc).__name__})："
+                                "CI 是否停用暫時看不出來")
         self.problem = "；".join(problems)
 
     def snapshot(self) -> tuple:
@@ -1435,6 +1636,24 @@ class CiSource:
         while not stop.is_set():
             self.refresh()
             stop.wait(self.interval)
+
+
+SERVICE_REFRESH = 300.0   # seconds between reads of the CI switch and workflow states (two REST calls)
+
+
+def ci_state(workflows, variable) -> tuple:
+    """(workflow path -> state, the CI switch value) from the two REST answers."""
+    states = {}
+    listed = workflows.get("workflows") if type(workflows) is dict else None
+    for item in listed if type(listed) is list else []:
+        if type(item) is dict and type(item.get("path")) is str and type(item.get("state")) is str:
+            states[item["path"]] = item["state"]
+    if not states:
+        raise ValueError("no workflows")
+    value = variable.get("value") if type(variable) is dict else None
+    if type(value) is not str:
+        raise ValueError("no CI switch value")
+    return states, value
 
 
 STATS_REFRESH = 600.0   # seconds between reads of the home page's daily numbers (one GraphQL call)
@@ -1763,8 +1982,12 @@ class Board:
                  done_hours: float = 24.0, process_source=None, ci: CiSource | None = None,
                  snapshot_path: str | None = None, cli_source=None, host_source=None,
                  debug_source=None, notice_seen_path: str | None = None,
-                 step_budget: float | None = None):
+                 step_budget: float | None = None, service_source=None):
         self.scan = scan
+        # Who cannot work now (Owner 2026-12-09). A board built with its own
+        # process source (a test) reads none of this Mac's records unless given one.
+        self.service_source = service_source or (read_service if process_source is None
+                                                 else (lambda summaries, ci: ([], [])))
         # Seconds of next-step work one rebuild may start (None: no limit, as
         # --once and --text need a whole answer), and whether the last rebuild
         # put some off, so the next one goes on even when nothing else changed.
@@ -1873,6 +2096,13 @@ class Board:
         self.since = column_since(cards, self.since, now)
         consult, notices = lineage_items(summaries, now, self.done_hours, self.active_hours,
                                          self.notice_seen)
+        try:
+            service, service_problems = self.service_source(
+                summaries, getattr(self.ci, "ci_state", None))
+            problems.extend(service_problems)
+        except Exception as exc:
+            service = []
+            problems.append(f"SERVICE_UNREADABLE ({type(exc).__name__})：誰停止服務暫時看不出來")
         payload = {
             "schema_version": SCHEMA_VERSION,
             "generated_at": datetime.fromtimestamp(now, timezone.utc).strftime(
@@ -1896,6 +2126,8 @@ class Board:
             "notices": notices,
             "advisor": advisor,
             "issues_open": issue_total if issues is not None else None,
+            # AIs and test machines that cannot work now: drawn half transparent.
+            "service": service,
             "cards": cards,
         }
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -2086,6 +2318,9 @@ STATIC = {
     "office.js": "text/javascript; charset=utf-8",
     "office.css": "text/css; charset=utf-8",
     "nav.js": "text/javascript; charset=utf-8",
+    "pixel.js": "text/javascript; charset=utf-8",
+    "board_view.js": "text/javascript; charset=utf-8",
+    "office_cat.js": "text/javascript; charset=utf-8",
 }
 # The monitor's policy, except that a page of this same server may frame the board.
 BOARD_CSP = ("default-src 'none'; frame-ancestors 'none'; form-action 'none'; "

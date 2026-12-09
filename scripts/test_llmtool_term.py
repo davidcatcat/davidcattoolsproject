@@ -119,24 +119,93 @@ class HostTests(unittest.TestCase):
         with session.lock:
             return bytes(session.buffer)
 
-    def test_early_output_reaches_the_page_and_the_session_ends_with_it(self):
+    def wait_buffered(self, session, text: bytes) -> None:
+        deadline = time.monotonic() + 5
+        while text not in self.buffered(session) and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+    def wait_for(self, condition, what: str, timeout: float = 30.0) -> None:
+        """Wait on an observable condition with a bounded deadline; a miss names what was missing."""
+        end = time.monotonic() + timeout
+        while not condition():
+            if time.monotonic() >= end:
+                self.fail(f"not observed within {timeout}s: {what}")
+            time.sleep(0.05)
+
+    def wait_page_gone(self, thread, session) -> None:
+        self.wait_for(lambda: not thread.is_alive(), "the attached page's handler ended")
+        self.wait_for(lambda: session.detached_at is not None, "the session marked detached")
+
+    def test_early_output_reaches_the_page_and_the_session_outlives_it(self):
         session = self.new("t")
         session.write(b"echo early-$((1+1))\n")
-        deadline = time.monotonic() + 5
-        while b"early-2" not in self.buffered(session) and time.monotonic() < deadline:
-            time.sleep(0.05)
+        self.wait_for(lambda: b"early-2" in self.buffered(session), "early output kept for the page")
         page, thread = self.attach(session, self.host)
-        self.assertIn(b"early-2", read_until(page, b"early-2"))
-        self.assertEqual(self.buffered(session), b"")       # nothing kept after the first attach
+        early = read_until(page, b"early-2", timeout=30.0)
+        self.assertIn(b"early-2", early, "outcome missing: early output did not reach the page")
+        self.wait_for(lambda: self.buffered(session) == b"",
+                      "nothing kept while a page is attached")
         page.sendall(term.frame(b"d", b"echo hi-$((40+2))\n"))
-        self.assertIn(b"hi-42", read_until(page, b"hi-42"))
-        page.close()                                        # Owner option C: page gone, terminal ends
-        thread.join(10)
+        self.assertIn(b"hi-42", read_until(page, b"hi-42", timeout=30.0))
+        before = time.time()
+        page.close()                    # Owner 2026-12-08: the page goes, the terminal stays
+        self.wait_page_gone(thread, session)
+        self.assertEqual([s["id"] for s in self.host.list()], [session.id],
+                         "outcome missing: the session did not outlive the page")
+        self.assertTrue(session.alive, "outcome missing: the session ended with the page")
+        self.assertGreaterEqual(session.detached_at, before)
+        # Output while no page is attached is kept and reaches the page that comes back.
+        session.write(b"echo away-$((2+3))\n")
+        self.wait_for(lambda: b"away-5" in self.buffered(session), "output kept while detached")
+        back, thread = self.attach(session, self.host)
+        self.assertIn(b"away-5", read_until(back, b"away-5", timeout=30.0))
+        self.wait_for(lambda: session.detached_at is None, "the session marked attached again")
+        back.sendall(term.frame(b"d", b"echo back-$((3*3))\n"))
+        self.assertIn(b"back-9", read_until(back, b"back-9", timeout=30.0))
+        back.close()
+        self.wait_page_gone(thread, session)
+        self.assertFalse(self.host.reap(now=session.detached_at + term.DETACH_KEEP - 1))
+        self.assertEqual([s["id"] for s in self.host.list()], [session.id])
+        self.host.reap(now=session.detached_at + term.DETACH_KEEP + 1)
         self.assertEqual(self.host.list(), [])
-        deadline = time.monotonic() + 8
+        self.wait_for(lambda: not session.alive, "the closed session's shell ended")
+
+    def test_kept_output_is_bounded_and_a_returning_page_gets_a_redraw(self):
+        self.assertEqual(term.DETACH_KEEP, 3600.0)          # the Owner's 60 minutes
+        session = self.new()
+        page, thread = self.attach(session, self.host)
+        page.sendall(term.frame(b"d", b"stty size\n"))
+        read_until(page, b"24 80")
+        page.close()
+        thread.join(10)
+        session.write(b"i=0; while [ $i -lt 6000 ]; do echo kept-$i-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; "
+                      b"i=$((i+1)); done; echo end-$((7*6))\n")
+        self.wait_buffered(session, b"end-42")
+        self.assertLessEqual(len(self.buffered(session)), term.KEEP_BYTES)
+        sizes = []
+        real = session.resize
+        session.resize = lambda c, r: (sizes.append((c, r)), real(c, r))
+        back, thread = self.attach(session, self.host)
+        self.assertIn(b"end-42", read_until(back, b"end-42"))
+        deadline = time.monotonic() + 5                     # the redraw follows the kept output
+        while len(sizes) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(sizes, [(80, 23), (80, 24)])       # one row smaller and back: a redraw
+
+    def test_an_ended_session_without_a_page_is_reaped(self):
+        session = self.new()
+        page, thread = self.attach(session, self.host)
+        page.sendall(term.frame(b"d", b"exit 4\n"))
+        read_until(page, b"x\x00\x00\x00\x014")
+        deadline = time.monotonic() + 5
         while session.alive and time.monotonic() < deadline:
             time.sleep(0.05)
-        self.assertFalse(session.alive)
+        self.host.reap()
+        self.assertEqual([s["id"] for s in self.host.list()], [session.id])   # a page still shows it
+        page.close()
+        thread.join(10)
+        self.host.reap()
+        self.assertEqual(self.host.list(), [])
 
     def test_a_page_that_stops_reading_is_not_cut_off(self):
         session = self.new()
@@ -283,6 +352,8 @@ class ServerTests(unittest.TestCase):
         self.assertIn("frame-ancestors 'none'", json_csp)
 
     def test_posts_need_the_page_origin(self):
+        for name in ("term-list", "term-close", "term-rename"):
+            self.assertEqual(self.http("POST", f"/{self.token}/{name}", {}, origin=False)[0], 403, name)
         path = f"/{self.token}/term-new"
         self.assertEqual(self.http("POST", path, {}, origin=False)[0], 403)
         self.assertEqual(self.http("POST", path, {}, origin="http://evil.example")[0], 403)
@@ -315,17 +386,24 @@ class ServerTests(unittest.TestCase):
                 break
         self.assertIn(b"ws-42", out)
         self.assertIn(b"30 100", out)
-        # The board has no list route (#3664); the host is asked directly.
+        listed = self.http("POST", f"/{self.token}/term-list", {})
+        self.assertEqual(listed[0], 200)
+        self.assertEqual([s["title"] for s in json.loads(listed[2])["sessions"]], ["w"])
+        sock.close()                    # the page goes; the terminal stays (Owner 2026-12-08)
+        time.sleep(1.0)
         sessions = term.request({"op": "list"}, self.state)["sessions"]
-        self.assertEqual([s["title"] for s in sessions], ["w"])
-        sock.close()                                        # the page goes: the terminal ends
-        deadline, sessions = time.monotonic() + 10, None
-        while time.monotonic() < deadline:
-            sessions = term.request({"op": "list"}, self.state)["sessions"]
-            if not sessions:
-                break
-            time.sleep(0.2)
-        self.assertEqual(sessions, [])
+        self.assertEqual([s["id"] for s in sessions], [session_id])
+        sock, line, _, _ = self.ws(session_id)              # the page comes back
+        self.assertEqual(line, b"HTTP/1.1 101 Switching Protocols")
+        sock.sendall(bt.encode_frame(bt.OP_BINARY, b"echo again-$((5*5))\n", mask=b"pqrs"))
+        self.assertIn(b"again-25", read_until(sock, b"again-25", timeout=5.0))
+        # Closing the tab ends the terminal by name; it needs the page's own origin.
+        path = f"/{self.token}/term-close"
+        self.assertEqual(self.http("POST", path, {"id": session_id}, origin=False)[0], 403)
+        self.assertEqual(self.http("POST", path, {"id": session_id}, origin="http://evil.example")[0], 403)
+        self.assertEqual(self.http("POST", path, {"id": session_id})[0], 200)
+        self.assertEqual(term.request({"op": "list"}, self.state)["sessions"], [])
+        self.assertEqual(self.http("POST", path, {"id": session_id})[0], 400)
 
 
 def gone(pid: int, timeout: float = 10.0) -> bool:
