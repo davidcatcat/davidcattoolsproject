@@ -229,6 +229,20 @@ class HighDebugUsageReasonTests(unittest.TestCase):
                          {'input': 100, 'cached': 20, 'output': 50, 'reasoning': 0})
         self.assertNotIn('usage_reason', entry)
 
+    def test_claude_oversized_output_is_never_fully_parsed(self):
+        from llmtool.developer_routes.claude import ClaudeRoute
+        with patch.object(ClaudeRoute, 'parse_output',
+                          side_effect=AssertionError('oversized stream parsed')):
+            error, entry = self.refused(
+                _Store(), _claude_runner(stdout=self._claude_oversized_payload()),
+                route='claude')
+        self.assertEqual(error.high_debug_code, high_debug._RUN_FAILED_CODE)
+        self.assertTrue(error.high_debug_detail.startswith(
+            'cause=' + high_debug.CAUSE_OUTPUT_TOO_LARGE))
+        self.assertEqual(entry['usage'],
+                         {'input': 100, 'cached': 20, 'output': 50, 'reasoning': 0})
+        self.assertNotIn('usage_reason', entry)
+
     def test_claude_oversized_output_without_readable_usage_records_reason(self):
         error, entry = self.refused(
             _Store(), _claude_runner(stdout=b'x' * (1024 * 1024 + 1)),

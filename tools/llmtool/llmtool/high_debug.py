@@ -1438,6 +1438,56 @@ def _d6_path_absent(d6, bound):
 _D6_NAME_PROBES = 16
 
 
+# #3900 F1: an oversized Claude stream is never decoded or JSON-parsed whole.
+# Usage, when present, is taken from at most these many bytes at either end.
+_CLAUDE_USAGE_SCAN_LIMIT = 65536
+
+
+def _claude_usage_in_window(window):
+    """The usage dict carried by one bounded byte window, else UNKNOWN."""
+    marker = b'"usage"'
+    start = window.find(marker)
+    attempts = 0
+    while start != -1 and attempts < 8:
+        attempts += 1
+        cursor = start + len(marker)
+        while cursor < len(window) and window[cursor:cursor + 1] in b' \t\r\n':
+            cursor += 1
+        if window[cursor:cursor + 1] == b':':
+            cursor += 1
+            while cursor < len(window) and window[cursor:cursor + 1] in b' \t\r\n':
+                cursor += 1
+            if window[cursor:cursor + 1] == b'{':
+                try:
+                    value, _end = json.JSONDecoder().raw_decode(
+                        window[cursor:].decode('utf-8', 'replace'))
+                except Exception:
+                    value = None
+                usage = _claude_usage(value) if type(value) is dict else 'UNKNOWN'
+                if usage != 'UNKNOWN':
+                    return usage
+        start = window.find(marker, start + len(marker))
+    return 'UNKNOWN'
+
+
+def _bounded_claude_usage(stdout):
+    """#3900 F1: read usage from a bounded head/tail of an oversized stream.
+
+    Only a fixed-size prefix and suffix are inspected, so a very large provider
+    output cannot cause whole-stream decoding or JSON parsing before refusal.
+    """
+    if type(stdout) is not bytes:
+        return 'UNKNOWN'
+    windows = [stdout[:_CLAUDE_USAGE_SCAN_LIMIT]]
+    if len(stdout) > _CLAUDE_USAGE_SCAN_LIMIT:
+        windows.append(stdout[-_CLAUDE_USAGE_SCAN_LIMIT:])
+    for window in windows:
+        usage = _claude_usage_in_window(window)
+        if usage != 'UNKNOWN':
+            return usage
+    return 'UNKNOWN'
+
+
 def _claude_usage(raw_usage):
     if not isinstance(raw_usage, dict):
         return 'UNKNOWN'
@@ -2308,13 +2358,20 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
             claude_route = ClaudeRoute({'executable': 'claude', 'config_dir': config_dir})
             # #3900: read the usage first, so a run refused below for its output
             # size still records the usage its output carries when readable.
-            try:
-                parsed = claude_route.parse_output(result.stdout, result.stderr, '')
-            except Exception:
+            stdout_oversized = len(result.stdout) > 1024 * 1024
+            if stdout_oversized:
+                # F1: never hand an oversized stream to the full parser; only a
+                # bounded head/tail window is inspected for its usage.
+                usage = _bounded_claude_usage(result.stdout)
                 parsed = None
-            if type(parsed) is dict and type(parsed.get('raw')) is dict:
-                usage = _claude_usage(parsed['raw'].get('usage'))
-            if len(result.stdout) > 1024 * 1024 or len(result.stderr) > 65536:
+            else:
+                try:
+                    parsed = claude_route.parse_output(result.stdout, result.stderr, '')
+                except Exception:
+                    parsed = None
+                if type(parsed) is dict and type(parsed.get('raw')) is dict:
+                    usage = _claude_usage(parsed['raw'].get('usage'))
+            if stdout_oversized or len(result.stderr) > 65536:
                 # An oversized output of a failing process stays a failure-status
                 # end; only a normal end whose output is too large is uncounted.
                 raise _AttemptFailed(_RUN_FAILED_CODE,
