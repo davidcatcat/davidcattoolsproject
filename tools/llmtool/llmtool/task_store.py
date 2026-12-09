@@ -27,7 +27,7 @@ from .action_contract import TaskBinding
 from .diagnostics import validate_provider_usage
 from .errors import LLMToolError
 from . import file_ops
-from . import repair_policy, run_budget
+from . import repair_policy, review_classify, run_budget
 from . import start_failure
 from .opencode_direct_developer import is_free_model, is_valid_model
 from .remote_log_path import is_valid_remote_log_path
@@ -351,15 +351,20 @@ _REVIEW_CLAUDE_SOURCE_KIND = 'CLAUDE_TRANSCRIPT'
 REVIEW_CLAIM_ROUTE_CLAUDE = 'claude-reviewer'
 _REVIEW_CLAUDE_ONLY_ACCOUNT_MODES = frozenset((
     'EXPLICIT_CLAUDE_CONFIG_DIR', 'DEFAULT_SECOND_ACCOUNT'))
+_ORDINARY_CLAIM_KINDS = (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY)
 
 
 def claude_reviewer_claim(item):
     """#3899: True only for an ordinary claim dispatched to the Claude Reviewer.
 
-    A ruling claim, a Codex claim, and a claim with neither the recorded
-    Claude route nor a Claude-only account mode is never one.
+    A ruling claim, a claim of unknown kind, a Codex claim, and a claim with
+    neither the recorded Claude route nor a Claude-only account mode is never
+    one. The kind comes from review_classify only (#2680): an ordinary claim is
+    one it answers ``formal`` or ``security`` for, which a claim with a
+    ``purpose`` key never is.
     """
-    return (type(item) is dict and 'purpose' not in item and
+    return (type(item) is dict and
+            review_classify.classify_item_kind(item) in _ORDINARY_CLAIM_KINDS and
             item.get('account_mode') != 'CODEX_CLI' and
             (item.get('reviewer_route') == REVIEW_CLAIM_ROUTE_CLAUDE or
              ('reviewer_route' not in item and
