@@ -43,6 +43,11 @@ OUTSIDE_REPO_PLACEHOLDER = '[outside-repo]'
 MAX_OUTSIDE_READ_TARGETS = 64
 MAX_OUTSIDE_READ_TARGET_CHARS = 256
 _OBSERVED_READ_TOOLS = frozenset(('Read', 'Glob', 'Grep'))
+# #3840: a CLI error result whose structured API error status is an
+# authentication or authorization error (an expired or invalid login). Only the
+# parsed result field decides; result text and stderr are never evidence.
+AUTH_REFUSAL_CODE = 'CLAUDE_AUTH_REFUSED'
+AUTH_ERROR_STATUSES = frozenset((401, 403))
 
 
 def cli_run_fields(obj):
@@ -472,7 +477,31 @@ class ClaudeRoute(DeveloperRoute):
             # fixed code is kept.
             if _is_quota_fallback(parsed):
                 raise RouteError('CLAUDE_QUOTA_EXHAUSTED')
+            # #3840: an expired or invalid login has its own fixed code, so the
+            # worker is held until a recovery is recorded. Quota stops are
+            # decided earlier by run_route and are unchanged.
+            if self.provider_auth_refused(parsed):
+                raise RouteError(AUTH_REFUSAL_CODE)
             raise RouteError('CLAUDE_STATUS_FAILED')
+
+    def provider_auth_refused(self, parsed):
+        """#3840: only a parsed Claude CLI JSON error result with api_error_status 401 or 403.
+
+        The same structured checks as provider_quota_reported: a CLI result
+        object with ``is_error`` true, a canonical session ID matching the
+        parsed one, and an integer (never bool) API error status. Result text
+        and stderr are never read, and nothing from them is kept.
+        """
+        try:
+            raw = parsed.get('raw')
+            return (type(raw) is dict and raw.get('type') == 'result' and
+                    raw.get('is_error') is True and
+                    _is_canonical_uuid(raw.get('session_id')) and
+                    parsed.get('session_id') == raw['session_id'] and
+                    type(raw.get('api_error_status')) is int and
+                    raw['api_error_status'] in AUTH_ERROR_STATUSES)
+        except Exception:
+            return False
 
     def provider_basis(self, parsed):
         """CLI_USAGE only for a parsed Claude CLI JSON result reporting token usage."""

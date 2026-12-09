@@ -269,6 +269,78 @@ def _quota_gate(store, provider, **gate_args):
     return refusal, _quota_basis(provider, read.view)
 
 
+def _quota_gate_message(store, worker, code):
+    """The refusal text of a dispatch quota gate; a Claude auth hold names its own code.
+
+    #3840: quota_refusal refuses an auth hold as a quota FAIL. Only then is the
+    entry read once more, so the PM sees that a login recovery, not time,
+    clears it. No reply text is read or shown.
+    """
+    if worker == start_failure.AUTH_HOLD_WORKER:
+        try:
+            entry = store.get_worker_observations()[worker][worker_availability.QUOTA_LAYER]
+            if start_failure.is_auth_hold(entry):
+                return (f'{start_failure.AUTH_HOLD_REFUSAL_CODE}: {worker} is held after '
+                        'an authentication refusal until a worker quota recovery is '
+                        'recorded; no Task or D6 write was made')
+        except Exception:
+            pass
+    return (f'{code}: a fresh quota observation for {worker} is FAIL; '
+            'no Task or D6 write was made')
+
+
+def _claude_auth_hold_refusal(store, *, now=None):
+    """#3840: AUTH_HOLD_REFUSAL_CODE while the Claude Developer is auth-held, else None.
+
+    Held when the worker's quota entry is an auth hold (also when read as
+    expired), or when any stored Task's Claude Developer is an auth refusal
+    that no later worker observation covers (start_failure.auth_refusal_covered:
+    strictly after the failed start's own second). The second case is the one
+    where recording the hold failed after the Task was marked refused (#3911
+    F1): the hold is then recorded again with one write bound to the entry
+    just judged (start_failure.write_bound), so a recovery recorded meanwhile
+    is never replaced, and the recovery command can clear it. A failure of
+    that write still refuses. A store without the observation reader has no
+    observations and is not checked; an observation or Task read that fails
+    refuses (fail closed). Nothing is printed or stored from a provider reply.
+    """
+    worker = start_failure.AUTH_HOLD_WORKER
+    reader = getattr(store, 'get_worker_observations', None)
+    if not callable(reader):
+        return None
+    try:
+        entry = reader()[worker][worker_availability.QUOTA_LAYER]
+    except Exception:
+        return start_failure.AUTH_HOLD_REFUSAL_CODE
+    if start_failure.is_auth_hold(entry):
+        return start_failure.AUTH_HOLD_REFUSAL_CODE
+    task_ids = getattr(store, 'task_ids', None)
+    get = getattr(store, 'get', None)
+    if not callable(task_ids) or not callable(get):
+        return None
+    try:
+        uncovered = False
+        for task_id in task_ids():
+            record = get(task_id)
+            if (start_failure.is_auth_refusal_record(record) and
+                    not start_failure.auth_refusal_covered(entry, record['developer'])):
+                uncovered = True
+                break
+    except Exception:
+        return start_failure.AUTH_HOLD_REFUSAL_CODE
+    if not uncovered:
+        return None
+    observed = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(
+        microsecond=0)
+    try:
+        start_failure.write_bound(
+            store, dict(worker_key=worker, layer=worker_availability.QUOTA_LAYER,
+                        **start_failure.auth_hold_fields(observed)), entry)
+    except Exception:
+        pass
+    return start_failure.AUTH_HOLD_REFUSAL_CODE
+
+
 def _dispatch_quota_basis(args, provider):
     """#1019: the basis a new Developer record stores for this dispatch.
 
@@ -9587,6 +9659,16 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     decision = worker_dispatch.evaluate('claude-developer', owner_ref, registration.task_id)
     if not decision.allowed:
         raise worker_dispatch.WorkerDispatchDenied(decision.reason_code)
+    # #3840: an auth-held Claude Developer refuses every dispatch path (first
+    # dispatch, retry-start, review repair) before any Task or D6 write, until
+    # a recovery is recorded. The Owner policy refusal above comes first.
+    auth_hold = _claude_auth_hold_refusal(store)
+    if auth_hold is not None:
+        error = LLMToolError(f'{auth_hold}: claude-developer is held after an '
+                             'authentication refusal until a worker quota recovery is '
+                             'recorded; no Task or D6 write was made')
+        error.code = auth_hold
+        raise error
     read_paths, write_paths = _assignment_paths(args.read_path, args.write_path, route='claude')
     _validate_delegate_workflow_grants(task, registration, snapshot, read_paths, write_paths)
     if type(args.acceptance) is not list or not 1 <= len(args.acceptance) <= 16:
@@ -9888,6 +9970,13 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         _claude_route_refusal_record(developer, exc, error_code, model=model, result=result,
                                      owner_gate_denied=owner_gate_denied)
         parsed_cli_result = getattr(route, 'parsed_cli_result', None)
+        if error_code == start_failure.AUTH_REFUSAL_CODE:
+            # #3840: an auth refusal keeps only fixed codes and structured
+            # evidence: no provider reply and no CLI stderr, which can carry
+            # login or token text, is stored or printed.
+            developer.pop('stderr_excerpt', None)
+            developer.pop('reported', None)
+            parsed_cli_result = None
         if (result is not None and error_code == 'CLAUDE_NO_CHANGES' and
                 type(parsed_cli_result) is dict):
             # #1824: bounded, screened diagnosis only from this run's parsed CLI result.
@@ -13145,8 +13234,7 @@ def run_task_delegate_checked(args, *, store=None):
         owner_assignment_ref=getattr(args, 'owner_ref', None),
         policy_task_id=policy_task)
     if code is not None:
-        raise LLMToolError(f'{code}: a fresh quota observation for {worker} is FAIL; '
-                           'no Task or D6 write was made')
+        raise LLMToolError(_quota_gate_message(store, worker, code))
     return _delegate_with_scope_advice(
         args, store, lambda: run_task_delegate(args, store=store))
 
@@ -13516,8 +13604,7 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
             store, provider, owner_assignment_ref=owner_ref,
             policy_task_id=policy_task)
         if code is not None:
-            raise LLMToolError(f'{code}: a fresh quota observation for {worker} is FAIL; '
-                               'no Task or D6 write was made')
+            raise LLMToolError(_quota_gate_message(store, worker, code))
         assignment = task.get('pm_assignment')
         acceptance = failed.get('acceptance')
         if type(assignment) is not dict or assignment.get('acceptance') != acceptance:
