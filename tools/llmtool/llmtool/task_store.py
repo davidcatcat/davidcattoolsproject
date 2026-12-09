@@ -6759,8 +6759,19 @@ class TaskStore:
     def record_worker_observation(self, *, worker_key, layer, status,
                                   observed_at, fresh_until, source,
                                   evidence_sha256, expected=None,
-                                  route_failure_count=None, route_paused=None):
-        """Persist one bounded technical observation without granting authority."""
+                                  route_failure_count=None, route_paused=None,
+                                  create_only=False):
+        """Persist one bounded technical observation without granting authority.
+
+        #3840: ``create_only=True`` stores the observation only when no entry
+        exists for this worker and layer, checked under the same exclusive lock
+        as the write; a present entry is refused with WORKER_AVAILABILITY_CHANGED
+        and left unchanged. Create-only cannot be combined with ``expected``.
+        """
+        if type(create_only) is not bool:
+            _fail('WORKER_AVAILABILITY_INVALID')
+        if create_only and expected is not None:
+            _fail('WORKER_AVAILABILITY_INVALID')
         if expected is not None and not isinstance(expected, dict):
             _fail('WORKER_AVAILABILITY_INVALID')
         if (route_failure_count is None) != (route_paused is None):
@@ -6791,6 +6802,8 @@ class TaskStore:
             current_item = next((item for item in record['observations']
                                 if (item['worker_key'], item['layer']) ==
                                 (worker_key, layer)), None)
+            if create_only and current_item is not None:
+                raise LLMToolError('WORKER_AVAILABILITY_CHANGED')
             if expected is not None:
                 if current_item is None:
                     raise LLMToolError('WORKER_AVAILABILITY_CHANGED')
