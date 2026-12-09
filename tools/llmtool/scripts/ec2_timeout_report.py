@@ -186,9 +186,7 @@ def collect_timeout_receipts(state_dir):
             unreadable_count += 1
             continue
 
-        remote_receipts = record.get('remote_test_receipts')
-        if remote_receipts is None:
-            continue
+        remote_receipts = record.get('remote_test_receipts', [])
         if not isinstance(remote_receipts, list):
             unreadable_count += 1
             continue

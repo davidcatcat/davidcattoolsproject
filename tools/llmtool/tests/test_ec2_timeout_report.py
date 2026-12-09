@@ -356,6 +356,29 @@ class Ec2TimeoutReportTest(unittest.TestCase):
             self.assertNotIn('MALFORMED_FINAL_FREE_TEXT', output)
             self.assertNotIn('OK (arbitrary=1)', output)
 
+    def test_null_remote_test_receipts_is_counted_and_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            (state_dir / ('a' * 32 + '.json')).write_text(
+                json.dumps({'task_id': 'a' * 32, 'remote_test_receipts': None}),
+                encoding='utf-8',
+            )
+            output = self._run_main(state_dir)
+            self.assertIn('TIMEOUT receipts: 0', output)
+            self.assertIn('Unreadable records: 1', output)
+
+    def test_absent_or_empty_remote_test_receipts_is_not_unreadable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            (state_dir / ('b' * 32 + '.json')).write_text(
+                json.dumps({'task_id': 'b' * 32}), encoding='utf-8')
+            (state_dir / ('c' * 32 + '.json')).write_text(
+                json.dumps({'task_id': 'c' * 32, 'remote_test_receipts': []}),
+                encoding='utf-8')
+            output = self._run_main(state_dir)
+            self.assertIn('TIMEOUT receipts: 0', output)
+            self.assertIn('Unreadable records: 0', output)
+
     def test_prior_no_final_and_error_or_failed_lines_are_reported_safely(self):
         task_no_final = 'a' * 31 + '1'
         task_error_failed = 'a' * 31 + '2'
