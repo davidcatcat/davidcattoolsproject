@@ -22,6 +22,21 @@ REMOTE_HOST_UNSUPPORTED = 'REMOTE_HOST_UNSUPPORTED'
 REMOTE_SUBREAPER_FAILED = 'REMOTE_SUBREAPER_FAILED'
 REMOTE_DIRECTORY_MISSING = 'REMOTE_DIRECTORY_MISSING'
 REMOTE_LAUNCH_DECISION_EXISTS = 'REMOTE_LAUNCH_DECISION_EXISTS'
+REMOTE_SANDBOX_UNAVAILABLE = 'REMOTE_SANDBOX_UNAVAILABLE'
+REMOTE_SANDBOX_REFUSED = 'REMOTE_SANDBOX_REFUSED'
+
+# Launch state of the remote process for one runner call (#3897).
+# LAUNCHED: the host script reported that it started the sandboxed CLI process.
+# NOT_LAUNCHED: no command reached the host, or the host script itself reported
+#   that it stopped before starting the process.
+# UNCERTAIN: anything else; never reported as NOT_LAUNCHED.
+LAUNCH_STATE_LAUNCHED = 'LAUNCHED'
+LAUNCH_STATE_NOT_LAUNCHED = 'NOT_LAUNCHED'
+LAUNCH_STATE_UNCERTAIN = 'UNCERTAIN'
+LAUNCH_STATES = (LAUNCH_STATE_LAUNCHED, LAUNCH_STATE_NOT_LAUNCHED, LAUNCH_STATE_UNCERTAIN)
+
+# Host-side user-namespace sandbox tool (bubblewrap). Read when a runner is built.
+SANDBOX_EXECUTABLE = '/usr/bin/bwrap'
 
 FIXED_HOST_ENV_NAMES = (
     'PATH',
@@ -48,6 +63,108 @@ FIXED_ENV_NAMES = (
     'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE',
     'TMPDIR', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
 )
+
+SANDBOX_FLAGS = (
+    '--unshare-user', '--unshare-ipc', '--unshare-pid', '--unshare-uts',
+    '--unshare-cgroup-try', '--die-with-parent', '--new-session',
+)
+SANDBOX_SYSTEM_PATHS = (
+    '/usr', '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/etc', '/run/systemd/resolve',
+)
+SANDBOX_PROBE_COMMANDS = ('/usr/bin/true', '/bin/true')
+SANDBOX_PROBE_LIMIT = 10.0
+
+
+def _within(path, top):
+    if top == '/':
+        return True
+    return path == top or path.startswith(top + '/')
+
+
+def _login_home():
+    try:
+        import pwd
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except Exception:
+        return None
+    if type(home) is not str or not home.startswith('/'):
+        return None
+    home = os.path.realpath(home)
+    if home == '/':
+        return None
+    return home
+
+
+def _sandbox_tool_present(sandbox_executable):
+    if type(sandbox_executable) is not str or not sandbox_executable.startswith('/'):
+        return False
+    try:
+        info = os.stat(sandbox_executable)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and os.access(sandbox_executable, os.X_OK)
+
+
+def _sandbox_plan(remote_dir, config_dir, executable):
+    home = _login_home()
+    if home is None:
+        return None
+    run_real = os.path.realpath(remote_dir)
+    cfg_real = os.path.realpath(config_dir) if config_dir is not None else None
+    cli_real = os.path.realpath(executable)
+    try:
+        cli_info = os.stat(cli_real)
+    except OSError:
+        return None
+    if not stat.S_ISREG(cli_info.st_mode):
+        return None
+    ssh_dir = os.path.realpath(home + '/.ssh')
+    writable = [run_real] + ([cfg_real] if cfg_real is not None else [])
+    for path in writable + [cli_real]:
+        if path == '/' or _within(home, path) or _within(path, ssh_dir):
+            return None
+    for path in writable:
+        for system_path in SANDBOX_SYSTEM_PATHS:
+            if _within(path, system_path) or _within(system_path, path):
+                return None
+        if _within(cli_real, path):
+            return None
+    if cfg_real is not None and (_within(cfg_real, run_real) or _within(run_real, cfg_real)):
+        return None
+    args = list(SANDBOX_FLAGS)
+    args.extend(['--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp'])
+    for system_path in SANDBOX_SYSTEM_PATHS:
+        args.extend(['--ro-bind-try', system_path, system_path])
+    args.extend(['--ro-bind', cli_real, cli_real])
+    args.extend(['--bind', run_real, run_real])
+    if cfg_real is not None:
+        args.extend(['--bind-try', cfg_real, cfg_real])
+    args.extend(['--chdir', run_real])
+    return args, cli_real
+
+
+def _sandbox_probe(sandbox_executable, sandbox_args, env, remaining):
+    probe = None
+    for candidate in SANDBOX_PROBE_COMMANDS:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            probe = candidate
+            break
+    if probe is None or remaining <= 0:
+        return False
+    try:
+        completed = subprocess.run(
+            [sandbox_executable, *sandbox_args, '--', probe],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            timeout=min(remaining, SANDBOX_PROBE_LIMIT),
+            shell=False,
+            close_fds=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return completed.returncode == 0
 
 
 def _write_frame(data):
@@ -334,6 +451,7 @@ def _main():
     remote_dir = payload['dir']
     config_dir = payload.get('config_dir')
     launch_record_path = payload.get('launch_record_path')
+    sandbox_executable = payload['sandbox_executable']
     args = payload['args']
     timeout = payload['timeout']
     max_stdout = payload['max_stdout_bytes']
@@ -350,6 +468,7 @@ def _main():
 
     if os.geteuid() == 0 or os.getuid() == 0:
         msg = b'refusing to run as uid 0\n'[:max_stderr]
+        _write_frame(b'N\n')
         _write_frame(f'E {len(msg)}\n'.encode('ascii') + msg)
         _write_frame(b'X 126\n')
         return 0
@@ -363,7 +482,7 @@ def _main():
             signal.signal(sig, _handle_term_signal)
 
     if time.monotonic() >= deadline:
-        _write_frame(b'T 1\n')
+        _write_frame(b'N\nT 1\n')
         return 0
 
     try:
@@ -372,6 +491,25 @@ def _main():
         dir_info = None
     if dir_info is None or not stat.S_ISDIR(dir_info.st_mode):
         _write_frame(b'R DIRECTORY_MISSING\n')
+        return 0
+
+    host_env = {name: os.environ[name] for name in FIXED_ENV_NAMES if name in os.environ}
+    if config_dir is not None:
+        host_env['CLAUDE_CONFIG_DIR'] = config_dir
+
+    if not _sandbox_tool_present(sandbox_executable):
+        _write_frame(b'R SANDBOX_UNAVAILABLE\n')
+        return 0
+    plan = _sandbox_plan(remote_dir, config_dir, executable)
+    if plan is None:
+        _write_frame(b'R SANDBOX_REFUSED\n')
+        return 0
+    sandbox_args, cli_real = plan
+    if not _sandbox_probe(sandbox_executable, sandbox_args, host_env, deadline - time.monotonic()):
+        _write_frame(b'R SANDBOX_UNAVAILABLE\n')
+        return 0
+    if time.monotonic() >= deadline:
+        _write_frame(b'N\nT 1\n')
         return 0
 
     if launch_record_path is not None:
@@ -388,12 +526,9 @@ def _main():
             _write_frame(b'R LAUNCH_RECORD_FAILED\n')
             return 0
 
-    host_env = {name: os.environ[name] for name in FIXED_ENV_NAMES if name in os.environ}
-    if config_dir is not None:
-        host_env['CLAUDE_CONFIG_DIR'] = config_dir
     try:
         proc = subprocess.Popen(
-            [executable, *args],
+            [sandbox_executable, *sandbox_args, '--', cli_real, *args],
             cwd=remote_dir,
             env=host_env,
             stdin=subprocess.DEVNULL,
@@ -406,9 +541,18 @@ def _main():
     except OSError as exc:
         _write_terminated_record(launch_record_path, boot_id)
         msg = f'{type(exc).__name__}: {exc}\n'.encode('utf-8', 'replace')[:max_stderr]
+        _write_frame(b'N\n')
         _write_frame(f'E {len(msg)}\n'.encode('ascii') + msg)
         _write_frame(b'X 127\n')
         return 0
+
+    try:
+        _write_frame(b'S\n')
+    except Exception:
+        _kill_process_tree(proc, timeout)
+        proc.stdout.close()
+        proc.stderr.close()
+        return 1
 
     out_total = 0
     err_total = 0
@@ -593,12 +737,43 @@ def _is_valid_boot_id(value: Any) -> bool:
     )
 
 
+_HOST_REFUSAL_CODES = {
+    b'R HOST_UNSUPPORTED': REMOTE_HOST_UNSUPPORTED,
+    b'R SUBREAPER_FAILED': REMOTE_SUBREAPER_FAILED,
+    b'R DIRECTORY_MISSING': REMOTE_DIRECTORY_MISSING,
+    b'R LAUNCH_DECISION_EXISTS': REMOTE_LAUNCH_DECISION_EXISTS,
+    b'R BOOT_ID_UNAVAILABLE': REMOTE_CONNECTION_FAILED,
+    b'R LAUNCH_RECORD_FAILED': REMOTE_CONNECTION_FAILED,
+    b'R SANDBOX_UNAVAILABLE': REMOTE_SANDBOX_UNAVAILABLE,
+    b'R SANDBOX_REFUSED': REMOTE_SANDBOX_REFUSED,
+}
+
+
+def _new_launch_progress() -> dict[str, bool]:
+    return {'spawned': False, 'not_spawned': False}
+
+
+def _launch_state_from_progress(progress: Mapping[str, bool]) -> str:
+    """Name the launch state that the parsed host frames prove.
+
+    Only the host script's own spawn frame proves a launch, and only its own
+    pre-spawn frames (``N`` or an ``R`` refusal) prove that nothing was started.
+    Anything else, including a stream cut before either frame, is uncertain.
+    """
+    if progress.get('spawned') is True:
+        return LAUNCH_STATE_LAUNCHED
+    if progress.get('not_spawned') is True:
+        return LAUNCH_STATE_NOT_LAUNCHED
+    return LAUNCH_STATE_UNCERTAIN
+
+
 def _parse_framed_output(
     raw: bytes,
     *,
     max_stdout_bytes: int,
     max_stderr_bytes: int,
     boot_id_holder: list[str | None] | None = None,
+    progress: dict[str, bool] | None = None,
 ) -> tuple[int, bytes, bytes]:
     if not raw.startswith(_STARTED_HEADER):
         raise RouteError(REMOTE_CONNECTION_FAILED, facts={'result_known': False})
@@ -607,6 +782,7 @@ def _parse_framed_output(
     total_len = len(raw)
     out_buf = bytearray()
     err_buf = bytearray()
+    seen = _new_launch_progress()
 
     while pos < total_len:
         nl = raw.find(b'\n', pos)
@@ -614,6 +790,21 @@ def _parse_framed_output(
             raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
         header = raw[pos:nl]
         pos = nl + 1
+
+        if header in (b'S', b'N'):
+            if seen['spawned'] or seen['not_spawned']:
+                raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
+            key = 'spawned' if header == b'S' else 'not_spawned'
+            seen[key] = True
+            if progress is not None:
+                progress[key] = True
+            continue
+        if header in _HOST_REFUSAL_CODES:
+            if seen['spawned']:
+                raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
+            if progress is not None:
+                progress['not_spawned'] = True
+            raise _RemoteHostRefusal(_HOST_REFUSAL_CODES[header])
 
         if header in (b'T', b'T 1'):
             raise _RemoteTimeout(True)
@@ -623,16 +814,6 @@ def _parse_framed_output(
             raise _RemoteOutputTooLarge(True)
         if header in (b'L stdout 0', b'L stderr 0'):
             raise _RemoteOutputTooLarge(False)
-        if header == b'R HOST_UNSUPPORTED':
-            raise _RemoteHostRefusal(REMOTE_HOST_UNSUPPORTED)
-        if header == b'R SUBREAPER_FAILED':
-            raise _RemoteHostRefusal(REMOTE_SUBREAPER_FAILED)
-        if header == b'R DIRECTORY_MISSING':
-            raise _RemoteHostRefusal(REMOTE_DIRECTORY_MISSING)
-        if header == b'R LAUNCH_DECISION_EXISTS':
-            raise _RemoteHostRefusal(REMOTE_LAUNCH_DECISION_EXISTS)
-        if header in (b'R BOOT_ID_UNAVAILABLE', b'R LAUNCH_RECORD_FAILED'):
-            raise _RemoteHostRefusal(REMOTE_CONNECTION_FAILED)
         if header.startswith(b'X '):
             if pos != total_len:
                 raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
@@ -691,8 +872,18 @@ def build_remote_runner(
     max_stderr_bytes: int = MAX_STDERR_BYTES,
     launch_record_path: str | None = None,
     transport: Callable[[Sequence[str], str, int | float], Any] | None = None,
+    sandbox_executable: str | None = None,
 ) -> Callable[[Sequence[str], Any, Mapping[str, str] | None, int | float], tuple[int, bytes, bytes]]:
-    """Return a runner for ``run_route`` that executes the command on a remote host via SSH."""
+    """Return a runner for ``run_route`` that executes the command on a remote host via SSH.
+
+    The host script runs the CLI only inside the host-side user-namespace
+    sandbox named by ``sandbox_executable`` (default ``SANDBOX_EXECUTABLE``).
+    A missing or failing sandbox ends the call with
+    ``REMOTE_SANDBOX_UNAVAILABLE``; an unsafe bind plan ends it with
+    ``REMOTE_SANDBOX_REFUSED``. Both happen before the CLI starts. There is no
+    unconfined fallback. After each call ``runner.last_launch_state`` names
+    the launch state.
+    """
     valid_host = _validate_host(host)
     valid_user = _validate_user(user)
     valid_executable = _validate_remote_path(remote_executable, allow_slash_only=False)
@@ -705,6 +896,10 @@ def build_remote_runner(
     valid_launch_record_path = (
         _validate_remote_path(launch_record_path, allow_slash_only=False)
         if launch_record_path is not None else None
+    )
+    valid_sandbox_executable = _validate_remote_path(
+        SANDBOX_EXECUTABLE if sandbox_executable is None else sandbox_executable,
+        allow_slash_only=False,
     )
     valid_port = _validate_port(port)
     valid_max_stdout = _validate_byte_bound(max_stdout_bytes)
@@ -736,6 +931,7 @@ def build_remote_runner(
         del cwd, env
         runner.last_cleanup_status = 'UNKNOWN'
         runner.last_boot_id = None
+        runner.last_launch_state = LAUNCH_STATE_NOT_LAUNCHED
         if (type(argv) not in (list, tuple) or not argv or
                 any(type(item) is not str for item in argv) or
                 argv[0] != valid_expected_executable):
@@ -750,6 +946,7 @@ def build_remote_runner(
             'timeout': valid_timeout,
             'max_stdout_bytes': valid_max_stdout,
             'max_stderr_bytes': valid_max_stderr,
+            'sandbox_executable': valid_sandbox_executable,
         }
         if valid_config_dir is not None:
             payload['config_dir'] = valid_config_dir
@@ -763,6 +960,10 @@ def build_remote_runner(
         remaining = caller_deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError('remote runner timed out')
+        progress = _new_launch_progress()
+        # From here on the command may reach the host: only the host's own
+        # frames can prove a launch or a non-launch.
+        runner.last_launch_state = LAUNCH_STATE_UNCERTAIN
         try:
             result = execute_transport(tuple(ssh_argv), script, remaining)
         except (subprocess.TimeoutExpired, TimeoutError) as exc:
@@ -775,6 +976,7 @@ def build_remote_runner(
                         max_stdout_bytes=valid_max_stdout,
                         max_stderr_bytes=valid_max_stderr,
                         boot_id_holder=boot_id_holder,
+                        progress=progress,
                     )
                 except _RemoteTimeout as rto:
                     runner.last_boot_id = boot_id_holder[0]
@@ -790,6 +992,8 @@ def build_remote_runner(
                     raise
                 except RouteError:
                     runner.last_boot_id = boot_id_holder[0]
+                finally:
+                    runner.last_launch_state = _launch_state_from_progress(progress)
                 if time.monotonic() >= caller_deadline:
                     raise TimeoutError('remote runner timed out') from None
                 raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False}) from None
@@ -810,6 +1014,7 @@ def build_remote_runner(
                 max_stdout_bytes=valid_max_stdout,
                 max_stderr_bytes=valid_max_stderr,
                 boot_id_holder=boot_id_holder,
+                progress=progress,
             )
         except _RemoteTimeout as rto:
             runner.last_boot_id = boot_id_holder[0]
@@ -826,10 +1031,13 @@ def build_remote_runner(
         except RouteError:
             runner.last_boot_id = boot_id_holder[0]
             raise
+        finally:
+            runner.last_launch_state = _launch_state_from_progress(progress)
         runner.last_boot_id = boot_id_holder[0]
         runner.last_cleanup_status = 'CONFIRMED'
         return exit_code, stdout_bytes, stderr_bytes
 
     runner.last_cleanup_status = 'UNKNOWN'
     runner.last_boot_id = None
+    runner.last_launch_state = LAUNCH_STATE_NOT_LAUNCHED
     return runner
