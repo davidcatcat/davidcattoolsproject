@@ -230,6 +230,74 @@ class RefusalTests(SetupPlanTestBase):
         self.assertIs(seen['readers'], readers)
         self.assertEqual(plan.steps[1].state, setup_plan.PLANNED)
 
+    def test_default_ref_format_and_legacy_checks_are_never_used(self):
+        # Security finding F1 (v93): the default ref-format check and legacy
+        # repository check start Git with the process environment; with none
+        # supplied, each is replaced by a refusing stand-in.
+        def use_ref_format(key, config_path, *, check_ref_format, **kwargs):
+            self.assertIsNot(check_ref_format,
+                             project_register_plan._git_check_ref_format)
+            # build_register_plan turns a declined branch into its own code.
+            if check_ref_format('main', {'tools': {'git': None}}) is not True:
+                raise TrustError('TRUST_SCHEMA_INVALID')
+            return SimpleNamespace(plan_digest='2' * 64)
+
+        def use_legacy(key, config_path, *, verify_legacy_repository, **kwargs):
+            self.assertIsNot(verify_legacy_repository,
+                             project_register_plan.trust.verify_repository)
+            verify_legacy_repository(SimpleNamespace())
+            return SimpleNamespace(plan_digest='2' * 64)
+
+        for fake in (use_ref_format, use_legacy):
+            with self.subTest(fake=fake.__name__), \
+                    patch.object(project_register_plan, 'build_register_plan',
+                                 side_effect=fake), \
+                    patch('llmtool.project_register_plan.subprocess.run',
+                          side_effect=AssertionError('program executed')), \
+                    patch('llmtool.trust.subprocess.run',
+                          side_effect=AssertionError('program executed')):
+                plan = self.plan(
+                    project_register=setup_plan.ProjectRegisterRequest('alpha', 'x'))
+            step = plan.steps[1]
+            self.assertEqual((step.state, step.code, step.plan, step.digest),
+                             (setup_plan.REFUSED, setup_plan.SETUP_PLAN_READERS_UNSCOPED,
+                              None, None))
+            self.assertFalse(plan.appliable)
+
+    def test_a_stand_in_consulted_by_a_completed_plan_still_refuses(self):
+        def ignore_decline(key, config_path, *, check_ref_format, **kwargs):
+            check_ref_format('main', {})
+            return SimpleNamespace(plan_digest='2' * 64)
+
+        with patch.object(project_register_plan, 'build_register_plan',
+                          side_effect=ignore_decline):
+            plan = self.plan(
+                project_register=setup_plan.ProjectRegisterRequest('alpha', 'x'))
+        self.assertEqual(plan.steps[1].code, setup_plan.SETUP_PLAN_READERS_UNSCOPED)
+        self.assertFalse(plan.appliable)
+
+    def test_supplied_ref_format_and_legacy_checks_are_passed_on_unchanged(self):
+        def ref_format(branch, project):
+            return True
+
+        def verify_legacy(legacy):
+            return None
+
+        seen = {}
+
+        def register(key, config_path, *, check_ref_format,
+                     verify_legacy_repository, **kwargs):
+            seen['checks'] = (check_ref_format, verify_legacy_repository)
+            return SimpleNamespace(plan_digest='2' * 64)
+
+        with patch.object(project_register_plan, 'build_register_plan',
+                          side_effect=register):
+            plan = self.plan(project_register=setup_plan.ProjectRegisterRequest(
+                'alpha', 'x', check_ref_format=ref_format,
+                verify_legacy_repository=verify_legacy))
+        self.assertEqual(seen['checks'], (ref_format, verify_legacy))
+        self.assertEqual(plan.steps[1].state, setup_plan.PLANNED)
+
     def test_checks_before_any_observation_keep_their_codes_without_readers(self):
         # The real plan function: the config refusal comes before any reader.
         plan = self.plan(project_register=setup_plan.ProjectRegisterRequest(
@@ -304,6 +372,51 @@ class NoWriteTests(SetupPlanTestBase):
                          ('GH_AUTH_NOT_RUN', 'NOT_RUN'))
         self.assertFalse(marker.exists())
         self.assertEqual(sorted(str(item) for item in self.base.rglob('*')), before)
+
+
+    def test_registration_document_cannot_name_a_program_to_run(self):
+        # Security finding F1 (v93): a valid registration document names a
+        # planted program in tools.git.  With no ref-format check supplied,
+        # the real planner reaches the ref-format point, the refusing
+        # stand-in answers, no program runs and nothing is written.
+        planted = self.base / 'planted-bin'
+        planted.mkdir()
+        marker = self.base / 'git-ran'
+        script = planted / 'git'
+        script.write_text('#!/bin/sh\n: > "' + str(marker) + '"\nprintf "%s\\n" "$5"\n',
+                          encoding='utf-8')
+        script.chmod(0o755)
+        roots = {}
+        for name in ('canonical_root', 'workspace_root', 'tasks_root'):
+            path = self.base / 'synthetic-project' / name
+            path.mkdir(parents=True, mode=0o755)
+            roots[name] = str(path)
+        config_path = self.config_file(dict(
+            roots,
+            repository={'slug': 'example/synthetic-project',
+                        'allowed_origins': ['https://github.com/example/synthetic-project.git']},
+            target_branch='main',
+            github_identity={'login': 'synthetic-user', 'user_id': 1},
+            permissions={'worktree_write': False, 'branch_push': False,
+                         'pull_request_write': False, 'issue_write': False,
+                         'merge': False},
+            ci_trust=None,
+            checks=[],
+            tools={'git': str(script), 'gh_path': None, 'lsof': None},
+        ))
+        config_dir = self.home / '.config' / 'llmtool'
+        before = sorted(str(item) for item in self.base.rglob('*'))
+        plan = self.plan(project_register=setup_plan.ProjectRegisterRequest(
+            'alpha', config_path))
+        step = plan.steps[1]
+        self.assertEqual((step.state, step.code, step.plan, step.digest),
+                         (setup_plan.REFUSED, setup_plan.SETUP_PLAN_READERS_UNSCOPED,
+                          None, None))
+        self.assertFalse(plan.appliable)
+        self.assertFalse(marker.exists())
+        self.assertFalse(config_dir.exists())
+        self.assertEqual(sorted(str(item) for item in self.base.rglob('*')), before)
+        self.assertNotIn(str(script), repr(plan))
 
 
 class DigestTests(SetupPlanTestBase):

@@ -11,11 +11,13 @@ Steps, always reported in this fixed order (``STEP_ORDER``):
 2. ``project_register``: ``project_register_plan.build_register_plan`` on a
    ``ProjectRegisterRequest`` (key, config file path and the optional
    injectable readers that function takes), with the supplied home.  Its
-   default GitHub and Git readers (``project_observers``) would use the
-   process environment and credentials, not the supplied ones, so when the
-   request names no ``readers`` the step refuses with this module's
-   ``SETUP_PLAN_READERS_UNSCOPED`` at the first observation instead of
-   running them; the checks before any observation keep their own codes.
+   process-starting defaults (the ``project_observers`` readers, the
+   ``git check-ref-format`` check and ``trust.verify_repository``) would run
+   a program, possibly one named by the input document, with the process
+   environment and credentials, not the supplied ones.  So when the request
+   does not supply one of them, the step refuses with this module's
+   ``SETUP_PLAN_READERS_UNSCOPED`` at the point it would be used, instead of
+   running it; the checks before that point keep their own codes.
 3. ``readiness``: ``doctor.doctor_readiness`` for the supplied home and
    environment, the complete ``doctor --json`` result.
 
@@ -176,28 +178,48 @@ class _UnscopedReaders(Exception):
     """Raised when a default observer reader would be made (internal)."""
 
 
-class _RefuseDefaultReaders:
-    """Readers used when the request supplies none (security finding F1, v92).
+class _UnscopedDefaults:
+    """Stand-ins for every process-starting default of ``build_register_plan``.
 
-    The default readers of ``build_register_plan`` (``project_observers``)
-    select the process environment and home, so their GitHub observations
-    would use the process credentials while planning for the supplied home.
-    They cannot be bound to the supplied scope here, so each maker refuses
-    instead: nothing is started and the step is refused with
-    ``SETUP_PLAN_READERS_UNSCOPED``.  The checks that run before any
-    observation (key, config file, registry) still give their own codes.
+    Security findings F1 (v92) and F1 (v93).  These defaults of
+    ``build_register_plan`` start a program with the process environment, not
+    the supplied one, and the program can be named by the input document
+    (``tools.git``):
+
+    * the observer readers (``project_observers``), which also use the
+      process GitHub credentials;
+    * ``check_ref_format`` (``git check-ref-format --branch``), which runs
+      before any observation;
+    * ``verify_legacy_repository`` (``trust.verify_repository``), which runs
+      Git in the legacy root.
+
+    They cannot be bound to the supplied scope here, so when the request does
+    not supply one, its stand-in refuses: no program is started and the step
+    is refused with ``SETUP_PLAN_READERS_UNSCOPED``.  The checks that run
+    before (key, config file, registry, trust schema) still give their own
+    codes.  One instance is made per call, so concurrent calls never share
+    the ``used`` mark.
     """
 
+    def __init__(self):
+        self.used = False
+
     def _refuse(self, *_args, **_kwargs):
+        self.used = True
         raise _UnscopedReaders()
 
     make_git_reader = _refuse
     make_origin_urls_reader = _refuse
     make_repository_reader = _refuse
     make_github_user_reader = _refuse
+    verify_legacy_repository = _refuse
 
-
-_REFUSE_DEFAULT_READERS = _RefuseDefaultReaders()
+    def check_ref_format(self, _branch, _project):
+        # build_register_plan turns any reader exception into its own schema
+        # refusal, so the stand-in records the refusal and declines; the step
+        # then reports SETUP_PLAN_READERS_UNSCOPED.  Nothing is executed.
+        self.used = True
+        return False
 
 
 def _project_register_step(request, home):
@@ -206,24 +228,34 @@ def _project_register_step(request, home):
     if not isinstance(request, ProjectRegisterRequest):
         return SetupStep(STEP_PROJECT_REGISTER, REFUSED,
                          code=SETUP_PLAN_INPUT_INVALID)
-    readers = (_REFUSE_DEFAULT_READERS if request.readers is None
-               else request.readers)
+    unscoped = _UnscopedDefaults()
+    readers = unscoped if request.readers is None else request.readers
+    check_ref_format = (unscoped.check_ref_format
+                        if request.check_ref_format is None
+                        else request.check_ref_format)
+    verify_legacy_repository = (unscoped.verify_legacy_repository
+                                if request.verify_legacy_repository is None
+                                else request.verify_legacy_repository)
     try:
         plan = project_register_plan.build_register_plan(
             request.key, request.config_path, home=Path(home),
             readers=readers,
             load_legacy=request.load_legacy,
-            verify_legacy_repository=request.verify_legacy_repository,
+            verify_legacy_repository=verify_legacy_repository,
             permission_probes=request.permission_probes,
             list_project_entries=request.list_project_entries,
             stat_identity=request.stat_identity,
-            check_ref_format=request.check_ref_format)
-    except _UnscopedReaders:
-        return SetupStep(STEP_PROJECT_REGISTER, REFUSED,
-                         code=SETUP_PLAN_READERS_UNSCOPED)
+            check_ref_format=check_ref_format)
     except Exception as error:
+        if unscoped.used or isinstance(error, _UnscopedReaders):
+            return SetupStep(STEP_PROJECT_REGISTER, REFUSED,
+                             code=SETUP_PLAN_READERS_UNSCOPED)
         return _refused(STEP_PROJECT_REGISTER, error,
                         project_register_plan.REGISTER_PLAN_REFUSAL_CODES)
+    if unscoped.used:
+        # A stand-in was consulted but the plan still completed: fail closed.
+        return SetupStep(STEP_PROJECT_REGISTER, REFUSED,
+                         code=SETUP_PLAN_READERS_UNSCOPED)
     return _planned(STEP_PROJECT_REGISTER, plan,
                     getattr(plan, 'plan_digest', None))
 
