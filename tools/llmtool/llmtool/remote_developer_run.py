@@ -720,8 +720,11 @@ def run_remote_developer(
 
     Every returned result names ``launch_state``: ``LAUNCHED``, ``NOT_LAUNCHED``
     or ``UNCERTAIN`` (#3897). ``NOT_LAUNCHED`` is named only when no command
-    reached the host's process transport or the host script itself reported
-    that it stopped before starting the sandboxed CLI.
+    reached the host's process transport or the host script itself gave a
+    complete, consistent report that it stopped before starting the sandboxed
+    CLI. Contradictory evidence (contradictory frames, an unconfirmed process
+    cleanup, or a launch record the host still holds or cannot read) makes the
+    run ``UNCERTAIN``.
     """
     not_launched = LAUNCH_STATE_NOT_LAUNCHED
     try:
@@ -906,6 +909,11 @@ def run_remote_developer(
                             call_state = getattr(raw_runner, 'last_launch_state', None)
                             if call_state not in remote_run_process.LAUNCH_STATES:
                                 call_state = LAUNCH_STATE_UNCERTAIN
+                            elif (call_state == LAUNCH_STATE_NOT_LAUNCHED and
+                                    getattr(raw_runner, 'last_cleanup_status', None) != 'CONFIRMED'):
+                                # A process cleanup that is not confirmed
+                                # contradicts "nothing was started".
+                                call_state = LAUNCH_STATE_UNCERTAIN
                             call_launch_states.append(call_state)
                 except BaseException as exc:
                     if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
@@ -1006,6 +1014,10 @@ def run_remote_developer(
                         timeout=timeout,
                         process_transport=process_transport,
                     )
+                    if claim_state != 'CANCELLED':
+                        # The host holds a launch decision, or its launch
+                        # record could not be read: never proof of a non-launch.
+                        call_launch_states.append(LAUNCH_STATE_UNCERTAIN)
                     if claim_state == 'CANCELLED':
                         try:
                             _clear_host_hold(host_key)

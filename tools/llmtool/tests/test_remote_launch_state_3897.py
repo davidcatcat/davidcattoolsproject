@@ -67,9 +67,20 @@ _STANDIN_SANDBOX_TAIL = (
 )
 
 
+_PROBE_COMMANDS = ('/usr/bin/true', '/bin/true')
+_LAUNCH_INTERPRETERS = ('/usr/bin/python3', '/bin/python3')
+
+
 def _make_sandbox_tool(directory: Path, *, log_path: Path | None = None,
-                       watch_path: Path | None = None, exit_code: int | None = None) -> Path:
-    """A stand-in sandbox tool that records each call and then runs the command."""
+                       watch_path: Path | None = None, exit_code: int | None = None,
+                       fail_run: bool = False, drop_status_fd: bool = False) -> Path:
+    """A stand-in sandbox tool that records each call and then runs the command.
+
+    ``fail_run``: the probe passes, but the real run fails as a sandbox setup
+    failure would (exit 1 before running the command). ``drop_status_fd``: the
+    probe passes, but the real run closes every inherited extra descriptor
+    before running the command, so the launch step cannot report readiness.
+    """
     lines = ['import json, os, sys']
     if log_path is not None:
         watch = 'None' if watch_path is None else f'os.path.exists({str(watch_path)!r})'
@@ -79,6 +90,13 @@ def _make_sandbox_tool(directory: Path, *, log_path: Path | None = None,
         )
     if exit_code is not None:
         lines.append(f'sys.exit({exit_code})')
+    if fail_run:
+        lines.append(f'if sys.argv[-1] not in {_PROBE_COMMANDS!r}:\n    sys.exit(1)')
+    if drop_status_fd:
+        lines.append(
+            f'if sys.argv[-1] not in {_PROBE_COMMANDS!r}:\n'
+            '    os.closerange(3, 256)'
+        )
     tool = directory / 'bwrap'
     tool.write_text(f'#!{sys.executable} -IS\n' + '\n'.join(lines) + '\n' + _STANDIN_SANDBOX_TAIL,
                     encoding='utf-8')
@@ -216,6 +234,23 @@ def _split_sandbox_argv(argv: list[str]):
         else:
             i += 1
     return options, binds, command
+
+
+def _assert_launch_step(test: unittest.TestCase, command: list[str], cli_argv: list[str], *,
+                        config_dir: str | None) -> None:
+    """The sandboxed command is the system-Python launch step, then the CLI exactly."""
+    test.assertIn(command[0], _LAUNCH_INTERPRETERS)
+    test.assertEqual(command[1:4], ['-I', '-S', '-c'])
+    step = command[4]
+    test.assertIn("os.write(fd, b'R')", step)
+    test.assertIn('os.execve(argv[0], argv, env)', step)
+    # The ready byte is written before the CLI replaces the launch step.
+    test.assertLess(step.index("os.write(fd, b'R')"), step.index('os.execve('))
+    test.assertTrue(command[5].isdigit())
+    env = json.loads(command[6])
+    test.assertTrue(set(env) <= set(rrp.FIXED_HOST_ENV_NAMES) | {'CLAUDE_CONFIG_DIR'})
+    test.assertEqual(env.get('CLAUDE_CONFIG_DIR'), config_dir)
+    test.assertEqual(command[7:], cli_argv)
 
 
 class _DirTransport:
@@ -387,6 +422,43 @@ class RunnerLaunchStateTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, rrp.REMOTE_CONNECTION_LOST)
                 self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_LAUNCHED)
 
+    def test_spawn_frame_after_not_spawned_frame_is_launched(self):
+        # The later spawn frame contradicts the earlier "started nothing":
+        # the CLI may have started, so this is never NOT_LAUNCHED.
+        runner = _runner(_crafted(STARTED + b'N\nS\nX 0\n'))
+        with self.assertRaises(RouteError) as ctx:
+            runner(['/local/claude'], '/local/d6', {}, 10)
+        self.assertEqual(ctx.exception.code, rrp.REMOTE_CONNECTION_LOST)
+        self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_LAUNCHED)
+
+    def test_contradictory_not_spawned_evidence_is_uncertain(self):
+        cases = {
+            'output_after_not_spawned': STARTED + b'N\nO 2\nokX 0\n',
+            'cleanup_unconfirmed_after_not_spawned': STARTED + b'N\nT 0\n',
+            'output_limit_after_not_spawned': STARTED + b'N\nL stdout 1\n',
+            'refusal_after_not_spawned': STARTED + b'N\nR SANDBOX_UNAVAILABLE\n',
+            'repeated_not_spawned': STARTED + b'N\nN\nX 127\n',
+            'boot_frame_after_not_spawned': STARTED + b'N\nB boot-1\nX 127\n',
+            'frames_after_closing_deadline_frame': STARTED + b'N\nT 1\nX 0\n',
+            'cut_after_not_spawned': STARTED + b'N\n',
+            'cut_after_not_spawned_message': STARTED + b'N\nE 4\nfail',
+        }
+        for name, frames in cases.items():
+            with self.subTest(case=name):
+                runner = _runner(_crafted(frames))
+                with self.assertRaises((RouteError, TimeoutError)):
+                    runner(['/local/claude'], '/local/d6', {}, 10)
+                self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_UNCERTAIN)
+
+    def test_contradictory_not_spawned_in_partial_output_is_uncertain(self):
+        def lost(argv, _s, _t):
+            raise subprocess.TimeoutExpired(cmd=list(argv), timeout=1, output=STARTED + b'N\nO 2\nok')
+
+        runner = _runner(lost)
+        with self.assertRaises((RouteError, TimeoutError)):
+            runner(['/local/claude'], '/local/d6', {}, 10)
+        self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_UNCERTAIN)
+
 
 class RunResultLaunchStateTests(_HoldCleanupMixin, unittest.TestCase):
     """Every run_remote_developer result names its launch state."""
@@ -525,6 +597,68 @@ class RunResultLaunchStateTests(_HoldCleanupMixin, unittest.TestCase):
         self.assertEqual(res['code'], rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED)
         self.assertEqual(res['launch_state'], rdr.LAUNCH_STATE_UNCERTAIN)
 
+    def test_contradictory_frames_make_the_run_uncertain(self):
+        host = self._fresh_host('ls-contradictory.example')
+
+        def contradictory(argv, script, _t):
+            if script == rdr._HOST_CANCEL_CLAIM_SCRIPT:
+                return subprocess.CompletedProcess(list(argv), 0, b'{"ok":true,"state":"CANCELLED"}', b'')
+            return subprocess.CompletedProcess(list(argv), 0, STARTED + b'B boot-1\nN\nO 2\nokX 0\n', b'')
+
+        res = self._run(host, contradictory)
+        self.assertFalse(res['ok'])
+        self.assertEqual(res['launch_state'], rdr.LAUNCH_STATE_UNCERTAIN)
+
+    def _fake_runner_build(self, *, cleanup_status):
+        """A stand-in runner that reaches the transport, then names NOT_LAUNCHED."""
+
+        def build(**kwargs):
+            transport = kwargs['transport']
+
+            def runner(argv, _cwd, _env, call_timeout):
+                transport(('ssh',), 'host script', call_timeout)
+                runner.last_launch_state = rrp.LAUNCH_STATE_NOT_LAUNCHED
+                runner.last_cleanup_status = cleanup_status
+                raise RouteError(rrp.REMOTE_CONNECTION_LOST, facts={'result_known': False})
+
+            runner.last_launch_state = rrp.LAUNCH_STATE_NOT_LAUNCHED
+            runner.last_cleanup_status = 'UNKNOWN'
+            return runner
+
+        return build
+
+    def test_not_launched_call_with_unconfirmed_cleanup_is_uncertain(self):
+        host = self._fresh_host('ls-unconfirmed-cleanup.example')
+
+        def claim_cancelled(argv, script, _t):
+            if script == rdr._HOST_CANCEL_CLAIM_SCRIPT:
+                return subprocess.CompletedProcess(list(argv), 0, b'{"ok":true,"state":"CANCELLED"}', b'')
+            return subprocess.CompletedProcess(list(argv), 0, b'', b'')
+
+        with mock.patch.object(rrp, 'build_remote_runner', self._fake_runner_build(cleanup_status='UNKNOWN')):
+            res = self._run(host, claim_cancelled)
+        self.assertEqual(res['code'], rrp.REMOTE_CONNECTION_LOST)
+        self.assertEqual(res['launch_state'], rdr.LAUNCH_STATE_UNCERTAIN)
+
+    def test_launch_record_held_on_host_contradicts_not_launched(self):
+        for name, claim_reply in (
+            ('launch_record', b'{"boot_id":"boot-1","ok":true,"state":"LAUNCHED"}'),
+            ('unreadable_record', b'{"code":"LAUNCH_RECORD_UNREADABLE","ok":false}'),
+        ):
+            with self.subTest(case=name):
+                host = self._fresh_host(f'ls-claim-{name.replace("_", "-")}.example')
+
+                def claim(argv, script, _t, reply=claim_reply):
+                    if script == rdr._HOST_CANCEL_CLAIM_SCRIPT:
+                        return subprocess.CompletedProcess(list(argv), 0, reply, b'')
+                    return subprocess.CompletedProcess(list(argv), 0, b'', b'')
+
+                with mock.patch.object(rrp, 'build_remote_runner',
+                                       self._fake_runner_build(cleanup_status='UNKNOWN')):
+                    res = self._run(host, claim)
+                self.assertEqual(res['code'], rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED)
+                self.assertEqual(res['launch_state'], rdr.LAUNCH_STATE_UNCERTAIN)
+
     def test_run_state_combines_calls(self):
         combine = rdr._combined_launch_state
         launched, not_launched, uncertain = (
@@ -620,7 +754,9 @@ class SandboxCommandTests(unittest.TestCase):
         self.assertEqual(probe['argv'][1:-1], expected + ['--'])
         self.assertIn(probe['argv'][-1], ('/usr/bin/true', '/bin/true'))
         self.assertFalse(probe['watch_exists'])
-        self.assertEqual(run['argv'], [str(self.tool), *expected, '--', cli_real, '-p', '--', 'hello'])
+        self.assertEqual(run['argv'][:len(expected) + 2], [str(self.tool), *expected, '--'])
+        _assert_launch_step(self, run['argv'][len(expected) + 2:], [cli_real, '-p', '--', 'hello'],
+                            config_dir=str(self.config_dir))
         self.assertTrue(run['watch_exists'])
         self.assertEqual(os.path.realpath(json.loads(self.marker.read_text(encoding='utf-8'))['cwd']), run_real)
 
@@ -785,6 +921,78 @@ class SandboxCommandTests(unittest.TestCase):
                 self._assert_refused_before_launch(runner, rrp.REMOTE_SANDBOX_REFUSED)
                 self.assertEqual(_read_log(self.log), [])
 
+    def test_login_home_inside_or_holding_a_system_bind_is_refused(self):
+        # The fixed read-only system binds would expose the login home (and its
+        # SSH material) when the home lies inside one of them, or one of them
+        # lies inside the home; such layouts are refused before any launch.
+        for name, home in (
+            ('home_under_usr', '/usr/home/llmtool-runner'),
+            ('home_under_etc', '/etc/llmtool-runner-home'),
+            ('home_is_a_system_path', '/usr'),
+            ('home_holds_a_system_path', '/run'),
+        ):
+            with self.subTest(case=name):
+                self.log.unlink(missing_ok=True)
+                runner = self._runner(transport=self._home_transport(pw_dir=home))
+                self._assert_refused_before_launch(runner, rrp.REMOTE_SANDBOX_REFUSED)
+                self.assertEqual(_read_log(self.log), [])
+
+    def test_bind_holding_the_resolved_ssh_material_is_refused(self):
+        # ~/.ssh resolves outside the login home; a bind that holds that
+        # target, or lies inside it, is refused just like one inside ~/.ssh.
+        home = self.tmp / 'login-home'
+        home.mkdir()
+        ssh_target = self.tmp / 'private' / 'ssh'
+        ssh_target.mkdir(parents=True)
+        (home / '.ssh').symlink_to(ssh_target)
+        transport = self._home_transport(pw_dir=str(home))
+        self._assert_launches(self._runner(transport=transport))
+        cases = {
+            'config_dir_holds_ssh_target': {'config_dir': str(self.tmp / 'private')},
+            'config_dir_is_ssh_target': {'config_dir': str(ssh_target)},
+            'config_dir_inside_ssh_target': {'config_dir': str(ssh_target / 'cfg')},
+            'cli_inside_ssh_target': {
+                'remote_executable': str(_make_cli(ssh_target / 'bin', 'claude', self.tmp / 'ssh_cli_ran.json')),
+            },
+        }
+        for name, overrides in cases.items():
+            with self.subTest(case=name):
+                self.log.unlink(missing_ok=True)
+                runner = self._runner(transport=transport, **overrides)
+                self._assert_refused_before_launch(runner, rrp.REMOTE_SANDBOX_REFUSED)
+                self.assertEqual(_read_log(self.log), [])
+                self.assertFalse((self.tmp / 'ssh_cli_ran.json').exists())
+
+    def _assert_unavailable_after_launch_step(self, tool):
+        runner = self._runner(sandbox_executable=str(tool))
+        with self.assertRaises(RouteError) as ctx:
+            runner(['/local/claude'], '/local/d6', {}, 20)
+        self.assertEqual(ctx.exception.code, rrp.REMOTE_SANDBOX_UNAVAILABLE)
+        self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_NOT_LAUNCHED)
+        self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
+        self.assertFalse(self.marker.exists())
+        # The launch step was reached and then closed with a confirmed end.
+        self.assertTrue(self.launch_record.exists())
+        terminated = json.loads(Path(str(self.launch_record) + '.terminated').read_text(encoding='utf-8'))
+        self.assertIs(terminated['terminated'], True)
+        calls = _read_log(self.log)
+        self.assertEqual(len(calls), 2)
+        self.assertIn(calls[0]['argv'][-1], _PROBE_COMMANDS)
+        self.assertTrue(calls[1]['watch_exists'])
+
+    def test_sandbox_failing_after_a_passing_probe_is_unavailable(self):
+        failing_dir = self.tmp / 'fails-on-run'
+        failing_dir.mkdir()
+        tool = _make_sandbox_tool(failing_dir, log_path=self.log, watch_path=self.launch_record, fail_run=True)
+        self._assert_unavailable_after_launch_step(tool)
+
+    def test_sandbox_without_ready_report_never_starts_the_cli(self):
+        dropping_dir = self.tmp / 'drops-status'
+        dropping_dir.mkdir()
+        tool = _make_sandbox_tool(dropping_dir, log_path=self.log, watch_path=self.launch_record,
+                                  drop_status_fd=True)
+        self._assert_unavailable_after_launch_step(tool)
+
     def test_login_home_at_filesystem_top_keeps_every_bind_check(self):
         transport = self._home_transport(pw_dir='/')
         self._assert_launches(self._runner(transport=transport))
@@ -863,6 +1071,23 @@ class RunRemoteDeveloperSandboxTests(_HoldCleanupMixin, unittest.TestCase):
         self.assertEqual(list(base.glob('llmtool-run-launch.*')), [])
         self.assertFalse(rdr._host_hold_path(entry['host'].casefold()).exists())
 
+    def test_sandbox_failing_after_probe_ends_run_with_own_code(self):
+        root, d6, base, cli, marker, entry = self._setup('sandbox-fails-on-run.example')
+        log = root / 'sandbox_calls.jsonl'
+        (root / 'failing').mkdir()
+        failing = _make_sandbox_tool(root / 'failing', log_path=log, fail_run=True)
+        seen_codes = []
+        res = self._run(entry, d6, base, cli, failing, seen_codes)
+        self.assertFalse(res['ok'])
+        self.assertEqual(res['code'], rrp.REMOTE_SANDBOX_UNAVAILABLE)
+        self.assertEqual(res['launch_state'], rdr.LAUNCH_STATE_NOT_LAUNCHED)
+        self.assertTrue(res['process_cleanup_confirmed'])
+        self.assertEqual(seen_codes, [rrp.REMOTE_SANDBOX_UNAVAILABLE])
+        self.assertFalse(marker.exists())
+        self.assertEqual(len(_read_log(log)), 2)
+        self.assertEqual(len(list(base.glob('llmtool-run-launch.*.terminated'))), 1)
+        self.assertFalse(rdr._host_hold_path(entry['host'].casefold()).exists())
+
     def test_missing_sandbox_ends_run_with_own_code(self):
         root, d6, base, cli, marker, entry = self._setup('sandbox-missing.example')
         seen_codes = []
@@ -884,7 +1109,8 @@ class RunRemoteDeveloperSandboxTests(_HoldCleanupMixin, unittest.TestCase):
         self.assertTrue(marker.exists())
         run_argv = _read_log(log)[-1]['argv']
         _options, binds, command = _split_sandbox_argv(run_argv)
-        self.assertEqual(command, [os.path.realpath(cli), '-p', 'hi'])
+        _assert_launch_step(self, command, [os.path.realpath(cli), '-p', 'hi'],
+                            config_dir=entry['config_dirs']['acct-alpha'])
         writable = [src for opt, src, _ in binds if opt in ('--bind', '--bind-try')]
         self.assertEqual(len(writable), 2)
         self.assertTrue(writable[0].startswith(os.path.realpath(base) + '/llmtool-run-dir.'))

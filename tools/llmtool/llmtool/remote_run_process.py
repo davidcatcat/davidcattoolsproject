@@ -27,9 +27,10 @@ REMOTE_SANDBOX_REFUSED = 'REMOTE_SANDBOX_REFUSED'
 
 # Launch state of the remote process for one runner call (#3897).
 # LAUNCHED: the host script reported that it started the sandboxed CLI process.
-# NOT_LAUNCHED: no command reached the host, or the host script itself reported
-#   that it stopped before starting the process.
-# UNCERTAIN: anything else; never reported as NOT_LAUNCHED.
+# NOT_LAUNCHED: no command reached the host, or the host script itself gave a
+#   complete, consistent report that it stopped before starting the process.
+# UNCERTAIN: anything else, including contradictory frames; never reported as
+#   NOT_LAUNCHED.
 LAUNCH_STATE_LAUNCHED = 'LAUNCHED'
 LAUNCH_STATE_NOT_LAUNCHED = 'NOT_LAUNCHED'
 LAUNCH_STATE_UNCERTAIN = 'UNCERTAIN'
@@ -73,12 +74,45 @@ SANDBOX_SYSTEM_PATHS = (
 )
 SANDBOX_PROBE_COMMANDS = ('/usr/bin/true', '/bin/true')
 SANDBOX_PROBE_LIMIT = 10.0
+# The sandboxed command starts with this launch step: a system Python inside
+# the sandbox that writes one ready byte to the status pipe and then replaces
+# itself with the CLI, with exactly the given arguments and environment. The
+# ready byte proves that the sandbox tool finished its setup; without it the
+# run ends as unavailable and the CLI never starts.
+SANDBOX_LAUNCH_INTERPRETERS = ('/usr/bin/python3', '/bin/python3')
+SANDBOX_LAUNCH_STEP = (
+    "import json, os, sys\n"
+    "fd = int(sys.argv[1])\n"
+    "env = json.loads(sys.argv[2])\n"
+    "argv = sys.argv[3:]\n"
+    "os.write(fd, b'R')\n"
+    "os.set_inheritable(fd, False)\n"
+    "try:\n"
+    "    os.execve(argv[0], argv, env)\n"
+    "except OSError:\n"
+    "    try:\n"
+    "        os.write(fd, b'E')\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "os._exit(127)\n"
+)
 
 
 def _within(path, top):
     if top == '/':
         return True
     return path == top or path.startswith(top + '/')
+
+
+def _launch_interpreter():
+    for candidate in SANDBOX_LAUNCH_INTERPRETERS:
+        try:
+            info = os.stat(candidate)
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
 def _login_home():
@@ -123,12 +157,37 @@ def _sandbox_plan(remote_dir, config_dir, executable):
     if not stat.S_ISREG(cli_info.st_mode):
         return None
     ssh_dir = os.path.realpath(os.path.join(home, '.ssh'))
+
+    def _exposes_protected(path):
+        # A bind source must not be the filesystem top, must not hold the
+        # whole login home, and must neither lie inside nor hold the
+        # (resolved) SSH material.
+        return (
+            path == '/' or
+            _within(home, path) or
+            _within(path, ssh_dir) or
+            _within(ssh_dir, path)
+        )
+
     writable = [run_real] + ([cfg_real] if cfg_real is not None else [])
     for path in writable + [cli_real]:
-        if path == '/' or _within(home, path) or _within(path, ssh_dir):
+        if _exposes_protected(path):
             return None
+    # The fixed read-only system binds are checked by what they really
+    # expose: a login home inside one of them (or one of them inside the
+    # login home) would make that part of the home visible.
+    system_paths = []
+    for system_path in SANDBOX_SYSTEM_PATHS:
+        system_real = os.path.realpath(system_path)
+        if _exposes_protected(system_real) or _exposes_protected(system_path):
+            return None
+        if home != '/' and (_within(system_real, home) or _within(system_path, home)):
+            return None
+        system_paths.append(system_path)
+        if system_real != system_path:
+            system_paths.append(system_real)
     for path in writable:
-        for system_path in SANDBOX_SYSTEM_PATHS:
+        for system_path in system_paths:
             if _within(path, system_path) or _within(system_path, path):
                 return None
         if _within(cli_real, path):
@@ -169,6 +228,48 @@ def _sandbox_probe(sandbox_executable, sandbox_args, env, remaining):
     except (OSError, subprocess.SubprocessError):
         return False
     return completed.returncode == 0
+
+
+def _await_sandbox_ready(proc, status_r, deadline):
+    # 'ready': the launch step inside the finished sandbox wrote its byte.
+    # 'failed': the status pipe closed, gave another byte, or the sandbox
+    #   tool ended without the byte: the sandbox setup did not complete.
+    # 'deadline': the run deadline passed first.
+    exited = False
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return 'deadline'
+        try:
+            readable, _w, _x = select.select([status_r], [], [], 0 if exited else min(remaining, 0.05))
+        except (OSError, ValueError):
+            return 'failed'
+        if readable:
+            try:
+                data = os.read(status_r, 1)
+            except OSError:
+                return 'failed'
+            return 'ready' if data == b'R' else 'failed'
+        if exited:
+            return 'failed'
+        if proc.poll() is not None:
+            exited = True
+
+
+def _status_reports_ready(status_r):
+    # After the tree is cleaned up: did a ready byte arrive late?
+    while True:
+        try:
+            readable, _w, _x = select.select([status_r], [], [], 0)
+            if not readable:
+                return False
+            data = os.read(status_r, 64)
+        except (OSError, ValueError):
+            return False
+        if not data:
+            return False
+        if b'R' in data:
+            return True
 
 
 def _write_frame(data):
@@ -504,6 +605,10 @@ def _main():
     if not _sandbox_tool_present(sandbox_executable):
         _write_frame(b'R SANDBOX_UNAVAILABLE\n')
         return 0
+    launch_interpreter = _launch_interpreter()
+    if launch_interpreter is None:
+        _write_frame(b'R SANDBOX_UNAVAILABLE\n')
+        return 0
     plan = _sandbox_plan(remote_dir, config_dir, executable)
     if plan is None:
         _write_frame(b'R SANDBOX_REFUSED\n')
@@ -531,8 +636,20 @@ def _main():
             return 0
 
     try:
+        status_r, status_w = os.pipe()
+    except OSError:
+        _write_terminated_record(launch_record_path, boot_id)
+        _write_frame(b'R SANDBOX_UNAVAILABLE\n')
+        return 0
+    command = [
+        sandbox_executable, *sandbox_args, '--',
+        launch_interpreter, '-I', '-S', '-c', SANDBOX_LAUNCH_STEP,
+        str(status_w), json.dumps(host_env, separators=(',', ':'), sort_keys=True),
+        cli_real, *args,
+    ]
+    try:
         proc = subprocess.Popen(
-            [sandbox_executable, *sandbox_args, '--', cli_real, *args],
+            command,
             cwd=remote_dir,
             env=host_env,
             stdin=subprocess.DEVNULL,
@@ -540,15 +657,52 @@ def _main():
             stderr=subprocess.PIPE,
             shell=False,
             close_fds=True,
+            pass_fds=(status_w,),
             start_new_session=True,
         )
     except OSError as exc:
+        os.close(status_r)
+        os.close(status_w)
         _write_terminated_record(launch_record_path, boot_id)
         msg = f'{type(exc).__name__}: {exc}\n'.encode('utf-8', 'replace')[:max_stderr]
         _write_frame(b'N\n')
         _write_frame(f'E {len(msg)}\n'.encode('ascii') + msg)
         _write_frame(b'X 127\n')
         return 0
+    os.close(status_w)
+
+    # The CLI starts only after the sandbox setup finished: a sandbox tool
+    # that fails in this run (even after a passing probe) never yields a
+    # normal process exit; it ends the run as unavailable.
+    try:
+        readiness = _await_sandbox_ready(proc, status_r, deadline)
+    except BaseException:
+        _kill_process_tree(proc, timeout)
+        os.close(status_r)
+        proc.stdout.close()
+        proc.stderr.close()
+        raise
+    if readiness != 'ready':
+        cleaned = _kill_process_tree(proc, timeout)
+        late_ready = _status_reports_ready(status_r)
+        os.close(status_r)
+        proc.stdout.close()
+        proc.stderr.close()
+        if not cleaned:
+            return 1
+        _write_terminated_record(launch_record_path, boot_id)
+        if late_ready:
+            _write_frame(b'S\n')
+            if readiness == 'deadline':
+                _write_frame(b'T 1\n')
+                return 0
+            return 1
+        if readiness == 'deadline':
+            _write_frame(b'N\nT 1\n')
+            return 0
+        _write_frame(b'R SANDBOX_UNAVAILABLE\n')
+        return 0
+    os.close(status_r)
 
     try:
         _write_frame(b'S\n')
@@ -754,21 +908,29 @@ _HOST_REFUSAL_CODES = {
 
 
 def _new_launch_progress() -> dict[str, bool]:
-    return {'spawned': False, 'not_spawned': False}
+    return {'spawned': False, 'not_spawned': False, 'contradicted': False}
 
 
 def _launch_state_from_progress(progress: Mapping[str, bool]) -> str:
     """Name the launch state that the parsed host frames prove.
 
-    Only the host script's own spawn frame proves a launch, and only its own
-    pre-spawn frames (``N`` or an ``R`` refusal) prove that nothing was started.
-    Anything else, including a stream cut before either frame, is uncertain.
+    Only the host script's own spawn frame proves a launch. Only a consistent
+    pre-spawn report proves that nothing was started: an ``R`` refusal as the
+    first launch frame, or ``N`` followed by nothing but its stderr message and
+    its own closing ``X`` or ``T 1`` frame. Anything else, including a stream
+    cut after ``N`` and any contradictory frames, is uncertain.
     """
     if progress.get('spawned') is True:
         return LAUNCH_STATE_LAUNCHED
+    if progress.get('contradicted') is True:
+        return LAUNCH_STATE_UNCERTAIN
     if progress.get('not_spawned') is True:
         return LAUNCH_STATE_NOT_LAUNCHED
     return LAUNCH_STATE_UNCERTAIN
+
+
+def _frame_allowed_after_not_spawned(header: bytes) -> bool:
+    return header.startswith(b'E ') or header.startswith(b'X ') or header in (b'T', b'T 1')
 
 
 def _parse_framed_output(
@@ -786,7 +948,13 @@ def _parse_framed_output(
     total_len = len(raw)
     out_buf = bytearray()
     err_buf = bytearray()
-    seen = _new_launch_progress()
+    seen = {'spawned': False, 'not_spawned': False}
+    if progress is None:
+        progress = _new_launch_progress()
+
+    def _contradiction() -> RouteError:
+        progress['contradicted'] = True
+        return RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
 
     while pos < total_len:
         nl = raw.find(b'\n', pos)
@@ -795,22 +963,35 @@ def _parse_framed_output(
         header = raw[pos:nl]
         pos = nl + 1
 
-        if header in (b'S', b'N'):
-            if seen['spawned'] or seen['not_spawned']:
-                raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
-            key = 'spawned' if header == b'S' else 'not_spawned'
-            seen[key] = True
-            if progress is not None:
-                progress[key] = True
+        if header == b'S':
+            # A spawn frame always counts, even when it contradicts an
+            # earlier frame: the CLI may have started.
+            contradicted = seen['spawned'] or seen['not_spawned']
+            seen['spawned'] = True
+            progress['spawned'] = True
+            if contradicted:
+                raise _contradiction()
+            continue
+        if seen['not_spawned'] and not _frame_allowed_after_not_spawned(header):
+            # After the host said it started nothing, only its stderr message
+            # and its closing frame may follow; anything else contradicts it.
+            raise _contradiction()
+        if header == b'N':
+            if seen['spawned']:
+                raise _contradiction()
+            seen['not_spawned'] = True
             continue
         if header in _HOST_REFUSAL_CODES:
             if seen['spawned']:
-                raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
-            if progress is not None:
-                progress['not_spawned'] = True
+                raise _contradiction()
+            progress['not_spawned'] = True
             raise _RemoteHostRefusal(_HOST_REFUSAL_CODES[header])
 
         if header in (b'T', b'T 1'):
+            if seen['not_spawned']:
+                if pos != total_len:
+                    raise _contradiction()
+                progress['not_spawned'] = True
             raise _RemoteTimeout(True)
         if header == b'T 0':
             raise _RemoteTimeout(False)
@@ -825,6 +1006,8 @@ def _parse_framed_output(
                 exit_code = int(header[2:].decode('ascii'))
             except (UnicodeError, ValueError):
                 raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False}) from None
+            if seen['not_spawned']:
+                progress['not_spawned'] = True
             return exit_code, bytes(out_buf), bytes(err_buf)
 
         if header.startswith(b'B '):
@@ -884,7 +1067,10 @@ def build_remote_runner(
     sandbox named by ``sandbox_executable`` (default ``SANDBOX_EXECUTABLE``).
     A missing or failing sandbox ends the call with
     ``REMOTE_SANDBOX_UNAVAILABLE``; an unsafe bind plan ends it with
-    ``REMOTE_SANDBOX_REFUSED``. Both happen before the CLI starts. There is no
+    ``REMOTE_SANDBOX_REFUSED``. Both happen before the CLI starts: the CLI is
+    started only by a launch step inside the sandbox that first reports, over
+    a status pipe, that the sandbox setup finished. A sandbox that fails in
+    the real run (even after a passing probe) ends as unavailable. There is no
     unconfined fallback. After each call ``runner.last_launch_state`` names
     the launch state.
     """
