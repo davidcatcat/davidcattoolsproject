@@ -72,7 +72,8 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
     RECEIPT_INCONSISTENT, each without the receipt. The fetched ref is the
     SHA; nothing pushes, resets or updates a ref, and no CI job runs. The
     result goes to the incident (``append_remote_test``), never to a Task.
-    #3920: the host is chosen as for a Task and every later reply names it.
+    #3920: the host is chosen as for a Task and every later reply names it,
+    as do the stored entry and its receipt (for every host, ec2-1 included).
     """
     from . import main_incident_store as incident_store
     if type(incident_id) is not str or not incident_store.INCIDENT_ID.fullmatch(incident_id):
@@ -111,10 +112,12 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
     command_digest = _command_digest(argv)
 
     def finish(result, code, receipt=None):
-        entry = {'sha': sha, 'modules': list(selected), 'result': result, 'code': code,
-                 'receipt': receipt, 'where': incident_store.REMOTE_TEST_WHERE,
-                 'recorded_at': incident_store.utc_stamp(now)}
-        return _record_incident_result(incident_store, incident_id, entry, root)
+        # #3920: the stored entry names the host that ran it, for every host.
+        record_entry = {'sha': sha, 'modules': list(selected), 'result': result, 'code': code,
+                        'receipt': receipt, 'where': incident_store.REMOTE_TEST_WHERE,
+                        'recorded_at': incident_store.utc_stamp(now),
+                        incident_store.REMOTE_TEST_HOST: name}
+        return _record_incident_result(incident_store, incident_id, record_entry, root)
 
     def session(send):
         try:
@@ -136,6 +139,7 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
         if screened is None:
             return finish('UNKNOWN', INCIDENT_RECEIPT_SENSITIVE)
         receipt = dict(screened, incident_id=incident_id, command_digest=command_digest)
+        receipt[incident_store.REMOTE_TEST_HOST] = name  # #3920, bound before the digest
         if not incident_store.receipt_consistent(receipt):
             return finish('UNKNOWN', INCIDENT_RECEIPT_INCONSISTENT)
         receipt['receipt_digest'] = incident_store.remote_test_digest(receipt)

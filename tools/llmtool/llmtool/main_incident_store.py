@@ -36,6 +36,13 @@ INCIDENT_RECEIPT_INCONSISTENT before anything is written, and such a receipt
 on disk makes the record INCIDENT_RECORD_INVALID even when its receipt and
 record digests were recomputed.
 
+#3920 adds the optional ``host`` field, the numbered name (ec2-1, ec2-2, ...)
+of the EC2 host that ran the test, on an entry and on its receipt. A new
+entry names its host for every host; an entry and its receipt name the same
+host, or (stored before #3920) neither names one, and such an older entry
+reads as ec2-1's (``remote_test_host``). An invalid name, or a receipt host
+that differs from its entry's, makes the record INCIDENT_RECORD_INVALID.
+
 Every doubt fails closed with a typed code in ``error.incident_code``; error
 messages carry only the code and, when it is a safe identifier, the incident ID.
 """
@@ -129,6 +136,11 @@ REMOTE_RECEIPT_FIELDS = frozenset((
     'failures', 'log_bytes', 'log_sha256', 'remote_log_path',
     'incident_id', 'command_digest', 'receipt_digest'))
 REMOTE_RECEIPT_OPTIONAL = frozenset(('failure_excerpt',))
+# #3920: the numbered name (ec2-1, ec2-2, ...) of the EC2 host that ran the
+# test, bound on the entry and on its receipt when recorded. Entries and
+# receipts stored before #3920 have no host; they were run by ec2-1.
+REMOTE_TEST_HOST = 'host'
+FIRST_REMOTE_HOST = 'ec2-1'
 # A recorded final line is a unittest summary line or the remote NO_FINAL
 # marker; remote_test replaces any other line with FINAL_REDACTED.
 _SUMMARY_COUNT = (r'(?:failures|errors|skipped|expected failures|unexpected successes)'
@@ -397,9 +409,50 @@ def _remote_modules(value, failing):
 
 
 def receipt_fields_allowed(receipt):
-    """True when ``receipt`` is a dict with exactly the allowlisted receipt fields."""
-    return type(receipt) is dict and set(receipt) in (
-        REMOTE_RECEIPT_FIELDS, REMOTE_RECEIPT_FIELDS | REMOTE_RECEIPT_OPTIONAL)
+    """True when ``receipt`` is a dict with exactly the allowlisted receipt fields.
+
+    #3920: the bound ``host`` field is allowed too; its value is checked
+    against the entry (``_receipt_host_ok``).
+    """
+    if type(receipt) is not dict:
+        return False
+    fields = set(receipt)
+    fields.discard(REMOTE_TEST_HOST)
+    return fields in (REMOTE_RECEIPT_FIELDS, REMOTE_RECEIPT_FIELDS | REMOTE_RECEIPT_OPTIONAL)
+
+
+def _valid_host(value):
+    return task_store._valid_remote_test_host(value)
+
+
+def _entry_fields_ok(item):
+    """The entry has exactly its fields, optionally plus a valid host name."""
+    if type(item) is not dict:
+        return False
+    fields = set(item)
+    if REMOTE_TEST_HOST in fields:
+        if not _valid_host(item[REMOTE_TEST_HOST]):
+            return False
+        fields.discard(REMOTE_TEST_HOST)
+    return fields == REMOTE_TEST_FIELDS
+
+
+def _receipt_host_ok(receipt, item):
+    """#3920: a receipt names the same host as its entry, or neither names one."""
+    if REMOTE_TEST_HOST not in receipt:
+        return REMOTE_TEST_HOST not in item
+    return (_valid_host(receipt[REMOTE_TEST_HOST]) and
+            item.get(REMOTE_TEST_HOST) == receipt[REMOTE_TEST_HOST])
+
+
+def remote_test_host(entry):
+    """The host name an entry records; an entry stored before #3920 is ec2-1's."""
+    if type(entry) is not dict:
+        return None
+    if REMOTE_TEST_HOST not in entry:
+        return FIRST_REMOTE_HOST
+    host = entry[REMOTE_TEST_HOST]
+    return host if _valid_host(host) else None
 
 
 def _sha256(value):
@@ -523,13 +576,14 @@ def _well_formed_receipt(receipt, item, incident):
             receipt['source_sha'] == item['sha'] and
             receipt['modules'] == item['modules'] and
             receipt['incident_id'] == incident and
+            _receipt_host_ok(receipt, item) and
             _valid_receipt_shape(receipt, item) and
             _screened_output(receipt))
 
 
 def _receipt_entry_typed(entry):
     """The entry fields a receipt is checked against have their basic types."""
-    return (type(entry) is dict and set(entry) == REMOTE_TEST_FIELDS and
+    return (_entry_fields_ok(entry) and
             type(entry['result']) is str and entry['result'] in REMOTE_RECEIPT_RESULTS and
             type(entry['modules']) is list and
             all(type(name) is str for name in entry['modules']))
@@ -547,7 +601,7 @@ def _valid_receipt(receipt, item, incident):
 
 def _valid_remote_test(item, incident, shas, failing):
     """One remote-test entry, bound to the SHAs and failing modules of its record."""
-    if (type(item) is not dict or set(item) != REMOTE_TEST_FIELDS or
+    if (not _entry_fields_ok(item) or
             not _sha40(item['sha']) or item['sha'] not in shas or
             not _remote_modules(item['modules'], failing) or
             item['where'] != REMOTE_TEST_WHERE or

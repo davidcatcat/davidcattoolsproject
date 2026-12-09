@@ -157,15 +157,47 @@ class IncidentRemoteTestTests(unittest.TestCase):
         stored = self.stored()
         self.assertEqual(result['record_sha256'], stored['record_sha256'])
         [entry] = stored[incident_store.REMOTE_TESTS]
-        self.assertEqual(entry, {key: result[key] for key in incident_store.REMOTE_TEST_FIELDS})
+        # #3920: the entry and its receipt name the host (the single-host config is ec2-1).
+        self.assertEqual(entry, {key: result[key] for key in
+                                 incident_store.REMOTE_TEST_FIELDS | {'host'}})
+        self.assertEqual(entry['host'], 'ec2-1')
         self.assertEqual(entry['recorded_at'], incident_store.utc_stamp(NOW))
         receipt = entry['receipt']
+        self.assertEqual(receipt['host'], 'ec2-1')
         self.assertEqual(receipt['incident_id'], self.incident)
         self.assertEqual(receipt['command_digest'], remote_test._command_digest(argv))
         self.assertEqual(receipt['receipt_digest'], incident_store.remote_test_digest(receipt))
         for key in ('observations', 'confirmations', 'outcome_events', 'last_good_head',
                     'outcome', 'pm_session_id'):
             self.assertEqual(stored[key], self.record[key])
+
+    def test_second_host_result_is_stored_with_its_host(self):
+        # #3920 PM_SPEC_CORRECTION 5: a run on ec2-2 is stored, in the real
+        # incident store, with the host on its entry and its receipt.
+        first = {'name': 'ec2-1', 'host': 'ec2.example.org', 'user': 'runner',
+                 'repo_path': '/home/runner/project', 'python': '/usr/bin/python3'}
+        second = dict(first, name='ec2-2', host='second-ec2', connect_timeout=45,
+                      server_alive_interval=30, server_alive_count_max=6)
+        self.config.write_text(json.dumps({'hosts': [first, second], 'default': 'ec2-1'}))
+        # The ec2-2 waiting line lives under a temporary state directory.
+        state = patch.dict('os.environ', {'XDG_STATE_HOME': str(self.config.parent / 'line')})
+        state.start()
+        self.addCleanup(state.stop)
+        # The second host's argv has more options, so the receipt is given.
+        for transport, result_name in ((self.transport(self.receipt()), 'PASS'),
+                                       (self.transport(error=OSError('down')), 'UNAVAILABLE')):
+            with self.subTest(result=result_name):
+                result = remote_test.run_incident_remote_test(
+                    self.incident, sha=HEAD, modules=('test_alpha',), root=self.root,
+                    config_path=self.config, transport=transport, now=NOW, host='ec2-2')
+                self.assertEqual((result['result'], result['host']), (result_name, 'ec2-2'))
+                self.assertTrue(result['persisted'])
+                entry = self.stored()[incident_store.REMOTE_TESTS][-1]
+                self.assertEqual(entry['host'], 'ec2-2')
+                if entry['receipt'] is not None:
+                    self.assertEqual(entry['receipt']['host'], 'ec2-2')
+        self.assertTrue(all(argv[5] == '-o' and argv[6] == 'ServerAliveInterval=30'
+                            for argv, _, _ in self.calls))
 
     def test_failing_last_good_and_range_shas_are_admitted(self):
         for sha in (GOOD, MID, HEAD):
@@ -549,6 +581,79 @@ class IncidentStoreRemoteTestTests(unittest.TestCase):
         self.append(self.entry())
         saved = self.append(self.receipt_entry())
         self.assertEqual(len(saved[incident_store.REMOTE_TESTS]), 2)
+
+    # #3920: the host that ran the test ------------------------------------
+
+    def hosted_entry(self, host='ec2-2', receipt_host='ec2-2', **receipt_changes):
+        """A receipt entry whose entry and receipt name the given hosts."""
+        if receipt_host is not None:
+            receipt_changes['host'] = receipt_host
+        entry = self.receipt_entry(**receipt_changes)
+        if host is not None:
+            entry['host'] = host
+        return entry
+
+    def test_entries_naming_their_host_append_and_read(self):
+        self.append(self.entry(host='ec2-1'))
+        self.append(self.entry(host='ec2-2'))
+        self.append(self.hosted_entry('ec2-1', 'ec2-1'))
+        saved = self.append(self.hosted_entry())
+        entries = saved[incident_store.REMOTE_TESTS]
+        self.assertEqual([entry['host'] for entry in entries],
+                         ['ec2-1', 'ec2-2', 'ec2-1', 'ec2-2'])
+        self.assertEqual(entries[-1]['receipt']['host'], 'ec2-2')
+        self.assertEqual(incident_store.get(self.incident, self.root), saved)
+        self.assertEqual([incident_store.remote_test_host(entry) for entry in entries],
+                         ['ec2-1', 'ec2-2', 'ec2-1', 'ec2-2'])
+
+    def test_older_entries_without_a_host_still_read_as_ec2_1(self):
+        self.append(self.entry())
+        saved = self.append(self.receipt_entry())
+        older = saved[incident_store.REMOTE_TESTS]
+        self.assertTrue(all('host' not in entry for entry in older))
+        self.assertNotIn('host', older[1]['receipt'])
+        self.assertEqual(incident_store.get(self.incident, self.root), saved)
+        self.assertEqual([incident_store.remote_test_host(entry) for entry in older],
+                         ['ec2-1', 'ec2-1'])
+        # A newer entry naming its host appends after them.
+        self.append(self.hosted_entry())
+
+    def test_invalid_or_mismatched_host_is_refused(self):
+        cases = {
+            'entry host not a name': self.entry(host='second-ec2'),
+            'entry host upper case': self.entry(host='EC2-2'),
+            'entry host zero': self.entry(host='ec2-0'),
+            'entry host not text': self.entry(host=2),
+            'entry host empty': self.entry(host=''),
+            'receipt host differs': self.hosted_entry('ec2-1', 'ec2-2'),
+            'receipt host without entry host': self.hosted_entry(None, 'ec2-2'),
+            'entry host without receipt host': self.hosted_entry('ec2-2', None),
+            'receipt host not a name': self.hosted_entry('ec2-2', 'second-ec2'),
+        }
+        for name, entry in cases.items():
+            with self.subTest(name):
+                self.assert_invalid(entry)
+        for value in ({'host': 'second-ec2'}, {'host': None}, None, ['ec2-1']):
+            with self.subTest(read=value):
+                self.assertIsNone(incident_store.remote_test_host(value))
+
+    def test_host_rewritten_on_disk_fails_read(self):
+        self.append(self.hosted_entry())
+        for change in (
+                lambda data: data[incident_store.REMOTE_TESTS][0].update(host='ec2-1'),
+                lambda data: data[incident_store.REMOTE_TESTS][0]['receipt'].update(
+                    host='ec2-1')):
+            with self.subTest():
+                self.reseal_on_disk(change)
+                with self.assertRaises(LLMToolError) as caught:
+                    incident_store.get(self.incident, self.root)
+                self.assertEqual(caught.exception.incident_code,
+                                 incident_store.INCIDENT_RECORD_INVALID)
+                # Restore both to ec2-2 so the next case starts from a valid record.
+                self.reseal_on_disk(lambda data: (
+                    data[incident_store.REMOTE_TESTS][0].update(host='ec2-2'),
+                    data[incident_store.REMOTE_TESTS][0]['receipt'].update(host='ec2-2')))
+                incident_store.get(self.incident, self.root)
 
     def test_entries_not_bound_to_the_incident_are_refused(self):
         cases = {

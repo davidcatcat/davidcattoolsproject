@@ -641,7 +641,9 @@ class IncidentHostTests(HostCase):
                          ('UNAVAILABLE', 'SSH_UNAVAILABLE', 'ec2-1'))
         [(argv, _, _)] = transport.sent
         self.assertEqual(argv[:6], PRE_3920_ARGV[:6])
-        self.assertEqual(set(appended[0]), incident_store.REMOTE_TEST_FIELDS)
+        # PM_SPEC_CORRECTION 5: the stored entry names the host for ec2-1 too.
+        self.assertEqual(set(appended[0]), incident_store.REMOTE_TEST_FIELDS | {'host'})
+        self.assertEqual(appended[0]['host'], 'ec2-1')
         self.assertNotIn('line_dir', calls[0])
 
     def test_multi_host_incident_run_names_the_host(self):
@@ -652,10 +654,15 @@ class IncidentHostTests(HostCase):
         self.assertEqual((result['result'], result['host']), ('PASS', 'ec2-2'))
         [(argv, _, _)] = transport.sent
         self.assertEqual(argv[:10], SECOND_ARGV[:10])
-        # The incident store keeps its fixed entry and receipt fields.
+        # PM_SPEC_CORRECTION 5: the stored entry and its receipt name the host;
+        # every other entry and receipt field is unchanged.
         [entry] = appended
-        self.assertEqual(set(entry), incident_store.REMOTE_TEST_FIELDS)
+        self.assertEqual(set(entry), incident_store.REMOTE_TEST_FIELDS | {'host'})
+        self.assertEqual((entry['host'], entry['receipt']['host']), ('ec2-2', 'ec2-2'))
+        self.assertEqual(set(entry['receipt']) - {'host'}, incident_store.REMOTE_RECEIPT_FIELDS)
         self.assertTrue(incident_store.receipt_fields_allowed(entry['receipt']))
+        self.assertEqual(entry['receipt']['receipt_digest'],
+                         incident_store.remote_test_digest(entry['receipt']))
         self.assertEqual(entry['receipt']['command_digest'], remote_test._command_digest(argv))
         self.assertEqual(calls[0]['line_dir'], ec2_test_line.default_line_dir() + '-ec2-2')
 
