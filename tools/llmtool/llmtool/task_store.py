@@ -451,12 +451,75 @@ _REMOTE_TEST_RECEIPT_BASE_SHAPES = (
     _REMOTE_TEST_RECEIPT_FIELDS, _REMOTE_TEST_RECEIPT_FIELDS_WITH_EXCERPT,
     _REMOTE_TEST_RECEIPT_FIELDS_WITH_ACTIONS,
     _REMOTE_TEST_RECEIPT_FIELDS_WITH_EXCERPT_AND_ACTIONS)
+# #3920: an EC2 receipt recorded since #3920 names its host and carries the
+# local (this machine's clock) stamp it was recorded at, always together.
+# Hosted receipts (``actions``) never carry them; older receipts stay valid.
+_REMOTE_TEST_HOST_FIELDS = frozenset(('host', 'recorded_at'))
+REMOTE_TEST_HOST_NAME = re.compile(r'ec2-[1-9][0-9]{0,2}\Z')
+_REMOTE_TEST_RECORDED_AT = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z\Z')
+_REMOTE_TEST_RECEIPT_BASE_SHAPES += (
+    _REMOTE_TEST_RECEIPT_FIELDS | _REMOTE_TEST_HOST_FIELDS,
+    _REMOTE_TEST_RECEIPT_FIELDS_WITH_EXCERPT | _REMOTE_TEST_HOST_FIELDS)
 # #2119 design section 3: each shape may also carry the optional per-module
 # evidence. A receipt without it is checked exactly as before.
 _REMOTE_TEST_RECEIPT_SHAPES = (
     *_REMOTE_TEST_RECEIPT_BASE_SHAPES,
     *(shape | frozenset(('module_results',))
       for shape in _REMOTE_TEST_RECEIPT_BASE_SHAPES))
+
+
+_REMOTE_TEST_ATTEMPT_RESULTS = frozenset(('TIMEOUT', 'UNAVAILABLE', 'UNKNOWN'))
+
+
+def _remote_test_local_stamp(value):
+    if type(value) is not str or _REMOTE_TEST_RECORDED_AT.fullmatch(value) is None:
+        return None
+    try:
+        return datetime.fromisoformat(value[:-1] + '+00:00')
+    except ValueError:
+        return None
+
+
+def later_remote_test_host_outcome(record, receipt, *, executor_task, sha):
+    """#3920: the newest exact-head EC2 host outcome not proven older than ``receipt``.
+
+    Receipts and outcomes are separate lists, so their order is known only
+    from locally recorded stamps: a host receipt's ``recorded_at`` and an
+    outcome's ``at``, both from this machine's clock when the attempt was
+    recorded, never the EC2 host's clock. An outcome counts only when it names
+    its host (every EC2 attempt since #3920 does) and is a TIMEOUT, UNAVAILABLE
+    or UNKNOWN result for the same executor and SHA. It is returned unless the
+    receipt was recorded strictly after it: a missing, malformed or equal stamp
+    cannot establish the order and returns the outcome (fail closed). An
+    outcome without a host name predates every host receipt, so a receipt and
+    outcome pair from before #3920 keeps its original handling. Outcomes are
+    appended in order, so the first older one ends the search.
+    """
+    outcomes = record.get('remote_test_outcomes') if type(record) is dict else None
+    if type(outcomes) is not list or type(receipt) is not dict:
+        return None
+    recorded = _remote_test_local_stamp(receipt.get('recorded_at'))
+    for outcome in reversed(outcomes):
+        host = outcome.get('host') if type(outcome) is dict else None
+        if (type(host) is not str or REMOTE_TEST_HOST_NAME.fullmatch(host) is None or
+                outcome.get('executor_task') != executor_task or outcome.get('sha') != sha or
+                outcome.get('result') not in _REMOTE_TEST_ATTEMPT_RESULTS):
+            continue
+        at = _remote_test_local_stamp(outcome.get('at'))
+        if recorded is not None and at is not None and recorded > at:
+            return None
+        return outcome
+    return None
+
+
+def _valid_remote_test_host_fields(receipt):
+    """#3920: a receipt's optional host name and local stamp are well formed."""
+    if 'host' not in receipt:
+        return 'recorded_at' not in receipt
+    return (type(receipt['host']) is str and
+            REMOTE_TEST_HOST_NAME.fullmatch(receipt['host']) is not None and
+            type(receipt.get('recorded_at')) is str and
+            _REMOTE_TEST_RECORDED_AT.fullmatch(receipt['recorded_at']) is not None)
 _REMOTE_TEST_MODULE_RESULT_FIELDS = frozenset(('module', 'ran', 'skipped', 'final'))
 _REMOTE_TEST_FAILURE_EXCERPT_LIMIT = 4096
 _REMOTE_TEST_FAILURE_EXCERPT_LINES = 40
@@ -525,6 +588,16 @@ def _valid_remote_test_actions(value):
 MAX_REMOTE_TEST_OUTCOMES = 32
 _REMOTE_TEST_OUTCOME_FIELDS = frozenset((
     'result', 'code', 'executor_task', 'sha', 'modules', 'at'))
+# #3920: an EC2 attempt outcome since #3920 also names its host.
+_REMOTE_TEST_OUTCOME_SHAPES = (_REMOTE_TEST_OUTCOME_FIELDS,
+                               _REMOTE_TEST_OUTCOME_FIELDS | frozenset(('host',)))
+
+
+def _valid_remote_test_outcome_shape(outcome):
+    return (type(outcome) is dict and set(outcome) in _REMOTE_TEST_OUTCOME_SHAPES and
+            ('host' not in outcome or
+             (type(outcome['host']) is str and
+              REMOTE_TEST_HOST_NAME.fullmatch(outcome['host']) is not None)))
 MAX_REMOTE_TEST_DISPATCHES = 32
 _REMOTE_TEST_DISPATCH_FIELDS = frozenset((
     'nonce', 'sha', 'executor_task', 'modules', 'dispatched_at', 'run_id', 'state'))
@@ -1723,6 +1796,7 @@ def _validate_remote_test_receipts(record):
     earlier_sessions = _verified_earlier_pm_sessions(record)
     for receipt in receipts:
         if (type(receipt) is not dict or set(receipt) not in _REMOTE_TEST_RECEIPT_SHAPES or
+                not _valid_remote_test_host_fields(receipt) or
                 ('module_results' in receipt and
                  not _valid_remote_test_module_results(receipt['module_results'])) or
                 ('actions' in receipt and
@@ -1802,7 +1876,7 @@ def _validate_remote_test_outcomes(record):
     if type(outcomes) is not list or len(outcomes) > MAX_REMOTE_TEST_OUTCOMES:
         _fail('REMOTE_TEST_OUTCOME_INVALID')
     for outcome in outcomes:
-        if (type(outcome) is not dict or set(outcome) != _REMOTE_TEST_OUTCOME_FIELDS or
+        if (not _valid_remote_test_outcome_shape(outcome) or
                 outcome.get('result') not in ('ADMISSION_DENIED', 'TIMEOUT', 'UNAVAILABLE', 'UNKNOWN') or
                 type(outcome.get('code')) is not str or
                 re.fullmatch(r'[A-Z][A-Z0-9_]{0,63}', outcome['code']) is None or
@@ -6206,6 +6280,7 @@ class TaskStore:
     def append_remote_test_receipt(self, task_id, receipt):
         """Append one validated remote test receipt idempotently to its Task."""
         if (type(receipt) is not dict or set(receipt) not in _REMOTE_TEST_RECEIPT_SHAPES or
+                not _valid_remote_test_host_fields(receipt) or
                 ('module_results' in receipt and
                  not _valid_remote_test_module_results(receipt['module_results']))):
             _fail('REMOTE_TEST_RECEIPT_INVALID')
@@ -6269,7 +6344,7 @@ class TaskStore:
 
     def append_remote_test_outcome(self, task_id, outcome):
         """Persist one bounded no-receipt result; exact replays are idempotent."""
-        if type(outcome) is not dict or set(outcome) != _REMOTE_TEST_OUTCOME_FIELDS:
+        if not _valid_remote_test_outcome_shape(outcome):
             _fail('REMOTE_TEST_OUTCOME_INVALID')
         for _ in range(5):
             current = self.get(task_id)

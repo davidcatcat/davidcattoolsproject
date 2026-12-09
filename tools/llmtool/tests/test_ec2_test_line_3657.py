@@ -955,10 +955,14 @@ class RemoteTestThroughLineTests(LineCase):
         [(argv, script, timeout)] = transport.sent
         self.assertIs(script, remote_test._REMOTE_SCRIPT)
         self.assertEqual(result['command_digest'], remote_test._command_digest(argv))
+        # #3920: the single-host config is host ec2-1; the receipt names it and
+        # carries the local stamp it was recorded at.
+        self.assertRegex(result['recorded_at'], r'\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z\Z')
         expected = dict(json.loads(receipt_bytes()), task_id=store.task['task_id'],
                         run_id=store.task['run_id'], executor_task='d6-task',
                         pm_session=store.task['pm_session_id'],
-                        command_digest=result['command_digest'])
+                        command_digest=result['command_digest'], host='ec2-1',
+                        recorded_at=result['recorded_at'])
         self.assertEqual({key: value for key, value in result.items()
                           if key != 'receipt_digest'}, expected)
 

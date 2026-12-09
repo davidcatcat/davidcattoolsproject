@@ -241,11 +241,13 @@ class TaskReviewPromptTests(unittest.TestCase):
             dict(receipt(result='FAIL'), receipt_digest='0' * 64),
         ]
         output = self.codex_prompt(store=store)
+        # #3920: the EC2 line names the host; a receipt without one ran on ec2-1.
         self.assertIn(
-            'EC2 remote-test: result=PASS, modules=test_task_advance,test_task_review_prompt, '
+            'EC2 remote-test (host ec2-1): result=PASS, modules=test_task_advance,'
+            'test_task_review_prompt, '
             f"tests run=12, seconds=3.5, receipt={accepted['receipt_digest'][:8]}",
             output.splitlines())
-        self.assertEqual(output.count('EC2 remote-test: result='), 1)
+        self.assertEqual(output.count('EC2 remote-test (host ec2-1): result='), 1)
         self.assertNotIn('PRIVATE-EXCERPT', output)
 
     def test_codex_prompt_shows_the_hosted_receipt(self):
@@ -265,6 +267,7 @@ class TaskReviewPromptTests(unittest.TestCase):
             output.splitlines())
         self.assertEqual(output.count('remote-test (GitHub-hosted run 4567): result='), 1)
         self.assertNotIn('EC2 remote-test: result=', output)
+        self.assertNotIn('EC2 remote-test (host', output)
         self.assertNotIn('PRIVATE-EXCERPT', output)
 
     def test_codex_prompt_without_a_usable_receipt_has_the_fixed_line(self):
@@ -279,6 +282,7 @@ class TaskReviewPromptTests(unittest.TestCase):
                 self.assertIn('EC2 remote-test: no receipt is recorded for this HEAD.',
                               output.splitlines())
                 self.assertNotIn('EC2 remote-test: result=', output)
+                self.assertNotIn('EC2 remote-test (host', output)
 
     def test_codex_prompt_shows_newest_status_and_conclusion_per_check(self):
         output = self.codex_prompt(checks={'total_count': 7, 'check_runs': [

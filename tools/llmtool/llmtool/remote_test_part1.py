@@ -19,6 +19,8 @@ from .errors import LLMToolError
 from . import ai_github_exec, github_identity
 from .task_completion import _github_get, _trusted_slug, read_d6_registration
 from .task_store import TaskStore, _emitted_sensitive, _json_bytes
+from .task_store import REMOTE_TEST_HOST_NAME as _HOST_NAME
+from .task_store import later_remote_test_host_outcome as later_host_outcome
 
 _SHA = re.compile(r'[0-9a-f]{40}\Z')
 _REF = re.compile(r'(?:refs/pull/[0-9]+/head|[A-Za-z0-9][A-Za-z0-9._/-]{0,99})\Z')
@@ -366,7 +368,41 @@ def _now():
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
 
 
-def _config(path=None):
+# #3920: hosts are named ec2-<n>, numbers rising in list order and never reused;
+# names, not addresses, reach output. The single-host file is host ec2-1.
+DEFAULT_HOST_NAME = 'ec2-1'
+REMOTE_HOST_UNKNOWN = 'REMOTE_HOST_UNKNOWN'
+REMOTE_HOST_NOT_EC2 = 'REMOTE_HOST_NOT_EC2'
+_HOST_KEYS = frozenset(('host', 'user', 'repo_path', 'python'))
+_HOST_OPTIONS = {'connect_timeout': (1, 120), 'keepalive_interval': (5, 300)}
+_CONFIG_BAD = 'ADMISSION_DENIED: remote test config is missing or invalid'
+
+
+class RemoteHostUnknown(LLMToolError):
+    pass
+
+
+def valid_host_name(value):
+    return type(value) is str and _HOST_NAME.fullmatch(value) is not None
+
+
+def _check_host(value, keys):
+    if (type(value) is not dict or not keys <= set(value) <= keys | set(_HOST_OPTIONS) or
+            any(type(value[k]) is not str or not value[k] for k in _HOST_KEYS)):
+        raise LLMToolError(_CONFIG_BAD)
+    if (re.fullmatch(r'[A-Za-z0-9.-]{1,253}', value['host']) is None or
+            re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,31}', value['user']) is None or
+            re.fullmatch(r'/[A-Za-z0-9._/-]{1,512}', value['repo_path']) is None or
+            '..' in value['repo_path'].split('/') or
+            re.fullmatch(r'/[A-Za-z0-9._/-]{1,256}', value['python']) is None or
+            '..' in value['python'].split('/') or
+            any(type(value[k]) is not int or not low <= value[k] <= high
+                for k, (low, high) in _HOST_OPTIONS.items() if k in value)):
+        raise LLMToolError('ADMISSION_DENIED: remote test config is invalid')
+
+
+def _hosts_config(path=None):
+    """#3920: ``(default name, {name: entry})`` from the config file."""
     path = Path(path or Path.home() / '.config/llmtool/remote-test.json')
     try:
         info = path.lstat()
@@ -376,60 +412,36 @@ def _config(path=None):
             raise ValueError
         value = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError, json.JSONDecodeError):
-        raise LLMToolError('ADMISSION_DENIED: remote test config is missing or invalid') from None
-    if (type(value) is not dict or set(value) != {'host', 'user', 'repo_path', 'python'} or
-            any(type(value[k]) is not str or not value[k] for k in value)):
-        raise LLMToolError('ADMISSION_DENIED: remote test config is missing or invalid')
-    if (re.fullmatch(r'[A-Za-z0-9.-]{1,253}', value['host']) is None or
-            re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,31}', value['user']) is None or
-            re.fullmatch(r'/[A-Za-z0-9._/-]{1,512}', value['repo_path']) is None or
-            '..' in value['repo_path'].split('/') or
-            re.fullmatch(r'/[A-Za-z0-9._/-]{1,256}', value['python']) is None or
-            '..' in value['python'].split('/')):
+        raise LLMToolError(_CONFIG_BAD) from None
+    if type(value) is dict and set(value) == _HOST_KEYS:
+        _check_host(value, _HOST_KEYS)
+        return DEFAULT_HOST_NAME, {DEFAULT_HOST_NAME: value}
+    if (type(value) is not dict or set(value) != {'hosts', 'default'} or
+            type(value['hosts']) is not list or not 1 <= len(value['hosts']) <= 16):
+        raise LLMToolError(_CONFIG_BAD)
+    hosts, last = {}, 0
+    for item in value['hosts']:
+        _check_host(item, _HOST_KEYS | {'name'})
+        name = item['name']
+        if (not valid_host_name(name) or int(name[4:]) <= last or
+                any((e['user'], e['host']) == (item['user'], item['host'])
+                    for e in hosts.values())):
+            raise LLMToolError('ADMISSION_DENIED: remote test config is invalid')
+        last = int(name[4:])
+        hosts[name] = {key: item[key] for key in item if key != 'name'}
+    if type(value['default']) is not str or value['default'] not in hosts:
         raise LLMToolError('ADMISSION_DENIED: remote test config is invalid')
-    return value
+    return value['default'], hosts
 
 
-def _ssh_timeout():
-    from . import developer_routes
-    try:
-        return developer_routes.remote_test_timeout()
-    except developer_routes.RouteError:
-        raise LLMToolError('ADMISSION_DENIED: remote test timeout config is invalid') from None
+def _select_host(path=None, name=None):
+    """#3920: ``(name, entry)`` for name (None: the default) before any SSH call."""
+    default, hosts = _hosts_config(path)
+    name = default if name is None else name
+    if type(name) is not str or name not in hosts:
+        raise RemoteHostUnknown(REMOTE_HOST_UNKNOWN)
+    return name, hosts[name]
 
 
-def _task_path_modules(task, profile=None):
-    """Declared test module stems; () when the TestProfile is unusable."""
-    if profile is None:
-        profile = _remote_test_profile()
-    if profile is None:
-        return ()
-    return tuple(sorted({stem for stem, _ in _declared_module_paths(profile, task)}))
-
-
-def _admitted_modules(task):
-    profile = _remote_test_profile()
-    if profile is None:
-        return ()
-    declared = _task_path_modules(task, profile)
-    if declared:
-        return declared
-    completion = task.get('completion')
-    evidence = completion.get('evidence') if type(completion) is dict else None
-    callback = task.get('developer', {}).get('direct_result_callback') if type(task.get('developer')) is dict else None
-    callback_evidence = callback.get('evidence') if type(callback) is dict else None
-    if (type(callback) is dict and type(callback_evidence) is dict and
-            (callback.get('state') == 'PM_EVIDENCE_READY' or
-             (callback.get('state') == 'WAITING_EXECUTOR' and
-              callback.get('missing_gates') == ['TEST_FAILED'] and
-              callback_evidence.get('verification_state') == 'FAILED'))):
-        evidence = callback_evidence
-    tests = evidence.get('tests') if type(evidence) is dict else None
-    if type(tests) is not list:
-        return ()
-    names = set()
-    for test in tests:
-        path = test.get('path') if type(test) is dict else None
-        names.add(_remote_module_stem(profile, path or ''))
-    names.discard(None)
-    return tuple(sorted(names))
+def _config(path=None):
+    return _select_host(path)[1]

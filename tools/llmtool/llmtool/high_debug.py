@@ -97,8 +97,11 @@ _SCREEN_BATCH_KEYS = frozenset(('event', 'task_id', 'family', 'd6', 'refusal_id'
 # #2602 (a): with --pr, a Debug may run only for the FAIL it is meant to explain.
 _HEAD_FAIL_REQUIRED = 'HIGH_DEBUG_FAIL_REQUIRED'
 # Stored remote-test receipts add these bookkeeping fields to the receipt body.
+# #3920: ``host`` and ``recorded_at`` are bound on this machine after the remote
+# receipt is validated, so they are bookkeeping too.
 _RECEIPT_BOOKKEEPING = frozenset(('task_id', 'run_id', 'executor_task', 'pm_session',
-                                  'command_digest', 'receipt_digest'))
+                                  'command_digest', 'receipt_digest', 'host',
+                                  'recorded_at'))
 
 
 def _record_body(entry, task_id, refusal_code=None, account=None):
