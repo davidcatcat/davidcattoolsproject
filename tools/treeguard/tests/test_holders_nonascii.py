@@ -125,7 +125,8 @@ class NonAsciiHolderTests(unittest.TestCase):
             [(52, [('txt', _lsof_escape(os.fsencode(
                 str(self.base / 'elsewörhe'))))])])
         bad = b'p53\nf3\nn/tmp/x\\xZZ\n'
-        answer = self._check(stdout=holder + outside + bad)
+        answer = self._check(
+            stdout=holder.encode('utf-8') + outside.encode('utf-8') + bad)
         self.assert_unknown(answer, holders.REASON_LSOF_UNESCAPABLE)
 
     def test_unescape_round_trips_escapes_and_ascii(self):
