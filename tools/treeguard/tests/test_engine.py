@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -175,6 +176,25 @@ class IdentityTests(EngineCase):
         self.assertEqual(self.guard.verify("one"), [])
         self.guard._save(record, device=record["device"] + 1, inode=record["inode"] + 1)
         self.assertEqual(self.refuses("REBIND_REFUSED", self.guard.rebind, "one"), ["INODE_CHANGED"])
+
+    def test_rebind_keeps_unrecorded_commits(self):
+        record = self.create()
+        self.commit(self.wt, "b.txt")
+        self.guard._save(record, device=record["device"] + 1)
+        rebound = self.guard.rebind("one")
+        self.assertEqual((rebound["device"], rebound["head"]), (record["device"], self.base))
+        held = self.guard.lease_acquire("one", "me", 60)
+        self.guard.record_result("one", held.owner, held.generation)
+        self.assertEqual(self.guard.verify("one"), [])
+        # A HEAD that left the recorded one is still refused.
+        self.guard._save(self.guard._load("one"), device=record["device"] + 1)
+        self.git(self.wt, "reset", "-q", "--hard", self.base)
+        self.assertEqual(self.refuses("REBIND_REFUSED", self.guard.rebind, "one"), ["HEAD_MISMATCH"])
+
+    def test_a_deleted_worktree_is_reported(self):
+        self.create()
+        shutil.rmtree(self.wt)
+        self.assertEqual(self.guard.reconcile(), [(str(self.wt), ["WORKTREE_GONE"])])
 
 
 class LeaseTests(EngineCase):

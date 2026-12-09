@@ -46,6 +46,9 @@ ACTION_LEASE_RECOVER = "lease-recover"
 
 DETACHED = "(detached)"
 LOCK_WAIT_SECONDS = 30.0
+# A backup bundles the branch's whole history, which takes a large repository
+# on a busy machine far longer than backup_create's own limit.
+BACKUP_GIT_SECONDS = 600.0
 
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _RECORD_SUFFIX = ".json"
@@ -59,6 +62,10 @@ _FIELDS = {
 # worktree, or that can read differently in another worktree.  repo_support
 # covers filters and partial clones; these are the remaining ones.
 _RUNS_PROGRAM_RE = re.compile(r"diff\.external|diff\..+\.(textconv|command)|include\.path|includeif\..+")
+
+
+def _backup_git(argv, env, _limit):
+    return backup_create._default_git_runner(argv, env, BACKUP_GIT_SECONDS)
 
 
 class TreeGuardError(Exception):
@@ -477,7 +484,8 @@ class TreeGuard:
                 exclusions: Iterable[str]) -> backup_create.BackupResult:
         path = record["worktree_path"]
         self._require_supported(path)
-        result = backup_create.create_backup(path, backup_dir, list(exclusions))
+        result = backup_create.create_backup(
+            path, backup_dir, list(exclusions), runner=_backup_git)
         if not backup_manifest.verify_manifest(result.backup_dir, result.manifest).verified:
             raise TreeGuardError("BACKUP_NOT_VERIFIED")
         return result
@@ -534,8 +542,9 @@ class TreeGuard:
                        token: str | None = None, generation: int | None = None) -> dict[str, Any]:
         """Back up, then remove the worktree the approved plan describes (R6).
 
-        The branch is kept.  Git itself refuses to remove a worktree that
-        became dirty after the last check.
+        The branch is kept.  Git itself refuses to remove a worktree with
+        modified or untracked files that appeared after the last check; it does
+        not refuse over a new ignored file.
         """
         with self._registry_lock():
             record = self._load(name)
@@ -577,10 +586,16 @@ class TreeGuard:
                 raise TreeGuardError("STATE_" + record["state"])
             seen, reasons = self._mismatches(record)
             others = [reason for reason in reasons if reason != "DEVICE_CHANGED"]
+            head = record["head"]
+            if "HEAD_MISMATCH" in others and self.is_ancestor(head, seen["HEAD"]) is True:
+                # Work committed before the reboot and not yet recorded.  The
+                # record keeps its HEAD; record-result moves it as usual.
+                others.remove("HEAD_MISMATCH")
+                head = seen["HEAD"]
             if others:
                 raise TreeGuardError("REBIND_REFUSED", others)
             recorded = {
-                "real_path": record["worktree_path"], "HEAD": record["head"],
+                "real_path": record["worktree_path"], "HEAD": head,
                 **{key: record[key] for key in ("device", "inode", "owner_uid", "mode", "branch")},
             }
             decision = rebind.decide_rebind(recorded, seen)
@@ -606,6 +621,10 @@ class TreeGuard:
             if record["state"] != ACTIVE:
                 word = "CREATE_INCOMPLETE" if record["state"] == CREATING else "RETIRE_INCOMPLETE"
                 found.setdefault(record["worktree_path"], []).append(word)
+            # Git keeps listing a locked worktree whose directory was deleted.
+            if (any(entry["path"] == record["worktree_path"] for entry in entries)
+                    and not os.path.isdir(record["worktree_path"])):
+                found.setdefault(record["worktree_path"], []).append("WORKTREE_GONE")
         for name in unreadable:
             found[name] = ["RECORD_UNREADABLE"]
         return sorted(found.items())
