@@ -16,6 +16,12 @@ OVERLAP, NO_OVERLAP, UNKNOWN = 'OVERLAP', 'NO_OVERLAP', 'UNKNOWN'
 _MODULE = re.compile(r'test_[A-Za-z0-9_]{1,120}')
 _LLMTOOL_SOURCE_PREFIX = 'tools/llmtool/llmtool/'
 
+# #3914: failing tests known to read repository files as text. A PR that
+# changes one of the files such a test reads can break it, so the failing
+# module counts as related to the PR.
+_FIXTURE_CHECK_TEST_PREFIXES = ('tools/llmtool/tests/', 'scripts/')
+_OWNER_GUARD_SOURCE_PREFIXES = (_LLMTOOL_SOURCE_PREFIX, 'tools/llmtool/scripts/')
+
 
 def _module_name(value):
     """'test_x', 'test_x.py' or 'a/b/test_x.py' -> 'test_x'; anything else None."""
@@ -44,6 +50,31 @@ def _changed_llmtool_modules(changed_paths):
             if name is not None and name.startswith('llmtool.'):
                 found.add(name)
     return found
+
+
+def _reads_changed(failing, changed_paths):
+    """True when a failing module reads files as text and the PR changed one.
+
+    #3914: ``test_fixture_check`` reads the test files, and
+    ``test_owner_literal_guard`` reads the llmtool source files. Those tests
+    can fail because of a change to any such file, not only to their own
+    stem or imports, so the failing module relates to the PR.
+    """
+    failing = set(failing)
+    for path in changed_paths:
+        path = path.strip()
+        if not path.endswith('.py'):
+            continue
+        if path.rsplit('/', 1)[-1].startswith('test_'):
+            if 'test_fixture_check' in failing and any(
+                    path.startswith(prefix)
+                    for prefix in _FIXTURE_CHECK_TEST_PREFIXES):
+                return True
+        if 'test_owner_literal_guard' in failing and any(
+                path.startswith(prefix)
+                for prefix in _OWNER_GUARD_SOURCE_PREFIXES):
+            return True
+    return False
 
 
 def _depends_on_changed(failing, changed_paths, dependencies):
@@ -80,6 +111,13 @@ def overlap(failing_modules, changed_paths, declared_modules=(), dependencies=No
     llmtool module (``tools/llmtool/llmtool/x.py`` is ``llmtool.x``) is also
     OVERLAP. Without it, or with an empty or malformed map, the result is the
     same as before. It never turns an UNKNOWN into anything else.
+
+    #3914: ``test_fixture_check`` reads the test files and
+    ``test_owner_literal_guard`` reads the llmtool source files, so a failing
+    ``test_fixture_check`` is also OVERLAP when the PR changes a test file
+    (``test_*.py``) in ``tools/llmtool/tests`` or ``scripts``, and a failing
+    ``test_owner_literal_guard`` when it changes a Python file of
+    ``tools/llmtool/llmtool`` or ``tools/llmtool/scripts``.
     """
     if (type(failing_modules) not in (list, tuple) or not failing_modules or
             type(changed_paths) not in (list, tuple) or
@@ -107,6 +145,8 @@ def overlap(failing_modules, changed_paths, declared_modules=(), dependencies=No
     if exact & set(failing):
         return OVERLAP
     if any(mod.startswith(prefix) for mod in failing for prefix in prefixes):
+        return OVERLAP
+    if _reads_changed(set(failing), changed_paths):
         return OVERLAP
     if _depends_on_changed(set(failing), changed_paths, dependencies):
         return OVERLAP
