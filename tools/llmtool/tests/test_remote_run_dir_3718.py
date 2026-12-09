@@ -139,6 +139,9 @@ class HostProgramTests(unittest.TestCase):
         origin = self.root / 'origin'
         _git('init', '-q', origin)
         _git('-C', origin, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+        # As on the real origin: a commit reachable from a ref can be fetched
+        # by its id, whatever the protocol version.
+        _git('-C', origin, 'config', 'uploadpack.allowReachableSHA1InWant', 'true')
         (origin / 'a.txt').write_bytes(b'alpha\n')
         (origin / 'dir').mkdir()
         (origin / 'dir' / 'b.txt').write_bytes(b'beta\n')
@@ -178,9 +181,9 @@ class HostProgramTests(unittest.TestCase):
                            sha=sha or self.sha_two, ref=ref, timeout=120,
                            base=str(self.base), transport=self.host)
 
-    def collect(self, directory, max_file=4096, max_total=65536, max_entries=100):
+    def collect(self, directory, max_file=4096, max_total=65536, max_entries=100, sha=None):
         return rrd.collect(user=USER, host=HOST, repo_path=str(self.repo),
-                           directory=directory, sha=self.sha_two,
+                           directory=directory, sha=sha or self.sha_two,
                            max_file_bytes=max_file, max_total_bytes=max_total,
                            max_entries=max_entries, timeout=120,
                            base=str(self.base), transport=self.host)
@@ -251,13 +254,15 @@ class HostProgramTests(unittest.TestCase):
         _git('-C', origin, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
              '-c', 'tag.gpgsign=false', 'tag', '-a', '-m', 'one', 'v1', self.sha_one)
         before = _state(self.repo)
+        self.assertFalse(os.path.lexists(self.repo / '.git' / 'FETCH_HEAD'))
+        # A fetch of the branch head, a fetch of a commit only reachable
+        # through other refs, and a commit already present.
+        first = self.prepare(ref='no-such-branch')
+        self.assertTrue(first['ok'], first)
+        older = self.prepare(sha=self.sha_one, ref='no-such-branch')
+        self.assertTrue(older['ok'], older)
+        self.assertEqual((Path(older['directory']) / 'a.txt').read_bytes(), b'alpha\n')
         self.prepared()
-        # A different commit, a commit already present and an annotated tag.
-        self.assertEqual(self.prepare(sha=self.sha_one)['code'], 'COMMIT_MISMATCH')
-        self.prepared()
-        tagged = self.prepare(sha=self.sha_one, ref='v1')
-        self.assertTrue(tagged['ok'], tagged)
-        self.assertEqual((Path(tagged['directory']) / 'a.txt').read_bytes(), b'alpha\n')
         after = _state(self.repo)
         objects = '.git/objects/'
         self.assertEqual({path: value for path, value in after.items()
@@ -298,19 +303,58 @@ class HostProgramTests(unittest.TestCase):
                          [b'a.txt', name.encode('utf-8')])
         self.assertEqual((directory / name).read_bytes(), b'odd\n')
 
-    def test_prepare_refuses_a_different_commit_and_leaves_no_directory(self):
-        reply = self.prepare(sha=self.sha_one)
-        self.assertEqual(reply, {'ok': False, 'code': 'COMMIT_MISMATCH',
-                                 'removal': 'ALREADY_GONE'})
-        self.assertEqual(list(self.base.iterdir()), [])
-        self.assertEqual(self.host.ops(), ['prepare', 'remove'])
+    def test_prepare_gets_a_commit_no_named_ref_points_at(self):
+        # As for a new Task: its head is on origin, but no ref names it and
+        # its branch exists only on the Mac.
+        origin = self.root / 'origin'
+        self.assertEqual(_git('-C', origin, 'for-each-ref', '--points-at', self.sha_one), '')
+        self.assertEqual(_git('-C', origin, 'for-each-ref', 'refs/heads/task-branch'), '')
+        reply = self.prepare(sha=self.sha_one, ref='task-branch')
+        self.assertEqual(set(reply), {'ok', 'directory', 'commit'})
+        self.assertTrue(reply['ok'], reply)
+        self.assertEqual(reply['commit'], self.sha_one)
+        directory = Path(reply['directory'])
+        self.assertEqual(_listing(directory), {
+            '.gitattributes', 'a.txt', 'dir', 'dir/b.txt', 'ignored.txt', 'link', 'run.sh'})
+        self.assertEqual((directory / 'a.txt').read_bytes(), b'alpha\n')
+        self.assertEqual((directory / 'dir' / 'b.txt').read_bytes(), b'beta\n')
+        self.assertEqual(self.collect(str(directory), sha=self.sha_one),
+                         {'ok': True, 'entries': []})
+        self.assertEqual(self.host.ops(), ['prepare', 'collect'])
 
-    def test_prepare_refuses_a_commit_the_host_cannot_obtain(self):
+    def test_prepare_uses_a_commit_the_host_has_without_asking_origin(self):
+        self.prepared()
+        # origin can no longer answer; the commit the host already holds is
+        # still prepared.
+        _git('-C', self.repo, 'remote', 'set-url', 'origin', self.root / 'gone')
         reply = self.prepare(ref='no-such-branch')
-        self.assertEqual(reply, {'ok': False, 'code': 'COMMIT_UNAVAILABLE',
-                                 'removal': 'ALREADY_GONE'})
-        self.assertEqual(list(self.base.iterdir()), [])
-        self.assertEqual(self.host.ops(), ['prepare', 'remove'])
+        self.assertTrue(reply['ok'], reply)
+        self.assertEqual((Path(reply['directory']) / 'a.txt').read_bytes(), b'alpha two\n')
+
+    def test_prepare_refuses_a_commit_origin_does_not_have_and_adds_no_ref(self):
+        # A commit that exists only in another repository (as on the Mac).
+        mac = self.root / 'mac'
+        _git('init', '-q', mac)
+        (mac / 'only-here.txt').write_bytes(b'mac only\n')
+        self._commit(mac, 'mac only')
+        absent = _git('-C', mac, 'rev-parse', 'HEAD')
+        before = _state(self.repo / '.git')
+        for ref in ('main', 'no-such-branch'):
+            with self.subTest(ref=ref):
+                self.host = LocalHost()
+                reply = self.prepare(sha=absent, ref=ref)
+                self.assertEqual(reply, {'ok': False, 'code': 'COMMIT_UNAVAILABLE',
+                                         'removal': 'ALREADY_GONE'})
+                self.assertEqual(list(self.base.iterdir()), [])
+                self.assertEqual(self.host.ops(), ['prepare', 'remove'])
+        self.assertEqual(_git('-C', self.repo, 'for-each-ref'), '')
+        self.assertFalse(os.path.lexists(self.repo / '.git' / 'FETCH_HEAD'))
+        self.assertFalse(os.path.lexists(self.repo / '.git' / 'packed-refs'))
+        after = _state(self.repo / '.git')
+        self.assertEqual({path: value for path, value in after.items()
+                          if not path.startswith('objects/')},
+                         {path: value for path, value in before.items()
+                          if not path.startswith('objects/')})
 
     def test_prepare_never_removes_an_existing_directory_with_its_name(self):
         name = '1' * 32

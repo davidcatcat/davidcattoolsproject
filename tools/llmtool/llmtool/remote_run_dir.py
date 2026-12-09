@@ -3,10 +3,13 @@
 Three operations, each one SSH call that sends one fixed host program on
 standard input:
 
-* ``prepare`` - the host asks its repository's ``origin`` which commit
-  ``ref`` names, fetches only the objects of that ref (no ``FETCH_HEAD``, no
-  ref, no reflog, no other metadata change; only objects may be added),
-  checks that the commit is exactly ``sha`` and writes the files of that
+* ``prepare`` - the host obtains exactly commit ``sha``: it uses the commit
+  when its repository already has it, and otherwise fetches that exact
+  commit from the repository's ``origin`` (no ``FETCH_HEAD``, no ref, no
+  reflog, no other metadata change; only objects may be added). A commit
+  origin cannot provide is refused with ``COMMIT_UNAVAILABLE``. ``ref`` is
+  still validated and passed, but it no longer decides whether the run can
+  start (a new Task's branch may not be on origin yet). It writes the files of that
   commit (from the commit's own tree, no Git metadata) into a fresh
   directory that only the login user can enter. Supported committed paths
   are UTF-8 and at most 1024 bytes long; a commit holding any other path is
@@ -301,41 +304,28 @@ def lock(fd):
         signal.signal(signal.SIGALRM,previous)
 
 
-def fetch(repo,sha,ref):
-    # Only objects may be added to the host repository: ls-remote names the
-    # object the remote ref points at, the fetch of that exact remote ref
-    # writes no FETCH_HEAD (--no-write-fetch-head) and updates no ref (empty
-    # --refmap, no destination, no tags), and the fetched object is peeled
-    # to its commit locally. A lock on the repository directory (no file is
-    # created) serialises concurrent prepares.
+def fetch(repo,sha):
+    # The run needs exactly commit sha; no ref name decides whether it can
+    # start. A commit the host repository already has is used as it is,
+    # without asking origin. Otherwise only that exact commit is fetched
+    # from origin: the fetch writes no FETCH_HEAD (--no-write-fetch-head)
+    # and updates no ref (empty --refmap, no destination, no tags), so only
+    # objects are added. A commit origin cannot provide is COMMIT_UNAVAILABLE.
+    # A lock on the repository directory (no file is created) serialises
+    # concurrent prepares.
     try:
         fd=os.open(repo,os.O_RDONLY|getattr(os,"O_DIRECTORY",0)|CLOEXEC)
     except OSError:
         raise Fail("COMMIT_UNAVAILABLE")
     try:
         lock(fd)
-        listed=run(GIT+[repo,"ls-remote","origin",ref])
-        if listed.returncode:
-            raise Fail("COMMIT_UNAVAILABLE")
-        remote={}
-        for line in listed.stdout.decode("utf-8","replace").splitlines():
-            oid,tab,name=line.partition("\t")
-            if tab and SHA.fullmatch(oid):
-                remote.setdefault(name,oid)
-        # The same order in which git fetch resolves a short ref name.
-        names=(ref,"refs/"+ref,"refs/tags/"+ref,"refs/heads/"+ref,"refs/remotes/"+ref,
-               "refs/remotes/"+ref+"/HEAD")
-        chosen=next((name for name in names if name in remote),None)
-        if chosen is None:
-            raise Fail("COMMIT_UNAVAILABLE")
-        oid=remote[chosen]
-        if run(GIT+[repo,"cat-file","-e",oid]).returncode:
+        if run(GIT+[repo,"cat-file","-e",sha+"^{commit}"]).returncode:
             fetched=run(GIT+[repo,"fetch","--quiet","--no-tags","--no-recurse-submodules",
                              "--no-write-fetch-head","--refmap=","--end-of-options","origin",
-                             chosen])
+                             sha])
             if fetched.returncode:
                 raise Fail("COMMIT_UNAVAILABLE")
-        head=run(GIT+[repo,"rev-parse","--verify","--quiet",oid+"^{commit}"])
+        head=run(GIT+[repo,"rev-parse","--verify","--quiet",sha+"^{commit}"])
     finally:
         os.close(fd)
     got=head.stdout.decode("ascii","replace").strip() if head.returncode==0 else ""
@@ -349,7 +339,7 @@ def prepare(base,directory,repo,sha,ref,nonce):
     if (not absolute(repo) or not SHA.fullmatch(sha) or not REF.fullmatch(ref) or
             not NONCE.fullmatch(nonce)):
         raise Fail("ARGUMENT_INVALID")
-    fetch(repo,sha,ref)
+    fetch(repo,sha)
     items=tree(repo,sha)
     content=blobs(repo,[entry[1] for entry in items.values() if entry[1]])
     if not stat.S_ISDIR(os.stat(base).st_mode):
@@ -700,8 +690,9 @@ def prepare(*, user, host, repo_path, sha, ref, timeout, base=_DEFAULT_BASE,
             transport=None):
     """Make a fresh private directory on the host holding commit ``sha``.
 
-    ``ref`` is fetched from the host repository's ``origin`` and must be
-    exactly ``sha``. Success: ``{'ok': True, 'directory': ..., 'commit': sha}``.
+    The host uses ``sha`` when its repository has it, otherwise fetches
+    exactly ``sha`` from its ``origin``; ``ref`` is validated but does not
+    decide whether the commit can be obtained. Success: ``{'ok': True, 'directory': ..., 'commit': sha}``.
     On failure the removal attempted afterwards carries this call's nonce, so
     it deletes only a directory this same call created.
     """
