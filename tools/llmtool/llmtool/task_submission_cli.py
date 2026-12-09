@@ -19,7 +19,7 @@ import threading
 import time
 import unicodedata
 from datetime import datetime, timezone
-from types import SimpleNamespace
+from types import FunctionType, SimpleNamespace
 from urllib.parse import urlsplit
 
 from .chat import reply_usage
@@ -40,6 +40,7 @@ from .task_store import (TaskStore, TaskStoreConflict, new_id, _json_bytes,
 from . import active_pm_inbox
 from . import ci_profile
 from . import remote_test
+from . import review_classify
 from . import task_completion
 from . import direct_reassignment
 from . import opencode_direct_developer
@@ -65,6 +66,7 @@ from .developer_routes import (AgyRoute, ClaudeRoute, GwAgentRoute, RouteError, 
                                resolve_route_max_prompt_bytes,
                                resolve_route_max_task_paths,
                                resolve_route_timeout, run_route)
+from .developer_routes import base as _route_base
 from .developer_routes.base import (WORKFLOW_GRANT_REFUSED, _git_status_paths,
                                     validate_workflow_grants)
 from .developer_routes.base import (_FIXED_CODE_RE as _SNAPSHOT_INNER_CODE,
@@ -80,6 +82,7 @@ from .developer_routes.claude import (CLAUDE_ROUTE_MAC, CLAUDE_ROUTE_REMOTE,
                                       REMOTE_OUTCOME_UNKNOWN, claude_route_setting_path,
                                       run_remote_claude, select_claude_route)
 from . import gw_agent_callsite, gw_agent_wiring
+from . import gw_agent_partial_restore
 from .task_verification import (AcceptanceCriterion, CriterionKind, TaskContract)
 from .test_data_rule import TEST_DATA_RULE
 from .test_output_excerpts import _CLOUD_KEY, _emitted_sensitive
@@ -1354,6 +1357,9 @@ def add_task_submission_parsers(actions):
     advance.add_argument('--plan', action='store_true',
                          help=('read-only: print the step the next advance would take, with '
                                'the same other options, and stop; advisory only'))
+    advance.add_argument('--remote-test-host', metavar='NAME',
+                         help=('configured EC2 host name for a remote-test step (e.g. '
+                               'ec2-2); default: the configured default host'))
     advance.add_argument('--pm-session',
                          help=('caller PM session (native UUID or pm- ID); default: '
                                'CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID'))
@@ -1375,6 +1381,9 @@ def add_task_submission_parsers(actions):
                        help='merged integration PR containing the reviewed head')
     drive.add_argument('--reviewer-session-done', action='store_true',
                        help='record REVIEW_BLOCKED when the dispatched Reviewer has ended without a verdict')
+    drive.add_argument('--remote-test-host', metavar='NAME',
+                       help=('configured EC2 host name for every remote-test step (e.g. '
+                             'ec2-2); default: the configured default host'))
     drive.add_argument('--pm-session',
                        help=('caller PM session (native UUID or pm- ID); default: '
                              'CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID'))
@@ -1540,6 +1549,10 @@ def add_task_submission_parsers(actions):
     remote_test.add_argument('--pr', type=int, help='PR whose recorded head is the expected SHA')
     remote_test.add_argument('--hosted', action='store_true',
                              help='run on the GitHub-hosted workflow instead of EC2')
+    remote_test.add_argument('--host', metavar='NAME',
+                             help=('configured EC2 host name (e.g. ec2-2); default: the '
+                                   'configured default host; an unknown name is refused '
+                                   'before any SSH call'))
     remote_test.add_argument('--pm-session',
                              help=('caller PM session (native UUID or pm- ID); default: '
                                    'CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID'))
@@ -2644,10 +2657,14 @@ def run_task_replan(args, *, store=None, stdout=None, main_sha_reader=None):
 
 def run_task_remote_test(args, *, store=None, stdout=None):
     from .remote_test import run_remote_test
+    # #3920: --host names one configured EC2 host; without it the configured
+    # default host runs the test, as before.
+    host = getattr(args, 'host', None)
     result = run_remote_test(args.task_id, executor_task=args.executor_task,
                              sha=args.sha, ref=args.ref, modules=args.module,
                              pr=args.pr, store=store,
-                             hosted=getattr(args, 'hosted', False))
+                             hosted=getattr(args, 'hosted', False),
+                             **({} if host is None else {'host': host}))
     return _print(result, stdout)
 
 
@@ -2719,9 +2736,14 @@ def _review_ec2_line(task, head):
     if summary is None:
         return _REVIEW_EC2_NONE
     hosted_run_id = summary.get('hosted_run_id')
-    prefix = (f"remote-test (GitHub-hosted run {hosted_run_id}): result="
-              if hosted_run_id is not None
-              else "EC2 remote-test: result=")
+    # #3920: an EC2 line names the host that ran the receipt (ec2-1 for a
+    # receipt from before host names).
+    if hosted_run_id is not None:
+        prefix = f"remote-test (GitHub-hosted run {hosted_run_id}): result="
+    elif 'host' in summary:
+        prefix = f"EC2 remote-test (host {task_advance.remote_test_host_name(summary)}): result="
+    else:
+        prefix = "EC2 remote-test: result="
     return (f"{prefix}{summary['result']}, "
             f"modules={','.join(summary['modules'])}, tests run={summary['ran_total']}, "
             f"seconds={summary['elapsed_s']}, receipt={summary['receipt_digest']}")
@@ -3062,7 +3084,9 @@ def run_task_review_prompt(args, *, store=None):
     except LLMToolError:
         refuse('REVIEW_PROMPT_CONTRACT_MISSING')
     lines.append(write_paths_line)
-    if reviewer_actor in ('Codex', 'AGY'):
+    # A security review by Claude also returns its verdict as one JSON object.
+    if (reviewer_actor in ('Codex', 'AGY') or
+            review_classify.is_security_version(version)):
         lines.extend((
             '<<< END PM TASK CONTRACT DATA >>>',
             *developer_reply_lines,
@@ -3255,7 +3279,7 @@ def _post_caller_verdict(store, args, result):
             item.get('state') == 'COMPLETED' and
             item.get('pr') == pr_number and
             item.get('head_sha') == result.get('head_sha') and
-            item.get('version') == result.get('version') and
+            review_classify.recorded_version(item) == review_classify.recorded_version(result) and
             item.get('reviewer_task') == result.get('reviewer_task')
         ), None)
         if claim is None:
@@ -3499,6 +3523,13 @@ def run_task_advance(args, *, store=None, **adapters):
     if refusal is not None:
         _print(refusal)
         return 1
+    remote_test_host = getattr(args, 'remote_test_host', None)
+    if remote_test_host is not None:
+        refusal = _remote_test_host_refusal(args.task_id, remote_test_host)
+        if refusal is not None:
+            _print(refusal)
+            return 1
+        adapters = dict(adapters, remote_test_host=remote_test_host)
     if owner_acceptance is not None:
         adapters = dict(adapters, owner_acceptance=owner_acceptance)
     if owner_exception is not None:
@@ -3637,6 +3668,13 @@ def run_task_drive(args, *, store=None, sleep=None, advance_call=None,
     refusal = _repair_root_task_refusal(store, args.task_id)
     if refusal is not None:
         return emit(1, refusal)
+    remote_test_host = getattr(args, 'remote_test_host', None)
+    if remote_test_host is not None:
+        # #3920: checked once before the drive starts, and again by every run.
+        refusal = _remote_test_host_refusal(args.task_id, remote_test_host)
+        if refusal is not None:
+            return emit(1, refusal)
+        adapters = dict(adapters, remote_test_host=remote_test_host)
     read_tree = source_freshness.code_tree if code_tree_read is None else code_tree_read
     tree_reads = []
 
@@ -3687,6 +3725,25 @@ def run_task_drive(args, *, store=None, sleep=None, advance_call=None,
                     return launched
     _print(result)
     return exit_code
+
+
+def _remote_test_host_refusal(task_id, host, config_path=None):
+    """#3920: refuse an advance/drive host name that is not configured, before any step.
+
+    The name is checked against the configured host names; nothing connects.
+    Returns None for a configured name. The refusal names only the code.
+    """
+    from . import remote_test
+    try:
+        remote_test._select_host(config_path, host)
+    except remote_test.RemoteHostUnknown:
+        code = remote_test.REMOTE_HOST_UNKNOWN
+    except LLMToolError:
+        code = 'CONFIG_INVALID'
+    else:
+        return None
+    return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
+            'next': 'REFUSED', 'codes': [code], 'acked': []}
 
 
 def _advance_lease_refusal(task_id, exc, fallback='TASK_ADVANCE_LEASE_UNAVAILABLE'):
@@ -3914,7 +3971,7 @@ def _repost_truncated_fail(args, *, store=None, github_get=None, gh_runner=None)
         comments = None
     code, block, replaced = review_transcript.truncated_fail_repost(claim, task, comments)
     base = {'task_id': args.task_id, 'pr': args.pr, 'head': head,
-            'version': claim.get('version'), 'reviewer_task': claim.get('reviewer_task')}
+            'version': review_classify.recorded_version(claim), 'reviewer_task': claim.get('reviewer_task')}
     if code is not None:
         _print(dict(base, state='REFUSED', code=code))
         return 1
@@ -3927,7 +3984,7 @@ def _repost_truncated_fail(args, *, store=None, github_get=None, gh_runner=None)
     try:
         recorded = review_result.record_review_result(
             store=store, task_id=args.task_id, executor_task=args.executor_task,
-            pr_number=args.pr, version=claim.get('version'), github_get=get)
+            pr_number=args.pr, version=review_classify.recorded_version(claim), github_get=get)
         record_state = recorded.get('state') if type(recorded) is dict else None
         record_code = None
     except LLMToolError as exc:
@@ -3936,7 +3993,7 @@ def _repost_truncated_fail(args, *, store=None, github_get=None, gh_runner=None)
     at = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     new_comment = recorded.get('comment_id') if type(recorded) is dict else None
     note = ('<!-- activity: type=pm_progress actor=PM target=PM status=RECORDED -->\n'
-            f'#2536 audited repost at {at}: the Claude Reviewer v{claim.get("version")} FAIL '
+            f'#2536 audited repost at {at}: the Claude Reviewer v{review_classify.recorded_version(claim)} FAIL '
             f'for HEAD {head} (reviewer task {claim.get("reviewer_task")}) was relayed as '
             f'header only in comment {replaced}; the full verdict from the reviewer transcript '
             f'is posted unedited as comment {new_comment} and supersedes it. Recorded: '
@@ -3946,7 +4003,7 @@ def _repost_truncated_fail(args, *, store=None, github_get=None, gh_runner=None)
                 new_comment_id=new_comment, record_state=record_state,
                 record_code=record_code,
                 audit_note_posted=getattr(response, 'returncode', 1) == 0))
-    return 0 if record_state == 'REVIEW_FAIL' else 1
+    return 0 if review_classify.classify_event_outcome(record_state) == review_classify.WORD_FAIL else 1
 
 
 def run_task_repair(args, *, store=None, github_get=None, dispatch_adapter=None,
@@ -4208,7 +4265,7 @@ _GITHUB_TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2
 
 def _is_ruling_claim(claim):
     """True when a review claim is an arbiter ruling (by purpose or text), not a formal verdict."""
-    if type(claim) is dict and 'purpose' in claim:
+    if type(claim) is dict and review_classify.has_purpose(claim):
         return True
     result = claim.get('review_result') if type(claim) is dict else None
     text = result.get('review_text') if type(result) is dict else None
@@ -4248,9 +4305,9 @@ def _dispute_ruling_claim(record, entry, *, pr, head, arbiter, reviewer_task,
     [claim] = candidates
     if arbiter_claim is not None:
         dispute = claim.get('dispute')
-        if (claim.get('purpose') != 'dispute_ruling' or
+        if (not review_classify.names_ruling(claim) or
                 claim.get('reviewer_task') != arbiter_claim.get('reviewer_task') or
-                claim.get('version') != arbiter_claim.get('version') or
+                review_classify.recorded_version(claim) != review_classify.recorded_version(arbiter_claim) or
                 type(dispute) is not dict or
                 dispute.get('pr') != entry.get('pr') or
                 dispute.get('head_sha') != entry.get('head_sha') or
@@ -4261,7 +4318,7 @@ def _dispute_ruling_claim(record, entry, *, pr, head, arbiter, reviewer_task,
     if (claim.get('state') != 'COMPLETED' or type(result) is not dict or
             claim.get('pr') != pr):
         _dispute_refuse('DISPUTE_RULING_CLAIM_INVALID')
-    if arbiter_claim is not None and result.get('verdict') != 'RULING':
+    if arbiter_claim is not None and review_classify.ruling_result_word(result) != review_classify.WORD_RULING:
         _dispute_refuse('DISPUTE_RULING_CLAIM_INVALID')
     if claim.get('head_sha') != head or result.get('head') != head:
         _dispute_refuse('DISPUTE_RULING_CLAIM_STALE')
@@ -4270,8 +4327,8 @@ def _dispute_ruling_claim(record, entry, *, pr, head, arbiter, reviewer_task,
     binding = record.get('task_binding')
     contract = binding.get('contract_digest') if type(binding) is dict else None
     text = result.get('review_text')
-    version, disputed = claim.get('version'), entry.get('review_version')
-    actual_reviewer = (claim.get('reviewer') if claim.get('purpose') == 'dispute_ruling'
+    version, disputed = review_classify.recorded_version(claim), entry.get('review_version')
+    actual_reviewer = (claim.get('reviewer') if review_classify.names_ruling(claim)
                        else claim_reviewer(claim))
     if (type(executor) is not str or not executor or
             claim.get('executor_task') != executor or
@@ -4369,13 +4426,13 @@ def _dispute_fail_verdict(record, pr, head):
     from .review_repair import verdict_findings
     # An arbiter's ruling claim is not a formal verdict and is never disputed.
     completed = [claim for claim in _dispute_review_claims(record, pr, head)
-                 if claim.get('state') == 'COMPLETED' and type(claim.get('version')) is int and
+                 if claim.get('state') == 'COMPLETED' and type(review_classify.recorded_version(claim)) is int and
                  type(claim.get('review_result')) is dict and not _is_ruling_claim(claim)]
     if not completed:
         _dispute_refuse('DISPUTE_NO_FAIL_VERDICT')
-    claim = max(completed, key=lambda item: item['version'])
+    claim = max(completed, key=lambda item: review_classify.recorded_version(item))
     result = claim['review_result']
-    if result.get('verdict') not in ('FAIL', 'FIX') or result.get('head') != head:
+    if review_classify.formal_result_word(result) not in (review_classify.WORD_FAIL, review_classify.WORD_FIX) or result.get('head') != head:
         _dispute_refuse('DISPUTE_NO_FAIL_VERDICT')
     findings = verdict_findings(result.get('review_text'))
     if findings is None:
@@ -4410,7 +4467,7 @@ def _dispute_append(store, task_id, *, pr, finding_id, evidence_ref, state, curr
         if any(item.get('state') == existing and item.get('head_sha') == head for item in same):
             _dispute_refuse('DISPUTE_ALREADY_' + existing)
     entry = {'finding_id': finding_id, 'pr': pr, 'head_sha': head,
-             'review_version': claim['version'], 'severity': severity, 'state': state,
+             'review_version': review_classify.recorded_version(claim), 'severity': severity, 'state': state,
              'evidence_ref': evidence_ref, 'opened_at': _timestamp()}
     store.compare_and_update(task_id, expected={'record_sha256': record.get('record_sha256')},
                              review_disputes=disputes + [entry])
@@ -4458,7 +4515,7 @@ def _dispute_rule_verified(record, entry, *, pr, head, finding_id, outcome, revi
         _dispute_refuse('DISPUTE_EVIDENCE_REF_INVALID')
     claims = _dispute_review_claims(record, pr, head)
     claim = next((item for item in claims
-                  if item.get('version') == entry.get('review_version') and
+                  if review_classify.recorded_version(item) == entry.get('review_version') and
                   item.get('state') == 'COMPLETED' and
                   not _is_ruling_claim(item)), None)
     if claim is None:
@@ -4579,12 +4636,12 @@ def _check_newer_formal_outcome(record, *, pr, head_sha, review_version):
 
     disputed_claim = None
     for item in claims:
-        if 'purpose' in item:
+        if review_classify.has_purpose(item):
             continue
         if (item.get('pr') == pr and item.get('head_sha') == head_sha and
-                item.get('version') == review_version and item.get('state') == 'COMPLETED'):
+                review_classify.recorded_version(item) == review_version and item.get('state') == 'COMPLETED'):
             result = item.get('review_result')
-            if (type(result) is dict and result.get('verdict') in ('FAIL', 'FIX') and
+            if (type(result) is dict and review_classify.formal_result_word(result) in (review_classify.WORD_FAIL, review_classify.WORD_FIX) and
                     result.get('head') == head_sha):
                 disputed_claim = item
                 break
@@ -4592,17 +4649,17 @@ def _check_newer_formal_outcome(record, *, pr, head_sha, review_version):
         _dispute_refuse('DISPUTE_NO_FAIL_VERDICT')
 
     for item in claims:
-        if 'purpose' in item:
+        if review_classify.has_purpose(item):
             continue
         if item.get('pr') == pr and item.get('head_sha') == head_sha:
-            ver = item.get('version')
+            ver = review_classify.recorded_version(item)
             if type(ver) is not int or ver > review_version:
                 _dispute_refuse('DISPUTE_VERDICT_NEWER')
 
     for ev in raw_events:
         if ev.get('source') == 'REVIEWER' and ev.get('source_sha') == head_sha:
-            if 'version' in ev:
-                ev_ver = ev.get('version')
+            if review_classify.has_version(ev):
+                ev_ver = review_classify.recorded_version(ev)
                 if type(ev_ver) is not int or ev_ver > review_version:
                     _dispute_refuse('DISPUTE_VERDICT_NEWER')
 
@@ -4720,7 +4777,7 @@ def _ruling_check(record, *, identity, arbiter_claim, claim_sha256, current_head
         if (type(ruling) is dict and ruling.get('path') == 'arbitrate' and
                 entry.get('arbiter_claim') == arbiter_claim and
                 ruling.get('claim_sha256') == claim_sha256 and
-                ruling.get('arbiter_claim_version') == arbiter_claim.get('version') and
+                ruling.get('arbiter_claim_version') == review_classify.recorded_version(arbiter_claim) and
                 ruling.get('reviewer_task') == arbiter_claim.get('reviewer_task')):
             return _recorded_ruled_result(record.get('task_id'), entry)
         _dispute_refuse('DISPUTE_ALREADY_RULED')
@@ -4738,9 +4795,9 @@ def _ruling_check(record, *, identity, arbiter_claim, claim_sha256, current_head
               list(raw_claims) if type(raw_claims) is list else [])
     matching_claims = [
         item for item in claims
-        if type(item) is dict and item.get('purpose') == 'dispute_ruling' and
+        if type(item) is dict and review_classify.names_ruling(item) and
         item.get('reviewer_task') == arbiter_claim.get('reviewer_task') and
-        item.get('version') == arbiter_claim.get('version')
+        review_classify.recorded_version(item) == review_classify.recorded_version(arbiter_claim)
     ]
     if len(matching_claims) != 1:
         _dispute_refuse('DISPUTE_RULING_CLAIM_INVALID')
@@ -4748,7 +4805,7 @@ def _ruling_check(record, *, identity, arbiter_claim, claim_sha256, current_head
     result = claim.get('review_result')
     dispute = claim.get('dispute')
     if (claim.get('state') != 'COMPLETED' or type(result) is not dict or
-            result.get('verdict') != 'RULING' or
+            review_classify.ruling_result_word(result) != review_classify.WORD_RULING or
             claim.get('pr') != identity['pr'] or
             claim.get('head_sha') != identity['head_sha'] or
             result.get('head') != identity['head_sha'] or
@@ -4792,11 +4849,11 @@ def _arbitrate_step_12(store, task_id, record, entry, claim, *,
     dispute = claim.get('dispute') if type(claim) is dict else None
     result = claim.get('review_result') if type(claim) is dict else None
     if (type(ac) is not dict or set(ac) != {'reviewer_task', 'version'} or
-            type(claim) is not dict or claim.get('purpose') != 'dispute_ruling' or
+            type(claim) is not dict or not review_classify.names_ruling(claim) or
             claim.get('reviewer_task') != ac.get('reviewer_task') or
-            claim.get('version') != ac.get('version') or
+            review_classify.recorded_version(claim) != review_classify.recorded_version(ac) or
             claim.get('state') != 'COMPLETED' or
-            type(result) is not dict or result.get('verdict') != 'RULING' or
+            type(result) is not dict or review_classify.ruling_result_word(result) != review_classify.WORD_RULING or
             type(result.get('review_text')) is not str or not result['review_text'].strip() or
             type(dispute) is not dict or
             dispute.get('pr') != entry.get('pr') or
@@ -4815,7 +4872,7 @@ def _arbitrate_step_12(store, task_id, record, entry, claim, *,
         'review_version': entry['review_version'],
         'finding_id': entry['finding_id'],
     }
-    arbiter_claim = {'reviewer_task': ac['reviewer_task'], 'version': ac['version']}
+    arbiter_claim = {'reviewer_task': ac['reviewer_task'], 'version': review_classify.recorded_version(ac)}
     claim_sha256 = _canonical_claim_sha256(claim)
     review_text = result['review_text']
     reviewer_key = claim['reviewer']
@@ -4899,9 +4956,9 @@ def _arbitrate_step_12(store, task_id, record, entry, claim, *,
 
         fresh_claim = next((
             c for c in _dispute_review_claims(fresh_record, identity['pr'], identity['head_sha'])
-            if c.get('purpose') == 'dispute_ruling' and
+            if review_classify.names_ruling(c) and
             c.get('reviewer_task') == arbiter_claim['reviewer_task'] and
-            c.get('version') == arbiter_claim['version']
+            review_classify.recorded_version(c) == review_classify.recorded_version(arbiter_claim)
         ), None)
         if fresh_claim is None:
             _dispute_refuse('DISPUTE_RULING_CLAIM_INVALID')
@@ -4951,7 +5008,7 @@ def _arbitrate_step_12(store, task_id, record, entry, claim, *,
             'path': 'arbitrate',
             'finding_id': identity['finding_id'],
             'review_version': identity['review_version'],
-            'arbiter_claim_version': arbiter_claim['version'],
+            'arbiter_claim_version': review_classify.recorded_version(arbiter_claim),
             'rules_sha256': verified_claim['rules_sha256'],
             'review_text_sha256': review_text_sha256,
             'claim_sha256': claim_sha256,
@@ -4969,7 +5026,7 @@ def _arbitrate_step_12(store, task_id, record, entry, claim, *,
             'head_sha': identity['head_sha'],
             'refs': {
                 'reviewer_task': arbiter_claim['reviewer_task'],
-                'version': arbiter_claim['version'],
+                'version': review_classify.recorded_version(arbiter_claim),
                 'comment_id': comment_id,
                 'claim_sha256': claim_sha256,
                 'review_text_sha256': review_text_sha256,
@@ -5004,9 +5061,9 @@ def _replay_arbiter_claim(store, task_id, record, disputes, index, entry, *,
               list(raw_claims) if type(raw_claims) is list else [])
     matching = [
         (i, c) for i, c in enumerate(claims)
-        if type(c) is dict and c.get('purpose') == 'dispute_ruling' and
+        if type(c) is dict and review_classify.names_ruling(c) and
         c.get('reviewer_task') == ac.get('reviewer_task') and
-        c.get('version') == ac.get('version')
+        review_classify.recorded_version(c) == review_classify.recorded_version(ac)
     ]
     if len(matching) != 1:
         _dispute_refuse('DISPUTE_RULING_CLAIM_INVALID')
@@ -5023,7 +5080,7 @@ def _replay_arbiter_claim(store, task_id, record, disputes, index, entry, *,
             'at': now,
             'actor': 'llmtool',
             'head_sha': head,
-            'refs': {'reviewer_task': ac['reviewer_task'], 'version': ac['version']},
+            'refs': {'reviewer_task': ac['reviewer_task'], 'version': review_classify.recorded_version(ac)},
         }]
         updated_disputes = list(disputes)
         updated_disputes[index] = updated_entry
@@ -5051,11 +5108,11 @@ def _replay_arbiter_claim(store, task_id, record, disputes, index, entry, *,
                     'task_id': task_id, 'state': 'DISPATCHED', 'code': 'ARBITER_PENDING',
                     'pr': pr, 'finding_id': finding_id, 'head_sha': head,
                     'reviewer': claim.get('reviewer'), 'reviewer_task': ac['reviewer_task'],
-                    'reviewer_session': claim.get('native_session_id'), 'version': ac['version'],
+                    'reviewer_session': claim.get('native_session_id'), 'version': review_classify.recorded_version(ac),
                 }
             _dispute_refuse(collected)
         res = collected.get('review_result') if type(collected) is dict else None
-        if type(res) is dict and res.get('verdict') == 'RULING':
+        if type(res) is dict and review_classify.ruling_result_word(res) == review_classify.WORD_RULING:
             fresh_record = store.get(task_id)
             fresh_entry = next((
                 item for item in (fresh_record.get('review_disputes') or [])
@@ -5071,9 +5128,9 @@ def _replay_arbiter_claim(store, task_id, record, disputes, index, entry, *,
         _dispute_refuse('DISPUTE_RULING_CLAIM_INVALID')
     if state == 'COMPLETED':
         res = claim.get('review_result')
-        if type(res) is dict and res.get('verdict') == 'BLOCKED':
+        if type(res) is dict and review_classify.ruling_result_word(res) == review_classify.WORD_BLOCKED:
             _dispute_refuse('DISPUTE_RULING_WITHHELD')
-        if type(res) is dict and res.get('verdict') == 'RULING':
+        if type(res) is dict and review_classify.ruling_result_word(res) == review_classify.WORD_RULING:
             return _arbitrate_step_12(
                 store, task_id, record, entry, claim,
                 current_head=current_head, github_get=github_get,
@@ -5113,12 +5170,12 @@ def dispute_arbitrate(store, task_id, *, pr, finding_id, current_head=None,
                           list(raw_claims) if type(raw_claims) is list else [])
                 matching = [
                     c for c in claims
-                    if type(c) is dict and c.get('purpose') == 'dispute_ruling' and
+                    if type(c) is dict and review_classify.names_ruling(c) and
                     c.get('reviewer_task') == ac.get('reviewer_task') and
-                    c.get('version') == ac.get('version')
+                    review_classify.recorded_version(c) == review_classify.recorded_version(ac)
                 ]
                 if (len(matching) == 1 and
-                        ruling.get('arbiter_claim_version') == ac.get('version') and
+                        ruling.get('arbiter_claim_version') == review_classify.recorded_version(ac) and
                         ruling.get('reviewer_task') == ac.get('reviewer_task') and
                         ruling.get('claim_sha256') == _canonical_claim_sha256(matching[0])):
                     return _recorded_ruled_result(task_id, ruled_entry)
@@ -5180,7 +5237,7 @@ def dispute_arbitrate(store, task_id, *, pr, finding_id, current_head=None,
         create_d6=create_d6, dispatch_session=dispatch_session,
         bind_session=bind_session, codex_runner=codex_runner)
     if (type(dispatch_result) is dict and dispatch_result.get('state') == 'COMPLETED' and
-            dispatch_result.get('verdict') == 'RULING'):
+            review_classify.ruling_result_word(dispatch_result) == review_classify.WORD_RULING):
         fresh_record = store.get(task_id)
         fresh_entry = next((
             item for item in (fresh_record.get('review_disputes') or [])
@@ -5196,9 +5253,9 @@ def dispute_arbitrate(store, task_id, *, pr, finding_id, current_head=None,
                   list(raw_claims) if type(raw_claims) is list else [])
         claim = next((
             c for c in claims
-            if type(c) is dict and c.get('purpose') == 'dispute_ruling' and
+            if type(c) is dict and review_classify.names_ruling(c) and
             c.get('reviewer_task') == ac.get('reviewer_task') and
-            c.get('version') == ac.get('version')
+            review_classify.recorded_version(c) == review_classify.recorded_version(ac)
         ), None)
         return _arbitrate_step_12(
             store, task_id, fresh_record, fresh_entry, claim,
@@ -6859,6 +6916,11 @@ def _matching_remote_test_receipt(task, *, executor_task, source_sha, paths):
         if type(claimed) is not str or claimed != hashlib.sha256(_json_bytes(digest_input)).hexdigest():
             break
         if remote_test.pass_receipt_covers(receipt, modules):
+            # #3920: a later exact-head host outcome, or one whose order cannot
+            # be established, means this PASS is not the head's latest result.
+            if remote_test.later_host_outcome(
+                    task, receipt, executor_task=executor_task, sha=source_sha) is not None:
+                break
             return receipt, None
         finals = receipt.get('final')
         if type(finals) is list and any(
@@ -8551,7 +8613,7 @@ def _validate_repair_packet(value):
             type(value.get('pr')) is not int or
             type(value.get('failed_head')) is not str or
             len(value['failed_head']) != 40 or
-            type(value.get('version')) is not int or
+            type(review_classify.recorded_version(value)) is not int or
             type(value.get('verdict_comment_id')) is not int or
             type(value.get('findings_count')) is not int or
             type(value.get('reviewer_text_excerpt_untrusted_data')) is not str or
@@ -10333,16 +10395,188 @@ def _gw_agent_write_landed(store, task, record):
         return False
 
 
+# #3781: the failure code of a result write the store refused (the run itself
+# returned a result, so it has ended once its cleanup is confirmed).
+_GW_AGENT_RESULT_WRITE_REJECTED = 'DEVELOPER_RESULT_PERSISTENCE_REJECTED'
+
+
+def _gw_agent_run_ended(state, error_code, cleanup_status=None, result_recorded=None):
+    """#3781: True only when a failed gw-agent run is known to have ended and
+    its result is not recorded. The one place that decides whether a failure
+    path saves and restores the run's partial write.
+
+    Security review v91 F1: a failure code alone is no proof that the run
+    ended (run_route raises ROUTE_OUTPUT_TOO_LARGE while the child is still
+    running). Only the run's own confirmed process cleanup (``cleanup_status``
+    exactly 'CONFIRMED', read by _gw_agent_cleanup_status) proves no child can
+    still write; without it nothing is restored.
+
+    With it:
+    - ``result_recorded`` exactly False (no result of this run is recorded:
+      every failure the delegate reaches before its result write, whether the
+      route returned or raised, or a rejected result write the store does not
+      hold) restores, whatever the recorded state (security review v92 F1 and
+      formal review at 908d9931 F1: a D6 session refusal, or an unexpected
+      fault after the result returned or inside run_route after its runner
+      confirmed cleanup, is recorded DEVELOPER_OUTCOME_UNKNOWN, yet the run
+      ended);
+    - a recorded result (any other value but None) is never restored;
+    - a rejected result write whose recording is in doubt (None) is never
+      restored;
+    - otherwise (a caller that states nothing about the result, None) a
+      failure recorded as DEVELOPER_UNAVAILABLE restores, a timeout included
+      (the runner kills the process group and confirms it), and a
+      DEVELOPER_OUTCOME_UNKNOWN record keeps every write.
+    An interruption never restores: the stop signal may land inside the
+    restore itself, and the caller re-raises at once.
+    """
+    if cleanup_status != 'CONFIRMED' or type(error_code) is not str:
+        return False
+    if error_code == 'DEVELOPER_INTERRUPTED':
+        return False
+    if result_recorded is False:
+        return True
+    if result_recorded is not None or error_code == _GW_AGENT_RESULT_WRITE_REJECTED:
+        return False
+    return state == 'DEVELOPER_UNAVAILABLE'
+
+
+def _gw_agent_cleanup_status(exc, run_cleanup=None):
+    """#3781 v91 F1: the run's own process cleanup proof, 'CONFIRMED' or 'UNKNOWN'.
+
+    A refusal that carries run_route's execution facts is judged by them.
+    Otherwise (a timeout, a collect failure, a refusal raised by the delegate
+    after the route returned) ``run_cleanup`` is the proof the delegate read
+    for this run: the returned result's cleanup status, or the runner's own
+    cleanup status after it raised (_gw_agent_runner_cleanup).
+    """
+    facts = getattr(exc, 'execution_facts', None)
+    if type(facts) is dict and 'cleanup_status' in facts:
+        return 'CONFIRMED' if facts.get('cleanup_status') == 'CONFIRMED' else 'UNKNOWN'
+    return 'CONFIRMED' if run_cleanup == 'CONFIRMED' else 'UNKNOWN'
+
+
+def _gw_agent_invocation_runner():
+    """#3781 security review v91 (HEAD 463b7565) F1: a process runner owned by
+    one gw-agent delegate invocation.
+
+    developer_routes.base._default_runner records its lifecycle cleanup on
+    the process-wide function in a ``finally`` (also when it raises: a
+    timeout, an oversized output), so a concurrent route can overwrite that
+    status between this run's ``finally`` and the delegate's read. This
+    builds a new function from the same code object, whose global
+    ``_default_runner`` name is the new function itself: it runs the process
+    exactly as the default runner does, but its ``finally`` records the
+    cleanup on this invocation's runner only. run_route reads the proof from
+    the runner it was given (the RouteResult's cleanup_status and a
+    refusal's execution facts), and the delegate reads it after a raise, so
+    no other run can confirm or reset it. The shared default runner keeps
+    its own attribute for every other route, unchanged.
+
+    If the default runner is not a plain function, the fallback runner
+    delegates to it and never confirms cleanup (no proof, no restore).
+    """
+    source = getattr(_route_base, '_default_runner', None)
+    if type(source) is FunctionType:
+        try:
+            namespace = dict(source.__globals__)
+            runner = FunctionType(source.__code__, namespace, source.__name__,
+                                  source.__defaults__, source.__closure__)
+            runner.__kwdefaults__ = (dict(source.__kwdefaults__)
+                                     if source.__kwdefaults__ else None)
+            namespace['_default_runner'] = runner
+            runner.last_cleanup_status = 'UNKNOWN'
+            return runner
+        except Exception:
+            pass
+
+    def runner(*args, **kwargs):
+        try:
+            return source(*args, **kwargs)
+        finally:
+            runner.last_cleanup_status = 'UNKNOWN'
+    runner.last_cleanup_status = 'UNKNOWN'
+    return runner
+
+
+def _gw_agent_runner_reset_cleanup(runner):
+    """#3781: forget any earlier cleanup proof of this invocation's runner at
+    the launch boundary (run_route's boundary probes run through the same
+    runner before the launch), so a later 'CONFIRMED' is this run's own."""
+    try:
+        runner.last_cleanup_status = 'UNKNOWN'
+    except Exception:
+        pass
+
+
+def _gw_agent_runner_cleanup(runner):
+    """#3781: 'CONFIRMED' only when this invocation's runner confirmed its cleanup."""
+    value = getattr(runner, 'last_cleanup_status', None)
+    return 'CONFIRMED' if value == 'CONFIRMED' else 'UNKNOWN'
+
+
+def _gw_agent_result_recorded(store, task, record):
+    """#3781: True when ``record`` is the saved developer, False when another
+    record is saved, None when the store cannot be read (recording in doubt)."""
+    try:
+        current = store.get(task['task_id'])
+    except Exception:
+        return None
+    if type(current) is not dict:
+        return None
+    return current.get('developer') == record
+
+
+def _gw_agent_partial_hook(store, task, developer, root, start_head, write_paths):
+    """#3781: the failure writer's save-and-restore step for one launched run.
+
+    Returns a callable ``(state, error_code, cleanup_status=None,
+    result_recorded=None)`` giving None or the fixed dirty-after-failure cause
+    code. It restores only when _gw_agent_run_ended says the run is known to
+    have ended without a recorded result; otherwise it only reads the write
+    paths.
+    """
+    task_id = task.get('task_id') if type(task) is dict else None
+    assignment_id = developer.get('assignment_id') if type(developer) is dict else None
+    paths = list(write_paths)
+
+    def settle(state, error_code, cleanup_status=None, result_recorded=None):
+        return gw_agent_partial_restore.settle(
+            store, task_id=task_id, assignment_id=assignment_id, root=root,
+            start_head=start_head, write_paths=paths,
+            restore=_gw_agent_run_ended(state, error_code, cleanup_status,
+                                        result_recorded))
+    return settle
+
+
 def _persist_gw_agent_failure(store, task, developer, expected_developer, error_code, *,
                               state='DEVELOPER_UNAVAILABLE', provider_evidence=None,
                               interrupted=False, stderr=None, error_cause=None,
-                              retry_after=None, usage=None, budget=False):
+                              retry_after=None, usage=None, budget=False,
+                              partial_restore=None, cleanup_status=None,
+                              result_recorded=None):
     """The gw-agent delegate's failure writer (its ``persist_failure``).
 
     #3347: moved unchanged out of run_task_gw_agent_delegate, whose local
     persist_failure only forwards here with the last saved record
     (``expected_developer``) read at call time, so the writer itself can be
     tested. Returns 1 after one failure record is saved.
+
+    #3781: ``partial_restore`` (_gw_agent_partial_hook, given only once the
+    run may have been launched) runs before the record is written. A run known
+    to have ended has its partial write saved to private Task state and undone;
+    when the run may still be writing, or the save or restore fails, nothing
+    is deleted and the record carries the dirty-after-failure cause code. That
+    cause wins over a snapshot cause; partial usage counts, which are never
+    saved without their own mark (#1019), are then left out.
+    ``cleanup_status`` is the run's process cleanup proof; only 'CONFIRMED'
+    lets the step restore (security review v91 F1). ``result_recorded`` is
+    False when this run's result is known not to be recorded (every failure
+    the delegate reaches before its result write, or a rejected result write
+    the store does not hold), None when its recording is in doubt or not
+    stated (_gw_agent_run_ended decides).
+    The dirty-after-failure cause wins over any other cause, a rejected result
+    write's store code included (security review v92 F2).
     """
     # #2367: file the failure class in the existing availability record
     # before the Developer failure write, so a later admission sees the
@@ -10353,6 +10587,20 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
             task_id=task.get('task_id'))
     except Exception:
         pass
+    if partial_restore is not None:
+        try:
+            dirty_cause = partial_restore(state, error_code, cleanup_status,
+                                          result_recorded)
+        except Exception:
+            dirty_cause = gw_agent_partial_restore.DIRTY_AFTER_FAILURE
+        # Security review v92 F2: a D6 left dirty always says so, a rejected
+        # result write included. Its error_code still names the store refusal
+        # (DEVELOPER_RESULT_PERSISTENCE_REJECTED); the store's own fixed code
+        # stays in error_cause only when the D6 is clean.
+        if dirty_cause is not None:
+            error_cause = gw_agent_partial_restore.DIRTY_AFTER_FAILURE
+            if type(usage) is dict and usage.get('partial'):
+                usage = None
     # Start from the last saved record, never the in-flight one: the refused
     # write may be what carries the fault, and the saved identity is the only
     # one the store gate lets a failure state keep. A claim refused before
@@ -10440,12 +10688,23 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
 
 
 def _persist_gw_agent_route_refusal(store, task, developer, expected_developer, exc, *,
-                                    owner_gate_denied, route):
+                                    owner_gate_denied, route, partial_restore=None,
+                                    cleanup_status=None, result_recorded=None):
     """The gw-agent delegate's failure write for a route refusal (RouteError).
 
     #3347: moved unchanged out of run_task_gw_agent_delegate, which calls only
     this, so a real refusal can be tested through the real writer.
+    #3781: ``partial_restore`` is passed on to the writer unchanged, with the
+    run's cleanup proof from _gw_agent_cleanup_status: the refusal's own
+    execution facts when it carries them, else the proof the delegate read for
+    this run (``cleanup_status``: the returned result's, or the runner's after
+    it raised, as for a timeout or a collect failure). ``result_recorded`` is
+    False from the delegate (no refusal is raised after its result write, so
+    the result is known not to be recorded), None from a caller that states
+    nothing; the writer passes it to _gw_agent_run_ended, the one place that
+    decides.
     """
+    cleanup_status = _gw_agent_cleanup_status(exc, cleanup_status)
     code = 'DEVELOPER_' + (exc.code if not owner_gate_denied else 'DISPATCH_DENIED')
     gateway_code = exc.facts.get('gateway_code') if type(exc.facts) is dict else None
     if (not owner_gate_denied and type(gateway_code) is str and
@@ -10467,7 +10726,9 @@ def _persist_gw_agent_route_refusal(store, task, developer, expected_developer, 
         budget=budget,
         # #3347: the refusal's fixed snapshot facts, when it carries them.
         # A partial-usage mark set by the writer still wins.
-        error_cause=_snapshot_failure_cause(exc))
+        error_cause=_snapshot_failure_cause(exc),
+        partial_restore=partial_restore, cleanup_status=cleanup_status,
+        result_recorded=result_recorded)
 
 
 def run_task_gw_agent_delegate(args, *, store, route_runner=None,
@@ -10758,10 +11019,33 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
         raise _prelaunch_error('developer assignment already exists; duplicate dispatch refused',
                                'DEVELOPER_ALREADY_ASSIGNED') from None
     expected_developer = copy.deepcopy(claimed['developer'])
+    # #3781: set just before the route may launch, cleared only once the
+    # result is recorded; read at call time by persist_failure.
+    partial_hook = None
+    # #3781 v91 F1: the run's own process cleanup proof, read once the route
+    # returned (the result's) or raised after the launch (the runner's); every
+    # failure branch below reaches the writer with this same proof, and
+    # _gw_agent_run_ended alone decides from it whether the run is settled.
+    run_cleanup = None
+    # #3781 security review v92 F1, formal review at 908d9931 F1: no result is
+    # recorded before the result write below, whether the route returned or
+    # raised (a refusal, a timeout, an unexpected fault inside run_route after
+    # its runner confirmed cleanup). Every failure branch before that write
+    # therefore passes this known fact, result_recorded=False, and reaches the
+    # same save-and-restore decision (_gw_agent_run_ended), which then rests
+    # only on the run's own cleanup proof. The result write alone passes what
+    # it read back from the store (True, False or None when in doubt).
+    no_result_recorded = False
+    # #3781 security review v91 (HEAD 463b7565) F1: the process runner this
+    # invocation alone owns, so its cleanup proof is never another run's.
+    process_runner = _gw_agent_invocation_runner()
 
     def persist_failure(error_code, **kwargs):
         # #3347: the writer itself is _persist_gw_agent_failure; this reads the
         # last saved record (expected_developer) at call time, as before.
+        kwargs.setdefault('partial_restore', partial_hook)
+        kwargs.setdefault('cleanup_status', run_cleanup)
+        kwargs.setdefault('result_recorded', no_result_recorded)
         return _persist_gw_agent_failure(store, task, developer, expected_developer,
                                          error_code, **kwargs)
 
@@ -10832,8 +11116,24 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                 findings.append('PM guidance:\n' + repair_packet['pm_guidance'])
             task_input = dict(task_input, task_id=site.gateway_task_id, findings=findings)
             site.check_scope(task_input)
-        # #1502 WP-F: gw-agent receives no role cards. run_route records that
-        # once per launched run, at the launch boundary after every refusal check.
+        def on_launch():
+            # #3781: armed only at the launch boundary (run_route calls this
+            # right before the process starts, after every refusal check), so a
+            # refusal before any process could write never runs the restore
+            # step and its failure record stays as main writes it. From here a
+            # failure with no recorded result saves and undoes the run's
+            # partial write (or reports the D6 dirty when it cannot).
+            nonlocal partial_hook
+            partial_hook = _gw_agent_partial_hook(store, task, developer, registration.root,
+                                                  snapshot.head, write_paths)
+            # Only this run's own runner may now confirm its cleanup.
+            _gw_agent_runner_reset_cleanup(process_runner)
+            # #1502 WP-F: gw-agent receives no role cards. run_route records
+            # that once per launched run.
+            _record_gw_agent_skill_not_delivered(task)
+        # run_route gets this invocation's own runner; an injected route
+        # runner (tests) keeps its own signature.
+        route_kwargs = {'runner': process_runner} if route_runner is None else {}
         try:
             result = execute(route, {'root': registration.root, 'model': model, 'effort': effort,
                 'expected_branch': registration.branch, 'expected_head': snapshot.head,
@@ -10841,11 +11141,20 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                 'prompt': prompt, 'task': task_input, 'timeout': timeout,
                 'state_dirs': (), **site.route_fields()},
                 gate=route_gate, boundary=for_platform(),
-                snapshot=capture_snapshot,
-                on_launch=lambda: _record_gw_agent_skill_not_delivered(task))
+                snapshot=capture_snapshot, **route_kwargs,
+                on_launch=on_launch)
+        except BaseException:
+            # #3781: a refusal raised after the launch without execution facts
+            # (a timeout, a collect failure) or an unexpected fault raised
+            # inside run_route (908d9931 F1) is judged by this invocation's
+            # runner's own cleanup proof; before the launch there is no hook.
+            if partial_hook is not None:
+                run_cleanup = _gw_agent_runner_cleanup(process_runner)
+            raise
         finally:
             cleanup_audit_copies()
-        after_registration = task_completion.read_d6_registration(
+        run_cleanup = getattr(result, 'cleanup_status', None)
+        after_registration =task_completion.read_d6_registration(
             registration.task_id, registration.common_dir)
         after = task_completion.collect_git_snapshot(registration.root)
         if (after_registration != registration or after.root != registration.root or
@@ -10893,7 +11202,9 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                 registration.native_session_id or '') is not None)
     except _D6SessionRefused as exc:
         # #1895: a bind helper that timed out or did not start is not a session
-        # conflict, so it keeps its own code.
+        # conflict, so it keeps its own code. #3781 v92 F1: no result is
+        # recorded yet, so persist_failure passes result_recorded=False and a
+        # run with confirmed cleanup is saved and restored.
         if exc.code == 'D6_BIND_NATIVE_SESSION_HELPER_UNAVAILABLE':
             return persist_failure('DEVELOPER_GW_AGENT_' + exc.code,
                                    state='DEVELOPER_OUTCOME_UNKNOWN')
@@ -10904,8 +11215,16 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     except RouteError as exc:
         return _persist_gw_agent_route_refusal(
             store, task, developer, expected_developer, exc,
-            owner_gate_denied=owner_gate_denied, route=route)
+            owner_gate_denied=owner_gate_denied, route=route,
+            cleanup_status=run_cleanup,
+            result_recorded=no_result_recorded,
+            partial_restore=partial_hook)
     except Exception:
+        # An unexpected fault, inside run_route or after it returned: the same
+        # settle step as above (result_recorded=False). Formal review at
+        # 908d9931 F1: a fault raised inside run_route after its runner
+        # confirmed cleanup is a known-ended run and is saved and restored;
+        # without that proof (run_cleanup not 'CONFIRMED') every write is kept.
         return persist_failure('DEVELOPER_RESULT_UNKNOWN',
                                state='DEVELOPER_OUTCOME_UNKNOWN')
     except BaseException:
@@ -10914,18 +11233,29 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     finally:
         if site is not None:
             site.__exit__(None, None, None)
+    # #3781: the hook stays armed through the result write. A rejected write
+    # first reads whether the result was in fact recorded: a recorded result
+    # is never undone; an unrecorded one of a known-ended run is saved and
+    # restored before its failure record (_gw_agent_run_ended decides); one in
+    # doubt keeps every write.
     try:
         store.compare_and_update(
             task['task_id'], expected={'developer': expected_developer},
             developer=developer, completion=completion)
     except Exception as exc:
-        if not write_landed(developer):
-            return persist_failure('DEVELOPER_RESULT_PERSISTENCE_REJECTED',
+        recorded = _gw_agent_result_recorded(store, task, developer)
+        if recorded is not True:
+            return persist_failure(_GW_AGENT_RESULT_WRITE_REJECTED,
                                    state='DEVELOPER_OUTCOME_UNKNOWN',
-                                   error_cause=_error_cause(exc))
+                                   error_cause=_error_cause(exc),
+                                   result_recorded=recorded)
     except BaseException:
+        # An interrupted result write is in doubt: nothing is settled.
+        partial_hook = None
         persist_interrupted()
         raise
+    # The result is recorded; nothing after this undoes it.
+    partial_hook = None
     return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
 
 
@@ -12193,7 +12523,7 @@ def _formal_reviewed_heads(records):
         for claim in claims:
             if type(claim) is not dict:
                 return None
-            if 'purpose' in claim or claim.get('review_kind', 'formal') != 'formal':
+            if review_classify.has_purpose(claim) or review_classify.classify_review_kind(claim) != review_classify.KIND_FORMAL:
                 continue
             if claim.get('state') not in ('DISPATCHED', 'COMPLETED'):
                 continue
@@ -12207,7 +12537,7 @@ def _formal_reviewed_heads(records):
             if event.get('source') == 'EC2_REMOTE_TEST':
                 tested = True
             if (event.get('source') != 'REVIEWER' or
-                    event.get('review_kind', 'formal') != 'formal'):
+                    review_classify.classify_review_kind(event) != review_classify.KIND_FORMAL):
                 continue
             head = event.get('source_sha')
             if type(head) is not str or not head:
@@ -12360,9 +12690,9 @@ def _formal_pass_at_repair_head(args, store, d6_binding, current_task_id):
                     return False
                 if claim.get('head_sha') != head:
                     continue
-                version = claim.get('version')
+                version = review_classify.recorded_version(claim)
                 if (_is_ruling_claim(claim) or
-                        review_result.review_kind(claim) != 'formal' or
+                        review_result.review_kind(claim) != review_classify.KIND_FORMAL or
                         claim.get('executor_task') != executor_task or
                         type(version) is not int or isinstance(version, bool)):
                     return False
@@ -12376,7 +12706,7 @@ def _formal_pass_at_repair_head(args, store, d6_binding, current_task_id):
         _version, record, claim = latest[0]
         result = claim.get('review_result')
         return (claim.get('state') == 'COMPLETED' and type(result) is dict and
-                result.get('verdict') == 'PASS' and result.get('head') == head and
+                review_classify.formal_result_word(result) == review_classify.WORD_PASS and result.get('head') == head and
                 type(record.get('task_id')) is str and
                 result.get('task_id') == record.get('task_id'))
     except Exception:

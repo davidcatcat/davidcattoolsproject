@@ -1406,9 +1406,9 @@ class TaskSubmissionCLITests(unittest.TestCase):
             return real_remote_test(*args, transport=transport, **kwargs)
 
         with patch.object(remote_test, 'run_remote_test', side_effect=run_with_transport), \
-                patch.object(remote_test, '_config', return_value={
+                patch.object(remote_test, '_select_host', return_value=('ec2-1', {
                     'host': 'ec2.example', 'user': 'tester',
-                    'repo_path': '/srv/repo', 'python': '/usr/bin/python3'}):
+                    'repo_path': '/srv/repo', 'python': '/usr/bin/python3'})):
             submission_cli.run_task_remote_test(Namespace(
                 task_id=task['task_id'], executor_task=d6_task_id,
                 sha=result_head, ref='refs/heads/feat/test-executor',

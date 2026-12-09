@@ -2515,15 +2515,24 @@ class GwAgentRealStoreTests(unittest.TestCase):
         self._assert_failed(task, 'DEVELOPER_UNAVAILABLE',
                             'DEVELOPER_GW_AGENT_MODEL_UNVERIFIED')
 
+    def _partial_saved(self, task):
+        from llmtool import gw_agent_partial_restore
+        return gw_agent_partial_restore.partial_state_path(
+            self.store, task['task_id'], task['developer']['assignment_id'])
+
     def test_rejected_execution_block_never_strands_the_task(self):
-        for name, fault, kept in (
+        # #3781: the result write is rejected and the result is not recorded.
+        # A run whose returned result confirms its cleanup has ended, so its
+        # write is saved privately and undone before the failure record; a run
+        # whose cleanup is not confirmed keeps every write.
+        for name, fault, kept, ended in (
                 ('unconfirmed-cleanup', {'cleanup_status': 'UNKNOWN'},
-                 {'cleanup_status': 'UNKNOWN'}),
-                ('no-session', {'session_id': None}, {'native_session_id': None}),
-                ('bad-session', {'session_id': 'not a session'}, None),
-                ('bad-cleanup', {'cleanup_status': 'LEFT_RUNNING'}, None),
-                ('bad-exit-code', {'exit_code': 999}, None),
-                ('bad-stdout-digest', {'stdout_sha256': 'not-a-digest'}, None)):
+                 {'cleanup_status': 'UNKNOWN'}, False),
+                ('no-session', {'session_id': None}, {'native_session_id': None}, True),
+                ('bad-session', {'session_id': 'not a session'}, None, True),
+                ('bad-cleanup', {'cleanup_status': 'LEFT_RUNNING'}, None, False),
+                ('bad-exit-code', {'exit_code': 999}, None, True),
+                ('bad-stdout-digest', {'stdout_sha256': 'not-a-digest'}, None, True)):
             with self.subTest(fault=name), \
                  patch.object(task_submission_cli, 'run_task_direct_result_event') as callback:
                 self._fresh_store()
@@ -2545,11 +2554,222 @@ class GwAgentRealStoreTests(unittest.TestCase):
                     else:
                         self.assertIsNone(developer['execution'])
                         self.assertNotIn('changed_files', developer)
-                    (self.root / target).unlink()
+                    saved = self._partial_saved(task)
+                    if ended:
+                        self.assertFalse((self.root / target).exists())
+                        self.assertEqual(self._git('status', '--porcelain'), '')
+                        self.assertIn('+hello synthetic', json.loads(
+                            saved.read_text(encoding='utf-8'))['diff'])
+                        self.assertNotEqual(developer.get('error_cause'),
+                                            'GW_AGENT_D6_DIRTY_AFTER_FAILURE')
+                    else:
+                        self.assertEqual((self.root / target).read_text(),
+                                         'hello synthetic\n')
+                        self.assertFalse(saved.exists())
+                        (self.root / target).unlink()
                 finally:
                     # An unknown outcome without confirmed cleanup still holds
                     # executor-d6; the next fault runs as a new Task on it.
                     self._release_d6()
+
+    def test_launched_refusal_without_facts_is_judged_by_the_runner_cleanup(self):
+        # #3781 formal review at 36e2b99a, findings 1 and 2: a refusal raised
+        # after the launch with no execution facts (a collect failure after the
+        # runner returned, a timeout) reaches the writer with the runner's own
+        # cleanup proof. Confirmed: the run ended, so its write is saved and
+        # undone. Not confirmed: every write is kept with the dirty cause.
+        # Security review v91 (HEAD 463b7565) F1: the proof is this
+        # invocation's own runner's; a concurrent route confirming the shared
+        # default runner never counts.
+        shared = base_module._default_runner
+        self.addCleanup(setattr, shared, 'last_cleanup_status',
+                        getattr(shared, 'last_cleanup_status', 'UNKNOWN'))
+        for code, cleanup, ended in (
+                ('GW_AGENT_COLLECT_FAILED', 'CONFIRMED', True),
+                ('GW_AGENT_TIMEOUT', 'CONFIRMED', True),
+                ('GW_AGENT_TIMEOUT', 'UNKNOWN', False),
+                ('GW_AGENT_COLLECT_FAILED', 'UNKNOWN', False)):
+            target = f'gw-agent-launched-{code.lower()}-{cleanup.lower()}.md'
+
+            def own_runner(*_args, **_kwargs):
+                raise AssertionError('the injected route starts no process')
+            own_runner.last_cleanup_status = 'UNKNOWN'
+
+            def launched(_route, request, *, on_launch, _target=target, _code=code,
+                         _cleanup=cleanup, _runner=own_runner, **_kwargs):
+                on_launch()
+                Path(request['root'], _target).write_text('partial synthetic\n',
+                                                          encoding='utf-8')
+                # What this run's runner records in its finally block; then
+                # a concurrent route records the opposite on the shared one.
+                _runner.last_cleanup_status = _cleanup
+                shared.last_cleanup_status = ('UNKNOWN' if _cleanup == 'CONFIRMED'
+                                              else 'CONFIRMED')
+                raise RouteError(_code)
+
+            with self.subTest(code=code, cleanup=cleanup), \
+                    patch.object(task_submission_cli, '_gw_agent_invocation_runner',
+                                 return_value=own_runner):
+                self._fresh_store()
+                code_, task = self._delegate(target, route_runner=launched)
+                developer = task['developer']
+                self.assertEqual(code_, 1)
+                self._assert_failed(task, 'DEVELOPER_UNAVAILABLE', 'DEVELOPER_' + code)
+                saved = self._partial_saved(task)
+                if ended:
+                    self.assertFalse((self.root / target).exists())
+                    self.assertEqual(self._git('status', '--porcelain'), '')
+                    self.assertIn('+partial synthetic', json.loads(
+                        saved.read_text(encoding='utf-8'))['diff'])
+                    self.assertNotIn('error_cause', developer)
+                else:
+                    self.assertEqual((self.root / target).read_text(encoding='utf-8'),
+                                     'partial synthetic\n')
+                    self.assertFalse(saved.exists())
+                    self.assertEqual(developer['error_cause'],
+                                     'GW_AGENT_D6_DIRTY_AFTER_FAILURE')
+                    (self.root / target).unlink()
+
+    def test_unexpected_fault_inside_the_route_is_settled_by_the_runner_cleanup(self):
+        # #3781 formal review at 908d9931 F1: an unexpected (non-RouteError)
+        # fault raised inside run_route after its runner confirmed cleanup is
+        # recorded DEVELOPER_RESULT_UNKNOWN, but the run has ended and no
+        # result was recorded: its write is saved and undone. Without the
+        # runner's confirmed cleanup every write is kept with the dirty cause.
+        shared = base_module._default_runner
+        self.addCleanup(setattr, shared, 'last_cleanup_status',
+                        getattr(shared, 'last_cleanup_status', 'UNKNOWN'))
+        for cleanup, ended in (('CONFIRMED', True), ('UNKNOWN', False)):
+            target = f'gw-agent-fault-inside-route-{cleanup.lower()}.md'
+
+            def own_runner(*_args, **_kwargs):
+                raise AssertionError('the injected route starts no process')
+            own_runner.last_cleanup_status = 'UNKNOWN'
+
+            def faulting(_route, request, *, on_launch, _target=target,
+                         _cleanup=cleanup, _runner=own_runner, **_kwargs):
+                on_launch()
+                Path(request['root'], _target).write_text('partial synthetic\n',
+                                                          encoding='utf-8')
+                # This run's runner records its cleanup in its finally block;
+                # a concurrent route records the opposite on the shared one.
+                _runner.last_cleanup_status = _cleanup
+                shared.last_cleanup_status = ('UNKNOWN' if _cleanup == 'CONFIRMED'
+                                              else 'CONFIRMED')
+                raise RuntimeError('synthetic fault after the runner returned')
+
+            with self.subTest(cleanup=cleanup), \
+                    patch.object(task_submission_cli, '_gw_agent_invocation_runner',
+                                 return_value=own_runner), \
+                    patch.object(task_submission_cli,
+                                 'run_task_direct_result_event') as callback:
+                self._fresh_store()
+                try:
+                    code, task = self._delegate(target, route_runner=faulting)
+                    callback.assert_not_called()
+                    self.assertEqual(code, 1)
+                    self._assert_failed(task, 'DEVELOPER_OUTCOME_UNKNOWN',
+                                        'DEVELOPER_RESULT_UNKNOWN')
+                    developer = task['developer']
+                    saved = self._partial_saved(task)
+                    if ended:
+                        self.assertFalse((self.root / target).exists())
+                        self.assertEqual(self._git('status', '--porcelain'), '')
+                        self.assertIn('+partial synthetic', json.loads(
+                            saved.read_text(encoding='utf-8'))['diff'])
+                        self.assertNotIn('error_cause', developer)
+                    else:
+                        self.assertEqual((self.root / target).read_text(encoding='utf-8'),
+                                         'partial synthetic\n')
+                        self.assertFalse(saved.exists())
+                        self.assertEqual(developer['error_cause'],
+                                         'GW_AGENT_D6_DIRTY_AFTER_FAILURE')
+                finally:
+                    if (self.root / target).exists():
+                        (self.root / target).unlink()
+                    # An unknown outcome holds executor-d6 until abandoned.
+                    self._release_d6()
+
+    def test_unexpected_fault_after_the_route_returned_is_settled_by_its_cleanup(self):
+        # #3781 security review v92 F1: an unexpected fault after the route
+        # returned is recorded DEVELOPER_OUTCOME_UNKNOWN, yet the run has
+        # ended and its result is not recorded. Confirmed cleanup: the write
+        # is saved and undone. Unconfirmed: every write is kept and the record
+        # carries the dirty-after-failure cause.
+        # The fault is injected at the reply step, which runs after the route
+        # returned and before the result write. _delegate itself replaces
+        # _bind_direct_native_session for every call, so a fault patched on
+        # that name here would be shadowed and never raise (EC2 run at
+        # d0aac106: the run then went on to the result write).
+        for name, fault, ended in (('confirmed', {}, True),
+                                   ('unconfirmed', {'cleanup_status': 'UNKNOWN'}, False)):
+            target = f'gw-agent-fault-after-return-{name}.md'
+            with self.subTest(cleanup=name), \
+                    patch.object(task_submission_cli, '_attach_developer_reply',
+                                 side_effect=RuntimeError('synthetic fault')) as reply, \
+                    patch.object(task_submission_cli,
+                                 'run_task_direct_result_event') as callback:
+                self._fresh_store()
+                try:
+                    code, task = self._delegate(
+                        target, route_runner=self._route_result_with(**fault))
+                    # The fault really fired after the route returned.
+                    reply.assert_called_once()
+                    callback.assert_not_called()
+                    self.assertEqual(code, 1)
+                    self._assert_failed(task, 'DEVELOPER_OUTCOME_UNKNOWN',
+                                        'DEVELOPER_RESULT_UNKNOWN')
+                    developer = task['developer']
+                    saved = self._partial_saved(task)
+                    if ended:
+                        self.assertFalse((self.root / target).exists())
+                        self.assertEqual(self._git('status', '--porcelain'), '')
+                        self.assertIn('+hello synthetic', json.loads(
+                            saved.read_text(encoding='utf-8'))['diff'])
+                        self.assertNotIn('error_cause', developer)
+                    else:
+                        self.assertEqual((self.root / target).read_text(),
+                                         'hello synthetic\n')
+                        self.assertFalse(saved.exists())
+                        self.assertEqual(developer['error_cause'],
+                                         'GW_AGENT_D6_DIRTY_AFTER_FAILURE')
+                finally:
+                    if (self.root / target).exists():
+                        (self.root / target).unlink()
+                    # An unknown outcome holds executor-d6 until abandoned.
+                    self._release_d6()
+
+    def test_rejected_result_write_left_dirty_names_the_dirty_cause(self):
+        # #3781 security review v92 F2: a rejected result write whose run
+        # cleanup is not confirmed keeps every write; the record says the D6
+        # is dirty, and its error_code still names the store refusal.
+        target = 'gw-agent-rejected-unconfirmed-dirty.md'
+        try:
+            with patch.object(task_submission_cli, 'run_task_direct_result_event') as callback:
+                code, task = self._delegate(
+                    target, route_runner=self._route_result_with(cleanup_status='UNKNOWN'))
+            callback.assert_not_called()
+            self.assertEqual(code, 1)
+            self._assert_failed(task, 'DEVELOPER_OUTCOME_UNKNOWN',
+                                'DEVELOPER_RESULT_PERSISTENCE_REJECTED')
+            self.assertEqual((self.root / target).read_text(), 'hello synthetic\n')
+            self.assertFalse(self._partial_saved(task).exists())
+            self.assertEqual(task['developer']['error_cause'],
+                             'GW_AGENT_D6_DIRTY_AFTER_FAILURE')
+        finally:
+            if (self.root / target).exists():
+                (self.root / target).unlink()
+            self._release_d6()
+
+    def test_rejected_result_write_that_landed_is_never_restored(self):
+        # #3781 finding 3: a rejected result write whose result was in fact
+        # recorded is a success; nothing is saved or undone.
+        target = 'gw-agent-responded-landed-kept.md'
+        code, task = self._delegate(target, wrap_store=self._store_faulting(
+            state='DEVELOPER_RESPONDED', landed=True))
+        self.assertEqual(code, 0)
+        self._assert_success_persisted(task, target)
+        self.assertFalse(self._partial_saved(task).exists())
 
     def test_owner_pause_on_the_dispatching_write_is_persisted(self):
         paused = worker_dispatch.PolicyDecision('gw-agent', False, 'OWNER_PAUSED',
@@ -3189,7 +3409,14 @@ class GwAgentRealStoreTests(unittest.TestCase):
         self.assertIsNone(developer['artifact'])
         self.assertEqual(self._d6_session(), foreign)
         self.assertEqual(len(calls), 1)
-        (self.root / 'gw-agent-two.md').unlink()
+        # #3781 security review v92 F1: the refusal came after the route
+        # returned a result with confirmed cleanup, so the run has ended
+        # without a recorded result: its write is saved privately and undone.
+        self.assertFalse((self.root / 'gw-agent-two.md').exists())
+        self.assertEqual(self._git('status', '--porcelain'), '')
+        self.assertIn('+hello synthetic', json.loads(
+            self._partial_saved(second).read_text(encoding='utf-8'))['diff'])
+        self.assertNotIn('error_cause', developer)
         self._release_d6()
 
     def _complete_with_reviewer_session(self, target, reviewer_native):

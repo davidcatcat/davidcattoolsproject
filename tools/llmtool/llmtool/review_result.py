@@ -18,8 +18,10 @@ _CODEX_BINDING = re.compile(
     r'LLMTOOL-REVIEW-BINDING v1 task=([0-9a-f]{32}) run=([0-9a-f]{32}) '
     r'contract=([0-9a-f]{64}) head=([0-9a-f]{40})\Z')
 _SECURITY_VERDICT_MARKER = re.compile(
-    r'<!-- activity: type=security_review_verdict actor=Codex target=PM '
-    r'status=(PASS|FIX|FAIL) -->\Z')
+    r'<!-- activity: type=security_review_verdict actor=(?P<actor>Codex|Claude|AGY) target=PM '
+    r'status=(?P<status>PASS|FIX|FAIL) -->\Z')
+# The model family of each security Reviewer; it may not be a writer's family.
+_SECURITY_ACTOR_FAMILIES = {'Codex': 'codex', 'Claude': 'claude', 'AGY': 'claude'}
 _SECURITY_BINDING = re.compile(
     r'LLMTOOL-SECURITY-REVIEW-BINDING v1 task=([0-9a-f]{32}) run=([0-9a-f]{32}) '
     r'contract=([0-9a-f]{64}) head=([0-9a-f]{40})\Z')
@@ -71,12 +73,13 @@ def _codex_formal_pass(lines, *, head, version, task_id, run_id, contract_digest
     )
 
 
-def _codex_security_pass(lines, *, head, version, task_id, run_id, contract_digest):
-    """Match a structured Codex security PASS header and its exact accept and binding lines."""
+def _codex_security_pass(lines, *, head, version, task_id, run_id, contract_digest,
+                         actor='Codex'):
+    """Match a structured security PASS header and its exact accept and binding lines."""
     if len(lines) < 4:
         return False
     return (
-        lines[0] == ('<!-- activity: type=security_review_verdict actor=Codex '
+        lines[0] == (f'<!-- activity: type=security_review_verdict actor={actor} '
                      'target=PM status=PASS -->') and
         lines[1] == f'Verdict: PASS | Version: v{version} | HEAD: {head}' and
         'SECURITY ACCEPT' in lines[2:] and
@@ -101,7 +104,8 @@ def _security_verdict(text, *, head, version, task, updated_at='2000-01-01T00:00
     if marker is None:
         return None
     writer_families = task_completion._head_writer_families(task, store)
-    if writer_families is None or 'codex' in writer_families:
+    actor = marker.group('actor')
+    if writer_families is None or _SECURITY_ACTOR_FAMILIES[actor] in writer_families:
         return None
     binding = next((match for line in lines[1:]
                     if (match := _SECURITY_BINDING.fullmatch(line)) is not None), None)
@@ -119,7 +123,7 @@ def _security_verdict(text, *, head, version, task, updated_at='2000-01-01T00:00
     if raw_head != head or int(raw_version) != version:
         return None
     marker_word = review_classify.classify_verdict_word(
-        marker.group(1), review_classify.PLACE_MARKER_STATUS)
+        marker.group('status'), review_classify.PLACE_MARKER_STATUS)
     status_word = review_classify.classify_verdict_word(
         status, review_classify.PLACE_STATUS_LINE_VERSION_HEAD)
     if status_word == review_classify.UNKNOWN:
@@ -128,7 +132,7 @@ def _security_verdict(text, *, head, version, task, updated_at='2000-01-01T00:00
                       marker_word == status_word)
     if marker_matches and review_classify.eligible_to_pass(status_word):
         security_pass = _codex_security_pass(
-            lines, head=head, version=version,
+            lines, actor=actor, head=head, version=version,
             task_id=task['task_id'], run_id=task['run_id'],
             contract_digest=task_binding['contract_digest'])
         if not security_pass:
@@ -643,20 +647,15 @@ def diagnosis_findings(task, head, executor, *, before=None, pr=None, version=No
 
 
 def review_kind(item):
-    """Return 'formal', 'security', or None (malformed/ambiguous)."""
-    if not isinstance(item, dict):
-        return None
-    if 'review_kind' in item:
-        kind = item['review_kind']
-        if kind in ('formal', 'security'):
-            return kind
-        return None
-    version = item.get('version')
-    if type(version) is int and not isinstance(version, bool):
-        if version >= 91:
-            return None
-        return 'formal'
-    return 'formal'
+    """Return 'formal', 'security', or None (a ruling, malformed or ambiguous).
+
+    #2680: the kind comes from review_classify. Only a REVIEWER event stored
+    without a kind, a purpose and a version is read as formal beyond that.
+    """
+    kind = review_classify.classify_review_kind(item)
+    if kind in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY):
+        return kind
+    return None
 
 
 def _claim_for(task, *, executor_task, pr_number, version, kind='formal'):
@@ -824,6 +823,13 @@ def _completed_claim_result(task, claim, *, version, store=None):
         _refuse('REVIEW_RESULT_INVALID')
     claim_stamp = claim.get('updated_at')
     claim_kind = review_classify.classify_item_kind(claim)
+    # #3899: a Claude Reviewer result keeps the id of the posted comment it was
+    # recorded from, so its event identity is the one recorded for that comment.
+    comment_id = 0
+    if is_claude_transcript_result(claim):
+        comment_id = result.get('comment_id')
+        if type(comment_id) is not int or comment_id < 1:
+            _refuse('REVIEW_RESULT_INVALID')
     if claim_kind == review_classify.KIND_SECURITY:
         if type(claim_stamp) is not str or not claim_stamp:
             _refuse('REVIEW_RESULT_INVALID')
@@ -832,7 +838,7 @@ def _completed_claim_result(task, claim, *, version, store=None):
             updated_at=claim_stamp, store=store)
     else:
         latest = _comment_verdict(
-            {'id': 0, 'body': result['review_text'],
+            {'id': comment_id, 'body': result['review_text'],
              'created_at': claim_stamp, 'updated_at': claim_stamp},
             head=head, version=version, task=task)
     if latest is None:
@@ -1061,6 +1067,233 @@ def _hold_claude_fail(store, task_id, *, executor_task, pr_number, version, kind
     _refuse('REVIEW_RESULT_CLAIM_RECONCILE_FAILED')
 
 
+# #3899: the source kind of a formal result read from a Claude Reviewer's own
+# session transcript (the dispute-ruling step uses the same kind).
+CLAUDE_TRANSCRIPT_SOURCE = 'CLAUDE_TRANSCRIPT'
+
+
+def is_claude_transcript_result(claim):
+    """#3899: True for a formal claim whose stored result names a Claude transcript source.
+
+    The claim kind comes from review_classify; a ruling, security or unknown
+    claim is never one.
+    """
+    if review_classify.classify_item_kind(claim) != review_classify.KIND_FORMAL:
+        return False
+    result = claim.get('review_result')
+    source = result.get('source') if isinstance(result, dict) else None
+    return isinstance(source, dict) and source.get('kind') == CLAUDE_TRANSCRIPT_SOURCE
+
+
+def _claude_completion_candidate(claim):
+    """#3899: True when a claim names a Claude Reviewer session and Reviewer D6.
+
+    Only such a claim has a transcript of its own to bind a verdict to. A Codex
+    or AGY claim, a claim not recorded as dispatched to claude-reviewer (the
+    store's own route check, security v91 F1), and a claim without a session or
+    Reviewer task of the Claude shape, is never one.
+    """
+    from . import review_transcript
+    from .task_store import claude_reviewer_claim
+    session, reviewer = claim.get('native_session_id'), claim.get('reviewer_task')
+    return (claude_reviewer_claim(claim) and
+            type(session) is str and review_transcript._UUID.fullmatch(session) is not None and
+            type(reviewer) is str and
+            review_transcript._REVIEWER.fullmatch(reviewer) is not None)
+
+
+def _claude_transcript_block(claim, task, *, head, version, config_dir):
+    """#3899: the one verdict block the claim's own transcript binds, or None.
+
+    The block is read from the claim's session transcript in its Reviewer
+    account (the same reader and selection the #1568 relay uses). Anything
+    unreadable, missing, ambiguous or not exact gives None.
+
+    Security v92 F1: a posted comment, or the caller's reviewer_session_done
+    flag, never proves the Reviewer finished. The block is given only when the
+    same transcript proves the Reviewer's turn finished (``turn_complete``: the
+    last assistant message ended with end_turn and every tool_use has its
+    tool_result), checked both before and after the blocks are read, so an
+    unfinished or still-growing turn never completes the claim.
+    """
+    from . import review_transcript
+    if config_dir is None:
+        try:
+            config_dir = review_transcript._claim_config_dir(claim)
+        except Exception:
+            return None
+    if type(config_dir) is not str or not config_dir:
+        return None
+    session, reviewer = claim['native_session_id'], claim['reviewer_task']
+    try:
+        if review_transcript.turn_complete(session, config_dir, reviewer) is not True:
+            return None
+        blocks = review_transcript.verdict_blocks(session, config_dir, reviewer)
+        if blocks is None:
+            return None
+        code, block = review_transcript.select_verdict(
+            blocks, task=task, head=head, version=version)
+        if review_transcript.turn_complete(session, config_dir, reviewer) is not True:
+            return None
+    except Exception:
+        return None
+    return block if code is None and type(block) is str else None
+
+
+def _complete_claude_claim(store, task_id, *, executor_task, pr_number, version, kind,
+                           comment, event_id, common_dir=None, config_dir=None):
+    """#3899: end one DISPATCHED formal Claude Reviewer claim COMPLETED with its verdict.
+
+    The claim gains only ``state='COMPLETED'`` and a ``review_result`` that
+    holds the posted verdict, the posted comment id and a Claude transcript
+    source; every other field, its usage included, stays as it is. It
+    completes only when all of these hold, else it is left unchanged and
+    False is returned:
+
+    * the claim is an ordinary formal claim of this version, DISPATCHED, holds
+      no stored result and no FAIL comment other than one held for this same
+      event and comment, already carries its usage (or
+      usage_unknown), and names a Claude Reviewer session;
+    * the comment is an unedited Claude verdict posted after the claim, bound
+      to this Task, run, head and version, and its REVIEWER event is
+      ``event_id``;
+    * the status word and the classified outcome agree (a malformed PASS
+      never completes);
+    * the claim's own session transcript proves the Reviewer's turn finished
+      (security v92 F1: usage, a posted comment or reviewer_session_done never
+      stands in for that proof) and holds exactly this verdict, and the
+      claim's Reviewer D6 binds that session;
+    * the screen keeps the text unchanged (a withheld verdict keeps the
+      claim as it is);
+    * reading the stored result back gives the same event, comment and
+      findings count, so a later recording of the COMPLETED claim records
+      nothing new.
+
+    PR 3941 v94 F1: a claim that holds the #2970 FAIL of this same event
+    (held on an earlier run, before its transcript or Reviewer D6 could be
+    bound, by this code or by main) also completes once every check above
+    holds. The held FAIL is first dropped through the existing #2970 step
+    (the store's completion step accepts only a claim holding no FAIL
+    comment), then the claim is read again and completed. If the completion
+    then does not happen, the caller's hold step holds the FAIL again.
+
+    Kind, version and verdict words come from review_classify (#2680).
+    """
+    from .task_store import TaskStoreConflict
+    if kind != review_classify.KIND_FORMAL or type(comment) is not dict:
+        return False
+    for _ in range(4):
+        try:
+            task = store.get(task_id)
+            claim, head = _claim_for(task, executor_task=executor_task,
+                                     pr_number=pr_number, version=version, kind=kind)
+        except LLMToolError:
+            return False
+        held = claim.get('comment_result')
+        if (review_classify.classify_item_kind(claim) != review_classify.KIND_FORMAL or
+                review_classify.classify_item_version(claim) != version or
+                claim.get('state') != 'DISPATCHED' or
+                # Only a FAIL held for this very event may be replaced.
+                (held is not None and
+                 (type(held) is not dict or held.get('event_id') != event_id)) or
+                'review_result' in claim or
+                # Its usage (or usage_unknown) is recorded; this alone does
+                # not prove the turn ended (see _claude_transcript_block).
+                ('usage' in claim) == ('usage_unknown' in claim) or
+                not _claude_completion_candidate(claim)):
+            return False
+        body = comment.get('body')
+        created_at = comment.get('created_at')
+        claimed_at = claim.get('claimed_at')
+        if (type(body) is not str or type(created_at) is not str or
+                _UTC_SECONDS.fullmatch(created_at) is None or
+                comment.get('updated_at', created_at) != created_at or
+                type(claimed_at) is not str or _UTC_SECONDS.fullmatch(claimed_at) is None or
+                created_at <= claimed_at):
+            return False
+        lines = [line for line in body.splitlines() if line.strip()]
+        marker = task_completion._VERDICT_MARKER.fullmatch(lines[0]) if lines else None
+        status = _VERDICT_VERSION_HEAD.fullmatch(lines[1]) if len(lines) > 1 else None
+        if marker is None or marker.group(1) != 'Claude' or status is None:
+            return False
+        try:
+            posted = _comment_verdict(comment, head=head, version=version, task=task)
+        except LLMToolError:
+            return False
+        if (posted is None or posted[1] < 1 or
+                verdict_event_id(task_id, task.get('run_id'), head, version,
+                                 posted[2], posted[1]) != event_id):
+            return False
+        word = review_classify.classify_verdict_word(
+            status.group(1), review_classify.PLACE_STATUS_LINE_VERSION_HEAD)
+        outcome = review_classify.classify_verdict_word(
+            posted[2], review_classify.PLACE_EVENT_OUTCOME)
+        if (word not in (review_classify.WORD_PASS, review_classify.WORD_FIX,
+                         review_classify.WORD_FAIL) or
+                outcome == review_classify.UNKNOWN or
+                review_classify.eligible_to_pass(word) !=
+                review_classify.eligible_to_pass(outcome)):
+            return False
+        block = _claude_transcript_block(claim, task, head=head, version=version,
+                                         config_dir=config_dir)
+        if block is None or task_completion._canonical_verdict_body(body) != block:
+            return False
+        if not _reviewer_session_bound(claim, common_dir):
+            return False
+        from .task_submission_cli import _screen_text
+        try:
+            text = _screen_text(block, 65536)
+        except LLMToolError:
+            return False
+        if text != block:
+            return False
+        binding = task.get('task_binding')
+        completed = dict(claim, state='COMPLETED', review_result={
+            'task_id': task_id, 'run_id': task.get('run_id'),
+            'contract_digest': binding.get('contract_digest') if type(binding) is dict else None,
+            'head': head, 'verdict': word, 'review_text': text,
+            'comment_id': posted[1],
+            'source': {'kind': CLAUDE_TRANSCRIPT_SOURCE,
+                       'output_sha256': review_text_digest(block)},
+        })
+        try:
+            check, check_id = _completed_claim_result(task, completed, version=version,
+                                                      store=store)
+        except LLMToolError:
+            return False
+        if check_id != event_id or check[1:] != posted[1:]:
+            return False
+        if held is not None:
+            # PR 3941 v94 F1: the held FAIL names this event; it must also name
+            # this comment. Drop it with the #2970 step (which can only set or
+            # drop comment_result), then read the claim again and complete it.
+            if held.get('comment_id') != posted[1]:
+                return False
+            change = {'executor_task': executor_task, 'pr': pr_number,
+                      'version': version, 'head_sha': head, 'result': None}
+            try:
+                store.compare_and_update(
+                    task_id, expected={'record_sha256': task.get('record_sha256')},
+                    review_comment_result=change)
+            except TaskStoreConflict:
+                pass
+            except LLMToolError:
+                return False
+            continue
+        stored = task.get('review_dispatch_claim')
+        claims = [stored] if isinstance(stored, dict) else stored
+        updated = [completed if item is claim else item for item in claims]
+        try:
+            store.compare_and_update(task_id, expected={'review_dispatch_claim': stored},
+                                     review_dispatch_claim=updated)
+        except TaskStoreConflict:
+            continue
+        except LLMToolError:
+            return False
+        return True
+    return False
+
+
 def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
                          reviewer_session_done=False, github_get=None, inline_io=None,
                          common_dir=None, kind=None, config_dir=None):
@@ -1072,6 +1305,12 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
 
     #1909 item 2: an UNKNOWN claim that would settle needs its Reviewer D6
     to bind the claim's native session (registry under ``common_dir``).
+
+    #3899: once the event is recorded for a claim that was DISPATCHED when
+    this call began, a formal Claude Reviewer claim ends COMPLETED with that
+    verdict (``_complete_claude_claim``). A later call reads the COMPLETED
+    claim's stored result and records the same event again, so nothing
+    changes. A claim that cannot be bound stays as it is.
 
     #2199 PR 1 (security v91 F1, CWE-841): only ``kind='formal'`` is accepted.
     PR 1 adds no security writer, so any other kind is refused
@@ -1198,7 +1437,26 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
         review_kind=kind, **text_binding)
     if settle:
         _settle_unknown_claim(store, task, claim, comments, head=head, version=version)
+    if (kind == review_classify.KIND_FORMAL and claim.get('state') == 'DISPATCHED' and
+            latest_comment is not None and _claude_completion_candidate(claim)):
+        # #3899: a Claude Reviewer claim ends COMPLETED with the verdict just
+        # recorded. Its usage is attached first, while it is still DISPATCHED,
+        # because the completing step changes nothing but the state and the
+        # result. A usage error here is left to the unchanged call below.
+        try:
+            _record_claude_claim_usage(
+                store, task_id, executor_task=executor_task, pr_number=pr_number,
+                version=version, kind=kind, config_dir=config_dir,
+                reviewer_session_done=reviewer_session_done)
+        except Exception:
+            pass
+        else:
+            _complete_claude_claim(
+                store, task_id, executor_task=executor_task, pr_number=pr_number,
+                version=version, kind=kind, comment=latest_comment, event_id=event_id,
+                common_dir=common_dir, config_dir=config_dir)
     # Before the usage write, so a usage error never leaves a superseded FAIL.
+    # #3899: both steps below leave a claim that just completed unchanged.
     if kind == review_classify.KIND_FORMAL:
         if claim.get('state') == 'DISPATCHED':
             _hold_claude_fail(

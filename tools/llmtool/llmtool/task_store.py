@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import secrets
 import stat
 import threading
 import time
@@ -27,7 +28,7 @@ from .action_contract import TaskBinding
 from .diagnostics import validate_provider_usage
 from .errors import LLMToolError
 from . import file_ops
-from . import repair_policy, run_budget
+from . import repair_policy, review_classify, run_budget
 from . import start_failure
 from .opencode_direct_developer import is_free_model, is_valid_model
 from .remote_log_path import is_valid_remote_log_path
@@ -339,6 +340,189 @@ _REVIEW_DISPATCH_RESULT_FIELDS = frozenset((
 # #2970: the classified Claude FAIL comment a DISPATCHED claim holds.
 _REVIEW_COMMENT_RESULT_FIELDS = _REVIEW_DISPATCH_RESULT_FIELDS | frozenset((
     'comment_id', 'event_id', 'recorded_at'))
+# #3899: the stored result of a COMPLETED ordinary formal Claude Reviewer claim:
+# the posted verdict's comment id and the transcript source it was read from.
+_REVIEW_CLAUDE_RESULT_FIELDS = _REVIEW_DISPATCH_RESULT_FIELDS | frozenset((
+    'comment_id', 'source'))
+_REVIEW_CLAUDE_SOURCE_KIND = 'CLAUDE_TRANSCRIPT'
+# #3899 (security v91 F1): the Reviewer route review dispatch records on an
+# ordinary claim it makes to the Claude Reviewer. ROLES and EXPLICIT are shared
+# with other routes, so only this marker, or an account mode only the Claude
+# Reviewer ever used, shows that a claim was dispatched to claude-reviewer.
+REVIEW_CLAIM_ROUTE_CLAUDE = 'claude-reviewer'
+_REVIEW_CLAUDE_ONLY_ACCOUNT_MODES = frozenset((
+    'EXPLICIT_CLAUDE_CONFIG_DIR', 'DEFAULT_SECOND_ACCOUNT'))
+
+
+def claude_reviewer_claim(item):
+    """#3899: True only for an ordinary formal claim dispatched to the Claude Reviewer.
+
+    A ruling claim, a security claim (out of scope, security v93 F2), a claim
+    of unknown kind, a Codex claim, and a claim with neither the recorded
+    Claude route nor a Claude-only account mode is never one. The kind comes
+    from review_classify only (#2680): a claim with a ``purpose`` key is never
+    ``formal``.
+    """
+    return (type(item) is dict and
+            review_classify.classify_item_kind(item) == review_classify.KIND_FORMAL and
+            item.get('account_mode') != 'CODEX_CLI' and
+            (item.get('reviewer_route') == REVIEW_CLAIM_ROUTE_CLAUDE or
+             ('reviewer_route' not in item and
+              item.get('account_mode') in _REVIEW_CLAUDE_ONLY_ACCOUNT_MODES)))
+
+
+_REVIEW_CLAUDE_VERDICT_MARKER = re.compile(
+    r'<!-- activity: type=review_verdict actor=Claude target=PM status=(PASS|FIX|FAIL) -->\Z')
+# #3899 (security v93 F1): the status and binding lines of a stored Claude
+# verdict text, the same shapes review_result reads from the posted comment.
+_REVIEW_CLAUDE_STATUS_LINE = re.compile(
+    r'Verdict: (PASS|FIX|FAIL|BLOCKED) \| Version: v([1-9][0-9]{0,3}) \| HEAD: ([0-9a-f]{40})\Z')
+_REVIEW_CLAUDE_BINDING_LINE = re.compile(
+    r'LLMTOOL-REVIEW-BINDING v1 task=([0-9a-f]{32}) run=([0-9a-f]{32}) '
+    r'contract=([0-9a-f]{64}) head=([0-9a-f]{40})\Z')
+# Any line starting with this prefix counts as a binding line (as the
+# transcript reader counts them, review_transcript), well formed or not.
+_REVIEW_CLAUDE_BINDING_PREFIX = 'LLMTOOL-REVIEW-BINDING'
+_REVIEW_CLAUDE_RESULT_WORDS = frozenset((
+    review_classify.WORD_PASS, review_classify.WORD_FIX, review_classify.WORD_FAIL))
+# The REVIEWER event outcomes a stored Claude result can bind (event_outcome
+# place of review_classify, inventory section 3).
+_REVIEW_CLAUDE_PASS_EVENT = 'REVIEW_PASS'
+_REVIEW_CLAUDE_FAIL_EVENT = 'REVIEW_FAIL'
+
+
+def _claude_reviewer_result_outcome(record, item):
+    """#3899 (security v93 F1, F3): the event outcome a stored Claude result's own text gives.
+
+    ``item`` is an ordinary formal Claude Reviewer claim holding a
+    ``review_result`` of the Claude transcript shape. The result must name
+    this record's Task, run and contract and the claim's head, carry a Claude
+    transcript source and a posted comment id, and its text must be a Claude
+    verdict whose status line names the claim's own version and head, whose
+    status word equals the stored verdict word, and which holds exactly one
+    binding line, naming this Task, run, contract and head, for every verdict
+    word (PR 3941 security v91 F1). A PASS must also be the
+    strict formal Claude PASS (PASS marker and the formal accept shape), as the
+    completed-result reader requires. Returns the REVIEWER event outcome the
+    text gives, or None for anything else.
+
+    Kind, version and every verdict word come from review_classify (#2680);
+    nothing here reads them from the claim or the result directly.
+    """
+    if type(record) is not dict or not claude_reviewer_claim(item):
+        return None
+    version = review_classify.classify_item_version(item)
+    result = item.get('review_result')
+    binding = record.get('task_binding')
+    if (version == review_classify.UNKNOWN or type(result) is not dict or
+            set(result) != _REVIEW_CLAUDE_RESULT_FIELDS or type(binding) is not dict):
+        return None
+    head = item.get('head_sha')
+    text = result.get('review_text')
+    source = result.get('source')
+    comment_id = result.get('comment_id')
+    expected = (record.get('task_id'), record.get('run_id'),
+                binding.get('contract_digest'), head)
+    if (type(head) is not str or result.get('head') != head or
+            result.get('task_id') != expected[0] or
+            result.get('run_id') != expected[1] or
+            result.get('contract_digest') != expected[2] or
+            type(source) is not dict or
+            set(source) != frozenset(('kind', 'output_sha256')) or
+            source.get('kind') != _REVIEW_CLAUDE_SOURCE_KIND or
+            not _hex64(source.get('output_sha256')) or
+            type(comment_id) is not int or comment_id < 1 or
+            type(text) is not str or not text or
+            len(text.encode('utf-8', 'replace')) > 65536 or
+            # The source digest is that of this exact text (review_text_digest).
+            hashlib.sha256(text.encode('utf-8', 'surrogatepass')).hexdigest() !=
+            source.get('output_sha256')):
+        return None
+    lines = [line for line in text.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return None
+    marker = _REVIEW_CLAUDE_VERDICT_MARKER.fullmatch(lines[0])
+    status = _REVIEW_CLAUDE_STATUS_LINE.fullmatch(lines[1])
+    if marker is None or status is None:
+        return None
+    marker_word = review_classify.classify_verdict_word(
+        marker.group(1), review_classify.PLACE_MARKER_STATUS)
+    status_word = review_classify.classify_verdict_word(
+        status.group(1), review_classify.PLACE_STATUS_LINE_VERSION_HEAD)
+    stored_word = review_classify.classify_stored_verdict(item)
+    if (status_word not in _REVIEW_CLAUDE_RESULT_WORDS or
+            stored_word != status_word or
+            int(status.group(2)) != version or
+            status.group(3) != head):
+        return None
+    # PR 3941 security v91 F1: every verdict word, FAIL and FIX included,
+    # needs exactly one binding line, and it must name this Task, run,
+    # contract and head. No binding, a malformed binding, a duplicate or a
+    # mismatch is refused, so a stored text always binds the claim's own Task.
+    binding_lines = [line.strip() for line in lines[1:]
+                     if line.strip().startswith(_REVIEW_CLAUDE_BINDING_PREFIX)]
+    if len(binding_lines) != 1:
+        return None
+    bound = _REVIEW_CLAUDE_BINDING_LINE.fullmatch(binding_lines[0])
+    if bound is None or bound.groups() != expected:
+        return None
+    if not review_classify.eligible_to_pass(status_word):
+        return _REVIEW_CLAUDE_FAIL_EVENT
+    from . import task_completion
+    try:
+        formal_pass = (
+            marker_word == review_classify.WORD_PASS and
+            task_completion.is_formal_claude_pass(
+                text, task_id=expected[0], run_id=expected[1],
+                contract_digest=expected[2], result_sha=head) is True)
+    except Exception:
+        return None
+    # A malformed PASS is a REVIEW_FAIL event the stored PASS word disagrees
+    # with, which the completed-result reader refuses; it is never stored.
+    return _REVIEW_CLAUDE_PASS_EVENT if formal_pass else None
+
+
+def _claude_reviewer_completion_transition(current, before, after):
+    """#3899: True only for the one DISPATCHED to COMPLETED step of a Claude Reviewer claim.
+
+    Bounded like the dispute-ruling step: an ordinary formal claim made to the
+    Claude Reviewer (``claude_reviewer_claim``) with its session and Reviewer
+    task, holding no result or FAIL comment, changes only its state and gains
+    only a ``review_result`` that ``_claude_reviewer_result_outcome`` accepts.
+    Every other field, its usage included, stays unchanged. The event the
+    stored text itself gives (security v93 F1), for the claim's own head,
+    version and comment, must already be recorded as a REVIEWER event (or its
+    tombstone). The caller checks that no other claim changes.
+    """
+    if (type(current) is not dict or type(before) is not dict or type(after) is not dict or
+            before.get('state') != 'DISPATCHED' or after.get('state') != 'COMPLETED' or
+            not claude_reviewer_claim(before) or
+            type(before.get('native_session_id')) is not str or
+            type(before.get('reviewer_task')) is not str or
+            'comment_result' in before or 'review_result' in before or
+            set(after) != set(before) | {'review_result'} or
+            any(before.get(key) != after.get(key) for key in before if key != 'state')):
+        return False
+    outcome = _claude_reviewer_result_outcome(current, after)
+    if outcome is None:
+        return False
+    from .review_result import verdict_event_id
+    head = before.get('head_sha')
+    event_id = verdict_event_id(
+        current.get('task_id'), current.get('run_id'), head,
+        review_classify.classify_item_version(before), outcome,
+        after['review_result'].get('comment_id'))
+    return (any(type(event) is dict and
+                event.get('event_id') == event_id and
+                event.get('source') == 'REVIEWER' and
+                event.get('source_sha') == head
+                for event in current.get('completion_events') or ()) or
+            # An acknowledged event compacted to a tombstone keeps no
+            # source_sha; its id binds the head.
+            any(type(event) is dict and
+                event.get('event_id') == event_id and
+                event.get('source') == 'REVIEWER'
+                for event in current.get('completion_event_tombstones') or ()))
 _REVIEW_USAGE_UNKNOWN_REASONS = frozenset((
     'TRANSCRIPT_UNAVAILABLE', 'USAGE_ABSENT', 'STREAM_USAGE_ABSENT',
     'CAUSE_NOT_ESTABLISHED'))
@@ -464,12 +648,330 @@ _REMOTE_TEST_RECEIPT_BASE_SHAPES = (
     _REMOTE_TEST_RECEIPT_FIELDS, _REMOTE_TEST_RECEIPT_FIELDS_WITH_EXCERPT,
     _REMOTE_TEST_RECEIPT_FIELDS_WITH_ACTIONS,
     _REMOTE_TEST_RECEIPT_FIELDS_WITH_EXCERPT_AND_ACTIONS)
+# #3920: an EC2 receipt recorded since #3920 names its host and carries the
+# local (this machine's clock) stamp it was recorded at, always together.
+# Hosted receipts (``actions``) never carry them; older receipts stay valid.
+_REMOTE_TEST_HOST_FIELDS = frozenset(('host', 'recorded_at'))
+REMOTE_TEST_HOST_NAME = re.compile(r'ec2-[1-9][0-9]{0,2}\Z')
+_REMOTE_TEST_RECORDED_AT = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z\Z')
+_REMOTE_TEST_RECEIPT_BASE_SHAPES += (
+    _REMOTE_TEST_RECEIPT_FIELDS | _REMOTE_TEST_HOST_FIELDS,
+    _REMOTE_TEST_RECEIPT_FIELDS_WITH_EXCERPT | _REMOTE_TEST_HOST_FIELDS)
 # #2119 design section 3: each shape may also carry the optional per-module
 # evidence. A receipt without it is checked exactly as before.
 _REMOTE_TEST_RECEIPT_SHAPES = (
     *_REMOTE_TEST_RECEIPT_BASE_SHAPES,
     *(shape | frozenset(('module_results',))
       for shape in _REMOTE_TEST_RECEIPT_BASE_SHAPES))
+
+
+_REMOTE_TEST_ATTEMPT_RESULTS = frozenset(('TIMEOUT', 'UNAVAILABLE', 'UNKNOWN'))
+
+
+def _remote_test_local_stamp(value):
+    if type(value) is not str or _REMOTE_TEST_RECORDED_AT.fullmatch(value) is None:
+        return None
+    try:
+        return datetime.fromisoformat(value[:-1] + '+00:00')
+    except ValueError:
+        return None
+
+
+def _remote_test_receipt_stamp(receipt):
+    """When a receipt was recorded: its local stamp, or a hosted/local run's end.
+
+    Only an EC2 receipt since #3920 carries ``recorded_at``. A GitHub-hosted or
+    local receipt is ordered by its own ``ended_at``: that clock is GitHub's or
+    this machine's, never an EC2 host's. Any other receipt has no usable stamp.
+    """
+    if 'recorded_at' in receipt or 'host' in receipt:
+        return _remote_test_local_stamp(receipt.get('recorded_at'))
+    # Loaded on use only: it lazily loads remote_test, which imports this module.
+    from . import selfdev_test_backend
+    if selfdev_test_backend.attempt_backend(receipt) == selfdev_test_backend.BACKEND_EC2:
+        return None
+    ended = receipt.get('ended_at')
+    if type(ended) is not str or not ended.endswith('Z'):
+        return None
+    try:
+        return datetime.fromisoformat(ended[:-1] + '+00:00')
+    except ValueError:
+        return None
+
+
+def later_remote_test_host_outcome(record, receipt, *, executor_task, sha):
+    """#3920: the newest exact-head EC2 host outcome not proven older than ``receipt``.
+
+    Receipts and outcomes are separate lists, so their order is known only
+    from stamps that are never the EC2 host's clock: an outcome's ``at`` and
+    the receipt's own stamp (_remote_test_receipt_stamp), so a hosted or local
+    PASS that ended after an EC2 failure counts. An outcome counts only when it names
+    its host (every EC2 attempt since #3920 does) and is a TIMEOUT, UNAVAILABLE
+    or UNKNOWN result for the same executor and SHA. It is returned unless the
+    receipt was recorded strictly after it: a missing, malformed or equal stamp
+    cannot establish the order and returns the outcome (fail closed). An
+    outcome without a host name predates every host receipt, so a receipt and
+    outcome pair from before #3920 keeps its original handling. Outcomes are
+    appended in order, so the first older one ends the search.
+    """
+    outcomes = record.get('remote_test_outcomes') if type(record) is dict else None
+    if type(outcomes) is not list or type(receipt) is not dict:
+        return None
+    recorded = _remote_test_receipt_stamp(receipt)
+    for outcome in reversed(outcomes):
+        host = outcome.get('host') if type(outcome) is dict else None
+        if (type(host) is not str or REMOTE_TEST_HOST_NAME.fullmatch(host) is None or
+                outcome.get('executor_task') != executor_task or outcome.get('sha') != sha or
+                outcome.get('result') not in _REMOTE_TEST_ATTEMPT_RESULTS):
+            continue
+        at = _remote_test_local_stamp(outcome.get('at'))
+        if recorded is not None and at is not None and recorded > at:
+            return None
+        return outcome
+    return None
+
+
+def _valid_remote_test_host_fields(receipt):
+    """#3920: a receipt's optional host name and local stamp are well formed."""
+    if 'host' not in receipt:
+        return 'recorded_at' not in receipt
+    return (type(receipt['host']) is str and
+            REMOTE_TEST_HOST_NAME.fullmatch(receipt['host']) is not None and
+            type(receipt.get('recorded_at')) is str and
+            _REMOTE_TEST_RECORDED_AT.fullmatch(receipt['recorded_at']) is not None)
+
+
+# PR 3945 security v91 F1: a host name, once used, names one machine for good.
+# The Mac keeps every name it has seen with its SSH endpoint (user and host) in
+# a private file beside the config. A config that gives a recorded name another
+# endpoint, or a recorded endpoint another name, is refused with the config
+# refusal before any SSH call, so an older receipt's name never comes to mean
+# another machine and a removed host's number is never given to a new one.
+# The host config reader and this history are kept here (not in remote_test)
+# for the #2281 remote_test part size limit; remote_test imports them.
+REMOTE_TEST_DEFAULT_HOST = 'ec2-1'
+REMOTE_TEST_HOST_KEYS = frozenset(('host', 'user', 'repo_path', 'python'))
+REMOTE_TEST_HOST_OPTIONS = {'connect_timeout': (1, 120), 'keepalive_interval': (5, 300)}
+_REMOTE_TEST_CONFIG_BAD = 'ADMISSION_DENIED: remote test config is missing or invalid'
+
+
+def check_remote_test_host(value, keys):
+    """#3920: one host entry's SSH values, as strictly as the original host."""
+    if (type(value) is not dict or
+            not keys <= set(value) <= keys | set(REMOTE_TEST_HOST_OPTIONS) or
+            any(type(value[k]) is not str or not value[k] for k in REMOTE_TEST_HOST_KEYS)):
+        raise LLMToolError(_REMOTE_TEST_CONFIG_BAD)
+    if (re.fullmatch(r'[A-Za-z0-9.-]{1,253}', value['host']) is None or
+            re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,31}', value['user']) is None or
+            re.fullmatch(r'/[A-Za-z0-9._/-]{1,512}', value['repo_path']) is None or
+            '..' in value['repo_path'].split('/') or
+            re.fullmatch(r'/[A-Za-z0-9._/-]{1,256}', value['python']) is None or
+            '..' in value['python'].split('/') or
+            any(type(value[k]) is not int or not low <= value[k] <= high
+                for k, (low, high) in REMOTE_TEST_HOST_OPTIONS.items() if k in value)):
+        raise LLMToolError('ADMISSION_DENIED: remote test config is invalid')
+
+
+def read_remote_test_hosts(path=None):
+    """#3920: ``(default name, {name: entry})`` from the remote-test config file.
+
+    Hosts are named ec2-<n>, numbers rising in list order and never reused
+    (enforced across config edits by the name history below); names, not
+    addresses, reach output. The single-host file is host ec2-1.
+    """
+    path = Path(path or Path.home() / '.config/llmtool/remote-test.json')
+    try:
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or
+                info.st_size > 4096):
+            raise ValueError
+        value = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, json.JSONDecodeError):
+        raise LLMToolError(_REMOTE_TEST_CONFIG_BAD) from None
+    if type(value) is dict and set(value) == REMOTE_TEST_HOST_KEYS:
+        check_remote_test_host(value, REMOTE_TEST_HOST_KEYS)
+        hosts = {REMOTE_TEST_DEFAULT_HOST: value}
+        # The unedited single-host file creates no history; once a multi-host
+        # file has bound ec2-1, the single-host file must name that machine.
+        bind_remote_test_host_names(path, hosts, record=False)
+        return REMOTE_TEST_DEFAULT_HOST, hosts
+    if (type(value) is not dict or set(value) != {'hosts', 'default'} or
+            type(value['hosts']) is not list or not 1 <= len(value['hosts']) <= 16):
+        raise LLMToolError(_REMOTE_TEST_CONFIG_BAD)
+    hosts, last = {}, 0
+    for item in value['hosts']:
+        check_remote_test_host(item, REMOTE_TEST_HOST_KEYS | {'name'})
+        name = item['name']
+        if (not _valid_host_name(name) or int(name[4:]) <= last or
+                any((e['user'], e['host']) == (item['user'], item['host'])
+                    for e in hosts.values())):
+            raise LLMToolError('ADMISSION_DENIED: remote test config is invalid')
+        last = int(name[4:])
+        hosts[name] = {key: item[key] for key in item if key != 'name'}
+    if type(value['default']) is not str or value['default'] not in hosts:
+        raise LLMToolError('ADMISSION_DENIED: remote test config is invalid')
+    bind_remote_test_host_names(path, hosts, record=True)
+    return value['default'], hosts
+
+
+REMOTE_TEST_HOST_HISTORY_NAME = 'remote-test-host-names.json'
+_HOST_HISTORY_LIMIT = 16384
+_HOST_HISTORY_MAX_NAMES = 999
+
+
+def remote_test_host_history_path(config_path):
+    return Path(config_path).parent / REMOTE_TEST_HOST_HISTORY_NAME
+
+
+def _host_history_refused():
+    return LLMToolError('ADMISSION_DENIED: remote test config is invalid')
+
+
+def _valid_host_name(value):
+    return type(value) is str and REMOTE_TEST_HOST_NAME.fullmatch(value) is not None
+
+
+def _host_endpoint(entry):
+    return [entry['user'], entry['host']]
+
+
+def _check_host_history_file(info):
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+            stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or
+            info.st_size > _HOST_HISTORY_LIMIT):
+        raise _host_history_refused()
+
+
+def _parse_host_history(raw):
+    try:
+        value = json.loads(raw.decode('utf-8'))
+    except (UnicodeError, ValueError):
+        raise _host_history_refused() from None
+    names = value.get('hosts') if type(value) is dict else None
+    # The schema key is 'format', not 'version': this file is not a review
+    # claim, and the #2680 guard reserves reads of 'version' for those.
+    if (type(value) is not dict or set(value) != {'format', 'hosts'} or
+            type(value['format']) is not int or value['format'] != 1 or
+            type(names) is not dict or
+            len(names) > _HOST_HISTORY_MAX_NAMES):
+        raise _host_history_refused()
+    for name, endpoint in names.items():
+        if (not _valid_host_name(name) or type(endpoint) is not list or len(endpoint) != 2 or
+                any(type(part) is not str or not part for part in endpoint)):
+            raise _host_history_refused()
+    if len({tuple(endpoint) for endpoint in names.values()}) != len(names):
+        raise _host_history_refused()
+    return names
+
+
+def _check_against_host_history(names, hosts):
+    """Refuse a config that moves a recorded name or endpoint; return the new names.
+
+    A name not yet recorded must also be numbered above every recorded name,
+    so a further host takes a new number and never an earlier, unused one.
+    """
+    added = {}
+    highest = max((int(name[4:]) for name in names), default=0)
+    for name, entry in hosts.items():
+        endpoint = _host_endpoint(entry)
+        if name in names:
+            if names[name] != endpoint:
+                raise _host_history_refused()
+            continue
+        if (int(name[4:]) <= highest or
+                any(recorded == endpoint for recorded in names.values())):
+            raise _host_history_refused()
+        added[name] = endpoint
+    return added
+
+
+def _read_host_history(path):
+    """The recorded ``{name: [user, host]}``; {} when there is no history file."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        raise _host_history_refused() from None
+    try:
+        _check_host_history_file(os.fstat(fd))
+        raw = b''
+        while len(raw) <= _HOST_HISTORY_LIMIT:
+            chunk = os.read(fd, _HOST_HISTORY_LIMIT + 1 - len(raw))
+            if not chunk:
+                break
+            raw += chunk
+    except OSError:
+        raise _host_history_refused() from None
+    finally:
+        os.close(fd)
+    if not raw or len(raw) > _HOST_HISTORY_LIMIT:
+        raise _host_history_refused()
+    return _parse_host_history(raw)
+
+
+def bind_remote_test_host_names(config_path, hosts, *, record):
+    """Check ``hosts`` against the name history; with ``record``, add new names.
+
+    The history only grows: a recorded name is never removed or changed. It
+    is replaced atomically under an exclusive lock file. Fails closed: an
+    unreadable, unsafe or malformed history, or a failed write, refuses with
+    the existing config refusal.
+    """
+    path = remote_test_host_history_path(config_path)
+    if not record:
+        _check_against_host_history(_read_host_history(path), hosts)
+        return
+    lock_path = path.with_name(REMOTE_TEST_HOST_HISTORY_NAME + '.lock')
+    try:
+        lock = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        raise _host_history_refused() from None
+    try:
+        try:
+            info = os.fstat(lock)
+            if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
+                    stat.S_IMODE(info.st_mode) != 0o600):
+                os.fchmod(lock, 0o600)   # a umask may narrow a new lock file
+                info = os.fstat(lock)
+            _check_host_history_file(info)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError:
+            raise _host_history_refused() from None
+        names = _read_host_history(path)
+        added = _check_against_host_history(names, hosts)
+        if not added:
+            return
+        data = json.dumps({'format': 1, 'hosts': dict(names, **added)},
+                          sort_keys=True, separators=(',', ':')).encode('utf-8')
+        if len(data) > _HOST_HISTORY_LIMIT or len(names) + len(added) > _HOST_HISTORY_MAX_NAMES:
+            raise _host_history_refused()
+        temporary = path.with_name('.%s.%s' % (REMOTE_TEST_HOST_HISTORY_NAME,
+                                               secrets.token_hex(8)))
+        try:
+            fd = os.open(temporary,
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(fd, view):]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(temporary, path)
+        except OSError:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise _host_history_refused() from None
+    finally:
+        os.close(lock)
+
+
 _REMOTE_TEST_MODULE_RESULT_FIELDS = frozenset(('module', 'ran', 'skipped', 'final'))
 _REMOTE_TEST_FAILURE_EXCERPT_LIMIT = 4096
 _REMOTE_TEST_FAILURE_EXCERPT_LINES = 40
@@ -538,6 +1040,16 @@ def _valid_remote_test_actions(value):
 MAX_REMOTE_TEST_OUTCOMES = 32
 _REMOTE_TEST_OUTCOME_FIELDS = frozenset((
     'result', 'code', 'executor_task', 'sha', 'modules', 'at'))
+# #3920: an EC2 attempt outcome since #3920 also names its host.
+_REMOTE_TEST_OUTCOME_SHAPES = (_REMOTE_TEST_OUTCOME_FIELDS,
+                               _REMOTE_TEST_OUTCOME_FIELDS | frozenset(('host',)))
+
+
+def _valid_remote_test_outcome_shape(outcome):
+    return (type(outcome) is dict and set(outcome) in _REMOTE_TEST_OUTCOME_SHAPES and
+            ('host' not in outcome or
+             (type(outcome['host']) is str and
+              REMOTE_TEST_HOST_NAME.fullmatch(outcome['host']) is not None)))
 MAX_REMOTE_TEST_DISPATCHES = 32
 _REMOTE_TEST_DISPATCH_FIELDS = frozenset((
     'nonce', 'sha', 'executor_task', 'modules', 'dispatched_at', 'run_id', 'state'))
@@ -1585,9 +2097,7 @@ def _validate_completion_events(record):
                 not is_valid_shape or
                 ('review_text_sha256' in event and
                  not _hex64(event['review_text_sha256'])) or
-                ('review_kind' in event and
-                 (type(event['review_kind']) is not str or
-                  event['review_kind'] not in ('formal', 'security'))) or
+                not review_classify.valid_recorded_kind(event) or
                 not _safe_identifier(event['event_id'], TASK_ID) or
                 event['event_id'] in ids or
                 event['task_id'] != record['task_id'] or
@@ -1736,6 +2246,7 @@ def _validate_remote_test_receipts(record):
     earlier_sessions = _verified_earlier_pm_sessions(record)
     for receipt in receipts:
         if (type(receipt) is not dict or set(receipt) not in _REMOTE_TEST_RECEIPT_SHAPES or
+                not _valid_remote_test_host_fields(receipt) or
                 ('module_results' in receipt and
                  not _valid_remote_test_module_results(receipt['module_results'])) or
                 ('actions' in receipt and
@@ -1815,7 +2326,7 @@ def _validate_remote_test_outcomes(record):
     if type(outcomes) is not list or len(outcomes) > MAX_REMOTE_TEST_OUTCOMES:
         _fail('REMOTE_TEST_OUTCOME_INVALID')
     for outcome in outcomes:
-        if (type(outcome) is not dict or set(outcome) != _REMOTE_TEST_OUTCOME_FIELDS or
+        if (not _valid_remote_test_outcome_shape(outcome) or
                 outcome.get('result') not in ('ADMISSION_DENIED', 'TIMEOUT', 'UNAVAILABLE', 'UNKNOWN') or
                 type(outcome.get('code')) is not str or
                 re.fullmatch(r'[A-Z][A-Z0-9_]{0,63}', outcome['code']) is None or
@@ -1990,8 +2501,8 @@ def _valid_review_comment_result(record, item):
     """#2970: only a DISPATCHED formal non-Codex claim holds its own FAIL comment."""
     result = item.get('comment_result')
     binding = record.get('task_binding')
-    if (item.get('state') != 'DISPATCHED' or 'purpose' in item or
-            item.get('review_kind') == 'security' or
+    if (item.get('state') != 'DISPATCHED' or review_classify.has_purpose(item) or
+            review_classify.names_security(item) or
             item.get('account_mode') == 'CODEX_CLI' or
             type(result) is not dict or set(result) != _REVIEW_COMMENT_RESULT_FIELDS or
             type(binding) is not dict):
@@ -2001,7 +2512,8 @@ def _valid_review_comment_result(record, item):
             result['run_id'] == record.get('run_id') and
             result['contract_digest'] == binding.get('contract_digest') and
             result['head'] == item.get('head_sha') and
-            result['verdict'] in ('FAIL', 'FIX') and
+            review_classify.classify_result_word(result, review_classify.PLACE_COMMENT_RESULT) !=
+            review_classify.UNKNOWN and
             type(text) is str and bool(text) and
             len(text.encode('utf-8', 'replace')) <= 65536 and
             type(result['comment_id']) is int and result['comment_id'] >= 0 and
@@ -2018,9 +2530,9 @@ def _review_comment_result_transition(current, before, after):
     digest of exactly this text; nothing else may change.
     """
     if (type(before) is not dict or type(after) is not dict or
-            'purpose' in before or 'purpose' in after or
+            review_classify.has_purpose(before) or review_classify.has_purpose(after) or
             before.get('state') != 'DISPATCHED' or after.get('state') != 'DISPATCHED' or
-            before.get('review_kind') == 'security' or
+            review_classify.names_security(before) or
             before.get('comment_result') == after.get('comment_result') or
             ({key: value for key, value in before.items() if key != 'comment_result'} !=
              {key: value for key, value in after.items() if key != 'comment_result'})):
@@ -2034,7 +2546,7 @@ def _review_comment_result_transition(current, before, after):
     from .review_result import comment_text_recorded, verdict_event_id
     event_id = verdict_event_id(
         current.get('task_id'), current.get('run_id'), before.get('head_sha'),
-        before.get('version'), 'REVIEW_FAIL', result.get('comment_id'))
+        review_classify.recorded_version(before), 'REVIEW_FAIL', result.get('comment_id'))
     if result.get('event_id') != event_id:
         return False
     return comment_text_recorded(current, before.get('head_sha'), event_id,
@@ -2056,8 +2568,8 @@ def _review_comment_result_changes(current, changes):
             set(item) != {*identity, 'result'} or type(claims) is not list):
         _fail('REVIEW_DISPATCH_CLAIM_TRANSITION_INVALID')
     matching = [index for index, claim in enumerate(claims)
-                if type(claim) is dict and 'purpose' not in claim and
-                claim.get('review_kind') != 'security' and
+                if type(claim) is dict and not review_classify.has_purpose(claim) and
+                not review_classify.names_security(claim) and
                 all(claim.get(key) == item[key] for key in identity)]
     if len(matching) != 1:
         _fail('REVIEW_DISPATCH_CLAIM_TRANSITION_INVALID')
@@ -2411,9 +2923,9 @@ def _matching_arbiter_claims(claims, item):
     return [
         c for c in claims
         if type(c) is dict and
-        c.get('purpose') == 'dispute_ruling' and
+        review_classify.names_ruling(c) and
         c.get('reviewer_task') == ac.get('reviewer_task') and
-        c.get('version') == ac.get('version') and
+        review_classify.recorded_version(c) == review_classify.recorded_version(ac) and
         type(c.get('dispute')) is dict and
         c['dispute'].get('pr') == item.get('pr') and
         c['dispute'].get('finding_id') == item.get('finding_id') and
@@ -2434,14 +2946,14 @@ def _valid_arbitrate_ruling_binding(record, item):
     dispute = claim.get('dispute')
     task_binding = record.get('task_binding')
     if (claim.get('state') != 'COMPLETED' or
-            type(result) is not dict or result.get('verdict') != 'RULING' or
+            type(result) is not dict or review_classify.ruling_result_word(result) != review_classify.WORD_RULING or
             type(dispute) is not dict or type(task_binding) is not dict):
         return False
     return (dispute.get('pr') == item['pr'] and
             dispute.get('head_sha') == item['head_sha'] == ruling['head_sha'] and
             dispute.get('review_version') == item['review_version'] == ruling['review_version'] and
             dispute.get('finding_id') == item['finding_id'] == ruling['finding_id'] and
-            claim.get('version') == ruling['arbiter_claim_version'] == item['arbiter_claim']['version'] and
+            review_classify.recorded_version(claim) == ruling['arbiter_claim_version'] == review_classify.recorded_version(item['arbiter_claim']) and
             claim.get('reviewer_task') == ruling['reviewer_task'] == item['arbiter_claim']['reviewer_task'] and
             claim.get('native_session_id') == ruling['reviewer_session'] and
             claim.get('reviewer') == ruling['reviewer'] and
@@ -2489,7 +3001,7 @@ def _validate_review_disputes(record):
             ac = item['arbiter_claim']
             if (type(ac) is not dict or set(ac) != frozenset(('reviewer_task', 'version')) or
                     not _safe_identifier(ac['reviewer_task'], D6_TASK_ID) or
-                    type(ac['version']) is not int or not 1 <= ac['version'] <= 9999 or
+                    type(review_classify.recorded_version(ac)) is not int or not 1 <= review_classify.recorded_version(ac) <= 9999 or
                     len(_matching_arbiter_claims(claims, item)) != 1):
                 _fail('REVIEW_DISPUTE_INVALID')
         repositories.add(_review_dispute_ref_match(item['evidence_ref']).group(1))
@@ -2520,16 +3032,16 @@ def _arbiter_claim_transition_matches(event_name, arbiter_claim, old_claims, new
             type(old_claims) is not list or type(new_claims) is not list):
         return False
     rt = arbiter_claim.get('reviewer_task')
-    ver = arbiter_claim.get('version')
+    ver = review_classify.recorded_version(arbiter_claim)
     if event_name == 'ARBITER_CLAIMED':
         if len(new_claims) != len(old_claims) + 1 or new_claims[:-1] != old_claims:
             return False
         added = new_claims[-1]
         return (type(added) is dict and
-                added.get('purpose') == 'dispute_ruling' and
+                review_classify.names_ruling(added) and
                 added.get('state') == 'CLAIMED' and
                 added.get('reviewer_task') == rt and
-                added.get('version') == ver)
+                review_classify.recorded_version(added) == ver)
     if len(new_claims) != len(old_claims):
         return False
     changed = [(b, a) for b, a in zip(old_claims, new_claims) if b != a]
@@ -2537,9 +3049,9 @@ def _arbiter_claim_transition_matches(event_name, arbiter_claim, old_claims, new
         return False
     before, after = changed[0]
     if (type(before) is not dict or type(after) is not dict or
-            before.get('purpose') != 'dispute_ruling' or
+            not review_classify.names_ruling(before) or
             before.get('reviewer_task') != rt or
-            before.get('version') != ver):
+            review_classify.recorded_version(before) != ver):
         return False
     b_state, a_state = before.get('state'), after.get('state')
     if event_name == 'ARBITER_DISPATCHED':
@@ -2549,11 +3061,11 @@ def _arbiter_claim_transition_matches(event_name, arbiter_claim, old_claims, new
     if event_name == 'ARBITER_COMPLETED':
         return (b_state in ('CLAIMED', 'DISPATCHED') and a_state == 'COMPLETED' and
                 type(after.get('review_result')) is dict and
-                after['review_result'].get('verdict') == 'RULING')
+                review_classify.ruling_result_word(after['review_result']) == review_classify.WORD_RULING)
     if event_name == 'ARBITER_WITHHELD':
         return (b_state in ('CLAIMED', 'DISPATCHED') and a_state == 'COMPLETED' and
                 type(after.get('review_result')) is dict and
-                after['review_result'].get('verdict') == 'BLOCKED')
+                review_classify.ruling_result_word(after['review_result']) == review_classify.WORD_BLOCKED)
     return False
 
 
@@ -3403,15 +3915,20 @@ def _validate(record, *, strict=True, repository_pattern=None):
                                            'review_kind', 'purpose', 'dispute',
                                            'reviewer', 'launch_refusal',
                                            'usage', 'usage_unknown',
-                                           'comment_result')) not in (
+                                           'comment_result', 'reviewer_route')) not in (
                         _REVIEW_DISPATCH_CLAIM_FIELDS,
                         _REVIEW_DISPATCH_CLAIM_FIELDS | frozenset(('review_result',)),
                         _REVIEW_DISPATCH_CLAIM_ACCOUNT_FIELDS,
                         _REVIEW_DISPATCH_CLAIM_ACCOUNT_FIELDS |
                         frozenset(('review_result',))) or
                     ruling_keys_count not in (0, 3) or
+                    # #3899: only an ordinary formal non-Codex claim names the
+                    # Claude route (security v93 F2: never a security claim).
+                    ('reviewer_route' in item and
+                     (item['reviewer_route'] != REVIEW_CLAIM_ROUTE_CLAUDE or
+                      not claude_reviewer_claim(item))) or
                     ('launch_refusal' in item and
-                     (item.get('purpose') != 'dispute_ruling' or
+                     (not review_classify.names_ruling(item) or
                       item.get('state') != 'UNKNOWN' or
                       item.get('native_session_id') is not None or
                       type(item['launch_refusal']) is not dict or
@@ -3435,7 +3952,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                     # #3614: only an UNKNOWN dispute_ruling claim with no native_session_id.
                     ('session_status' in item and
                      (not _known_arbiter_session_status(item['session_status']) or
-                      item.get('purpose') != 'dispute_ruling' or
+                      not review_classify.names_ruling(item) or
                       item.get('state') != 'UNKNOWN' or
                       item.get('native_session_id') is not None)) or
                     ('binding_mismatch_keys' in item and
@@ -3449,9 +3966,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                     ('rules_sha256' in item and
                      (type(item['rules_sha256']) is not str or
                       re.fullmatch(r'[0-9a-f]{64}', item['rules_sha256']) is None)) or
-                    ('review_kind' in item and
-                     (type(item['review_kind']) is not str or
-                      item['review_kind'] not in ('formal', 'security'))) or
+                    not review_classify.valid_recorded_kind(item) or
                     ('account' in item and
                      (type(item['account']) is not str or
                       _NAME.fullmatch(item['account']) is None)) or
@@ -3460,7 +3975,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                     type(item.get('pr')) is not int or not 1 <= item['pr'] <= 999999999 or
                     type(item.get('head_sha')) is not str or
                     re.fullmatch(r'[0-9a-f]{40}', item['head_sha']) is None or
-                    type(item.get('version')) is not int or not 1 <= item['version'] <= 9999 or
+                    type(review_classify.recorded_version(item)) is not int or not 1 <= review_classify.recorded_version(item) <= 9999 or
                     item.get('state') not in ('CLAIMED', 'DISPATCHED', 'COMPLETED', 'UNKNOWN') or
                     (item.get('reviewer_task') is not None and
                      (type(item['reviewer_task']) is not str or
@@ -3499,10 +4014,10 @@ def _validate(record, *, strict=True, repository_pattern=None):
                 if (type(unknown) is not dict or set(unknown) != {'reason'} or
                         unknown['reason'] not in _REVIEW_USAGE_UNKNOWN_REASONS):
                     _fail('REVIEW_DISPATCH_CLAIM_INVALID')
-            if 'purpose' in item:
+            if review_classify.has_purpose(item):
                 dispute = item['dispute']
                 disputes = record.get('review_disputes')
-                if (item['purpose'] != 'dispute_ruling' or
+                if (not review_classify.names_ruling(item) or
                         type(item['reviewer']) is not str or
                         item['reviewer'] not in REVIEW_DISPUTE_REVIEWERS or
                         type(dispute) is not dict or
@@ -3533,7 +4048,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                         result.get('head') != item['head_sha'] or
                         type(result.get('review_text')) is not str):
                     _fail('REVIEW_DISPATCH_CLAIM_INVALID')
-                if 'purpose' in item:
+                if review_classify.has_purpose(item):
                     source = result.get('source')
                     expected_kind = ('CODEX_JSONL' if item['reviewer'] == 'codex-reviewer'
                                      else 'CLAUDE_TRANSCRIPT')
@@ -3542,27 +4057,35 @@ def _validate(record, *, strict=True, repository_pattern=None):
                             source.get('kind') != expected_kind or
                             not _hex64(source.get('output_sha256'))):
                         _fail('REVIEW_DISPATCH_CLAIM_INVALID')
-                    verdict = result.get('verdict')
-                    if verdict == 'RULING':
+                    verdict = review_classify.ruling_result_word(result)
+                    if verdict == review_classify.WORD_RULING:
                         if (set(result) != _REVIEW_DISPATCH_RESULT_FIELDS |
                                 frozenset(('outcome', 'source')) or
                                 result.get('outcome') not in REVIEW_DISPUTE_OUTCOMES or
                                 not result['review_text'] or
                                 len(result['review_text'].encode('utf-8', 'replace')) > 65536):
                             _fail('REVIEW_DISPATCH_CLAIM_INVALID')
-                    elif verdict == 'BLOCKED':
+                    elif verdict == review_classify.WORD_BLOCKED:
                         if (set(result) != _REVIEW_DISPATCH_RESULT_FIELDS |
                                 frozenset(('source',)) or
                                 result['review_text'] != ''):
                             _fail('REVIEW_DISPATCH_CLAIM_INVALID')
                     else:
                         _fail('REVIEW_DISPATCH_CLAIM_INVALID')
+                elif set(result) == _REVIEW_CLAUDE_RESULT_FIELDS:
+                    # #3899: an ordinary formal Claude Reviewer claim completed from
+                    # its posted verdict and its own session transcript. Security
+                    # v93 F1: its text must name the claim's own version and head
+                    # and give the stored verdict word (read via review_classify).
+                    if ('comment_result' in item or
+                            _claude_reviewer_result_outcome(record, item) is None):
+                        _fail('REVIEW_DISPATCH_CLAIM_INVALID')
                 else:
                     if (set(result) != _REVIEW_DISPATCH_RESULT_FIELDS or
-                            result.get('verdict') not in ('PASS', 'FIX', 'FAIL', 'BLOCKED') or
+                            review_classify.formal_result_word(result) == review_classify.UNKNOWN or
                             len(result['review_text'].encode('utf-8', 'replace')) > 65536):
                         _fail('REVIEW_DISPATCH_CLAIM_INVALID')
-            identity = (item['pr'], item['head_sha'], item['version'])
+            identity = (item['pr'], item['head_sha'], review_classify.recorded_version(item))
             if identity in identities:
                 _fail('REVIEW_DISPATCH_CLAIM_INVALID')
             identities.add(identity)
@@ -3581,7 +4104,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                     type(item.get('pr')) is not int or not 1 <= item['pr'] <= 999999999 or
                     type(item.get('head_sha')) is not str or
                     re.fullmatch(r'[0-9a-f]{40}', item['head_sha']) is None or
-                    type(item.get('version')) is not int or not 1 <= item['version'] <= 9999 or
+                    type(review_classify.recorded_version(item)) is not int or not 1 <= review_classify.recorded_version(item) <= 9999 or
                     type(item.get('attempt')) is not int or
                     not 1 <= item['attempt'] <= REPAIR_CLAIMS_PER_FAMILY_MAX or
                     ('family' in item and
@@ -3613,7 +4136,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                      (type(item['repair_task_id']) is not str or
                       not re.fullmatch(r'[0-9a-f]{32}', item['repair_task_id'])))):
                 _fail('REVIEW_REPAIR_CLAIM_INVALID')
-            identity = (item['pr'], item['head_sha'], item['version'], item['attempt'])
+            identity = (item['pr'], item['head_sha'], review_classify.recorded_version(item), item['attempt'])
             if identity in identities:
                 _fail('REVIEW_REPAIR_CLAIM_INVALID')
             identities.add(identity)
@@ -5254,7 +5777,7 @@ class TaskStore:
         if type(record) is dict and 'review_dispatch_claim' in record:
             claims = record['review_dispatch_claim']
             claims_list = [claims] if type(claims) is dict else claims if type(claims) is list else []
-            if any(type(c) is dict and c.get('review_kind') == 'security' for c in claims_list):
+            if any(type(c) is dict and review_classify.names_security(c) for c in claims_list):
                 _fail('REVIEW_DISPATCH_CLAIM_INVALID')
         if type(record) is dict:
             repairs = record.get('review_repair_claims')
@@ -6144,7 +6667,7 @@ class TaskStore:
             binding.update(github_metadata)
         if review_kind is not None:
             if (source != 'REVIEWER' or type(review_kind) is not str or
-                    review_kind not in ('formal', 'security')):
+                    review_classify.classify_kind_word(review_kind) == review_classify.UNKNOWN):
                 _fail('COMPLETION_EVENT_INVALID')
             binding['review_kind'] = review_kind
         if review_text_sha256 is not None and (
@@ -6171,7 +6694,7 @@ class TaskStore:
             for existing in events:
                 if existing['event_id'] == event_id:
                     if existing.get('source') == 'REVIEWER' or source == 'REVIEWER':
-                        if existing.get('review_kind', 'formal') != binding.get('review_kind', 'formal'):
+                        if review_classify.recorded_kind(existing) != review_classify.recorded_kind(binding):
                             _fail('COMPLETION_EVENT_CONFLICT')
                     if any(existing.get(key) != value for key, value in binding.items()
                            if key != 'review_kind'):
@@ -6227,6 +6750,7 @@ class TaskStore:
     def append_remote_test_receipt(self, task_id, receipt):
         """Append one validated remote test receipt idempotently to its Task."""
         if (type(receipt) is not dict or set(receipt) not in _REMOTE_TEST_RECEIPT_SHAPES or
+                not _valid_remote_test_host_fields(receipt) or
                 ('module_results' in receipt and
                  not _valid_remote_test_module_results(receipt['module_results']))):
             _fail('REMOTE_TEST_RECEIPT_INVALID')
@@ -6290,7 +6814,7 @@ class TaskStore:
 
     def append_remote_test_outcome(self, task_id, outcome):
         """Persist one bounded no-receipt result; exact replays are idempotent."""
-        if type(outcome) is not dict or set(outcome) != _REMOTE_TEST_OUTCOME_FIELDS:
+        if not _valid_remote_test_outcome_shape(outcome):
             _fail('REMOTE_TEST_OUTCOME_INVALID')
         for _ in range(5):
             current = self.get(task_id)
@@ -7875,9 +8399,9 @@ class TaskStore:
                         allowed_claim_transition = (
                             type(added_claim) is dict and
                             added_claim.get('state') == 'CLAIMED' and
-                            (added_claim.get('review_kind') != 'security' or
-                             'purpose' not in added_claim))
-                        if allowed_claim_transition and 'purpose' in added_claim:
+                            (not review_classify.names_security(added_claim) or
+                             not review_classify.has_purpose(added_claim)))
+                        if allowed_claim_transition and review_classify.has_purpose(added_claim):
                             dispute = added_claim.get('dispute')
                             if (type(dispute) is dict and any(
                                     type(entry) is dict and
@@ -7895,7 +8419,7 @@ class TaskStore:
                             index = changed[0]
                             before, after = old_claims[index], new_claims[index]
                             dispute = before.get('dispute')
-                            ruled_entry = ('purpose' in before and type(dispute) is dict and any(
+                            ruled_entry = (review_classify.has_purpose(before) and type(dispute) is dict and any(
                                 type(entry) is dict and
                                 entry.get('pr') == dispute.get('pr') and
                                 entry.get('finding_id') == dispute.get('finding_id') and
@@ -7907,17 +8431,22 @@ class TaskStore:
                                 not ruled_entry and
                                 before.get('state') == 'CLAIMED' and
                                 after.get('state') in ('UNKNOWN', 'DISPATCHED', 'COMPLETED') and
-                                (before.get('review_kind') != 'security' or
+                                (not review_classify.names_security(before) or
                                  after.get('state') in ('UNKNOWN', 'COMPLETED')) and
                                 all(before.get(key) == after.get(key) for key in (
                                     'executor_task', 'pr', 'head_sha', 'version',
                                     'account_mode', 'account', 'claimed_at',
                                     'reviewer_task', 'rules_sha256', 'review_kind',
-                                    'purpose', 'dispute', 'reviewer')) and
+                                    'purpose', 'dispute', 'reviewer',
+                                    'reviewer_route')) and
                                 (after.get('state') == 'COMPLETED' or
                                  'review_result' not in after) and
                                 'comment_result' not in after and
-                                ('purpose' not in before or after.get('state') != 'COMPLETED' or
+                                # #3899: the Claude transcript result shape is never
+                                # written by this step.
+                                (type(after.get('review_result')) is not dict or
+                                 set(after['review_result']) != _REVIEW_CLAUDE_RESULT_FIELDS) and
+                                (not review_classify.has_purpose(before) or after.get('state') != 'COMPLETED' or
                                  (before.get('reviewer') == 'codex-reviewer' and
                                   type(after.get('review_result')) is dict and
                                   type(after['review_result'].get('source')) is dict and
@@ -7935,7 +8464,7 @@ class TaskStore:
                             if (not allowed_claim_transition and not ruled_entry and
                                     before.get('state') == 'DISPATCHED' and
                                     after.get('state') == 'COMPLETED' and
-                                    before.get('purpose') == 'dispute_ruling' and
+                                    review_classify.names_ruling(before) and
                                     before.get('reviewer') == 'claude-reviewer' and
                                     type(before.get('native_session_id')) is str and
                                     (('usage' not in after and 'usage_unknown' not in after and
@@ -7954,8 +8483,19 @@ class TaskStore:
                                     all(old == new for i, (old, new) in
                                         enumerate(zip(old_claims, new_claims)) if i != index)):
                                 allowed_claim_transition = True
+                            if not allowed_claim_transition and not ruled_entry:
+                                # #3899: an ordinary formal Claude Reviewer claim ends
+                                # COMPLETED once, bounded like the dispute-ruling step
+                                # above (security v91 F1: only a claim dispatched to
+                                # claude-reviewer). Security v93 F1/F3: the event is
+                                # the one the stored text gives, read via review_classify.
+                                allowed_claim_transition = (
+                                    _claude_reviewer_completion_transition(
+                                        current, before, after) and
+                                    all(old == new for i, (old, new) in
+                                        enumerate(zip(old_claims, new_claims)) if i != index))
                             if (not allowed_claim_transition and not ruled_entry and
-                                    'purpose' not in before and
+                                    not review_classify.has_purpose(before) and
                                     before.get('state') == 'UNKNOWN' and
                                     after.get('state') == 'DISPATCHED'):
                                 # #1636: an UNKNOWN review claim settles only with its
@@ -7966,8 +8506,8 @@ class TaskStore:
                                     'binding_mismatch_keys' not in before and
                                     'bind_failure_reason' not in before and
                                     type(before.get('native_session_id')) is str and
-                                    before.get('review_kind') != 'security' and
-                                    after.get('review_kind') != 'security' and
+                                    not review_classify.names_security(before) and
+                                    not review_classify.names_security(after) and
                                     set(after) == set(before) - {'unknown_reason',
                                                                  'exit_facts'} and
                                     all(before.get(key) == after.get(key) for key in after
@@ -7979,7 +8519,7 @@ class TaskStore:
                                     all(old == new for i, (old, new) in
                                         enumerate(zip(old_claims, new_claims)) if i != index))
                             if (not allowed_claim_transition and not ruled_entry and
-                                    'purpose' not in before and
+                                    not review_classify.has_purpose(before) and
                                     before.get('state') == 'DISPATCHED' and
                                     after.get('state') == 'DISPATCHED' and
                                     'usage' not in before and
@@ -7987,8 +8527,8 @@ class TaskStore:
                                     ('usage' in after) != ('usage_unknown' in after)):
                                 added_key = 'usage' if 'usage' in after else 'usage_unknown'
                                 allowed_claim_transition = (
-                                    before.get('review_kind') != 'security' and
-                                    after.get('review_kind') != 'security' and
+                                    not review_classify.names_security(before) and
+                                    not review_classify.names_security(after) and
                                     set(after) == set(before) | {added_key} and
                                     all(before.get(key) == after.get(key) for key in before) and
                                     all(old == new for i, (old, new) in
@@ -8041,7 +8581,7 @@ class TaskStore:
                         from .start_failure import inherited_rca
                         target = {'failed_head': added['head_sha'], 'pr': added['pr'],
                                   'executor_task': added['executor_task'],
-                                  'version': added['version']}
+                                  'version': review_classify.recorded_version(added)}
                         if inherited_rca(
                                 self, current, target, source_task_id=added['high_debug_source_task'],
                                 report_sha256=added.get('high_debug_report_sha256')) is None:

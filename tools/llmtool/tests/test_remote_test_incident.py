@@ -157,9 +157,13 @@ class IncidentRemoteTestTests(unittest.TestCase):
         stored = self.stored()
         self.assertEqual(result['record_sha256'], stored['record_sha256'])
         [entry] = stored[incident_store.REMOTE_TESTS]
-        self.assertEqual(entry, {key: result[key] for key in incident_store.REMOTE_TEST_FIELDS})
+        # #3920: the single-host config is host ec2-1; the entry and receipt name it.
+        self.assertEqual(entry, {key: result[key] for key in
+                                 incident_store.REMOTE_TEST_FIELDS | {incident_store.REMOTE_TEST_HOST}})
+        self.assertEqual(entry['host'], 'ec2-1')
         self.assertEqual(entry['recorded_at'], incident_store.utc_stamp(NOW))
         receipt = entry['receipt']
+        self.assertEqual(receipt['host'], 'ec2-1')
         self.assertEqual(receipt['incident_id'], self.incident)
         self.assertEqual(receipt['command_digest'], remote_test._command_digest(argv))
         self.assertEqual(receipt['receipt_digest'], incident_store.remote_test_digest(receipt))

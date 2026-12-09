@@ -138,8 +138,8 @@ class RemoteTestHostedOptinTests(unittest.TestCase):
 
         with patch.object(remote_test, 'read_d6_registration',
                           return_value=SimpleNamespace(result_sha=SHA)), \
-             patch.object(remote_test, '_config',
-                          side_effect=AssertionError('_config must not be called when hosted=True')), \
+             patch.object(remote_test, '_select_host',
+                          side_effect=AssertionError('EC2 config must not be read when hosted=True')), \
              patch.object(remote_test, '_run_hosted',
                           return_value=expected_result) as mock_run_hosted:
             res = remote_test.run_remote_test(
@@ -177,8 +177,8 @@ class RemoteTestHostedOptinTests(unittest.TestCase):
 
         with patch.object(remote_test, 'read_d6_registration',
                           return_value=SimpleNamespace(result_sha=SHA)), \
-             patch.object(remote_test, '_config',
-                          side_effect=AssertionError('_config must not be called')), \
+             patch.object(remote_test, '_select_host',
+                          side_effect=AssertionError('EC2 config must not be read')), \
              patch.object(remote_test, '_run_hosted',
                           return_value=expected_result) as mock_run_hosted:
             res = remote_test.run_remote_test(
@@ -250,8 +250,8 @@ class RemoteTestHostedOptinTests(unittest.TestCase):
                 call_args.update(overrides)
 
                 with patch.object(remote_test, 'read_d6_registration', return_value=reg), \
-                     patch.object(remote_test, '_config',
-                                  side_effect=AssertionError('_config called on admission refusal')), \
+                     patch.object(remote_test, '_select_host',
+                                  side_effect=AssertionError('EC2 config read on admission refusal')), \
                      patch.object(remote_test, '_run_hosted',
                                   side_effect=AssertionError('_run_hosted called on admission refusal')):
                     result = remote_test.run_remote_test(TASK_ID, **call_args)
@@ -294,7 +294,7 @@ class RemoteTestHostedOptinTests(unittest.TestCase):
 
         with patch.object(remote_test, 'read_d6_registration',
                           return_value=SimpleNamespace(result_sha=SHA)), \
-             patch.object(remote_test, '_config', return_value=config_val), \
+             patch.object(remote_test, '_select_host', return_value=('ec2-1', config_val)), \
              patch.object(remote_test, '_run_hosted') as mock_run_hosted:
             res_explicit = remote_test.run_remote_test(
                 TASK_ID,

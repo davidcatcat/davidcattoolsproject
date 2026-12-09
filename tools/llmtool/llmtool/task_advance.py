@@ -3314,8 +3314,32 @@ def _remote_test_receipt_summary(record, head):
                 selfdev_test_backend.is_local_backend(
                     selfdev_test_backend.attempt_backend(receipt))):
             summary['backend'] = selfdev_test_backend.BACKEND_LOCAL
+        elif hosted_run_id is None:
+            # #3920: an EC2 summary names the host that ran it; a receipt from
+            # before host names ran on the original host, ec2-1.
+            summary['host'] = remote_test_host_name(receipt)
         return summary
     return None
+
+
+def _attempt_host(remote_result):
+    """#3920: the host name a remote-test reply names (receipt or outcome), else None."""
+    if type(remote_result) is not dict:
+        return None
+    host = remote_result.get('host')
+    if remote_test.valid_host_name(host):
+        return host
+    outcome = remote_result.get('outcome')
+    host = outcome.get('host') if type(outcome) is dict else None
+    return host if remote_test.valid_host_name(host) else None
+
+
+def remote_test_host_name(attempt):
+    """#3920: the EC2 host name of one receipt or outcome; ec2-1 when it names none."""
+    host = attempt.get('host') if type(attempt) is dict else None
+    if remote_test.valid_host_name(host):
+        return host
+    return remote_test.DEFAULT_HOST_NAME
 
 
 def _post_remote_test_comment(gh_runner, root, number, task_id, d6, head, summary):
@@ -3323,7 +3347,7 @@ def _post_remote_test_comment(gh_runner, root, number, task_id, d6, head, summar
     hosted_run_id = summary.get('hosted_run_id')
     prefix = (f"remote-test (GitHub-hosted run {hosted_run_id}), result="
               if hosted_run_id is not None
-              else "EC2 remote-test, result=")
+              else f"EC2 remote-test (host {remote_test_host_name(summary)}), result=")
     if hosted_run_id is None and summary.get('backend') == selfdev_test_backend.BACKEND_LOCAL:
         # #3560 slice S2 (R5): a local attempt ran on the user's own machine.
         prefix = "local exact-head test (own machine), result="
@@ -3381,7 +3405,7 @@ def _completed_codex_claim(claim):
     binding verdict and complete the claim before the verdict is posted.
     """
     if (type(claim) is not dict or claim.get('state') != 'COMPLETED' or
-            review_result.review_kind(claim) != 'formal'):
+            review_result.review_kind(claim) != review_classify.KIND_FORMAL):
         return False
     result = claim.get('review_result')
     if type(result) is not dict:
@@ -3400,18 +3424,19 @@ def _completed_codex_pass_claim(record, number, head, version=None):
     for claim in _claims(record):
         if (type(claim) is not dict or claim.get('pr') != number or
                 claim.get('head_sha') != head or
-                review_result.review_kind(claim) != 'formal' or
-                type(claim.get('version')) is not int or
-                (version is not None and claim.get('version') != version)):
+                review_result.review_kind(claim) != review_classify.KIND_FORMAL or
+                type(review_classify.recorded_version(claim)) is not int or
+                (version is not None and review_classify.recorded_version(claim) != version)):
             continue
         result = claim.get('review_result')
-        if (type(result) is not dict or result.get('verdict') != 'PASS'):
+        if (type(result) is not dict or review_classify.formal_result_word(result) != review_classify.WORD_PASS):
             continue
         marker = _codex_verdict_marker(result.get('review_text'))
         if (marker is not None and marker.group(1) in ('Codex', 'AGY') and
-                marker.group(2) == 'PASS'):
+                review_classify.classify_verdict_word(
+                    marker.group(2), review_classify.PLACE_MARKER_STATUS) == review_classify.WORD_PASS):
             found.append(claim)
-    return max(found, key=lambda item: item['version'], default=None)
+    return max(found, key=lambda item: review_classify.recorded_version(item), default=None)
 
 
 def _verdict_text_version(text):
@@ -3444,7 +3469,7 @@ def _claim_version_comments(comments, claim):
         return comments
     result = claim.get('review_result') if type(claim) is dict else None
     text = result.get('review_text') if type(result) is dict else None
-    version = claim.get('version') if type(claim) is dict else None
+    version = review_classify.recorded_version(claim) if type(claim) is dict else None
     if (type(version) is not int or isinstance(version, bool) or
             _verdict_text_version(text) != version):
         return comments
@@ -3461,7 +3486,7 @@ def _claim_version_comments(comments, claim):
 def _review_event_id(task, claim, outcome, comment_id):
     """Hash a REVIEWER event identity, including the real posted comment id."""
     identity = {'task': task.get('task_id'), 'run': task.get('run_id'),
-                'head': claim.get('head_sha'), 'version': claim.get('version'),
+                'head': claim.get('head_sha'), 'version': review_classify.recorded_version(claim),
                 'outcome': outcome, 'comment_id': comment_id}
     return hashlib.sha256(json.dumps(
         identity, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()[:32]
@@ -3631,7 +3656,7 @@ def _verdict_post_wait_result(claim, wait):
     return {'reviewer_task': claim.get('reviewer_task'),
             'reviewer_session_id': claim.get('native_session_id'),
             'pr': claim.get('pr'), 'head_sha': claim.get('head_sha'),
-            'version': claim.get('version'), 'verdict_post': dict(wait)}
+            'version': review_classify.recorded_version(claim), 'verdict_post': dict(wait)}
 
 
 def _verdict_post_wait_next(result):
@@ -3713,11 +3738,11 @@ def _planned_verdict_post_wait(store, record, claim):
 def _record_completed_codex_result(*, store, task, claim, comment_id):
     """Record one COMPLETED Codex event bound to its real posted comment id."""
     latest, _legacy_event_id = review_result._completed_claim_result(
-        task, claim, version=claim.get('version'))
+        task, claim, version=review_classify.recorded_version(claim))
     outcome = latest[2]
     event_id = _review_event_id(task, claim, outcome, comment_id)
     payload = {'outcome': outcome, 'head': claim.get('head_sha'),
-               'version': claim.get('version'), 'comment_id': comment_id,
+               'version': review_classify.recorded_version(claim), 'comment_id': comment_id,
                'findings_count': latest[3]}
     payload_sha256 = hashlib.sha256(json.dumps(
         payload, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
@@ -3728,7 +3753,7 @@ def _record_completed_codex_result(*, store, task, claim, comment_id):
         payload_sha256=payload_sha256, review_kind='formal')
     return {'state': outcome, 'event_id': event_id,
             'created': saved['created'], 'comment_id': comment_id,
-            'head': claim.get('head_sha'), 'version': claim.get('version')}
+            'head': claim.get('head_sha'), 'version': review_classify.recorded_version(claim)}
 
 
 def _head_record_claim(record, number, head):
@@ -3741,31 +3766,31 @@ def _merge_pass_claim(record, number, head, events):
     for claim in _claims(record):
         if (type(claim) is not dict or claim.get('pr') != number or
                 claim.get('head_sha') != head or
-                review_result.review_kind(claim) != 'formal' or
+                review_result.review_kind(claim) != review_classify.KIND_FORMAL or
                 claim.get('state') not in ('COMPLETED', 'DISPATCHED') or
-                type(claim.get('version')) is not int):
+                type(review_classify.recorded_version(claim)) is not int):
             continue
         result = claim.get('review_result')
         outcome = next((event.get('outcome') or event.get('state') for event in events
                         if type(event) is dict and event.get('source') == 'REVIEWER' and
                         event.get('source_sha') == head and
-                        review_result.review_kind(event) == 'formal' and
-                        event.get('version') == claim['version']), None)
+                        review_result.review_kind(event) == review_classify.KIND_FORMAL and
+                        review_classify.recorded_version(event) == review_classify.recorded_version(claim)), None)
         if outcome is None:
             continue
         if claim.get('state') == 'COMPLETED':
             if type(result) is not dict:
                 continue
-            verdict = result.get('verdict')
+            verdict = review_classify.formal_result_word(result)
         else:
             # Claude Reviewer dispatches remain DISPATCHED and keep the
             # classified verdict only in the matching REVIEWER completion event.
-            verdict = 'PASS' if outcome == 'REVIEW_PASS' else None
-        candidates.append((claim['version'], verdict, outcome))
+            verdict = review_classify.WORD_PASS if review_classify.classify_event_outcome(outcome) == review_classify.WORD_PASS else None
+        candidates.append((review_classify.recorded_version(claim), verdict, outcome))
     if not candidates:
         return None
     passes = [item[0] for item in candidates
-              if item[1] == 'PASS' and item[2] == 'REVIEW_PASS']
+              if item[1] == review_classify.WORD_PASS and review_classify.classify_event_outcome(item[2]) == review_classify.WORD_PASS]
     if not passes:
         return 'MERGE_REVIEW_NOT_PASS'
     top = max(passes)
@@ -3773,20 +3798,29 @@ def _merge_pass_claim(record, number, head, events):
     # a REVIEWER event, vetoes the PASS; so does a claim with no integer version.
     for claim in _claims(record):
         if (type(claim) is not dict or claim.get('pr') != number or
-                claim.get('head_sha') != head or
-                review_result.review_kind(claim) != 'formal'):
+                claim.get('head_sha') != head):
             continue
-        version = claim.get('version')
+        # #2680: a claim is left out only when the security gate reads it: a
+        # security claim, or one of no formal kind in the security version
+        # range (a ruling there is no verdict; any other is refused there).
+        # Any other claim of unknown kind vetoes like a formal one.
+        kind = review_classify.classify_item_kind(claim)
+        version = review_classify.recorded_version(claim)
+        if (kind == review_classify.KIND_SECURITY or
+                (kind != review_classify.KIND_FORMAL and type(version) is int and
+                 review_classify.is_security_version(version))):
+            continue
         if type(version) is not int or version > top:
             return 'MERGE_NEWER_REVIEW_EXISTS'
-    if any(item[0] == top and (item[1] != 'PASS' or item[2] != 'REVIEW_PASS')
+    if any(item[0] == top and (item[1] != review_classify.WORD_PASS or
+                               review_classify.classify_event_outcome(item[2]) != review_classify.WORD_PASS)
            for item in candidates):
         return 'MERGE_REVIEW_NOT_PASS'
     if any(type(event) is dict and event.get('source') == 'REVIEWER' and
            event.get('source_sha') == head and
-           review_result.review_kind(event) == 'formal' and
-           type(event.get('version')) is int and
-           event['version'] > top for event in events):
+           review_result.review_kind(event) == review_classify.KIND_FORMAL and
+           type(review_classify.recorded_version(event)) is int and
+           review_classify.recorded_version(event) > top for event in events):
         return 'MERGE_NEWER_REVIEW_EXISTS'
     return top
 
@@ -3890,7 +3924,7 @@ def _is_ruling_comment(comment, body):
                 return False
             if review_result._VERDICT_VERSION_HEAD.fullmatch(line) is not None:
                 return False
-        if any(int(v) >= _SECURITY_VERSION_MIN for v in _VERDICT_VERSION_RE.findall(body)):
+        if any(review_classify.is_security_version(int(v)) for v in _VERDICT_VERSION_RE.findall(body)):
             return False
         return True
     except Exception:
@@ -3909,7 +3943,7 @@ def _verdict_marker_status(line):
         return formal.group(2)
     security = review_result._SECURITY_VERDICT_MARKER.fullmatch(line)
     if security is not None:
-        return security.group(1)
+        return security.group('status')
     return None
 
 
@@ -3938,7 +3972,7 @@ def _security_comment_code(comments, head):
         has_verdict_prefix = any(line.startswith('Verdict:') for line in raw_lines)
         has_binding_prefix = any(line.startswith('LLMTOOL-REVIEW-BINDING ') for line in raw_lines)
         ver_nums = [int(v) for v in _VERDICT_VERSION_RE.findall(body)]
-        has_sec_version = any(v >= _SECURITY_VERSION_MIN for v in ver_nums)
+        has_sec_version = any(review_classify.is_security_version(v) for v in ver_nums)
         if not (marker is not None or has_verdict_prefix or has_binding_prefix or has_sec_version):
             continue
         if len(body.encode('utf-8', 'replace')) > 65536:
@@ -3954,12 +3988,14 @@ def _security_comment_code(comments, head):
                         if (m := review_result._CODEX_BINDING.fullmatch(line)) is not None),
                        None)
         if any_status is None:
-            if ver_nums and all(v < _SECURITY_VERSION_MIN for v in ver_nums) and not has_sec_version:
+            if ver_nums and not any(review_classify.is_security_version(v) for v in ver_nums) and not has_sec_version:
                 continue
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
         status, raw_version, raw_head = any_status.groups()
         ver = int(raw_version)
-        if ver < _SECURITY_VERSION_MIN:
+        word = review_classify.classify_verdict_word(
+            status, review_classify.PLACE_STATUS_LINE_VERSION_HEAD)
+        if not review_classify.is_security_version(ver):
             continue
         if binding is not None and binding.group(4) != raw_head:
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
@@ -3972,7 +4008,7 @@ def _security_comment_code(comments, head):
         if raw_head != head:
             continue
         if len(raw_lines) < 2 or status_line is None or marker is None or marker != status:
-            if status in ('FIX', 'FAIL', 'BLOCKED'):
+            if word in (review_classify.WORD_FIX, review_classify.WORD_FAIL, review_classify.WORD_BLOCKED):
                 return 'MERGE_SECURITY_REVIEW_NOT_PASS'
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
         comment_id = comment.get('id')
@@ -3985,9 +4021,9 @@ def _security_comment_code(comments, head):
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
         if updated_at != created_at:
             return 'MERGE_SECURITY_REVIEW_NOT_PASS'
-        if status == 'PASS':
+        if review_classify.eligible_to_pass(word):
             continue
-        if status in ('FIX', 'FAIL', 'BLOCKED'):
+        if word in (review_classify.WORD_FIX, review_classify.WORD_FAIL, review_classify.WORD_BLOCKED):
             return 'MERGE_SECURITY_REVIEW_NOT_PASS'
         return 'MERGE_SECURITY_REVIEW_UNKNOWN'
     return None
@@ -4032,7 +4068,7 @@ def _merge_security_claim(record, number, head, events, github_get=None):
         for claim in claims:
             if type(claim) is not dict:
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'
-            if 'purpose' in claim:
+            if review_classify.has_purpose(claim):
                 # #2087 A3: a ruling claim is not a verdict; it neither refuses nor passes.
                 continue
             if claim.get('pr') != number or claim.get('head_sha') != head:
@@ -4043,7 +4079,7 @@ def _merge_security_claim(record, number, head, events, github_get=None):
             kind = review_result.review_kind(claim)
             if kind is None:
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'
-            if kind != 'security':
+            if kind != review_classify.KIND_SECURITY:
                 continue
             if review_classify.is_withheld_security_review(claim):
                 # #3891: a withheld security review (#981) is stored as a
@@ -4059,11 +4095,11 @@ def _merge_security_claim(record, number, head, events, github_get=None):
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'
             if 'head' in result and result.get('head') != head:
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'
-            verdict = result.get('verdict')
-            if verdict == 'PASS':
+            verdict = review_classify.formal_result_word(result)
+            if review_classify.eligible_to_pass(verdict):
                 security_pass_claim = True
                 continue
-            if verdict in ('FIX', 'FAIL', 'BLOCKED'):
+            if verdict != review_classify.UNKNOWN:
                 return 'MERGE_SECURITY_REVIEW_NOT_PASS'
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
         for event in event_list:
@@ -4075,9 +4111,9 @@ def _merge_security_claim(record, number, head, events, github_get=None):
             if kind is None:
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'
             session_id = event.get('session_id')
-            if type(session_id) is str and session_id.startswith('secreview-') and kind != 'security':
+            if type(session_id) is str and session_id.startswith('secreview-') and kind != review_classify.KIND_SECURITY:
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'
-            if kind != 'security':
+            if kind != review_classify.KIND_SECURITY:
                 continue
             if ((security_pass_claim or security_withheld_claim) and
                     'outcome' not in event and
@@ -4089,9 +4125,9 @@ def _merge_security_claim(record, number, head, events, github_get=None):
                 # still carries no verdict.
                 continue
             outcome = event.get('outcome') or event.get('state')
-            if outcome == 'REVIEW_PASS':
+            if review_classify.classify_event_outcome(outcome) == review_classify.WORD_PASS:
                 continue
-            if outcome in ('REVIEW_FAIL', 'REVIEW_BLOCKED'):
+            if review_classify.classify_event_outcome(outcome) != review_classify.UNKNOWN:
                 return 'MERGE_SECURITY_REVIEW_NOT_PASS'
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
         if security_withheld_claim and not security_pass_claim:
@@ -5553,7 +5589,7 @@ def _head_review_claim(record, number, head):
     matching = [claim for claim in _non_ruling_claims(record) if type(claim) is dict and
                 not _is_security_claim(claim) and
                 claim.get('pr') == number and claim.get('head_sha') == head]
-    return max(matching, key=lambda item: item.get('version', 0), default=None)
+    return max(matching, key=lambda item: review_classify.recorded_version(item, 0), default=None)
 
 
 # #2486: fixed codes for a refused review whose one bounded re-run is not allowed.
@@ -5620,9 +5656,9 @@ def _review_refusal_rerun(record, claim, d6, pr, store, github_get):
         return None, REVIEW_RERUN_REVIEWER_LIVE
     if not _review_verdict_absent(claim, github_get):
         return None, None
-    versions = [item.get('version') for item in _claims(record)
-                if type(item) is dict and type(item.get('version')) is int and
-                not isinstance(item.get('version'), bool)]
+    versions = [review_classify.recorded_version(item) for item in _claims(record)
+                if type(item) is dict and type(review_classify.recorded_version(item)) is int and
+                not isinstance(review_classify.recorded_version(item), bool)]
     return _next_version(versions, _security_pass_at_head(record, head)), None
 
 
@@ -5681,8 +5717,7 @@ def _unrecorded_security_fix_claim(record, number, head, events, store, executor
         version = review_classify.classify_item_version(claim)
         latest, event_id = review_result._completed_claim_result(
             record, claim, version=version, store=store)
-        if (review_classify.classify_verdict_word(
-                latest[2], review_classify.PLACE_EVENT_OUTCOME) != review_classify.WORD_FAIL):
+        if (review_classify.classify_event_outcome(latest[2]) != review_classify.WORD_FAIL):
             return None
         if any(type(event) is dict and event.get('event_id') == event_id
                for event in events):
@@ -5783,7 +5818,7 @@ def _unknown_claim_next_dispatch(record, claim):
     if (type(claim) is not dict or claim.get('state') != 'UNKNOWN' or
             'failure_reason' in claim or 'bind_failure_reason' in claim or
             claim.get('native_session_id') is not None or
-            claim.get('review_kind') == 'security' or
+            review_classify.names_security(claim) or
             type(claim.get('pr')) is not int or
             type(claim.get('head_sha')) is not str):
         return None
@@ -5806,14 +5841,14 @@ def _named_next_review_dispatch(record, claim):
             return None
         if item.get('pr') != pr:
             continue
-        version = item.get('version')
+        version = review_classify.recorded_version(item)
         if type(version) is int and not isinstance(version, bool):
             versions.append(version)
         if (item is not claim and item.get('head_sha') == head and
                 _older_attempt_may_be_live(item)):
             return None
     next_version = _next_version(versions, _security_pass_at_head(record, head))
-    if next_version > FORMAL_REVIEW_MAX_VERSION:
+    if review_classify.is_security_version(next_version):
         return {'range_stop': True, 'version': next_version}
     return {'version': next_version}
 
@@ -5837,11 +5872,11 @@ def _completed_result_unrecordable(record, claim, executor_task):
     code other than REVIEW_RESULT_INVALID.
     """
     if (type(record) is not dict or type(claim) is not dict or
-            claim.get('state') != 'COMPLETED' or 'purpose' in claim or
+            claim.get('state') != 'COMPLETED' or review_classify.has_purpose(claim) or
             type(claim.get('pr')) is not int or
             type(claim.get('head_sha')) is not str):
         return False
-    version = claim.get('version')
+    version = review_classify.recorded_version(claim)
     if type(version) is not int or isinstance(version, bool):
         return False
     binding = record.get('task_binding')
@@ -5901,11 +5936,11 @@ def _stop_for_unrecordable(record, claim):
     if named is None:
         return codes, None, _UNRECORDABLE_STOP_STEP
     result = {'pr': claim.get('pr'), 'head_sha': claim.get('head_sha'),
-              'after_version': claim.get('version'), 'version': named['version']}
+              'after_version': review_classify.recorded_version(claim), 'version': review_classify.recorded_version(named)}
     if named.get('range_stop'):
         codes.append(REVIEW_VERSION_RANGE_EXHAUSTED)
         return codes, result, REVIEW_VERSION_RANGE_EXHAUSTED
-    return codes, result, f"DISPATCH_REVIEW version={named['version']}"
+    return codes, result, f"DISPATCH_REVIEW version={review_classify.recorded_version(named)}"
 
 
 def _may_be_review_verdict(body, head, version):
@@ -5929,7 +5964,7 @@ def _review_verdict_absent(claim, github_get):
     for comment in comments:
         body = comment.get('body') if type(comment) is dict else None
         if type(body) is not str or _may_be_review_verdict(
-                body, claim.get('head_sha'), claim.get('version')):
+                body, claim.get('head_sha'), review_classify.recorded_version(claim)):
             return False
     return True
 
@@ -5967,7 +6002,19 @@ def _remote_test_status(record, d6, extra_modules=()):
             # None: unusable TestProfile, so no receipt covers the head.
             if (required_modules is not None and
                     remote_test.pass_receipt_covers(receipt, required_modules)):
-                return 'PASS', None, receipt
+                # #3920: a later exact-head host outcome (or one whose order
+                # against this PASS cannot be established from local stamps)
+                # replaces the PASS as the head's latest result.
+                later = remote_test.later_host_outcome(
+                    record, receipt, executor_task=executor_task, sha=head)
+                if later is None:
+                    return 'PASS', None, receipt
+                if later.get('result') == 'TIMEOUT':
+                    return 'TIMEOUT', None, None
+                if (later.get('result') == 'UNAVAILABLE' and
+                        later.get('code') in _UNREACHABLE_OUTCOME_CODES):
+                    return 'UNREACHABLE', None, None
+                return None, None, None
             break
         if receipt['result'] in ('TIMEOUT', 'SHA_MISMATCH'):
             return receipt['result'], None, receipt
@@ -6273,22 +6320,28 @@ def _remote_test_timeout_count(record, d6):
 
 
 def _run_remote_test(store, task_id, executor_task, head, ref, pr, *, hosted=False,
-                     local=False):
+                     local=False, host=None):
     """Run one remote test through the CLI adapter and return its emitted result.
 
     #3560 slice S2 (R5): a local attempt has no CLI option; it calls
     remote_test.run_remote_test with local=True, which admits it exactly as
     the CLI path does and runs it through selfdev_local_check only.
+
+    #3920: ``host`` is the PM's explicit EC2 host name, passed as the CLI
+    ``--host`` value; None uses the configured default host.
     """
     if local:
         value = remote_test.run_remote_test(
             task_id, executor_task=executor_task, sha=head, ref=ref, modules=[],
-            pr=pr, store=store, local=True)
+            pr=pr, store=store, local=True,
+            **({} if host is None else {'host': host}))
         return value if type(value) is dict else {}
     args_kwargs =dict(task_id=task_id, executor_task=executor_task, sha=head,
                        ref=ref, module=[], pr=pr)
     if hosted:
         args_kwargs['hosted'] = True
+    if host is not None:
+        args_kwargs['host'] = host
     args = Namespace(**args_kwargs)
     captured = io.StringIO()
     with contextlib.redirect_stdout(captured):
@@ -7276,13 +7329,13 @@ def _events_for_claim(events, claim, head, *, only_claim):
     sole version-1 claim at the head, so an older event never stands in for a
     newer claim (#2782).
     """
-    version = claim.get('version')
+    version = review_classify.recorded_version(claim)
     selected = []
     for event in events:
         if (type(event) is not dict or event.get('source') != 'REVIEWER' or
                 event.get('source_sha') != head):
             continue
-        if 'version' not in event:
+        if not review_classify.has_version(event):
             # A versionless event is a legacy first verdict. It can belong only
             # to the sole version-1 claim at the head; for any newer claim it is
             # an older result and must not stand in for it (#2782).
@@ -7295,7 +7348,7 @@ def _events_for_claim(events, claim, head, *, only_claim):
                     review_classify.KIND_SECURITY):
                 selected.append(event)
             continue
-        event_version = event.get('version')
+        event_version = review_classify.recorded_version(event)
         if (type(event_version) is int and not isinstance(event_version, bool) and
                 event_version == version):
             selected.append(event)
@@ -7338,7 +7391,7 @@ def decide(record, d6, pr, related, docs_only=False, extra_modules=()):
     if not matching:
         return _pre_review_action(record, d6, pr, related, result_head, docs_only,
                                   extra_modules)
-    claim = max(matching, key=lambda item: item.get('version', 0))
+    claim = max(matching, key=lambda item: review_classify.recorded_version(item, 0))
     if claim.get('state') == 'UNKNOWN' and _failure_reason(claim.get('failure_reason')):
         # #2486: advance may re-run the newest stored refusal once even when
         # older claims exist on the head; decide() itself only names the stop.
@@ -7357,9 +7410,9 @@ def decide(record, d6, pr, related, docs_only=False, extra_modules=()):
     if events:
         event = events[-1]
         outcome = event.get('outcome') or event.get('state')
-        if outcome == 'REVIEW_BLOCKED':
+        if review_classify.classify_event_outcome(outcome) == review_classify.WORD_BLOCKED:
             return 'REVIEWER_ATTENTION'
-        if outcome == 'REVIEW_FAIL':
+        if review_classify.classify_event_outcome(outcome) == review_classify.WORD_FAIL:
             repairs = (related.get('repair_claims', []) if type(related) is dict else [])
             current_repair = next((item for item in reversed(repairs)
                                    if type(item) is dict and item.get('head_sha') == result_head), None)
@@ -7390,7 +7443,7 @@ def decide(record, d6, pr, related, docs_only=False, extra_modules=()):
             if claim.get('state') == 'COMPLETED' and type(findings) is int and findings == 0:
                 return 'REVIEW_NO_CODE_FINDING'
             return 'REPAIR_REVIEW'
-        if outcome == 'REVIEW_PASS':
+        if review_classify.classify_event_outcome(outcome) == review_classify.WORD_PASS:
             completion = record.get('completion')
             evidence = completion.get('evidence') if type(completion) is dict else None
             review_ci = evidence.get('review_pr_ci') if type(evidence) is dict else None
@@ -7413,8 +7466,9 @@ def _reviewer_order():
 
     #289 review F1: an invalid policy refuses here. Treating it as absent would
     let a fallback dispatch an explicit Reviewer without the order's checks.
+    The user's own choice (reviewer_setting) comes first.
     """
-    return repair_policy.formal_reviewer_order()
+    return review_dispatch._formal_reviewer_order()
 
 
 def _review_claim_reviewer(record, claim):
@@ -7776,7 +7830,7 @@ def _remote_event_entry(record, key, event):
 
 def _formal_claim_on(record, head):
     """True when a formal review claim on exactly head is dispatched or completed."""
-    return any(type(claim) is dict and review_result.review_kind(claim) == 'formal' and
+    return any(type(claim) is dict and review_result.review_kind(claim) == review_classify.KIND_FORMAL and
                claim.get('head_sha') == head and
                claim.get('state') in ('DISPATCHED', 'COMPLETED')
                for claim in _non_ruling_claims(record))
@@ -7957,13 +8011,13 @@ def _review_event_claim(event, record, comment_ids):
     """
     event_id, head = event.get('event_id'), event.get('source_sha')
     if (type(event_id) is not str or event.get('session_id') != 'review-' + event_id or
-            review_result.review_kind(event) != 'formal' or
+            review_result.review_kind(event) != review_classify.KIND_FORMAL or
             type(head) is not str or _HEX40.fullmatch(head) is None):
         return None
     claims = [claim for claim in _non_ruling_claims(record)
               if type(claim) is dict and claim.get('head_sha') == head and
-              review_result.review_kind(claim) == 'formal']
-    if any(type(claim.get('pr')) is not int or type(claim.get('version')) is not int
+              review_result.review_kind(claim) == review_classify.KIND_FORMAL]
+    if any(type(claim.get('pr')) is not int or type(review_classify.recorded_version(claim)) is not int
            for claim in claims):
         return None
 
@@ -7974,7 +8028,7 @@ def _review_event_claim(event, record, comment_ids):
             for comment_id in ids:
                 if review_result.verdict_event_id(
                         record.get('task_id'), record.get('run_id'), head,
-                        claim['version'], outcome, comment_id) == event_id:
+                        review_classify.recorded_version(claim), outcome, comment_id) == event_id:
                     hits.append((claim, outcome, comment_id))
                     break
         return hits
@@ -7993,7 +8047,7 @@ def _review_event_claim(event, record, comment_ids):
                 return None
             found.extend(matches(claim, ids))
     if (len(found) != 1 or
-            sum(claim['version'] == found[0][0]['version'] for claim in claims) != 1):
+            sum(review_classify.recorded_version(claim) == review_classify.recorded_version(found[0][0]) for claim in claims) != 1):
         return None
     return found[0]
 
@@ -8019,19 +8073,19 @@ def _review_pass_bound(record, claim):
             review.get('review_run_id') != record.get('run_id')):
         return False
     bound = [item for item in _non_ruling_claims(record)
-             if type(item) is dict and review_result.review_kind(item) == 'formal' and
+             if type(item) is dict and review_result.review_kind(item) == review_classify.KIND_FORMAL and
              item.get('pr') == claim['pr'] and
              item.get('head_sha') == claim['head_sha'] and
              item.get('reviewer_task') == reviewer]
-    return len(bound) == 1 and bound[0].get('version') == claim['version']
+    return len(bound) == 1 and review_classify.recorded_version(bound[0]) == review_classify.recorded_version(claim)
 
 
 def _review_blocked_replaced(record, claim):
     """BLOCKED: a higher formal claim on the PR and head is dispatched or completed."""
-    return any(type(item) is dict and review_result.review_kind(item) == 'formal' and
+    return any(type(item) is dict and review_result.review_kind(item) == review_classify.KIND_FORMAL and
                item.get('pr') == claim['pr'] and
                item.get('head_sha') == claim['head_sha'] and
-               type(item.get('version')) is int and item['version'] > claim['version'] and
+               type(review_classify.recorded_version(item)) is int and review_classify.recorded_version(item) > review_classify.recorded_version(claim) and
                item.get('state') in ('DISPATCHED', 'COMPLETED')
                for item in _non_ruling_claims(record))
 
@@ -8056,7 +8110,7 @@ def _review_fail_repaired(record, store, claim, comment_id):
     repair = at_failed[-1]
     # A test-failure repair carries no verdict comment ID.
     if (repair.get('pr') != number or
-            repair.get('version') != claim['version'] or
+            review_classify.recorded_version(repair) != review_classify.recorded_version(claim) or
             type(repair.get('comment_id')) is not int or
             repair['comment_id'] != comment_id):
         return False
@@ -8197,9 +8251,9 @@ def _ack_reviewer_events(result, store, task_id, context):
             if mapped is None:
                 continue
             claim, outcome, comment_id = mapped
-            if outcome == 'REVIEW_PASS':
+            if review_classify.classify_event_outcome(outcome) == review_classify.WORD_PASS:
                 handled = _review_pass_bound(record, claim)
-            elif outcome == 'REVIEW_BLOCKED':
+            elif review_classify.classify_event_outcome(outcome) == review_classify.WORD_BLOCKED:
                 handled = _review_blocked_replaced(record, claim)
             else:
                 handled = _review_fail_repaired(record, store, claim, comment_id)
@@ -8704,9 +8758,9 @@ def _review_outcomes(record, claims, github_get):
     outcomes = []
     task = record
     for claim in claims:
-        if type(claim) is not dict or result_module.review_kind(claim) != 'formal':
+        if type(claim) is not dict or result_module.review_kind(claim) != review_classify.KIND_FORMAL:
             continue
-        number, version, head = claim.get('pr'), claim.get('version'), claim.get('head_sha')
+        number, version, head = claim.get('pr'), review_classify.recorded_version(claim), claim.get('head_sha')
         events = [event for event in record.get('completion_events', [])
                   if type(event) is dict and event.get('source') == 'REVIEWER' and
                   event.get('source_sha') == head]
@@ -8916,22 +8970,22 @@ def _merged_review_target(record, claims, events, pr, integration_pr, github_get
             continue
         head = claim.get('head_sha')
         number = claim.get('pr')
-        version = claim.get('version')
+        version = review_classify.recorded_version(claim)
         if (type(head) is not str or re.fullmatch(r'[0-9a-f]{40}', head) is None or
                 result.get('result_head') != head or
                 type(number) is not int or type(version) is not int):
             continue
         if not any(type(event) is dict and event.get('source') == 'REVIEWER' and
-                   event.get('source_sha') == head and event.get('version') == version and
-                   (event.get('outcome') or event.get('state')) == 'REVIEW_PASS'
+                   event.get('source_sha') == head and review_classify.recorded_version(event) == version and
+                   review_classify.classify_event_outcome(event.get('outcome') or event.get('state')) == review_classify.WORD_PASS
                    for event in events):
             continue
         # #1132 item 1: as in decide(), only the newest claim at this PR and head
         # counts. A newer claim without a PASS (open, failed or blocked) keeps an
         # older PASS from closing the Task; a newer PASS returned above.
         if any(type(other) is dict and other.get('pr') == number and
-               other.get('head_sha') == head and type(other.get('version')) is int and
-               other['version'] > version for other in claims):
+               other.get('head_sha') == head and type(review_classify.recorded_version(other)) is int and
+               review_classify.recorded_version(other) > version for other in claims):
             return None
 
         if train is not None:
@@ -10060,7 +10114,7 @@ def _plan_action(record, step, codes):
 
 def _claim_version(claim):
     """The integer version of one review claim, or None when it names none."""
-    version = claim.get('version') if type(claim) is dict else None
+    version = review_classify.recorded_version(claim) if type(claim) is dict else None
     return version if type(version) is int and not isinstance(version, bool) else None
 
 
@@ -10195,7 +10249,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                   record_result_call=None, merge_gh_runner, label_gh_runner=None,
                   owner_acceptance=None, owner_exception=None, executor_task=None,
                   sleep_fn=None, sleep=None, ci_job_log_fetch=None, job_log_fetch=None,
-                  profile=_UNSET, ack_context=None, plan=False, installed_git_runner=None):
+                  profile=_UNSET, ack_context=None, plan=False, installed_git_runner=None,
+                  remote_test_host=None):
     """One advance step; the caller holds the advance lease and passes guarded runners.
 
     installed_git_runner is the unguarded git runner for the installed-checkout
@@ -10768,6 +10823,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             # #3560 slice S2 (R5): selected only by the acknowledged setting.
             local = selfdev_test_backend.is_local_backend(backend)
             run_backend = {'local': True} if local else {'hosted': hosted}
+            if remote_test_host is not None:
+                # #3920: the PM's explicit host; run_remote_test refuses an
+                # unknown name, or a name with a non-EC2 backend, before SSH.
+                run_backend['host'] = remote_test_host
             try:
                 remote_result = _run_remote_test(
                     store, task_id, executor_task, d6['result_head'],
@@ -10801,8 +10860,20 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 local_no_receipt = local and not (
                     type(remote_result) is dict and
                     type(remote_result.get('receipt_digest')) is str)
+                # #3920: an EC2 attempt names the host it ran on, and its result
+                # is that host's result: an older receipt (from another host, or
+                # from before an attempt that ended without a receipt) is never
+                # reported as this attempt's result.
+                run_host = _attempt_host(remote_result)
+                if run_host is not None:
+                    result['host'] = run_host
                 summary = (None if hosted_unavailable or hosted_disabled or local_no_receipt else
                            _remote_test_receipt_summary(fresh_record, d6['result_head']))
+                if (summary is not None and run_host is not None and
+                        (summary.get('host') != run_host or
+                         type(remote_result.get('receipt_digest')) is not str or
+                         summary.get('receipt_digest') != remote_result['receipt_digest'][:8])):
+                    summary = None
                 if summary is not None:
                     result['remote_test'] = summary
                     if number is not None:
@@ -10846,13 +10917,13 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         invoke = record_review_result_call or review_result.record_review_result
         try:
             result = invoke(store=store, task_id=task_id, executor_task=executor_task,
-                            pr_number=number, version=security_record_claim['version'],
+                            pr_number=number, version=review_classify.recorded_version(security_record_claim),
                             reviewer_session_done=False, github_get=get)
         except Exception as exc:
             ack_context['failed'] = True
             codes.append(_refusal(exc, 'review_dispatch_code'))
         else:
-            if type(result) is dict and result.get('state') == 'REVIEW_FAIL':
+            if type(result) is dict and review_classify.classify_event_outcome(result.get('state')) == review_classify.WORD_FAIL:
                 # Security v91 F1: decide() never picks a step from a security
                 # claim, so a later advance (and task drive) would reach the
                 # unchanged REVIEW_SECURITY_NOT_PASS stop. The review repair
@@ -10913,8 +10984,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             codes.append(REVIEW_RERUN_RECORD_FAILED)
         else:
             claims = _claims(record)
-            versions = [c.get('version', 0) for c in claims if type(c) is dict and
-                        type(c.get('version')) is int]
+            versions = [review_classify.recorded_version(c, 0) for c in claims if type(c) is dict and
+                        type(review_classify.recorded_version(c)) is int]
             version = (rerun_version if rerun_version is not None
                        else _next_version(
                            versions, _security_pass_at_head(record, d6['result_head'])))
@@ -11027,7 +11098,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             result = {'reviewer_task': claim.get('reviewer_task'),
                       'reviewer_session_id': claim.get('native_session_id'),
                       'pr': claim.get('pr'), 'head_sha': claim.get('head_sha'),
-                      'version': claim.get('version')}
+                      'version': review_classify.recorded_version(claim)}
         else:
             try:
                 result = _record_completed_codex_result(
@@ -11051,7 +11122,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             # First check for a posted comment without creating a
             # REVIEW_BLOCKED event for a missing verdict.
             review_args = dict(store=store, task_id=task_id, executor_task=executor_task,
-                               pr_number=number, version=claim['version'],
+                               pr_number=number, version=review_classify.recorded_version(claim),
                                reviewer_session_done=False, github_get=get)
             result = invoke(**review_args)
             relay_codes, relayed = [], False
@@ -11081,7 +11152,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 # Posted but not read back yet: stop instead of posting twice.
                 step = 'REVIEW_OUTCOME_UNKNOWN'
                 codes.append('REVIEWER_VERDICT_RELAY_UNCONFIRMED')
-            elif type(result) is dict and result.get('state') == 'REVIEW_BLOCKED':
+            elif type(result) is dict and review_classify.classify_event_outcome(result.get('state')) == review_classify.WORD_BLOCKED:
                 step = 'REVIEWER_ATTENTION'
                 codes.append('REVIEWER_ATTENTION')
             elif (type(result) is dict and result.get('state') == 'NOT_READY' and
@@ -11091,7 +11162,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 result = {'reviewer_task': claim.get('reviewer_task'),
                           'reviewer_session_id': claim.get('native_session_id'),
                           'pr': claim.get('pr'), 'head_sha': claim.get('head_sha'),
-                          'version': claim.get('version')}
+                          'version': review_classify.recorded_version(claim)}
         except Exception as exc:
             ack_context['failed'] = True
             refusal = _refusal(exc, 'review_dispatch_code')
@@ -11375,8 +11446,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         missing_verdict = (reviewer_session_done and claim is not None and any(
             type(event) is dict and event.get('source') == 'REVIEWER' and
             event.get('source_sha') == claim.get('head_sha') and
-            event.get('version') == claim.get('version') and
-            (event.get('outcome') or event.get('state')) == 'REVIEW_BLOCKED'
+            review_classify.recorded_version(event) == review_classify.recorded_version(claim) and
+            review_classify.classify_event_outcome(event.get('outcome') or event.get('state')) == review_classify.WORD_BLOCKED
             for event in related['events']))
         if missing_verdict:
             step = 'REVIEW_NOT_POSTED'
@@ -11384,7 +11455,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             result = {'reviewer_task': claim.get('reviewer_task'),
                       'reviewer_session_id': claim.get('native_session_id'),
                       'pr': claim.get('pr'), 'head_sha': claim.get('head_sha'),
-                      'version': claim.get('version')}
+                      'version': review_classify.recorded_version(claim)}
         else:
             codes.append('REVIEWER_ATTENTION')
     elif step == 'REVIEW_NOT_POSTED':
@@ -11482,14 +11553,14 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             named = _unknown_claim_next_dispatch(record, claim)
             if named is not None:
                 result = {'pr': claim.get('pr'), 'head_sha': claim.get('head_sha'),
-                          'after_version': claim.get('version'),
-                          'version': named['version']}
+                          'after_version': review_classify.recorded_version(claim),
+                          'version': review_classify.recorded_version(named)}
                 if named.get('range_stop'):
                     codes.append(REVIEW_VERSION_RANGE_EXHAUSTED)
                     review_unknown_next = REVIEW_VERSION_RANGE_EXHAUSTED
                 else:
                     review_unknown_next = (
-                        f"DISPATCH_REVIEW version={named['version']}")
+                        f"DISPATCH_REVIEW version={review_classify.recorded_version(named)}")
     elif step in ('WAITING_REPAIR', 'NEEDS_CWD', 'RUNTIME_NOT_ON_PATH',
                   'REVIEW_NO_CODE_FINDING'):
         codes.append(step)

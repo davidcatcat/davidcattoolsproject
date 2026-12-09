@@ -213,52 +213,36 @@ def _ssh_timeout_diagnostic(exc, *, module_count=None):
 
 
 def _record_outcome(store, task_id, task, *, result, code, executor_task, sha, modules,
-                    diagnostic=None):
+                    diagnostic=None, host=None):
     safe_executor = executor_task if type(executor_task) is str and _TASK.fullmatch(executor_task) else None
     safe_sha = sha if type(sha) is str and _SHA.fullmatch(sha) else None
     safe_modules = sorted({item for item in modules
                            if type(item) is str and _MODULE.fullmatch(item)})[:32]
     outcome = {'result': result, 'code': code, 'executor_task': safe_executor,
                'sha': safe_sha, 'modules': safe_modules,
-               'at': datetime.now(timezone.utc).isoformat(timespec='microseconds').replace(
-                   '+00:00', 'Z')}
+               'at': _attempt_stamp()}
+    if valid_host_name(host):
+        outcome['host'] = host   # #3920: an EC2 attempt names its host
+
+    def reply(value, persisted, delivery=None, event_id=None):
+        out = dict(result=result, code=code, outcome=value, persisted=persisted)
+        if delivery is not None:
+            out['delivery'] = delivery
+        out['event_id'] = event_id
+        if diagnostic is not None:
+            out['diagnostic'] = diagnostic
+        return out
     try:
         persisted = store.append_remote_test_outcome(task_id, outcome)
     except (KeyError, LLMToolError):
-        reply = dict(result=result, code=code, outcome=outcome,
-                     persisted=False, delivery='NOT_DELIVERED_TASK_UNREADABLE', event_id=None)
-        if diagnostic is not None:
-            reply['diagnostic'] = diagnostic
-        return reply
+        return reply(outcome, False, 'NOT_DELIVERED_TASK_UNREADABLE')
     saved = persisted['outcome']
     try:
         event = record_remote_test_outcome_event(
             store, task_id, saved, persisted['counter'])
-        reply = dict(result=result, code=code, outcome=saved,
-                     persisted=True, event_id=event['event_id'])
-        if diagnostic is not None:
-            reply['diagnostic'] = diagnostic
-        return reply
+        return reply(saved, True, event_id=event['event_id'])
     except (KeyError, LLMToolError):
-        reply = dict(result=result, code=code, outcome=outcome,
-                     persisted=True, delivery='NOT_DELIVERED_INBOX_UNAVAILABLE', event_id=None)
-        if diagnostic is not None:
-            reply['diagnostic'] = diagnostic
-        return reply
-
-
-def _fresh_pr_head(pr):
-    """Return this PR's current head SHA from GitHub, or None if unreadable."""
-    try:
-        pr_data = _github_get(f'pulls/{pr}')
-    except Exception:
-        return None
-    head = pr_data.get('head') if type(pr_data) is dict else None
-    if (type(pr_data) is not dict or type(pr_data.get('number')) is not int or
-            pr_data['number'] != pr or type(head) is not dict or
-            type(head.get('sha')) is not str):
-        return None
-    return head['sha']
+        return reply(outcome, True, 'NOT_DELIVERED_INBOX_UNAVAILABLE')
 
 
 def _whole_run_limit(policy_total, module_limit, module_count, ceiling):
@@ -301,11 +285,29 @@ def _remote_test_timeouts(ssh_timeout=None, module_count=1):
 
 
 def _ssh_argv(config, sha, ref, modules, module_timeout, total_timeout):
-    """The one EC2 SSH command; every dynamic value is a validated argv word."""
-    return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+    """The one EC2 SSH command; every dynamic value is a validated argv word.
+
+    #3920: a host without the optional values gets the original options.
+    """
+    _check_host(config, _HOST_KEYS)
+    keep = config.get('keepalive_interval')
+    alive = () if keep is None else (
+        '-o', 'ServerAliveInterval=%d' % keep, '-o', 'ServerAliveCountMax=3')
+    return ['ssh', '-o', 'BatchMode=yes', '-o',
+            'ConnectTimeout=%d' % config.get('connect_timeout', 10), *alive,
             config['user'] + '@' + config['host'], 'python3', '-', sha, ref,
             config['repo_path'], config['python'], str(module_timeout),
             str(total_timeout), *modules]
+
+
+def _host_line_dir(name):
+    """#3920: each host has its own Mac-side line; ec2-1 keeps the original (None)."""
+    return None if name == DEFAULT_HOST_NAME else _ec2_line.default_line_dir() + '-' + name
+
+
+def _attempt_stamp():
+    return datetime.now(timezone.utc).isoformat(timespec='microseconds').replace(
+        '+00:00', 'Z')
 
 
 def _command_digest(argv):
@@ -321,8 +323,12 @@ def _ssh_transport(argv, script, timeout):
 def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
                     store=None, config_path=None, transport=None,
                     hosted=False, get=None, post=None, get_bytes=None, now=None,
-                    local=False, local_check=None):
-    """Run one SSH session after local Task, D6, module and config admission."""
+                    local=False, local_check=None, host=None):
+    """Run one SSH session after local Task, D6, module and config admission.
+
+    #3920: ``host`` is a configured EC2 host name (None: the default); its
+    result is never retried on another host.
+    """
     store = TaskStore() if store is None else store
     try:
         task = store.get(task_id)
@@ -342,6 +348,10 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
             type(sha) is not str or not _SHA.fullmatch(sha) or
             type(ref) is not str or not _REF.fullmatch(ref)):
         return denied('ARGUMENT_INVALID')
+    if host is not None and not valid_host_name(host):
+        return denied(REMOTE_HOST_UNKNOWN)
+    if host is not None and (hosted or local):
+        return denied(REMOTE_HOST_NOT_EC2)
     evidence =task.get('completion', {}).get('evidence', {}) if type(task.get('completion')) is dict else {}
     callback = task.get('developer', {}).get('direct_result_callback') if type(task.get('developer')) is dict else None
     callback_evidence = callback.get('evidence') if type(callback) is dict else None
@@ -420,13 +430,20 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
                            sha=sha, ref=ref, modules=selected,
                            get=get, post=post, get_bytes=get_bytes, now=now)
     try:
-        config = _config(config_path)
+        host_name, config = _select_host(config_path, host)
+    except RemoteHostUnknown:
+        return denied(REMOTE_HOST_UNKNOWN)
     except LLMToolError:
         return denied('CONFIG_INVALID')
     timeout = _ssh_timeout()
     module_timeout, total_timeout = _remote_test_timeouts(
         timeout, module_count=len(selected))
     argv = _ssh_argv(config, sha, ref, selected, module_timeout, total_timeout)
+    send_timeout = timeout + config.get('connect_timeout', 0)   # #3920 cold start
+    try:
+        line_dir = _host_line_dir(host_name)
+    except _ec2_line.LineUnsafe:
+        return denied(_ec2_line.LINE_UNSAFE)
     command_digest = _command_digest(argv)
     known = _known_receipt(store, task_id, task, executor_task, sha, selected, command_digest)
     if known is not None:
@@ -436,42 +453,43 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
     # #3657: wait in this user's EC2 line (ec2_test_line); recheck at the turn.
     kind, value = _ec2_line.run_in_line(
         lambda send: _ec2_session(store, task_id, task, executor_task, sha, selected,
-                                  command_digest, send),
-        send=lambda: transport(argv, _REMOTE_SCRIPT, timeout), budget=timeout,
+                                  command_digest, send, host_name),
+        send=lambda: transport(argv, _REMOTE_SCRIPT, send_timeout), budget=timeout,
         place=(task_id, sha), recheck=lambda waited: _ec2_recheck(
             store, task_id, executor_task, sha, selected, command_digest, common_dir, denied,
-            pr if waited else None, bool(older_heads)))
+            pr if waited else None, bool(older_heads)),
+        **({} if line_dir is None else {'line_dir': line_dir}))
     return denied(value) if kind == _ec2_line.REFUSED else value
 
 
-def _ec2_session(store, task_id, task, executor_task, sha, selected, command_digest, send):
+def _ec2_session(store, task_id, task, executor_task, sha, selected, command_digest, send,
+                 host_name=DEFAULT_HOST_NAME):
+    def outcome(result, code, **extra):
+        return _record_outcome(store, task_id, task, result=result, code=code,
+                               executor_task=executor_task, sha=sha, modules=selected,
+                               host=host_name, **extra)
     try:
         result = send()
     except subprocess.TimeoutExpired as exc:
-        return _record_outcome(store, task_id, task, result='TIMEOUT', code='SSH_TIMEOUT',
-                               executor_task=executor_task, sha=sha, modules=selected,
-                               diagnostic=_ssh_timeout_diagnostic(exc, module_count=len(selected)))
+        return outcome('TIMEOUT', 'SSH_TIMEOUT',
+                       diagnostic=_ssh_timeout_diagnostic(exc, module_count=len(selected)))
     except (OSError, ConnectionError):
-        return _record_outcome(store, task_id, task, result='UNAVAILABLE', code='SSH_UNAVAILABLE',
-                               executor_task=executor_task, sha=sha, modules=selected)
+        return outcome('UNAVAILABLE', 'SSH_UNAVAILABLE')
     stdout = result.stdout if type(result.stdout) is bytes else str(result.stdout).encode()
     if result.returncode != 0 and not stdout:
         if result.returncode == 75:
-            return _record_outcome(store, task_id, task, result='UNAVAILABLE', code='REMOTE_BUSY',
-                                   executor_task=executor_task, sha=sha, modules=selected)
+            return outcome('UNAVAILABLE', 'REMOTE_BUSY')
         if result.returncode == 76:
-            return _record_outcome(store, task_id, task, result='UNAVAILABLE', code='REMOTE_LOCK_UNSAFE',
-                                   executor_task=executor_task, sha=sha, modules=selected)
-        return _record_outcome(store, task_id, task, result='UNAVAILABLE', code='SSH_FAILED',
-                               executor_task=executor_task, sha=sha, modules=selected)
+            return outcome('UNAVAILABLE', 'REMOTE_LOCK_UNSAFE')
+        return outcome('UNAVAILABLE', 'SSH_FAILED')
     parsed = _validate_remote_receipt(stdout, sha=sha, modules=selected)
     if (parsed is None or
             (parsed['result'] == 'PASS' and not pass_receipt_covers(parsed, selected))):
-        return _record_outcome(store, task_id, task, result='UNKNOWN', code='RECEIPT_INVALID',
-                               executor_task=executor_task, sha=sha, modules=selected)
+        return outcome('UNKNOWN', 'RECEIPT_INVALID')
     receipt = dict(parsed, task_id=task_id, run_id=task['run_id'],
                    executor_task=executor_task, pm_session=task['pm_session_id'],
-                   command_digest=command_digest)
+                   command_digest=command_digest, host=host_name,
+                   recorded_at=_attempt_stamp())
     receipt['receipt_digest'] = hashlib.sha256(_json_bytes(receipt)).hexdigest()
     saved = store.append_remote_test_receipt(task_id, receipt)
     record_remote_test_event(store, task_id, saved)
