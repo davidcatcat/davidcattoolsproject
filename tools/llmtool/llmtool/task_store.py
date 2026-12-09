@@ -655,7 +655,16 @@ _DEVELOPER_PARTIAL_WORK_FIELDS = frozenset(('d6_partial_work',))
 MAX_OUTSIDE_READ_TARGETS = 64
 MAX_OUTSIDE_READ_TARGET_CHARS = 256
 MAX_OUTSIDE_READ_COUNT = 1_000_000
+# #3840 (PM_SPEC_CORRECTION 1): the immutable event time of one Claude
+# Developer assignment's auth refusal (start_failure.AUTH_REFUSAL_CODE). Only
+# the store writes it, once, in the write that first records the refusal for
+# that assignment, at that write's own time; it is never changed or removed
+# while the assignment stays, so later unrelated writes never move it.
+AUTH_REFUSED_AT = start_failure.AUTH_REFUSED_AT
+_DEVELOPER_AUTH_REFUSAL_FIELDS = frozenset((AUTH_REFUSED_AT,))
+AUTH_REFUSAL_TIME_IMMUTABLE = 'DEVELOPER_AUTH_REFUSAL_TIME_IMMUTABLE'
 _DEVELOPER_OPTIONAL_FIELDS = (frozenset((_DIRECT_DISPATCH_BOUNDARY, _DIRECT_HANDOFF_HISTORY)) |
+                              _DEVELOPER_AUTH_REFUSAL_FIELDS |
                               _DEVELOPER_DATA_CLASS_FIELDS | _DEVELOPER_NO_CHANGES_FIELDS |
                               _DEVELOPER_CLAUDE_FAILURE_EVIDENCE_FIELDS |
                               _DEVELOPER_STDERR_FIELDS | _DEVELOPER_ERROR_CAUSE_FIELDS |
@@ -856,6 +865,48 @@ def valid_claude_failure_evidence_record(developer):
             re.fullmatch(r'CLAUDE_[A-Z0-9_]{1,57}', error_code) is not None and
             type(execution) is dict and execution.get('status') == 'BLOCKED' and
             valid_claude_failure_evidence(developer.get('claude_failure_evidence')))
+
+
+def _is_auth_refusal_developer(developer):
+    """#3840: a Claude Developer record ended with the auth refusal code.
+
+    The same reading as start_failure.is_auth_refusal_record, so every record
+    the dispatch gate counts as a refusal carries its event time.
+    """
+    return start_failure.is_auth_refusal_record({'developer': developer})
+
+
+def _valid_auth_refusal_time(developer):
+    """#3840: auth_refused_at rides only on an auth refusal, as whole UTC seconds."""
+    return (_is_auth_refusal_developer(developer) and
+            _valid_utc_seconds(developer.get(AUTH_REFUSED_AT)))
+
+
+def _with_auth_refusal_time(old, new, now):
+    """#3840: ``new`` with the store-owned auth refusal event time, or refuse.
+
+    The time is set once, to ``now`` (this write's own time), in the write that
+    first records an auth refusal for an assignment. While the assignment stays
+    the same, a stored time is carried forward unchanged: a write that names a
+    different time, or that turns the refusal into another outcome, is refused
+    (AUTH_REFUSAL_TIME_IMMUTABLE). A caller never supplies a time of its own. A
+    new assignment starts without one. Returns ``new`` itself when nothing is
+    added, else a new dict.
+    """
+    if type(new) is not dict:
+        return new
+    same = type(old) is dict and old.get('assignment_id') == new.get('assignment_id')
+    stored = old.get(AUTH_REFUSED_AT) if same else None
+    if stored is not None:
+        if (not _is_auth_refusal_developer(new) or
+                new.get(AUTH_REFUSED_AT, stored) != stored):
+            _fail(AUTH_REFUSAL_TIME_IMMUTABLE)
+        return new if AUTH_REFUSED_AT in new else dict(new, **{AUTH_REFUSED_AT: stored})
+    if AUTH_REFUSED_AT in new:
+        _fail(AUTH_REFUSAL_TIME_IMMUTABLE)
+    if _is_auth_refusal_developer(new):
+        return dict(new, **{AUTH_REFUSED_AT: now})
+    return new
 
 
 def _valid_no_changes_diagnosis(developer):
@@ -3840,6 +3891,8 @@ def _validate(record, *, strict=True, repository_pattern=None):
             if ('claude_failure_evidence' in developer and
                     not valid_claude_failure_evidence_record(developer)):
                 _fail()
+            if AUTH_REFUSED_AT in developer and not _valid_auth_refusal_time(developer):
+                _fail()
             if ('stderr_excerpt' in developer and
                     not _valid_reported_text(developer['stderr_excerpt'],
                                              DEVELOPER_STDERR_EXCERPT_MAX_BYTES)):
@@ -5183,7 +5236,14 @@ class TaskStore:
         if (type(developer) is dict and
                 not _new_assignment_card_delivery_allowed(developer)):
             _fail('CARD_DELIVERY_TRANSITION_INVALID')
-        record = dict(record)
+        if type(developer) is dict:
+            # #3840: a created auth refusal gets the store's own event time. Only
+            # then is the record copied; any other create keeps the caller's
+            # record object exactly as before.
+            stamped = _with_auth_refusal_time(
+                None, developer, datetime.now(timezone.utc).strftime(_UTC_SECONDS))
+            if stamped is not developer:
+                record = dict(record, developer=stamped)
         # The owner gate runs first: a denied developer is cleared, so the
         # record gains no D6 and its audited denial never waits on, or is
         # refused by, the binding lock.
@@ -8058,6 +8118,14 @@ class TaskStore:
                           self._d6_live_ids(current))
                 if not gained <= d6_claims:
                     raise _D6ClaimRequired(gained)
+            written_at = datetime.now(timezone.utc).replace(
+                microsecond=0).isoformat().replace('+00:00', 'Z')
+            if 'developer' in changes:
+                # #3840: the auth refusal event time is the store's, set once.
+                stamped = _with_auth_refusal_time(current.get('developer'),
+                                                  changes['developer'], written_at)
+                if stamped is not changes['developer']:
+                    changes = dict(changes, developer=stamped)
             developer_changed = ('developer' in changes and
                                  changes['developer'] != current.get('developer'))
             current.update(changes)
@@ -8065,8 +8133,7 @@ class TaskStore:
                 # An uncommitted reservation leaves no lineage at all behind.
                 del current['lineage']
             _check_audit_append_only(stored_audit, current.get('dispatch_audit', []))
-            current['updated_at'] = datetime.now(timezone.utc).replace(
-                microsecond=0).isoformat().replace('+00:00', 'Z')
+            current['updated_at'] = written_at
             current['record_sha256'] = _digest(current)
             saved = self._write(current, create=False)
             if developer_changed:

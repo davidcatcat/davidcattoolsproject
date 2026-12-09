@@ -12,7 +12,7 @@ match.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
@@ -108,6 +108,16 @@ NEVER_START_FAILURE_CODES = frozenset((
 # that answered at all has more turns than this.
 STATUS_FAILURE_CODE = 'CLAUDE_STATUS_FAILED'
 STATUS_FAILURE_MAX_TURNS = 1
+# #3840: the Claude route's auth refusal (developer_routes.claude
+# AUTH_REFUSAL_CODE, an API error status 401 or 403). It is an account-side
+# failure read with the same empty-run evidence as a status failure, so a start
+# that failed this way never uses up a retry-start attempt. It is deliberately
+# not in NEVER_START_FAILURE_CODES (the status-failure retry set is pinned).
+AUTH_REFUSAL_CODE = 'CLAUDE_AUTH_REFUSED'
+# The developer field holding that refusal's immutable event time. The store
+# (task_store.AUTH_REFUSED_AT, the same name) writes it once with the refusal.
+AUTH_REFUSED_AT = 'auth_refused_at'
+_EMPTY_RUN_CODES = frozenset((STATUS_FAILURE_CODE, AUTH_REFUSAL_CODE))
 
 # #2367 P0-B: the quota stop each progress-recording route writes (AGY and
 # Claude; task_store gates 'progress' to these two profiles), and the exact
@@ -352,7 +362,11 @@ def quota_stop_retry_evidence_ok(developer):
 
 
 def _status_failure_evidence_check(developer):
-    """Return the first failing check (1-4) for an empty status failure, else None."""
+    """Return the first failing check (1-4) for an empty status failure, else None.
+
+    #3840: an auth refusal (AUTH_REFUSAL_CODE) is read with exactly the same
+    evidence as a status failure.
+    """
     if not (type(developer) is dict and
             developer.get('provider_profile') == 'claude' and
             developer.get('backend_session_semantics') == 'CLI_REPORTED_SESSION_ID' and
@@ -360,7 +374,7 @@ def _status_failure_evidence_check(developer):
         return 1
     evidence = developer.get('claude_failure_evidence')
     turns = evidence.get('num_turns') if type(evidence) is dict else None
-    if (developer.get('error_code') != STATUS_FAILURE_CODE or
+    if (developer.get('error_code') not in _EMPTY_RUN_CODES or
             type(evidence) is not dict or evidence.get('is_error') is not True or
             type(turns) is not int or not 0 <= turns <= STATUS_FAILURE_MAX_TURNS):
         return 2
@@ -383,11 +397,255 @@ def is_account_side_failure(developer):
     #3662: accepts exactly the two shapes retry_checks admits beyond a true
     start failure (a no-change quota stop on any route in QUOTA_STOP_CODES, or
     an empty status failure), with the same evidence those checks require.
+    #3840: an empty auth refusal is read as an empty status failure.
     Fails closed on any missing, malformed or unreadable record.
     """
     try:
         return (_quota_stop_evidence_check(developer) is None or
                 _status_failure_evidence_check(developer) is None)
+    except Exception:
+        return False
+
+
+# #3840: the Claude Developer auth hold. An auth refusal (AUTH_REFUSAL_CODE)
+# holds the Claude Developer worker until a recovery is recorded through the
+# existing worker recovery command (worker_availability.record_owner_recovery).
+# The hold is a FAIL in the worker's quota layer whose evidence digest is the
+# fixed AUTH_HOLD_KIND digest of the worker and the entry's own observed_at, so
+# it is recognised from the stored fields alone, also after the store reads it
+# as expired. Nothing from the provider reply is part of it. These helpers are
+# the only code here that writes, and only through the store passed in.
+AUTH_HOLD_WORKER = 'claude-developer'
+AUTH_HOLD_KIND = 'CLAUDE_AUTH_REFUSAL_HOLD'
+AUTH_HOLD_REFUSAL_CODE = 'WORKER_AUTH_UNAVAILABLE'
+_QUOTA_LAYER = 'quota'  # worker_availability.QUOTA_LAYER
+_OBSERVATION_CHANGED = 'WORKER_AVAILABILITY_CHANGED'
+_OBSERVATION_FIELDS = ('status', 'observed_at', 'fresh_until', 'source', 'evidence_sha256')
+_GUARD_STATUSES = ('FAIL', 'PASS', 'UNKNOWN')
+_GUARD_ATTEMPTS = 3
+
+
+def is_auth_refusal_record(record):
+    """#3840: True for a Task record whose Claude Developer ended with the auth code."""
+    developer = record.get('developer') if type(record) is dict else None
+    return (type(developer) is dict and developer.get('provider_profile') == 'claude' and
+            developer.get('error_code') == AUTH_REFUSAL_CODE)
+
+
+def auth_hold_digest(worker, observed_at):
+    """The fixed evidence digest of an auth hold observed at ``observed_at``."""
+    return hashlib.sha256(canonical(
+        {'kind': AUTH_HOLD_KIND, 'worker_key': worker, 'observed_at': observed_at},
+    ).encode('ascii')).hexdigest()
+
+
+def is_auth_hold(entry, worker=AUTH_HOLD_WORKER):
+    """#3840: True when a quota-layer entry of ``worker`` is a recorded auth hold.
+
+    Only the Claude Developer is ever held. The stored fields decide: a
+    LOCAL_OBSERVATION whose evidence digest is auth_hold_digest of the worker
+    and the entry's own observed_at. The status is not read, so a hold the
+    store reads as expired (UNKNOWN) is still a hold and never lapses into an
+    allowed state (F2). Anything malformed is not a hold.
+    """
+    try:
+        observed_at = entry.get('observed_at') if type(entry) is dict else None
+        return (worker == AUTH_HOLD_WORKER and _valid_utc_seconds(observed_at) and
+                entry.get('source') == 'LOCAL_OBSERVATION' and
+                entry.get('evidence_sha256') == auth_hold_digest(worker, observed_at))
+    except Exception:
+        return False
+
+
+def auth_hold_fields(observed):
+    """The hold's observation fields at UTC datetime ``observed`` (whole seconds).
+
+    fresh_until is computed here within the store's maximum observation age
+    (task_store.WORKER_AVAILABILITY_MAX_AGE_DAYS after observed_at, which the
+    store accepts and never corrects). The hold does not depend on it: it is
+    held until a recovery, also after the store reads it as expired.
+    """
+    from .task_store import WORKER_AVAILABILITY_MAX_AGE_DAYS
+    observed = observed.astimezone(timezone.utc).replace(microsecond=0)
+    stamp = observed.strftime('%Y-%m-%dT%H:%M:%SZ')
+    fresh_until = observed + timedelta(days=WORKER_AVAILABILITY_MAX_AGE_DAYS)
+    return {'status': 'FAIL', 'observed_at': stamp,
+            'fresh_until': fresh_until.strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'source': 'LOCAL_OBSERVATION',
+            'evidence_sha256': auth_hold_digest(AUTH_HOLD_WORKER, stamp)}
+
+
+def record_auth_hold(store, observed):
+    """Record the auth hold, replacing any entry (an auth refusal is the strongest state)."""
+    store.record_worker_observation(worker_key=AUTH_HOLD_WORKER, layer=_QUOTA_LAYER,
+                                    **auth_hold_fields(observed))
+
+
+def expected_write_options(entry):
+    """The store write options that bind a write to the view entry it was judged on.
+
+    An absent entry (no observed_at) is the store's create-only mode. A present
+    entry is the store's expected-observation condition. An entry the view
+    reads as UNKNOWN may be an expired one whose stored status the view does
+    not show, so each stored status is offered; the store refuses a wrong one
+    and writes nothing.
+    """
+    if type(entry) is not dict or entry.get('observed_at') is None:
+        return [{'create_only': True}]
+    base = {name: entry.get(name) for name in _OBSERVATION_FIELDS}
+    if base['status'] != 'UNKNOWN':
+        return [{'expected': base}]
+    return [{'expected': dict(base, status=status)} for status in _GUARD_STATUSES]
+
+
+def write_bound(store, observation, entry):
+    """One observation write bound to ``entry``; False when the store refused it as changed."""
+    for options in expected_write_options(entry):
+        try:
+            store.record_worker_observation(**observation, **options)
+            return True
+        except LLMToolError as exc:
+            if _OBSERVATION_CHANGED not in (
+                    str(exc), getattr(exc, 'task_store_error_code', None)):
+                raise
+    return False
+
+
+def _hold_observation(now=None):
+    """The Claude Developer auth hold as one observation write, observed now (UTC)."""
+    observed = now or datetime.now(timezone.utc)
+    return dict(worker_key=AUTH_HOLD_WORKER, layer=_QUOTA_LAYER,
+                **auth_hold_fields(observed))
+
+
+def _refusal_key(task_id, record):
+    developer = record['developer']
+    return (task_id, developer.get('assignment_id'), developer.get('created_at'))
+
+
+def auth_refusal_scan(store, entry, *, skip=frozenset()):
+    """#3840: (seen, uncovered) for the stored Claude auth refusals against ``entry``.
+
+    ``seen`` is the key of every auth refusal record read; ``uncovered`` is
+    True when one of them not in ``skip`` is not covered by ``entry``
+    (auth_refusal_covered). A store without a Task reader has no Tasks and
+    gives (empty, False). A Task read that fails raises; callers fail closed.
+    """
+    task_ids = getattr(store, 'task_ids', None)
+    get = getattr(store, 'get', None)
+    if not callable(task_ids) or not callable(get):
+        return frozenset(), False
+    seen, uncovered = set(), False
+    for task_id in task_ids():
+        record = get(task_id)
+        if not is_auth_refusal_record(record):
+            continue
+        key = _refusal_key(task_id, record)
+        seen.add(key)
+        if key not in skip and not auth_refusal_covered(entry, record):
+            uncovered = True
+    return frozenset(seen), uncovered
+
+
+def quota_write(store, **observation):
+    """Write one quota observation; a Claude Developer one never replaces an auth hold.
+
+    F1: for the Claude Developer the hold check and the write are one guarded
+    write. The write is bound (write_bound) to the view entry it was judged on,
+    so a hold recorded between the read and the write makes the store refuse
+    it; the entry is then read again (bounded) and a hold found is kept, with
+    nothing written.
+
+    PR 3929 F1: an ordinary observation also never replaces an entry that
+    leaves a stored auth refusal uncovered (a hold write that failed after the
+    Task was marked refused). The missing hold is written instead, bound to
+    the same entry, and the observation is dropped. An auth refusal recorded
+    after the scan but before the write is caught by a second scan of the
+    refusals not seen before, judged against the entry just written; the hold
+    is then written over it. A Task read that fails writes nothing (the
+    dispatch gate fails closed on the same read). So an ordinary observation
+    reaches the store only when every refusal it can see is covered, which is
+    what lets a later ordinary observation carry a verified recovery forward
+    (auth_refusal_covered). Every other worker, and a store without an
+    observation reader, writes as before. Returns True when the observation
+    was written.
+    """
+    worker = observation.get('worker_key')
+    reader = getattr(store, 'get_worker_observations', None)
+    if (worker != AUTH_HOLD_WORKER or observation.get('layer') != _QUOTA_LAYER or
+            not callable(reader)):
+        store.record_worker_observation(**observation)
+        return True
+    for _attempt in range(_GUARD_ATTEMPTS):
+        entry = reader()[worker][_QUOTA_LAYER]
+        if is_auth_hold(entry):
+            return False
+        try:
+            seen, uncovered = auth_refusal_scan(store, entry)
+        except Exception:
+            return False
+        if uncovered:
+            if write_bound(store, _hold_observation(), entry):
+                return False
+            continue
+        if write_bound(store, observation, entry):
+            written = {name: observation.get(name) for name in _OBSERVATION_FIELDS}
+            try:
+                _seen, late = auth_refusal_scan(store, written, skip=seen)
+                if late:
+                    write_bound(store, _hold_observation(), written)
+            except Exception:
+                pass  # the dispatch gate still judges the written entry
+            return True
+    return False
+
+
+def _utc(value):
+    return datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ')
+
+
+def auth_refusal_covered(entry, record):
+    """True only when ``entry`` proves a recovery after the stored auth refusal ``record``.
+
+    PR 3929 F1: a source alone never covers, and nothing covers a refusal
+    before it was recorded. Both covering entries must be observed strictly
+    after the failed start (the developer's own ``created_at``) and strictly
+    after the refusal's own event time (the developer's ``auth_refused_at``,
+    task_store.AUTH_REFUSED_AT: written once by the store with the refusal and
+    never changed, so a later unrelated write of the Task, which moves its
+    ``updated_at``, never changes this answer; PM_SPEC_CORRECTION 1). A record
+    without that time is never covered:
+
+    - a verified recovery: an AUTHORIZED_OPERATION entry (the only source the
+      worker recovery command writes, after checking its Owner relay) that is
+      PASS, or PASS read as expired (UNKNOWN). A recovery recorded after the
+      start but before the refusal record (another in-flight start that
+      returned 401 or 403 after the recovery, and whose hold write failed)
+      never covers that refusal (PR 3929 security v92 F1);
+    - an ordinary LOCAL_OBSERVATION. quota_write writes such an entry only
+      over an entry that covered every refusal it saw, and a refusal stored
+      before the observation was taken is always seen, so it carries a
+      verified recovery forward. An ordinary observation taken while the
+      refusal was still unrecorded is never after the record time.
+
+    #3918 F1: whole-second times cannot order the same second, so it never
+    covers. A hold, a FAIL recovery, any other source, a missing or malformed
+    time and an unreadable record are never covered (fail closed).
+    """
+    try:
+        developer = record.get('developer')
+        started = developer.get('created_at')
+        recorded = developer.get(AUTH_REFUSED_AT)
+        observed = entry.get('observed_at')
+        if (is_auth_hold(entry) or not _valid_utc_seconds(observed) or
+                not _valid_utc_seconds(started) or not _valid_utc_seconds(recorded)):
+            return False
+        if not (_utc(observed) > _utc(started) and _utc(observed) > _utc(recorded)):
+            return False
+        source = entry.get('source')
+        if source == 'AUTHORIZED_OPERATION':
+            return entry.get('status') in ('PASS', 'UNKNOWN')
+        return source == 'LOCAL_OBSERVATION'
     except Exception:
         return False
 
@@ -628,12 +886,13 @@ def retry_checks(record):
     quota stop, then as a status failure that proves no work (#3232); every
     other verdict is the start-failure verdict. record_checks admits neither,
     so task advance and the repair count keep their own reading of a start
-    failure.
+    failure. #3840: an auth refusal is checked as a status failure; whether
+    the worker is still held is the dispatch gate's decision, not this one.
     """
     verdict = record_checks(record)
     if verdict.start_failure or verdict.failed_check != 2:
         return verdict
-    if record['developer'].get('error_code') == STATUS_FAILURE_CODE:
+    if record['developer'].get('error_code') in _EMPTY_RUN_CODES:
         return _status_failure_retry_checks(record)
     return _quota_retry_checks(record)
 
