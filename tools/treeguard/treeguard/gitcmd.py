@@ -43,6 +43,8 @@ ALLOWED_GIT_SUBCOMMANDS = {
     'merge-base': 'R4 ancestry check (new head descends from base)',
     'bundle': 'B1 repository backup as a bundle',
     'ls-files': 'B1 untracked-file detection via --others --exclude-standard',
+    'config': 'R2 listing the settings a supported repository may not have',
+    'ls-tree': 'R2 finding submodules in the base commit',
 }
 
 # Immutable view of the allowed subcommands (the keys of the mapping above).
