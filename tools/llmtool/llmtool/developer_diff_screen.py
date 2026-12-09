@@ -75,32 +75,54 @@ def developer_diff_sensitive(value, added, patch_paths, sources=None):
     callable returning one path's pre-image text. It is called only when a
     release needs proof and only for ``.py`` files the diff modifies. For the
     ``added`` text supplied, the result is its shared screen result unless
-    every shared match is a proven Python release.
+    every shared match is a proven Python release, or the store extracts and
+    refuses different added lines.
 
-    The task store screens the added lines it extracts itself. When ``added``
-    carries no match, the route still asks the store's own extraction and
-    screen, so a diff the store refuses is never admitted here. The store is
-    the authority: a caller's narrower ``added`` text cannot hide a match.
+    The task store screens the added lines it extracts itself. When that
+    extraction differs from ``added``, the route asks the store's own screen,
+    so a diff the store refuses is never admitted here. When the two texts are
+    the same, the route's own screen already makes the store's decision. The
+    store is the authority: a caller's narrower ``added`` text cannot hide a
+    match.
     """
+    store_added = _store_added(value)
+    if store_added is None:
+        return True
+    if store_added != added and _store_added_sensitive(store_added):
+        return True
     if not _emitted_sensitive(added):
-        return _store_added_sensitive(value)
+        return False
     try:
         return not _all_released(value, added, patch_paths, sources)
     except Exception:
         return True
 
 
-def _store_added_sensitive(value):
-    """True when the task store's own screen refuses the diff's added lines.
+def _store_added(value):
+    """The task store's own added-line extraction, or None if unavailable.
 
-    Reads the store's existing extraction and screen functions, never a copy
-    of their rules, so a change to either moves the route screen with it. Any
-    error keeps the refusal (fail closed).
+    Reads the store's existing extraction function, never a copy of its rules,
+    so a change to it moves the route screen with it. Any error keeps the
+    refusal (fail closed).
     """
     from . import task_store
     try:
-        return bool(task_store._emitted_sensitive(
-            task_store._added_diff_content(value)))
+        extracted = task_store._added_diff_content(value)
+    except Exception:
+        return None
+    return extracted if type(extracted) is str else None
+
+
+def _store_added_sensitive(store_added):
+    """True when the task store's own screen refuses its added-line text.
+
+    Reads the store's existing screen function, never a copy of its rules, so
+    a change to it moves the route screen with it. Any error keeps the refusal
+    (fail closed).
+    """
+    from . import task_store
+    try:
+        return bool(task_store._emitted_sensitive(store_added))
     except Exception:
         return True
 

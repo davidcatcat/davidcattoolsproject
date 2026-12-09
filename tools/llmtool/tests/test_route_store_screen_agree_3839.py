@@ -1,9 +1,10 @@
 """#3839: the route screen refuses a diff the task store's screen refuses.
 
-The task store screens the added lines it extracts itself. The route must not
-trust a narrower caller-supplied added-line text: the store is the authority,
-so the route reads the store's existing extraction and screen functions. A
-change to either moves both screens together.
+The task store screens the added lines it extracts itself. When that
+extraction differs from the caller's added-line text, the route must not trust
+the narrower text: the store is the authority, so the route reads the store's
+existing extraction and screen functions. A change to either moves both
+screens together.
 
 The Python release path is unchanged when both sides read the same added
 lines. Every earlier refusal stays refused and a clean diff is still admitted.
@@ -78,6 +79,19 @@ class StoreAddedLineAuthorityTests(unittest.TestCase):
         self.assertIs(developer_diff_sensitive(
             value, 'unrelated = 1', _patch_paths, _sources), True)
 
+    def test_store_refusal_beats_a_release_when_the_extraction_differs(self):
+        value = _insert_diff(_SOURCE, 10, [KW + ' = other'])
+        added = _added_diff_content(value)
+        # The route's own screen and sources release this match.
+        self.assertIs(developer_diff_sensitive(
+            value, added, _patch_paths, _sources), False)
+        # A differing store extraction is screened by the store screen, which
+        # refuses it, so the release cannot admit the diff.
+        with patch.object(task_store, '_added_diff_content',
+                          return_value=KW + ' = not_released'):
+            self.assertIs(developer_diff_sensitive(
+                value, added, _patch_paths, _sources), True)
+
     def test_route_reads_the_store_extraction(self):
         value = _diff(PY, ['result = load_value(other)'])
         added = _added_diff_content(value)
@@ -90,7 +104,11 @@ class StoreAddedLineAuthorityTests(unittest.TestCase):
         value = _diff(PY, ['result = load_value(other)'])
         added = _added_diff_content(value)
         self.assertIs(developer_diff_sensitive(value, added, _patch_paths), False)
-        with patch.object(task_store, '_emitted_sensitive', return_value=True):
+        # A store extraction that differs from the caller text is screened by
+        # the store's own screen; changing that screen moves the route.
+        with patch.object(task_store, '_added_diff_content',
+                          return_value='different = 1'), \
+                patch.object(task_store, '_emitted_sensitive', return_value=True):
             self.assertIs(developer_diff_sensitive(value, added, _patch_paths), True)
 
 
