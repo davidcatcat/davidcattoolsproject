@@ -296,6 +296,64 @@ class HighDebugUsageReasonTests(unittest.TestCase):
                          {'input': 100, 'cached': 20, 'output': 50, 'reasoning': 0})
         self.assertNotIn('usage_reason', entry)
 
+    def test_claude_oversized_duplicate_key_event_records_unknown(self):
+        # F1: the canonical parser rejects a duplicate key, so an oversized
+        # event the canonical parser would refuse must never supply usage.
+        payload = (self._claude_oversized_payload()[:-1] +
+                   b',"type":"assistant"}')
+        self.assertGreater(len(payload), 1024 * 1024)
+        error, entry = self.refused(
+            _Store(), _claude_runner(stdout=payload), route='claude')
+        self.assertEqual(error.high_debug_code, high_debug._RUN_FAILED_CODE)
+        self.assertTrue(error.high_debug_detail.startswith(
+            'cause=' + high_debug.CAUSE_OUTPUT_TOO_LARGE))
+        self.assert_unknown_reason(entry, high_debug.USAGE_UNKNOWN_USAGE_ABSENT)
+
+    def test_claude_oversized_invalid_later_event_records_unknown(self):
+        # A later invalid event invalidates the whole stream, so an earlier
+        # result's usage is never published.
+        payload = self._claude_oversized_payload() + b'\nnot json'
+        self.assertGreater(len(payload), 1024 * 1024)
+        error, entry = self.refused(
+            _Store(), _claude_runner(stdout=payload), route='claude')
+        self.assertEqual(error.high_debug_code, high_debug._RUN_FAILED_CODE)
+        self.assertTrue(error.high_debug_detail.startswith(
+            'cause=' + high_debug.CAUSE_OUTPUT_TOO_LARGE))
+        self.assert_unknown_reason(entry, high_debug.USAGE_UNKNOWN_USAGE_ABSENT)
+
+    def test_claude_usage_reader_matches_the_canonical_parser(self):
+        from llmtool.developer_routes.claude import ClaudeRoute
+        route = ClaudeRoute(
+            {'executable': 'claude', 'config_dir': '/safe/claude'})
+        route._read_scope_root = None
+        route._read_scope = None
+        result = {'type': 'result', 'subtype': 'success', 'is_error': False,
+                  'session_id': SESSION, 'result': REPORT, 'usage': CLAUDE_USAGE}
+        valid = json.dumps(result).encode('utf-8')
+        without_usage = {key: value for key, value in result.items()
+                         if key != 'usage'}
+        bad_usage = dict(result, usage={'input_tokens': -1, 'output_tokens': 5})
+        cases = {
+            'valid': valid,
+            'duplicate-key': valid[:-1] + b',"type":"assistant"}',
+            'malformed-line': valid + b'\nnot json',
+            'non-object-line': valid + b'\n[]',
+            'missing-usage': json.dumps(without_usage).encode('utf-8'),
+            'invalid-usage': json.dumps(bad_usage).encode('utf-8'),
+            'non-json-constant': valid[:-1] + b',"extra":NaN}',
+        }
+        for name, stdout in cases.items():
+            with self.subTest(case=name):
+                try:
+                    parsed = route.parse_output(stdout, b'', '')
+                except Exception:
+                    expected = 'UNKNOWN'
+                else:
+                    expected = high_debug._claude_usage(
+                        parsed['raw'].get('usage'))
+                self.assertEqual(
+                    high_debug._bounded_claude_usage(stdout), expected)
+
     def test_claude_oversized_output_without_readable_usage_records_reason(self):
         error, entry = self.refused(
             _Store(), _claude_runner(stdout=b'x' * (1024 * 1024 + 1)),

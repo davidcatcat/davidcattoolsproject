@@ -1438,137 +1438,64 @@ def _d6_path_absent(d6, bound):
 _D6_NAME_PROBES = 16
 
 
-# #3900 F1: an oversized Claude stream is never decoded or JSON-parsed whole.
-# Only the final result event's own bounded usage value is decoded, so usage
-# anywhere stays readable with bounded work and the right event supplies it.
+# #3900 F1: an oversized Claude stream is validated one line at a time. The
+# whole stream is never retained or parsed at once, and only the final result
+# event's own usage is kept. The window is retained for regression padding.
 _CLAUDE_USAGE_SCAN_LIMIT = 65536
 
 
-_JSON_WS = b' \t\r\n'
-
-
-def _json_skip_ws(data, index):
+def _claude_event_lines(data):
+    """Yield a Claude stream's lines one at a time without listing them all."""
+    start = 0
     length = len(data)
-    while index < length and data[index:index + 1] in _JSON_WS:
-        index += 1
-    return index
-
-
-def _json_skip_string(data, index):
-    """Return the index just past the JSON string opening at index."""
-    index += 1
-    length = len(data)
-    while index < length:
-        index = data.find(b'"', index)
-        if index == -1:
-            return length
-        backslashes = 0
-        cursor = index - 1
-        while cursor >= 0 and data[cursor:cursor + 1] == b'\\':
-            backslashes += 1
-            cursor -= 1
-        index += 1
-        if backslashes % 2 == 0:
-            return index
-    return length
-
-
-def _json_skip_value(data, index):
-    """Return the index just past one JSON value beginning at index."""
-    index = _json_skip_ws(data, index)
-    length = len(data)
-    if index >= length:
-        return index
-    char = data[index:index + 1]
-    if char == b'"':
-        return _json_skip_string(data, index)
-    if char in (b'{', b'['):
-        depth = 0
-        while index < length:
-            char = data[index:index + 1]
-            if char == b'"':
-                index = _json_skip_string(data, index)
-                continue
-            if char in (b'{', b'['):
-                depth += 1
-            elif char in (b'}', b']'):
-                depth -= 1
-                if depth == 0:
-                    return index + 1
-            index += 1
-        return length
-    while index < length and data[index:index + 1] not in b',}] \t\r\n':
-        index += 1
-    return index
-
-
-def _claude_event_fields(line):
-    """(is_result, usage) of one top-level JSON object line, never decoded whole.
-
-    Only the object's own top-level fields are read, so a nested usage object
-    (for example in a message event) never supplies the run's usage.
-    """
-    index = _json_skip_ws(line, 0)
-    if line[index:index + 1] != b'{':
-        return False, 'UNKNOWN'
-    index += 1
-    is_result = False
-    usage = 'UNKNOWN'
-    length = len(line)
-    while index < length:
-        index = _json_skip_ws(line, index)
-        char = line[index:index + 1]
-        if char == b'}':
-            break
-        if char != b'"':
-            return is_result, usage
-        key_end = _json_skip_string(line, index)
-        key = line[index:key_end]
-        index = _json_skip_ws(line, key_end)
-        if line[index:index + 1] != b':':
-            return is_result, usage
-        index = _json_skip_ws(line, index + 1)
-        if key == b'"type"':
-            value_end = _json_skip_value(line, index)
-            if line[index:value_end] == b'"result"':
-                is_result = True
-            index = value_end
-        elif key == b'"usage"':
-            try:
-                value, _end = json.JSONDecoder().raw_decode(
-                    line[index:index + _CLAUDE_USAGE_SCAN_LIMIT].decode(
-                        'utf-8', 'replace'))
-            except Exception:
-                value = None
-            usage = _claude_usage(value) if type(value) is dict else 'UNKNOWN'
-            index = _json_skip_value(line, index)
-        else:
-            index = _json_skip_value(line, index)
-        index = _json_skip_ws(line, index)
-        if line[index:index + 1] == b',':
-            index += 1
-            continue
-        break
-    return is_result, usage
+    while start < length:
+        end = data.find(b'\n', start)
+        if end == -1:
+            yield data[start:]
+            return
+        yield data[start:end]
+        start = end + 1
 
 
 def _bounded_claude_usage(stdout):
-    """#3900 F1: read the final result event's usage without decoding it whole.
+    """#3900 F1: the final result event's usage from a Claude event stream.
 
-    The stream is scanned line by line and only each object's top-level fields
-    are read, so a very large provider output is never decoded or JSON-parsed
-    whole. Matching ClaudeRoute.parse_output, the last ``type`` ``result``
-    event supplies the usage; an earlier event or a nested usage object never
-    does. Only the bounded usage value is decoded.
+    Each line is validated with the same rules as ``ClaudeRoute.parse_output``
+    (strict UTF-8, exactly one JSON object, no duplicate keys at any level, no
+    non-JSON constants), one line at a time, so an oversized stream is never
+    parsed or retained whole. Matching that parser, any invalid or non-object
+    event invalidates the stream, the last ``type`` ``result`` event supplies
+    the usage, its envelope must be well typed, and a nested usage object never
+    counts. A stream that does not validate gives ``UNKNOWN``.
     """
     if type(stdout) is not bytes:
         return 'UNKNOWN'
-    usage = 'UNKNOWN'
-    for line in stdout.split(b'\n'):
-        is_result, line_usage = _claude_event_fields(line)
-        if is_result:
-            usage = line_usage
-    return usage
+    from .developer_routes.claude import (
+        _is_canonical_uuid, _reject_constant, _unique_pairs)
+    final = None
+    for raw_line in _claude_event_lines(stdout):
+        try:
+            line = raw_line.decode('utf-8')
+        except UnicodeError:
+            return 'UNKNOWN'
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line, object_pairs_hook=_unique_pairs,
+                              parse_constant=_reject_constant)
+        except (ValueError, TypeError, RecursionError):
+            return 'UNKNOWN'
+        if type(item) is not dict:
+            return 'UNKNOWN'
+        if item.get('type') == 'result':
+            final = item
+    if final is None:
+        return 'UNKNOWN'
+    if (type(final.get('is_error')) is not bool or
+            type(final.get('subtype')) is not str or
+            not _is_canonical_uuid(final.get('session_id'))):
+        return 'UNKNOWN'
+    return _claude_usage(final.get('usage'))
 
 
 def _claude_usage(raw_usage):
@@ -2443,8 +2370,8 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
             # size still records the usage its output carries when readable.
             stdout_oversized = len(result.stdout) > 1024 * 1024
             if stdout_oversized:
-                # F1: never hand an oversized stream to the full parser; only a
-                # bounded head/tail window is inspected for its usage.
+                # F1: never hand an oversized stream to the full parser; each
+                # line is validated in turn and only its usage is kept.
                 usage = _bounded_claude_usage(result.stdout)
                 parsed = None
             else:
