@@ -1511,11 +1511,26 @@ def _claude_usage(raw_usage):
     return 'UNKNOWN'
 
 
+def _refusal_usage_reason(produced_output):
+    """#3900: the reason for a quota or login refusal with UNKNOWN usage.
+
+    A run that produced any output and reported its refusal there ended
+    without usage in that output; only a run with no output at all was
+    refused before any output.
+    """
+    return (USAGE_UNKNOWN_USAGE_ABSENT if produced_output
+            else USAGE_UNKNOWN_REFUSED_BEFORE_OUTPUT)
+
+
 def _usage_unknown_reason(code, cause=None):
-    """#3900: the fixed reason a Debug entry's usage is UNKNOWN."""
+    """#3900: the fixed reason a Debug entry's usage is UNKNOWN.
+
+    A quota or login refusal recorded without a reason from its raise site
+    has no observed output here, so it stays a before-output refusal.
+    """
     if code == 'HIGH_DEBUG_RESERVED':
         return USAGE_UNKNOWN_RESERVATION_NOT_FINISHED
-    if code in ('HIGH_DEBUG_QUOTA_EXHAUSTED', 'HIGH_DEBUG_AUTH_FAILED'):
+    if code in DEBUG_FALLBACK_CODES:
         return USAGE_UNKNOWN_REFUSED_BEFORE_OUTPUT
     if code in ('HIGH_DEBUG_D6_CREATE_FAILED', 'ROLE_MODEL_NOT_ALLOWED'):
         return USAGE_UNKNOWN_PROVIDER_NOT_STARTED
@@ -2341,6 +2356,11 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
                 # quota exhausted or login failed.
                 if codex_attempt is not None and attempt_code in DEBUG_FALLBACK_CODES:
                     codex_attempt.code = attempt_code
+                if attempt_code in DEBUG_FALLBACK_CODES:
+                    # #3900: a refusal is "before output" only when the run
+                    # wrote no event stream at all.
+                    usage_failure_reason = _refusal_usage_reason(
+                        facts.total_bytes > 0)
                 raise _AttemptFailed(attempt_code, CAUSE_EXIT_FAILED
                                      if attempt_code == _RUN_FAILED_CODE else None)
             # From here the provider process ended normally (#3467).
@@ -2390,6 +2410,9 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
                                      CAUSE_OUTPUT_TOO_LARGE if result.returncode == 0
                                      else CAUSE_EXIT_FAILED)
             if claude_route.quota_exhausted(parsed or {}, result.stderr):
+                # #3900: a refusal reported in the output is usage absent
+                # from that output, not a refusal before any output.
+                usage_failure_reason = _refusal_usage_reason(bool(result.stdout))
                 raise _AttemptFailed('HIGH_DEBUG_QUOTA_EXHAUSTED')
             if result.returncode != 0:
                 raise _AttemptFailed(_RUN_FAILED_CODE, CAUSE_EXIT_FAILED)

@@ -208,6 +208,76 @@ class HighDebugUsageReasonTests(unittest.TestCase):
         self.assertEqual(entry['usage'], CODEX_USAGE_FIELDS)
         self.assertNotIn('usage_reason', entry)
 
+    def test_codex_refusal_reported_in_output_records_usage_absent(self):
+        # The refusal is in the event stream, so the run produced output
+        # that carried no usage; it was not refused before any output.
+        stdout = (json.dumps({'type': 'thread.started', 'thread_id': 't'}) + '\n' +
+                  json.dumps({'type': 'error',
+                              'message': 'usage limit reached'}) + '\n')
+        error, entry = self.refused(
+            _Store(), _codex_runner(returncode=1, stdout=stdout.encode('utf-8')))
+        self.assertEqual(error.high_debug_code, 'HIGH_DEBUG_QUOTA_EXHAUSTED')
+        self.assertEqual(entry['status'], 'RUN_FAILED')
+        self.assert_unknown_reason(entry, high_debug.USAGE_UNKNOWN_USAGE_ABSENT)
+
+    def test_codex_login_refusal_reported_in_output_records_usage_absent(self):
+        stdout = json.dumps({'type': 'turn.failed',
+                             'error': {'message': 'not logged in'}}) + '\n'
+        error, entry = self.refused(
+            _Store(), _codex_runner(returncode=1, stdout=stdout.encode('utf-8')))
+        self.assertEqual(error.high_debug_code, 'HIGH_DEBUG_AUTH_FAILED')
+        self.assert_unknown_reason(entry, high_debug.USAGE_UNKNOWN_USAGE_ABSENT)
+
+    def test_codex_refusal_without_output_records_refused_before_output(self):
+        error, entry = self.refused(
+            _Store(), _codex_runner(returncode=1, stderr=b'usage limit reached'))
+        self.assertEqual(error.high_debug_code, 'HIGH_DEBUG_QUOTA_EXHAUSTED')
+        self.assert_unknown_reason(
+            entry, high_debug.USAGE_UNKNOWN_REFUSED_BEFORE_OUTPUT)
+
+    def test_codex_refusal_keeps_usage_its_output_carries(self):
+        stdout = (json.dumps({'type': 'turn.completed', 'usage': CODEX_USAGE}) + '\n' +
+                  json.dumps({'type': 'error',
+                              'message': 'usage limit reached'}) + '\n')
+        error, entry = self.refused(
+            _Store(), _codex_runner(returncode=1, stdout=stdout.encode('utf-8')))
+        self.assertEqual(error.high_debug_code, 'HIGH_DEBUG_QUOTA_EXHAUSTED')
+        self.assertEqual(entry['usage'], CODEX_USAGE_FIELDS)
+        self.assertNotIn('usage_reason', entry)
+
+    def test_claude_refusal_reported_in_output_records_usage_absent(self):
+        payload = json.dumps({
+            'type': 'result', 'subtype': 'error_during_execution',
+            'is_error': True, 'session_id': SESSION,
+            'result': 'usage limit reached', 'api_error_status': 429,
+        }).encode('utf-8')
+        error, entry = self.refused(
+            _Store(), _claude_runner(stdout=payload, returncode=1),
+            route='claude')
+        self.assertEqual(error.high_debug_code, 'HIGH_DEBUG_QUOTA_EXHAUSTED')
+        self.assertEqual(entry['status'], 'RUN_FAILED')
+        self.assert_unknown_reason(entry, high_debug.USAGE_UNKNOWN_USAGE_ABSENT)
+
+    def test_claude_refusal_without_output_records_refused_before_output(self):
+        error, entry = self.refused(
+            _Store(), _claude_runner(stdout=b'', returncode=1,
+                                     stderr=b'usage limit reached'),
+            route='claude')
+        self.assertEqual(error.high_debug_code, 'HIGH_DEBUG_QUOTA_EXHAUSTED')
+        self.assert_unknown_reason(
+            entry, high_debug.USAGE_UNKNOWN_REFUSED_BEFORE_OUTPUT)
+
+    def test_launcher_model_refusal_records_provider_not_started(self):
+        def runner(**_kwargs):
+            refused = high_debug._LaunchRefused('refused')
+            refused.high_debug_code = 'ROLE_MODEL_NOT_ALLOWED'
+            raise refused
+
+        error, entry = self.refused(_Store(), runner)
+        self.assertEqual(error.high_debug_code, 'ROLE_MODEL_NOT_ALLOWED')
+        self.assert_unknown_reason(
+            entry, high_debug.USAGE_UNKNOWN_PROVIDER_NOT_STARTED)
+
     def _claude_result_line(self, usage=CLAUDE_USAGE, padding=0, **changes):
         model = high_debug._debug_default_model('claude-debug')
         event = {'type': 'result', 'subtype': 'success', 'is_error': False,
