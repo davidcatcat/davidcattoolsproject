@@ -2636,18 +2636,25 @@ class GwAgentRealStoreTests(unittest.TestCase):
         # ended and its result is not recorded. Confirmed cleanup: the write
         # is saved and undone. Unconfirmed: every write is kept and the record
         # carries the dirty-after-failure cause.
+        # The fault is injected at the reply step, which runs after the route
+        # returned and before the result write. _delegate itself replaces
+        # _bind_direct_native_session for every call, so a fault patched on
+        # that name here would be shadowed and never raise (EC2 run at
+        # d0aac106: the run then went on to the result write).
         for name, fault, ended in (('confirmed', {}, True),
                                    ('unconfirmed', {'cleanup_status': 'UNKNOWN'}, False)):
             target = f'gw-agent-fault-after-return-{name}.md'
             with self.subTest(cleanup=name), \
-                    patch.object(task_submission_cli, '_bind_direct_native_session',
-                                 side_effect=RuntimeError('synthetic fault')), \
+                    patch.object(task_submission_cli, '_attach_developer_reply',
+                                 side_effect=RuntimeError('synthetic fault')) as reply, \
                     patch.object(task_submission_cli,
                                  'run_task_direct_result_event') as callback:
                 self._fresh_store()
                 try:
                     code, task = self._delegate(
                         target, route_runner=self._route_result_with(**fault))
+                    # The fault really fired after the route returned.
+                    reply.assert_called_once()
                     callback.assert_not_called()
                     self.assertEqual(code, 1)
                     self._assert_failed(task, 'DEVELOPER_OUTCOME_UNKNOWN',
