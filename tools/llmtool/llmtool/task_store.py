@@ -525,11 +525,11 @@ def _valid_remote_test_actions(value):
 MAX_REMOTE_TEST_OUTCOMES = 32
 _REMOTE_TEST_OUTCOME_FIELDS = frozenset((
     'result', 'code', 'executor_task', 'sha', 'modules', 'at'))
-# #3920: the optional name of the EC2 host that ran a remote test. Only a
-# multi-host remote-test config names hosts (remote_test._config); receipts
-# and outcomes stored without the field stay valid and are read as before.
+# #3920: the numbered name (ec2-1, ec2-2, ...) of the EC2 host that ran a
+# remote test (remote_test._HOST_NAME); receipts and outcomes stored without
+# the field stay valid and are read as before.
 _REMOTE_TEST_HOST_FIELD = 'host'
-_REMOTE_TEST_HOST_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,31}\Z')
+_REMOTE_TEST_HOST_NAME = re.compile(r'ec2-[1-9][0-9]{0,3}\Z')
 
 
 def _valid_remote_test_host(value):

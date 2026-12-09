@@ -89,15 +89,11 @@ def _module_result_ok(entry, module, final):
 
 
 def valid_module_results(receipt):
-    """#2119 WP-1 part (a), not wired: check receipt module_results per design section 3.
+    """#2119 WP-1 (a): check receipt module_results per design section 3.
 
-    A receipt without the field is accepted, so pre-WP-1 receipts stay valid.
-    Otherwise there is one {module, ran, skipped, final} entry per executed
-    module, in modules order, and one per final line. ran and skipped are ints
-    >= 0 with no rule between them. final equals the receipt final at the same
-    index and skipped equals its skipped= count. sum(ran) equals ran_total. On
-    PASS the entries cover every module and every final passes. The caller has
-    already checked the other receipt fields.
+    No field is valid (pre-WP-1). Else one entry per executed module and final
+    line, in order, matching final and its skipped= count; sum(ran) is
+    ran_total; on PASS every module is covered and every final passes.
     """
     if type(receipt) is not dict:
         return False
@@ -214,13 +210,7 @@ def _ssh_timeout_diagnostic(exc, *, module_count=None):
 
 def _record_outcome(store, task_id, task, *, result, code, executor_task, sha, modules,
                     diagnostic=None, host=None):
-    """Persist and deliver one no-receipt outcome.
-
-    #3920: ``host`` is the name of the multi-host config host the result
-    belongs to; it is recorded on the outcome and the reply. None (the
-    single-host config, or a refusal before a host was chosen) records the
-    outcome exactly as before.
-    """
+    """Persist and deliver one no-receipt outcome; #3920 ``host``: its host name."""
     safe_executor = executor_task if type(executor_task) is str and _TASK.fullmatch(executor_task) else None
     safe_sha = sha if type(sha) is str and _SHA.fullmatch(sha) else None
     safe_modules = sorted({item for item in modules
@@ -235,8 +225,6 @@ def _record_outcome(store, task_id, task, *, result, code, executor_task, sha, m
     def finish(reply):
         if diagnostic is not None:
             reply['diagnostic'] = diagnostic
-        if host is not None:
-            reply['host'] = host
         return reply
     try:
         persisted = store.append_remote_test_outcome(task_id, outcome)
@@ -271,26 +259,15 @@ def _fresh_pr_head(pr):
 
 
 def _whole_run_limit(policy_total, module_limit, module_count, ceiling):
-    """#3745: the whole-run limit for a run of module_count modules.
-
-    The time every module needs at its full per-module limit, plus the fixed
-    reserve, kept at or below ceiling (the largest whole-run value the caller
-    can hold) and never below the policy value. A module_count that is not a
-    positive int counts as one module. The caller has validated the policy
-    values, so the policy value itself is at or below ceiling.
-    """
+    """#3745: every module at its full limit plus the reserve, within
+    [policy_total, ceiling]; a bad module_count counts as one module."""
     count = module_count if type(module_count) is int and module_count > 0 else 1
     needed = count * module_limit + _REMOTE_WORK_RESERVE_SECONDS
     return max(policy_total, min(needed, ceiling))
 
 
 def _remote_test_timeouts(ssh_timeout=None, module_count=1):
-    """Resolve and validate the #2281 row 9 remote test timeouts before SSH.
-
-    The policy values are validated as before. #3745: the whole-run value then
-    follows the number of modules (_whole_run_limit), up to the largest value
-    for which the total plus the margin stays below the SSH timeout.
-    """
+    """Validate the #2281 row 9 timeouts before SSH; #3745 whole run by modules."""
     from . import repair_policy
     if ssh_timeout is None:
         ssh_timeout = _ssh_timeout()
@@ -312,51 +289,29 @@ def _remote_test_timeouts(ssh_timeout=None, module_count=1):
 def _ssh_argv(config, sha, ref, modules, module_timeout, total_timeout):
     """The one EC2 SSH command; every dynamic value is a validated argv word.
 
-    #3920: ``config`` is one host entry: the single-host config itself or one
-    entry of a multi-host config (``_select_host``). The only per-host
-    options are, each as a fixed ``-o Name=<int>`` word pair:
-
-    - ``ConnectTimeout``: the host's ``connect_timeout`` (1..59), else 10 as
-      before; a ProxyCommand that cold-starts the host needs a longer wait;
-    - ``ServerAliveInterval`` and ``ServerAliveCountMax``: added only when the
-      host sets ``server_alive_interval`` (1..300) and, optionally,
-      ``server_alive_count_max`` (1..10), so a long run's idle tunnel stays up.
-
-    A host that sets none of them gets exactly the pre-#3920 command. The
-    integers are checked again here, so no unvalidated value reaches SSH.
+    #3920 per-host ``-o`` integers, rechecked here: ConnectTimeout (else 10)
+    for a cold-starting ProxyCommand; keep-alive only when the host sets it.
     """
-    connect = _ssh_int(config, 'connect_timeout', _CONNECT_TIMEOUT_MAX)
-    interval = _ssh_int(config, 'server_alive_interval', _SERVER_ALIVE_INTERVAL_MAX)
-    count = _ssh_int(config, 'server_alive_count_max', _SERVER_ALIVE_COUNT_MAX)
+    connect, interval, count = (_ssh_int(config, key, high) for key, high in _SSH_INT_OPTIONS)
     if count is not None and interval is None:
         raise LLMToolError(_CONFIG_INVALID)
-    options = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=%d' % (
-        _CONNECT_TIMEOUT_DEFAULT if connect is None else connect)]
-    if interval is not None:
-        options += ['-o', 'ServerAliveInterval=%d' % interval]
-    if count is not None:
-        options += ['-o', 'ServerAliveCountMax=%d' % count]
+    options = ['-o', 'BatchMode=yes']
+    for word, value in (('ConnectTimeout', connect or _CONNECT_TIMEOUT_DEFAULT),
+                        ('ServerAliveInterval', interval), ('ServerAliveCountMax', count)):
+        if value is not None:
+            options += ['-o', '%s=%d' % (word, value)]
     return ['ssh', *options,
             config['user'] + '@' + config['host'], 'python3', '-', sha, ref,
             config['repo_path'], config['python'], str(module_timeout),
             str(total_timeout), *modules]
 
 
-def _host_line_dir(host_name):
-    """#3920: the Mac-side EC2 line of one host, as ``(line_dir, unsafe)``.
-
-    None (single-host config) keeps the #3657 line (``ec2_test_line`` default
-    directory, ``line_dir`` not passed). A named host waits in its own line,
-    ``<default line dir>-<name>``, so two hosts run at the same time while
-    each host still takes one call from this machine at a time. ``unsafe`` is
-    True when the user state directory cannot be resolved (LINE_UNSAFE).
-    """
-    if host_name is None:
-        return None, False
-    try:
-        return _ec2_line.default_line_dir() + '-' + host_name, False
-    except _ec2_line.LineUnsafe:
-        return None, True
+def _host_line(name):
+    """#3920 run_in_line keywords: ec2-1 keeps the #3657 line, another host
+    waits in its own ``<line dir>-<name>``. May raise LineUnsafe."""
+    if name == _FIRST_HOST:
+        return {}
+    return {'line_dir': _ec2_line.default_line_dir() + '-' + name}
 
 
 def _command_digest(argv):
@@ -375,10 +330,8 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
                     local=False, local_check=None, host=None):
     """Run one SSH session after local Task, D6, module and config admission.
 
-    #3920: ``host`` is the PM's explicit choice of a multi-host config host
-    by name; None lets the config choose (``_select_host``). The chosen host
-    runs the test once; its failure, timeout or unavailable result is
-    recorded as that host's result and never retried on another host.
+    #3920: ``host`` is the PM's choice of host by name (``_select_host``);
+    any result is that host's and is never retried on another host.
     """
     store = TaskStore() if store is None else store
     try:
@@ -387,10 +340,11 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
         return {'result': 'UNKNOWN', 'code': 'TASK_UNREADABLE',
                 'persisted': False, 'delivery': 'NOT_DELIVERED_TASK_UNREADABLE',
                 'event_id': None}
-    def denied(code):
+    def denied(code, host=None):  # #3920: after the choice, the host's refusal
         return _record_outcome(store, task_id, task, result='ADMISSION_DENIED',
                                code=code, executor_task=executor_task, sha=sha,
-                               modules=modules if type(modules) in (tuple, list, set) else ())
+                               modules=modules if type(modules) in (tuple, list, set) else (),
+                               host=host)
     if (type(task.get('developer')) is dict and
             task['developer'].get('provider_profile') == 'claude' and
             task.get('abandonment') is not None):
@@ -436,7 +390,6 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
             return denied('RECEIPT_HEAD_MISMATCH' if older_heads
                           else 'RECEIPT_HEAD_UNRECORDED')
     if older_heads:
-        # task_submission_cli imports this module and owns the repair chain.
         from .task_submission_cli import result_head_admitted
         if (pr_head != recorded_head or sha != recorded_head or
                 not all(result_head_admitted(
@@ -458,11 +411,10 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
     admitted = remote_required_modules(task)
     if (admitted is not None and pr is not None and
             (not modules or not set(modules).issubset(admitted))):
-        # Derived again even without extras: an unusable profile may be why.
         admitted = remote_required_modules(
             task, _pr_changed_test_modules_for_admission(pr, recorded_head))
     if admitted is None:
-        # #2793: an unusable TestProfile admits nothing; not an admission denial.
+        # #2793: an unusable TestProfile admits nothing; not a denial.
         return _record_outcome(store, task_id, task, result='UNKNOWN',
                                code=TEST_PROFILE_INVALID, executor_task=executor_task,
                                sha=sha, modules=modules)
@@ -483,52 +435,40 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
     except LLMToolError:
         return denied('CONFIG_INVALID')
     try:
-        host_name, host_entry = _select_host(config, task_id, host)
+        name, entry = _select_host(config, host)
     except LLMToolError:
         return denied('HOST_UNKNOWN')
-
-    def on_host(code):
-        # #3920: a refusal after the host was chosen is that host's result.
-        return _record_outcome(store, task_id, task, result='ADMISSION_DENIED',
-                               code=code, executor_task=executor_task, sha=sha,
-                               modules=selected, host=host_name)
     timeout = _ssh_timeout()
     module_timeout, total_timeout = _remote_test_timeouts(
         timeout, module_count=len(selected))
-    argv = _ssh_argv(host_entry, sha, ref, selected, module_timeout, total_timeout)
+    argv = _ssh_argv(entry, sha, ref, selected, module_timeout, total_timeout)
     command_digest = _command_digest(argv)
     known = _known_receipt(store, task_id, task, executor_task, sha, selected, command_digest)
     if known is not None:
         return known
     if transport is None:
         transport = _ssh_transport
-    line_dir, line_unsafe = _host_line_dir(host_name)
-    if line_unsafe:
-        return on_host(_ec2_line.LINE_UNSAFE)
+    try:
+        line = _host_line(name)
+    except _ec2_line.LineUnsafe:
+        return denied(_ec2_line.LINE_UNSAFE, name)
     # #3657: wait in this user's EC2 line (ec2_test_line); recheck at the turn.
-    # #3920: a named host waits in its own line (_host_line_dir).
     kind, value = _ec2_line.run_in_line(
         lambda send: _ec2_session(store, task_id, task, executor_task, sha, selected,
-                                  command_digest, send, host=host_name),
+                                  command_digest, send, name),
         send=lambda: transport(argv, _REMOTE_SCRIPT, timeout), budget=timeout,
         place=(task_id, sha), recheck=lambda waited: _ec2_recheck(
             store, task_id, executor_task, sha, selected, command_digest, common_dir,
-            denied if host_name is None else on_host,
-            pr if waited else None, bool(older_heads)),
-        **({} if line_dir is None else {'line_dir': line_dir}))
+            lambda code: denied(code, name), pr if waited else None, bool(older_heads)),
+        **line)
     if kind == _ec2_line.REFUSED:
-        return denied(value) if host_name is None else on_host(value)
+        return denied(value, name)
     return value
 
 
 def _ec2_session(store, task_id, task, executor_task, sha, selected, command_digest, send,
-                 host=None):
-    """One send on the chosen host; every result is recorded as that host's.
-
-    #3920: ``host`` (a multi-host config name, else None) is recorded on the
-    outcome or added to the receipt before its digest. Nothing here sends to
-    another host.
-    """
+                 host):
+    """One send on the chosen ``host``, whose name each result records."""
     def outcome(result, code, diagnostic=None):
         return _record_outcome(store, task_id, task, result=result, code=code,
                                executor_task=executor_task, sha=sha, modules=selected,
@@ -553,9 +493,7 @@ def _ec2_session(store, task_id, task, executor_task, sha, selected, command_dig
         return outcome('UNKNOWN', 'RECEIPT_INVALID')
     receipt = dict(parsed, task_id=task_id, run_id=task['run_id'],
                    executor_task=executor_task, pm_session=task['pm_session_id'],
-                   command_digest=command_digest)
-    if host is not None:
-        receipt['host'] = host
+                   command_digest=command_digest, host=host)
     receipt['receipt_digest'] = hashlib.sha256(_json_bytes(receipt)).hexdigest()
     saved = store.append_remote_test_receipt(task_id, receipt)
     record_remote_test_event(store, task_id, saved)

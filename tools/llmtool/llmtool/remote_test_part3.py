@@ -15,15 +15,10 @@ _INCIDENT_RECORD_ATTEMPTS = 3
 
 
 def _screen_incident_receipt(parsed):
-    """Screen every output-derived field of a validated receipt (PR #1763, CWE-532).
+    """Screen the output fields of a validated receipt (PR #1763, CWE-532).
 
-    ``final`` lines and ``failure_excerpt`` are the only receipt strings taken
-    from test output. Each goes through the sensitive-content screen; any hit
-    refuses the whole receipt (None). A final line that passes the screen but
-    is not in the unittest summary grammar (``main_incident_store.FINAL_SUMMARY``)
-    is redacted to ``main_incident_store.FINAL_REDACTED``; the store checks both
-    again before it records the receipt. The Task remote-test path does not use
-    this function.
+    Any sensitive hit in ``final`` or ``failure_excerpt`` refuses the receipt
+    (None); a final line outside ``FINAL_SUMMARY`` becomes ``FINAL_REDACTED``.
     """
     from . import main_incident_store as incident_store
     finals = parsed['final']
@@ -47,11 +42,7 @@ def _incident_denied(code, incident_id):
 
 
 def _record_incident_result(incident_store, incident_id, entry, root):
-    """Append entry to the incident, rereading after a concurrent change.
-
-    The record is forward only, so a newer version still holds every SHA and
-    failing module the run was admitted on; the store re-checks that anyway.
-    """
+    """Append entry to the incident, rereading after a concurrent change."""
     code = incident_store.INCIDENT_RECORD_CONFLICT
     for _ in range(_INCIDENT_RECORD_ATTEMPTS):
         try:
@@ -72,38 +63,16 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
                              config_path=None, transport=None, now=None, host=None):
     """Run a main incident's failing modules at one of its SHAs over EC2 SSH.
 
-    Admission (each refusal has a stable code and runs nothing): the incident
-    must be readable and still open; ``sha`` must be recorded in it (a failing
-    head, the last-good head or a merge SHA in a recorded range); every module
-    must be recorded as failing in it (``modules`` empty means all of them);
-    at most the incident store's admitted module limit.
-
-    The run is the Task remote-test session: the same fixed remote program,
-    SSH timeout, receipt validation and output screening, and the
-    remote program's own workspace and log cleanup. Before recording, every
-    output-derived receipt field (``final`` and ``failure_excerpt``) is
-    screened again (``_screen_incident_receipt``): a sensitive hit records
-    UNKNOWN/RECEIPT_SENSITIVE without the receipt, and a final line outside the
-    unittest summary grammar is stored as ``main_incident_store.FINAL_REDACTED``.
-    A receipt whose fields contradict its result
-    (``main_incident_store.receipt_consistent``, e.g. PASS with a non-zero
-    exit code) records UNKNOWN/RECEIPT_INCONSISTENT without the receipt.
-    The store accepts only the exact allowlisted receipt fields. The SHA itself is the
-    fetched ref, so the remote checks FETCH_HEAD against it; nothing pushes,
-    resets or updates a ref, and no CI job is triggered or rerun.
-
-    The result (sha, modules, result, code, receipt, where=EC2) is appended to
-    the incident with ``main_incident_store.append_remote_test``, never to a
-    Task. ``transport(argv, script, timeout)`` is injectable; ``root`` is the
-    TaskStore root the incident store sits beside; ``now`` is an epoch or None.
-
-    #3920: with a multi-host config the host is chosen as for a Task
-    (``_select_host``; ``host`` is the PM's explicit choice by name) and every
-    reply after that choice carries ``host``. The incident store's entry and
-    receipt fields are a fixed allowlist, so the recorded entry itself stays
-    unchanged; the host reaches the stored receipt only through its
-    ``command_digest`` (the SSH command names the host). The single-host
-    config behaves exactly as before.
+    Admission refuses with a stable code and runs nothing unless the incident
+    is readable and open, records ``sha`` and records every module as failing
+    (none given: all), within the store's module limit. The run is the Task
+    session (same program, timeout and receipt checks). The output fields
+    are screened again (``_screen_incident_receipt``): a hit records
+    UNKNOWN/RECEIPT_SENSITIVE, a contradicting receipt UNKNOWN/
+    RECEIPT_INCONSISTENT, each without the receipt. The fetched ref is the
+    SHA; nothing pushes, resets or updates a ref, and no CI job runs. The
+    result goes to the incident (``append_remote_test``), never to a Task.
+    #3920: the host is chosen as for a Task and every later reply names it.
     """
     from . import main_incident_store as incident_store
     if type(incident_id) is not str or not incident_store.INCIDENT_ID.fullmatch(incident_id):
@@ -126,22 +95,19 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
     except LLMToolError:
         return _incident_denied(INCIDENT_CONFIG_INVALID, incident_id)
     try:
-        host_name, host_entry = _select_host(config, incident_id, host)
+        name, entry = _select_host(config, host)
     except LLMToolError:
         return _incident_denied(INCIDENT_HOST_UNKNOWN, incident_id)
 
     def on_host(reply):
-        # #3920: every reply after the host choice names that host.
-        if host_name is not None and type(reply) is dict:
-            return dict(reply, host=host_name)
-        return reply
+        return dict(reply, host=name)
     try:
         timeout = _ssh_timeout()
         module_timeout, total_timeout = _remote_test_timeouts(
             timeout, module_count=len(selected))
     except LLMToolError:
         return on_host(_incident_denied(INCIDENT_CONFIG_INVALID, incident_id))
-    argv = _ssh_argv(host_entry, sha, sha, selected, module_timeout, total_timeout)
+    argv = _ssh_argv(entry, sha, sha, selected, module_timeout, total_timeout)
     command_digest = _command_digest(argv)
 
     def finish(result, code, receipt=None):
@@ -177,25 +143,21 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
 
     if transport is None:
         transport = _ssh_transport
-    line_dir, line_unsafe = _host_line_dir(host_name)
-    if line_unsafe:
+    try:
+        line = _host_line(name)
+    except _ec2_line.LineUnsafe:
         return on_host(_incident_denied(_ec2_line.LINE_UNSAFE, incident_id))
     # #3657: the same per-user EC2 line as the Task path (ec2_test_line).
-    # #3920: a named host waits in its own line, as on the Task path.
     kind, value = _ec2_line.run_in_line(
         session, send=lambda: transport(argv, _REMOTE_SCRIPT, timeout), budget=timeout,
         place=(incident_id, sha), recheck=lambda _: _incident_check(incident_id, sha, root)[0],
-        **({} if line_dir is None else {'line_dir': line_dir}))
+        **line)
     return on_host(_incident_denied(value, incident_id) if kind == _ec2_line.REFUSED
                    else value)
 
 
 def _incident_check(incident_id, sha, root):
-    """Admission, and #3657 again at the turn: return ``(denial or None, record)``.
-
-    An unreadable incident (INCIDENT_UNKNOWN or INCIDENT_UNREADABLE), one no
-    longer open, or a SHA not recorded in it is denied without an EC2 call.
-    """
+    """Admission, and #3657 again at the turn: ``(denial or None, record)``."""
     from . import main_incident_store as incident_store
     try:
         record = incident_store.get(incident_id, root)
@@ -226,12 +188,10 @@ def _known_receipt(store, task_id, task, executor_task, sha, selected, command_d
 
 def _ec2_recheck(store, task_id, executor_task, sha, selected, command_digest, common_dir,
                  denied, pr=None, older=False):
-    """#3657: at its turn, the admission checks decide the head moved or a receipt exists.
+    """#3657: at its turn, admission's checks again (moved head, known receipt).
 
-    Fails closed like admission: a Task that can no longer be read returns the
-    same TASK_UNREADABLE result as admission, without an EC2 call. ``pr`` is
-    given only for a PR call that waited: its fresh PR head must still be
-    ``sha``, with admission's codes (``older``: admission had older heads).
+    Fails closed like admission. ``pr`` (only for a PR call that waited): its
+    fresh head must still be ``sha`` (``older``: admission had older heads).
     """
     try:
         task = store.get(task_id)
@@ -258,6 +218,25 @@ def _new_nonce():
     return secrets.token_hex(16)
 
 
+def _gh_env():
+    return {'PATH': _GH_PATH, 'HOME': os.path.expanduser('~'), 'LC_ALL': 'C',
+            'GH_PROMPT_DISABLED': '1', 'GH_NO_UPDATE_NOTIFIER': '1', 'NO_COLOR': '1'}
+
+
+def _gh_close(process, selector):
+    """Close the selector, end a still running gh process group, close its pipes."""
+    selector.close()
+    if process.poll() is None:
+        try:
+            os.killpg(process.pid, 9)
+        except OSError:
+            process.kill()
+        process.wait()
+    for stream in (process.stdout, process.stderr):
+        if stream:
+            stream.close()
+
+
 def _hosted_post(path, body):
     """Make one POST to the single accepted hosted dispatch path using gh CLI."""
     if path != _HOSTED_DISPATCH_PATH:
@@ -270,14 +249,7 @@ def _hosted_post(path, body):
     if gh is None:
         raise LLMToolError('gh executable not found')
     slug = _trusted_slug()
-    env.update({
-        'PATH': _GH_PATH,
-        'HOME': os.path.expanduser('~'),
-        'LC_ALL': 'C',
-        'GH_PROMPT_DISABLED': '1',
-        'GH_NO_UPDATE_NOTIFIER': '1',
-        'NO_COLOR': '1',
-    })
+    env.update(_gh_env())
     argv = [
         gh, 'api', '--method', 'POST',
         '-H', 'Accept: application/vnd.github+json',
@@ -329,17 +301,7 @@ def _hosted_post(path, body):
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise LLMToolError(f'gh command failure: {exc}') from exc
     finally:
-        selector.close()
-        if process.poll() is None:
-            try:
-                os.killpg(process.pid, 9)
-            except OSError:
-                process.kill()
-            process.wait()
-        if process.stdout:
-            process.stdout.close()
-        if process.stderr:
-            process.stderr.close()
+        _gh_close(process, selector)
     if code != 0:
         raise LLMToolError(f'gh POST failed with code {code}')
     return True
@@ -502,14 +464,7 @@ def _hosted_get_bytes(path, *, limit=_HOSTED_ZIP_LIMIT + 1):
     if gh is None:
         raise LLMToolError('gh executable not found')
     slug = _trusted_slug()
-    env = {
-        'PATH': _GH_PATH,
-        'HOME': os.path.expanduser('~'),
-        'LC_ALL': 'C',
-        'GH_PROMPT_DISABLED': '1',
-        'GH_NO_UPDATE_NOTIFIER': '1',
-        'NO_COLOR': '1',
-    }
+    env = _gh_env()
     if os.environ.get('GH_CONFIG_DIR'):
         env['GH_CONFIG_DIR'] = os.environ['GH_CONFIG_DIR']
     argv = [
@@ -560,18 +515,67 @@ def _hosted_get_bytes(path, *, limit=_HOSTED_ZIP_LIMIT + 1):
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise LLMToolError(f'gh command failure: {exc}') from exc
     finally:
-        selector.close()
-        if process.poll() is None:
-            try:
-                os.killpg(process.pid, 9)
-            except OSError:
-                process.kill()
-            process.wait()
-        if process.stdout:
-            process.stdout.close()
-        if process.stderr:
-            process.stderr.close()
+        _gh_close(process, selector)
     if not stopped_early and code != 0:
         raise LLMToolError(f'gh GET failed with code {code}')
     return bytes(raw_out)
+
+
+def _now():
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+
+
+def _ssh_int(entry, key, high):
+    """#3920: a validated SSH option integer in 1..high, or None when unset."""
+    if key not in entry:
+        return None
+    value = entry[key]
+    if type(value) is not int or not 1 <= value <= high:
+        raise LLMToolError(_CONFIG_INVALID)
+    return value
+
+
+def _ssh_timeout():
+    from . import developer_routes
+    try:
+        return developer_routes.remote_test_timeout()
+    except developer_routes.RouteError:
+        raise LLMToolError('ADMISSION_DENIED: remote test timeout config is invalid') from None
+
+
+def _task_path_modules(task, profile=None):
+    """Declared test module stems; () when the TestProfile is unusable."""
+    if profile is None:
+        profile = _remote_test_profile()
+    if profile is None:
+        return ()
+    return tuple(sorted({stem for stem, _ in _declared_module_paths(profile, task)}))
+
+
+def _admitted_modules(task):
+    profile = _remote_test_profile()
+    if profile is None:
+        return ()
+    declared = _task_path_modules(task, profile)
+    if declared:
+        return declared
+    completion = task.get('completion')
+    evidence = completion.get('evidence') if type(completion) is dict else None
+    callback = task.get('developer', {}).get('direct_result_callback') if type(task.get('developer')) is dict else None
+    callback_evidence = callback.get('evidence') if type(callback) is dict else None
+    if (type(callback) is dict and type(callback_evidence) is dict and
+            (callback.get('state') == 'PM_EVIDENCE_READY' or
+             (callback.get('state') == 'WAITING_EXECUTOR' and
+              callback.get('missing_gates') == ['TEST_FAILED'] and
+              callback_evidence.get('verification_state') == 'FAILED'))):
+        evidence = callback_evidence
+    tests = evidence.get('tests') if type(evidence) is dict else None
+    if type(tests) is not list:
+        return ()
+    names = set()
+    for test in tests:
+        path = test.get('path') if type(test) is dict else None
+        names.add(_remote_module_stem(profile, path or ''))
+    names.discard(None)
+    return tuple(sorted(names))
 

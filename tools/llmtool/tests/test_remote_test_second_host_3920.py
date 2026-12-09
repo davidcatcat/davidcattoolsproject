@@ -1,9 +1,10 @@
 """#3920: a second EC2 host for llmtool remote tests.
 
-Every test writes only under a temporary directory (the remote-test config
-and a temporary ``XDG_STATE_HOME`` for the Mac-side line) and injects the SSH
-transport; nothing reaches EC2, SSH, Git, GitHub or CI. No test data is
-credential-shaped.
+Hosts carry short numbered names (ec2-1, ec2-2, ...); the single-host config
+is read as the one host ec2-1. Every test writes only under a temporary
+directory (the remote-test config and a temporary ``XDG_STATE_HOME`` for the
+Mac-side line) and injects the SSH transport; nothing reaches EC2, SSH, Git,
+GitHub or CI. No test data is credential-shaped.
 """
 
 import hashlib
@@ -31,12 +32,12 @@ MODULE_TIMEOUT, TOTAL_TIMEOUT, SSH_TIMEOUT = 180, 540, 1800
 
 SINGLE = {'host': 'ec2.example.org', 'user': 'runner',
           'repo_path': '/home/runner/project', 'python': '/usr/bin/python3'}
-FIRST = dict(SINGLE, name='first')
-SECOND = {'name': 'second', 'host': 'second-ec2', 'user': 'runner',
+FIRST = dict(SINGLE, name='ec2-1')
+SECOND = {'name': 'ec2-2', 'host': 'second-ec2', 'user': 'runner',
           'repo_path': '/home/runner/project', 'python': '/usr/bin/python3',
           'connect_timeout': 45, 'server_alive_interval': 30,
           'server_alive_count_max': 6}
-MULTI = {'hosts': [FIRST, SECOND], 'default': 'first'}
+MULTI = {'hosts': [FIRST, SECOND], 'default': 'ec2-1'}
 
 # The exact pre-#3920 SSH command for the single-host config.
 PRE_3920_ARGV = [
@@ -54,6 +55,9 @@ PRE_3920_RECEIPT_KEYS = {
     'failures', 'log_bytes', 'log_sha256', 'remote_log_path', 'task_id',
     'run_id', 'executor_task', 'pm_session', 'command_digest', 'receipt_digest'}
 PRE_3920_OUTCOME_KEYS = {'result', 'code', 'executor_task', 'sha', 'modules', 'at'}
+# The reply to a no-receipt outcome keeps its pre-#3920 keys; the host name
+# is on the outcome itself.
+OUTCOME_REPLY_KEYS = {'result', 'code', 'outcome', 'persisted', 'event_id'}
 
 
 class Store:
@@ -186,16 +190,19 @@ class HostCase(unittest.TestCase):
 
 
 class SingleHostUnchangedTests(HostCase):
-    """The single-host config needs no edit and behaves exactly as before."""
+    """The single-host config needs no edit, keeps its behaviour and is host ec2-1."""
 
     def setUp(self):
         super().setUp()
         self.write_config(SINGLE)
 
-    def test_single_host_config_is_read_unchanged(self):
-        self.assertEqual(remote_test._config(self.config), SINGLE)
+    def test_single_host_config_is_read_unchanged_as_ec2_1(self):
+        config = remote_test._config(self.config)
+        self.assertEqual(config, SINGLE)
+        self.assertEqual(remote_test._select_host(config), ('ec2-1', FIRST))
+        self.assertEqual(remote_test._select_host(config, 'ec2-1'), ('ec2-1', FIRST))
 
-    def test_single_host_ssh_command_receipt_and_line_are_unchanged(self):
+    def test_single_host_ssh_command_and_line_are_unchanged_and_receipt_names_ec2_1(self):
         calls = self.line_calls()
         store = Store()
         transport = Transport()
@@ -205,23 +212,42 @@ class SingleHostUnchangedTests(HostCase):
         self.assertIs(script, remote_test._REMOTE_SCRIPT)
         self.assertEqual(timeout, SSH_TIMEOUT)
         self.assertEqual(result['result'], 'PASS')
-        self.assertEqual(set(result), PRE_3920_RECEIPT_KEYS)
+        self.assertEqual(result['host'], 'ec2-1')
+        self.assertEqual(set(result), PRE_3920_RECEIPT_KEYS | {'host'})
         self.assertEqual(result['command_digest'], remote_test._command_digest(PRE_3920_ARGV))
+        _validate_remote_test_receipts(store.task)
         # The #3657 line: its default directory, no line_dir passed.
         [kwargs] = calls
         self.assertNotIn('line_dir', kwargs)
 
-    def test_single_host_outcome_carries_no_host(self):
+    def test_single_host_outcome_names_ec2_1_and_the_reply_keys_are_unchanged(self):
         store = Store()
         result = self.run_task(store, Transport(error=OSError('offline')))
         self.assertEqual((result['result'], result['code']), ('UNAVAILABLE', 'SSH_UNAVAILABLE'))
-        self.assertNotIn('host', result)
-        self.assertEqual(set(result['outcome']), PRE_3920_OUTCOME_KEYS)
+        self.assertEqual(set(result), OUTCOME_REPLY_KEYS)
+        self.assertEqual(result['outcome']['host'], 'ec2-1')
+        self.assertEqual(set(result['outcome']), PRE_3920_OUTCOME_KEYS | {'host'})
+        _validate_remote_test_outcomes(store.task)
 
-    def test_single_host_config_names_no_host_to_request(self):
+    def test_stored_receipt_without_a_host_is_still_reused(self):
+        # A receipt stored before #3920 has the same command digest, so the
+        # cached PASS is reused as before and nothing is sent.
+        stored = json.loads(receipt_bytes())
+        stored.update(task_id='1' * 32, run_id='2' * 32, executor_task='d6-task',
+                      pm_session='pm-' + '3' * 32,
+                      command_digest=remote_test._command_digest(PRE_3920_ARGV))
+        stored['receipt_digest'] = hashlib.sha256(_json_bytes(stored)).hexdigest()
+        store = Store()
+        store.task['remote_test_receipts'].append(stored)
         transport = Transport()
-        result = self.run_task(Store(), transport, host='second')
+        self.assertEqual(self.run_task(store, transport), stored)
+        self.assertEqual(transport.sent, [])
+
+    def test_single_host_config_has_no_second_host_to_request(self):
+        transport = Transport()
+        result = self.run_task(Store(), transport, host='ec2-2')
         self.assertEqual((result['result'], result['code']), ('ADMISSION_DENIED', 'HOST_UNKNOWN'))
+        self.assertNotIn('host', result['outcome'])
         self.assertEqual(transport.sent, [])
 
     def test_single_host_may_set_its_own_ssh_values(self):
@@ -237,6 +263,11 @@ class MultiHostConfigTests(HostCase):
     def test_multi_host_config_is_accepted(self):
         self.write_config(MULTI)
         self.assertEqual(remote_test._config(self.config), MULTI)
+        third = dict(SECOND, name='ec2-3')
+        # A retired number stays unused: ec2-1 and ec2-3 without ec2-2 is valid.
+        self.write_config({'hosts': [FIRST, third], 'default': 'ec2-3'})
+        self.assertEqual(remote_test._select_host(remote_test._config(self.config)),
+                         ('ec2-3', third))
 
     def test_every_new_field_has_a_refused_value(self):
         def multi(**second):
@@ -246,7 +277,7 @@ class MultiHostConfigTests(HostCase):
                     entry.pop(key, None)
                 else:
                     entry[key] = value
-            return {'hosts': [FIRST, entry], 'default': 'first'}
+            return {'hosts': [FIRST, entry], 'default': 'ec2-1'}
         no_interval = multi(server_alive_interval=None)
         refused = [
             multi(connect_timeout=0), multi(connect_timeout=60),
@@ -257,20 +288,24 @@ class MultiHostConfigTests(HostCase):
             multi(server_alive_count_max=0), multi(server_alive_count_max=11),
             multi(server_alive_count_max=False),
             no_interval,  # a count without an interval
-            multi(name='Second'), multi(name='-second'), multi(name=''),
-            multi(name='s' * 33), multi(name='first'),  # duplicate name
+            multi(name='EC2-2'), multi(name='ec2-0'), multi(name='ec2-02'),
+            multi(name='ec2-'), multi(name=''), multi(name='second'),
+            multi(name='ec2-12345'), multi(name='-ec2-2'), multi(name=2),
+            multi(name='ec2-1'),  # duplicate name
             multi(host='second ec2'), multi(host='second;ec2'),
             multi(user='-runner'), multi(repo_path='/home/../etc'),
             multi(python='python3'), multi(port=22),
-            {'hosts': [FIRST, SECOND], 'default': 'third'},
-            {'hosts': [FIRST, SECOND], 'default': 'first', 'spread': 'random'},
-            {'hosts': [FIRST, SECOND], 'default': 'first', 'extra': 'x'},
+            {'hosts': [FIRST, SECOND], 'default': 'ec2-3'},
+            {'hosts': [FIRST, SECOND], 'default': 1},
+            {'hosts': [FIRST, SECOND], 'default': 'ec2-1', 'spread': 'by_place'},
+            {'hosts': [FIRST, SECOND], 'default': 'ec2-1', 'extra': 'x'},
             {'hosts': [FIRST, SECOND]},
-            {'hosts': [], 'default': 'first'},
-            {'hosts': FIRST, 'default': 'first'},
-            {'hosts': [dict(FIRST, name='h%d' % index) for index in range(9)],
-             'default': 'h0'},
-            {'hosts': [SINGLE], 'default': 'first'},  # an entry without a name
+            {'hosts': [], 'default': 'ec2-1'},
+            {'hosts': FIRST, 'default': 'ec2-1'},
+            {'hosts': [dict(FIRST, name='ec2-%d' % number) for number in range(1, 10)],
+             'default': 'ec2-1'},
+            {'hosts': [SINGLE], 'default': 'ec2-1'},  # an entry without a name
+            dict(SINGLE, name='ec2-1'),  # the single-host form names no host
             dict(SINGLE, connect_timeout=0),
             dict(SINGLE, server_alive_count_max=3),
         ]
@@ -283,6 +318,7 @@ class MultiHostConfigTests(HostCase):
                 result = self.run_task(Store(), transport)
                 self.assertEqual((result['result'], result['code']),
                                  ('ADMISSION_DENIED', 'CONFIG_INVALID'))
+                self.assertNotIn('host', result['outcome'])
                 self.assertEqual(transport.sent, [])
 
     def test_ssh_argv_rechecks_every_new_value(self):
@@ -326,24 +362,17 @@ class MultiHostConfigTests(HostCase):
     def test_host_choice_is_deterministic(self):
         self.write_config(MULTI)
         config = remote_test._config(self.config)
-        self.assertEqual(remote_test._select_host(config, '1' * 32), ('first', FIRST))
-        self.assertEqual(remote_test._select_host(config, '1' * 32, 'second'),
-                         ('second', SECOND))
-        for requested in ('third', 'First', 7):
+        for _ in range(2):
+            self.assertEqual(remote_test._select_host(config), ('ec2-1', FIRST))
+            self.assertEqual(remote_test._select_host(config, 'ec2-2'), ('ec2-2', SECOND))
+        self.assertEqual(remote_test._select_host(dict(MULTI, default='ec2-2')),
+                         ('ec2-2', SECOND))
+        # The PM's explicit choice wins over the config default.
+        self.assertEqual(remote_test._select_host(dict(MULTI, default='ec2-2'), 'ec2-1'),
+                         ('ec2-1', FIRST))
+        for requested in ('ec2-3', 'EC2-2', 'second-ec2', '', 7):
             with self.subTest(requested=requested), self.assertRaises(LLMToolError):
-                remote_test._select_host(config, '1' * 32, requested)
-        spread = dict(MULTI, spread='by_place')
-        hosts = (FIRST, SECOND)
-        for label in ('1' * 32, '4' * 32, '5' * 32, INCIDENT):
-            with self.subTest(label=label):
-                index = int.from_bytes(
-                    hashlib.sha256(label.encode()).digest()[:8], 'big') % 2
-                expected = (hosts[index]['name'], hosts[index])
-                self.assertEqual(remote_test._select_host(spread, label), expected)
-                self.assertEqual(remote_test._select_host(spread, label), expected)
-                # The PM's explicit choice still wins over the spread.
-                self.assertEqual(remote_test._select_host(spread, label, 'second'),
-                                 ('second', SECOND))
+                remote_test._select_host(config, requested)
 
 
 class MultiHostRunTests(HostCase):
@@ -354,29 +383,32 @@ class MultiHostRunTests(HostCase):
     def test_receipt_and_result_name_the_host(self):
         store = Store()
         transport = Transport()
-        result = self.run_task(store, transport, host='second')
+        result = self.run_task(store, transport, host='ec2-2')
         [(argv, script, timeout)] = transport.sent
         self.assertEqual(argv, SECOND_ARGV)
         self.assertIs(script, remote_test._REMOTE_SCRIPT)
         self.assertEqual(timeout, SSH_TIMEOUT)
         self.assertEqual(result['result'], 'PASS')
-        self.assertEqual(result['host'], 'second')
+        self.assertEqual(result['host'], 'ec2-2')
         self.assertEqual(set(result), PRE_3920_RECEIPT_KEYS | {'host'})
         self.assertEqual(store.task['remote_test_receipts'], [result])
         digest_input = dict(result)
         claimed = digest_input.pop('receipt_digest')
         self.assertEqual(claimed, hashlib.sha256(_json_bytes(digest_input)).hexdigest())
         _validate_remote_test_receipts(store.task)
+        # Names, not addresses, are recorded.
+        self.assertNotIn('second-ec2', json.dumps({k: v for k, v in result.items()
+                                                   if k != 'command_digest'}))
 
     def test_default_host_runs_when_none_is_requested(self):
         transport = Transport()
         result = self.run_task(Store(), transport)
         self.assertEqual(transport.sent[0][0], PRE_3920_ARGV)
-        self.assertEqual(result['host'], 'first')
+        self.assertEqual(result['host'], 'ec2-1')
 
     def test_unknown_requested_host_is_refused_before_ssh(self):
         transport = Transport()
-        result = self.run_task(Store(), transport, host='third')
+        result = self.run_task(Store(), transport, host='ec2-3')
         self.assertEqual((result['result'], result['code']), ('ADMISSION_DENIED', 'HOST_UNKNOWN'))
         self.assertEqual(transport.sent, [])
 
@@ -385,7 +417,7 @@ class MultiHostRunTests(HostCase):
                 patch.object(remote_test, '_run_local', side_effect=AssertionError('local')):
             for backend in ({'hosted': True}, {'local': True}):
                 with self.subTest(backend=backend):
-                    result = self.run_task(Store(), Transport(), host='second', **backend)
+                    result = self.run_task(Store(), Transport(), host='ec2-2', **backend)
                     self.assertEqual((result['result'], result['code']),
                                      ('ADMISSION_DENIED', 'ARGUMENT_INVALID'))
 
@@ -395,65 +427,73 @@ class MultiHostRunTests(HostCase):
             (Transport(error=subprocess.TimeoutExpired(['ssh'], SSH_TIMEOUT)),
              'TIMEOUT', 'SSH_TIMEOUT'),
             (Transport(stdout=b'', returncode=255), 'UNAVAILABLE', 'SSH_FAILED'),
+            (Transport(stdout=b'', returncode=75), 'UNAVAILABLE', 'REMOTE_BUSY'),
             (Transport(stdout=b'', returncode=76), 'UNAVAILABLE', 'REMOTE_LOCK_UNSAFE'),
             (Transport(stdout=b'not a receipt'), 'UNKNOWN', 'RECEIPT_INVALID'),
         )
         for transport, result_word, code in cases:
             with self.subTest(code=code):
                 store = Store()
-                result = self.run_task(store, transport, host='second')
+                # A busy host is retried on the same host only (the #3657 busy
+                # bound); end that wait at once so the outcome is recorded.
+                with patch.object(ec2_test_line, '_monotonic', side_effect=[0.0] + [1e9] * 8):
+                    result = self.run_task(store, transport, host='ec2-2')
                 self.assertEqual((result['result'], result['code']), (result_word, code))
-                self.assertEqual(result['host'], 'second')
-                self.assertEqual(result['outcome']['host'], 'second')
+                self.assertEqual(result['outcome']['host'], 'ec2-2')
                 self.assertEqual(set(result['outcome']), PRE_3920_OUTCOME_KEYS | {'host'})
-                # One send, to the chosen host only.
-                self.assertEqual([argv for argv, _, _ in transport.sent], [SECOND_ARGV])
+                # Every send went to the chosen host only.
+                self.assertTrue(transport.sent)
+                self.assertTrue(all(argv == SECOND_ARGV for argv, _, _ in transport.sent))
                 self.assertEqual(store.task['remote_test_receipts'], [])
                 _validate_remote_test_outcomes(store.task)
 
     def test_fail_receipt_with_host_is_found_by_high_debug(self):
-        store = Store()
-        result = self.run_task(store, Transport(stdout=receipt_bytes('FAIL')), host='second')
-        self.assertEqual((result['result'], result['host']), ('FAIL', 'second'))
-        self.assertTrue(high_debug._remote_test_fail_at_head(store.task, SHA, 'd6-task'))
-        self.assertFalse(high_debug._remote_test_fail_at_head(store.task, 'b' * 40, 'd6-task'))
+        for host in ('ec2-1', 'ec2-2'):
+            with self.subTest(host=host):
+                store = Store()
+                result = self.run_task(store, Transport(stdout=receipt_bytes('FAIL')),
+                                       host=host)
+                self.assertEqual((result['result'], result['host']), ('FAIL', host))
+                self.assertTrue(high_debug._remote_test_fail_at_head(store.task, SHA, 'd6-task'))
+                self.assertFalse(high_debug._remote_test_fail_at_head(
+                    store.task, 'b' * 40, 'd6-task'))
 
     def test_each_host_waits_in_its_own_line(self):
         calls = self.line_calls()
-        self.run_task(Store(), Transport(), host='first')
-        self.run_task(Store('4' * 32), Transport(), host='second')
+        self.run_task(Store(), Transport(), host='ec2-1')
+        self.run_task(Store('4' * 32), Transport(), host='ec2-2')
         default = ec2_test_line.default_line_dir()
+        # ec2-1 keeps the #3657 line; ec2-2 has its own.
         self.assertEqual([kwargs.get('line_dir') for kwargs in calls],
-                         [default + '-first', default + '-second'])
+                         [None, default + '-ec2-2'])
 
     def test_two_hosts_run_at_once_but_each_host_one_at_a_time(self):
-        first_line = ec2_test_line.default_line_dir() + '-first'
+        first_line = ec2_test_line.default_line_dir()
         holder = ec2_test_line._enter(first_line, 'holder', SHA)
         self.addCleanup(holder.leave)
-        # The second host goes ahead while a call holds the first host's line.
+        # ec2-2 goes ahead while a call holds ec2-1's line.
         second = Transport()
-        result = self.run_task(Store(), second, host='second')
-        self.assertEqual((result['result'], result['host']), ('PASS', 'second'))
+        result = self.run_task(Store(), second, host='ec2-2')
+        self.assertEqual((result['result'], result['host']), ('PASS', 'ec2-2'))
         self.assertEqual(len(second.sent), 1)
+        self.assertEqual(ec2_test_line.places(first_line + '-ec2-2'), [])
 
-        # A call for the first host waits behind the holder instead of sending.
+        # A call for ec2-1 waits behind the holder instead of sending.
         class Waited(Exception):
             pass
         first = Transport()
         with patch.object(ec2_test_line, '_wait', side_effect=Waited):
             with self.assertRaises(Waited):
-                self.run_task(Store('4' * 32), first, host='first')
+                self.run_task(Store('4' * 32), first, host='ec2-1')
         self.assertEqual(first.sent, [])
-        # The single-host #3657 line is not held by either host's line.
-        self.assertEqual(ec2_test_line.places(), [])
 
     def test_unresolvable_line_is_that_hosts_refusal(self):
         transport = Transport()
         with patch.object(ec2_test_line, 'default_line_dir',
                           side_effect=ec2_test_line.LineUnsafe):
-            result = self.run_task(Store(), transport, host='second')
-        self.assertEqual((result['result'], result['code'], result['host']),
-                         ('ADMISSION_DENIED', ec2_test_line.LINE_UNSAFE, 'second'))
+            result = self.run_task(Store(), transport, host='ec2-2')
+        self.assertEqual((result['result'], result['code'], result['outcome']['host']),
+                         ('ADMISSION_DENIED', ec2_test_line.LINE_UNSAFE, 'ec2-2'))
         self.assertEqual(transport.sent, [])
 
     def test_each_host_keeps_its_own_remote_run_lock_and_no_new_sudo(self):
@@ -488,14 +528,15 @@ class StoredHostFieldTests(unittest.TestCase):
         _validate_remote_test_receipts(self.record(receipt))
 
     def test_receipt_host_field_is_validated(self):
-        _validate_remote_test_receipts(self.record(self.stored(host='second')))
-        for bad in ('Second', '', 'second ec2', 's' * 33, 7, None):
+        _validate_remote_test_receipts(self.record(self.stored(host='ec2-1')))
+        _validate_remote_test_receipts(self.record(self.stored(host='ec2-2')))
+        for bad in ('EC2-2', '', 'ec2-0', 'ec2-02', 'second', 'ec2-2 ', 'ec2-12345', 7, None):
             with self.subTest(host=bad), self.assertRaises(LLMToolError) as caught:
                 _validate_remote_test_receipts(self.record(self.stored(host=bad)))
             self.assertEqual(caught.exception.task_store_error_code,
                              'REMOTE_TEST_RECEIPT_INVALID')
         hosted = dict(self.stored(), actions={})
-        hosted['host'] = 'second'
+        hosted['host'] = 'ec2-2'
         self.assertFalse(_remote_test_receipt_shape_ok(hosted))
 
     def test_outcome_host_field_is_optional_and_validated(self):
@@ -503,14 +544,23 @@ class StoredHostFieldTests(unittest.TestCase):
                    'executor_task': 'd6-task', 'sha': SHA, 'modules': ['test_remote_test'],
                    'at': '2026-12-09T00:00:00.000000Z'}
         self.assertTrue(_remote_test_outcome_shape_ok(outcome))
-        self.assertTrue(_remote_test_outcome_shape_ok(dict(outcome, host='second')))
-        _validate_remote_test_outcomes(self.record(outcomes=[outcome, dict(outcome, host='first')]))
-        for bad in ('Second', '', 7):
+        self.assertTrue(_remote_test_outcome_shape_ok(dict(outcome, host='ec2-2')))
+        _validate_remote_test_outcomes(self.record(outcomes=[outcome, dict(outcome, host='ec2-1')]))
+        for bad in ('EC2-2', '', 'second', 7):
             with self.subTest(host=bad):
                 self.assertFalse(_remote_test_outcome_shape_ok(dict(outcome, host=bad)))
                 with self.assertRaises(LLMToolError):
                     _validate_remote_test_outcomes(
                         self.record(outcomes=[dict(outcome, host=bad)]))
+
+    def test_store_and_config_accept_the_same_host_names(self):
+        for name in ('ec2-1', 'ec2-2', 'ec2-10', 'ec2-9999', 'ec2-0', 'ec2-01', 'second'):
+            with self.subTest(name=name):
+                self.assertEqual(remote_test._HOST_NAME.fullmatch(name) is not None,
+                                 _remote_test_outcome_shape_ok({
+                                     'result': 'UNAVAILABLE', 'code': 'SSH_UNAVAILABLE',
+                                     'executor_task': 'd6-task', 'sha': SHA,
+                                     'modules': [], 'at': 'x', 'host': name}))
 
 
 class IncidentHostTests(HostCase):
@@ -530,13 +580,13 @@ class IncidentHostTests(HostCase):
                 transport=transport, **kwargs)
         return result, appended
 
-    def test_single_host_incident_run_is_unchanged(self):
+    def test_single_host_incident_run_is_unchanged_and_names_ec2_1(self):
         self.write_config(SINGLE)
         calls = self.line_calls()
         transport = Transport(error=OSError('offline'))
         result, appended = self.run_incident(transport)
-        self.assertEqual((result['result'], result['code']), ('UNAVAILABLE', 'SSH_UNAVAILABLE'))
-        self.assertNotIn('host', result)
+        self.assertEqual((result['result'], result['code'], result['host']),
+                         ('UNAVAILABLE', 'SSH_UNAVAILABLE', 'ec2-1'))
         [(argv, _, _)] = transport.sent
         self.assertEqual(argv[:6], PRE_3920_ARGV[:6])
         self.assertEqual(set(appended[0]), incident_store.REMOTE_TEST_FIELDS)
@@ -546,8 +596,8 @@ class IncidentHostTests(HostCase):
         self.write_config(MULTI)
         calls = self.line_calls()
         transport = Transport(stdout=receipt_bytes(module='test_example'))
-        result, appended = self.run_incident(transport, host='second')
-        self.assertEqual((result['result'], result['host']), ('PASS', 'second'))
+        result, appended = self.run_incident(transport, host='ec2-2')
+        self.assertEqual((result['result'], result['host']), ('PASS', 'ec2-2'))
         [(argv, _, _)] = transport.sent
         self.assertEqual(argv[:10], SECOND_ARGV[:10])
         # The incident store keeps its fixed entry and receipt fields.
@@ -555,22 +605,23 @@ class IncidentHostTests(HostCase):
         self.assertEqual(set(entry), incident_store.REMOTE_TEST_FIELDS)
         self.assertTrue(incident_store.receipt_fields_allowed(entry['receipt']))
         self.assertEqual(entry['receipt']['command_digest'], remote_test._command_digest(argv))
-        self.assertEqual(calls[0]['line_dir'], ec2_test_line.default_line_dir() + '-second')
+        self.assertEqual(calls[0]['line_dir'], ec2_test_line.default_line_dir() + '-ec2-2')
 
     def test_multi_host_incident_failure_is_that_hosts_result(self):
         self.write_config(MULTI)
         transport = Transport(error=OSError('offline'))
         result, _ = self.run_incident(transport)
         self.assertEqual((result['result'], result['code'], result['host']),
-                         ('UNAVAILABLE', 'SSH_UNAVAILABLE', 'first'))
+                         ('UNAVAILABLE', 'SSH_UNAVAILABLE', 'ec2-1'))
         self.assertEqual(len(transport.sent), 1)
 
     def test_unknown_incident_host_is_refused_before_ssh(self):
         self.write_config(MULTI)
         transport = Transport()
-        result, appended = self.run_incident(transport, host='third')
+        result, appended = self.run_incident(transport, host='ec2-3')
         self.assertEqual((result['result'], result['code']),
                          ('ADMISSION_DENIED', remote_test.INCIDENT_HOST_UNKNOWN))
+        self.assertNotIn('host', result)
         self.assertEqual((transport.sent, appended), ([], []))
 
 
