@@ -237,8 +237,11 @@ def _project_register_step(request, home):
                                 if request.verify_legacy_repository is None
                                 else request.verify_legacy_repository)
     try:
+        # The home is passed as a string, exactly as ``project register``
+        # passes it: the trust checks accept only a normalized absolute
+        # ``str`` home and refuse anything else with TRUST_HOME_INVALID.
         plan = project_register_plan.build_register_plan(
-            request.key, request.config_path, home=Path(home),
+            request.key, request.config_path, home=os.fspath(home),
             readers=readers,
             load_legacy=request.load_legacy,
             verify_legacy_repository=verify_legacy_repository,

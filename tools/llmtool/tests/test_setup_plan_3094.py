@@ -125,7 +125,9 @@ class ShapeTests(SetupPlanTestBase):
                              readiness=True)
         self.assertTrue(plan.appliable)
         self.assertEqual(calls['user_config'], (b'input', self.env, str(self.home)))
-        self.assertEqual(calls['project_register'], ('alpha', '/c', self.home))
+        # Passed as a str, as the project register command passes it.
+        self.assertEqual(calls['project_register'], ('alpha', '/c', str(self.home)))
+        self.assertIs(type(calls['project_register'][2]), str)
         self.assertEqual(calls['readiness'], (self.home, self.env))
 
     def test_call_inputs_are_checked(self):
