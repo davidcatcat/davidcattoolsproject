@@ -1,0 +1,215 @@
+import contextlib
+import importlib.util
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "ec2_timeout_report.py"
+
+MISSING = object()
+
+
+def _load_report():
+    spec = importlib.util.spec_from_file_location("ec2_timeout_report", SCRIPT_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+report = _load_report()
+
+PASS_TASK = "1" * 32
+FAIL_TASK = "2" * 32
+TIMEOUT_TASK = "3" * 32
+
+
+def _module_result(module, final):
+    return {"module": module, "ran": 1, "skipped": 0, "final": final}
+
+
+def _receipt(*, result="TIMEOUT", modules=("test_alpha",), elapsed=10,
+             failures=(), module_results=MISSING, final=MISSING, **extra):
+    receipt = {
+        "result": result,
+        "modules": list(modules),
+        "started_at": "2026-01-02T03:04:05Z",
+        "ended_at": "2026-01-02T03:04:15Z",
+        "elapsed_s": elapsed,
+        "failures": list(failures),
+    }
+    if module_results is not MISSING:
+        receipt["module_results"] = module_results
+    if final is MISSING:
+        if type(module_results) is list:
+            receipt["final"] = [item["final"] for item in module_results]
+        else:
+            receipt["final"] = ["NO_FINAL"] * len(receipt["modules"])
+    else:
+        receipt["final"] = final
+    receipt.update(extra)
+    return receipt
+
+
+def _write_record(state_dir, task_id, receipts):
+    (Path(state_dir) / (task_id + ".json")).write_text(
+        json.dumps({"task_id": task_id, "remote_test_receipts": receipts}),
+        encoding="utf-8")
+
+
+def _run(state_dir):
+    stdout = io.StringIO()
+    with contextlib.redirect_stdout(stdout):
+        code = report.main(["--state-dir", str(state_dir)])
+    return code, stdout.getvalue()
+
+
+class TimeoutReportTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_only_timeout_receipts_are_reported(self):
+        _write_record(self.root, PASS_TASK, [_receipt(
+            result="PASS", modules=("test_pass",), final=["OK"],
+            module_results=[_module_result("test_pass", "OK")])])
+        _write_record(self.root, FAIL_TASK, [_receipt(
+            result="FAIL", modules=("test_fail",), failed=["test_fail"],
+            module_results=[_module_result("test_fail", "FAILED (failures=1)")])])
+        _write_record(self.root, TIMEOUT_TASK, [_receipt(
+            modules=("test_alpha", "test_beta"), failures=("test_beta",),
+            module_results=[_module_result("test_alpha", "OK"),
+                            _module_result("test_beta", "NO_FINAL")])])
+
+        code, output = _run(self.root)
+
+        self.assertEqual(code, 0)
+        self.assertIn("TIMEOUT RECEIPTS: 1", output)
+        self.assertIn("task=" + TIMEOUT_TASK, output)
+        self.assertNotIn(PASS_TASK, output)
+        self.assertNotIn(FAIL_TASK, output)
+
+    def test_each_timeout_shape_names_the_running_module_or_unknown(self):
+        with_final = "4" * 32
+        without_final = "5" * 32
+        outside = "6" * 32
+        _write_record(self.root, with_final, [_receipt(
+            modules=("test_first", "test_second"), failures=("test_second",),
+            module_results=[_module_result("test_first", "OK"),
+                            _module_result("test_second", "OK")])])
+        _write_record(self.root, without_final, [_receipt(
+            modules=("test_hang",), failures=("test_hang",),
+            module_results=[_module_result("test_hang", "NO_FINAL")])])
+        _write_record(self.root, outside, [_receipt(
+            modules=("test_alpha", "test_beta"), failures=(),
+            module_results=[])])
+
+        _, output = _run(self.root)
+
+        self.assertIn("task=" + with_final, output)
+        self.assertIn("  running: test_second", output)
+        self.assertIn("task=" + without_final, output)
+        self.assertIn("  running: test_hang", output)
+        self.assertIn("task=" + outside, output)
+        self.assertIn("  running: unknown", output)
+        # The interrupted module's final word never decides the running module.
+        self.assertNotIn("  running: test_first", output)
+
+    def test_totals_group_by_running_module_and_elapsed_band(self):
+        fixtures = (
+            ("7" * 32, "test_a", 10),
+            ("8" * 32, "test_a", 100),
+            ("9" * 32, "test_b", 200),
+            ("a" * 32, None, 600),
+        )
+        for task_id, running, elapsed in fixtures:
+            if running is None:
+                failures = ()
+                module_results = []
+            else:
+                failures = (running,)
+                module_results = [_module_result(running, "NO_FINAL")]
+            _write_record(self.root, task_id, [_receipt(
+                modules=tuple(m["module"] for m in module_results) or ("test_alpha",),
+                elapsed=elapsed, failures=failures,
+                module_results=module_results)])
+
+        _, output = _run(self.root)
+
+        self.assertIn(
+            "TOTALS BY RUNNING MODULE\ntest_a: 2\ntest_b: 1\nunknown: 1\n",
+            output)
+        self.assertIn(
+            "TOTALS BY ELAPSED BAND\n"
+            "<60s: 1\n60-179s: 1\n180-539s: 1\n>=540s: 1\n",
+            output)
+
+    def test_output_has_no_log_path_excerpt_or_other_receipt_free_text(self):
+        _write_record(self.root, TIMEOUT_TASK, [_receipt(
+            modules=("test_alpha",), failures=("test_alpha",),
+            module_results=[_module_result("test_alpha", "NO_FINAL")],
+            failure_excerpt="EXCERPT_MARKER_9f",
+            remote_log_path="/tmp/REMOTE_LOG_PATH_MARKER",
+            log_sha256="LOG_SHA_MARKER",
+            command_digest="COMMAND_DIGEST_MARKER",
+            tree="TREE_MARKER")])
+
+        _, output = _run(self.root)
+
+        for marker in ("EXCERPT_MARKER_9f", "REMOTE_LOG_PATH_MARKER",
+                       "LOG_SHA_MARKER", "COMMAND_DIGEST_MARKER", "TREE_MARKER"):
+            self.assertNotIn(marker, output)
+        self.assertIn("test_alpha=NO_FINAL", output)
+
+    def test_malformed_records_and_receipts_are_counted_and_skipped(self):
+        (self.root / "bad-record.json").write_text("{not json", encoding="utf-8")
+        _write_record(self.root, "b" * 32, "not-a-list")
+        _write_record(self.root, "c" * 32, [
+            None,
+            _receipt(elapsed=None),
+            _receipt(module_results=None),
+            _receipt(failures=None),
+            _receipt(modules=("test_alpha",), failures=("test_alpha",),
+                     module_results=[_module_result("test_alpha", "NO_FINAL")]),
+        ])
+
+        code, output = _run(self.root)
+
+        self.assertEqual(code, 0)
+        self.assertIn("TIMEOUT RECEIPTS: 1", output)
+        self.assertIn("MALFORMED RECORDS: 2", output)
+        self.assertIn("MALFORMED RECEIPTS: 4", output)
+
+    def test_script_writes_nothing_into_the_state_directory(self):
+        _write_record(self.root, TIMEOUT_TASK, [_receipt(
+            modules=("test_alpha",), failures=("test_alpha",),
+            module_results=[_module_result("test_alpha", "NO_FINAL")])])
+        before = self._snapshot()
+        _run(self.root)
+        after = self._snapshot()
+        self.assertEqual(before, after)
+
+    def _snapshot(self):
+        snapshot = {}
+        for path in sorted(self.root.rglob("*")):
+            relative = path.relative_to(self.root).as_posix()
+            if path.is_dir():
+                snapshot[relative] = ("dir",)
+            else:
+                snapshot[relative] = (
+                    "file", path.stat().st_size, path.stat().st_mtime_ns,
+                    path.read_bytes())
+        return snapshot
+
+    def test_elapsed_band_boundaries(self):
+        self.assertEqual(report.elapsed_band(0), "<60s")
+        self.assertEqual(report.elapsed_band(59.9), "<60s")
+        self.assertEqual(report.elapsed_band(60), "60-179s")
+        self.assertEqual(report.elapsed_band(180), "180-539s")
+        self.assertEqual(report.elapsed_band(540), ">=540s")
+
+
+if __name__ == "__main__":
+    unittest.main()
