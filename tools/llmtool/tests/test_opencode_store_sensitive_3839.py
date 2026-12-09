@@ -155,7 +155,8 @@ def _initial_task():
 
 
 class OpenCodeStoreSensitiveTests(unittest.TestCase):
-    def _run(self, *, diff=_DIFF, extra_patches=(), expect_error=None):
+    def _run(self, *, diff=_DIFF, extra_patches=(), expect_error=None,
+             result_text='', result_stderr=None):
         temp = tempfile.TemporaryDirectory(prefix='llmtool-opencode-3839-')
         self.addCleanup(temp.cleanup)
         base = Path(temp.name).resolve()
@@ -195,8 +196,9 @@ class OpenCodeStoreSensitiveTests(unittest.TestCase):
             repair_packet=None,
         )
         result = DirectResult(
-            0, _SESSION, '', None, 'UNKNOWN', 'a' * 64, 32,
+            0, _SESSION, result_text, None, 'UNKNOWN', 'a' * 64, 32,
             'CONFIRMED', 'opencode v2.0.32', 10, 1, 'b' * 64,
+            stderr_excerpt=result_stderr,
         )
 
         def provider_run(**kwargs):
@@ -269,6 +271,8 @@ class OpenCodeStoreSensitiveTests(unittest.TestCase):
                 *extra_patches,
             ),
             expect_error=expect_error,
+            result_text='Provider reply with ' + _MARK,
+            result_stderr='Provider stderr with ' + _MARK,
         )
 
     def _record(self, store):
@@ -351,6 +355,7 @@ class OpenCodeStoreSensitiveTests(unittest.TestCase):
         self.assertIsNone(developer['error_code'])
         self.assertEqual(developer['execution']['status'], 'RUNNING')
         self.assertIsNone(developer['artifact'])
+        self.assertNotIn(_MARK, json.dumps(store.get(_TASK_ID)))
 
     def test_store_refusal_for_another_reason_is_unchanged(self):
         for code in ('TASK_STORE_INVALID', None):

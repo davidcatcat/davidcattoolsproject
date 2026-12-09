@@ -5466,6 +5466,24 @@ def _mapping_sources(source_files):
     return lambda path: source_files[path]
 
 
+def _artifact_persistence(value, context):
+    """The pending store write record for the exact artifact ``value``.
+
+    ``context`` names the dispatched source revision and executor identity (and
+    may carry any other Developer fields). The artifact and its digest are
+    replaced from ``value``, so the final pre-write screen always consults the
+    store about exactly what it is about to write. A value that is not text has
+    no store context.
+    """
+    if type(value) is not str or type(context) is not dict:
+        return None
+    try:
+        digest = hashlib.sha256(value.encode('utf-8')).hexdigest()
+    except UnicodeError:
+        return None
+    return {**context, 'artifact': value, 'artifact_sha256': digest}
+
+
 def _revision_sources(root, source_sha):
     """Pre-image reader for one revision; reads a blob only when asked."""
     def read(path):
@@ -5615,11 +5633,14 @@ def _invalid_developer_text(value):
 
 
 def _strict_developer_output_rejection(value, write_paths, *, allow_new_files=True,
-                                       sources=None):
+                                       sources=None, persistence=None):
     """Apply the unchanged envelope, strict diff, and write-scope checks.
 
     ``sources`` optionally reads a path's pre-image text so the diff screen
     can prove a Python release against the file's unchanged lines.
+    ``persistence`` optionally names the pending store write (source revision
+    and executor identity); the screen then also consults the task store's own
+    decision for this exact artifact before the write.
     """
     if type(value) is not str or not value.strip():
         return 'DEVELOPER_OUTPUT_INVALID_ENVELOPE'
@@ -5631,7 +5652,9 @@ def _strict_developer_output_rejection(value, write_paths, *, allow_new_files=Tr
         return 'DEVELOPER_OUTPUT_TOO_LARGE'
     if _invalid_developer_text(value):
         return 'DEVELOPER_OUTPUT_INVALID_TEXT'
-    if developer_diff_sensitive(value, _added_diff_content(value), _patch_paths, sources):
+    if developer_diff_sensitive(
+            value, _added_diff_content(value), _patch_paths, sources,
+            _artifact_persistence(value, persistence)):
         return 'DEVELOPER_OUTPUT_SENSITIVE'
     if not value.startswith('diff --git '):
         return 'DEVELOPER_OUTPUT_INVALID_ENVELOPE'
@@ -5649,14 +5672,15 @@ def _strict_developer_output_rejection(value, write_paths, *, allow_new_files=Tr
     return None
 
 
-def _developer_normalized_output(value, write_paths, *, source_files=None):
+def _developer_normalized_output(value, write_paths, *, source_files=None, persistence=None):
     """Normalize salvageable text, then preserve strict rejection categories."""
     original_value = value
     value = _recount_developer_hunks(value) if type(value) is str else value
     recount_tokens = (('HUNK_COUNTS_RECOUNTED',)
                       if value != original_value else ())
     sources = _mapping_sources(source_files)
-    original_rejection = _strict_developer_output_rejection(value, write_paths, sources=sources)
+    original_rejection = _strict_developer_output_rejection(
+        value, write_paths, sources=sources, persistence=persistence)
     if (original_rejection is not None and original_rejection not in
             ('DEVELOPER_OUTPUT_INVALID_ENVELOPE', 'DEVELOPER_OUTPUT_INVALID_DIFF')):
         return None, (), original_rejection
@@ -5667,7 +5691,7 @@ def _developer_normalized_output(value, write_paths, *, source_files=None):
         if normalized == value or not tokens:
             return None, (), original_rejection
     normalized_rejection = _strict_developer_output_rejection(
-        normalized, write_paths, sources=sources)
+        normalized, write_paths, sources=sources, persistence=persistence)
     if source_files is None and normalized_rejection is not None:
         return None, (), normalized_rejection
     if source_files is not None:
@@ -5704,7 +5728,7 @@ def _developer_normalized_output(value, write_paths, *, source_files=None):
         if not valid_anchor:
             return None, (), 'DEVELOPER_OUTPUT_INVALID_DIFF'
         anchored_rejection = _strict_developer_output_rejection(
-            anchored, write_paths, sources=sources)
+            anchored, write_paths, sources=sources, persistence=persistence)
         if anchored_rejection is not None:
             return None, (), anchored_rejection
         normalized = anchored
@@ -5715,13 +5739,15 @@ def _developer_normalized_output(value, write_paths, *, source_files=None):
 
 
 def _developer_output_rejection(value, write_paths, *, normalize=False,
-                                allow_new_files=True, sources=None):
+                                allow_new_files=True, sources=None, persistence=None):
     """Classify output strictly unless a text-proposal route opts into salvage."""
     if not normalize:
         return _strict_developer_output_rejection(value, write_paths,
                                                   allow_new_files=allow_new_files,
-                                                  sources=sources)
-    return _developer_normalized_output(value, write_paths)[2]
+                                                  sources=sources,
+                                                  persistence=persistence)
+    return _developer_normalized_output(value, write_paths,
+                                       persistence=persistence)[2]
 
 
 def _codex_timeout_diff(root, source_sha):
@@ -5961,6 +5987,26 @@ def _check_developer_screen_disposition(store, task_id, developer):
             omitted=record['omitted']), 'DELEGATE_SCREEN_DISPOSITION_REQUIRED')
 
 
+_SENSITIVE_DEVELOPER_TEXT_FIELDS = (
+    'reported', 'stderr_excerpt', 'blocked_reason', 'progress',
+    'no_changes_diagnosis', 'rejected_output_capture')
+
+
+def _strip_sensitive_provider_text(developer):
+    """Drop provider-derived text from a Developer record on a sensitive refusal.
+
+    Only structural refusal facts remain: no reply/summary, notes, stderr,
+    diagnosis text or diagnostic capture. The artifact itself is cleared too,
+    so the refused diff is never persisted.
+    """
+    if type(developer) is not dict:
+        return
+    for field in _SENSITIVE_DEVELOPER_TEXT_FIELDS:
+        developer.pop(field, None)
+    developer['artifact'] = None
+    developer['artifact_sha256'] = None
+
+
 def _persist_developer_output_rejection(store, task_id, developer, error_code,
                                         usage, value, *, expected_developer=None,
                                         screened=None, capture_output=True, **fields):
@@ -5969,14 +6015,18 @@ def _persist_developer_output_rejection(store, task_id, developer, error_code,
     ``screened`` is the output the screen refused when ``value`` (the text
     captured for diagnosis) is a different text. ``capture_output=False``
     makes no diagnostic capture at all, so the refused text is stored nowhere.
+    A sensitive refusal never keeps provider text or a diagnostic capture,
+    whatever the caller asks for.
     """
     if error_code == 'DEVELOPER_OUTPUT_SENSITIVE':
+        _strip_sensitive_provider_text(developer)
         # Written before the Task record so a failed Task update keeps it.
         _record_developer_screen_refusal(
             store, task_id, value if screened is None else screened)
     try:
         capture = (_capture_rejected_output(store, task_id, value)
-                   if capture_output else None)
+                   if (capture_output and
+                       error_code != 'DEVELOPER_OUTPUT_SENSITIVE') else None)
     except Exception:
         capture = None
     developer.pop('rejected_output_capture', None)
@@ -5984,6 +6034,8 @@ def _persist_developer_output_rejection(store, task_id, developer, error_code,
     developer.pop('progress', None)
     developer.update(state='DEVELOPER_OUTPUT_REJECTED', error_code=error_code,
                      usage=None if usage is None else dict(usage), **fields)
+    if error_code == 'DEVELOPER_OUTPUT_SENSITIVE':
+        _strip_sensitive_provider_text(developer)
     if capture is not None:
         developer['rejected_output_capture'] = capture
     try:
@@ -8218,7 +8270,9 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         else:
             rejection = _developer_output_rejection(
                 artifact, write_paths, normalize=False, allow_new_files=True,
-                sources=_revision_sources(registration.root, snapshot.head))
+                sources=_revision_sources(registration.root, snapshot.head),
+                persistence={'source_sha': snapshot.head,
+                             'executor_task_id': registration.task_id})
         if rejection is not None:
             saved = _persist_developer_output_rejection(
                 store, task['task_id'], developer, rejection, result.usage, artifact,
@@ -8758,6 +8812,7 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         raise _prelaunch_error('developer assignment already exists; duplicate dispatch refused',
                                'DEVELOPER_ALREADY_ASSIGNED') from None
     owner_gate_denied = False
+    sensitive_refused = False
     result = None
     expected_developer = copy.deepcopy(store.get(task['task_id'])['developer'])
     try:
@@ -8847,11 +8902,16 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
             raise RouteError('AGY_WRITE_SCOPE_VIOLATION')
         artifact = raw.decode('utf-8', 'strict')
         usage = _normalize_agy_usage(result.usage)
-        if developer_diff_sensitive(artifact, _added_diff_content(artifact), _patch_paths):
+        if developer_diff_sensitive(
+                artifact, _added_diff_content(artifact), _patch_paths,
+                persistence=_artifact_persistence(
+                    artifact, {'source_sha': snapshot.head,
+                               'executor_task_id': registration.task_id})):
+            sensitive_refused = True
             saved = _persist_developer_output_rejection(
                 store, task['task_id'], developer, 'DEVELOPER_OUTPUT_SENSITIVE', usage,
                 artifact, provider_type='agy-cli', model=model,
-                expected_developer=expected_developer)
+                expected_developer=expected_developer, capture_output=False)
             _print(_task_view(saved))
             return 1
         summary = getattr(result, 'summary', None)
@@ -8896,10 +8956,15 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         _print(_task_view(store.get(task['task_id'])))
         return 1
     except Exception:
+        if sensitive_refused:
+            # The sensitive refusal itself could not be saved: keep the
+            # outcome-unknown record but never its provider-derived text.
+            _strip_sensitive_provider_text(developer)
         developer.update(state='BLOCKED', provider_type='agy-cli', model=model,
                          error_code='AGY_RESULT_UNKNOWN', artifact=None,
                          artifact_sha256=None)
-        _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
+        if not sensitive_refused:
+            _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
         store.compare_and_update(task['task_id'], expected={'developer': expected_developer},
                                  developer=developer)
         _print(_task_view(store.get(task['task_id'])))
@@ -8908,6 +8973,22 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         saved = store.compare_and_update(task['task_id'], expected={'developer': expected_developer},
                                  developer=developer, completion=completion)
     except Exception as exc:
+        if (getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE' and
+                type(developer.get('artifact')) is str):
+            # #3839: the final pre-write screen should already have refused this
+            # exact artifact; this keeps the same text-free record if the store
+            # refuses it first, and strips every provider-derived text field.
+            refused = developer['artifact']
+            try:
+                developer.update(artifact=None, artifact_sha256=None)
+                saved = _persist_developer_output_rejection(
+                    store, task['task_id'], developer, 'DEVELOPER_OUTPUT_SENSITIVE',
+                    developer.get('usage'), refused, provider_type='agy-cli', model=model,
+                    expected_developer=expected_developer, capture_output=False)
+                _print(_task_view(saved))
+                return 1
+            except Exception:
+                _strip_sensitive_provider_text(developer)
         print(f'AGY_RESULT_PERSISTENCE_REJECTED reason={getattr(exc, "task_store_error_code", None) or type(exc).__name__}', file=sys.stderr)
         developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
             artifact_sha256=None, error_code='AGY_RESULT_PERSISTENCE_REJECTED',
@@ -9942,6 +10023,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         saved = store.update(task['task_id'], developer=developer, completion=completion)
     except Exception as exc:
         saved = None
+        sensitive_refused = False
         if (getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE' and
                 type(developer.get('artifact')) is str):
             # #3450: the store refused the diff's added lines as sensitive. Record
@@ -9949,6 +10031,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             # text-free screen record (rule, line, digest, D6), so the #981
             # disposition applies. The refused text is kept nowhere: the record
             # is written from it in memory, and no diagnostic capture is made.
+            sensitive_refused = True
             refused = developer['artifact']
             observed = copy.deepcopy(developer)
             try:
@@ -9958,12 +10041,16 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     developer.get('usage'), refused, provider_type='claude-cli',
                     model=model, capture_output=False)
             except Exception:
-                # The refusal could not be saved; keep the outcome-unknown record.
+                # The refusal could not be saved; keep the outcome-unknown
+                # record, but never the provider-derived text it carried.
                 saved = None
                 developer.clear()
                 developer.update(observed)
+                _strip_sensitive_provider_text(developer)
             refused = observed = None
         if saved is None:
+            if sensitive_refused:
+                _strip_sensitive_provider_text(developer)
             developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
                 artifact_sha256=None, error_code='CLAUDE_RESULT_PERSISTENCE_REJECTED',
                 execution={**developer['execution'], 'status': 'UNKNOWN',
@@ -11429,9 +11516,11 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
         if not rejection_persisted:
             saved = store.update(task['task_id'], developer=developer,
                                  completion=completion)
-    except Exception:
+    except Exception as exc:
         developer.pop('blocked_reason', None)
         developer.pop('progress', None)
+        if getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE':
+            _strip_sensitive_provider_text(developer)
         developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
             artifact_sha256=None, error_code='CODEX_RESULT_PERSISTENCE_REJECTED',
             execution={**execution, 'status': 'UNKNOWN', 'usage_source': 'UNKNOWN'},
