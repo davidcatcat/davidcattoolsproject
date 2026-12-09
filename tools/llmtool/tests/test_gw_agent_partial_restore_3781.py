@@ -62,15 +62,31 @@ def _make_d6(base):
     return str(root), _git(root, 'rev-parse', 'HEAD').strip()
 
 
-def _injected_run(root):
-    """The stand-in gateway: one write path changed, one created, then budget-exceeded."""
+def _execution_facts(cleanup):
+    """The facts run_route attaches to a refusal raised after the runner returned."""
+    return {'process_exit_code': 0, 'stdout_sha256': None, 'elapsed_ms': 1,
+            'cleanup_status': cleanup}
+
+
+def _write_partial(root):
     lines = ORIGINAL.splitlines(keepends=True)
     lines[2:4] = []                                   # 2 removed lines
     lines[4:4] = [f'{ADDED_LINE} {index}\n' for index in range(5)]   # 5 added lines
     Path(root, CHANGED).write_text(''.join(lines))
     Path(root, CREATED).write_text('new module body\n')
-    return RouteError('GW_AGENT_BUDGET_EXCEEDED',
-                      facts={'gateway_code': 'OUTPUT_TRUNCATED'})
+
+
+def _injected_run(root, cleanup='CONFIRMED'):
+    """The stand-in gateway: one write path changed, one created, then budget-exceeded.
+
+    ``cleanup`` is the runner's process cleanup proof run_route attaches;
+    None gives a refusal with no execution facts at all.
+    """
+    _write_partial(root)
+    exc = RouteError('GW_AGENT_BUDGET_EXCEEDED', facts={'gateway_code': 'OUTPUT_TRUNCATED'})
+    if cleanup is not None:
+        exc.execution_facts = _execution_facts(cleanup)
+    return exc
 
 
 class _Store:
@@ -136,24 +152,24 @@ class PartialRestoreTests(unittest.TestCase):
             self.store, self.store.get(TASK_ID), self.developer, self.root, self.head,
             WRITE_PATHS)
 
-    def refuse(self, exc):
+    def refuse(self, exc, cleanup_status=None):
         out = io.StringIO()
         with redirect_stdout(out):
             code = submission_cli._persist_gw_agent_route_refusal(
                 self.store, self.store.get(TASK_ID), copy.deepcopy(self.developer),
                 copy.deepcopy(self.developer), exc, owner_gate_denied=False, route=None,
-                partial_restore=self.hook())
+                partial_restore=self.hook(), cleanup_status=cleanup_status)
         self.assertEqual(code, 1)
         self.assertEqual(len(self.store.writes), 1)
         return self.store.record['developer'], out.getvalue()
 
-    def persist(self, error_code, state):
+    def persist(self, error_code, state, cleanup_status='CONFIRMED'):
         out = io.StringIO()
         with redirect_stdout(out):
             code = submission_cli._persist_gw_agent_failure(
                 self.store, self.store.get(TASK_ID), copy.deepcopy(self.developer),
                 copy.deepcopy(self.developer), error_code, state=state,
-                partial_restore=self.hook())
+                partial_restore=self.hook(), cleanup_status=cleanup_status)
         self.assertEqual(code, 1)
         return self.store.record['developer'], out.getvalue()
 
@@ -285,7 +301,78 @@ class PartialRestoreTests(unittest.TestCase):
                 ('DEVELOPER_OUTCOME_UNKNOWN', 'DEVELOPER_RESULT_UNKNOWN', False),
                 ('DEVELOPER_OUTCOME_UNKNOWN', 'DEVELOPER_INTERRUPTED', False)):
             with self.subTest(state=state, code=code):
-                self.assertIs(submission_cli._gw_agent_run_ended(state, code), ended)
+                self.assertIs(
+                    submission_cli._gw_agent_run_ended(state, code, 'CONFIRMED'), ended)
+                # Security review v91 F1: without confirmed cleanup, no code
+                # is proof that the run ended.
+                for cleanup in (None, 'UNKNOWN', 'confirmed', True):
+                    self.assertIs(
+                        submission_cli._gw_agent_run_ended(state, code, cleanup), False)
+                self.assertIs(submission_cli._gw_agent_run_ended(state, code), False)
+
+    def test_cleanup_status_is_read_only_from_confirmed_execution_facts(self):
+        read = submission_cli._gw_agent_cleanup_status
+        self.assertEqual(read(_injected_run(self.root)), 'CONFIRMED')
+        self.assertEqual(read(_injected_run(self.root, 'UNKNOWN')), 'UNKNOWN')
+        self.assertEqual(read(_injected_run(self.root, None)), 'UNKNOWN')
+        self.assertEqual(read(object()), 'UNKNOWN')
+
+    # Security review v91 F1: a refusal without confirmed process cleanup
+    # (the child may still be writing) keeps every write and names the cause.
+    def test_a_refusal_without_confirmed_cleanup_keeps_every_write(self):
+        for cleanup in ('UNKNOWN', None):
+            with self.subTest(cleanup=cleanup):
+                self.store.record['developer'] = copy.deepcopy(self.developer)
+                self.store.writes.clear()
+                written, output = self.refuse(_injected_run(self.root, cleanup))
+                self.assert_writes_kept()
+                self.assertEqual(written['state'], 'DEVELOPER_UNAVAILABLE')
+                self.assertEqual(written['error_code'],
+                                 'DEVELOPER_GW_AGENT_BUDGET_EXCEEDED_OUTPUT_TRUNCATED')
+                self.assertEqual(written['error_cause'], DIRTY)
+                self.assertNotIn(ADDED_LINE, output)
+
+    def test_output_too_large_while_the_child_runs_is_never_restored(self):
+        # base._default_runner raises this while reading a still-running
+        # child; its lifecycle cleanup can then be UNKNOWN.
+        _write_partial(self.root)
+        exc = RouteError('ROUTE_OUTPUT_TOO_LARGE')
+        exc.execution_facts = _execution_facts('UNKNOWN')
+        written, _output = self.refuse(exc)
+        self.assert_writes_kept()
+        self.assertEqual(written['state'], 'DEVELOPER_UNAVAILABLE')
+        self.assertEqual(written['error_cause'], DIRTY)
+
+    def test_a_runner_failure_without_facts_is_never_restored(self):
+        _write_partial(self.root)
+        written, _output = self.refuse(RouteError(
+            'GW_AGENT_RUNNER_FAILED', facts={'exception_type': 'OSError'}))
+        self.assert_writes_kept()
+        self.assertEqual(written['error_cause'], DIRTY)
+
+    def test_a_returned_result_with_confirmed_cleanup_restores_a_later_refusal(self):
+        # A refusal the delegate raises after the route returned carries no
+        # execution facts; the returned result's confirmed cleanup is the proof.
+        _write_partial(self.root)
+        written, _output = self.refuse(RouteError('GW_AGENT_AUDIT_INVALID'),
+                                       cleanup_status='CONFIRMED')
+        self.assertEqual(self.status(), '')
+        self.assertTrue(self.saved.exists())
+        self.assertNotIn('error_cause', written)
+
+    def test_a_returned_result_without_confirmed_cleanup_keeps_every_write(self):
+        _write_partial(self.root)
+        written, _output = self.refuse(RouteError('GW_AGENT_AUDIT_INVALID'),
+                                       cleanup_status='UNKNOWN')
+        self.assert_writes_kept()
+        self.assertEqual(written['error_cause'], DIRTY)
+
+    def test_a_failure_write_without_cleanup_proof_keeps_every_write(self):
+        _injected_run(self.root)
+        written, _output = self.persist('DEVELOPER_GW_AGENT_BUDGET_EXCEEDED',
+                                        'DEVELOPER_UNAVAILABLE', cleanup_status=None)
+        self.assert_writes_kept()
+        self.assertEqual(written['error_cause'], DIRTY)
 
     # Acceptance 4: a failed restore deletes nothing more and names the cause.
     def test_a_failed_restore_deletes_nothing_more(self):
@@ -408,6 +495,17 @@ class DelegateWiringTests(unittest.TestCase):
         self.assertLess(source.rindex('partial_hook = None'),
                         source.index("'DEVELOPER_RESULT_PERSISTENCE_REJECTED'"))
         self.assertIn("kwargs.setdefault('partial_restore', partial_hook)", source)
+
+    def test_delegate_passes_the_returned_cleanup_proof_only_after_the_run(self):
+        # Security review v91 F1: the returned result's cleanup proof is read
+        # only after the route returned, and reaches the route refusal writer.
+        source = inspect.getsource(submission_cli.run_task_gw_agent_delegate)
+        self.assertLess(source.index('run_cleanup = None'), source.index('result = execute('))
+        assigned = source.index("run_cleanup = getattr(result, 'cleanup_status', None)")
+        self.assertLess(source.index('result = execute('), assigned)
+        self.assertLess(assigned, source.index('cleanup_status=run_cleanup,'))
+        self.assertLess(source.index('cleanup_status=run_cleanup,'),
+                        source.index('partial_restore=partial_hook)'))
 
     def test_hook_is_armed_only_at_the_launch_boundary(self):
         # A refusal before run_route's launch boundary never calls on_launch,

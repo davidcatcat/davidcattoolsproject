@@ -166,7 +166,8 @@ class GwAgentUsage2812Tests(unittest.TestCase):
             selection_source='PM', executor_task='executor-d6',
             read_path=['src.py'], write_path=['src.py'], timeout=None)
 
-    def _run(self, result, *, requested_model='qwen-authorized', store_wrapper=None):
+    def _run(self, result, *, requested_model='qwen-authorized', store_wrapper=None,
+             cleanup='CONFIRMED'):
         temp = tempfile.TemporaryDirectory(prefix='gw-agent-usage-2812-')
         self.addCleanup(temp.cleanup)
         # Resolve the temp path: TaskStore walks each component with O_NOFOLLOW,
@@ -184,7 +185,17 @@ class GwAgentUsage2812Tests(unittest.TestCase):
             # The run crosses the launch boundary, as run_route does before
             # the process starts (#3781 arms the restore step there).
             on_launch()
-            route_arg.validate_status({})
+            try:
+                route_arg.validate_status({})
+            except RouteError as exc:
+                # run_route attaches the runner's facts to a refusal raised
+                # after the process returned; #3781 (security review v91 F1)
+                # restores only with the confirmed process cleanup in them.
+                if cleanup is not None:
+                    exc.execution_facts = {
+                        'process_exit_code': 0, 'stdout_sha256': None,
+                        'elapsed_ms': 1, 'cleanup_status': cleanup}
+                raise
             raise AssertionError('a budget-exceeded result must be refused')
 
         patches = (
@@ -242,9 +253,20 @@ class GwAgentUsage2812Tests(unittest.TestCase):
         self.assertEqual(kwargs['root'], self.registration.root)
         self.assertEqual(kwargs['start_head'], SOURCE_SHA)
         self.assertEqual(kwargs['write_paths'], ['src.py'])
-        # Every gateway result here is a definite end of the run.
-        self.assertIs(kwargs['restore'], True)
+        # A gateway result restores only with the run's confirmed cleanup.
+        self.assertIs(kwargs['restore'], cleanup == 'CONFIRMED')
         return status, store.get(TASK_ID)['developer'], store
+
+    def test_budget_result_without_confirmed_cleanup_is_never_restored(self):
+        # #3781 security review v91 F1: no cleanup proof, no restore.
+        for cleanup in ('UNKNOWN', None):
+            with self.subTest(cleanup=cleanup):
+                status, developer, _store = self._run(_result(
+                    'BUDGET_EXCEEDED', 'TURN_BUDGET_EXCEEDED',
+                    {'status': 'REPORTED', 'input_tokens': 1200, 'output_tokens': 340}),
+                    cleanup=cleanup)
+                self.assertEqual(status, 1)
+                self.assertEqual(developer['state'], 'DEVELOPER_UNAVAILABLE')
 
     def _assert_refused(self, store, developer):
         record = store.get(TASK_ID)

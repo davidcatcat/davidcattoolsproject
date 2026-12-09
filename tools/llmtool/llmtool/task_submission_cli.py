@@ -10147,34 +10147,50 @@ def _gw_agent_write_landed(store, task, record):
         return False
 
 
-def _gw_agent_run_ended(state, error_code):
+def _gw_agent_run_ended(state, error_code, cleanup_status=None):
     """#3781: True only when a failed gw-agent run is known to have ended.
 
     An UNKNOWN outcome (a lost connection, an interruption, a result write in
-    doubt) or a timeout may leave the run still writing. A budget-exceeded
-    result is the gateway's own definite end of the run.
+    doubt) or a timeout may leave the run still writing. Security review v91
+    F1: a failure code alone is no proof that the run ended (run_route raises
+    ROUTE_OUTPUT_TOO_LARGE while the child is still running, and a runner
+    failure carries no cleanup proof). Only the runner's confirmed process
+    cleanup (``cleanup_status`` exactly 'CONFIRMED') proves no child can still
+    write; without it nothing is restored.
     """
+    if cleanup_status != 'CONFIRMED':
+        return False
     if state != 'DEVELOPER_UNAVAILABLE' or type(error_code) is not str:
         return False
     return 'BUDGET_EXCEEDED' in error_code or 'TIMEOUT' not in error_code
 
 
+def _gw_agent_cleanup_status(exc):
+    """#3781 v91 F1: 'CONFIRMED' only when the refusal carries run_route's
+    confirmed process cleanup; 'UNKNOWN' otherwise."""
+    facts = getattr(exc, 'execution_facts', None)
+    if type(facts) is dict and facts.get('cleanup_status') == 'CONFIRMED':
+        return 'CONFIRMED'
+    return 'UNKNOWN'
+
+
 def _gw_agent_partial_hook(store, task, developer, root, start_head, write_paths):
     """#3781: the failure writer's save-and-restore step for one launched run.
 
-    Returns a callable ``(state, error_code)`` giving None or the fixed
-    dirty-after-failure cause code. It restores only when the run is known to
-    have ended; otherwise it only reads the write paths.
+    Returns a callable ``(state, error_code, cleanup_status=None)`` giving
+    None or the fixed dirty-after-failure cause code. It restores only when
+    the run is known to have ended (confirmed cleanup); otherwise it only
+    reads the write paths.
     """
     task_id = task.get('task_id') if type(task) is dict else None
     assignment_id = developer.get('assignment_id') if type(developer) is dict else None
     paths = list(write_paths)
 
-    def settle(state, error_code):
+    def settle(state, error_code, cleanup_status=None):
         return gw_agent_partial_restore.settle(
             store, task_id=task_id, assignment_id=assignment_id, root=root,
             start_head=start_head, write_paths=paths,
-            restore=_gw_agent_run_ended(state, error_code))
+            restore=_gw_agent_run_ended(state, error_code, cleanup_status))
     return settle
 
 
@@ -10182,7 +10198,7 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
                               state='DEVELOPER_UNAVAILABLE', provider_evidence=None,
                               interrupted=False, stderr=None, error_cause=None,
                               retry_after=None, usage=None, budget=False,
-                              partial_restore=None):
+                              partial_restore=None, cleanup_status=None):
     """The gw-agent delegate's failure writer (its ``persist_failure``).
 
     #3347: moved unchanged out of run_task_gw_agent_delegate, whose local
@@ -10197,6 +10213,8 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
     is deleted and the record carries the dirty-after-failure cause code. That
     cause wins over a snapshot cause; partial usage counts, which are never
     saved without their own mark (#1019), are then left out.
+    ``cleanup_status`` is the run's process cleanup proof; only 'CONFIRMED'
+    lets the step restore (security review v91 F1).
     """
     # #2367: file the failure class in the existing availability record
     # before the Developer failure write, so a later admission sees the
@@ -10209,7 +10227,7 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
         pass
     if partial_restore is not None:
         try:
-            dirty_cause = partial_restore(state, error_code)
+            dirty_cause = partial_restore(state, error_code, cleanup_status)
         except Exception:
             dirty_cause = gw_agent_partial_restore.DIRTY_AFTER_FAILURE
         if dirty_cause is not None:
@@ -10303,13 +10321,18 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
 
 
 def _persist_gw_agent_route_refusal(store, task, developer, expected_developer, exc, *,
-                                    owner_gate_denied, route, partial_restore=None):
+                                    owner_gate_denied, route, partial_restore=None,
+                                    cleanup_status=None):
     """The gw-agent delegate's failure write for a route refusal (RouteError).
 
     #3347: moved unchanged out of run_task_gw_agent_delegate, which calls only
     this, so a real refusal can be tested through the real writer.
-    #3781: ``partial_restore`` is passed on to the writer unchanged.
+    #3781: ``partial_restore`` is passed on to the writer unchanged, with the
+    run's cleanup proof: 'CONFIRMED' when either the returned result
+    (``cleanup_status``) or the refusal's own execution facts confirm it.
     """
+    if cleanup_status != 'CONFIRMED':
+        cleanup_status = _gw_agent_cleanup_status(exc)
     code = 'DEVELOPER_' + (exc.code if not owner_gate_denied else 'DISPATCH_DENIED')
     gateway_code = exc.facts.get('gateway_code') if type(exc.facts) is dict else None
     if (not owner_gate_denied and type(gateway_code) is str and
@@ -10332,7 +10355,7 @@ def _persist_gw_agent_route_refusal(store, task, developer, expected_developer, 
         # #3347: the refusal's fixed snapshot facts, when it carries them.
         # A partial-usage mark set by the writer still wins.
         error_cause=_snapshot_failure_cause(exc),
-        partial_restore=partial_restore)
+        partial_restore=partial_restore, cleanup_status=cleanup_status)
 
 
 def run_task_gw_agent_delegate(args, *, store, route_runner=None,
@@ -10692,6 +10715,9 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
         owner_gate_denied = True
         return False
     site = None
+    # #3781 v91 F1: the returned result's process cleanup proof, set only once
+    # the route returned; a refusal raised inside the route brings its own.
+    run_cleanup = None
     try:
         execute = run_route if route_runner is None else route_runner
         site = gw_agent_callsite.SessionCallSite(store.root, executor_task_id=registration.task_id, task_id=task['task_id'], repair_excerpt=(None if repair_packet is None else repair_packet['reviewer_text_excerpt_untrusted_data']), data_class=data_class).__enter__()
@@ -10725,7 +10751,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                 on_launch=on_launch)
         finally:
             cleanup_audit_copies()
-        after_registration = task_completion.read_d6_registration(
+        run_cleanup = getattr(result, 'cleanup_status', None)
+        after_registration =task_completion.read_d6_registration(
             registration.task_id, registration.common_dir)
         after = task_completion.collect_git_snapshot(registration.root)
         if (after_registration != registration or after.root != registration.root or
@@ -10780,11 +10807,12 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
         return persist_failure('DEVELOPER_GW_AGENT_D6_SESSION_REFUSED',
                                state='DEVELOPER_OUTCOME_UNKNOWN')
     except gw_agent_wiring.WiringRefused as exc:
-        return persist_failure(exc.code)
+        return persist_failure(exc.code, cleanup_status=run_cleanup)
     except RouteError as exc:
         return _persist_gw_agent_route_refusal(
             store, task, developer, expected_developer, exc,
             owner_gate_denied=owner_gate_denied, route=route,
+            cleanup_status=run_cleanup,
             partial_restore=partial_hook)
     except Exception:
         return persist_failure('DEVELOPER_RESULT_UNKNOWN',

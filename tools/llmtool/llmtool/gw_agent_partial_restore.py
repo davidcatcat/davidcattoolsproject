@@ -15,7 +15,9 @@ runs Git mutations: Git is only read (``task_completion._git``), and the files
 are put back with plain file operations below the D6 root, never following a
 symlink.
 
-When the run may still be writing (outcome UNKNOWN), nothing is touched.
+When the run may still be writing (outcome UNKNOWN, a timeout, or no
+confirmed process cleanup from the runner: security review v91 F1), nothing
+is touched; the caller decides this and passes ``restore``.
 When the save or the restore cannot be done safely, nothing more is deleted.
 In both cases, if a write path is (or may be) left dirty, ``settle`` returns
 ``DIRTY_AFTER_FAILURE``, the one fixed cause code the failed Developer record
