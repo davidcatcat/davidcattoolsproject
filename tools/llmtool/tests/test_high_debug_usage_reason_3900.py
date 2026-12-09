@@ -208,20 +208,37 @@ class HighDebugUsageReasonTests(unittest.TestCase):
         self.assertEqual(entry['usage'], CODEX_USAGE_FIELDS)
         self.assertNotIn('usage_reason', entry)
 
-    def _claude_oversized_payload(self):
+    def _claude_result_line(self, usage=CLAUDE_USAGE, padding=0, **changes):
         model = high_debug._debug_default_model('claude-debug')
-        return json.dumps({
-            'type': 'result', 'subtype': 'success', 'is_error': False,
-            'session_id': SESSION, 'result': REPORT, 'usage': CLAUDE_USAGE,
-            'modelUsage': {model: {'outputTokens': 50}},
-            'padding': 'x' * (1024 * 1024),
-        }).encode('utf-8')
+        event = {'type': 'result', 'subtype': 'success', 'is_error': False,
+                 'session_id': SESSION, 'result': REPORT, 'usage': usage,
+                 'modelUsage': {model: {'outputTokens': 50}}}
+        event.update(changes)
+        if padding:
+            event['padding'] = 'x' * padding
+        return json.dumps(event).encode('utf-8')
 
-    def test_claude_oversized_output_keeps_readable_usage(self):
+    def test_claude_oversized_single_line_is_unknown(self):
+        # F1: one result line over the per-line cap is never decoded or parsed.
+        payload = self._claude_result_line(
+            padding=high_debug._CLAUDE_EVENT_LINE_LIMIT)
+        self.assertGreater(len(payload), high_debug._CLAUDE_EVENT_LINE_LIMIT)
+        error, entry = self.refused(
+            _Store(), _claude_runner(stdout=payload), route='claude')
+        self.assertEqual(error.high_debug_code, high_debug._RUN_FAILED_CODE)
+        self.assertTrue(error.high_debug_detail.startswith(
+            'cause=' + high_debug.CAUSE_OUTPUT_TOO_LARGE))
+        self.assert_unknown_reason(
+            entry, high_debug.USAGE_UNKNOWN_OUTPUT_UNREADABLE)
+
+    def test_claude_oversized_stream_recovers_the_final_result_usage(self):
+        # F1: filler of several MiB followed by a small final result line.
+        payload = (b'a' * (2 * 1024 * 1024) + b'\n' +
+                   self._claude_result_line())
+        self.assertGreater(len(payload), 1024 * 1024)
         store = _Store()
         error, entry = self.refused(
-            store, _claude_runner(stdout=self._claude_oversized_payload()),
-            route='claude')
+            store, _claude_runner(stdout=payload), route='claude')
         self.assertEqual(error.high_debug_code, high_debug._RUN_FAILED_CODE)
         self.assertTrue(error.high_debug_detail.startswith(
             'cause=' + high_debug.CAUSE_OUTPUT_TOO_LARGE))
@@ -231,11 +248,12 @@ class HighDebugUsageReasonTests(unittest.TestCase):
 
     def test_claude_oversized_output_is_never_fully_parsed(self):
         from llmtool.developer_routes.claude import ClaudeRoute
+        payload = (b'a' * (2 * 1024 * 1024) + b'\n' +
+                   self._claude_result_line())
         with patch.object(ClaudeRoute, 'parse_output',
                           side_effect=AssertionError('oversized stream parsed')):
             error, entry = self.refused(
-                _Store(), _claude_runner(stdout=self._claude_oversized_payload()),
-                route='claude')
+                _Store(), _claude_runner(stdout=payload), route='claude')
         self.assertEqual(error.high_debug_code, high_debug._RUN_FAILED_CODE)
         self.assertTrue(error.high_debug_detail.startswith(
             'cause=' + high_debug.CAUSE_OUTPUT_TOO_LARGE))
@@ -243,83 +261,82 @@ class HighDebugUsageReasonTests(unittest.TestCase):
                          {'input': 100, 'cached': 20, 'output': 50, 'reasoning': 0})
         self.assertNotIn('usage_reason', entry)
 
-    def test_claude_oversized_output_finds_usage_outside_both_windows(self):
-        model = high_debug._debug_default_model('claude-debug')
-        payload = json.dumps({
-            'type': 'result', 'subtype': 'success', 'is_error': False,
-            'session_id': SESSION, 'result': REPORT,
-            'padding_before': 'h' * (2 * high_debug._CLAUDE_USAGE_SCAN_LIMIT),
-            'usage': CLAUDE_USAGE,
-            'modelUsage': {model: {'outputTokens': 50}},
-            'padding_after': 't' * (1024 * 1024),
-        }).encode('utf-8')
-        self.assertGreater(len(payload), 1024 * 1024)
-        store = _Store()
+    def test_bounded_selection_parses_exactly_one_event(self):
+        # F1: many MiB of earlier lines never cost more than one parse.
+        payload = (b'{not json}\n' * (512 * 1024) +
+                   self._claude_result_line())
+        self.assertGreater(len(payload), 4 * 1024 * 1024)
+        expected = {'input': 100, 'cached': 20, 'output': 50, 'reasoning': 0}
+        # Warm the route import so only the selected event is counted below.
+        self.assertEqual(high_debug._bounded_claude_usage(payload), expected)
+        calls = []
+        real_loads = json.loads
+
+        def counting(*args, **kwargs):
+            calls.append(1)
+            return real_loads(*args, **kwargs)
+
+        with patch.object(high_debug.json, 'loads', side_effect=counting):
+            usage = high_debug._bounded_claude_usage(payload)
+        self.assertEqual(usage, expected)
+        self.assertEqual(len(calls), 1)
+
+    def test_claude_final_line_must_be_the_result_event(self):
+        # F1: an earlier result event never supplies usage for a later line.
+        payload = (self._claude_result_line() + b'\n' +
+                   json.dumps({'type': 'assistant', 'message': {}}).encode('utf-8'))
+        self.assertEqual(high_debug._bounded_claude_usage(payload), 'UNKNOWN')
+
+    def test_claude_oversized_final_non_result_line_records_unreadable(self):
+        payload = (b'a' * (2 * 1024 * 1024) + b'\n' +
+                   json.dumps({'type': 'assistant'}).encode('utf-8'))
         error, entry = self.refused(
-            store, _claude_runner(stdout=payload), route='claude')
-        self.assertEqual(error.high_debug_code, high_debug._RUN_FAILED_CODE)
+            _Store(), _claude_runner(stdout=payload), route='claude')
         self.assertTrue(error.high_debug_detail.startswith(
             'cause=' + high_debug.CAUSE_OUTPUT_TOO_LARGE))
-        self.assertEqual(entry['usage'],
-                         {'input': 100, 'cached': 20, 'output': 50, 'reasoning': 0})
-        self.assertNotIn('usage_reason', entry)
+        self.assert_unknown_reason(
+            entry, high_debug.USAGE_UNKNOWN_OUTPUT_UNREADABLE)
 
-    def test_claude_oversized_output_uses_final_result_event_usage(self):
-        # F1: an earlier event's nested usage and an earlier result event carry
-        # different counts; only the final result event's own usage may be kept.
-        wrong = {'input_tokens': 1, 'output_tokens': 2,
-                 'cache_read_input_tokens': 3}
-        model = high_debug._debug_default_model('claude-debug')
-        payload = (json.dumps({
-            'type': 'assistant',
-            'message': {'usage': wrong},
-            'padding': 'a' * (1024 * 1024),
-        }) + '\n' + json.dumps({
-            'type': 'result', 'subtype': 'success', 'is_error': False,
-            'session_id': SESSION, 'result': REPORT, 'usage': wrong,
-            'modelUsage': {model: {'outputTokens': 2}},
-            'padding': 'b' * 1024,
-        }) + '\n' + json.dumps({
-            'type': 'result', 'subtype': 'success', 'is_error': False,
-            'session_id': SESSION, 'result': REPORT, 'usage': CLAUDE_USAGE,
-            'modelUsage': {model: {'outputTokens': 50}},
-            'padding': 'c' * 1024,
-        })).encode('utf-8')
-        self.assertGreater(len(payload), 1024 * 1024)
-        store = _Store()
-        error, entry = self.refused(
-            store, _claude_runner(stdout=payload), route='claude')
-        self.assertEqual(error.high_debug_code, high_debug._RUN_FAILED_CODE)
-        self.assertTrue(error.high_debug_detail.startswith(
-            'cause=' + high_debug.CAUSE_OUTPUT_TOO_LARGE))
-        self.assertEqual(entry['usage'],
-                         {'input': 100, 'cached': 20, 'output': 50, 'reasoning': 0})
-        self.assertNotIn('usage_reason', entry)
+    def test_claude_trailing_blanks_are_bounded(self):
+        # F1: trailing blank bytes never widen the bounded suffix scan.
+        payload = (self._claude_result_line() + b'\n' +
+                   b'\n' * (2 * 1024 * 1024))
+        self.assertEqual(high_debug._bounded_claude_usage(payload), 'UNKNOWN')
 
-    def test_claude_oversized_duplicate_key_event_records_unknown(self):
+    def test_claude_oversized_result_after_oversized_earlier_line(self):
+        # An earlier over-cap line does not block the final within-cap result.
+        earlier = self._claude_result_line(
+            usage={'input_tokens': 1, 'output_tokens': 2},
+            padding=2 * 1024 * 1024)
+        payload = earlier + b'\n' + self._claude_result_line()
+        self.assertEqual(
+            high_debug._bounded_claude_usage(payload),
+            {'input': 100, 'cached': 20, 'output': 50, 'reasoning': 0})
+
+    def test_claude_oversized_duplicate_key_final_line_records_unknown(self):
         # F1: the canonical parser rejects a duplicate key, so an oversized
         # event the canonical parser would refuse must never supply usage.
-        payload = (self._claude_oversized_payload()[:-1] +
-                   b',"type":"assistant"}')
+        final = self._claude_result_line()[:-1] + b',"type":"assistant"}'
+        payload = b'a' * (2 * 1024 * 1024) + b'\n' + final
         self.assertGreater(len(payload), 1024 * 1024)
         error, entry = self.refused(
             _Store(), _claude_runner(stdout=payload), route='claude')
         self.assertEqual(error.high_debug_code, high_debug._RUN_FAILED_CODE)
         self.assertTrue(error.high_debug_detail.startswith(
             'cause=' + high_debug.CAUSE_OUTPUT_TOO_LARGE))
-        self.assert_unknown_reason(entry, high_debug.USAGE_UNKNOWN_USAGE_ABSENT)
+        self.assert_unknown_reason(
+            entry, high_debug.USAGE_UNKNOWN_OUTPUT_UNREADABLE)
 
-    def test_claude_oversized_invalid_later_event_records_unknown(self):
-        # A later invalid event invalidates the whole stream, so an earlier
-        # result's usage is never published.
-        payload = self._claude_oversized_payload() + b'\nnot json'
-        self.assertGreater(len(payload), 1024 * 1024)
-        error, entry = self.refused(
-            _Store(), _claude_runner(stdout=payload), route='claude')
-        self.assertEqual(error.high_debug_code, high_debug._RUN_FAILED_CODE)
-        self.assertTrue(error.high_debug_detail.startswith(
-            'cause=' + high_debug.CAUSE_OUTPUT_TOO_LARGE))
-        self.assert_unknown_reason(entry, high_debug.USAGE_UNKNOWN_USAGE_ABSENT)
+    def test_claude_final_event_envelope_must_be_well_typed(self):
+        result = {'type': 'result', 'subtype': 'success', 'is_error': False,
+                  'session_id': SESSION, 'usage': CLAUDE_USAGE}
+        for changes in ({'is_error': 'no'}, {'subtype': None},
+                        {'session_id': 'not-a-uuid'}):
+            with self.subTest(changes=changes):
+                event = dict(result, **changes)
+                self.assertEqual(
+                    high_debug._bounded_claude_usage(
+                        json.dumps(event).encode('utf-8')), 'UNKNOWN')
 
     def test_claude_usage_reader_matches_the_canonical_parser(self):
         from llmtool.developer_routes.claude import ClaudeRoute
@@ -336,23 +353,23 @@ class HighDebugUsageReasonTests(unittest.TestCase):
         cases = {
             'valid': valid,
             'duplicate-key': valid[:-1] + b',"type":"assistant"}',
-            'malformed-line': valid + b'\nnot json',
-            'non-object-line': valid + b'\n[]',
+            'malformed-line': b'not json',
+            'non-object-line': b'[]',
             'missing-usage': json.dumps(without_usage).encode('utf-8'),
             'invalid-usage': json.dumps(bad_usage).encode('utf-8'),
             'non-json-constant': valid[:-1] + b',"extra":NaN}',
         }
-        for name, stdout in cases.items():
+        for name, selected in cases.items():
             with self.subTest(case=name):
                 try:
-                    parsed = route.parse_output(stdout, b'', '')
+                    parsed = route.parse_output(selected, b'', '')
                 except Exception:
                     expected = 'UNKNOWN'
                 else:
                     expected = high_debug._claude_usage(
                         parsed['raw'].get('usage'))
                 self.assertEqual(
-                    high_debug._bounded_claude_usage(stdout), expected)
+                    high_debug._bounded_claude_usage(selected), expected)
 
     def test_claude_oversized_output_without_readable_usage_records_reason(self):
         error, entry = self.refused(
@@ -361,7 +378,8 @@ class HighDebugUsageReasonTests(unittest.TestCase):
         self.assertEqual(error.high_debug_code, high_debug._RUN_FAILED_CODE)
         self.assertTrue(error.high_debug_detail.startswith(
             'cause=' + high_debug.CAUSE_OUTPUT_TOO_LARGE))
-        self.assert_unknown_reason(entry, high_debug.USAGE_UNKNOWN_USAGE_ABSENT)
+        self.assert_unknown_reason(
+            entry, high_debug.USAGE_UNKNOWN_OUTPUT_UNREADABLE)
 
     def test_claude_oversized_stderr_keeps_readable_usage(self):
         payload = json.dumps({

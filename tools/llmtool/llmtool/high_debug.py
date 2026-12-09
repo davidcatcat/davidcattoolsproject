@@ -1438,64 +1438,63 @@ def _d6_path_absent(d6, bound):
 _D6_NAME_PROBES = 16
 
 
-# #3900 F1: an oversized Claude stream is validated one line at a time. The
-# whole stream is never retained or parsed at once, and only the final result
-# event's own usage is kept. The window is retained for regression padding.
-_CLAUDE_USAGE_SCAN_LIMIT = 65536
+# #3900 F1: a Claude event line is capped like a Codex event line. Only the
+# final non-empty line of an oversized stream is ever selected, and that
+# selection never looks back further than this cap regardless of total size.
+_CLAUDE_EVENT_LINE_LIMIT = _CODEX_EVENT_LINE_LIMIT
 
 
-def _claude_event_lines(data):
-    """Yield a Claude stream's lines one at a time without listing them all."""
-    start = 0
-    length = len(data)
-    while start < length:
-        end = data.find(b'\n', start)
-        if end == -1:
-            yield data[start:]
-            return
-        yield data[start:end]
-        start = end + 1
+def _last_claude_event_line(stdout):
+    """Return the final non-blank line of ``stdout`` within the fixed line cap.
+
+    Only a bounded suffix of the line cap plus its separators is ever copied
+    or scanned, so the work is independent of the total stream size.
+    ``None`` means no complete within-cap final line exists.
+    """
+    if type(stdout) is not bytes:
+        return None
+    limit = _CLAUDE_EVENT_LINE_LIMIT
+    start = max(0, len(stdout) - (limit + 2))
+    trimmed = stdout[start:].rstrip(b' \t\r\n')
+    if not trimmed:
+        return None
+    newline = trimmed.rfind(b'\n')
+    line = trimmed if newline == -1 else trimmed[newline + 1:]
+    if len(line) > limit:
+        return None
+    if newline == -1 and start > 0:
+        # The bounded suffix began inside one over-cap line.
+        return None
+    return line
 
 
 def _bounded_claude_usage(stdout):
-    """#3900 F1: the final result event's usage from a Claude event stream.
+    """#3900 F1: the final result event's own usage from a Claude stream.
 
-    Each line is validated with the same rules as ``ClaudeRoute.parse_output``
-    (strict UTF-8, exactly one JSON object, no duplicate keys at any level, no
-    non-JSON constants), one line at a time, so an oversized stream is never
-    parsed or retained whole. Matching that parser, any invalid or non-object
-    event invalidates the stream, the last ``type`` ``result`` event supplies
-    the usage, its envelope must be well typed, and a nested usage object never
-    counts. A stream that does not validate gives ``UNKNOWN``.
+    Only the last non-empty line is selected, within a fixed cap, and it is
+    validated with the same event rules as ``ClaudeRoute.parse_output``:
+    strict UTF-8, exactly one JSON object, no duplicate keys at any level, no
+    non-JSON constants, a well-typed ``is_error``/``subtype``/``session_id``
+    envelope, and top-level usage only. Earlier lines are never decoded or
+    parsed. Anything else gives ``UNKNOWN``.
     """
-    if type(stdout) is not bytes:
+    line = _last_claude_event_line(stdout)
+    if line is None:
         return 'UNKNOWN'
     from .developer_routes.claude import (
         _is_canonical_uuid, _reject_constant, _unique_pairs)
-    final = None
-    for raw_line in _claude_event_lines(stdout):
-        try:
-            line = raw_line.decode('utf-8')
-        except UnicodeError:
-            return 'UNKNOWN'
-        if not line.strip():
-            continue
-        try:
-            item = json.loads(line, object_pairs_hook=_unique_pairs,
-                              parse_constant=_reject_constant)
-        except (ValueError, TypeError, RecursionError):
-            return 'UNKNOWN'
-        if type(item) is not dict:
-            return 'UNKNOWN'
-        if item.get('type') == 'result':
-            final = item
-    if final is None:
+    try:
+        text = line.decode('utf-8')
+        item = json.loads(text, object_pairs_hook=_unique_pairs,
+                          parse_constant=_reject_constant)
+    except (UnicodeError, ValueError, TypeError, RecursionError):
         return 'UNKNOWN'
-    if (type(final.get('is_error')) is not bool or
-            type(final.get('subtype')) is not str or
-            not _is_canonical_uuid(final.get('session_id'))):
+    if (type(item) is not dict or item.get('type') != 'result' or
+            type(item.get('is_error')) is not bool or
+            type(item.get('subtype')) is not str or
+            not _is_canonical_uuid(item.get('session_id'))):
         return 'UNKNOWN'
-    return _claude_usage(final.get('usage'))
+    return _claude_usage(item.get('usage'))
 
 
 def _claude_usage(raw_usage):
@@ -2251,7 +2250,7 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
     index = _reserve_debug(store, task_id, entries, reservation)
 
     def failed(code, observed='UNKNOWN', effort='UNKNOWN', usage='UNKNOWN', report=None,
-               detail=None, screen_hits=None, post=True, cause=None):
+               detail=None, screen_hits=None, post=True, cause=None, usage_reason=None):
         # #3467: a run that ended without a report names its cause in the
         # entry's report and in the refusal detail.
         if cause in _RUN_FAILED_CAUSES and code == _RUN_FAILED_CODE and report is None:
@@ -2267,7 +2266,8 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
                 observed=observed, effort=effort, usage=usage,
                 recorded_at=recorded_at, model_requested=model_requested,
                 rules_sha256=rules_sha256, no_pr=no_pr,
-                usage_reason=_usage_unknown_reason(code, cause))
+                usage_reason=(usage_reason if usage_reason is not None
+                              else _usage_unknown_reason(code, cause)))
         if no_pr:
             entry['diagnosis_issue'] = issue_number
         try:
@@ -2313,6 +2313,7 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
     report = ''; observed = 'UNKNOWN'; effort = 'UNKNOWN'; usage = 'UNKNOWN'
     failure = None
     failure_cause = None
+    usage_failure_reason = None
     output_path = None
     try:
         with tempfile.NamedTemporaryFile(prefix='llmtool-high-debug-', delete=False) as stream:
@@ -2370,9 +2371,10 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
             # size still records the usage its output carries when readable.
             stdout_oversized = len(result.stdout) > 1024 * 1024
             if stdout_oversized:
-                # F1: never hand an oversized stream to the full parser; each
-                # line is validated in turn and only its usage is kept.
+                # F1: never hand an oversized stream to the full parser; only
+                # its bounded final line is validated and its usage is kept.
                 usage = _bounded_claude_usage(result.stdout)
+                usage_failure_reason = USAGE_UNKNOWN_OUTPUT_UNREADABLE
                 parsed = None
             else:
                 try:
@@ -2434,7 +2436,8 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
     finally:
         try: os.unlink(output_path)
         except Exception: pass
-    if failure is not None: failed(failure, observed, effort, usage, cause=failure_cause)
+    if failure is not None: failed(failure, observed, effort, usage, cause=failure_cause,
+                                   usage_reason=usage_failure_reason)
     report_bytes = report.encode('utf-8')
     oversized = len(report_bytes) > _REPORT_LIMIT
     sensitive = _emitted_sensitive(report)
