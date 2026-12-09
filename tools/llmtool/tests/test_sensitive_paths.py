@@ -56,6 +56,21 @@ class SensitivePathsTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(sensitive_paths.is_sensitive(path))
 
+    def test_remote_developer_modules_are_sensitive(self):
+        # #3921: the EC2 sandbox boundary and the remote Developer run.
+        for path in (
+            'tools/llmtool/llmtool/remote_developer_run.py',
+            'tools/llmtool/llmtool/remote_log_path.py',
+            'tools/llmtool/llmtool/remote_route_setting.py',
+            'tools/llmtool/llmtool/remote_run_dir.py',
+            'tools/llmtool/llmtool/remote_run_process.py',
+            'tools/llmtool/llmtool/remote_run_result.py',
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(sensitive_paths.is_sensitive(path))
+        self.assertFalse(
+            sensitive_paths.is_sensitive('tools/llmtool/llmtool/chat.py'))
+
     def test_rename_checks_both_names(self):
         self.assertEqual(
             sensitive_paths.sensitive_matches([{
