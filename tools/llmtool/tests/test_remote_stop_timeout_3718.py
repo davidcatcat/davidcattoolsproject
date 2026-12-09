@@ -1,13 +1,24 @@
-"""A remote run that reaches its limit ends with the host's own report (#3938).
+"""A remote run that reaches its limit ends with the host's own report (#3938, #3718).
 
 In the #3915 EC2 sandbox trial (step A5) the caller gave the same limit both to
 its own wait for the connection and to the host-side runner. The host-side
 clock starts later, so the caller stopped waiting before the host could report
 its timeout and its confirmed cleanup, and every run that reached its limit
-left the host held. These tests pin the fix in the remote runner: the caller
-waits the limit plus a fixed report allowance, so a reachable host reports a
-confirmed timeout (no hold), while a lost connection or a host that never
-answers still ends with cleanup unknown (and a hold).
+left the host held. #3938 let the caller wait the limit plus a fixed report
+allowance. The first run after a reboot (#3718) showed that a host start
+longer than that allowance still lost the report, so the caller's wait now
+follows the host's start report: the host must report its start within a
+start bound, and from that report the caller waits the limit plus the rest of
+the allowance. These tests pin that a host that started late still reports a
+confirmed timeout (no hold), that a host with no start report within the
+bound, a lost connection or a missing timeout report still ends with cleanup
+unknown (and a hold), and that the caller's total wait for one call never
+exceeds the fixed maximum the runner states.
+
+The start-anchored tests run the default SSH transport itself
+(``rrp._ssh_transport``) with a local program in place of ``ssh``: either a
+simulated host that writes fixed frames on a fixed schedule, or the real host
+script started late. No network is used.
 """
 
 from __future__ import annotations
@@ -185,6 +196,79 @@ def _runner(transport, **overrides):
     return rrp.build_remote_runner(**kwargs)
 
 
+def _bounds(*, start_bound, allowance):
+    """Patch the start bound and the report allowance for one test."""
+    return mock.patch.multiple(
+        rrp, REMOTE_HOST_START_BOUND=start_bound, REMOTE_HOST_REPORT_ALLOWANCE=allowance)
+
+
+# Scheduling slack for wall-clock bounds; the transport's own deadlines are
+# what the tests pin.
+_SLACK = 0.75
+
+
+def _frame_host_code(*, start_delay, report=b'', report_delay=0.0, linger=0.0,
+                     exit_code=0, trickle=False, frames=b'B boot-3718\nS\n'):
+    """A simulated host: fixed frames written on a fixed schedule.
+
+    It reads the script sent on stdin, waits ``start_delay`` (the host start:
+    connection and interpreter), writes its start report and ``frames``, then
+    after ``report_delay`` writes ``report``, waits ``linger`` and ends with
+    ``exit_code``. With ``trickle`` it keeps writing one output frame every
+    50 ms instead of reporting.
+    """
+    lines = [
+        'import sys, time',
+        'sys.stdin.buffer.read()',
+        f'time.sleep({float(start_delay)!r})',
+        'out = sys.stdout.buffer',
+        f'out.write({STARTED + frames!r})',
+        'out.flush()',
+    ]
+    if trickle:
+        lines += [
+            'while True:',
+            "    out.write(b'O 1\\nx')",
+            '    out.flush()',
+            '    time.sleep(0.05)',
+        ]
+    else:
+        lines += [
+            f'time.sleep({float(report_delay)!r})',
+            f'out.write({report!r})',
+            'out.flush()',
+            f'time.sleep({float(linger)!r})',
+            f'sys.exit({int(exit_code)!r})',
+        ]
+    return '\n'.join(lines) + '\n'
+
+
+def _local_program_transport(code, *, observed=None, host_checks_unreachable=True):
+    """The default SSH transport itself, with a local program in place of ssh.
+
+    Host check scripts of the remote Developer run (hold check, cancel claim)
+    find the host unreachable.
+    """
+    def transport(argv, script, wait):
+        if host_checks_unreachable and script in (
+                rdr._HOST_HOLD_CHECK_SCRIPT, rdr._HOST_CANCEL_CLAIM_SCRIPT):
+            raise ConnectionError('host unreachable')
+        if observed is not None:
+            observed.append(wait)
+        return rrp._ssh_transport([sys.executable, '-c', code], script, wait)
+
+    return transport
+
+
+def _late_real_host_code(latency):
+    """Start the real host script (sent on stdin) ``latency`` seconds late."""
+    return (
+        'import os, sys, time\n'
+        f'time.sleep({float(latency)!r})\n'
+        'os.execv(sys.executable, [sys.executable, "-"])\n'
+    )
+
+
 class RealHostScriptLimitTests(unittest.TestCase):
     """The real host script, run locally with a host clock that starts late."""
 
@@ -262,8 +346,48 @@ class BoundedWaitTests(unittest.TestCase):
 
     def test_allowance_is_small_fixed_and_positive(self):
         self.assertIs(type(rrp.REMOTE_HOST_REPORT_ALLOWANCE), float)
-        self.assertGreater(rrp.REMOTE_HOST_REPORT_ALLOWANCE, 0)
-        self.assertLessEqual(rrp.REMOTE_HOST_REPORT_ALLOWANCE, 30)
+        self.assertIs(type(rrp.REMOTE_HOST_START_BOUND), float)
+        self.assertGreater(rrp.REMOTE_HOST_START_BOUND, 0)
+        # Some of the allowance is left for the host's cleanup and report
+        # after its start report.
+        self.assertGreater(rrp.REMOTE_HOST_REPORT_ALLOWANCE, rrp.REMOTE_HOST_START_BOUND)
+        self.assertLessEqual(rrp.REMOTE_HOST_REPORT_ALLOWANCE, 120)
+
+    def test_stated_maximum_is_limit_plus_allowance(self):
+        for limit in (0.5, 3, 20, 600.0):
+            with self.subTest(limit=limit):
+                self.assertEqual(rrp.remote_call_max_wait(limit),
+                                 float(limit) + rrp.REMOTE_HOST_REPORT_ALLOWANCE)
+        for bad in (0, -1, float('nan'), float('inf'), '1', None):
+            with self.subTest(bad=bad), self.assertRaises(RouteError) as ctx:
+                rrp.remote_call_max_wait(bad)
+            self.assertEqual(ctx.exception.code, rrp.REMOTE_RUN_INVALID)
+
+    def test_transport_wait_carries_the_start_anchors(self):
+        seen = []
+
+        def capture(argv, _script, timeout):
+            seen.append(timeout)
+            return subprocess.CompletedProcess(list(argv), 0, STARTED + b'S\nX 0\n', b'')
+
+        limit = 20
+        runner = _runner(capture)
+        before = time.monotonic()
+        runner(['/local/claude'], '/local/d6', {}, limit)
+        after = time.monotonic()
+        wait = seen[0]
+        self.assertIsInstance(wait, rrp.HostReportWait)
+        self.assertEqual(runner.last_max_wait, limit + rrp.REMOTE_HOST_REPORT_ALLOWANCE)
+        self.assertLessEqual(float(wait), runner.last_max_wait)
+        self.assertGreaterEqual(wait.start_deadline, before + rrp.REMOTE_HOST_START_BOUND)
+        self.assertLessEqual(wait.start_deadline, after + rrp.REMOTE_HOST_START_BOUND)
+        self.assertEqual(wait.report_after_start,
+                         limit + rrp.REMOTE_HOST_REPORT_ALLOWANCE - rrp.REMOTE_HOST_START_BOUND)
+        self.assertLessEqual(wait.final_deadline, after + runner.last_max_wait)
+        # A host that reports its start at the last moment still gets the
+        # whole wait after it, and that wait ends at the fixed maximum.
+        self.assertAlmostEqual(wait.start_deadline + wait.report_after_start,
+                               wait.final_deadline, places=6)
 
     def test_transport_wait_is_limit_plus_allowance_at_most(self):
         for limit in (0.5, 3, 20, 600.0):
@@ -292,7 +416,7 @@ class BoundedWaitTests(unittest.TestCase):
 
         limit = 0.4
         allowance = 0.3
-        with mock.patch.object(rrp, 'REMOTE_HOST_REPORT_ALLOWANCE', allowance):
+        with _bounds(start_bound=0.1, allowance=allowance):
             runner = _runner(never_answers)
             started = time.monotonic()
             with self.assertRaises(TimeoutError):
@@ -320,7 +444,7 @@ class BoundedWaitTests(unittest.TestCase):
             return subprocess.CompletedProcess(
                 list(argv), 0, STARTED + b'B boot-3938\nS\nO 2\nokE 0\nX 0\n', b'')
 
-        with mock.patch.object(rrp, 'REMOTE_HOST_REPORT_ALLOWANCE', 2.0):
+        with _bounds(start_bound=1.0, allowance=2.0):
             runner = _runner(late_exit)
             started = time.monotonic()
             with self.assertRaises(TimeoutError):
@@ -342,6 +466,24 @@ class BoundedWaitTests(unittest.TestCase):
                 with self.assertRaises(RouteError) as ctx:
                     runner(['/local/claude'], '/local/d6', {}, 10)
                 self.assertEqual(ctx.exception.code, rrp.REMOTE_RUN_INVALID)
+
+    def test_invalid_start_bound_is_refused(self):
+        def never_called(_argv, _script, _timeout):
+            raise AssertionError('transport must not be called')
+
+        # The start bound must be positive and leave part of the allowance
+        # for the wait after the host's start report.
+        for start_bound, allowance in ((0.0, 5.0), (-1.0, 5.0), (float('nan'), 5.0),
+                                       (float('inf'), 5.0), ('1', 5.0), (None, 5.0),
+                                       (5.0, 5.0), (6.0, 5.0)):
+            with self.subTest(start_bound=start_bound, allowance=allowance), \
+                    _bounds(start_bound=start_bound, allowance=allowance):
+                runner = _runner(never_called)
+                with self.assertRaises(RouteError) as ctx:
+                    runner(['/local/claude'], '/local/d6', {}, 10)
+                self.assertEqual(ctx.exception.code, rrp.REMOTE_RUN_INVALID)
+                self.assertEqual(runner.last_cleanup_status, 'UNKNOWN')
+                self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_NOT_LAUNCHED)
 
 
 class UnknownCleanupStillUnknownTests(unittest.TestCase):
@@ -490,6 +632,243 @@ class RemoteDeveloperRunHoldTests(unittest.TestCase):
         hold_path = self._fresh_host(host)
         model = _HostModel(latency=2.0, cleanup=1.0, answers=False)
         res = self._run(host, model, 20)
+        self.assertFalse(res['ok'])
+        self.assertEqual(res['code'], rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED)
+        self.assertFalse(res['process_cleanup_confirmed'])
+        self.assertTrue(hold_path.exists())
+
+
+class StartAnchoredRunnerTests(unittest.TestCase):
+    """The default SSH transport follows the host's start report (#3718)."""
+
+    def _call(self, transport, limit):
+        runner = _runner(transport)
+        started = time.monotonic()
+        error = None
+        try:
+            runner(['/local/claude'], '/local/d6', {}, limit)
+        except (RouteError, TimeoutError) as exc:
+            error = exc
+        return runner, error, time.monotonic() - started
+
+    def test_late_start_within_bound_delivers_confirmed_timeout(self):
+        # The host start (2.0 s) takes longer than the wait left after the
+        # start bound (1.5 s): a wait counted from the call's own start, as
+        # in #3938, ends before the host's report; one that follows the
+        # host's start report receives it.
+        start_bound, allowance, limit, start_delay = 3.0, 4.5, 1.0, 2.0
+        self.assertGreater(start_delay, allowance - start_bound)
+        code = _frame_host_code(start_delay=start_delay, report=b'T 1\n', report_delay=limit)
+        with _bounds(start_bound=start_bound, allowance=allowance):
+            runner, error, elapsed = self._call(_local_program_transport(code), limit)
+        self.assertIsInstance(error, TimeoutError)
+        self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
+        self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_LAUNCHED)
+        self.assertEqual(runner.last_boot_id, 'boot-3718')
+        self.assertGreater(elapsed, limit + (allowance - start_bound))
+        self.assertLessEqual(elapsed, runner.last_max_wait)
+
+    def test_late_start_within_bound_with_a_normal_exit_is_returned(self):
+        # A late host whose run ends well within its limit still returns its
+        # result when the report arrives within the caller's own limit.
+        code = _frame_host_code(start_delay=0.8, frames=b'B boot-3718\nS\nO 2\nok',
+                                report=b'X 0\n')
+        with _bounds(start_bound=2.0, allowance=2.5):
+            runner = _runner(_local_program_transport(code))
+            result = runner(['/local/claude'], '/local/d6', {}, 10)
+        self.assertEqual(result, (0, b'ok', b''))
+        self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
+
+    def test_no_start_report_within_bound_is_unknown_cleanup(self):
+        # The host reports its start only after the bound, then at once a
+        # confirmed timeout. The caller stops at the bound and never takes
+        # that late report as the host's confirmed cleanup.
+        start_bound, allowance, limit = 0.5, 3.0, 1.0
+        code = _frame_host_code(start_delay=1.5, report=b'T 1\n')
+        with _bounds(start_bound=start_bound, allowance=allowance):
+            runner, error, elapsed = self._call(_local_program_transport(code), limit)
+        self.assertIsInstance(error, (RouteError, TimeoutError))
+        self.assertEqual(runner.last_cleanup_status, 'UNKNOWN')
+        self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_UNCERTAIN)
+        self.assertGreaterEqual(elapsed, start_bound)
+        self.assertLess(elapsed, start_bound + _SLACK)
+
+    def test_host_that_never_starts_ends_at_the_start_bound(self):
+        code = 'import sys, time\nsys.stdin.buffer.read()\ntime.sleep(30)\n'
+        start_bound, allowance, limit = 0.5, 1.5, 0.5
+        with _bounds(start_bound=start_bound, allowance=allowance):
+            runner, error, elapsed = self._call(_local_program_transport(code), limit)
+        self.assertIsInstance(error, (RouteError, TimeoutError))
+        self.assertEqual(runner.last_cleanup_status, 'UNKNOWN')
+        self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_UNCERTAIN)
+        self.assertGreaterEqual(elapsed, start_bound)
+        self.assertLess(elapsed, start_bound + _SLACK)
+
+    def test_connection_lost_after_start_is_unknown_cleanup(self):
+        code = _frame_host_code(start_delay=0.0, exit_code=255)
+        with _bounds(start_bound=1.0, allowance=2.0):
+            runner, error, _elapsed = self._call(_local_program_transport(code), 10)
+        self.assertIsInstance(error, RouteError)
+        self.assertEqual(error.code, rrp.REMOTE_CONNECTION_LOST)
+        self.assertEqual(runner.last_cleanup_status, 'UNKNOWN')
+        self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_LAUNCHED)
+        self.assertEqual(runner.last_boot_id, 'boot-3718')
+
+    def test_missing_timeout_report_is_unknown_cleanup(self):
+        # The host starts at once, launches, then never reports: the caller
+        # waits the limit plus the rest of the allowance after the start.
+        start_bound, allowance, limit = 0.5, 1.0, 0.5
+        code = _frame_host_code(start_delay=0.0, linger=30.0)
+        with _bounds(start_bound=start_bound, allowance=allowance):
+            runner, error, elapsed = self._call(_local_program_transport(code), limit)
+        self.assertIsInstance(error, TimeoutError)
+        self.assertEqual(runner.last_cleanup_status, 'UNKNOWN')
+        self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_LAUNCHED)
+        self.assertEqual(runner.last_boot_id, 'boot-3718')
+        self.assertGreaterEqual(elapsed, limit + (allowance - start_bound))
+        self.assertLessEqual(elapsed, runner.last_max_wait + _SLACK)
+
+    def test_total_wait_never_exceeds_the_stated_maximum(self):
+        start_bound, allowance, limit = 0.4, 1.0, 0.5
+        hosts = {
+            'never_starts': 'import sys, time\nsys.stdin.buffer.read()\ntime.sleep(30)\n',
+            'starts_at_the_bound': _frame_host_code(start_delay=0.35, linger=30.0),
+            'silent_after_start': _frame_host_code(start_delay=0.0, linger=30.0),
+            'output_without_end': _frame_host_code(start_delay=0.0, trickle=True),
+        }
+        for name, code in hosts.items():
+            with self.subTest(host=name), _bounds(start_bound=start_bound, allowance=allowance):
+                observed = []
+                stated = rrp.remote_call_max_wait(limit)
+                runner, error, elapsed = self._call(
+                    _local_program_transport(code, observed=observed), limit)
+                self.assertIsInstance(error, (RouteError, TimeoutError))
+                self.assertEqual(runner.last_max_wait, stated)
+                self.assertEqual(stated, limit + allowance)
+                self.assertLessEqual(float(observed[0]), stated)
+                # Scheduling slack only: the transport stops at the stated
+                # maximum (its last deadline) at the latest.
+                self.assertLessEqual(elapsed, stated + 0.25)
+                self.assertEqual(runner.last_cleanup_status, 'UNKNOWN')
+
+    def test_real_host_script_started_late_reports_confirmed_timeout(self):
+        # The real host script, started later than the wait left after the
+        # start bound, still reaches its limit, cleans up its process tree
+        # and reports a confirmed timeout.
+        start_bound, allowance, limit, latency = 4.0, 6.0, 3.0, 2.5
+        self.assertGreater(latency, allowance - start_bound)
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as site_tmp:
+            tmp_path = Path(tmp)
+            remote_dir = tmp_path / 'remote_work'
+            remote_dir.mkdir()
+            pid_file = tmp_path / 'pids.json'
+            standin = _make_standin_executable(
+                tmp_path,
+                'long_sleep.py',
+                'import json, os, subprocess, sys, time\n'
+                'child = subprocess.Popen(\n'
+                '    [sys.executable, "-c", "import time; time.sleep(30)"],\n'
+                '    stdin=subprocess.DEVNULL,\n'
+                '    stdout=subprocess.DEVNULL,\n'
+                '    stderr=subprocess.DEVNULL,\n'
+                '    start_new_session=True,\n'
+                ')\n'
+                f'open({str(pid_file)!r}, "w").write(json.dumps([os.getpid(), child.pid]))\n'
+                'time.sleep(30)\n',
+            )
+            host_env = _standin_host_env(Path(site_tmp))
+            env_patch = (
+                {'PYTHONPATH': host_env['PYTHONPATH']} if 'PYTHONPATH' in host_env else {})
+            runner = rrp.build_remote_runner(
+                host='host.example',
+                user='runner',
+                remote_executable=str(standin),
+                remote_dir=str(remote_dir),
+                expected_executable='/local/claude',
+                transport=_local_program_transport(_late_real_host_code(latency)),
+            )
+            started = time.monotonic()
+            with _bounds(start_bound=start_bound, allowance=allowance), \
+                    mock.patch.dict(os.environ, env_patch):
+                with self.assertRaises(TimeoutError):
+                    runner(['/local/claude'], '/local/d6', {}, limit)
+            elapsed = time.monotonic() - started
+
+            self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
+            self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_LAUNCHED)
+            self.assertLessEqual(elapsed, runner.last_max_wait)
+            time.sleep(0.05)
+            pids = json.loads(pid_file.read_text(encoding='utf-8'))
+            for pid in pids:
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+
+
+class StartAnchoredHoldTests(unittest.TestCase):
+    """Through the remote Developer run (read only here), start-anchored."""
+
+    def _fresh_host(self, host: str) -> Path:
+        hold_path = rdr._host_hold_path(host.casefold())
+        hold_path.unlink(missing_ok=True)
+        self.addCleanup(lambda: hold_path.unlink(missing_ok=True))
+        return hold_path
+
+    def _run(self, host: str, code: str, limit) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+            return rdr.run_remote_developer(
+                host_entry=_host_entry(host),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                run_fn=lambda runner, _m: runner(['/usr/local/bin/claude', '-p', 'hi'], str(d6), {}, limit),
+                dir_transport=_DirTransport(),
+                process_transport=_local_program_transport(code),
+            )
+
+    def test_late_start_within_bound_writes_no_hold(self):
+        host = 'start-anchor-late.example'
+        hold_path = self._fresh_host(host)
+        start_bound, allowance, limit, start_delay = 3.0, 4.5, 1.0, 2.0
+        self.assertGreater(start_delay, allowance - start_bound)
+        code = _frame_host_code(start_delay=start_delay, report=b'T 1\n', report_delay=limit)
+        with _bounds(start_bound=start_bound, allowance=allowance):
+            res = self._run(host, code, limit)
+        self.assertFalse(res['ok'])
+        self.assertEqual(res['code'], rdr.REMOTE_RUN_TIMEOUT)
+        self.assertTrue(res['process_cleanup_confirmed'])
+        self.assertFalse(hold_path.exists())
+
+    def test_no_start_report_within_bound_writes_hold(self):
+        host = 'start-anchor-nostart.example'
+        hold_path = self._fresh_host(host)
+        code = _frame_host_code(start_delay=1.5, report=b'T 1\n')
+        with _bounds(start_bound=0.5, allowance=3.0):
+            res = self._run(host, code, 1.0)
+        self.assertFalse(res['ok'])
+        self.assertFalse(res['process_cleanup_confirmed'])
+        self.assertTrue(hold_path.exists())
+
+    def test_connection_lost_writes_hold(self):
+        host = 'start-anchor-lost.example'
+        hold_path = self._fresh_host(host)
+        code = _frame_host_code(start_delay=0.0, exit_code=255)
+        with _bounds(start_bound=1.0, allowance=2.0):
+            res = self._run(host, code, 10)
+        self.assertFalse(res['ok'])
+        self.assertEqual(res['code'], rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED)
+        self.assertFalse(res['process_cleanup_confirmed'])
+        self.assertTrue(hold_path.exists())
+
+    def test_missing_timeout_report_writes_hold(self):
+        host = 'start-anchor-silent.example'
+        hold_path = self._fresh_host(host)
+        code = _frame_host_code(start_delay=0.0, linger=30.0)
+        with _bounds(start_bound=0.5, allowance=1.0):
+            res = self._run(host, code, 0.5)
         self.assertFalse(res['ok'])
         self.assertEqual(res['code'], rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED)
         self.assertFalse(res['process_cleanup_confirmed'])
