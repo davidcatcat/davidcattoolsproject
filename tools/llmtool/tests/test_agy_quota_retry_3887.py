@@ -156,6 +156,26 @@ class AgyQuotaRetryChecksTests(unittest.TestCase):
                     task_advance.derive_advance_repair_state(record, d6=_d6()),
                     'START_FAILED')
 
+    def test_check_5_failure_keeps_both_readers_unknown(self):
+        # #3887 F1: task retry-start check 5 (nothing later started) must hold
+        # before an AGY quota stop derives BLOCKED/START_FAILED. A later
+        # ordinary event or a tombstone keeps the former UNKNOWN reading.
+        later = {
+            'ordinary event': {'completion_events': [{'source': 'GITHUB'}]},
+            'tombstone': {'completion_event_tombstones': [{'event_id': 'a' * 32}]},
+        }
+        for name, changes in later.items():
+            with self.subTest(case=name):
+                record = _record(_quota_developer(), **changes)
+                self.assertEqual(start_failure.agy_retry_checks(record),
+                                 start_failure.Verdict(False, 5))
+                self.assertEqual(
+                    task_advance.derive_repair_state(record, d6=_d6()),
+                    'UNKNOWN')
+                self.assertEqual(
+                    task_advance.derive_advance_repair_state(record, d6=_d6()),
+                    'UNKNOWN')
+
     def test_dirty_d6_refuses_check_6(self):
         record = _record(_quota_developer())
         self.assertEqual(
@@ -369,6 +389,14 @@ class AgyQuotaAdvanceTests(unittest.TestCase):
         self.assertEqual(result['step'], 'DEVELOPER_START_FAILED')
         self.assertEqual(result['codes'], ['DEVELOPER_START_FAILED'])
         self.assertEqual(result['result'], {'repair_task_id': REPAIR_TASK})
+
+    def test_check_5_failure_stops_at_repair_outcome_unknown(self):
+        # #3887 F1: a later started run fails retry-start check 5, so advance
+        # keeps the former UNKNOWN stop instead of offering REPAIR_RETRY.
+        result = self._advance(_record(
+            _quota_developer(), completion_events=[{'source': 'GITHUB'}]))
+        self.assertEqual(result['step'], 'REPAIR_OUTCOME_UNKNOWN')
+        self.assertIn('REPAIR_OUTCOME_UNKNOWN', result['codes'])
 
     def test_after_the_retry_a_later_advance_continues_the_repair(self):
         pending = copy.deepcopy(_record(_quota_developer()))

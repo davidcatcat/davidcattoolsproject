@@ -6530,29 +6530,30 @@ def _agy_quota_no_change_run_ended(developer, d6=_D6_UNSET, record=None):
     """#3887: True only for an AGY quota stop before any change with a clean D6.
 
     An AGY repair stopped by quota exhaustion before it changed anything is the
-    no-change quota stop start_failure.retry_checks now retries: BLOCKED with
-    AGY_QUOTA_EXHAUSTED and the complete retry evidence that
-    quota_stop_retry_evidence_ok requires (the quota_stop_no_change progress and
-    no result, usage or top-level changed_files), with no artifact. The live D6
-    must also be clean at the run's claim head (source_sha, with both observed
-    and recorded result heads on that head). It then derives BLOCKED, so the
-    shared repair readers see the retryable stop instead of UNKNOWN. A missing
-    or unconfirmed cleanup, a changed file, a non-null usage, a non-empty
-    top-level changed_files, a moved head, a dirty or moved D6, a committed
-    result or another route keeps its former outcome.
+    no-change quota stop start_failure.agy_retry_checks retries for task
+    retry-start: BLOCKED with AGY_QUOTA_EXHAUSTED and the complete retry
+    evidence that helper requires (the no-change quota progress, no result,
+    usage or top-level changed_files, a confirmed cleanup, and Task check 5:
+    still waiting for the executor, no result head and nothing later started),
+    with no artifact. The live D6 must also be clean at the run's claim head
+    (source_sha, with both observed and recorded result heads on that head). It
+    then derives BLOCKED, so the shared repair readers see the retryable stop
+    instead of UNKNOWN. The record must be readable and hold this Developer, so
+    the Task-level evidence is judged on the same record. A missing or
+    unconfirmed cleanup, a changed file, a non-null usage, a non-empty
+    top-level changed_files, a later started run, a moved head, a dirty or
+    moved D6, a committed result or another route keeps its former outcome.
     """
     if (type(developer) is not dict or developer.get('provider_profile') != 'agy' or
             developer.get('state') != 'BLOCKED' or
             developer.get('error_code') != 'AGY_QUOTA_EXHAUSTED'):
         return False
-    if developer.get('artifact') is not None or developer.get('artifact_sha256') is not None:
-        return False
-    execution = developer.get('execution')
-    if type(execution) is not dict or execution.get('cleanup_status') != 'CONFIRMED':
-        return False
-    # The same complete no-change evidence task retry-start requires (check 3
-    # included), so a record it would refuse never becomes a retryable stop.
-    if not start_failure.quota_stop_retry_evidence_ok(developer):
+    # #3887 F1: the full task retry-start evidence, including Task check 5, on a
+    # readable record holding this Developer. A record retry-start refuses must
+    # not derive BLOCKED (or START_FAILED in advance), so a later started run
+    # keeps both readers' former UNKNOWN outcome.
+    if (type(record) is not dict or record.get('developer') != developer or
+            not start_failure.agy_retry_checks(record).start_failure):
         return False
     head = developer.get('source_sha')
     if type(head) is not str or re.fullmatch(r'[0-9a-f]{40}', head) is None:
