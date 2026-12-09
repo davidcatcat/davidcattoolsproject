@@ -895,6 +895,9 @@ class SandboxCommandTests(unittest.TestCase):
         options += ['--bind', run_real, run_real]
         if cfg_real is not None:
             options += ['--bind-try', cfg_real, cfg_real]
+            # #3915: each config behaviour path is a read-only mount over it.
+            for name, _kind in rrp.SANDBOX_CONFIG_BEHAVIOUR_PATHS:
+                options += ['--ro-bind', os.path.join(cfg_real, name), os.path.join(cfg_real, name)]
         options += ['--chdir', run_real]
         return options
 
@@ -932,7 +935,10 @@ class SandboxCommandTests(unittest.TestCase):
         writable = [src for opt, src, _ in binds if opt in ('--bind', '--bind-try')]
         read_only = [src for opt, src, _ in binds if opt in ('--ro-bind', '--ro-bind-try')]
         self.assertEqual(writable, [os.path.realpath(self.remote_dir), os.path.realpath(self.config_dir)])
-        self.assertEqual(read_only, EXPECTED_SYSTEM_RO + [os.path.realpath(self.cli)])
+        cfg_real = os.path.realpath(self.config_dir)
+        self.assertEqual(read_only, EXPECTED_SYSTEM_RO + [os.path.realpath(self.cli)] + [
+            os.path.join(cfg_real, name) for name, _kind in rrp.SANDBOX_CONFIG_BEHAVIOUR_PATHS
+        ])
         # Fresh private /tmp, /proc and /dev; network is kept; the sandbox ends with the run.
         self.assertEqual(options[options.index('--tmpfs') + 1], '/tmp')
         for flag in ('--unshare-user', '--unshare-pid', '--die-with-parent'):
