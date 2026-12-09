@@ -390,6 +390,71 @@ class RestOfPlanTests(_PlanTestBase):
                 self.assertEqual(sbx._read_log(self.log), [])
 
 
+def _launch_env(call) -> dict:
+    """The environment the launch step hands to the CLI in one recorded run call."""
+    _options, _binds, command = sbx._split_sandbox_argv(call['argv'])
+    return json.loads(command[6])
+
+
+class ConfigPathAliasTests(_PlanTestBase):
+    """Review F1 (repair 2): the CLI uses the protected config path, never an alias of it."""
+
+    def test_cli_gets_the_resolved_config_path(self):
+        _populate(self.config_dir)
+        cfg_real = os.path.realpath(self.config_dir)
+        _probe, run = self._launch()
+        self.assertEqual(_launch_env(run).get('CLAUDE_CONFIG_DIR'), cfg_real)
+
+    def test_alias_outside_the_run_dir_is_replaced_by_the_protected_path(self):
+        # A config path named through a symlink (to the directory, or through
+        # a parent directory) outside the writable run directory: the plan
+        # protects the resolved directory and the CLI is given that path, so
+        # the alias itself plays no part inside the sandbox.
+        _populate(self.config_dir)
+        cfg_real = os.path.realpath(self.config_dir)
+        direct = self.tmp / 'accounts' / 'alias-alpha'
+        os.symlink(str(self.config_dir), str(direct))
+        parent = self.tmp / 'accounts-alias'
+        os.symlink(str(self.tmp / 'accounts'), str(parent))
+        for label, alias in (('direct_link', direct), ('parent_link', parent / 'acct-alpha')):
+            with self.subTest(case=label):
+                probe, run = self._launch(config_dir=str(alias))
+                for call in (probe, run):
+                    _options, binds = self._assert_protected(call, cfg_real)
+                    for _opt, src, dest in binds:
+                        self.assertFalse(sbx._within(src, str(alias)) or sbx._within(dest, str(alias)))
+                env = _launch_env(run)
+                self.assertEqual(env.get('CLAUDE_CONFIG_DIR'), cfg_real)
+                self.assertNotEqual(env.get('CLAUDE_CONFIG_DIR'), str(alias))
+
+    def test_config_path_named_inside_the_run_dir_is_refused(self):
+        # The reviewed case: the config path as given is a symlink inside the
+        # writable run directory pointing at the real config directory (or
+        # lies under such a link to a parent). The sandboxed CLI could replace
+        # that name with a directory of its own, so the plan is refused before
+        # any sandbox call.
+        _populate(self.config_dir)
+        run_real = os.path.realpath(self.remote_dir)
+        cases = {
+            'link_to_config_dir': (os.path.join(run_real, 'cfg-link'), str(self.config_dir), None),
+            'link_to_parent_dir': (os.path.join(run_real, 'accounts-link'), str(self.tmp / 'accounts'),
+                                   'acct-alpha'),
+            'link_named_through_unresolved_run_dir': (os.path.join(str(self.remote_dir), 'cfg-named'),
+                                                      str(self.config_dir), None),
+        }
+        for label, (link, target, below) in cases.items():
+            with self.subTest(case=label):
+                os.symlink(target, link)
+                self.addCleanup(os.unlink, link)
+                named = link if below is None else os.path.join(link, below)
+                # The resolved path is outside the run directory: only the
+                # check of the path as named refuses it.
+                self.assertEqual(os.path.realpath(named), os.path.realpath(self.config_dir))
+                self._assert_refused(config_dir=named)
+                self.assertEqual(sbx._read_log(self.log), [])
+                self.assertTrue(os.path.islink(link))
+
+
 class UnprotectableBehaviourPathTests(_PlanTestBase):
     """A behaviour path that cannot be protected ends the run before the CLI starts."""
 
@@ -612,12 +677,24 @@ class RealSandboxConfigTests(unittest.TestCase):
     """With the real tool, behaviour paths cannot be changed and runtime state can."""
 
     def test_real_sandbox_keeps_behaviour_paths_and_allows_runtime_state(self):
+        self._check_real_sandbox(alias=False)
+
+    def test_real_sandbox_protects_a_config_dir_named_through_an_alias(self):
+        # Review F1 (repair 2): the config directory named through a symlink
+        # outside the run directory; the CLI works on the protected path.
+        self._check_real_sandbox(alias=True)
+
+    def _check_real_sandbox(self, *, alias: bool):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             remote_dir = root / 'run' / 'files'
             remote_dir.mkdir(parents=True)
             cfg = root / 'accounts' / 'acct-alpha'
             cfg.mkdir(parents=True)
+            named_cfg = cfg
+            if alias:
+                named_cfg = root / 'accounts' / 'alias-alpha'
+                os.symlink(str(cfg), str(named_cfg))
             # settings.local.json and commands are absent at launch.
             written = _populate(cfg, names={'settings.json', 'CLAUDE.md', 'hooks', 'agents', 'skills'})
             install = root / 'install'
@@ -631,7 +708,7 @@ class RealSandboxConfigTests(unittest.TestCase):
                 remote_executable=str(cli),
                 remote_dir=str(remote_dir),
                 expected_executable='/local/claude',
-                config_dir=str(cfg),
+                config_dir=str(named_cfg),
                 sandbox_executable='/usr/bin/bwrap',
                 transport=sbx._run_host_script_locally,
             )
@@ -660,6 +737,9 @@ class RealSandboxConfigTests(unittest.TestCase):
             self.assertFalse((cfg / 'hooks-moved').exists())
             self.assertTrue((cfg / '.claude.json').exists())
             self.assertTrue((cfg / 'projects' / 'state.json').exists())
+            if alias:
+                self.assertTrue(os.path.islink(named_cfg))
+                self.assertEqual(os.path.realpath(named_cfg), os.path.realpath(cfg))
 
 
 if __name__ == '__main__':

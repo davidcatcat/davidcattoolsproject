@@ -502,6 +502,15 @@ def _sandbox_plan(remote_dir, config_dir, executable):
             return None
     if cfg_real is not None and (_within(cfg_real, run_real) or _within(run_real, cfg_real)):
         return None
+    if cfg_real is not None:
+        # The config path as named must not lie in the writable run directory
+        # either: such a name (for example a symlink there to the real config
+        # directory) could be replaced from inside the sandbox (#3915 F1). The
+        # CLI is in any case given only the resolved, protected path.
+        named = os.path.normpath(os.path.abspath(config_dir))
+        for top in (run_real, os.path.normpath(os.path.abspath(remote_dir))):
+            if _within(named, top) or _within(top, named):
+                return None
     config_protection = []
     if cfg_real is not None:
         config_protection = _config_protection(cfg_real, run_real, _exposes_protected)
@@ -519,7 +528,7 @@ def _sandbox_plan(remote_dir, config_dir, executable):
         # read-only mount (a failing mount fails the sandbox setup).
         args.extend(config_protection)
     args.extend(['--chdir', run_real])
-    return args, cli_real
+    return args, cli_real, cfg_real
 
 
 def _sandbox_probe(sandbox_executable, sandbox_args, env, remaining):
@@ -941,8 +950,6 @@ def _main():
         return 0
 
     host_env = {name: os.environ[name] for name in FIXED_ENV_NAMES if name in os.environ}
-    if config_dir is not None:
-        host_env['CLAUDE_CONFIG_DIR'] = config_dir
 
     if not _sandbox_tool_present(sandbox_executable):
         _write_frame(b'R SANDBOX_UNAVAILABLE\n')
@@ -955,7 +962,11 @@ def _main():
     if plan is None:
         _write_frame(b'R SANDBOX_REFUSED\n')
         return 0
-    sandbox_args, cli_real = plan
+    sandbox_args, cli_real, cfg_real = plan
+    if cfg_real is not None:
+        # The CLI gets the resolved config path, the one the plan binds and
+        # protects, never the name as given (#3915 F1).
+        host_env['CLAUDE_CONFIG_DIR'] = cfg_real
     if not _sandbox_probe(sandbox_executable, sandbox_args, host_env, deadline - time.monotonic()):
         _write_frame(b'R SANDBOX_UNAVAILABLE\n')
         return 0

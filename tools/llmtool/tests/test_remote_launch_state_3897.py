@@ -921,8 +921,9 @@ class SandboxCommandTests(unittest.TestCase):
         self.assertIn(probe['argv'][-1], ('/usr/bin/true', '/bin/true'))
         self.assertFalse(probe['watch_exists'])
         self.assertEqual(run['argv'][:len(expected) + 2], [str(self.tool), *expected, '--'])
+        # #3915 F1: the CLI gets the resolved (protected) config path.
         _assert_launch_step(self, run['argv'][len(expected) + 2:], [cli_real, '-p', '--', 'hello'],
-                            config_dir=str(self.config_dir))
+                            config_dir=cfg_real)
         self.assertTrue(run['watch_exists'])
         self.assertEqual(os.path.realpath(json.loads(self.marker.read_text(encoding='utf-8'))['cwd']), run_real)
 
@@ -1201,7 +1202,7 @@ class SandboxCommandTests(unittest.TestCase):
         calls = _read_log(self.log)
         self.assertEqual(len(calls), 2)
         _assert_launch_step(self, _split_sandbox_argv(calls[1]['argv'])[2], [os.path.realpath(cli), '-p'],
-                            config_dir=str(self.config_dir))
+                            config_dir=os.path.realpath(self.config_dir))
 
     def test_spawn_frame_only_after_reported_exec_success(self):
         seen = []
@@ -1361,7 +1362,7 @@ class RunRemoteDeveloperSandboxTests(_HoldCleanupMixin, unittest.TestCase):
         run_argv = _read_log(log)[-1]['argv']
         _options, binds, command = _split_sandbox_argv(run_argv)
         _assert_launch_step(self, command, [os.path.realpath(cli), '-p', 'hi'],
-                            config_dir=entry['config_dirs']['acct-alpha'])
+                            config_dir=os.path.realpath(entry['config_dirs']['acct-alpha']))
         writable = [src for opt, src, _ in binds if opt in ('--bind', '--bind-try')]
         self.assertEqual(len(writable), 2)
         self.assertTrue(writable[0].startswith(os.path.realpath(base) + '/llmtool-run-dir.'))

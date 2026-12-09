@@ -1299,7 +1299,8 @@ class ConfigDirTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(err, b'')
             seen_env = json.loads(out.decode('utf-8'))
-            self.assertEqual(seen_env.get('CLAUDE_CONFIG_DIR'), '/srv/claude-accounts/acct-a')
+            # #3915 F1: the resolved form of the configured path.
+            self.assertEqual(seen_env.get('CLAUDE_CONFIG_DIR'), os.path.realpath('/srv/claude-accounts/acct-a'))
             self.assertNotIn('MAC_ONLY_VAR', seen_env)
             self.assertNotIn('MAC_CALLER_VAR', seen_env)
 
