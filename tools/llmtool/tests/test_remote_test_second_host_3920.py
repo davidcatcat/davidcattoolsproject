@@ -7,6 +7,7 @@ Mac-side line) and injects the SSH transport; nothing reaches EC2, SSH, Git,
 GitHub or CI. No test data is credential-shaped.
 """
 
+import copy
 import hashlib
 import io
 import json
@@ -240,9 +241,25 @@ class SingleHostUnchangedTests(HostCase):
         stored['receipt_digest'] = hashlib.sha256(_json_bytes(stored)).hexdigest()
         store = Store()
         store.task['remote_test_receipts'].append(stored)
+        before = copy.deepcopy(stored)
         transport = Transport()
-        self.assertEqual(self.run_task(store, transport), stored)
+        result = self.run_task(store, transport)
         self.assertEqual(transport.sent, [])
+        # Security v92 F1: the PM-visible reply names ec2-1; the stored
+        # receipt and its digest are unchanged.
+        self.assertEqual(result, dict(before, host='ec2-1'))
+        self.assertEqual(store.task['remote_test_receipts'], [before])
+        self.assertNotIn('host', store.task['remote_test_receipts'][0])
+        _validate_remote_test_receipts(store.task)
+
+    def test_cached_receipt_that_names_its_host_is_returned_unchanged(self):
+        store = Store()
+        self.run_task(store, Transport())
+        [known] = store.task['remote_test_receipts']
+        self.assertEqual(known['host'], 'ec2-1')
+        again = Transport()
+        self.assertEqual(self.run_task(store, again), known)
+        self.assertEqual(again.sent, [])
 
     def test_single_host_config_has_no_second_host_to_request(self):
         transport = Transport()

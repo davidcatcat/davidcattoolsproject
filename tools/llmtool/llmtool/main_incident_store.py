@@ -42,6 +42,9 @@ entry names its host for every host; an entry and its receipt name the same
 host, or (stored before #3920) neither names one, and such an older entry
 reads as ec2-1's (``remote_test_host``). An invalid name, or a receipt host
 that differs from its entry's, makes the record INCIDENT_RECORD_INVALID.
+``get`` (the PM-visible read, ``main-incident show``) returns ``host_view``:
+an older entry and its receipt are shown with host ec2-1, while the stored
+record, its ``record_sha256`` and each ``receipt_digest`` stay unchanged.
 
 Every doubt fails closed with a typed code in ``error.incident_code``; error
 messages carry only the code and, when it is a safe identifier, the incident ID.
@@ -883,12 +886,40 @@ def create(record, root=None):
     return copy.deepcopy(sealed)
 
 
+def host_view(record):
+    """#3920 (security v92 F1): ``record`` with every remote-test entry naming its host.
+
+    An entry stored before #3920 has no host and was run by ec2-1; the view
+    adds ``host`` ec2-1 to that entry and to its receipt. Entries that name
+    their host are unchanged. The view never changes the stored record:
+    ``record_sha256`` and each ``receipt_digest`` stay the stored record's
+    digests, and every write rereads the stored record under its lock.
+    """
+    entries = record.get(REMOTE_TESTS) if type(record) is dict else None
+    if type(entries) is not list or all(
+            type(entry) is not dict or REMOTE_TEST_HOST in entry for entry in entries):
+        return record
+    view = copy.deepcopy(record)
+    for entry in view[REMOTE_TESTS]:
+        if type(entry) is not dict or REMOTE_TEST_HOST in entry:
+            continue
+        entry[REMOTE_TEST_HOST] = FIRST_REMOTE_HOST
+        receipt = entry.get('receipt')
+        if type(receipt) is dict and REMOTE_TEST_HOST not in receipt:
+            receipt[REMOTE_TEST_HOST] = FIRST_REMOTE_HOST
+    return view
+
+
 def get(incident, root=None):
-    """Return the validated record for ``incident``."""
+    """Return the validated record for ``incident`` as ``host_view`` shows it.
+
+    #3920: every remote-test entry and its receipt name the host that ran it;
+    older entries read as ec2-1's. The stored record is never changed.
+    """
     _record_name(incident)
     directory = _open_directory(root)
     try:
-        return _read_at(directory, incident)
+        return host_view(_read_at(directory, incident))
     finally:
         os.close(directory)
 

@@ -176,7 +176,10 @@ def _incident_check(incident_id, sha, root):
 def _known_receipt(store, task_id, task, executor_task, sha, selected, command_digest,
                    host=_FIRST_HOST):
     """The cached same-head receipt that makes a new EC2 run unnecessary, else None.
-    #3920: only the selected ``host``'s; a receipt without a host is ec2-1's."""
+    #3920: only the selected ``host``'s; a receipt without a host is ec2-1's.
+    The reply names the host (security v92 F1): a receipt stored before #3920
+    is returned as a copy with ``host`` ec2-1 added; the stored receipt, its
+    ``receipt_digest`` and the recorded event stay unchanged."""
     for known in reversed(task.get('remote_test_receipts', [])):
         if (known.get('executor_task') != executor_task or known.get('source_sha') != sha):
             continue
@@ -184,7 +187,7 @@ def _known_receipt(store, task_id, task, executor_task, sha, selected, command_d
                 known.get('host', _FIRST_HOST) == host and
                 (known.get('result') == 'SHA_MISMATCH' or pass_receipt_covers(known, selected))):
             record_remote_test_event(store, task_id, known)
-            return known
+            return known if 'host' in known else dict(known, host=_FIRST_HOST)
         # A newer same-head receipt supersedes older cached test evidence.
         break
     return None

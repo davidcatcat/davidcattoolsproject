@@ -618,11 +618,38 @@ class IncidentStoreRemoteTestTests(unittest.TestCase):
         older = saved[incident_store.REMOTE_TESTS]
         self.assertTrue(all('host' not in entry for entry in older))
         self.assertNotIn('host', older[1]['receipt'])
-        self.assertEqual(incident_store.get(self.incident, self.root), saved)
         self.assertEqual([incident_store.remote_test_host(entry) for entry in older],
                          ['ec2-1', 'ec2-1'])
-        # A newer entry naming its host appends after them.
-        self.append(self.hosted_entry())
+        # Security v92 F1: the PM-visible read names ec2-1 on each older
+        # entry and its receipt; the stored record and its digests are unchanged.
+        path = self.root.parent / incident_store.DIRECTORY_NAME / (self.incident + '.json')
+        on_disk = path.read_bytes()
+        shown = incident_store.get(self.incident, self.root)
+        self.assertEqual(shown['record_sha256'], saved['record_sha256'])
+        shown_entries = shown[incident_store.REMOTE_TESTS]
+        self.assertEqual([entry['host'] for entry in shown_entries], ['ec2-1', 'ec2-1'])
+        self.assertIsNone(shown_entries[0]['receipt'])
+        self.assertEqual(shown_entries[1]['receipt']['host'], 'ec2-1')
+        self.assertEqual(shown_entries[1]['receipt']['receipt_digest'],
+                         older[1]['receipt']['receipt_digest'])
+        self.assertEqual([dict(entry, receipt=None) for entry in shown_entries],
+                         [dict(entry, receipt=None, host='ec2-1') for entry in older])
+        self.assertEqual({key: value for key, value in shown_entries[1]['receipt'].items()
+                          if key != 'host'}, older[1]['receipt'])
+        self.assertEqual(path.read_bytes(), on_disk)
+        self.assertTrue(all('host' not in entry for entry in older))
+        # A newer entry naming its host appends after them (the stored
+        # older entries still have no host; only the view names one).
+        newer = self.append(self.hosted_entry())
+        self.assertTrue(all('host' not in entry
+                            for entry in newer[incident_store.REMOTE_TESTS][:2]))
+        self.assertEqual(incident_store.get(self.incident, self.root)['record_sha256'],
+                         newer['record_sha256'])
+
+    def test_host_view_leaves_records_that_name_their_host_unchanged(self):
+        saved = self.append(self.hosted_entry())
+        self.assertIs(incident_store.host_view(saved), saved)
+        self.assertIs(incident_store.host_view(self.record), self.record)
 
     def test_invalid_or_mismatched_host_is_refused(self):
         cases = {

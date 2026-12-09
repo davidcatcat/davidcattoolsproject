@@ -357,8 +357,10 @@ class IncidentStoreConsumerTests(unittest.TestCase):
         entry = self.entry(VALID)
         saved = self.append(entry)
         self.assertEqual(saved[incident_store.REMOTE_TESTS], [entry])
+        # #3920: the read names ec2-1 on an entry stored without a host.
+        shown = dict(entry, host='ec2-1', receipt=dict(entry['receipt'], host='ec2-1'))
         self.assertEqual(incident_store.get(self.incident, self.root)[
-            incident_store.REMOTE_TESTS], [entry])
+            incident_store.REMOTE_TESTS], [shown])
 
     def test_receipt_with_any_other_path_is_refused_and_not_stored(self):
         before = incident_store.get(self.incident, self.root)

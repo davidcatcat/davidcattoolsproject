@@ -498,6 +498,26 @@ class MainIncidentCliTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(payload, store.get(incident, self.root))
 
+    def test_show_names_ec2_1_on_a_remote_test_stored_without_a_host(self):
+        # #3920 (security v92 F1): an entry stored before #3920 is shown with
+        # host ec2-1; the stored record and its digest are unchanged.
+        incident = self.scanned(self.single())
+        record = store.get(incident, self.root)
+        modules = sorted(store.failing_modules(record))
+        self.assertTrue(modules)
+        older = {'sha': A, 'modules': modules, 'result': 'UNAVAILABLE', 'code': 'SSH_FAILED',
+                 'receipt': None, 'where': 'EC2', 'recorded_at': store.utc_stamp(NOW)}
+        saved = store.append_remote_test(incident, record['record_sha256'], older, self.root)
+        self.assertEqual(saved[store.REMOTE_TESTS], [older])
+        status, payload = self.run_cli(['show', '--incident', incident])
+        self.assertEqual(status, 0)
+        self.assertEqual(payload[store.REMOTE_TESTS], [dict(older, host='ec2-1')])
+        self.assertEqual(payload['record_sha256'], saved['record_sha256'])
+        path = self.root.parent / store.DIRECTORY_NAME / (incident + '.json')
+        stored = json.loads(path.read_text())
+        self.assertEqual(stored[store.REMOTE_TESTS], [older])
+        self.assertEqual(store.record_digest(stored), saved['record_sha256'])
+
     def test_show_unknown_or_unsafe_incident_is_refused(self):
         self.assertRefused(self.run_cli(['show', '--incident', 'mi-' + D]),
                            store.INCIDENT_RECORD_UNAVAILABLE)
