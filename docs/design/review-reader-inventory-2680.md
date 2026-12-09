@@ -495,83 +495,31 @@ pass the test. A new reader does not get a row here: it classifies through
 `review_classify`, or, when it reads another vocabulary, it gets an exception
 in section 12.
 
+The table is empty: every reader is migrated (2026-12-10, independent line).
+Sections 4, 5 and 7 record the readers as they were inventoried, so a row of
+them may describe the behaviour before its migration. The last migration kept
+each reader's decisions, with three differences, none of which a record the
+Task store accepts can reach:
+
+- `review_result.review_kind` gives no kind for a ruling claim, for an
+  unrecognised `purpose` value and for a malformed version (section 7). A
+  REVIEWER event that names no kind, purpose or version still reads as formal.
+- `task_advance._merge_pass_claim` lets a newer claim of unknown kind below
+  version 91 veto a PASS, as a ruling claim already did. One at 91 or above is
+  left to `_merge_security_claim`, as before.
+- `task_submission_cli._formal_reviewed_heads` does not count an unkinded
+  claim at version 91 or above.
+
+A read that only carries a version, or compares two recorded versions, goes
+through `review_classify.recorded_version`, which returns the stored value
+unchanged.
+
 | Module | Function | Section 4 row |
 | --- | --- | --- |
-| `review_dispatch` | `_parse_agy_review` | 4.2 `_parse_agy_review` (the test finds the read of the key `verdict` into `status`) |
-| `review_dispatch` | `_parse_codex_review_inner` | 4.2 `_parse_codex_review_inner`, `_parse_codex_review` |
-| `review_dispatch` | `_preflight` | 4.2 `_preflight` |
-| `review_dispatch` | `_receipt_identity` | 4.2 `_match_posted`, `_receipt_identity` |
-| `review_dispatch` | `_refusal_receipt_path` | none (section 6 lists the refusal receipt helpers as carrying the claim without a kind or word decision; the test finds the read of the claim `version`) |
-| `review_dispatch` | `_refuse_version_used` | 4.2 `_refuse_version_used` |
-| `review_dispatch` | `dispatch_arbiter` | 4.2 `dispatch_arbiter` |
-| `review_dispatch` | `dispatch_review` | 4.2 `dispatch_review` |
-| `review_dispatch` | `mark_refusal_rerun` | none (section 6 lists it as carrying the claim; the test finds the read of the claim `version`) |
-| `review_dispatch` | `read_refusal_receipt` | none (section 6 lists it as carrying the claim; the test finds the read of the claim `version`) |
-| `review_repair` | `_review_gate` | 4.6 `review_repair._review_gate` |
-| `review_repair` | `repair_review` | none (not named in section 4; it reads the packet and claim `version` to number a repair claim) |
-| `review_result` | `review_kind` | 4.1 `review_kind` |
-| `start_failure` | `inherited_rca` | 4.6 `start_failure.inherited_rca` (the test finds the packet `version` it passes as an argument to `review_result.diagnosis_findings`; it moves with the `review_result` work) |
-| `task_advance` | `_ack_reviewer_events` | 4.3 `_ack_reviewer_events` |
-| `task_advance` | `_advance_step` | none (4.3 names the `RUN_TASK_COMPLETE` and `REVIEWER_ATTENTION` steps of `advance`; the test finds the reads of `REVIEW_BLOCKED` in `_advance_step`) |
-| `task_advance` | `_claim_version` | none (not named in section 4; it reads the claim `version`) |
-| `task_advance` | `_claim_version_comments` | 4.3 `_verified_posted_verdict_id`, `_claim_version_comments`, `_verdict_text_version` |
-| `task_advance` | `_completed_codex_claim` | 4.3 `_completed_codex_claim`, `_completed_codex_pass_claim` |
-| `task_advance` | `_completed_codex_pass_claim` | 4.3 `_completed_codex_claim`, `_completed_codex_pass_claim` |
-| `task_advance` | `_completed_result_unrecordable` | none (not named in section 4) |
-| `task_advance` | `_events_for_claim` | 4.3 `_events_for_claim` |
-| `task_advance` | `_formal_claim_on` | 4.3 `_formal_claim_on` |
-| `task_advance` | `_head_review_claim` | 4.3 `_head_review_claim` (the test finds the read of the claim `version` that picks the highest version) |
-| `task_advance` | `_is_ruling_comment` | 4.3 `_is_ruling_comment` |
-| `task_advance` | `_merge_pass_claim` | 4.3 `_merge_pass_claim` |
-| `task_advance` | `_merge_security_claim` | 4.3 `_merge_security_claim` |
-| `task_advance` | `_merged_review_target` | 4.3 `_merged_review_target` |
-| `task_advance` | `_named_next_review_dispatch` | none (not named in section 4) |
-| `task_advance` | `_record_completed_codex_result` | 4.3 `_record_completed_codex_result` |
-| `task_advance` | `_review_blocked_replaced` | 4.3 `_review_pass_bound`, `_review_blocked_replaced`, `_review_fail_repaired` |
-| `task_advance` | `_review_event_claim` | 4.3 `_review_event_claim` |
-| `task_advance` | `_review_event_claim.matches` | 4.3 `_review_event_claim` (the nested function `matches` reads the claim `version`) |
-| `task_advance` | `_review_event_id` | none (not named in section 4; it hashes the claim `version` into the event ID) |
-| `task_advance` | `_review_fail_repaired` | 4.3 `_review_pass_bound`, `_review_blocked_replaced`, `_review_fail_repaired` |
-| `task_advance` | `_review_outcomes` | 4.3 `_review_outcomes` |
-| `task_advance` | `_review_pass_bound` | 4.3 `_review_pass_bound`, `_review_blocked_replaced`, `_review_fail_repaired` |
-| `task_advance` | `_review_refusal_rerun` | 4.3 `_review_refusal_rerun`, `_reviewer_process_live`, `_review_verdict_absent`, `_may_be_review_verdict` |
-| `task_advance` | `_review_verdict_absent` | 4.3 `_review_refusal_rerun`, `_reviewer_process_live`, `_review_verdict_absent`, `_may_be_review_verdict` |
-| `task_advance` | `_security_comment_code` | 4.3 `_security_comment_code` |
-| `task_advance` | `_stop_for_unrecordable` | none (not named in section 4; it reads the claim `version` for the named next dispatch) |
-| `task_advance` | `_unknown_claim_next_dispatch` | none (not named in section 4) |
-| `task_advance` | `_verdict_post_wait_result` | none (not named in section 4; it reads the claim `version` into a wait result) |
-| `task_advance` | `decide` | 4.3 `decide` |
-| `task_store` | `TaskStore._update_record` | 4.4 `_update`, `compare_and_update` (the transition block) |
-| `task_store` | `TaskStore.create` | 4.4 `create` |
-| `task_store` | `TaskStore.record_completion_event` | 4.4 `record_completion_event` |
-| `task_store` | `_arbiter_claim_transition_matches` | 4.4 `_arbiter_claim_transition_matches` |
-| `task_store` | `_matching_arbiter_claims` | 4.4 `_matching_arbiter_claims` |
-| `task_store` | `_review_comment_result_changes` | 4.4 `_review_comment_result_transition`, `_review_comment_result_changes` |
-| `task_store` | `_review_comment_result_transition` | 4.4 `_review_comment_result_transition`, `_review_comment_result_changes` |
-| `task_store` | `_valid_arbitrate_ruling_binding` | 4.4 `_valid_arbitrate_ruling_binding` |
-| `task_store` | `_valid_review_comment_result` | 4.4 `_valid_review_comment_result` |
-| `task_store` | `_validate` | 4.4 `_validate` |
-| `task_store` | `_validate_completion_events` | 4.4 `_validate_completion_events` |
-| `task_store` | `_validate_review_disputes` | none (not named in section 4; it reads the arbiter claim `version`) |
-| `task_submission_cli` | `_arbitrate_step_12` | 4.5 `dispute_arbitrate` and its helpers |
-| `task_submission_cli` | `_check_newer_formal_outcome` | 4.5 `_check_newer_formal_outcome` |
-| `task_submission_cli` | `_dispute_append` | none (not named in section 4; it reads the claim `version` into a new dispute entry) |
-| `task_submission_cli` | `_dispute_fail_verdict` | 4.5 `_dispute_fail_verdict` |
-| `task_submission_cli` | `_dispute_rule_verified` | 4.5 `dispute_rule` and its helpers |
-| `task_submission_cli` | `_dispute_ruling_claim` | 4.5 `_dispute_ruling_claim` |
-| `task_submission_cli` | `_formal_pass_at_repair_head` | 4.5 `_formal_pass_at_repair_head` |
-| `task_submission_cli` | `_formal_reviewed_heads` | 4.5 `_formal_reviewed_heads` |
-| `task_submission_cli` | `_is_ruling_claim` | 4.5 `_is_ruling_claim` |
-| `task_submission_cli` | `_post_caller_verdict` | 4.5 `_post_caller_verdict` |
-| `task_submission_cli` | `_replay_arbiter_claim` | 4.5 `_replay_arbiter_claim` |
-| `task_submission_cli` | `_repost_truncated_fail` | 4.5 `run_task_review_result` and the truncated-FAIL repost command |
-| `task_submission_cli` | `_ruling_check` | 4.5 `dispute_arbitrate` and its helpers |
-| `task_submission_cli` | `_validate_repair_packet` | none (not named in section 4; it checks the packet `version` is an int) |
-| `task_submission_cli` | `dispute_arbitrate` | 4.5 `dispute_arbitrate` |
 
 Readers named in section 4 that this table does not list are not found by the
 test (for example `task_advance._blocked_fallback_reviewer`, which reads no key or word
-of its own and calls `_non_ruling_claims`). They are not migrated either;
+of its own and calls `_non_ruling_claims`). They are not on the migrated list either;
 section 4 and section 7 stay the record for them.
 
 ## 12. Guard exceptions
@@ -598,8 +546,7 @@ reclassified as another vocabulary by an Advisor ruling recorded on #2680
 (`RECLASSIFIED` in the test): `start_failure.repair_packet_shape_ok` and
 `start_failure._matches`. A merge-time entry is an exception only in that
 third state; an addition to it needs an Advisor ruling recorded on #2680.
-`start_failure.inherited_rca` is not reclassified: it stays in the baseline and
-moves with the `review_result` work. `repair_policy_lineage.review_fail_count`
+`start_failure.inherited_rca` is not reclassified: it is migrated. `repair_policy_lineage.review_fail_count`
 (#2793 moved it from `repair_policy`) is migrated: it classifies through
 `review_classify`, its section 11 row is deleted, and it is listed in `MIGRATED`
 in the test; it is not an exception.

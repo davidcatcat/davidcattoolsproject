@@ -39,6 +39,8 @@ class TestAllowList(unittest.TestCase):
             'merge-base': 'R4',
             'bundle': 'B1',
             'ls-files': 'B1',
+            'config': 'R2',
+            'ls-tree': 'R2',
         }
         self.assertEqual(set(ALLOWED_GIT_SUBCOMMANDS), set(expected))
         self.assertEqual(set(GIT_SUBCOMMAND_ALLOW_LIST), set(expected))

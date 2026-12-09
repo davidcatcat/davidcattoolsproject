@@ -179,7 +179,8 @@ class TaskRouteTests(_PolicyMixin, unittest.TestCase):
                                   return_value=mock.Mock(result_sha=_SHA)), \
                 mock.patch.object(remote_test, 'remote_required_modules',
                                   return_value=frozenset(modules)), \
-                mock.patch.object(remote_test, '_config', return_value=_CONFIG), \
+                mock.patch.object(remote_test, '_select_host',
+                                  return_value=('ec2-1', _CONFIG)), \
                 mock.patch.object(remote_test, '_record_outcome', side_effect=record), \
                 mock.patch.object(ec2_test_line, 'run_in_line', side_effect=line):
             result = remote_test.run_remote_test(
@@ -341,7 +342,8 @@ class IncidentRouteTests(_PolicyMixin, unittest.TestCase):
                                   return_value=set(modules)), \
                 mock.patch.object(incident_store, 'append_remote_test',
                                   return_value={'record_sha256': 'e' * 64}), \
-                mock.patch.object(remote_test, '_config', return_value=_CONFIG):
+                mock.patch.object(remote_test, '_select_host',
+                                  return_value=('ec2-1', _CONFIG)):
             yield
 
     def _run(self, modules, transport, **policy):

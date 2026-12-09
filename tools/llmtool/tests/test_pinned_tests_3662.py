@@ -437,10 +437,10 @@ class AdmissionTests(unittest.TestCase):
                 mock.patch.object(remote_test,
                                   '_pr_changed_test_modules_for_admission',
                                   return_value=()), \
-                mock.patch.object(remote_test, '_config', return_value={
+                mock.patch.object(remote_test, '_select_host', return_value=('ec2-1', {
                     'host': 'ec2.example.org', 'user': 'runner',
                     'repo_path': '/home/runner/project',
-                    'python': '/usr/bin/python3'}), \
+                    'python': '/usr/bin/python3'})), \
                 mock.patch.object(remote_test, '_ssh_timeout',
                                   return_value=1800):
             result = remote_test.run_remote_test(

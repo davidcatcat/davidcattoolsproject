@@ -558,7 +558,10 @@ class SshTimeoutDiagnosticTests(unittest.TestCase):
                 self.assertEqual(res['code'], 'SSH_TIMEOUT')
                 self.assertEqual(res['outcome']['result'], 'TIMEOUT')
                 self.assertEqual(res['outcome']['code'], 'SSH_TIMEOUT')
-                self.assertEqual(set(res['outcome']), {'result', 'code', 'executor_task', 'sha', 'modules', 'at'})
+                # #3920: an EC2 attempt outcome names its host (ec2-1 here).
+                self.assertEqual(set(res['outcome']),
+                                 {'result', 'code', 'executor_task', 'sha', 'modules', 'at', 'host'})
+                self.assertEqual(res['outcome']['host'], 'ec2-1')
                 self.assertEqual(res['diagnostic'], expected)
                 self.assertEqual(len(store.outcomes), 1)
 
@@ -628,7 +631,8 @@ class SshTimeoutDiagnosticTests(unittest.TestCase):
                 self.assertEqual(res['result'], 'TIMEOUT')
                 self.assertEqual(res['code'], 'SSH_TIMEOUT')
                 self.assertEqual(res['diagnostic'], expected)
-                self.assertEqual(set(res['outcome']), {'result', 'code', 'executor_task', 'sha', 'modules', 'at'})
+                self.assertEqual(set(res['outcome']),
+                                 {'result', 'code', 'executor_task', 'sha', 'modules', 'at', 'host'})
                 self.assertEqual(len(store.outcomes), 1)
 
     def test_malformed_or_inconsistent_module_markers_report_invalid_without_leaking(self):

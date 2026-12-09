@@ -10,19 +10,14 @@ INCIDENT_MODULE_CAP = 'INCIDENT_MODULE_CAP'
 INCIDENT_CONFIG_INVALID = 'CONFIG_INVALID'
 INCIDENT_RECEIPT_SENSITIVE = 'RECEIPT_SENSITIVE'
 INCIDENT_RECEIPT_INCONSISTENT = 'RECEIPT_INCONSISTENT'
-_INCIDENT_RECORD_ATTEMPTS = 3
 
 
 def _screen_incident_receipt(parsed):
     """Screen every output-derived field of a validated receipt (PR #1763, CWE-532).
 
-    ``final`` lines and ``failure_excerpt`` are the only receipt strings taken
-    from test output. Each goes through the sensitive-content screen; any hit
-    refuses the whole receipt (None). A final line that passes the screen but
-    is not in the unittest summary grammar (``main_incident_store.FINAL_SUMMARY``)
-    is redacted to ``main_incident_store.FINAL_REDACTED``; the store checks both
-    again before it records the receipt. The Task remote-test path does not use
-    this function.
+    ``final`` lines and ``failure_excerpt`` go through the sensitive screen; a
+    hit refuses the receipt (None). A final line outside the unittest summary
+    grammar becomes ``FINAL_REDACTED``; the store checks both again.
     """
     from . import main_incident_store as incident_store
     finals = parsed['final']
@@ -45,56 +40,19 @@ def _incident_denied(code, incident_id):
             'persisted': False}
 
 
-def _record_incident_result(incident_store, incident_id, entry, root):
-    """Append entry to the incident, rereading after a concurrent change.
-
-    The record is forward only, so a newer version still holds every SHA and
-    failing module the run was admitted on; the store re-checks that anyway.
-    """
-    code = incident_store.INCIDENT_RECORD_CONFLICT
-    for _ in range(_INCIDENT_RECORD_ATTEMPTS):
-        try:
-            current = incident_store.get(incident_id, root)
-            saved = incident_store.append_remote_test(
-                incident_id, current['record_sha256'], entry, root)
-        except LLMToolError as exc:
-            code = getattr(exc, 'incident_code', None) or incident_store.INCIDENT_RECORD_UNAVAILABLE
-            if code == incident_store.INCIDENT_RECORD_CONFLICT:
-                continue
-            break
-        return dict(entry, incident_id=incident_id, persisted=True,
-                    record_sha256=saved['record_sha256'])
-    return dict(entry, incident_id=incident_id, persisted=False, record_code=code)
-
-
 def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
-                             config_path=None, transport=None, now=None):
+                             config_path=None, transport=None, now=None, host=None):
     """Run a main incident's failing modules at one of its SHAs over EC2 SSH.
 
-    Admission (each refusal has a stable code and runs nothing): the incident
-    must be readable and still open; ``sha`` must be recorded in it (a failing
-    head, the last-good head or a merge SHA in a recorded range); every module
-    must be recorded as failing in it (``modules`` empty means all of them);
-    at most the incident store's admitted module limit.
-
-    The run is the Task remote-test session: the same fixed remote program,
-    SSH timeout, receipt validation and output screening, and the
-    remote program's own workspace and log cleanup. Before recording, every
-    output-derived receipt field (``final`` and ``failure_excerpt``) is
-    screened again (``_screen_incident_receipt``): a sensitive hit records
-    UNKNOWN/RECEIPT_SENSITIVE without the receipt, and a final line outside the
-    unittest summary grammar is stored as ``main_incident_store.FINAL_REDACTED``.
-    A receipt whose fields contradict its result
-    (``main_incident_store.receipt_consistent``, e.g. PASS with a non-zero
-    exit code) records UNKNOWN/RECEIPT_INCONSISTENT without the receipt.
-    The store accepts only the exact allowlisted receipt fields. The SHA itself is the
-    fetched ref, so the remote checks FETCH_HEAD against it; nothing pushes,
-    resets or updates a ref, and no CI job is triggered or rerun.
-
-    The result (sha, modules, result, code, receipt, where=EC2) is appended to
-    the incident with ``main_incident_store.append_remote_test``, never to a
-    Task. ``transport(argv, script, timeout)`` is injectable; ``root`` is the
-    TaskStore root the incident store sits beside; ``now`` is an epoch or None.
+    Admission (stable codes; nothing runs): the incident is readable and open,
+    ``sha`` is recorded in it, every module is recorded as failing (empty: all
+    of them), within MAX_REMOTE_MODULES. The run is the Task session (same
+    remote program, timeout and receipt validation). Output fields are screened
+    again (RECEIPT_SENSITIVE) and a contradictory receipt is RECEIPT_INCONSISTENT,
+    both recorded without the receipt. The SHA is the fetched ref; nothing
+    pushes or touches CI. The result (sha, modules, result, code, receipt,
+    where=EC2, host) goes to the incident, never a Task. ``transport``, ``root``
+    and ``now`` are injectable. #3920: ``host`` as on the Task path.
     """
     from . import main_incident_store as incident_store
     if type(incident_id) is not str or not incident_store.INCIDENT_ID.fullmatch(incident_id):
@@ -113,23 +71,29 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
     if not selected or not set(selected) <= failing:
         return _incident_denied(INCIDENT_MODULE_NOT_FAILING, incident_id)
     try:
-        config = _config(config_path)
+        host_name, config = _select_host(config_path, host)
+    except RemoteHostUnknown:
+        return _incident_denied(REMOTE_HOST_UNKNOWN, incident_id)
     except LLMToolError:
         return _incident_denied(INCIDENT_CONFIG_INVALID, incident_id)
     try:
         timeout = _ssh_timeout()
         module_timeout, total_timeout = _remote_test_timeouts(
             timeout, module_count=len(selected))
+        argv = _ssh_argv(config, sha, sha, selected, module_timeout, total_timeout)
     except LLMToolError:
         return _incident_denied(INCIDENT_CONFIG_INVALID, incident_id)
-    argv = _ssh_argv(config, sha, sha, selected, module_timeout, total_timeout)
+    try:
+        line_dir = _host_line_dir(host_name)
+    except _ec2_line.LineUnsafe:
+        return _incident_denied(_ec2_line.LINE_UNSAFE, incident_id)
     command_digest = _command_digest(argv)
 
     def finish(result, code, receipt=None):
         entry = {'sha': sha, 'modules': list(selected), 'result': result, 'code': code,
                  'receipt': receipt, 'where': incident_store.REMOTE_TEST_WHERE,
-                 'recorded_at': incident_store.utc_stamp(now)}
-        return _record_incident_result(incident_store, incident_id, entry, root)
+                 'recorded_at': incident_store.utc_stamp(now), 'host': host_name}
+        return incident_store.record_remote_test(incident_id, entry, root)
 
     def session(send):
         try:
@@ -150,7 +114,8 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
         screened = _screen_incident_receipt(parsed)
         if screened is None:
             return finish('UNKNOWN', INCIDENT_RECEIPT_SENSITIVE)
-        receipt = dict(screened, incident_id=incident_id, command_digest=command_digest)
+        receipt = dict(screened, incident_id=incident_id, command_digest=command_digest,
+                       host=host_name)
         if not incident_store.receipt_consistent(receipt):
             return finish('UNKNOWN', INCIDENT_RECEIPT_INCONSISTENT)
         receipt['receipt_digest'] = incident_store.remote_test_digest(receipt)
@@ -159,9 +124,11 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
     if transport is None:
         transport = _ssh_transport
     # #3657: the same per-user EC2 line as the Task path (ec2_test_line).
+    send_timeout = timeout + config.get('connect_timeout', 0)
     kind, value = _ec2_line.run_in_line(
-        session, send=lambda: transport(argv, _REMOTE_SCRIPT, timeout), budget=timeout,
-        place=(incident_id, sha), recheck=lambda _: _incident_check(incident_id, sha, root)[0])
+        session, send=lambda: transport(argv, _REMOTE_SCRIPT, send_timeout), budget=timeout,
+        place=(incident_id, sha), recheck=lambda _: _incident_check(incident_id, sha, root)[0],
+        **({} if line_dir is None else {'line_dir': line_dir}))
     return _incident_denied(value, incident_id) if kind == _ec2_line.REFUSED else value
 
 
@@ -185,13 +152,76 @@ def _incident_check(incident_id, sha, root):
     return None, record
 
 
+def _fresh_pr_head(pr):
+    """Return this PR's current head SHA from GitHub, or None if unreadable."""
+    try:
+        pr_data = _github_get(f'pulls/{pr}')
+    except Exception:
+        return None
+    head = pr_data.get('head') if type(pr_data) is dict else None
+    if (type(pr_data) is not dict or type(pr_data.get('number')) is not int or
+            pr_data['number'] != pr or type(head) is not dict or
+            type(head.get('sha')) is not str):
+        return None
+    return head['sha']
+
+
+def _ssh_timeout():
+    from . import developer_routes
+    try:
+        return developer_routes.remote_test_timeout()
+    except developer_routes.RouteError:
+        raise LLMToolError('ADMISSION_DENIED: remote test timeout config is invalid') from None
+
+
+def _task_path_modules(task, profile=None):
+    """Declared test module stems; () when the TestProfile is unusable."""
+    if profile is None:
+        profile = _remote_test_profile()
+    if profile is None:
+        return ()
+    return tuple(sorted({stem for stem, _ in _declared_module_paths(profile, task)}))
+
+
+def _admitted_modules(task):
+    profile = _remote_test_profile()
+    if profile is None:
+        return ()
+    declared = _task_path_modules(task, profile)
+    if declared:
+        return declared
+    completion = task.get('completion')
+    evidence = completion.get('evidence') if type(completion) is dict else None
+    callback = task.get('developer', {}).get('direct_result_callback') if type(task.get('developer')) is dict else None
+    callback_evidence = callback.get('evidence') if type(callback) is dict else None
+    if (type(callback) is dict and type(callback_evidence) is dict and
+            (callback.get('state') == 'PM_EVIDENCE_READY' or
+             (callback.get('state') == 'WAITING_EXECUTOR' and
+              callback.get('missing_gates') == ['TEST_FAILED'] and
+              callback_evidence.get('verification_state') == 'FAILED'))):
+        evidence = callback_evidence
+    tests = evidence.get('tests') if type(evidence) is dict else None
+    if type(tests) is not list:
+        return ()
+    names = set()
+    for test in tests:
+        path = test.get('path') if type(test) is dict else None
+        names.add(_remote_module_stem(profile, path or ''))
+    names.discard(None)
+    return tuple(sorted(names))
+
+
 def _known_receipt(store, task_id, task, executor_task, sha, selected, command_digest):
-    """The cached same-head receipt that makes a new EC2 run unnecessary, else None."""
+    """The cached same-head receipt that makes a new EC2 run unnecessary, else None.
+
+    #3920: not after a later host outcome on the head (later_host_outcome).
+    """
     for known in reversed(task.get('remote_test_receipts', [])):
         if (known.get('executor_task') != executor_task or known.get('source_sha') != sha):
             continue
         if (known.get('modules') == list(selected) and known.get('command_digest') == command_digest and
-                (known.get('result') == 'SHA_MISMATCH' or pass_receipt_covers(known, selected))):
+                (known.get('result') == 'SHA_MISMATCH' or pass_receipt_covers(known, selected)) and
+                later_host_outcome(task, known, executor_task=executor_task, sha=sha) is None):
             record_remote_test_event(store, task_id, known)
             return known
         # A newer same-head receipt supersedes older cached test evidence.

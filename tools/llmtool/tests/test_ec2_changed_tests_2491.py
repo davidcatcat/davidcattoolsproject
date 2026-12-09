@@ -146,10 +146,10 @@ class ChangedTestModuleSetTests(unittest.TestCase):
         with patch.object(remote_test, 'read_d6_registration',
                           return_value=SimpleNamespace(result_sha=HEAD)), \
                 patch.object(remote_test, '_github_get', side_effect=get), \
-                patch.object(remote_test, '_config', return_value={
+                patch.object(remote_test, '_select_host', return_value=('ec2-1', {
                     'host': 'ec2.example.org', 'user': 'runner',
                     'repo_path': '/home/runner/project',
-                    'python': '/usr/bin/python3'}), \
+                    'python': '/usr/bin/python3'})), \
                 patch.object(remote_test, '_ssh_timeout', return_value=1800):
             result = remote_test.run_remote_test(
                 TASK_ID, executor_task='d6-task', sha=HEAD,

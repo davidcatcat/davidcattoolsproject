@@ -1,4 +1,5 @@
 import ast
+import fcntl
 import hashlib
 import io
 import json
@@ -19,6 +20,17 @@ from .errors import LLMToolError
 from . import ai_github_exec, github_identity
 from .task_completion import _github_get, _trusted_slug, read_d6_registration
 from .task_store import TaskStore, _emitted_sensitive, _json_bytes
+from .task_store import REMOTE_TEST_HOST_NAME as _HOST_NAME
+from .task_store import later_remote_test_host_outcome as later_host_outcome
+# #3920: host config reader and name history (kept in task_store for #2281 size).
+from .task_store import REMOTE_TEST_DEFAULT_HOST as DEFAULT_HOST_NAME
+from .task_store import REMOTE_TEST_HOST_KEYS as _HOST_KEYS
+from .task_store import REMOTE_TEST_HOST_OPTIONS as _HOST_OPTIONS
+from .task_store import check_remote_test_host as _check_host
+from .task_store import read_remote_test_hosts as _hosts_config
+from .task_store import REMOTE_TEST_HOST_HISTORY_NAME as HOST_HISTORY_NAME
+from .task_store import remote_test_host_history_path as host_history_path
+from .task_store import bind_remote_test_host_names as _bind_host_names
 
 _SHA = re.compile(r'[0-9a-f]{40}\Z')
 _REF = re.compile(r'(?:refs/pull/[0-9]+/head|[A-Za-z0-9][A-Za-z0-9._/-]{0,99})\Z')
@@ -366,70 +378,27 @@ def _now():
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
 
 
+# #3920: hosts are named ec2-<n>; names, not addresses, reach output.
+REMOTE_HOST_UNKNOWN = 'REMOTE_HOST_UNKNOWN'
+REMOTE_HOST_NOT_EC2 = 'REMOTE_HOST_NOT_EC2'
+
+
+class RemoteHostUnknown(LLMToolError):
+    pass
+
+
+def valid_host_name(value):
+    return type(value) is str and _HOST_NAME.fullmatch(value) is not None
+
+
+def _select_host(path=None, name=None):
+    """#3920: ``(name, entry)`` for name (None: the default) before any SSH call."""
+    default, hosts = _hosts_config(path)
+    name = default if name is None else name
+    if type(name) is not str or name not in hosts:
+        raise RemoteHostUnknown(REMOTE_HOST_UNKNOWN)
+    return name, hosts[name]
+
+
 def _config(path=None):
-    path = Path(path or Path.home() / '.config/llmtool/remote-test.json')
-    try:
-        info = path.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
-                stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or
-                info.st_size > 4096):
-            raise ValueError
-        value = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError, json.JSONDecodeError):
-        raise LLMToolError('ADMISSION_DENIED: remote test config is missing or invalid') from None
-    if (type(value) is not dict or set(value) != {'host', 'user', 'repo_path', 'python'} or
-            any(type(value[k]) is not str or not value[k] for k in value)):
-        raise LLMToolError('ADMISSION_DENIED: remote test config is missing or invalid')
-    if (re.fullmatch(r'[A-Za-z0-9.-]{1,253}', value['host']) is None or
-            re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,31}', value['user']) is None or
-            re.fullmatch(r'/[A-Za-z0-9._/-]{1,512}', value['repo_path']) is None or
-            '..' in value['repo_path'].split('/') or
-            re.fullmatch(r'/[A-Za-z0-9._/-]{1,256}', value['python']) is None or
-            '..' in value['python'].split('/')):
-        raise LLMToolError('ADMISSION_DENIED: remote test config is invalid')
-    return value
-
-
-def _ssh_timeout():
-    from . import developer_routes
-    try:
-        return developer_routes.remote_test_timeout()
-    except developer_routes.RouteError:
-        raise LLMToolError('ADMISSION_DENIED: remote test timeout config is invalid') from None
-
-
-def _task_path_modules(task, profile=None):
-    """Declared test module stems; () when the TestProfile is unusable."""
-    if profile is None:
-        profile = _remote_test_profile()
-    if profile is None:
-        return ()
-    return tuple(sorted({stem for stem, _ in _declared_module_paths(profile, task)}))
-
-
-def _admitted_modules(task):
-    profile = _remote_test_profile()
-    if profile is None:
-        return ()
-    declared = _task_path_modules(task, profile)
-    if declared:
-        return declared
-    completion = task.get('completion')
-    evidence = completion.get('evidence') if type(completion) is dict else None
-    callback = task.get('developer', {}).get('direct_result_callback') if type(task.get('developer')) is dict else None
-    callback_evidence = callback.get('evidence') if type(callback) is dict else None
-    if (type(callback) is dict and type(callback_evidence) is dict and
-            (callback.get('state') == 'PM_EVIDENCE_READY' or
-             (callback.get('state') == 'WAITING_EXECUTOR' and
-              callback.get('missing_gates') == ['TEST_FAILED'] and
-              callback_evidence.get('verification_state') == 'FAILED'))):
-        evidence = callback_evidence
-    tests = evidence.get('tests') if type(evidence) is dict else None
-    if type(tests) is not list:
-        return ()
-    names = set()
-    for test in tests:
-        path = test.get('path') if type(test) is dict else None
-        names.add(_remote_module_stem(profile, path or ''))
-    names.discard(None)
-    return tuple(sorted(names))
+    return _select_host(path)[1]
