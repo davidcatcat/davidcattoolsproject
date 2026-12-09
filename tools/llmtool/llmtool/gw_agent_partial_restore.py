@@ -1,0 +1,362 @@
+"""Save and undo the partial writes of a gw-agent run that ended without a result (#3781).
+
+Advisor ruling: a Developer run that ends without a recorded result must not
+leave writes in its D6. For the gw-agent route, when the failure writer
+records a non-success outcome and the run is known to have ended, llmtool
+
+1. saves the partial change (the diff against the run's start head, limited to
+   the Task's write paths) into the Task's private state for a later Debug,
+   never into the Task record, a log or the failure output; then
+2. restores each touched write path to the start head: a file the run created
+   is removed, a file it changed or removed is written back from the start head.
+
+This runs inside the delegate, under the D6 lease it already holds. It never
+runs Git mutations: Git is only read (``task_completion._git``), and the files
+are put back with plain file operations below the D6 root, never following a
+symlink.
+
+When the run may still be writing (outcome UNKNOWN), nothing is touched.
+When the save or the restore cannot be done safely, nothing more is deleted.
+In both cases, if a write path is (or may be) left dirty, ``settle`` returns
+``DIRTY_AFTER_FAILURE``, the one fixed cause code the failed Developer record
+carries so the PM can see why the D6 is dirty. Paths outside the write paths
+are never read, saved, restored or removed here; the existing scope checks
+report them.
+"""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+
+from . import task_completion
+from .test_output_excerpts import _emitted_sensitive
+
+# The fixed cause code: a dirty D6 after a failed run (no result recorded).
+DIRTY_AFTER_FAILURE = 'GW_AGENT_D6_DIRTY_AFTER_FAILURE'
+
+# The private state directory, beside the Task store directory (owner-only).
+PARTIAL_DIR_NAME = 'gw-agent-partial-diffs'
+
+# A saved partial diff larger than this is not saved, so nothing is restored.
+PARTIAL_DIFF_MAX_BYTES = 1024 * 1024
+
+_ID = re.compile(r'[A-Za-z0-9_-]{1,128}')
+_HEX40 = re.compile(r'[0-9a-f]{40}')
+_REGULAR_MODES = {'100644': 0o644, '100755': 0o755}
+_DIFF_HEADER = re.compile(r'diff --git a/(.+) b/(.+)')
+
+
+class _Refused(Exception):
+    """A step that cannot be done safely; the caller keeps every write."""
+
+
+def _check_path(path):
+    if (type(path) is not str or not path or path.startswith('/') or '\\' in path or
+            any(ord(char) < 0x20 or ord(char) == 0x7f for char in path)):
+        raise _Refused
+    parts = path.split('/')
+    if any(part in ('', '.', '..', '.git') for part in parts):
+        raise _Refused
+    return parts
+
+
+def _git(root, args, **kwargs):
+    try:
+        return task_completion._git(root, args, **kwargs)
+    except Exception:
+        raise _Refused from None
+
+
+def _head_entry(root, head, path):
+    """Return (file mode, blob id) of ``path`` at ``head``, or None when absent."""
+    raw = _git(root, ('ls-tree', '-z', '--full-tree', head, '--', path),
+               limit=64 * 1024)
+    entries = [entry for entry in raw.split(b'\x00') if entry]
+    if not entries:
+        return None
+    if len(entries) != 1:
+        raise _Refused
+    try:
+        meta, name = entries[0].decode('utf-8', 'strict').split('\t', 1)
+        mode, kind, oid = meta.split(' ')
+    except ValueError:
+        raise _Refused from None
+    except UnicodeError:
+        raise _Refused from None
+    if name != path or kind != 'blob' or mode not in _REGULAR_MODES or not oid:
+        raise _Refused   # a symlink, submodule or tree is never restored here
+    return mode, oid
+
+
+def _open_parent(root_fd, parts, *, create=False):
+    """Open the parent directory of ``parts`` below the root, never following a link.
+
+    Returns the fd, or None when a parent is missing and ``create`` is False.
+    """
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+    fd = os.dup(root_fd)
+    try:
+        for part in parts[:-1]:
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    os.close(fd)
+                    fd = None
+                    return None
+                os.mkdir(part, 0o755, dir_fd=fd)
+                child = os.open(part, flags, dir_fd=fd)
+            except OSError:
+                raise _Refused from None
+            os.close(fd)
+            fd = child
+        opened, fd = fd, None
+        return opened
+    except OSError:
+        raise _Refused from None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _read_current(root_fd, parts):
+    """Return None (absent) or (bytes, executable) of a regular file; refuse anything else."""
+    parent = _open_parent(root_fd, parts)
+    if parent is None:
+        return None
+    try:
+        try:
+            info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise _Refused
+        if info.st_size > PARTIAL_DIFF_MAX_BYTES * 8:
+            raise _Refused
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0),
+                     dir_fd=parent)
+        try:
+            chunks = []
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        finally:
+            os.close(fd)
+        return b''.join(chunks), bool(info.st_mode & 0o100)
+    except OSError:
+        raise _Refused from None
+    finally:
+        os.close(parent)
+
+
+def _plan(root, root_fd, head, write_paths):
+    """Return one entry per touched write path: (path, parts, change, head entry, blob)."""
+    plan = []
+    for path in sorted(set(write_paths)):
+        parts = _check_path(path)
+        entry = _head_entry(root, head, path)
+        current = _read_current(root_fd, parts)
+        if entry is None:
+            if current is not None:
+                plan.append((path, parts, 'created', None, None))
+            continue
+        mode, oid = entry
+        blob = _git(root, ('cat-file', 'blob', oid))
+        if current is None:
+            plan.append((path, parts, 'removed', mode, blob))
+        elif current != (blob, mode == '100755'):
+            plan.append((path, parts, 'changed', mode, blob))
+    return plan
+
+
+def _partial_diff(root, head, plan):
+    """The diff of the touched write paths against the start head, as text."""
+    pieces = []
+    for path, _parts, change, _mode, _blob in plan:
+        if change == 'created':
+            raw = _git(root, ('diff', '--no-index', '--binary', '--no-ext-diff',
+                              '--no-textconv', '--no-renames', '/dev/null', path),
+                       allow_exit_1=True)
+        else:
+            raw = _git(root, ('diff', '--binary', '--no-ext-diff', '--no-textconv',
+                              '--no-renames', head, '--', path))
+        try:
+            text = raw.decode('utf-8', 'strict')
+        except UnicodeError:
+            raise _Refused from None
+        standard = f'diff --git a/{path} b/{path}\n'
+        null = f'diff --git a/dev/null b/{path}\n'
+        if text.startswith(null):
+            text = standard + text[len(null):]
+        if not text.startswith(standard):
+            raise _Refused
+        pieces.append(text)
+    diff = ''.join(pieces)
+    if len(diff.encode('utf-8')) > PARTIAL_DIFF_MAX_BYTES:
+        raise _Refused
+    return diff
+
+
+def _screen_diff(diff, root, write_paths):
+    """Refuse a diff that carries a credential or names a path outside the D6."""
+    if _emitted_sensitive(diff):
+        raise _Refused
+    for line in diff.splitlines():
+        if line.startswith('diff --git '):
+            header = _DIFF_HEADER.fullmatch(line)
+            if header is None or header[1] != header[2] or header[1] not in write_paths:
+                raise _Refused
+    outside = {str(root), os.path.realpath(root)}
+    home = os.path.expanduser('~')
+    if home not in ('', '/', '~'):
+        outside.add(home)
+    if any(value and value in diff for value in outside):
+        raise _Refused
+
+
+def partial_state_path(store, task_id, assignment_id):
+    """The private file a Task run's saved partial diff is kept in."""
+    if (type(task_id) is not str or _ID.fullmatch(task_id) is None or
+            type(assignment_id) is not str or _ID.fullmatch(assignment_id) is None):
+        raise _Refused
+    root = getattr(store, 'root', None)
+    if root is None:
+        raise _Refused
+    return Path(root).parent / PARTIAL_DIR_NAME / f'{task_id}.{assignment_id}.json'
+
+
+def _save(store, task_id, assignment_id, head, plan, diff):
+    target = partial_state_path(store, task_id, assignment_id)
+    directory = target.parent
+    try:
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            pass
+        info = os.lstat(directory)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or
+                stat.S_IMODE(info.st_mode) != 0o700):
+            raise _Refused
+        payload = json.dumps({
+            'schema_version': 1, 'task_id': task_id, 'assignment_id': assignment_id,
+            'start_head': head,
+            'paths': [{'path': path, 'change': change}
+                      for path, _parts, change, _mode, _blob in plan],
+            'diff_sha256': hashlib.sha256(diff.encode('utf-8')).hexdigest(),
+            'diff': diff,
+        }, ensure_ascii=True, sort_keys=True).encode('ascii')
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW |
+                     getattr(os, 'O_CLOEXEC', 0), 0o600)
+        try:
+            view = memoryview(payload)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except _Refused:
+        raise
+    except OSError:
+        raise _Refused from None
+    return target
+
+
+def _restore_one(root_fd, parts, change, mode, blob):
+    if change == 'created':
+        parent = _open_parent(root_fd, parts)
+        if parent is None:
+            raise _Refused
+        try:
+            info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                raise _Refused
+            os.unlink(parts[-1], dir_fd=parent)
+        except OSError:
+            raise _Refused from None
+        finally:
+            os.close(parent)
+        return
+    parent = _open_parent(root_fd, parts, create=True)
+    temp = '.' + parts[-1] + '.llmtool-restore-' + os.urandom(6).hex()
+    try:
+        if change == 'changed':
+            info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                raise _Refused
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW |
+                     getattr(os, 'O_CLOEXEC', 0), 0o600, dir_fd=parent)
+        try:
+            view = memoryview(blob)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fchmod(fd, _REGULAR_MODES[mode])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temp, parts[-1], src_dir_fd=parent, dst_dir_fd=parent)
+        temp = None
+    except OSError:
+        raise _Refused from None
+    finally:
+        if temp is not None:
+            try:
+                os.unlink(temp, dir_fd=parent)
+            except OSError:
+                pass
+        os.close(parent)
+
+
+def _open_root(root):
+    try:
+        return os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW |
+                       getattr(os, 'O_CLOEXEC', 0))
+    except OSError:
+        raise _Refused from None
+
+
+def settle(store, *, task_id, assignment_id, root, start_head, write_paths, restore):
+    """Save and undo a failed run's partial writes; return None or DIRTY_AFTER_FAILURE.
+
+    ``restore`` is True only when the run is known to have ended. With False
+    (the run may still be writing) nothing is touched; the D6 write paths are
+    only read, and the cause code is returned when any is (or may be) dirty.
+    With True, the touched write paths' diff is saved to the Task's private
+    state first; only a saved diff is restored, path by path, stopping at the
+    first step that fails so nothing more is deleted. Never raises, never
+    prints, and never returns the diff.
+    """
+    root_fd = None
+    try:
+        if (type(root) is not str or not os.path.isabs(root) or
+                type(start_head) is not str or _HEX40.fullmatch(start_head) is None or
+                type(write_paths) not in (list, tuple)):
+            raise _Refused
+        root_fd = _open_root(root)
+        # The start head is what the run's writes are measured against; a D6
+        # whose HEAD moved is never restored to it.
+        head = _git(root, ('rev-parse', '--verify', 'HEAD'), limit=4096)
+        if head.strip().decode('ascii', 'replace') != start_head:
+            raise _Refused
+        plan = _plan(root, root_fd, start_head, write_paths)
+        if not plan:
+            return None
+        if restore is not True:
+            return DIRTY_AFTER_FAILURE
+        diff = _partial_diff(root, start_head, plan)
+        _screen_diff(diff, root, list(write_paths))
+        _save(store, task_id, assignment_id, start_head, plan, diff)
+        for _path, parts, change, mode, blob in plan:
+            _restore_one(root_fd, parts, change, mode, blob)
+        if _plan(root, root_fd, start_head, write_paths):
+            return DIRTY_AFTER_FAILURE
+        return None
+    except Exception:
+        return DIRTY_AFTER_FAILURE
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)

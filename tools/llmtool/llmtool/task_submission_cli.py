@@ -80,6 +80,7 @@ from .developer_routes.claude import (CLAUDE_ROUTE_MAC, CLAUDE_ROUTE_REMOTE,
                                       REMOTE_OUTCOME_UNKNOWN, claude_route_setting_path,
                                       run_remote_claude, select_claude_route)
 from . import gw_agent_callsite, gw_agent_wiring
+from . import gw_agent_partial_restore
 from .task_verification import (AcceptanceCriterion, CriterionKind, TaskContract)
 from .test_data_rule import TEST_DATA_RULE
 from .test_output_excerpts import _CLOUD_KEY, _emitted_sensitive
@@ -10146,16 +10147,56 @@ def _gw_agent_write_landed(store, task, record):
         return False
 
 
+def _gw_agent_run_ended(state, error_code):
+    """#3781: True only when a failed gw-agent run is known to have ended.
+
+    An UNKNOWN outcome (a lost connection, an interruption, a result write in
+    doubt) or a timeout may leave the run still writing. A budget-exceeded
+    result is the gateway's own definite end of the run.
+    """
+    if state != 'DEVELOPER_UNAVAILABLE' or type(error_code) is not str:
+        return False
+    return 'BUDGET_EXCEEDED' in error_code or 'TIMEOUT' not in error_code
+
+
+def _gw_agent_partial_hook(store, task, developer, root, start_head, write_paths):
+    """#3781: the failure writer's save-and-restore step for one launched run.
+
+    Returns a callable ``(state, error_code)`` giving None or the fixed
+    dirty-after-failure cause code. It restores only when the run is known to
+    have ended; otherwise it only reads the write paths.
+    """
+    task_id = task.get('task_id') if type(task) is dict else None
+    assignment_id = developer.get('assignment_id') if type(developer) is dict else None
+    paths = list(write_paths)
+
+    def settle(state, error_code):
+        return gw_agent_partial_restore.settle(
+            store, task_id=task_id, assignment_id=assignment_id, root=root,
+            start_head=start_head, write_paths=paths,
+            restore=_gw_agent_run_ended(state, error_code))
+    return settle
+
+
 def _persist_gw_agent_failure(store, task, developer, expected_developer, error_code, *,
                               state='DEVELOPER_UNAVAILABLE', provider_evidence=None,
                               interrupted=False, stderr=None, error_cause=None,
-                              retry_after=None, usage=None, budget=False):
+                              retry_after=None, usage=None, budget=False,
+                              partial_restore=None):
     """The gw-agent delegate's failure writer (its ``persist_failure``).
 
     #3347: moved unchanged out of run_task_gw_agent_delegate, whose local
     persist_failure only forwards here with the last saved record
     (``expected_developer``) read at call time, so the writer itself can be
     tested. Returns 1 after one failure record is saved.
+
+    #3781: ``partial_restore`` (_gw_agent_partial_hook, given only once the
+    run may have been launched) runs before the record is written. A run known
+    to have ended has its partial write saved to private Task state and undone;
+    when the run may still be writing, or the save or restore fails, nothing
+    is deleted and the record carries the dirty-after-failure cause code. That
+    cause wins over a snapshot cause; partial usage counts, which are never
+    saved without their own mark (#1019), are then left out.
     """
     # #2367: file the failure class in the existing availability record
     # before the Developer failure write, so a later admission sees the
@@ -10166,6 +10207,15 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
             task_id=task.get('task_id'))
     except Exception:
         pass
+    if partial_restore is not None:
+        try:
+            dirty_cause = partial_restore(state, error_code)
+        except Exception:
+            dirty_cause = gw_agent_partial_restore.DIRTY_AFTER_FAILURE
+        if dirty_cause is not None:
+            error_cause = gw_agent_partial_restore.DIRTY_AFTER_FAILURE
+            if type(usage) is dict and usage.get('partial'):
+                usage = None
     # Start from the last saved record, never the in-flight one: the refused
     # write may be what carries the fault, and the saved identity is the only
     # one the store gate lets a failure state keep. A claim refused before
@@ -10253,11 +10303,12 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
 
 
 def _persist_gw_agent_route_refusal(store, task, developer, expected_developer, exc, *,
-                                    owner_gate_denied, route):
+                                    owner_gate_denied, route, partial_restore=None):
     """The gw-agent delegate's failure write for a route refusal (RouteError).
 
     #3347: moved unchanged out of run_task_gw_agent_delegate, which calls only
     this, so a real refusal can be tested through the real writer.
+    #3781: ``partial_restore`` is passed on to the writer unchanged.
     """
     code = 'DEVELOPER_' + (exc.code if not owner_gate_denied else 'DISPATCH_DENIED')
     gateway_code = exc.facts.get('gateway_code') if type(exc.facts) is dict else None
@@ -10280,7 +10331,8 @@ def _persist_gw_agent_route_refusal(store, task, developer, expected_developer, 
         budget=budget,
         # #3347: the refusal's fixed snapshot facts, when it carries them.
         # A partial-usage mark set by the writer still wins.
-        error_cause=_snapshot_failure_cause(exc))
+        error_cause=_snapshot_failure_cause(exc),
+        partial_restore=partial_restore)
 
 
 def run_task_gw_agent_delegate(args, *, store, route_runner=None,
@@ -10571,10 +10623,14 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
         raise _prelaunch_error('developer assignment already exists; duplicate dispatch refused',
                                'DEVELOPER_ALREADY_ASSIGNED') from None
     expected_developer = copy.deepcopy(claimed['developer'])
+    # #3781: set just before the route may launch, cleared once the main run
+    # block ends; read at call time by persist_failure.
+    partial_hook = None
 
     def persist_failure(error_code, **kwargs):
         # #3347: the writer itself is _persist_gw_agent_failure; this reads the
         # last saved record (expected_developer) at call time, as before.
+        kwargs.setdefault('partial_restore', partial_hook)
         return _persist_gw_agent_failure(store, task, developer, expected_developer,
                                          error_code, **kwargs)
 
@@ -10645,6 +10701,10 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                 findings.append('PM guidance:\n' + repair_packet['pm_guidance'])
             task_input = dict(task_input, task_id=site.gateway_task_id, findings=findings)
             site.check_scope(task_input)
+        # #3781: from here a failure with no recorded result saves and undoes
+        # the run's partial write (or reports the D6 dirty when it cannot).
+        partial_hook = _gw_agent_partial_hook(store, task, developer, registration.root,
+                                              snapshot.head, write_paths)
         # #1502 WP-F: gw-agent receives no role cards. run_route records that
         # once per launched run, at the launch boundary after every refusal check.
         try:
@@ -10717,7 +10777,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     except RouteError as exc:
         return _persist_gw_agent_route_refusal(
             store, task, developer, expected_developer, exc,
-            owner_gate_denied=owner_gate_denied, route=route)
+            owner_gate_denied=owner_gate_denied, route=route,
+            partial_restore=partial_hook)
     except Exception:
         return persist_failure('DEVELOPER_RESULT_UNKNOWN',
                                state='DEVELOPER_OUTCOME_UNKNOWN')
@@ -10727,6 +10788,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     finally:
         if site is not None:
             site.__exit__(None, None, None)
+    # #3781: the run produced a result; a later write failure never undoes it.
+    partial_hook = None
     try:
         store.compare_and_update(
             task['task_id'], expected={'developer': expected_developer},
