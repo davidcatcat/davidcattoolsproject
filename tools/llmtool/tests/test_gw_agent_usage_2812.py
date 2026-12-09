@@ -223,8 +223,23 @@ class GwAgentUsage2812Tests(unittest.TestCase):
         with ExitStack() as stack:
             for item in patches:
                 stack.enter_context(item)
+            # #3781: the registration root above is not a real D6, so the
+            # partial-write restore step is injected as a clean D6 (it is
+            # tested on a real D6 in test_gw_agent_partial_restore_3781).
+            settle = stack.enter_context(patch.object(
+                task_submission_cli.gw_agent_partial_restore, 'settle',
+                return_value=None))
             status = task_submission_cli.run_task_gw_agent_delegate(
                 self.args, store=used_store, route_runner=budget_runner)
+        # The failure writer still ran the restore step once, against the
+        # registered D6 root, the run's start head and the Task write paths.
+        self.assertEqual(settle.call_count, 1)
+        kwargs = settle.call_args.kwargs
+        self.assertEqual(kwargs['root'], self.registration.root)
+        self.assertEqual(kwargs['start_head'], SOURCE_SHA)
+        self.assertEqual(kwargs['write_paths'], ['src.py'])
+        # Every gateway result here is a definite end of the run.
+        self.assertIs(kwargs['restore'], True)
         return status, store.get(TASK_ID)['developer'], store
 
     def _assert_refused(self, store, developer):
