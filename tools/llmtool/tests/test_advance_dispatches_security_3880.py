@@ -173,7 +173,7 @@ class AdvanceDispatchesSecurityTests(unittest.TestCase):
         self.assertEqual(review_classify.classify_version_space(
             {'review_kind': 'formal', 'version': 1}), 'formal')
 
-    # A3: a running security review at the head starts nothing new.
+    # A3: a running or unrecorded security review at the head starts nothing new.
 
     def test_running_security_review_dispatches_nothing_new(self):
         # The store moves a security claim from CLAIMED only to UNKNOWN or
@@ -191,6 +191,41 @@ class AdvanceDispatchesSecurityTests(unittest.TestCase):
         self.assertEqual(self.real.get(TASK)['review_dispatch_claim'], claims_before)
         self.assertEqual(self._plan(dispatch)['step'], NOT_PASS)
         self.assertEqual(dispatch.calls, [])
+
+    def test_unrecorded_security_result_dispatches_nothing_new(self):
+        # Security v91 F1: a security claim at the head whose result is not
+        # recorded (UNKNOWN: the dispatch lost its process, or stopped on a
+        # quota limit) is not a PASS, so advance reports the waiting step and
+        # starts no new security or formal review.
+        for extra in ({}, {'unknown_reason': 'QUOTA_OR_USAGE_LIMIT'}):
+            with self.subTest(extra=extra):
+                temp = tempfile.TemporaryDirectory()
+                self.addCleanup(temp.cleanup)
+                self.real = task_store.TaskStore(Path(temp.name).resolve() / 'tasks')
+                self.store = _AdvanceStore(self.real)
+                self.repairs = []
+                record = _seed(self.real, state='CLAIMED')
+                claimed = record['review_dispatch_claim'][0]
+                # The store moves a CLAIMED claim on to UNKNOWN (no session, no result).
+                self.real.compare_and_update(
+                    TASK, expected={'record_sha256': record['record_sha256']},
+                    review_dispatch_claim=[dict(claimed, state='UNKNOWN', **extra)])
+                claims_before = self.real.get(TASK)['review_dispatch_claim']
+                self.assertEqual(claims_before[0]['state'], 'UNKNOWN')
+                self.assertNotIn('review_result', claims_before[0])
+                dispatch = _Dispatch()
+                result = self._advance(dispatch)
+                self.assertEqual(result['step'], NOT_PASS, result)
+                self.assertEqual(result['codes'][0], NOT_PASS)
+                self.assertNotIn('review_kind', result)
+                self.assertNotIn('security_review_version', result)
+                self.assertEqual(dispatch.calls, [])
+                self.assertEqual(self.repairs, [])
+                self.assertEqual(self.real.get(TASK)['review_dispatch_claim'], claims_before)
+                planned = self._plan(dispatch)
+                self.assertEqual(planned['step'], NOT_PASS)
+                self.assertNotIn('review_kind', planned)
+                self.assertEqual(dispatch.calls, [])
 
     # A4: a security FAIL at the head goes to the existing security repair path.
 
