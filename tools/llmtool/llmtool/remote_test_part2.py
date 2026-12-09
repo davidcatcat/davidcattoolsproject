@@ -210,7 +210,7 @@ def _ssh_timeout_diagnostic(exc, *, module_count=None):
 
 def _record_outcome(store, task_id, task, *, result, code, executor_task, sha, modules,
                     diagnostic=None, host=None):
-    """Persist and deliver one no-receipt outcome; #3920 ``host``: its host name."""
+    """Persist and deliver one no-receipt outcome (#3920: with ``host``)."""
     safe_executor = executor_task if type(executor_task) is str and _TASK.fullmatch(executor_task) else None
     safe_sha = sha if type(sha) is str and _SHA.fullmatch(sha) else None
     safe_modules = sorted({item for item in modules
@@ -287,11 +287,8 @@ def _remote_test_timeouts(ssh_timeout=None, module_count=1):
 
 
 def _ssh_argv(config, sha, ref, modules, module_timeout, total_timeout):
-    """The one EC2 SSH command; every dynamic value is a validated argv word.
-
-    #3920 per-host ``-o`` integers, rechecked here: ConnectTimeout (else 10)
-    for a cold-starting ProxyCommand; keep-alive only when the host sets it.
-    """
+    """The EC2 SSH argv of validated words; #3920 per-host ``-o`` ints
+    rechecked: ConnectTimeout (else 10), keep-alive only if set."""
     connect, interval, count = (_ssh_int(config, key, high) for key, high in _SSH_INT_OPTIONS)
     if count is not None and interval is None:
         raise LLMToolError(_CONFIG_INVALID)
@@ -307,8 +304,7 @@ def _ssh_argv(config, sha, ref, modules, module_timeout, total_timeout):
 
 
 def _host_line(name):
-    """#3920 run_in_line keywords: ec2-1 keeps the #3657 line, another host
-    waits in its own ``<line dir>-<name>``. May raise LineUnsafe."""
+    """#3920: ec2-1 keeps the #3657 line, others ``<dir>-<name>``."""
     if name == _FIRST_HOST:
         return {}
     return {'line_dir': _ec2_line.default_line_dir() + '-' + name}
@@ -329,10 +325,7 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
                     hosted=False, get=None, post=None, get_bytes=None, now=None,
                     local=False, local_check=None, host=None):
     """Run one SSH session after local Task, D6, module and config admission.
-
-    #3920: ``host`` is the PM's choice of host by name (``_select_host``);
-    any result is that host's and is never retried on another host.
-    """
+    #3920 ``host``: the PM's named host; never retried on another."""
     store = TaskStore() if store is None else store
     try:
         task = store.get(task_id)
@@ -340,7 +333,7 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
         return {'result': 'UNKNOWN', 'code': 'TASK_UNREADABLE',
                 'persisted': False, 'delivery': 'NOT_DELIVERED_TASK_UNREADABLE',
                 'event_id': None}
-    def denied(code, host=None):  # #3920: after the choice, the host's refusal
+    def denied(code, host=None):
         return _record_outcome(store, task_id, task, result='ADMISSION_DENIED',
                                code=code, executor_task=executor_task, sha=sha,
                                modules=modules if type(modules) in (tuple, list, set) else (),
@@ -422,7 +415,7 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
     if not selected or not set(selected).issubset(admitted):
         return denied('MODULE_NOT_ADMITTED')
     if host is not None and (local or hosted):
-        return denied('ARGUMENT_INVALID')  # #3920: a host names an EC2 host only
+        return denied('ARGUMENT_INVALID')  # #3920: EC2 only
     if local:  # #3560 S2: remote_test_local.py
         return _run_local(store, task_id, task, executor_task, sha, selected,
                           registration, local_check, hosted)
@@ -453,7 +446,7 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
         line = _host_line(name)
     except _ec2_line.LineUnsafe:
         return denied(_ec2_line.LINE_UNSAFE, name)
-    # #3657: wait in this user's EC2 line (ec2_test_line); recheck at the turn.
+    # #3657: wait in the host's EC2 line; recheck at the turn.
     kind, value = _ec2_line.run_in_line(
         lambda send: _ec2_session(store, task_id, task, executor_task, sha, selected,
                                   command_digest, send, name),
@@ -470,7 +463,7 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
 
 def _ec2_session(store, task_id, task, executor_task, sha, selected, command_digest, send,
                  host):
-    """One send on the chosen ``host``, whose name each result records."""
+    """One send on ``host``, named in each result."""
     def outcome(result, code, diagnostic=None):
         return _record_outcome(store, task_id, task, result=result, code=code,
                                executor_task=executor_task, sha=sha, modules=selected,

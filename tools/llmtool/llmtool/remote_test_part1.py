@@ -62,8 +62,7 @@ def _valid_failure_excerpt(value):
     except UnicodeError:
         return False
 
-# This is deliberately a fixed program. Dynamic values arrive as individually
-# validated argv words; no Task value becomes a command or script fragment.
+# A fixed program: dynamic values are validated argv words, never script.
 _REMOTE_SCRIPT = r'''import fcntl,hashlib,json,math,os,re,shutil,stat,subprocess,sys,tempfile,time
 from datetime import datetime,timezone
 if len(sys.argv)<7: sys.exit(40)
@@ -361,8 +360,7 @@ _CONFIG_MISSING = 'ADMISSION_DENIED: remote test config is missing or invalid'
 _CONFIG_INVALID = 'ADMISSION_DENIED: remote test config is invalid'
 _HOST_UNKNOWN = 'ADMISSION_DENIED: remote test host is unknown'
 _CONFIG_REQUIRED = frozenset(('host', 'user', 'repo_path', 'python'))
-# #3920 optional per-host SSH values (key, highest); none set gives the
-# pre-#3920 command. The wait stays below part2's 60 s SSH timeout margin.
+# #3920 optional per-host SSH ints (key, max); wait < part2's 60 s margin.
 _CONNECT_TIMEOUT_DEFAULT = 10
 _CONNECT_TIMEOUT_MAX = 59
 _SERVER_ALIVE_INTERVAL_MAX = 300
@@ -371,15 +369,14 @@ _SSH_INT_OPTIONS = (('connect_timeout', _CONNECT_TIMEOUT_MAX),
                     ('server_alive_interval', _SERVER_ALIVE_INTERVAL_MAX),
                     ('server_alive_count_max', _SERVER_ALIVE_COUNT_MAX))
 _CONFIG_OPTIONAL = frozenset(key for key, _ in _SSH_INT_OPTIONS)
-# #3920 host names are numbered and a number is never reused; the single-host
-# config is host ec2-1. Multi-host: {"hosts": [entry + name], "default": name}.
+# #3920 numbered names, never reused; single-host config is ec2-1.
 _HOST_NAME = re.compile(r'ec2-[1-9][0-9]{0,3}\Z')
 _FIRST_HOST = 'ec2-1'
 _MAX_HOSTS = 8
 
 
 def _host_entry(value, named=False):
-    """Validate the single-host config, or one named multi-host entry."""
+    """The single-host config, or one named ``hosts`` entry."""
     required = _CONFIG_REQUIRED | ({'name'} if named else set())
     if (type(value) is not dict or
             not required <= set(value) <= required | _CONFIG_OPTIONAL or
@@ -401,7 +398,7 @@ def _host_entry(value, named=False):
 
 
 def _config(path=None):
-    """Read the remote-test config: one host, or the #3920 ``hosts`` form."""
+    """One host, or #3920 ``{"hosts": [...], "default": name}``."""
     path = Path(path or Path.home() / '.config/llmtool/remote-test.json')
     try:
         info = path.lstat()
@@ -427,9 +424,7 @@ def _config(path=None):
 
 
 def _select_host(config, requested=None):
-    """#3920: the one host of a run, ``(name, entry)``: the PM's ``requested``
-    name, else the config ``default`` (the single-host config is ec2-1).
-    Never another host on failure; unknown: LLMToolError(_HOST_UNKNOWN)."""
+    """#3920 ``(name, entry)``: ``requested``, else ``default``. No fallback."""
     want = config.get('default', _FIRST_HOST) if requested is None else requested
     for entry in config.get('hosts') or [dict(config, name=_FIRST_HOST)]:
         if entry['name'] == want:

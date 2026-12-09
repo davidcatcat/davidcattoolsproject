@@ -65,15 +65,13 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
 
     Admission refuses with a stable code and runs nothing unless the incident
     is readable and open, records ``sha`` and records every module as failing
-    (none given: all), within the store's module limit. The run is the Task
-    session (same program, timeout and receipt checks). The output fields
-    are screened again (``_screen_incident_receipt``): a hit records
-    UNKNOWN/RECEIPT_SENSITIVE, a contradicting receipt UNKNOWN/
+    (none given: all), within the store's module limit. Same program, timeout
+    and receipt checks as a Task; output fields are screened again: a hit
+    records UNKNOWN/RECEIPT_SENSITIVE, a contradicting receipt UNKNOWN/
     RECEIPT_INCONSISTENT, each without the receipt. The fetched ref is the
     SHA; nothing pushes, resets or updates a ref, and no CI job runs. The
     result goes to the incident (``append_remote_test``), never to a Task.
-    #3920: the host is chosen as for a Task and every later reply names it,
-    as do the stored entry and its receipt (for every host, ec2-1 included).
+    #3920: host chosen as for a Task; later replies, entry and receipt name it.
     """
     from . import main_incident_store as incident_store
     if type(incident_id) is not str or not incident_store.INCIDENT_ID.fullmatch(incident_id):
@@ -112,7 +110,6 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
     command_digest = _command_digest(argv)
 
     def finish(result, code, receipt=None):
-        # #3920: the stored entry names the host that ran it, for every host.
         record_entry = {'sha': sha, 'modules': list(selected), 'result': result, 'code': code,
                         'receipt': receipt, 'where': incident_store.REMOTE_TEST_WHERE,
                         'recorded_at': incident_store.utc_stamp(now),
@@ -139,7 +136,7 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
         if screened is None:
             return finish('UNKNOWN', INCIDENT_RECEIPT_SENSITIVE)
         receipt = dict(screened, incident_id=incident_id, command_digest=command_digest)
-        receipt[incident_store.REMOTE_TEST_HOST] = name  # #3920, bound before the digest
+        receipt[incident_store.REMOTE_TEST_HOST] = name  # before the digest
         if not incident_store.receipt_consistent(receipt):
             return finish('UNKNOWN', INCIDENT_RECEIPT_INCONSISTENT)
         receipt['receipt_digest'] = incident_store.remote_test_digest(receipt)
@@ -179,10 +176,7 @@ def _incident_check(incident_id, sha, root):
 def _known_receipt(store, task_id, task, executor_task, sha, selected, command_digest,
                    host=_FIRST_HOST):
     """The cached same-head receipt that makes a new EC2 run unnecessary, else None.
-
-    #3920: only a receipt from the selected ``host`` counts; a stored receipt
-    without a host name predates #3920 and was run by ec2-1.
-    """
+    #3920: only the selected ``host``'s; a receipt without a host is ec2-1's."""
     for known in reversed(task.get('remote_test_receipts', [])):
         if (known.get('executor_task') != executor_task or known.get('source_sha') != sha):
             continue
@@ -198,11 +192,9 @@ def _known_receipt(store, task_id, task, executor_task, sha, selected, command_d
 
 def _ec2_recheck(store, task_id, executor_task, sha, selected, command_digest, common_dir,
                  denied, pr=None, older=False, host=_FIRST_HOST):
-    """#3657: at its turn, admission's checks again (moved head, known receipt).
-
-    Fails closed like admission. ``pr`` (only for a PR call that waited): its
-    fresh head must still be ``sha`` (``older``: admission had older heads).
-    """
+    """#3657: at its turn, admission's checks again (moved head, known receipt),
+    failing closed. ``pr`` (a PR call that waited): its fresh head must still
+    be ``sha`` (``older``: admission had older heads)."""
     try:
         task = store.get(task_id)
     except (KeyError, LLMToolError):
@@ -537,7 +529,7 @@ def _now():
 
 
 def _ssh_int(entry, key, high):
-    """#3920: a validated SSH option integer in 1..high, or None when unset."""
+    """#3920: a config int in 1..high, or None when unset."""
     if key not in entry:
         return None
     value = entry[key]
