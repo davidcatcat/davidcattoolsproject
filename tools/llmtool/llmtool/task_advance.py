@@ -3314,8 +3314,27 @@ def _remote_test_receipt_summary(record, head):
                 selfdev_test_backend.is_local_backend(
                     selfdev_test_backend.attempt_backend(receipt))):
             summary['backend'] = selfdev_test_backend.BACKEND_LOCAL
+        elif hosted_run_id is None:
+            # #3920: an EC2 summary names the host that ran it; a receipt
+            # stored before #3920 has no host name and was run by ec2-1.
+            host = receipt.get('host', remote_test._FIRST_HOST)
+            if type(host) is not str or remote_test._HOST_NAME.fullmatch(host) is None:
+                return None
+            summary['host'] = host
         return summary
     return None
+
+
+def _summary_host(summary):
+    """#3920: the host name an EC2 summary shows.
+
+    _remote_test_receipt_summary already reads a pre-#3920 receipt as ec2-1;
+    a summary without the key is read the same way.
+    """
+    host = summary.get('host', remote_test._FIRST_HOST)
+    if type(host) is str and remote_test._HOST_NAME.fullmatch(host) is not None:
+        return host
+    return 'UNKNOWN'
 
 
 def _post_remote_test_comment(gh_runner, root, number, task_id, d6, head, summary):
@@ -3323,7 +3342,7 @@ def _post_remote_test_comment(gh_runner, root, number, task_id, d6, head, summar
     hosted_run_id = summary.get('hosted_run_id')
     prefix = (f"remote-test (GitHub-hosted run {hosted_run_id}), result="
               if hosted_run_id is not None
-              else "EC2 remote-test, result=")
+              else f"EC2 remote-test, host={_summary_host(summary)}, result=")
     if hosted_run_id is None and summary.get('backend') == selfdev_test_backend.BACKEND_LOCAL:
         # #3560 slice S2 (R5): a local attempt ran on the user's own machine.
         prefix = "local exact-head test (own machine), result="
@@ -6273,22 +6292,29 @@ def _remote_test_timeout_count(record, d6):
 
 
 def _run_remote_test(store, task_id, executor_task, head, ref, pr, *, hosted=False,
-                     local=False):
+                     local=False, host=None):
     """Run one remote test through the CLI adapter and return its emitted result.
 
     #3560 slice S2 (R5): a local attempt has no CLI option; it calls
     remote_test.run_remote_test with local=True, which admits it exactly as
     the CLI path does and runs it through selfdev_local_check only.
+
+    #3920: ``host`` is the PM's EC2 host name (``--host``), passed unchanged;
+    run_remote_test checks it against the config and refuses it for a local
+    or hosted attempt. None keeps the configured default host.
     """
     if local:
+        host_kwargs = {} if host is None else {'host': host}
         value = remote_test.run_remote_test(
             task_id, executor_task=executor_task, sha=head, ref=ref, modules=[],
-            pr=pr, store=store, local=True)
+            pr=pr, store=store, local=True, **host_kwargs)
         return value if type(value) is dict else {}
     args_kwargs =dict(task_id=task_id, executor_task=executor_task, sha=head,
                        ref=ref, module=[], pr=pr)
     if hosted:
         args_kwargs['hosted'] = True
+    if host is not None:
+        args_kwargs['host'] = host
     args = Namespace(**args_kwargs)
     captured = io.StringIO()
     with contextlib.redirect_stdout(captured):
@@ -6297,6 +6323,21 @@ def _run_remote_test(store, task_id, executor_task, head, ref, pr, *, hosted=Fal
         return json.loads(captured.getvalue().strip())
     except (TypeError, ValueError):
         return value if type(value) is dict else {}
+
+
+def _attempt_host(remote_result):
+    """#3920: the valid host name a remote-test reply records, else None.
+
+    A receipt names it at its top level, a no-receipt outcome on ``outcome``.
+    """
+    if type(remote_result) is not dict:
+        return None
+    outcome = remote_result.get('outcome')
+    for value in (remote_result.get('host'),
+                  outcome.get('host') if type(outcome) is dict else None):
+        if type(value) is str and remote_test._HOST_NAME.fullmatch(value) is not None:
+            return value
+    return None
 
 
 TEST_REPAIR_NO_CHANGE_STOP = 'TEST_REPAIR_NO_CHANGE_STOP'
@@ -10195,8 +10236,12 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                   record_result_call=None, merge_gh_runner, label_gh_runner=None,
                   owner_acceptance=None, owner_exception=None, executor_task=None,
                   sleep_fn=None, sleep=None, ci_job_log_fetch=None, job_log_fetch=None,
-                  profile=_UNSET, ack_context=None, plan=False, installed_git_runner=None):
+                  profile=_UNSET, ack_context=None, plan=False, installed_git_runner=None,
+                  remote_test_host=None):
     """One advance step; the caller holds the advance lease and passes guarded runners.
+
+    remote_test_host (#3920, ``--host``) names the EC2 host a RUN_REMOTE_TEST
+    step uses; None keeps the configured default. Other steps ignore it.
 
     installed_git_runner is the unguarded git runner for the installed-checkout
     fast-forward after a merge (#1019): that update acts on the canonical
@@ -10768,6 +10813,9 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             # #3560 slice S2 (R5): selected only by the acknowledged setting.
             local = selfdev_test_backend.is_local_backend(backend)
             run_backend = {'local': True} if local else {'hosted': hosted}
+            if remote_test_host is not None:
+                # #3920: the PM's host choice; a local or hosted backend refuses it.
+                run_backend['host'] = remote_test_host
             try:
                 remote_result = _run_remote_test(
                     store, task_id, executor_task, d6['result_head'],
@@ -10784,6 +10832,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 if _names_attempt_backend(backend, backend):
                     # #3560 slice S1 (R3): the attempt just run names its backend.
                     result['backend'] = backend
+                attempt_host = _attempt_host(remote_result)
+                if attempt_host is not None:
+                    # #3920: the EC2 host this attempt ran on (or was refused on).
+                    result['host'] = attempt_host
                 try:
                     fresh_record = store.get(task_id)
                 except Exception:

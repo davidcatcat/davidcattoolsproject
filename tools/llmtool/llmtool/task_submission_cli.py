@@ -992,6 +992,37 @@ def _task_view(record):
     return view
 
 
+# #3920: the PM's explicit EC2 host choice for one remote test. The name is
+# checked against the remote-test config before any SSH connection.
+_REMOTE_TEST_HOST_HELP = ('EC2 remote-test host name from the remote-test config '
+                          '(for example ec2-2); default: the configured default host')
+
+
+def _remote_test_host_refusal(task_id, host, config_path=None):
+    """#3920: refuse an advance or drive ``--host`` that names no configured host.
+
+    None when ``host`` is None or names a configured host. Otherwise the
+    refusal result, with the run_remote_test code (CONFIG_INVALID or
+    HOST_UNKNOWN), before any step runs and before any SSH connection. The
+    remote-test step checks the name again when it runs.
+    """
+    if host is None:
+        return None
+    from . import remote_test
+    try:
+        config = remote_test._config(config_path)
+    except LLMToolError:
+        code = 'CONFIG_INVALID'
+    else:
+        try:
+            remote_test._select_host(config, host)
+            return None
+        except LLMToolError:
+            code = 'HOST_UNKNOWN'
+    return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
+            'next': 'REFUSED', 'codes': [code], 'acked': []}
+
+
 def add_task_submission_parsers(actions):
     adopt = actions.add_parser(
         'adopt', help='Adopt open Tasks from an ended PM session')
@@ -1276,6 +1307,7 @@ def add_task_submission_parsers(actions):
                          help='merged integration PR containing the reviewed head')
     advance.add_argument('--reviewer-session-done', action='store_true',
                          help='record REVIEW_BLOCKED when the dispatched Reviewer has ended without a verdict')
+    advance.add_argument('--host', metavar='NAME', help=_REMOTE_TEST_HOST_HELP)
     advance.add_argument('--plan', action='store_true',
                          help=('read-only: print the step the next advance would take, with '
                                'the same other options, and stop; advisory only'))
@@ -1300,6 +1332,7 @@ def add_task_submission_parsers(actions):
                        help='merged integration PR containing the reviewed head')
     drive.add_argument('--reviewer-session-done', action='store_true',
                        help='record REVIEW_BLOCKED when the dispatched Reviewer has ended without a verdict')
+    drive.add_argument('--host', metavar='NAME', help=_REMOTE_TEST_HOST_HELP)
     drive.add_argument('--pm-session',
                        help=('caller PM session (native UUID or pm- ID); default: '
                              'CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID'))
@@ -1465,6 +1498,7 @@ def add_task_submission_parsers(actions):
     remote_test.add_argument('--pr', type=int, help='PR whose recorded head is the expected SHA')
     remote_test.add_argument('--hosted', action='store_true',
                              help='run on the GitHub-hosted workflow instead of EC2')
+    remote_test.add_argument('--host', metavar='NAME', help=_REMOTE_TEST_HOST_HELP)
     remote_test.add_argument('--pm-session',
                              help=('caller PM session (native UUID or pm- ID); default: '
                                    'CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID'))
@@ -2569,10 +2603,14 @@ def run_task_replan(args, *, store=None, stdout=None, main_sha_reader=None):
 
 def run_task_remote_test(args, *, store=None, stdout=None):
     from .remote_test import run_remote_test
+    # #3920: ``--host`` is passed only when given, so a call without it is
+    # the pre-#3920 call and uses the configured default host.
+    host = getattr(args, 'host', None)
+    host_kwargs = {} if host is None else {'host': host}
     result = run_remote_test(args.task_id, executor_task=args.executor_task,
                              sha=args.sha, ref=args.ref, modules=args.module,
                              pr=args.pr, store=store,
-                             hosted=getattr(args, 'hosted', False))
+                             hosted=getattr(args, 'hosted', False), **host_kwargs)
     return _print(result, stdout)
 
 
@@ -2644,9 +2682,12 @@ def _review_ec2_line(task, head):
     if summary is None:
         return _REVIEW_EC2_NONE
     hosted_run_id = summary.get('hosted_run_id')
+    # #3920: an EC2 summary names its host (a pre-#3920 receipt: ec2-1); a
+    # local summary has no host and keeps its line.
+    host = (f"host={task_advance._summary_host(summary)}, " if 'host' in summary else '')
     prefix = (f"remote-test (GitHub-hosted run {hosted_run_id}): result="
               if hosted_run_id is not None
-              else "EC2 remote-test: result=")
+              else f"EC2 remote-test: {host}result=")
     return (f"{prefix}{summary['result']}, "
             f"modules={','.join(summary['modules'])}, tests run={summary['ran_total']}, "
             f"seconds={summary['elapsed_s']}, receipt={summary['receipt_digest']}")
@@ -3423,6 +3464,14 @@ def run_task_advance(args, *, store=None, **adapters):
         adapters = dict(adapters, owner_exception=owner_exception)
     if executor_task is not None:
         adapters = dict(adapters, executor_task=executor_task)
+    remote_test_host = getattr(args, 'host', None)
+    if remote_test_host is not None:
+        # #3920: the remote-test step's EC2 host; checked before any step runs.
+        refusal = _remote_test_host_refusal(args.task_id, remote_test_host)
+        if refusal is not None:
+            _print(refusal)
+            return 1
+        adapters = dict(adapters, remote_test_host=remote_test_host)
     plan = getattr(args, 'plan', False)
     step_call = plan_advance if plan else advance
     captured = io.StringIO()
@@ -3555,6 +3604,10 @@ def run_task_drive(args, *, store=None, sleep=None, advance_call=None,
     refusal = _repair_root_task_refusal(store, args.task_id)
     if refusal is not None:
         return emit(1, refusal)
+    # #3920: an unknown --host is refused before the drive takes any step.
+    refusal = _remote_test_host_refusal(args.task_id, getattr(args, 'host', None))
+    if refusal is not None:
+        return emit(1, refusal)
     read_tree = source_freshness.code_tree if code_tree_read is None else code_tree_read
     tree_reads = []
 
@@ -3644,6 +3697,9 @@ def _run_task_drive_leased(args, store, caller_key, sleep, advance_call, adapter
     adapters = dict(adapters)
     if code_tree_read is not None:
         adapters['code_tree_read'] = code_tree_read
+    if getattr(args, 'host', None) is not None:
+        # #3920: every advance of this drive uses the PM's EC2 host choice.
+        adapters['remote_test_host'] = args.host
     label_call = adapters.pop('label_mac_ci_call', None)
     advance_call = pm_caller.guarded(
         task_advance.advance if advance_call is None else advance_call,

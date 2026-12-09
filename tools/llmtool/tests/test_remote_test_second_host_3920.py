@@ -8,6 +8,7 @@ GitHub or CI. No test data is credential-shaped.
 """
 
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -674,6 +675,240 @@ class IncidentHostTests(HostCase):
                          ('ADMISSION_DENIED', remote_test.INCIDENT_HOST_UNKNOWN))
         self.assertNotIn('host', result)
         self.assertEqual((transport.sent, appended), ([], []))
+
+
+def parser():
+    import argparse
+    from llmtool import task_submission_cli
+    root = argparse.ArgumentParser()
+    task_submission_cli.add_task_submission_parsers(root.add_subparsers(dest='action'))
+    return root
+
+
+class PmHostChoiceTests(HostCase):
+    """#3920 PM_SPEC_CORRECTION 4: the PM chooses the host per run with --host."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_config(MULTI)
+        from llmtool import task_advance, task_submission_cli
+        self.cli, self.advance = task_submission_cli, task_advance
+
+    def test_remote_test_advance_and_drive_accept_an_optional_host(self):
+        root = parser()
+        remote = ['remote-test', '1' * 32, '--executor-task', 'd6-task', '--sha', SHA,
+                  '--ref', REF]
+        self.assertIsNone(root.parse_args(remote).host)
+        self.assertEqual(root.parse_args(remote + ['--host', 'ec2-2']).host, 'ec2-2')
+        for action in ('advance', 'drive'):
+            with self.subTest(action=action):
+                self.assertIsNone(root.parse_args([action, '1' * 32]).host)
+                self.assertEqual(
+                    root.parse_args([action, '1' * 32, '--host', 'ec2-2']).host, 'ec2-2')
+
+    def test_task_remote_test_cli_runs_on_the_chosen_host(self):
+        from argparse import Namespace
+        store = Store()
+        transport = Transport()
+        real = remote_test.run_remote_test
+        seen = []
+
+        def run(*args, **kwargs):
+            seen.append(dict(kwargs))
+            return real(*args, config_path=self.config, transport=transport, **kwargs)
+        args = Namespace(task_id=store.task['task_id'], executor_task='d6-task', sha=SHA,
+                         ref=REF, module=['test_remote_test'], pr=None, hosted=False,
+                         host='ec2-2')
+        out = io.StringIO()
+        with patch.object(remote_test, 'run_remote_test', side_effect=run):
+            self.cli.run_task_remote_test(args, store=store, stdout=out)
+        self.assertEqual(seen[0]['host'], 'ec2-2')
+        self.assertEqual(transport.sent[0][0], SECOND_ARGV)
+        self.assertEqual(json.loads(out.getvalue())['host'], 'ec2-2')
+        # Without --host the call is the pre-#3920 call: no host keyword, and
+        # the configured default host (ec2-1) runs it.
+        del args.host
+        seen.clear()
+        out = io.StringIO()
+        with patch.object(remote_test, 'run_remote_test', side_effect=run):
+            self.cli.run_task_remote_test(args, store=store, stdout=out)
+        self.assertNotIn('host', seen[0])
+        self.assertEqual(transport.sent[-1][0], PRE_3920_ARGV)
+        self.assertEqual(json.loads(out.getvalue())['host'], 'ec2-1')
+
+    def test_unknown_cli_host_is_refused_before_ssh(self):
+        from argparse import Namespace
+        store = Store()
+        transport = Transport()
+        real = remote_test.run_remote_test
+        args = Namespace(task_id=store.task['task_id'], executor_task='d6-task', sha=SHA,
+                         ref=REF, module=['test_remote_test'], pr=None, hosted=False,
+                         host='ec2-9')
+        out = io.StringIO()
+        with patch.object(remote_test, 'run_remote_test', side_effect=lambda *a, **k: real(
+                *a, config_path=self.config, transport=transport, **k)):
+            self.cli.run_task_remote_test(args, store=store, stdout=out)
+        reply = json.loads(out.getvalue())
+        self.assertEqual((reply['result'], reply['code']), ('ADMISSION_DENIED', 'HOST_UNKNOWN'))
+        self.assertEqual(transport.sent, [])
+
+    def test_host_refusal_checks_the_configured_names(self):
+        refuse = self.cli._remote_test_host_refusal
+        self.assertIsNone(refuse('t', None, self.config))
+        self.assertIsNone(refuse('t', 'ec2-1', self.config))
+        self.assertIsNone(refuse('t', 'ec2-2', self.config))
+        for name in ('ec2-3', 'EC2-2', 'second-ec2', ''):
+            with self.subTest(name=name):
+                self.assertEqual(refuse('t', name, self.config)['codes'], ['HOST_UNKNOWN'])
+        self.write_config(SINGLE)
+        self.assertIsNone(refuse('t', 'ec2-1', self.config))
+        self.assertEqual(refuse('t', 'ec2-2', self.config)['codes'], ['HOST_UNKNOWN'])
+        missing = self.base / 'missing.json'
+        self.assertEqual(refuse('t', 'ec2-1', missing)['codes'], ['CONFIG_INVALID'])
+
+    def advance_args(self, **extra):
+        from argparse import Namespace
+        return Namespace(task_id='1' * 32, pr=17, merge=False, owner_acceptance=None,
+                         owner_exception=None, executor_task=None, integration_pr=None,
+                         reviewer_session_done=False, plan=False, pm_session=None, **extra)
+
+    def cli_gates(self):
+        from llmtool import pm_caller
+        for target, name, value in (
+                (pm_caller, 'check_caller', 'pm-' + '3' * 32),
+                (self.cli, '_pending_split_refusal', None),
+                (self.cli, '_repair_root_task_refusal', None),
+                (self.cli, '_attach_advance_no_change_reply', None),
+                (remote_test, '_config', MULTI)):
+            patcher = patch.object(target, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_task_advance_passes_the_host_to_its_remote_test_step(self):
+        self.cli_gates()
+        calls = []
+        with patch.object(self.advance, 'advance',
+                          side_effect=lambda **kwargs: calls.append(kwargs) or
+                          {'step': 'RUN_REMOTE_TEST', 'codes': []}), \
+                patch.object(self.cli, '_print'):
+            self.cli.run_task_advance(self.advance_args(host='ec2-2'), store=Store())
+            self.cli.run_task_advance(self.advance_args(), store=Store())
+        self.assertEqual(calls[0]['remote_test_host'], 'ec2-2')
+        self.assertNotIn('remote_test_host', calls[1])
+
+    def test_task_advance_refuses_an_unknown_host_before_any_step(self):
+        self.cli_gates()
+        printed = []
+        with patch.object(self.advance, 'advance',
+                          side_effect=AssertionError('advance ran')), \
+                patch.object(self.cli, '_print', side_effect=printed.append):
+            self.assertEqual(
+                self.cli.run_task_advance(self.advance_args(host='ec2-3'), store=Store()), 1)
+        self.assertEqual(printed[0]['codes'], ['HOST_UNKNOWN'])
+
+    def test_task_drive_passes_the_host_to_every_advance(self):
+        from argparse import Namespace
+        from llmtool import task_drive
+        self.cli_gates()
+        seen = []
+        with patch.object(task_drive, 'drive',
+                          side_effect=lambda **kwargs: seen.append(kwargs) or
+                          {'step': 'CLOSED', 'codes': ['X']}), \
+                patch('llmtool.gw_agent_sessions.sweep_quietly'):
+            for host in ('ec2-2', None):
+                args = Namespace(task_id='1' * 32, merge=False, max_steps=3,
+                                 poll_seconds=0, pr=17, integration_pr=None,
+                                 reviewer_session_done=False, host=host)
+                self.cli._run_task_drive_leased(args, Store(), 'pm-' + '3' * 32,
+                                                None, None, {})
+        self.assertEqual(seen[0]['remote_test_host'], 'ec2-2')
+        self.assertNotIn('remote_test_host', seen[1])
+
+    def test_task_drive_refuses_an_unknown_host_before_any_step(self):
+        from argparse import Namespace
+        self.cli_gates()
+        printed = []
+        args = Namespace(task_id='1' * 32, merge=False, max_steps=3, poll_seconds=0,
+                         pr=17, integration_pr=None, reviewer_session_done=False,
+                         host='ec2-3', restart_on_source_change=False, pm_session=None)
+        with patch.object(self.cli, '_run_task_drive_leased',
+                          side_effect=AssertionError('drive ran')), \
+                patch.object(self.cli, '_print', side_effect=printed.append):
+            self.assertEqual(self.cli.run_task_drive(args, store=Store()), 1)
+        self.assertEqual(printed[0]['codes'], ['HOST_UNKNOWN'])
+
+    def test_advance_remote_test_step_sends_the_host(self):
+        seen = []
+
+        def cli_run(args, *, store):
+            seen.append(vars(args))
+            return 0
+        with patch.object(self.cli, 'run_task_remote_test', side_effect=cli_run):
+            self.advance._run_remote_test(Store(), '1' * 32, 'd6-task', SHA, REF, 17,
+                                          host='ec2-2')
+            self.advance._run_remote_test(Store(), '1' * 32, 'd6-task', SHA, REF, 17)
+        self.assertEqual(seen[0]['host'], 'ec2-2')
+        self.assertNotIn('host', seen[1])
+        local = []
+        with patch.object(remote_test, 'run_remote_test',
+                          side_effect=lambda *a, **k: local.append(k) or {}):
+            self.advance._run_remote_test(Store(), '1' * 32, 'd6-task', SHA, REF, 17,
+                                          local=True, host='ec2-2')
+        # A local attempt gets the host too, so run_remote_test refuses it.
+        self.assertEqual(local[0]['host'], 'ec2-2')
+
+    def test_attempt_host_reads_a_receipt_or_an_outcome(self):
+        attempt = self.advance._attempt_host
+        self.assertEqual(attempt({'host': 'ec2-2'}), 'ec2-2')
+        self.assertEqual(attempt({'outcome': {'host': 'ec2-1'}}), 'ec2-1')
+        for value in ({}, {'host': 'second-ec2'}, {'outcome': {'host': 7}}, None, 'x'):
+            with self.subTest(value=value):
+                self.assertIsNone(attempt(value))
+
+
+class PmVisibleHostTests(unittest.TestCase):
+    """#3920: the advance summary and PR comment name the host."""
+
+    def receipt(self, **extra):
+        value = {'task_id': '1' * 32, 'source_sha': SHA, 'result': 'FAIL',
+                 'modules': ['test_remote_test'], 'ran_total': 1, 'elapsed_s': 1.0,
+                 'failures': ['test_remote_test'], 'final': ['FAILED (failures=1)']}
+        value.update(extra)
+        value['receipt_digest'] = hashlib.sha256(_json_bytes(value)).hexdigest()
+        return value
+
+    def summary(self, receipt):
+        from llmtool import task_advance
+        return task_advance._remote_test_receipt_summary(
+            {'remote_test_receipts': [receipt]}, SHA)
+
+    def comment(self, summary):
+        from llmtool import task_advance
+        calls = []
+        task_advance._post_remote_test_comment(
+            lambda _root, argv: calls.append(argv) or SimpleNamespace(returncode=0),
+            '/repo', 17, '1' * 32, {'task_id': 'd6-task'}, SHA, summary)
+        return calls[0][calls[0].index('--body') + 1].split('\n', 1)[1]
+
+    def test_summary_and_comment_name_the_host(self):
+        for extra, host in (({}, 'ec2-1'), ({'host': 'ec2-1'}, 'ec2-1'),
+                            ({'host': 'ec2-2'}, 'ec2-2')):
+            with self.subTest(extra=extra):
+                summary = self.summary(self.receipt(**extra))
+                self.assertEqual(summary['host'], host)
+                self.assertTrue(self.comment(summary).startswith(
+                    f'EC2 remote-test, host={host}, result=FAIL, modules=test_remote_test, '))
+
+    def test_summary_with_an_invalid_host_is_not_shown(self):
+        for bad in ('second-ec2', 'EC2-2', 7, None):
+            with self.subTest(host=bad):
+                self.assertIsNone(self.summary(self.receipt(host=bad)))
+
+    def test_hosted_summary_names_no_host(self):
+        summary = self.summary(self.receipt(actions={'run_id': 41}))
+        self.assertNotIn('host', summary)
+        self.assertTrue(self.comment(summary).startswith(
+            'remote-test (GitHub-hosted run 41), result=FAIL, '))
 
 
 if __name__ == '__main__':
