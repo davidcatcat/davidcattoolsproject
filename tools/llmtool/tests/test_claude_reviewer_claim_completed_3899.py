@@ -143,11 +143,11 @@ class ClaudeClaimCompletionTests(unittest.TestCase):
         self.addCleanup(stop.stop)
         self.digest = _digest(self.raw)
 
-    def run_result(self, comments):
+    def run_result(self, comments, *, reviewer_session_done=False):
         return review_result.record_review_result(
             store=self.store, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
             github_get=lambda _path: comments, common_dir=self.common,
-            config_dir=str(self.config))
+            config_dir=str(self.config), reviewer_session_done=reviewer_session_done)
 
     def assert_not_completed(self, before=None):
         claim = _claim(self.raw)
@@ -283,6 +283,45 @@ class ClaudeClaimCompletionTests(unittest.TestCase):
         self.assertEqual(self.run_result([_comment(body)])['state'], 'REVIEW_PASS')
         self.assert_not_completed(before)
         self.assertEqual(_claim(self.raw), before)
+
+    def test_unfinished_turn_with_session_done_leaves_the_claim(self):
+        # security v92 F1: with reviewer_session_done=True the usage step records
+        # usage for an unfinished turn, and the posted comment matches the
+        # transcript verdict; the claim still never completes while the turn is
+        # unfinished. The REVIEWER event is still recorded as on main.
+        body = _verdict(self.digest)
+        _write_transcript(self.config, body, finished=False)
+        before = _claim(self.raw)
+        result = self.run_result([_comment(body)], reviewer_session_done=True)
+        self.assertEqual(result['state'], 'REVIEW_PASS')
+        self.assertTrue(result['created'])
+        claim = _claim(self.raw)
+        self.assertTrue('usage' in claim or 'usage_unknown' in claim)
+        self.assert_not_completed(before)
+        # A direct completion attempt on that claim is refused too.
+        record = self.raw.get(TASK)
+        self.assertFalse(review_result._complete_claude_claim(
+            self.store, TASK, executor_task=EXECUTOR, pr_number=PR, version=1,
+            kind='formal', comment=_comment(body), event_id=_event_id(),
+            common_dir=self.common, config_dir=str(self.config)))
+        self.assertEqual(self.raw.get(TASK)['record_sha256'], record['record_sha256'])
+
+    def test_turn_with_a_pending_tool_use_leaves_the_claim(self):
+        # security v92 F1: a turn that ended with end_turn text but still has a
+        # tool_use without its tool_result has not finished.
+        body = _verdict(self.digest)
+        _write_transcript(self.config, body)
+        path = (self.config / 'projects' / ('-tmp-d6-' + REVIEWER) / (SESSION + '.jsonl'))
+        pending = {'type': 'assistant', 'message': {
+            'id': 'message-2', 'stop_reason': 'end_turn',
+            'content': [{'type': 'tool_use', 'id': 'tool-1', 'name': 'Read', 'input': {}}],
+            'usage': {'input_tokens': 1, 'output_tokens': 1}}}
+        with path.open('a', encoding='utf-8') as handle:
+            handle.write(json.dumps(pending) + '\n')
+        before = _claim(self.raw)
+        result = self.run_result([_comment(body)], reviewer_session_done=True)
+        self.assertEqual(result['state'], 'REVIEW_PASS')
+        self.assert_not_completed(before)
 
     def test_edited_comment_leaves_the_claim(self):
         body = _verdict(self.digest)

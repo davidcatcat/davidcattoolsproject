@@ -1109,6 +1109,13 @@ def _claude_transcript_block(claim, task, *, head, version, config_dir):
     The block is read from the claim's session transcript in its Reviewer
     account (the same reader and selection the #1568 relay uses). Anything
     unreadable, missing, ambiguous or not exact gives None.
+
+    Security v92 F1: a posted comment, or the caller's reviewer_session_done
+    flag, never proves the Reviewer finished. The block is given only when the
+    same transcript proves the Reviewer's turn finished (``turn_complete``: the
+    last assistant message ended with end_turn and every tool_use has its
+    tool_result), checked both before and after the blocks are read, so an
+    unfinished or still-growing turn never completes the claim.
     """
     from . import review_transcript
     if config_dir is None:
@@ -1118,13 +1125,17 @@ def _claude_transcript_block(claim, task, *, head, version, config_dir):
             return None
     if type(config_dir) is not str or not config_dir:
         return None
+    session, reviewer = claim['native_session_id'], claim['reviewer_task']
     try:
-        blocks = review_transcript.verdict_blocks(
-            claim['native_session_id'], config_dir, claim['reviewer_task'])
+        if review_transcript.turn_complete(session, config_dir, reviewer) is not True:
+            return None
+        blocks = review_transcript.verdict_blocks(session, config_dir, reviewer)
         if blocks is None:
             return None
         code, block = review_transcript.select_verdict(
             blocks, task=task, head=head, version=version)
+        if review_transcript.turn_complete(session, config_dir, reviewer) is not True:
+            return None
     except Exception:
         return None
     return block if code is None and type(block) is str else None
@@ -1148,7 +1159,9 @@ def _complete_claude_claim(store, task_id, *, executor_task, pr_number, version,
       ``event_id``;
     * the status word and the classified outcome agree (a malformed PASS
       never completes);
-    * the claim's own session transcript holds exactly this verdict, and the
+    * the claim's own session transcript proves the Reviewer's turn finished
+      (security v92 F1: usage, a posted comment or reviewer_session_done never
+      stands in for that proof) and holds exactly this verdict, and the
       claim's Reviewer D6 binds that session;
     * the screen keeps the text unchanged (a withheld verdict keeps the
       claim as it is);
@@ -1172,7 +1185,8 @@ def _complete_claude_claim(store, task_id, *, executor_task, pr_number, version,
                 review_classify.classify_item_version(claim) != version or
                 claim.get('state') != 'DISPATCHED' or
                 'comment_result' in claim or 'review_result' in claim or
-                # The Reviewer's turn has ended and its usage is recorded.
+                # Its usage (or usage_unknown) is recorded; this alone does
+                # not prove the turn ended (see _claude_transcript_block).
                 ('usage' in claim) == ('usage_unknown' in claim) or
                 not _claude_completion_candidate(claim)):
             return False
