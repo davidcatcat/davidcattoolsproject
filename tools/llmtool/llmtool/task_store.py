@@ -561,6 +561,8 @@ def _remote_test_outcome_shape_ok(outcome):
             return False
         fields.discard(_REMOTE_TEST_HOST_FIELD)
     return fields == _REMOTE_TEST_OUTCOME_FIELDS
+
+
 MAX_REMOTE_TEST_DISPATCHES = 32
 _REMOTE_TEST_DISPATCH_FIELDS = frozenset((
     'nonce', 'sha', 'executor_task', 'modules', 'dispatched_at', 'run_id', 'state'))
