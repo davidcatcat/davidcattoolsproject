@@ -958,7 +958,8 @@ class RemoteTestThroughLineTests(LineCase):
         expected = dict(json.loads(receipt_bytes()), task_id=store.task['task_id'],
                         run_id=store.task['run_id'], executor_task='d6-task',
                         pm_session=store.task['pm_session_id'],
-                        command_digest=result['command_digest'])
+                        command_digest=result['command_digest'],
+                        host='ec2-1')  # #3920: the single-host config is ec2-1
         self.assertEqual({key: value for key, value in result.items()
                           if key != 'receipt_digest'}, expected)
 
