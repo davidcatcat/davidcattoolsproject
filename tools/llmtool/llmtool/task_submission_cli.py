@@ -4422,22 +4422,39 @@ def _dispute_review_claims(record, pr, head=None):
 
 
 def _dispute_fail_verdict(record, pr, head):
-    """The latest COMPLETED formal verdict of this PR head, which must be a FAIL."""
+    """The latest COMPLETED verdict of this PR head and review kind, which must be a FAIL.
+
+    #3967: a security verdict is never newer than a formal verdict. The newest
+    completed claim is chosen within each review kind, and the formal kind is
+    tried first. A security PASS therefore cannot hide a general FAIL, and a
+    failed security review stays disputable when no formal FAIL exists.
+    """
     from .review_repair import verdict_findings
-    # An arbiter's ruling claim is not a formal verdict and is never disputed.
-    completed = [claim for claim in _dispute_review_claims(record, pr, head)
-                 if claim.get('state') == 'COMPLETED' and type(review_classify.recorded_version(claim)) is int and
-                 type(claim.get('review_result')) is dict and not _is_ruling_claim(claim)]
-    if not completed:
+    # An arbiter's ruling claim is not a review verdict and is never disputed.
+    by_kind = {review_classify.KIND_FORMAL: [], review_classify.KIND_SECURITY: []}
+    for claim in _dispute_review_claims(record, pr, head):
+        kind = review_classify.classify_item_kind(claim)
+        if (kind in by_kind and claim.get('state') == 'COMPLETED' and
+                type(review_classify.recorded_version(claim)) is int and
+                type(claim.get('review_result')) is dict and not _is_ruling_claim(claim)):
+            by_kind[kind].append(claim)
+    candidates = [
+        max(by_kind[kind], key=lambda item: review_classify.recorded_version(item))
+        for kind in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY)
+        if by_kind[kind]
+    ]
+    if not candidates:
         _dispute_refuse('DISPUTE_NO_FAIL_VERDICT')
-    claim = max(completed, key=lambda item: review_classify.recorded_version(item))
-    result = claim['review_result']
-    if review_classify.formal_result_word(result) not in (review_classify.WORD_FAIL, review_classify.WORD_FIX) or result.get('head') != head:
-        _dispute_refuse('DISPUTE_NO_FAIL_VERDICT')
-    findings = verdict_findings(result.get('review_text'))
-    if findings is None:
-        _dispute_refuse('DISPUTE_FINDINGS_INVALID')
-    return claim, findings
+    for claim in candidates:
+        result = claim['review_result']
+        if (review_classify.formal_result_word(result) in
+                (review_classify.WORD_FAIL, review_classify.WORD_FIX) and
+                result.get('head') == head):
+            findings = verdict_findings(result.get('review_text'))
+            if findings is None:
+                _dispute_refuse('DISPUTE_FINDINGS_INVALID')
+            return claim, findings
+    _dispute_refuse('DISPUTE_NO_FAIL_VERDICT')
 
 
 def _dispute_arbiter(record, claim):
@@ -4617,7 +4634,7 @@ _DISPUTE_ACTIONS = ('open', 'defer', 'rule', 'withdraw', 'arbitrate')
 
 
 def _check_newer_formal_outcome(record, *, pr, head_sha, review_version):
-    """Return the disputed COMPLETED FAIL/FIX claim, or refuse on newer formal outcomes."""
+    """Return the disputed COMPLETED FAIL/FIX claim, or refuse on a newer same-kind outcome."""
     raw_claims = record.get('review_dispatch_claim')
     if raw_claims is None:
         claims = []
@@ -4648,16 +4665,21 @@ def _check_newer_formal_outcome(record, *, pr, head_sha, review_version):
     if disputed_claim is None:
         _dispute_refuse('DISPUTE_NO_FAIL_VERDICT')
 
+    # #3967: compare the disputed verdict only with verdicts of the same review
+    # kind, so a security claim or event never reads as a newer general verdict.
+    disputed_kind = review_classify.classify_item_kind(disputed_claim)
     for item in claims:
         if review_classify.has_purpose(item):
             continue
-        if item.get('pr') == pr and item.get('head_sha') == head_sha:
+        if (item.get('pr') == pr and item.get('head_sha') == head_sha and
+                review_classify.classify_item_kind(item) == disputed_kind):
             ver = review_classify.recorded_version(item)
             if type(ver) is not int or ver > review_version:
                 _dispute_refuse('DISPUTE_VERDICT_NEWER')
 
     for ev in raw_events:
-        if ev.get('source') == 'REVIEWER' and ev.get('source_sha') == head_sha:
+        if (ev.get('source') == 'REVIEWER' and ev.get('source_sha') == head_sha and
+                review_classify.recorded_kind(ev) == disputed_kind):
             if review_classify.has_version(ev):
                 ev_ver = review_classify.recorded_version(ev)
                 if type(ev_ver) is not int or ev_ver > review_version:
