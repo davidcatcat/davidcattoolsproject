@@ -1,14 +1,18 @@
 """Offline configuration, executable-presence and read-only diagnostics inspection."""
 
+import base64
 import importlib
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import sysconfig
+import threading
+import time
 
 from .config import inspect_config
 from .diagnostics_reader import DiagnosticsReader, ReaderError
@@ -79,11 +83,487 @@ _COMPONENT_DEFAULT_REMEDIATIONS = {
 _AGENT_CLI_NAMES = ('claude', 'codex', 'agy', 'opencode')
 _GH_AUTH_TIMEOUT_SECONDS = 10
 
+# #3718 R-4: the remote Claude CLI doctor line.
+#
+# It appears only when the explicit Claude route setting selects a remote host.
+# One bounded, read-only call reaches that host the way the merged remote run
+# does: the same host, user and port, the same SSH hardening options, and a
+# fixed remote command. The configured CLI path and config directory travel
+# inside the script as a base64 JSON payload, so no setting value is ever part
+# of the remote shell string. The host script runs only the configured CLI's
+# version report and its sign-in status report (with the account's config
+# directory, as the run does), writes nothing, and returns only fixed fields:
+# presence, a validated version, the status exit code and the CLI's own
+# signed-in claim. No other host output reaches the doctor line.
+REMOTE_CLI_PRESENT = 'REMOTE_CLI_PRESENT'
+REMOTE_CLI_ABSENT = 'REMOTE_CLI_ABSENT'
+REMOTE_ACCOUNT_MISSING = 'REMOTE_ACCOUNT_MISSING'
+REMOTE_ROLE_CONFIG_INVALID = 'ROLE_CONFIG_INVALID'
+REMOTE_HOST_UNAVAILABLE = 'REMOTE_HOST_UNAVAILABLE'
+REMOTE_DOCTOR_TIMEOUT = 'REMOTE_DOCTOR_TIMEOUT'
+REMOTE_DOCTOR_HOST_FAILED = 'REMOTE_DOCTOR_HOST_FAILED'
+REMOTE_DOCTOR_ANSWER_TOO_LARGE = 'REMOTE_DOCTOR_ANSWER_TOO_LARGE'
+REMOTE_DOCTOR_ANSWER_INVALID = 'REMOTE_DOCTOR_ANSWER_INVALID'
+REMOTE_DOCTOR_ROOT_REFUSED = 'REMOTE_DOCTOR_ROOT_REFUSED'
+REMOTE_DOCTOR_PROBE_FAILED = 'REMOTE_DOCTOR_PROBE_FAILED'
+REMOTE_DOCTOR_FAILED = 'REMOTE_DOCTOR_FAILED'
 
-def doctor_output():
+_REMOTE_DOCTOR_TIMEOUT_SECONDS = 30
+_REMOTE_DOCTOR_ANSWER_LIMIT = 4096
+# The same hardening the merged remote run uses for every SSH call.
+_REMOTE_SSH_OPTIONS = (
+    '-F', '/dev/null',
+    '-T',
+    '-o', 'BatchMode=yes',
+    '-o', 'ForwardAgent=no',
+    '-o', 'ForwardX11=no',
+    '-o', 'ClearAllForwardings=yes',
+    '-o', 'PermitLocalCommand=no',
+)
+# The fixed remote command: the script arrives on stdin, never as arguments.
+_REMOTE_DOCTOR_COMMAND = ('python3', '-I', '-X', 'utf8', '-')
+_REMOTE_VERSION_RE = re.compile(r'[0-9]{1,6}(?:\.[0-9]{1,6}){1,3}\Z')
+_REMOTE_REPLY_KEYS = frozenset(('v', 'present', 'version', 'status_exit', 'logged_in'))
+_REMOTE_REPLY_ERRORS = {
+    'ROOT_REFUSED': REMOTE_DOCTOR_ROOT_REFUSED,
+    'PROBE_FAILED': REMOTE_DOCTOR_PROBE_FAILED,
+}
+_FIXED_LINE_CODE = re.compile(r'[A-Z0-9_]{1,64}\Z')
+# The host environment names the merged remote run passes to the CLI; a test
+# pins this tuple equal to the merged run's own list.
+_REMOTE_HOST_ENV_NAMES = (
+    'PATH',
+    'HOME',
+    'USER',
+    'LOGNAME',
+    'LANG',
+    'LC_ALL',
+    'LC_CTYPE',
+    'TMPDIR',
+    'SSL_CERT_FILE',
+    'SSL_CERT_DIR',
+    'NODE_EXTRA_CA_CERTS',
+)
+
+_REMOTE_DOCTOR_SCRIPT = r'''import base64, json, os, re, stat, subprocess, sys, threading, time
+
+COMMAND_TIMEOUT = 10
+OUTPUT_LIMIT = 65536
+READ_CHUNK = 4096
+VERSION_RE = re.compile(r'[0-9]{1,6}(?:\.[0-9]{1,6}){1,3}\Z')
+
+
+def _present(path):
+    try:
+        info = os.stat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK)
+
+
+def _read_bounded(stream, limit, holder):
+    # Stop reading as soon as the output passes the limit: at most
+    # limit + READ_CHUNK bytes are ever held.
+    chunks = []
+    total = 0
+    try:
+        while True:
+            chunk = stream.read(READ_CHUNK)
+            if not chunk:
+                break
+            if type(chunk) is not bytes:
+                holder['failed'] = True
+                return
+            total += len(chunk)
+            if total > limit:
+                holder['too_large'] = True
+                return
+            chunks.append(chunk)
+    except (OSError, ValueError):
+        holder['failed'] = True
+        return
+    holder['out'] = b''.join(chunks)
+
+
+def _stop(proc):
+    try:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=COMMAND_TIMEOUT)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+
+
+def _run(argv, env):
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            cwd='/',
+            shell=False,
+            close_fds=True,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None, None
+    deadline = time.monotonic() + COMMAND_TIMEOUT
+    holder = {}
+    reader = threading.Thread(target=_read_bounded,
+                              args=(proc.stdout, OUTPUT_LIMIT, holder), daemon=True)
+    code = None
+    try:
+        reader.start()
+        reader.join(COMMAND_TIMEOUT)
+        if not reader.is_alive() and 'out' in holder:
+            code = proc.wait(timeout=max(deadline - time.monotonic(), 0.001))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        code = None
+    finally:
+        _stop(proc)
+        if not reader.is_alive():
+            try:
+                proc.stdout.close()
+            except (OSError, ValueError):
+                pass
+    if type(code) is not int or 'out' not in holder:
+        # A timeout, an oversized or unreadable output: nothing is reported.
+        return None, None
+    return code, holder['out']
+
+
+def _version(code, out):
+    if code != 0 or not out:
+        return None
+    try:
+        tokens = out.decode('utf-8', 'strict').split()
+    except UnicodeError:
+        return None
+    if not tokens or VERSION_RE.fullmatch(tokens[0]) is None:
+        return None
+    return tokens[0]
+
+
+def _signed_in_claim(out):
+    if not out:
+        return None
+    try:
+        data = json.loads(out.decode('utf-8', 'strict'))
+    except (UnicodeError, ValueError):
+        return None
+    if type(data) is not dict:
+        return None
+    value = data.get('loggedIn')
+    return value if type(value) is bool else None
+
+
+def main():
+    if hasattr(os, 'geteuid') and os.geteuid() == 0:
+        return {'v': 1, 'error': 'ROOT_REFUSED'}
+    payload = json.loads(base64.b64decode('__PAYLOAD_B64__').decode('ascii'))
+    executable = payload['executable']
+    if not _present(executable):
+        return {'v': 1, 'present': False, 'version': None, 'status_exit': None,
+                'logged_in': None}
+    env = {name: os.environ[name] for name in payload['env_names'] if name in os.environ}
+    env['CLAUDE_CONFIG_DIR'] = payload['config_dir']
+    version_code, version_out = _run([executable, '--version'], env)
+    status_code, status_out = _run([executable, 'auth', 'status'], env)
+    return {'v': 1, 'present': True, 'version': _version(version_code, version_out),
+            'status_exit': status_code, 'logged_in': _signed_in_claim(status_out)}
+
+
+if __name__ == '__main__':
+    try:
+        reply = main()
+    except Exception:
+        reply = {'v': 1, 'error': 'PROBE_FAILED'}
+    sys.stdout.write(json.dumps(reply, separators=(',', ':'), sort_keys=True))
+    sys.stdout.flush()
+'''
+
+
+def _remote_doctor_ssh_argv(host, user, port):
+    """The SSH argv of the doctor call: the merged run's options, a fixed command."""
+    argv = ['ssh', *_REMOTE_SSH_OPTIONS]
+    if port is not None:
+        argv.extend(['-p', str(port)])
+    argv.append(f'{user}@{host}')
+    argv.extend(_REMOTE_DOCTOR_COMMAND)
+    return tuple(argv)
+
+
+def _remote_doctor_script(executable, config_dir, env_names):
+    payload = json.dumps({'executable': executable, 'config_dir': config_dir,
+                          'env_names': list(env_names)},
+                         ensure_ascii=True, separators=(',', ':'), sort_keys=True)
+    encoded = base64.b64encode(payload.encode('ascii')).decode('ascii')
+    return _REMOTE_DOCTOR_SCRIPT.replace('__PAYLOAD_B64__', encoded, 1)
+
+
+def _resolve_remote_account():
+    """The account the remote run uses: the claude-developer role's account."""
+    from . import role_config
+
+    role = role_config.resolve_role('claude-developer')
+    if type(role) is not dict:
+        raise LLMToolError('claude-developer role configuration is invalid')
+    account = role.get('account')
+    return account if type(account) is str and account else None
+
+
+def _remote_line(code, present='unknown', version='unknown', signed_in='unknown'):
+    if type(code) is not str or _FIXED_LINE_CODE.fullmatch(code) is None:
+        code = REMOTE_DOCTOR_FAILED
+    return ('remote_claude_cli=' + present + ' version=' + version +
+            ' signed_in=' + signed_in + ' code=' + code)
+
+
+def _remote_reply_line(data):
+    """Render a validated host reply; anything unexpected is an invalid answer."""
+    if type(data) is not dict or data.get('v') != 1 or type(data.get('v')) is not int:
+        return _remote_line(REMOTE_DOCTOR_ANSWER_INVALID)
+    if 'error' in data:
+        if (set(data) != {'v', 'error'} or type(data['error']) is not str or
+                data['error'] not in _REMOTE_REPLY_ERRORS):
+            return _remote_line(REMOTE_DOCTOR_ANSWER_INVALID)
+        return _remote_line(_REMOTE_REPLY_ERRORS[data['error']])
+    if set(data) != _REMOTE_REPLY_KEYS:
+        return _remote_line(REMOTE_DOCTOR_ANSWER_INVALID)
+    present = data['present']
+    version = data['version']
+    status_exit = data['status_exit']
+    logged_in = data['logged_in']
+    if (type(present) is not bool or
+            not (version is None or (type(version) is str and
+                                     _REMOTE_VERSION_RE.fullmatch(version) is not None)) or
+            not (status_exit is None or type(status_exit) is int) or
+            not (logged_in is None or type(logged_in) is bool)):
+        return _remote_line(REMOTE_DOCTOR_ANSWER_INVALID)
+    if not present:
+        if version is not None or status_exit is not None or logged_in is not None:
+            return _remote_line(REMOTE_DOCTOR_ANSWER_INVALID)
+        return _remote_line(REMOTE_CLI_ABSENT, present='absent')
+    # Signed in (or not) only on a successful exit with the CLI's own claim;
+    # a non-zero exit is unknown whatever the output says.
+    if status_exit == 0 and logged_in is True:
+        signed_in = 'yes'
+    elif status_exit == 0 and logged_in is False:
+        signed_in = 'no'
+    else:
+        signed_in = 'unknown'
+    return _remote_line(REMOTE_CLI_PRESENT, present='present',
+                        version=version if version is not None else 'unknown',
+                        signed_in=signed_in)
+
+
+class _RemoteAnswerTooLarge(Exception):
+    """The host answer passed the byte limit while it was being read."""
+
+
+class _RemoteAnswerUnreadable(Exception):
+    """The host answer could not be read."""
+
+
+_REMOTE_READ_CHUNK = 4096
+
+
+def _read_bounded(stream, limit, holder):
+    """Read ``stream`` to EOF, stopping as soon as it passes ``limit`` bytes.
+
+    At most ``limit + _REMOTE_READ_CHUNK`` bytes are ever held. The result goes
+    into ``holder``: ``out`` (the bytes), ``too_large`` or ``failed``.
+    """
+    chunks = []
+    total = 0
+    try:
+        while True:
+            chunk = stream.read(_REMOTE_READ_CHUNK)
+            if not chunk:
+                break
+            if type(chunk) is not bytes:
+                holder['failed'] = True
+                return
+            total += len(chunk)
+            if total > limit:
+                holder['too_large'] = True
+                return
+            chunks.append(chunk)
+    except (OSError, ValueError):
+        holder['failed'] = True
+        return
+    holder['out'] = b''.join(chunks)
+
+
+def _write_and_close(stream, data):
+    try:
+        stream.write(data)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
+
+
+def _stop_process(proc):
+    try:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+
+
+def _remote_doctor_ssh_transport(argv, script, timeout, *, limit=_REMOTE_DOCTOR_ANSWER_LIMIT):
+    """Run the doctor's SSH call with its time and its output size both bounded.
+
+    The argv list with no shell and the script on stdin, as the merged run's
+    SSH transport does. Unlike a plain ``subprocess.run`` capture, stdout is
+    read in chunks and the call is stopped as soon as the answer passes
+    ``limit`` bytes (``_RemoteAnswerTooLarge``); stderr is never captured, so
+    no host output beyond the bounded answer is held. The whole call, stdin
+    write included, ends by ``timeout`` (``subprocess.TimeoutExpired``). The
+    R-3 boundary keeps the merged process module private to the merged remote
+    run module, so the doctor carries its own transport.
+    """
+    argv = list(argv)
+    deadline = time.monotonic() + timeout
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        shell=False,
+        close_fds=True,
+    )
+    holder = {}
+    writer = threading.Thread(target=_write_and_close,
+                              args=(proc.stdin, script.encode('utf-8')), daemon=True)
+    reader = threading.Thread(target=_read_bounded,
+                              args=(proc.stdout, limit, holder), daemon=True)
+    try:
+        writer.start()
+        reader.start()
+        reader.join(max(deadline - time.monotonic(), 0))
+        if reader.is_alive():
+            raise subprocess.TimeoutExpired(argv, timeout)
+        if holder.get('too_large'):
+            raise _RemoteAnswerTooLarge()
+        if 'out' not in holder:
+            raise _RemoteAnswerUnreadable()
+        returncode = proc.wait(timeout=max(deadline - time.monotonic(), 0.001))
+        return subprocess.CompletedProcess(argv, returncode, holder['out'], b'')
+    finally:
+        _stop_process(proc)
+        # Once the process has ended or was stopped, the stdin write ends too.
+        if writer.ident is not None:
+            writer.join(1)
+        if not reader.is_alive():
+            try:
+                proc.stdout.close()
+            except (OSError, ValueError):
+                pass
+
+
+def _remote_probe_line(host_entry, account_resolver, transport):
+    # The merged remote run module validates the host entry exactly as the
+    # run does (host, user, port, executable and every config directory); the
+    # doctor never imports the run's process, directory or result modules.
+    from . import remote_developer_run
+
+    try:
+        account = (account_resolver or _resolve_remote_account)()
+    except Exception:
+        return _remote_line(REMOTE_ROLE_CONFIG_INVALID)
+    try:
+        entry = remote_developer_run._validate_host_entry(host_entry)
+    except Exception:
+        return _remote_line('ROUTE_SETTING_HOST_ENTRY_INVALID')
+    config_dirs = entry.get('config_dirs') if type(entry) is dict else None
+    if (type(account) is not str or type(config_dirs) is not dict or
+            account not in config_dirs):
+        return _remote_line(REMOTE_ACCOUNT_MISSING)
+    host = entry.get('host')
+    user = entry.get('user')
+    port = entry.get('port')
+    executable = entry.get('executable')
+    config_dir = config_dirs[account]
+    if (type(host) is not str or type(user) is not str or
+            not (port is None or type(port) is int) or
+            type(executable) is not str or type(config_dir) is not str):
+        return _remote_line('ROUTE_SETTING_HOST_ENTRY_INVALID')
+    argv = _remote_doctor_ssh_argv(host, user, port)
+    script = _remote_doctor_script(executable, config_dir, _REMOTE_HOST_ENV_NAMES)
+    execute = transport if transport is not None else _remote_doctor_ssh_transport
+    try:
+        result = execute(argv, script, _REMOTE_DOCTOR_TIMEOUT_SECONDS)
+    except (subprocess.TimeoutExpired, TimeoutError):
+        return _remote_line(REMOTE_DOCTOR_TIMEOUT)
+    except _RemoteAnswerTooLarge:
+        return _remote_line(REMOTE_DOCTOR_ANSWER_TOO_LARGE)
+    except _RemoteAnswerUnreadable:
+        return _remote_line(REMOTE_DOCTOR_ANSWER_INVALID)
+    except Exception:
+        return _remote_line(REMOTE_HOST_UNAVAILABLE)
+    returncode = getattr(result, 'returncode', None)
+    stdout = getattr(result, 'stdout', None)
+    if type(returncode) is not int:
+        return _remote_line(REMOTE_DOCTOR_ANSWER_INVALID)
+    if returncode == 255:
+        return _remote_line(REMOTE_HOST_UNAVAILABLE)
+    if returncode != 0:
+        return _remote_line(REMOTE_DOCTOR_HOST_FAILED)
+    if type(stdout) is not bytes:
+        return _remote_line(REMOTE_DOCTOR_ANSWER_INVALID)
+    if len(stdout) > _REMOTE_DOCTOR_ANSWER_LIMIT:
+        return _remote_line(REMOTE_DOCTOR_ANSWER_TOO_LARGE)
+    try:
+        data = json.loads(stdout.decode('utf-8', 'strict'))
+    except (UnicodeError, ValueError, RecursionError):
+        return _remote_line(REMOTE_DOCTOR_ANSWER_INVALID)
+    return _remote_reply_line(data)
+
+
+def remote_claude_line(route_setting_path=None, *, transport=None, account_resolver=None):
+    """Return the remote Claude CLI doctor line, or None for the Mac.
+
+    None (no line at all) for no setting or a Mac selection. A refused setting
+    gives a line with the reader's own fixed code and makes no host call. A
+    remote selection makes one bounded read-only host call; ``transport`` has
+    the merged run's process-transport shape ``(argv, script, timeout)`` and
+    defaults to its SSH transport. ``account_resolver`` returns the account
+    name (default: the claude-developer role's account, as the run uses).
+    """
+    from .developer_routes import claude as claude_route
+
+    try:
+        path = (claude_route.claude_route_setting_path() if route_setting_path is None
+                else route_setting_path)
+        route, host_entry, refusal = claude_route.select_claude_route(path)
+    except Exception:
+        return _remote_line(claude_route.CLAUDE_ROUTE_SETTING_UNREADABLE)
+    if route == claude_route.CLAUDE_ROUTE_MAC:
+        return None
+    if route != claude_route.CLAUDE_ROUTE_REMOTE or type(host_entry) is not dict:
+        return _remote_line(refusal if refusal is not None
+                            else claude_route.CLAUDE_ROUTE_SETTING_UNREADABLE)
+    try:
+        return _remote_probe_line(host_entry, account_resolver, transport)
+    except Exception:
+        return _remote_line(REMOTE_DOCTOR_FAILED)
+
+
+def doctor_output(*, remote=True, route_setting_path=None, remote_transport=None,
+                  remote_account_resolver=None):
     """Buffer the complete safe projection before touching stdout.
 
     Returns the rendered report and whether diagnostics metadata is degraded.
+    With ``remote`` (the text report) a remote Claude route selection adds one
+    ``remote_claude_cli=`` line (remote_claude_line); no setting or the Mac
+    adds nothing. The line never changes ``overall`` or the exit status.
     """
     try:
         view = inspect_config()
@@ -135,6 +615,11 @@ def doctor_output():
     lines.append('Damaged diagnostics metadata reported; nothing repaired, '
                  'displayed or traced.' if degraded else
                  'Metadata validated read-only; trace evidence and write access unverified.')
+    if remote:
+        remote_line = remote_claude_line(route_setting_path, transport=remote_transport,
+                                         account_resolver=remote_account_resolver)
+        if remote_line is not None:
+            lines.append(remote_line)
     return '\n'.join(lines) + '\n', degraded, overall
 
 
@@ -449,7 +934,8 @@ def _doctor_json_report():
     degraded = False
     overall = 'not-ready'
     try:
-        _, degraded, overall = doctor_output()
+        # The JSON report has no remote line, so it makes no host call.
+        _, degraded, overall = doctor_output(remote=False)
     except ReaderError as exc:
         store_error = True
         code = getattr(exc, 'code', None) or 'STORE_UNAVAILABLE'

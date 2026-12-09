@@ -190,8 +190,42 @@ class RecordOwnerRecoveryTest(_StoreCase):
                 self.assertEqual(str(caught.exception), 'WORKER_QUOTA_RECOVERY_REF_INVALID')
                 self.assertFalse(self.sidecar().exists())
 
+    def test_codex_reviewer_recovery_after_fresh_fail_clears_refusal(self):
+        # #3826: the task store now holds codex-reviewer quota observations.
+        fail_time = self.now - timedelta(minutes=10)
+        comment_time = self.now - timedelta(minutes=2)
+        self.assertEqual(
+            wa.observe_reviewer(self.store, 'codex-reviewer', task_id=TASK,
+                                reviewer_task='reviewer-' + 'c' * 20,
+                                reason='QUOTA_OR_USAGE_LIMIT', now=fail_time),
+            wa.QUOTA_EXHAUSTED)
+        self.assertTrue(wa.fresh_quota_fail(self.store, 'codex-reviewer'))
+
+        fake_comment = _make_comment(
+            worker='codex-reviewer',
+            created_at=wa._stamp(comment_time),
+            updated_at=wa._stamp(comment_time),
+        )
+        fake_github_get = mock.Mock(return_value=fake_comment)
+        result = wa.record_owner_recovery(
+            self.store, 'codex-reviewer', VALID_RELAY_URL, now=self.now,
+            github_get=fake_github_get)
+
+        fake_github_get.assert_called_once_with('issues/comments/6894474079')
+        self.assertFalse(wa.fresh_quota_fail(self.store, 'codex-reviewer'))
+        entry = self.quota('codex-reviewer')
+        self.assertEqual(entry['status'], 'PASS')
+        self.assertEqual(entry['source'], 'AUTHORIZED_OPERATION')
+        self.assertEqual(result['worker'], 'codex-reviewer')
+        self.assertEqual(result['before']['status'], 'FAIL')
+        self.assertEqual(result['after']['status'], 'PASS')
+        # The other Reviewer's observation is untouched.
+        self.assertEqual(self.quota('claude-reviewer')['status'], 'UNKNOWN')
+
     def test_invalid_worker_refuses_and_writes_nothing(self):
-        for bad_worker in ('codex-developer', 'company-gw', 'codex-reviewer', 'unknown-worker', 'other', '', None):
+        # #3826: codex-reviewer is now a task-store worker key (see the recovery
+        # test above); agy-reviewer is a dispatch worker with no store key.
+        for bad_worker in ('codex-developer', 'company-gw', 'agy-reviewer', 'unknown-worker', 'other', '', None):
             with self.subTest(bad_worker=bad_worker):
                 with self.assertRaises(LLMToolError) as caught:
                     wa.record_owner_recovery(self.store, bad_worker, VALID_RELAY_URL)

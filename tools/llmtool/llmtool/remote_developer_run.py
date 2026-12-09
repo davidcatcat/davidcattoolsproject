@@ -32,6 +32,10 @@ REMOTE_REMOVAL_UNCONFIRMED = 'REMOTE_REMOVAL_UNCONFIRMED'
 REMOTE_PROCESS_CLEANUP_UNCONFIRMED = 'REMOTE_PROCESS_CLEANUP_UNCONFIRMED'
 REMOTE_HOST_HELD = 'REMOTE_HOST_HELD'
 
+LAUNCH_STATE_LAUNCHED = remote_run_process.LAUNCH_STATE_LAUNCHED
+LAUNCH_STATE_NOT_LAUNCHED = remote_run_process.LAUNCH_STATE_NOT_LAUNCHED
+LAUNCH_STATE_UNCERTAIN = remote_run_process.LAUNCH_STATE_UNCERTAIN
+
 _HOST_CHECK_TIMEOUT_SECONDS = 30
 _HOST_CHECK_ANSWER_LIMIT = 4096
 _RUN_DIR_NAME_RE = re.compile(r'/llmtool-run-dir\.([0-9a-f]{32})/files\Z')
@@ -571,6 +575,21 @@ def _attempt_cancel_claim(
     return ('UNKNOWN', None)
 
 
+def _combined_launch_state(call_states: Sequence[str]) -> str:
+    """Name the launch state of the whole run from its runner calls.
+
+    Calls that never reached the process transport are not in ``call_states``.
+    One launched call makes the run launched; otherwise any uncertain call makes
+    it uncertain; only a run whose every transport call was proved not launched
+    (or that made none) is not launched.
+    """
+    if LAUNCH_STATE_LAUNCHED in call_states:
+        return LAUNCH_STATE_LAUNCHED
+    if any(state != LAUNCH_STATE_NOT_LAUNCHED for state in call_states):
+        return LAUNCH_STATE_UNCERTAIN
+    return LAUNCH_STATE_NOT_LAUNCHED
+
+
 def _write_new_inode(path: Path, data: bytes, mode: int) -> None:
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix='.llmtool-apply-')
     tmp_path = Path(tmp_name)
@@ -697,14 +716,26 @@ def run_remote_developer(
     dir_transport: Callable[..., Any] | None = None,
     process_transport: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Run one complete remote Developer execution for ``account_name`` on ``host_entry``."""
+    """Run one complete remote Developer execution for ``account_name`` on ``host_entry``.
+
+    Every returned result names ``launch_state``: ``LAUNCHED``, ``NOT_LAUNCHED``
+    or ``UNCERTAIN`` (#3897). ``NOT_LAUNCHED`` is named only when no command
+    reached the host's process transport or the host script itself gave a
+    complete, consistent report that it stopped before starting the sandboxed
+    CLI. Contradictory evidence (contradictory frames, an unconfirmed process
+    cleanup, or a launch record the host still holds or cannot read) makes the
+    run ``UNCERTAIN``.
+    """
+    not_launched = LAUNCH_STATE_NOT_LAUNCHED
     try:
         entry = _validate_host_entry(host_entry)
     except _InvalidInput as exc:
-        return {'ok': False, 'code': exc.code, 'removal': None, 'removal_confirmed': True}
+        return {'ok': False, 'code': exc.code, 'removal': None, 'removal_confirmed': True,
+                'launch_state': not_launched}
 
     if type(account_name) is not str or account_name not in entry['config_dirs']:
-        return {'ok': False, 'code': REMOTE_ACCOUNT_MISSING, 'removal': None, 'removal_confirmed': True}
+        return {'ok': False, 'code': REMOTE_ACCOUNT_MISSING, 'removal': None, 'removal_confirmed': True,
+                'launch_state': not_launched}
     account_config_dir = entry['config_dirs'][account_name]
 
     effective_base = base if base is not None else (entry['base'] or remote_run_dir._DEFAULT_BASE)
@@ -742,12 +773,14 @@ def run_remote_developer(
         if remote_run_result.check_returned_set([], write_paths, max_file_bytes, max_total_bytes, max_entries)[0] != remote_run_result.REMOTE_RESULT_ACCEPTED:
             raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
     except _InvalidInput as exc:
-        return {'ok': False, 'code': exc.code, 'removal': None, 'removal_confirmed': True}
+        return {'ok': False, 'code': exc.code, 'removal': None, 'removal_confirmed': True,
+                'launch_state': not_launched}
 
     host_key = entry['host'].casefold()
     lock_fd = _acquire_host_lock(host_key)
     if lock_fd is None:
-        return {'ok': False, 'code': REMOTE_HOST_BUSY, 'removal': None, 'removal_confirmed': True}
+        return {'ok': False, 'code': REMOTE_HOST_BUSY, 'removal': None, 'removal_confirmed': True,
+                'launch_state': not_launched}
 
     hold_info = _read_host_hold(host_key)
     if hold_info is not None:
@@ -784,9 +817,11 @@ def run_remote_developer(
                 'removal': None,
                 'removal_confirmed': True,
                 'process_cleanup_confirmed': False,
+                'launch_state': not_launched,
             }
 
     remote_dir: str | None = None
+    call_launch_states: list[str] = []
     launch_record_path: str | None = None
     removed_by_step = False
     removal_state: Any = None
@@ -867,7 +902,19 @@ def run_remote_developer(
                     raise RouteError(REMOTE_PROCESS_CLEANUP_UNCONFIRMED, facts={'result_known': False})
                 calls_before = transport_calls
                 try:
-                    result = raw_runner(argv, cwd, env, call_timeout)
+                    try:
+                        result = raw_runner(argv, cwd, env, call_timeout)
+                    finally:
+                        if transport_calls > calls_before:
+                            call_state = getattr(raw_runner, 'last_launch_state', None)
+                            if call_state not in remote_run_process.LAUNCH_STATES:
+                                call_state = LAUNCH_STATE_UNCERTAIN
+                            elif (call_state == LAUNCH_STATE_NOT_LAUNCHED and
+                                    getattr(raw_runner, 'last_cleanup_status', None) != 'CONFIRMED'):
+                                # A process cleanup that is not confirmed
+                                # contradicts "nothing was started".
+                                call_state = LAUNCH_STATE_UNCERTAIN
+                            call_launch_states.append(call_state)
                 except BaseException as exc:
                     if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
                         last_runner_error_code = REMOTE_RUN_TIMEOUT
@@ -967,6 +1014,10 @@ def run_remote_developer(
                         timeout=timeout,
                         process_transport=process_transport,
                     )
+                    if claim_state != 'CANCELLED':
+                        # The host holds a launch decision, or its launch
+                        # record could not be read: never proof of a non-launch.
+                        call_launch_states.append(LAUNCH_STATE_UNCERTAIN)
                     if claim_state == 'CANCELLED':
                         try:
                             _clear_host_hold(host_key)
@@ -1011,6 +1062,7 @@ def run_remote_developer(
         finally:
             _release_host_lock(host_key, lock_fd)
 
+    launch_state = _combined_launch_state(call_launch_states)
     if cleanup_uncertain:
         return {
             'ok': False,
@@ -1019,6 +1071,7 @@ def run_remote_developer(
             'removal_confirmed': removal_confirmed,
             'process_cleanup_confirmed': False,
             'underlying_code': failure_code,
+            'launch_state': launch_state,
         }
     if not removal_confirmed:
         return {
@@ -1027,6 +1080,7 @@ def run_remote_developer(
             'removal': removal_state,
             'removal_confirmed': False,
             'process_cleanup_confirmed': True,
+            'launch_state': launch_state,
         }
     if failure_code is not None:
         return {
@@ -1035,6 +1089,7 @@ def run_remote_developer(
             'removal': removal_state,
             'removal_confirmed': True,
             'process_cleanup_confirmed': True,
+            'launch_state': launch_state,
         }
     return {
         'ok': True,
@@ -1044,4 +1099,5 @@ def run_remote_developer(
         'removal': removal_state,
         'removal_confirmed': True,
         'process_cleanup_confirmed': True,
+        'launch_state': launch_state,
     }

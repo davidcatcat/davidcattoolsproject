@@ -13,7 +13,20 @@ from .. import github_identity
 _MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z')
 _EFFORT = re.compile(r'(?:minimal|low|medium|high)\Z')
 _CONVERSATION = re.compile(r'[A-Za-z0-9_-]{8,128}\Z')
+_QUOTA_TEXT = re.compile(r'quota|RESOURCE_EXHAUSTED|rate\s*limit', re.IGNORECASE)
+# #3881: free text alone never proves quota exhaustion. It is recorded as a
+# transient route-level unavailable outcome, not as a provider quota result.
+AGY_QUOTA_TEXT_UNCONFIRMED = 'AGY_QUOTA_TEXT_UNCONFIRMED'
 MAX_PROMPT_BYTES = 5 * 1024 * 1024
+
+
+def _quota_text(value):
+    return type(value) is str and _QUOTA_TEXT.search(value) is not None
+
+
+def _stderr_quota_text(stderr):
+    return (type(stderr) is bytes and
+            _QUOTA_TEXT.search(stderr.decode('utf-8', 'replace')) is not None)
 
 
 def _unique_pairs(pairs):
@@ -78,9 +91,9 @@ class AgyRoute(DeveloperRoute):
             obj = json.loads(stdout.decode('utf-8'), object_pairs_hook=_unique_pairs,
                              parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
         except (UnicodeError, ValueError, TypeError, RecursionError):
-            if re.search(rb'quota|RESOURCE_EXHAUSTED|rate\s*limit', stderr, re.IGNORECASE):
+            if _stderr_quota_text(stderr):
                 return {'status': 'error', 'summary': '', 'session_id': None,
-                        'usage': None, 'raw': {}}
+                        'usage': None, 'raw': {}, 'quota_text_unconfirmed': True}
             raise RouteError('AGY_OUTPUT_INVALID') from None
         if (type(obj) is not dict or type(obj.get('conversation_id')) is not str or
                 _CONVERSATION.fullmatch(obj['conversation_id']) is None or
@@ -95,9 +108,17 @@ class AgyRoute(DeveloperRoute):
             summary = ''
         # #2503: the reply is kept for the PM; task_submission_cli bounds it to 8 KiB
         # with a truncation marker, so only a generous parse-time cut applies here.
-        return {'status': obj['status'], 'summary': summary[:64 * 1024],
-                'session_id': obj['conversation_id'], 'usage': usage or None,
-                'raw': obj}
+        parsed = {'status': obj['status'], 'summary': summary[:64 * 1024],
+                  'session_id': obj['conversation_id'], 'usage': usage or None,
+                  'raw': obj}
+        # #3881: a parsed quota result is provider evidence; free text in the
+        # status, the error field or stderr is not. Mark the latter so
+        # validate_status can refuse it under its own transient code.
+        if (not self.provider_quota_reported(parsed) and
+                (_stderr_quota_text(stderr) or _quota_text(obj.get('status')) or
+                 _quota_text(obj.get('error')))):
+            parsed['quota_text_unconfirmed'] = True
+        return parsed
 
     def verified_model(self, log_text, requested):
         names = re.findall(r'model_resolver.*?Resolving model ([^\s]+)', log_text)
@@ -119,7 +140,7 @@ class AgyRoute(DeveloperRoute):
         """Only a parsed status RESOURCE_EXHAUSTED with a valid conversation_id.
 
         Stderr text, the synthetic stderr-fallback result and the error field
-        are never evidence; quota_exhausted still classifies them as before.
+        are never evidence; free text alone records AGY_QUOTA_TEXT_UNCONFIRMED.
         """
         raw = parsed.get('raw')
         return (type(raw) is dict and raw.get('status') == 'RESOURCE_EXHAUSTED' and
@@ -128,11 +149,21 @@ class AgyRoute(DeveloperRoute):
                 parsed.get('session_id') == raw['conversation_id'])
 
     def quota_exhausted(self, parsed, stderr):
-        raw = parsed.get('raw', {})
-        fields = (raw.get('status'), raw.get('error'), stderr.decode('utf-8', 'replace'))
-        return any(type(value) is str and re.search(
-            r'quota|RESOURCE_EXHAUSTED|rate\s*limit', value, re.IGNORECASE)
-            for value in fields)
+        """A quota stop requires the parsed structured provider result (#3881).
+
+        The stderr text and the error field are never quota evidence; #3881
+        records a free-text-only match under AGY_QUOTA_TEXT_UNCONFIRMED.
+        """
+        return self.provider_quota_reported(parsed)
+
+    def validate_status(self, parsed):
+        """Refuse an unconfirmed free-text quota mention as transient (#3881)."""
+        if parsed.get('quota_text_unconfirmed') is True:
+            error = RouteError(AGY_QUOTA_TEXT_UNCONFIRMED)
+            # This outcome rests on free text only. Keep that text out of the
+            # refusal record; base.run_route leaves a non-None excerpt alone.
+            error.stderr_excerpt = ''
+            raise error
 
 
 def owner_assignment_gate(task_id, owner_ref):

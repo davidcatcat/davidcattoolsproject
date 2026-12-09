@@ -2517,6 +2517,26 @@ def _comment_verdict_version(body, binding_line, *, head=None,
     return int(raw_version)
 
 
+def _is_pure_ruling_comment(task_advance, comment, body):
+    """True only for a well-formed ruling comment that carries no verdict marker (#3795).
+
+    ``task_advance._is_ruling_comment`` must accept the comment, and no line
+    (split the same way as that reader) may carry a security_review_verdict
+    marker line. A ruling with such a marker line is a malformed mixed comment
+    (security v92 F1) and is never skipped by the verdict matcher, so it still
+    conflicts. Only a real marker line counts: free text that merely mentions
+    security_review_verdict is accepted by the ruling readers and the ruling
+    output parser, so it does not make the ruling malformed here (security v94
+    F1).
+    """
+    if not task_advance._is_ruling_comment(comment, body):
+        return False
+    for line in body.splitlines():
+        if _SECURITY_VERDICT_MARKER_LINE.match(line.strip()) is not None:
+            return False
+    return True
+
+
 def _find_posted_verdict(comments, login, text, binding_line, *, version=None, head=None,
                          kind=review_classify.KIND_FORMAL):
     """Return (exact comment, conflict, duplicate) from the expected login's comments.
@@ -2527,7 +2547,18 @@ def _find_posted_verdict(comments, login, text, binding_line, *, version=None, h
     be established) whose body differs is a conflict, not a match. Comments of
     a different verdict version are ignored. More than one exact match is a
     duplicate, never an already-posted verdict.
+
+    #3795: a well-formed dispute ruling comment carries the same binding line
+    but no verdict version. It is recognised exactly as the ruling reader in
+    task_advance recognises one (``_is_ruling_comment``) and is ignored here:
+    it neither matches nor conflicts. Rulings are matched by
+    ``_find_posted_ruling``. A malformed comment still conflicts, including a
+    mixed comment that also carries a security_review_verdict marker line
+    (security v92 F1).
     """
+    # task_advance imports this module at load time.
+    from . import task_advance
+
     target_version = (version if type(version) is int and not isinstance(version, bool) and
                       version >= 1 else None)
     match, conflict, duplicate = None, False, False
@@ -2544,6 +2575,8 @@ def _find_posted_verdict(comments, login, text, binding_line, *, version=None, h
             else:
                 duplicate = True
         else:
+            if _is_pure_ruling_comment(task_advance, comment, body):
+                continue
             comment_version = _comment_verdict_version(
                 body, binding_line, head=head, kind=kind)
             if (target_version is not None and comment_version is not None and
@@ -3040,6 +3073,47 @@ def _render_review_prompt(store, *, task_id, executor_task, reviewer_task,
     return '\n'.join(lines) + ('\n' if prompt.endswith('\n') else '')
 
 
+def _head_has_security_pass(task, claims, pr_number, head):
+    """True when the newest non-lost security claim for (pr_number, head) is COMPLETED PASS."""
+    from . import review_result
+    security_claims = [
+        item for item in claims
+        if type(item) is dict and
+        item.get('pr') == pr_number and
+        item.get('head_sha') == head and
+        review_classify.classify_item_kind(item) == review_classify.KIND_SECURITY and
+        not review_result.is_lost_security_attempt(claims, item)
+    ]
+    if not security_claims:
+        return False
+    latest_sec = security_claims[-1]
+    sec_version = review_classify.classify_item_version(latest_sec)
+    if (latest_sec.get('state') != 'COMPLETED' or
+            sec_version == review_classify.UNKNOWN or
+            not review_classify.eligible_to_pass(
+                review_classify.classify_stored_verdict(latest_sec))):
+        return False
+    try:
+        latest_res, _event_id = review_result._completed_claim_result(
+            task, latest_sec, version=sec_version)
+    except LLMToolError:
+        return False
+    if latest_res is None:
+        return False
+    outcome_word = review_classify.classify_verdict_word(
+        latest_res[2], review_classify.PLACE_EVENT_OUTCOME)
+    return outcome_word == review_classify.WORD_PASS
+
+
+def _refuse_if_security_already_passed(task, claims, pr_number, head):
+    """Refuse a security review request when this head already has a completed PASS."""
+    if _head_has_security_pass(task, claims, pr_number, head):
+        _refuse(
+            'SECURITY_REVIEW_ALREADY_PASSED',
+            'Security review for this head already passed; the next step is the formal review.',
+        )
+
+
 def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
                     create_d6=None, dispatch_session=None, bind_session=None,
                     prompt_renderer=None, codex_runner=None, agy_runner=None,
@@ -3094,6 +3168,8 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
         from . import review_result
         if prior.get('executor_task') != executor_task or review_result.review_kind(prior) != kind:
             _refuse('REVIEW_DISPATCH_CLAIM_MISMATCH')
+        if kind == review_classify.KIND_SECURITY:
+            _refuse_if_security_already_passed(task, claims, pr_number, head)
         if prior.get('state') == 'COMPLETED':
             result = prior.get('review_result')
             output = _review_return(prior)
@@ -3155,40 +3231,15 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             _refuse('SECURITY_REVIEW_NOT_REQUIRED')
         if required is not True:
             _refuse('SECURITY_REVIEW_REQUIRED_UNKNOWN')
+        _refuse_if_security_already_passed(task, claims, pr_number, head)
     else:
         from . import review_result
         required = review_result.security_required(
             task, pr_number, head, github_get=github_get)
         if required is None:
             _refuse('SECURITY_REVIEW_REQUIRED_UNKNOWN')
-        if required:
-            security_claims = [
-                item for item in claims
-                if type(item) is dict and
-                item.get('pr') == pr_number and
-                item.get('head_sha') == head and
-                review_classify.classify_item_kind(item) == review_classify.KIND_SECURITY and
-                not review_result.is_lost_security_attempt(claims, item)
-            ]
-            has_security_pass = False
-            if security_claims:
-                latest_sec = security_claims[-1]
-                sec_version = review_classify.classify_item_version(latest_sec)
-                if (latest_sec.get('state') == 'COMPLETED' and
-                        sec_version != review_classify.UNKNOWN and
-                        review_classify.eligible_to_pass(
-                            review_classify.classify_stored_verdict(latest_sec))):
-                    try:
-                        latest_res, _event_id = review_result._completed_claim_result(
-                            task, latest_sec, version=sec_version)
-                    except LLMToolError:
-                        latest_res = None
-                    if latest_res is not None:
-                        outcome_word = review_classify.classify_verdict_word(
-                            latest_res[2], review_classify.PLACE_EVENT_OUTCOME)
-                        has_security_pass = (outcome_word == review_classify.WORD_PASS)
-            if not has_security_pass:
-                _refuse('SECURITY_REVIEW_REQUIRED')
+        if required and not _head_has_security_pass(task, claims, pr_number, head):
+            _refuse('SECURITY_REVIEW_REQUIRED')
     reviewer_role = _resolve_reviewer_role(reviewer_key)
     config_dir = reviewer_role['config_dir'] if reviewer_role is not None else None
     # #1777 (CWE-863): the Claude Reviewer never runs under another provider's
@@ -3442,7 +3493,7 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             claim_updated = True
         except Exception:
             pass
-        if (reviewer_key == 'claude-reviewer' and
+        if (reviewer_key in ('claude-reviewer', 'codex-reviewer') and
                 unknown.get('unknown_reason') == 'QUOTA_OR_USAGE_LIMIT'):
             try:
                 worker_availability.observe_reviewer(

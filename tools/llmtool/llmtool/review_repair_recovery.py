@@ -424,10 +424,20 @@ def _d6_process_status(store, executor_task):
             # #2418: DEVELOPER_UNAVAILABLE with no execution record is written only
             # when no provider was started (for example a gw-agent policy or profile
             # refusal before the model call), so it holds no process either.
-            # DEVELOPER_DISPATCHING and DEVELOPER_OUTCOME_UNKNOWN stay UNKNOWN.
+            # #3857: a gw-agent Developer runs through the API gateway and never has
+            # a local process. A DEVELOPER_UNAVAILABLE gw-agent record that still has
+            # an execution record but names no process is therefore no process; a
+            # record naming a process is checked above, another route keeps UNKNOWN,
+            # and a gw-agent record in any other non-terminal state stays UNKNOWN
+            # (DEVELOPER_DISPATCHING and DEVELOPER_OUTCOME_UNKNOWN included).
+            gateway_unavailable = (
+                type(developer) is dict and
+                developer.get('state') == 'DEVELOPER_UNAVAILABLE' and
+                developer.get('provider_profile') == 'gw-agent' and
+                type(developer.get('execution')) is dict)
             if (type(developer) is dict and developer.get('state') not in _TERMINAL and
                     not (developer.get('state') == 'DEVELOPER_UNAVAILABLE' and
-                         developer.get('execution') is None)):
+                         (developer.get('execution') is None or gateway_unavailable))):
                 uncertain = True
             continue
         seen = True

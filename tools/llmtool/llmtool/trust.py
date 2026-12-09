@@ -38,6 +38,28 @@ class TrustError(Exception):
         super().__init__(code)
 
 
+TRUST_REFUSAL_CODES = frozenset({
+    "TRUST_ANCESTOR_INVALID",
+    "TRUST_CHANGED_DURING_READ",
+    "TRUST_CI_INVALID",
+    "TRUST_DIRECTORY_NOT_PRIVATE",
+    "TRUST_FILE_NOT_PRIVATE",
+    "TRUST_HOME_INVALID",
+    "TRUST_IDENTITY_INVALID",
+    "TRUST_INSIDE_WORKTREE",
+    "TRUST_MALFORMED",
+    "TRUST_MISSING",
+    "TRUST_PATH_INVALID",
+    "TRUST_PATHS_OVERLAP",
+    "TRUST_REPOSITORY_INVALID",
+    "TRUST_SCHEMA_INVALID",
+    "TRUST_SCHEMA_VERSION_UNSUPPORTED",
+    "TRUST_TOO_LARGE",
+    "TRUST_TOOL_INVALID",
+    "TRUST_UNSUPPORTED_PLATFORM",
+})
+
+
 @dataclass(frozen=True)
 class TrustConfig:
     schema_version: int

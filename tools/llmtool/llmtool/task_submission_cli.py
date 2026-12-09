@@ -75,6 +75,10 @@ from .developer_routes.gw_agent import (_GATEWAY_DATA_CLASS, _normalize_gw_agent
                                         GATEWAY_SOURCE_DIR, GATEWAY_STALE_CODE,
                                         cleanup_audit_copies, installed_gateway_stale)
 from .developer_routes.agy import _CONVERSATION as AGY_CONVERSATION
+from .developer_routes.claude import (CLAUDE_ROUTE_MAC, CLAUDE_ROUTE_REMOTE,
+                                      REMOTE_OUTCOME_ACCEPTED, REMOTE_OUTCOME_FAILED,
+                                      REMOTE_OUTCOME_UNKNOWN, claude_route_setting_path,
+                                      run_remote_claude, select_claude_route)
 from . import gw_agent_callsite, gw_agent_wiring
 from .task_verification import (AcceptanceCriterion, CriterionKind, TaskContract)
 from .test_data_rule import TEST_DATA_RULE
@@ -263,6 +267,71 @@ def _quota_gate(store, provider, **gate_args):
     refusal = worker_availability.quota_refusal(
         read, worker_dispatch.worker_key_for(provider), **gate_args)
     return refusal, _quota_basis(provider, read.view)
+
+
+def _quota_gate_message(store, worker, code):
+    """The refusal text of a dispatch quota gate; a Claude auth hold names its own code.
+
+    #3840: quota_refusal refuses an auth hold as a quota FAIL. Only then is the
+    entry read once more, so the PM sees that a login recovery, not time,
+    clears it. No reply text is read or shown.
+    """
+    if worker == start_failure.AUTH_HOLD_WORKER:
+        try:
+            entry = store.get_worker_observations()[worker][worker_availability.QUOTA_LAYER]
+            if start_failure.is_auth_hold(entry):
+                return (f'{start_failure.AUTH_HOLD_REFUSAL_CODE}: {worker} is held after '
+                        'an authentication refusal until a worker quota recovery is '
+                        'recorded; no Task or D6 write was made')
+        except Exception:
+            pass
+    return (f'{code}: a fresh quota observation for {worker} is FAIL; '
+            'no Task or D6 write was made')
+
+
+def _claude_auth_hold_refusal(store, *, now=None):
+    """#3840: AUTH_HOLD_REFUSAL_CODE while the Claude Developer is auth-held, else None.
+
+    Held when the worker's quota entry is an auth hold (also when read as
+    expired), or when any stored Task's Claude Developer is an auth refusal
+    that the entry does not cover (start_failure.auth_refusal_covered: only a
+    verified recovery after the refusal's immutable recorded event time, or an
+    ordinary observation after it that quota_write wrote over a covering entry;
+    PR 3929 F1, never any later observation by itself, and never a recovery
+    recorded before the refusal). The second case is the one
+    where recording the hold failed after the Task was marked refused (#3911
+    F1): the hold is then recorded again with one write bound to the entry
+    just judged (start_failure.write_bound), so a recovery recorded meanwhile
+    is never replaced, and the recovery command can clear it. A failure of
+    that write still refuses. A store without the observation reader has no
+    observations and is not checked; an observation or Task read that fails
+    refuses (fail closed). Nothing is printed or stored from a provider reply.
+    """
+    worker = start_failure.AUTH_HOLD_WORKER
+    reader = getattr(store, 'get_worker_observations', None)
+    if not callable(reader):
+        return None
+    try:
+        entry = reader()[worker][worker_availability.QUOTA_LAYER]
+    except Exception:
+        return start_failure.AUTH_HOLD_REFUSAL_CODE
+    if start_failure.is_auth_hold(entry):
+        return start_failure.AUTH_HOLD_REFUSAL_CODE
+    try:
+        _seen, uncovered = start_failure.auth_refusal_scan(store, entry)
+    except Exception:
+        return start_failure.AUTH_HOLD_REFUSAL_CODE
+    if not uncovered:
+        return None
+    observed = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(
+        microsecond=0)
+    try:
+        start_failure.write_bound(
+            store, dict(worker_key=worker, layer=worker_availability.QUOTA_LAYER,
+                        **start_failure.auth_hold_fields(observed)), entry)
+    except Exception:
+        pass
+    return start_failure.AUTH_HOLD_REFUSAL_CODE
 
 
 def _dispatch_quota_basis(args, provider):
@@ -1177,6 +1246,12 @@ def add_task_submission_parsers(actions):
                              help=('caller PM session (native UUID or pm- ID); must own '
                                    'the Task; default: CLAUDE_CODE_SESSION_ID or '
                                    'CODEX_THREAD_ID'))
+    # #3925: a Claude no-change answer of a split child or REPLAN whose read list
+    # missed a needed file; the retry adds read-only paths, nothing else changes.
+    retry_start.add_argument('--add-read-path', action='append', metavar='PATH',
+                             help=('#3925: retry a Claude CLAUDE_NO_CHANGES answer of a split '
+                                   'child or REPLAN Task with this read-only path added '
+                                   '(repeat as needed); write and acceptance are unchanged'))
     # #3471: the delegate repair cap may require a confirmed root cause that the
     # stored repair packet does not carry (the first delegate was admitted through
     # these arguments). The retry hands them to the same unchanged check.
@@ -3222,6 +3297,60 @@ def _post_caller_verdict(store, args, result):
         os.close(fd)
 
 
+def _repair_root_task_refusal(store, task_id):
+    """Refuse a repair Task ID before review-dispatch, advance or drive (#3843).
+
+    Uses the same rule as ``review_repair.repair_review``: a Task that appears
+    as ``repair_task_id`` in another record's ``review_repair_claims`` is
+    refused with ``REPAIR_ROOT_TASK_REQUIRED`` naming the ROOT Task ID.
+    Any read failure while scanning to decide the question fails closed with
+    ``REPAIR_COUNT_UNAVAILABLE``.
+    """
+    if not callable(getattr(store, 'task_ids', None)):
+        return None
+    try:
+        candidate_ids = list(store.task_ids())
+    except Exception:
+        return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
+                'next': 'REFUSED', 'codes': ['REPAIR_COUNT_UNAVAILABLE'], 'acked': []}
+    for other_id in candidate_ids:
+        if other_id == task_id:
+            continue
+        try:
+            other_record = store.get(other_id)
+        except Exception:
+            return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
+                    'next': 'REFUSED', 'codes': ['REPAIR_COUNT_UNAVAILABLE'], 'acked': []}
+        if type(other_record) is not dict:
+            return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
+                    'next': 'REFUSED', 'codes': ['REPAIR_COUNT_UNAVAILABLE'], 'acked': []}
+        if other_record.get('task_id') == task_id:
+            continue
+        other_claims = other_record.get('review_repair_claims')
+        if other_claims is None:
+            continue
+        if (type(other_claims) is not list or
+                any(type(item) is not dict for item in other_claims)):
+            return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
+                    'next': 'REFUSED', 'codes': ['REPAIR_COUNT_UNAVAILABLE'], 'acked': []}
+        if any(item.get('repair_task_id') == task_id for item in other_claims):
+            root_id = other_record.get('task_id')
+            if type(root_id) is not str or not root_id:
+                root_id = other_id
+            return {
+                'task_id': task_id,
+                'root_task_id': root_id,
+                'step': 'REFUSED',
+                'result': None,
+                'next': 'REFUSED',
+                'codes': ['REPAIR_ROOT_TASK_REQUIRED'],
+                'acked': [],
+                'message': (f'REPAIR_ROOT_TASK_REQUIRED: Task {task_id} is a repair Task; '
+                            f'use ROOT Task {root_id}'),
+            }
+    return None
+
+
 def run_task_review_dispatch(args, *, store=None):
     """Thin CLI adapter for the one-shot Reviewer dispatcher.
 
@@ -3243,6 +3372,10 @@ def run_task_review_dispatch(args, *, store=None):
         pm_caller.check_caller(store, args.task_id, getattr(args, 'pm_session', None))
     except pm_caller.PMCallerRefused as exc:
         _print(pm_caller.refusal(args.task_id, exc.code))
+        return 1
+    refusal = _repair_root_task_refusal(store, args.task_id)
+    if refusal is not None:
+        _print(refusal)
         return 1
     from . import review_dispatch
     refusal = review_dispatch.cli_test_gate_refusal(
@@ -3356,6 +3489,10 @@ def run_task_advance(args, *, store=None, **adapters):
     pending = _pending_split_refusal(store, args.task_id)
     if pending is not None:
         _print(pending)
+        return 1
+    refusal = _repair_root_task_refusal(store, args.task_id)
+    if refusal is not None:
+        _print(refusal)
         return 1
     if owner_acceptance is not None:
         adapters = dict(adapters, owner_acceptance=owner_acceptance)
@@ -3492,6 +3629,9 @@ def run_task_drive(args, *, store=None, sleep=None, advance_call=None,
                                             getattr(args, 'pm_session', None))
     except pm_caller.PMCallerRefused as exc:
         return emit(1, pm_caller.refusal(args.task_id, exc.code))
+    refusal = _repair_root_task_refusal(store, args.task_id)
+    if refusal is not None:
+        return emit(1, refusal)
     read_tree = source_freshness.code_tree if code_tree_read is None else code_tree_read
     tree_reads = []
 
@@ -5393,6 +5533,24 @@ def _mapping_sources(source_files):
     return lambda path: source_files[path]
 
 
+def _artifact_persistence(value, context):
+    """The pending store write record for the exact artifact ``value``.
+
+    ``context`` names the dispatched source revision and executor identity (and
+    may carry any other Developer fields). The artifact and its digest are
+    replaced from ``value``, so the final pre-write screen always consults the
+    store about exactly what it is about to write. A value that is not text has
+    no store context.
+    """
+    if type(value) is not str or type(context) is not dict:
+        return None
+    try:
+        digest = hashlib.sha256(value.encode('utf-8')).hexdigest()
+    except UnicodeError:
+        return None
+    return {**context, 'artifact': value, 'artifact_sha256': digest}
+
+
 def _revision_sources(root, source_sha):
     """Pre-image reader for one revision; reads a blob only when asked."""
     def read(path):
@@ -5542,11 +5700,14 @@ def _invalid_developer_text(value):
 
 
 def _strict_developer_output_rejection(value, write_paths, *, allow_new_files=True,
-                                       sources=None):
+                                       sources=None, persistence=None):
     """Apply the unchanged envelope, strict diff, and write-scope checks.
 
     ``sources`` optionally reads a path's pre-image text so the diff screen
     can prove a Python release against the file's unchanged lines.
+    ``persistence`` optionally names the pending store write (source revision
+    and executor identity); the screen then also consults the task store's own
+    decision for this exact artifact before the write.
     """
     if type(value) is not str or not value.strip():
         return 'DEVELOPER_OUTPUT_INVALID_ENVELOPE'
@@ -5558,7 +5719,9 @@ def _strict_developer_output_rejection(value, write_paths, *, allow_new_files=Tr
         return 'DEVELOPER_OUTPUT_TOO_LARGE'
     if _invalid_developer_text(value):
         return 'DEVELOPER_OUTPUT_INVALID_TEXT'
-    if developer_diff_sensitive(value, _added_diff_content(value), _patch_paths, sources):
+    if developer_diff_sensitive(
+            value, _added_diff_content(value), _patch_paths, sources,
+            _artifact_persistence(value, persistence)):
         return 'DEVELOPER_OUTPUT_SENSITIVE'
     if not value.startswith('diff --git '):
         return 'DEVELOPER_OUTPUT_INVALID_ENVELOPE'
@@ -5576,14 +5739,15 @@ def _strict_developer_output_rejection(value, write_paths, *, allow_new_files=Tr
     return None
 
 
-def _developer_normalized_output(value, write_paths, *, source_files=None):
+def _developer_normalized_output(value, write_paths, *, source_files=None, persistence=None):
     """Normalize salvageable text, then preserve strict rejection categories."""
     original_value = value
     value = _recount_developer_hunks(value) if type(value) is str else value
     recount_tokens = (('HUNK_COUNTS_RECOUNTED',)
                       if value != original_value else ())
     sources = _mapping_sources(source_files)
-    original_rejection = _strict_developer_output_rejection(value, write_paths, sources=sources)
+    original_rejection = _strict_developer_output_rejection(
+        value, write_paths, sources=sources, persistence=persistence)
     if (original_rejection is not None and original_rejection not in
             ('DEVELOPER_OUTPUT_INVALID_ENVELOPE', 'DEVELOPER_OUTPUT_INVALID_DIFF')):
         return None, (), original_rejection
@@ -5594,7 +5758,7 @@ def _developer_normalized_output(value, write_paths, *, source_files=None):
         if normalized == value or not tokens:
             return None, (), original_rejection
     normalized_rejection = _strict_developer_output_rejection(
-        normalized, write_paths, sources=sources)
+        normalized, write_paths, sources=sources, persistence=persistence)
     if source_files is None and normalized_rejection is not None:
         return None, (), normalized_rejection
     if source_files is not None:
@@ -5631,7 +5795,7 @@ def _developer_normalized_output(value, write_paths, *, source_files=None):
         if not valid_anchor:
             return None, (), 'DEVELOPER_OUTPUT_INVALID_DIFF'
         anchored_rejection = _strict_developer_output_rejection(
-            anchored, write_paths, sources=sources)
+            anchored, write_paths, sources=sources, persistence=persistence)
         if anchored_rejection is not None:
             return None, (), anchored_rejection
         normalized = anchored
@@ -5642,13 +5806,15 @@ def _developer_normalized_output(value, write_paths, *, source_files=None):
 
 
 def _developer_output_rejection(value, write_paths, *, normalize=False,
-                                allow_new_files=True, sources=None):
+                                allow_new_files=True, sources=None, persistence=None):
     """Classify output strictly unless a text-proposal route opts into salvage."""
     if not normalize:
         return _strict_developer_output_rejection(value, write_paths,
                                                   allow_new_files=allow_new_files,
-                                                  sources=sources)
-    return _developer_normalized_output(value, write_paths)[2]
+                                                  sources=sources,
+                                                  persistence=persistence)
+    return _developer_normalized_output(value, write_paths,
+                                       persistence=persistence)[2]
 
 
 def _codex_timeout_diff(root, source_sha):
@@ -5888,6 +6054,26 @@ def _check_developer_screen_disposition(store, task_id, developer):
             omitted=record['omitted']), 'DELEGATE_SCREEN_DISPOSITION_REQUIRED')
 
 
+_SENSITIVE_DEVELOPER_TEXT_FIELDS = (
+    'reported', 'stderr_excerpt', 'blocked_reason', 'progress',
+    'no_changes_diagnosis', 'rejected_output_capture', 'outside_reads')
+
+
+def _strip_sensitive_provider_text(developer):
+    """Drop provider-derived text from a Developer record on a sensitive refusal.
+
+    Only structural refusal facts remain: no reply/summary, notes, stderr,
+    diagnosis text, diagnostic capture or outside-read targets. The artifact
+    itself is cleared too, so the refused diff is never persisted.
+    """
+    if type(developer) is not dict:
+        return
+    for field in _SENSITIVE_DEVELOPER_TEXT_FIELDS:
+        developer.pop(field, None)
+    developer['artifact'] = None
+    developer['artifact_sha256'] = None
+
+
 def _persist_developer_output_rejection(store, task_id, developer, error_code,
                                         usage, value, *, expected_developer=None,
                                         screened=None, capture_output=True, **fields):
@@ -5896,14 +6082,18 @@ def _persist_developer_output_rejection(store, task_id, developer, error_code,
     ``screened`` is the output the screen refused when ``value`` (the text
     captured for diagnosis) is a different text. ``capture_output=False``
     makes no diagnostic capture at all, so the refused text is stored nowhere.
+    A sensitive refusal never keeps provider text or a diagnostic capture,
+    whatever the caller asks for.
     """
     if error_code == 'DEVELOPER_OUTPUT_SENSITIVE':
+        _strip_sensitive_provider_text(developer)
         # Written before the Task record so a failed Task update keeps it.
         _record_developer_screen_refusal(
             store, task_id, value if screened is None else screened)
     try:
         capture = (_capture_rejected_output(store, task_id, value)
-                   if capture_output else None)
+                   if (capture_output and
+                       error_code != 'DEVELOPER_OUTPUT_SENSITIVE') else None)
     except Exception:
         capture = None
     developer.pop('rejected_output_capture', None)
@@ -5911,6 +6101,8 @@ def _persist_developer_output_rejection(store, task_id, developer, error_code,
     developer.pop('progress', None)
     developer.update(state='DEVELOPER_OUTPUT_REJECTED', error_code=error_code,
                      usage=None if usage is None else dict(usage), **fields)
+    if error_code == 'DEVELOPER_OUTPUT_SENSITIVE':
+        _strip_sensitive_provider_text(developer)
     if capture is not None:
         developer['rejected_output_capture'] = capture
     try:
@@ -7306,6 +7498,9 @@ class _DeveloperProfile(tuple):
     """
     requested_model = None
     model_source = None
+    # #3718 R-4: the Claude role's account name; a remote run selects that
+    # account's config directory on the host. None when the role names none.
+    account = None
 
 
 def _developer_model_source(role):
@@ -7411,7 +7606,10 @@ def _claude_developer_profile(route_config, *, owner_override=None, repository=N
     except RouteError:
         raise LLMToolError('claude-developer role model or effort is invalid') from None
     _require_developer_model('claude-developer', 'claude', route_config, model, role)
-    return _profile_with_provenance((model, effort, config_dir), role, requested)
+    profile = _profile_with_provenance((model, effort, config_dir), role, requested)
+    account = role.get('account')
+    profile.account = account if type(account) is str and account else None
+    return profile
 
 
 _GW_AGENT_EFFORTS = ('minimal', 'low', 'medium', 'high')
@@ -8107,6 +8305,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         _print(_task_view(saved))
         return 1
 
+    rejection = None
     try:
         after = task_completion.collect_git_snapshot(registration.root)
         if (after.root != registration.root or after.common_dir != registration.common_dir or
@@ -8129,7 +8328,6 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         reply_summary = reported.get('summary') if type(reported) is dict else None
         if (not changed_paths and type(reply_summary) is str and
                 reply_summary.strip()):
-            rejection = None
             # A responded OpenCode record reports CLI usage exactly when it
             # holds usage (TaskStore). This path can reach the responded state
             # from a result whose usage source and usage disagree, so normalize
@@ -8139,15 +8337,17 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         else:
             rejection = _developer_output_rejection(
                 artifact, write_paths, normalize=False, allow_new_files=True,
-                sources=_revision_sources(registration.root, snapshot.head))
-        if rejection is not None:
+                sources=_revision_sources(registration.root, snapshot.head),
+                persistence={'source_sha': snapshot.head,
+                             'executor_task_id': registration.task_id})
+        if rejection is not None and rejection != 'DEVELOPER_OUTPUT_SENSITIVE':
             saved = _persist_developer_output_rejection(
                 store, task['task_id'], developer, rejection, result.usage, artifact,
                 provider_type='opencode-cli', model=model,
                 max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
                 execution=execution, expected_developer=expected_developer)
             expected_developer = copy.deepcopy(saved['developer'])
-        else:
+        elif rejection is None:
             developer.update(state='DEVELOPER_RESPONDED',
                 provider_type='opencode-cli', model=model,
                 max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
@@ -8174,6 +8374,17 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
                     developer=developer)
             finally:
                 raise
+    if rejection == 'DEVELOPER_OUTPUT_SENSITIVE':
+        # A sensitive refusal is recorded before the final write, outside the
+        # result-evidence handler above. If its own write fails, the failure
+        # propagates and the prior Task record stays; it is never turned into
+        # an outcome-unknown record.
+        saved = _persist_developer_output_rejection(
+            store, task['task_id'], developer, rejection, result.usage, artifact,
+            provider_type='opencode-cli', model=model,
+            max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
+            execution=execution, expected_developer=expected_developer)
+        expected_developer = copy.deepcopy(saved['developer'])
     final_write = {'developer': developer}
     try:
         try:
@@ -8199,8 +8410,39 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
                 # Parsed step usage travels with the session refusal.
                 execution={**_direct_execution(result, status='UNKNOWN', evidence=True),
                            'usage_source': 'UNKNOWN'})
-        saved = store.compare_and_update(
-            task['task_id'], expected={'developer': expected_developer}, **final_write)
+        try:
+            saved = store.compare_and_update(
+                task['task_id'], expected={'developer': expected_developer}, **final_write)
+        except (KeyboardInterrupt, CLIHostTermination):
+            raise
+        except Exception as exc:
+            if not (getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE' and
+                    type(developer.get('artifact')) is str):
+                raise
+            # #3839: mirror #3450 (Claude route). When the store refuses the
+            # diff's added lines as sensitive, record DEVELOPER_OUTPUT_SENSITIVE
+            # plus the text-free screen record so the #981 disposition applies.
+            # The refused text is kept nowhere: the screen record is written
+            # from it in memory, and no diagnostic capture is made.
+            refused = developer['artifact']
+            observed = copy.deepcopy(developer)
+            try:
+                developer.update(artifact=None, artifact_sha256=None)
+                saved = _persist_developer_output_rejection(
+                    store, task['task_id'], developer, 'DEVELOPER_OUTPUT_SENSITIVE',
+                    developer.get('usage'), refused, provider_type='opencode-cli',
+                    model=model,
+                    max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
+                    expected_developer=expected_developer, capture_output=False)
+            except (KeyboardInterrupt, CLIHostTermination):
+                raise
+            except Exception:
+                # The refusal could not be saved; keep the prior Task record.
+                developer.clear()
+                developer.update(observed)
+                refused = observed = None
+                raise
+            refused = observed = None
     except (KeyboardInterrupt, CLIHostTermination) as exc:
         saved = _persist_opencode_interruption(
             store, task['task_id'], developer, exc, model=model,
@@ -8648,6 +8890,7 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         raise _prelaunch_error('developer assignment already exists; duplicate dispatch refused',
                                'DEVELOPER_ALREADY_ASSIGNED') from None
     owner_gate_denied = False
+    sensitive_refused = False
     result = None
     expected_developer = copy.deepcopy(store.get(task['task_id'])['developer'])
     try:
@@ -8737,11 +8980,16 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
             raise RouteError('AGY_WRITE_SCOPE_VIOLATION')
         artifact = raw.decode('utf-8', 'strict')
         usage = _normalize_agy_usage(result.usage)
-        if developer_diff_sensitive(artifact, _added_diff_content(artifact), _patch_paths):
+        if developer_diff_sensitive(
+                artifact, _added_diff_content(artifact), _patch_paths,
+                persistence=_artifact_persistence(
+                    artifact, {'source_sha': snapshot.head,
+                               'executor_task_id': registration.task_id})):
+            sensitive_refused = True
             saved = _persist_developer_output_rejection(
                 store, task['task_id'], developer, 'DEVELOPER_OUTPUT_SENSITIVE', usage,
                 artifact, provider_type='agy-cli', model=model,
-                expected_developer=expected_developer)
+                expected_developer=expected_developer, capture_output=False)
             _print(_task_view(saved))
             return 1
         summary = getattr(result, 'summary', None)
@@ -8786,10 +9034,15 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         _print(_task_view(store.get(task['task_id'])))
         return 1
     except Exception:
+        if sensitive_refused:
+            # The sensitive refusal itself could not be saved: keep the
+            # outcome-unknown record but never its provider-derived text.
+            _strip_sensitive_provider_text(developer)
         developer.update(state='BLOCKED', provider_type='agy-cli', model=model,
                          error_code='AGY_RESULT_UNKNOWN', artifact=None,
                          artifact_sha256=None)
-        _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
+        if not sensitive_refused:
+            _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
         store.compare_and_update(task['task_id'], expected={'developer': expected_developer},
                                  developer=developer)
         _print(_task_view(store.get(task['task_id'])))
@@ -8798,6 +9051,22 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         saved = store.compare_and_update(task['task_id'], expected={'developer': expected_developer},
                                  developer=developer, completion=completion)
     except Exception as exc:
+        if (getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE' and
+                type(developer.get('artifact')) is str):
+            # #3839: the final pre-write screen should already have refused this
+            # exact artifact; this keeps the same text-free record if the store
+            # refuses it first, and strips every provider-derived text field.
+            refused = developer['artifact']
+            try:
+                developer.update(artifact=None, artifact_sha256=None)
+                saved = _persist_developer_output_rejection(
+                    store, task['task_id'], developer, 'DEVELOPER_OUTPUT_SENSITIVE',
+                    developer.get('usage'), refused, provider_type='agy-cli', model=model,
+                    expected_developer=expected_developer, capture_output=False)
+                _print(_task_view(saved))
+                return 1
+            except Exception:
+                _strip_sensitive_provider_text(developer)
         print(f'AGY_RESULT_PERSISTENCE_REJECTED reason={getattr(exc, "task_store_error_code", None) or type(exc).__name__}', file=sys.stderr)
         developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
             artifact_sha256=None, error_code='AGY_RESULT_PERSISTENCE_REJECTED',
@@ -9337,8 +9606,85 @@ def _persist_claude_route_refusal(store, task_id, developer, exc, error_code, *,
     store.update(task_id, developer=developer)
 
 
+def _claude_d6_post_apply_check(registration, snapshot, write_paths, config):
+    """The Claude delegate's post-run D6 checks: binding, diff, size and write scope.
+
+    Returns ``(failure_code, changed_paths, raw)``. ``failure_code`` is
+    CLAUDE_D6_BINDING_CHANGED (``changed_paths`` and ``raw`` are None),
+    CLAUDE_OUTPUT_TOO_LARGE or CLAUDE_WRITE_SCOPE_VIOLATION, else None. An
+    empty diff returns None with the empty diff, so the caller decides what no
+    change means. A failing registry, snapshot or diff read raises.
+    """
+    after_registration = task_completion.read_d6_registration(
+        registration.task_id, registration.common_dir)
+    after = task_completion.collect_git_snapshot(registration.root)
+    if (after_registration != registration or after.root != registration.root or
+            after.common_dir != registration.common_dir or after.branch != registration.branch or
+            after.head != snapshot.head):
+        return 'CLAUDE_D6_BINDING_CHANGED', None, None
+    changed_paths, raw = task_completion._worktree_diff(registration.root, snapshot.head)
+    if not changed_paths or not raw:
+        return None, changed_paths, raw
+    # #1815: the route cap from developer-routes.json (max_diff_bytes).
+    # #2049: use the config bound at dispatch; a merge during the run must not change it.
+    if len(raw) > resolve_route_max_diff_bytes("claude", config=config):
+        return 'CLAUDE_OUTPUT_TOO_LARGE', changed_paths, raw
+    if any(path not in write_paths for path in changed_paths):
+        return 'CLAUDE_WRITE_SCOPE_VIOLATION', changed_paths, raw
+    return None, changed_paths, raw
+
+
+# #3718 R-4: the post-apply D6 check of a remote run that did not end accepted,
+# kept as developer.error_cause beside the remote run's own state and code.
+CLAUDE_REMOTE_D6_UNCHANGED = 'REMOTE_D6_UNCHANGED'
+CLAUDE_REMOTE_D6_CHECK_PASSED = 'REMOTE_D6_CHECK_PASSED'
+CLAUDE_REMOTE_D6_CHECK_UNKNOWN = 'REMOTE_D6_CHECK_UNKNOWN'
+
+
+def _claude_remote_d6_cause(registration, snapshot, write_paths, config):
+    """#3718 R-4: one fixed code for the D6 state after a non-accepted remote run.
+
+    The remote run may have applied files to the D6 before an uncertain
+    removal or cleanup, so the same checks as an accepted run judge the D6:
+    a failing check gives its own code, an empty diff REMOTE_D6_UNCHANGED, a
+    passing one REMOTE_D6_CHECK_PASSED, and a check that could not run
+    REMOTE_D6_CHECK_UNKNOWN. It never changes the outcome's state or code.
+    """
+    try:
+        failure_code, changed_paths, raw = _claude_d6_post_apply_check(
+            registration, snapshot, write_paths, config)
+    except Exception:
+        return CLAUDE_REMOTE_D6_CHECK_UNKNOWN
+    if failure_code is not None:
+        return failure_code
+    if not changed_paths or not raw:
+        return CLAUDE_REMOTE_D6_UNCHANGED
+    return CLAUDE_REMOTE_D6_CHECK_PASSED
+
+
+def _record_claude_remote_outcome(store, task_id, developer, model, state, code,
+                                  error_cause=None):
+    """#3718 R-4: store a Claude run that ended unavailable or with an unknown outcome.
+
+    ``state`` is DEVELOPER_UNAVAILABLE or DEVELOPER_OUTCOME_UNKNOWN and
+    ``code`` the fixed code of the setting refusal or of the remote run's own
+    result. ``error_cause`` is the fixed code of the post-apply D6 check of a
+    remote run (_claude_remote_d6_cause), else absent. No artifact, usage or
+    execution facts are invented.
+    """
+    developer.update(state=state, provider_type='claude-cli', model=model,
+                     error_code=code, artifact=None, artifact_sha256=None)
+    if error_cause is not None:
+        developer['error_cause'] = error_cause
+    store.update(task_id, developer=developer)
+    _print(_task_view(store.get(task_id)))
+    return 1
+
+
 def run_task_claude_delegate(args, *, store, route_runner=None,
-                             expected_failed_developer=None, d6_unchanged=None):
+                             expected_failed_developer=None, d6_unchanged=None,
+                             route_setting_path=None, remote_dir_transport=None,
+                             remote_process_transport=None):
     """Run Claude CLI in its Owner-assigned, registered D6 worktree.
 
     #2188 design section 3: with ``expected_failed_developer`` D (only from
@@ -9349,6 +9695,18 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     entry. ``d6_unchanged`` is the live D6 probe of check 6 (default
     _d6_unchanged_probe). Without D the delegate is unchanged, except that a
     repair packet is also persisted as ``repair_packet`` at the first CAS.
+
+    #3718 R-4: the user setting at ``route_setting_path`` (default
+    claude_route_setting_path()) chooses where the run executes. No setting,
+    or the Mac, runs locally exactly as before. A remote host entry runs the
+    same request through run_remote_claude (``remote_dir_transport`` and
+    ``remote_process_transport`` are the remote run's transports, for tests).
+    A setting refusal is stored as DEVELOPER_UNAVAILABLE under its own code
+    before any provider call; a remote result is stored under the remote
+    run's own code (remote_outcome). A remote result that did not end
+    accepted still has the D6 judged by the same post-apply checks, kept as
+    ``error_cause`` (_claude_remote_d6_cause). There is never a fallback to
+    the Mac.
     """
     retry = expected_failed_developer is not None
     owner_ref = getattr(args, 'owner_ref', None)
@@ -9394,6 +9752,16 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     decision = worker_dispatch.evaluate('claude-developer', owner_ref, registration.task_id)
     if not decision.allowed:
         raise worker_dispatch.WorkerDispatchDenied(decision.reason_code)
+    # #3840: an auth-held Claude Developer refuses every dispatch path (first
+    # dispatch, retry-start, review repair) before any Task or D6 write, until
+    # a recovery is recorded. The Owner policy refusal above comes first.
+    auth_hold = _claude_auth_hold_refusal(store)
+    if auth_hold is not None:
+        error = LLMToolError(f'{auth_hold}: claude-developer is held after an '
+                             'authentication refusal until a worker quota recovery is '
+                             'recorded; no Task or D6 write was made')
+        error.code = auth_hold
+        raise error
     read_paths, write_paths = _assignment_paths(args.read_path, args.write_path, route='claude')
     _validate_delegate_workflow_grants(task, registration, snapshot, read_paths, write_paths)
     if type(args.acceptance) is not list or not 1 <= len(args.acceptance) <= 16:
@@ -9410,25 +9778,35 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     route_config = dict(route_value)
     claude_profile = _claude_developer_profile(route_config)
     model, effort, config_dir = claude_profile
-    executable = shutil.which('claude')
-    if executable is None:
-        raise LLMToolError('Claude executable is unavailable')
+    # #3718 R-4: the explicit route setting; no file means the Mac.
+    claude_route, remote_entry, setting_refusal = select_claude_route(
+        claude_route_setting_path() if route_setting_path is None else route_setting_path)
+    if claude_route == CLAUDE_ROUTE_MAC:
+        executable = shutil.which('claude')
+        if executable is None:
+            raise LLMToolError('Claude executable is unavailable')
+    elif claude_route == CLAUDE_ROUTE_REMOTE:
+        # The host's own executable; the remote runner accepts only that one.
+        executable = remote_entry['executable']
+    else:
+        executable = None
     route_config.update(executable=executable, config_dir=config_dir)
     route = _DiagnosedClaudeRoute(route_config)
-    try:
-        # #1002's kernel log observed Claude writing <target>.tmp.<pid>.<12 hex>.
-        boundary_impl = for_platform(denied_dirs=route_config['denied_dirs'],
-                                     allow_claude_tmp=True)
-    except Exception:
-        raise LLMToolError('BLOCKED_WRITE_ISOLATION') from None
-    if isinstance(boundary_impl, UnsupportedBoundary):
-        raise LLMToolError('BLOCKED_WRITE_ISOLATION')
-    try:
-        prepared = boundary_impl.prepare(registration.root, write_paths, ())
-    except Exception:
-        raise LLMToolError('BLOCKED_WRITE_ISOLATION') from None
-    if type(prepared) is not tuple or len(prepared) != 2 or not prepared[1]:
-        raise LLMToolError('BLOCKED_WRITE_ISOLATION')
+    if claude_route == CLAUDE_ROUTE_MAC:
+        try:
+            # #1002's kernel log observed Claude writing <target>.tmp.<pid>.<12 hex>.
+            boundary_impl = for_platform(denied_dirs=route_config['denied_dirs'],
+                                         allow_claude_tmp=True)
+        except Exception:
+            raise LLMToolError('BLOCKED_WRITE_ISOLATION') from None
+        if isinstance(boundary_impl, UnsupportedBoundary):
+            raise LLMToolError('BLOCKED_WRITE_ISOLATION')
+        try:
+            prepared = boundary_impl.prepare(registration.root, write_paths, ())
+        except Exception:
+            raise LLMToolError('BLOCKED_WRITE_ISOLATION') from None
+        if type(prepared) is not tuple or len(prepared) != 2 or not prepared[1]:
+            raise LLMToolError('BLOCKED_WRITE_ISOLATION')
     pm_goal = _screen_text(assignment.get('goal'), REQUEST_LIMIT)
     prompt_packet = {
         'task_id': task['task_id'], 'run_id': task['run_id'],
@@ -9527,6 +9905,11 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             raise LLMToolError('START_RETRY_CONFLICT: the Task changed before the retry '
                                'write; nothing was written') from None
         raise LLMToolError('developer assignment already exists; duplicate dispatch refused') from None
+    if setting_refusal is not None:
+        # #3718 R-4: a refused route setting ends the run before any provider
+        # call, with no local run, as an unavailable outcome under its own code.
+        return _record_claude_remote_outcome(store, task['task_id'], developer, model,
+                                             'DEVELOPER_UNAVAILABLE', setting_refusal)
     owner_gate_denied = False
     # Bound before the try: every failure handler asks whether a result returned.
     result = None
@@ -9569,23 +9952,66 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                             'policy_sha256': proof.get('policy_sha256')
                             if hasattr(proof, 'get') else None}
                 return proof
-        execute = run_route if route_runner is None else route_runner
-        result = execute(route, {
+        route_request = {
             'root': registration.root, 'model': model, 'effort': effort,
             'expected_branch': registration.branch, 'expected_head': snapshot.head,
             'read_paths': read_paths, 'write_paths': write_paths, 'executable': executable,
             'prompt': prompt, 'timeout': timeout, 'state_dirs': (),
-        }, gate=route_gate, boundary=GatedBoundary(), snapshot=capture_snapshot)
+        }
+        if claude_route == CLAUDE_ROUTE_MAC:
+            execute = run_route if route_runner is None else route_runner
+            result = execute(route, route_request, gate=route_gate, boundary=GatedBoundary(),
+                             snapshot=capture_snapshot)
+        else:
+            # #3718 R-4: a fresh dispatch gate before the remote run starts
+            # admission, a host hold check or the directory preparation: a
+            # revoked dispatch or a changed binding reaches no host at all. It
+            # refuses as run_route's own gate does, through the RouteError
+            # refusal record below; run_route still re-checks it later.
+            try:
+                remote_decision = route_gate()
+            except RouteError:
+                raise
+            except Exception:
+                raise RouteError('CLAUDE_DISPATCH_DENIED') from None
+            if (remote_decision is not True and
+                    getattr(remote_decision, 'allowed', None) is not True):
+                raise RouteError('CLAUDE_DISPATCH_DENIED',
+                                 blocked_reason='OWNER_DISPATCH_DENIED')
+            # The same request on the remote host. The outcome kind and code
+            # come from the remote run's own result, never re-derived.
+            remote_run = run_remote_claude(
+                route, route_request, host_entry=remote_entry,
+                account_name=getattr(claude_profile, 'account', None), gate=route_gate,
+                snapshot=capture_snapshot, run_route_fn=route_runner,
+                dir_transport=remote_dir_transport,
+                process_transport=remote_process_transport)
+            if remote_run['kind'] == REMOTE_OUTCOME_FAILED:
+                # Launched, ended with a known failure and confirmed cleanup:
+                # the existing Claude refusal record, under the remote run's code.
+                result = remote_run['result']
+                error = remote_run['error']
+                if error is None or error.code != remote_run['code']:
+                    error = RouteError(remote_run['code'])
+                raise error
+            if remote_run['kind'] != REMOTE_OUTCOME_ACCEPTED:
+                # The remote run may have applied files before an uncertain
+                # removal or cleanup: the post-apply D6 checks still judge the
+                # D6, and their result is kept beside the remote state and code.
+                return _record_claude_remote_outcome(
+                    store, task['task_id'], developer, model,
+                    'DEVELOPER_OUTCOME_UNKNOWN'
+                    if remote_run['kind'] == REMOTE_OUTCOME_UNKNOWN
+                    else 'DEVELOPER_UNAVAILABLE', remote_run['code'],
+                    error_cause=_claude_remote_d6_cause(
+                        registration, snapshot, write_paths, config))
+            result = remote_run['result']
         _record_skill_delivery(task, registration, snapshot, 'claude', model,
                                card_prefix_sha256, result)
-        after_registration = task_completion.read_d6_registration(
-            registration.task_id, registration.common_dir)
-        after = task_completion.collect_git_snapshot(registration.root)
-        if (after_registration != registration or after.root != registration.root or
-                after.common_dir != registration.common_dir or after.branch != registration.branch or
-                after.head != snapshot.head):
-            raise RouteError('CLAUDE_D6_BINDING_CHANGED')
-        changed_paths, raw = task_completion._worktree_diff(registration.root, snapshot.head)
+        check_code, changed_paths, raw = _claude_d6_post_apply_check(
+            registration, snapshot, write_paths, config)
+        if check_code == 'CLAUDE_D6_BINDING_CHANGED':
+            raise RouteError(check_code)
         if not changed_paths or not raw:
             carry = _claude_committed_carry(task, store, registration, snapshot, developer,
                                             completion, result, write_paths, test_policy)
@@ -9607,12 +10033,9 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             except Exception:
                 raise RouteError('CLAUDE_NO_CHANGES') from None
             raise _ClaudeCommittedCarry()
-        # #1815: the route cap from developer-routes.json (max_diff_bytes).
-        # #2049: use the config bound at dispatch; a merge during the run must not change it.
-        if len(raw) > resolve_route_max_diff_bytes("claude", config=config):
-            raise RouteError('CLAUDE_OUTPUT_TOO_LARGE')
-        if any(path not in write_paths for path in changed_paths):
-            raise RouteError('CLAUDE_WRITE_SCOPE_VIOLATION')
+        # CLAUDE_OUTPUT_TOO_LARGE (#1815, #2049) or CLAUDE_WRITE_SCOPE_VIOLATION.
+        if check_code is not None:
+            raise RouteError(check_code)
         artifact = raw.decode('utf-8', 'strict')
         usage = _normalize_agy_usage(result.usage)
         _record_provider_model(developer, getattr(result, 'model', None))
@@ -9640,6 +10063,13 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         _claude_route_refusal_record(developer, exc, error_code, model=model, result=result,
                                      owner_gate_denied=owner_gate_denied)
         parsed_cli_result = getattr(route, 'parsed_cli_result', None)
+        if error_code == start_failure.AUTH_REFUSAL_CODE:
+            # #3840: an auth refusal keeps only fixed codes and structured
+            # evidence: no provider reply and no CLI stderr, which can carry
+            # login or token text, is stored or printed.
+            developer.pop('stderr_excerpt', None)
+            developer.pop('reported', None)
+            parsed_cli_result = None
         if (result is not None and error_code == 'CLAUDE_NO_CHANGES' and
                 type(parsed_cli_result) is dict):
             # #1824: bounded, screened diagnosis only from this run's parsed CLI result.
@@ -9688,6 +10118,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         saved = store.update(task['task_id'], developer=developer, completion=completion)
     except Exception as exc:
         saved = None
+        sensitive_refused = False
         if (getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE' and
                 type(developer.get('artifact')) is str):
             # #3450: the store refused the diff's added lines as sensitive. Record
@@ -9695,6 +10126,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             # text-free screen record (rule, line, digest, D6), so the #981
             # disposition applies. The refused text is kept nowhere: the record
             # is written from it in memory, and no diagnostic capture is made.
+            sensitive_refused = True
             refused = developer['artifact']
             observed = copy.deepcopy(developer)
             try:
@@ -9704,12 +10136,16 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     developer.get('usage'), refused, provider_type='claude-cli',
                     model=model, capture_output=False)
             except Exception:
-                # The refusal could not be saved; keep the outcome-unknown record.
+                # The refusal could not be saved; keep the outcome-unknown
+                # record, but never the provider-derived text it carried.
                 saved = None
                 developer.clear()
                 developer.update(observed)
+                _strip_sensitive_provider_text(developer)
             refused = observed = None
         if saved is None:
+            if sensitive_refused:
+                _strip_sensitive_provider_text(developer)
             developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
                 artifact_sha256=None, error_code='CLAUDE_RESULT_PERSISTENCE_REJECTED',
                 execution={**developer['execution'], 'status': 'UNKNOWN',
@@ -11175,9 +11611,11 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
         if not rejection_persisted:
             saved = store.update(task['task_id'], developer=developer,
                                  completion=completion)
-    except Exception:
+    except Exception as exc:
         developer.pop('blocked_reason', None)
         developer.pop('progress', None)
+        if getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE':
+            _strip_sensitive_provider_text(developer)
         developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
             artifact_sha256=None, error_code='CODEX_RESULT_PERSISTENCE_REJECTED',
             execution={**execution, 'status': 'UNKNOWN', 'usage_source': 'UNKNOWN'},
@@ -12832,7 +13270,8 @@ def run_task_delegate(args, *, store=None):
         _print(_task_view(saved))
         return 1
     artifact, normalization_tokens, rejection_code = _developer_normalized_output(
-        result.content, write_paths, source_files=source_files)
+        result.content, write_paths, source_files=source_files,
+        persistence={'source_sha': source_sha, 'executor_task_id': registration.task_id})
     if rejection_code is not None:
         saved = _persist_developer_output_rejection(
             store, task['task_id'], developer, rejection_code, usage, result.content,
@@ -12897,8 +13336,7 @@ def run_task_delegate_checked(args, *, store=None):
         owner_assignment_ref=getattr(args, 'owner_ref', None),
         policy_task_id=policy_task)
     if code is not None:
-        raise LLMToolError(f'{code}: a fresh quota observation for {worker} is FAIL; '
-                           'no Task or D6 write was made')
+        raise LLMToolError(_quota_gate_message(store, worker, code))
     return _delegate_with_scope_advice(
         args, store, lambda: run_task_delegate(args, store=store))
 
@@ -13039,6 +13477,29 @@ def _start_retry_count(record):
         scoped, limit=worker_dispatch.MAX_START_RETRIES_PER_TASK)
 
 
+def _start_retry_added_reads(args, failed, profile):
+    """#3925: the read-only paths ``--add-read-path`` adds, in order, or [] when none.
+
+    Only a Claude developer record is admitted. Each path must be a non-empty
+    string not already in the failed start's read list and not repeated; the
+    delegate validates them as read paths. Anything else refuses before any
+    write.
+    """
+    added = getattr(args, 'add_read_path', None)
+    if added is None:
+        return []
+    if profile != 'claude':
+        raise LLMToolError('START_RETRY_READ_ADD_UNSUPPORTED: --add-read-path retries only a '
+                           'Claude Developer answer; no Task or D6 write was made')
+    current = failed.get('read_paths') if type(failed) is dict else None
+    if (type(added) is not list or not added or type(current) is not list or
+            any(type(path) is not str or not path or path in current for path in added) or
+            len(set(added)) != len(added)):
+        raise LLMToolError('START_RETRY_READ_ADD_INVALID: each --add-read-path must be a new '
+                           'path not already read; no Task or D6 write was made')
+    return list(added)
+
+
 def _not_start_failure(verdict):
     return LLMToolError(f'START_RETRY_NOT_START_FAILURE: check {verdict.failed_check} '
                         'of the #2188 start-failure definition did not pass; '
@@ -13124,7 +13585,12 @@ def _start_retry_claim(args, store, task, failed, developer, completion, registr
     if completion != stored_completion:
         raise LLMToolError('START_RETRY_D6_CHANGED: the D6 binding differs from the stored '
                            'completion; no Task or D6 write was made')
-    if not _start_retry_scope_kept(failed, developer):
+    added_reads = getattr(args, 'start_retry_added_reads', None) or []
+    # #3925: the retry's read list is the failed start's plus the added paths,
+    # sorted as _assignment_paths stores it; every other scope field is unchanged.
+    kept_scope = (dict(failed, read_paths=sorted(list(failed.get('read_paths') or []) + added_reads))
+                  if added_reads else failed)
+    if not _start_retry_scope_kept(kept_scope, developer):
         raise LLMToolError('START_RETRY_CONFLICT: the rebuilt request differs from the '
                            'failed start; no Task or D6 write was made')
     if not _start_retry_callback_kept(failed, developer):
@@ -13134,9 +13600,10 @@ def _start_retry_claim(args, store, task, failed, developer, completion, registr
              else _d6_unchanged_probe(args, (registration, snapshot)))
     # #3495 B2: section 2 checks 1-6 for the failed developer's own route. The
     # re-read developer must equal D, so D's command-level check 1 still holds.
-    classify = {'agy': start_failure.agy_classify,
-                'gw-agent': start_failure.gw_agent_classify}.get(
-                    failed.get('provider_profile'), start_failure.classify)
+    classify = (start_failure.scope_stop_classify if added_reads else
+                {'agy': start_failure.agy_retry_classify,
+                 'gw-agent': start_failure.gw_agent_classify}.get(
+                     failed.get('provider_profile'), start_failure.classify))
 
     def claim():
         current = store.get(task['task_id'])
@@ -13205,13 +13672,21 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
 
     #3495 B2: a failed AGY start (start_failure.agy_record_checks) is retried
     the same way through run_task_agy_delegate, with the AGY dispatch key and
-    quota gate; its D6 is the stored completion's executor Task. A failed
+    quota gate; its D6 is the stored completion's executor Task. #3887: an AGY
+    no-change quota stop (start_failure.agy_retry_checks) is retried the same
+    way, with the same evidence checks as Claude's #3258 retry. A failed
     home LLM start (_gw_agent_retry_checks) is retried through
     run_task_gw_agent_delegate, after the gw-agent hold check and with the
     gw-agent dispatch key and quota gate (keyed by the llmtool Task, as
     run_task_delegate_checked does); its D6 is also the stored completion's
     executor Task and its request keeps the failed start's ``data_class``.
     An OpenCode record is refused at check 1, as before.
+
+    #3925: with ``--add-read-path`` the retry admits only a Claude
+    CLAUDE_NO_CHANGES answer of a split child or REPLAN Task
+    (start_failure.scope_stop_retry_checks, then check 6), and the new
+    assignment reads the failed start's paths plus the added ones; every other
+    scope field, the limit and every refusal stay as above.
     """
     from . import pm_caller
     store = TaskStore() if store is None else store
@@ -13231,7 +13706,9 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
         profile = failed.get('provider_profile') if type(failed) is dict else None
         agy = profile == 'agy'
         gw_agent = profile == 'gw-agent'
-        verdict = (start_failure.agy_record_checks(task) if agy
+        added_reads = _start_retry_added_reads(args, failed, profile)
+        verdict = (start_failure.scope_stop_retry_checks(task) if added_reads
+                   else start_failure.agy_retry_checks(task) if agy
                    else _gw_agent_retry_checks(task) if gw_agent
                    else start_failure.retry_checks(task))
         if not verdict.start_failure:
@@ -13266,8 +13743,7 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
             store, provider, owner_assignment_ref=owner_ref,
             policy_task_id=policy_task)
         if code is not None:
-            raise LLMToolError(f'{code}: a fresh quota observation for {worker} is FAIL; '
-                               'no Task or D6 write was made')
+            raise LLMToolError(_quota_gate_message(store, worker, code))
         assignment = task.get('pm_assignment')
         acceptance = failed.get('acceptance')
         if type(assignment) is not dict or assignment.get('acceptance') != acceptance:
@@ -13281,9 +13757,12 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
             executor_task=executor_task,
             # The D6 root recorded at the failed start; the binding re-checks it.
             cwd=task['completion']['evidence'].get('root'),
-            read_path=failed.get('read_paths'), write_path=failed.get('write_paths'),
+            read_path=(list(failed.get('read_paths')) + added_reads if added_reads
+                       else failed.get('read_paths')),
+            write_path=failed.get('write_paths'),
             acceptance=acceptance, egress_basis=failed.get('egress_basis'),
             owner_ref=owner_ref, repair_packet=packet, quota_basis=quota_basis,
+            start_retry_added_reads=added_reads,
             timeout=timeout if type(timeout) is int and not isinstance(timeout, bool) else None,
             pm_session=getattr(args, 'pm_session', None),
             # #3471: the caller's High Debug binding, checked by the delegate cap

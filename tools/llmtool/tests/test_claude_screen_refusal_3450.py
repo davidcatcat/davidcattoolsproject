@@ -50,6 +50,7 @@ def tearDownModule():
 
 
 _MARK = 'lantern'
+_OUTSIDE_TARGET = '../synthetic-outside-note.txt'
 _DIFF = (
     'diff --git a/src.py b/src.py\n'
     '--- a/src.py\n'
@@ -137,6 +138,46 @@ class ClaudeScreenRefusalTests(unittest.TestCase):
         for text in shown:
             self.assertNotIn(_MARK, text)
             self.assertNotIn('colour', text)
+
+    @staticmethod
+    def _inject_outside_reads(developer, _value):
+        """Stand in for the route's metadata attach so the refusal has one to drop."""
+        developer['outside_reads'] = {'count': 1, 'targets': [_OUTSIDE_TARGET]}
+
+    def _assert_outside_reads_absent(self, store, printed):
+        record = store.get(evidence._TASK_ID)
+        self.assertNotIn('outside_reads', record['developer'])
+        shown = [json.dumps(record), printed]
+        base = Path(store.root).parent
+        files = [path for path in base.rglob('*')
+                 if path.is_file() and 'd6' not in path.relative_to(base).parts[:1]]
+        self.assertTrue(files)
+        for path in files:
+            shown.append(path.read_bytes().decode('utf-8', 'replace'))
+        for text in shown:
+            self.assertNotIn(_OUTSIDE_TARGET, text)
+
+    def test_refused_diff_drops_outside_reads(self):
+        with patch.object(submission_cli, '_attach_outside_reads',
+                          side_effect=self._inject_outside_reads) as attach:
+            status, store, printed = self._refused_run()
+        self.assertEqual(status, 1)
+        attach.assert_called()
+        developer = store.get(evidence._TASK_ID)['developer']
+        self.assertEqual(developer['error_code'], 'DEVELOPER_OUTPUT_SENSITIVE')
+        self._assert_outside_reads_absent(store, printed)
+
+    def test_unsaved_sensitive_refusal_drops_outside_reads(self):
+        with patch.object(submission_cli, '_attach_outside_reads',
+                          side_effect=self._inject_outside_reads) as attach, \
+                patch.object(submission_cli, '_persist_developer_output_rejection',
+                             side_effect=evidence._InjectedFailure('injected')):
+            status, store, printed = self._refused_run()
+        self.assertEqual(status, 1)
+        attach.assert_called()
+        developer = store.get(evidence._TASK_ID)['developer']
+        self.assertEqual(developer['error_code'], 'CLAUDE_RESULT_PERSISTENCE_REJECTED')
+        self._assert_outside_reads_absent(store, printed)
 
     def test_new_assignment_is_refused_until_the_disposition_is_recorded(self):
         _status, store, _printed = self._refused_run()

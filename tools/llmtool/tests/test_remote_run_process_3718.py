@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -19,6 +20,57 @@ from llmtool import remote_run_process as rrp
 from llmtool.developer_routes import base as routes_base
 from llmtool.developer_routes.claude import ClaudeRoute
 from llmtool.developer_routes.write_boundary import SandboxExecBoundary
+
+# #3897: the host script now runs the CLI only inside the host sandbox tool.
+# These R-1 tests run the host script locally, so a stand-in sandbox tool that
+# skips the sandbox options and runs the command after "--" keeps their
+# outcomes. Confinement itself is pinned in test_remote_launch_state_3897.py.
+_STANDIN_SANDBOX_BODY = (
+    'import os, sys\n'
+    'args = sys.argv[1:]\n'
+    'cwd = None\n'
+    'i = 0\n'
+    'while i < len(args):\n'
+    '    a = args[i]\n'
+    '    if a == "--":\n'
+    '        i += 1\n'
+    '        break\n'
+    '    if a == "--chdir":\n'
+    '        cwd = args[i + 1]\n'
+    '    if a in ("--proc", "--dev", "--tmpfs", "--chdir"):\n'
+    '        i += 2\n'
+    '    elif a in ("--ro-bind", "--ro-bind-try", "--bind", "--bind-try"):\n'
+    '        i += 3\n'
+    '    else:\n'
+    '        i += 1\n'
+    'else:\n'
+    '    sys.exit(125)\n'
+    'cmd = args[i:]\n'
+    'if not cmd:\n'
+    '    sys.exit(125)\n'
+    'if cwd is not None:\n'
+    '    os.chdir(cwd)\n'
+    'os.execv(cmd[0], cmd)\n'
+)
+_STANDIN_SANDBOX_DIR: str | None = None
+_STANDIN_SANDBOX_PATCH = None
+
+
+def setUpModule():
+    global _STANDIN_SANDBOX_DIR, _STANDIN_SANDBOX_PATCH
+    _STANDIN_SANDBOX_DIR = tempfile.mkdtemp(prefix='standin-sandbox-')
+    tool = Path(_STANDIN_SANDBOX_DIR) / 'bwrap'
+    tool.write_text(f'#!{sys.executable} -IS\n{_STANDIN_SANDBOX_BODY}', encoding='utf-8')
+    tool.chmod(0o755)
+    _STANDIN_SANDBOX_PATCH = mock.patch.object(rrp, 'SANDBOX_EXECUTABLE', str(tool))
+    _STANDIN_SANDBOX_PATCH.start()
+
+
+def tearDownModule():
+    if _STANDIN_SANDBOX_PATCH is not None:
+        _STANDIN_SANDBOX_PATCH.stop()
+    if _STANDIN_SANDBOX_DIR is not None:
+        shutil.rmtree(_STANDIN_SANDBOX_DIR, ignore_errors=True)
 
 
 def _make_standin_executable(directory: Path, name: str, body: str) -> Path:
@@ -457,11 +509,17 @@ class RemoteRunProcessTests(unittest.TestCase):
                 expected_executable='/local/claude',
                 transport=_local_script_transport(observed_calls=calls),
             )
-            caller_timeout = 0.4
+            # The budget must cover the host script, the sandbox probe and the
+            # stand-in's own start (several interpreter starts on a slow CI
+            # host) so the process tree exists before the timeout kills it;
+            # the stand-in sleeps 30 s, so the timeout still decides the run.
+            caller_timeout = 3.0
             with self.assertRaises(TimeoutError):
                 runner(['/local/claude'], '/local/d6', {}, caller_timeout)
 
-            self.assertLessEqual(calls[0][2], caller_timeout)
+            # #3938: the caller waits for the host's report up to its limit
+            # plus the fixed report allowance; the host gets the limit itself.
+            self.assertLessEqual(calls[0][2], caller_timeout + rrp.REMOTE_HOST_REPORT_ALLOWANCE)
             self.assertGreater(calls[0][2], 0)
             match = re.search(r"base64\.b64decode\('([^']+)'\)", calls[0][1])
             self.assertIsNotNone(match)
@@ -646,7 +704,8 @@ class RemoteRunProcessTests(unittest.TestCase):
                 remote_dir=str(remote_dir),
                 expected_executable='/local/claude',
             )
-            caller_timeout = 0.4
+            # Same budget reasoning as the transport timeout test above.
+            caller_timeout = 3.0
             with mock.patch.object(rrp.subprocess, 'run', side_effect=fake_ssh_run):
                 with self.assertRaises(TimeoutError):
                     runner(['/local/claude'], '/local/d6', {}, caller_timeout)
@@ -668,7 +727,8 @@ class RemoteRunProcessTests(unittest.TestCase):
                     '-',
                 ],
             )
-            self.assertLessEqual(observed_runs[0][1], caller_timeout)
+            # #3938: limit plus the fixed report allowance (see above).
+            self.assertLessEqual(observed_runs[0][1], caller_timeout + rrp.REMOTE_HOST_REPORT_ALLOWANCE)
             self.assertGreater(observed_runs[0][1], 0)
             time.sleep(0.05)
             pids = json.loads(pid_file.read_text(encoding='utf-8'))
@@ -1247,7 +1307,8 @@ class ConfigDirTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(err, b'')
             seen_env = json.loads(out.decode('utf-8'))
-            self.assertEqual(seen_env.get('CLAUDE_CONFIG_DIR'), '/srv/claude-accounts/acct-a')
+            # #3915 F1: the resolved form of the configured path.
+            self.assertEqual(seen_env.get('CLAUDE_CONFIG_DIR'), os.path.realpath('/srv/claude-accounts/acct-a'))
             self.assertNotIn('MAC_ONLY_VAR', seen_env)
             self.assertNotIn('MAC_CALLER_VAR', seen_env)
 

@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 
+from . import start_failure as _sf
 from . import worker_availability as _m
 from .errors import LLMToolError
 
@@ -31,7 +32,7 @@ _LEGACY_USAGE_ROUTES = frozenset(('claude', 'opencode', 'gw-agent'))
 _TOKEN_FIELDS = ('total_tokens', 'prompt_tokens', 'completion_tokens',
                  'input_tokens', 'output_tokens')
 
-_REVIEWER_QUOTA_WORKERS = frozenset(('claude-reviewer',))
+_REVIEWER_QUOTA_WORKERS = frozenset(('claude-reviewer', 'codex-reviewer'))
 _SLUG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$')
 _OWNER_RECOVERY_MARKER = '<!-- activity: type=pm_progress actor=PM target=Owner status=ANSWERED -->'
 
@@ -82,6 +83,9 @@ def observe(store, record, *, now=None, reset_at=None):
     #2622: AGY and OpenCode also record their route-failure streak. A result
     that reached the route resets it; route-level failures increment it and
     pause at route_failure_pause_after. A pause is never cleared here.
+
+    #3840: a Claude auth refusal records the auth hold and returns its code.
+    A Claude quota write never replaces a hold (start_failure.quota_write).
     """
     worker = _m.worker_key(record)
     result = _m.classify(record)
@@ -89,6 +93,9 @@ def observe(store, record, *, now=None, reset_at=None):
         return None
     observed = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(
         microsecond=0)
+    if _sf.is_auth_refusal_record(record):
+        _sf.record_auth_hold(store, observed)
+        return _sf.AUTH_REFUSAL_CODE
     if result is not None:
         status = 'PASS' if result == _m.AVAILABLE else 'FAIL'
         reset = _m._reset_time(reset_at, observed) if status == 'FAIL' else None
@@ -99,8 +106,8 @@ def observe(store, record, *, now=None, reset_at=None):
             'assignment_id': developer.get('assignment_id'),
             'worker_key': worker, 'result': result,
         }, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
-        store.record_worker_observation(
-            worker_key=worker, layer=_m.QUOTA_LAYER, status=status,
+        _sf.quota_write(
+            store, worker_key=worker, layer=_m.QUOTA_LAYER, status=status,
             observed_at=_m._stamp(observed), fresh_until=_m._stamp(fresh_until),
             source='LOCAL_OBSERVATION', evidence_sha256=digest)
     route_result = _m._observe_route(store, record, worker, observed)
@@ -109,7 +116,7 @@ def observe(store, record, *, now=None, reset_at=None):
 
 def observe_reviewer(store, worker, *, task_id=None, reviewer_task=None,
                      reason=None, now=None, reset_at=None):
-    """Record one formal Reviewer quota observation (#3407).
+    """Record one formal Reviewer quota observation (#3407, #3826).
 
     Writes a FAIL observation in the quota layer only when ``worker`` is an
     eligible reviewer worker and ``reason == 'QUOTA_OR_USAGE_LIMIT'``, so the
@@ -184,7 +191,8 @@ def record_owner_recovery(store, worker, owner_relay_url, *, now=None, github_ge
     if worker not in observations:
         raise LLMToolError('WORKER_QUOTA_RECOVERY_WORKER_INVALID')
     before = observations[worker][_m.QUOTA_LAYER]
-    if before.get('status') != 'FAIL':
+    held = _sf.is_auth_hold(before, worker)  # #3840: stored FAIL, even if expired
+    if before.get('status') != 'FAIL' and not held:
         raise LLMToolError('WORKER_QUOTA_RECOVERY_NO_FAIL')
 
     if github_get is None:
@@ -237,7 +245,7 @@ def record_owner_recovery(store, worker, owner_relay_url, *, now=None, github_ge
             observed_at=_m._stamp(current_time),
             fresh_until=_m._stamp(current_time + _m.FRESH_FOR),
             source='AUTHORIZED_OPERATION', evidence_sha256=evidence_sha256,
-            expected=before)
+            expected=dict(before, status='FAIL') if held else before)
     except LLMToolError as exc:
         if str(exc) == 'WORKER_AVAILABILITY_CHANGED' or getattr(exc, 'task_store_error_code', None) == 'WORKER_AVAILABILITY_CHANGED':
             raise LLMToolError('WORKER_QUOTA_RECOVERY_CHANGED') from None
@@ -256,6 +264,7 @@ def _fresh_availability(store, worker):
     """One read of the route and quota layers: (paused, quota_fail).
 
     A missing or unreadable reader is (False, False); it never refuses.
+    #3840: a Claude auth hold is a quota_fail even when read as expired.
     """
     if type(worker) is not str or worker in _m.NO_WRITE_WORKERS:
         return False, False
@@ -276,7 +285,8 @@ def _fresh_availability(store, worker):
         paused = bool(_m._route_pause_count(
             route_worker, entry if type(entry) is dict else None))
     try:
-        quota_fail = view[worker][_m.QUOTA_LAYER]['status'] == 'FAIL'
+        entry = view[worker][_m.QUOTA_LAYER]
+        quota_fail = entry['status'] == 'FAIL' or _sf.is_auth_hold(entry, worker)
     except Exception:
         quota_fail = False
     return paused, quota_fail

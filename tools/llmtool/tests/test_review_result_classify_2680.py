@@ -145,9 +145,12 @@ class DiagnosisRecognisedUnchangedTests(_RecognisedMixin, unittest.TestCase):
         self.assertEqual(_body(_task(_formal(), security)), TEXT)
 
     def test_earlier_formal_fail_then_newer_ruling_claim_of_any_version(self):
-        # main: review_kind reads a ruling below version 91 as formal, so it is
-        # the latest claim and its word is no FAIL; from 91 it is skipped.
-        for version, want in ((2, None), (90, None), (91, TEXT), (95, TEXT),
+        # #3812 changes the earlier main parity on purpose. main: review_kind
+        # read a ruling below version 91 as formal, so it was the latest claim
+        # and its word was no FAIL (None), which hid the FAIL it ruled on and
+        # refused AI Debug (Task 71488b36, PR 3722). Now a ruling claim of any
+        # version is never a candidate, so the formal FAIL text is returned.
+        for version, want in ((2, TEXT), (90, TEXT), (91, TEXT), (95, TEXT),
                               (9999, TEXT)):
             for state_changes in ({}, {'state': 'CLAIMED', 'review_result': _DROP},
                                   {'verdict': 'BLOCKED', 'text': ''}):
@@ -160,21 +163,24 @@ class DiagnosisRecognisedUnchangedTests(_RecognisedMixin, unittest.TestCase):
                     self.assertEqual(_body(_task(_formal(), ruling)), want)
         # The version filter still selects the formal claim on main and here.
         self.assertEqual(_body(_task(_formal(), _ruling(2)), version=1), TEXT)
-        # A ruling read as the latest claim never holds a comment text.
+        # A ruling claim holding a comment text is skipped too (#3812).
         held = _ruling(2, state='DISPATCHED', review_result=_DROP,
                        comment_result={'verdict': 'FAIL'})
         self.assert_recognised(held, 'ruling')
-        self.assertIsNone(_body(_task(_formal(), held)))
+        self.assertEqual(_body(_task(_formal(), held)), TEXT)
+        self.assertIsNone(_body(_task(held)))
 
     def test_recognised_ruling_whose_stored_word_is_a_fail_or_fix(self):
-        # main: a ruling below version 91 is formal there and its stored FAIL or
-        # FIX word is read like a formal one.
+        # #3812 changes the earlier main parity on purpose. main: a ruling
+        # below version 91 was formal there and its stored FAIL or FIX word was
+        # read like a formal one. Now a ruling claim of any version is never a
+        # candidate, whatever word it stores.
         for verdict in ('FAIL', 'FIX'):
             with self.subTest(verdict=verdict):
                 low = _ruling(2, verdict=verdict, text=NEWER_TEXT)
                 self.assert_recognised(low, 'ruling')
-                self.assertEqual(_body(_task(low)), NEWER_TEXT)
-                self.assertEqual(_body(_task(_formal(), low)), NEWER_TEXT)
+                self.assertIsNone(_body(_task(low)))
+                self.assertEqual(_body(_task(_formal(), low)), TEXT)
                 high = _ruling(95, verdict=verdict, text=NEWER_TEXT)
                 self.assert_recognised(high, 'ruling')
                 self.assertIsNone(_body(_task(high)))
