@@ -35,11 +35,11 @@ This card holds only Reviewer rules. The common core stays in [AGENTS.md](../../
 
 ## Severity
 
-Owner 2026-12-10 ([AGENTS.md](../../../AGENTS.md#efficiency-first)): findings are graded by real impact, and not every finding is fixed. Rate what will happen in normal use, not what could happen.
+Owner 2026-12-10 ([AGENTS.md](../../../AGENTS.md#efficiency-first)): grade findings by real impact; not every finding is fixed. Rate what happens in normal use, not what could happen.
 
-- `Blocker` or `High`: a security or authority boundary is broken, a credential or restricted data leaks, data is lost or corrupted, a failure is reported as success, or the Task's main outcome is wrong in a case that normal use reaches.
-- `Medium`: an acceptance item is not met in a case that normal use reaches, without the harm above.
-- `Low`: a rare or constructed input, hardening beyond the Task's goal, a missing test for a case the acceptance does not name, test style, naming or wording. Not blocking.
+- `Blocker` or `High`: a broken security or authority boundary, a leak of credentials or restricted data, lost or corrupted data, a failure reported as success, or a wrong main outcome in a case normal use reaches.
+- `Medium`: an acceptance item not met in a case normal use reaches, without the harm above.
+- `Low`: a rare or constructed input, hardening beyond the goal, a missing test for a case the acceptance does not name, style or wording. Not blocking.
 - `Advisory`: a suggestion.
 
 A finding outside the Task's goal and acceptance is `Low` or `Advisory`, unless the diff itself adds a `High` defect. Do not ask for tests that depend on a real-time margin. When every finding is `Low` or `Advisory`, the verdict is PASS and lists them.
