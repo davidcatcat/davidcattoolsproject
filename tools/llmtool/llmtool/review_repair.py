@@ -783,8 +783,7 @@ def _failed_event(task, *, executor_task, pr_number, github_get, body_holder=Non
         _refuse('REVIEW_FAIL_EVENT_MISSING')
     (updated, comment_id, outcome, findings_count), comment = max(
         verdicts, key=lambda pair: pair[0][:2])
-    outcome_word = review_classify.classify_verdict_word(
-        outcome, review_classify.PLACE_EVENT_OUTCOME)
+    outcome_word = review_classify.classify_event_outcome(outcome)
     if (event.get('source_sha') != claim['head_sha'] or
             outcome_word != review_classify.WORD_FAIL or
             comment_id is None):
@@ -835,8 +834,7 @@ def _has_later_security_pass(task, claims, *, executor_task, pr_number, failed_h
                     task, item, version=item_version, store=store)
             except LLMToolError:
                 continue
-            outcome_word = review_classify.classify_verdict_word(
-                latest[2], review_classify.PLACE_EVENT_OUTCOME)
+            outcome_word = review_classify.classify_event_outcome(latest[2])
             if review_classify.eligible_to_pass(outcome_word):
                 return True
     return False
@@ -908,8 +906,7 @@ def _failed_security_event(task, *, executor_task, pr_number, body_holder=None,
     except LLMToolError:
         _refuse('REVIEW_FAIL_EVENT_MISSING')
     _, comment_id, outcome, findings_count = latest
-    outcome_word = review_classify.classify_verdict_word(
-        outcome, review_classify.PLACE_EVENT_OUTCOME)
+    outcome_word = review_classify.classify_event_outcome(outcome)
     if (event.get('event_id') != expected_event_id or
             event.get('source_sha') != claim['head_sha'] or
             outcome_word != review_classify.WORD_FAIL or
@@ -1597,7 +1594,7 @@ def _review_gate(task, attempts, packet, family, policy, counts=None, *, body=No
     # #1502 WP-D D13: a FAIL whose every blocking finding an arbiter withdrew
     # is not a valid FAIL. Findings without IDs all stay blocking.
     withdrawn = withdrawn_findings(task, packet.get('pr'), packet['failed_head'],
-                                   packet.get('version'))
+                                   review_classify.recorded_version(packet))
     findings = verdict_findings(text) if withdrawn else None
     if findings:
         blocking = {finding_id for finding_id, severity in findings.items()
@@ -1632,7 +1629,7 @@ def _review_gate(task, attempts, packet, family, policy, counts=None, *, body=No
     executor = packet.get('executor_task')
     pr = packet.get('pr')
     target = review_result.diagnosis_findings(
-        task, packet['failed_head'], executor, pr=pr, version=packet.get('version'),
+        task, packet['failed_head'], executor, pr=pr, version=review_classify.recorded_version(packet),
         excerpt=packet.get('reviewer_text_excerpt_untrusted_data'))
     on_head = [item for item in entries if item.get('examined_sha') == packet['failed_head']]
     entry = on_head[-1] if on_head else None
@@ -1645,7 +1642,7 @@ def _review_gate(task, attempts, packet, family, policy, counts=None, *, body=No
         elif used >= repair_policy.REVIEW_REPAIRS_WITHOUT_DEBUG:
             # Older unstructured verdicts can bind the exact review on the
             # same HEAD. Missing evidence or edited review text cannot do so.
-            options = {'pr': pr, 'version': packet.get('version'),
+            options = {'pr': pr, 'version': review_classify.recorded_version(packet),
                        'excerpt': packet.get('reviewer_text_excerpt_untrusted_data')}
             current_body = review_result.diagnosis_review_body(
                 task, packet['failed_head'], executor, **options)
@@ -2022,7 +2019,7 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         _refuse('RUNTIME_NOT_ON_PATH')
     ci_identity_sha = None
     body_holder = []
-    if kind is not None and (type(kind) is not str or kind not in ('formal', 'security')):
+    if kind is not None and review_classify.classify_kind_word(kind) == review_classify.UNKNOWN:
         _refuse('REVIEW_KIND_UNSUPPORTED')
     packet_kind = 'formal'
     resolved_d6_head = None
@@ -2044,13 +2041,13 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                                               pr_number=pr_number, ci_failure=ci_failure,
                                               profile=profile)
     elif remote_test_receipt is None:
-        if kind == 'security':
+        if kind == review_classify.KIND_SECURITY:
             packet, _event = _failed_security_event(
                 task, executor_task=executor_task, pr_number=pr_number,
                 body_holder=body_holder, store=store,
                 current_head=get_d6_head)
             packet_kind = 'security'
-        elif kind == 'formal':
+        elif kind == review_classify.KIND_FORMAL:
             packet, _event = _failed_event(
                 task, executor_task=executor_task, pr_number=pr_number,
                 github_get=github_get, body_holder=body_holder)
@@ -2148,7 +2145,7 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                     if _claim_family(claim) == family or
                     (_claim_family(claim) == base_family and
                      ec2_claim_kind(claim) == 'LEGACY')]
-    packet_version = packet.get('version', 0)
+    packet_version = review_classify.recorded_version(packet, 0)
     # A CI claim binds its head and check run, a completion test claim its head
     # and failing (path, output digest) pairs, never the untrusted excerpt.
     packet_sha = ci_identity_sha if ci_identity_sha is not None else hashlib.sha256(json.dumps(
@@ -2160,15 +2157,15 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                          claim.get('head_sha') == packet['failed_head'] and
                          claim.get('packet_sha256') == packet_sha and
                          claim.get('state') in ('CLAIMED', 'DISPATCHED', 'UNKNOWN')), None)
-        claim_version = max((claim.get('version', 0) for claim in claims
+        claim_version = max((review_classify.recorded_version(claim, 0) for claim in claims
                              if claim.get('pr') == pr_number and
                              claim.get('head_sha') == packet['failed_head'] and
-                             type(claim.get('version')) is int), default=0) + 1
+                             type(review_classify.recorded_version(claim)) is int), default=0) + 1
     else:
         existing = next((claim for claim in attempts
                          if claim.get('pr') == pr_number and
                          claim.get('head_sha') == packet['failed_head'] and
-                         claim.get('version') == packet_version and
+                         review_classify.recorded_version(claim) == packet_version and
                          claim.get('state') in ('CLAIMED', 'DISPATCHED', 'UNKNOWN')), None)
         if existing is None:
             # #2971: a newer verdict of a head whose claim was never delegated
@@ -2403,7 +2400,7 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         attempt = len(stored) + 1
         identity = (pr_number, packet['failed_head'], claim_version, attempt)
         if any(type(item) is dict and
-               (item.get('pr'), item.get('head_sha'), item.get('version'),
+               (item.get('pr'), item.get('head_sha'), review_classify.recorded_version(item),
                 item.get('attempt')) == identity for item in claims):
             # A review and an EC2 claim in different families can share this
             # identity, which the store refuses; refuse before any write.
@@ -2525,7 +2522,7 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                 'executor_task': executor_task, 'pr_number': pr_number,
                 'version': packet_version + 1,
             }
-            if packet_kind == 'security':
+            if packet_kind == review_classify.KIND_SECURITY:
                 dispatch_kwargs['kind'] = 'security'
             response['review'] = dispatch(**dispatch_kwargs)
         else:

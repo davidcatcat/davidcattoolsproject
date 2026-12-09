@@ -170,9 +170,17 @@ def _state(result):
     raise AssertionError('unexpected result: %r' % (gates,))
 
 
+def _review_kind_before_2680(item):
+    """A frozen copy of review_result.review_kind before it read review_classify."""
+    if 'review_kind' in item:
+        return item['review_kind'] if item['review_kind'] in ('formal', 'security') else None
+    version = item.get('version')
+    return None if type(version) is int and version >= 91 else 'formal'
+
+
 def _old_match(claim, version):
     """The kind, version and word part of the match before this change."""
-    return (review_result.review_kind(claim) == 'formal' and
+    return (_review_kind_before_2680(claim) == 'formal' and
             claim.get('version') == version and
             claim['review_result'].get('verdict') == 'PASS')
 
