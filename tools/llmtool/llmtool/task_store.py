@@ -56,6 +56,174 @@ def _added_diff_content(value):
         previous = line
     return '\n'.join(added)
 
+
+# #3833 F2: the admission of a Developer artifact that the plain screen refuses
+# but the Developer diff screen releases. It is decided once, when the Task is
+# written, from worktree evidence bound to the dispatched source revision, and
+# is recorded as this optional top-level field bound to the artifact digest. A
+# later read checks only that binding, so a Task stays readable with the same
+# verdict after its D6 worktree is moved or removed. Callers never write it:
+# it is not in FIELDS, and TaskStore._write sets or drops it itself.
+_ARTIFACT_ADMISSION = 'artifact_admission'
+_ARTIFACT_ADMISSION_FIELDS = frozenset(('artifact_sha256', 'source_sha', 'basis'))
+_ARTIFACT_ADMISSION_BASIS = 'DEVELOPER_DIFF_SCREEN_RELEASE'
+
+
+def _artifact_admission_bound(admission, developer):
+    """True only when ``admission`` binds this developer's exact artifact.
+
+    The artifact digest itself is checked against the artifact text by
+    _validate; this checks only the recorded binding to that digest and to the
+    dispatched source revision.
+    """
+    return (type(admission) is dict and set(admission) == _ARTIFACT_ADMISSION_FIELDS and
+            admission['basis'] == _ARTIFACT_ADMISSION_BASIS and
+            type(developer) is dict and type(developer.get('artifact')) is str and
+            type(admission['artifact_sha256']) is str and
+            re.fullmatch(r'[0-9a-f]{64}', admission['artifact_sha256']) is not None and
+            admission['artifact_sha256'] == developer.get('artifact_sha256') and
+            type(admission['source_sha']) is str and
+            re.fullmatch(r'[0-9a-f]{40}', admission['source_sha']) is not None and
+            admission['source_sha'] == developer.get('source_sha'))
+
+
+def _admission_root(executor_task_id, source_sha):
+    """A worktree holding the dispatched source revision, or None.
+
+    The registered D6 root comes first; the current directory is the
+    fallback. Either is used only if ``source_sha`` is a commit there, and the
+    pre-image is then read at that exact revision, so the evidence is bound to
+    the dispatched source revision whichever worktree holds it.
+    """
+    from . import task_completion
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        return None
+    candidates = []
+    if _safe_identifier(executor_task_id, D6_TASK_ID):
+        try:
+            common = task_completion._rev_parse(
+                cwd, 'admission_common_dir', '--path-format=absolute', '--git-common-dir')
+            candidates.append(task_completion.read_d6_registration(
+                executor_task_id, common).root)
+        except Exception:
+            pass
+    candidates.append(cwd)
+    for candidate in candidates:
+        try:
+            task_completion._git(candidate, ('cat-file', '-e', source_sha + '^{commit}'),
+                                 limit=1)
+            return candidate
+        except Exception:
+            continue
+    return None
+
+
+def _admission_sources(developer):
+    """Pre-image reader at the developer's dispatched source revision.
+
+    The Developer diff screen calls it only when a Python release needs proof,
+    so the worktree is looked up only then. Returns None when the record names
+    no valid source revision; a reader whose worktree cannot be found raises,
+    and the screen then keeps the refusal (fail closed).
+    """
+    source_sha = developer.get('source_sha') if type(developer) is dict else None
+    if type(source_sha) is not str or re.fullmatch(r'[0-9a-f]{40}', source_sha) is None:
+        return None
+    executor_task_id = developer.get('executor_task_id')
+    resolved = []
+
+    def read(path):
+        from . import task_completion
+        if not resolved:
+            resolved.append(_admission_root(executor_task_id, source_sha))
+        if resolved[0] is None:
+            raise LookupError('dispatched source revision unavailable')
+        raw = task_completion._git(
+            resolved[0], ('show', f'{source_sha}:{path}'), limit=8 * 1024 * 1024)
+        return raw.decode('utf-8', 'strict')
+    return read
+
+
+def _artifact_released(developer):
+    """True only when the Developer diff screen releases every plain-screen match.
+
+    This is the Developer route's own screen (developer_diff_sensitive with the
+    same strict diff parser) over the same artifact and the pre-image at the
+    dispatched source revision, so the route and the store reach the same
+    decision at persistence. Any error keeps the refusal.
+    """
+    from .developer_diff_screen import developer_diff_sensitive
+    from .test_output_excerpts import _emitted_sensitive as shared_screen
+    try:
+        from .task_submission_cli import _patch_paths
+        artifact = developer['artifact']
+        added = _added_diff_content(artifact)
+        # A release removes only proven matches of the shared screen. With no
+        # shared match there is nothing to release, so the store screen's
+        # refusal stands.
+        if not shared_screen(added):
+            return False
+        return developer_diff_sensitive(
+            artifact, added, _patch_paths, _admission_sources(developer)) is False
+    except Exception:
+        return False
+
+
+def _artifact_refused_at_write(developer):
+    """The store's persistence decision for an artifact with no recorded admission."""
+    artifact = developer.get('artifact') if type(developer) is dict else None
+    if type(artifact) is not str:
+        return False
+    if not _emitted_sensitive(_added_diff_content(artifact)):
+        return False
+    return not _artifact_released(developer)
+
+
+def _admit_developer_artifact(record, *, create):
+    """Decide, once at write, whether the record's Developer artifact is admitted.
+
+    A caller never supplies the admission: it is dropped from a created record
+    and, on update, the stored one is kept only while it still binds the same
+    artifact digest and source revision. Otherwise an artifact the plain screen
+    refuses is judged now, from worktree evidence, and an admitted one gets a
+    binding. A refused one gets none, so _validate refuses the write with
+    TASK_STORE_ARTIFACT_SENSITIVE.
+    """
+    if type(record) is not dict:
+        return record
+    record = dict(record)
+    prior = record.pop(_ARTIFACT_ADMISSION, None)
+    if create:
+        prior = None
+    developer = record.get('developer')
+    if type(developer) is not dict:
+        return record
+    artifact = developer.get('artifact')
+    artifact_sha = developer.get('artifact_sha256')
+    if type(artifact) is not str or type(artifact_sha) is not str:
+        return record
+    try:
+        if hashlib.sha256(artifact.encode('utf-8')).hexdigest() != artifact_sha:
+            return record  # _validate refuses the digest mismatch.
+    except UnicodeError:
+        return record
+    if prior is not None and _artifact_admission_bound(prior, developer):
+        # Decided when this artifact was written; never judged again.
+        record[_ARTIFACT_ADMISSION] = prior
+        return record
+    if not _emitted_sensitive(_added_diff_content(artifact)):
+        return record
+    if _artifact_released(developer):
+        record[_ARTIFACT_ADMISSION] = {
+            'artifact_sha256': artifact_sha,
+            'source_sha': developer.get('source_sha'),
+            'basis': _ARTIFACT_ADMISSION_BASIS,
+        }
+    return record
+
+
 SCHEMA_VERSION = 2
 # #2281 (Owner 2026-11-21): the record ceiling holds the 5 MiB request, reply,
 # diff and repair-packet bounds even at the worst-case 2x JSON escaping.
@@ -2994,6 +3162,15 @@ def _validate(record, *, strict=True, repository_pattern=None):
         _validate_repair_packet_text(record['repair_packet'])
     if type(record) is dict and 'pm_session_adoptions' in record:
         keys.discard('pm_session_adoptions')
+    if _ARTIFACT_ADMISSION in keys:
+        # #3833 F2: optional; a record without it reads exactly as before. Its
+        # binding is checked with the artifact below; one that binds no
+        # Developer artifact is refused here.
+        keys.discard(_ARTIFACT_ADMISSION)
+        if (record.get('schema_version') != 2 or
+                not _artifact_admission_bound(record[_ARTIFACT_ADMISSION],
+                                              record.get('developer'))):
+            _fail('TASK_STORE_ARTIFACT_SENSITIVE')
     if (type(record) is not dict or
             (record.get('schema_version') == 1 and keys != _FIELDS_V1) or
             (record.get('schema_version') == 2 and keys not in
@@ -4037,7 +4214,12 @@ def _validate(record, *, strict=True, repository_pattern=None):
                         type(artifact_sha) is not str or
                         hashlib.sha256(artifact.encode('utf-8')).hexdigest() != artifact_sha):
                     _fail()
-                if _emitted_sensitive(_added_diff_content(artifact)):
+                if _ARTIFACT_ADMISSION in record:
+                    # #3833 F2: admitted when written; a read checks only that
+                    # the recorded admission still binds this artifact digest.
+                    if not _artifact_admission_bound(record[_ARTIFACT_ADMISSION], developer):
+                        _fail('TASK_STORE_ARTIFACT_SENSITIVE')
+                elif _emitted_sensitive(_added_diff_content(artifact)):
                     # #2532 follow-up: name the refusal (a fixed code, never the
                     # content) so a Developer route can record why it was refused.
                     _fail('TASK_STORE_ARTIFACT_SENSITIVE')
@@ -4905,7 +5087,9 @@ class TaskStore:
         return value, raw
 
     def _write(self, record, *, create):
-        record = dict(record)
+        # #3833 F2: the artifact admission is decided here, once per written
+        # artifact, before the strict validation of the encoded record.
+        record = _admit_developer_artifact(dict(record), create=create)
         record, raw = self._encoded(record)
         name = self._name(record['task_id'])
         directory = self._dirfd()
