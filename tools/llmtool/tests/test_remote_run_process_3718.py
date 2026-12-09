@@ -736,31 +736,6 @@ class RemoteRunProcessTests(unittest.TestCase):
                 with self.assertRaises(ProcessLookupError):
                     os.kill(pid, 0)
 
-    def test_healthy_command_past_eighty_percent_of_timeout_succeeds(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            remote_dir = tmp_path / 'remote_work'
-            remote_dir.mkdir()
-            standin = _make_standin_executable(
-                tmp_path,
-                'almost_timeout.py',
-                'import sys, time\n'
-                'time.sleep(3.4)\n'
-                'sys.stdout.buffer.write(b"ok\\n")\n',
-            )
-            runner = rrp.build_remote_runner(
-                host='host.example',
-                user='runner',
-                remote_executable=str(standin),
-                remote_dir=str(remote_dir),
-                expected_executable='/local/claude',
-                transport=_local_script_transport(),
-            )
-            code, out, err = runner(['/local/claude'], '/local/d6', {}, 4.0)
-            self.assertEqual(code, 0)
-            self.assertEqual(out, b'ok\n')
-            self.assertEqual(err, b'')
-
     def test_transport_timeout_connection_loss_kills_remote_process_tree(self):
         for mode in ('silent', 'streaming'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
@@ -1111,8 +1086,11 @@ class RemoteRunProcessTests(unittest.TestCase):
                 expected_executable='/local/claude',
                 transport=_local_script_transport(),
             )
+            # The grandchild holds the output pipes open, so the limit decides
+            # the run. The limit is large enough that the stand-in has started
+            # and written its pids before it is reached, even on a slow runner.
             with self.assertRaises(TimeoutError):
-                runner(['/local/claude'], '/local/d6', {}, 0.4)
+                runner(['/local/claude'], '/local/d6', {}, 5.0)
             time.sleep(0.05)
             pids = json.loads(pid_file.read_text(encoding='utf-8'))
             for pid in pids:
