@@ -69,6 +69,15 @@ def _removed_worktree(_path):
     raise FileNotFoundError('worktree removed')
 
 
+def _revision_reader(revision=HEAD):
+    """A source reader that carries the dispatched revision like the route's."""
+    def sources(_path):
+        if revision is None:
+            raise LookupError('revision unavailable')
+        return _SOURCE
+    return sources
+
+
 class StoreAddedLineAuthorityTests(unittest.TestCase):
     """The route follows the store's own added-line extraction."""
 
@@ -197,6 +206,30 @@ class StoreAgreementTests(unittest.TestCase):
             store = task_store._artifact_refused_at_write(developer)
         self.assertIs(route, store)
         self.assertTrue(route)
+
+    def test_route_without_a_record_reads_the_store_decision(self):
+        value = _insert_diff(_SOURCE, 10, [KW + ' = other'])
+        added = _added_diff_content(value)
+        developer = self._developer(value)
+        # The reader carries the dispatch revision, so the route can ask the
+        # store's own write decision with the same evidence, with no record
+        # argument. Both a released and an unavailable store evidence agree.
+        for evidence in (_sources, _removed_worktree):
+            with self.subTest(evidence=evidence.__name__):
+                with patch.object(task_store, '_admission_sources',
+                                  return_value=evidence):
+                    route = developer_diff_sensitive(
+                        value, added, _patch_paths, _revision_reader())
+                    store = task_store._artifact_refused_at_write(developer)
+                self.assertIs(route, store)
+
+    def test_route_without_source_evidence_keeps_the_earlier_release(self):
+        value = _insert_diff(_SOURCE, 10, [KW + ' = other'])
+        added = _added_diff_content(value)
+        # A reader that names no revision leaves the earlier decision alone;
+        # the store still checks the artifact before it is written.
+        self.assertIs(developer_diff_sensitive(
+            value, added, _patch_paths, _sources), False)
 
     def test_store_screen_and_refusal_stay_unchanged(self):
         value = _diff(PY, [KW + ' = "' + VALUE + '"'])
