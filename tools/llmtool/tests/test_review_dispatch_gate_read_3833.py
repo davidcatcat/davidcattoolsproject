@@ -1,5 +1,6 @@
 """#3833: a raising read in the CLI pre-review test gate has its own refusal."""
 
+import hashlib
 import io
 import json
 import os
@@ -10,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from llmtool import review_dispatch, task_completion, task_submission_cli
+from llmtool import review_dispatch, task_advance, task_completion, task_submission_cli
 from llmtool.cli import parser_for_cli
 from llmtool.errors import LLMToolError
 
@@ -26,6 +27,25 @@ CODE = [{'filename': 'tools/llmtool/llmtool/gate_fixture.py', 'status': 'modifie
 DETAIL = 'synthetic-detail /fixture/private/location'
 UNREADABLE = review_dispatch.REVIEW_REMOTE_TEST_INPUT_UNREADABLE
 REQUIRED = review_dispatch.REVIEW_REMOTE_TEST_REQUIRED
+ALPHA = 'test_gate_fixture_alpha'
+REPAIR_TASK = 'd' * 32
+
+
+def _receipt():
+    """A passing exact-head receipt for the declared module."""
+    value = {
+        'task_id': TASK, 'run_id': RUN, 'executor_task': EXECUTOR,
+        'source_sha': HEAD, 'result': 'PASS', 'modules': [ALPHA],
+        'final': ['OK'], 'failures': [], 'ran_total': 1, 'elapsed_s': 1.0,
+    }
+    value['receipt_digest'] = hashlib.sha256(
+        task_advance._json_bytes(value)).hexdigest()
+    return value
+
+
+def _repair_claim():
+    return {'repair_task_id': REPAIR_TASK, 'executor_task': EXECUTOR,
+            'pr': PR, 'head_sha': HEAD, 'version': 1}
 
 
 def _record(**changes):
@@ -130,6 +150,38 @@ class GateReadRefusalTests(unittest.TestCase):
         # The caller check reads the record once; the gate's own read raises.
         run = self._run(_record(), _github(CODE), fail_reads={2})
         self._assert_refused(run, UNREADABLE)
+
+    def test_passing_receipt_alone_is_admitted(self):
+        # Control for the repair record case below: these inputs admit the head.
+        run = self._run(_record(remote_test_receipts=[_receipt()]), _github(CODE))
+        self.assertIsNone(run.code)
+        run.dispatch.assert_called_once()
+
+    def test_repair_task_record_read_raises_with_a_passing_receipt(self):
+        # Review F1: the gate's repair record read raises (the store raises for
+        # any Task ID other than TASK); it must not count as RECORD_UNAVAILABLE.
+        record = _record(remote_test_receipts=[_receipt()],
+                         review_repair_claims=[_repair_claim()])
+        run = self._run(record, _github(CODE))
+        self._assert_refused(run, UNREADABLE)
+        # Caller check, gate record read, then the raising repair record read.
+        self.assertEqual(run.store.reads, 3)
+        for fragment in ('synthetic-detail', '/fixture', REPAIR_TASK):
+            self.assertNotIn(fragment, run.output)
+
+    def test_repair_task_record_read_raises_at_the_gate(self):
+        refusals = []
+        record = _record(remote_test_receipts=[_receipt()],
+                         review_repair_claims=[_repair_claim()])
+        registration = Mock(return_value=SimpleNamespace(result_sha=HEAD))
+        with patch.object(task_completion, 'read_d6_registration', registration), \
+                patch.object(task_completion, '_github_get',
+                             side_effect=_github(CODE)):
+            allowed = review_dispatch.cli_test_gate_allows(
+                store=_Store(record), task_id=TASK, executor_task=EXECUTOR,
+                pr_number=PR, version=1, refusals=refusals)
+        self.assertIs(allowed, False)
+        self.assertEqual(refusals, [UNREADABLE])
 
     def test_d6_registration_read_raises(self):
         registration = Mock(side_effect=LLMToolError(DETAIL))

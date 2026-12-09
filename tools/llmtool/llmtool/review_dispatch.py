@@ -2893,8 +2893,9 @@ def cli_test_gate_refusal(*, store, task_id, executor_task, pr_number, version):
     #1019: it reads only; it writes no claim and starts nothing. A replay of a
     bound verdict for the registered D6 head is allowed without test evidence.
     Otherwise that exact head must pass task advance's test-evidence decision.
-    #3833: a Task record read or D6 registration read that raises, or any
-    GitHub read that raises, refuses REVIEW_REMOTE_TEST_INPUT_UNREADABLE.
+    #3833: a Task record read (including a repair Task record the gate reads)
+    or D6 registration read that raises, or any GitHub read that raises,
+    refuses REVIEW_REMOTE_TEST_INPUT_UNREADABLE.
     Readable inputs that do not admit the head refuse
     REVIEW_REMOTE_TEST_REQUIRED. No detail leaves this function.
     """
@@ -2915,7 +2916,7 @@ def cli_test_gate_refusal(*, store, task_id, executor_task, pr_number, version):
         return REVIEW_REMOTE_TEST_REQUIRED
     try:
         allowed = _head_passes_test_gate(store, record, pr_number, head)
-    except _GateGithubReadFailed:
+    except _GateInputReadFailed:
         return REVIEW_REMOTE_TEST_INPUT_UNREADABLE
     except Exception:
         return REVIEW_REMOTE_TEST_REQUIRED
@@ -2987,8 +2988,16 @@ def _replays_bound_verdict(record, executor_task, pr_number, head, version):
 _REPLAY_CLAIM_KINDS = (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY)
 
 
-class _GateGithubReadFailed(Exception):
+class _GateInputReadFailed(Exception):
+    """#3833: a read inside the CLI test gate raised. It carries no detail."""
+
+
+class _GateGithubReadFailed(_GateInputReadFailed):
     """#3833: a GitHub read inside the CLI test gate raised. It carries no detail."""
+
+
+class _GateRecordReadFailed(_GateInputReadFailed):
+    """#3833 review F1: a repair Task record read inside the gate raised."""
 
 
 def _head_passes_test_gate(store, record, pr_number, head):
@@ -3001,7 +3010,8 @@ def _head_passes_test_gate(store, record, pr_number, head):
 
     #3833: when any GitHub read raises, even one a task_advance helper
     catches, this raises _GateGithubReadFailed (without the original detail)
-    instead of returning a decision.
+    instead of returning a decision. A repair Task record read that raises
+    raises _GateRecordReadFailed. Both are _GateInputReadFailed.
     """
     failed = []
 
@@ -3033,8 +3043,17 @@ def _head_passes_test_gate_with(store, record, pr_number, head, get):
     for claim in record.get('review_repair_claims', []):
         if type(claim) is not dict:
             continue
+        if 'repair_task_id' not in claim:
+            repairs.append(dict(claim, repair_state='RECORD_UNAVAILABLE'))
+            continue
+        repair_task_id = claim['repair_task_id']
         try:
-            repair_record = store.get(claim['repair_task_id'])
+            repair_record = store.get(repair_task_id)
+        except Exception:
+            # #3833 review F1: a raising repair record read is an unreadable
+            # gate input, never a RECORD_UNAVAILABLE state the gate may admit.
+            raise _GateRecordReadFailed() from None
+        try:
             state = (task_advance.derive_repair_state(repair_record)
                      if type(repair_record) is dict else 'RECORD_UNAVAILABLE')
         except Exception:
