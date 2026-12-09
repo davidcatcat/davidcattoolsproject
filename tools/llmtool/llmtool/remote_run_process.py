@@ -26,7 +26,7 @@ REMOTE_SANDBOX_UNAVAILABLE = 'REMOTE_SANDBOX_UNAVAILABLE'
 REMOTE_SANDBOX_REFUSED = 'REMOTE_SANDBOX_REFUSED'
 
 # Launch state of the remote process for one runner call (#3897).
-# LAUNCHED: the host script reported that it started the sandboxed CLI process.
+# LAUNCHED: the host script reported that the sandboxed CLI exec succeeded.
 # NOT_LAUNCHED: no command reached the host, or the host script itself gave a
 #   complete, consistent report that it stopped before starting the process.
 # UNCERTAIN: anything else, including contradictory frames; never reported as
@@ -75,25 +75,90 @@ SANDBOX_SYSTEM_PATHS = (
 SANDBOX_PROBE_COMMANDS = ('/usr/bin/true', '/bin/true')
 SANDBOX_PROBE_LIMIT = 10.0
 # The sandboxed command starts with this launch step: a system Python inside
-# the sandbox that writes one ready byte to the status pipe and then replaces
-# itself with the CLI, with exactly the given arguments and environment. The
-# ready byte proves that the sandbox tool finished its setup; without it the
-# run ends as unavailable and the CLI never starts.
+# the sandbox. It writes the ready byte 'R' to the status pipe (the sandbox
+# tool finished its setup), then forks a child that replaces itself with the
+# CLI, with exactly the given arguments and environment. A private
+# close-on-exec pipe tells the launch step whether that exec succeeded: end of
+# file means the CLI image replaced the child; an 'E' byte means the exec
+# failed and the CLI never started. The launch step reports the outcome as one
+# more status byte ('L' launched, 'E' exec failed, 'U' unknown), then waits for
+# the CLI and ends with its exit status. Without 'R' the run ends as
+# unavailable; without 'L' the host never reports a launch.
 SANDBOX_LAUNCH_INTERPRETERS = ('/usr/bin/python3', '/bin/python3')
 SANDBOX_LAUNCH_STEP = (
-    "import json, os, sys\n"
+    "import json, os, signal, sys\n"
     "fd = int(sys.argv[1])\n"
     "env = json.loads(sys.argv[2])\n"
     "argv = sys.argv[3:]\n"
-    "os.write(fd, b'R')\n"
     "os.set_inheritable(fd, False)\n"
     "try:\n"
-    "    os.execve(argv[0], argv, env)\n"
+    "    os.write(fd, b'R')\n"
     "except OSError:\n"
+    "    os._exit(126)\n"
+    "pid = None\n"
+    "try:\n"
+    "    exec_r, exec_w = os.pipe()\n"
+    "except OSError:\n"
+    "    exec_r = exec_w = None\n"
+    "if exec_r is not None:\n"
     "    try:\n"
-    "        os.write(fd, b'E')\n"
+    "        pid = os.fork()\n"
     "    except OSError:\n"
+    "        pid = None\n"
+    "if pid == 0:\n"
+    "    try:\n"
+    "        os.close(exec_r)\n"
+    "        os.close(fd)\n"
+    "        for name in ('SIGPIPE', 'SIGXFSZ'):\n"
+    "            sig = getattr(signal, name, None)\n"
+    "            if sig is not None:\n"
+    "                signal.signal(sig, signal.SIG_DFL)\n"
+    "        os.execve(argv[0], argv, env)\n"
+    "    except BaseException:\n"
     "        pass\n"
+    "    try:\n"
+    "        os.write(exec_w, b'E')\n"
+    "    except BaseException:\n"
+    "        pass\n"
+    "    os._exit(127)\n"
+    "if pid is None:\n"
+    "    report = b'E'\n"
+    "else:\n"
+    "    os.close(exec_w)\n"
+    "    try:\n"
+    "        data = os.read(exec_r, 1)\n"
+    "    except OSError:\n"
+    "        data = None\n"
+    "    if data == b'':\n"
+    "        report = b'L'\n"
+    "    elif data == b'E':\n"
+    "        report = b'E'\n"
+    "    else:\n"
+    "        report = b'U'\n"
+    "try:\n"
+    "    os.write(fd, report)\n"
+    "except OSError:\n"
+    "    pass\n"
+    "try:\n"
+    "    os.close(fd)\n"
+    "except OSError:\n"
+    "    pass\n"
+    "if pid is None:\n"
+    "    os._exit(127)\n"
+    "try:\n"
+    "    _pid, status = os.waitpid(pid, 0)\n"
+    "except OSError:\n"
+    "    os._exit(127)\n"
+    "if os.WIFEXITED(status):\n"
+    "    os._exit(os.WEXITSTATUS(status))\n"
+    "if os.WIFSIGNALED(status):\n"
+    "    sig = os.WTERMSIG(status)\n"
+    "    try:\n"
+    "        signal.signal(sig, signal.SIG_DFL)\n"
+    "        os.kill(os.getpid(), sig)\n"
+    "    except (OSError, ValueError):\n"
+    "        pass\n"
+    "    os._exit(128 + sig)\n"
     "os._exit(127)\n"
 )
 
@@ -230,46 +295,72 @@ def _sandbox_probe(sandbox_executable, sandbox_args, env, remaining):
     return completed.returncode == 0
 
 
-def _await_sandbox_ready(proc, status_r, deadline):
-    # 'ready': the launch step inside the finished sandbox wrote its byte.
-    # 'failed': the status pipe closed, gave another byte, or the sandbox
-    #   tool ended without the byte: the sandbox setup did not complete.
-    # 'deadline': the run deadline passed first.
+def _status_outcome(data):
+    # What the launch step's status bytes prove so far:
+    # 'none': no byte; the launch step never got past the sandbox setup.
+    # 'ready': the sandbox setup finished; the CLI exec outcome is not known.
+    # 'launched': the CLI exec succeeded.
+    # 'exec_failed': the CLI exec failed; the CLI never started.
+    # 'invalid': any other byte sequence (proves nothing).
+    if not data:
+        return 'none'
+    if data == b'R':
+        return 'ready'
+    if data == b'RL':
+        return 'launched'
+    if data == b'RE':
+        return 'exec_failed'
+    return 'invalid'
+
+
+def _await_launch(proc, status_r, deadline):
+    # Read the status pipe until it gives a final answer, closes, the sandbox
+    # tool ends with nothing pending, or the run deadline passes. Returns
+    # (outcome, data, deadline_hit); a read error gives 'invalid'.
+    data = bytearray()
     exited = False
     while True:
+        outcome = _status_outcome(bytes(data))
+        if outcome in ('launched', 'exec_failed', 'invalid'):
+            return outcome, data, False
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return 'deadline'
+            return outcome, data, True
         try:
             readable, _w, _x = select.select([status_r], [], [], 0 if exited else min(remaining, 0.05))
         except (OSError, ValueError):
-            return 'failed'
+            return 'invalid', data, False
         if readable:
             try:
-                data = os.read(status_r, 1)
+                chunk = os.read(status_r, 8)
             except OSError:
-                return 'failed'
-            return 'ready' if data == b'R' else 'failed'
+                return 'invalid', data, False
+            if not chunk:
+                return outcome, data, False
+            data.extend(chunk)
+            continue
         if exited:
-            return 'failed'
+            return outcome, data, False
         if proc.poll() is not None:
             exited = True
 
 
-def _status_reports_ready(status_r):
-    # After the tree is cleaned up: did a ready byte arrive late?
+def _drain_status(status_r, data):
+    # After the tree is cleaned up: add any status bytes that arrived late and
+    # name what all of them prove.
     while True:
         try:
             readable, _w, _x = select.select([status_r], [], [], 0)
             if not readable:
-                return False
-            data = os.read(status_r, 64)
+                return _status_outcome(bytes(data))
+            chunk = os.read(status_r, 64)
         except (OSError, ValueError):
-            return False
-        if not data:
-            return False
-        if b'R' in data:
-            return True
+            return 'invalid'
+        if not chunk:
+            return _status_outcome(bytes(data))
+        data.extend(chunk)
+        if len(data) > 8:
+            return 'invalid'
 
 
 def _write_frame(data):
@@ -673,35 +764,52 @@ def _main():
 
     # The CLI starts only after the sandbox setup finished: a sandbox tool
     # that fails in this run (even after a passing probe) never yields a
-    # normal process exit; it ends the run as unavailable.
+    # normal process exit; it ends the run as unavailable. The spawn frame is
+    # written only after the launch step reports that the CLI exec succeeded.
     try:
-        readiness = _await_sandbox_ready(proc, status_r, deadline)
+        outcome, status_data, deadline_hit = _await_launch(proc, status_r, deadline)
     except BaseException:
         _kill_process_tree(proc, timeout)
         os.close(status_r)
         proc.stdout.close()
         proc.stderr.close()
         raise
-    if readiness != 'ready':
+    if outcome != 'launched':
         cleaned = _kill_process_tree(proc, timeout)
-        late_ready = _status_reports_ready(status_r)
+        final = outcome if outcome == 'invalid' else _drain_status(status_r, status_data)
         os.close(status_r)
         proc.stdout.close()
         proc.stderr.close()
         if not cleaned:
             return 1
         _write_terminated_record(launch_record_path, boot_id)
-        if late_ready:
+        if final == 'launched':
+            # The CLI exec succeeded after all: it was launched.
             _write_frame(b'S\n')
-            if readiness == 'deadline':
+            if deadline_hit:
                 _write_frame(b'T 1\n')
                 return 0
             return 1
-        if readiness == 'deadline':
-            _write_frame(b'N\nT 1\n')
+        if final == 'exec_failed':
+            # The launch step proved that the CLI exec failed.
+            msg = b'the sandboxed CLI could not be started\n'[:max_stderr]
+            _write_frame(b'N\n')
+            _write_frame(f'E {len(msg)}\n'.encode('ascii') + msg)
+            _write_frame(b'X 127\n')
             return 0
-        _write_frame(b'R SANDBOX_UNAVAILABLE\n')
-        return 0
+        if final == 'none':
+            # No ready byte: the sandbox setup never finished.
+            if deadline_hit:
+                _write_frame(b'N\nT 1\n')
+                return 0
+            _write_frame(b'R SANDBOX_UNAVAILABLE\n')
+            return 0
+        # The sandbox was ready but the CLI exec outcome is unknown, or the
+        # status bytes prove nothing: neither a launch nor a non-launch.
+        if deadline_hit:
+            _write_frame(b'T 1\n')
+            return 0
+        return 1
     os.close(status_r)
 
     try:
@@ -914,11 +1022,14 @@ def _new_launch_progress() -> dict[str, bool]:
 def _launch_state_from_progress(progress: Mapping[str, bool]) -> str:
     """Name the launch state that the parsed host frames prove.
 
-    Only the host script's own spawn frame proves a launch. Only a consistent
-    pre-spawn report proves that nothing was started: an ``R`` refusal as the
-    first launch frame, or ``N`` followed by nothing but its stderr message and
-    its own closing ``X`` or ``T 1`` frame. Anything else, including a stream
-    cut after ``N`` and any contradictory frames, is uncertain.
+    Only the host script's own spawn frame proves a launch; the host writes it
+    only after the launch step reported that the CLI exec succeeded. Only a
+    consistent pre-spawn report proves that nothing was started: an ``R``
+    refusal as the complete last frame of the stream, with no spawn, output or
+    ``N`` frame before it, or ``N`` followed by nothing but its stderr message
+    and its own closing ``X`` or ``T 1`` frame. Anything else, including a
+    stream cut after ``N``, any frame after a refusal and any contradictory
+    frames, is uncertain (or launched when a spawn frame is among them).
     """
     if progress.get('spawned') is True:
         return LAUNCH_STATE_LAUNCHED
@@ -948,7 +1059,7 @@ def _parse_framed_output(
     total_len = len(raw)
     out_buf = bytearray()
     err_buf = bytearray()
-    seen = {'spawned': False, 'not_spawned': False}
+    seen = {'spawned': False, 'not_spawned': False, 'refused': False, 'output': False}
     if progress is None:
         progress = _new_launch_progress()
 
@@ -966,24 +1077,33 @@ def _parse_framed_output(
         if header == b'S':
             # A spawn frame always counts, even when it contradicts an
             # earlier frame: the CLI may have started.
-            contradicted = seen['spawned'] or seen['not_spawned']
+            contradicted = seen['spawned'] or seen['not_spawned'] or seen['refused']
             seen['spawned'] = True
             progress['spawned'] = True
             if contradicted:
                 raise _contradiction()
             continue
+        if seen['refused']:
+            # A refusal is the host's last frame; anything after it
+            # contradicts it (a later spawn frame is handled above).
+            raise _contradiction()
         if seen['not_spawned'] and not _frame_allowed_after_not_spawned(header):
             # After the host said it started nothing, only its stderr message
             # and its closing frame may follow; anything else contradicts it.
             raise _contradiction()
         if header == b'N':
-            if seen['spawned']:
+            if seen['spawned'] or seen['output']:
                 raise _contradiction()
             seen['not_spawned'] = True
             continue
         if header in _HOST_REFUSAL_CODES:
-            if seen['spawned']:
+            if seen['spawned'] or seen['output']:
                 raise _contradiction()
+            if pos != total_len:
+                # Validate the rest of the stream before the refusal counts:
+                # it proves a non-launch only as the complete last frame.
+                seen['refused'] = True
+                continue
             progress['not_spawned'] = True
             raise _RemoteHostRefusal(_HOST_REFUSAL_CODES[header])
 
@@ -1031,6 +1151,7 @@ def _parse_framed_output(
                 raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
             chunk = raw[pos:pos + chunk_len]
             pos += chunk_len
+            seen['output'] = True
             if tag == b'O':
                 if len(out_buf) + chunk_len > max_stdout_bytes:
                     raise RouteError(REMOTE_OUTPUT_TOO_LARGE, facts={'result_known': False})
@@ -1069,8 +1190,11 @@ def build_remote_runner(
     ``REMOTE_SANDBOX_UNAVAILABLE``; an unsafe bind plan ends it with
     ``REMOTE_SANDBOX_REFUSED``. Both happen before the CLI starts: the CLI is
     started only by a launch step inside the sandbox that first reports, over
-    a status pipe, that the sandbox setup finished. A sandbox that fails in
-    the real run (even after a passing probe) ends as unavailable. There is no
+    a status pipe, that the sandbox setup finished, and then whether the CLI
+    exec succeeded; a launch is reported only after a successful exec, and a
+    failed exec ends the call as not launched with exit 127. A sandbox that
+    fails in the real run (even after a passing probe) ends as unavailable.
+    There is no
     unconfined fallback. After each call ``runner.last_launch_state`` names
     the launch state.
     """

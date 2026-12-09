@@ -73,13 +73,17 @@ _LAUNCH_INTERPRETERS = ('/usr/bin/python3', '/bin/python3')
 
 def _make_sandbox_tool(directory: Path, *, log_path: Path | None = None,
                        watch_path: Path | None = None, exit_code: int | None = None,
-                       fail_run: bool = False, drop_status_fd: bool = False) -> Path:
+                       fail_run: bool = False, drop_status_fd: bool = False,
+                       status_bytes: bytes | None = None) -> Path:
     """A stand-in sandbox tool that records each call and then runs the command.
 
     ``fail_run``: the probe passes, but the real run fails as a sandbox setup
     failure would (exit 1 before running the command). ``drop_status_fd``: the
     probe passes, but the real run closes every inherited extra descriptor
     before running the command, so the launch step cannot report readiness.
+    ``status_bytes``: the probe passes, but the real run writes exactly these
+    bytes to the launch step's status descriptor and exits 0 without running
+    the command (a launch step that stopped at that point).
     """
     lines = ['import json, os, sys']
     if log_path is not None:
@@ -96,6 +100,13 @@ def _make_sandbox_tool(directory: Path, *, log_path: Path | None = None,
         lines.append(
             f'if sys.argv[-1] not in {_PROBE_COMMANDS!r}:\n'
             '    os.closerange(3, 256)'
+        )
+    if status_bytes is not None:
+        lines.append(
+            f'if sys.argv[-1] not in {_PROBE_COMMANDS!r}:\n'
+            '    _cmd = sys.argv[sys.argv.index("--") + 1:]\n'
+            f'    os.write(int(_cmd[5]), {status_bytes!r})\n'
+            '    sys.exit(0)'
         )
     tool = directory / 'bwrap'
     tool.write_text(f'#!{sys.executable} -IS\n' + '\n'.join(lines) + '\n' + _STANDIN_SANDBOX_TAIL,
@@ -242,10 +253,14 @@ def _assert_launch_step(test: unittest.TestCase, command: list[str], cli_argv: l
     test.assertIn(command[0], _LAUNCH_INTERPRETERS)
     test.assertEqual(command[1:4], ['-I', '-S', '-c'])
     step = command[4]
+    test.assertEqual(step, rrp.SANDBOX_LAUNCH_STEP)
     test.assertIn("os.write(fd, b'R')", step)
     test.assertIn('os.execve(argv[0], argv, env)', step)
-    # The ready byte is written before the CLI replaces the launch step.
-    test.assertLess(step.index("os.write(fd, b'R')"), step.index('os.execve('))
+    # The ready byte is written before the forked child execs the CLI, and
+    # the launch report follows only from the child's exec outcome.
+    test.assertLess(step.index("os.write(fd, b'R')"), step.index('os.fork()'))
+    test.assertLess(step.index('os.fork()'), step.index('os.execve('))
+    test.assertLess(step.index('os.execve('), step.index('os.write(fd, report)'))
     test.assertTrue(command[5].isdigit())
     env = json.loads(command[6])
     test.assertTrue(set(env) <= set(rrp.FIXED_HOST_ENV_NAMES) | {'CLAUDE_CONFIG_DIR'})
@@ -458,6 +473,154 @@ class RunnerLaunchStateTests(unittest.TestCase):
         with self.assertRaises((RouteError, TimeoutError)):
             runner(['/local/claude'], '/local/d6', {}, 10)
         self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_UNCERTAIN)
+
+    def test_refusal_followed_by_spawn_frame_is_launched_not_refused(self):
+        # Review F2: the whole stream is checked before a refusal counts. A
+        # later spawn frame contradicts it, and the CLI may have started.
+        for frames in (STARTED + b'R SANDBOX_UNAVAILABLE\nS\n',
+                       STARTED + b'B boot-1\nR SANDBOX_UNAVAILABLE\nS\nO 2\nokX 0\n',
+                       STARTED + b'R SANDBOX_REFUSED\nS\nX 0\n'):
+            with self.subTest(frames=frames):
+                runner = _runner(_crafted(frames))
+                with self.assertRaises(RouteError) as ctx:
+                    runner(['/local/claude'], '/local/d6', {}, 10)
+                self.assertEqual(ctx.exception.code, rrp.REMOTE_CONNECTION_LOST)
+                self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_LAUNCHED)
+
+    def test_refusal_followed_by_spawn_frame_in_partial_output_is_launched(self):
+        def lost(argv, _s, _t):
+            raise subprocess.TimeoutExpired(
+                cmd=list(argv), timeout=1, output=STARTED + b'R SANDBOX_UNAVAILABLE\nS\n')
+
+        runner = _runner(lost)
+        with self.assertRaises((RouteError, TimeoutError)):
+            runner(['/local/claude'], '/local/d6', {}, 10)
+        self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_LAUNCHED)
+
+    def test_refusal_not_last_or_after_output_is_uncertain(self):
+        cases = {
+            'exit_after_refusal': STARTED + b'R SANDBOX_UNAVAILABLE\nX 0\n',
+            'output_after_refusal': STARTED + b'R SANDBOX_UNAVAILABLE\nO 2\nok',
+            'second_refusal': STARTED + b'R SANDBOX_UNAVAILABLE\nR SANDBOX_REFUSED\n',
+            'not_spawned_after_refusal': STARTED + b'R SANDBOX_UNAVAILABLE\nN\nX 127\n',
+            'boot_frame_after_refusal': STARTED + b'R SANDBOX_UNAVAILABLE\nB boot-1\n',
+            'deadline_after_refusal': STARTED + b'R SANDBOX_UNAVAILABLE\nT 1\n',
+            'cut_frame_after_refusal': STARTED + b'R SANDBOX_UNAVAILABLE\nS',
+            'refusal_after_output': STARTED + b'O 2\nokR SANDBOX_UNAVAILABLE\n',
+            'refusal_after_stderr': STARTED + b'E 2\nnoR SANDBOX_UNAVAILABLE\n',
+            'not_spawned_after_output': STARTED + b'O 2\nokN\nX 127\n',
+        }
+        for name, frames in cases.items():
+            with self.subTest(case=name):
+                runner = _runner(_crafted(frames))
+                with self.assertRaises((RouteError, TimeoutError)) as ctx:
+                    runner(['/local/claude'], '/local/d6', {}, 10)
+                if isinstance(ctx.exception, RouteError):
+                    self.assertNotIn(ctx.exception.code, (rrp.REMOTE_SANDBOX_UNAVAILABLE, rrp.REMOTE_SANDBOX_REFUSED))
+                self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_UNCERTAIN)
+
+    def test_refusal_in_partial_output_followed_by_more_frames_is_uncertain(self):
+        def lost(argv, _s, _t):
+            raise subprocess.TimeoutExpired(
+                cmd=list(argv), timeout=1, output=STARTED + b'R SANDBOX_UNAVAILABLE\nX 0\n')
+
+        runner = _runner(lost)
+        with self.assertRaises((RouteError, TimeoutError)):
+            runner(['/local/claude'], '/local/d6', {}, 10)
+        self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_UNCERTAIN)
+
+    def test_refusal_as_complete_last_frame_is_not_launched(self):
+        for frames in (STARTED + b'R SANDBOX_UNAVAILABLE\n', STARTED + b'B boot-1\nR SANDBOX_UNAVAILABLE\n'):
+            with self.subTest(frames=frames):
+                runner = _runner(_crafted(frames))
+                with self.assertRaises(RouteError) as ctx:
+                    runner(['/local/claude'], '/local/d6', {}, 10)
+                self.assertEqual(ctx.exception.code, rrp.REMOTE_SANDBOX_UNAVAILABLE)
+                self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_NOT_LAUNCHED)
+
+
+class LaunchStepTests(unittest.TestCase):
+    """The launch step reports the CLI exec outcome, not just sandbox readiness (review F1)."""
+
+    def _run_step(self, cli: Path):
+        status_r, status_w = os.pipe()
+        try:
+            env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin')}
+            proc = subprocess.run(
+                [sys.executable, '-I', '-S', '-c', rrp.SANDBOX_LAUNCH_STEP,
+                 str(status_w), json.dumps(env), str(cli), 'arg-one'],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                pass_fds=(status_w,),
+                timeout=30,
+                check=False,
+            )
+            os.close(status_w)
+            status_w = None
+            chunks = []
+            while True:
+                chunk = os.read(status_r, 64)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        finally:
+            if status_w is not None:
+                os.close(status_w)
+            os.close(status_r)
+        return proc, b''.join(chunks)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def test_successful_exec_reports_launched_and_keeps_exit_status(self):
+        cli = self.tmp / 'cli'
+        cli.write_text(
+            f'#!{sys.executable}\n'
+            'import sys\n'
+            'sys.stdout.write(" ".join(sys.argv[1:]))\n'
+            'sys.exit(3)\n',
+            encoding='utf-8',
+        )
+        cli.chmod(0o755)
+        proc, status = self._run_step(cli)
+        self.assertEqual(status, b'RL')
+        self.assertEqual(proc.returncode, 3)
+        self.assertEqual(proc.stdout, b'arg-one')
+
+    def test_cli_with_missing_interpreter_reports_exec_failure(self):
+        marker = self.tmp / 'ran'
+        cli = self.tmp / 'cli'
+        cli.write_text(
+            '#!/nonexistent-llmtool-interpreter/python3\n'
+            f'open({str(marker)!r}, "w").write("ran")\n',
+            encoding='utf-8',
+        )
+        cli.chmod(0o755)
+        proc, status = self._run_step(cli)
+        self.assertEqual(status, b'RE')
+        self.assertEqual(proc.returncode, 127)
+        self.assertFalse(marker.exists())
+
+    def test_missing_cli_reports_exec_failure(self):
+        proc, status = self._run_step(self.tmp / 'absent-cli')
+        self.assertEqual(status, b'RE')
+        self.assertEqual(proc.returncode, 127)
+
+    def test_cli_ended_by_signal_ends_launch_step_by_the_same_signal(self):
+        cli = self.tmp / 'cli'
+        cli.write_text(
+            f'#!{sys.executable}\n'
+            'import os, signal\n'
+            'os.kill(os.getpid(), signal.SIGTERM)\n',
+            encoding='utf-8',
+        )
+        cli.chmod(0o755)
+        proc, status = self._run_step(cli)
+        self.assertEqual(status, b'RL')
+        self.assertEqual(proc.returncode, -15)
 
 
 class RunResultLaunchStateTests(_HoldCleanupMixin, unittest.TestCase):
@@ -992,6 +1155,88 @@ class SandboxCommandTests(unittest.TestCase):
         tool = _make_sandbox_tool(dropping_dir, log_path=self.log, watch_path=self.launch_record,
                                   drop_status_fd=True)
         self._assert_unavailable_after_launch_step(tool)
+
+    def _capturing_transport(self, seen):
+        def transport(argv, script, timeout):
+            result = _run_host_script_locally(argv, script, timeout)
+            seen.append(result.stdout)
+            return result
+
+        return transport
+
+    def test_cli_exec_failure_after_ready_is_not_launched_and_never_spawned(self):
+        # Review F1: a CLI whose interpreter is missing passes the sandbox
+        # setup (ready byte) but its exec fails. The host must not report a
+        # launch: no spawn frame, a not-launched report and exit 127.
+        cli = self.tmp / 'install' / 'broken-claude'
+        cli.write_text(
+            '#!/nonexistent-llmtool-interpreter/python3\n'
+            f'open({str(self.marker)!r}, "w").write("ran")\n',
+            encoding='utf-8',
+        )
+        cli.chmod(0o755)
+        seen = []
+        runner = self._runner(remote_executable=str(cli), transport=self._capturing_transport(seen))
+        code, out, err = runner(['/local/claude', '-p'], '/local/d6', {}, 20)
+        self.assertEqual((code, out), (127, b''))
+        self.assertEqual(err, b'the sandboxed CLI could not be started\n')
+        self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_NOT_LAUNCHED)
+        self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(len(seen), 1)
+        frames = seen[0]
+        self.assertNotIn(b'\nS\n', frames)
+        self.assertIn(b'\nN\n', frames)
+        self.assertTrue(frames.endswith(b'X 127\n'))
+        # The launch step was reached and then closed with a confirmed end.
+        self.assertTrue(self.launch_record.exists())
+        terminated = json.loads(Path(str(self.launch_record) + '.terminated').read_text(encoding='utf-8'))
+        self.assertIs(terminated['terminated'], True)
+        calls = _read_log(self.log)
+        self.assertEqual(len(calls), 2)
+        _assert_launch_step(self, _split_sandbox_argv(calls[1]['argv'])[2], [os.path.realpath(cli), '-p'],
+                            config_dir=str(self.config_dir))
+
+    def test_spawn_frame_only_after_reported_exec_success(self):
+        seen = []
+        runner = self._runner(transport=self._capturing_transport(seen))
+        code, out, _err = runner(['/local/claude'], '/local/d6', {}, 20)
+        self.assertEqual((code, out), (0, b'ok\n'))
+        self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_LAUNCHED)
+        self.assertIn(b'\nS\n', seen[0])
+        self.assertTrue(self.marker.exists())
+
+    def test_launch_step_stopping_without_exec_outcome_is_never_launched_or_not_launched(self):
+        # Ready byte without an exec report, or an unknown or invalid report:
+        # the host proves neither a launch nor a non-launch.
+        for name, status in (('ready_only', b'R'), ('unknown_report', b'RU'),
+                             ('invalid_report', b'RX'), ('no_ready_byte', b'X')):
+            with self.subTest(case=name):
+                tool_dir = self.tmp / f'status-{name}'
+                tool_dir.mkdir()
+                tool = _make_sandbox_tool(tool_dir, status_bytes=status)
+                seen = []
+                runner = self._runner(sandbox_executable=str(tool), transport=self._capturing_transport(seen))
+                with self.assertRaises(RouteError) as ctx:
+                    runner(['/local/claude'], '/local/d6', {}, 20)
+                self.assertEqual(ctx.exception.code, rrp.REMOTE_CONNECTION_LOST)
+                self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_UNCERTAIN)
+                self.assertNotIn(b'\nS\n', seen[0])
+                self.assertNotIn(b'\nN\n', seen[0])
+                self.assertFalse(self.marker.exists())
+                self.launch_record.unlink(missing_ok=True)
+                Path(str(self.launch_record) + '.terminated').unlink(missing_ok=True)
+
+    def test_reported_exec_failure_is_not_launched(self):
+        tool_dir = self.tmp / 'status-exec-failed'
+        tool_dir.mkdir()
+        tool = _make_sandbox_tool(tool_dir, status_bytes=b'RE')
+        runner = self._runner(sandbox_executable=str(tool))
+        code, _out, err = runner(['/local/claude'], '/local/d6', {}, 20)
+        self.assertEqual(code, 127)
+        self.assertEqual(err, b'the sandboxed CLI could not be started\n')
+        self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_NOT_LAUNCHED)
+        self.assertFalse(self.marker.exists())
 
     def test_login_home_at_filesystem_top_keeps_every_bind_check(self):
         transport = self._home_transport(pw_dir='/')
