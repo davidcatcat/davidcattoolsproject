@@ -746,6 +746,51 @@ class ClaudeClaimStoreTransitionTests(unittest.TestCase):
         self.assertEqual(claim['state'], 'COMPLETED')
         self.assertEqual(claim['review_result']['verdict'], 'FAIL')
 
+    # PR 3941 security v91 F1: a FAIL (or FIX) text needs exactly one binding
+    # line naming this Task, run, contract and head, as a PASS does. The
+    # REVIEW_FAIL event exists and each source digest is recomputed for the
+    # replacement text, so only the missing or wrong binding is refused.
+
+    def test_store_refuses_a_fail_text_without_exactly_one_matching_binding(self):
+        for status in ('FAIL', 'FIX'):
+            store = self.store_with_event('text-binding-' + status.lower(),
+                                          outcome='REVIEW_FAIL')
+            good = _verdict(_digest(store), status).rstrip()
+            for name, text in _binding_variants(good, _digest(store)).items():
+                with self.subTest(status=status, variant=name):
+                    self.assert_result_refused(store, self.text_result(store, text, 'FAIL'))
+            # The one well-bound text still completes the same claim.
+            self.complete(store, status=status)
+            self.assertEqual(_claim(store)['state'], 'COMPLETED')
+
+    def test_store_refuses_a_pass_text_with_a_duplicate_binding(self):
+        store = self.store_with_event('text-binding-pass')
+        good = _verdict(_digest(store)).rstrip()
+        text = _binding_variants(good, _digest(store))['duplicate']
+        self.assert_result_refused(store, self.text_result(store, text, 'PASS'))
+
+
+def _binding_variants(text, digest):
+    """Copies of a bound verdict text whose binding is absent, malformed, doubled or another's."""
+    lines = text.split('\n')
+    index = next(i for i, line in enumerate(lines) if line.startswith('LLMTOOL-REVIEW-BINDING'))
+    binding = lines[index]
+
+    def with_binding(*replacement):
+        return '\n'.join(lines[:index] + list(replacement) + lines[index + 1:])
+
+    return {
+        'missing': with_binding(),
+        'malformed_only': with_binding(f'LLMTOOL-REVIEW-BINDING v1 task={TASK} run={RUN}'),
+        'malformed_and_matching': with_binding(
+            binding, f'LLMTOOL-REVIEW-BINDING v1 task={TASK} run={RUN}'),
+        'duplicate': with_binding(binding, binding),
+        'indented_duplicate': with_binding(binding, '  ' + binding),
+        'other_contract': with_binding(binding.replace(f'contract={digest}',
+                                                       'contract=' + '0' * 64)),
+        'other_task': with_binding(binding.replace(f'task={TASK}', 'task=' + 'd' * 32)),
+    }
+
 
 class ClaudeResultOutcomeTests(unittest.TestCase):
     """security v93 F1/F3: the store's own reading of a stored Claude result."""
@@ -782,6 +827,14 @@ class ClaudeResultOutcomeTests(unittest.TestCase):
         self.assertIsNone(self.outcome(_verdict(self.digest).rstrip(), 'FAIL'))
         self.assertIsNone(self.outcome(_verdict(self.digest, accept=False).rstrip(), 'PASS'))
         self.assertIsNone(self.outcome('no verdict here', 'PASS'))
+
+    def test_texts_without_exactly_one_matching_binding_give_none(self):
+        # PR 3941 security v91 F1: for every verdict word.
+        for status, verdict in (('PASS', 'PASS'), ('FAIL', 'FAIL'), ('FIX', 'FAIL')):
+            good = _verdict(self.digest, status).rstrip()
+            for name, text in _binding_variants(good, self.digest).items():
+                with self.subTest(status=status, variant=name):
+                    self.assertIsNone(self.outcome(text, verdict))
 
     def test_security_and_unrouted_claims_give_none(self):
         text = _verdict(self.digest, version=91).rstrip()

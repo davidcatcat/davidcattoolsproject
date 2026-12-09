@@ -379,6 +379,9 @@ _REVIEW_CLAUDE_STATUS_LINE = re.compile(
 _REVIEW_CLAUDE_BINDING_LINE = re.compile(
     r'LLMTOOL-REVIEW-BINDING v1 task=([0-9a-f]{32}) run=([0-9a-f]{32}) '
     r'contract=([0-9a-f]{64}) head=([0-9a-f]{40})\Z')
+# Any line starting with this prefix counts as a binding line (as the
+# transcript reader counts them, review_transcript), well formed or not.
+_REVIEW_CLAUDE_BINDING_PREFIX = 'LLMTOOL-REVIEW-BINDING'
 _REVIEW_CLAUDE_RESULT_WORDS = frozenset((
     review_classify.WORD_PASS, review_classify.WORD_FIX, review_classify.WORD_FAIL))
 # The REVIEWER event outcomes a stored Claude result can bind (event_outcome
@@ -395,8 +398,9 @@ def _claude_reviewer_result_outcome(record, item):
     this record's Task, run and contract and the claim's head, carry a Claude
     transcript source and a posted comment id, and its text must be a Claude
     verdict whose status line names the claim's own version and head, whose
-    status word equals the stored verdict word, and whose binding lines (if
-    any) all name this Task, run, contract and head. A PASS must also be the
+    status word equals the stored verdict word, and which holds exactly one
+    binding line, naming this Task, run, contract and head, for every verdict
+    word (PR 3941 security v91 F1). A PASS must also be the
     strict formal Claude PASS (PASS marker and the formal accept shape), as the
     completed-result reader requires. Returns the REVIEWER event outcome the
     text gives, or None for anything else.
@@ -450,9 +454,16 @@ def _claude_reviewer_result_outcome(record, item):
             int(status.group(2)) != version or
             status.group(3) != head):
         return None
-    bound = [match.groups() for line in lines[1:]
-             if (match := _REVIEW_CLAUDE_BINDING_LINE.fullmatch(line.strip())) is not None]
-    if any(found != expected for found in bound):
+    # PR 3941 security v91 F1: every verdict word, FAIL and FIX included,
+    # needs exactly one binding line, and it must name this Task, run,
+    # contract and head. No binding, a malformed binding, a duplicate or a
+    # mismatch is refused, so a stored text always binds the claim's own Task.
+    binding_lines = [line.strip() for line in lines[1:]
+                     if line.strip().startswith(_REVIEW_CLAUDE_BINDING_PREFIX)]
+    if len(binding_lines) != 1:
+        return None
+    bound = _REVIEW_CLAUDE_BINDING_LINE.fullmatch(binding_lines[0])
+    if bound is None or bound.groups() != expected:
         return None
     if not review_classify.eligible_to_pass(status_word):
         return _REVIEW_CLAUDE_FAIL_EVENT
