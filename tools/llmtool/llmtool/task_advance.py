@@ -5953,6 +5953,61 @@ def _review_verdict_absent(claim, github_get):
     return True
 
 
+def _receipt_host(receipt):
+    """#3920: the EC2 host a receipt counts as; one stored without a host: ec2-1."""
+    return receipt.get('host', remote_test._FIRST_HOST)
+
+
+def _other_host_attempt_after(record, head, executor_task, receipt):
+    """#3920 (security v91 F1): True when a later exact-head attempt on another host
+    ended without a receipt.
+
+    Only an outcome that names a valid host different from the receipt's host
+    and is stamped after the receipt ended counts. With one configured host
+    every receipt and outcome names ec2-1 (or no host), so nothing changes;
+    an unparsable stamp keeps the receipt.
+    """
+    ended = _parse_stamp(receipt.get('ended_at'))
+    if ended is None:
+        return False
+    outcomes = record.get('remote_test_outcomes', [])
+    if type(outcomes) is not list:
+        return False
+    receipt_host = _receipt_host(receipt)
+    for outcome in reversed(outcomes):
+        if (type(outcome) is not dict or outcome.get('executor_task') != executor_task or
+                outcome.get('sha') != head):
+            continue
+        at = _parse_stamp(outcome.get('at'))
+        if at is None or at <= ended:
+            continue
+        host = outcome.get('host')
+        if (type(host) is str and remote_test._HOST_NAME.fullmatch(host) is not None and
+                host != receipt_host):
+            return True
+    return False
+
+
+def _older_receipt_from_other_host(summary, remote_result, requested_host):
+    """#3920 (security v91 F1): True when an EC2 attempt that wrote no receipt ran
+    (or was refused) on a host other than the one the head's latest receipt names.
+
+    That receipt is older evidence from another host, never this attempt's
+    result. An attempt whose host is unknown keeps the earlier behaviour.
+    """
+    if summary is None:
+        return False
+    if type(remote_result) is dict and type(remote_result.get('receipt_digest')) is str:
+        return False
+    attempted = _attempt_host(remote_result)
+    if (attempted is None and type(requested_host) is str and
+            remote_test._HOST_NAME.fullmatch(requested_host) is not None):
+        attempted = requested_host
+    if attempted is None:
+        return False
+    return attempted != summary.get('host', remote_test._FIRST_HOST)
+
+
 def _remote_test_status(record, d6, extra_modules=()):
     """Return exact-head remote-test state, bounded excerpt, and validated receipt.
 
@@ -5982,6 +6037,11 @@ def _remote_test_status(record, d6, extra_modules=()):
         digest = hashlib.sha256(_json_bytes(digest_input)).hexdigest()
         if type(claimed) is not str or claimed != digest:
             continue
+        if _other_host_attempt_after(record, head, executor_task, receipt):
+            # #3920 (security v91 F1): a later attempt on another host wrote
+            # no receipt; it is the head's current result, so the older
+            # receipt from the other host no longer decides the state.
+            break
         if receipt['result'] == 'PASS':
             # None: unusable TestProfile, so no receipt covers the head.
             if (required_modules is not None and
@@ -10855,6 +10915,13 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     type(remote_result.get('receipt_digest')) is str)
                 summary = (None if hosted_unavailable or hosted_disabled or local_no_receipt else
                            _remote_test_receipt_summary(fresh_record, d6['result_head']))
+                if (not hosted and not local and
+                        _older_receipt_from_other_host(summary, remote_result,
+                                                       remote_test_host)):
+                    # #3920 (security v91 F1): this EC2 attempt wrote no receipt
+                    # and ran on another host than the head's latest receipt;
+                    # its own outcome is the result, never that older receipt.
+                    summary = None
                 if summary is not None:
                     result['remote_test'] = summary
                     if number is not None:

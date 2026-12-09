@@ -22,6 +22,15 @@ _CONFIG = {
 
 
 class RemoteTestTimeoutTests(unittest.TestCase):
+    def setUp(self):
+        # #3920 (security v91 F2): runs wait in the real EC2 line; its files
+        # live under a temporary state directory, never the user's own.
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        line_state = mock.patch.dict('os.environ', {'XDG_STATE_HOME': temp.name})
+        line_state.start()
+        self.addCleanup(line_state.stop)
+
     @staticmethod
     def _policy(**values):
         data = {key: 1 for key in repair_policy.POLICY_KEYS}

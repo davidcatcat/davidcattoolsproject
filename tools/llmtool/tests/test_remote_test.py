@@ -82,6 +82,12 @@ class RemoteTestTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        # #3920 (security v91 F2): runs wait in the real EC2 line; its files
+        # live under this temporary directory, never the user's state directory.
+        line_state = patch.dict(os.environ, {
+            'XDG_STATE_HOME': str(Path(self.temp.name) / 'line-state')})
+        line_state.start()
+        self.addCleanup(line_state.stop)
         self.config = Path(self.temp.name) / 'remote-test.json'
         self.config.write_text(json.dumps({
             'host': 'ec2.example.org', 'user': 'runner',

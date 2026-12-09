@@ -72,6 +72,12 @@ class IncidentRemoteTestTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         base = Path(temp.name)
         self.root = base / 'state' / 'tasks'
+        # #3920 (security v91 F2): every run waits in the real EC2 line, so its
+        # line files live under this temporary directory, never the user's
+        # default state directory.
+        line_state = patch.dict('os.environ', {'XDG_STATE_HOME': str(base / 'line-state')})
+        line_state.start()
+        self.addCleanup(line_state.stop)
         self.config = base / 'remote-test.json'
         self.config.write_text(json.dumps({
             'host': 'ec2.example.org', 'user': 'runner',

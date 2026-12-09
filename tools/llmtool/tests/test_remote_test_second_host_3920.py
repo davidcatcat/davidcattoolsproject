@@ -918,5 +918,113 @@ class PmVisibleHostTests(unittest.TestCase):
             'remote-test (GitHub-hosted run 41), result=FAIL, '))
 
 
+class AttemptOnAnotherHostTests(unittest.TestCase):
+    """Security v91 F1: a later attempt on another host that wrote no receipt
+    is the head's result; an older receipt from the other host never stands in
+    for it. With one host nothing changes."""
+
+    RECEIPT_ENDED = '2026-12-09T00:00:01Z'
+    LATER = '2026-12-09T00:05:00.000000Z'
+    EARLIER = '2026-12-08T23:59:00.000000Z'
+
+    def setUp(self):
+        from llmtool import task_advance, task_submission_cli
+        self.advance, self.cli = task_advance, task_submission_cli
+        # The required modules come from the Task's TestProfile; pin them so
+        # only the receipt and outcome order decides the state.
+        patcher = patch.object(remote_test, 'remote_required_modules',
+                               return_value=frozenset({'test_remote_test'}))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def receipt(self, result='PASS', **extra):
+        receipt = json.loads(receipt_bytes(result))
+        receipt.update(task_id='1' * 32, run_id='2' * 32, executor_task='d6-task',
+                       pm_session='pm-' + '3' * 32, command_digest='e' * 64, **extra)
+        receipt['receipt_digest'] = hashlib.sha256(_json_bytes(receipt)).hexdigest()
+        return receipt
+
+    def outcome(self, result='TIMEOUT', code='SSH_TIMEOUT', at=LATER, **extra):
+        return dict({'result': result, 'code': code, 'executor_task': 'd6-task',
+                     'sha': SHA, 'modules': ['test_remote_test'], 'at': at}, **extra)
+
+    def record(self, receipts, outcomes=()):
+        return {'task_id': '1' * 32, 'run_id': '2' * 32,
+                'completion': {'executor_task_id': 'd6-task'},
+                'remote_test_receipts': list(receipts),
+                'remote_test_outcomes': list(outcomes)}
+
+    def status(self, record):
+        return self.advance._remote_test_status(record, {'result_head': SHA})
+
+    def test_later_other_host_timeout_replaces_an_older_pass(self):
+        receipt = self.receipt(host='ec2-1')
+        self.assertEqual(self.status(self.record([receipt]))[0], 'PASS')
+        record = self.record([receipt], [self.outcome(host='ec2-2')])
+        self.assertEqual(self.status(record), ('TIMEOUT', None, None))
+        # The review EC2 line no longer shows the older ec2-1 PASS as accepted.
+        self.assertEqual(self.cli._review_ec2_line(record, SHA), self.cli._REVIEW_EC2_NONE)
+
+    def test_later_other_host_unreachable_replaces_an_older_pass(self):
+        for code in sorted(self.advance._UNREACHABLE_OUTCOME_CODES):
+            with self.subTest(code=code):
+                record = self.record([self.receipt(host='ec2-1')], [
+                    self.outcome('UNAVAILABLE', code, host='ec2-2')])
+                self.assertEqual(self.status(record), ('UNREACHABLE', None, None))
+
+    def test_later_other_host_busy_leaves_the_head_to_run_again(self):
+        record = self.record([self.receipt(host='ec2-2')], [
+            self.outcome('UNAVAILABLE', 'REMOTE_BUSY', host='ec2-1')])
+        self.assertEqual(self.status(record), (None, None, None))
+
+    def test_pre_3920_receipt_counts_as_ec2_1(self):
+        record = self.record([self.receipt()], [self.outcome(host='ec2-2')])
+        self.assertEqual(self.status(record), ('TIMEOUT', None, None))
+        record = self.record([self.receipt()], [self.outcome(host='ec2-1')])
+        self.assertEqual(self.status(record)[0], 'PASS')
+
+    def test_same_host_and_single_host_records_are_unchanged(self):
+        for receipt_extra, outcome_extra in (({'host': 'ec2-1'}, {'host': 'ec2-1'}),
+                                             ({}, {}), ({}, {'host': 'ec2-1'}),
+                                             ({'host': 'ec2-2'}, {'host': 'ec2-2'})):
+            with self.subTest(receipt=receipt_extra, outcome=outcome_extra):
+                record = self.record([self.receipt(**receipt_extra)],
+                                     [self.outcome(**outcome_extra)])
+                self.assertEqual(self.status(record)[0], 'PASS')
+
+    def test_an_earlier_other_host_outcome_keeps_the_newer_receipt(self):
+        for at in (self.EARLIER, self.RECEIPT_ENDED.replace('Z', '.000000Z'), 'not-a-stamp'):
+            with self.subTest(at=at):
+                record = self.record([self.receipt(host='ec2-1')],
+                                     [self.outcome(at=at, host='ec2-2')])
+                self.assertEqual(self.status(record)[0], 'PASS')
+
+    def test_other_host_outcome_also_replaces_an_older_fail(self):
+        record = self.record([self.receipt('FAIL', host='ec2-1')],
+                             [self.outcome(host='ec2-2')])
+        self.assertEqual(self.status(record), ('TIMEOUT', None, None))
+
+    def test_advance_never_reports_an_older_receipt_from_another_host(self):
+        older = self.advance._older_receipt_from_other_host
+        ec2_1 = {'result': 'PASS', 'host': 'ec2-1'}
+        pre_3920 = {'result': 'PASS'}
+        timed_out_on_2 = {'result': 'TIMEOUT', 'code': 'SSH_TIMEOUT',
+                          'outcome': self.outcome(host='ec2-2')}
+        # The ec2-2 attempt wrote no receipt: the ec2-1 PASS is not its result.
+        self.assertTrue(older(ec2_1, timed_out_on_2, 'ec2-2'))
+        self.assertTrue(older(ec2_1, timed_out_on_2, None))
+        self.assertTrue(older(pre_3920, timed_out_on_2, None))
+        # A refusal that names no host is read as the PM's chosen host.
+        self.assertTrue(older(ec2_1, {'result': 'ADMISSION_DENIED',
+                                      'code': 'CONFIG_INVALID'}, 'ec2-2'))
+        # Unchanged: the same host, an unknown host, a new receipt, no summary.
+        self.assertFalse(older(ec2_1, {'outcome': self.outcome(host='ec2-1')}, None))
+        self.assertFalse(older(pre_3920, {'outcome': self.outcome(host='ec2-1')}, None))
+        self.assertFalse(older(ec2_1, {'result': 'TIMEOUT', 'code': 'SSH_TIMEOUT'}, None))
+        self.assertFalse(older(ec2_1, {'result': 'TIMEOUT'}, 'second-ec2'))
+        self.assertFalse(older(ec2_1, self.receipt(host='ec2-2'), 'ec2-2'))
+        self.assertFalse(older(None, timed_out_on_2, 'ec2-2'))
+
+
 if __name__ == '__main__':
     unittest.main()
