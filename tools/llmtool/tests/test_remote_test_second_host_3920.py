@@ -458,6 +458,57 @@ class MultiHostRunTests(HostCase):
                 self.assertFalse(high_debug._remote_test_fail_at_head(
                     store.task, 'b' * 40, 'd6-task'))
 
+    def test_cached_receipt_is_reused_only_for_the_host_that_ran_it(self):
+        # Two hosts with the same SSH endpoint and options give the same
+        # command digest; the cache still binds each receipt to its host.
+        twin = dict(FIRST, name='ec2-2')
+        self.write_config({'hosts': [FIRST, twin], 'default': 'ec2-1'})
+        store = Store()
+        first = Transport()
+        ran_first = self.run_task(store, first, host='ec2-1')
+        self.assertEqual((ran_first['result'], ran_first['host']), ('PASS', 'ec2-1'))
+        self.assertEqual(len(first.sent), 1)
+        second = Transport()
+        ran_second = self.run_task(store, second, host='ec2-2')
+        self.assertEqual((ran_second['result'], ran_second['host']), ('PASS', 'ec2-2'))
+        self.assertEqual(ran_second['command_digest'], ran_first['command_digest'])
+        self.assertEqual(len(second.sent), 1)
+        # The same host again reuses its own receipt and sends nothing.
+        again = Transport()
+        self.assertEqual(self.run_task(store, again, host='ec2-2'), ran_second)
+        self.assertEqual(again.sent, [])
+
+    def test_stored_receipt_without_a_host_is_not_reused_for_another_host(self):
+        twin = dict(FIRST, name='ec2-2')
+        self.write_config({'hosts': [FIRST, twin], 'default': 'ec2-1'})
+        stored = json.loads(receipt_bytes())
+        stored.update(task_id='1' * 32, run_id='2' * 32, executor_task='d6-task',
+                      pm_session='pm-' + '3' * 32,
+                      command_digest=remote_test._command_digest(PRE_3920_ARGV))
+        stored['receipt_digest'] = hashlib.sha256(_json_bytes(stored)).hexdigest()
+        store = Store()
+        store.task['remote_test_receipts'].append(stored)
+        transport = Transport()
+        result = self.run_task(store, transport, host='ec2-2')
+        self.assertEqual(result['host'], 'ec2-2')
+        self.assertEqual(len(transport.sent), 1)
+
+    def test_waiting_line_recheck_binds_the_cache_to_the_host(self):
+        store = Store()
+        self.run_task(store, Transport(), host='ec2-1')
+        [known] = store.task['remote_test_receipts']
+        digest = known['command_digest']
+
+        def denied(code):
+            return {'denied': code}
+        args = (store, store.task['task_id'], 'd6-task', SHA, ('test_remote_test',),
+                digest, '/repo/.git', denied)
+        self.assertIsNone(remote_test._ec2_recheck(*args, host='ec2-2'))
+        self.assertEqual(remote_test._ec2_recheck(*args, host='ec2-1'), known)
+        self.assertIsNone(remote_test._known_receipt(
+            store, store.task['task_id'], store.task, 'd6-task', SHA,
+            ('test_remote_test',), digest, 'ec2-2'))
+
     def test_each_host_waits_in_its_own_line(self):
         calls = self.line_calls()
         self.run_task(Store(), Transport(), host='ec2-1')

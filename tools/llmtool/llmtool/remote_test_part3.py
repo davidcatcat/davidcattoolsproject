@@ -172,12 +172,18 @@ def _incident_check(incident_id, sha, root):
     return None, record
 
 
-def _known_receipt(store, task_id, task, executor_task, sha, selected, command_digest):
-    """The cached same-head receipt that makes a new EC2 run unnecessary, else None."""
+def _known_receipt(store, task_id, task, executor_task, sha, selected, command_digest,
+                   host=_FIRST_HOST):
+    """The cached same-head receipt that makes a new EC2 run unnecessary, else None.
+
+    #3920: only a receipt from the selected ``host`` counts; a stored receipt
+    without a host name predates #3920 and was run by ec2-1.
+    """
     for known in reversed(task.get('remote_test_receipts', [])):
         if (known.get('executor_task') != executor_task or known.get('source_sha') != sha):
             continue
         if (known.get('modules') == list(selected) and known.get('command_digest') == command_digest and
+                known.get('host', _FIRST_HOST) == host and
                 (known.get('result') == 'SHA_MISMATCH' or pass_receipt_covers(known, selected))):
             record_remote_test_event(store, task_id, known)
             return known
@@ -187,7 +193,7 @@ def _known_receipt(store, task_id, task, executor_task, sha, selected, command_d
 
 
 def _ec2_recheck(store, task_id, executor_task, sha, selected, command_digest, common_dir,
-                 denied, pr=None, older=False):
+                 denied, pr=None, older=False, host=_FIRST_HOST):
     """#3657: at its turn, admission's checks again (moved head, known receipt).
 
     Fails closed like admission. ``pr`` (only for a PR call that waited): its
@@ -210,7 +216,8 @@ def _ec2_recheck(store, task_id, executor_task, sha, selected, command_digest, c
         if fresh != sha:
             return denied('RECEIPT_HEAD_UNRECORDED' if fresh is None and not older
                           else 'RECEIPT_HEAD_MISMATCH')
-    return _known_receipt(store, task_id, task, executor_task, sha, selected, command_digest)
+    return _known_receipt(store, task_id, task, executor_task, sha, selected, command_digest,
+                          host)
 
 
 def _new_nonce():

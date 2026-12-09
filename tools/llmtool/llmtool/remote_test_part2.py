@@ -443,7 +443,8 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
         timeout, module_count=len(selected))
     argv = _ssh_argv(entry, sha, ref, selected, module_timeout, total_timeout)
     command_digest = _command_digest(argv)
-    known = _known_receipt(store, task_id, task, executor_task, sha, selected, command_digest)
+    known = _known_receipt(store, task_id, task, executor_task, sha, selected, command_digest,
+                           name)
     if known is not None:
         return known
     if transport is None:
@@ -459,7 +460,8 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
         send=lambda: transport(argv, _REMOTE_SCRIPT, timeout), budget=timeout,
         place=(task_id, sha), recheck=lambda waited: _ec2_recheck(
             store, task_id, executor_task, sha, selected, command_digest, common_dir,
-            lambda code: denied(code, name), pr if waited else None, bool(older_heads)),
+            lambda code: denied(code, name), pr if waited else None, bool(older_heads),
+            name),
         **line)
     if kind == _ec2_line.REFUSED:
         return denied(value, name)
