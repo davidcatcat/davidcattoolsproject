@@ -136,6 +136,23 @@ class _ConcurrentReadStore:
             return self._reads
 
 
+class _OverlapStore:
+    """A repair store whose two concurrent availability reads wait for each other."""
+
+    def __init__(self, views):
+        self._views = views
+        self._barrier = threading.Barrier(len(views))
+        self.reads = 0
+        self._lock = threading.Lock()
+
+    def get_worker_observations(self):
+        name = threading.current_thread().name
+        with self._lock:
+            self.reads += 1
+        self._barrier.wait(5)
+        return self._views[name]
+
+
 class RepairQuotaBasisTests(unittest.TestCase):
     def setUp(self):
         now = datetime.now(timezone.utc).replace(microsecond=0)
@@ -280,6 +297,30 @@ class RepairQuotaBasisTests(unittest.TestCase):
         self.assertEqual(result, [(False, _observed('OK'))])
         self.assertEqual(store.reads, 2)
 
+    def test_overlapping_checks_keep_their_own_view_and_leave_the_store(self):
+        store = _OverlapStore({'FAIL': _view('FAIL'), 'PASS': _view('PASS')})
+        class_attributes = dict(vars(_OverlapStore))
+        result = {}
+
+        def gate(name):
+            result[name] = review_repair._repair_quota_gate(store, WORKER, 'agy')
+
+        readers = [threading.Thread(target=gate, args=(name,), name=name)
+                   for name in ('FAIL', 'PASS')]
+        for reader in readers:
+            reader.start()
+        for reader in readers:
+            reader.join(5)
+        self.assertFalse(any(reader.is_alive() for reader in readers))
+        self.assertEqual(result['FAIL'], (True, _observed('FAIL')))
+        self.assertEqual(result['PASS'], (False, _observed('OK')))
+        self.assertEqual(store.reads, 2)
+        self.assertEqual(set(vars(store)), {'_views', '_barrier', 'reads', '_lock'})
+        self.assertNotIn('get_worker_observations', vars(store))
+        self.assertEqual(dict(vars(_OverlapStore)), class_attributes)
+        self.assertIsNot(wa._fresh_availability,
+                         review_repair._captured_fresh_availability)
+
     def test_review_repair_dispatch_records_ok(self):
         args = self._dispatch(view=_view('PASS'))
         self.assertEqual(args.quota_basis, _observed('OK'))
@@ -289,8 +330,11 @@ class RepairQuotaBasisTests(unittest.TestCase):
         self.assertEqual(args.quota_basis, _no_observation())
 
     def test_review_repair_dispatch_records_fail_from_the_view(self):
+        original = review_repair.worker_availability.fresh_quota_fail
+
         def read_but_allow(store, worker):
-            store.get_worker_observations()
+            # The gate's own reader keeps this check's one view.
+            original(store, worker)
             return False
 
         with mock.patch.object(review_repair.worker_availability,

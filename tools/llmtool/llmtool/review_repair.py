@@ -465,61 +465,88 @@ def _worker_key(profile):
             'agy': 'agy'}.get(profile)
 
 
+_REPAIR_QUOTA_READ_GUARD = threading.Lock()
+_REPAIR_QUOTA_READ_ORIGINAL = None
+_REPAIR_QUOTA_READ_DEPTH = 0
+_REPAIR_QUOTA_READ_LOCAL = threading.local()
+
+
+class _RepairQuotaRead:
+    """#1019: one repair check's availability reader; it keeps its one view.
+
+    It forwards the check's single read to the shared store and records the
+    view that same read returned. It owns no store attribute, so the store and
+    its class are never changed.
+    """
+
+    def __init__(self, store):
+        self._store = store
+        self.view = None
+
+    def get_worker_observations(self):
+        self.view = self._store.get_worker_observations()
+        return self.view
+
+
+def _captured_fresh_availability(store, worker):
+    """Route one gate's read through its own thread-local capture, else unchanged."""
+    original = _REPAIR_QUOTA_READ_ORIGINAL
+    if original is None or original is _captured_fresh_availability:
+        # A caller that resolved this wrapper just before the last gate restored
+        # the module reader still runs the real read unchanged.
+        from .worker_availability_quota import _fresh_availability as original
+    slot = getattr(_REPAIR_QUOTA_READ_LOCAL, 'current', None)
+    if slot is not None and slot[0] == worker:
+        return original(slot[1], worker)
+    return original(store, worker)
+
+
+@contextlib.contextmanager
+def _repair_quota_read(store, worker):
+    """#1019: give this check a reader it owns for the duration of its read.
+
+    The module's availability reader is wrapped only while a repair gate runs;
+    every thread keeps its own capture, so overlapping checks on the same store
+    each see only the view they read and no thread's capture changes another's.
+    The wrapper is removed when the last check ends. Nothing is set, replaced or
+    deleted on the store or its class.
+    """
+    read = _RepairQuotaRead(store)
+    global _REPAIR_QUOTA_READ_ORIGINAL, _REPAIR_QUOTA_READ_DEPTH
+    with _REPAIR_QUOTA_READ_GUARD:
+        if _REPAIR_QUOTA_READ_DEPTH == 0:
+            _REPAIR_QUOTA_READ_ORIGINAL = worker_availability._fresh_availability
+            worker_availability._fresh_availability = _captured_fresh_availability
+        _REPAIR_QUOTA_READ_DEPTH += 1
+    previous = getattr(_REPAIR_QUOTA_READ_LOCAL, 'current', None)
+    _REPAIR_QUOTA_READ_LOCAL.current = (worker, read)
+    try:
+        yield read
+    finally:
+        _REPAIR_QUOTA_READ_LOCAL.current = previous
+        with _REPAIR_QUOTA_READ_GUARD:
+            _REPAIR_QUOTA_READ_DEPTH -= 1
+            if _REPAIR_QUOTA_READ_DEPTH == 0:
+                worker_availability._fresh_availability = _REPAIR_QUOTA_READ_ORIGINAL
+                _REPAIR_QUOTA_READ_ORIGINAL = None
+
+
 def _repair_quota_gate(store, worker, provider):
     """#1019: run the unchanged repair quota check and keep the view it read.
 
     The fresh-quota decision is still worker_availability.fresh_quota_fail on
     the store and worker key (v93 F1), so the existing single-check contract is
     unchanged and the check receives the store object itself, never a proxy.
-    Only the store's own availability reader is instrumented for the duration of
-    that one call, on this thread, to keep the one view it read; the store and
-    its other callers are unchanged. The basis therefore comes from that same
-    view, never a second read: a later read could see a different entry (v91
-    F1). The reader is restored before returning, so another thread's read
-    neither appends to this capture nor changes the basis. A read that fails or
-    an entry the store would refuse gives the fixed UNKNOWN basis; recording
-    never refuses the repair.
+    The check's one availability read is served by a reader this call owns, so
+    the basis comes from that same view, never a second read: a later read could
+    see a different entry (v91 F1). Nothing is set, replaced or deleted on the
+    store or its class. A read that fails or an entry the store would refuse
+    gives the fixed UNKNOWN basis; recording never refuses the repair.
     """
     from . import task_submission_cli
-    try:
-        original = store.get_worker_observations
-    except Exception:
-        original = None
-    if not callable(original):
+    with _repair_quota_read(store, worker) as read:
         failed = worker_availability.fresh_quota_fail(store, worker)
-        return failed, task_submission_cli._quota_basis(provider, None)
-    captured = []
-    capture = threading.local()
-
-    def read():
-        view = original()
-        if getattr(capture, 'active', False):
-            captured.append(view)
-        return view
-
-    try:
-        had_instance_reader = 'get_worker_observations' in vars(store)
-    except TypeError:
-        had_instance_reader = False
-    try:
-        store.get_worker_observations = read
-    except Exception:
-        failed = worker_availability.fresh_quota_fail(store, worker)
-        return failed, task_submission_cli._quota_basis(provider, None)
-    capture.active = True
-    try:
-        failed = worker_availability.fresh_quota_fail(store, worker)
-    finally:
-        capture.active = False
-        try:
-            if had_instance_reader:
-                store.get_worker_observations = original
-            else:
-                del store.get_worker_observations
-        except Exception:
-            pass
-    return failed, task_submission_cli._quota_basis(
-        provider, captured[-1] if captured else None)
+    return failed, task_submission_cli._quota_basis(provider, read.view)
 
 
 def _delegate_repair(*, task, developer, packet, executor_task, delegate=None,
