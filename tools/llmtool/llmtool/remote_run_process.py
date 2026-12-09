@@ -1498,8 +1498,10 @@ def build_remote_runner(
     caller waits for the host's report for at most that limit plus
     ``REMOTE_HOST_REPORT_ALLOWANCE`` (#3938), so a host that reaches the limit
     can still report its timeout and whether its cleanup was confirmed. A
-    host exit report that arrives after the caller's own limit ends the call
-    as a timeout (the host's cleanup is confirmed by that report). A lost
+    host exit report that arrives after the caller's own limit but within
+    the allowance is the run's result: the host's own clock, which starts
+    later, saw the command end within the limit, and the report confirms the
+    cleanup. A lost
     connection, or a host that does not answer within the extended wait,
     still leaves the cleanup unknown.
     """
@@ -1658,11 +1660,11 @@ def build_remote_runner(
             runner.last_launch_state = _launch_state_from_progress(progress)
         runner.last_boot_id = boot_id_holder[0]
         runner.last_cleanup_status = 'CONFIRMED'
-        if time.monotonic() > caller_deadline:
-            # The host's exit report (with its confirmed cleanup) came within
-            # the report allowance but after the caller's own limit: the call
-            # still ends as a timeout, never as a late result.
-            raise TimeoutError('remote runner timed out')
+        # The host enforces the limit on its own clock, which starts later
+        # than the caller's (#3938). An exit report means the command ended
+        # within that limit, so a report that arrives inside the report
+        # allowance is the run's real result, not a timeout. The caller's
+        # total wait stays bounded by the transport wait above.
         return exit_code, stdout_bytes, stderr_bytes
 
     runner.last_cleanup_status = 'UNKNOWN'

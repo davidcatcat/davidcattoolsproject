@@ -306,17 +306,29 @@ class BoundedWaitTests(unittest.TestCase):
         self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_LAUNCHED)
         self.assertEqual(runner.last_boot_id, 'boot-3938')
 
-    def test_exit_report_after_the_callers_limit_is_a_confirmed_timeout(self):
-        def late_exit(argv, _script, _timeout):
+    def test_exit_report_after_the_callers_limit_within_allowance_is_the_result(self):
+        # The host's clock starts later than the caller's, so a command that
+        # ended within the limit on the host can be reported after the
+        # caller's own limit. That report is the run's real result, with its
+        # cleanup confirmed, not a timeout (#3938 CI repair).
+        seen = []
+
+        def late_exit(argv, _script, timeout):
+            seen.append(timeout)
             time.sleep(0.4)
             return subprocess.CompletedProcess(
                 list(argv), 0, STARTED + b'B boot-3938\nS\nO 2\nokE 0\nX 0\n', b'')
 
         with mock.patch.object(rrp, 'REMOTE_HOST_REPORT_ALLOWANCE', 2.0):
             runner = _runner(late_exit)
-            with self.assertRaises(TimeoutError):
-                runner(['/local/claude'], '/local/d6', {}, 0.2)
+            started = time.monotonic()
+            code, out, err = runner(['/local/claude'], '/local/d6', {}, 0.2)
+            elapsed = time.monotonic() - started
+        self.assertEqual((code, out, err), (0, b'ok', b''))
+        self.assertGreater(elapsed, 0.2)
+        self.assertLessEqual(seen[0], 0.2 + 2.0)
         self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
+        self.assertEqual(runner.last_boot_id, 'boot-3938')
         self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_LAUNCHED)
 
     def test_invalid_allowance_is_refused(self):
