@@ -8238,6 +8238,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         _print(_task_view(saved))
         return 1
 
+    rejection = None
     try:
         after = task_completion.collect_git_snapshot(registration.root)
         if (after.root != registration.root or after.common_dir != registration.common_dir or
@@ -8260,7 +8261,6 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         reply_summary = reported.get('summary') if type(reported) is dict else None
         if (not changed_paths and type(reply_summary) is str and
                 reply_summary.strip()):
-            rejection = None
             # A responded OpenCode record reports CLI usage exactly when it
             # holds usage (TaskStore). This path can reach the responded state
             # from a result whose usage source and usage disagree, so normalize
@@ -8273,14 +8273,14 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
                 sources=_revision_sources(registration.root, snapshot.head),
                 persistence={'source_sha': snapshot.head,
                              'executor_task_id': registration.task_id})
-        if rejection is not None:
+        if rejection is not None and rejection != 'DEVELOPER_OUTPUT_SENSITIVE':
             saved = _persist_developer_output_rejection(
                 store, task['task_id'], developer, rejection, result.usage, artifact,
                 provider_type='opencode-cli', model=model,
                 max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
                 execution=execution, expected_developer=expected_developer)
             expected_developer = copy.deepcopy(saved['developer'])
-        else:
+        elif rejection is None:
             developer.update(state='DEVELOPER_RESPONDED',
                 provider_type='opencode-cli', model=model,
                 max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
@@ -8307,6 +8307,17 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
                     developer=developer)
             finally:
                 raise
+    if rejection == 'DEVELOPER_OUTPUT_SENSITIVE':
+        # A sensitive refusal is recorded before the final write, outside the
+        # result-evidence handler above. If its own write fails, the failure
+        # propagates and the prior Task record stays; it is never turned into
+        # an outcome-unknown record.
+        saved = _persist_developer_output_rejection(
+            store, task['task_id'], developer, rejection, result.usage, artifact,
+            provider_type='opencode-cli', model=model,
+            max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
+            execution=execution, expected_developer=expected_developer)
+        expected_developer = copy.deepcopy(saved['developer'])
     final_write = {'developer': developer}
     try:
         try:
