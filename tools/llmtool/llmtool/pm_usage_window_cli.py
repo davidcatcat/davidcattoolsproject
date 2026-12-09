@@ -34,7 +34,8 @@ import sys
 
 from . import pm_session_usage
 
-SCHEMA = 'llmtool.pm_usage_window/1'
+# No '/' anywhere in the report, so a path-shaped value is easy to rule out.
+SCHEMA = 'llmtool.pm_usage_window.v1'
 MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024
 _WINDOW_FORMAT = '%Y-%m-%dT%H:%M:%SZ'
 _WINDOW_TIME = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z')

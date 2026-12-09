@@ -163,6 +163,7 @@ class WindowCliTest(unittest.TestCase):
             _task('task-three', S3, '2026-12-09T12:00:00Z', '2026-12-09T13:00:00Z'),
             _task('task-four', S4, '2026-12-09T08:00:00Z', '2026-12-09T09:00:00Z'),
         ])
+        self.assertEqual(report['schema'], 'llmtool.pm_usage_window.v1')
         self.assertEqual(report['window'], {'start': START, 'end': END})
         self.assertEqual(report['tasks_scanned'], 4)
         self.assertEqual(report['config_source'], 'argument')
