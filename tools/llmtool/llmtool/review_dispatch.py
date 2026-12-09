@@ -2913,32 +2913,28 @@ def cli_test_gate_refusal(*, store, task_id, executor_task, pr_number, version):
             return None
     except Exception:
         return REVIEW_REMOTE_TEST_REQUIRED
-    github_read_failed = False
-
-    def get(path):
-        nonlocal github_read_failed
-        try:
-            return task_completion._github_get(path)
-        except Exception:
-            github_read_failed = True
-            raise
-
     try:
-        allowed = _head_passes_test_gate(
-            store, record, pr_number, head, github_get=get)
-    except Exception:
-        return (REVIEW_REMOTE_TEST_INPUT_UNREADABLE if github_read_failed
-                else REVIEW_REMOTE_TEST_REQUIRED)
-    if github_read_failed:
+        allowed = _head_passes_test_gate(store, record, pr_number, head)
+    except _GateGithubReadFailed:
         return REVIEW_REMOTE_TEST_INPUT_UNREADABLE
+    except Exception:
+        return REVIEW_REMOTE_TEST_REQUIRED
     return None if allowed else REVIEW_REMOTE_TEST_REQUIRED
 
 
-def cli_test_gate_allows(*, store, task_id, executor_task, pr_number, version):
-    """True only when cli_test_gate_refusal admits the direct CLI dispatch."""
-    return cli_test_gate_refusal(
+def cli_test_gate_allows(*, store, task_id, executor_task, pr_number, version,
+                         refusals=None):
+    """True only when cli_test_gate_refusal admits the direct CLI dispatch.
+
+    #3833: when ``refusals`` is a list, a refused head appends its one refusal
+    code to it, so the CLI can name the code without running the gate twice.
+    """
+    code = cli_test_gate_refusal(
         store=store, task_id=task_id, executor_task=executor_task,
-        pr_number=pr_number, version=version) is None
+        pr_number=pr_number, version=version)
+    if code is not None and type(refusals) is list:
+        refusals.append(code)
+    return code is None
 
 
 def _registered_head(record, executor_task):
@@ -2991,19 +2987,46 @@ def _replays_bound_verdict(record, executor_task, pr_number, head, version):
 _REPLAY_CLAIM_KINDS = (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY)
 
 
-def _head_passes_test_gate(store, record, pr_number, head, github_get=None):
+class _GateGithubReadFailed(Exception):
+    """#3833: a GitHub read inside the CLI test gate raised. It carries no detail."""
+
+
+def _head_passes_test_gate(store, record, pr_number, head):
     """Apply task advance's pre-review test decision to the registered D6 head.
 
     The decisions are task_advance's own functions, in the order its step uses
     them: the recorded test evidence, then the #2473 documentation-only proof,
     then the #2491 test modules the PR adds or changes. CI, security and claim
-    gates are not test evidence and are not decided here. github_get lets the
-    caller observe a GitHub read that raises (#3833); by default it is the
-    normal reader.
+    gates are not test evidence and are not decided here.
+
+    #3833: when any GitHub read raises, even one a task_advance helper
+    catches, this raises _GateGithubReadFailed (without the original detail)
+    instead of returning a decision.
     """
+    failed = []
+
+    def get(path):
+        try:
+            return task_completion._github_get(path)
+        except Exception:
+            failed.append(True)
+            raise
+
+    try:
+        allowed = _head_passes_test_gate_with(store, record, pr_number, head, get)
+    except Exception:
+        if failed:
+            raise _GateGithubReadFailed() from None
+        raise
+    if failed:
+        raise _GateGithubReadFailed()
+    return allowed
+
+
+def _head_passes_test_gate_with(store, record, pr_number, head, get):
+    """The _head_passes_test_gate decision, reading GitHub only through get."""
     # task_advance imports this module at load time.
     from . import task_advance
-    get = task_completion._github_get if github_get is None else github_get
     d6 = {'result_head': head}
     pr = task_advance._pr_snapshot(pr_number, get)
     repairs = []

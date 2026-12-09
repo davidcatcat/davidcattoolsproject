@@ -3378,11 +3378,16 @@ def run_task_review_dispatch(args, *, store=None):
         _print(refusal)
         return 1
     from . import review_dispatch
-    refusal = review_dispatch.cli_test_gate_refusal(
-        store=store, task_id=args.task_id, executor_task=args.executor_task,
-        pr_number=args.pr, version=getattr(args, 'version', 1))
-    if refusal is not None:
-        _print(pm_caller.refusal(args.task_id, refusal))
+    refusals = []
+    if not review_dispatch.cli_test_gate_allows(
+            store=store, task_id=args.task_id, executor_task=args.executor_task,
+            pr_number=args.pr, version=getattr(args, 'version', 1),
+            refusals=refusals):
+        code = (refusals[0] if refusals and refusals[0] in (
+                    review_dispatch.REVIEW_REMOTE_TEST_REQUIRED,
+                    review_dispatch.REVIEW_REMOTE_TEST_INPUT_UNREADABLE)
+                else review_dispatch.REVIEW_REMOTE_TEST_REQUIRED)
+        _print(pm_caller.refusal(args.task_id, code))
         return 1
     from .review_dispatch import dispatch_review
     result = dispatch_review(store=store,

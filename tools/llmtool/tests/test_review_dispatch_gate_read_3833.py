@@ -141,6 +141,27 @@ class GateReadRefusalTests(unittest.TestCase):
         run = self._run(_record(), Mock(side_effect=LLMToolError(DETAIL)))
         self._assert_refused(run, UNREADABLE)
 
+    def test_one_raising_github_read_among_good_reads(self):
+        good = _github(CODE)
+
+        def files_raise(path):
+            if path == FILES_PATH:
+                raise LLMToolError(DETAIL)
+            return good(path)
+
+        run = self._run(_record(), files_raise)
+        self._assert_refused(run, UNREADABLE)
+
+    def test_gate_reports_the_code_to_a_refusals_list(self):
+        refusals = []
+        registration = Mock(side_effect=LLMToolError(DETAIL))
+        with patch.object(task_completion, 'read_d6_registration', registration):
+            allowed = review_dispatch.cli_test_gate_allows(
+                store=_Store(_record()), task_id=TASK, executor_task=EXECUTOR,
+                pr_number=PR, version=1, refusals=refusals)
+        self.assertIs(allowed, False)
+        self.assertEqual(refusals, [UNREADABLE])
+
     def test_unreadable_refusal_carries_no_detail(self):
         run = self._run(_record(), Mock(side_effect=LLMToolError(DETAIL)))
         self._assert_refused(run, UNREADABLE)
@@ -151,6 +172,10 @@ class GateReadRefusalTests(unittest.TestCase):
         cases = {
             'no passing test evidence': (_record(), _github(CODE), {}),
             'missing record': (_record(completion=None), _github(CODE), {}),
+            'malformed record': (
+                _record(completion={'executor_task_id': EXECUTOR,
+                                    'evidence': 'malformed'}),
+                _github(CODE), {}),
             'moved PR head': (_record(), _github(CODE, head={'sha': OLD_HEAD}), {}),
             'file count mismatch': (_record(), _github(CODE, changed_files=2), {}),
         }
