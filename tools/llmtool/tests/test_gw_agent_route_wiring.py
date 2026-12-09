@@ -2630,6 +2630,66 @@ class GwAgentRealStoreTests(unittest.TestCase):
                                      'GW_AGENT_D6_DIRTY_AFTER_FAILURE')
                     (self.root / target).unlink()
 
+    def test_unexpected_fault_inside_the_route_is_settled_by_the_runner_cleanup(self):
+        # #3781 formal review at 908d9931 F1: an unexpected (non-RouteError)
+        # fault raised inside run_route after its runner confirmed cleanup is
+        # recorded DEVELOPER_RESULT_UNKNOWN, but the run has ended and no
+        # result was recorded: its write is saved and undone. Without the
+        # runner's confirmed cleanup every write is kept with the dirty cause.
+        shared = base_module._default_runner
+        self.addCleanup(setattr, shared, 'last_cleanup_status',
+                        getattr(shared, 'last_cleanup_status', 'UNKNOWN'))
+        for cleanup, ended in (('CONFIRMED', True), ('UNKNOWN', False)):
+            target = f'gw-agent-fault-inside-route-{cleanup.lower()}.md'
+
+            def own_runner(*_args, **_kwargs):
+                raise AssertionError('the injected route starts no process')
+            own_runner.last_cleanup_status = 'UNKNOWN'
+
+            def faulting(_route, request, *, on_launch, _target=target,
+                         _cleanup=cleanup, _runner=own_runner, **_kwargs):
+                on_launch()
+                Path(request['root'], _target).write_text('partial synthetic\n',
+                                                          encoding='utf-8')
+                # This run's runner records its cleanup in its finally block;
+                # a concurrent route records the opposite on the shared one.
+                _runner.last_cleanup_status = _cleanup
+                shared.last_cleanup_status = ('UNKNOWN' if _cleanup == 'CONFIRMED'
+                                              else 'CONFIRMED')
+                raise RuntimeError('synthetic fault after the runner returned')
+
+            with self.subTest(cleanup=cleanup), \
+                    patch.object(task_submission_cli, '_gw_agent_invocation_runner',
+                                 return_value=own_runner), \
+                    patch.object(task_submission_cli,
+                                 'run_task_direct_result_event') as callback:
+                self._fresh_store()
+                try:
+                    code, task = self._delegate(target, route_runner=faulting)
+                    callback.assert_not_called()
+                    self.assertEqual(code, 1)
+                    self._assert_failed(task, 'DEVELOPER_OUTCOME_UNKNOWN',
+                                        'DEVELOPER_RESULT_UNKNOWN')
+                    developer = task['developer']
+                    saved = self._partial_saved(task)
+                    if ended:
+                        self.assertFalse((self.root / target).exists())
+                        self.assertEqual(self._git('status', '--porcelain'), '')
+                        self.assertIn('+partial synthetic', json.loads(
+                            saved.read_text(encoding='utf-8'))['diff'])
+                        self.assertNotIn('error_cause', developer)
+                    else:
+                        self.assertEqual((self.root / target).read_text(encoding='utf-8'),
+                                         'partial synthetic\n')
+                        self.assertFalse(saved.exists())
+                        self.assertEqual(developer['error_cause'],
+                                         'GW_AGENT_D6_DIRTY_AFTER_FAILURE')
+                finally:
+                    if (self.root / target).exists():
+                        (self.root / target).unlink()
+                    # An unknown outcome holds executor-d6 until abandoned.
+                    self._release_d6()
+
     def test_unexpected_fault_after_the_route_returned_is_settled_by_its_cleanup(self):
         # #3781 security review v92 F1: an unexpected fault after the route
         # returned is recorded DEVELOPER_OUTCOME_UNKNOWN, yet the run has

@@ -884,25 +884,25 @@ class DelegateWiringTests(unittest.TestCase):
                         source.index('result = execute('))
         self.assertNotIn('_route_base._default_runner', source)
 
-    def test_every_failure_after_the_route_returned_passes_an_unrecorded_result(self):
-        # Security review v92 F1: run_returned is set only once the route
-        # returned, right with its cleanup proof; every failure writer the
-        # delegate reaches from then on gets result_recorded=False, so a D6
-        # session refusal or unexpected fault settles like a route refusal.
+    def test_every_failure_before_the_result_write_passes_an_unrecorded_result(self):
+        # Security review v92 F1 and formal review at 908d9931 F1: no result
+        # is recorded before the result write, whether the route returned or
+        # raised. Every failure writer the delegate reaches before that write
+        # gets result_recorded=False (one fact, never reassigned), so a D6
+        # session refusal, a route refusal and an unexpected fault inside or
+        # after run_route all settle by the run's cleanup proof alone.
         source = inspect.getsource(submission_cli.run_task_gw_agent_delegate)
-        self.assertLess(source.index('run_returned = False'),
+        self.assertNotIn('run_returned', source)
+        self.assertEqual(source.count('no_result_recorded = '), 1)
+        self.assertIn('no_result_recorded = False\n', source)
+        self.assertLess(source.index('no_result_recorded = False'),
                         source.index('def persist_failure('))
-        self.assertIn("kwargs.setdefault('result_recorded', "
-                      "False if run_returned else None)", source)
-        self.assertEqual(source.count('run_returned = True'), 1)
-        assigned = source.index("run_cleanup = getattr(result, 'cleanup_status', None)")
-        returned = source.index('run_returned = True')
-        self.assertLess(assigned, returned)
-        self.assertLess(returned, source.index('after_registration ='))
-        self.assertLess(returned, source.index('except _D6SessionRefused as exc:'))
-        self.assertIn('result_recorded=False if run_returned else None,', source)
+        self.assertIn("kwargs.setdefault('result_recorded', no_result_recorded)", source)
+        self.assertIn('result_recorded=no_result_recorded,', source)
         # The rejected result write still passes what it read from the store.
         self.assertIn('result_recorded=recorded)', source)
+        self.assertLess(source.index('result_recorded=no_result_recorded,'),
+                        source.index('result_recorded=recorded)'))
 
     def test_hook_is_armed_only_at_the_launch_boundary(self):
         # A refusal before run_route's launch boundary never calls on_launch,
