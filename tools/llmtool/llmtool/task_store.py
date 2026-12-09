@@ -56,6 +56,160 @@ def _added_diff_content(value):
         previous = line
     return '\n'.join(added)
 
+
+# #3833 F2: a Developer artifact is admitted once, when the Task is written,
+# and the decision is recorded bound to the artifact digest. A later read
+# checks only this binding, so it never needs the Developer worktree again.
+# The store writes this top-level field itself; no caller may write it.
+ARTIFACT_ADMISSION_FIELD = 'artifact_admission'
+_ARTIFACT_ADMISSION_KEYS = frozenset((
+    'artifact_sha256', 'source_sha', 'assignment_id', 'screen', 'evidence',
+    'decision', 'binding_sha256'))
+_ARTIFACT_ADMISSION_SCREEN = 'DEVELOPER_DIFF_SCREEN'
+_ARTIFACT_ADMISSION_EVIDENCE = ('SOURCE_REVISION', 'DIFF_ONLY')
+_ARTIFACT_ADMISSION_DOMAIN = 'llmtool.task_store.artifact_admission.v1'
+
+
+class ArtifactAdmissionEvidence:
+    """Pre-image evidence of one Developer worktree at one source revision.
+
+    ``read(path)`` returns a path's text at ``source_sha``. The store uses it
+    only when ``source_sha`` is the Developer record's dispatched source_sha.
+    """
+
+    __slots__ = ('source_sha', 'read')
+
+    def __init__(self, source_sha, read):
+        self.source_sha = source_sha
+        self.read = read
+
+
+def worktree_admission_evidence(root, source_sha):
+    """Evidence that reads each pre-image from ``root``'s Git at ``source_sha``.
+
+    The same reader as the Developer route's revision sources
+    (task_submission_cli._revision_sources); a blob is read only when asked.
+    """
+    from . import task_completion
+
+    def read(path):
+        raw = task_completion._git(
+            root, ('show', f'{source_sha}:{path}'), limit=8 * 1024 * 1024)
+        return raw.decode('utf-8', 'strict')
+    return ArtifactAdmissionEvidence(source_sha, read)
+
+
+def _artifact_admission_digest(binding):
+    body = {key: binding[key] for key in sorted(_ARTIFACT_ADMISSION_KEYS - {'binding_sha256'})}
+    body['domain'] = _ARTIFACT_ADMISSION_DOMAIN
+    return hashlib.sha256(json.dumps(
+        body, ensure_ascii=True, sort_keys=True, separators=(',', ':')).encode('ascii')).hexdigest()
+
+
+def _artifact_admission_holds(binding, developer):
+    """True only if ``binding`` is a well-formed admission of this exact artifact."""
+    if (type(binding) is not dict or set(binding) != _ARTIFACT_ADMISSION_KEYS or
+            type(developer) is not dict or type(developer.get('artifact')) is not str):
+        return False
+    if any(type(binding[key]) is not str for key in _ARTIFACT_ADMISSION_KEYS):
+        return False
+    try:
+        artifact_sha = hashlib.sha256(developer['artifact'].encode('utf-8')).hexdigest()
+    except UnicodeError:
+        return False
+    return (binding['screen'] == _ARTIFACT_ADMISSION_SCREEN and
+            binding['decision'] == 'ADMITTED' and
+            binding['evidence'] in _ARTIFACT_ADMISSION_EVIDENCE and
+            binding['artifact_sha256'] == artifact_sha and
+            binding['artifact_sha256'] == developer.get('artifact_sha256') and
+            binding['source_sha'] == developer.get('source_sha') and
+            binding['assignment_id'] == developer.get('assignment_id') and
+            binding['binding_sha256'] == _artifact_admission_digest(binding))
+
+
+def _read_artifact_admission(record):
+    """The read-side artifact check _validate runs (#3833 F2).
+
+    A recorded admission is checked only for its binding to the exact stored
+    artifact; it never re-judges the artifact or reads any worktree. A record
+    with no admission keeps the plain shared screen. Either refusal is
+    TASK_STORE_ARTIFACT_SENSITIVE.
+    """
+    developer = record.get('developer')
+    if ARTIFACT_ADMISSION_FIELD in record:
+        if not _artifact_admission_holds(record[ARTIFACT_ADMISSION_FIELD], developer):
+            _fail('TASK_STORE_ARTIFACT_SENSITIVE')
+        return
+    artifact = developer.get('artifact') if type(developer) is dict else None
+    if type(artifact) is str and _emitted_sensitive(_added_diff_content(artifact)):
+        _fail('TASK_STORE_ARTIFACT_SENSITIVE')
+
+
+def _artifact_admission_sources(evidence, developer):
+    """The pre-image reader of ``evidence`` if it is bound to the dispatched revision."""
+    source_sha = developer.get('source_sha')
+    if (type(evidence) is not ArtifactAdmissionEvidence or
+            type(source_sha) is not str or
+            re.fullmatch(r'[0-9a-f]{40}', source_sha) is None or
+            evidence.source_sha != source_sha or not callable(evidence.read)):
+        return None
+    return evidence.read
+
+
+def _admit_developer_artifact(record, evidence=None):
+    """Decide a Developer artifact's admission once, at persistence (#3833 F2).
+
+    Mutates ``record``. A binding that already holds for the exact artifact is
+    kept: the decision was made when that artifact was first written. Any
+    other binding is dropped. An artifact the plain screen passes needs no
+    binding. An artifact the plain screen refuses is judged by the Developer
+    route's own screen (task_submission_cli.developer_diff_sensitive with the
+    same added-line text and diff parser), with pre-image sources only from
+    ``evidence`` bound to the dispatched source_sha. A refusal raises
+    TASK_STORE_ARTIFACT_SENSITIVE; an admission is recorded bound to the
+    artifact digest, the source revision and the assignment.
+    """
+    if type(record) is not dict:
+        return
+    developer = record.get('developer')
+    artifact = developer.get('artifact') if type(developer) is dict else None
+    if type(artifact) is not str:
+        record.pop(ARTIFACT_ADMISSION_FIELD, None)
+        return
+    if _artifact_admission_holds(record.get(ARTIFACT_ADMISSION_FIELD), developer):
+        return
+    record.pop(ARTIFACT_ADMISSION_FIELD, None)
+    if not _emitted_sensitive(_added_diff_content(artifact)):
+        return
+    if (type(developer.get('source_sha')) is not str or
+            type(developer.get('assignment_id')) is not str):
+        _fail('TASK_STORE_ARTIFACT_SENSITIVE')
+    from . import task_submission_cli as route_screen
+    sources = _artifact_admission_sources(evidence, developer)
+    try:
+        refused = route_screen.developer_diff_sensitive(
+            artifact, route_screen._added_diff_content(artifact),
+            route_screen._patch_paths, sources)
+    except Exception:
+        refused = True
+    if refused is not False:
+        _fail('TASK_STORE_ARTIFACT_SENSITIVE')
+    try:
+        artifact_sha = hashlib.sha256(artifact.encode('utf-8')).hexdigest()
+    except UnicodeError:
+        _fail('TASK_STORE_ARTIFACT_SENSITIVE')
+    binding = {
+        'artifact_sha256': artifact_sha,
+        'source_sha': developer['source_sha'],
+        'assignment_id': developer['assignment_id'],
+        'screen': _ARTIFACT_ADMISSION_SCREEN,
+        'evidence': 'SOURCE_REVISION' if sources is not None else 'DIFF_ONLY',
+        'decision': 'ADMITTED',
+    }
+    binding['binding_sha256'] = _artifact_admission_digest(binding)
+    record[ARTIFACT_ADMISSION_FIELD] = binding
+
+
 SCHEMA_VERSION = 2
 # #2281 (Owner 2026-11-21): the record ceiling holds the 5 MiB request, reply,
 # diff and repair-packet bounds even at the worst-case 2x JSON escaping.
@@ -2994,6 +3148,11 @@ def _validate(record, *, strict=True, repository_pattern=None):
         _validate_repair_packet_text(record['repair_packet'])
     if type(record) is dict and 'pm_session_adoptions' in record:
         keys.discard('pm_session_adoptions')
+    if ARTIFACT_ADMISSION_FIELD in keys:
+        # #3833 F2: optional, written only by the store at persistence. A read
+        # checks only that it still binds the exact stored artifact.
+        keys.discard(ARTIFACT_ADMISSION_FIELD)
+        _read_artifact_admission(record)
     if (type(record) is not dict or
             (record.get('schema_version') == 1 and keys != _FIELDS_V1) or
             (record.get('schema_version') == 2 and keys not in
@@ -4037,10 +4196,11 @@ def _validate(record, *, strict=True, repository_pattern=None):
                         type(artifact_sha) is not str or
                         hashlib.sha256(artifact.encode('utf-8')).hexdigest() != artifact_sha):
                     _fail()
-                if _emitted_sensitive(_added_diff_content(artifact)):
-                    # #2532 follow-up: name the refusal (a fixed code, never the
-                    # content) so a Developer route can record why it was refused.
-                    _fail('TASK_STORE_ARTIFACT_SENSITIVE')
+                # #3833 F2: an artifact admitted at persistence is read by its
+                # recorded binding alone, never re-judged against a worktree.
+                # #2532 follow-up: the refusal is the fixed code
+                # TASK_STORE_ARTIFACT_SENSITIVE, never the content.
+                _read_artifact_admission(record)
             elif artifact_sha is not None:
                 _fail()
             usage = developer['usage']
@@ -4904,8 +5064,10 @@ class TaskStore:
             _fail()
         return value, raw
 
-    def _write(self, record, *, create):
+    def _write(self, record, *, create, admission_evidence=None):
         record = dict(record)
+        # #3833 F2: the artifact admission is decided here, once, and recorded.
+        _admit_developer_artifact(record, admission_evidence)
         record, raw = self._encoded(record)
         name = self._name(record['task_id'])
         directory = self._dirfd()
@@ -4959,7 +5121,12 @@ class TaskStore:
                     _fail('TASK_STORE_BUSY')
                 time.sleep(TASK_UPDATE_LOCK_POLL_SECONDS)
 
-    def create(self, record):
+    def create(self, record, *, admission_evidence=None):
+        """Create one Task.
+
+        ``admission_evidence`` (#3833 F2) is optional ArtifactAdmissionEvidence
+        for a created Developer artifact; see _admit_developer_artifact.
+        """
         if type(record) is dict and 'lineage' in record:
             # #1502 WP-D D10: a new Task is created first, then labelled by record_lineage.
             _fail('TASK_LINEAGE_TRANSITION_INVALID')
@@ -5000,6 +5167,8 @@ class TaskStore:
                 not _new_assignment_card_delivery_allowed(developer)):
             _fail('CARD_DELIVERY_TRANSITION_INVALID')
         record = dict(record)
+        # #3833 F2: only the store decides an admission; a caller's copy is dropped.
+        record.pop(ARTIFACT_ADMISSION_FIELD, None)
         # The owner gate runs first: a denied developer is cleared, so the
         # record gains no D6 and its audited denial never waits on, or is
         # refused by, the binding lock.
@@ -5007,9 +5176,11 @@ class TaskStore:
         claims = self._d6_live_ids(record)
         if claims:
             saved = self._d6_commit(record['task_id'], claims, self._d6_bind_holds,
-                                    lambda _authorized: self._write(record, create=True))
+                                    lambda _authorized: self._write(
+                                        record, create=True,
+                                        admission_evidence=admission_evidence))
         else:
-            saved = self._write(record, create=True)
+            saved = self._write(record, create=True, admission_evidence=admission_evidence)
         if denial is not None:
             raise denial
         return saved
@@ -5101,14 +5272,17 @@ class TaskStore:
         count, record = self.__dict__.get('_developer_writes', {}).get(task_id, (0, None))
         return count, copy.deepcopy(record)
 
-    def update(self, task_id, **changes):
-        return self._update(task_id, expected=None, changes=changes)
+    def update(self, task_id, *, admission_evidence=None, **changes):
+        """Update one Task; ``admission_evidence`` as in create (#3833 F2)."""
+        return self._update(task_id, expected=None, changes=changes,
+                            admission_evidence=admission_evidence)
 
-    def compare_and_update(self, task_id, *, expected, **changes):
+    def compare_and_update(self, task_id, *, expected, admission_evidence=None, **changes):
         """Update only if selected persisted fields still match under the task lock."""
         if type(expected) is not dict or not expected:
             _fail()
-        return self._update(task_id, expected=expected, changes=changes)
+        return self._update(task_id, expected=expected, changes=changes,
+                            admission_evidence=admission_evidence)
 
     def recover_review_repair_claim(self, task_id, repair_task_id, *, executor_task, pr_number,
                                     expected_sha256):
@@ -7202,7 +7376,8 @@ class TaskStore:
                        trusted_file_ops_evidence=False, trusted_file_ops_reservation=False,
                        d6_unchanged=None, direct_dispatch_boundary=None,
                        direct_reassign_verify=None, direct_claim_recovery=None,
-                       ec2_claim_recovery=None, trusted_arbiter_recovery=False):
+                       ec2_claim_recovery=None, trusted_arbiter_recovery=False,
+                       admission_evidence=None):
         # Refused here, not by the writable-field check: the dispatch gate
         # before that check can write its audit to the record.
         if _D6_CLAIM_ARGUMENTS & set(changes):
@@ -7871,7 +8046,8 @@ class TaskStore:
             current['updated_at'] = datetime.now(timezone.utc).replace(
                 microsecond=0).isoformat().replace('+00:00', 'Z')
             current['record_sha256'] = _digest(current)
-            saved = self._write(current, create=False)
+            saved = self._write(current, create=False,
+                                admission_evidence=admission_evidence)
             if developer_changed:
                 self._note_developer_write(task_id, saved)
             return saved
