@@ -6533,11 +6533,11 @@ def derive_repair_state(repair_record, *, d6=_D6_UNSET):
     result is a no-change answer only when the live D6 is clean at its claim
     head, so it derives BLOCKED and the existing manual retry admits it. #3887:
     an AGY quota stop before any change, with a confirmed cleanup and the
-    complete no-change progress record, derives BLOCKED the same way, so
-    task retry-start may retry it after the quota recovers. When d6 is not
-    given, the record's own completion evidence is read for that live snapshot;
-    without a readable clean snapshot the outcome stays UNKNOWN. Any other
-    outcome keeps its former state.
+    complete no-change progress record, derives BLOCKED the same way while its
+    repair Task is still PM_RESPONDED, so task retry-start may retry it after
+    the quota recovers. When d6 is not given, the record's own completion
+    evidence is read for that live snapshot; without a readable clean snapshot
+    the outcome stays UNKNOWN. Any other outcome keeps its former state.
     """
     if type(repair_record) is not dict:
         return 'UNKNOWN'
@@ -6551,7 +6551,8 @@ def derive_repair_state(repair_record, *, d6=_D6_UNSET):
         return 'BLOCKED'
     if _agy_exit_nonzero_run_ended(developer, d6, repair_record):
         return 'BLOCKED'
-    if _agy_quota_no_change_run_ended(developer, d6, repair_record):
+    if (repair_record.get('state') == 'PM_RESPONDED' and
+            _agy_quota_no_change_run_ended(developer, d6, repair_record)):
         return 'BLOCKED'
     if _claude_quota_partial_run_ended(developer, d6, repair_record):
         return 'BLOCKED'
