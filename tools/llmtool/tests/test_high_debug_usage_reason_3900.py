@@ -278,6 +278,53 @@ class HighDebugUsageReasonTests(unittest.TestCase):
         self.assert_unknown_reason(
             entry, high_debug.USAGE_UNKNOWN_PROVIDER_NOT_STARTED)
 
+    def test_provider_launch_failure_records_provider_not_started(self):
+        # F1 (v91): the provider executable could not be launched, so no
+        # provider process started; the failure code stays RUN_FAILED.
+        def runner(**_kwargs):
+            raise FileNotFoundError(2, 'No such file or directory', 'codex')
+
+        error, entry = self.refused(_Store(), runner)
+        self.assertEqual(error.high_debug_code, high_debug._RUN_FAILED_CODE)
+        self.assertEqual(entry['status'], 'RUN_FAILED')
+        self.assert_unknown_reason(
+            entry, high_debug.USAGE_UNKNOWN_PROVIDER_NOT_STARTED)
+
+    def test_real_launcher_subprocess_launch_failure_records_not_started(self):
+        # F1 (v91): the real Claude launcher's subprocess.run raises
+        # FileNotFoundError before any provider process exists.
+        from llmtool.developer_routes.claude import ClaudeRoute
+        model = high_debug._debug_default_model('claude-debug')
+        real_run = subprocess.run
+        launches = []
+
+        def launch(argv, *args, **kwargs):
+            if argv and argv[0] == 'claude':
+                launches.append(argv)
+                raise FileNotFoundError(2, 'No such file or directory', 'claude')
+            return real_run(argv, *args, **kwargs)
+
+        with patch.object(high_debug, '_launch_settings',
+                          return_value=(model, 60)), \
+                patch.object(high_debug, '_debug_timeout', return_value=60), \
+                patch.object(ClaudeRoute, 'build_env', return_value={}), \
+                patch.object(high_debug.subprocess, 'run', side_effect=launch):
+            error, entry = self.refused(_Store(), None, route='claude')
+        self.assertEqual(len(launches), 1)
+        self.assertEqual(error.high_debug_code, high_debug._RUN_FAILED_CODE)
+        self.assert_unknown_reason(
+            entry, high_debug.USAGE_UNKNOWN_PROVIDER_NOT_STARTED)
+
+    def test_provider_timeout_records_usage_absent(self):
+        # A timeout means the provider process started, so it is not a
+        # not-started outcome.
+        def runner(**_kwargs):
+            raise subprocess.TimeoutExpired(['codex'], 60)
+
+        error, entry = self.refused(_Store(), runner)
+        self.assertEqual(error.high_debug_code, high_debug._RUN_FAILED_CODE)
+        self.assert_unknown_reason(entry, high_debug.USAGE_UNKNOWN_USAGE_ABSENT)
+
     def _claude_result_line(self, usage=CLAUDE_USAGE, padding=0, **changes):
         model = high_debug._debug_default_model('claude-debug')
         event = {'type': 'result', 'subtype': 'success', 'is_error': False,

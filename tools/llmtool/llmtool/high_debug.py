@@ -2330,6 +2330,8 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
     failure_cause = None
     usage_failure_reason = None
     output_path = None
+    # #3900 F1: set once the runner returns, i.e. once a provider process ran.
+    provider_returned = False
     try:
         with tempfile.NamedTemporaryFile(prefix='llmtool-high-debug-', delete=False) as stream:
             output_path = stream.name
@@ -2341,6 +2343,7 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
         else:
             actual_runner = functools.partial(_run_codex, model=debug_model, codex_home=codex_home)
         result = actual_runner(prompt=prompt, cwd=diagnosis_root or d6, output_path=output_path)
+        provider_returned = True
         if route == 'codex':
             facts = getattr(result, 'high_debug_event_facts', None)
             if facts is None:
@@ -2455,7 +2458,16 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
         failure = ('ROLE_MODEL_NOT_ALLOWED'
                    if getattr(error, 'high_debug_code', None) == 'ROLE_MODEL_NOT_ALLOWED'
                    else 'HIGH_DEBUG_RUN_FAILED')
-    except Exception: failure = 'HIGH_DEBUG_RUN_FAILED'
+    except Exception as error:
+        failure = 'HIGH_DEBUG_RUN_FAILED'
+        # #3900 F1: an OSError raised before the runner returned is a launch
+        # failure (for example FileNotFoundError from subprocess.run when the
+        # provider executable cannot be executed), so the provider process
+        # never started. The recorded failure code is unchanged; only its
+        # usage reason says what was observed. A timeout is not an OSError and
+        # stays usage absent.
+        if not provider_returned and isinstance(error, OSError):
+            usage_failure_reason = USAGE_UNKNOWN_PROVIDER_NOT_STARTED
     finally:
         try: os.unlink(output_path)
         except Exception: pass
