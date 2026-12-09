@@ -359,7 +359,7 @@ class ClaudeClaimStoreTransitionTests(unittest.TestCase):
                 TASK, event_id=event_id, run_id=RUN, session_id='review-' + event_id,
                 source='REVIEWER', source_sha=HEAD, sequence=0,
                 payload_sha256='e' * 64,
-                review_kind='security' if version >= 91 else 'formal')
+                review_kind='formal')
         return store
 
     def claude_result(self, store, *, version=1, status='PASS', **changes):
@@ -410,8 +410,35 @@ class ClaudeClaimStoreTransitionTests(unittest.TestCase):
         self.assert_refused(self.store_with_event('codex', account_mode='CODEX_CLI'))
 
     def test_store_refuses_a_security_claim(self):
-        self.assert_refused(self.store_with_event('security', version=91,
-                                                  review_kind='security'))
+        # A new Task never carries a security claim; one is appended CLAIMED to an
+        # existing Task, as dispatch does.
+        with self.assertRaises(LLMToolError):
+            _make_store(self.base / 'security-create', version=91, review_kind='security')
+        store = self.store_with_event('security')
+        record = store.get(TASK)
+        security = dict(record['review_dispatch_claim'][0], version=91, state='CLAIMED',
+                        native_session_id=None, review_kind='security')
+        store.compare_and_update(
+            TASK, expected={'record_sha256': record['record_sha256']},
+            review_dispatch_claim=record['review_dispatch_claim'] + [security])
+        event_id = _event_id(version=91)
+        store.record_completion_event(
+            TASK, event_id=event_id, run_id=RUN, session_id='review-' + event_id,
+            source='REVIEWER', source_sha=HEAD, sequence=0, payload_sha256='e' * 64,
+            review_kind='security')
+        before = store.get(TASK)
+        claims = before['review_dispatch_claim']
+        self.assertEqual(claims[1]['review_kind'], 'security')
+        completed = dict(claims[1], state='COMPLETED', native_session_id=SESSION,
+                         review_result=self.claude_result(store, version=91))
+        with self.assertRaises(LLMToolError) as raised:
+            store.compare_and_update(
+                TASK, expected={'record_sha256': before['record_sha256']},
+                review_dispatch_claim=[claims[0], completed])
+        self.assertEqual(raised.exception.task_store_error_code, TRANSITION_INVALID)
+        self.assertEqual(store.get(TASK)['record_sha256'], before['record_sha256'])
+        # A formal claim is never relabelled security in its completion step.
+        self.assert_refused(self.store_with_event('relabel'), {'review_kind': 'security'})
 
     def test_store_refuses_another_result_shape(self):
         store = self.store_with_event('shape')
