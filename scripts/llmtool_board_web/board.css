@@ -272,6 +272,9 @@ html.office button:focus-visible, html.office select:focus-visible { outline: 3p
 .office .spark { color: #e8a12d; animation: o-tw .7s steps(2) infinite; }
 @keyframes o-tw { 50% { opacity: .2; } }
 .office .bot.work { animation: o-jig .3s steps(2) infinite; display: block; }
+/* Owner 2026-12-09: an AI or test machine that cannot work now is half transparent. */
+.office .who.off canvas, .office .bot.off { opacity: .4; }
+.chip.route.off { opacity: .45; }
 @keyframes o-jig { 50% { transform: translateY(-2px) rotate(-2deg); } }
 .office .belt { position: absolute; left: 0; right: 0; bottom: 0; height: 6px;
   background: repeating-linear-gradient(90deg, #6b7890 0 10px, #9aa6bb 10px 20px); animation: o-belt .6s linear infinite; }

@@ -228,6 +228,8 @@
     });
     return P.sprite(rows, P.body(color), px);
   }
+  // Owner 2026-12-09: why an AI or test machine cannot work now ("" when it can).
+  function offSay(kind, name) { return BoardCheck.serviceSay(BoardCheck.serviceOf(data, kind, name)); }
   function reviewingNow(c) { return !!c.running || (c.wait || "").indexOf("審查進行中") >= 0; }
   function stepOf(c) {
     var step = c.step_text;
@@ -287,7 +289,9 @@
     who.appendChild(blob(known ? routeColor(c.route) : P.OTHER, BV.face(c), 1));
     who.appendChild(document.createTextNode(ROUTE_SHORT[c.route] || c.route));
     if (busy) who.appendChild(el("span", "spark", "✦"));
-    who.title = "Developer：" + c.route + (busy ? "（執行中）" : "");
+    var off = offSay("dev", c.route);
+    who.title = "Developer：" + c.route + (busy ? "（執行中）" : "") + (off ? "；停止服務：" + off : "");
+    if (off) who.classList.add("off");
     row.appendChild(who);
     tag(row, c.model, "model");
     if (c.column !== "done") {
@@ -364,7 +368,10 @@
       here.title = c.since_known ? "這張卡進到這一區的時間" : "白板啟動前就在這一區：從最後一次活動算起";
       chips.appendChild(here);
     }
-    chips.appendChild(chip(c.route, "route " + c.route));
+    var routeChip = chip(c.route, "route " + c.route);
+    var routeOff = offSay("dev", c.route);
+    if (routeOff) { routeChip.classList.add("off"); routeChip.title = "停止服務：" + routeOff; }
+    chips.appendChild(routeChip);
     chips.appendChild(chip(c.model));
     if (c.repairs) chips.appendChild(chip("修復 " + c.repairs, "warn"));
     if (c.verdict) chips.appendChild(chip("審查 " + (c.review_version ? "v" + c.review_version + "·" +
@@ -386,7 +393,7 @@
     return [office, c.column, c.step, c.wait, c.merged_open, c.merged_part, c.title, c.issue, c.pr, c.route, c.model, c.repairs, c.verdict,
       c.running, c.ready, c.stage, c.stuck, c.since_known, c.review_by, c.review_version, c.debugs, c.debug_now, c.rca, c.duplicate, c.resend, c.short,
       Math.floor((c.column_seconds || 0) / 60), Math.floor((c.work_seconds || 0) / 60), Math.floor((c.waiting_seconds || 0) / 60),
-      JSON.stringify(c.ci || null)].join("|");
+      JSON.stringify(c.ci || null), offSay("dev", c.route)].join("|");
   }
   function feedback(prev, c) {
     if (!prev) return first ? null : "enter";
@@ -637,10 +644,10 @@
     });
   }
   // A small figure that hops only while `busy` (the data says its work runs).
-  function figure(color, face, busy, px, title) {
-    var w = el("span", "who" + (busy ? " busy" : ""));
+  function figure(color, face, busy, px, title, off) {
+    var w = el("span", "who" + (busy ? " busy" : "") + (off ? " off" : ""));
     w.appendChild(blob(color, face, px));
-    if (title) w.title = title;
+    if (title) w.title = title + (off ? "；停止服務：" + off : "");
     return w;
   }
   function art(name, px) { var a = P.ART[name]; return a ? P.sprite(a[0], a[1], px || 3) : el("span"); }
@@ -662,15 +669,16 @@
         var on = mine.some(function (x) { return !!x.running; });
         seen[c.route] = 1;
         s.appendChild(figure(routeColor(c.route), on ? "focus" : "normal", on, 2,
-          (ROUTE_SHORT[c.route] || c.route) + "：" + mine.length + " 張" + (on ? "，執行中" : "")));
+          (ROUTE_SHORT[c.route] || c.route) + "：" + mine.length + " 張" + (on ? "，執行中" : ""), offSay("dev", c.route)));
       });
       say = busy ? "寫程式中" : list.length ? "等開工" : "沒有在寫的";
     } else if (key === "testing") {
       var m = BV.machines(all);
       [["ec2", "#8fd3ff", "EC2"], ["linux", "#c9f0a0", "Linux CI"], ["mac", "#e2d4ff", "Mac CI"]].forEach(function (x) {
         var r = P.sprite(P.ROBOT, P.body(x[1]), 3);
-        var box = el("span", "bot" + (m[x[0]] ? " work" : ""));
-        box.title = x[2] + (m[x[0]] ? "：有單在跑" : "：閒置");
+        var off = offSay("machine", x[0]);
+        var box = el("span", "bot" + (m[x[0]] ? " work" : "") + (off ? " off" : ""));
+        box.title = x[2] + (m[x[0]] ? "：有單在跑" : off ? "：停止服務（" + off + "）" : "：閒置");
         box.appendChild(r);
         s.appendChild(box);
       });
@@ -681,7 +689,7 @@
       REVIEWERS.forEach(function (r) {
         var on = list.some(function (c) { return BV.reviewer(c.review_by) === r[0] && reviewingNow(c); });
         any = any || on;
-        s.appendChild(figure(r[1], on ? "focus" : "normal", on, 3, "審查員 " + r[0] + (on ? "：審查中" : "")));
+        s.appendChild(figure(r[1], on ? "focus" : "normal", on, 3, "審查員 " + r[0] + (on ? "：審查中" : ""), offSay("rev", r[0])));
       });
       s.appendChild(art("stamp", 3));
       say = any ? "審查中" : list.length ? "等審查員" : "沒有待審";
@@ -702,7 +710,7 @@
       var col = cols[c.key];
       if (!col || !col.scene) return;
       var list = visible.filter(function (x) { return x.column === c.key; });
-      var sig = [list.length, m.ec2, m.linux, m.mac].concat(list.map(function (x) {
+      var sig = [list.length, m.ec2, m.linux, m.mac, JSON.stringify(d.service || [])].concat(list.map(function (x) {
         return [x.route, x.running, x.review_by, reviewingNow(x)].join(":");
       })).join("|");
       if (col.scene.sig === sig) return;

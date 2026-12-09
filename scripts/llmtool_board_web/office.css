@@ -313,6 +313,8 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 .v-bldg .v-fig { position: absolute; left: 0; top: 0; z-index: 4; transition: opacity .25s; background: none; border: 0; padding: 0; min-height: 0; }
 .v-fig:hover { filter: brightness(1.06); }
 .v-fig.off { filter: grayscale(1); }
+/* Owner 2026-12-09: an AI or test machine that cannot work now is half transparent. */
+.v-bldg .v-fig.unavail, .v-bldg .v-robot.unavail { opacity: .4; }
 .v-fig .v-bd { position: relative; animation: v-idle 2.6s ease-in-out infinite; transform-origin: 50% 100%; }
 .v-fig .v-bk { position: absolute; left: 0; top: 0; opacity: 0; animation: v-blink 4.5s steps(1) infinite; }
 .v-fig .v-fc { position: absolute; left: 0; top: 0; display: none; }
