@@ -5236,11 +5236,14 @@ class TaskStore:
         if (type(developer) is dict and
                 not _new_assignment_card_delivery_allowed(developer)):
             _fail('CARD_DELIVERY_TRANSITION_INVALID')
-        record = dict(record)
         if type(developer) is dict:
-            # #3840: a created auth refusal gets the store's own event time.
-            record['developer'] = _with_auth_refusal_time(
+            # #3840: a created auth refusal gets the store's own event time. Only
+            # then is the record copied; any other create keeps the caller's
+            # record object exactly as before.
+            stamped = _with_auth_refusal_time(
                 None, developer, datetime.now(timezone.utc).strftime(_UTC_SECONDS))
+            if stamped is not developer:
+                record = dict(record, developer=stamped)
         # The owner gate runs first: a denied developer is cleared, so the
         # record gains no D6 and its audited denial never waits on, or is
         # refused by, the binding lock.
