@@ -252,9 +252,10 @@ class HostProgramTests(unittest.TestCase):
              '-c', 'tag.gpgsign=false', 'tag', '-a', '-m', 'one', 'v1', self.sha_one)
         before = _state(self.repo)
         self.prepared()
-        # A different commit, a commit already present and an annotated tag.
-        self.assertEqual(self.prepare(sha=self.sha_one)['code'], 'COMMIT_MISMATCH')
+        # A commit already present, an older commit and a tag-named ref.
         self.prepared()
+        older = self.prepare(sha=self.sha_one)
+        self.assertTrue(older['ok'], older)
         tagged = self.prepare(sha=self.sha_one, ref='v1')
         self.assertTrue(tagged['ok'], tagged)
         self.assertEqual((Path(tagged['directory']) / 'a.txt').read_bytes(), b'alpha\n')
@@ -298,19 +299,99 @@ class HostProgramTests(unittest.TestCase):
                          [b'a.txt', name.encode('utf-8')])
         self.assertEqual((directory / name).read_bytes(), b'odd\n')
 
-    def test_prepare_refuses_a_different_commit_and_leaves_no_directory(self):
-        reply = self.prepare(sha=self.sha_one)
-        self.assertEqual(reply, {'ok': False, 'code': 'COMMIT_MISMATCH',
-                                 'removal': 'ALREADY_GONE'})
-        self.assertEqual(list(self.base.iterdir()), [])
-        self.assertEqual(self.host.ops(), ['prepare', 'remove'])
+    def _unnamed_commit(self, where, content):
+        """A commit in ``where`` holding a.txt = ``content`` that no ref names."""
+        blob = _git('-C', where, 'hash-object', '-w', '--stdin', data=content)
+        tree = _git('-C', where, 'mktree', '-z',
+                    data=b'100644 blob ' + blob.encode('ascii') + b'\ta.txt\0')
+        return _git('-C', where, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                    '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-m', 'unnamed')
 
-    def test_prepare_refuses_a_commit_the_host_cannot_obtain(self):
-        reply = self.prepare(ref='no-such-branch')
+    def _has_commit(self, sha):
+        done = subprocess.run(['git', '-C', str(self.repo), 'cat-file', '-e', sha + '^{commit}'],
+                              env=_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, check=False)
+        return done.returncode == 0
+
+    def test_prepare_uses_the_exact_commit_whatever_the_ref_names(self):
+        # #3946: the ref word no longer decides which commit is used or
+        # whether the run can start.
+        for sha, ref, content in ((self.sha_one, 'main', b'alpha\n'),
+                                  (self.sha_two, 'no-such-branch', b'alpha two\n')):
+            with self.subTest(ref=ref):
+                reply = self.prepare(sha=sha, ref=ref)
+                self.assertTrue(reply['ok'], reply)
+                self.assertEqual(reply['commit'], sha)
+                self.assertEqual((Path(reply['directory']) / 'a.txt').read_bytes(), content)
+
+    def test_prepare_fetches_a_commit_origin_has_but_no_ref_names(self):
+        # As for a new Task's head: the commit is on origin, its branch is not.
+        commit = self._unnamed_commit(self.root / 'origin', b'unnamed head\n')
+        self.assertNotIn(commit, _git('-C', self.root / 'origin', 'for-each-ref',
+                                      '--format=%(objectname)'))
+        self.assertFalse(self._has_commit(commit))
+        reply = self.prepare(sha=commit, ref='task-branch-only-on-the-mac')
+        self.assertTrue(reply['ok'], reply)
+        self.assertEqual(reply['commit'], commit)
+        directory = Path(reply['directory'])
+        self.assertEqual(_listing(directory), {'a.txt'})
+        self.assertEqual((directory / 'a.txt').read_bytes(), b'unnamed head\n')
+        self.assertTrue(self._has_commit(commit))
+        self.assertEqual(self.collect_sha(directory, commit), {'ok': True, 'entries': []})
+        self.assertEqual(self.host.ops(), ['prepare', 'collect'])
+
+    def collect_sha(self, directory, sha):
+        return rrd.collect(user=USER, host=HOST, repo_path=str(self.repo),
+                           directory=str(directory), sha=sha, max_file_bytes=4096,
+                           max_total_bytes=65536, max_entries=100, timeout=120,
+                           base=str(self.base), transport=self.host)
+
+    def test_prepare_refuses_a_commit_origin_does_not_have_and_adds_no_ref(self):
+        # A head that exists only elsewhere (as only on the Mac).
+        elsewhere = self.root / 'elsewhere'
+        _git('init', '-q', elsewhere)
+        commit = self._unnamed_commit(elsewhere, b'only elsewhere\n')
+        _git('-C', self.repo, 'fetch', '-q', 'origin')
+        refs = _git('-C', self.repo, 'for-each-ref')
+        fetch_head = (self.repo / '.git' / 'FETCH_HEAD').read_bytes()
+        before = {path: value for path, value in _state(self.repo).items()
+                  if not path.startswith('.git/objects/')}
+        reply = self.prepare(sha=commit)
         self.assertEqual(reply, {'ok': False, 'code': 'COMMIT_UNAVAILABLE',
                                  'removal': 'ALREADY_GONE'})
         self.assertEqual(list(self.base.iterdir()), [])
         self.assertEqual(self.host.ops(), ['prepare', 'remove'])
+        self.assertFalse(self._has_commit(commit))
+        self.assertEqual(_git('-C', self.repo, 'for-each-ref'), refs)
+        self.assertEqual((self.repo / '.git' / 'FETCH_HEAD').read_bytes(), fetch_head)
+        self.assertEqual({path: value for path, value in _state(self.repo).items()
+                          if not path.startswith('.git/objects/')}, before)
+
+    def test_a_prepare_that_fetched_leaves_refs_and_fetch_head_unchanged(self):
+        # The host repository already has refs and a FETCH_HEAD of its own.
+        _git('-C', self.repo, 'fetch', '-q', 'origin')
+        _git('-C', self.repo, 'update-ref', 'refs/heads/keep', self.sha_one)
+        commit = self._unnamed_commit(self.root / 'origin', b'fetched head\n')
+        self.assertFalse(self._has_commit(commit))
+        refs = _git('-C', self.repo, 'for-each-ref')
+        self.assertNotEqual(refs, '')
+        fetch_head = (self.repo / '.git' / 'FETCH_HEAD').read_bytes()
+        before = _state(self.repo)
+        reply = self.prepare(sha=commit)
+        self.assertTrue(reply['ok'], reply)
+        # It did fetch: the commit is in the host repository now.
+        self.assertTrue(self._has_commit(commit))
+        self.assertEqual(_git('-C', self.repo, 'for-each-ref'), refs)
+        self.assertEqual((self.repo / '.git' / 'FETCH_HEAD').read_bytes(), fetch_head)
+        after = _state(self.repo)
+        objects = '.git/objects/'
+        self.assertEqual({path: value for path, value in after.items()
+                          if not path.startswith(objects)},
+                         {path: value for path, value in before.items()
+                          if not path.startswith(objects)})
+        for path, value in before.items():
+            if path.startswith(objects):
+                self.assertEqual(after.get(path), value, path)
 
     def test_prepare_never_removes_an_existing_directory_with_its_name(self):
         name = '1' * 32
