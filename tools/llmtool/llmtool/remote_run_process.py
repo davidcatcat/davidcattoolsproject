@@ -190,6 +190,9 @@ SANDBOX_LAUNCH_STEP = __SANDBOX_LAUNCH_STEP_LITERAL__
 SANDBOX_CONFIG_BEHAVIOUR_PATHS = __SANDBOX_CONFIG_BEHAVIOUR_PATHS_LITERAL__
 # Content of a neutral placeholder file, by kind ('dir' is an empty directory).
 SANDBOX_CONFIG_PLACEHOLDER_DATA = {'settings': b'{}\n', 'file': b''}
+# Most symlinks followed while checking one link under a behaviour path (the
+# kernel's own limit); a longer chain is refused.
+SANDBOX_SYMLINK_FOLLOW_LIMIT = 40
 # Private staging directories made by this script; removed when it ends.
 _STAGING_DIRS = []
 
@@ -292,14 +295,81 @@ def _remove_staging():
         shutil.rmtree(_STAGING_DIRS.pop(), ignore_errors=True)
 
 
+def _link_resolution_safe(link_path, allowed):
+    # Resolve a symlink one component at a time, as the kernel does inside
+    # the sandbox, and accept it only when no step of that resolution can be
+    # changed after launch. Every name looked up must lead into a protected
+    # path or a read-only system path (``allowed``): such an entry is either
+    # the mount point itself (it cannot be renamed, replaced or removed) or
+    # lies on a read-only mount. The only other name accepted is a proper
+    # ancestor of one of those paths (inside the sandbox, a directory that
+    # holds that mount), and only as a real directory to pass through. A name
+    # looked up anywhere else (in the writable config or run directory, the
+    # private /tmp or a directory the sandbox could create), whether it is a
+    # symlink or a plain directory, could be repointed or replaced after
+    # launch, so the link is refused (#3915). '..' moves to the parent of a
+    # resolved directory and looks up no name. The final target must lie in
+    # a protected or read-only system path.
+    def _inside(candidate):
+        return any(_within(candidate, top) for top in allowed)
+
+    def _on_mount_route(candidate):
+        return any(top != candidate and _within(top, candidate) for top in allowed)
+
+    follows = 0
+    current = os.path.dirname(link_path)
+    remaining = []
+    next_link = link_path
+    while True:
+        if next_link is not None:
+            follows += 1
+            if follows > SANDBOX_SYMLINK_FOLLOW_LIMIT:
+                return False
+            try:
+                target = os.readlink(next_link)
+            except OSError:
+                return False
+            if target.startswith('/'):
+                current = '/'
+            parts = [part for part in target.split('/') if part not in ('', '.')]
+            remaining.extend(reversed(parts))
+            next_link = None
+        if not remaining:
+            return _inside(current)
+        part = remaining.pop()
+        if part == '..':
+            current = os.path.dirname(current)
+            continue
+        candidate = os.path.join(current, part)
+        inside = _inside(candidate)
+        if not inside and not _on_mount_route(candidate):
+            return False
+        try:
+            info = os.lstat(candidate)
+        except FileNotFoundError:
+            # Absent on a read-only mount: it stays absent.
+            return inside
+        except OSError:
+            return False
+        if stat.S_ISLNK(info.st_mode):
+            if not inside:
+                return False
+            next_link = candidate
+            continue
+        if remaining and not stat.S_ISDIR(info.st_mode):
+            return False
+        current = candidate
+
+
 def _behaviour_path_safe(path, protected, read_only_tops):
     # A behaviour path can be protected only when it is not a symlink (a
     # mount would land on the link target and leave the link itself
     # replaceable), no file in it has another name (a hard link elsewhere in
     # a writable bind would write through), and every symlink under it
-    # resolves into a protected path or a read-only system path (never into
-    # the writable config or run directory, the private /tmp or anywhere the
-    # sandbox could create).
+    # resolves into a protected path or a read-only system path through
+    # steps the sandbox cannot change (never into or through the writable
+    # config or run directory, the private /tmp or anywhere the sandbox
+    # could create; see _link_resolution_safe).
     try:
         info = os.lstat(path)
     except OSError:
@@ -323,8 +393,7 @@ def _behaviour_path_safe(path, protected, read_only_tops):
             except OSError:
                 return False
             if stat.S_ISLNK(entry_info.st_mode):
-                target = os.path.realpath(entry)
-                if not any(_within(target, top) for top in allowed):
+                if not _link_resolution_safe(entry, allowed):
                     return False
             elif stat.S_ISDIR(entry_info.st_mode):
                 pending.append(entry)
@@ -367,10 +436,13 @@ def _config_protection(cfg_real, run_real, exposes_protected):
         except OSError:
             return None
         protected.append(path)
-    read_only_tops = [
-        os.path.realpath(system_path) for system_path in SANDBOX_SYSTEM_PATHS
-        if os.path.isdir(system_path)
-    ]
+    # Each system path that is bound read-only, both as named (its mount
+    # point inside the sandbox) and as resolved on the host.
+    read_only_tops = []
+    for system_path in SANDBOX_SYSTEM_PATHS:
+        if os.path.isdir(system_path):
+            read_only_tops.append(system_path)
+            read_only_tops.append(os.path.realpath(system_path))
     for path in protected:
         if not _behaviour_path_safe(path, protected, read_only_tops):
             return None
@@ -1386,7 +1458,9 @@ def build_remote_runner(
     one gets a neutral placeholder first (made on the host when the config
     directory exists, staged privately when it does not). A behaviour path
     that cannot be protected (a symlink, a hard-linked file, a symlink under
-    it that leads somewhere writable, or a placeholder that cannot be made)
+    it that leads somewhere writable or whose resolution looks up any name
+    the sandbox could change, such as a second symlink or a directory in the
+    writable config directory, or a placeholder that cannot be made)
     ends the call with ``REMOTE_SANDBOX_REFUSED``. There is no
     unconfined fallback. After each call ``runner.last_launch_state`` names
     the launch state.

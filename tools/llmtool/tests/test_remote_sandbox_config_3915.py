@@ -226,6 +226,20 @@ class ExistingBehaviourPathTests(_PlanTestBase):
         _probe, run = self._launch()
         self._assert_protected(run, os.path.realpath(self.config_dir))
 
+    def test_link_chain_through_protected_and_system_steps_only_is_allowed(self):
+        # Every step of these resolutions is a protected path, a read-only
+        # system path or a directory that only holds such a mount.
+        _populate(self.config_dir)
+        cfg_real = os.path.realpath(self.config_dir)
+        hooks = os.path.join(cfg_real, 'hooks')
+        os.symlink('/usr/bin', os.path.join(hooks, 'system-bin'))
+        os.symlink('system-bin', os.path.join(hooks, 'nested-bin'))
+        os.symlink('../agents', os.path.join(hooks, 'agents-step'))
+        os.symlink('agents-step/entry.md', os.path.join(hooks, 'via-step.md'))
+        os.symlink(os.path.join(cfg_real, 'skills', 'entry.md'), os.path.join(hooks, 'absolute-skill.md'))
+        _probe, run = self._launch()
+        self._assert_protected(run, cfg_real)
+
 
 class AbsentBehaviourPathTests(_PlanTestBase):
     """Behaviour paths absent at launch get a neutral placeholder and are read-only too."""
@@ -450,6 +464,66 @@ class UnprotectableBehaviourPathTests(_PlanTestBase):
                     target.mkdir()
                 os.symlink(str(target), str(cfg / dir_name / link_name))
                 self._check_refused(cfg)
+
+    def test_link_whose_resolution_passes_a_writable_step_is_refused(self):
+        # Review F1 (repair 1): a link under a protected directory whose final
+        # target lies in a protected path, but whose resolution looks up a
+        # name the sandbox can change (a second symlink "bridge" or a plain
+        # directory in the writable config or run directory). After launch the
+        # CLI could repoint that step and change what the protected link
+        # names, so the plan is refused.
+        # (link under hooks -> target, extra setup)
+        def bridge_in_config(cfg_real):
+            os.symlink(os.path.join(cfg_real, 'hooks'), os.path.join(cfg_real, 'bridge'))
+
+        def plain_dir_in_config(cfg_real):
+            os.mkdir(os.path.join(cfg_real, 'plain'))
+
+        def bridge_in_run_dir(cfg_real):
+            os.symlink(os.path.join(cfg_real, 'hooks'),
+                       os.path.join(os.path.realpath(self.remote_dir), 'bridge'))
+
+        def bridge_via_protected_step(cfg_real):
+            bridge_in_config(cfg_real)
+            os.symlink('../bridge', os.path.join(cfg_real, 'hooks', 'step'))
+
+        cases = {
+            'absolute_through_config_bridge': (
+                lambda cfg_real: os.path.join(cfg_real, 'bridge', 'entry.md'), bridge_in_config, True),
+            'relative_through_config_bridge': (
+                lambda _cfg_real: '../bridge/entry.md', bridge_in_config, True),
+            'protected_step_then_config_bridge': (
+                lambda _cfg_real: 'step/entry.md', bridge_via_protected_step, True),
+            'through_plain_config_dir': (
+                lambda _cfg_real: '../plain/../hooks/entry.md', plain_dir_in_config, True),
+            'through_run_dir_bridge': (
+                lambda _cfg_real: os.path.join(os.path.realpath(self.remote_dir), 'bridge', 'entry.md'),
+                bridge_in_run_dir, True),
+            'to_the_config_dir_itself': (lambda _cfg_real: '..', None, False),
+        }
+        for label, (target_for, setup, ends_protected) in cases.items():
+            with self.subTest(case=label):
+                cfg = self._fresh_config(label.replace('_', '-'))
+                cfg_real = os.path.realpath(cfg)
+                run_bridge = os.path.join(os.path.realpath(self.remote_dir), 'bridge')
+                if os.path.lexists(run_bridge):
+                    os.unlink(run_bridge)
+                if setup is not None:
+                    setup(cfg_real)
+                link = os.path.join(cfg_real, 'hooks', 'run.md')
+                os.symlink(target_for(cfg_real), link)
+                if ends_protected:
+                    # The final target alone lies in a protected path: only the
+                    # step-by-step check refuses it.
+                    self.assertTrue(sbx._within(os.path.realpath(link), os.path.join(cfg_real, 'hooks')))
+                self._check_refused(cfg)
+
+    def test_symlink_loop_under_a_behaviour_dir_is_refused(self):
+        cfg = self._fresh_config('loop')
+        hooks = os.path.join(os.path.realpath(cfg), 'hooks')
+        os.symlink('second', os.path.join(hooks, 'first'))
+        os.symlink('first', os.path.join(hooks, 'second'))
+        self._check_refused(cfg)
 
     def test_hard_linked_behaviour_file_is_refused(self):
         cases = {
