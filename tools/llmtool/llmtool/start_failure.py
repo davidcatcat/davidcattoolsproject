@@ -114,6 +114,9 @@ STATUS_FAILURE_MAX_TURNS = 1
 # that failed this way never uses up a retry-start attempt. It is deliberately
 # not in NEVER_START_FAILURE_CODES (the status-failure retry set is pinned).
 AUTH_REFUSAL_CODE = 'CLAUDE_AUTH_REFUSED'
+# The developer field holding that refusal's immutable event time. The store
+# (task_store.AUTH_REFUSED_AT, the same name) writes it once with the refusal.
+AUTH_REFUSED_AT = 'auth_refused_at'
 _EMPTY_RUN_CODES = frozenset((STATUS_FAILURE_CODE, AUTH_REFUSAL_CODE))
 
 # #2367 P0-B: the quota stop each progress-recording route writes (AGY and
@@ -605,10 +608,13 @@ def auth_refusal_covered(entry, record):
     """True only when ``entry`` proves a recovery after the stored auth refusal ``record``.
 
     PR 3929 F1: a source alone never covers, and nothing covers a refusal
-    before the refused Task record was written. Both covering entries must be
-    observed strictly after the failed start (the developer's own
-    ``created_at``) and strictly after the refused record was last written
-    (its ``updated_at``):
+    before it was recorded. Both covering entries must be observed strictly
+    after the failed start (the developer's own ``created_at``) and strictly
+    after the refusal's own event time (the developer's ``auth_refused_at``,
+    task_store.AUTH_REFUSED_AT: written once by the store with the refusal and
+    never changed, so a later unrelated write of the Task, which moves its
+    ``updated_at``, never changes this answer; PM_SPEC_CORRECTION 1). A record
+    without that time is never covered:
 
     - a verified recovery: an AUTHORIZED_OPERATION entry (the only source the
       worker recovery command writes, after checking its Owner relay) that is
@@ -624,13 +630,12 @@ def auth_refusal_covered(entry, record):
 
     #3918 F1: whole-second times cannot order the same second, so it never
     covers. A hold, a FAIL recovery, any other source, a missing or malformed
-    time and an unreadable record are never covered (fail closed). A refused
-    record written again later only makes this stricter.
+    time and an unreadable record are never covered (fail closed).
     """
     try:
         developer = record.get('developer')
         started = developer.get('created_at')
-        recorded = record.get('updated_at')
+        recorded = developer.get(AUTH_REFUSED_AT)
         observed = entry.get('observed_at')
         if (is_auth_hold(entry) or not _valid_utc_seconds(observed) or
                 not _valid_utc_seconds(started) or not _valid_utc_seconds(recorded)):

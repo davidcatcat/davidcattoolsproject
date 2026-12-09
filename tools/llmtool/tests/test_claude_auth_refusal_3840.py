@@ -5,7 +5,10 @@ BLOCKED CLAUDE_AUTH_REFUSED (never from reply or stderr text). The quota
 observation records a fixed auth hold for claude-developer; every new Claude
 Developer dispatch is refused before launch until a recovery is recorded
 through the existing worker recovery command. A start that failed this way is
-account-side, so it never uses up a retry-start attempt.
+account-side, so it never uses up a retry-start attempt. The store records the
+refusal's own event time (developer.auth_refused_at) once, with the refusal;
+a recovery covers the refusal only when it is observed strictly after it, and
+later unrelated writes of the Task never change that.
 
 What runs for real: the ClaudeRoute parser, run_route with a fake CLI process
 in a temporary Git D6, run_task_claude_delegate, the quota observation wrapper,
@@ -36,6 +39,7 @@ from unittest.mock import Mock, patch
 
 from llmtool import start_failure
 from llmtool import task_completion
+from llmtool import task_store
 from llmtool import task_submission_cli as cli
 from llmtool import worker_availability as wa
 from llmtool import worker_dispatch
@@ -186,14 +190,22 @@ def _success_record():
                       'provider_evidence': {'basis': 'CLI_USAGE', 'accepted': True}}}}
 
 
+_REFUSED_AT = start_failure.AUTH_REFUSED_AT
+
+
+def _refused_at(record):
+    """The refusal's immutable event time, as the store recorded it."""
+    return record['developer'][_REFUSED_AT]
+
+
 class _ShiftedStore:
     """The real store; only the Task reads of one refused Task are injected.
 
-    ``shift`` moves that record's ``updated_at`` (as if it was written that
-    much earlier or later). ``hide_first_scan`` leaves it out of the first
-    ``task_ids`` read only (as if it was recorded right after that read).
-    ``also`` shifts more refused Tasks the same way (Task ID to shift).
-    Every observation read and write goes to the real store.
+    ``shift`` moves that record's refusal event time (``auth_refused_at``, as
+    if it was recorded that much earlier or later). ``hide_first_scan`` leaves
+    it out of the first ``task_ids`` read only (as if it was recorded right
+    after that read). ``also`` shifts more refused Tasks the same way (Task ID
+    to shift). Every observation read and write goes to the real store.
     """
 
     def __init__(self, store, task_id, shift, *, hide_first_scan=False, also=None):
@@ -216,7 +228,9 @@ class _ShiftedStore:
         record = self._store.get(task_id)
         shift = self._shifts.get(task_id)
         if shift:
-            record = dict(record, updated_at=_stamp(_parse(record['updated_at']) + shift))
+            developer = dict(record['developer'], **{
+                _REFUSED_AT: _stamp(_parse(_refused_at(record)) + shift)})
+            record = dict(record, developer=developer)
         return record
 
 
@@ -348,19 +362,23 @@ class _Harness(unittest.TestCase):
                                             github_get=Mock(return_value=_comment(created_at)))
 
     def wait_after_record(self, task_id):
-        """Wait (at most about two seconds) until the clock is past the refused record.
+        """Wait (at most about two seconds) until the clock is past the refusal.
 
         PR 3929 F1: a recovery covers only a refusal recorded strictly before
         it, in whole seconds, and the recovery command observes at the current
         time. A test that recovers at once waits for the next second, so the
         real store and the real delegate (which checks the store's class) run.
         """
-        recorded = _parse(self.store.get(task_id)['updated_at'])
+        self.wait_past(_refused_at(self.store.get(task_id)))
+
+    def wait_past(self, stamp):
+        """Wait (at most about two seconds) until the clock is past ``stamp``."""
+        recorded = _parse(stamp)
         for _tick in range(25):
             if _now() > recorded:
                 return
             time.sleep(0.1)
-        self.fail('the clock did not pass the refused record')
+        self.fail('the clock did not pass the recorded time')
 
 
 class ClaudeRouteAuthCodeTests(unittest.TestCase):
@@ -698,13 +716,13 @@ class AuthHoldGateTests(_Harness):
 
     def test_an_observation_from_before_or_the_same_second_never_covers(self):
         # #3918 F1 and PR 3929 F1 (v92), with the hold write failing so only
-        # the Task record holds. The refused record is read as written five
-        # minutes after its start. No observation from before the refused
-        # record covers it, a verified recovery taken after the start but
-        # before the record included; only one strictly after the record does.
+        # the Task record holds. The refusal is read as recorded five minutes
+        # after its start. No observation from before the refusal's event
+        # time covers it, a verified recovery taken after the start but before
+        # the refusal included; only one strictly after that time does.
         first, started = self.failed_hold_refusal()
         store = _ShiftedStore(self.store, first, timedelta(minutes=-5))
-        recorded = _parse(store.get(first)['updated_at'])
+        recorded = _parse(_refused_at(store.get(first)))
         self.assertGreater(recorded, started + timedelta(seconds=2))
         cases = (('LOCAL_OBSERVATION', started, -1, _HOLD),
                  ('LOCAL_OBSERVATION', started, 0, _HOLD),
@@ -773,7 +791,7 @@ class AuthHoldGateTests(_Harness):
         # recovery, so the recovery does not cover it.
         view = _ShiftedStore(self.store, first, timedelta(minutes=-20),
                              also={second: timedelta(minutes=-1)})
-        self.assertGreater(_parse(view.get(second)['updated_at']), recovered_at)
+        self.assertGreater(_parse(_refused_at(view.get(second))), recovered_at)
         with patch.object(start_failure, 'write_bound', return_value=False):
             self.assertEqual(cli._claude_auth_hold_refusal(view), _HOLD)
         # An ordinary PASS never replaces it: the missing hold is written instead.
@@ -833,8 +851,11 @@ class AuthHoldGateTests(_Harness):
         self.assertFalse(self.sidecar().exists())
 
     def test_coverage_compares_whole_seconds_strictly(self):
-        record = {'updated_at': '2026-12-01T10:05:00Z',
-                  'developer': {'created_at': '2026-12-01T10:00:00Z'}}
+        developer = {'created_at': '2026-12-01T10:00:00Z', _REFUSED_AT: '2026-12-01T10:05:00Z'}
+        record = {'updated_at': '2026-12-01T10:05:00Z', 'developer': developer}
+
+        def refused_at(value):
+            return dict(record, developer=dict(developer, **{_REFUSED_AT: value}))
 
         def entry(observed_at, **extra):
             return dict({'status': 'PASS', 'observed_at': observed_at,
@@ -854,12 +875,18 @@ class AuthHoldGateTests(_Harness):
         self.assertFalse(covered(entry('2026-12-01T10:05:01Z', status='FAIL'), record))
         self.assertFalse(covered(entry(None), record))
         self.assertFalse(covered(entry('2026-12-01T10:05:01Z'),
-                                 {'updated_at': record['updated_at'],
-                                  'developer': {'created_at': None}}))
+                                 dict(record, developer=dict(developer, created_at=None))))
+        self.assertFalse(covered(entry('2026-12-01T10:05:01Z'), refused_at(None)))
+        self.assertFalse(covered(entry('2026-12-01T10:05:01Z'), refused_at('not a time')))
+        # A record without the refusal's own event time (a legacy record) never covers.
         self.assertFalse(covered(entry('2026-12-01T10:05:01Z'),
-                                 dict(record, updated_at=None)))
-        self.assertFalse(covered(entry('2026-12-01T10:05:01Z'),
-                                 dict(record, updated_at='not a time')))
+                                 dict(record, developer={'created_at': developer['created_at']})))
+        # PM_SPEC_CORRECTION 1: the Task's updated_at never decides; only the
+        # refusal's own event time does.
+        for updated_at in ('2026-12-01T11:00:00Z', '2026-12-01T09:00:00Z', None):
+            moved = dict(record, updated_at=updated_at)
+            self.assertTrue(covered(entry('2026-12-01T10:05:01Z'), moved))
+            self.assertFalse(covered(entry('2026-12-01T10:05:00Z'), moved))
         self.assertFalse(covered(None, record))
         self.assertFalse(covered(entry('2026-12-01T10:05:01Z'), None))
         # Any other source never covers.
@@ -870,11 +897,134 @@ class AuthHoldGateTests(_Harness):
         self.assertFalse(covered(local('2026-12-01T10:00:01Z'), record))
         self.assertFalse(covered(local('2026-12-01T10:05:00Z'), record))
         self.assertTrue(covered(local('2026-12-01T10:05:01Z'), record))
-        self.assertFalse(covered(local('2026-12-01T10:05:01Z'),
-                                 dict(record, updated_at=None)))
+        self.assertFalse(covered(local('2026-12-01T10:05:01Z'), refused_at(None)))
         hold = start_failure.auth_hold_fields(datetime(2026, 12, 1, 10, 6, 0,
                                                        tzinfo=timezone.utc))
         self.assertFalse(covered(hold, record))
+
+
+class AuthRefusalEventTimeTests(_Harness):
+    """Acceptance 13: the refusal's own event time is stored once and never changes."""
+
+    def refused(self):
+        task_id = self.task(1)
+        result, _launches, _printed = self.start(task_id, _auth_process(), observe=False)
+        self.assertEqual(result, 1)
+        return task_id, self.store.get(task_id)
+
+    def unrelated_updates(self, task_id):
+        """Later writes of the Task that are not the refusal (WAITING, a developer rewrite)."""
+        task_store.enter_waiting(self.store, task_id, reason='CHECKS_PENDING',
+                                 resume_condition='The checks finish.')
+        developer = self.store.get(task_id)['developer']
+        # A rewrite that leaves the time out keeps the stored one.
+        self.store.update(task_id, developer={key: value for key, value in developer.items()
+                                              if key != _REFUSED_AT})
+        self.store.update(task_id, developer=dict(developer))
+        return self.store.get(task_id)
+
+    def test_the_store_records_the_time_once_with_the_refusal(self):
+        self.assertEqual(task_store.AUTH_REFUSED_AT, start_failure.AUTH_REFUSED_AT)
+        task_id, record = self.refused()
+        stamp = _refused_at(record)
+        developer = record['developer']
+        self.assertEqual(developer['error_code'], _AUTH)
+        self.assertLessEqual(_parse(developer['created_at']), _parse(stamp))
+        self.assertLessEqual(_parse(stamp), _parse(record['updated_at']))
+        self.wait_past(record['updated_at'])
+        after = self.unrelated_updates(task_id)
+        self.assertEqual(_refused_at(after), stamp)
+        self.assertGreater(_parse(after['updated_at']), _parse(stamp))
+        # Whether a recovery covers it is the same before and after those writes.
+        recovery = {'status': 'PASS', 'source': 'AUTHORIZED_OPERATION',
+                    'evidence_sha256': hashlib.sha256(b'relay').hexdigest()}
+        for offset, expected in ((-1, False), (0, False), (1, True)):
+            observed = _stamp(_parse(stamp) + timedelta(seconds=offset))
+            entry = dict(recovery, observed_at=observed,
+                         fresh_until=_stamp(_parse(observed) + wa.FRESH_FOR))
+            with self.subTest(offset=offset):
+                self.assertIs(start_failure.auth_refusal_covered(entry, record), expected)
+                self.assertIs(start_failure.auth_refusal_covered(entry, after), expected)
+
+    def test_the_store_refuses_a_changed_or_dropped_time(self):
+        task_id, record = self.refused()
+        developer = record['developer']
+        other = _stamp(_parse(_refused_at(record)) - timedelta(minutes=5))
+        dropped = {key: value for key, value in developer.items() if key != _REFUSED_AT}
+        cases = {'a changed time': dict(developer, **{_REFUSED_AT: other}),
+                 'another outcome': dict(developer, error_code='CLAUDE_STATUS_FAILED'),
+                 'another outcome without the time':
+                     dict(dropped, error_code='CLAUDE_STATUS_FAILED')}
+        for name, changed in cases.items():
+            with self.subTest(case=name):
+                with self.assertRaises(LLMToolError) as caught:
+                    self.store.update(task_id, developer=changed)
+                self.assertEqual(caught.exception.task_store_error_code,
+                                 task_store.AUTH_REFUSAL_TIME_IMMUTABLE)
+                self.assertEqual(self.store.get(task_id), record)
+
+    def test_only_the_store_sets_the_time(self):
+        stamp = '2026-12-01T10:05:00Z'
+        refusal = {'assignment_id': '1' * 32, 'provider_profile': 'claude',
+                   'error_code': _AUTH, 'state': 'BLOCKED'}
+        helper = task_store._with_auth_refusal_time
+        # A caller never supplies a time, also not for a new refusal.
+        with self.assertRaises(LLMToolError) as caught:
+            helper(None, dict(refusal, **{_REFUSED_AT: stamp}), stamp)
+        self.assertEqual(caught.exception.task_store_error_code,
+                         task_store.AUTH_REFUSAL_TIME_IMMUTABLE)
+        # The first write of a refusal gets this write's own time.
+        self.assertEqual(helper(None, refusal, stamp), dict(refusal, **{_REFUSED_AT: stamp}))
+        stored = dict(refusal, **{_REFUSED_AT: stamp})
+        later = '2026-12-01T11:00:00Z'
+        self.assertEqual(helper(stored, refusal, later), stored)
+        self.assertEqual(helper(stored, stored, later), stored)
+        # A new assignment starts without one; a later refusal of it gets its own.
+        retry = dict(refusal, assignment_id='2' * 32, error_code=None, state='DEVELOPER_PENDING')
+        self.assertEqual(helper(stored, retry, later), retry)
+        self.assertEqual(helper(stored, dict(refusal, assignment_id='2' * 32), later),
+                         dict(refusal, assignment_id='2' * 32, **{_REFUSED_AT: later}))
+        # Any other outcome never carries the time.
+        self.assertFalse(task_store._valid_auth_refusal_time(
+            dict(refusal, error_code='CLAUDE_STATUS_FAILED', **{_REFUSED_AT: stamp})))
+        self.assertFalse(task_store._valid_auth_refusal_time(
+            dict(refusal, **{_REFUSED_AT: 'not a time'})))
+        self.assertTrue(task_store._valid_auth_refusal_time(stored))
+
+    def test_a_later_unrelated_update_never_undoes_a_recovery(self):
+        # The hold write failed, so only the Task record holds. A verified
+        # recovery observed after the refusal covers it; a later unrelated
+        # write of the Task (which moves its updated_at past the recovery)
+        # never makes it uncovered again, and nothing re-records the hold.
+        first, _started = self.failed_hold_refusal_record()
+        stamp = _refused_at(self.store.get(first))
+        self.wait_past(stamp)
+        observed = _parse(stamp) + timedelta(seconds=1)
+        self.store.record_worker_observation(
+            worker_key=_WORKER, layer=wa.QUOTA_LAYER, status='PASS',
+            observed_at=_stamp(observed), fresh_until=_stamp(observed + wa.FRESH_FOR),
+            source='AUTHORIZED_OPERATION', evidence_sha256=hashlib.sha256(b'relay').hexdigest())
+        recovery = self.quota()
+        self.assertIsNone(cli._claude_auth_hold_refusal(self.store))
+        self.wait_past(_stamp(observed))
+        after = self.unrelated_updates(first)
+        self.assertGreater(_parse(after['updated_at']), observed)
+        self.assertEqual(_refused_at(after), stamp)
+        self.assertIsNone(cli._claude_auth_hold_refusal(self.store))
+        self.assertEqual(self.quota(), recovery)
+
+    def failed_hold_refusal_record(self):
+        """Task 1 refused with the auth code while the hold write fails (#3911 F1)."""
+        started = _now() - timedelta(minutes=10)
+        failing = patch.object(self.store, 'record_worker_observation',
+                               side_effect=LLMToolError('WORKER_AVAILABILITY_UNAVAILABLE'))
+        first = self.task(1)
+        result, _launches, _printed = self.start(first, _auth_process(), started_at=started,
+                                               extra=(failing,))
+        self.assertEqual(result, 1)
+        self.assertFalse(self.sidecar().exists())
+        self.assertEqual(self.store.get(first)['developer']['error_code'], _AUTH)
+        return first, started
 
 
 class AuthRefusalRetryAllowanceTests(unittest.TestCase):
@@ -939,7 +1089,7 @@ def load_tests(loader, tests, pattern):
     # Run this module's own tests, not the inherited TaskRetryStartTests ones.
     suite = unittest.TestSuite()
     for case in (ClaudeRouteAuthCodeTests, AuthRefusalRecordTests, AuthHoldGateTests,
-                 AuthRefusalRetryAllowanceTests):
+                 AuthRefusalEventTimeTests, AuthRefusalRetryAllowanceTests):
         suite.addTests(loader.loadTestsFromTestCase(case))
     for name in loader.getTestCaseNames(AuthRefusalRetryStartTests):
         if name in AuthRefusalRetryStartTests.__dict__:
