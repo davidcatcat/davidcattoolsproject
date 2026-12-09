@@ -381,6 +381,19 @@ _HIGH_DEBUG_VALID_SHAPES = tuple(shape | frozenset(('high_debug',)) for shape in
 _REPAIR_CAP_OVERRIDE_VALID_SHAPES = tuple(
     shape | frozenset(('repair_cap_override',)) for shape in (
         *_V2_REPAIR_OPTIONAL_BASES, *_V2_REPAIR_SHAPES, *_HIGH_DEBUG_VALID_SHAPES))
+# #3900: the fixed reason codes a High Debug entry with UNKNOWN usage carries.
+HIGH_DEBUG_USAGE_REASON_PROVIDER_NOT_STARTED = 'PROVIDER_NOT_STARTED'
+HIGH_DEBUG_USAGE_REASON_USAGE_ABSENT = 'PROVIDER_USAGE_ABSENT'
+HIGH_DEBUG_USAGE_REASON_OUTPUT_UNREADABLE = 'PROVIDER_OUTPUT_UNREADABLE'
+HIGH_DEBUG_USAGE_REASON_REFUSED_BEFORE_OUTPUT = 'PROVIDER_REFUSED_BEFORE_OUTPUT'
+HIGH_DEBUG_USAGE_REASON_RESERVATION_NOT_FINISHED = 'RESERVATION_NOT_FINISHED'
+HIGH_DEBUG_USAGE_REASONS = frozenset((
+    HIGH_DEBUG_USAGE_REASON_PROVIDER_NOT_STARTED,
+    HIGH_DEBUG_USAGE_REASON_USAGE_ABSENT,
+    HIGH_DEBUG_USAGE_REASON_OUTPUT_UNREADABLE,
+    HIGH_DEBUG_USAGE_REASON_REFUSED_BEFORE_OUTPUT,
+    HIGH_DEBUG_USAGE_REASON_RESERVATION_NOT_FINISHED,
+))
 _HIGH_DEBUG_FIELDS = frozenset(('family', 'failed_corrections', 'early_reason', 'examined_sha',
     'd6', 'model_requested', 'model_observed', 'effort_observed', 'status',
     'report_sha256', 'report', 'usage', 'recorded_at'))
@@ -3327,8 +3340,11 @@ def _validate(record, *, strict=True, repository_pattern=None):
             _fail('HIGH_DEBUG_INVALID')
         for item in entries:
             # #1502 WP-F: rules_sha256 is optional so older entries stay valid.
+            # #3900: usage_reason is optional too, so entries written before it
+            # (and legacy fixtures) stay valid without a migration.
             if (type(item) is not dict or
-                set(item) - {'rules_sha256', 'no_pr', 'diagnosis_issue'} != _HIGH_DEBUG_FIELDS or
+                set(item) - {'rules_sha256', 'no_pr', 'diagnosis_issue',
+                             'usage_reason'} != _HIGH_DEBUG_FIELDS or
                 ('diagnosis_issue' in item and
                  (item.get('no_pr') is not True or item.get('family') != 'no-pr' or
                   type(item['diagnosis_issue']) is not int or
@@ -3337,6 +3353,11 @@ def _validate(record, *, strict=True, repository_pattern=None):
                 ('rules_sha256' in item and
                  (type(item['rules_sha256']) is not str or
                   re.fullmatch(r'[0-9a-f]{64}', item['rules_sha256']) is None)) or
+                # #3900: a reason only explains UNKNOWN usage and is one fixed code.
+                ('usage_reason' in item and
+                 (item.get('usage') != 'UNKNOWN' or
+                  type(item['usage_reason']) is not str or
+                  item['usage_reason'] not in HIGH_DEBUG_USAGE_REASONS)) or
                 type(item.get('family')) is not str or re.fullmatch(r'[a-z0-9._-]{1,64}', item['family']) is None or
                 type(item.get('examined_sha')) is not str or re.fullmatch(r'[0-9a-f]{40}', item['examined_sha']) is None or
                 type(item.get('d6')) is not str or re.fullmatch(r'[a-z0-9][a-z0-9-]{0,95}', item['d6']) is None or
