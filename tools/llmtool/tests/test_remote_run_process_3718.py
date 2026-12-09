@@ -517,7 +517,9 @@ class RemoteRunProcessTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 runner(['/local/claude'], '/local/d6', {}, caller_timeout)
 
-            self.assertLessEqual(calls[0][2], caller_timeout)
+            # #3938: the caller waits for the host's report up to its limit
+            # plus the fixed report allowance; the host gets the limit itself.
+            self.assertLessEqual(calls[0][2], caller_timeout + rrp.REMOTE_HOST_REPORT_ALLOWANCE)
             self.assertGreater(calls[0][2], 0)
             match = re.search(r"base64\.b64decode\('([^']+)'\)", calls[0][1])
             self.assertIsNotNone(match)
@@ -725,7 +727,8 @@ class RemoteRunProcessTests(unittest.TestCase):
                     '-',
                 ],
             )
-            self.assertLessEqual(observed_runs[0][1], caller_timeout)
+            # #3938: limit plus the fixed report allowance (see above).
+            self.assertLessEqual(observed_runs[0][1], caller_timeout + rrp.REMOTE_HOST_REPORT_ALLOWANCE)
             self.assertGreater(observed_runs[0][1], 0)
             time.sleep(0.05)
             pids = json.loads(pid_file.read_text(encoding='utf-8'))
