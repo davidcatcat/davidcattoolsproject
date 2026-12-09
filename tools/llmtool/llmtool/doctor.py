@@ -127,6 +127,21 @@ _REMOTE_REPLY_ERRORS = {
     'PROBE_FAILED': REMOTE_DOCTOR_PROBE_FAILED,
 }
 _FIXED_LINE_CODE = re.compile(r'[A-Z0-9_]{1,64}\Z')
+# The host environment names the merged remote run passes to the CLI; a test
+# pins this tuple equal to the merged run's own list.
+_REMOTE_HOST_ENV_NAMES = (
+    'PATH',
+    'HOME',
+    'USER',
+    'LOGNAME',
+    'LANG',
+    'LC_ALL',
+    'LC_CTYPE',
+    'TMPDIR',
+    'SSL_CERT_FILE',
+    'SSL_CERT_DIR',
+    'NODE_EXTRA_CA_CERTS',
+)
 
 _REMOTE_DOCTOR_SCRIPT = r'''import base64, json, os, re, stat, subprocess, sys
 
@@ -291,31 +306,55 @@ def _remote_reply_line(data):
                         signed_in=signed_in)
 
 
+def _remote_doctor_ssh_transport(argv, script, timeout):
+    """Run the doctor's SSH call the way the merged run's process transport does.
+
+    Same shape and call as the merged run's SSH transport: the argv list with
+    no shell, the script on stdin, both output streams captured and the bound
+    timeout. The R-3 boundary keeps the merged process module private to the
+    merged remote run module, so the doctor carries this small copy.
+    """
+    return subprocess.run(
+        list(argv),
+        input=script.encode('utf-8'),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+        shell=False,
+        check=False,
+    )
+
+
 def _remote_probe_line(host_entry, account_resolver, transport):
-    from . import remote_run_process
+    # The merged remote run module validates the host entry exactly as the
+    # run does (host, user, port, executable and every config directory); the
+    # doctor never imports the run's process, directory or result modules.
+    from . import remote_developer_run
 
     try:
         account = (account_resolver or _resolve_remote_account)()
     except Exception:
         return _remote_line(REMOTE_ROLE_CONFIG_INVALID)
-    config_dirs = host_entry.get('config_dirs')
+    try:
+        entry = remote_developer_run._validate_host_entry(host_entry)
+    except Exception:
+        return _remote_line('ROUTE_SETTING_HOST_ENTRY_INVALID')
+    config_dirs = entry.get('config_dirs') if type(entry) is dict else None
     if (type(account) is not str or type(config_dirs) is not dict or
             account not in config_dirs):
         return _remote_line(REMOTE_ACCOUNT_MISSING)
-    try:
-        host = remote_run_process._validate_host(host_entry['host'])
-        user = remote_run_process._validate_user(host_entry['user'])
-        port = remote_run_process._validate_port(host_entry.get('port'))
-        executable = remote_run_process._validate_remote_path(
-            host_entry['executable'], allow_slash_only=False)
-        config_dir = remote_run_process._validate_remote_path(
-            config_dirs[account], allow_slash_only=False)
-    except Exception:
+    host = entry.get('host')
+    user = entry.get('user')
+    port = entry.get('port')
+    executable = entry.get('executable')
+    config_dir = config_dirs[account]
+    if (type(host) is not str or type(user) is not str or
+            not (port is None or type(port) is int) or
+            type(executable) is not str or type(config_dir) is not str):
         return _remote_line('ROUTE_SETTING_HOST_ENTRY_INVALID')
     argv = _remote_doctor_ssh_argv(host, user, port)
-    script = _remote_doctor_script(executable, config_dir,
-                                   remote_run_process.FIXED_HOST_ENV_NAMES)
-    execute = transport if transport is not None else remote_run_process._ssh_transport
+    script = _remote_doctor_script(executable, config_dir, _REMOTE_HOST_ENV_NAMES)
+    execute = transport if transport is not None else _remote_doctor_ssh_transport
     try:
         result = execute(argv, script, _REMOTE_DOCTOR_TIMEOUT_SECONDS)
     except (subprocess.TimeoutExpired, TimeoutError):

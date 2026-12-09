@@ -351,6 +351,48 @@ class HostCallShapeTests(RemoteDoctorFixture):
         role.assert_called_once_with('claude-developer')
         self.assertEqual(_payload(transport.calls[0][1])['config_dir'], CONFIG_DIRS['alt'])
 
+    def test_host_env_names_are_the_merged_run_list(self):
+        self.assertEqual(doctor._REMOTE_HOST_ENV_NAMES, remote_run_process.FIXED_HOST_ENV_NAMES)
+
+    def test_default_transport_makes_the_same_process_call_as_the_merged_run(self):
+        calls = []
+
+        def fake_run(*args, **kwargs):
+            calls.append((args, kwargs))
+            return SimpleNamespace(stdout=b'', stderr=b'', returncode=255)
+        argv = ('ssh', '-T', USER + '@' + HOST, 'python3', '-I', '-X', 'utf8', '-')
+        with patch('subprocess.run', fake_run):
+            doctor._remote_doctor_ssh_transport(argv, 'script text', 30)
+            remote_run_process._ssh_transport(argv, 'script text', 30)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
+        self.assertIs(calls[0][1]['shell'], False)
+
+    def test_no_transport_uses_the_doctor_default_transport_once(self):
+        self.write_remote()
+        transport = FakeTransport(stdout=_reply())
+        with patch.object(doctor, '_remote_doctor_ssh_transport', transport), \
+                patch.object(remote_run_process, '_ssh_transport', _never_transport):
+            line = doctor.remote_claude_line(self.setting, account_resolver=lambda: 'main')
+        self.assertEqual(
+            line, 'remote_claude_cli=present version=2.1.3 signed_in=yes code=REMOTE_CLI_PRESENT')
+        self.assertEqual(len(transport.calls), 1)
+
+    def test_host_entry_is_refused_exactly_as_the_merged_run_refuses_it(self):
+        for overrides in ({'port': 2222}, {'user': 'root'}, {'executable': 'claude'},
+                          {'config_dirs': {'main': 'relative/dir'}}):
+            with self.subTest(overrides=overrides):
+                self.write_remote(**overrides)
+                line = doctor.remote_claude_line(self.setting, transport=_never_transport,
+                                                 account_resolver=lambda: 'main')
+                self.assertEqual(line, 'remote_claude_cli=unknown version=unknown '
+                                       'signed_in=unknown code=ROUTE_SETTING_HOST_ENTRY_INVALID')
+
+    def test_doctor_keeps_the_r3_module_boundary(self):
+        text = Path(doctor.__file__).read_text(encoding='utf-8')
+        for name in ('remote_run_process', 'remote_run_dir', 'remote_run_result'):
+            self.assertNotIn(name, text)
+
     def test_no_provider_request_or_developer_run(self):
         self.write_remote()
         transport = FakeTransport(stdout=_reply())
