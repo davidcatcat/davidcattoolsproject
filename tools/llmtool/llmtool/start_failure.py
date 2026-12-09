@@ -677,6 +677,40 @@ def agy_classify(record, d6_unchanged):
     return _classify_with_checks(record, d6_unchanged, agy_retry_checks)
 
 
+SCOPE_STOP_CODE = 'CLAUDE_NO_CHANGES'
+_SCOPE_STOP_LINEAGE_KINDS = ('child', 'replan')
+
+
+def scope_stop_retry_checks(record):
+    """Checks 1-5 for a Claude no-change answer of a split child or REPLAN Task (#3925).
+
+    A child or REPLAN cannot be continued (lineage_counts.check_continues), so
+    when its Developer answered with no change because the read list missed a
+    file the work needs, no command could run it again with the missing file.
+    Admitted only for that shape: a Claude developer record (check 1), state
+    BLOCKED with CLAUDE_NO_CHANGES on a Task whose lineage kind is child or
+    replan (check 2), and check 5 as for a start failure: waiting for the
+    executor, no result and nothing later started. Check 6 (the live D6 is
+    unchanged) runs in scope_stop_classify. Used only by ``task retry-start
+    --add-read-path``; task advance and the repair count never read it.
+    """
+    developer = record.get('developer') if type(record) is dict else None
+    if type(developer) is not dict or developer.get('provider_profile') != 'claude':
+        return _not(1)
+    lineage = record.get('lineage')
+    if (developer.get('state') != 'BLOCKED' or
+            developer.get('error_code') != SCOPE_STOP_CODE or
+            type(lineage) is not dict or
+            lineage.get('kind') not in _SCOPE_STOP_LINEAGE_KINDS):
+        return _not(2)
+    return _check_5(record)
+
+
+def scope_stop_classify(record, d6_unchanged):
+    """Checks 1-6 for ``task retry-start --add-read-path`` (#3925)."""
+    return _classify_with_checks(record, d6_unchanged, scope_stop_retry_checks)
+
+
 def agy_retry_classify(record, d6_unchanged):
     """Section 2 checks 1-6 for ``task retry-start`` of an AGY record.
 
