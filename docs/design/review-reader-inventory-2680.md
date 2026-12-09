@@ -498,16 +498,15 @@ in section 12.
 The table is empty: every reader is migrated (2026-12-10, independent line).
 Sections 4, 5 and 7 record the readers as they were inventoried, so a row of
 them may describe the behaviour before its migration. The last migration kept
-each reader's decisions, with these differences, none of which a record the
+each reader's decisions, with three differences, none of which a record the
 Task store accepts can reach:
 
 - `review_result.review_kind` gives no kind for a ruling claim, for an
   unrecognised `purpose` value and for a malformed version (section 7). A
   REVIEWER event that names no kind, purpose or version still reads as formal.
-- `task_advance._merge_security_claim` skips a claim only when it is a
-  recognised ruling; another `purpose` value refuses the merge.
-- `task_advance._merge_pass_claim` lets a newer claim of unknown kind veto a
-  PASS, as a ruling claim already did.
+- `task_advance._merge_pass_claim` lets a newer claim of unknown kind below
+  version 91 veto a PASS, as a ruling claim already did. One at 91 or above is
+  left to `_merge_security_claim`, as before.
 - `task_submission_cli._formal_reviewed_heads` does not count an unkinded
   claim at version 91 or above.
 

@@ -3797,13 +3797,19 @@ def _merge_pass_claim(record, number, head, events):
     # Any newer formal claim on this PR and head, in any state and with or without
     # a REVIEWER event, vetoes the PASS; so does a claim with no integer version.
     for claim in _claims(record):
-        # #2680: only a security claim is left out (the security gate reads it);
-        # a ruling claim and a claim of unknown kind veto like a formal one.
         if (type(claim) is not dict or claim.get('pr') != number or
-                claim.get('head_sha') != head or
-                review_classify.classify_item_kind(claim) == review_classify.KIND_SECURITY):
+                claim.get('head_sha') != head):
             continue
+        # #2680: a claim is left out only when the security gate reads it: a
+        # security claim, or one of no formal kind in the security version
+        # range (a ruling there is no verdict; any other is refused there).
+        # Any other claim of unknown kind vetoes like a formal one.
+        kind = review_classify.classify_item_kind(claim)
         version = review_classify.recorded_version(claim)
+        if (kind == review_classify.KIND_SECURITY or
+                (kind != review_classify.KIND_FORMAL and type(version) is int and
+                 review_classify.is_security_version(version))):
+            continue
         if type(version) is not int or version > top:
             return 'MERGE_NEWER_REVIEW_EXISTS'
     if any(item[0] == top and (item[1] != review_classify.WORD_PASS or
@@ -4062,7 +4068,7 @@ def _merge_security_claim(record, number, head, events, github_get=None):
         for claim in claims:
             if type(claim) is not dict:
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'
-            if review_classify.classify_item_kind(claim) == review_classify.KIND_RULING:
+            if review_classify.has_purpose(claim):
                 # #2087 A3: a ruling claim is not a verdict; it neither refuses nor passes.
                 continue
             if claim.get('pr') != number or claim.get('head_sha') != head:
