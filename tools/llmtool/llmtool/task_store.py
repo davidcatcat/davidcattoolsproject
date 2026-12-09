@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import secrets
 import stat
 import threading
 import time
@@ -520,6 +521,237 @@ def _valid_remote_test_host_fields(receipt):
             REMOTE_TEST_HOST_NAME.fullmatch(receipt['host']) is not None and
             type(receipt.get('recorded_at')) is str and
             _REMOTE_TEST_RECORDED_AT.fullmatch(receipt['recorded_at']) is not None)
+
+
+# PR 3945 security v91 F1: a host name, once used, names one machine for good.
+# The Mac keeps every name it has seen with its SSH endpoint (user and host) in
+# a private file beside the config. A config that gives a recorded name another
+# endpoint, or a recorded endpoint another name, is refused with the config
+# refusal before any SSH call, so an older receipt's name never comes to mean
+# another machine and a removed host's number is never given to a new one.
+# The host config reader and this history are kept here (not in remote_test)
+# for the #2281 remote_test part size limit; remote_test imports them.
+REMOTE_TEST_DEFAULT_HOST = 'ec2-1'
+REMOTE_TEST_HOST_KEYS = frozenset(('host', 'user', 'repo_path', 'python'))
+REMOTE_TEST_HOST_OPTIONS = {'connect_timeout': (1, 120), 'keepalive_interval': (5, 300)}
+_REMOTE_TEST_CONFIG_BAD = 'ADMISSION_DENIED: remote test config is missing or invalid'
+
+
+def check_remote_test_host(value, keys):
+    """#3920: one host entry's SSH values, as strictly as the original host."""
+    if (type(value) is not dict or
+            not keys <= set(value) <= keys | set(REMOTE_TEST_HOST_OPTIONS) or
+            any(type(value[k]) is not str or not value[k] for k in REMOTE_TEST_HOST_KEYS)):
+        raise LLMToolError(_REMOTE_TEST_CONFIG_BAD)
+    if (re.fullmatch(r'[A-Za-z0-9.-]{1,253}', value['host']) is None or
+            re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,31}', value['user']) is None or
+            re.fullmatch(r'/[A-Za-z0-9._/-]{1,512}', value['repo_path']) is None or
+            '..' in value['repo_path'].split('/') or
+            re.fullmatch(r'/[A-Za-z0-9._/-]{1,256}', value['python']) is None or
+            '..' in value['python'].split('/') or
+            any(type(value[k]) is not int or not low <= value[k] <= high
+                for k, (low, high) in REMOTE_TEST_HOST_OPTIONS.items() if k in value)):
+        raise LLMToolError('ADMISSION_DENIED: remote test config is invalid')
+
+
+def read_remote_test_hosts(path=None):
+    """#3920: ``(default name, {name: entry})`` from the remote-test config file.
+
+    Hosts are named ec2-<n>, numbers rising in list order and never reused
+    (enforced across config edits by the name history below); names, not
+    addresses, reach output. The single-host file is host ec2-1.
+    """
+    path = Path(path or Path.home() / '.config/llmtool/remote-test.json')
+    try:
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or
+                info.st_size > 4096):
+            raise ValueError
+        value = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, json.JSONDecodeError):
+        raise LLMToolError(_REMOTE_TEST_CONFIG_BAD) from None
+    if type(value) is dict and set(value) == REMOTE_TEST_HOST_KEYS:
+        check_remote_test_host(value, REMOTE_TEST_HOST_KEYS)
+        hosts = {REMOTE_TEST_DEFAULT_HOST: value}
+        # The unedited single-host file creates no history; once a multi-host
+        # file has bound ec2-1, the single-host file must name that machine.
+        bind_remote_test_host_names(path, hosts, record=False)
+        return REMOTE_TEST_DEFAULT_HOST, hosts
+    if (type(value) is not dict or set(value) != {'hosts', 'default'} or
+            type(value['hosts']) is not list or not 1 <= len(value['hosts']) <= 16):
+        raise LLMToolError(_REMOTE_TEST_CONFIG_BAD)
+    hosts, last = {}, 0
+    for item in value['hosts']:
+        check_remote_test_host(item, REMOTE_TEST_HOST_KEYS | {'name'})
+        name = item['name']
+        if (not _valid_host_name(name) or int(name[4:]) <= last or
+                any((e['user'], e['host']) == (item['user'], item['host'])
+                    for e in hosts.values())):
+            raise LLMToolError('ADMISSION_DENIED: remote test config is invalid')
+        last = int(name[4:])
+        hosts[name] = {key: item[key] for key in item if key != 'name'}
+    if type(value['default']) is not str or value['default'] not in hosts:
+        raise LLMToolError('ADMISSION_DENIED: remote test config is invalid')
+    bind_remote_test_host_names(path, hosts, record=True)
+    return value['default'], hosts
+
+
+REMOTE_TEST_HOST_HISTORY_NAME = 'remote-test-host-names.json'
+_HOST_HISTORY_LIMIT = 16384
+_HOST_HISTORY_MAX_NAMES = 999
+
+
+def remote_test_host_history_path(config_path):
+    return Path(config_path).parent / REMOTE_TEST_HOST_HISTORY_NAME
+
+
+def _host_history_refused():
+    return LLMToolError('ADMISSION_DENIED: remote test config is invalid')
+
+
+def _valid_host_name(value):
+    return type(value) is str and REMOTE_TEST_HOST_NAME.fullmatch(value) is not None
+
+
+def _host_endpoint(entry):
+    return [entry['user'], entry['host']]
+
+
+def _check_host_history_file(info):
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+            stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or
+            info.st_size > _HOST_HISTORY_LIMIT):
+        raise _host_history_refused()
+
+
+def _parse_host_history(raw):
+    try:
+        value = json.loads(raw.decode('utf-8'))
+    except (UnicodeError, ValueError):
+        raise _host_history_refused() from None
+    names = value.get('hosts') if type(value) is dict else None
+    if (type(value) is not dict or set(value) != {'version', 'hosts'} or
+            type(value['version']) is not int or value['version'] != 1 or
+            type(names) is not dict or
+            len(names) > _HOST_HISTORY_MAX_NAMES):
+        raise _host_history_refused()
+    for name, endpoint in names.items():
+        if (not _valid_host_name(name) or type(endpoint) is not list or len(endpoint) != 2 or
+                any(type(part) is not str or not part for part in endpoint)):
+            raise _host_history_refused()
+    if len({tuple(endpoint) for endpoint in names.values()}) != len(names):
+        raise _host_history_refused()
+    return names
+
+
+def _check_against_host_history(names, hosts):
+    """Refuse a config that moves a recorded name or endpoint; return the new names.
+
+    A name not yet recorded must also be numbered above every recorded name,
+    so a further host takes a new number and never an earlier, unused one.
+    """
+    added = {}
+    highest = max((int(name[4:]) for name in names), default=0)
+    for name, entry in hosts.items():
+        endpoint = _host_endpoint(entry)
+        if name in names:
+            if names[name] != endpoint:
+                raise _host_history_refused()
+            continue
+        if (int(name[4:]) <= highest or
+                any(recorded == endpoint for recorded in names.values())):
+            raise _host_history_refused()
+        added[name] = endpoint
+    return added
+
+
+def _read_host_history(path):
+    """The recorded ``{name: [user, host]}``; {} when there is no history file."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        raise _host_history_refused() from None
+    try:
+        _check_host_history_file(os.fstat(fd))
+        raw = b''
+        while len(raw) <= _HOST_HISTORY_LIMIT:
+            chunk = os.read(fd, _HOST_HISTORY_LIMIT + 1 - len(raw))
+            if not chunk:
+                break
+            raw += chunk
+    except OSError:
+        raise _host_history_refused() from None
+    finally:
+        os.close(fd)
+    if not raw or len(raw) > _HOST_HISTORY_LIMIT:
+        raise _host_history_refused()
+    return _parse_host_history(raw)
+
+
+def bind_remote_test_host_names(config_path, hosts, *, record):
+    """Check ``hosts`` against the name history; with ``record``, add new names.
+
+    The history only grows: a recorded name is never removed or changed. It
+    is replaced atomically under an exclusive lock file. Fails closed: an
+    unreadable, unsafe or malformed history, or a failed write, refuses with
+    the existing config refusal.
+    """
+    path = remote_test_host_history_path(config_path)
+    if not record:
+        _check_against_host_history(_read_host_history(path), hosts)
+        return
+    lock_path = path.with_name(REMOTE_TEST_HOST_HISTORY_NAME + '.lock')
+    try:
+        lock = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        raise _host_history_refused() from None
+    try:
+        try:
+            info = os.fstat(lock)
+            if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
+                    stat.S_IMODE(info.st_mode) != 0o600):
+                os.fchmod(lock, 0o600)   # a umask may narrow a new lock file
+                info = os.fstat(lock)
+            _check_host_history_file(info)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError:
+            raise _host_history_refused() from None
+        names = _read_host_history(path)
+        added = _check_against_host_history(names, hosts)
+        if not added:
+            return
+        data = json.dumps({'version': 1, 'hosts': dict(names, **added)},
+                          sort_keys=True, separators=(',', ':')).encode('utf-8')
+        if len(data) > _HOST_HISTORY_LIMIT or len(names) + len(added) > _HOST_HISTORY_MAX_NAMES:
+            raise _host_history_refused()
+        temporary = path.with_name('.%s.%s' % (REMOTE_TEST_HOST_HISTORY_NAME,
+                                               secrets.token_hex(8)))
+        try:
+            fd = os.open(temporary,
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(fd, view):]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(temporary, path)
+        except OSError:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise _host_history_refused() from None
+    finally:
+        os.close(lock)
+
+
 _REMOTE_TEST_MODULE_RESULT_FIELDS = frozenset(('module', 'ran', 'skipped', 'final'))
 _REMOTE_TEST_FAILURE_EXCERPT_LIMIT = 4096
 _REMOTE_TEST_FAILURE_EXCERPT_LINES = 40
