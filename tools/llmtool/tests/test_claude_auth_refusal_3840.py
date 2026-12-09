@@ -231,8 +231,11 @@ class _Harness(unittest.TestCase):
         self.store.create(record)
         return task_id
 
-    def run(self, task_id, process, *, observe=True, started_at=None, extra=()):
-        """Run the real delegate once; return (status or raised error, launches, printed)."""
+    def start(self, task_id, process, *, observe=True, started_at=None, extra=()):
+        """Run the real delegate once; return (status or raised error, launches, printed).
+
+        Not named ``run``: that would override ``unittest.TestCase.run``.
+        """
         registration, snapshot = self.d6s[task_id]
         args = SimpleNamespace(
             task_id=task_id, owner_ref=_OWNER_REF, mode='direct', context_stdin=False,
@@ -357,7 +360,7 @@ class AuthRefusalRecordTests(_Harness):
             with self.subTest(status=status):
                 self.use_store(f'tasks-{status}')
                 task_id = self.task(number)
-                result, launches, _printed = self.run(task_id, _auth_process(status),
+                result, launches, _printed = self.start(task_id, _auth_process(status),
                                                       observe=False)
                 self.assertEqual(result, 1)
                 self.assertEqual(len(launches), 1)
@@ -370,7 +373,7 @@ class AuthRefusalRecordTests(_Harness):
 
     def test_no_reply_stderr_or_secret_text_is_stored_or_printed(self):
         first = self.task(1)
-        result, _launches, printed = self.run(first, _auth_process())
+        result, _launches, printed = self.start(first, _auth_process())
         self.assertEqual(result, 1)
         record = self.store.get(first)
         developer = record['developer']
@@ -379,7 +382,7 @@ class AuthRefusalRecordTests(_Harness):
         shown = io.StringIO()
         self.assertEqual(cli.run_task_show(SimpleNamespace(task_id=first), store=self.store,
                                            stdout=shown), 0)
-        refused = self.run(self.task(2), _process(0, _cli(), write='src.py'))
+        refused = self.start(self.task(2), _process(0, _cli(), write='src.py'))
         texts = (json.dumps(record), printed, shown.getvalue(),
                  self.sidecar().read_text(encoding='utf-8'), str(refused[0]), refused[2])
         for text in texts:
@@ -395,7 +398,7 @@ class AuthRefusalRecordTests(_Harness):
             with self.subTest(status=repr(status)):
                 self.use_store(f'tasks-{number}')
                 task_id = self.task(number)
-                result, _launches, _printed = self.run(
+                result, _launches, _printed = self.start(
                     task_id, _process(1, _error_cli(status), f'{_STDERR_MARKER}\n'.encode()))
                 self.assertEqual(result, 1)
                 developer = self.store.get(task_id)['developer']
@@ -405,13 +408,13 @@ class AuthRefusalRecordTests(_Harness):
                 # No quota observation, no hold, and a new dispatch launches.
                 self.assertFalse(self.sidecar().exists())
                 self.assertIsNone(cli._claude_auth_hold_refusal(self.store))
-                _status, launches, _printed = self.run(
+                _status, launches, _printed = self.start(
                     self.task(number + 4), _process(0, _cli(), write='src.py'))
                 self.assertEqual(len(launches), 1)
 
     def test_a_quota_stop_is_recorded_and_gated_as_before(self):
         task_id = self.task(1)
-        result, _launches, _printed = self.run(
+        result, _launches, _printed = self.start(
             task_id, _process(1, _error_cli(429, result='Usage limit reached.')))
         self.assertEqual(result, 1)
         self.assertEqual(self.store.get(task_id)['developer']['error_code'],
@@ -434,7 +437,7 @@ class AuthHoldGateTests(_Harness):
 
     def refuse_first(self, *, started_at=None, extra=()):
         first = self.task(1)
-        result, _launches, _printed = self.run(first, _auth_process(),
+        result, _launches, _printed = self.start(first, _auth_process(),
                                                started_at=started_at, extra=extra)
         self.assertEqual(result, 1)
         self.assertEqual(self.store.get(first)['developer']['error_code'], _AUTH)
@@ -446,7 +449,7 @@ class AuthHoldGateTests(_Harness):
         self.assertTrue(start_failure.is_auth_hold(hold))
         self.assertEqual((hold['status'], hold['source']), ('FAIL', 'LOCAL_OBSERVATION'))
         second = self.task(2)
-        self.assert_refused_before_launch(second, self.run(second, _process(0, _cli(),
+        self.assert_refused_before_launch(second, self.start(second, _process(0, _cli(),
                                                                            write='src.py')))
         with patch.object(worker_dispatch, 'evaluate', return_value=_ALLOWED):
             self.assertEqual(wa.quota_refusal(self.store, _WORKER), wa.REFUSAL_CODE)
@@ -458,7 +461,7 @@ class AuthHoldGateTests(_Harness):
         self.assertIsNone(cli._claude_auth_hold_refusal(self.store))
         with patch.object(worker_dispatch, 'evaluate', return_value=_ALLOWED):
             self.assertIsNone(wa.quota_refusal(self.store, _WORKER))
-        status, launches, _printed = self.run(second, _process(0, _cli(), write='src.py'))
+        status, launches, _printed = self.start(second, _process(0, _cli(), write='src.py'))
         self.assertEqual(status, 0)
         self.assertEqual(len(launches), 1)
 
@@ -554,7 +557,7 @@ class AuthHoldGateTests(_Harness):
             self.assertEqual(wa.quota_refusal(self.store, _WORKER), wa.REFUSAL_CODE)
         self.assertEqual(cli._claude_auth_hold_refusal(self.store), _HOLD)
         second = self.task(2)
-        self.assert_refused_before_launch(second, self.run(second, _process(0, _cli(),
+        self.assert_refused_before_launch(second, self.start(second, _process(0, _cli(),
                                                                            write='src.py')))
         # Other workers keep the old reading of an expired FAIL.
         self.assertFalse(start_failure.is_auth_hold(entry, 'opencode-developer'))
@@ -573,10 +576,10 @@ class AuthHoldGateTests(_Harness):
         with patch.object(self.store, 'record_worker_observation',
                           side_effect=LLMToolError('WORKER_AVAILABILITY_UNAVAILABLE')):
             # The hold write fails again: still refused.
-            self.assert_refused_before_launch(second, self.run(second, _process(0, _cli())))
+            self.assert_refused_before_launch(second, self.start(second, _process(0, _cli())))
         self.assertFalse(self.sidecar().exists())
         # With a working store the gate records the hold it found missing.
-        self.assert_refused_before_launch(second, self.run(second, _process(0, _cli())))
+        self.assert_refused_before_launch(second, self.start(second, _process(0, _cli())))
         hold = self.quota()
         self.assertTrue(start_failure.is_auth_hold(hold))
         self.recover(created_at=_stamp(_parse(hold['observed_at']) + timedelta(seconds=1)))
