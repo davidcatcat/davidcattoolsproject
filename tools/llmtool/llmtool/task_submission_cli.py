@@ -3362,7 +3362,9 @@ def run_task_review_dispatch(args, *, store=None):
     #1019: after the caller check, a head that fails task advance's pre-review
     test gate gets one refusal line with ``REVIEW_REMOTE_TEST_REQUIRED`` and
     exit 1, before any claim, Reviewer D6 or session. A replay of a bound
-    verdict for the registered D6 head needs no test evidence.
+    verdict for the registered D6 head needs no test evidence. #3833: when a
+    read the gate needs raises, the one line names
+    ``REVIEW_REMOTE_TEST_INPUT_UNREADABLE`` instead.
     """
     from . import pm_caller
     store = TaskStore() if store is None else store
@@ -3376,11 +3378,16 @@ def run_task_review_dispatch(args, *, store=None):
         _print(refusal)
         return 1
     from . import review_dispatch
+    refusals = []
     if not review_dispatch.cli_test_gate_allows(
             store=store, task_id=args.task_id, executor_task=args.executor_task,
-            pr_number=args.pr, version=getattr(args, 'version', 1)):
-        _print(pm_caller.refusal(args.task_id,
-                                 review_dispatch.REVIEW_REMOTE_TEST_REQUIRED))
+            pr_number=args.pr, version=getattr(args, 'version', 1),
+            refusals=refusals):
+        code = (refusals[0] if refusals and refusals[0] in (
+                    review_dispatch.REVIEW_REMOTE_TEST_REQUIRED,
+                    review_dispatch.REVIEW_REMOTE_TEST_INPUT_UNREADABLE)
+                else review_dispatch.REVIEW_REMOTE_TEST_REQUIRED)
+        _print(pm_caller.refusal(args.task_id, code))
         return 1
     from .review_dispatch import dispatch_review
     result = dispatch_review(store=store,
