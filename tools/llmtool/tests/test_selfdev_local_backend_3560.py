@@ -226,7 +226,7 @@ def _run_advance(store, *, config_path, check, comments=None):
                       return_value=SimpleNamespace(result_sha=HEAD, root=D6_ROOT)), \
          patch.object(remote_test, '_github_get',
                       return_value={'number': PR_NUMBER, 'head': {'sha': HEAD}}), \
-         patch.object(remote_test, '_config',
+         patch.object(remote_test, '_select_host',
                       side_effect=AssertionError('EC2 config must not be read')), \
          patch.object(remote_test, '_run_hosted',
                       side_effect=AssertionError('hosted must not run')), \

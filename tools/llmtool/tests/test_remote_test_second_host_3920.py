@@ -542,8 +542,15 @@ class AdvanceAndCliHostTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.config = Path(temp.name) / 'remote-test.json'
+        # The advance step reads the self-dev test backend setting and user state;
+        # both stay under the temporary directory (no file: the EC2 backend).
+        env = patch.dict('os.environ', {'XDG_STATE_HOME': str(Path(temp.name) / 'state')})
+        env.start()
+        self.addCleanup(env.stop)
         for target, value in (('llmtool.source_freshness.code_tree', 'd' * 64),
-                              ('llmtool.task_advance._fast_forward_installed_checkout', None)):
+                              ('llmtool.task_advance._fast_forward_installed_checkout', None),
+                              ('llmtool.selfdev_test_backend.default_config_path',
+                               Path(temp.name) / 'selfdev-test-backend.json')):
             started = patch(target, return_value=value)
             started.start()
             self.addCleanup(started.stop)
