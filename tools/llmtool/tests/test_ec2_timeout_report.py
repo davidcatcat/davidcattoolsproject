@@ -37,7 +37,7 @@ def _receipt(*, result="TIMEOUT", modules=("test_alpha",), elapsed=10,
         "started_at": "2026-01-02T03:04:05Z",
         "ended_at": "2026-01-02T03:04:15Z",
         "elapsed_s": elapsed,
-        "failures": list(failures),
+        "failures": None if failures is None else list(failures),
     }
     if module_results is not MISSING:
         receipt["module_results"] = module_results
