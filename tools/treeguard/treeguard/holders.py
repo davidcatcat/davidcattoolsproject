@@ -1,7 +1,12 @@
 """Find same-user processes that hold a worktree (Issue #2787, P1).
 
 The check runs only a lsof found below :data:`LSOF_PATHS`, without a shell,
-and parses its machine-readable field output with a pure parser.  The answer
+and parses its machine-readable field output with a pure parser.  lsof does
+not print non-ASCII path bytes as they are; it writes each such byte as a
+backslash, the letter ``x`` and two hexadecimal digits.  Name fields are
+unescaped before they are compared with the worktree path, and a name that
+cannot be unescaped is answered unknown rather than as an absence of
+holders.  The answer
 is one of :data:`STATE_HOLDERS`, :data:`STATE_NONE` or :data:`STATE_UNKNOWN`.
 An unknown answer always carries one of the stable upper-case reasons below.
 
@@ -37,6 +42,7 @@ REASON_LSOF_START_FAILED = 'LSOF_START_FAILED'
 REASON_LSOF_EXIT_NONZERO = 'LSOF_EXIT_NONZERO'
 REASON_LSOF_NO_OUTPUT = 'LSOF_NO_OUTPUT'
 REASON_LSOF_UNPARSEABLE = 'LSOF_UNPARSEABLE'
+REASON_LSOF_UNESCAPABLE = 'LSOF_UNESCAPABLE'
 
 
 @dataclass(frozen=True)
@@ -117,6 +123,43 @@ def is_inside_worktree(entry_path: str, worktree_root: str) -> bool:
     return path == root or path.startswith(prefix)
 
 
+_HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
+
+
+def _unescape_lsof_path(text: str) -> Optional[bytes]:
+    """Turn a lsof name field back into raw path bytes.
+
+    lsof prints each non-ASCII byte as a backslash, the letter ``x`` and two
+    hexadecimal digits instead of the byte itself.  ASCII characters pass
+    through unchanged, and a raw non-ASCII character is encoded as UTF-8 so
+    output lsof did not escape still round-trips.  A backslash must open a
+    complete ``\\xNN`` escape; return ``None`` when the text cannot be
+    turned back into bytes.
+    """
+
+    out = bytearray()
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char != '\\':
+            code = ord(char)
+            if code < 0x80:
+                out.append(code)
+            else:
+                out += char.encode('utf-8')
+            index += 1
+            continue
+        rest = text[index + 1:]
+        if (len(rest) < 3 or rest[0] != 'x'
+                or rest[1] not in _HEX_DIGITS
+                or rest[2] not in _HEX_DIGITS):
+            return None
+        out.append(int(rest[1:3], 16))
+        index += 4
+    return bytes(out)
+
+
 def _is_regular_executable(path: str) -> bool:
     if not os.path.isabs(path):
         return False
@@ -154,7 +197,12 @@ def _unknown(reason: str) -> HolderAnswer:
 
 
 def find_worktree_holders(worktree_root: str) -> HolderAnswer:
-    """Answer which same-user processes hold *worktree_root*."""
+    """Answer which same-user processes hold *worktree_root*.
+
+    lsof name fields are unescaped before the comparison; a name that
+    cannot be turned back into a path is answered unknown with
+    :data:`REASON_LSOF_UNESCAPABLE` rather than as an absence of holders.
+    """
 
     lsof = find_lsof_executable()
     if lsof is None:
@@ -189,11 +237,16 @@ def find_worktree_holders(worktree_root: str) -> HolderAnswer:
     except ValueError:
         return _unknown(REASON_LSOF_UNPARSEABLE)
 
-    pids = tuple(sorted({
-        entry.pid
-        for entry in entries
-        if is_inside_worktree(entry.path, worktree_root)
-    }))
+    pids = set()
+    for entry in entries:
+        entry_bytes = _unescape_lsof_path(entry.path)
+        if entry_bytes is None:
+            # The name cannot be turned back into a path, so the use cannot
+            # be placed; never answer NONE on a path we cannot read.
+            return _unknown(REASON_LSOF_UNESCAPABLE)
+        if is_inside_worktree(os.fsdecode(entry_bytes), worktree_root):
+            pids.add(entry.pid)
+    pids = tuple(sorted(pids))
     if not pids:
         return HolderAnswer(STATE_NONE)
     return HolderAnswer(STATE_HOLDERS, pids=pids)
