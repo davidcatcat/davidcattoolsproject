@@ -13186,7 +13186,8 @@ def run_task_delegate(args, *, store=None):
         _print(_task_view(saved))
         return 1
     artifact, normalization_tokens, rejection_code = _developer_normalized_output(
-        result.content, write_paths, source_files=source_files)
+        result.content, write_paths, source_files=source_files,
+        persistence={'source_sha': source_sha, 'executor_task_id': registration.task_id})
     if rejection_code is not None:
         saved = _persist_developer_output_rejection(
             store, task['task_id'], developer, rejection_code, usage, result.content,
