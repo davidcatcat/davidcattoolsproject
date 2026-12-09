@@ -1,8 +1,8 @@
 """#3628: bound security review dispatch, result recording, and repair.
 
 Tests cover:
-- dispatch_review(..., kind='security') for versions 91..9999, codex-reviewer only,
-  same-family refusal for Codex-authored Tasks, and range/kind refusals.
+- dispatch_review(..., kind='security') for versions 91..9999, any cross-family
+  Reviewer (see test_security_reviewer_choice), and range/kind refusals.
 - record_review_result(..., kind='security') binding to COMPLETED security claims
   with review_kind='security' and session_id='secreview-<event_id>', without reading
   GitHub comments, plus unbound/mismatched/forged refusals.
@@ -360,22 +360,15 @@ class SecurityReviewBoundDispatchTests(unittest.TestCase):
             )
         self.assertEqual(sec_err.exception.review_dispatch_code, 'REVIEW_RESULT_CLAIM_MISSING')
 
-    def test_security_dispatch_selects_codex_only_and_refuses_codex_author(self):
-        codex_task = _make_task_record(task_id='d' * 32, profile='codex')
+    def test_security_dispatch_refuses_a_reviewer_of_the_author_family(self):
         with patch.object(review_dispatch.worker_dispatch, 'evaluate',
                           return_value=SimpleNamespace(allowed=True, reason_code='ALLOWED')):
-            with self.assertRaises(LLMToolError) as same_family:
-                review_dispatch._select_reviewer(codex_task, kind='security')
-            self.assertEqual(
-                same_family.exception.review_dispatch_code,
-                'SECURITY_REVIEWER_SAME_FAMILY',
-            )
             for other in ('claude-reviewer', 'agy-reviewer'):
                 with self.subTest(reviewer=other), self.assertRaises(LLMToolError) as not_allowed:
                     review_dispatch._select_reviewer(self.task, other, kind='security')
                 self.assertEqual(
                     not_allowed.exception.review_dispatch_code,
-                    'REVIEWER_NOT_ALLOWED',
+                    'SECURITY_REVIEWER_SAME_FAMILY',
                 )
             self.assertEqual(
                 review_dispatch._select_reviewer(self.task, kind='security'),

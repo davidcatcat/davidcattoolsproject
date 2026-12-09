@@ -63,7 +63,7 @@ A refused local commit must not reach origin, including in history. This is a PM
 
 **False positives: two separate routes (Owner O4 option a, #1943).** Fixing the screen and releasing the refused item are separate.
 
-- **Route 1, screen fix:** a new Task limited to the screen code and rules, with RCA and a regression test (synthetic fixtures under the existing rule). It carries metadata only (rule name, line, classification), never the refused content. Codex security review, formal cross-family review and CI apply.
+- **Route 1, screen fix:** a new Task limited to the screen code and rules, with RCA and a regression test (synthetic fixtures under the existing rule). It carries metadata only (rule name, line, classification), never the refused content. Security review, formal cross-family review and CI apply.
   An independent Reviewer's local confirmation of the false positive is the condition for starting Route 1, and is used for nothing else.
 - **Route 2, the refused item:** it stays blocked, and no Reviewer opinion releases it. It may restart only when all of these hold: the screen fix is merged; the fixed screen is installed and verified; the original source still exists; its digest matches the recorded digest exactly; the fixed screen rescans that same source with no hit.
   Then at most one new compliant Task starts from latest `main` under the rules above. A missing source, a digest mismatch, a hit or incomplete verification keeps it blocked. A second screen fix in the same rule family is an Owner question (`R-SECURITY`).

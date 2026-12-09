@@ -3084,7 +3084,9 @@ def run_task_review_prompt(args, *, store=None):
     except LLMToolError:
         refuse('REVIEW_PROMPT_CONTRACT_MISSING')
     lines.append(write_paths_line)
-    if reviewer_actor in ('Codex', 'AGY'):
+    # A security review by Claude also returns its verdict as one JSON object.
+    if (reviewer_actor in ('Codex', 'AGY') or
+            review_classify.is_security_version(version)):
         lines.extend((
             '<<< END PM TASK CONTRACT DATA >>>',
             *developer_reply_lines,
