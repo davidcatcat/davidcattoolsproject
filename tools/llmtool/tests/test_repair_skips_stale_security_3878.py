@@ -16,6 +16,7 @@ from unittest import mock
 
 from llmtool import review_repair, review_result, task_store
 from llmtool.errors import LLMToolError
+import worker_policy_fixture
 
 try:
     from tests.test_security_review_bound_dispatch_3628 import (  # noqa: F401
@@ -93,6 +94,7 @@ class RepairSkipsStaleSecurityTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        self.policy_path = worker_policy_fixture.install(self)
         self.store = task_store.TaskStore(Path(self.temp.name).resolve() / 'tasks')
 
     def _seed_task(self, *, claims, events):

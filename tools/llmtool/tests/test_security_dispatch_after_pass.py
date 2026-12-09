@@ -16,6 +16,7 @@ from llmtool.errors import LLMToolError
 from llmtool.task_verification import AcceptanceCriterion, CriterionKind, TaskContract
 
 import review_trust_fixture
+import worker_policy_fixture
 
 
 TASK = 'a' * 32
@@ -180,6 +181,7 @@ class SecurityDispatchAfterPassTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        self.policy_path = worker_policy_fixture.install(self)
         self.store = task_store.TaskStore(Path(self.temp.name).resolve() / 'tasks')
         self.task = self.store.create(_make_task_record())
         self.digest = self.task['task_binding']['contract_digest']
