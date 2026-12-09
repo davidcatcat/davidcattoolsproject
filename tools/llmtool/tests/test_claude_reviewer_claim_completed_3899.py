@@ -43,7 +43,7 @@ USAGE = {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15,
          'cached_prompt_tokens': 0}
 
 
-def _make_store(root, *, state='DISPATCHED', **claim_changes):
+def _make_store(root, *, state='DISPATCHED', route='claude-reviewer', **claim_changes):
     contract = {
         'schema_version': 1, 'contract_version': 1, 'task_id': TASK,
         'goal': 'test claude reviewer claim completion', 'authorized_scope': ['pm-planning'],
@@ -55,6 +55,9 @@ def _make_store(root, *, state='DISPATCHED', **claim_changes):
              'state': state, 'reviewer_task': REVIEWER, 'native_session_id': SESSION,
              'account_mode': 'ROLES', 'claimed_at': CLAIMED_AT, 'updated_at': CLAIMED_AT,
              'review_kind': 'formal'}
+    if route is not None:
+        # Review dispatch records the Claude Reviewer route on the claims it makes.
+        claim['reviewer_route'] = route
     claim.update(claim_changes)
     record = {
         'schema_version': 2, 'task_id': TASK, 'run_id': RUN,
@@ -209,6 +212,24 @@ class ClaudeClaimCompletionTests(unittest.TestCase):
         self.assertEqual(after['review_dispatch_claim'], record['review_dispatch_claim'])
         self.assertEqual(after['completion_events'], record['completion_events'])
         self.assertEqual(after['record_sha256'], record['record_sha256'])
+
+    def test_claim_without_the_claude_route_is_not_completed(self):
+        # security v91 F1: a ROLES claim not recorded as dispatched to
+        # claude-reviewer (as a Codex or AGY claim is) stays DISPATCHED, even with
+        # a bound Claude verdict and transcript; the event is still recorded.
+        raw = _make_store(self.base / 'no-route', route=None)
+        store = FamilyStore(raw, 'codex')
+        body = _verdict(_digest(raw))
+        _write_transcript(self.config, body)
+        result = review_result.record_review_result(
+            store=store, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
+            github_get=lambda _path: [_comment(body)], common_dir=self.common,
+            config_dir=str(self.config))
+        self.assertEqual(result['state'], 'REVIEW_PASS')
+        claim = _claim(raw)
+        self.assertEqual(claim['state'], 'DISPATCHED')
+        self.assertNotIn('review_result', claim)
+        self.assertNotIn('reviewer_route', claim)
 
     def test_transcript_of_another_session_leaves_the_claim(self):
         body = _verdict(self.digest)
@@ -399,6 +420,7 @@ class ClaudeClaimStoreTransitionTests(unittest.TestCase):
         self.assertEqual(claim['state'], 'COMPLETED')
         self.assertEqual(claim['usage'], USAGE)
         self.assertEqual(claim['updated_at'], CLAIMED_AT)
+        self.assertEqual(claim['reviewer_route'], 'claude-reviewer')
         self.assertEqual(claim['review_result']['source']['kind'], 'CLAUDE_TRANSCRIPT')
 
     def test_store_accepts_a_bound_fail_completion(self):
@@ -407,7 +429,35 @@ class ClaudeClaimStoreTransitionTests(unittest.TestCase):
         self.assertEqual(_claim(store)['review_result']['verdict'], 'FAIL')
 
     def test_store_refuses_another_route(self):
-        self.assert_refused(self.store_with_event('codex', account_mode='CODEX_CLI'))
+        self.assert_refused(self.store_with_event('codex', route=None,
+                                                  account_mode='CODEX_CLI'))
+
+    def test_store_refuses_a_shared_account_mode_claim_not_dispatched_to_claude(self):
+        # security v91 F1: ROLES and EXPLICIT are also the account modes of Codex
+        # and AGY claims. Without the recorded Claude route such a claim never
+        # completes from a Claude transcript result, however well bound.
+        self.assert_refused(self.store_with_event('roles', route=None, account_mode='ROLES'))
+        self.assert_refused(self.store_with_event('explicit', route=None,
+                                                  account_mode='EXPLICIT'))
+
+    def test_store_refuses_dropping_or_changing_the_route(self):
+        store = self.store_with_event('route-change')
+        before = store.get(TASK)
+        claim = before['review_dispatch_claim'][0]
+        dropped = {key: value for key, value in claim.items() if key != 'reviewer_route'}
+        dropped.update(state='COMPLETED', review_result=self.claude_result(store))
+        with self.assertRaises(LLMToolError) as raised:
+            store.compare_and_update(
+                TASK, expected={'record_sha256': before['record_sha256']},
+                review_dispatch_claim=[dropped])
+        self.assertEqual(raised.exception.task_store_error_code, TRANSITION_INVALID)
+        self.assertEqual(store.get(TASK)['record_sha256'], before['record_sha256'])
+
+    def test_store_refuses_a_route_on_a_codex_claim(self):
+        with self.assertRaises(LLMToolError):
+            _make_store(self.base / 'codex-route', account_mode='CODEX_CLI')
+        with self.assertRaises(LLMToolError):
+            _make_store(self.base / 'other-route', route='agy-reviewer')
 
     def test_store_refuses_a_security_claim(self):
         # A new Task never carries a security claim; one is appended CLAIMED to an

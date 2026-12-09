@@ -1090,12 +1090,14 @@ def _claude_completion_candidate(claim):
     """#3899: True when a claim names a Claude Reviewer session and Reviewer D6.
 
     Only such a claim has a transcript of its own to bind a verdict to. A Codex
-    claim, and a claim without a session or Reviewer task of the Claude shape,
-    is never one.
+    or AGY claim, a claim not recorded as dispatched to claude-reviewer (the
+    store's own route check, security v91 F1), and a claim without a session or
+    Reviewer task of the Claude shape, is never one.
     """
     from . import review_transcript
+    from .task_store import claude_reviewer_claim
     session, reviewer = claim.get('native_session_id'), claim.get('reviewer_task')
-    return (claim.get('account_mode') != 'CODEX_CLI' and
+    return (claude_reviewer_claim(claim) and
             type(session) is str and review_transcript._UUID.fullmatch(session) is not None and
             type(reviewer) is str and
             review_transcript._REVIEWER.fullmatch(reviewer) is not None)

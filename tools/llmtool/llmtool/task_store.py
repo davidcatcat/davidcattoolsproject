@@ -344,6 +344,26 @@ _REVIEW_COMMENT_RESULT_FIELDS = _REVIEW_DISPATCH_RESULT_FIELDS | frozenset((
 _REVIEW_CLAUDE_RESULT_FIELDS = _REVIEW_DISPATCH_RESULT_FIELDS | frozenset((
     'comment_id', 'source'))
 _REVIEW_CLAUDE_SOURCE_KIND = 'CLAUDE_TRANSCRIPT'
+# #3899 (security v91 F1): the Reviewer route review dispatch records on an
+# ordinary claim it makes to the Claude Reviewer. ROLES and EXPLICIT are shared
+# with other routes, so only this marker, or an account mode only the Claude
+# Reviewer ever used, shows that a claim was dispatched to claude-reviewer.
+REVIEW_CLAIM_ROUTE_CLAUDE = 'claude-reviewer'
+_REVIEW_CLAUDE_ONLY_ACCOUNT_MODES = frozenset((
+    'EXPLICIT_CLAUDE_CONFIG_DIR', 'DEFAULT_SECOND_ACCOUNT'))
+
+
+def claude_reviewer_claim(item):
+    """#3899: True only for an ordinary claim dispatched to the Claude Reviewer.
+
+    A ruling claim, a Codex claim, and a claim with neither the recorded
+    Claude route nor a Claude-only account mode is never one.
+    """
+    return (type(item) is dict and 'purpose' not in item and
+            item.get('account_mode') != 'CODEX_CLI' and
+            (item.get('reviewer_route') == REVIEW_CLAIM_ROUTE_CLAUDE or
+             ('reviewer_route' not in item and
+              item.get('account_mode') in _REVIEW_CLAUDE_ONLY_ACCOUNT_MODES)))
 _REVIEW_CLAUDE_VERDICT_MARKER = re.compile(
     r'<!-- activity: type=review_verdict actor=Claude target=PM status=(?:PASS|FIX|FAIL) -->\Z')
 _REVIEW_USAGE_UNKNOWN_REASONS = frozenset((
@@ -3317,13 +3337,18 @@ def _validate(record, *, strict=True, repository_pattern=None):
                                            'review_kind', 'purpose', 'dispute',
                                            'reviewer', 'launch_refusal',
                                            'usage', 'usage_unknown',
-                                           'comment_result')) not in (
+                                           'comment_result', 'reviewer_route')) not in (
                         _REVIEW_DISPATCH_CLAIM_FIELDS,
                         _REVIEW_DISPATCH_CLAIM_FIELDS | frozenset(('review_result',)),
                         _REVIEW_DISPATCH_CLAIM_ACCOUNT_FIELDS,
                         _REVIEW_DISPATCH_CLAIM_ACCOUNT_FIELDS |
                         frozenset(('review_result',))) or
                     ruling_keys_count not in (0, 3) or
+                    # #3899: only an ordinary non-Codex claim names the Claude route.
+                    ('reviewer_route' in item and
+                     (item['reviewer_route'] != REVIEW_CLAIM_ROUTE_CLAUDE or
+                      'purpose' in item or
+                      item.get('account_mode') == 'CODEX_CLI')) or
                     ('launch_refusal' in item and
                      (item.get('purpose') != 'dispute_ruling' or
                       item.get('state') != 'UNKNOWN' or
@@ -3478,7 +3503,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                     text = result['review_text']
                     lines = [line for line in text.splitlines() if line.strip()]
                     if (item.get('review_kind') != 'formal' or
-                            item.get('account_mode') == 'CODEX_CLI' or
+                            not claude_reviewer_claim(item) or
                             'comment_result' in item or
                             type(source) is not dict or
                             set(source) != frozenset(('kind', 'output_sha256')) or
@@ -7835,7 +7860,8 @@ class TaskStore:
                                     'executor_task', 'pr', 'head_sha', 'version',
                                     'account_mode', 'account', 'claimed_at',
                                     'reviewer_task', 'rules_sha256', 'review_kind',
-                                    'purpose', 'dispute', 'reviewer')) and
+                                    'purpose', 'dispute', 'reviewer',
+                                    'reviewer_route')) and
                                 (after.get('state') == 'COMPLETED' or
                                  'review_result' not in after) and
                                 'comment_result' not in after and
@@ -7909,7 +7935,9 @@ class TaskStore:
                                     claude_source.get('kind') == _REVIEW_CLAUDE_SOURCE_KIND and
                                     set(claude_result) == _REVIEW_CLAUDE_RESULT_FIELDS and
                                     claude_result.get('head') == before.get('head_sha') and
-                                    before.get('account_mode') != 'CODEX_CLI' and
+                                    # security v91 F1: only a claim dispatched to
+                                    # claude-reviewer, never ROLES/EXPLICIT alone.
+                                    claude_reviewer_claim(before) and
                                     type(before.get('native_session_id')) is str and
                                     type(before.get('reviewer_task')) is str and
                                     'comment_result' not in before and
