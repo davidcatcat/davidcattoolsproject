@@ -7,7 +7,8 @@ wrote that record on the paths where it ends the run itself (its own limit, an
 output limit, a normal exit). These tests pin that it also writes it when it
 notices that its output pipe is closed (the caller is gone) and when it is told
 to stop by SIGTERM or SIGHUP, provided the cleanup of the whole process tree is
-confirmed; that an unconfirmed cleanup still leaves no record; that the
+confirmed, including a stop that lands between the spawn and the streaming
+loop; that an unconfirmed cleanup still leaves no record; that the
 caller's own result for the interrupted run is unchanged (cleanup unknown);
 and that the unchanged clearance check answers TERMINATED for the record the
 runner wrote.
@@ -89,13 +90,18 @@ def tearDownModule():
         shutil.rmtree(_STANDIN_SANDBOX_DIR, ignore_errors=True)
 
 
-def _host_env(site_dir: Path, *, process_table_fails: bool = False) -> dict[str, str]:
+def _host_env(site_dir: Path, *, process_table_fails: bool = False,
+              self_stop: tuple[str, int, Path] | None = None) -> dict[str, str]:
     """Environment for running a host-side script locally.
 
     A sitecustomize stand-in gives a fixed boot id; off Linux it also reports
     Linux and a successful prctl call. With ``process_table_fails`` the
     process table cannot be read (no /proc listing, no ps), so the host can
-    never confirm its cleanup.
+    never confirm its cleanup. With ``self_stop=(point, signal, pid_path)``
+    the host writes the pid of its spawned sandbox child to ``pid_path`` and
+    sends itself the stop signal at a fixed point between the spawn and the
+    streaming loop: ``after_spawn`` right after the spawn returns,
+    ``selector_setup`` while the streaming selector is set up.
     """
     lines = [
         'import builtins, io',
@@ -148,6 +154,30 @@ def _host_env(site_dir: Path, *, process_table_fails: bool = False) -> dict[str,
             '    return _orig_popen(cmd, *args, **kwargs)',
             'subprocess.Popen = _failing_popen',
         ]
+    if self_stop is not None:
+        point, stop_signal, pid_path = self_stop
+        lines += [
+            'import os, selectors, subprocess',
+            f'_STOP_POINT = {point!r}',
+            f'_STOP_SIGNAL = {int(stop_signal)!r}',
+            f'_SPAWN_PID_PATH = {str(pid_path)!r}',
+            '_orig_spawn_popen = subprocess.Popen',
+            'class _SpawnWatch(_orig_spawn_popen):',
+            '    def __init__(self, *args, **kwargs):',
+            '        super().__init__(*args, **kwargs)',
+            '        if kwargs.get("start_new_session"):',
+            '            with open(_SPAWN_PID_PATH, "w") as fh:',
+            '                fh.write(str(self.pid))',
+            '            if _STOP_POINT == "after_spawn":',
+            '                os.kill(os.getpid(), _STOP_SIGNAL)',
+            'subprocess.Popen = _SpawnWatch',
+            '_orig_default_selector = selectors.DefaultSelector',
+            'def _stopping_selector(*args, **kwargs):',
+            '    if _STOP_POINT == "selector_setup":',
+            '        os.kill(os.getpid(), _STOP_SIGNAL)',
+            '    return _orig_default_selector(*args, **kwargs)',
+            'selectors.DefaultSelector = _stopping_selector',
+        ]
     (site_dir / 'sitecustomize.py').write_text('\n'.join(lines) + '\n', encoding='utf-8')
     env = dict(os.environ)
     existing = env.get('PYTHONPATH', '')
@@ -196,12 +226,14 @@ class _HostRun:
     """One local host-script run whose caller is cut off on purpose."""
 
     def __init__(self, test: unittest.TestCase, *, mode: str, ending: str,
-                 stop_signal: int | None = None, process_table_fails: bool = False):
+                 stop_signal: int | None = None, process_table_fails: bool = False,
+                 stop_point: str | None = None):
         self.test = test
         self.mode = mode
         self.ending = ending
         self.stop_signal = stop_signal
         self.process_table_fails = process_table_fails
+        self.stop_point = stop_point
         self.tmp = Path(tempfile.mkdtemp(prefix='disconnect-record-'))
         test.addCleanup(shutil.rmtree, str(self.tmp), True)
         self.remote_dir = self.tmp / 'remote_work'
@@ -209,6 +241,7 @@ class _HostRun:
         self.launch_record = self.tmp / 'launch.json'
         self.term_record = Path(str(self.launch_record) + '.terminated')
         self.pid_file = self.tmp / 'pids.json'
+        self.spawn_pid_file = self.tmp / 'spawn.pid'
         self.site_dir = self.tmp / 'site'
         self.site_dir.mkdir()
         self.hosts: list[subprocess.Popen] = []
@@ -237,7 +270,11 @@ class _HostRun:
         )
 
     def _transport(self, argv, script, wait):
-        env = _host_env(self.site_dir, process_table_fails=self.process_table_fails)
+        self_stop = None
+        if self.ending == 'self_stop':
+            self_stop = (self.stop_point, self.stop_signal, self.spawn_pid_file)
+        env = _host_env(self.site_dir, process_table_fails=self.process_table_fails,
+                        self_stop=self_stop)
         proc = subprocess.Popen(
             [sys.executable, '-'],
             stdin=subprocess.PIPE,
@@ -250,6 +287,12 @@ class _HostRun:
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
         proc.stdin.write(script.encode('utf-8'))
         proc.stdin.close()
+        if self.ending == 'self_stop':
+            # The host stops itself at the chosen point (see _host_env); the
+            # caller only collects what it sent.
+            out, err = proc.communicate(timeout=15.0)
+            self.head = out
+            return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
         self.head = _read_until_spawn(proc.stdout)
         _wait_for_file(self.pid_file)
         if self.ending == 'caller_gone':
@@ -298,6 +341,14 @@ class _HostRun:
                 pids = json.loads(self.pid_file.read_text(encoding='utf-8'))
             except ValueError:
                 pids = []
+        else:
+            pids = []
+        if self.spawn_pid_file.exists():
+            try:
+                pids.append(int(self.spawn_pid_file.read_text(encoding='utf-8')))
+            except ValueError:
+                pass
+        if pids:
             for pid in pids:
                 try:
                     os.kill(pid, signal.SIGKILL)
@@ -405,6 +456,39 @@ class ConfirmedCleanupRecordTests(unittest.TestCase):
                 self.assertEqual(run.tail, b'')
                 self.assertEqual(_wait_gone(run.pids()), [])
                 self._assert_record_and_clearance(run)
+
+    def test_stop_signal_between_spawn_and_streaming_loop_records_confirmed_cleanup(self):
+        # Review F1 (#3718): a stop that lands after the child is spawned but
+        # before the streaming loop's cleanup block (right after the spawn
+        # returns, or during the selector setup) still ends with the child
+        # tree gone and the termination record written.
+        self.assertTrue(_STOP_SIGNALS)
+        for point in ('after_spawn', 'selector_setup'):
+            for name, sig in _STOP_SIGNALS:
+                with self.subTest(point=point, signal=name):
+                    run = _HostRun(self, mode='silent', ending='self_stop',
+                                   stop_signal=sig, stop_point=point)
+                    runner, error = run.run()
+                    self.assertEqual(error.code, rrp.REMOTE_CONNECTION_LOST)
+                    self.assertEqual(error.facts.get('result_known'), False)
+                    self.assertEqual(runner.last_cleanup_status, 'UNKNOWN')
+                    self.assertEqual(runner.last_boot_id, BOOT_ID)
+                    self.assertTrue(run.head.startswith(STARTED))
+                    if point == 'selector_setup':
+                        # The spawn frame was sent; nothing followed it.
+                        self.assertTrue(run.head.endswith(b'\nS\n'))
+                        self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_LAUNCHED)
+                    else:
+                        self.assertNotIn(b'\nS\n', run.head)
+
+                    # The host ended on the stop signal itself.
+                    self.assertEqual(run.host().returncode, 128 + sig)
+                    self.assertTrue(run.spawn_pid_file.exists())
+                    pids = [int(run.spawn_pid_file.read_text(encoding='utf-8'))]
+                    if run.pid_file.exists() and run.pid_file.stat().st_size:
+                        pids += run.pids()
+                    self.assertEqual(_wait_gone(pids), [])
+                    self._assert_record_and_clearance(run)
 
     def test_unconfirmed_cleanup_on_those_paths_writes_no_record(self):
         endings = [('caller_gone', None)] + [('stopped', sig) for _name, sig in _STOP_SIGNALS]

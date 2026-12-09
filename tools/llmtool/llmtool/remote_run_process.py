@@ -665,8 +665,34 @@ def _stdout_closed(poller):
     return False
 
 
+_STOP_STATE = {'defer': False, 'pending': None}
+
+
 def _handle_term_signal(signum, _frame):
+    # While a stop is deferred (from just before the child is spawned until
+    # the runner is inside a block that cleans the child up on any exit), the
+    # stop is only noted; _resume_term_signals raises it there (#3718).
+    if _STOP_STATE['defer']:
+        if _STOP_STATE['pending'] is None:
+            _STOP_STATE['pending'] = signum
+        return
+    # The runner is ending: a further stop is only noted, so it cannot cut
+    # the cleanup that the stop now runs short.
+    _STOP_STATE['defer'] = True
     raise SystemExit(128 + signum)
+
+
+def _defer_term_signals():
+    _STOP_STATE['defer'] = True
+
+
+def _resume_term_signals():
+    # Call only where a SystemExit is covered by the child's cleanup.
+    _STOP_STATE['defer'] = False
+    pending = _STOP_STATE['pending']
+    if pending is not None:
+        _STOP_STATE['pending'] = None
+        raise SystemExit(128 + pending)
 
 
 def _enable_subreaper():
@@ -1027,6 +1053,11 @@ def _main():
         _write_frame(b'N\nT 1\n')
         return 0
 
+    # From the launch decision on, a stop signal is deferred until the runner
+    # is inside a block that cleans up the child on any exit, so no stop can
+    # land between the spawn and that block and leave the child running or
+    # the launch without a termination record (#3718).
+    _defer_term_signals()
     if launch_record_path is not None:
         boot_id = _read_boot_id()
         if boot_id is None:
@@ -1053,6 +1084,13 @@ def _main():
         str(status_w), json.dumps(host_env, separators=(',', ':'), sort_keys=True),
         cli_real, *args,
     ]
+    if _STOP_STATE['pending'] is not None:
+        # Told to stop before anything was spawned: nothing runs, so the
+        # launch is recorded as terminated before the stop takes effect.
+        os.close(status_r)
+        os.close(status_w)
+        _write_terminated_record(launch_record_path, boot_id)
+        _resume_term_signals()
     try:
         proc = subprocess.Popen(
             command,
@@ -1070,6 +1108,8 @@ def _main():
         os.close(status_r)
         os.close(status_w)
         _write_terminated_record(launch_record_path, boot_id)
+        # Nothing was spawned: a stop noted meanwhile may take effect now.
+        _resume_term_signals()
         msg = f'{type(exc).__name__}: {exc}\n'.encode('utf-8', 'replace')[:max_stderr]
         _write_frame(b'N\n')
         _write_frame(f'E {len(msg)}\n'.encode('ascii') + msg)
@@ -1082,7 +1122,14 @@ def _main():
     # normal process exit; it ends the run as unavailable. The spawn frame is
     # written only after the launch step reports that the CLI exec succeeded.
     try:
+        # A stop noted since the spawn takes effect here, where the child's
+        # cleanup covers it.
+        _resume_term_signals()
         outcome, status_data, deadline_hit = _await_launch(proc, status_r, deadline)
+        # Defer again until the next covering block: the not-launched branch
+        # below cleans up the child itself, and the launched path resumes
+        # only inside the streaming block's try.
+        _defer_term_signals()
     except BaseException:
         _end_run_cleanup(proc, timeout, launch_record_path, boot_id)
         os.close(status_r)
@@ -1098,6 +1145,9 @@ def _main():
         if not cleaned:
             return 1
         _write_terminated_record(launch_record_path, boot_id)
+        # The child tree is gone and recorded: a stop noted meanwhile may
+        # take effect now, before any report write that could block.
+        _resume_term_signals()
         if final == 'launched':
             # The CLI exec succeeded after all: it was launched.
             _write_frame(b'S\n')
@@ -1127,27 +1177,26 @@ def _main():
         return 1
     os.close(status_r)
 
-    try:
-        _write_frame(b'S\n')
-    except BaseException as exc:
-        # The caller is gone (the spawn frame could not be sent) or the
-        # runner was told to stop.
-        _end_run_cleanup(proc, timeout, launch_record_path, boot_id)
-        proc.stdout.close()
-        proc.stderr.close()
-        if not isinstance(exc, Exception):
-            raise
-        return 1
-
     out_total = 0
     err_total = 0
-    selector = selectors.DefaultSelector()
-    poller = None
-    if hasattr(select, 'poll'):
-        poller = select.poll()
-        poller.register(sys.stdout.fileno(), getattr(select, 'POLLOUT', 0))
+    selector = None
     cleanup_done = False
+    # Everything from here to the end of the run, including the spawn frame
+    # and the selector and poller setup, is inside this block: any exit,
+    # including a stop signal at any point, cleans up the child (#3718).
     try:
+        # A stop noted since the launch step's report takes effect here.
+        _resume_term_signals()
+        try:
+            _write_frame(b'S\n')
+        except Exception:
+            # The caller is gone (the spawn frame could not be sent).
+            return 1
+        selector = selectors.DefaultSelector()
+        poller = None
+        if hasattr(select, 'poll'):
+            poller = select.poll()
+            poller.register(sys.stdout.fileno(), getattr(select, 'POLLOUT', 0))
         for stream, tag in ((proc.stdout, b'O'), (proc.stderr, b'E')):
             os.set_blocking(stream.fileno(), False)
             selector.register(stream, selectors.EVENT_READ, tag)
@@ -1212,12 +1261,16 @@ def _main():
     except (BrokenPipeError, OSError):
         return 1
     finally:
+        # Inline, not a call: no stop can be raised between here and the
+        # cleanup below.
+        _STOP_STATE['defer'] = True
         if not cleanup_done:
             # The caller is gone (output pipe closed or failed) or the runner
             # was told to stop (SIGTERM, SIGHUP): no report reaches the
             # caller, but a confirmed cleanup is still recorded (#3718).
             _end_run_cleanup(proc, timeout, launch_record_path, boot_id)
-        selector.close()
+        if selector is not None:
+            selector.close()
         proc.stdout.close()
         proc.stderr.close()
 
