@@ -30,6 +30,19 @@ from llmtool.task_submission_cli import (
     _patch_paths, _strict_developer_output_rejection,
 )
 
+try:
+    import test_opencode_store_sensitive_3839 as _opencode_harness
+except ImportError:
+    from tests import test_opencode_store_sensitive_3839 as _opencode_harness
+
+
+def setUpModule():
+    _opencode_harness.setUpModule()
+
+
+def tearDownModule():
+    _opencode_harness.tearDownModule()
+
 CODE = 'DEVELOPER_OUTPUT_SENSITIVE'
 KW = 'to' + 'ken'
 PW = 'pass' + 'word'
@@ -234,6 +247,56 @@ class StoreAgreementTests(unittest.TestCase):
         with patch.object(task_store, '_admission_sources', return_value=_sources):
             self.assertTrue(task_store._artifact_refused_at_write(
                 self._developer(value)))
+
+
+class PendingContextTests(unittest.TestCase):
+    """The final pre-write screen takes the record the store will write."""
+
+    def _developer(self, value):
+        return {
+            'artifact': value,
+            'artifact_sha256': hashlib.sha256(value.encode('utf-8')).hexdigest(),
+            'source_sha': HEAD,
+            'executor_task_id': EXECUTOR,
+        }
+
+    def test_strict_and_normalized_screens_use_the_store_decision(self):
+        value = _insert_diff(_SOURCE, 10, [KW + ' = other'])
+        developer = self._developer(value)
+        # The route's own sources release the match, but the store's evidence
+        # is unavailable, so the store refuses. The pending record carries the
+        # store's exact artifact, digest, source revision and executor D6.
+        with patch.object(task_store, '_admission_sources',
+                          return_value=_removed_worktree):
+            self.assertIsNone(_strict_developer_output_rejection(
+                value, [PY], sources=_sources))
+            self.assertEqual(_strict_developer_output_rejection(
+                value, [PY], sources=_sources, developer=developer), CODE)
+            self.assertEqual(_developer_output_rejection(
+                value, [PY], normalize=False, sources=_sources,
+                developer=developer), CODE)
+            self.assertEqual(_developer_output_rejection(
+                value, [PY], normalize=True, developer=developer), CODE)
+
+    def test_opencode_result_path_refuses_before_the_store_write(self):
+        value = _insert_diff(_SOURCE, 10, [KW + ' = other'], path='src.py')
+
+        def route_sources(_path):
+            return _SOURCE
+
+        status, store, _printed, _stderr = (
+            _opencode_harness.OpenCodeStoreSensitiveTests._run(
+                self, diff=value, extra_patches=(
+                    patch.object(_opencode_harness.submission_cli, '_revision_sources',
+                                 return_value=route_sources),
+                    patch.object(task_store, '_admission_sources',
+                                 return_value=_removed_worktree),
+                )))
+        self.assertEqual(status, 1)
+        developer = store.get(_opencode_harness._TASK_ID)['developer']
+        self.assertEqual((developer['state'], developer['error_code']),
+                         ('DEVELOPER_OUTPUT_REJECTED', CODE))
+        self.assertIsNone(developer['artifact'])
 
 
 if __name__ == '__main__':

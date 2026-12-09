@@ -5456,6 +5456,19 @@ def _mapping_sources(source_files):
     return lambda path: source_files[path]
 
 
+def _pending_artifact_developer(developer, artifact, *, source_sha, executor_task_id):
+    """The record the store will write, for the final pre-write screen.
+
+    It carries the exact artifact, its digest, the dispatched source revision
+    and the registered executor D6, so the screen asks the store's own write
+    decision with the same evidence the store will use.
+    """
+    return dict(
+        developer, artifact=artifact,
+        artifact_sha256=hashlib.sha256(artifact.encode('utf-8')).hexdigest(),
+        source_sha=source_sha, executor_task_id=executor_task_id)
+
+
 def _revision_sources(root, source_sha):
     """Pre-image reader for one revision; reads a blob only when asked."""
     def read(path):
@@ -5605,11 +5618,13 @@ def _invalid_developer_text(value):
 
 
 def _strict_developer_output_rejection(value, write_paths, *, allow_new_files=True,
-                                       sources=None):
+                                       sources=None, developer=None):
     """Apply the unchanged envelope, strict diff, and write-scope checks.
 
     ``sources`` optionally reads a path's pre-image text so the diff screen
     can prove a Python release against the file's unchanged lines.
+    ``developer``, when given, is the store record the artifact will be
+    written to, so the screen also consults the store's write decision.
     """
     if type(value) is not str or not value.strip():
         return 'DEVELOPER_OUTPUT_INVALID_ENVELOPE'
@@ -5621,7 +5636,8 @@ def _strict_developer_output_rejection(value, write_paths, *, allow_new_files=Tr
         return 'DEVELOPER_OUTPUT_TOO_LARGE'
     if _invalid_developer_text(value):
         return 'DEVELOPER_OUTPUT_INVALID_TEXT'
-    if developer_diff_sensitive(value, _added_diff_content(value), _patch_paths, sources):
+    if developer_diff_sensitive(value, _added_diff_content(value), _patch_paths, sources,
+                                developer):
         return 'DEVELOPER_OUTPUT_SENSITIVE'
     if not value.startswith('diff --git '):
         return 'DEVELOPER_OUTPUT_INVALID_ENVELOPE'
@@ -5639,14 +5655,24 @@ def _strict_developer_output_rejection(value, write_paths, *, allow_new_files=Tr
     return None
 
 
-def _developer_normalized_output(value, write_paths, *, source_files=None):
+def _developer_normalized_output(value, write_paths, *, source_files=None, developer=None):
     """Normalize salvageable text, then preserve strict rejection categories."""
     original_value = value
     value = _recount_developer_hunks(value) if type(value) is str else value
     recount_tokens = (('HUNK_COUNTS_RECOUNTED',)
                       if value != original_value else ())
     sources = _mapping_sources(source_files)
-    original_rejection = _strict_developer_output_rejection(value, write_paths, sources=sources)
+
+    def candidate_developer(text):
+        """The pending record for the exact text this screen pass may write."""
+        if developer is None or type(text) is not str:
+            return developer
+        return dict(developer, artifact=text,
+                    artifact_sha256=hashlib.sha256(
+                        text.encode('utf-8')).hexdigest())
+
+    original_rejection = _strict_developer_output_rejection(
+        value, write_paths, sources=sources, developer=candidate_developer(value))
     if (original_rejection is not None and original_rejection not in
             ('DEVELOPER_OUTPUT_INVALID_ENVELOPE', 'DEVELOPER_OUTPUT_INVALID_DIFF')):
         return None, (), original_rejection
@@ -5657,7 +5683,8 @@ def _developer_normalized_output(value, write_paths, *, source_files=None):
         if normalized == value or not tokens:
             return None, (), original_rejection
     normalized_rejection = _strict_developer_output_rejection(
-        normalized, write_paths, sources=sources)
+        normalized, write_paths, sources=sources,
+        developer=candidate_developer(normalized))
     if source_files is None and normalized_rejection is not None:
         return None, (), normalized_rejection
     if source_files is not None:
@@ -5694,7 +5721,8 @@ def _developer_normalized_output(value, write_paths, *, source_files=None):
         if not valid_anchor:
             return None, (), 'DEVELOPER_OUTPUT_INVALID_DIFF'
         anchored_rejection = _strict_developer_output_rejection(
-            anchored, write_paths, sources=sources)
+            anchored, write_paths, sources=sources,
+            developer=candidate_developer(anchored))
         if anchored_rejection is not None:
             return None, (), anchored_rejection
         normalized = anchored
@@ -5705,13 +5733,14 @@ def _developer_normalized_output(value, write_paths, *, source_files=None):
 
 
 def _developer_output_rejection(value, write_paths, *, normalize=False,
-                                allow_new_files=True, sources=None):
+                                allow_new_files=True, sources=None, developer=None):
     """Classify output strictly unless a text-proposal route opts into salvage."""
     if not normalize:
         return _strict_developer_output_rejection(value, write_paths,
                                                   allow_new_files=allow_new_files,
-                                                  sources=sources)
-    return _developer_normalized_output(value, write_paths)[2]
+                                                  sources=sources,
+                                                  developer=developer)
+    return _developer_normalized_output(value, write_paths, developer=developer)[2]
 
 
 def _codex_timeout_diff(root, source_sha):
@@ -7964,6 +7993,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         'backend_session_semantics': 'CLI_REPORTED_SESSION_ID',
         'session_id': 'dev-' + new_id(), 'source_sha': snapshot.head,
         'source_sha_binding': 'D6_REGISTRY_OBSERVED',
+        'executor_task_id': registration.task_id,
         'read_paths': read_paths, 'write_paths': write_paths,
         'acceptance': acceptance,
         'context_sha256': hashlib.sha256(prompt.encode('utf-8')).hexdigest(),
@@ -8008,7 +8038,8 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         developer.update(
             state='DEVELOPER_DISPATCHING', error_code=None,
             context_sha256=fresh['context_sha256'], input_bytes=fresh['input_bytes'],
-            timeout_seconds=fresh['timeout_seconds'], quota_basis=fresh['quota_basis'])
+            timeout_seconds=fresh['timeout_seconds'], quota_basis=fresh['quota_basis'],
+            executor_task_id=registration.task_id)
         completion = copy.deepcopy(task['completion'])
     try:
         if recovering:
@@ -8202,7 +8233,10 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         else:
             rejection = _developer_output_rejection(
                 artifact, write_paths, normalize=False, allow_new_files=True,
-                sources=_revision_sources(registration.root, snapshot.head))
+                sources=_revision_sources(registration.root, snapshot.head),
+                developer=_pending_artifact_developer(
+                    developer, artifact, source_sha=snapshot.head,
+                    executor_task_id=registration.task_id))
         if rejection is not None:
             saved = _persist_developer_output_rejection(
                 store, task['task_id'], developer, rejection, result.usage, artifact,
@@ -8682,7 +8716,8 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         'provider_type': None, 'model': None,
         'backend_session_semantics': 'CLI_REPORTED_SESSION_ID',
         'session_id': 'dev-' + new_id(), 'source_sha': snapshot.head,
-        'source_sha_binding': 'D6_REGISTRY_OBSERVED', 'read_paths': read_paths,
+        'source_sha_binding': 'D6_REGISTRY_OBSERVED',
+        'executor_task_id': registration.task_id, 'read_paths': read_paths,
         'write_paths': write_paths, 'acceptance': acceptance,
         'context_sha256': hashlib.sha256(prompt.encode('utf-8')).hexdigest(),
         'egress_basis': egress_basis, 'input_bytes': provider_input_bytes,
@@ -8831,7 +8866,11 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
             raise RouteError('AGY_WRITE_SCOPE_VIOLATION')
         artifact = raw.decode('utf-8', 'strict')
         usage = _normalize_agy_usage(result.usage)
-        if developer_diff_sensitive(artifact, _added_diff_content(artifact), _patch_paths):
+        pending_developer = _pending_artifact_developer(
+            developer, artifact, source_sha=snapshot.head,
+            executor_task_id=registration.task_id)
+        if developer_diff_sensitive(artifact, _added_diff_content(artifact), _patch_paths,
+                                    developer=pending_developer):
             saved = _persist_developer_output_rejection(
                 store, task['task_id'], developer, 'DEVELOPER_OUTPUT_SENSITIVE', usage,
                 artifact, provider_type='agy-cli', model=model,
