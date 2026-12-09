@@ -427,3 +427,28 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 .v-cat .v-chearts i:nth-child(2) { left: -2px; animation-delay: .35s; }
 .v-cat .v-chearts i:nth-child(3) { left: 16px; animation-delay: .7s; }
 @keyframes v-cheart { 0% { opacity: 0; transform: translateY(0) scale(.6); } 25% { opacity: 1; } 100% { opacity: 0; transform: translateY(-30px) scale(1.2); } }
+
+/* ---- the office's top bar folds up (Owner 2026-12-09) ----------------------
+   Folded, only a thin edge and a small tab show and the building gets the
+   height. A mouse over the edge, keyboard focus inside, or a tap (touch, by
+   office.js) opens it over the building's top; it never pushes the building
+   down. A stale-data warning keeps it open. The home page is not changed. */
+body.office-page:not(.home-page) > .bar { position: fixed; left: 0; right: 0; top: 0; z-index: 20;
+  transform: translateY(calc(-100% + 8px)); transition: transform .18s ease-out .35s; }
+body.office-page:not(.home-page) > .bar::after { content: "▾ 選單"; position: absolute; left: 14px; top: 100%;
+  padding: 0 8px; font-size: 11px; line-height: 18px; background: var(--bar); color: var(--muted);
+  border-radius: 0 0 6px 6px; box-shadow: var(--shadow); cursor: pointer; transition: opacity .15s .35s; }
+@media (hover: hover) {
+  body.office-page:not(.home-page) > .bar:hover { transform: none; transition-delay: 0s; }
+  body.office-page:not(.home-page) > .bar:hover::after { opacity: 0; transition-delay: 0s; }
+}
+body.office-page:not(.home-page) > .bar:focus-within,
+body.office-page:not(.home-page) > .bar.open,
+body.office-page:not(.home-page) > .bar:has(.beat.stale) { transform: none; transition-delay: 0s; }
+body.office-page:not(.home-page) > .bar:focus-within::after,
+body.office-page:not(.home-page) > .bar.open::after,
+body.office-page:not(.home-page) > .bar:has(.beat.stale)::after { opacity: 0; transition-delay: 0s; pointer-events: none; }
+body.office-page:not(.home-page) > .office { padding-top: 14px; }
+@media (prefers-reduced-motion: reduce) {
+  body.office-page:not(.home-page) > .bar, body.office-page:not(.home-page) > .bar::after { transition: none; }
+}
