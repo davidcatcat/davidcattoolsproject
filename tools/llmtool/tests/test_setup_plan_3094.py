@@ -383,15 +383,24 @@ class NoWriteTests(SetupPlanTestBase):
         # stand-in answers, no program runs and nothing is written.
         planted = self.base / 'planted-bin'
         planted.mkdir()
+        planted.chmod(0o755)
         marker = self.base / 'git-ran'
         script = planted / 'git'
         script.write_text('#!/bin/sh\n: > "' + str(marker) + '"\nprintf "%s\\n" "$5"\n',
                           encoding='utf-8')
         script.chmod(0o755)
+        # The trust roots rule: canonical and workspace roots do not overlap,
+        # and the tasks root is a strict child of the workspace root.
+        project = self.base / 'synthetic-project'
+        root_paths = (
+            ('canonical_root', project / 'canonical_root'),
+            ('workspace_root', project / 'workspace_root'),
+            ('tasks_root', project / 'workspace_root' / 'tasks'),
+        )
         roots = {}
-        for name in ('canonical_root', 'workspace_root', 'tasks_root'):
-            path = self.base / 'synthetic-project' / name
-            path.mkdir(parents=True, mode=0o755)
+        for name, path in root_paths:
+            path.mkdir(parents=True)
+            path.chmod(0o755)
             roots[name] = str(path)
         config_path = self.config_file(dict(
             roots,
