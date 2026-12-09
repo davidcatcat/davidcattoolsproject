@@ -1,0 +1,290 @@
+"""Read-only setup plan composing the existing plan forms (#3094 group 2)."""
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from llmtool import doctor, project_register_plan, setup_plan, user_config_plan
+from llmtool.trust import TrustError
+
+_MARKER = 'marker-value-q7'
+
+
+def _report(*components):
+    items = [doctor._component(name, code, status) for name, code, status in components]
+    return {
+        'schema_version': 1,
+        'offline_only': True,
+        'overall': 'not-ready' if any(item['status'] == 'FAIL' for item in items) else 'ready',
+        'degraded': False,
+        'components': items,
+        'summary': {},
+    }
+
+
+_READY = _report(('runtime', 'RUNTIME_OK', 'PASS'), ('git', 'GIT_AVAILABLE', 'PASS'))
+
+
+def _input_document(**extra):
+    document = {
+        'schema_version': 1,
+        'repository': {'slug': 'example/synthetic-project',
+                       'dispatch_issue': 7, 'dispatch_evidence_pr': 8},
+        'policy': {'evidence_ref': 'https://github.com/example/synthetic-project/issues/7',
+                   'decided_at': '2026-12-01'},
+        'developer_routes': {'agy': {'default_model': 'synthetic-model',
+                                     'default_effort': 'low'}},
+    }
+    document.update(extra)
+    return json.dumps(document).encode('utf-8')
+
+
+class SetupPlanTestBase(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name).resolve()
+        self.home = self.base / 'home'
+        self.home.mkdir(mode=0o755)
+        self.bin = self.base / 'empty-bin'
+        self.bin.mkdir()
+        self.env = {'PATH': str(self.bin), 'LLMTOOL_HOME': str(self.base / 'state')}
+        self.environ_before = dict(os.environ)
+        self.cwd_before = os.getcwd()
+
+    def tearDown(self):
+        self.assertEqual(dict(os.environ), self.environ_before)
+        self.assertEqual(os.getcwd(), self.cwd_before)
+
+    def plan(self, **kwargs):
+        return setup_plan.build_setup_plan(home=self.home, env=self.env, **kwargs)
+
+    def config_file(self, document):
+        path = self.base / 'register-config.json'
+        path.write_text(json.dumps(document), encoding='utf-8')
+        path.chmod(0o600)
+        return str(path)
+
+
+class ShapeTests(SetupPlanTestBase):
+    def test_nothing_requested_reports_every_step_in_fixed_order(self):
+        plan = self.plan()
+        self.assertEqual(tuple(step.name for step in plan.steps), setup_plan.STEP_ORDER)
+        self.assertEqual(setup_plan.STEP_ORDER,
+                         ('user_config', 'project_register', 'readiness'))
+        for step in plan.steps:
+            self.assertEqual(step.state, setup_plan.NOT_REQUESTED)
+            self.assertIsNone(step.plan)
+            self.assertIsNone(step.digest)
+            self.assertIsNone(step.code)
+        self.assertTrue(plan.appliable)
+        self.assertRegex(plan.plan_digest, r'\A[0-9a-f]{64}\Z')
+
+    def test_each_step_has_exactly_one_outcome(self):
+        with patch.object(user_config_plan, 'build_user_config_plan',
+                          return_value=SimpleNamespace(plan_digest='1' * 64)), \
+                patch.object(doctor, 'doctor_readiness', return_value=_READY):
+            plan = self.plan(user_config_input=b'{}',
+                             project_register=setup_plan.ProjectRegisterRequest(None, 'x'),
+                             readiness=True)
+        user, register, readiness = plan.steps
+        self.assertEqual((user.state, user.digest, user.code),
+                         (setup_plan.PLANNED, '1' * 64, None))
+        self.assertEqual((register.state, register.digest, register.code),
+                         (setup_plan.REFUSED, None, 'PROJECT_SELECTION_REQUIRED'))
+        self.assertIsNone(register.plan)
+        self.assertEqual(readiness.state, setup_plan.PLANNED)
+        self.assertIs(readiness.plan, _READY)
+        self.assertEqual(readiness.digest, setup_plan.readiness_digest(_READY))
+        self.assertIsNone(readiness.code)
+
+    def test_home_and_env_are_passed_to_every_operation(self):
+        calls = {}
+
+        def user_config(input_bytes, *, env, home):
+            calls['user_config'] = (input_bytes, env, home)
+            return SimpleNamespace(plan_digest='1' * 64)
+
+        def register(key, config_path, *, home, **kwargs):
+            calls['project_register'] = (key, config_path, home)
+            return SimpleNamespace(plan_digest='2' * 64)
+
+        def readiness(*, home, environ):
+            calls['readiness'] = (home, environ)
+            return _READY
+
+        with patch.object(user_config_plan, 'build_user_config_plan', side_effect=user_config), \
+                patch.object(project_register_plan, 'build_register_plan', side_effect=register), \
+                patch.object(doctor, 'doctor_readiness', side_effect=readiness):
+            plan = self.plan(user_config_input=b'input',
+                             project_register=setup_plan.ProjectRegisterRequest('alpha', '/c'),
+                             readiness=True)
+        self.assertTrue(plan.appliable)
+        self.assertEqual(calls['user_config'], (b'input', self.env, str(self.home)))
+        self.assertEqual(calls['project_register'], ('alpha', '/c', self.home))
+        self.assertEqual(calls['readiness'], (self.home, self.env))
+
+    def test_call_inputs_are_checked(self):
+        for kwargs in ({'home': 'relative/home', 'env': {}},
+                       {'home': self.home, 'env': ['PATH']},
+                       {'home': self.home, 'env': {}, 'readiness': 'yes'}):
+            with self.subTest(kwargs=sorted(kwargs)):
+                with self.assertRaises(setup_plan.SetupPlanError) as caught:
+                    setup_plan.build_setup_plan(**kwargs)
+                self.assertEqual(caught.exception.code, setup_plan.SETUP_PLAN_INPUT_INVALID)
+
+
+class RefusalTests(SetupPlanTestBase):
+    def test_refused_steps_do_not_hide_others_and_keep_their_codes(self):
+        with patch.object(doctor, 'doctor_readiness', return_value=_READY):
+            plan = self.plan(
+                user_config_input=b'not json',
+                project_register=setup_plan.ProjectRegisterRequest('Not A Key!', 'x'),
+                readiness=True)
+        user, register, readiness = plan.steps
+        self.assertEqual((user.state, user.code),
+                         (setup_plan.REFUSED, 'USER_CONFIG_PLAN_INPUT_NOT_JSON'))
+        self.assertEqual((register.state, register.code),
+                         (setup_plan.REFUSED, 'PROJECT_KEY_INVALID'))
+        self.assertEqual(readiness.state, setup_plan.PLANNED)
+        self.assertFalse(plan.appliable)
+
+    def test_no_input_or_file_value_appears_in_a_refusal(self):
+        config_path = self.config_file({'marker_field': _MARKER})
+        plan = self.plan(
+            user_config_input=_input_document(extra_field=_MARKER),
+            project_register=setup_plan.ProjectRegisterRequest('alpha', config_path))
+        user, register, _readiness = plan.steps
+        self.assertEqual((user.state, user.code),
+                         (setup_plan.REFUSED, 'USER_CONFIG_PLAN_INPUT_INVALID'))
+        self.assertEqual((register.state, register.code),
+                         (setup_plan.REFUSED, 'PLAN_CONFIG_INVALID'))
+        self.assertNotIn(_MARKER, repr(plan))
+        self.assertNotIn(config_path, repr(plan))
+        self.assertFalse(plan.appliable)
+
+    def test_unknown_failures_become_the_fixed_step_code(self):
+        failures = (RuntimeError(_MARKER), TrustError('NOT_A_REGISTER_CODE'))
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__), \
+                    patch.object(project_register_plan, 'build_register_plan',
+                                 side_effect=failure), \
+                    patch.object(doctor, 'doctor_readiness', side_effect=failure):
+                plan = self.plan(
+                    project_register=setup_plan.ProjectRegisterRequest('alpha', 'x'),
+                    readiness=True)
+            register, readiness = plan.steps[1], plan.steps[2]
+            self.assertEqual(register.code, setup_plan.SETUP_PLAN_STEP_FAILED)
+            self.assertEqual(readiness.code, setup_plan.SETUP_PLAN_STEP_FAILED)
+            self.assertNotIn(_MARKER, repr(plan))
+            self.assertFalse(plan.appliable)
+
+    def test_a_request_of_the_wrong_type_is_refused_in_its_step(self):
+        plan = self.plan(project_register={'key': 'alpha'})
+        self.assertEqual(plan.steps[1].code, setup_plan.SETUP_PLAN_INPUT_INVALID)
+        self.assertFalse(plan.appliable)
+
+
+class AppliableTests(SetupPlanTestBase):
+    def test_a_failing_required_readiness_component_blocks_apply(self):
+        required_fail = _report(('runtime', 'RUNTIME_OK', 'PASS'),
+                                ('config', 'CONFIG_INVALID', 'FAIL'))
+        optional_fail = _report(('runtime', 'RUNTIME_OK', 'PASS'),
+                                ('gh', 'GH_AUTH_UNAUTHENTICATED', 'FAIL'))
+        with patch.object(doctor, 'doctor_readiness', return_value=required_fail):
+            self.assertFalse(self.plan(readiness=True).appliable)
+        with patch.object(doctor, 'doctor_readiness', return_value=optional_fail):
+            self.assertTrue(self.plan(readiness=True).appliable)
+        with patch.object(doctor, 'doctor_readiness', return_value=_READY):
+            self.assertTrue(self.plan(readiness=True).appliable)
+
+    def test_real_readiness_for_the_supplied_home(self):
+        # The empty PATH means git is missing, a required component.
+        plan = self.plan(readiness=True)
+        step = plan.steps[2]
+        self.assertEqual(step.state, setup_plan.PLANNED)
+        by_name = {item['name']: item for item in step.plan['components']}
+        self.assertEqual(by_name['git']['status'], 'FAIL')
+        self.assertFalse(plan.appliable)
+
+
+class NoWriteTests(SetupPlanTestBase):
+    def test_per_user_configuration_directory_stays_absent(self):
+        config_dir = self.home / '.config' / 'llmtool'
+        self.assertFalse(config_dir.exists())
+        before = sorted(str(item) for item in self.base.rglob('*'))
+        plan = self.plan(
+            user_config_input=_input_document(),
+            project_register=setup_plan.ProjectRegisterRequest(
+                'alpha', str(self.base / 'absent-config.json')),
+            readiness=True)
+        self.assertFalse(config_dir.exists())
+        self.assertFalse((self.home / '.config').exists())
+        self.assertEqual(sorted(str(item) for item in self.base.rglob('*')), before)
+        for step in plan.steps:
+            self.assertIn(step.state, (setup_plan.PLANNED, setup_plan.REFUSED))
+
+
+class DigestTests(SetupPlanTestBase):
+    def _plan_with(self, user='1' * 64, register='2' * 64, report=_READY):
+        with patch.object(user_config_plan, 'build_user_config_plan',
+                          return_value=SimpleNamespace(plan_digest=user, text=_MARKER)), \
+                patch.object(project_register_plan, 'build_register_plan',
+                             side_effect=register if isinstance(register, Exception) else None,
+                             return_value=SimpleNamespace(plan_digest=register)), \
+                patch.object(doctor, 'doctor_readiness', return_value=report):
+            return self.plan(user_config_input=b'input',
+                             project_register=setup_plan.ProjectRegisterRequest('alpha', 'x'),
+                             readiness=True)
+
+    def test_same_steps_give_the_same_digest(self):
+        self.assertEqual(self._plan_with().plan_digest, self._plan_with().plan_digest)
+
+    def test_user_config_step_change_changes_the_digest(self):
+        base = self._plan_with()
+        changed = self._plan_with(user='3' * 64)
+        self.assertNotEqual(base.steps[0].digest, changed.steps[0].digest)
+        self.assertEqual(base.steps[1:], changed.steps[1:])
+        self.assertNotEqual(base.plan_digest, changed.plan_digest)
+
+    def test_project_register_step_change_changes_the_digest(self):
+        base = self._plan_with()
+        changed = self._plan_with(register='4' * 64)
+        refused = self._plan_with(register=TrustError('PROJECT_KEY_INVALID'))
+        refused_other = self._plan_with(register=TrustError('PROJECT_KEY_COLLISION'))
+        digests = {base.plan_digest, changed.plan_digest, refused.plan_digest,
+                   refused_other.plan_digest}
+        self.assertEqual(len(digests), 4)
+        self.assertEqual(refused.steps[1].code, 'PROJECT_KEY_INVALID')
+        self.assertEqual(base.steps[0], changed.steps[0])
+        self.assertEqual(base.steps[2], changed.steps[2])
+
+    def test_readiness_step_change_changes_the_digest(self):
+        other = _report(('runtime', 'RUNTIME_OK', 'PASS'), ('git', 'GIT_MISSING', 'FAIL'))
+        base = self._plan_with()
+        changed = self._plan_with(report=other)
+        self.assertNotEqual(base.steps[2].digest, changed.steps[2].digest)
+        self.assertEqual(base.steps[:2], changed.steps[:2])
+        self.assertNotEqual(base.plan_digest, changed.plan_digest)
+
+    def test_only_names_states_digests_and_codes_are_covered(self):
+        base = self._plan_with()
+        # Same step digest, different plan object: the combined digest is the same.
+        with patch.object(user_config_plan, 'build_user_config_plan',
+                          return_value=SimpleNamespace(plan_digest='1' * 64, text='other')), \
+                patch.object(project_register_plan, 'build_register_plan',
+                             return_value=SimpleNamespace(plan_digest='2' * 64)), \
+                patch.object(doctor, 'doctor_readiness', return_value=_READY):
+            same = self.plan(user_config_input=b'other input',
+                             project_register=setup_plan.ProjectRegisterRequest('beta', 'y'),
+                             readiness=True)
+        self.assertEqual(base.plan_digest, same.plan_digest)
+        self.assertEqual(base.plan_digest, setup_plan.combined_digest(base.steps))
+
+
+if __name__ == '__main__':
+    unittest.main()

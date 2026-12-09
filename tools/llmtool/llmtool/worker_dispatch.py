@@ -62,18 +62,20 @@ MAX_TIMEOUT_CONTINUATIONS_PER_TASK = 1  # default; policy.json timeout_continuat
 # SHA-256 of an empty diff: the recorded no-write evidence of a role timeout.
 _EMPTY_DIFF_SHA256 = hashlib.sha256(b'').hexdigest()
 MAX_COMMITTED_CARRIES = 1  # per Developer assignment (#1148)
-def _user_policy_path():
+def _user_policy_path(environ=None, home=None):
     """Return the per-user policy location, or None when there is none to name.
 
-    The directory comes from user_config_paths.user_config_dir with the process
-    environment and home. A relative or empty XDG_CONFIG_HOME, or a relative
-    home, names no per-user location, so no file is ever selected relative to
-    the working directory.
+    The directory comes from user_config_paths.user_config_dir with the given
+    environment and home; with none given, the process environment and home.
+    A relative or empty XDG_CONFIG_HOME, or a relative home, names no per-user
+    location, so no file is ever selected relative to the working directory.
     """
-    home = os.environ.get('HOME') or os.path.expanduser('~')
+    env = os.environ if environ is None else environ
+    if home is None:
+        home = env.get('HOME') or os.path.expanduser('~')
     try:
-        directory = user_config_dir(os.environ, home)
-    except UserConfigDirError:
+        directory = user_config_dir(env, os.fspath(home))
+    except (UserConfigDirError, TypeError):
         return None
     if not os.path.isabs(directory):
         return None
@@ -115,8 +117,12 @@ def _checkout_policy_path():
 
 def _policy_candidates():
     """List policy locations for this actual module layout, in authority order."""
+    return _policy_candidates_for(_user_policy_path())
+
+
+def _policy_candidates_for(user_policy):
+    """List policy locations with this per-user location (or None), in authority order."""
     module = Path(__file__).resolve()
-    user_policy = _user_policy_path()
     source_policy = module.parent.parent / 'worker-dispatch.json'
     package_policy = module.parent / 'worker-dispatch.json'
     installed_policy = Path(sysconfig.get_path('data')) / 'llmtool' / 'worker-dispatch.json'
@@ -131,8 +137,12 @@ def _policy_candidates():
 
 def _policy_path():
     """Choose the per-user file, else the source or installed file for this layout."""
+    return _policy_path_for(_user_policy_path())
+
+
+def _policy_path_for(user_policy):
+    """Choose with this per-user location (or None); the one selection rule."""
     module = Path(__file__).resolve()
-    user_policy = _user_policy_path()
     source_policy = module.parent.parent / 'worker-dispatch.json'
     package_policy = module.parent / 'worker-dispatch.json'
     installed_policy = Path(sysconfig.get_path('data')) / 'llmtool' / 'worker-dispatch.json'
@@ -309,9 +319,46 @@ def _read_policy_file(path):
 
 
 def evaluate(worker_key, owner_assignment_ref=None, task_id=None):
-    """Read the one policy for the detected layout on every call; never cache decisions."""
+    """Read the one policy for the detected layout on every call; never cache decisions.
+
+    This is evaluate_for_home with the current process values."""
+    return evaluate_for_home(worker_key, owner_assignment_ref, task_id,
+                             home=None, environ=None)
+
+
+def evaluate_for_home(worker_key, owner_assignment_ref=None, task_id=None, *,
+                      home, environ):
+    """The dispatch gate decision for one home and environment (#3094).
+
+    With home and environ both None this is the process decision: the policy
+    path selected for the process at import (``_POLICY_PATH``), the process
+    environment and the process home. With both given, the per-user location
+    comes from ``environ`` and ``home`` and the policy path is selected for
+    them by the same rule (``_policy_path_for``); the repository identity is
+    read from that home. Nothing reads or changes the process environment or
+    working directory in that case. Giving only one of them is a programming
+    error (TypeError). The decision logic below is the same for both.
+    """
+    if (home is None) != (environ is None):
+        raise TypeError('home and environ are given together or not at all')
+    if home is None:
+        return _evaluate(worker_key, owner_assignment_ref, task_id,
+                         load_repository=lambda: repository_config(),
+                         path=_POLICY_PATH, default_path=_DEFAULT_POLICY_PATH,
+                         candidates=_policy_candidates)
+    user_policy = _user_policy_path(environ, home)
+    path = _policy_path_for(user_policy)
+    return _evaluate(worker_key, owner_assignment_ref, task_id,
+                     load_repository=lambda: repository_config(home),
+                     path=path, default_path=path,
+                     candidates=lambda: _policy_candidates_for(user_policy))
+
+
+def _evaluate(worker_key, owner_assignment_ref, task_id, *, load_repository,
+              path, default_path, candidates):
+    """The one gate decision; the caller supplies where the policy is read from."""
     try:
-        patterns = _build_reference_patterns(repository_config())
+        patterns = _build_reference_patterns(load_repository())
     except LLMToolError:
         key = worker_key if type(worker_key) is str else 'unknown'
         return PolicyDecision(key, False, 'WORKER_REPOSITORY_CONFIG_INVALID', None)
@@ -323,13 +370,12 @@ def evaluate(worker_key, owner_assignment_ref=None, task_id=None):
         # RETIRED_WORKER_ALIASES names its replacement (#1502 WP-E).
         return PolicyDecision(worker_key, False, 'WORKER_ID_RETIRED_ALIAS', None)
     digest = None
-    path = _POLICY_PATH
     try:
         # In the source-checkout layout the checkout policy must exist on every
         # call, whichever file was selected; a per-user file never stands in for
         # it. An installed layout has no checkout policy, so a valid per-user
         # file may decide alone there.
-        checkout = _checkout_policy_path() if path == _DEFAULT_POLICY_PATH else None
+        checkout = _checkout_policy_path() if path == default_path else None
         checkout_raw = _read_policy_file(checkout) if checkout is not None else None
         raw = checkout_raw if checkout == path else _read_policy_file(path)
         if checkout_raw is not None and checkout_raw != raw:
@@ -338,8 +384,8 @@ def evaluate(worker_key, owner_assignment_ref=None, task_id=None):
         # exist together. The first one is read; any copy that differs from it
         # fails closed. With no per-user file, the source policy comes first and
         # an isolated wheel install has only the sys.prefix data-file.
-        if path == _DEFAULT_POLICY_PATH:
-            for candidate in _policy_candidates():
+        if path == default_path:
+            for candidate in candidates():
                 if candidate != path and _read_policy_file(candidate) != raw:
                     return PolicyDecision(worker_key, False,
                                           'WORKER_POLICY_AMBIGUOUS', None)
