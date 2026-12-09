@@ -1,0 +1,171 @@
+"""#3839: the route screen refuses a diff the task store's screen refuses.
+
+The task store screens the added lines it extracts itself. The route must not
+trust a narrower caller-supplied added-line text: the store is the authority,
+so the route reads the store's existing extraction and screen functions. A
+change to either moves both screens together.
+
+The Python release path is unchanged when both sides read the same added
+lines. Every earlier refusal stays refused and a clean diff is still admitted.
+
+Test data rule (Owner #763 A): no value here is credential-shaped. Keywords
+are assembled at run time (as in test_developer_diff_screen); the screened
+value is a plain Python name or a non-secret synthetic literal.
+"""
+
+import hashlib
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from llmtool import task_store
+from llmtool.developer_diff_screen import developer_diff_sensitive
+from llmtool.task_submission_cli import (
+    _added_diff_content, _developer_normalized_output, _developer_output_rejection,
+    _patch_paths, _strict_developer_output_rejection,
+)
+
+CODE = 'DEVELOPER_OUTPUT_SENSITIVE'
+KW = 'to' + 'ken'
+PW = 'pass' + 'word'
+VALUE = 'zq' + 'xv' * 6
+PY = 'pkg/mod.py'
+HEAD = 'a' * 40
+EXECUTOR = 'executor-d6'
+
+
+def _diff(path, lines):
+    return (f'diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n'
+            f'@@ -1 +1,{len(lines)} @@\n-previous_line\n'
+            + ''.join('+' + line + '\n' for line in lines))
+
+
+def _insert_diff(source, at, added, path=PY):
+    """Git-shaped diff adding ``added`` after source line ``at``, 3 context lines."""
+    old = source.split('\n')[:-1]
+    before, after = old[max(0, at - 3):at], old[at:at + 3]
+    start = at - len(before) + 1
+    context = len(before) + len(after)
+    return (f'diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n'
+            f'@@ -{start},{context} +{start},{context + len(added)} @@\n'
+            + ''.join(' ' + line + '\n' for line in before)
+            + ''.join('+' + line + '\n' for line in added)
+            + ''.join(' ' + line + '\n' for line in after))
+
+
+_SOURCE = ''.join(f'value_{index} = {index}\n' for index in range(20))
+
+
+def _sources(_path):
+    return _SOURCE
+
+
+class StoreAddedLineAuthorityTests(unittest.TestCase):
+    """The route follows the store's own added-line extraction."""
+
+    def test_store_refusal_beats_a_match_the_sources_would_release(self):
+        value = _insert_diff(_SOURCE, 10, [KW + ' = other'])
+        added = _added_diff_content(value)
+        # The same diff and sources are admitted when both screens read the
+        # store's added lines: the release is real.
+        self.assertIs(developer_diff_sensitive(
+            value, added, _patch_paths, _sources), False)
+        # A narrower caller text has no match, but the store's extraction does.
+        # The route must refuse the diff the store would refuse.
+        self.assertIs(developer_diff_sensitive(
+            value, 'unrelated = 1', _patch_paths, _sources), True)
+
+    def test_route_reads_the_store_extraction(self):
+        value = _diff(PY, ['result = load_value(other)'])
+        added = _added_diff_content(value)
+        self.assertIs(developer_diff_sensitive(value, added, _patch_paths), False)
+        with patch.object(task_store, '_added_diff_content',
+                          return_value=KW + ' = other'):
+            self.assertIs(developer_diff_sensitive(value, added, _patch_paths), True)
+
+    def test_route_reads_the_store_screen(self):
+        value = _diff(PY, ['result = load_value(other)'])
+        added = _added_diff_content(value)
+        self.assertIs(developer_diff_sensitive(value, added, _patch_paths), False)
+        with patch.object(task_store, '_emitted_sensitive', return_value=True):
+            self.assertIs(developer_diff_sensitive(value, added, _patch_paths), True)
+
+
+class EarlierDecisionsKeptTests(unittest.TestCase):
+    """Every earlier route refusal stays refused; a clean diff is admitted."""
+
+    def test_previous_refusals_are_still_refused(self):
+        cases = (
+            (PY, [KW + ' = "' + VALUE + '"']),
+            (PY, [PW + ' = "x"']),
+            (PY, [KW + ' = "' + VALUE + '"', PW + ' = other']),
+            ('notes.txt', [KW + ' = other']),
+            ('deploy/app.yaml', [KW + ': other']),
+        )
+        for path, lines in cases:
+            with self.subTest(path=path, lines=lines):
+                self.assertEqual(
+                    _strict_developer_output_rejection(_diff(path, lines), [path]),
+                    CODE)
+
+    def test_clean_diff_is_still_admitted(self):
+        value = _diff(PY, ['result = load_value(other)'])
+        self.assertIsNone(_strict_developer_output_rejection(value, [PY]))
+
+
+class RefusalCarriesNoTextTests(unittest.TestCase):
+    """No refusal, record or output repeats the refused text."""
+
+    def test_no_refused_text_appears(self):
+        value = _diff(PY, [KW + ' = "' + VALUE + '"'])
+        rejection = _strict_developer_output_rejection(value, [PY])
+        self.assertEqual(rejection, CODE)
+        record = _developer_normalized_output(value, [PY])
+        self.assertEqual(record[2], CODE)
+        self.assertEqual(_developer_output_rejection(value, [PY], normalize=True), CODE)
+        for text in (VALUE, KW, PW):
+            self.assertNotIn(text, repr(rejection))
+            self.assertNotIn(text, repr(record))
+
+
+class StoreAgreementTests(unittest.TestCase):
+    """The route and the store screen decide the same inputs alike."""
+
+    def _developer(self, value):
+        return {
+            'artifact': value,
+            'artifact_sha256': hashlib.sha256(value.encode('utf-8')).hexdigest(),
+            'source_sha': HEAD,
+            'executor_task_id': EXECUTOR,
+        }
+
+    def test_same_inputs_get_the_same_decision(self):
+        cases = (
+            _insert_diff(_SOURCE, 10, [KW + ' = other']),
+            _diff(PY, [KW + ' = "' + VALUE + '"']),
+            _diff('notes.txt', [KW + ' = other']),
+            _diff(PY, ['result = load_value(other)']),
+        )
+        for value in cases:
+            added = _added_diff_content(value)
+            with self.subTest(value=value[:40]):
+                route = developer_diff_sensitive(
+                    value, added, _patch_paths, _sources)
+                with patch.object(task_store, '_admission_sources',
+                                  return_value=_sources):
+                    store = task_store._artifact_refused_at_write(
+                        self._developer(value))
+                self.assertIs(route, store)
+
+    def test_store_screen_and_refusal_stay_unchanged(self):
+        value = _diff(PY, [KW + ' = "' + VALUE + '"'])
+        with patch.object(task_store, '_admission_sources', return_value=_sources):
+            self.assertTrue(task_store._artifact_refused_at_write(
+                self._developer(value)))
+
+
+if __name__ == '__main__':
+    unittest.main()

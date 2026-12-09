@@ -73,14 +73,34 @@ def developer_diff_sensitive(value, added, patch_paths, sources=None):
     ``added`` is the exact added-line text the shared screen sees, and
     ``patch_paths`` is the strict diff parser. ``sources`` is None or a
     callable returning one path's pre-image text. It is called only when a
-    release needs proof and only for ``.py`` files the diff modifies. The
-    result is the shared screen result unless every shared match is a proven
-    Python release.
+    release needs proof and only for ``.py`` files the diff modifies. For the
+    ``added`` text supplied, the result is its shared screen result unless
+    every shared match is a proven Python release.
+
+    The task store screens the added lines it extracts itself. When ``added``
+    carries no match, the route still asks the store's own extraction and
+    screen, so a diff the store refuses is never admitted here. The store is
+    the authority: a caller's narrower ``added`` text cannot hide a match.
     """
     if not _emitted_sensitive(added):
-        return False
+        return _store_added_sensitive(value)
     try:
         return not _all_released(value, added, patch_paths, sources)
+    except Exception:
+        return True
+
+
+def _store_added_sensitive(value):
+    """True when the task store's own screen refuses the diff's added lines.
+
+    Reads the store's existing extraction and screen functions, never a copy
+    of their rules, so a change to either moves the route screen with it. Any
+    error keeps the refusal (fail closed).
+    """
+    from . import task_store
+    try:
+        return bool(task_store._emitted_sensitive(
+            task_store._added_diff_content(value)))
     except Exception:
         return True
 
