@@ -5980,6 +5980,22 @@ def _check_developer_screen_disposition(store, task_id, developer):
             omitted=record['omitted']), 'DELEGATE_SCREEN_DISPOSITION_REQUIRED')
 
 
+_DEVELOPER_PROVIDER_TEXT_FIELDS = (
+    'reported', 'stderr_excerpt', 'blocked_reason', 'progress',
+    'no_changes_diagnosis', 'outside_reads')
+
+
+def _drop_developer_provider_text(developer):
+    """Drop provider-derived text from a sensitive refusal record (#3839).
+
+    A sensitive refusal keeps only structural facts: no reply, no reported
+    summary, no notes, no stderr and no provider-derived read targets.
+    """
+    if type(developer) is dict:
+        for name in _DEVELOPER_PROVIDER_TEXT_FIELDS:
+            developer.pop(name, None)
+
+
 def _persist_developer_output_rejection(store, task_id, developer, error_code,
                                         usage, value, *, expected_developer=None,
                                         screened=None, capture_output=True, **fields):
@@ -5988,8 +6004,11 @@ def _persist_developer_output_rejection(store, task_id, developer, error_code,
     ``screened`` is the output the screen refused when ``value`` (the text
     captured for diagnosis) is a different text. ``capture_output=False``
     makes no diagnostic capture at all, so the refused text is stored nowhere.
+    A sensitive refusal never keeps provider-derived text or a capture (#3839).
     """
     if error_code == 'DEVELOPER_OUTPUT_SENSITIVE':
+        _drop_developer_provider_text(developer)
+        capture_output = False
         # Written before the Task record so a failed Task update keeps it.
         _record_developer_screen_refusal(
             store, task_id, value if screened is None else screened)
@@ -8808,6 +8827,7 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
                                'DEVELOPER_ALREADY_ASSIGNED') from None
     owner_gate_denied = False
     result = None
+    sensitive_failure = False
     expected_developer = copy.deepcopy(store.get(task['task_id'])['developer'])
     try:
         developer.update(state='DEVELOPER_DISPATCHING', provider_type='agy-cli', model=model,
@@ -8901,10 +8921,14 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
             executor_task_id=registration.task_id)
         if developer_diff_sensitive(artifact, _added_diff_content(artifact), _patch_paths,
                                     developer=pending_developer):
-            saved = _persist_developer_output_rejection(
-                store, task['task_id'], developer, 'DEVELOPER_OUTPUT_SENSITIVE', usage,
-                artifact, provider_type='agy-cli', model=model,
-                expected_developer=expected_developer, capture_output=False)
+            try:
+                saved = _persist_developer_output_rejection(
+                    store, task['task_id'], developer, 'DEVELOPER_OUTPUT_SENSITIVE', usage,
+                    artifact, provider_type='agy-cli', model=model,
+                    expected_developer=expected_developer, capture_output=False)
+            except Exception:
+                sensitive_failure = True
+                raise
             _print(_task_view(saved))
             return 1
         summary = getattr(result, 'summary', None)
@@ -8952,7 +8976,9 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         developer.update(state='BLOCKED', provider_type='agy-cli', model=model,
                          error_code='AGY_RESULT_UNKNOWN', artifact=None,
                          artifact_sha256=None)
-        _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
+        if not sensitive_failure:
+            # A failed sensitive refusal write keeps no provider text either.
+            _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
         store.compare_and_update(task['task_id'], expected={'developer': expected_developer},
                                  developer=developer)
         _print(_task_view(store.get(task['task_id'])))
@@ -8961,16 +8987,39 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         saved = store.compare_and_update(task['task_id'], expected={'developer': expected_developer},
                                  developer=developer, completion=completion)
     except Exception as exc:
-        print(f'AGY_RESULT_PERSISTENCE_REJECTED reason={getattr(exc, "task_store_error_code", None) or type(exc).__name__}', file=sys.stderr)
-        developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
-            artifact_sha256=None, error_code='AGY_RESULT_PERSISTENCE_REJECTED',
-            execution={**developer['execution'], 'status': 'UNKNOWN',
-                       'usage_source': 'UNKNOWN'}, usage=None)
-        try:
-            saved = store.compare_and_update(task['task_id'], expected={'developer': expected_developer},
-                                 developer=developer, completion=completion)
-        except Exception:
-            raise LLMToolError('AGY result was observed but could not be persisted') from None
+        sensitive = (
+            getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE' and
+            type(developer.get('artifact')) is str)
+        if sensitive:
+            # #3839: mirror the OpenCode result path. The refused text is kept
+            # nowhere and the record carries only structural refusal facts.
+            refused = developer['artifact']
+            observed = copy.deepcopy(developer)
+            try:
+                developer.update(artifact=None, artifact_sha256=None)
+                saved = _persist_developer_output_rejection(
+                    store, task['task_id'], developer, 'DEVELOPER_OUTPUT_SENSITIVE',
+                    developer.get('usage'), refused, provider_type='agy-cli', model=model,
+                    expected_developer=expected_developer, capture_output=False)
+            except Exception:
+                developer.clear()
+                developer.update(observed)
+                _drop_developer_provider_text(developer)
+                saved = None
+            refused = observed = None
+        else:
+            saved = None
+        if saved is None:
+            print(f'AGY_RESULT_PERSISTENCE_REJECTED reason={getattr(exc, "task_store_error_code", None) or type(exc).__name__}', file=sys.stderr)
+            developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
+                artifact_sha256=None, error_code='AGY_RESULT_PERSISTENCE_REJECTED',
+                execution={**developer['execution'], 'status': 'UNKNOWN',
+                           'usage_source': 'UNKNOWN'}, usage=None)
+            try:
+                saved = store.compare_and_update(task['task_id'], expected={'developer': expected_developer},
+                                     developer=developer, completion=completion)
+            except Exception:
+                raise LLMToolError('AGY result was observed but could not be persisted') from None
     if developer['state'] == 'DEVELOPER_RESPONDED':
         return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
     _print(_task_view(saved))
@@ -9867,10 +9916,12 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     developer.get('usage'), refused, provider_type='claude-cli',
                     model=model, capture_output=False)
             except Exception:
-                # The refusal could not be saved; keep the outcome-unknown record.
+                # The refusal could not be saved; keep the outcome-unknown record
+                # without any provider text the sensitive refusal must drop.
                 saved = None
                 developer.clear()
                 developer.update(observed)
+                _drop_developer_provider_text(developer)
             refused = observed = None
         if saved is None:
             developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
@@ -12994,8 +13045,14 @@ def run_task_delegate(args, *, store=None):
                 result.content, 'DEVELOPER_OUTPUT_INVALID_DIFF', None))
         _print(_task_view(saved))
         return 1
+    pending_developer = (
+        _pending_artifact_developer(
+            developer, result.content, source_sha=source_sha,
+            executor_task_id=registration.task_id)
+        if type(result.content) is str else None)
     artifact, normalization_tokens, rejection_code = _developer_normalized_output(
-        result.content, write_paths, source_files=source_files)
+        result.content, write_paths, source_files=source_files,
+        developer=pending_developer)
     if rejection_code is not None:
         saved = _persist_developer_output_rejection(
             store, task['task_id'], developer, rejection_code, usage, result.content,

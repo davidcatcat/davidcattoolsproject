@@ -225,6 +225,35 @@ class DeveloperOutputSensitiveRefusalGateTests(unittest.TestCase):
                          'DEVELOPER_OUTPUT_SENSITIVE')
         self.assertNotIn(_keyword_value(), json.dumps(self.store.get(task_id)))
 
+    def test_sensitive_refusal_drops_provider_text_and_capture(self):
+        # #3839: a sensitive refusal keeps structural refusal facts only. No
+        # provider reply, reported summary, notes, stderr or provider-derived
+        # read targets survive, and no diagnostic capture is written.
+        diff = _sensitive_diff()
+        task_id = self._task()
+        developer = self.store.get(task_id)['developer']
+        developer.update(
+            reported={'summary': 'provider reply text'},
+            stderr_excerpt='provider stderr text',
+            blocked_reason='BLOCKED_WRITE_ISOLATION',
+            progress={'state': 'QUOTA_EXHAUSTED', 'head_sha': 'UNKNOWN',
+                      'changed_files': [], 'unfinished_checks': [],
+                      'session_id': None},
+            no_changes_diagnosis={'reason': 'provider reason',
+                                  'write_attempted': 'UNKNOWN', 'num_turns': 'UNKNOWN'},
+            outside_reads={'count': 1, 'targets': ['other.py']},
+        )
+        submission_cli._persist_developer_output_rejection(
+            self.store, task_id, developer, 'DEVELOPER_OUTPUT_SENSITIVE', None, diff)
+        saved = self.store.get(task_id)['developer']
+        self.assertEqual((saved['state'], saved['error_code']),
+                         ('DEVELOPER_OUTPUT_REJECTED', 'DEVELOPER_OUTPUT_SENSITIVE'))
+        for name in ('reported', 'stderr_excerpt', 'blocked_reason', 'progress',
+                     'no_changes_diagnosis', 'outside_reads',
+                     'rejected_output_capture'):
+            self.assertNotIn(name, saved)
+        self.assertFalse((Path(self.store.root) / 'rejected-developer-output').exists())
+
     def test_rerun_on_same_d6_is_refused_until_disposition(self):
         task_id = self._refuse(_sensitive_diff())
         with self.assertRaises(LLMToolError) as raised:

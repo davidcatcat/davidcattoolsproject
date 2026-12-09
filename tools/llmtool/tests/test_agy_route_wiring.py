@@ -114,6 +114,7 @@ class AgyRouteWiringTests(unittest.TestCase):
     def _run_agy_delegate(self, route_error=None, *, diff_bytes=b'diff --git a/src.py b/src.py\n',
                           decisions=None, repair_packet=None, usage=None,
                           binding_changes=False, fail_success_persist=False,
+                          sensitive_success_persist=False,
                           read_paths=None, changed_paths=None, request='AGY goal',
                           goal='AGY goal', session_id='conversation_12345678',
                           bind_result='BOUND', initial_native_session_id=None,
@@ -163,8 +164,12 @@ class AgyRouteWiringTests(unittest.TestCase):
             def compare_and_update(self, _task_id, *, expected, **updates):
                 if any(self.task.get(key) != value for key, value in expected.items()):
                     raise TaskStoreConflict()
-                if (fail_success_persist and
+                if ((fail_success_persist or sensitive_success_persist) and
                         updates.get('developer', {}).get('state') == 'DEVELOPER_RESPONDED'):
+                    if sensitive_success_persist:
+                        error = RuntimeError('simulated sensitive rejection')
+                        error.task_store_error_code = 'TASK_STORE_ARTIFACT_SENSITIVE'
+                        raise error
                     raise RuntimeError('simulated persistence rejection')
                 store_writes.append(updates)
                 self.task.update(copy.deepcopy(updates))
@@ -961,6 +966,25 @@ class AgyRouteWiringTests(unittest.TestCase):
                          'AGY_RESULT_PERSISTENCE_REJECTED')
         self.assertIsNone(task['developer']['artifact'])
         self.assertEqual(inbox_events, [])
+
+    def test_agy_sensitive_store_refusal_drops_provider_text(self):
+        # #3839: a final store-sensitive refusal keeps only structural facts;
+        # the run's reply and stderr are not persisted or printed.
+        marker = 'lantern'
+        diff = ('diff --git a/src.py b/src.py\n--- a/src.py\n+++ b/src.py\n'
+                '@@ -1 +1 @@\n-x = 1\n+colour = ' + marker + '\n').encode('utf-8')
+        status, task, events, _prompts = self._run_agy_delegate(
+            diff_bytes=diff, summary='reply ' + marker,
+            stderr=('stderr ' + marker).encode(), sensitive_success_persist=True)
+        developer = task['developer']
+        self.assertEqual(status, 1)
+        self.assertEqual((developer['state'], developer['error_code']),
+                         ('DEVELOPER_OUTPUT_REJECTED', 'DEVELOPER_OUTPUT_SENSITIVE'))
+        self.assertIsNone(developer['artifact'])
+        for name in ('reported', 'stderr_excerpt'):
+            self.assertNotIn(name, developer)
+        self.assertNotIn(marker, json.dumps(task))
+        self.assertEqual(events, [])
 
     def test_agy_route_gate_binding_failure_has_binding_error(self):
         audit = {}

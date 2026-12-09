@@ -155,7 +155,8 @@ def _initial_task():
 
 
 class OpenCodeStoreSensitiveTests(unittest.TestCase):
-    def _run(self, *, diff=_DIFF, extra_patches=(), expect_error=None):
+    def _run(self, *, diff=_DIFF, extra_patches=(), expect_error=None,
+             text='', stderr_excerpt=None):
         temp = tempfile.TemporaryDirectory(prefix='llmtool-opencode-3839-')
         self.addCleanup(temp.cleanup)
         base = Path(temp.name).resolve()
@@ -195,8 +196,9 @@ class OpenCodeStoreSensitiveTests(unittest.TestCase):
             repair_packet=None,
         )
         result = DirectResult(
-            0, _SESSION, '', None, 'UNKNOWN', 'a' * 64, 32,
+            0, _SESSION, text, None, 'UNKNOWN', 'a' * 64, 32,
             'CONFIRMED', 'opencode v2.0.32', 10, 1, 'b' * 64,
+            stderr_excerpt=stderr_excerpt,
         )
 
         def provider_run(**kwargs):
@@ -318,6 +320,37 @@ class OpenCodeStoreSensitiveTests(unittest.TestCase):
         for text in shown:
             self.assertNotIn(_MARK, text)
             self.assertNotIn('colour', text)
+
+    def test_sensitive_refusal_drops_provider_reply_and_stderr(self):
+        # #3839: the OpenCode result path keeps no provider text on a sensitive
+        # refusal, and none reaches the printed view or a diagnostic capture.
+        real = task_store_module._emitted_sensitive
+
+        def screen(text):
+            return _MARK in text or real(text)
+
+        reply = 'Developer reply ' + _MARK
+        stderr = 'Developer stderr ' + _MARK
+        status, store, printed, captured_stderr = self._run(
+            diff=_DIFF, text=reply, stderr_excerpt=stderr,
+            extra_patches=(
+                patch.object(task_store_module, '_emitted_sensitive', side_effect=screen),
+                patch.object(high_debug, '_screen_hits', return_value=[(_RULE, 1)]),
+            ))
+        self.assertEqual(status, 1)
+        developer = store.get(_TASK_ID)['developer']
+        self.assertEqual((developer['state'], developer['error_code']),
+                         ('DEVELOPER_OUTPUT_REJECTED', 'DEVELOPER_OUTPUT_SENSITIVE'))
+        for name in ('reported', 'stderr_excerpt'):
+            self.assertNotIn(name, developer)
+        shown = [json.dumps(store.get(_TASK_ID)), printed, captured_stderr]
+        base = Path(store.root).parent
+        files = [path for path in base.rglob('*')
+                 if path.is_file() and 'd6' not in path.relative_to(base).parts[:1]]
+        for path in files:
+            shown.append(path.read_bytes().decode('utf-8', 'replace'))
+        for value in shown:
+            self.assertNotIn(_MARK, value)
 
     def test_new_assignment_is_refused_until_the_disposition_is_recorded(self):
         _status, store, _printed, _stderr = self._refused_run()
