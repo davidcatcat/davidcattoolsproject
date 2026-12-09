@@ -200,6 +200,108 @@ class ClaudeClaimCompletionTests(unittest.TestCase):
         self.assertNotIn('comment_result', claim)
         self.assertEqual(result['event_id'], _event_id('REVIEW_FAIL'))
 
+    # PR 3941 v94 F1: a FAIL held (#2970) before its evidence bound completes
+    # on a later run once the transcript and the Reviewer D6 bind.
+
+    def assert_fail_held(self, body):
+        claim = _claim(self.raw)
+        self.assertEqual(claim['state'], 'DISPATCHED')
+        self.assertNotIn('review_result', claim)
+        self.assertEqual(claim['comment_result']['event_id'], _event_id('REVIEW_FAIL'))
+        self.assertEqual(claim['comment_result']['review_text'].rstrip(), body.rstrip())
+
+    def assert_fail_completed(self, body, result):
+        self.assertEqual(result['state'], 'REVIEW_FAIL')
+        self.assertEqual(result['event_id'], _event_id('REVIEW_FAIL'))
+        claim = _claim(self.raw)
+        self.assertEqual(claim['state'], 'COMPLETED')
+        self.assertNotIn('comment_result', claim)
+        self.assertEqual(claim['review_result']['verdict'], 'FAIL')
+        self.assertEqual(claim['review_result']['review_text'], body.rstrip())
+        self.assertEqual(claim['review_result']['comment_id'], COMMENT_ID)
+        self.assertEqual(claim['review_result']['source']['kind'], 'CLAUDE_TRANSCRIPT')
+
+    def test_fail_held_before_the_transcript_bound_completes_on_retry(self):
+        # The formal non-PASS header (status=FIX, "Verdict: FAIL") is held.
+        body = _verdict(self.digest, 'FIX')
+        _write_transcript(self.config, body, finished=False)
+        first = self.run_result([_comment(body)])
+        self.assertEqual(first['state'], 'REVIEW_FAIL')
+        self.assert_fail_held(body)
+        # The Reviewer's turn has now finished: the retry completes the claim.
+        _write_transcript(self.config, body)
+        second = self.run_result([_comment(body)])
+        self.assertFalse(second['created'])
+        self.assert_fail_completed(body, second)
+        # A third run changes nothing.
+        record = self.raw.get(TASK)
+        self.assertFalse(self.run_result([_comment(body)])['created'])
+        self.assertEqual(self.raw.get(TASK)['record_sha256'], record['record_sha256'])
+
+    def test_fail_held_before_the_reviewer_d6_bound_completes_on_retry(self):
+        body = _verdict(self.digest, 'FIX')
+        _write_transcript(self.config, body)
+        _bind_reviewer(str(self.base), reviewer_task=REVIEWER, native_session_id=OTHER_SESSION)
+        self.assertEqual(self.run_result([_comment(body)])['state'], 'REVIEW_FAIL')
+        self.assert_fail_held(body)
+        # The Reviewer D6 now binds the claim's own session.
+        _bind_reviewer(str(self.base), reviewer_task=REVIEWER, native_session_id=SESSION)
+        self.assert_fail_completed(body, self.run_result([_comment(body)]))
+
+    def test_previously_held_fail_completes(self):
+        # A FAIL held on an earlier run, as main holds it: the event and the
+        # held text exist and no completion was tried (no transcript then).
+        body = _verdict(self.digest, 'FIX')
+        with patch.object(review_result, '_complete_claude_claim', return_value=False):
+            _write_transcript(self.config, body)
+            self.assertEqual(self.run_result([_comment(body)])['state'], 'REVIEW_FAIL')
+        self.assert_fail_held(body)
+        self.assertIn('usage', _claim(self.raw))
+        self.assert_fail_completed(body, self.run_result([_comment(body)]))
+
+    def test_held_fail_of_another_event_is_not_completed(self):
+        body = _verdict(self.digest, 'FIX')
+        _write_transcript(self.config, body, finished=False)
+        self.run_result([_comment(body)])
+        self.assert_fail_held(body)
+        _write_transcript(self.config, body)
+        record = self.raw.get(TASK)
+        # A completion naming another comment's event never replaces the hold.
+        other_event = _event_id('REVIEW_FAIL', comment_id=COMMENT_ID + 1)
+        self.assertFalse(review_result._complete_claude_claim(
+            self.store, TASK, executor_task=EXECUTOR, pr_number=PR, version=1,
+            kind='formal', comment=_comment(body, comment_id=COMMENT_ID + 1),
+            event_id=other_event, common_dir=self.common, config_dir=str(self.config)))
+        self.assertEqual(self.raw.get(TASK)['record_sha256'], record['record_sha256'])
+
+    def test_held_fail_stays_when_the_evidence_still_does_not_bind(self):
+        body = _verdict(self.digest, 'FIX')
+        _write_transcript(self.config, body, session=OTHER_SESSION)
+        self.run_result([_comment(body)])
+        self.assert_fail_held(body)
+        held = _claim(self.raw)['comment_result']
+        self.run_result([_comment(body)])
+        self.assert_fail_held(body)
+        self.assertEqual(_claim(self.raw)['comment_result'], held)
+
+    def test_store_refuses_completing_a_claim_that_still_holds_its_fail(self):
+        body = _verdict(self.digest, 'FIX')
+        _write_transcript(self.config, body, finished=False)
+        self.run_result([_comment(body)])
+        record = self.raw.get(TASK)
+        claim = record['review_dispatch_claim'][0]
+        text = body.rstrip()
+        completed = dict(claim, state='COMPLETED', review_result={
+            'task_id': TASK, 'run_id': RUN, 'contract_digest': self.digest, 'head': HEAD,
+            'verdict': 'FAIL', 'review_text': text, 'comment_id': COMMENT_ID,
+            'source': {'kind': 'CLAUDE_TRANSCRIPT',
+                       'output_sha256': review_result.review_text_digest(text)}})
+        with self.assertRaises(LLMToolError):
+            self.raw.compare_and_update(
+                TASK, expected={'record_sha256': record['record_sha256']},
+                review_dispatch_claim=[completed])
+        self.assertEqual(self.raw.get(TASK)['record_sha256'], record['record_sha256'])
+
     def test_second_run_changes_nothing(self):
         body = _verdict(self.digest)
         _write_transcript(self.config, body)

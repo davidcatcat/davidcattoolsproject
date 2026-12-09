@@ -1152,7 +1152,8 @@ def _complete_claude_claim(store, task_id, *, executor_task, pr_number, version,
     False is returned:
 
     * the claim is an ordinary formal claim of this version, DISPATCHED, holds
-      no stored result or FAIL comment, already carries its usage (or
+      no stored result and no FAIL comment other than one held for this same
+      event and comment, already carries its usage (or
       usage_unknown), and names a Claude Reviewer session;
     * the comment is an unedited Claude verdict posted after the claim, bound
       to this Task, run, head and version, and its REVIEWER event is
@@ -1169,22 +1170,34 @@ def _complete_claude_claim(store, task_id, *, executor_task, pr_number, version,
       findings count, so a later recording of the COMPLETED claim records
       nothing new.
 
+    PR 3941 v94 F1: a claim that holds the #2970 FAIL of this same event
+    (held on an earlier run, before its transcript or Reviewer D6 could be
+    bound, by this code or by main) also completes once every check above
+    holds. The held FAIL is first dropped through the existing #2970 step
+    (the store's completion step accepts only a claim holding no FAIL
+    comment), then the claim is read again and completed. If the completion
+    then does not happen, the caller's hold step holds the FAIL again.
+
     Kind, version and verdict words come from review_classify (#2680).
     """
     from .task_store import TaskStoreConflict
     if kind != review_classify.KIND_FORMAL or type(comment) is not dict:
         return False
-    for _ in range(3):
+    for _ in range(4):
         try:
             task = store.get(task_id)
             claim, head = _claim_for(task, executor_task=executor_task,
                                      pr_number=pr_number, version=version, kind=kind)
         except LLMToolError:
             return False
+        held = claim.get('comment_result')
         if (review_classify.classify_item_kind(claim) != review_classify.KIND_FORMAL or
                 review_classify.classify_item_version(claim) != version or
                 claim.get('state') != 'DISPATCHED' or
-                'comment_result' in claim or 'review_result' in claim or
+                # Only a FAIL held for this very event may be replaced.
+                (held is not None and
+                 (type(held) is not dict or held.get('event_id') != event_id)) or
+                'review_result' in claim or
                 # Its usage (or usage_unknown) is recorded; this alone does
                 # not prove the turn ended (see _claude_transcript_block).
                 ('usage' in claim) == ('usage_unknown' in claim) or
@@ -1251,6 +1264,23 @@ def _complete_claude_claim(store, task_id, *, executor_task, pr_number, version,
             return False
         if check_id != event_id or check[1:] != posted[1:]:
             return False
+        if held is not None:
+            # PR 3941 v94 F1: the held FAIL names this event; it must also name
+            # this comment. Drop it with the #2970 step (which can only set or
+            # drop comment_result), then read the claim again and complete it.
+            if held.get('comment_id') != posted[1]:
+                return False
+            change = {'executor_task': executor_task, 'pr': pr_number,
+                      'version': version, 'head_sha': head, 'result': None}
+            try:
+                store.compare_and_update(
+                    task_id, expected={'record_sha256': task.get('record_sha256')},
+                    review_comment_result=change)
+            except TaskStoreConflict:
+                pass
+            except LLMToolError:
+                return False
+            continue
         stored = task.get('review_dispatch_claim')
         claims = [stored] if isinstance(stored, dict) else stored
         updated = [completed if item is claim else item for item in claims]
