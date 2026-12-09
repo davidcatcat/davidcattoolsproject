@@ -3158,6 +3158,27 @@ def _check_start_failures_write(current, changes):
         _fail('START_RETRY_INVALID')
 
 
+def _agy_start_retry_boundary_admitted(current, changes, old, new, before, after):
+    """#3699: admit PREPARED -> None only for an AGY START_RETRY replacement."""
+    if not (before == 'PREPARED' and after is None and
+            _DIRECT_DISPATCH_BOUNDARY not in new and
+            old.get('provider_profile') == 'agy' and
+            old.get('state') == 'BLOCKED' and
+            type(old.get('error_code')) is str and
+            old['error_code'] in start_failure.AGY_START_FAILURE_CODES and
+            new.get('state') == 'DEVELOPER_PENDING' and
+            'start_failures' in changes):
+        return False
+    stored = current.get('start_failures', [])
+    proposed = changes['start_failures']
+    return (type(stored) is list and type(proposed) is list and
+            len(proposed) == len(stored) + 1 and
+            proposed[:-1] == stored and
+            type(proposed[-1]) is dict and
+            proposed[-1].get('failed_developer') == old and
+            proposed[-1].get('retry_assignment_id') == new.get('assignment_id'))
+
+
 def _validate(record, *, strict=True, repository_pattern=None):
     keys = set(record) - {'abandonment'} if type(record) is dict else set()
     merge_attempt = record.get('merge_attempt') if type(record) is dict else None
@@ -7734,7 +7755,10 @@ class TaskStore:
                              execution['process_exit_code'] != 0)
                 else:
                     valid = (before == after or
-                             (direct_reassign_verify is not None and after is None))
+                             (direct_reassign_verify is not None and after is None) or
+                             (direct_dispatch_boundary is None and
+                              _agy_start_retry_boundary_admitted(
+                                  current, changes, old, new, before, after)))
                 if not valid:
                     _fail('DIRECT_DISPATCH_BOUNDARY_FORBIDDEN')
                 if (before == 'PREPARED' and trusted_launch_profile is not None or
