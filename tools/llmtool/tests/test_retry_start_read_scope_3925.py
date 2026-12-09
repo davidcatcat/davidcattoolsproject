@@ -142,6 +142,20 @@ class RetryStartReadScopeTests(base.TaskRetryStartTests):
         self.assertTrue(start_failure.scope_stop_retry_checks(record).start_failure)
 
 
+class GateReadWideningTests(unittest.TestCase):
+    """The dispatch gate admits only a sorted strict superset of the failed read list."""
+
+    def test_widening_shapes(self):
+        from llmtool import worker_dispatch
+        widened = worker_dispatch._start_retry_read_widened
+        old = {'read_paths': ['a.md', 'c.md']}
+        self.assertTrue(widened(old, {'read_paths': ['a.md', 'b.md', 'c.md']}))
+        for paths in (['a.md', 'c.md'], ['c.md', 'a.md', 'b.md'], ['a.md', 'b.md'],
+                      ['a.md', 'a.md', 'c.md'], None):
+            with self.subTest(paths=paths):
+                self.assertFalse(widened(old, {'read_paths': paths}))
+
+
 # The inherited #2188 tests already run in test_task_retry_start; run only the new ones here.
 for _name in list(vars(base.TaskRetryStartTests)):
     if _name.startswith('test_') and _name not in vars(RetryStartReadScopeTests):

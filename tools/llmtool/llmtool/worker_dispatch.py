@@ -776,6 +776,21 @@ def _start_retry_same_identity(old, new, profile):
     return True
 
 
+def _start_retry_read_widened(old, new):
+    """#3925: True when new's read_paths are old's plus at least one new path, sorted.
+
+    Both lists hold distinct strings; new keeps every old path. The delegate
+    has already validated each path; this only binds the widening shape.
+    """
+    if type(old) is not dict or type(new) is not dict:
+        return False
+    before, after = old.get('read_paths'), new.get('read_paths')
+    return (type(before) is list and type(after) is list and
+            all(type(path) is str for path in before + after) and
+            len(set(before)) == len(before) and len(set(after)) == len(after) and
+            after == sorted(after) and set(before) < set(after))
+
+
 def _start_retry_executor_bound(current, old, new):
     """#3495 B1b: bind the AGY/gw-agent retry executor Task through completion.
 
@@ -859,6 +874,16 @@ def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
                        classifier(current, probe).start_failure)
     except Exception:
         valid_start = False
+    # #3925: a Claude no-change answer of a split child or REPLAN may be retried
+    # with read-only paths added; every other identity field stays equal.
+    identity_new = new
+    if not valid_start and profile == 'claude' and _start_retry_read_widened(old, new):
+        try:
+            valid_start = start_failure.scope_stop_classify(current, probe).start_failure
+        except Exception:
+            valid_start = False
+        if valid_start:
+            identity_new = dict(new, read_paths=old['read_paths'])
     stored = current.get('start_failures', []) if type(current) is dict else None
     if type(stored) is not list:
         return False
@@ -874,7 +899,7 @@ def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
             set(changes) == expected_changes and
             new.get('state') == 'DEVELOPER_PENDING' and
             all(field in new and new[field] is None for field in _START_RETRY_EMPTY_FIELDS) and
-            _start_retry_same_identity(old, new, profile) and
+            _start_retry_same_identity(old, identity_new, profile) and
             (profile == 'claude' or _start_retry_executor_bound(current, old, new)) and
             _assignment_audit_binding(current, new) is not None):
         return False
