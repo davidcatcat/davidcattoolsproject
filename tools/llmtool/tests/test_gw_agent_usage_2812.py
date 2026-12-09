@@ -179,8 +179,11 @@ class GwAgentUsage2812Tests(unittest.TestCase):
         decision = worker_dispatch.PolicyDecision(
             'gw-agent', True, 'OWNER_POLICY_ALLOWED', POLICY_DIGEST)
 
-        def budget_runner(route_arg, _request, **_kwargs):
+        def budget_runner(route_arg, _request, *, on_launch, **_kwargs):
             self.assertIs(route_arg, route)
+            # The run crosses the launch boundary, as run_route does before
+            # the process starts (#3781 arms the restore step there).
+            on_launch()
             route_arg.validate_status({})
             raise AssertionError('a budget-exceeded result must be refused')
 
@@ -217,6 +220,7 @@ class GwAgentUsage2812Tests(unittest.TestCase):
             patch.object(task_submission_cli.gw_agent_callsite, 'SessionCallSite',
                          return_value=_Site()),
             patch.object(task_submission_cli, 'cleanup_audit_copies'),
+            patch.object(task_submission_cli, '_record_gw_agent_skill_not_delivered'),
             patch.object(task_submission_cli, '_print'),
             patch.object(task_submission_cli, '_task_view', return_value={}),
         )

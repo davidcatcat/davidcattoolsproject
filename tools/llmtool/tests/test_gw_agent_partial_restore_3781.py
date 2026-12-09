@@ -409,6 +409,19 @@ class DelegateWiringTests(unittest.TestCase):
                         source.index("'DEVELOPER_RESULT_PERSISTENCE_REJECTED'"))
         self.assertIn("kwargs.setdefault('partial_restore', partial_hook)", source)
 
+    def test_hook_is_armed_only_at_the_launch_boundary(self):
+        # A refusal before run_route's launch boundary never calls on_launch,
+        # so its failure record keeps main's fields (no restore step and no
+        # dirty cause code); test_retry_start_gw_3495_b2c pins those fields.
+        source = inspect.getsource(submission_cli.run_task_gw_agent_delegate)
+        launch = source.index('def on_launch():')
+        hook = source.index('partial_hook = _gw_agent_partial_hook(')
+        self.assertLess(launch, source.index('nonlocal partial_hook'))
+        self.assertLess(source.index('nonlocal partial_hook'), hook)
+        self.assertLess(hook, source.index('_record_gw_agent_skill_not_delivered(task)'))
+        self.assertIn('on_launch=on_launch)', source)
+        self.assertEqual(source.count('partial_hook = _gw_agent_partial_hook('), 1)
+
     def test_writer_without_a_hook_is_unchanged(self):
         signature = inspect.signature(submission_cli._persist_gw_agent_failure)
         self.assertIsNone(signature.parameters['partial_restore'].default)

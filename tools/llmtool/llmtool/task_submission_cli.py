@@ -10701,12 +10701,19 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                 findings.append('PM guidance:\n' + repair_packet['pm_guidance'])
             task_input = dict(task_input, task_id=site.gateway_task_id, findings=findings)
             site.check_scope(task_input)
-        # #3781: from here a failure with no recorded result saves and undoes
-        # the run's partial write (or reports the D6 dirty when it cannot).
-        partial_hook = _gw_agent_partial_hook(store, task, developer, registration.root,
-                                              snapshot.head, write_paths)
-        # #1502 WP-F: gw-agent receives no role cards. run_route records that
-        # once per launched run, at the launch boundary after every refusal check.
+        def on_launch():
+            # #3781: armed only at the launch boundary (run_route calls this
+            # right before the process starts, after every refusal check), so a
+            # refusal before any process could write never runs the restore
+            # step and its failure record stays as main writes it. From here a
+            # failure with no recorded result saves and undoes the run's
+            # partial write (or reports the D6 dirty when it cannot).
+            nonlocal partial_hook
+            partial_hook = _gw_agent_partial_hook(store, task, developer, registration.root,
+                                                  snapshot.head, write_paths)
+            # #1502 WP-F: gw-agent receives no role cards. run_route records
+            # that once per launched run.
+            _record_gw_agent_skill_not_delivered(task)
         try:
             result = execute(route, {'root': registration.root, 'model': model, 'effort': effort,
                 'expected_branch': registration.branch, 'expected_head': snapshot.head,
@@ -10715,7 +10722,7 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                 'state_dirs': (), **site.route_fields()},
                 gate=route_gate, boundary=for_platform(),
                 snapshot=capture_snapshot,
-                on_launch=lambda: _record_gw_agent_skill_not_delivered(task))
+                on_launch=on_launch)
         finally:
             cleanup_audit_copies()
         after_registration = task_completion.read_d6_registration(
