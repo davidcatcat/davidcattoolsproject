@@ -85,11 +85,9 @@ def observe(store, record, *, now=None, reset_at=None):
     developer = record['developer']
     if (worker == 'claude-developer' and
             developer.get('error_code') == _sf.AUTH_REFUSAL_CODE):
-        at, until = _m._stamp(observed), _m._stamp(observed + _m.MAX_RESET_WINDOW)
         store.record_worker_observation(
-            worker_key=worker, layer=_m.QUOTA_LAYER, status='FAIL', observed_at=at,
-            fresh_until=until, source='LOCAL_OBSERVATION',
-            evidence_sha256=_sf.auth_hold_evidence(worker, at, until))
+            worker_key=worker, layer=_m.QUOTA_LAYER,
+            **_sf.auth_hold_fields(worker, observed, _m.MAX_RESET_WINDOW))
         return _sf.AUTH_REFUSAL_CODE
     if result is not None:
         status = 'PASS' if result == _m.AVAILABLE else 'FAIL'
@@ -122,16 +120,14 @@ def _guarded_write(store, worker, **fields):
             entry = None
         if _sf.is_auth_hold(entry, worker):
             return False
-        guards = [{'create_only': True}]
-        if type(entry) is dict and entry.get('observed_at') is not None:
-            seen = entry.get('status')
-            guards = [{'expected': dict(entry, status=status)} for status in (
-                (seen,) if seen != 'UNKNOWN' else ('PASS', 'FAIL', 'UNKNOWN'))]
-        for guard in guards:
+        write = fields
+        if _sf.auth_refusal_unrecorded(store, worker, entry):  # v92 F1: its hold
+            write = _sf.auth_hold_fields(worker, fields['observed_at'], _m.MAX_RESET_WINDOW)
+        for guard in _sf.quota_entry_guards(entry):
             try:
                 store.record_worker_observation(
-                    worker_key=worker, layer=_m.QUOTA_LAYER, **fields, **guard)
-                return True
+                    worker_key=worker, layer=_m.QUOTA_LAYER, **write, **guard)
+                return write is fields
             except LLMToolError as exc:
                 if 'WORKER_AVAILABILITY_CHANGED' not in (
                         str(exc), getattr(exc, 'task_store_error_code', None)):

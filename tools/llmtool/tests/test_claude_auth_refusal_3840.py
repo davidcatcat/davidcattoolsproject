@@ -15,7 +15,12 @@ Covers:
 - F2: the hold's freshness is computed by the caller within the store's
   maximum age, and the hold keeps the gate closed after it reads UNKNOWN;
 - a start that failed with the auth code is retried by task retry-start and
-  does not use up a retry-start attempt.
+  does not use up a retry-start attempt;
+- v92 F1 (PR 3911): when the hold write fails after the real delegate marked
+  the Task refused, the dispatch gate still refuses before launch (also while
+  its own write of the missing hold fails), an ordinary outcome records the
+  hold instead of covering the refusal, and only a recorded recovery releases
+  the worker; other stored failures never refuse.
 
 Test data rule (Owner #763 A): no password-, API-key-, token- or other
 credential-shaped string appears here. The provider text is a plain marker
@@ -295,6 +300,75 @@ class DelegateAuthRecordTests(evidence.ClaudeFailureEvidenceTests):
         self.assertEqual(waq._parse_strict_utc(entry['fresh_until']) -
                          waq._parse_strict_utc(entry['observed_at']), wa.FRESH_FOR)
         self.assertFalse(start_failure.is_auth_hold(entry, WORKER))
+
+    def _gate(self, store):
+        refusal, _basis = cli._quota_gate(store, 'claude', owner_assignment_ref=None,
+                                          policy_task_id=None)
+        return refusal
+
+    def test_v92_f1_a_failed_hold_write_still_refuses_until_recovery(self):
+        # The real delegate marks the Task refused first; its hold write then fails.
+        code, store, _printed = self._auth_run(401)
+        self.assertEqual(code, 1)
+        record = store.get(evidence._TASK_ID)
+        self.assertEqual(record['developer']['error_code'], AUTH)
+        with mock.patch.object(type(store), 'record_worker_observation',
+                               side_effect=LLMToolError('WORKER_AVAILABILITY_UNAVAILABLE')
+                               ) as write:
+            with self.assertRaises(LLMToolError):
+                wa.observe(store, record)
+            self.assertIsNone(self.quota_entry(store)['observed_at'])
+            # The stored observations alone would leave the worker dispatchable.
+            self.assertFalse(wa.fresh_quota_fail(store, WORKER))
+            self.assertIsNone(wa.quota_refusal(store, WORKER))
+            # The dispatch gate still refuses before launch, also while its own
+            # write of the missing hold keeps failing.
+            self.assertEqual(self._gate(store), wa.REFUSAL_CODE)
+            self.assertEqual(self._gate(store), wa.REFUSAL_CODE)
+            self.assertEqual(write.call_count, 3)
+        self.assertIsNone(self.quota_entry(store)['observed_at'])
+        # An ordinary outcome cannot cover the refusal: its write records the hold.
+        available = recovery._record(recovery._developer(
+            'claude', None, CLI_USAGE, recovery.TOKENS, recovery.REPORTED))
+        self.assertEqual(wa.observe(store, available), wa.AVAILABLE)
+        hold = self.quota_entry(store)
+        self.assertTrue(start_failure.is_auth_hold(hold, WORKER))
+        self.assertEqual(self._gate(store), wa.REFUSAL_CODE)
+        self.assertEqual(self.quota_entry(store), hold)
+        # Only a recorded recovery releases the worker.
+        comment_time = wa._stamp(waq._parse_strict_utc(hold['observed_at']) +
+                                 timedelta(seconds=1))
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        with mock.patch.object(recovery.task_completion, '_trusted_slug',
+                               return_value=recovery.REPO['slug']):
+            result = wa.record_owner_recovery(
+                store, WORKER, recovery.VALID_RELAY_URL, now=now,
+                github_get=mock.Mock(return_value=recovery._make_comment(
+                    worker=WORKER, created_at=comment_time, updated_at=comment_time)))
+        self.assertEqual(result['after']['source'], 'AUTHORIZED_OPERATION')
+        self.assertIsNone(self._gate(store))
+        # Later ordinary outcomes land as before once the refusal is covered.
+        self.assertEqual(wa.observe(store, available), wa.AVAILABLE)
+        self.assertEqual(self.quota_entry(store)['source'], 'LOCAL_OBSERVATION')
+        self.assertFalse(start_failure.is_auth_hold(self.quota_entry(store), WORKER))
+        self.assertIsNone(self._gate(store))
+        sidecar = (store.root / task_store.WORKER_AVAILABILITY_NAME).read_text()
+        self.assertNotIn(PROSE, sidecar)
+
+    def test_v92_f1_other_stored_failures_do_not_refuse(self):
+        for fields in ({'api_error_status': 500}, {'api_error_status': 429}, {}):
+            with self.subTest(fields=fields):
+                status, store, _printed = self._run(evidence._process(
+                    1, evidence._cli(subtype='error_during_execution', is_error=True,
+                                     **fields)))
+                self.assertEqual(status, 1)
+                self.assertIsNone(self._gate(store))
+                self.assertFalse(
+                    (store.root / task_store.WORKER_AVAILABILITY_NAME).exists())
+
+    @staticmethod
+    def quota_entry(store):
+        return store.get_worker_observations()[WORKER][wa.QUOTA_LAYER]
 
 
 class _RaceStore:

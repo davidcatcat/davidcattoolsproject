@@ -1,8 +1,10 @@
 """#2188 start-failure retry: pure classification and repair-packet binding.
 
 Design: docs/design/start-failure-retry-2188.md, sections 2 and 4 (PR 1, not
-wired). Nothing here reads or writes a Task, a D6 or the network. The live D6
-check (section 2 check 6) is the caller's injected ``d6_unchanged`` probe.
+wired). Nothing here writes a Task, a D6 or the network, and nothing reads one
+except auth_refusal_unrecorded (#3840), which reads Tasks only through the
+caller's store. The live D6 check (section 2 check 6) is the caller's injected
+``d6_unchanged`` probe.
 
 Every check fails closed: a value that is unknown, malformed or failing makes
 the record "not a start failure", and a packet that cannot be bound does not
@@ -12,7 +14,7 @@ match.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import json
 import re
@@ -406,6 +408,104 @@ def auth_hold_evidence(worker, observed_at, fresh_until):
         'kind': AUTH_HOLD_KIND, 'worker_key': worker,
         'observed_at': observed_at, 'fresh_until': fresh_until,
     }).encode('ascii')).hexdigest()
+
+
+_UTC_SECONDS = '%Y-%m-%dT%H:%M:%SZ'
+
+
+def _strict_utc(value):
+    """A '%Y-%m-%dT%H:%M:%SZ' stamp as an aware UTC datetime, else None."""
+    if type(value) is not str:
+        return None
+    try:
+        parsed = datetime.strptime(value, _UTC_SECONDS).replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return None
+    return parsed if parsed.strftime(_UTC_SECONDS) == value else None
+
+
+def auth_hold_fields(worker, observed, window):
+    """#3840: the quota-layer fields of an auth refusal hold (pure).
+
+    ``observed`` is a UTC datetime or a strict UTC stamp; the hold is fresh
+    for ``window`` from it (the caller's MAX_RESET_WINDOW, within the store's
+    maximum age). Only the hold's own fields; no Task or provider value.
+    """
+    if type(observed) is str:
+        observed = _strict_utc(observed)
+    observed = observed.astimezone(timezone.utc).replace(microsecond=0)
+    at, until = (value.strftime(_UTC_SECONDS) for value in (observed, observed + window))
+    return {'status': 'FAIL', 'observed_at': at, 'fresh_until': until,
+            'source': 'LOCAL_OBSERVATION',
+            'evidence_sha256': auth_hold_evidence(worker, at, until)}
+
+
+def quota_entry_guards(entry):
+    """#3840 F1: the store write guards that bind one quota-layer view entry (pure).
+
+    Create-only when no entry was stored; else the exact entry expected. An
+    expired entry reads UNKNOWN, so each stored status is tried.
+    """
+    if type(entry) is not dict or entry.get('observed_at') is None:
+        return [{'create_only': True}]
+    seen = entry.get('status')
+    return [{'expected': dict(entry, status=status)} for status in (
+        (seen,) if seen != 'UNKNOWN' else ('PASS', 'FAIL', 'UNKNOWN'))]
+
+
+def _stored_developers(record):
+    """The Developer records one stored Task holds: the current one and each failed start."""
+    if type(record) is not dict:
+        return
+    yield record.get('developer')
+    failures = record.get('start_failures')
+    for item in failures if type(failures) is list else ():
+        if type(item) is dict:
+            yield item.get('failed_developer')
+
+
+def scans_tasks(store):
+    """#3840 v92 F1: whether the store's class lists and reads Tasks and records
+    observations (a TaskStore); never consults the instance."""
+    try:
+        return all(callable(getattr(type(store), name, None))
+                   for name in ('task_ids', 'get', 'record_worker_observation'))
+    except Exception:
+        return False
+
+
+def auth_refusal_unrecorded(store, worker, entry):
+    """#3840 v92 F1: whether a stored Claude auth refusal has no quota entry after it.
+
+    The Task is marked refused before its hold is written, so a failed hold
+    write leaves a stored auth refusal whose dispatch time (its Developer
+    created_at) is later than the worker's quota entry ``entry``, or there is
+    no entry at all. The hold, a recovery and every later entry are observed
+    at or after that time, so once one is recorded the refusal is covered.
+
+    The only function here that reads anything: it lists and reads Tasks
+    through the caller's ``store``, and only for the Claude Developer worker
+    and a store whose class lists Tasks, reads them and records observations
+    (a TaskStore); for any other it is False. A Task that cannot be read is
+    skipped; a failing Task list raises to the caller. It writes nothing.
+    """
+    if worker != 'claude-developer' or not scans_tasks(store):
+        return False
+    seen = _strict_utc(entry.get('observed_at')) if type(entry) is dict else None
+    for task_id in store.task_ids():
+        try:
+            record = store.get(task_id)
+        except Exception:
+            continue
+        for developer in _stored_developers(record):
+            if (type(developer) is not dict or
+                    developer.get('provider_profile') != 'claude' or
+                    developer.get('error_code') != AUTH_REFUSAL_CODE):
+                continue
+            refused = _strict_utc(developer.get('created_at'))
+            if seen is None or (refused is not None and seen < refused):
+                return True
+    return False
 
 
 def is_auth_hold(entry, worker):

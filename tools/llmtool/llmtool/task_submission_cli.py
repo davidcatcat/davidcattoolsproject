@@ -258,11 +258,58 @@ def _quota_basis(provider, view):
 
 
 def _quota_gate(store, provider, **gate_args):
-    """#1019: run the quota gate unchanged; return (its refusal, its basis)."""
+    """#1019: run the quota gate unchanged; return (its refusal, its basis).
+
+    #3840 v92 F1: when it does not refuse the Claude Developer, the stored auth
+    refusals are checked too (_auth_hold_refusal).
+    """
     read = _GateAvailabilityRead(store)
-    refusal = worker_availability.quota_refusal(
-        read, worker_dispatch.worker_key_for(provider), **gate_args)
+    worker = worker_dispatch.worker_key_for(provider)
+    refusal = worker_availability.quota_refusal(read, worker, **gate_args)
+    if refusal is None and worker == 'claude-developer':
+        refusal = _auth_hold_refusal(store, worker, **gate_args)
     return refusal, _quota_basis(provider, read.view)
+
+
+def _auth_hold_refusal(store, worker, *, owner_assignment_ref=None, policy_task_id=None,
+                       now=None):
+    """#3840 v92 F1: REFUSAL_CODE when a stored auth refusal has no recorded hold.
+
+    A Task is marked CLAUDE_AUTH_REFUSED before its hold is written, so a
+    failed hold write must not leave the worker dispatchable. A stored auth
+    refusal with no quota entry at or after it (start_failure.
+    auth_refusal_unrecorded) refuses dispatch. The missing hold is then written
+    once, guarded by the entry read here (create-only or that exact entry), so
+    record_owner_recovery can release it; the refusal stands whether or not
+    that write succeeds. Owner policy comes first, as in quota_refusal. An
+    unreadable Task list does not refuse, as unreadable observations do not.
+    """
+    if worker != 'claude-developer' or not start_failure.scans_tasks(store):
+        return None
+    try:
+        entry = store.get_worker_observations()[worker][worker_availability.QUOTA_LAYER]
+    except Exception:
+        entry = None
+    try:
+        if not start_failure.auth_refusal_unrecorded(store, worker, entry):
+            return None
+    except Exception:
+        return None
+    decision = worker_dispatch.evaluate(worker, owner_assignment_ref, policy_task_id)
+    if not decision.allowed:
+        return None
+    if not start_failure.is_auth_hold(entry, worker):
+        hold = start_failure.auth_hold_fields(
+            worker, now or datetime.now(timezone.utc), worker_availability.MAX_RESET_WINDOW)
+        for guard in start_failure.quota_entry_guards(entry):
+            try:
+                store.record_worker_observation(
+                    worker_key=worker, layer=worker_availability.QUOTA_LAYER,
+                    **hold, **guard)
+                break
+            except Exception:
+                continue
+    return worker_availability.REFUSAL_CODE
 
 
 def _dispatch_quota_basis(args, provider):
