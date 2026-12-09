@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -19,6 +20,57 @@ from llmtool import remote_run_dir as rrd
 from llmtool import remote_run_process as rrp
 from llmtool import remote_run_result as rrr
 from llmtool.developer_routes.base import RouteError
+
+# #3897: the host script now runs the CLI only inside the host sandbox tool.
+# Some R-2/R-3 tests run the host script locally, so a stand-in sandbox tool
+# that skips the sandbox options and runs the command after "--" keeps their
+# outcomes. Confinement itself is pinned in test_remote_launch_state_3897.py.
+_STANDIN_SANDBOX_BODY = (
+    'import os, sys\n'
+    'args = sys.argv[1:]\n'
+    'cwd = None\n'
+    'i = 0\n'
+    'while i < len(args):\n'
+    '    a = args[i]\n'
+    '    if a == "--":\n'
+    '        i += 1\n'
+    '        break\n'
+    '    if a == "--chdir":\n'
+    '        cwd = args[i + 1]\n'
+    '    if a in ("--proc", "--dev", "--tmpfs", "--chdir"):\n'
+    '        i += 2\n'
+    '    elif a in ("--ro-bind", "--ro-bind-try", "--bind", "--bind-try"):\n'
+    '        i += 3\n'
+    '    else:\n'
+    '        i += 1\n'
+    'else:\n'
+    '    sys.exit(125)\n'
+    'cmd = args[i:]\n'
+    'if not cmd:\n'
+    '    sys.exit(125)\n'
+    'if cwd is not None:\n'
+    '    os.chdir(cwd)\n'
+    'os.execv(cmd[0], cmd)\n'
+)
+_STANDIN_SANDBOX_DIR: str | None = None
+_STANDIN_SANDBOX_PATCH = None
+
+
+def setUpModule():
+    global _STANDIN_SANDBOX_DIR, _STANDIN_SANDBOX_PATCH
+    _STANDIN_SANDBOX_DIR = tempfile.mkdtemp(prefix='standin-sandbox-')
+    tool = Path(_STANDIN_SANDBOX_DIR) / 'bwrap'
+    tool.write_text(f'#!{sys.executable} -IS\n{_STANDIN_SANDBOX_BODY}', encoding='utf-8')
+    tool.chmod(0o755)
+    _STANDIN_SANDBOX_PATCH = mock.patch.object(rrp, 'SANDBOX_EXECUTABLE', str(tool))
+    _STANDIN_SANDBOX_PATCH.start()
+
+
+def tearDownModule():
+    if _STANDIN_SANDBOX_PATCH is not None:
+        _STANDIN_SANDBOX_PATCH.stop()
+    if _STANDIN_SANDBOX_DIR is not None:
+        shutil.rmtree(_STANDIN_SANDBOX_DIR, ignore_errors=True)
 
 SHA = 'a' * 40
 REF = 'refs/heads/task-branch'
