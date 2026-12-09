@@ -3212,6 +3212,14 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             _refuse('REVIEW_DISPATCH_CLAIM_MISMATCH')
         if kind == review_classify.KIND_SECURITY:
             _refuse_if_security_already_passed(task, claims, pr_number, head)
+        if (prior.get('state') == 'COMPLETED' and
+                review_result.is_claude_transcript_result(prior)):
+            # #3899: a Claude Reviewer claim completes only from a verdict already
+            # posted on the PR. A replay posts nothing and returns the claim as
+            # its DISPATCHED form was returned, without the stored text.
+            replay = dict(prior)
+            replay.pop('review_result', None)
+            return replay
         if prior.get('state') == 'COMPLETED':
             result = prior.get('review_result')
             output = _review_return(prior)
@@ -3336,6 +3344,12 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
              'rules_sha256': rules_sha256, 'review_kind': kind}
     if reviewer_role.get('account') is not None:
         claim['account'] = reviewer_role['account']
+    if reviewer_key == 'claude-reviewer' and kind == review_classify.KIND_FORMAL:
+        # #3899 (security v91 F1): the account mode does not name the route, so
+        # the claim records it; only such a claim may later complete from its
+        # Claude session transcript. Codex and AGY claims, and security claims
+        # (security v93 F2), stay as they were on main.
+        claim['reviewer_route'] = 'claude-reviewer'
     try:
         store.compare_and_update(task_id, expected={'record_sha256': task['record_sha256']},
                                  review_dispatch_claim=claims + [claim])
