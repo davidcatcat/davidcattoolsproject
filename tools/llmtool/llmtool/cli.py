@@ -63,6 +63,10 @@ TASK_ACTIONS = {
     'claude-result': ('run_task_claude_result', False),
     'complete': ('run_task_complete', False),
     'delegate': ('run_task_delegate_checked', True),
+    # #3965: ends a Task whose published PR the Owner had merged outside
+    # llmtool; it reads GitHub but writes only the Task record, so it needs no
+    # fresh source (like merge-closure and supersede-closure).
+    'delivered-outside': ('run_task_delivered_outside', False),
     # #1502 WP-D D13 (security v91 F2): record and gate disputes; never runs a review.
     # It only records a PM decision and never runs a Developer, so it does not
     # need a fresh source (keeps the test_cli freshness set unchanged).
