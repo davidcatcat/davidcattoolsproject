@@ -13,6 +13,7 @@ exactly. One test uses the real tool when the host has a working one.
 from __future__ import annotations
 
 import base64
+import functools
 import json
 import os
 import pwd
@@ -105,12 +106,38 @@ def _make_cli(directory: Path, name: str, marker: Path) -> Path:
     return cli
 
 
-def _run_host_script_locally(argv, script, timeout):
-    """Run the host script with this Python; on non-Linux, stand in for Linux and prctl."""
+_KEEP_HOME = object()
+
+
+def _run_host_script_locally(argv, script, timeout, *, pw_dir=_KEEP_HOME, env_home=_KEEP_HOME):
+    """Run the host script with this Python; on non-Linux, stand in for Linux and prctl.
+
+    ``pw_dir``: None makes the account lookup fail; a string makes it name
+    that home. ``env_home``: None removes HOME; a string sets it.
+    """
     with tempfile.TemporaryDirectory() as site_tmp:
         env = dict(os.environ)
+        site_text = ''
+        if pw_dir is not _KEEP_HOME:
+            site_text += 'import os, pwd\n'
+            if pw_dir is None:
+                site_text += (
+                    'def _llmtool_getpwuid(_uid):\n'
+                    '    raise KeyError("no account entry")\n'
+                )
+            else:
+                site_text += (
+                    'def _llmtool_getpwuid(uid):\n'
+                    '    return pwd.struct_passwd(("llmtool-test", "x", uid, os.getgid(), "", '
+                    f'{pw_dir!r}, "/bin/sh"))\n'
+                )
+            site_text += 'pwd.getpwuid = _llmtool_getpwuid\n'
+        if env_home is None:
+            env.pop('HOME', None)
+        elif env_home is not _KEEP_HOME:
+            env['HOME'] = env_home
         if not sys.platform.startswith('linux'):
-            (Path(site_tmp) / 'sitecustomize.py').write_text(
+            site_text += (
                 'import ctypes, sys\n'
                 'sys.platform = "linux"\n'
                 '_orig_cdll = ctypes.CDLL\n'
@@ -132,9 +159,10 @@ def _run_host_script_locally(argv, script, timeout):
                 '    if file == "/proc/sys/kernel/random/boot_id":\n'
                 '        return io.StringIO("boot-standin-1\\n")\n'
                 '    return _orig_open(file, *args, **kwargs)\n'
-                'builtins.open = _patched_open\n',
-                encoding='utf-8',
+                'builtins.open = _patched_open\n'
             )
+        if site_text:
+            (Path(site_tmp) / 'sitecustomize.py').write_text(site_text, encoding='utf-8')
             existing = env.get('PYTHONPATH', '')
             env['PYTHONPATH'] = f'{site_tmp}{os.pathsep}{existing}' if existing else site_tmp
         proc = subprocess.run(
@@ -150,9 +178,14 @@ def _run_host_script_locally(argv, script, timeout):
 
 
 def _login_home() -> str | None:
+    """The login home the host script uses here, or None when it is unknown or '/'."""
     try:
         home = pwd.getpwuid(os.getuid()).pw_dir
     except KeyError:
+        home = None
+    if type(home) is not str or not home.startswith('/'):
+        home = os.environ.get('HOME')
+    if type(home) is not str or not home.startswith('/'):
         return None
     home = os.path.realpath(home)
     if home == '/' or rrp._ABS_POSIX_PATH_RE.fullmatch(home) is None:
@@ -719,6 +752,58 @@ class SandboxCommandTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIn(calls[0]['argv'][-1], ('/usr/bin/true', '/bin/true'))
         self.assertFalse(calls[0]['watch_exists'])
+
+    def _home_transport(self, **home):
+        return functools.partial(_run_host_script_locally, **home)
+
+    def _assert_launches(self, runner):
+        code, out, _err = runner(['/local/claude'], '/local/d6', {}, 20)
+        self.assertEqual((code, out), (0, b'ok\n'))
+        self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_LAUNCHED)
+        self.marker.unlink()
+        self.launch_record.unlink()
+        Path(str(self.launch_record) + '.terminated').unlink(missing_ok=True)
+
+    def test_account_lookup_failure_uses_login_environment_home(self):
+        home = self.tmp / 'login-home'
+        (home / '.ssh').mkdir(parents=True)
+        transport = self._home_transport(pw_dir=None, env_home=str(home))
+        self._assert_launches(self._runner(transport=transport))
+        for name, cfg in (('config_dir_is_home', home), ('config_dir_in_ssh', home / '.ssh' / 'cfg')):
+            with self.subTest(case=name):
+                self.log.unlink(missing_ok=True)
+                runner = self._runner(transport=transport, config_dir=str(cfg))
+                self._assert_refused_before_launch(runner, rrp.REMOTE_SANDBOX_REFUSED)
+                self.assertEqual(_read_log(self.log), [])
+
+    def test_unknown_login_home_is_refused_before_launch(self):
+        for name, env_home in (('home_unset', None), ('home_relative', 'relative-home')):
+            with self.subTest(case=name):
+                self.log.unlink(missing_ok=True)
+                transport = self._home_transport(pw_dir=None, env_home=env_home)
+                runner = self._runner(transport=transport)
+                self._assert_refused_before_launch(runner, rrp.REMOTE_SANDBOX_REFUSED)
+                self.assertEqual(_read_log(self.log), [])
+
+    def test_login_home_at_filesystem_top_keeps_every_bind_check(self):
+        transport = self._home_transport(pw_dir='/')
+        self._assert_launches(self._runner(transport=transport))
+        _options, binds, _command = _split_sandbox_argv(_read_log(self.log)[-1]['argv'])
+        self.assertEqual(
+            [src for opt, src, _ in binds if opt in ('--bind', '--bind-try')],
+            [os.path.realpath(self.remote_dir), os.path.realpath(self.config_dir)],
+        )
+        cases = {
+            'run_dir_is_filesystem_top': {'remote_dir': '/', 'config_dir': None},
+            'config_dir_in_ssh': {'config_dir': '/.ssh/llmtool-absent'},
+            'config_dir_under_system_path': {'config_dir': '/usr/llmtool-absent-config'},
+        }
+        for name, overrides in cases.items():
+            with self.subTest(case=name):
+                self.log.unlink(missing_ok=True)
+                runner = self._runner(transport=transport, **overrides)
+                self._assert_refused_before_launch(runner, rrp.REMOTE_SANDBOX_REFUSED)
+                self.assertEqual(_read_log(self.log), [])
 
 
 class RunRemoteDeveloperSandboxTests(_HoldCleanupMixin, unittest.TestCase):

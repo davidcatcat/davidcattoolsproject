@@ -82,17 +82,21 @@ def _within(path, top):
 
 
 def _login_home():
+    # The account database names the login home; when it has no usable entry
+    # the login environment's HOME (set from it at login) is used. With
+    # neither, the plan is refused. A home of '/' means the user has no home
+    # directory of its own: every bind check still applies ('/' itself is
+    # never bound), so it needs no refusal of its own.
     try:
         import pwd
         home = pwd.getpwuid(os.getuid()).pw_dir
     except Exception:
-        return None
+        home = None
+    if type(home) is not str or not home.startswith('/'):
+        home = os.environ.get('HOME')
     if type(home) is not str or not home.startswith('/'):
         return None
-    home = os.path.realpath(home)
-    if home == '/':
-        return None
-    return home
+    return os.path.realpath(home)
 
 
 def _sandbox_tool_present(sandbox_executable):
@@ -118,7 +122,7 @@ def _sandbox_plan(remote_dir, config_dir, executable):
         return None
     if not stat.S_ISREG(cli_info.st_mode):
         return None
-    ssh_dir = os.path.realpath(home + '/.ssh')
+    ssh_dir = os.path.realpath(os.path.join(home, '.ssh'))
     writable = [run_real] + ([cfg_real] if cfg_real is not None else [])
     for path in writable + [cli_real]:
         if path == '/' or _within(home, path) or _within(path, ssh_dir):
