@@ -6648,15 +6648,23 @@ def derive_advance_repair_state(repair_record, *, d6=_D6_UNSET):
     #3794: d6 is advance's live D6 snapshot, so the AGY non-zero exit retry
     needs a clean working tree at the claim head. #3887: an AGY no-change
     quota stop is retryable by the same command as a start failure, so advance
-    reads it the same way.
+    reads it the same way, but only when its live D6 is clean at the claim head
+    (retry-start check 6). A dirty or moved D6 keeps the former UNKNOWN reading.
     """
     if type(repair_record) is dict:
         developer = repair_record.get('developer')
-        checks = (start_failure.agy_retry_checks
-                  if type(developer) is dict and
-                  developer.get('provider_profile') == 'agy'
-                  else start_failure.retry_checks)
-        if checks(repair_record).start_failure:
+        if type(developer) is dict and developer.get('provider_profile') == 'agy':
+            retryable = start_failure.agy_retry_checks(repair_record).start_failure
+            if developer.get('error_code') == start_failure.QUOTA_STOP_CODES['agy']:
+                # #3887 F1: only the complete no-change quota stop with a clean
+                # D6 at its claim head is retry-start's stop. Without that clean
+                # snapshot the record keeps its prior outcome.
+                if retryable and _agy_quota_no_change_run_ended(
+                        developer, d6, repair_record):
+                    return 'START_FAILED'
+            elif retryable:
+                return 'START_FAILED'
+        elif start_failure.retry_checks(repair_record).start_failure:
             return 'START_FAILED'
     return derive_repair_state(repair_record, d6=d6)
 

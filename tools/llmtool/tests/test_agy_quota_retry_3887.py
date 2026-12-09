@@ -146,18 +146,44 @@ class AgyQuotaRetryChecksTests(unittest.TestCase):
         record = _record(_quota_developer())
         self.assertEqual(task_advance.derive_repair_state(record, d6=_d6()),
                          'BLOCKED')
-        # Advance's reading is the #3258 retry-stop reading.
-        self.assertEqual(task_advance.derive_advance_repair_state(record),
-                         'START_FAILED')
+        # Advance's reading is the #3258 retry-stop reading, but only when the
+        # live D6 is clean at the claim head (retry-start check 6).
+        self.assertEqual(
+            task_advance.derive_advance_repair_state(record, d6=_d6()),
+            'START_FAILED')
         # A dirty or moved D6 is not that stop, nor is an unconfirmed cleanup.
         self.assertNotEqual(
             task_advance.derive_repair_state(record, d6=_d6(dirty=True)),
             'BLOCKED')
+        self.assertNotEqual(
+            task_advance.derive_advance_repair_state(record, d6=_d6(dirty=True)),
+            'START_FAILED')
+        moved = _d6(result_head='b' * 40, recorded_result_head='b' * 40)
+        self.assertNotEqual(
+            task_advance.derive_advance_repair_state(record, d6=moved),
+            'START_FAILED')
         uncleaned = _record(_quota_developer(execution={
             'status': 'BLOCKED', 'native_session_id': SESSION,
             'cleanup_status': 'UNKNOWN'}))
         self.assertNotEqual(
             task_advance.derive_repair_state(uncleaned, d6=_d6()), 'BLOCKED')
+
+    def test_dirty_or_moved_d6_keeps_the_advance_reading_unknown(self):
+        # #3887 F1: advance's wider retry-start reading needs the clean D6
+        # check 6, so a dirty, moved or unreadable D6 keeps the former UNKNOWN.
+        record = _record(_quota_developer())
+        moved = dict(advance_fixture.d6(), result_head='b' * 40,
+                     recorded_result_head='b' * 40)
+        cases = {'dirty': advance_fixture.d6(clean=False), 'moved': moved}
+        for name, d6 in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(
+                    task_advance.derive_advance_repair_state(record, d6=d6),
+                    'UNKNOWN')
+        with patch.object(task_advance, '_d6_snapshot',
+                          return_value={'state': 'D6_BINDING_UNAVAILABLE'}):
+            self.assertEqual(
+                task_advance.derive_advance_repair_state(record), 'UNKNOWN')
 
     def test_other_agy_stops_keep_their_former_reading(self):
         blocked = _record(_quota_developer(
