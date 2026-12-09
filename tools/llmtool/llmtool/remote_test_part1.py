@@ -360,7 +360,7 @@ _CONFIG_MISSING = 'ADMISSION_DENIED: remote test config is missing or invalid'
 _CONFIG_INVALID = 'ADMISSION_DENIED: remote test config is invalid'
 _HOST_UNKNOWN = 'ADMISSION_DENIED: remote test host is unknown'
 _CONFIG_REQUIRED = frozenset(('host', 'user', 'repo_path', 'python'))
-# #3920 optional per-host SSH ints (key, max); wait < part2's 60 s margin.
+# #3920 per-host SSH ints (key, max); wait < 60 s margin.
 _CONNECT_TIMEOUT_DEFAULT = 10
 _CONNECT_TIMEOUT_MAX = 59
 _SERVER_ALIVE_INTERVAL_MAX = 300
@@ -376,7 +376,7 @@ _MAX_HOSTS = 8
 
 
 def _host_entry(value, named=False):
-    """The single-host config, or one named ``hosts`` entry."""
+    """One host config or ``hosts`` entry."""
     required = _CONFIG_REQUIRED | ({'name'} if named else set())
     if (type(value) is not dict or
             not required <= set(value) <= required | _CONFIG_OPTIONAL or
@@ -424,7 +424,7 @@ def _config(path=None):
 
 
 def _select_host(config, requested=None):
-    """#3920 ``(name, entry)``: ``requested``, else ``default``. No fallback."""
+    """#3920 ``(name, entry)``; no fallback."""
     want = config.get('default', _FIRST_HOST) if requested is None else requested
     for entry in config.get('hosts') or [dict(config, name=_FIRST_HOST)]:
         if entry['name'] == want:

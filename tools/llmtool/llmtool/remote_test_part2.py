@@ -89,12 +89,7 @@ def _module_result_ok(entry, module, final):
 
 
 def valid_module_results(receipt):
-    """#2119 WP-1 (a): check receipt module_results per design section 3.
-
-    No field is valid (pre-WP-1). Else one entry per executed module and final
-    line, in order, matching final and its skipped= count; sum(ran) is
-    ran_total; on PASS every module is covered and every final passes.
-    """
+    """#2119 WP-1 (a): receipt module_results per design section 3."""
     if type(receipt) is not dict:
         return False
     if 'module_results' not in receipt:
@@ -117,7 +112,7 @@ def valid_module_results(receipt):
 
 
 def pass_receipt_covers(receipt, required_modules):
-    """Require proof that every required module ran in this successful invocation."""
+    """Proof that every required module ran in this PASS run."""
     modules = receipt.get('modules')
     finals = receipt.get('final')
     if (receipt.get('result') != 'PASS' or type(modules) is not list or not modules or
@@ -153,7 +148,7 @@ _SSH_TIMEOUT_MAX_MODULES = 1024
 
 
 def _ssh_timeout_diagnostic(exc, *, module_count=None):
-    """Return a fixed, content-free phase diagnostic from TimeoutExpired stderr."""
+    """A fixed, content-free phase diagnostic from timeout stderr."""
     raw = getattr(exc, 'stderr', None)
     if type(raw) is bytes:
         text = raw[-65536:].decode('utf-8', 'replace')
@@ -259,8 +254,7 @@ def _fresh_pr_head(pr):
 
 
 def _whole_run_limit(policy_total, module_limit, module_count, ceiling):
-    """#3745: every module at its full limit plus the reserve, within
-    [policy_total, ceiling]; a bad module_count counts as one module."""
+    """#3745: modules x limit + reserve, within [policy_total, ceiling]."""
     count = module_count if type(module_count) is int and module_count > 0 else 1
     needed = count * module_limit + _REMOTE_WORK_RESERVE_SECONDS
     return max(policy_total, min(needed, ceiling))
@@ -287,8 +281,7 @@ def _remote_test_timeouts(ssh_timeout=None, module_count=1):
 
 
 def _ssh_argv(config, sha, ref, modules, module_timeout, total_timeout):
-    """The EC2 SSH argv of validated words; #3920 per-host ``-o`` ints
-    rechecked: ConnectTimeout (else 10), keep-alive only if set."""
+    """EC2 SSH argv; #3920 per-host ints rechecked, keep-alive only if set."""
     connect, interval, count = (_ssh_int(config, key, high) for key, high in _SSH_INT_OPTIONS)
     if count is not None and interval is None:
         raise LLMToolError(_CONFIG_INVALID)
@@ -324,8 +317,7 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
                     store=None, config_path=None, transport=None,
                     hosted=False, get=None, post=None, get_bytes=None, now=None,
                     local=False, local_check=None, host=None):
-    """Run one SSH session after local Task, D6, module and config admission.
-    #3920 ``host``: the PM's named host; never retried on another."""
+    """One SSH session after admission; #3920 ``host`` is never retried."""
     store = TaskStore() if store is None else store
     try:
         task = store.get(task_id)

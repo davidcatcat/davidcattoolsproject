@@ -15,11 +15,7 @@ _INCIDENT_RECORD_ATTEMPTS = 3
 
 
 def _screen_incident_receipt(parsed):
-    """Screen the output fields of a validated receipt (PR #1763, CWE-532).
-
-    Any sensitive hit in ``final`` or ``failure_excerpt`` refuses the receipt
-    (None); a final line outside ``FINAL_SUMMARY`` becomes ``FINAL_REDACTED``.
-    """
+    """PR #1763: a sensitive output field refuses (None); odd finals redact."""
     from . import main_incident_store as incident_store
     finals = parsed['final']
     excerpt = parsed.get('failure_excerpt')
@@ -61,18 +57,10 @@ def _record_incident_result(incident_store, incident_id, entry, root):
 
 def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
                              config_path=None, transport=None, now=None, host=None):
-    """Run a main incident's failing modules at one of its SHAs over EC2 SSH.
+    """Run an open incident's failing modules at a recorded SHA over EC2 SSH.
 
-    Admission refuses with a stable code and runs nothing unless the incident
-    is readable and open, records ``sha`` and records every module as failing
-    (none given: all), within the store's module limit. Same program, timeout
-    and receipt checks as a Task; output fields are screened again: a hit
-    records UNKNOWN/RECEIPT_SENSITIVE, a contradicting receipt UNKNOWN/
-    RECEIPT_INCONSISTENT, each without the receipt. The fetched ref is the
-    SHA; nothing pushes, resets or updates a ref, and no CI job runs. The
-    result goes to the incident (``append_remote_test``), never to a Task.
-    #3920: host chosen as for a Task; later replies, entry and receipt name it.
-    """
+    Same program and checks as a Task; output screened again. The result goes
+    to the incident only. #3920: host as for a Task; results name it."""
     from . import main_incident_store as incident_store
     if type(incident_id) is not str or not incident_store.INCIDENT_ID.fullmatch(incident_id):
         return _incident_denied(INCIDENT_UNKNOWN, incident_id)
@@ -175,11 +163,8 @@ def _incident_check(incident_id, sha, root):
 
 def _known_receipt(store, task_id, task, executor_task, sha, selected, command_digest,
                    host=_FIRST_HOST):
-    """The cached same-head receipt that makes a new EC2 run unnecessary, else None.
-    #3920: only the selected ``host``'s; a receipt without a host is ec2-1's.
-    The reply names the host (security v92 F1): a receipt stored before #3920
-    is returned as a copy with ``host`` ec2-1 added; the stored receipt, its
-    ``receipt_digest`` and the recorded event stay unchanged."""
+    """The cached same-head receipt on ``host`` (none: ec2-1), else None.
+    #3920 v92 F1: an old receipt is returned as a copy naming ec2-1."""
     for known in reversed(task.get('remote_test_receipts', [])):
         if (known.get('executor_task') != executor_task or known.get('source_sha') != sha):
             continue
@@ -195,9 +180,8 @@ def _known_receipt(store, task_id, task, executor_task, sha, selected, command_d
 
 def _ec2_recheck(store, task_id, executor_task, sha, selected, command_digest, common_dir,
                  denied, pr=None, older=False, host=_FIRST_HOST):
-    """#3657: at its turn, admission's checks again (moved head, known receipt),
-    failing closed. ``pr`` (a PR call that waited): its fresh head must still
-    be ``sha`` (``older``: admission had older heads)."""
+    """#3657: admission's head and receipt checks again at the turn, failing
+    closed; ``pr`` (waited): its fresh head must still be ``sha``."""
     try:
         task = store.get(task_id)
     except (KeyError, LLMToolError):
