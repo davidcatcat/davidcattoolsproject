@@ -1,8 +1,7 @@
 """Review handoff, receipt and verdict helpers for task_completion (#2281).
 
-The code is moved verbatim. task_completion re-exports these names, and every
-helper that stays there is resolved lazily through task_completion, so tests
-that patch the task_completion module path keep their effect.
+Re-exported by task_completion; helpers resolve through it lazily so patched
+tests keep their effect.
 """
 
 from __future__ import annotations
@@ -488,8 +487,7 @@ def _newer_claim_pending(record, pr_number, head, body):
     if match is None or type(claims) is not list:
         return False
     version = int(match.group(2))
-    # #2680: a claim review_classify does not recognise is skipped. #3940: a
-    # security claim that ended UNKNOWN no longer blocks a general PASS.
+    # #2680 skips unrecognised claims; #3940 ignores UNKNOWN security.
     return any(type(claim) is dict and claim.get('pr') == pr_number and
                claim.get('head_sha') == head and
                type(newer := _rc.classify_item_version(claim)) is int and newer > version and
