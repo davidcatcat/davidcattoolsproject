@@ -89,6 +89,14 @@ def _injected_run(root, cleanup='CONFIRMED'):
     return exc
 
 
+def _injected_run_keeping(root):
+    """The stand-in gateway's refusal for writes the test already made itself."""
+    del root
+    exc = RouteError('GW_AGENT_BUDGET_EXCEEDED', facts={'gateway_code': 'OUTPUT_TRUNCATED'})
+    exc.execution_facts = _execution_facts('CONFIRMED')
+    return exc
+
+
 class _Store:
     """One Task record in memory; ``root`` places the private state like TaskStore."""
 
@@ -448,6 +456,73 @@ class PartialRestoreTests(unittest.TestCase):
         self.assert_writes_kept()
         self.assertEqual(written['error_cause'], DIRTY)
         self.assertNotIn(ADDED_LINE, output)
+
+    # Security review v92 F1: binary content never reaches the saved diff in
+    # an encoded form the screen cannot read; it is refused before the screen.
+    def assert_binary_refused(self, output):
+        self.assertIn(ADDED_LINE, Path(self.root, CHANGED).read_text(errors='replace'))
+        self.assertTrue(Path(self.root, CREATED).is_file())
+        self.assertFalse(self.saved.exists())
+        self.assertFalse(self.saved.parent.exists() and any(self.saved.parent.iterdir()))
+        self.assertNotIn('GIT binary patch', output)
+
+    def test_a_binary_write_path_is_never_saved_or_restored(self):
+        body = b'\x00\x01\x02 synthetic non-text body\n'
+        for label, created in (('nul bytes', body), ('not utf-8', b'\xff\xfe\xfd plain\n')):
+            with self.subTest(label=label):
+                self.store.record['developer'] = copy.deepcopy(self.developer)
+                self.store.writes.clear()
+                _write_partial(self.root)
+                Path(self.root, CREATED).write_bytes(created)
+                screened = []
+                with patch.object(partial_restore, '_emitted_sensitive',
+                                  side_effect=lambda text: screened.append(text) or False):
+                    written, output = self.refuse(_injected_run_keeping(self.root))
+                self.assertEqual(screened, [])
+                self.assertEqual(Path(self.root, CREATED).read_bytes(), created)
+                self.assert_binary_refused(output)
+                self.assertEqual(written['error_cause'], DIRTY)
+
+    def test_a_changed_binary_write_path_is_never_saved_or_restored(self):
+        _write_partial(self.root)
+        changed = Path(self.root, CHANGED).read_bytes() + b'\x00 tail\n'
+        Path(self.root, CHANGED).write_bytes(changed)
+        written, output = self.refuse(_injected_run_keeping(self.root))
+        self.assertEqual(Path(self.root, CHANGED).read_bytes(), changed)
+        self.assert_binary_refused(output)
+        self.assertEqual(written['error_cause'], DIRTY)
+
+    def test_a_diff_git_treats_as_binary_is_never_saved(self):
+        # A text file Git diffs as binary (a committed binary attribute) is
+        # refused at the diff, so no binary patch is ever screened or saved.
+        Path(self.root, '.gitattributes').write_text('*.py binary\n')
+        _git(self.root, 'add', '.gitattributes')
+        _git(self.root, 'commit', '-q', '-m', 'attributes')
+        self.head = _git(self.root, 'rev-parse', 'HEAD').strip()
+        self.developer = _dispatching(self.head)
+        self.store.record['developer'] = copy.deepcopy(self.developer)
+        screened = []
+        with patch.object(partial_restore, '_emitted_sensitive',
+                          side_effect=lambda text: screened.append(text) or False):
+            written, output = self.refuse(_injected_run(self.root))
+        self.assertEqual(screened, [])
+        self.assert_binary_refused(output)
+        self.assertEqual(written['error_cause'], DIRTY)
+
+    def test_the_diff_is_never_asked_for_a_binary_patch(self):
+        seen = []
+        real = partial_restore._git
+
+        def recording(root, args, **kwargs):
+            seen.append(tuple(args))
+            return real(root, args, **kwargs)
+
+        with patch.object(partial_restore, '_git', side_effect=recording):
+            self.refuse(_injected_run(self.root))
+        diffs = [args for args in seen if args and args[0] == 'diff']
+        self.assertEqual(len(diffs), 2)
+        self.assertTrue(all('--binary' not in args for args in diffs))
+        self.assertEqual(self.status(), '')
 
     def test_a_diff_naming_the_d6_root_is_not_saved(self):
         _injected_run(self.root)

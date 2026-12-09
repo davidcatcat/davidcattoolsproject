@@ -18,6 +18,9 @@ symlink.
 When the run may still be writing (outcome UNKNOWN, a timeout, or no
 confirmed process cleanup from the runner: security review v91 F1), nothing
 is touched; the caller decides this and passes ``restore``.
+A touched write path whose content is not plain UTF-8 text is never saved or
+restored (security review v92 F1): an encoded binary patch would hide its
+content from the sensitive screen.
 When the save or the restore cannot be done safely, nothing more is deleted.
 In both cases, if a write path is (or may be) left dirty, ``settle`` returns
 ``DIRTY_AFTER_FAILURE``, the one fixed cause code the failed Developer record
@@ -156,6 +159,20 @@ def _read_current(root_fd, parts):
         os.close(parent)
 
 
+def _require_text(data):
+    """Refuse content that is not plain UTF-8 text (security review v92 F1).
+
+    Binary content would reach the saved diff only in an encoded form the
+    sensitive screen cannot read, so it is never saved and never restored.
+    """
+    if b'\x00' in data:
+        raise _Refused
+    try:
+        data.decode('utf-8', 'strict')
+    except UnicodeError:
+        raise _Refused from None
+
+
 def _plan(root, root_fd, head, write_paths):
     """Return one entry per touched write path: (path, parts, change, head entry, blob)."""
     plan = []
@@ -165,32 +182,44 @@ def _plan(root, root_fd, head, write_paths):
         current = _read_current(root_fd, parts)
         if entry is None:
             if current is not None:
+                _require_text(current[0])
                 plan.append((path, parts, 'created', None, None))
             continue
         mode, oid = entry
         blob = _git(root, ('cat-file', 'blob', oid))
         if current is None:
+            _require_text(blob)
             plan.append((path, parts, 'removed', mode, blob))
         elif current != (blob, mode == '100755'):
+            _require_text(blob)
+            _require_text(current[0])
             plan.append((path, parts, 'changed', mode, blob))
     return plan
 
 
 def _partial_diff(root, head, plan):
-    """The diff of the touched write paths against the start head, as text."""
+    """The diff of the touched write paths against the start head, as text.
+
+    Never a binary patch (security review v92 F1): no ``--binary``, and a diff
+    Git still treats as binary (for example by a ``binary`` attribute) is
+    refused, so the screen always reads the saved content as plain text.
+    """
     pieces = []
     for path, _parts, change, _mode, _blob in plan:
         if change == 'created':
-            raw = _git(root, ('diff', '--no-index', '--binary', '--no-ext-diff',
+            raw = _git(root, ('diff', '--no-index', '--no-ext-diff',
                               '--no-textconv', '--no-renames', '/dev/null', path),
                        allow_exit_1=True)
         else:
-            raw = _git(root, ('diff', '--binary', '--no-ext-diff', '--no-textconv',
+            raw = _git(root, ('diff', '--no-ext-diff', '--no-textconv',
                               '--no-renames', head, '--', path))
         try:
             text = raw.decode('utf-8', 'strict')
         except UnicodeError:
             raise _Refused from None
+        if '\x00' in text or any(line.startswith(('Binary files ', 'GIT binary patch'))
+                                 for line in text.splitlines()):
+            raise _Refused
         standard = f'diff --git a/{path} b/{path}\n'
         null = f'diff --git a/dev/null b/{path}\n'
         if text.startswith(null):
