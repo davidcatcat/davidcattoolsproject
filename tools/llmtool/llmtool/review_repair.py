@@ -73,14 +73,16 @@ def _is_prelaunch_coded_refusal(exc, store, repair_task_id):
 def _invoke_claimed_adapter(*, store, task_id, claim, repair_task, developer,
                             packet, executor_task, profile, dispatch_adapter,
                             delegate_callable, high_debug_task=None,
-                            high_debug_ref=None, high_debug_family=None):
+                            high_debug_ref=None, high_debug_family=None,
+                            quota_basis=None):
     adapter = dispatch_adapter
     if adapter is None:
         adapter = lambda **request: _delegate_repair(
             **request, delegate=delegate_callable, store=store,
             high_debug_task=high_debug_task,
             high_debug_ref=high_debug_ref,
-            high_debug_family=high_debug_family)
+            high_debug_family=high_debug_family,
+            quota_basis=quota_basis)
     try:
         result = adapter(task=repair_task, developer=developer, packet=packet,
                          executor_task=executor_task, provider_profile=profile,
@@ -371,7 +373,7 @@ def _replay_claimed_test_repair(*, store, task_id, existing, developer, packet,
                                 executor_task, profile, dispatch_adapter,
                                 delegate_callable, packet_version,
                                 high_debug_task=None, high_debug_ref=None,
-                                high_debug_family=None):
+                                high_debug_family=None, quota_basis=None):
     """Replay the delegation of one CLAIMED claim whose repair Task has no Developer.
 
     #2475 F2: the dispatch lock is taken first and the claim and the repair Task
@@ -408,7 +410,8 @@ def _replay_claimed_test_repair(*, store, task_id, existing, developer, packet,
             delegate_callable=delegate_callable,
             high_debug_task=high_debug_task,
             high_debug_ref=high_debug_ref,
-            high_debug_family=high_debug_family)
+            high_debug_family=high_debug_family,
+            quota_basis=quota_basis)
         claim = dict(fresh, state='DISPATCHED')
         return {'result': result, 'attempt': claim['attempt'],
                 'repair_task_id': repair_task_id, 'claim': claim, 'replayed': True,
@@ -462,9 +465,24 @@ def _worker_key(profile):
             'agy': 'agy'}.get(profile)
 
 
+def _repair_quota_gate(store, worker, provider):
+    """#1019: run the unchanged repair quota check and keep the view it read.
+
+    The fresh-quota decision is still worker_availability.fresh_quota_fail on
+    the same one read. The read is captured the way a dispatch gate captures it,
+    so a repair dispatch records the basis of this check instead of the fixed
+    UNKNOWN. A read that fails or an entry the store would refuse gives the
+    fixed UNKNOWN basis; recording never refuses the repair.
+    """
+    from . import task_submission_cli
+    read = task_submission_cli._GateAvailabilityRead(store)
+    failed = worker_availability.fresh_quota_fail(read, worker)
+    return failed, task_submission_cli._quota_basis(provider, read.view)
+
+
 def _delegate_repair(*, task, developer, packet, executor_task, delegate=None,
                      store=None, high_debug_task=None, high_debug_ref=None,
-                     high_debug_family=None, **_route_metadata):
+                     high_debug_family=None, quota_basis=None, **_route_metadata):
     """Resume the original direct Developer route with a bounded repair request."""
     from . import task_submission_cli
 
@@ -509,6 +527,8 @@ def _delegate_repair(*, task, developer, packet, executor_task, delegate=None,
         high_debug_task=high_debug_task,
         high_debug_ref=high_debug_ref,
         high_debug_family=high_debug_family,
+        # #1019: the basis this repair's own quota check read, when it ran.
+        quota_basis=quota_basis,
     )
     # #2503: the repair keeps its read scope; files the findings name outside it are
     # shown and recorded as advice. The advice never changes or blocks the repair.
@@ -1988,7 +2008,9 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
     if not test_failure and dispute_open_on(task, pr_number, packet['failed_head']):
         _refuse('REPAIR_DISPUTE_OPEN')
     policy_task = executor_task if claude_cli else task_id
+    repair_quota_basis = None
     def require_original_worker():
+        nonlocal repair_quota_basis
         decision = worker_dispatch.evaluate(
             worker, developer.get('owner_assignment_ref'), policy_task)
         if not decision.allowed:
@@ -2002,7 +2024,10 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             error.review_repair_code = pause
             error.route_pause_resume_step = worker_availability.route_pause_resume_step(worker)
             raise error from None
-        if worker_availability.fresh_quota_fail(store, worker):
+        # #1019: the basis of the same one availability read this check makes.
+        quota_failed, repair_quota_basis = _repair_quota_gate(
+            store, worker, provider_profile)
+        if quota_failed:
             _refuse(worker_availability.REFUSAL_CODE)
     if not auto:
         require_original_worker()
@@ -2187,7 +2212,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                                      store=store,
                                      high_debug_task=high_debug_task,
                                      high_debug_ref=high_debug_ref,
-                                     high_debug_family=high_debug_family)
+                                     high_debug_family=high_debug_family,
+                                     quota_basis=repair_quota_basis)
             saved = store.get(task_id)
             bound = next(claim for claim in saved['review_repair_claims']
                          if claim['repair_task_id'] == existing['repair_task_id'])
@@ -2210,7 +2236,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                 packet_version=packet_version,
                 high_debug_task=high_debug_task,
                 high_debug_ref=high_debug_ref,
-                high_debug_family=high_debug_family)
+                high_debug_family=high_debug_family,
+                quota_basis=repair_quota_basis)
         task_id_for_repair = existing.get('repair_task_id')
         dispatched = existing.get('state') == 'DISPATCHED'
         return {'claim': existing, 'repair_task_id': task_id_for_repair,
@@ -2402,7 +2429,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             delegate_callable=delegate_callable,
             high_debug_task=high_debug_task,
             high_debug_ref=high_debug_ref,
-            high_debug_family=high_debug_family)
+            high_debug_family=high_debug_family,
+            quota_basis=repair_quota_basis)
     finally:
         dispatch_guard.close()
     claim['state'] = 'DISPATCHED'
