@@ -41,6 +41,10 @@ OUTSIDE_REPO_PLACEHOLDER = '[outside-repo]'
 MAX_OUTSIDE_READ_TARGETS = 64
 MAX_OUTSIDE_READ_TARGET_CHARS = 256
 _OBSERVED_READ_TOOLS = frozenset(('Read', 'Glob', 'Grep'))
+# #3840: an expired or invalid login. Decided only from the parsed CLI result's
+# api_error_status field, never from provider text.
+AUTH_REFUSAL_CODE = 'CLAUDE_AUTH_REFUSED'
+AUTH_REFUSAL_STATUSES = frozenset((401, 403))
 
 
 def cli_run_fields(obj):
@@ -470,7 +474,25 @@ class ClaudeRoute(DeveloperRoute):
             # fixed code is kept.
             if _is_quota_fallback(parsed):
                 raise RouteError('CLAUDE_QUOTA_EXHAUSTED')
+            # #3840: a parsed CLI error result with API status 401 or 403 is an
+            # authentication refusal; only the fixed code is kept.
+            if self.provider_auth_refused(parsed):
+                raise RouteError(AUTH_REFUSAL_CODE)
             raise RouteError('CLAUDE_STATUS_FAILED')
+
+    def provider_auth_refused(self, parsed):
+        """Only a parsed Claude CLI JSON error result with api_error_status 401 or 403.
+
+        #3840: the structured field alone decides; result text and stderr are
+        never read. The quota-fallback result (raw {}, no session) never is.
+        """
+        raw = parsed.get('raw') if isinstance(parsed, dict) else None
+        status = raw.get('api_error_status') if type(raw) is dict else None
+        return (type(raw) is dict and raw.get('type') == 'result' and
+                raw.get('is_error') is True and
+                _is_canonical_uuid(raw.get('session_id')) and
+                parsed.get('session_id') == raw['session_id'] and
+                type(status) is int and status in AUTH_REFUSAL_STATUSES)
 
     def provider_basis(self, parsed):
         """CLI_USAGE only for a parsed Claude CLI JSON result reporting token usage."""

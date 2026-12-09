@@ -108,6 +108,12 @@ NEVER_START_FAILURE_CODES = frozenset((
 # that answered at all has more turns than this.
 STATUS_FAILURE_CODE = 'CLAUDE_STATUS_FAILED'
 STATUS_FAILURE_MAX_TURNS = 1
+# #3840: the Claude CLI reported an authentication refusal (API error status
+# 401 or 403, developer_routes/claude.py). Like an empty status failure it is a
+# post-spawn code that retry-start admits only with the same no-work evidence,
+# and an account-side failure, so it never uses up a start retry. It is not in
+# NEVER_START_FAILURE_CODES because retry_checks admits it.
+AUTH_REFUSAL_CODE = 'CLAUDE_AUTH_REFUSED'
 
 # #2367 P0-B: the quota stop each progress-recording route writes (AGY and
 # Claude; task_store gates 'progress' to these two profiles), and the exact
@@ -351,8 +357,12 @@ def quota_stop_retry_evidence_ok(developer):
         return False
 
 
-def _status_failure_evidence_check(developer):
-    """Return the first failing check (1-4) for an empty status failure, else None."""
+def _status_failure_evidence_check(developer, code=STATUS_FAILURE_CODE):
+    """Return the first failing check (1-4) for an empty status failure, else None.
+
+    #3840: ``code`` is AUTH_REFUSAL_CODE for an authentication refusal, which
+    needs exactly the same no-work evidence.
+    """
     if not (type(developer) is dict and
             developer.get('provider_profile') == 'claude' and
             developer.get('backend_session_semantics') == 'CLI_REPORTED_SESSION_ID' and
@@ -360,7 +370,7 @@ def _status_failure_evidence_check(developer):
         return 1
     evidence = developer.get('claude_failure_evidence')
     turns = evidence.get('num_turns') if type(evidence) is dict else None
-    if (developer.get('error_code') != STATUS_FAILURE_CODE or
+    if (developer.get('error_code') != code or
             type(evidence) is not dict or evidence.get('is_error') is not True or
             type(turns) is not int or not 0 <= turns <= STATUS_FAILURE_MAX_TURNS):
         return 2
@@ -380,14 +390,16 @@ def _status_failure_evidence_check(developer):
 def is_account_side_failure(developer):
     """True only when a stored failed Developer record proves an account-side run.
 
-    #3662: accepts exactly the two shapes retry_checks admits beyond a true
-    start failure (a no-change quota stop on any route in QUOTA_STOP_CODES, or
-    an empty status failure), with the same evidence those checks require.
-    Fails closed on any missing, malformed or unreadable record.
+    #3662: accepts exactly the shapes retry_checks admits beyond a true
+    start failure (a no-change quota stop on any route in QUOTA_STOP_CODES, an
+    empty status failure, or #3840 an empty authentication refusal), with the
+    same evidence those checks require. Fails closed on any missing, malformed
+    or unreadable record.
     """
     try:
         return (_quota_stop_evidence_check(developer) is None or
-                _status_failure_evidence_check(developer) is None)
+                _status_failure_evidence_check(developer) is None or
+                _status_failure_evidence_check(developer, AUTH_REFUSAL_CODE) is None)
     except Exception:
         return False
 
@@ -577,6 +589,19 @@ def _status_failure_retry_checks(record):
     return _check_5(record)
 
 
+def _auth_refusal_retry_checks(record):
+    """Checks 2-5 for a Claude authentication refusal whose record proves no work.
+
+    #3840: the same evidence as an empty status failure (#3232), with the
+    route's fixed auth code. Dispatch stays refused by the worker auth hold
+    until a recovery is recorded; this only lets retry-start run once it is.
+    """
+    failed = _status_failure_evidence_check(record['developer'], AUTH_REFUSAL_CODE)
+    if failed is not None:
+        return _not(failed)
+    return _check_5(record)
+
+
 def _agy_quota_retry_checks(record):
     """Checks 2-5 for an AGY quota stop whose stored progress proves no change.
 
@@ -625,16 +650,19 @@ def retry_checks(record):
     """Checks 1-5 for ``task retry-start``: a start failure or a run that did no work.
 
     A record that fails the start-failure check 2 is tried as a no-change
-    quota stop, then as a status failure that proves no work (#3232); every
-    other verdict is the start-failure verdict. record_checks admits neither,
-    so task advance and the repair count keep their own reading of a start
-    failure.
+    quota stop, then as a status failure that proves no work (#3232) or, #3840,
+    an authentication refusal with the same evidence; every other verdict is
+    the start-failure verdict. record_checks admits none of them, so task
+    advance and the repair count keep their own reading of a start failure.
     """
     verdict = record_checks(record)
     if verdict.start_failure or verdict.failed_check != 2:
         return verdict
-    if record['developer'].get('error_code') == STATUS_FAILURE_CODE:
+    code = record['developer'].get('error_code')
+    if code == STATUS_FAILURE_CODE:
         return _status_failure_retry_checks(record)
+    if code == AUTH_REFUSAL_CODE:
+        return _auth_refusal_retry_checks(record)
     return _quota_retry_checks(record)
 
 

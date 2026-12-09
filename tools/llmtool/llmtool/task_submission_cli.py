@@ -75,6 +75,7 @@ from .developer_routes.gw_agent import (_GATEWAY_DATA_CLASS, _normalize_gw_agent
                                         GATEWAY_SOURCE_DIR, GATEWAY_STALE_CODE,
                                         cleanup_audit_copies, installed_gateway_stale)
 from .developer_routes.agy import _CONVERSATION as AGY_CONVERSATION
+from .developer_routes.claude import AUTH_REFUSAL_CODE as CLAUDE_AUTH_REFUSAL_CODE
 from . import gw_agent_callsite, gw_agent_wiring
 from .task_verification import (AcceptanceCriterion, CriterionKind, TaskContract)
 from .test_data_rule import TEST_DATA_RULE
@@ -228,6 +229,17 @@ class _GateAvailabilityRead:
     def get_worker_observations(self):
         self.view = self._store.get_worker_observations()
         return self.view
+
+    # #3840: the claude-developer auth hold also reads the stored Tasks (a
+    # refused Task holds the worker if its hold write failed). These forward
+    # to the store; a store that lists no Tasks lists none here.
+    def task_ids(self):
+        if not _store_implements(self._store, 'task_ids'):
+            return []
+        return self._store.task_ids()
+
+    def get(self, task_id):
+        return self._store.get(task_id)
 
 
 def _unknown_quota_basis(worker):
@@ -9391,9 +9403,11 @@ def _claude_route_refusal_record(developer, exc, error_code, *, model, result,
     """
     developer.update(state='BLOCKED', provider_type='claude-cli', model=model,
                      error_code=error_code, artifact=None, artifact_sha256=None)
-    # #2503: Claude's stderr (auth, quota or CLI errors) for the PM.
-    _attach_stderr_excerpt(developer, getattr(exc, 'stderr_excerpt', None) or
-                           getattr(result, 'stderr_excerpt', None))
+    # #2503: Claude's stderr (auth, quota or CLI errors) for the PM. #3840: an
+    # authentication refusal keeps only its fixed code, never provider text.
+    if error_code != CLAUDE_AUTH_REFUSAL_CODE:
+        _attach_stderr_excerpt(developer, getattr(exc, 'stderr_excerpt', None) or
+                               getattr(result, 'stderr_excerpt', None))
     _attach_outside_reads(developer, getattr(result, 'outside_reads', None))
     if result is not None:
         # #2275: a returned route result decides, not the error code.
@@ -9743,9 +9757,11 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             # #2324: the Developer's final reply (screened, bounded, unverified), so
             # a SPEC_MISMATCH answer is not stored like a silent no-op.
             _claude_attach_no_change_reply(developer, parsed_cli_result)
-        elif type(parsed_cli_result) is dict and not owner_gate_denied:
+        elif (type(parsed_cli_result) is dict and not owner_gate_denied and
+              error_code != CLAUDE_AUTH_REFUSAL_CODE):
             # #2503: any other failure keeps the run's final reply when the CLI
             # produced one (output invalid, model or exit checks, scope, size ...).
+            # #3840: an authentication refusal's reply is provider text; never kept.
             _attach_developer_reply(developer, parsed_cli_result.get('result'))
         _persist_claude_route_refusal(store, task['task_id'], developer, exc, error_code,
                                       route=route, result=result,
