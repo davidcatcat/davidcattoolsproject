@@ -1,13 +1,14 @@
 """#3839: the route screen refuses a diff the task store's screen refuses.
 
-The task store screens the added lines it extracts itself. When that
-extraction differs from the caller's added-line text, the route must not trust
-the narrower text: the store is the authority, so the route reads the store's
-existing extraction and screen functions. A change to either moves both
-screens together.
+The task store screens the added lines it extracts itself and decides
+admission with its own source-revision evidence. The route reads the store's
+existing extraction and screen functions, and, when the caller holds the store
+record, the store's own write decision too, so a change to any of them moves
+both screens together.
 
-The Python release path is unchanged when both sides read the same added
-lines. Every earlier refusal stays refused and a clean diff is still admitted.
+Every earlier refusal stays refused and a clean diff is still admitted. A
+diff whose sources would release the match is still refused when the store's
+evidence is unavailable, because the store is the authority.
 
 Test data rule (Owner #763 A): no value here is credential-shaped. Keywords
 are assembled at run time (as in test_developer_diff_screen); the screened
@@ -64,6 +65,10 @@ def _sources(_path):
     return _SOURCE
 
 
+def _removed_worktree(_path):
+    raise FileNotFoundError('worktree removed')
+
+
 class StoreAddedLineAuthorityTests(unittest.TestCase):
     """The route follows the store's own added-line extraction."""
 
@@ -100,15 +105,13 @@ class StoreAddedLineAuthorityTests(unittest.TestCase):
                           return_value=KW + ' = other'):
             self.assertIs(developer_diff_sensitive(value, added, _patch_paths), True)
 
-    def test_route_reads_the_store_screen(self):
+    def test_route_reads_the_store_screen_on_the_same_added_text(self):
         value = _diff(PY, ['result = load_value(other)'])
         added = _added_diff_content(value)
         self.assertIs(developer_diff_sensitive(value, added, _patch_paths), False)
-        # A store extraction that differs from the caller text is screened by
-        # the store's own screen; changing that screen moves the route.
-        with patch.object(task_store, '_added_diff_content',
-                          return_value='different = 1'), \
-                patch.object(task_store, '_emitted_sensitive', return_value=True):
+        # Same extraction: only the store's own screen changes. The route must
+        # follow it even though the route's shared screen sees no match.
+        with patch.object(task_store, '_emitted_sensitive', return_value=True):
             self.assertIs(developer_diff_sensitive(value, added, _patch_paths), True)
 
 
@@ -169,14 +172,31 @@ class StoreAgreementTests(unittest.TestCase):
         )
         for value in cases:
             added = _added_diff_content(value)
+            developer = self._developer(value)
             with self.subTest(value=value[:40]):
-                route = developer_diff_sensitive(
-                    value, added, _patch_paths, _sources)
                 with patch.object(task_store, '_admission_sources',
                                   return_value=_sources):
-                    store = task_store._artifact_refused_at_write(
-                        self._developer(value))
+                    route = developer_diff_sensitive(
+                        value, added, _patch_paths, _sources, developer)
+                    store = task_store._artifact_refused_at_write(developer)
                 self.assertIs(route, store)
+
+    def test_route_refuses_when_the_store_evidence_is_unavailable(self):
+        value = _insert_diff(_SOURCE, 10, [KW + ' = other'])
+        added = _added_diff_content(value)
+        developer = self._developer(value)
+        # The route's own sources would release the match.
+        self.assertIs(developer_diff_sensitive(
+            value, added, _patch_paths, _sources), False)
+        # The store's own evidence is unavailable, so the store refuses. The
+        # route must reach the same decision from the same record.
+        with patch.object(task_store, '_admission_sources',
+                          return_value=_removed_worktree):
+            route = developer_diff_sensitive(
+                value, added, _patch_paths, _sources, developer)
+            store = task_store._artifact_refused_at_write(developer)
+        self.assertIs(route, store)
+        self.assertTrue(route)
 
     def test_store_screen_and_refusal_stay_unchanged(self):
         value = _diff(PY, [KW + ' = "' + VALUE + '"'])

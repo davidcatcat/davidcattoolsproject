@@ -67,31 +67,41 @@ _STRING_ENDS = frozenset(getattr(tokenize, name) for name in ('FSTRING_END', 'TS
                          if hasattr(tokenize, name))
 
 
-def developer_diff_sensitive(value, added, patch_paths, sources=None):
+def developer_diff_sensitive(value, added, patch_paths, sources=None, developer=None):
     """Return True when the Developer diff must be refused as sensitive.
 
     ``added`` is the exact added-line text the shared screen sees, and
     ``patch_paths`` is the strict diff parser. ``sources`` is None or a
     callable returning one path's pre-image text. It is called only when a
-    release needs proof and only for ``.py`` files the diff modifies. For the
-    ``added`` text supplied, the result is its shared screen result unless
-    every shared match is a proven Python release, or the store extracts and
-    refuses different added lines.
+    release needs proof and only for ``.py`` files the diff modifies.
+    ``developer`` is the store record the artifact will be written to, when
+    the caller holds it. The route then asks the store's own write decision
+    first, with the store's own evidence, so an artifact the store would
+    refuse is never admitted here even when the caller's ``sources`` would
+    release the match.
 
-    The task store screens the added lines it extracts itself. When that
-    extraction differs from ``added``, the route asks the store's own screen,
-    so a diff the store refuses is never admitted here. When the two texts are
-    the same, the route's own screen already makes the store's decision. The
-    store is the authority: a caller's narrower ``added`` text cannot hide a
-    match.
+    The task store screens the added lines it extracts itself. The route asks
+    the store's own extraction and screen, never a copy of their rules. When
+    that extraction differs from ``added`` and the store's screen refuses, the
+    route refuses too: a caller's narrower ``added`` text cannot hide a match.
+    When the store's screen refuses text that the route's own screen cannot
+    even see, there is nothing the Python release can prove, so the refusal
+    stands. Otherwise the earlier route decision is unchanged.
     """
     store_added = _store_added(value)
     if store_added is None:
         return True
-    if store_added != added and _store_added_sensitive(store_added):
+    if developer is not None and _store_would_refuse(developer, value):
         return True
-    if not _emitted_sensitive(added):
+    store_sensitive = _store_added_sensitive(store_added)
+    if store_sensitive and store_added != added:
+        return True
+    shared_sensitive = _emitted_sensitive(added)
+    if not store_sensitive and not shared_sensitive:
         return False
+    if store_sensitive and not shared_sensitive:
+        # The store's screen refuses text the route's release cannot prove.
+        return True
     try:
         return not _all_released(value, added, patch_paths, sources)
     except Exception:
@@ -123,6 +133,23 @@ def _store_added_sensitive(store_added):
     from . import task_store
     try:
         return bool(task_store._emitted_sensitive(store_added))
+    except Exception:
+        return True
+
+
+def _store_would_refuse(developer, value):
+    """True when the store's own write decision refuses this artifact.
+
+    Reads the store's existing decision function with the same record the
+    store will write, including its source-revision evidence, so a later
+    change to the store decision moves the route with it. A record for a
+    different artifact, or any error, keeps the refusal (fail closed).
+    """
+    from . import task_store
+    try:
+        if type(developer) is not dict or developer.get('artifact') != value:
+            return True
+        return bool(task_store._artifact_refused_at_write(developer))
     except Exception:
         return True
 
