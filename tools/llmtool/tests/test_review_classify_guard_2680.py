@@ -249,67 +249,6 @@ MERGE_TIME_BASELINE = frozenset(
     for module, functions in _MERGE_TIME_BY_MODULE.items()
     for function in functions)
 
-# Readers a slice has migrated onto review_classify since the merge. Add an
-# entry here, and delete its row from section 11 of the inventory, in the same
-# change that migrates the reader. Empty at merge time.
-MIGRATED = frozenset((
-    # active_pm_inbox
-    ('active_pm_inbox', '_higher_formal_claim'),
-    ('active_pm_inbox', '_review_digest'),
-    # arbiter_recovery
-    ('arbiter_recovery', 'recover'),
-    # board_check_part3
-    ('board_check_part3', '_classify_task'),
-    # chat_tui_events
-    ('chat_tui_events', '_dispute_entry_state'),
-    ('chat_tui_events', '_other_events'),
-    # chat_tui_status
-    ('chat_tui_status', '_formal_claim'),
-    ('chat_tui_status', '_repairing'),
-    # dispute_arbiter
-    ('dispute_arbiter', 'collect_claude_ruling'),
-    # repair_policy
-    # repair_policy_lineage (#2680: review_fail_count)
-    ('repair_policy_lineage', 'review_fail_count'),
-    # review_dispatch
-    ('review_dispatch', '_match_posted'),
-    ('review_dispatch', '_replays_bound_verdict'),
-    ('review_dispatch', '_review_return'),
-    # review_repair
-    ('review_repair', '_claim_bound_packet'),
-    ('review_repair', '_failed_event'),
-    ('review_repair', '_no_code_finding'),
-    ('review_repair', '_record_repair_task'),
-    ('review_repair', '_stale_retry_head_claim'),
-    # review_result
-    ('review_result', '_claim_for'),
-    ('review_result', '_claude_fail_result'),
-    ('review_result', '_comment_result_text'),
-    ('review_result', '_comment_verdict'),
-    ('review_result', '_completed_claim_result'),
-    ('review_result', '_hold_claude_fail'),
-    ('review_result', '_record_claude_claim_usage'),
-    ('review_result', '_settle_candidate'),
-    ('review_result', 'diagnosis_review_body'),
-    ('review_result', 'record_review_result'),
-    # review_transcript
-    ('review_transcript', 'claim_usage'),
-    ('review_transcript', 'truncated_fail_repost'),
-    ('review_transcript', 'unposted_verdict'),
-    # start_failure
-    # task_advance
-    ('task_advance', '_is_ruling_claim'),
-    # task_completion
-    ('task_completion', 'collect_github_evidence'),
-    # task_completion_part1
-    ('task_completion_part1', '_newer_claim_pending'),
-    ('task_completion_part1', 'is_formal_claude_pass'),
-    # task_status
-    ('task_status', '_summary'),
-    # task_store
-    # task_submission_cli
-))
-
 # Merge-time baseline entries reclassified as another vocabulary: they read no
 # stored verdict and no claim's kind. Each is also in EXCEPTIONS with a row in
 # section 12 of the inventory. start_failure._matches and
@@ -323,8 +262,12 @@ RECLASSIFIED = frozenset((
     ('start_failure', 'repair_packet_shape_ok'),
 ))
 
-# The readers still not migrated and not reclassified. It may only shrink.
-BASELINE = MERGE_TIME_BASELINE - MIGRATED - RECLASSIFIED
+# Every other merge-time reader classifies through review_classify.
+MIGRATED = MERGE_TIME_BASELINE - RECLASSIFIED
+
+# The readers still not migrated and not reclassified. It may only shrink, and
+# it is empty: every reader is migrated, so any reader found is a new one.
+BASELINE = frozenset()
 
 
 # ---------------------------------------------------------------- detector
@@ -1221,11 +1164,10 @@ class RepositoryGuardTests(unittest.TestCase):
             'on Issue #2680.')
         self.assertTrue(RECLASSIFIED <= EXCEPTIONS,
                         'a reclassified reader must be a function exception')
-        self.assertIn(('start_failure', 'inherited_rca'), BASELINE)
+        self.assertIn(('start_failure', 'inherited_rca'), MIGRATED)
 
     def test_baseline_equals_the_inventory_unmigrated_rows(self):
         pairs = doc_pairs(self.doc)
-        self.assertTrue(pairs, 'section 11 of the inventory has no rows')
         self.assertEqual(len(pairs), len(set(pairs)), 'duplicate rows')
         self.assertEqual(
             outside_ceiling(pairs, MERGE_TIME_BASELINE), [],

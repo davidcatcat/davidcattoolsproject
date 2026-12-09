@@ -40,6 +40,7 @@ from .task_store import (TaskStore, TaskStoreConflict, new_id, _json_bytes,
 from . import active_pm_inbox
 from . import ci_profile
 from . import remote_test
+from . import review_classify
 from . import task_completion
 from . import direct_reassignment
 from . import opencode_direct_developer
@@ -3276,7 +3277,7 @@ def _post_caller_verdict(store, args, result):
             item.get('state') == 'COMPLETED' and
             item.get('pr') == pr_number and
             item.get('head_sha') == result.get('head_sha') and
-            item.get('version') == result.get('version') and
+            review_classify.recorded_version(item) == review_classify.recorded_version(result) and
             item.get('reviewer_task') == result.get('reviewer_task')
         ), None)
         if claim is None:
@@ -3968,7 +3969,7 @@ def _repost_truncated_fail(args, *, store=None, github_get=None, gh_runner=None)
         comments = None
     code, block, replaced = review_transcript.truncated_fail_repost(claim, task, comments)
     base = {'task_id': args.task_id, 'pr': args.pr, 'head': head,
-            'version': claim.get('version'), 'reviewer_task': claim.get('reviewer_task')}
+            'version': review_classify.recorded_version(claim), 'reviewer_task': claim.get('reviewer_task')}
     if code is not None:
         _print(dict(base, state='REFUSED', code=code))
         return 1
@@ -3981,7 +3982,7 @@ def _repost_truncated_fail(args, *, store=None, github_get=None, gh_runner=None)
     try:
         recorded = review_result.record_review_result(
             store=store, task_id=args.task_id, executor_task=args.executor_task,
-            pr_number=args.pr, version=claim.get('version'), github_get=get)
+            pr_number=args.pr, version=review_classify.recorded_version(claim), github_get=get)
         record_state = recorded.get('state') if type(recorded) is dict else None
         record_code = None
     except LLMToolError as exc:
@@ -3990,7 +3991,7 @@ def _repost_truncated_fail(args, *, store=None, github_get=None, gh_runner=None)
     at = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     new_comment = recorded.get('comment_id') if type(recorded) is dict else None
     note = ('<!-- activity: type=pm_progress actor=PM target=PM status=RECORDED -->\n'
-            f'#2536 audited repost at {at}: the Claude Reviewer v{claim.get("version")} FAIL '
+            f'#2536 audited repost at {at}: the Claude Reviewer v{review_classify.recorded_version(claim)} FAIL '
             f'for HEAD {head} (reviewer task {claim.get("reviewer_task")}) was relayed as '
             f'header only in comment {replaced}; the full verdict from the reviewer transcript '
             f'is posted unedited as comment {new_comment} and supersedes it. Recorded: '
@@ -4000,7 +4001,7 @@ def _repost_truncated_fail(args, *, store=None, github_get=None, gh_runner=None)
                 new_comment_id=new_comment, record_state=record_state,
                 record_code=record_code,
                 audit_note_posted=getattr(response, 'returncode', 1) == 0))
-    return 0 if record_state == 'REVIEW_FAIL' else 1
+    return 0 if review_classify.classify_event_outcome(record_state) == review_classify.WORD_FAIL else 1
 
 
 def run_task_repair(args, *, store=None, github_get=None, dispatch_adapter=None,
@@ -4262,7 +4263,7 @@ _GITHUB_TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2
 
 def _is_ruling_claim(claim):
     """True when a review claim is an arbiter ruling (by purpose or text), not a formal verdict."""
-    if type(claim) is dict and 'purpose' in claim:
+    if type(claim) is dict and review_classify.has_purpose(claim):
         return True
     result = claim.get('review_result') if type(claim) is dict else None
     text = result.get('review_text') if type(result) is dict else None
@@ -4302,9 +4303,9 @@ def _dispute_ruling_claim(record, entry, *, pr, head, arbiter, reviewer_task,
     [claim] = candidates
     if arbiter_claim is not None:
         dispute = claim.get('dispute')
-        if (claim.get('purpose') != 'dispute_ruling' or
+        if (not review_classify.names_ruling(claim) or
                 claim.get('reviewer_task') != arbiter_claim.get('reviewer_task') or
-                claim.get('version') != arbiter_claim.get('version') or
+                review_classify.recorded_version(claim) != review_classify.recorded_version(arbiter_claim) or
                 type(dispute) is not dict or
                 dispute.get('pr') != entry.get('pr') or
                 dispute.get('head_sha') != entry.get('head_sha') or
@@ -4315,7 +4316,7 @@ def _dispute_ruling_claim(record, entry, *, pr, head, arbiter, reviewer_task,
     if (claim.get('state') != 'COMPLETED' or type(result) is not dict or
             claim.get('pr') != pr):
         _dispute_refuse('DISPUTE_RULING_CLAIM_INVALID')
-    if arbiter_claim is not None and result.get('verdict') != 'RULING':
+    if arbiter_claim is not None and review_classify.ruling_result_word(result) != review_classify.WORD_RULING:
         _dispute_refuse('DISPUTE_RULING_CLAIM_INVALID')
     if claim.get('head_sha') != head or result.get('head') != head:
         _dispute_refuse('DISPUTE_RULING_CLAIM_STALE')
@@ -4324,8 +4325,8 @@ def _dispute_ruling_claim(record, entry, *, pr, head, arbiter, reviewer_task,
     binding = record.get('task_binding')
     contract = binding.get('contract_digest') if type(binding) is dict else None
     text = result.get('review_text')
-    version, disputed = claim.get('version'), entry.get('review_version')
-    actual_reviewer = (claim.get('reviewer') if claim.get('purpose') == 'dispute_ruling'
+    version, disputed = review_classify.recorded_version(claim), entry.get('review_version')
+    actual_reviewer = (claim.get('reviewer') if review_classify.names_ruling(claim)
                        else claim_reviewer(claim))
     if (type(executor) is not str or not executor or
             claim.get('executor_task') != executor or
@@ -4423,13 +4424,13 @@ def _dispute_fail_verdict(record, pr, head):
     from .review_repair import verdict_findings
     # An arbiter's ruling claim is not a formal verdict and is never disputed.
     completed = [claim for claim in _dispute_review_claims(record, pr, head)
-                 if claim.get('state') == 'COMPLETED' and type(claim.get('version')) is int and
+                 if claim.get('state') == 'COMPLETED' and type(review_classify.recorded_version(claim)) is int and
                  type(claim.get('review_result')) is dict and not _is_ruling_claim(claim)]
     if not completed:
         _dispute_refuse('DISPUTE_NO_FAIL_VERDICT')
-    claim = max(completed, key=lambda item: item['version'])
+    claim = max(completed, key=lambda item: review_classify.recorded_version(item))
     result = claim['review_result']
-    if result.get('verdict') not in ('FAIL', 'FIX') or result.get('head') != head:
+    if review_classify.formal_result_word(result) not in (review_classify.WORD_FAIL, review_classify.WORD_FIX) or result.get('head') != head:
         _dispute_refuse('DISPUTE_NO_FAIL_VERDICT')
     findings = verdict_findings(result.get('review_text'))
     if findings is None:
@@ -4464,7 +4465,7 @@ def _dispute_append(store, task_id, *, pr, finding_id, evidence_ref, state, curr
         if any(item.get('state') == existing and item.get('head_sha') == head for item in same):
             _dispute_refuse('DISPUTE_ALREADY_' + existing)
     entry = {'finding_id': finding_id, 'pr': pr, 'head_sha': head,
-             'review_version': claim['version'], 'severity': severity, 'state': state,
+             'review_version': review_classify.recorded_version(claim), 'severity': severity, 'state': state,
              'evidence_ref': evidence_ref, 'opened_at': _timestamp()}
     store.compare_and_update(task_id, expected={'record_sha256': record.get('record_sha256')},
                              review_disputes=disputes + [entry])
@@ -4512,7 +4513,7 @@ def _dispute_rule_verified(record, entry, *, pr, head, finding_id, outcome, revi
         _dispute_refuse('DISPUTE_EVIDENCE_REF_INVALID')
     claims = _dispute_review_claims(record, pr, head)
     claim = next((item for item in claims
-                  if item.get('version') == entry.get('review_version') and
+                  if review_classify.recorded_version(item) == entry.get('review_version') and
                   item.get('state') == 'COMPLETED' and
                   not _is_ruling_claim(item)), None)
     if claim is None:
@@ -4633,12 +4634,12 @@ def _check_newer_formal_outcome(record, *, pr, head_sha, review_version):
 
     disputed_claim = None
     for item in claims:
-        if 'purpose' in item:
+        if review_classify.has_purpose(item):
             continue
         if (item.get('pr') == pr and item.get('head_sha') == head_sha and
-                item.get('version') == review_version and item.get('state') == 'COMPLETED'):
+                review_classify.recorded_version(item) == review_version and item.get('state') == 'COMPLETED'):
             result = item.get('review_result')
-            if (type(result) is dict and result.get('verdict') in ('FAIL', 'FIX') and
+            if (type(result) is dict and review_classify.formal_result_word(result) in (review_classify.WORD_FAIL, review_classify.WORD_FIX) and
                     result.get('head') == head_sha):
                 disputed_claim = item
                 break
@@ -4646,17 +4647,17 @@ def _check_newer_formal_outcome(record, *, pr, head_sha, review_version):
         _dispute_refuse('DISPUTE_NO_FAIL_VERDICT')
 
     for item in claims:
-        if 'purpose' in item:
+        if review_classify.has_purpose(item):
             continue
         if item.get('pr') == pr and item.get('head_sha') == head_sha:
-            ver = item.get('version')
+            ver = review_classify.recorded_version(item)
             if type(ver) is not int or ver > review_version:
                 _dispute_refuse('DISPUTE_VERDICT_NEWER')
 
     for ev in raw_events:
         if ev.get('source') == 'REVIEWER' and ev.get('source_sha') == head_sha:
-            if 'version' in ev:
-                ev_ver = ev.get('version')
+            if review_classify.has_version(ev):
+                ev_ver = review_classify.recorded_version(ev)
                 if type(ev_ver) is not int or ev_ver > review_version:
                     _dispute_refuse('DISPUTE_VERDICT_NEWER')
 
@@ -4774,7 +4775,7 @@ def _ruling_check(record, *, identity, arbiter_claim, claim_sha256, current_head
         if (type(ruling) is dict and ruling.get('path') == 'arbitrate' and
                 entry.get('arbiter_claim') == arbiter_claim and
                 ruling.get('claim_sha256') == claim_sha256 and
-                ruling.get('arbiter_claim_version') == arbiter_claim.get('version') and
+                ruling.get('arbiter_claim_version') == review_classify.recorded_version(arbiter_claim) and
                 ruling.get('reviewer_task') == arbiter_claim.get('reviewer_task')):
             return _recorded_ruled_result(record.get('task_id'), entry)
         _dispute_refuse('DISPUTE_ALREADY_RULED')
@@ -4792,9 +4793,9 @@ def _ruling_check(record, *, identity, arbiter_claim, claim_sha256, current_head
               list(raw_claims) if type(raw_claims) is list else [])
     matching_claims = [
         item for item in claims
-        if type(item) is dict and item.get('purpose') == 'dispute_ruling' and
+        if type(item) is dict and review_classify.names_ruling(item) and
         item.get('reviewer_task') == arbiter_claim.get('reviewer_task') and
-        item.get('version') == arbiter_claim.get('version')
+        review_classify.recorded_version(item) == review_classify.recorded_version(arbiter_claim)
     ]
     if len(matching_claims) != 1:
         _dispute_refuse('DISPUTE_RULING_CLAIM_INVALID')
@@ -4802,7 +4803,7 @@ def _ruling_check(record, *, identity, arbiter_claim, claim_sha256, current_head
     result = claim.get('review_result')
     dispute = claim.get('dispute')
     if (claim.get('state') != 'COMPLETED' or type(result) is not dict or
-            result.get('verdict') != 'RULING' or
+            review_classify.ruling_result_word(result) != review_classify.WORD_RULING or
             claim.get('pr') != identity['pr'] or
             claim.get('head_sha') != identity['head_sha'] or
             result.get('head') != identity['head_sha'] or
@@ -4846,11 +4847,11 @@ def _arbitrate_step_12(store, task_id, record, entry, claim, *,
     dispute = claim.get('dispute') if type(claim) is dict else None
     result = claim.get('review_result') if type(claim) is dict else None
     if (type(ac) is not dict or set(ac) != {'reviewer_task', 'version'} or
-            type(claim) is not dict or claim.get('purpose') != 'dispute_ruling' or
+            type(claim) is not dict or not review_classify.names_ruling(claim) or
             claim.get('reviewer_task') != ac.get('reviewer_task') or
-            claim.get('version') != ac.get('version') or
+            review_classify.recorded_version(claim) != review_classify.recorded_version(ac) or
             claim.get('state') != 'COMPLETED' or
-            type(result) is not dict or result.get('verdict') != 'RULING' or
+            type(result) is not dict or review_classify.ruling_result_word(result) != review_classify.WORD_RULING or
             type(result.get('review_text')) is not str or not result['review_text'].strip() or
             type(dispute) is not dict or
             dispute.get('pr') != entry.get('pr') or
@@ -4869,7 +4870,7 @@ def _arbitrate_step_12(store, task_id, record, entry, claim, *,
         'review_version': entry['review_version'],
         'finding_id': entry['finding_id'],
     }
-    arbiter_claim = {'reviewer_task': ac['reviewer_task'], 'version': ac['version']}
+    arbiter_claim = {'reviewer_task': ac['reviewer_task'], 'version': review_classify.recorded_version(ac)}
     claim_sha256 = _canonical_claim_sha256(claim)
     review_text = result['review_text']
     reviewer_key = claim['reviewer']
@@ -4953,9 +4954,9 @@ def _arbitrate_step_12(store, task_id, record, entry, claim, *,
 
         fresh_claim = next((
             c for c in _dispute_review_claims(fresh_record, identity['pr'], identity['head_sha'])
-            if c.get('purpose') == 'dispute_ruling' and
+            if review_classify.names_ruling(c) and
             c.get('reviewer_task') == arbiter_claim['reviewer_task'] and
-            c.get('version') == arbiter_claim['version']
+            review_classify.recorded_version(c) == review_classify.recorded_version(arbiter_claim)
         ), None)
         if fresh_claim is None:
             _dispute_refuse('DISPUTE_RULING_CLAIM_INVALID')
@@ -5005,7 +5006,7 @@ def _arbitrate_step_12(store, task_id, record, entry, claim, *,
             'path': 'arbitrate',
             'finding_id': identity['finding_id'],
             'review_version': identity['review_version'],
-            'arbiter_claim_version': arbiter_claim['version'],
+            'arbiter_claim_version': review_classify.recorded_version(arbiter_claim),
             'rules_sha256': verified_claim['rules_sha256'],
             'review_text_sha256': review_text_sha256,
             'claim_sha256': claim_sha256,
@@ -5023,7 +5024,7 @@ def _arbitrate_step_12(store, task_id, record, entry, claim, *,
             'head_sha': identity['head_sha'],
             'refs': {
                 'reviewer_task': arbiter_claim['reviewer_task'],
-                'version': arbiter_claim['version'],
+                'version': review_classify.recorded_version(arbiter_claim),
                 'comment_id': comment_id,
                 'claim_sha256': claim_sha256,
                 'review_text_sha256': review_text_sha256,
@@ -5058,9 +5059,9 @@ def _replay_arbiter_claim(store, task_id, record, disputes, index, entry, *,
               list(raw_claims) if type(raw_claims) is list else [])
     matching = [
         (i, c) for i, c in enumerate(claims)
-        if type(c) is dict and c.get('purpose') == 'dispute_ruling' and
+        if type(c) is dict and review_classify.names_ruling(c) and
         c.get('reviewer_task') == ac.get('reviewer_task') and
-        c.get('version') == ac.get('version')
+        review_classify.recorded_version(c) == review_classify.recorded_version(ac)
     ]
     if len(matching) != 1:
         _dispute_refuse('DISPUTE_RULING_CLAIM_INVALID')
@@ -5077,7 +5078,7 @@ def _replay_arbiter_claim(store, task_id, record, disputes, index, entry, *,
             'at': now,
             'actor': 'llmtool',
             'head_sha': head,
-            'refs': {'reviewer_task': ac['reviewer_task'], 'version': ac['version']},
+            'refs': {'reviewer_task': ac['reviewer_task'], 'version': review_classify.recorded_version(ac)},
         }]
         updated_disputes = list(disputes)
         updated_disputes[index] = updated_entry
@@ -5105,11 +5106,11 @@ def _replay_arbiter_claim(store, task_id, record, disputes, index, entry, *,
                     'task_id': task_id, 'state': 'DISPATCHED', 'code': 'ARBITER_PENDING',
                     'pr': pr, 'finding_id': finding_id, 'head_sha': head,
                     'reviewer': claim.get('reviewer'), 'reviewer_task': ac['reviewer_task'],
-                    'reviewer_session': claim.get('native_session_id'), 'version': ac['version'],
+                    'reviewer_session': claim.get('native_session_id'), 'version': review_classify.recorded_version(ac),
                 }
             _dispute_refuse(collected)
         res = collected.get('review_result') if type(collected) is dict else None
-        if type(res) is dict and res.get('verdict') == 'RULING':
+        if type(res) is dict and review_classify.ruling_result_word(res) == review_classify.WORD_RULING:
             fresh_record = store.get(task_id)
             fresh_entry = next((
                 item for item in (fresh_record.get('review_disputes') or [])
@@ -5125,9 +5126,9 @@ def _replay_arbiter_claim(store, task_id, record, disputes, index, entry, *,
         _dispute_refuse('DISPUTE_RULING_CLAIM_INVALID')
     if state == 'COMPLETED':
         res = claim.get('review_result')
-        if type(res) is dict and res.get('verdict') == 'BLOCKED':
+        if type(res) is dict and review_classify.ruling_result_word(res) == review_classify.WORD_BLOCKED:
             _dispute_refuse('DISPUTE_RULING_WITHHELD')
-        if type(res) is dict and res.get('verdict') == 'RULING':
+        if type(res) is dict and review_classify.ruling_result_word(res) == review_classify.WORD_RULING:
             return _arbitrate_step_12(
                 store, task_id, record, entry, claim,
                 current_head=current_head, github_get=github_get,
@@ -5167,12 +5168,12 @@ def dispute_arbitrate(store, task_id, *, pr, finding_id, current_head=None,
                           list(raw_claims) if type(raw_claims) is list else [])
                 matching = [
                     c for c in claims
-                    if type(c) is dict and c.get('purpose') == 'dispute_ruling' and
+                    if type(c) is dict and review_classify.names_ruling(c) and
                     c.get('reviewer_task') == ac.get('reviewer_task') and
-                    c.get('version') == ac.get('version')
+                    review_classify.recorded_version(c) == review_classify.recorded_version(ac)
                 ]
                 if (len(matching) == 1 and
-                        ruling.get('arbiter_claim_version') == ac.get('version') and
+                        ruling.get('arbiter_claim_version') == review_classify.recorded_version(ac) and
                         ruling.get('reviewer_task') == ac.get('reviewer_task') and
                         ruling.get('claim_sha256') == _canonical_claim_sha256(matching[0])):
                     return _recorded_ruled_result(task_id, ruled_entry)
@@ -5234,7 +5235,7 @@ def dispute_arbitrate(store, task_id, *, pr, finding_id, current_head=None,
         create_d6=create_d6, dispatch_session=dispatch_session,
         bind_session=bind_session, codex_runner=codex_runner)
     if (type(dispatch_result) is dict and dispatch_result.get('state') == 'COMPLETED' and
-            dispatch_result.get('verdict') == 'RULING'):
+            review_classify.ruling_result_word(dispatch_result) == review_classify.WORD_RULING):
         fresh_record = store.get(task_id)
         fresh_entry = next((
             item for item in (fresh_record.get('review_disputes') or [])
@@ -5250,9 +5251,9 @@ def dispute_arbitrate(store, task_id, *, pr, finding_id, current_head=None,
                   list(raw_claims) if type(raw_claims) is list else [])
         claim = next((
             c for c in claims
-            if type(c) is dict and c.get('purpose') == 'dispute_ruling' and
+            if type(c) is dict and review_classify.names_ruling(c) and
             c.get('reviewer_task') == ac.get('reviewer_task') and
-            c.get('version') == ac.get('version')
+            review_classify.recorded_version(c) == review_classify.recorded_version(ac)
         ), None)
         return _arbitrate_step_12(
             store, task_id, fresh_record, fresh_entry, claim,
@@ -8610,7 +8611,7 @@ def _validate_repair_packet(value):
             type(value.get('pr')) is not int or
             type(value.get('failed_head')) is not str or
             len(value['failed_head']) != 40 or
-            type(value.get('version')) is not int or
+            type(review_classify.recorded_version(value)) is not int or
             type(value.get('verdict_comment_id')) is not int or
             type(value.get('findings_count')) is not int or
             type(value.get('reviewer_text_excerpt_untrusted_data')) is not str or
@@ -12520,7 +12521,7 @@ def _formal_reviewed_heads(records):
         for claim in claims:
             if type(claim) is not dict:
                 return None
-            if 'purpose' in claim or claim.get('review_kind', 'formal') != 'formal':
+            if review_classify.has_purpose(claim) or review_classify.classify_review_kind(claim) != review_classify.KIND_FORMAL:
                 continue
             if claim.get('state') not in ('DISPATCHED', 'COMPLETED'):
                 continue
@@ -12534,7 +12535,7 @@ def _formal_reviewed_heads(records):
             if event.get('source') == 'EC2_REMOTE_TEST':
                 tested = True
             if (event.get('source') != 'REVIEWER' or
-                    event.get('review_kind', 'formal') != 'formal'):
+                    review_classify.classify_review_kind(event) != review_classify.KIND_FORMAL):
                 continue
             head = event.get('source_sha')
             if type(head) is not str or not head:
@@ -12687,9 +12688,9 @@ def _formal_pass_at_repair_head(args, store, d6_binding, current_task_id):
                     return False
                 if claim.get('head_sha') != head:
                     continue
-                version = claim.get('version')
+                version = review_classify.recorded_version(claim)
                 if (_is_ruling_claim(claim) or
-                        review_result.review_kind(claim) != 'formal' or
+                        review_result.review_kind(claim) != review_classify.KIND_FORMAL or
                         claim.get('executor_task') != executor_task or
                         type(version) is not int or isinstance(version, bool)):
                     return False
@@ -12703,7 +12704,7 @@ def _formal_pass_at_repair_head(args, store, d6_binding, current_task_id):
         _version, record, claim = latest[0]
         result = claim.get('review_result')
         return (claim.get('state') == 'COMPLETED' and type(result) is dict and
-                result.get('verdict') == 'PASS' and result.get('head') == head and
+                review_classify.formal_result_word(result) == review_classify.WORD_PASS and result.get('head') == head and
                 type(record.get('task_id')) is str and
                 result.get('task_id') == record.get('task_id'))
     except Exception:

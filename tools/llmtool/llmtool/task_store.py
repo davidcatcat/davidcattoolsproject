@@ -2097,9 +2097,7 @@ def _validate_completion_events(record):
                 not is_valid_shape or
                 ('review_text_sha256' in event and
                  not _hex64(event['review_text_sha256'])) or
-                ('review_kind' in event and
-                 (type(event['review_kind']) is not str or
-                  event['review_kind'] not in ('formal', 'security'))) or
+                not review_classify.valid_recorded_kind(event) or
                 not _safe_identifier(event['event_id'], TASK_ID) or
                 event['event_id'] in ids or
                 event['task_id'] != record['task_id'] or
@@ -2503,8 +2501,8 @@ def _valid_review_comment_result(record, item):
     """#2970: only a DISPATCHED formal non-Codex claim holds its own FAIL comment."""
     result = item.get('comment_result')
     binding = record.get('task_binding')
-    if (item.get('state') != 'DISPATCHED' or 'purpose' in item or
-            item.get('review_kind') == 'security' or
+    if (item.get('state') != 'DISPATCHED' or review_classify.has_purpose(item) or
+            review_classify.names_security(item) or
             item.get('account_mode') == 'CODEX_CLI' or
             type(result) is not dict or set(result) != _REVIEW_COMMENT_RESULT_FIELDS or
             type(binding) is not dict):
@@ -2514,7 +2512,8 @@ def _valid_review_comment_result(record, item):
             result['run_id'] == record.get('run_id') and
             result['contract_digest'] == binding.get('contract_digest') and
             result['head'] == item.get('head_sha') and
-            result['verdict'] in ('FAIL', 'FIX') and
+            review_classify.classify_result_word(result, review_classify.PLACE_COMMENT_RESULT) !=
+            review_classify.UNKNOWN and
             type(text) is str and bool(text) and
             len(text.encode('utf-8', 'replace')) <= 65536 and
             type(result['comment_id']) is int and result['comment_id'] >= 0 and
@@ -2531,9 +2530,9 @@ def _review_comment_result_transition(current, before, after):
     digest of exactly this text; nothing else may change.
     """
     if (type(before) is not dict or type(after) is not dict or
-            'purpose' in before or 'purpose' in after or
+            review_classify.has_purpose(before) or review_classify.has_purpose(after) or
             before.get('state') != 'DISPATCHED' or after.get('state') != 'DISPATCHED' or
-            before.get('review_kind') == 'security' or
+            review_classify.names_security(before) or
             before.get('comment_result') == after.get('comment_result') or
             ({key: value for key, value in before.items() if key != 'comment_result'} !=
              {key: value for key, value in after.items() if key != 'comment_result'})):
@@ -2547,7 +2546,7 @@ def _review_comment_result_transition(current, before, after):
     from .review_result import comment_text_recorded, verdict_event_id
     event_id = verdict_event_id(
         current.get('task_id'), current.get('run_id'), before.get('head_sha'),
-        before.get('version'), 'REVIEW_FAIL', result.get('comment_id'))
+        review_classify.recorded_version(before), 'REVIEW_FAIL', result.get('comment_id'))
     if result.get('event_id') != event_id:
         return False
     return comment_text_recorded(current, before.get('head_sha'), event_id,
@@ -2569,8 +2568,8 @@ def _review_comment_result_changes(current, changes):
             set(item) != {*identity, 'result'} or type(claims) is not list):
         _fail('REVIEW_DISPATCH_CLAIM_TRANSITION_INVALID')
     matching = [index for index, claim in enumerate(claims)
-                if type(claim) is dict and 'purpose' not in claim and
-                claim.get('review_kind') != 'security' and
+                if type(claim) is dict and not review_classify.has_purpose(claim) and
+                not review_classify.names_security(claim) and
                 all(claim.get(key) == item[key] for key in identity)]
     if len(matching) != 1:
         _fail('REVIEW_DISPATCH_CLAIM_TRANSITION_INVALID')
@@ -2924,9 +2923,9 @@ def _matching_arbiter_claims(claims, item):
     return [
         c for c in claims
         if type(c) is dict and
-        c.get('purpose') == 'dispute_ruling' and
+        review_classify.names_ruling(c) and
         c.get('reviewer_task') == ac.get('reviewer_task') and
-        c.get('version') == ac.get('version') and
+        review_classify.recorded_version(c) == review_classify.recorded_version(ac) and
         type(c.get('dispute')) is dict and
         c['dispute'].get('pr') == item.get('pr') and
         c['dispute'].get('finding_id') == item.get('finding_id') and
@@ -2947,14 +2946,14 @@ def _valid_arbitrate_ruling_binding(record, item):
     dispute = claim.get('dispute')
     task_binding = record.get('task_binding')
     if (claim.get('state') != 'COMPLETED' or
-            type(result) is not dict or result.get('verdict') != 'RULING' or
+            type(result) is not dict or review_classify.ruling_result_word(result) != review_classify.WORD_RULING or
             type(dispute) is not dict or type(task_binding) is not dict):
         return False
     return (dispute.get('pr') == item['pr'] and
             dispute.get('head_sha') == item['head_sha'] == ruling['head_sha'] and
             dispute.get('review_version') == item['review_version'] == ruling['review_version'] and
             dispute.get('finding_id') == item['finding_id'] == ruling['finding_id'] and
-            claim.get('version') == ruling['arbiter_claim_version'] == item['arbiter_claim']['version'] and
+            review_classify.recorded_version(claim) == ruling['arbiter_claim_version'] == review_classify.recorded_version(item['arbiter_claim']) and
             claim.get('reviewer_task') == ruling['reviewer_task'] == item['arbiter_claim']['reviewer_task'] and
             claim.get('native_session_id') == ruling['reviewer_session'] and
             claim.get('reviewer') == ruling['reviewer'] and
@@ -3002,7 +3001,7 @@ def _validate_review_disputes(record):
             ac = item['arbiter_claim']
             if (type(ac) is not dict or set(ac) != frozenset(('reviewer_task', 'version')) or
                     not _safe_identifier(ac['reviewer_task'], D6_TASK_ID) or
-                    type(ac['version']) is not int or not 1 <= ac['version'] <= 9999 or
+                    type(review_classify.recorded_version(ac)) is not int or not 1 <= review_classify.recorded_version(ac) <= 9999 or
                     len(_matching_arbiter_claims(claims, item)) != 1):
                 _fail('REVIEW_DISPUTE_INVALID')
         repositories.add(_review_dispute_ref_match(item['evidence_ref']).group(1))
@@ -3033,16 +3032,16 @@ def _arbiter_claim_transition_matches(event_name, arbiter_claim, old_claims, new
             type(old_claims) is not list or type(new_claims) is not list):
         return False
     rt = arbiter_claim.get('reviewer_task')
-    ver = arbiter_claim.get('version')
+    ver = review_classify.recorded_version(arbiter_claim)
     if event_name == 'ARBITER_CLAIMED':
         if len(new_claims) != len(old_claims) + 1 or new_claims[:-1] != old_claims:
             return False
         added = new_claims[-1]
         return (type(added) is dict and
-                added.get('purpose') == 'dispute_ruling' and
+                review_classify.names_ruling(added) and
                 added.get('state') == 'CLAIMED' and
                 added.get('reviewer_task') == rt and
-                added.get('version') == ver)
+                review_classify.recorded_version(added) == ver)
     if len(new_claims) != len(old_claims):
         return False
     changed = [(b, a) for b, a in zip(old_claims, new_claims) if b != a]
@@ -3050,9 +3049,9 @@ def _arbiter_claim_transition_matches(event_name, arbiter_claim, old_claims, new
         return False
     before, after = changed[0]
     if (type(before) is not dict or type(after) is not dict or
-            before.get('purpose') != 'dispute_ruling' or
+            not review_classify.names_ruling(before) or
             before.get('reviewer_task') != rt or
-            before.get('version') != ver):
+            review_classify.recorded_version(before) != ver):
         return False
     b_state, a_state = before.get('state'), after.get('state')
     if event_name == 'ARBITER_DISPATCHED':
@@ -3062,11 +3061,11 @@ def _arbiter_claim_transition_matches(event_name, arbiter_claim, old_claims, new
     if event_name == 'ARBITER_COMPLETED':
         return (b_state in ('CLAIMED', 'DISPATCHED') and a_state == 'COMPLETED' and
                 type(after.get('review_result')) is dict and
-                after['review_result'].get('verdict') == 'RULING')
+                review_classify.ruling_result_word(after['review_result']) == review_classify.WORD_RULING)
     if event_name == 'ARBITER_WITHHELD':
         return (b_state in ('CLAIMED', 'DISPATCHED') and a_state == 'COMPLETED' and
                 type(after.get('review_result')) is dict and
-                after['review_result'].get('verdict') == 'BLOCKED')
+                review_classify.ruling_result_word(after['review_result']) == review_classify.WORD_BLOCKED)
     return False
 
 
@@ -3929,7 +3928,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                      (item['reviewer_route'] != REVIEW_CLAIM_ROUTE_CLAUDE or
                       not claude_reviewer_claim(item))) or
                     ('launch_refusal' in item and
-                     (item.get('purpose') != 'dispute_ruling' or
+                     (not review_classify.names_ruling(item) or
                       item.get('state') != 'UNKNOWN' or
                       item.get('native_session_id') is not None or
                       type(item['launch_refusal']) is not dict or
@@ -3953,7 +3952,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                     # #3614: only an UNKNOWN dispute_ruling claim with no native_session_id.
                     ('session_status' in item and
                      (not _known_arbiter_session_status(item['session_status']) or
-                      item.get('purpose') != 'dispute_ruling' or
+                      not review_classify.names_ruling(item) or
                       item.get('state') != 'UNKNOWN' or
                       item.get('native_session_id') is not None)) or
                     ('binding_mismatch_keys' in item and
@@ -3967,9 +3966,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                     ('rules_sha256' in item and
                      (type(item['rules_sha256']) is not str or
                       re.fullmatch(r'[0-9a-f]{64}', item['rules_sha256']) is None)) or
-                    ('review_kind' in item and
-                     (type(item['review_kind']) is not str or
-                      item['review_kind'] not in ('formal', 'security'))) or
+                    not review_classify.valid_recorded_kind(item) or
                     ('account' in item and
                      (type(item['account']) is not str or
                       _NAME.fullmatch(item['account']) is None)) or
@@ -3978,7 +3975,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                     type(item.get('pr')) is not int or not 1 <= item['pr'] <= 999999999 or
                     type(item.get('head_sha')) is not str or
                     re.fullmatch(r'[0-9a-f]{40}', item['head_sha']) is None or
-                    type(item.get('version')) is not int or not 1 <= item['version'] <= 9999 or
+                    type(review_classify.recorded_version(item)) is not int or not 1 <= review_classify.recorded_version(item) <= 9999 or
                     item.get('state') not in ('CLAIMED', 'DISPATCHED', 'COMPLETED', 'UNKNOWN') or
                     (item.get('reviewer_task') is not None and
                      (type(item['reviewer_task']) is not str or
@@ -4017,10 +4014,10 @@ def _validate(record, *, strict=True, repository_pattern=None):
                 if (type(unknown) is not dict or set(unknown) != {'reason'} or
                         unknown['reason'] not in _REVIEW_USAGE_UNKNOWN_REASONS):
                     _fail('REVIEW_DISPATCH_CLAIM_INVALID')
-            if 'purpose' in item:
+            if review_classify.has_purpose(item):
                 dispute = item['dispute']
                 disputes = record.get('review_disputes')
-                if (item['purpose'] != 'dispute_ruling' or
+                if (not review_classify.names_ruling(item) or
                         type(item['reviewer']) is not str or
                         item['reviewer'] not in REVIEW_DISPUTE_REVIEWERS or
                         type(dispute) is not dict or
@@ -4051,7 +4048,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                         result.get('head') != item['head_sha'] or
                         type(result.get('review_text')) is not str):
                     _fail('REVIEW_DISPATCH_CLAIM_INVALID')
-                if 'purpose' in item:
+                if review_classify.has_purpose(item):
                     source = result.get('source')
                     expected_kind = ('CODEX_JSONL' if item['reviewer'] == 'codex-reviewer'
                                      else 'CLAUDE_TRANSCRIPT')
@@ -4060,15 +4057,15 @@ def _validate(record, *, strict=True, repository_pattern=None):
                             source.get('kind') != expected_kind or
                             not _hex64(source.get('output_sha256'))):
                         _fail('REVIEW_DISPATCH_CLAIM_INVALID')
-                    verdict = result.get('verdict')
-                    if verdict == 'RULING':
+                    verdict = review_classify.ruling_result_word(result)
+                    if verdict == review_classify.WORD_RULING:
                         if (set(result) != _REVIEW_DISPATCH_RESULT_FIELDS |
                                 frozenset(('outcome', 'source')) or
                                 result.get('outcome') not in REVIEW_DISPUTE_OUTCOMES or
                                 not result['review_text'] or
                                 len(result['review_text'].encode('utf-8', 'replace')) > 65536):
                             _fail('REVIEW_DISPATCH_CLAIM_INVALID')
-                    elif verdict == 'BLOCKED':
+                    elif verdict == review_classify.WORD_BLOCKED:
                         if (set(result) != _REVIEW_DISPATCH_RESULT_FIELDS |
                                 frozenset(('source',)) or
                                 result['review_text'] != ''):
@@ -4085,10 +4082,10 @@ def _validate(record, *, strict=True, repository_pattern=None):
                         _fail('REVIEW_DISPATCH_CLAIM_INVALID')
                 else:
                     if (set(result) != _REVIEW_DISPATCH_RESULT_FIELDS or
-                            result.get('verdict') not in ('PASS', 'FIX', 'FAIL', 'BLOCKED') or
+                            review_classify.formal_result_word(result) == review_classify.UNKNOWN or
                             len(result['review_text'].encode('utf-8', 'replace')) > 65536):
                         _fail('REVIEW_DISPATCH_CLAIM_INVALID')
-            identity = (item['pr'], item['head_sha'], item['version'])
+            identity = (item['pr'], item['head_sha'], review_classify.recorded_version(item))
             if identity in identities:
                 _fail('REVIEW_DISPATCH_CLAIM_INVALID')
             identities.add(identity)
@@ -4107,7 +4104,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                     type(item.get('pr')) is not int or not 1 <= item['pr'] <= 999999999 or
                     type(item.get('head_sha')) is not str or
                     re.fullmatch(r'[0-9a-f]{40}', item['head_sha']) is None or
-                    type(item.get('version')) is not int or not 1 <= item['version'] <= 9999 or
+                    type(review_classify.recorded_version(item)) is not int or not 1 <= review_classify.recorded_version(item) <= 9999 or
                     type(item.get('attempt')) is not int or
                     not 1 <= item['attempt'] <= REPAIR_CLAIMS_PER_FAMILY_MAX or
                     ('family' in item and
@@ -4139,7 +4136,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                      (type(item['repair_task_id']) is not str or
                       not re.fullmatch(r'[0-9a-f]{32}', item['repair_task_id'])))):
                 _fail('REVIEW_REPAIR_CLAIM_INVALID')
-            identity = (item['pr'], item['head_sha'], item['version'], item['attempt'])
+            identity = (item['pr'], item['head_sha'], review_classify.recorded_version(item), item['attempt'])
             if identity in identities:
                 _fail('REVIEW_REPAIR_CLAIM_INVALID')
             identities.add(identity)
@@ -5780,7 +5777,7 @@ class TaskStore:
         if type(record) is dict and 'review_dispatch_claim' in record:
             claims = record['review_dispatch_claim']
             claims_list = [claims] if type(claims) is dict else claims if type(claims) is list else []
-            if any(type(c) is dict and c.get('review_kind') == 'security' for c in claims_list):
+            if any(type(c) is dict and review_classify.names_security(c) for c in claims_list):
                 _fail('REVIEW_DISPATCH_CLAIM_INVALID')
         if type(record) is dict:
             repairs = record.get('review_repair_claims')
@@ -6670,7 +6667,7 @@ class TaskStore:
             binding.update(github_metadata)
         if review_kind is not None:
             if (source != 'REVIEWER' or type(review_kind) is not str or
-                    review_kind not in ('formal', 'security')):
+                    review_classify.classify_kind_word(review_kind) == review_classify.UNKNOWN):
                 _fail('COMPLETION_EVENT_INVALID')
             binding['review_kind'] = review_kind
         if review_text_sha256 is not None and (
@@ -6697,7 +6694,7 @@ class TaskStore:
             for existing in events:
                 if existing['event_id'] == event_id:
                     if existing.get('source') == 'REVIEWER' or source == 'REVIEWER':
-                        if existing.get('review_kind', 'formal') != binding.get('review_kind', 'formal'):
+                        if review_classify.recorded_kind(existing) != review_classify.recorded_kind(binding):
                             _fail('COMPLETION_EVENT_CONFLICT')
                     if any(existing.get(key) != value for key, value in binding.items()
                            if key != 'review_kind'):
@@ -8402,9 +8399,9 @@ class TaskStore:
                         allowed_claim_transition = (
                             type(added_claim) is dict and
                             added_claim.get('state') == 'CLAIMED' and
-                            (added_claim.get('review_kind') != 'security' or
-                             'purpose' not in added_claim))
-                        if allowed_claim_transition and 'purpose' in added_claim:
+                            (not review_classify.names_security(added_claim) or
+                             not review_classify.has_purpose(added_claim)))
+                        if allowed_claim_transition and review_classify.has_purpose(added_claim):
                             dispute = added_claim.get('dispute')
                             if (type(dispute) is dict and any(
                                     type(entry) is dict and
@@ -8422,7 +8419,7 @@ class TaskStore:
                             index = changed[0]
                             before, after = old_claims[index], new_claims[index]
                             dispute = before.get('dispute')
-                            ruled_entry = ('purpose' in before and type(dispute) is dict and any(
+                            ruled_entry = (review_classify.has_purpose(before) and type(dispute) is dict and any(
                                 type(entry) is dict and
                                 entry.get('pr') == dispute.get('pr') and
                                 entry.get('finding_id') == dispute.get('finding_id') and
@@ -8434,7 +8431,7 @@ class TaskStore:
                                 not ruled_entry and
                                 before.get('state') == 'CLAIMED' and
                                 after.get('state') in ('UNKNOWN', 'DISPATCHED', 'COMPLETED') and
-                                (before.get('review_kind') != 'security' or
+                                (not review_classify.names_security(before) or
                                  after.get('state') in ('UNKNOWN', 'COMPLETED')) and
                                 all(before.get(key) == after.get(key) for key in (
                                     'executor_task', 'pr', 'head_sha', 'version',
@@ -8449,7 +8446,7 @@ class TaskStore:
                                 # written by this step.
                                 (type(after.get('review_result')) is not dict or
                                  set(after['review_result']) != _REVIEW_CLAUDE_RESULT_FIELDS) and
-                                ('purpose' not in before or after.get('state') != 'COMPLETED' or
+                                (not review_classify.has_purpose(before) or after.get('state') != 'COMPLETED' or
                                  (before.get('reviewer') == 'codex-reviewer' and
                                   type(after.get('review_result')) is dict and
                                   type(after['review_result'].get('source')) is dict and
@@ -8467,7 +8464,7 @@ class TaskStore:
                             if (not allowed_claim_transition and not ruled_entry and
                                     before.get('state') == 'DISPATCHED' and
                                     after.get('state') == 'COMPLETED' and
-                                    before.get('purpose') == 'dispute_ruling' and
+                                    review_classify.names_ruling(before) and
                                     before.get('reviewer') == 'claude-reviewer' and
                                     type(before.get('native_session_id')) is str and
                                     (('usage' not in after and 'usage_unknown' not in after and
@@ -8498,7 +8495,7 @@ class TaskStore:
                                     all(old == new for i, (old, new) in
                                         enumerate(zip(old_claims, new_claims)) if i != index))
                             if (not allowed_claim_transition and not ruled_entry and
-                                    'purpose' not in before and
+                                    not review_classify.has_purpose(before) and
                                     before.get('state') == 'UNKNOWN' and
                                     after.get('state') == 'DISPATCHED'):
                                 # #1636: an UNKNOWN review claim settles only with its
@@ -8509,8 +8506,8 @@ class TaskStore:
                                     'binding_mismatch_keys' not in before and
                                     'bind_failure_reason' not in before and
                                     type(before.get('native_session_id')) is str and
-                                    before.get('review_kind') != 'security' and
-                                    after.get('review_kind') != 'security' and
+                                    not review_classify.names_security(before) and
+                                    not review_classify.names_security(after) and
                                     set(after) == set(before) - {'unknown_reason',
                                                                  'exit_facts'} and
                                     all(before.get(key) == after.get(key) for key in after
@@ -8522,7 +8519,7 @@ class TaskStore:
                                     all(old == new for i, (old, new) in
                                         enumerate(zip(old_claims, new_claims)) if i != index))
                             if (not allowed_claim_transition and not ruled_entry and
-                                    'purpose' not in before and
+                                    not review_classify.has_purpose(before) and
                                     before.get('state') == 'DISPATCHED' and
                                     after.get('state') == 'DISPATCHED' and
                                     'usage' not in before and
@@ -8530,8 +8527,8 @@ class TaskStore:
                                     ('usage' in after) != ('usage_unknown' in after)):
                                 added_key = 'usage' if 'usage' in after else 'usage_unknown'
                                 allowed_claim_transition = (
-                                    before.get('review_kind') != 'security' and
-                                    after.get('review_kind') != 'security' and
+                                    not review_classify.names_security(before) and
+                                    not review_classify.names_security(after) and
                                     set(after) == set(before) | {added_key} and
                                     all(before.get(key) == after.get(key) for key in before) and
                                     all(old == new for i, (old, new) in
@@ -8584,7 +8581,7 @@ class TaskStore:
                         from .start_failure import inherited_rca
                         target = {'failed_head': added['head_sha'], 'pr': added['pr'],
                                   'executor_task': added['executor_task'],
-                                  'version': added['version']}
+                                  'version': review_classify.recorded_version(added)}
                         if inherited_rca(
                                 self, current, target, source_task_id=added['high_debug_source_task'],
                                 report_sha256=added.get('high_debug_report_sha256')) is None:

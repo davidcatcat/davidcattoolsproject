@@ -17,6 +17,7 @@ import hashlib
 import json
 import re
 
+from . import review_classify
 from .errors import LLMToolError
 
 # Section 2 check 2. Each code below is raised by run_route before the provider
@@ -1139,7 +1140,7 @@ def inherited_rca(store, root, packet, *, source_task_id=None, report_sha256=Non
             return None
         target = review_result.diagnosis_findings(
             root, packet['failed_head'], packet['executor_task'], pr=packet['pr'],
-            version=packet['version'], excerpt=packet.get('reviewer_text_excerpt_untrusted_data'))
+            version=review_classify.recorded_version(packet), excerpt=packet.get('reviewer_text_excerpt_untrusted_data'))
         if target is None:
             return None
         for task_id, task in members.items():

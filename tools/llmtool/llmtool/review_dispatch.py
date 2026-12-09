@@ -496,7 +496,7 @@ def _preflight(store, task_id, executor_task, pr_number, version, *, task=None,
     # Reviewer family/dispatch refusals precede binding, D6, and PR checks;
     # dispatch-policy details are intentionally normalized to REVIEWER_NOT_ALLOWED.
     reviewer_key = (_select_reviewer(task, reviewer, store=store)
-                    if kind == 'formal'
+                    if kind == review_classify.KIND_FORMAL
                     else _select_reviewer(task, reviewer, store=store, kind=kind))
     binding = task.get('task_binding')
     try:
@@ -548,13 +548,7 @@ def _preflight(store, task_id, executor_task, pr_number, version, *, task=None,
         _refuse('REVIEW_PROMPT_PR_UNAVAILABLE')
     if type(version) is not int or isinstance(version, bool):
         _refuse('REVIEW_PROMPT_BINDING_MISSING')
-    if kind == 'formal':
-        if not (1 <= version <= 90):
-            _refuse('REVIEW_VERSION_RANGE_INVALID')
-    elif kind == 'security':
-        if not (91 <= version <= 9999):
-            _refuse('REVIEW_VERSION_RANGE_INVALID')
-    else:
+    if not review_classify.version_fits_kind(version, kind):
         _refuse('REVIEW_VERSION_RANGE_INVALID')
     return task, executor, head, base['sha'], reviewer_key
 
@@ -761,15 +755,14 @@ def _parse_codex_review_inner(raw, *, task_id, run_id, contract_digest, head, ve
         _refuse('REVIEW_NOT_POSTED',
                 'Reviewer dispatch refused: JSON binding keys differ: ' + ', '.join(mismatched),
                 reason='VERDICT_BINDING_MISMATCH', mismatch_keys=mismatched)
-    if (type(verdict.get('verdict')) is not str or
-            verdict['verdict'] not in ('PASS', 'FIX', 'FAIL', 'BLOCKED')):
+    status = review_classify.formal_result_word(verdict)
+    if status == review_classify.UNKNOWN:
         _refuse('REVIEW_NOT_POSTED', reason='VERDICT_STATUS_INVALID')
     if (type(verdict.get('review')) is not str or
             not verdict['review'].strip() or
             len(verdict['review'].encode('utf-8', 'replace')) > 65536):
         _refuse('REVIEW_NOT_POSTED', reason='VERDICT_TEXT_INVALID')
     lines = [line for line in verdict['review'].splitlines() if line.strip()]
-    status = verdict['verdict']
     displayed_status = 'PASS' if status == 'PASS' else 'FAIL'
     marker_status = 'PASS' if status == 'PASS' else 'FIX'
     is_security = (kind == review_classify.KIND_SECURITY)
@@ -1795,8 +1788,8 @@ def _parse_agy_review(raw, *, task, head, version=1):
         _refuse('REVIEW_NOT_POSTED',
                 'Reviewer dispatch refused: JSON binding keys differ: ' + ', '.join(mismatched),
                 reason='VERDICT_BINDING_MISMATCH', mismatch_keys=mismatched)
-    status = verdict.get('verdict')
-    if type(status) is not str or status not in ('PASS', 'FIX', 'FAIL', 'BLOCKED'):
+    status = review_classify.formal_result_word(verdict)
+    if status == review_classify.UNKNOWN:
         _refuse('REVIEW_NOT_POSTED', reason='VERDICT_STATUS_INVALID')
     review = verdict.get('review')
     if (type(review) is not str or not review.strip() or
@@ -2120,7 +2113,7 @@ def _refusal_receipt_path(store, task_id, claim):
     if (not isinstance(root, Path) or type(task_id) is not str or
             type(claim) is not dict):
         return None
-    head, version = claim.get('head_sha'), claim.get('version')
+    head, version = claim.get('head_sha'), review_classify.recorded_version(claim)
     if (type(head) is not str or re.fullmatch(r'[0-9a-f]{40}', head) is None or
             type(version) is not int or isinstance(version, bool) or version < 1):
         return None
@@ -2180,7 +2173,7 @@ def read_refusal_receipt(*, store, task_id, claim):
             record.get('task_id') != task_id or
             record.get('pr') != claim.get('pr') or
             record.get('head') != claim.get('head_sha') or
-            record.get('version') != claim.get('version') or
+            review_classify.recorded_version(record) != review_classify.recorded_version(claim) or
             record.get('reviewer_task') != claim.get('reviewer_task')):
         return None
     return record
@@ -2230,7 +2223,7 @@ def mark_refusal_rerun(*, store, task_id, claim, contract_digest, rerun_version)
             record.get('task_id') != task_id or
             record.get('pr') != claim.get('pr') or
             record.get('head') != claim.get('head_sha') or
-            record.get('version') != claim.get('version') or
+            review_classify.recorded_version(record) != review_classify.recorded_version(claim) or
             record.get('reviewer_task') != claim.get('reviewer_task') or
             record.get('contract_digest') != contract_digest or
             'rerun' in record or record.get('automatic_rerun') is True):
@@ -2340,11 +2333,11 @@ def _verdict_post_name(task_id, claim):
 def _receipt_identity(task_id, claim, text):
     # Only a digest of the text is stored; never the review text itself.
     identity = {'schema_version': 1, 'task_id': task_id, 'pr': claim.get('pr'),
-                'head': claim.get('head_sha'), 'version': claim.get('version'),
+                'head': claim.get('head_sha'), 'version': review_classify.recorded_version(claim),
                 'reviewer_task': claim.get('reviewer_task'),
                 'text_sha256': hashlib.sha256(
                     text.encode('utf-8', 'surrogatepass')).hexdigest()}
-    if claim.get('purpose') == 'dispute_ruling':
+    if review_classify.names_ruling(claim):
         dispute = claim.get('dispute')
         if (type(dispute) is not dict or
                 type(dispute.get('pr')) is not int or isinstance(dispute.get('pr'), bool) or
@@ -2863,18 +2856,18 @@ def _refuse_version_used(claims, *, executor_task, pr_number, version, kind, mes
     # for the whole PR, whatever its executor_task. Formal and security claims are
     # counted only for this executor_task and kind, exactly as before.
     pr_versions = [
-        claim['version'] for claim in claims
+        review_classify.recorded_version(claim) for claim in claims
         if type(claim) is dict and
         claim.get('pr') == pr_number and
-        type(claim.get('version')) is int and
-        ('purpose' in claim or
+        type(review_classify.recorded_version(claim)) is int and
+        (review_classify.has_purpose(claim) or
          (claim.get('executor_task') == executor_task and
           review_result.review_kind(claim) == kind))
     ]
-    next_version = (max(pr_versions) + 1) if pr_versions else (1 if kind == 'formal' else 91)
-    if kind == 'formal' and next_version > 90:
+    next_version = (max(pr_versions) + 1) if pr_versions else (1 if kind == review_classify.KIND_FORMAL else 91)
+    if kind == review_classify.KIND_FORMAL and review_classify.is_security_version(next_version):
         _refuse('REVIEW_VERSION_RANGE_INVALID')
-    elif kind == 'security' and next_version > 9999:
+    elif kind == review_classify.KIND_SECURITY and next_version > 9999:
         _refuse('REVIEW_VERSION_RANGE_INVALID')
     _refuse('REVIEW_DISPATCH_VERSION_USED', message.format(next_version=next_version))
 
@@ -3142,8 +3135,7 @@ def _head_has_security_pass(task, claims, pr_number, head):
         return False
     if latest_res is None:
         return False
-    outcome_word = review_classify.classify_verdict_word(
-        latest_res[2], review_classify.PLACE_EVENT_OUTCOME)
+    outcome_word = review_classify.classify_event_outcome(latest_res[2])
     return outcome_word == review_classify.WORD_PASS
 
 
@@ -3199,9 +3191,9 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
     identity = (pr_number, head, version)
     prior = next((claim for claim in claims if
                   type(claim) is dict and
-                  (claim.get('pr'), claim.get('head_sha'), claim.get('version')) == identity), None)
+                  (claim.get('pr'), claim.get('head_sha'), review_classify.recorded_version(claim)) == identity), None)
     if prior is not None:
-        if 'purpose' in prior:
+        if review_classify.has_purpose(prior):
             _refuse_version_used(
                 claims, executor_task=executor_task, pr_number=pr_number,
                 version=version, kind=kind,
@@ -3256,11 +3248,11 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
                  type(claim) is dict and
                  claim.get('executor_task') == executor_task and
                  claim.get('pr') == pr_number and
-                 claim.get('version') == version and
+                 review_classify.recorded_version(claim) == version and
                  claim.get('head_sha') != head), None)
     if used is not None:
         from . import review_result
-        if 'purpose' not in used and review_result.review_kind(used) != kind:
+        if not review_classify.has_purpose(used) and review_result.review_kind(used) != kind:
             _refuse('REVIEW_DISPATCH_CLAIM_MISMATCH')
         _refuse_version_used(
             claims, executor_task=executor_task, pr_number=pr_number,
@@ -3378,7 +3370,7 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             'executor_task': executor_task, 'github_login': github_login,
             'reviewer_key': reviewer_key,
         }
-        if create_d6 is None and kind == 'security':
+        if create_d6 is None and kind == review_classify.KIND_SECURITY:
             d6_kwargs['lease_ref'] = (
                 f'read-only security review of executor task {executor_task} at {head}'
             )
@@ -3485,7 +3477,7 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             try:
                 from .task_submission_cli import _screen_text
                 review_text = _screen_text(structured_result['review_text'], 65536)
-                verdict = structured_result['verdict']
+                verdict = review_classify.formal_result_word(structured_result)
             except LLMToolError:
                 # The claim schema has no separate withheld state. BLOCKED with
                 # empty text is its durable, non-PASS withheld representation.
@@ -3724,9 +3716,9 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
     claims = ([stored_claims] if type(stored_claims) is dict else
               list(stored_claims) if type(stored_claims) is list else [])
     recorded_versions = [
-        c['version'] for c in claims
+        review_classify.recorded_version(c) for c in claims
         if type(c) is dict and c.get('pr') == pr_number and
-        type(c.get('version')) is int and not isinstance(c.get('version'), bool)
+        type(review_classify.recorded_version(c)) is int and not isinstance(review_classify.recorded_version(c), bool)
     ]
     version = max([review_version, *recorded_versions]) + 1
     reviewer_task = 'reviewer-' + os.urandom(10).hex()
@@ -3922,8 +3914,8 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
                         list(fresh_claims) if type(fresh_claims) is list else [])
         claim_idx = next((
             i for i, item in enumerate(fresh_claims)
-            if type(item) is dict and item.get('purpose') == 'dispute_ruling' and
-            item.get('reviewer_task') == reviewer_task and item.get('version') == version
+            if type(item) is dict and review_classify.names_ruling(item) and
+            item.get('reviewer_task') == reviewer_task and review_classify.recorded_version(item) == version
         ), None)
         fresh_disputes = list(fresh.get('review_disputes') or [])
         fresh_entry_idx = next((
@@ -4032,8 +4024,8 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
                             list(fresh_claims) if type(fresh_claims) is list else [])
             claim_idx = next((
                 i for i, item in enumerate(fresh_claims)
-                if type(item) is dict and item.get('purpose') == 'dispute_ruling' and
-                item.get('reviewer_task') == reviewer_task and item.get('version') == version and
+                if type(item) is dict and review_classify.names_ruling(item) and
+                item.get('reviewer_task') == reviewer_task and review_classify.recorded_version(item) == version and
                 item.get('state') == 'CLAIMED'
             ), None)
             fresh_disputes = list(fresh.get('review_disputes') or [])

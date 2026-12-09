@@ -643,20 +643,15 @@ def diagnosis_findings(task, head, executor, *, before=None, pr=None, version=No
 
 
 def review_kind(item):
-    """Return 'formal', 'security', or None (malformed/ambiguous)."""
-    if not isinstance(item, dict):
-        return None
-    if 'review_kind' in item:
-        kind = item['review_kind']
-        if kind in ('formal', 'security'):
-            return kind
-        return None
-    version = item.get('version')
-    if type(version) is int and not isinstance(version, bool):
-        if version >= 91:
-            return None
-        return 'formal'
-    return 'formal'
+    """Return 'formal', 'security', or None (a ruling, malformed or ambiguous).
+
+    #2680: the kind comes from review_classify. Only a REVIEWER event stored
+    without a kind, a purpose and a version is read as formal beyond that.
+    """
+    kind = review_classify.classify_review_kind(item)
+    if kind in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY):
+        return kind
+    return None
 
 
 def _claim_for(task, *, executor_task, pr_number, version, kind='formal'):

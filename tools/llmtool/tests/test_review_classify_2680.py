@@ -343,7 +343,29 @@ def _word_rows():
 WORD_ROWS = _word_rows()
 
 
+def _review_kind_before_2680(item):
+    """A frozen copy of review_result.review_kind before it read review_classify."""
+    if not isinstance(item, dict):
+        return None
+    if 'review_kind' in item:
+        kind = item['review_kind']
+        return kind if kind in ('formal', 'security') else None
+    version = item.get('version')
+    if type(version) is int and version >= 91:
+        return None
+    return 'formal'
+
+
 class ItemKindTableTest(unittest.TestCase):
+    def test_review_kind_reads_only_recognised_kinds(self):
+        for case, _readers, item, new, _old, _diff in KIND_ROWS:
+            with self.subTest(case=case):
+                expected = new if new in ('formal', 'security') else None
+                if (isinstance(item, dict) and
+                        not {'purpose', 'review_kind', 'version'} & set(item)):
+                    expected = 'formal'  # a legacy REVIEWER event
+                self.assertEqual(review_result.review_kind(item), expected)
+
     def test_every_row_new_and_current_side_by_side(self):
         self.assertGreater(len(KIND_ROWS), 80)
         for case, _readers, item, new, old, diff in KIND_ROWS:
@@ -352,7 +374,7 @@ class ItemKindTableTest(unittest.TestCase):
                 got = classify_item_kind(item)
                 self.assertEqual(got, new)
                 self.assertEqual(copy.deepcopy(item), before)
-                current = review_result.review_kind(item)
+                current = _review_kind_before_2680(item)
                 current = UNKNOWN if current is None else current
                 self.assertEqual(current, old)
                 if diff is None:

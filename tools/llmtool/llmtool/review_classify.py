@@ -1,9 +1,9 @@
 """Fail-closed classifiers for review claim item kinds and verdict words (#2680).
 
 P1 package 2 of #2680. The vocabulary is section 3 of
-docs/design/review-reader-inventory-2680.md. This module is new and nothing
-imports it yet; later slices migrate the readers listed in section 7 of that
-file onto it one at a time.
+docs/design/review-reader-inventory-2680.md. Every reader that file lists takes
+its decisions from here; the guard test test_review_classify_guard_2680 keeps it
+so.
 
 Two classifiers, one rule: any shape, key, word or place not recognised gives
 ``UNKNOWN``, and ``UNKNOWN`` is never eligible to pass or to count (see
@@ -80,9 +80,10 @@ no other withheld marker.
 ``'unknown'``. It reads the version, not the kind: a ruling item has a version
 space too.
 
-Differences from ``review_result.review_kind`` (the difference list; the test
-module test_review_classify_2680 asserts both values side by side for each).
-``review_result.review_kind`` returns ``None`` where this module returns
+Differences from ``review_result.review_kind`` as it was before it read this
+module (the difference list; the test module test_review_classify_2680 asserts
+both values side by side for each, with a frozen copy of the old function).
+The old function returned ``None`` where this module returns
 ``'unknown'``; that is the same answer and is not listed. These inputs differ:
 
 - DIFF-K1: a stored ruling claim (no ``review_kind``). The current function
@@ -241,6 +242,83 @@ def classify_item_kind(item):
     return UNKNOWN
 
 
+def classify_review_kind(item):
+    """classify_item_kind, and 'formal' for a legacy REVIEWER event.
+
+    An older REVIEWER event names no kind, no purpose and no version; section 3
+    reads it as formal. The Task store refuses a claim of that shape, so no
+    claim is read as formal by this rule.
+    """
+    if (isinstance(item, dict) and 'purpose' not in item and
+            'review_kind' not in item and 'version' not in item):
+        return KIND_FORMAL
+    return classify_item_kind(item)
+
+
+def recorded_version(item, default=None):
+    """The ``version`` a claim, event or packet holds, unchanged, else default.
+
+    An identity read: the caller carries the value or compares it with another
+    recorded value. It answers no kind, range or eligibility question.
+    """
+    return item.get('version', default) if isinstance(item, dict) else default
+
+
+def has_version(item):
+    """True when a claim or event holds a ``version`` key."""
+    return isinstance(item, dict) and 'version' in item
+
+
+def has_purpose(item):
+    """True when a claim holds a ``purpose`` key: it is never a formal verdict."""
+    return isinstance(item, dict) and 'purpose' in item
+
+
+def names_ruling(item):
+    """True when a claim's ``purpose`` is exactly the ruling purpose.
+
+    The word only. The Task store and the dispute readers that use it check the
+    rest of the ruling shape themselves.
+    """
+    return isinstance(item, dict) and item.get('purpose') == _RULING_PURPOSE
+
+
+def names_security(item):
+    """True when a claim's ``review_kind`` is exactly 'security' (the word only)."""
+    return isinstance(item, dict) and item.get('review_kind') == KIND_SECURITY
+
+
+def recorded_kind(item):
+    """The ``review_kind`` a REVIEWER event holds; a missing one is 'formal'."""
+    return item.get('review_kind', KIND_FORMAL)
+
+
+def classify_kind_word(word):
+    """Return 'formal' or 'security' for exactly that word, else 'unknown'."""
+    if type(word) is str and word in (KIND_FORMAL, KIND_SECURITY):
+        return word
+    return UNKNOWN
+
+
+def valid_recorded_kind(item):
+    """True when a claim or event holds no ``review_kind``, or a recognised one."""
+    return 'review_kind' not in item or classify_kind_word(item['review_kind']) != UNKNOWN
+
+
+def is_security_version(version):
+    """True when an int version is in the security space (91 and above)."""
+    return version >= _FIRST_SECURITY_VERSION
+
+
+def version_fits_kind(version, kind):
+    """True when version is in the space of kind: formal 1..90, security 91..9999."""
+    if kind == KIND_FORMAL:
+        return 1 <= version < _FIRST_SECURITY_VERSION
+    if kind == KIND_SECURITY:
+        return _FIRST_SECURITY_VERSION <= version <= _MAX_VERSION
+    return False
+
+
 def classify_item_version(item):
     """Return the int version (1..9999) for a claim item of a recognised kind, else 'unknown'."""
     if classify_item_kind(item) == UNKNOWN:
@@ -322,6 +400,28 @@ def classify_verdict_word(word, place):
     unknown or non-str place all give 'unknown'.
     """
     return _listed_category(word, place)
+
+
+def classify_result_word(result, place):
+    """Return the category of the ``verdict`` word a result dict holds, read at place."""
+    if not isinstance(result, dict):
+        return UNKNOWN
+    return _listed_category(result.get('verdict'), place)
+
+
+def formal_result_word(result):
+    """The category of a stored formal or security result's verdict word."""
+    return classify_result_word(result, PLACE_STORED_FORMAL_RESULT)
+
+
+def ruling_result_word(result):
+    """The category of a stored ruling result's verdict word."""
+    return classify_result_word(result, PLACE_STORED_RULING_RESULT)
+
+
+def classify_event_outcome(outcome):
+    """The category of a derived REVIEWER event outcome (``REVIEW_PASS`` and so on)."""
+    return _listed_category(outcome, PLACE_EVENT_OUTCOME)
 
 
 def classify_ruling_word(word, place):
