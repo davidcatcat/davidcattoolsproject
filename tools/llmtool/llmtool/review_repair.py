@@ -469,15 +469,19 @@ def _repair_quota_gate(store, worker, provider):
     """#1019: run the unchanged repair quota check and keep the view it read.
 
     The fresh-quota decision is still worker_availability.fresh_quota_fail on
-    the same one read. The read is captured the way a dispatch gate captures it,
-    so a repair dispatch records the basis of this check instead of the fixed
-    UNKNOWN. A read that fails or an entry the store would refuse gives the
-    fixed UNKNOWN basis; recording never refuses the repair.
+    the store and worker key, so the existing single-check contract is
+    unchanged. The availability view is read from that same store for the
+    basis, so a repair dispatch records the basis of this check instead of the
+    fixed UNKNOWN. A read that fails or an entry the store would refuse gives
+    the fixed UNKNOWN basis; recording never refuses the repair.
     """
     from . import task_submission_cli
-    read = task_submission_cli._GateAvailabilityRead(store)
-    failed = worker_availability.fresh_quota_fail(read, worker)
-    return failed, task_submission_cli._quota_basis(provider, read.view)
+    failed = worker_availability.fresh_quota_fail(store, worker)
+    try:
+        view = store.get_worker_observations()
+    except Exception:
+        view = None
+    return failed, task_submission_cli._quota_basis(provider, view)
 
 
 def _delegate_repair(*, task, developer, packet, executor_task, delegate=None,
@@ -2024,7 +2028,7 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             error.review_repair_code = pause
             error.route_pause_resume_step = worker_availability.route_pause_resume_step(worker)
             raise error from None
-        # #1019: the basis of the same one availability read this check makes.
+        # #1019: the basis of the availability view this repair check reads.
         quota_failed, repair_quota_basis = _repair_quota_gate(
             store, worker, provider_profile)
         if quota_failed:
