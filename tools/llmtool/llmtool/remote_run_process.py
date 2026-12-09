@@ -929,6 +929,31 @@ def _write_terminated_record(path, boot_id):
             pass
 
 
+def _ignore_term_signals():
+    # Once the runner is ending, a further stop signal must not cut its
+    # cleanup or the termination record short.
+    for sig_name in ('SIGTERM', 'SIGHUP'):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, signal.SIG_IGN)
+            except (OSError, ValueError):
+                pass
+
+
+def _end_run_cleanup(proc, timeout, launch_record_path, boot_id):
+    # Clean up the whole process tree on a path where the runner ends without
+    # its own report (its caller is gone, its output pipe failed or it was
+    # told to stop). A confirmed cleanup leaves the same termination record
+    # as the paths that report (#3718), so the next clearance check can
+    # release the host hold; an unconfirmed cleanup leaves none.
+    _ignore_term_signals()
+    cleaned = _kill_process_tree(proc, timeout)
+    if cleaned:
+        _write_terminated_record(launch_record_path, boot_id)
+    return cleaned
+
+
 def _main():
     payload = json.loads(base64.b64decode('__PAYLOAD_B64__').decode('utf-8'))
     executable = payload['executable']
@@ -1059,7 +1084,7 @@ def _main():
     try:
         outcome, status_data, deadline_hit = _await_launch(proc, status_r, deadline)
     except BaseException:
-        _kill_process_tree(proc, timeout)
+        _end_run_cleanup(proc, timeout, launch_record_path, boot_id)
         os.close(status_r)
         proc.stdout.close()
         proc.stderr.close()
@@ -1104,10 +1129,14 @@ def _main():
 
     try:
         _write_frame(b'S\n')
-    except Exception:
-        _kill_process_tree(proc, timeout)
+    except BaseException as exc:
+        # The caller is gone (the spawn frame could not be sent) or the
+        # runner was told to stop.
+        _end_run_cleanup(proc, timeout, launch_record_path, boot_id)
         proc.stdout.close()
         proc.stderr.close()
+        if not isinstance(exc, Exception):
+            raise
         return 1
 
     out_total = 0
@@ -1184,7 +1213,10 @@ def _main():
         return 1
     finally:
         if not cleanup_done:
-            _kill_process_tree(proc, timeout)
+            # The caller is gone (output pipe closed or failed) or the runner
+            # was told to stop (SIGTERM, SIGHUP): no report reaches the
+            # caller, but a confirmed cleanup is still recorded (#3718).
+            _end_run_cleanup(proc, timeout, launch_record_path, boot_id)
         selector.close()
         proc.stdout.close()
         proc.stderr.close()
