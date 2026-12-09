@@ -183,6 +183,59 @@ class RefusalTests(SetupPlanTestBase):
             self.assertNotIn(_MARKER, repr(plan))
             self.assertFalse(plan.appliable)
 
+    def test_default_readers_are_never_used_for_a_supplied_scope(self):
+        # Security finding F1 (v92): the default project_observers readers
+        # select the process environment and credentials; with no readers in
+        # the request, every reader maker refuses with a fixed code instead.
+        from llmtool import project_observers
+
+        makers = ('make_git_reader', 'make_origin_urls_reader',
+                  'make_repository_reader', 'make_github_user_reader')
+        for maker in makers:
+            seen = {}
+
+            def register(key, config_path, *, home, readers, **kwargs):
+                seen['readers'] = readers
+                getattr(readers, maker)({'tools': {'git': None}})
+                return SimpleNamespace(plan_digest='2' * 64)
+
+            guards = [patch.object(project_observers, name,
+                                   side_effect=AssertionError('process reader used'))
+                      for name in makers]
+            with self.subTest(maker=maker), guards[0], guards[1], guards[2], guards[3], \
+                    patch.object(project_register_plan, 'build_register_plan',
+                                 side_effect=register):
+                plan = self.plan(
+                    project_register=setup_plan.ProjectRegisterRequest('alpha', 'x'))
+            step = plan.steps[1]
+            self.assertIsNot(seen['readers'], project_observers)
+            self.assertEqual((step.state, step.code, step.plan, step.digest),
+                             (setup_plan.REFUSED, setup_plan.SETUP_PLAN_READERS_UNSCOPED,
+                              None, None))
+            self.assertIn(setup_plan.SETUP_PLAN_READERS_UNSCOPED, setup_plan.OWN_CODES)
+            self.assertFalse(plan.appliable)
+
+    def test_supplied_readers_are_passed_on_unchanged(self):
+        readers = SimpleNamespace(make_repository_reader=lambda project: None)
+        seen = {}
+
+        def register(key, config_path, *, home, readers, **kwargs):
+            seen['readers'] = readers
+            return SimpleNamespace(plan_digest='2' * 64)
+
+        with patch.object(project_register_plan, 'build_register_plan',
+                          side_effect=register):
+            plan = self.plan(project_register=setup_plan.ProjectRegisterRequest(
+                'alpha', 'x', readers=readers))
+        self.assertIs(seen['readers'], readers)
+        self.assertEqual(plan.steps[1].state, setup_plan.PLANNED)
+
+    def test_checks_before_any_observation_keep_their_codes_without_readers(self):
+        # The real plan function: the config refusal comes before any reader.
+        plan = self.plan(project_register=setup_plan.ProjectRegisterRequest(
+            'alpha', str(self.base / 'absent-config.json')))
+        self.assertEqual(plan.steps[1].code, 'PLAN_CONFIG_INVALID')
+
     def test_a_request_of_the_wrong_type_is_refused_in_its_step(self):
         plan = self.plan(project_register={'key': 'alpha'})
         self.assertEqual(plan.steps[1].code, setup_plan.SETUP_PLAN_INPUT_INVALID)

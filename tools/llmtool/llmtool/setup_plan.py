@@ -10,7 +10,12 @@ Steps, always reported in this fixed order (``STEP_ORDER``):
    document bytes, with the supplied environment and home.
 2. ``project_register``: ``project_register_plan.build_register_plan`` on a
    ``ProjectRegisterRequest`` (key, config file path and the optional
-   injectable readers that function takes), with the supplied home.
+   injectable readers that function takes), with the supplied home.  Its
+   default GitHub and Git readers (``project_observers``) would use the
+   process environment and credentials, not the supplied ones, so when the
+   request names no ``readers`` the step refuses with this module's
+   ``SETUP_PLAN_READERS_UNSCOPED`` at the first observation instead of
+   running them; the checks before any observation keep their own codes.
 3. ``readiness``: ``doctor.doctor_readiness`` for the supplied home and
    environment, the complete ``doctor --json`` result.
 
@@ -69,7 +74,9 @@ STEP_STATES = frozenset((NOT_REQUESTED, PLANNED, REFUSED))
 # Codes this module defines.
 SETUP_PLAN_STEP_FAILED = 'SETUP_PLAN_STEP_FAILED'
 SETUP_PLAN_INPUT_INVALID = 'SETUP_PLAN_INPUT_INVALID'
-OWN_CODES = frozenset((SETUP_PLAN_STEP_FAILED, SETUP_PLAN_INPUT_INVALID))
+SETUP_PLAN_READERS_UNSCOPED = 'SETUP_PLAN_READERS_UNSCOPED'
+OWN_CODES = frozenset((SETUP_PLAN_STEP_FAILED, SETUP_PLAN_INPUT_INVALID,
+                       SETUP_PLAN_READERS_UNSCOPED))
 
 
 class SetupPlanError(ValueError):
@@ -165,22 +172,55 @@ def _user_config_step(input_bytes, env, home):
     return _planned(STEP_USER_CONFIG, plan, getattr(plan, 'plan_digest', None))
 
 
+class _UnscopedReaders(Exception):
+    """Raised when a default observer reader would be made (internal)."""
+
+
+class _RefuseDefaultReaders:
+    """Readers used when the request supplies none (security finding F1, v92).
+
+    The default readers of ``build_register_plan`` (``project_observers``)
+    select the process environment and home, so their GitHub observations
+    would use the process credentials while planning for the supplied home.
+    They cannot be bound to the supplied scope here, so each maker refuses
+    instead: nothing is started and the step is refused with
+    ``SETUP_PLAN_READERS_UNSCOPED``.  The checks that run before any
+    observation (key, config file, registry) still give their own codes.
+    """
+
+    def _refuse(self, *_args, **_kwargs):
+        raise _UnscopedReaders()
+
+    make_git_reader = _refuse
+    make_origin_urls_reader = _refuse
+    make_repository_reader = _refuse
+    make_github_user_reader = _refuse
+
+
+_REFUSE_DEFAULT_READERS = _RefuseDefaultReaders()
+
+
 def _project_register_step(request, home):
     if request is None:
         return _not_requested(STEP_PROJECT_REGISTER)
     if not isinstance(request, ProjectRegisterRequest):
         return SetupStep(STEP_PROJECT_REGISTER, REFUSED,
                          code=SETUP_PLAN_INPUT_INVALID)
+    readers = (_REFUSE_DEFAULT_READERS if request.readers is None
+               else request.readers)
     try:
         plan = project_register_plan.build_register_plan(
             request.key, request.config_path, home=Path(home),
-            readers=request.readers,
+            readers=readers,
             load_legacy=request.load_legacy,
             verify_legacy_repository=request.verify_legacy_repository,
             permission_probes=request.permission_probes,
             list_project_entries=request.list_project_entries,
             stat_identity=request.stat_identity,
             check_ref_format=request.check_ref_format)
+    except _UnscopedReaders:
+        return SetupStep(STEP_PROJECT_REGISTER, REFUSED,
+                         code=SETUP_PLAN_READERS_UNSCOPED)
     except Exception as error:
         return _refused(STEP_PROJECT_REGISTER, error,
                         project_register_plan.REGISTER_PLAN_REFUSAL_CODES)
@@ -268,6 +308,7 @@ __all__ = [
     'ProjectRegisterRequest',
     'REFUSED',
     'SETUP_PLAN_INPUT_INVALID',
+    'SETUP_PLAN_READERS_UNSCOPED',
     'SETUP_PLAN_STEP_FAILED',
     'STEP_ORDER',
     'STEP_PROJECT_REGISTER',

@@ -326,7 +326,9 @@ def _check_gh(scope=_PROCESS):
     For a supplied scope gh is looked up on the supplied PATH by presence only
     and never run: a program found through a caller-supplied PATH is not
     trusted to execute (CWE-426), and the readiness result for a supplied home
-    runs no program and writes nothing. Its auth status is GH_AUTH_NOT_RUN.
+    runs no program and writes nothing. Its auth status is GH_AUTH_NOT_RUN,
+    and ``_readiness`` then keeps the overall result not-ready, because the
+    auth outcome plain doctor would report is unverified.
     Plain ``llmtool doctor`` (the process scope) is unchanged.
     """
     available, found = _has_abs_executable('gh', scope)
@@ -576,8 +578,10 @@ def doctor_readiness(*, home=None, environ=None, cwd=None):
     configuration, executable lookup, developer routes, the dispatch gate via
     ``worker_dispatch.evaluate_for_home``, the project registry and the
     diagnostics store location). Executables on the supplied PATH are checked
-    by presence only and never run (gh auth status is ``GH_AUTH_NOT_RUN``).
-    ``cwd`` optionally names the directory whose
+    by presence only and never run (gh auth status is ``GH_AUTH_NOT_RUN``);
+    a gh found but not auth-checked keeps ``overall`` not-ready, so a
+    supplied-home result never says ready where doctor --json, for the same
+    home and environment, could say not-ready. ``cwd`` optionally names the directory whose
     project configuration is read; by default the current directory is read,
     never changed. With neither home nor environ the process values are used,
     exactly as ``doctor --json``.
@@ -644,7 +648,14 @@ def _readiness(scope):
     if store_component is not None:
         components.append(store_component)
     any_fail = any(item['status'] == 'FAIL' for item in components)
-    if any_fail or degraded or store_error:
+    # Security finding F2 (v92): for a supplied home gh auth status is never
+    # run, so its outcome (which plain doctor --json may report as FAIL) is
+    # unverified. An unverified auth never yields a ready result. The process
+    # scope never reports GH_AUTH_NOT_RUN, so doctor --json is unchanged.
+    auth_unverified = scope.supplied and any(
+        item['name'] == 'gh' and item['code'] == 'GH_AUTH_NOT_RUN'
+        for item in components)
+    if any_fail or degraded or store_error or auth_unverified:
         overall = 'not-ready'
     report = {
         'schema_version': 1,

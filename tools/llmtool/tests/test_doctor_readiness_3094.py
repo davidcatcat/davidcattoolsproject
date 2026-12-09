@@ -221,6 +221,57 @@ class SuppliedHomeTests(ReadinessTestBase):
         self.assertEqual(gh['details'], {'available': True, 'auth_checked': False})
         self.assertFalse(marker.exists())
 
+    def test_unverified_gh_auth_keeps_the_supplied_result_not_ready(self):
+        # Security finding F2 (v92): doctor --json would run gh auth status and
+        # could report FAIL; the supplied-home result, which never runs gh,
+        # must then not say ready. Every other component passes here.
+        home = self.make_home('home-gh-auth')
+        planted = self.base / 'gh-bin'
+        planted.mkdir()
+        script = planted / 'gh'
+        script.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
+        script.chmod(0o755)
+
+        def passing(name):
+            return doctor._component(name, name.upper() + '_OK', 'PASS')
+
+        def components(scope=None):
+            others = [passing(name) for name in
+                      ('runtime', 'platform', 'install_mode', 'git', 'agent_clis',
+                       'developer_routes', 'dispatch_policy', 'project_registry')]
+            return others + [doctor._check_gh(scope)]
+
+        results = {}
+        for label, path in (('gh-present', planted), ('gh-absent', self.bin)):
+            env = self.env_for(home)
+            env['PATH'] = str(path)
+            with patch.object(doctor, 'collect_doctor_components', side_effect=components), \
+                    patch.object(doctor, '_doctor_output', return_value=('', False, 'ready')), \
+                    patch('llmtool.doctor.subprocess.run',
+                          side_effect=AssertionError('program executed')):
+                results[label] = doctor.doctor_readiness(home=home, environ=env)
+        present = results['gh-present']
+        self.assertEqual((_by_name(present)['gh']['code'], _by_name(present)['gh']['status']),
+                         ('GH_AUTH_NOT_RUN', 'NOT_RUN'))
+        self.assertEqual(present['overall'], 'not-ready')
+        # Control: with gh absent (SKIPPED, as doctor --json reports it) and
+        # everything else passing, the same result is ready.
+        absent = results['gh-absent']
+        self.assertEqual(_by_name(absent)['gh']['code'], 'GH_CLI_MISSING')
+        self.assertEqual(absent['overall'], 'ready')
+
+    def test_process_doctor_json_never_reports_unverified_gh_auth(self):
+        # The F2 gate is for the supplied scope only: the process gh check
+        # still runs gh auth status and reports its own outcome.
+        class _Done:
+            returncode = 1
+
+        with patch('llmtool.doctor.shutil.which', return_value='/synthetic/bin/gh'), \
+                patch('llmtool.doctor.subprocess.run', return_value=_Done()) as run:
+            gh = doctor._check_gh()
+        self.assertEqual((gh['code'], gh['status']), ('GH_AUTH_UNAUTHENTICATED', 'FAIL'))
+        self.assertEqual(run.call_count, 1)
+
     def test_home_and_environ_are_given_together(self):
         home = self.make_home('home-args')
         with self.assertRaises(TypeError):
