@@ -509,7 +509,11 @@ class RemoteRunProcessTests(unittest.TestCase):
                 expected_executable='/local/claude',
                 transport=_local_script_transport(observed_calls=calls),
             )
-            caller_timeout = 0.4
+            # The budget must cover the host script, the sandbox probe and the
+            # stand-in's own start (several interpreter starts on a slow CI
+            # host) so the process tree exists before the timeout kills it;
+            # the stand-in sleeps 30 s, so the timeout still decides the run.
+            caller_timeout = 3.0
             with self.assertRaises(TimeoutError):
                 runner(['/local/claude'], '/local/d6', {}, caller_timeout)
 
@@ -698,7 +702,8 @@ class RemoteRunProcessTests(unittest.TestCase):
                 remote_dir=str(remote_dir),
                 expected_executable='/local/claude',
             )
-            caller_timeout = 0.4
+            # Same budget reasoning as the transport timeout test above.
+            caller_timeout = 3.0
             with mock.patch.object(rrp.subprocess, 'run', side_effect=fake_ssh_run):
                 with self.assertRaises(TimeoutError):
                     runner(['/local/claude'], '/local/d6', {}, caller_timeout)
@@ -1299,7 +1304,8 @@ class ConfigDirTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(err, b'')
             seen_env = json.loads(out.decode('utf-8'))
-            self.assertEqual(seen_env.get('CLAUDE_CONFIG_DIR'), '/srv/claude-accounts/acct-a')
+            # #3915 F1: the resolved form of the configured path.
+            self.assertEqual(seen_env.get('CLAUDE_CONFIG_DIR'), os.path.realpath('/srv/claude-accounts/acct-a'))
             self.assertNotIn('MAC_ONLY_VAR', seen_env)
             self.assertNotIn('MAC_CALLER_VAR', seen_env)
 

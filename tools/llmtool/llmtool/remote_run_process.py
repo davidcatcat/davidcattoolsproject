@@ -39,6 +39,25 @@ LAUNCH_STATES = (LAUNCH_STATE_LAUNCHED, LAUNCH_STATE_NOT_LAUNCHED, LAUNCH_STATE_
 # Host-side user-namespace sandbox tool (bubblewrap). Read when a runner is built.
 SANDBOX_EXECUTABLE = '/usr/bin/bwrap'
 
+# Behaviour paths in the account's CLI config directory (#3915): the files and
+# directories that steer the CLI's own behaviour. Under the sandbox each one is
+# a read-only bind mount laid over the writable config directory bind, so the
+# CLI cannot create, modify, replace, rename or delete it (a mount point cannot
+# be renamed, unlinked or replaced, and nothing under a read-only mount can be
+# written). Each entry is (name, kind); the kind names the neutral placeholder
+# used when the path is absent at launch: 'settings' (a JSON file holding an
+# empty object), 'file' (an empty file) or 'dir' (an empty directory).
+# The host script carries this exact tuple (inserted into the template below).
+SANDBOX_CONFIG_BEHAVIOUR_PATHS = (
+    ('settings.json', 'settings'),
+    ('settings.local.json', 'settings'),
+    ('CLAUDE.md', 'file'),
+    ('hooks', 'dir'),
+    ('commands', 'dir'),
+    ('agents', 'dir'),
+    ('skills', 'dir'),
+)
+
 FIXED_HOST_ENV_NAMES = (
     'PATH',
     'HOME',
@@ -146,7 +165,7 @@ SANDBOX_LAUNCH_STEP = (
     "os._exit(127)\n"
 )
 
-_REMOTE_SCRIPT_TEMPLATE = r'''import base64, ctypes, json, os, select, selectors, signal, stat, subprocess, sys, tempfile, time
+_REMOTE_SCRIPT_TEMPLATE = r'''import base64, ctypes, json, os, select, selectors, shutil, signal, stat, subprocess, sys, tempfile, time
 
 FIXED_ENV_NAMES = (
     'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE',
@@ -166,6 +185,16 @@ SANDBOX_LAUNCH_INTERPRETERS = ('/usr/bin/python3', '/bin/python3')
 # The launch step text is defined at module level (SANDBOX_LAUNCH_STEP) and
 # inserted here as a Python literal when the module loads.
 SANDBOX_LAUNCH_STEP = __SANDBOX_LAUNCH_STEP_LITERAL__
+# Behaviour paths of the config directory that the plan makes read-only
+# (inserted from the module-level SANDBOX_CONFIG_BEHAVIOUR_PATHS).
+SANDBOX_CONFIG_BEHAVIOUR_PATHS = __SANDBOX_CONFIG_BEHAVIOUR_PATHS_LITERAL__
+# Content of a neutral placeholder file, by kind ('dir' is an empty directory).
+SANDBOX_CONFIG_PLACEHOLDER_DATA = {'settings': b'{}\n', 'file': b''}
+# Most symlinks followed while checking one link under a behaviour path (the
+# kernel's own limit); a longer chain is refused.
+SANDBOX_SYMLINK_FOLLOW_LIMIT = 40
+# Private staging directories made by this script; removed when it ends.
+_STAGING_DIRS = []
 
 
 def _within(path, top):
@@ -211,6 +240,215 @@ def _sandbox_tool_present(sandbox_executable):
     except OSError:
         return False
     return stat.S_ISREG(info.st_mode) and os.access(sandbox_executable, os.X_OK)
+
+
+def _write_new_file(path, data, mode):
+    # Create a new file (never an existing one or through a symlink) holding
+    # exactly the given bytes.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    fd = os.open(path, flags, mode)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _create_placeholder(path, kind):
+    # A behaviour path that is absent at launch gets a neutral placeholder in
+    # the real config directory, so the read-only bind has a mount point that
+    # the host itself made with known content (an absent path and its
+    # placeholder steer the CLI the same way).
+    try:
+        if kind == 'dir':
+            os.mkdir(path, 0o700)
+        else:
+            _write_new_file(path, SANDBOX_CONFIG_PLACEHOLDER_DATA[kind], 0o600)
+    except (OSError, KeyError):
+        return False
+    return True
+
+
+def _staging_sources():
+    # A private directory holding one read-only placeholder of each kind, used
+    # as bind sources when the config directory itself is absent at launch
+    # (the mount points are then made inside the sandbox only).
+    try:
+        stage = os.path.realpath(tempfile.mkdtemp(prefix='llmtool-sandbox-config-'))
+    except OSError:
+        return None
+    _STAGING_DIRS.append(stage)
+    try:
+        for kind, data in sorted(SANDBOX_CONFIG_PLACEHOLDER_DATA.items()):
+            _write_new_file(os.path.join(stage, kind), data, 0o400)
+        os.mkdir(os.path.join(stage, 'dir'), 0o500)
+    except OSError:
+        return None
+    return stage
+
+
+def _remove_staging():
+    while _STAGING_DIRS:
+        shutil.rmtree(_STAGING_DIRS.pop(), ignore_errors=True)
+
+
+def _link_resolution_safe(link_path, allowed):
+    # Resolve a symlink one component at a time, as the kernel does inside
+    # the sandbox, and accept it only when no step of that resolution can be
+    # changed after launch. Every name looked up must lead into a protected
+    # path or a read-only system path (``allowed``): such an entry is either
+    # the mount point itself (it cannot be renamed, replaced or removed) or
+    # lies on a read-only mount. The only other name accepted is a proper
+    # ancestor of one of those paths (inside the sandbox, a directory that
+    # holds that mount), and only as a real directory to pass through. A name
+    # looked up anywhere else (in the writable config or run directory, the
+    # private /tmp or a directory the sandbox could create), whether it is a
+    # symlink or a plain directory, could be repointed or replaced after
+    # launch, so the link is refused (#3915). '..' moves to the parent of a
+    # resolved directory and looks up no name. The final target must lie in
+    # a protected or read-only system path.
+    def _inside(candidate):
+        return any(_within(candidate, top) for top in allowed)
+
+    def _on_mount_route(candidate):
+        return any(top != candidate and _within(top, candidate) for top in allowed)
+
+    follows = 0
+    current = os.path.dirname(link_path)
+    remaining = []
+    next_link = link_path
+    while True:
+        if next_link is not None:
+            follows += 1
+            if follows > SANDBOX_SYMLINK_FOLLOW_LIMIT:
+                return False
+            try:
+                target = os.readlink(next_link)
+            except OSError:
+                return False
+            if target.startswith('/'):
+                current = '/'
+            parts = [part for part in target.split('/') if part not in ('', '.')]
+            remaining.extend(reversed(parts))
+            next_link = None
+        if not remaining:
+            return _inside(current)
+        part = remaining.pop()
+        if part == '..':
+            current = os.path.dirname(current)
+            continue
+        candidate = os.path.join(current, part)
+        inside = _inside(candidate)
+        if not inside and not _on_mount_route(candidate):
+            return False
+        try:
+            info = os.lstat(candidate)
+        except FileNotFoundError:
+            # Absent on a read-only mount: it stays absent.
+            return inside
+        except OSError:
+            return False
+        if stat.S_ISLNK(info.st_mode):
+            if not inside:
+                return False
+            next_link = candidate
+            continue
+        if remaining and not stat.S_ISDIR(info.st_mode):
+            return False
+        current = candidate
+
+
+def _behaviour_path_safe(path, protected, read_only_tops):
+    # A behaviour path can be protected only when it is not a symlink (a
+    # mount would land on the link target and leave the link itself
+    # replaceable), no file in it has another name (a hard link elsewhere in
+    # a writable bind would write through), and every symlink under it
+    # resolves into a protected path or a read-only system path through
+    # steps the sandbox cannot change (never into or through the writable
+    # config or run directory, the private /tmp or anywhere the sandbox
+    # could create; see _link_resolution_safe).
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        return info.st_nlink == 1
+    allowed = list(protected) + list(read_only_tops)
+    pending = [path]
+    while pending:
+        current = pending.pop()
+        try:
+            names = os.listdir(current)
+        except OSError:
+            return False
+        for name in names:
+            entry = os.path.join(current, name)
+            try:
+                entry_info = os.lstat(entry)
+            except OSError:
+                return False
+            if stat.S_ISLNK(entry_info.st_mode):
+                if not _link_resolution_safe(entry, allowed):
+                    return False
+            elif stat.S_ISDIR(entry_info.st_mode):
+                pending.append(entry)
+            elif entry_info.st_nlink != 1:
+                return False
+    return True
+
+
+def _config_protection(cfg_real, run_real, exposes_protected):
+    # The read-only binds that protect every behaviour path of the config
+    # directory, laid after its writable bind; None when the protection
+    # cannot be given (the plan is then refused).
+    try:
+        cfg_info = os.lstat(cfg_real)
+    except FileNotFoundError:
+        cfg_info = None
+    except OSError:
+        return None
+    args = []
+    if cfg_info is None:
+        stage = _staging_sources()
+        if stage is None:
+            return None
+        if (exposes_protected(stage) or _within(stage, run_real) or _within(run_real, stage) or
+                _within(stage, cfg_real) or _within(cfg_real, stage)):
+            return None
+        for name, kind in SANDBOX_CONFIG_BEHAVIOUR_PATHS:
+            args.extend(['--ro-bind', os.path.join(stage, kind), os.path.join(cfg_real, name)])
+        return args
+    if not stat.S_ISDIR(cfg_info.st_mode):
+        return None
+    protected = []
+    for name, kind in SANDBOX_CONFIG_BEHAVIOUR_PATHS:
+        path = os.path.join(cfg_real, name)
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            if not _create_placeholder(path, kind):
+                return None
+        except OSError:
+            return None
+        protected.append(path)
+    # Each system path that is bound read-only, both as named (its mount
+    # point inside the sandbox) and as resolved on the host.
+    read_only_tops = []
+    for system_path in SANDBOX_SYSTEM_PATHS:
+        if os.path.isdir(system_path):
+            read_only_tops.append(system_path)
+            read_only_tops.append(os.path.realpath(system_path))
+    for path in protected:
+        if not _behaviour_path_safe(path, protected, read_only_tops):
+            return None
+    for path in protected:
+        args.extend(['--ro-bind', path, path])
+    return args
 
 
 def _sandbox_plan(remote_dir, config_dir, executable):
@@ -264,6 +502,20 @@ def _sandbox_plan(remote_dir, config_dir, executable):
             return None
     if cfg_real is not None and (_within(cfg_real, run_real) or _within(run_real, cfg_real)):
         return None
+    if cfg_real is not None:
+        # The config path as named must not lie in the writable run directory
+        # either: such a name (for example a symlink there to the real config
+        # directory) could be replaced from inside the sandbox (#3915 F1). The
+        # CLI is in any case given only the resolved, protected path.
+        named = os.path.normpath(os.path.abspath(config_dir))
+        for top in (run_real, os.path.normpath(os.path.abspath(remote_dir))):
+            if _within(named, top) or _within(top, named):
+                return None
+    config_protection = []
+    if cfg_real is not None:
+        config_protection = _config_protection(cfg_real, run_real, _exposes_protected)
+        if config_protection is None:
+            return None
     args = list(SANDBOX_FLAGS)
     args.extend(['--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp'])
     for system_path in SANDBOX_SYSTEM_PATHS:
@@ -272,8 +524,11 @@ def _sandbox_plan(remote_dir, config_dir, executable):
     args.extend(['--bind', run_real, run_real])
     if cfg_real is not None:
         args.extend(['--bind-try', cfg_real, cfg_real])
+        # Laid over the writable config bind: each behaviour path is its own
+        # read-only mount (a failing mount fails the sandbox setup).
+        args.extend(config_protection)
     args.extend(['--chdir', run_real])
-    return args, cli_real
+    return args, cli_real, cfg_real
 
 
 def _sandbox_probe(sandbox_executable, sandbox_args, env, remaining):
@@ -695,8 +950,6 @@ def _main():
         return 0
 
     host_env = {name: os.environ[name] for name in FIXED_ENV_NAMES if name in os.environ}
-    if config_dir is not None:
-        host_env['CLAUDE_CONFIG_DIR'] = config_dir
 
     if not _sandbox_tool_present(sandbox_executable):
         _write_frame(b'R SANDBOX_UNAVAILABLE\n')
@@ -709,7 +962,11 @@ def _main():
     if plan is None:
         _write_frame(b'R SANDBOX_REFUSED\n')
         return 0
-    sandbox_args, cli_real = plan
+    sandbox_args, cli_real, cfg_real = plan
+    if cfg_real is not None:
+        # The CLI gets the resolved config path, the one the plan binds and
+        # protects, never the name as given (#3915 F1).
+        host_env['CLAUDE_CONFIG_DIR'] = cfg_real
     if not _sandbox_probe(sandbox_executable, sandbox_args, host_env, deadline - time.monotonic()):
         _write_frame(b'R SANDBOX_UNAVAILABLE\n')
         return 0
@@ -906,10 +1163,16 @@ def _main():
 
 
 if __name__ == '__main__':
-    raise SystemExit(_main())
+    try:
+        _exit_code = _main()
+    finally:
+        _remove_staging()
+    raise SystemExit(_exit_code)
 '''
 _REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
     '__SANDBOX_LAUNCH_STEP_LITERAL__', repr(SANDBOX_LAUNCH_STEP), 1)
+_REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
+    '__SANDBOX_CONFIG_BEHAVIOUR_PATHS_LITERAL__', repr(SANDBOX_CONFIG_BEHAVIOUR_PATHS), 1)
 
 
 def _has_control_or_dot_segment(value: str) -> bool:
@@ -1201,7 +1464,15 @@ def build_remote_runner(
     exec succeeded; a launch is reported only after a successful exec, and a
     failed exec ends the call as not launched with exit 127. A sandbox that
     fails in the real run (even after a passing probe) ends as unavailable.
-    There is no
+    Inside the writable config directory every behaviour path named by
+    ``SANDBOX_CONFIG_BEHAVIOUR_PATHS`` is a read-only mount (#3915); an absent
+    one gets a neutral placeholder first (made on the host when the config
+    directory exists, staged privately when it does not). A behaviour path
+    that cannot be protected (a symlink, a hard-linked file, a symlink under
+    it that leads somewhere writable or whose resolution looks up any name
+    the sandbox could change, such as a second symlink or a directory in the
+    writable config directory, or a placeholder that cannot be made)
+    ends the call with ``REMOTE_SANDBOX_REFUSED``. There is no
     unconfined fallback. After each call ``runner.last_launch_state`` names
     the launch state.
     """
