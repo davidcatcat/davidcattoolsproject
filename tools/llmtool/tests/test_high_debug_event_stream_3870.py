@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
@@ -180,6 +181,58 @@ class HighDebugEventStreamTests(unittest.TestCase):
         facts = result.high_debug_event_facts
         self.assertEqual(facts.thread(), THREAD_ID)
         self.assertEqual(facts.usage(), USAGE_FIELDS)
+
+    def test_stalled_event_reader_is_bounded_and_unreadable(self):
+        held = []
+
+        def fake_run(argv, **kwargs):
+            # A descendant of Codex still holds the write end of the pipe.
+            held.append(os.dup(kwargs['stdout']))
+            os.write(kwargs['stdout'],
+                     _line({'type': 'thread.started', 'thread_id': THREAD_ID}) +
+                     _line({'type': 'turn.completed', 'usage': USAGE}))
+            return subprocess.CompletedProcess(argv, 0, stdout=None, stderr=b'')
+
+        try:
+            with patch.object(high_debug, 'subprocess') as subprocess_module, \
+                 patch.object(high_debug, '_CODEX_EVENT_DRAIN_SECONDS', 0.05), \
+                 patch.object(high_debug, '_launch_settings',
+                              return_value=('gpt-synthetic', 60)), \
+                 patch('llmtool.codex_direct_developer._command_path',
+                       return_value='/usr/bin'), \
+                 patch('llmtool.codex_direct_developer._environment',
+                       return_value={}):
+                subprocess_module.run.side_effect = fake_run
+                subprocess_module.PIPE = subprocess.PIPE
+                started = time.monotonic()
+                result = high_debug._run_codex(
+                    prompt='synthetic', cwd=str(self.root),
+                    output_path=str(self.tmp / 'report.md'))
+                elapsed = time.monotonic() - started
+        finally:
+            for fd in held:
+                os.close(fd)
+
+        self.assertLess(elapsed, 5)
+        self.assertIsNotNone(result.high_debug_event_facts.error)
+
+    def test_stalled_reader_still_records_failure_and_usage(self):
+        def runner(*, prompt, cwd, output_path):
+            Path(output_path).write_bytes(REPORT.encode('utf-8'))
+            facts = high_debug._CodexEventFacts()
+            facts.last_usage = USAGE
+            facts.error = TimeoutError('synthetic drain stall')
+            result = subprocess.CompletedProcess([], 0, stdout=None, stderr=b'')
+            result.high_debug_event_facts = facts
+            return result
+
+        error, store = self._refused(runner)
+        self.assertEqual(error.high_debug_code, high_debug._RUN_FAILED_CODE)
+        self.assertTrue(error.high_debug_detail.startswith(
+            'cause=' + high_debug.CAUSE_OUTPUT_UNREADABLE))
+        entry = store.entries[0]
+        self.assertEqual(entry['status'], 'RUN_FAILED')
+        self.assertEqual(entry['usage'], USAGE_FIELDS)
 
     def test_facts_keep_no_whole_stream(self):
         def chunks():

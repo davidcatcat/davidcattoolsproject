@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import shutil
 import stat
 import subprocess
@@ -284,6 +285,10 @@ def _usage_from_events(events_raw):
 _CODEX_EVENT_LINE_LIMIT = 1024 * 1024
 _CODEX_EVENT_READ_CHUNK = 65536
 _CODEX_EVENT_STREAM_LIMIT = 1024 * 1024
+# #3870 F1: bound the post-exit drain so a descendant that inherited the
+# event pipe cannot hold a High Debug attempt open past its subprocess timeout.
+_CODEX_EVENT_DRAIN_SECONDS = 60
+_CODEX_EVENT_POLL_SECONDS = 0.1
 
 
 class _CodexEventFacts:
@@ -360,9 +365,17 @@ def _codex_event_facts(chunks):
     return facts
 
 
-def _read_codex_event_chunks(read_fd):
+def _read_codex_event_chunks(read_fd, stop=None):
+    """Yield chunks until EOF, or until ``stop`` is set while no data is ready."""
     with os.fdopen(read_fd, 'rb', buffering=0) as stream:
         while True:
+            if stop is not None:
+                if stop.is_set():
+                    return
+                ready, _, _ = select.select(
+                    [read_fd], [], [], _CODEX_EVENT_POLL_SECONDS)
+                if not ready:
+                    continue
             chunk = stream.read(_CODEX_EVENT_READ_CHUNK)
             if not chunk:
                 return
@@ -1321,10 +1334,11 @@ def _run_codex(*, prompt, cwd, output_path, model=None, codex_home=None):
         # High Debug needs instead of the whole event stream.
         read_fd, write_fd = os.pipe()
         facts = _CodexEventFacts()
+        stop = threading.Event()
 
         def collect():
             try:
-                _consume_codex_event_chunks(_read_codex_event_chunks(read_fd), facts)
+                _consume_codex_event_chunks(_read_codex_event_chunks(read_fd, stop), facts)
             except Exception as error:
                 facts.error = error
 
@@ -1340,7 +1354,15 @@ def _run_codex(*, prompt, cwd, output_path, model=None, codex_home=None):
                 os.close(write_fd)
             except OSError:
                 pass
-            reader.join()
+            # F1: a descendant may still hold the write end open after Codex
+            # exits, so the reader may never see EOF. Bound the drain, then
+            # tell the reader to stop; either way the facts read so far stay.
+            reader.join(_CODEX_EVENT_DRAIN_SECONDS)
+            if reader.is_alive():
+                if facts.error is None:
+                    facts.error = TimeoutError('Codex event stream drain timed out')
+                stop.set()
+                reader.join(_CODEX_EVENT_POLL_SECONDS * 2)
         completed.high_debug_event_facts = facts
         return completed
 
