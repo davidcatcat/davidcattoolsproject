@@ -8,6 +8,7 @@ synthetic example names; no credential-shaped value is used.
 import contextlib
 import io
 import json
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -17,7 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from llmtool import ec2_test_line as line
-from llmtool import high_debug, remote_test, task_advance, task_submission_cli
+from llmtool import high_debug, main_incident_cli, remote_test, task_advance, task_submission_cli
 from llmtool import main_incident_store as incident_store
 from llmtool import task_store as task_store_module
 from llmtool.cli import parser_for_cli
@@ -51,6 +52,7 @@ REF = 'refs/pull/425/head'
 STAMP_RE = r'\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z\Z'
 FIRST_ADDRESS = 'ec2.example.org'
 SECOND_ADDRESS = 'claude-agent'   # the SSH alias of the second host
+OTHER_ADDRESS = 'other.example.org'   # a further, synthetic machine
 LEGACY = {'host': FIRST_ADDRESS, 'user': 'runner', 'repo_path': '/srv/project',
           'python': '/usr/bin/python3'}
 SECOND = {'name': 'ec2-2', 'host': SECOND_ADDRESS, 'user': 'ubuntu',
@@ -174,6 +176,107 @@ class HostConfigTests(unittest.TestCase):
             self.assertTrue(remote_test.valid_host_name(name), name)
         for name in ('ec2-0', 'ec2-01', 'ec2-1000', 'EC2-1', 'ec2-1 ', 'ec2-', None, 1):
             self.assertFalse(remote_test.valid_host_name(name), name)
+
+    # PR 3945 security v91 F1: a name never comes to mean another machine.
+
+    def history(self):
+        return json.loads(remote_test.host_history_path(self.path).read_text())
+
+    def assert_refused(self, value):
+        write_config(self.path, value)
+        with self.assertRaises(LLMToolError) as caught:
+            remote_test._hosts_config(self.path)
+        self.assertNotIsInstance(caught.exception, remote_test.RemoteHostUnknown)
+        self.assertEqual(str(caught.exception), 'ADMISSION_DENIED: remote test config is invalid')
+        for address in (OTHER_ADDRESS, FIRST_ADDRESS, SECOND_ADDRESS):
+            self.assertNotIn(address, str(caught.exception))
+
+    def test_the_single_host_file_writes_no_history(self):
+        write_config(self.path, LEGACY)
+        self.assertEqual(remote_test._hosts_config(self.path), ('ec2-1', {'ec2-1': LEGACY}))
+        self.assertEqual([item.name for item in self.path.parent.iterdir()], [self.path.name])
+
+    def test_a_name_keeps_its_machine_across_config_edits(self):
+        write_config(self.path, two_hosts())
+        remote_test._hosts_config(self.path)
+        recorded = {'ec2-1': ['runner', FIRST_ADDRESS], 'ec2-2': ['ubuntu', SECOND_ADDRESS]}
+        self.assertEqual(self.history(), {'version': 1, 'hosts': recorded})
+        history = remote_test.host_history_path(self.path)
+        self.assertEqual(history.parent, self.path.parent)
+        self.assertEqual(stat.S_IMODE(history.stat().st_mode), 0o600)
+        cases = {
+            'ec2-2 given another machine': two_hosts(second={'host': OTHER_ADDRESS}),
+            'ec2-2 given another user': two_hosts(second={'user': 'other'}),
+            'ec2-1 given another machine': two_hosts(first={'host': OTHER_ADDRESS}),
+            'a recorded machine renamed': {
+                'hosts': [dict(LEGACY, name='ec2-1'), dict(SECOND, name='ec2-3')],
+                'default': 'ec2-1'},
+            'single-host file moved to another machine': dict(LEGACY, host=OTHER_ADDRESS),
+            'single-host file moved to the ec2-2 machine': dict(
+                LEGACY, host=SECOND_ADDRESS, user='ubuntu'),
+        }
+        for label, value in cases.items():
+            with self.subTest(label):
+                self.assert_refused(value)
+                self.assertEqual(self.history()['hosts'], recorded)
+        # Removing ec2-2 does not free its name: a new machine takes ec2-3.
+        write_config(self.path, {'hosts': [dict(LEGACY, name='ec2-1')], 'default': 'ec2-1'})
+        self.assertEqual(remote_test._select_host(self.path), ('ec2-1', LEGACY))
+        self.assert_refused(two_hosts(second={'host': OTHER_ADDRESS}))
+        third = dict(SECOND, name='ec2-3', host=OTHER_ADDRESS)
+        write_config(self.path, {'hosts': [dict(LEGACY, name='ec2-1'), third],
+                                 'default': 'ec2-3'})
+        self.assertEqual(remote_test._select_host(self.path),
+                         ('ec2-3', dict(SECOND_ENTRY, host=OTHER_ADDRESS)))
+        self.assertEqual(self.history()['hosts'],
+                         dict(recorded, **{'ec2-3': ['ubuntu', OTHER_ADDRESS]}))
+        # The recorded hosts, and the unedited single-host file, still read.
+        write_config(self.path, two_hosts())
+        self.assertEqual(remote_test._select_host(self.path, 'ec2-2'), ('ec2-2', SECOND_ENTRY))
+        write_config(self.path, LEGACY)
+        self.assertEqual(remote_test._select_host(self.path), ('ec2-1', LEGACY))
+
+    def test_a_further_host_never_takes_an_earlier_unused_number(self):
+        first = dict(LEGACY, name='ec2-1')
+        write_config(self.path, {'hosts': [first, dict(SECOND, name='ec2-3')],
+                                 'default': 'ec2-1'})
+        remote_test._hosts_config(self.path)
+        self.assert_refused({'hosts': [first, dict(SECOND, name='ec2-2', host=OTHER_ADDRESS),
+                                       dict(SECOND, name='ec2-3')], 'default': 'ec2-1'})
+        write_config(self.path, {'hosts': [first, dict(SECOND, name='ec2-3'),
+                                           dict(SECOND, name='ec2-4', host=OTHER_ADDRESS)],
+                                 'default': 'ec2-4'})
+        self.assertEqual(remote_test._select_host(self.path)[0], 'ec2-4')
+        self.assertEqual(sorted(self.history()['hosts']), ['ec2-1', 'ec2-3', 'ec2-4'])
+
+    def test_an_unsafe_or_malformed_history_is_refused(self):
+        history = remote_test.host_history_path(self.path)
+        cases = (
+            ('not JSON', 'x', 0o600),
+            ('empty', '', 0o600),
+            ('wrong version', json.dumps({'version': 2, 'hosts': {}}), 0o600),
+            ('version true', json.dumps({'version': True, 'hosts': {}}), 0o600),
+            ('extra key', json.dumps({'version': 1, 'hosts': {}, 'x': 1}), 0o600),
+            ('address as a name', json.dumps({'version': 1, 'hosts': {
+                SECOND_ADDRESS: ['ubuntu', SECOND_ADDRESS]}}), 0o600),
+            ('bad endpoint', json.dumps({'version': 1, 'hosts': {'ec2-1': ['runner']}}), 0o600),
+            ('one machine under two names', json.dumps({'version': 1, 'hosts': {
+                'ec2-1': ['runner', FIRST_ADDRESS], 'ec2-2': ['runner', FIRST_ADDRESS]}}),
+             0o600),
+            ('group readable', json.dumps({'version': 1, 'hosts': {}}), 0o640),
+        )
+        for label, content, mode in cases:
+            for value in (two_hosts(), LEGACY):
+                with self.subTest(label, single_host=value is LEGACY):
+                    history.write_text(content)
+                    history.chmod(mode)
+                    self.assert_refused(value)
+                    self.assertEqual(history.read_text(), content)
+        history.unlink()
+        history.symlink_to(self.path)
+        for value in (two_hosts(), LEGACY):
+            with self.subTest('symlink', single_host=value is LEGACY):
+                self.assert_refused(value)
 
 
 class RemoteRunHostTests(line_fixtures.LineCase):
@@ -331,6 +434,18 @@ class RemoteRunHostTests(line_fixtures.LineCase):
                 self.assertEqual(transport.sent, [])
                 self.assertEqual(store.task['remote_test_receipts'], [])
                 self.assertNotIn(SECOND_ADDRESS, json.dumps(result))
+
+    def test_a_reused_name_is_refused_before_ssh(self):
+        first = self.run_task(line_fixtures.Store(), self.counting(), host='ec2-2')
+        self.assertEqual((first['result'], first['host']), ('PASS', 'ec2-2'))
+        write_config(self.config, two_hosts(second={'host': OTHER_ADDRESS}))
+        store = line_fixtures.Store()
+        transport = self.counting()
+        result = self.run_task(store, transport, host='ec2-2')
+        self.assertEqual((result['result'], result['code']), ('ADMISSION_DENIED', 'CONFIG_INVALID'))
+        self.assertEqual(transport.sent, [])
+        self.assertEqual(store.task['remote_test_receipts'], [])
+        self.assertNotIn(OTHER_ADDRESS, json.dumps(result))
 
     def test_each_host_has_its_own_line(self):
         self.assertIsNone(remote_test._host_line_dir('ec2-1'))
@@ -725,7 +840,8 @@ class IncidentHostTests(unittest.TestCase):
             now=incident_fixtures.NOW, **kwargs)
 
     def stored_entries(self):
-        return incident_store.get(self.incident, self.root).get(incident_store.REMOTE_TESTS, [])
+        return incident_store.get_stored(self.incident, self.root).get(
+            incident_store.REMOTE_TESTS, [])
 
     def test_a_second_host_run_names_its_host_on_the_entry_and_receipt(self):
         result = self.run_it(host='ec2-2')
@@ -789,6 +905,46 @@ class IncidentHostTests(unittest.TestCase):
         self.append(self.receipt_entry(entry_host=None, receipt_host=None))
         self.assertEqual([item.get('host') for item in self.stored_entries()],
                          [None, 'ec2-2', 'ec2-2', None])
+
+    def test_show_names_ec2_1_for_older_entries_without_changing_the_stored_record(self):
+        # PR 3945 security v91 F2.
+        self.append(self.entry())                                     # older, no receipt
+        self.append(self.receipt_entry(entry_host=None, receipt_host=None))   # older receipt
+        self.append(self.receipt_entry())                             # ec2-2
+        path = self.root.parent / incident_store.DIRECTORY_NAME / (self.incident + '.json')
+        on_disk = path.read_bytes()
+        stored = incident_store.get_stored(self.incident, self.root)
+        self.assertEqual([item.get('host') for item in stored[incident_store.REMOTE_TESTS]],
+                         [None, None, 'ec2-2'])
+        self.assertNotIn('host', stored[incident_store.REMOTE_TESTS][1]['receipt'])
+        shown, status = main_incident_cli._show(Namespace(incident=self.incident), self.root)
+        self.assertEqual(status, 0)
+        self.assertEqual(shown, incident_store.get(self.incident, self.root))
+        entries = shown[incident_store.REMOTE_TESTS]
+        self.assertEqual([item['host'] for item in entries], ['ec2-1', 'ec2-1', 'ec2-2'])
+        self.assertIsNone(entries[0]['receipt'])
+        self.assertEqual([entries[1]['receipt']['host'], entries[2]['receipt']['host']],
+                         ['ec2-1', 'ec2-2'])
+        # Only the display name is added; the digests are the stored ones.
+        self.assertEqual(shown['record_sha256'], stored['record_sha256'])
+        self.assertEqual(entries[1]['receipt']['receipt_digest'],
+                         stored[incident_store.REMOTE_TESTS][1]['receipt']['receipt_digest'])
+        for index in (0, 1):
+            expected = dict(stored[incident_store.REMOTE_TESTS][index], host='ec2-1')
+            if expected['receipt'] is not None:
+                expected['receipt'] = dict(expected['receipt'], host='ec2-1')
+            self.assertEqual(entries[index], expected)
+        self.assertEqual(entries[2], stored[incident_store.REMOTE_TESTS][2])
+        self.assertEqual(path.read_bytes(), on_disk)
+        # An append still binds to the stored record through the shown digest.
+        self.append(self.entry(host='ec2-2'))
+        self.assertEqual(len(incident_store.get_stored(
+            self.incident, self.root)[incident_store.REMOTE_TESTS]), 4)
+        # A record without remote tests shows exactly as stored.
+        record = incident_store.get_stored(self.incident, self.root)
+        bare = {key: value for key, value in record.items()
+                if key != incident_store.REMOTE_TESTS}
+        self.assertEqual(incident_store.pm_view(bare), bare)
 
     def test_store_refuses_bad_or_mismatched_hosts(self):
         cases = {

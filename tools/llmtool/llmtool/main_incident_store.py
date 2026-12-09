@@ -38,7 +38,9 @@ record digests were recomputed.
 
 #3920: an entry and its receipt may also carry ``host``, the name of the EC2
 host that ran the test (``ec2-<n>``); entries without it stay valid, and a
-receipt's host must equal its entry's host.
+receipt's host must equal its entry's host. ``get`` returns the PM view
+(``pm_view``), which names ec2-1 on older entries and their receipts without
+changing the stored record; ``get_stored`` returns the record as stored.
 
 Every doubt fails closed with a typed code in ``error.incident_code``; error
 messages carry only the code and, when it is a safe identifier, the incident ID.
@@ -138,6 +140,8 @@ REMOTE_RECEIPT_OPTIONAL = frozenset(('failure_excerpt',))
 # recorded before stay valid; when both are present they name the same host.
 REMOTE_TEST_HOST = 'host'
 REMOTE_TEST_HOST_NAME = re.compile(r'ec2-[1-9][0-9]{0,2}\Z')
+# The host every run recorded before #3920 ran on; ``pm_view`` names it.
+LEGACY_REMOTE_TEST_HOST = 'ec2-1'
 _REMOTE_TEST_ENTRY_SHAPES = (REMOTE_TEST_FIELDS, REMOTE_TEST_FIELDS | {REMOTE_TEST_HOST})
 # A recorded final line is a unittest summary line or the remote NO_FINAL
 # marker; remote_test replaces any other line with FINAL_REDACTED.
@@ -854,14 +858,43 @@ def create(record, root=None):
     return copy.deepcopy(sealed)
 
 
-def get(incident, root=None):
-    """Return the validated record for ``incident``."""
+def pm_view(record):
+    """#3920 (PR 3945 security v91 F2): ``record`` as the PM reads it.
+
+    A remote-test entry recorded before #3920 has no ``host``; every such run
+    ran on the only host of that time, ec2-1. The view names it on the entry
+    and on its receipt, so ``main-incident show`` names the host of every run.
+    The stored record is never changed: ``record_sha256`` and each
+    ``receipt_digest`` in the view are the stored values and cover the stored
+    record (``get_stored``), not the added display name.
+    """
+    view = copy.deepcopy(record)
+    entries = view.get(REMOTE_TESTS) if type(view) is dict else None
+    for entry in entries if type(entries) is list else ():
+        if type(entry) is not dict or REMOTE_TEST_HOST in entry:
+            continue
+        entry[REMOTE_TEST_HOST] = LEGACY_REMOTE_TEST_HOST
+        if type(entry.get('receipt')) is dict:
+            entry['receipt'][REMOTE_TEST_HOST] = LEGACY_REMOTE_TEST_HOST
+    return view
+
+
+def get_stored(incident, root=None):
+    """Return the validated record for ``incident`` exactly as stored."""
     _record_name(incident)
     directory = _open_directory(root)
     try:
         return _read_at(directory, incident)
     finally:
         os.close(directory)
+
+
+def get(incident, root=None):
+    """Return the validated record for ``incident`` as the PM reads it (``pm_view``).
+
+    Updates still bind to the stored ``record_sha256``, which the view keeps.
+    """
+    return pm_view(get_stored(incident, root))
 
 
 def _acquire_lock(directory, incident):

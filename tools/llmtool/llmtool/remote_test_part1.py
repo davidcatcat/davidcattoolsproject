@@ -1,4 +1,5 @@
 import ast
+import fcntl
 import hashlib
 import io
 import json
@@ -368,8 +369,9 @@ def _now():
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
 
 
-# #3920: hosts are named ec2-<n>, numbers rising in list order and never reused;
-# names, not addresses, reach output. The single-host file is host ec2-1.
+# #3920: hosts are named ec2-<n>, numbers rising in list order and never reused
+# (enforced across config edits by the name history below); names, not
+# addresses, reach output. The single-host file is host ec2-1.
 DEFAULT_HOST_NAME = 'ec2-1'
 REMOTE_HOST_UNKNOWN = 'REMOTE_HOST_UNKNOWN'
 REMOTE_HOST_NOT_EC2 = 'REMOTE_HOST_NOT_EC2'
@@ -415,7 +417,11 @@ def _hosts_config(path=None):
         raise LLMToolError(_CONFIG_BAD) from None
     if type(value) is dict and set(value) == _HOST_KEYS:
         _check_host(value, _HOST_KEYS)
-        return DEFAULT_HOST_NAME, {DEFAULT_HOST_NAME: value}
+        hosts = {DEFAULT_HOST_NAME: value}
+        # The unedited single-host file creates no history; once a multi-host
+        # file has bound ec2-1, the single-host file must name that machine.
+        _bind_host_names(path, hosts, record=False)
+        return DEFAULT_HOST_NAME, hosts
     if (type(value) is not dict or set(value) != {'hosts', 'default'} or
             type(value['hosts']) is not list or not 1 <= len(value['hosts']) <= 16):
         raise LLMToolError(_CONFIG_BAD)
@@ -431,7 +437,164 @@ def _hosts_config(path=None):
         hosts[name] = {key: item[key] for key in item if key != 'name'}
     if type(value['default']) is not str or value['default'] not in hosts:
         raise LLMToolError('ADMISSION_DENIED: remote test config is invalid')
+    _bind_host_names(path, hosts, record=True)
     return value['default'], hosts
+
+
+# PR 3945 security v91 F1: a host name, once used, names one machine for good.
+# The Mac keeps every name it has seen with its SSH endpoint (user and host) in
+# a private file beside the config. A config that gives a recorded name another
+# endpoint, or a recorded endpoint another name, is refused with the config
+# refusal before any SSH call, so an older receipt's name never comes to mean
+# another machine and a removed host's number is never given to a new one.
+HOST_HISTORY_NAME = 'remote-test-host-names.json'
+_HISTORY_LIMIT = 16384
+_HISTORY_MAX_NAMES = 999
+
+
+def host_history_path(config_path):
+    return Path(config_path).parent / HOST_HISTORY_NAME
+
+
+def _history_refused():
+    return LLMToolError('ADMISSION_DENIED: remote test config is invalid')
+
+
+def _endpoint(entry):
+    return [entry['user'], entry['host']]
+
+
+def _check_private_file(info):
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+            stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or
+            info.st_size > _HISTORY_LIMIT):
+        raise _history_refused()
+
+
+def _parse_history(raw):
+    try:
+        value = json.loads(raw.decode('utf-8'))
+    except (UnicodeError, ValueError):
+        raise _history_refused() from None
+    names = value.get('hosts') if type(value) is dict else None
+    if (type(value) is not dict or set(value) != {'version', 'hosts'} or
+            type(value['version']) is not int or value['version'] != 1 or
+            type(names) is not dict or
+            len(names) > _HISTORY_MAX_NAMES):
+        raise _history_refused()
+    for name, endpoint in names.items():
+        if (not valid_host_name(name) or type(endpoint) is not list or len(endpoint) != 2 or
+                any(type(part) is not str or not part for part in endpoint)):
+            raise _history_refused()
+    if len({tuple(endpoint) for endpoint in names.values()}) != len(names):
+        raise _history_refused()
+    return names
+
+
+def _check_against_history(names, hosts):
+    """Refuse a config that moves a recorded name or endpoint; return the new names.
+
+    A name not yet recorded must also be numbered above every recorded name,
+    so a further host takes a new number and never an earlier, unused one.
+    """
+    added = {}
+    highest = max((int(name[4:]) for name in names), default=0)
+    for name, entry in hosts.items():
+        endpoint = _endpoint(entry)
+        if name in names:
+            if names[name] != endpoint:
+                raise _history_refused()
+            continue
+        if (int(name[4:]) <= highest or
+                any(recorded == endpoint for recorded in names.values())):
+            raise _history_refused()
+        added[name] = endpoint
+    return added
+
+
+def _read_history(path):
+    """The recorded ``{name: [user, host]}``; {} when there is no history file."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        raise _history_refused() from None
+    try:
+        _check_private_file(os.fstat(fd))
+        raw = b''
+        while len(raw) <= _HISTORY_LIMIT:
+            chunk = os.read(fd, _HISTORY_LIMIT + 1 - len(raw))
+            if not chunk:
+                break
+            raw += chunk
+    except OSError:
+        raise _history_refused() from None
+    finally:
+        os.close(fd)
+    if not raw or len(raw) > _HISTORY_LIMIT:
+        raise _history_refused()
+    return _parse_history(raw)
+
+
+def _bind_host_names(config_path, hosts, *, record):
+    """Check ``hosts`` against the name history; with ``record``, add new names.
+
+    The history only grows: a recorded name is never removed or changed. It
+    is replaced atomically under an exclusive lock file. Fails closed: an
+    unreadable, unsafe or malformed history, or a failed write, refuses with
+    the existing config refusal.
+    """
+    path = host_history_path(config_path)
+    if not record:
+        _check_against_history(_read_history(path), hosts)
+        return
+    lock_path = path.with_name(HOST_HISTORY_NAME + '.lock')
+    try:
+        lock = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        raise _history_refused() from None
+    try:
+        try:
+            info = os.fstat(lock)
+            if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
+                    stat.S_IMODE(info.st_mode) != 0o600):
+                os.fchmod(lock, 0o600)   # a umask may narrow a new lock file
+                info = os.fstat(lock)
+            _check_private_file(info)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError:
+            raise _history_refused() from None
+        names = _read_history(path)
+        added = _check_against_history(names, hosts)
+        if not added:
+            return
+        data = json.dumps({'version': 1, 'hosts': dict(names, **added)},
+                          sort_keys=True, separators=(',', ':')).encode('utf-8')
+        if len(data) > _HISTORY_LIMIT or len(names) + len(added) > _HISTORY_MAX_NAMES:
+            raise _history_refused()
+        temporary = path.with_name('.%s.%s' % (HOST_HISTORY_NAME, secrets.token_hex(8)))
+        try:
+            fd = os.open(temporary,
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(fd, view):]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(temporary, path)
+        except OSError:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise _history_refused() from None
+    finally:
+        os.close(lock)
 
 
 def _select_host(path=None, name=None):
