@@ -75,10 +75,10 @@ def developer_diff_sensitive(value, added, patch_paths, sources=None, developer=
     callable returning one path's pre-image text. It is called only when a
     release needs proof and only for ``.py`` files the diff modifies.
     ``developer`` is the store record the artifact will be written to, when
-    the caller holds it. The route then asks the store's own write decision
-    first, with the store's own evidence, so an artifact the store would
-    refuse is never admitted here even when the caller's ``sources`` would
-    release the match.
+    the caller holds it. When the route would otherwise release a shared-screen
+    match, it asks the store's own write decision with the store's own
+    evidence, so an artifact the store would refuse is never admitted here
+    even when the caller's ``sources`` would release the match.
 
     The task store screens the added lines it extracts itself. The route asks
     the store's own extraction and screen, never a copy of their rules. When
@@ -86,12 +86,13 @@ def developer_diff_sensitive(value, added, patch_paths, sources=None, developer=
     route refuses too: a caller's narrower ``added`` text cannot hide a match.
     When the store's screen refuses text that the route's own screen cannot
     even see, there is nothing the Python release can prove, so the refusal
-    stands. Otherwise the earlier route decision is unchanged.
+    stands when the caller holds no pre-image sources. A source-aware caller
+    is left to its release decision and to the store's own write decision,
+    which still refuses the artifact before it is written. Otherwise the
+    earlier route decision is unchanged.
     """
     store_added = _store_added(value)
     if store_added is None:
-        return True
-    if developer is not None and _store_would_refuse(developer, value):
         return True
     store_sensitive = _store_added_sensitive(store_added)
     if store_sensitive and store_added != added:
@@ -101,6 +102,9 @@ def developer_diff_sensitive(value, added, patch_paths, sources=None, developer=
         return False
     if store_sensitive and not shared_sensitive:
         # The store's screen refuses text the route's release cannot prove.
+        # A source-aware caller keeps the store's write decision as authority.
+        return sources is None
+    if developer is not None and _store_would_refuse(developer, value):
         return True
     try:
         return not _all_released(value, added, patch_paths, sources)
