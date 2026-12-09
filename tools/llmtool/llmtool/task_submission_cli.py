@@ -9441,15 +9441,76 @@ def _persist_claude_route_refusal(store, task_id, developer, exc, error_code, *,
     store.update(task_id, developer=developer)
 
 
-def _record_claude_remote_outcome(store, task_id, developer, model, state, code):
+def _claude_d6_post_apply_check(registration, snapshot, write_paths, config):
+    """The Claude delegate's post-run D6 checks: binding, diff, size and write scope.
+
+    Returns ``(failure_code, changed_paths, raw)``. ``failure_code`` is
+    CLAUDE_D6_BINDING_CHANGED (``changed_paths`` and ``raw`` are None),
+    CLAUDE_OUTPUT_TOO_LARGE or CLAUDE_WRITE_SCOPE_VIOLATION, else None. An
+    empty diff returns None with the empty diff, so the caller decides what no
+    change means. A failing registry, snapshot or diff read raises.
+    """
+    after_registration = task_completion.read_d6_registration(
+        registration.task_id, registration.common_dir)
+    after = task_completion.collect_git_snapshot(registration.root)
+    if (after_registration != registration or after.root != registration.root or
+            after.common_dir != registration.common_dir or after.branch != registration.branch or
+            after.head != snapshot.head):
+        return 'CLAUDE_D6_BINDING_CHANGED', None, None
+    changed_paths, raw = task_completion._worktree_diff(registration.root, snapshot.head)
+    if not changed_paths or not raw:
+        return None, changed_paths, raw
+    # #1815: the route cap from developer-routes.json (max_diff_bytes).
+    # #2049: use the config bound at dispatch; a merge during the run must not change it.
+    if len(raw) > resolve_route_max_diff_bytes("claude", config=config):
+        return 'CLAUDE_OUTPUT_TOO_LARGE', changed_paths, raw
+    if any(path not in write_paths for path in changed_paths):
+        return 'CLAUDE_WRITE_SCOPE_VIOLATION', changed_paths, raw
+    return None, changed_paths, raw
+
+
+# #3718 R-4: the post-apply D6 check of a remote run that did not end accepted,
+# kept as developer.error_cause beside the remote run's own state and code.
+CLAUDE_REMOTE_D6_UNCHANGED = 'REMOTE_D6_UNCHANGED'
+CLAUDE_REMOTE_D6_CHECK_PASSED = 'REMOTE_D6_CHECK_PASSED'
+CLAUDE_REMOTE_D6_CHECK_UNKNOWN = 'REMOTE_D6_CHECK_UNKNOWN'
+
+
+def _claude_remote_d6_cause(registration, snapshot, write_paths, config):
+    """#3718 R-4: one fixed code for the D6 state after a non-accepted remote run.
+
+    The remote run may have applied files to the D6 before an uncertain
+    removal or cleanup, so the same checks as an accepted run judge the D6:
+    a failing check gives its own code, an empty diff REMOTE_D6_UNCHANGED, a
+    passing one REMOTE_D6_CHECK_PASSED, and a check that could not run
+    REMOTE_D6_CHECK_UNKNOWN. It never changes the outcome's state or code.
+    """
+    try:
+        failure_code, changed_paths, raw = _claude_d6_post_apply_check(
+            registration, snapshot, write_paths, config)
+    except Exception:
+        return CLAUDE_REMOTE_D6_CHECK_UNKNOWN
+    if failure_code is not None:
+        return failure_code
+    if not changed_paths or not raw:
+        return CLAUDE_REMOTE_D6_UNCHANGED
+    return CLAUDE_REMOTE_D6_CHECK_PASSED
+
+
+def _record_claude_remote_outcome(store, task_id, developer, model, state, code,
+                                  error_cause=None):
     """#3718 R-4: store a Claude run that ended unavailable or with an unknown outcome.
 
     ``state`` is DEVELOPER_UNAVAILABLE or DEVELOPER_OUTCOME_UNKNOWN and
     ``code`` the fixed code of the setting refusal or of the remote run's own
-    result. No artifact, usage or execution facts are invented.
+    result. ``error_cause`` is the fixed code of the post-apply D6 check of a
+    remote run (_claude_remote_d6_cause), else absent. No artifact, usage or
+    execution facts are invented.
     """
     developer.update(state=state, provider_type='claude-cli', model=model,
                      error_code=code, artifact=None, artifact_sha256=None)
+    if error_cause is not None:
+        developer['error_cause'] = error_cause
     store.update(task_id, developer=developer)
     _print(_task_view(store.get(task_id)))
     return 1
@@ -9477,7 +9538,10 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     ``remote_process_transport`` are the remote run's transports, for tests).
     A setting refusal is stored as DEVELOPER_UNAVAILABLE under its own code
     before any provider call; a remote result is stored under the remote
-    run's own code (remote_outcome). There is never a fallback to the Mac.
+    run's own code (remote_outcome). A remote result that did not end
+    accepted still has the D6 judged by the same post-apply checks, kept as
+    ``error_cause`` (_claude_remote_d6_cause). There is never a fallback to
+    the Mac.
     """
     retry = expected_failed_developer is not None
     owner_ref = getattr(args, 'owner_ref', None)
@@ -9741,22 +9805,23 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     error = RouteError(remote_run['code'])
                 raise error
             if remote_run['kind'] != REMOTE_OUTCOME_ACCEPTED:
+                # The remote run may have applied files before an uncertain
+                # removal or cleanup: the post-apply D6 checks still judge the
+                # D6, and their result is kept beside the remote state and code.
                 return _record_claude_remote_outcome(
                     store, task['task_id'], developer, model,
                     'DEVELOPER_OUTCOME_UNKNOWN'
                     if remote_run['kind'] == REMOTE_OUTCOME_UNKNOWN
-                    else 'DEVELOPER_UNAVAILABLE', remote_run['code'])
+                    else 'DEVELOPER_UNAVAILABLE', remote_run['code'],
+                    error_cause=_claude_remote_d6_cause(
+                        registration, snapshot, write_paths, config))
             result = remote_run['result']
         _record_skill_delivery(task, registration, snapshot, 'claude', model,
                                card_prefix_sha256, result)
-        after_registration = task_completion.read_d6_registration(
-            registration.task_id, registration.common_dir)
-        after = task_completion.collect_git_snapshot(registration.root)
-        if (after_registration != registration or after.root != registration.root or
-                after.common_dir != registration.common_dir or after.branch != registration.branch or
-                after.head != snapshot.head):
-            raise RouteError('CLAUDE_D6_BINDING_CHANGED')
-        changed_paths, raw = task_completion._worktree_diff(registration.root, snapshot.head)
+        check_code, changed_paths, raw = _claude_d6_post_apply_check(
+            registration, snapshot, write_paths, config)
+        if check_code == 'CLAUDE_D6_BINDING_CHANGED':
+            raise RouteError(check_code)
         if not changed_paths or not raw:
             carry = _claude_committed_carry(task, store, registration, snapshot, developer,
                                             completion, result, write_paths, test_policy)
@@ -9778,12 +9843,9 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             except Exception:
                 raise RouteError('CLAUDE_NO_CHANGES') from None
             raise _ClaudeCommittedCarry()
-        # #1815: the route cap from developer-routes.json (max_diff_bytes).
-        # #2049: use the config bound at dispatch; a merge during the run must not change it.
-        if len(raw) > resolve_route_max_diff_bytes("claude", config=config):
-            raise RouteError('CLAUDE_OUTPUT_TOO_LARGE')
-        if any(path not in write_paths for path in changed_paths):
-            raise RouteError('CLAUDE_WRITE_SCOPE_VIOLATION')
+        # CLAUDE_OUTPUT_TOO_LARGE (#1815, #2049) or CLAUDE_WRITE_SCOPE_VIOLATION.
+        if check_code is not None:
+            raise RouteError(check_code)
         artifact = raw.decode('utf-8', 'strict')
         usage = _normalize_agy_usage(result.usage)
         _record_provider_model(developer, getattr(result, 'model', None))

@@ -433,6 +433,8 @@ class SettingRefusalTests(_TmpCase):
         self.assertEqual(developer['provider_type'], 'claude-cli')
         self.assertIsNone(developer['artifact'])
         self.assertIsNone(developer['execution'])
+        # Refused before any run: nothing could reach the D6, no check cause.
+        self.assertNotIn('error_cause', developer)
         # No provider call and no local run: no Claude lookup, no local boundary.
         self.assertNotIn(mock.call('claude'), run.which.call_args_list)
         run.for_platform.assert_not_called()
@@ -523,6 +525,7 @@ class RemoteRunTests(_TmpCase):
         self.assertEqual(proc_t.runs, [])
         self.assertEqual(run.developer['state'], 'DEVELOPER_UNAVAILABLE')
         self.assertEqual(run.developer['error_code'], 'CONNECTION_FAILED')
+        self.assertEqual(run.developer['error_cause'], cli.CLAUDE_REMOTE_D6_UNCHANGED)
         self._assert_no_local_run(run)
 
     def test_a_prepare_that_may_have_run_before_the_connection_dropped_is_unknown(self):
@@ -534,6 +537,7 @@ class RemoteRunTests(_TmpCase):
         self.assertEqual(proc_t.runs, [])
         self.assertEqual(run.developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
         self.assertEqual(run.developer['error_code'], rdr.REMOTE_REMOVAL_UNCONFIRMED)
+        self.assertEqual(run.developer['error_cause'], cli.CLAUDE_REMOTE_D6_UNCHANGED)
         self._assert_no_local_run(run)
 
     def test_an_unconfirmed_removal_after_the_run_is_unknown(self):
@@ -542,6 +546,56 @@ class RemoteRunTests(_TmpCase):
         self.assertEqual(dir_t.ops, ['prepare', 'collect', 'remove'])
         self.assertEqual(run.developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
         self.assertEqual(run.developer['error_code'], rdr.REMOTE_REMOVAL_UNCONFIRMED)
+        # The collected file was applied before the removal failed; the
+        # post-apply D6 checks judged it and their result is kept as the cause.
+        self.assertEqual((run.d6 / 'src.py').read_bytes(), CHANGED)
+        self.assertEqual(run.developer['error_cause'], cli.CLAUDE_REMOTE_D6_CHECK_PASSED)
+        self.assertIsNone(run.developer['artifact'])
+        self._assert_no_local_run(run)
+
+    def test_an_applied_result_outside_the_scope_before_an_unconfirmed_removal(self):
+        def stray():
+            (self.tmp / 'd6-a' / 'stray.txt').write_bytes(b'stray\n')
+        run, _dir_t, _proc_t = self._remote(
+            dir_transport=_DirTransport(remove='FAIL'),
+            process_transport=_ProcessTransport(on_run=stray))
+        self.assertEqual(run.run(), 1)
+        # The remote run's own state and code stay; the existing write-scope
+        # check still ran on the applied D6 and its code is the cause.
+        self.assertEqual(run.developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+        self.assertEqual(run.developer['error_code'], rdr.REMOTE_REMOVAL_UNCONFIRMED)
+        self.assertEqual(run.developer['error_cause'], 'CLAUDE_WRITE_SCOPE_VIOLATION')
+        self.assertIsNone(run.developer['artifact'])
+
+    def test_an_applied_result_too_large_before_an_unconfirmed_removal(self):
+        run, _dir_t, _proc_t = self._remote(dir_transport=_DirTransport(remove='FAIL'))
+        run.patches.append(mock.patch.object(cli, 'resolve_route_max_diff_bytes',
+                                             return_value=1))
+        self.assertEqual(run.run(), 1)
+        self.assertEqual(run.developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+        self.assertEqual(run.developer['error_code'], rdr.REMOTE_REMOVAL_UNCONFIRMED)
+        self.assertEqual(run.developer['error_cause'], 'CLAUDE_OUTPUT_TOO_LARGE')
+
+    def test_a_changed_d6_binding_before_an_unconfirmed_removal(self):
+        run, _dir_t, _proc_t = self._remote(dir_transport=_DirTransport(remove='FAIL'))
+        # The registry now names another D6 registration than the one bound.
+        run.patches.append(mock.patch.object(cli.task_completion, 'read_d6_registration',
+                                             return_value=SimpleNamespace(
+                                                 task_id='executor-moved')))
+        self.assertEqual(run.run(), 1)
+        self.assertEqual(run.developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+        self.assertEqual(run.developer['error_code'], rdr.REMOTE_REMOVAL_UNCONFIRMED)
+        self.assertEqual(run.developer['error_cause'], 'CLAUDE_D6_BINDING_CHANGED')
+
+    def test_a_d6_check_that_cannot_run_is_an_unknown_cause(self):
+        def broken_diff(_root, _base):
+            raise OSError('diff unavailable')
+        run, _dir_t, _proc_t = self._remote(dir_transport=_DirTransport(remove='FAIL'),
+                                            worktree_diff=broken_diff)
+        self.assertEqual(run.run(), 1)
+        self.assertEqual(run.developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+        self.assertEqual(run.developer['error_code'], rdr.REMOTE_REMOVAL_UNCONFIRMED)
+        self.assertEqual(run.developer['error_cause'], cli.CLAUDE_REMOTE_D6_CHECK_UNKNOWN)
 
     def test_an_uncertain_launch_is_unknown_and_then_holds_the_host(self):
         run, _dir_t, proc_t = self._remote(process_transport=_ProcessTransport(mode='uncertain'))
