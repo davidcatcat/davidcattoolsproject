@@ -578,6 +578,25 @@ class OrderGateTests(unittest.TestCase):
         self.assert_pass(record)
         self.assertTrue(self.review(record).startswith('EC2 remote-test (host ec2-2): result=PASS'))
 
+    def test_a_hosted_or_local_pass_after_an_ec2_failure_passes(self):
+        # The documented fallback for an unreachable EC2 host. These receipts
+        # carry no host or local stamp; their own end stamp orders them.
+        kinds = {
+            'hosted': {'actions': hosted_fixtures.actions_block()},
+            'local': {'command_digest': remote_test.local_command_digest(
+                HEAD, ['test_task_advance'])},
+        }
+        failed = host_outcome('UNAVAILABLE', 'SSH_FAILED', at=T_PASS)
+        for label, marks in kinds.items():
+            with self.subTest(label):
+                after = gate_record(outcomes=[failed], ended_at='2026-12-10T01:00:05Z', **marks)
+                self.assertEqual(self.status(after)[0], 'PASS')
+                before = gate_record(outcomes=[failed], ended_at='2026-12-10T00:59:00Z', **marks)
+                self.assertEqual(self.status(before)[0], 'UNREACHABLE')
+        # An EC2 receipt is never ordered by the EC2 host's own clock.
+        self.assertEqual(self.status(gate_record(outcomes=[failed], **FUTURE_EC2))[0],
+                         'UNREACHABLE')
+
     def test_records_from_before_host_names_keep_their_handling(self):
         legacy = host_outcome(host=None, at='2026-12-10T02:00:00Z')
         record = gate_record(outcomes=[legacy])

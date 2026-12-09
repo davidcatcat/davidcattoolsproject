@@ -677,13 +677,35 @@ def _remote_test_local_stamp(value):
         return None
 
 
+def _remote_test_receipt_stamp(receipt):
+    """When a receipt was recorded: its local stamp, or a hosted/local run's end.
+
+    Only an EC2 receipt since #3920 carries ``recorded_at``. A GitHub-hosted or
+    local receipt is ordered by its own ``ended_at``: that clock is GitHub's or
+    this machine's, never an EC2 host's. Any other receipt has no usable stamp.
+    """
+    if 'recorded_at' in receipt or 'host' in receipt:
+        return _remote_test_local_stamp(receipt.get('recorded_at'))
+    # Loaded on use only: it lazily loads remote_test, which imports this module.
+    from . import selfdev_test_backend
+    if selfdev_test_backend.attempt_backend(receipt) == selfdev_test_backend.BACKEND_EC2:
+        return None
+    ended = receipt.get('ended_at')
+    if type(ended) is not str or not ended.endswith('Z'):
+        return None
+    try:
+        return datetime.fromisoformat(ended[:-1] + '+00:00')
+    except ValueError:
+        return None
+
+
 def later_remote_test_host_outcome(record, receipt, *, executor_task, sha):
     """#3920: the newest exact-head EC2 host outcome not proven older than ``receipt``.
 
     Receipts and outcomes are separate lists, so their order is known only
-    from locally recorded stamps: a host receipt's ``recorded_at`` and an
-    outcome's ``at``, both from this machine's clock when the attempt was
-    recorded, never the EC2 host's clock. An outcome counts only when it names
+    from stamps that are never the EC2 host's clock: an outcome's ``at`` and
+    the receipt's own stamp (_remote_test_receipt_stamp), so a hosted or local
+    PASS that ended after an EC2 failure counts. An outcome counts only when it names
     its host (every EC2 attempt since #3920 does) and is a TIMEOUT, UNAVAILABLE
     or UNKNOWN result for the same executor and SHA. It is returned unless the
     receipt was recorded strictly after it: a missing, malformed or equal stamp
@@ -695,7 +717,7 @@ def later_remote_test_host_outcome(record, receipt, *, executor_task, sha):
     outcomes = record.get('remote_test_outcomes') if type(record) is dict else None
     if type(outcomes) is not list or type(receipt) is not dict:
         return None
-    recorded = _remote_test_local_stamp(receipt.get('recorded_at'))
+    recorded = _remote_test_receipt_stamp(receipt)
     for outcome in reversed(outcomes):
         host = outcome.get('host') if type(outcome) is dict else None
         if (type(host) is not str or REMOTE_TEST_HOST_NAME.fullmatch(host) is None or
