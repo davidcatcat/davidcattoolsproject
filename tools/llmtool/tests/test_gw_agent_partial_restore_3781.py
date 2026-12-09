@@ -366,6 +366,8 @@ class PartialRestoreTests(unittest.TestCase):
         self.assertNotIn(ADDED_LINE, output)
 
     def test_a_rejected_result_write_in_doubt_or_unconfirmed_keeps_every_write(self):
+        # Security review v92 F2: the writes are kept, so the record carries
+        # the dirty-after-failure cause; error_code still names the refusal.
         for recorded, cleanup in ((None, 'CONFIRMED'), (False, 'UNKNOWN'), (False, None)):
             with self.subTest(recorded=recorded, cleanup=cleanup):
                 self.store.record['developer'] = copy.deepcopy(self.developer)
@@ -376,7 +378,82 @@ class PartialRestoreTests(unittest.TestCase):
                     cleanup_status=cleanup, error_cause='TASK_STORE_BUSY',
                     result_recorded=recorded)
                 self.assert_writes_kept()
-                self.assertEqual(written['error_cause'], 'TASK_STORE_BUSY')
+                self.assertEqual(written['error_code'],
+                                 'DEVELOPER_RESULT_PERSISTENCE_REJECTED')
+                self.assertEqual(written['error_cause'], DIRTY)
+
+    def test_a_rejected_result_write_whose_settle_fails_names_the_dirty_cause(self):
+        # Security review v92 F2: a refused save, a failed restore or a moved
+        # head after a rejected result write leaves the D6 dirty; the record
+        # says so instead of the store's refusal code.
+        def refused_save(*_args, **_kwargs):
+            raise OSError('synthetic save failure')
+
+        def failed_restore(*_args):
+            raise partial_restore._Refused
+
+        for label, target, effect in (
+                ('save refused', '_save', refused_save),
+                ('restore failed', '_restore_one', failed_restore)):
+            with self.subTest(label=label):
+                self.store.record['developer'] = copy.deepcopy(self.developer)
+                self.store.writes.clear()
+                _write_partial(self.root)
+                with patch.object(partial_restore, target, side_effect=effect):
+                    written, output = self.persist(
+                        'DEVELOPER_RESULT_PERSISTENCE_REJECTED',
+                        'DEVELOPER_OUTCOME_UNKNOWN', error_cause='TASK_STORE_BUSY',
+                        result_recorded=False)
+                self.assertIn(ADDED_LINE, Path(self.root, CHANGED).read_text())
+                self.assertTrue(Path(self.root, CREATED).is_file())
+                self.assertEqual(written['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+                self.assertEqual(written['error_code'],
+                                 'DEVELOPER_RESULT_PERSISTENCE_REJECTED')
+                self.assertEqual(written['error_cause'], DIRTY)
+                self.assertNotIn(ADDED_LINE, output)
+                if self.saved.exists():
+                    self.saved.unlink()
+
+    # Security review v92 F1: a D6 session refusal or an unexpected fault
+    # after the route returned is recorded DEVELOPER_OUTCOME_UNKNOWN, but the
+    # run has ended and its result is known not to be recorded; with
+    # confirmed cleanup it is saved and restored like any ended run.
+    def test_an_unknown_outcome_after_the_result_returned_is_saved_and_restored(self):
+        for code in ('DEVELOPER_GW_AGENT_D6_SESSION_REFUSED',
+                     'DEVELOPER_GW_AGENT_D6_BIND_NATIVE_SESSION_HELPER_UNAVAILABLE',
+                     'DEVELOPER_RESULT_UNKNOWN'):
+            with self.subTest(code=code):
+                self.store.record['developer'] = copy.deepcopy(self.developer)
+                self.store.writes.clear()
+                if self.saved.exists():
+                    self.saved.unlink()
+                _write_partial(self.root)
+                written, output = self.persist(code, 'DEVELOPER_OUTCOME_UNKNOWN',
+                                               result_recorded=False)
+                self.assert_saved_and_restored()
+                self.assertEqual(written['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+                self.assertEqual(written['error_code'], code)
+                self.assertNotIn('error_cause', written)
+                self.assertNotIn(ADDED_LINE, output)
+
+    def test_an_unknown_outcome_after_the_result_without_confirmed_cleanup_keeps_writes(self):
+        for cleanup in ('UNKNOWN', None):
+            with self.subTest(cleanup=cleanup):
+                self.store.record['developer'] = copy.deepcopy(self.developer)
+                self.store.writes.clear()
+                _write_partial(self.root)
+                written, _output = self.persist(
+                    'DEVELOPER_GW_AGENT_D6_SESSION_REFUSED', 'DEVELOPER_OUTCOME_UNKNOWN',
+                    cleanup_status=cleanup, result_recorded=False)
+                self.assert_writes_kept()
+                self.assertEqual(written['error_cause'], DIRTY)
+
+    def test_an_interruption_after_the_result_returned_keeps_every_write(self):
+        _write_partial(self.root)
+        written, _output = self.persist('DEVELOPER_INTERRUPTED', 'DEVELOPER_OUTCOME_UNKNOWN',
+                                        interrupted=True, result_recorded=False)
+        self.assert_writes_kept()
+        self.assertEqual(written['error_cause'], DIRTY)
 
     def test_a_recorded_result_is_never_restored(self):
         # The hook itself refuses to restore a recorded result.
@@ -422,7 +499,17 @@ class PartialRestoreTests(unittest.TestCase):
                 ('DEVELOPER_OUTCOME_UNKNOWN', rejected, False, True),
                 ('DEVELOPER_OUTCOME_UNKNOWN', rejected, None, False),
                 ('DEVELOPER_OUTCOME_UNKNOWN', rejected, True, False),
-                ('DEVELOPER_OUTCOME_UNKNOWN', rejected, 0, False)):
+                ('DEVELOPER_OUTCOME_UNKNOWN', rejected, 0, False),
+                # Security review v92 F1: after the route returned, the result
+                # is known not recorded (False); the run ended, whatever state.
+                ('DEVELOPER_OUTCOME_UNKNOWN', 'DEVELOPER_GW_AGENT_D6_SESSION_REFUSED',
+                 False, True),
+                ('DEVELOPER_OUTCOME_UNKNOWN', 'DEVELOPER_RESULT_UNKNOWN', False, True),
+                ('DEVELOPER_UNAVAILABLE', 'DEVELOPER_GW_AGENT_AUDIT_INVALID', False, True),
+                ('DEVELOPER_OUTCOME_UNKNOWN', 'DEVELOPER_GW_AGENT_D6_SESSION_REFUSED',
+                 None, False),
+                # An interruption never restores.
+                ('DEVELOPER_OUTCOME_UNKNOWN', 'DEVELOPER_INTERRUPTED', False, False)):
             with self.subTest(state=state, code=code, recorded=recorded):
                 self.assertIs(submission_cli._gw_agent_run_ended(
                     state, code, 'CONFIRMED', recorded), ended)
@@ -796,6 +883,26 @@ class DelegateWiringTests(unittest.TestCase):
         self.assertLess(source.index("{'runner': process_runner}"),
                         source.index('result = execute('))
         self.assertNotIn('_route_base._default_runner', source)
+
+    def test_every_failure_after_the_route_returned_passes_an_unrecorded_result(self):
+        # Security review v92 F1: run_returned is set only once the route
+        # returned, right with its cleanup proof; every failure writer the
+        # delegate reaches from then on gets result_recorded=False, so a D6
+        # session refusal or unexpected fault settles like a route refusal.
+        source = inspect.getsource(submission_cli.run_task_gw_agent_delegate)
+        self.assertLess(source.index('run_returned = False'),
+                        source.index('def persist_failure('))
+        self.assertIn("kwargs.setdefault('result_recorded', "
+                      "False if run_returned else None)", source)
+        self.assertEqual(source.count('run_returned = True'), 1)
+        assigned = source.index("run_cleanup = getattr(result, 'cleanup_status', None)")
+        returned = source.index('run_returned = True')
+        self.assertLess(assigned, returned)
+        self.assertLess(returned, source.index('after_registration ='))
+        self.assertLess(returned, source.index('except _D6SessionRefused as exc:'))
+        self.assertIn('result_recorded=False if run_returned else None,', source)
+        # The rejected result write still passes what it read from the store.
+        self.assertIn('result_recorded=recorded)', source)
 
     def test_hook_is_armed_only_at_the_launch_boundary(self):
         # A refusal before run_route's launch boundary never calls on_launch,

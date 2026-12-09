@@ -2630,6 +2630,70 @@ class GwAgentRealStoreTests(unittest.TestCase):
                                      'GW_AGENT_D6_DIRTY_AFTER_FAILURE')
                     (self.root / target).unlink()
 
+    def test_unexpected_fault_after_the_route_returned_is_settled_by_its_cleanup(self):
+        # #3781 security review v92 F1: an unexpected fault after the route
+        # returned is recorded DEVELOPER_OUTCOME_UNKNOWN, yet the run has
+        # ended and its result is not recorded. Confirmed cleanup: the write
+        # is saved and undone. Unconfirmed: every write is kept and the record
+        # carries the dirty-after-failure cause.
+        for name, fault, ended in (('confirmed', {}, True),
+                                   ('unconfirmed', {'cleanup_status': 'UNKNOWN'}, False)):
+            target = f'gw-agent-fault-after-return-{name}.md'
+            with self.subTest(cleanup=name), \
+                    patch.object(task_submission_cli, '_bind_direct_native_session',
+                                 side_effect=RuntimeError('synthetic fault')), \
+                    patch.object(task_submission_cli,
+                                 'run_task_direct_result_event') as callback:
+                self._fresh_store()
+                try:
+                    code, task = self._delegate(
+                        target, route_runner=self._route_result_with(**fault))
+                    callback.assert_not_called()
+                    self.assertEqual(code, 1)
+                    self._assert_failed(task, 'DEVELOPER_OUTCOME_UNKNOWN',
+                                        'DEVELOPER_RESULT_UNKNOWN')
+                    developer = task['developer']
+                    saved = self._partial_saved(task)
+                    if ended:
+                        self.assertFalse((self.root / target).exists())
+                        self.assertEqual(self._git('status', '--porcelain'), '')
+                        self.assertIn('+hello synthetic', json.loads(
+                            saved.read_text(encoding='utf-8'))['diff'])
+                        self.assertNotIn('error_cause', developer)
+                    else:
+                        self.assertEqual((self.root / target).read_text(),
+                                         'hello synthetic\n')
+                        self.assertFalse(saved.exists())
+                        self.assertEqual(developer['error_cause'],
+                                         'GW_AGENT_D6_DIRTY_AFTER_FAILURE')
+                finally:
+                    if (self.root / target).exists():
+                        (self.root / target).unlink()
+                    # An unknown outcome holds executor-d6 until abandoned.
+                    self._release_d6()
+
+    def test_rejected_result_write_left_dirty_names_the_dirty_cause(self):
+        # #3781 security review v92 F2: a rejected result write whose run
+        # cleanup is not confirmed keeps every write; the record says the D6
+        # is dirty, and its error_code still names the store refusal.
+        target = 'gw-agent-rejected-unconfirmed-dirty.md'
+        try:
+            with patch.object(task_submission_cli, 'run_task_direct_result_event') as callback:
+                code, task = self._delegate(
+                    target, route_runner=self._route_result_with(cleanup_status='UNKNOWN'))
+            callback.assert_not_called()
+            self.assertEqual(code, 1)
+            self._assert_failed(task, 'DEVELOPER_OUTCOME_UNKNOWN',
+                                'DEVELOPER_RESULT_PERSISTENCE_REJECTED')
+            self.assertEqual((self.root / target).read_text(), 'hello synthetic\n')
+            self.assertFalse(self._partial_saved(task).exists())
+            self.assertEqual(task['developer']['error_cause'],
+                             'GW_AGENT_D6_DIRTY_AFTER_FAILURE')
+        finally:
+            if (self.root / target).exists():
+                (self.root / target).unlink()
+            self._release_d6()
+
     def test_rejected_result_write_that_landed_is_never_restored(self):
         # #3781 finding 3: a rejected result write whose result was in fact
         # recorded is a success; nothing is saved or undone.
@@ -3278,7 +3342,14 @@ class GwAgentRealStoreTests(unittest.TestCase):
         self.assertIsNone(developer['artifact'])
         self.assertEqual(self._d6_session(), foreign)
         self.assertEqual(len(calls), 1)
-        (self.root / 'gw-agent-two.md').unlink()
+        # #3781 security review v92 F1: the refusal came after the route
+        # returned a result with confirmed cleanup, so the run has ended
+        # without a recorded result: its write is saved privately and undone.
+        self.assertFalse((self.root / 'gw-agent-two.md').exists())
+        self.assertEqual(self._git('status', '--porcelain'), '')
+        self.assertIn('+hello synthetic', json.loads(
+            self._partial_saved(second).read_text(encoding='utf-8'))['diff'])
+        self.assertNotIn('error_cause', developer)
         self._release_d6()
 
     def _complete_with_reviewer_session(self, target, reviewer_native):
