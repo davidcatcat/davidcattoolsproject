@@ -4128,6 +4128,41 @@ class TaskSubmissionCLITests(unittest.TestCase):
             saved = TaskStore(Path(self.home) / '.local/state/llmtool/tasks').get(task['task_id'])
             self.assertNotIn('abcdefghijklmnop', json.dumps(saved))
 
+    def test_text_delegate_consults_store_before_writing_the_result(self):
+        # #3839 F1: the normalized-output path passes the exact artifact, its
+        # digest, the source revision and the executor identity to the screen.
+        target = 'sample.py'
+        patch_text = ('diff --git a/sample.py b/sample.py\n'
+                      '--- a/sample.py\n+++ b/sample.py\n@@ -1 +1 @@\n'
+                      '-VALUE = 1\n+VALUE = 2\n')
+        task = self._pm_task_with_codex_assignment()
+        client = FakeClient(Reply(patch_text, {}))
+        output = io.StringIO()
+        context = {
+            'source_sha': self.executor_head, 'executor_task_id': 'executor-task-1',
+            'artifact': patch_text,
+            'artifact_sha256': hashlib.sha256(patch_text.encode('utf-8')).hexdigest(),
+        }
+        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+                patch('llmtool.task_submission_cli.resolve_profile_config',
+                      return_value=config()), \
+                patch('llmtool.task_submission_cli.api_key', return_value=None), \
+                patch('llmtool.task_submission_cli.create_client', return_value=client), \
+                patch('llmtool.task_store._artifact_refused_at_write',
+                      return_value=True) as decision, \
+                redirect_stdout(output):
+            code = run_task_delegate(self._codex_delegate_args(
+                task, read_path=[target], write_path=[target]))
+        self.assertEqual(code, 1)
+        decision.assert_called_once_with(context)
+        developer = json.loads(output.getvalue())['developer']
+        self.assertEqual((developer['state'], developer['error_code']),
+                         ('DEVELOPER_OUTPUT_REJECTED', 'DEVELOPER_OUTPUT_SENSITIVE'))
+        self.assertIsNone(developer['artifact'])
+        self.assertNotIn(patch_text, output.getvalue())
+        saved = TaskStore(Path(self.home) / '.local/state/llmtool/tasks').get(task['task_id'])
+        self.assertNotIn(patch_text, json.dumps(saved))
+
     def test_markdown_fenced_company_patch_is_normalized_before_persistence(self):
         target = 'sample.py'
         fenced_patch = (

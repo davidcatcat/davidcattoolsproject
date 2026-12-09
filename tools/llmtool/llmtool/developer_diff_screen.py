@@ -67,16 +67,29 @@ _STRING_ENDS = frozenset(getattr(tokenize, name) for name in ('FSTRING_END', 'TS
                          if hasattr(tokenize, name))
 
 
-def developer_diff_sensitive(value, added, patch_paths, sources=None):
+def developer_diff_sensitive(value, added, patch_paths, sources=None, persistence=None):
     """Return True when the Developer diff must be refused as sensitive.
 
     ``added`` is the exact added-line text the shared screen sees, and
     ``patch_paths`` is the strict diff parser. ``sources`` is None or a
     callable returning one path's pre-image text. It is called only when a
-    release needs proof and only for ``.py`` files the diff modifies. The
-    result is the shared screen result unless every shared match is a proven
+    release needs proof and only for ``.py`` files the diff modifies.
+
+    ``persistence`` is None or the pending Developer record whose artifact is
+    exactly this diff. When it is given, the task store's own write decision
+    for that artifact is consulted first, through the store's existing
+    functions, so a later change to the store screen moves both screens
+    together. A store refusal is never released by the sources here. The result
+    is otherwise the shared screen result unless every shared match is a proven
     Python release.
     """
+    if persistence is not None:
+        try:
+            from .task_store import _artifact_refused_at_write
+            if _artifact_refused_at_write(persistence):
+                return True
+        except Exception:
+            return True
     if not _emitted_sensitive(added):
         return False
     try:
