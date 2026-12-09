@@ -91,6 +91,25 @@ class _ViewStore:
         return getattr(self._inner, name)
 
 
+class _SequentialViewStore:
+    """A repair store whose availability reads return different results in order."""
+
+    def __init__(self, inner, results):
+        self._inner = inner
+        self._results = list(results)
+        self.reads = 0
+
+    def get_worker_observations(self):
+        self.reads += 1
+        result = self._results[min(self.reads - 1, len(self._results) - 1)]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
 class RepairQuotaBasisTests(unittest.TestCase):
     def setUp(self):
         now = datetime.now(timezone.utc).replace(microsecond=0)
@@ -184,6 +203,22 @@ class RepairQuotaBasisTests(unittest.TestCase):
                     self._store(view=_view(status)), WORKER, 'agy')
                 self.assertEqual(gate_failed, failed)
                 self.assertEqual(basis, expected)
+
+    def test_gate_read_failure_is_not_replaced_by_a_later_successful_read(self):
+        store = _SequentialViewStore(
+            self.store,
+            [LLMToolError('WORKER_AVAILABILITY_INVALID'), _view('PASS')])
+        _failed, basis = review_repair._repair_quota_gate(store, WORKER, 'agy')
+        self.assertEqual(store.reads, 1)
+        self.assertEqual(basis, _unknown())
+
+    def test_gate_read_success_is_not_overwritten_by_a_later_failed_read(self):
+        store = _SequentialViewStore(
+            self.store,
+            [_view('PASS'), LLMToolError('WORKER_AVAILABILITY_INVALID')])
+        _failed, basis = review_repair._repair_quota_gate(store, WORKER, 'agy')
+        self.assertEqual(store.reads, 1)
+        self.assertEqual(basis, _observed('OK'))
 
     def test_review_repair_dispatch_records_ok(self):
         args = self._dispatch(view=_view('PASS'))

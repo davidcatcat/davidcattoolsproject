@@ -465,22 +465,57 @@ def _worker_key(profile):
             'agy': 'agy'}.get(profile)
 
 
+_QUOTA_READ_CAPTURE_LOCK = threading.Lock()
+
+
 def _repair_quota_gate(store, worker, provider):
     """#1019: run the unchanged repair quota check and keep the view it read.
 
     The fresh-quota decision is still worker_availability.fresh_quota_fail on
     the store and worker key, so the existing single-check contract is
-    unchanged. The availability view is read from that same store for the
-    basis, so a repair dispatch records the basis of this check instead of the
-    fixed UNKNOWN. A read that fails or an entry the store would refuse gives
-    the fixed UNKNOWN basis; recording never refuses the repair.
+    unchanged. The store's availability reader is wrapped for that one call so
+    the basis comes from the same view the check read, never a second read: a
+    later read could see a different entry (v91 F1). A read that fails or an
+    entry the store would refuse gives the fixed UNKNOWN basis; recording never
+    refuses the repair.
     """
     from . import task_submission_cli
-    failed = worker_availability.fresh_quota_fail(store, worker)
+    captured = []
     try:
-        view = store.get_worker_observations()
+        original = store.get_worker_observations
     except Exception:
-        view = None
+        original = None
+    if not callable(original):
+        failed = worker_availability.fresh_quota_fail(store, worker)
+        return failed, task_submission_cli._quota_basis(provider, None)
+    instance = getattr(store, '__dict__', None)
+    had_instance_reader = (type(instance) is dict and
+                           'get_worker_observations' in instance)
+
+    def read_worker_observations():
+        view = original()
+        captured.append(view)
+        return view
+
+    # The reader is replaced on this store only for the one check, under a
+    # process-wide lock, so another repair cannot see or capture this read.
+    with _QUOTA_READ_CAPTURE_LOCK:
+        try:
+            store.get_worker_observations = read_worker_observations
+        except Exception:
+            failed = worker_availability.fresh_quota_fail(store, worker)
+            return failed, task_submission_cli._quota_basis(provider, None)
+        try:
+            failed = worker_availability.fresh_quota_fail(store, worker)
+        finally:
+            try:
+                if had_instance_reader:
+                    store.get_worker_observations = original
+                else:
+                    del store.get_worker_observations
+            except Exception:
+                pass
+    view = captured[0] if len(captured) == 1 else None
     return failed, task_submission_cli._quota_basis(provider, view)
 
 
