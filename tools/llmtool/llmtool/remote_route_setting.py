@@ -1,7 +1,10 @@
 """Read the Claude Developer route setting from the user configuration (#3718 R-4).
 
-The setting is one small JSON file whose path the caller passes in. This
-module has no caller yet.
+The setting is one small JSON file whose path the caller passes in. Its
+caller is the Claude Developer route selection
+(``developer_routes.claude.select_claude_route``), which reads the setting
+at ``claude_route_setting_path()`` to choose between the Mac and one remote
+host entry.
 
 * No file at the path means the Mac.
 * ``{"route": "mac"}`` means the Mac.
