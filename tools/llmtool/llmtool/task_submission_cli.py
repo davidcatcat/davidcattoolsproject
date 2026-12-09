@@ -5989,15 +5989,15 @@ def _check_developer_screen_disposition(store, task_id, developer):
 
 _SENSITIVE_DEVELOPER_TEXT_FIELDS = (
     'reported', 'stderr_excerpt', 'blocked_reason', 'progress',
-    'no_changes_diagnosis', 'rejected_output_capture')
+    'no_changes_diagnosis', 'rejected_output_capture', 'outside_reads')
 
 
 def _strip_sensitive_provider_text(developer):
     """Drop provider-derived text from a Developer record on a sensitive refusal.
 
     Only structural refusal facts remain: no reply/summary, notes, stderr,
-    diagnosis text or diagnostic capture. The artifact itself is cleared too,
-    so the refused diff is never persisted.
+    diagnosis text, diagnostic capture or outside-read targets. The artifact
+    itself is cleared too, so the refused diff is never persisted.
     """
     if type(developer) is not dict:
         return
