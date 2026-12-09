@@ -563,6 +563,39 @@ def _status_failure_retry_checks(record):
     return _check_5(record)
 
 
+def _agy_quota_retry_checks(record):
+    """Checks 2-5 for an AGY quota stop whose stored progress proves no change.
+
+    #3887: the same no-change quota retry a Claude repair has (#3258), with the
+    same evidence checks (_quota_stop_evidence_check and check 5). An AGY run
+    stopped by quota exhaustion before it changed anything had no retry path.
+    """
+    developer = record['developer']
+    # Check 2: the route's quota code with complete no-change progress.
+    if developer.get('error_code') != QUOTA_STOP_CODES['agy']:
+        return _not(2)
+    failed = _quota_stop_evidence_check(developer)
+    if failed is not None:
+        return _not(failed)
+    # Check 5: as for a start failure.
+    return _check_5(record)
+
+
+def agy_retry_checks(record):
+    """Checks 1-5 for ``task retry-start`` of an AGY start failure or quota stop.
+
+    #3887: a record that fails the AGY start-failure check 2 is tried as a
+    no-change quota stop, exactly as retry_checks does for Claude (#3258);
+    every other verdict is the start-failure verdict. agy_record_checks admits
+    neither a quota stop nor a post-spawn AGY code, so task advance and the
+    repair count keep their own reading of an AGY start failure.
+    """
+    verdict = agy_record_checks(record)
+    if verdict.start_failure or verdict.failed_check != 2:
+        return verdict
+    return _agy_quota_retry_checks(record)
+
+
 def _check_5(record):
     """Check 5 for a retried run: waiting for the executor, no result, nothing later."""
     completion = record.get('completion')
@@ -621,6 +654,15 @@ def classify(record, d6_unchanged):
 def agy_classify(record, d6_unchanged):
     """Section 2 checks 1-6 for an AGY developer record; returns a Verdict."""
     return _classify_with_checks(record, d6_unchanged, agy_record_checks)
+
+
+def agy_retry_classify(record, d6_unchanged):
+    """Section 2 checks 1-6 for ``task retry-start`` of an AGY record.
+
+    #3887: checks 1-5 are agy_retry_checks, so a no-change quota stop passes
+    them, and check 6 is the caller's live D6 probe, as for Claude.
+    """
+    return _classify_with_checks(record, d6_unchanged, agy_retry_checks)
 
 
 def gw_agent_classify(record, d6_unchanged):

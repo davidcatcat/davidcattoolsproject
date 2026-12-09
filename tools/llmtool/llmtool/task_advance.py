@@ -6470,6 +6470,37 @@ def _claude_quota_partial_run_ended(developer, d6=_D6_UNSET, record=None):
     return _d6_clean_at_head(head, d6, record)
 
 
+def _agy_quota_no_change_run_ended(developer, d6=_D6_UNSET, record=None):
+    """#3887: True only for an AGY quota stop before any change with a clean D6.
+
+    An AGY repair stopped by quota exhaustion before it changed anything is the
+    no-change quota stop start_failure.retry_checks now retries: BLOCKED with
+    AGY_QUOTA_EXHAUSTED and the complete no-change progress that
+    quota_stop_no_change requires (head equal to the run's source, no changed
+    files, confirmed cleanup), with no artifact. The live D6 must also be clean
+    at the run's claim head (source_sha, with both observed and recorded result
+    heads on that head). It then derives BLOCKED, so the shared repair readers
+    see the retryable stop instead of UNKNOWN. A missing or unconfirmed
+    cleanup, a changed file, a moved head, a dirty or moved D6, a committed
+    result or another route keeps its former outcome.
+    """
+    if (type(developer) is not dict or developer.get('provider_profile') != 'agy' or
+            developer.get('state') != 'BLOCKED' or
+            developer.get('error_code') != 'AGY_QUOTA_EXHAUSTED'):
+        return False
+    if developer.get('artifact') is not None or developer.get('artifact_sha256') is not None:
+        return False
+    execution = developer.get('execution')
+    if type(execution) is not dict or execution.get('cleanup_status') != 'CONFIRMED':
+        return False
+    if not start_failure.quota_stop_no_change(developer):
+        return False
+    head = developer.get('source_sha')
+    if type(head) is not str or re.fullmatch(r'[0-9a-f]{40}', head) is None:
+        return False
+    return _d6_clean_at_head(head, d6, record)
+
+
 def _empty_direct_diff(developer):
     """#2974: True when a Developer's recorded diff is empty (the one definition).
 
@@ -6500,10 +6531,13 @@ def derive_repair_state(repair_record, *, d6=_D6_UNSET):
 
     #3794: an AGY non-zero exit with a confirmed cleanup and no committed
     result is a no-change answer only when the live D6 is clean at its claim
-    head, so it derives BLOCKED and the existing manual retry admits it. When
-    d6 is not given, the record's own completion evidence is read for that live
-    snapshot; without a readable clean snapshot the outcome stays UNKNOWN. Any
-    other outcome keeps its former state.
+    head, so it derives BLOCKED and the existing manual retry admits it. #3887:
+    an AGY quota stop before any change, with a confirmed cleanup and the
+    complete no-change progress record, derives BLOCKED the same way, so
+    task retry-start may retry it after the quota recovers. When d6 is not
+    given, the record's own completion evidence is read for that live snapshot;
+    without a readable clean snapshot the outcome stays UNKNOWN. Any other
+    outcome keeps its former state.
     """
     if type(repair_record) is not dict:
         return 'UNKNOWN'
@@ -6516,6 +6550,8 @@ def derive_repair_state(repair_record, *, d6=_D6_UNSET):
     if _agy_blocked_run_ended(developer):
         return 'BLOCKED'
     if _agy_exit_nonzero_run_ended(developer, d6, repair_record):
+        return 'BLOCKED'
+    if _agy_quota_no_change_run_ended(developer, d6, repair_record):
         return 'BLOCKED'
     if _claude_quota_partial_run_ended(developer, d6, repair_record):
         return 'BLOCKED'
@@ -6563,11 +6599,18 @@ def derive_advance_repair_state(repair_record, *, d6=_D6_UNSET):
     failure (start_failure.record_checks).
 
     #3794: d6 is advance's live D6 snapshot, so the AGY non-zero exit retry
-    needs a clean working tree at the claim head.
+    needs a clean working tree at the claim head. #3887: an AGY no-change
+    quota stop is retryable by the same command as a start failure, so advance
+    reads it the same way.
     """
-    if (type(repair_record) is dict and
-            start_failure.retry_checks(repair_record).start_failure):
-        return 'START_FAILED'
+    if type(repair_record) is dict:
+        developer = repair_record.get('developer')
+        checks = (start_failure.agy_retry_checks
+                  if type(developer) is dict and
+                  developer.get('provider_profile') == 'agy'
+                  else start_failure.retry_checks)
+        if checks(repair_record).start_failure:
+            return 'START_FAILED'
     return derive_repair_state(repair_record, d6=d6)
 
 
