@@ -1112,6 +1112,20 @@
   });
   document.addEventListener("keydown", function (e) { if (e.key === "Escape") tip.hidden = true; });
 
+  // ---- the top bar folds up; a mouse over it opens it (CSS). A touch has no
+  // hover: a tap on the bar (not on a link or button) opens or closes it, a
+  // tap elsewhere closes it.
+  var topBar = document.querySelector("body.office-page:not(.home-page) > .bar");
+  if (topBar) {
+    topBar.addEventListener("pointerup", function (e) {
+      if (e.pointerType === "mouse" || (e.target.closest && e.target.closest("a, button"))) return;
+      topBar.classList.toggle("open");
+    });
+    document.addEventListener("pointerdown", function (e) {
+      if (e.pointerType !== "mouse" && !topBar.contains(e.target)) topBar.classList.remove("open");
+    });
+  }
+
   // ---- full screen (the whole page, so the button stays in reach) -----------
   var full = document.getElementById("full");
   if (!document.fullscreenEnabled || !root.requestFullscreen) full.hidden = true;
