@@ -1181,6 +1181,12 @@ def add_task_submission_parsers(actions):
                              help=('caller PM session (native UUID or pm- ID); must own '
                                    'the Task; default: CLAUDE_CODE_SESSION_ID or '
                                    'CODEX_THREAD_ID'))
+    # #3925: a Claude no-change answer of a split child or REPLAN whose read list
+    # missed a needed file; the retry adds read-only paths, nothing else changes.
+    retry_start.add_argument('--add-read-path', action='append', metavar='PATH',
+                             help=('#3925: retry a Claude CLAUDE_NO_CHANGES answer of a split '
+                                   'child or REPLAN Task with this read-only path added '
+                                   '(repeat as needed); write and acceptance are unchanged'))
     # #3471: the delegate repair cap may require a confirmed root cause that the
     # stored repair packet does not carry (the first delegate was admitted through
     # these arguments). The retry hands them to the same unchanged check.
@@ -13287,6 +13293,29 @@ def _start_retry_count(record):
         scoped, limit=worker_dispatch.MAX_START_RETRIES_PER_TASK)
 
 
+def _start_retry_added_reads(args, failed, profile):
+    """#3925: the read-only paths ``--add-read-path`` adds, in order, or [] when none.
+
+    Only a Claude developer record is admitted. Each path must be a non-empty
+    string not already in the failed start's read list and not repeated; the
+    delegate validates them as read paths. Anything else refuses before any
+    write.
+    """
+    added = getattr(args, 'add_read_path', None)
+    if added is None:
+        return []
+    if profile != 'claude':
+        raise LLMToolError('START_RETRY_READ_ADD_UNSUPPORTED: --add-read-path retries only a '
+                           'Claude Developer answer; no Task or D6 write was made')
+    current = failed.get('read_paths') if type(failed) is dict else None
+    if (type(added) is not list or not added or type(current) is not list or
+            any(type(path) is not str or not path or path in current for path in added) or
+            len(set(added)) != len(added)):
+        raise LLMToolError('START_RETRY_READ_ADD_INVALID: each --add-read-path must be a new '
+                           'path not already read; no Task or D6 write was made')
+    return list(added)
+
+
 def _not_start_failure(verdict):
     return LLMToolError(f'START_RETRY_NOT_START_FAILURE: check {verdict.failed_check} '
                         'of the #2188 start-failure definition did not pass; '
@@ -13372,7 +13401,12 @@ def _start_retry_claim(args, store, task, failed, developer, completion, registr
     if completion != stored_completion:
         raise LLMToolError('START_RETRY_D6_CHANGED: the D6 binding differs from the stored '
                            'completion; no Task or D6 write was made')
-    if not _start_retry_scope_kept(failed, developer):
+    added_reads = getattr(args, 'start_retry_added_reads', None) or []
+    # #3925: the retry's read list is the failed start's plus the added paths;
+    # every other scope field is unchanged.
+    kept_scope = (dict(failed, read_paths=list(failed.get('read_paths') or []) + added_reads)
+                  if added_reads else failed)
+    if not _start_retry_scope_kept(kept_scope, developer):
         raise LLMToolError('START_RETRY_CONFLICT: the rebuilt request differs from the '
                            'failed start; no Task or D6 write was made')
     if not _start_retry_callback_kept(failed, developer):
@@ -13382,9 +13416,10 @@ def _start_retry_claim(args, store, task, failed, developer, completion, registr
              else _d6_unchanged_probe(args, (registration, snapshot)))
     # #3495 B2: section 2 checks 1-6 for the failed developer's own route. The
     # re-read developer must equal D, so D's command-level check 1 still holds.
-    classify = {'agy': start_failure.agy_retry_classify,
-                'gw-agent': start_failure.gw_agent_classify}.get(
-                    failed.get('provider_profile'), start_failure.classify)
+    classify = (start_failure.scope_stop_classify if added_reads else
+                {'agy': start_failure.agy_retry_classify,
+                 'gw-agent': start_failure.gw_agent_classify}.get(
+                     failed.get('provider_profile'), start_failure.classify))
 
     def claim():
         current = store.get(task['task_id'])
@@ -13462,6 +13497,12 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
     run_task_delegate_checked does); its D6 is also the stored completion's
     executor Task and its request keeps the failed start's ``data_class``.
     An OpenCode record is refused at check 1, as before.
+
+    #3925: with ``--add-read-path`` the retry admits only a Claude
+    CLAUDE_NO_CHANGES answer of a split child or REPLAN Task
+    (start_failure.scope_stop_retry_checks, then check 6), and the new
+    assignment reads the failed start's paths plus the added ones; every other
+    scope field, the limit and every refusal stay as above.
     """
     from . import pm_caller
     store = TaskStore() if store is None else store
@@ -13481,7 +13522,9 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
         profile = failed.get('provider_profile') if type(failed) is dict else None
         agy = profile == 'agy'
         gw_agent = profile == 'gw-agent'
-        verdict = (start_failure.agy_retry_checks(task) if agy
+        added_reads = _start_retry_added_reads(args, failed, profile)
+        verdict = (start_failure.scope_stop_retry_checks(task) if added_reads
+                   else start_failure.agy_retry_checks(task) if agy
                    else _gw_agent_retry_checks(task) if gw_agent
                    else start_failure.retry_checks(task))
         if not verdict.start_failure:
@@ -13531,9 +13574,12 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
             executor_task=executor_task,
             # The D6 root recorded at the failed start; the binding re-checks it.
             cwd=task['completion']['evidence'].get('root'),
-            read_path=failed.get('read_paths'), write_path=failed.get('write_paths'),
+            read_path=(list(failed.get('read_paths')) + added_reads if added_reads
+                       else failed.get('read_paths')),
+            write_path=failed.get('write_paths'),
             acceptance=acceptance, egress_basis=failed.get('egress_basis'),
             owner_ref=owner_ref, repair_packet=packet, quota_basis=quota_basis,
+            start_retry_added_reads=added_reads,
             timeout=timeout if type(timeout) is int and not isinstance(timeout, bool) else None,
             pm_session=getattr(args, 'pm_session', None),
             # #3471: the caller's High Debug binding, checked by the delegate cap
