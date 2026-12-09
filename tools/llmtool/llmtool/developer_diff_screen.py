@@ -87,10 +87,9 @@ def developer_diff_sensitive(value, added, patch_paths, sources=None, developer=
     refuses, the route refuses too: a caller's narrower ``added`` text cannot
     hide a match. When the store's screen refuses text that the route's own
     screen cannot even see, there is nothing the Python release can prove, so
-    the refusal stands when the caller holds no pre-image sources. A caller
-    without the store record keeps the earlier release decision, which the
-    store still checks before it writes. Otherwise the earlier route decision
-    is unchanged.
+    the refusal stands. A caller without the store record keeps the earlier
+    release decision, which the store still checks before it writes. Otherwise
+    the earlier route decision is unchanged.
     """
     store_added = _store_added(value)
     if store_added is None:
@@ -103,8 +102,8 @@ def developer_diff_sensitive(value, added, patch_paths, sources=None, developer=
         return False
     if store_sensitive and not shared_sensitive:
         # The store's screen refuses text the route's release cannot prove.
-        # Without pre-image sources there is nothing to prove, so keep it.
-        return sources is None
+        # There is nothing the Python release can prove, so keep the refusal.
+        return True
     if developer is not None and _store_would_refuse(developer, value):
         return True
     try:

@@ -8201,6 +8201,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         _print(_task_view(saved))
         return 1
 
+    rejection_persist_failure = []
     try:
         after = task_completion.collect_git_snapshot(registration.root)
         if (after.root != registration.root or after.common_dir != registration.common_dir or
@@ -8238,11 +8239,16 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
                     developer, artifact, source_sha=snapshot.head,
                     executor_task_id=registration.task_id))
         if rejection is not None:
-            saved = _persist_developer_output_rejection(
-                store, task['task_id'], developer, rejection, result.usage, artifact,
-                provider_type='opencode-cli', model=model,
-                max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
-                execution=execution, expected_developer=expected_developer)
+            try:
+                saved = _persist_developer_output_rejection(
+                    store, task['task_id'], developer, rejection, result.usage, artifact,
+                    provider_type='opencode-cli', model=model,
+                    max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
+                    execution=execution, expected_developer=expected_developer,
+                    capture_output=(rejection != 'DEVELOPER_OUTPUT_SENSITIVE'))
+            except Exception as exc:
+                rejection_persist_failure.append(exc)
+                raise
             expected_developer = copy.deepcopy(saved['developer'])
         else:
             developer.update(state='DEVELOPER_RESPONDED',
@@ -8257,6 +8263,8 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
                 store, task['task_id'], developer, exc, model=model,
                 expected_developer=expected_developer, result=result)
             _print_without_masking_interrupt(saved)
+            raise
+        if rejection_persist_failure and rejection_persist_failure[0] is exc:
             raise
         developer.update(state='DEVELOPER_OUTCOME_UNKNOWN',
             provider_type='opencode-cli', model=model,
@@ -8717,7 +8725,7 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         'backend_session_semantics': 'CLI_REPORTED_SESSION_ID',
         'session_id': 'dev-' + new_id(), 'source_sha': snapshot.head,
         'source_sha_binding': 'D6_REGISTRY_OBSERVED',
-        'executor_task_id': registration.task_id, 'read_paths': read_paths,
+        'read_paths': read_paths,
         'write_paths': write_paths, 'acceptance': acceptance,
         'context_sha256': hashlib.sha256(prompt.encode('utf-8')).hexdigest(),
         'egress_basis': egress_basis, 'input_bytes': provider_input_bytes,
@@ -8874,7 +8882,7 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
             saved = _persist_developer_output_rejection(
                 store, task['task_id'], developer, 'DEVELOPER_OUTPUT_SENSITIVE', usage,
                 artifact, provider_type='agy-cli', model=model,
-                expected_developer=expected_developer)
+                expected_developer=expected_developer, capture_output=False)
             _print(_task_view(saved))
             return 1
         summary = getattr(result, 'summary', None)
