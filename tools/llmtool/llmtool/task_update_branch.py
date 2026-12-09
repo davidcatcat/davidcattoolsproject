@@ -16,8 +16,12 @@ Steps:
 3. A review repair claim whose ``pr`` equals the requested PR and whose state is
    one of the live claim states of ``review_repair`` (CLAIMED, DISPATCHED,
    UNKNOWN) refuses with ``UPDATE_BRANCH_REPAIR_IN_FLIGHT``; the result lists
-   each Task ID and repair Task ID. This comes before the ownership check, so
-   a live claim is reported whoever owns the Task. It grants no ``gh`` access.
+   each Task ID and repair Task ID. #3916: a DISPATCHED claim (the state a
+   review repair claim keeps after its run ends) does not refuse once it is
+   settled: the holding Task's published head for the PR is not the claim's
+   head, or its repair Task ended without a change. Any read doubt refuses.
+   This comes before the ownership check, so a live claim is reported whoever
+   owns the Task. It grants no ``gh`` access.
 4. The caller must own the PR: every Task tied to the PR (its ``published_pr`` is
    the PR, or it holds a review repair claim for the PR in any state) must have
    a ``pm_session_id`` equal to the caller key, else the command refuses with
@@ -171,6 +175,54 @@ def scan_pr_tasks(store, pr):
     return live, related
 
 
+def _dispatched_claim_settled(store, item, pr):
+    """#3916: True when a DISPATCHED claim can no longer publish onto the PR head.
+
+    A review repair claim stays DISPATCHED after its run ends: no step moves it
+    on, so counting every DISPATCHED claim as in flight refused every PR that
+    ever had a review repair. A DISPATCHED claim is settled when either
+
+    - the Task that holds it records a published head for this PR that is not
+      the claim's head (a later publish moved the PR on, so this repair can no
+      longer publish onto it), or
+    - its repair Task ended without a change (review_repair's manual retry
+      reading: BLOCKED, UNAVAILABLE or OUTPUT_REJECTED).
+
+    Any read doubt is False, so the claim stays in flight. Nothing here writes.
+    """
+    from . import review_repair
+    try:
+        record = store.get(item['task_id'])
+        if type(record) is not dict:
+            return False
+        claim = next((c for c in record.get('review_repair_claims') or []
+                      if type(c) is dict and c.get('pr') == pr and
+                      c.get('repair_task_id') == item['repair_task_id'] and
+                      c.get('state') == 'DISPATCHED'), None)
+        if claim is None:
+            return False
+        claim_head = claim.get('head_sha')
+        published = record.get('published_pr')
+        if (type(claim_head) is str and _HEAD.fullmatch(claim_head) and
+                type(published) is dict and published.get('pr') == pr):
+            published_head = published.get('head_sha')
+            if (type(published_head) is str and _HEAD.fullmatch(published_head) and
+                    published_head != claim_head):
+                return True
+        return review_repair._repair_retry_admitted(store, claim) is True
+    except Exception:
+        return False
+
+
+def in_flight_claims(store, pr, live):
+    """The live claims of ``pr`` that still refuse: every CLAIMED and UNKNOWN
+    claim, and each DISPATCHED claim that ``_dispatched_claim_settled`` does
+    not settle. Reads only."""
+    return [item for item in live
+            if item['state'] != 'DISPATCHED' or
+            not _dispatched_claim_settled(store, item, pr)]
+
+
 def live_claims(store, pr):
     """Return the live review repair claims of ``pr`` as sorted dicts."""
     return scan_pr_tasks(store, pr)[0]
@@ -276,10 +328,11 @@ def run_task_update_branch(args, *, store=None, gh_runner=None, stdout=None,
         from .task_store import TaskStore
         store = TaskStore()
     try:
-        in_flight, related = scan_pr_tasks(store, pr)
+        live, related = scan_pr_tasks(store, pr)
     except _TaskUnreadable:
         _print({'pr': pr, 'code': TASK_UNREADABLE}, stdout)
         return 1
+    in_flight = in_flight_claims(store, pr, live)
     if in_flight:
         _print({'pr': pr, 'code': REPAIR_IN_FLIGHT, 'in_flight': in_flight}, stdout)
         return 1

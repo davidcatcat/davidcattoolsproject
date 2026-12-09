@@ -1414,6 +1414,16 @@ class ServerTests(unittest.TestCase):
         self.assertIn(b"window.Pixel", self.get(f"/{t}/pixel.js")[2])
         self.assertIn(b"BoardView", self.get(f"/{t}/board_view.js")[2])
 
+    def test_office_top_bar_folds_up_and_opens_on_hover_focus_tap_or_stale_data(self):
+        # Owner 2026-12-09: the office's top bar folds up; the home page keeps its bar.
+        css = self.get(f"/{self.token}/office.css")[2]
+        page = b"body.office-page:not(.home-page) > .bar"
+        for rule in (b":hover", b":focus-within", b".open", b":has(.beat.stale)"):
+            self.assertIn(page + rule, css, rule)
+        self.assertIn(b"translateY(calc(-100% + 8px))", css)
+        js = self.get(f"/{self.token}/office.js")[2]
+        self.assertIn(b'topBar.classList.toggle("open")', js)
+
     def test_office_has_the_pet_cat_and_the_board_does_not(self):
         # #3877: the cat is office decoration only; the board page has none.
         t = self.token

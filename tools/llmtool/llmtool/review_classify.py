@@ -67,6 +67,13 @@ another field, a held value that is not a dict (a dict subclass is read, as
 ``classify_item_kind`` reads the item) and a word not listed for the place give
 ``'unknown'``.
 
+``is_withheld_security_review(item)`` is True exactly for a security claim
+that is ``COMPLETED``, whose stored ``review_result`` verdict is ``BLOCKED``
+and whose stored ``review_text`` is the empty string (#3891). Every other
+claim, including a formal claim, a non-COMPLETED security claim and a
+``BLOCKED`` security claim with text, is not withheld. The stored claim carries
+no other withheld marker.
+
 ``classify_version_space(item)`` returns ``'formal'`` for a version from 1 to
 90 and ``'security'`` for 91 to 9999 (section 3), for the version
 ``classify_item_version`` returns, and ``'unknown'`` where it returns
@@ -346,6 +353,26 @@ def classify_stored_verdict(item):
     place = (PLACE_STORED_RULING_RESULT if kind == KIND_RULING
              else PLACE_STORED_FORMAL_RESULT)
     return _listed_category(result.get('verdict'), place)
+
+
+def is_withheld_security_review(item):
+    """True only for a COMPLETED security claim whose verdict is a withheld BLOCKED.
+
+    #3891: a security review whose text was withheld (#981) is stored as a
+    COMPLETED security claim whose ``review_result`` verdict is ``BLOCKED`` and
+    whose ``review_text`` is the empty string. The stored claim carries no other
+    withheld marker. A formal claim, a non-COMPLETED security claim, a security
+    claim whose verdict is not ``BLOCKED`` and a ``BLOCKED`` security claim with
+    text are not withheld. The verdict is read through the shared classifier.
+    """
+    if classify_item_kind(item) != KIND_SECURITY:
+        return False
+    if item.get('state') != 'COMPLETED':
+        return False
+    if classify_stored_verdict(item) != WORD_BLOCKED:
+        return False
+    result = item.get('review_result')
+    return type(result) is dict and result.get('review_text') == ''
 
 
 HELD_RESULT_FIELDS = ('review_result', 'comment_result')

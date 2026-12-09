@@ -73,14 +73,16 @@ def _is_prelaunch_coded_refusal(exc, store, repair_task_id):
 def _invoke_claimed_adapter(*, store, task_id, claim, repair_task, developer,
                             packet, executor_task, profile, dispatch_adapter,
                             delegate_callable, high_debug_task=None,
-                            high_debug_ref=None, high_debug_family=None):
+                            high_debug_ref=None, high_debug_family=None,
+                            quota_basis=None):
     adapter = dispatch_adapter
     if adapter is None:
         adapter = lambda **request: _delegate_repair(
             **request, delegate=delegate_callable, store=store,
             high_debug_task=high_debug_task,
             high_debug_ref=high_debug_ref,
-            high_debug_family=high_debug_family)
+            high_debug_family=high_debug_family,
+            quota_basis=quota_basis)
     try:
         result = adapter(task=repair_task, developer=developer, packet=packet,
                          executor_task=executor_task, provider_profile=profile,
@@ -371,7 +373,7 @@ def _replay_claimed_test_repair(*, store, task_id, existing, developer, packet,
                                 executor_task, profile, dispatch_adapter,
                                 delegate_callable, packet_version,
                                 high_debug_task=None, high_debug_ref=None,
-                                high_debug_family=None):
+                                high_debug_family=None, quota_basis=None):
     """Replay the delegation of one CLAIMED claim whose repair Task has no Developer.
 
     #2475 F2: the dispatch lock is taken first and the claim and the repair Task
@@ -408,7 +410,8 @@ def _replay_claimed_test_repair(*, store, task_id, existing, developer, packet,
             delegate_callable=delegate_callable,
             high_debug_task=high_debug_task,
             high_debug_ref=high_debug_ref,
-            high_debug_family=high_debug_family)
+            high_debug_family=high_debug_family,
+            quota_basis=quota_basis)
         claim = dict(fresh, state='DISPATCHED')
         return {'result': result, 'attempt': claim['attempt'],
                 'repair_task_id': repair_task_id, 'claim': claim, 'replayed': True,
@@ -462,9 +465,93 @@ def _worker_key(profile):
             'agy': 'agy'}.get(profile)
 
 
+_REPAIR_QUOTA_READ_GUARD = threading.Lock()
+_REPAIR_QUOTA_READ_ORIGINAL = None
+_REPAIR_QUOTA_READ_DEPTH = 0
+_REPAIR_QUOTA_READ_LOCAL = threading.local()
+
+
+class _RepairQuotaRead:
+    """#1019: one repair check's availability reader; it keeps its one view.
+
+    It forwards the check's single read to the shared store and records the
+    view that same read returned. It owns no store attribute, so the store and
+    its class are never changed.
+    """
+
+    def __init__(self, store):
+        self._store = store
+        self.view = None
+
+    def get_worker_observations(self):
+        self.view = self._store.get_worker_observations()
+        return self.view
+
+
+def _captured_fresh_availability(store, worker):
+    """Route one gate's read through its own thread-local capture, else unchanged."""
+    original = _REPAIR_QUOTA_READ_ORIGINAL
+    if original is None or original is _captured_fresh_availability:
+        # A caller that resolved this wrapper just before the last gate restored
+        # the module reader still runs the real read unchanged.
+        from .worker_availability_quota import _fresh_availability as original
+    slot = getattr(_REPAIR_QUOTA_READ_LOCAL, 'current', None)
+    if slot is not None and slot[0] == worker:
+        return original(slot[1], worker)
+    return original(store, worker)
+
+
+@contextlib.contextmanager
+def _repair_quota_read(store, worker):
+    """#1019: give this check a reader it owns for the duration of its read.
+
+    The module's availability reader is wrapped only while a repair gate runs;
+    every thread keeps its own capture, so overlapping checks on the same store
+    each see only the view they read and no thread's capture changes another's.
+    The wrapper is removed when the last check ends. Nothing is set, replaced or
+    deleted on the store or its class.
+    """
+    read = _RepairQuotaRead(store)
+    global _REPAIR_QUOTA_READ_ORIGINAL, _REPAIR_QUOTA_READ_DEPTH
+    with _REPAIR_QUOTA_READ_GUARD:
+        if _REPAIR_QUOTA_READ_DEPTH == 0:
+            _REPAIR_QUOTA_READ_ORIGINAL = worker_availability._fresh_availability
+            worker_availability._fresh_availability = _captured_fresh_availability
+        _REPAIR_QUOTA_READ_DEPTH += 1
+    previous = getattr(_REPAIR_QUOTA_READ_LOCAL, 'current', None)
+    _REPAIR_QUOTA_READ_LOCAL.current = (worker, read)
+    try:
+        yield read
+    finally:
+        _REPAIR_QUOTA_READ_LOCAL.current = previous
+        with _REPAIR_QUOTA_READ_GUARD:
+            _REPAIR_QUOTA_READ_DEPTH -= 1
+            if _REPAIR_QUOTA_READ_DEPTH == 0:
+                worker_availability._fresh_availability = _REPAIR_QUOTA_READ_ORIGINAL
+                _REPAIR_QUOTA_READ_ORIGINAL = None
+
+
+def _repair_quota_gate(store, worker, provider):
+    """#1019: run the unchanged repair quota check and keep the view it read.
+
+    The fresh-quota decision is still worker_availability.fresh_quota_fail on
+    the store and worker key (v93 F1), so the existing single-check contract is
+    unchanged and the check receives the store object itself, never a proxy.
+    The check's one availability read is served by a reader this call owns, so
+    the basis comes from that same view, never a second read: a later read could
+    see a different entry (v91 F1). Nothing is set, replaced or deleted on the
+    store or its class. A read that fails or an entry the store would refuse
+    gives the fixed UNKNOWN basis; recording never refuses the repair.
+    """
+    from . import task_submission_cli
+    with _repair_quota_read(store, worker) as read:
+        failed = worker_availability.fresh_quota_fail(store, worker)
+    return failed, task_submission_cli._quota_basis(provider, read.view)
+
+
 def _delegate_repair(*, task, developer, packet, executor_task, delegate=None,
                      store=None, high_debug_task=None, high_debug_ref=None,
-                     high_debug_family=None, **_route_metadata):
+                     high_debug_family=None, quota_basis=None, **_route_metadata):
     """Resume the original direct Developer route with a bounded repair request."""
     from . import task_submission_cli
 
@@ -509,6 +596,8 @@ def _delegate_repair(*, task, developer, packet, executor_task, delegate=None,
         high_debug_task=high_debug_task,
         high_debug_ref=high_debug_ref,
         high_debug_family=high_debug_family,
+        # #1019: the basis this repair's own quota check read, when it ran.
+        quota_basis=quota_basis,
     )
     # #2503: the repair keeps its read scope; files the findings name outside it are
     # shown and recorded as advice. The advice never changes or blocks the repair.
@@ -723,17 +812,63 @@ def _failed_event(task, *, executor_task, pr_number, github_get, body_holder=Non
     return packet, event
 
 
+def _has_later_security_pass(task, claims, *, executor_task, pr_number, failed_head,
+                             failed_version, store=None):
+    """True when a valid COMPLETED security PASS exists at a later head of the same PR."""
+    for item in claims:
+        if type(item) is not dict:
+            continue
+        item_kind = review_classify.classify_item_kind(item)
+        item_version = review_classify.classify_item_version(item)
+        if (item_kind == review_classify.KIND_SECURITY and
+                item_version != review_classify.UNKNOWN and
+                item_version > failed_version and
+                item.get('state') == 'COMPLETED' and
+                item.get('executor_task') == executor_task and
+                item.get('pr') == pr_number and
+                type(item.get('head_sha')) is str and
+                item.get('head_sha') != failed_head and
+                review_classify.eligible_to_pass(
+                    review_classify.classify_stored_verdict(item))):
+            try:
+                latest, _event_id = review_result._completed_claim_result(
+                    task, item, version=item_version, store=store)
+            except LLMToolError:
+                continue
+            outcome_word = review_classify.classify_verdict_word(
+                latest[2], review_classify.PLACE_EVENT_OUTCOME)
+            if review_classify.eligible_to_pass(outcome_word):
+                return True
+    return False
+
+
 def _failed_security_event(task, *, executor_task, pr_number, body_holder=None,
-                           body_out=None, version=None, store=None):
+                           body_out=None, version=None, store=None,
+                           current_head=None):
     """The repair packet of the newest pending security FAIL event, or of one version.
 
     Security reviews never read GitHub comments; the verdict text and outcome
     come from the bound COMPLETED security claim.
+
+    #3878: when current_head is given and version is None, skip a pending
+    security FAIL event whose failed head is not current_head if a COMPLETED
+    security PASS exists at a later head of the same PR. Skipped events are
+    left unchanged.
     """
     claims = task.get('review_dispatch_claim')
     claims = [claims] if isinstance(claims, dict) else claims
     if type(claims) is not list:
         _refuse('REVIEW_FAIL_EVENT_MISSING')
+    resolved_head = None
+    has_resolved_head = False
+
+    def _d6_head():
+        nonlocal resolved_head, has_resolved_head
+        if not has_resolved_head:
+            resolved_head = current_head() if callable(current_head) else current_head
+            has_resolved_head = True
+        return resolved_head
+
     events = task.get('completion_events', [])
     candidates = []
     for event in events:
@@ -755,6 +890,14 @@ def _failed_security_event(task, *, executor_task, pr_number, body_holder=None,
                 matching_claims.append((claim_version, item))
         if matching_claims:
             claim_version, claim = max(matching_claims, key=lambda pair: pair[0])
+            failed_head = claim.get('head_sha')
+            if (current_head is not None and version is None and
+                    _has_later_security_pass(
+                        task, claims, executor_task=executor_task,
+                        pr_number=pr_number, failed_head=failed_head,
+                        failed_version=claim_version, store=store) and
+                    failed_head != _d6_head()):
+                continue
             candidates.append((event.get('received_at', ''), event, claim_version, claim))
     if not candidates:
         _refuse('REVIEW_FAIL_EVENT_MISSING')
@@ -1882,6 +2025,16 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
     if kind is not None and (type(kind) is not str or kind not in ('formal', 'security')):
         _refuse('REVIEW_KIND_UNSUPPORTED')
     packet_kind = 'formal'
+    resolved_d6_head = None
+    has_d6_head = False
+
+    def get_d6_head():
+        nonlocal resolved_d6_head, has_d6_head
+        if not has_d6_head:
+            resolved_d6_head = _current_d6_head(task, executor_task, current_head)
+            has_d6_head = True
+        return resolved_d6_head
+
     if completion_test_failure is not None:
         packet, ci_identity_sha = _completion_test_failure(
             task, executor_task=executor_task, pr_number=pr_number,
@@ -1894,7 +2047,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         if kind == 'security':
             packet, _event = _failed_security_event(
                 task, executor_task=executor_task, pr_number=pr_number,
-                body_holder=body_holder, store=store)
+                body_holder=body_holder, store=store,
+                current_head=get_d6_head)
             packet_kind = 'security'
         elif kind == 'formal':
             packet, _event = _failed_event(
@@ -1904,7 +2058,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             try:
                 packet, _event = _failed_security_event(
                     task, executor_task=executor_task, pr_number=pr_number,
-                    body_holder=body_holder, store=store)
+                    body_holder=body_holder, store=store,
+                    current_head=get_d6_head)
                 packet_kind = 'security'
             except LLMToolError as exc:
                 if getattr(exc, 'review_repair_code', None) != 'REVIEW_FAIL_EVENT_MISSING':
@@ -1916,13 +2071,15 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         packet = _remote_test_failure(task, executor_task=executor_task,
                                       pr_number=pr_number, receipt=remote_test_receipt,
                                       details=remote_test_details)
-    if _current_d6_head(task, executor_task, current_head) != packet['failed_head']:
+    if get_d6_head() != packet['failed_head']:
         _refuse('REPAIR_HEAD_MOVED')
     # #1502 WP-D D13: no review repair while a dispute on this PR head is OPEN.
     if not test_failure and dispute_open_on(task, pr_number, packet['failed_head']):
         _refuse('REPAIR_DISPUTE_OPEN')
     policy_task = executor_task if claude_cli else task_id
+    repair_quota_basis = None
     def require_original_worker():
+        nonlocal repair_quota_basis
         decision = worker_dispatch.evaluate(
             worker, developer.get('owner_assignment_ref'), policy_task)
         if not decision.allowed:
@@ -1936,7 +2093,10 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             error.review_repair_code = pause
             error.route_pause_resume_step = worker_availability.route_pause_resume_step(worker)
             raise error from None
-        if worker_availability.fresh_quota_fail(store, worker):
+        # #1019: the basis of the availability view this repair check reads.
+        quota_failed, repair_quota_basis = _repair_quota_gate(
+            store, worker, provider_profile)
+        if quota_failed:
             _refuse(worker_availability.REFUSAL_CODE)
     if not auto:
         require_original_worker()
@@ -2121,7 +2281,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                                      store=store,
                                      high_debug_task=high_debug_task,
                                      high_debug_ref=high_debug_ref,
-                                     high_debug_family=high_debug_family)
+                                     high_debug_family=high_debug_family,
+                                     quota_basis=repair_quota_basis)
             saved = store.get(task_id)
             bound = next(claim for claim in saved['review_repair_claims']
                          if claim['repair_task_id'] == existing['repair_task_id'])
@@ -2144,7 +2305,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                 packet_version=packet_version,
                 high_debug_task=high_debug_task,
                 high_debug_ref=high_debug_ref,
-                high_debug_family=high_debug_family)
+                high_debug_family=high_debug_family,
+                quota_basis=repair_quota_basis)
         task_id_for_repair = existing.get('repair_task_id')
         dispatched = existing.get('state') == 'DISPATCHED'
         return {'claim': existing, 'repair_task_id': task_id_for_repair,
@@ -2336,7 +2498,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             delegate_callable=delegate_callable,
             high_debug_task=high_debug_task,
             high_debug_ref=high_debug_ref,
-            high_debug_family=high_debug_family)
+            high_debug_family=high_debug_family,
+            quota_basis=repair_quota_basis)
     finally:
         dispatch_guard.close()
     claim['state'] = 'DISPATCHED'

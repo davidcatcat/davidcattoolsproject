@@ -25,10 +25,12 @@ ROUTE_FAILURE_COUNT_MAX = 10000
 # unavailable. Each route lists only codes that exist on main, with each
 # code's source. There is no suffix composition and no fallback word match, so
 # a Task-level outcome can never enter the streak by accident.
-#   AGY (developer_routes/agy.py): AGY_PROFILE_INVALID (:41), AGY_ENV_INVALID
-#        (:56), AGY_CONFIG_INVALID (:72). AGY_EXIT_NONZERO (task_store.py:3402)
-#        may also be a work error, so it counts only when the record states its
-#        exit diagnostic (blocked_reason 'exit_code=...').
+#   AGY (developer_routes/agy.py): AGY_PROFILE_INVALID (:54), AGY_ENV_INVALID
+#        (:69), AGY_CONFIG_INVALID (:85), and AGY_QUOTA_TEXT_UNCONFIRMED, the
+#        transient free-text-only quota/rate-limit outcome (#3881).
+#        AGY_EXIT_NONZERO (task_store.py:3402) may also be a work error, so it
+#        counts only when the record states its exit diagnostic (blocked_reason
+#        'exit_code=...').
 #   OpenCode (opencode_direct_developer.py unless noted): OPENCODE_AUTH_REQUIRED
 #        (:377), OPENCODE_PROVIDER_FAILED (:407 and :1192),
 #        OPENCODE_RUNTIME_UNAVAILABLE (:867, :897, :966, :1031),
@@ -40,7 +42,7 @@ ROUTE_FAILURE_COUNT_MAX = 10000
 _ROUTE_FAILURE_CODES = {
     'agy': frozenset((
         'AGY_PROFILE_INVALID', 'AGY_ENV_INVALID', 'AGY_CONFIG_INVALID',
-        'AGY_EXIT_NONZERO')),
+        'AGY_QUOTA_TEXT_UNCONFIRMED', 'AGY_EXIT_NONZERO')),
     'opencode': frozenset((
         'OPENCODE_AUTH_REQUIRED', 'OPENCODE_PROVIDER_FAILED',
         'OPENCODE_RUNTIME_INVALID', 'OPENCODE_RUNTIME_UNAVAILABLE',

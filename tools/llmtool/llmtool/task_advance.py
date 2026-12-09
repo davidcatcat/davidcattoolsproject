@@ -4003,8 +4003,14 @@ def _merge_security_claim(record, number, head, events, github_get=None):
     A persisted security REVIEWER event has no outcome (only its inbox state).
     It is skipped only when a COMPLETED security claim at this head recorded
     PASS; without such a claim it still fails closed (#3795).
+
+    #3891: a withheld security review is a COMPLETED security claim with
+    verdict BLOCKED and empty review_text. It records no verdict, so it is
+    skipped, but withheld claims alone never pass: a real security PASS at the
+    exact head is still required.
     """
     security_pass_claim = False
+    security_withheld_claim = False
     try:
         if type(record) is not dict:
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
@@ -4039,6 +4045,13 @@ def _merge_security_claim(record, number, head, events, github_get=None):
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'
             if kind != 'security':
                 continue
+            if review_classify.is_withheld_security_review(claim):
+                # #3891: a withheld security review (#981) is stored as a
+                # COMPLETED security claim with verdict BLOCKED and empty text.
+                # It records no verdict, so it neither refuses nor passes; the
+                # head still needs a real security PASS.
+                security_withheld_claim = True
+                continue
             if claim.get('state') != 'COMPLETED':
                 return 'MERGE_SECURITY_REVIEW_NOT_PASS'
             result = claim.get('review_result')
@@ -4066,11 +4079,14 @@ def _merge_security_claim(record, number, head, events, github_get=None):
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'
             if kind != 'security':
                 continue
-            if (security_pass_claim and 'outcome' not in event and
+            if ((security_pass_claim or security_withheld_claim) and
+                    'outcome' not in event and
                     event.get('state') in _INBOX_EVENT_STATES):
                 # #3795: a persisted security REVIEWER event is the inbox
                 # delivery record; it never carries a verdict. Its verdict is
-                # the bound security claim at this head, checked PASS above.
+                # the bound security claim at this head, checked above. #3891:
+                # a withheld claim is also bound here, and its persisted event
+                # still carries no verdict.
                 continue
             outcome = event.get('outcome') or event.get('state')
             if outcome == 'REVIEW_PASS':
@@ -4078,6 +4094,10 @@ def _merge_security_claim(record, number, head, events, github_get=None):
             if outcome in ('REVIEW_FAIL', 'REVIEW_BLOCKED'):
                 return 'MERGE_SECURITY_REVIEW_NOT_PASS'
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
+        if security_withheld_claim and not security_pass_claim:
+            # #3891: withheld claims alone never pass. A real security PASS at
+            # this exact head is still required.
+            return 'MERGE_SECURITY_REVIEW_NOT_PASS'
         if not callable(github_get):
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
         if type(number) is not int or number < 1 or type(head) is not str or _HEX40.fullmatch(head) is None:
@@ -5670,6 +5690,43 @@ def _unrecorded_security_fix_claim(record, number, head, events, store, executor
         return claim
     except Exception:
         return None
+
+
+def _security_dispatch_needed(record, number, head, github_get):
+    """#3880: True only when the formal dispatch gate (#3628) would refuse SECURITY_REVIEW_REQUIRED.
+
+    The same two checks dispatch_review makes before a formal claim: the head
+    needs a security review (review_result.security_required is True) and has
+    no security PASS (review_dispatch._head_has_security_pass). The PASS check
+    runs first, so a head with a PASS reads nothing more. A head that already
+    has a formal claim is left alone (dispatch_review refuses a security review
+    after a formal one), and any doubt returns False: the formal dispatch and
+    its own refusal are then unchanged.
+    """
+    try:
+        claims = _claims(record)
+        if any(type(item) is dict and item.get('pr') == number and
+               item.get('head_sha') == head and
+               review_classify.classify_item_kind(item) == review_classify.KIND_FORMAL
+               for item in claims):
+            return False
+        if review_dispatch._head_has_security_pass(record, claims, number, head):
+            return False
+        return review_result.security_required(
+            record, number, head, github_get=github_get) is True
+    except Exception:
+        return False
+
+
+def _security_dispatch_version(record):
+    """#3880: the next free version in the security space (91 and up).
+
+    One above every stored claim version (ruling claims included, as
+    _next_version counts them), and never below the first security version,
+    so dispatch_review derives the security kind from it.
+    """
+    versions = [_claim_version(item) for item in _claims(record)]
+    return max([FORMAL_REVIEW_MAX_VERSION] + [v for v in versions if v is not None]) + 1
 
 
 def _next_version(versions, security_pass_at_head):
@@ -9944,6 +10001,13 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                    'codes': list(codes) if type(codes) is list else []}
         if type(result.get('redispatch')) is dict:
             planned['redispatch'] = dict(result['redispatch'])
+        if type(result.get('security_review_version')) is int:
+            # #3880: the plan names the security review the real advance
+            # dispatches. Only that step sets security_review_version (always
+            # with the security kind), so the kind is written here from the
+            # module constant, never read back from the result (#2680 guard).
+            planned['review_kind'] = review_classify.KIND_SECURITY
+            planned['security_review_version'] = result['security_review_version']
         if ((COMPLETED_REVIEW_RESULT_UNRECORDABLE in planned['codes'] or
                 MAC_CI_LABEL_NO_RUN in planned['codes']) and
                 type(result.get('next')) is str):
@@ -10299,6 +10363,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     review_unknown_next = None
     unrecordable_stop = False    # #3270: step, codes, result and next are already set
     security_record_claim = None  # #3842: an unrecorded COMPLETED security FIX claim
+    security_dispatch_version = None  # #3880: the security review this step dispatches
     if (step in ('REPAIR_REVIEW', 'REPAIR_RETRY', 'NEEDS_ATTENTION') and
             number is not None and
             _head_review_claim(record, number, d6['result_head']) is None):
@@ -10482,6 +10547,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             codes, result = [], None
             redispatch_reason = None
         elif security_code is not None:
+            # #3880: this also covers a security review still running at the
+            # head (a CLAIMED claim): nothing new is dispatched.
             step = (REVIEW_SECURITY_UNKNOWN
                     if security_code == 'MERGE_SECURITY_REVIEW_UNKNOWN'
                     else REVIEW_SECURITY_NOT_PASS)
@@ -10489,6 +10556,16 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             result = _security_merge_refusal(
                 security_code, number=number, head=d6['result_head'],
                 task_id=task_id)['result']
+        elif (rerun_version is None and blocked_reviewer is None and
+                redispatch_reason is None and
+                _security_dispatch_needed(record, number, d6['result_head'], get)):
+            # #3880: the formal dispatch would be refused SECURITY_REVIEW_REQUIRED
+            # (the #3628 gate, unchanged). This step dispatches the head's
+            # security review instead, through the same dispatch_review entry
+            # point `task review --version 9N` uses (its gates, quota, Reviewer
+            # selection and claim rules). The formal review follows only after
+            # a security PASS at this head.
+            security_dispatch_version = _security_dispatch_version(record)
     if (step in _SECURITY_FIX_LATE_STEPS and security_record_claim is None and
             number is not None and integration_pr is None and type(pr) is dict and
             pr.get('state') == 'open' and pr.get('merged') is not True):
@@ -10547,6 +10624,11 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         if step == 'DISPATCH_REVIEW' and redispatch_reason is not None:
             codes.extend(('REVIEW_REDISPATCHED', redispatch_reason))
         planned = _plan_action(record, step, codes)
+        if (step == 'DISPATCH_REVIEW' and security_dispatch_version is not None and
+                planned.get('step') == 'DISPATCH_REVIEW'):
+            # #3880: the plan names the security review the real advance dispatches.
+            planned['review_kind'] = review_classify.KIND_SECURITY
+            planned['security_review_version'] = security_dispatch_version
         if (step == 'DISPATCH_REVIEW' and redispatch_reason is not None and
                 planned.get('step') == 'DISPATCH_REVIEW'):
             planned['redispatch'] = _redispatch_attribution(
@@ -10665,6 +10747,39 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         pass   # _route_ci_failure already set the step, codes and result.
     elif unrecordable_stop:
         pass   # #3270: a plan already set the stop; nothing below acts on it.
+    elif step == 'DISPATCH_REVIEW' and security_dispatch_version is not None:
+        # #3880: the manual security dispatch's call (`task review --version 9N`):
+        # dispatch_review with no explicit Reviewer, so it selects the security
+        # Reviewer and applies every security gate, the quota check and the
+        # claim rules itself. No formal Reviewer fallback replaces a refusal;
+        # each refusal reaches the result under its own code.
+        invoke = dispatch_review_call or review_dispatch.dispatch_review
+        try:
+            result = invoke(store=store, task_id=task_id, executor_task=executor_task,
+                            pr_number=number, version=security_dispatch_version)
+        except Exception as exc:
+            ack_context['failed'] = True
+            codes.append(_refusal(exc, 'review_dispatch_code'))
+            failure = _failure_reason(getattr(exc, 'review_failure_reason', None))
+            if failure is not None:
+                codes.append(failure)
+            refusal_dict = _well_formed_review_refusal(getattr(exc, 'review_refusal', None))
+        if type(result) is dict:
+            # The same verdict post the formal dispatch step makes below.
+            review_text = result.get('review_text')
+            if (result.get('state') == 'COMPLETED' and
+                    type(review_text) is str and review_text and
+                    _caller_posts_verdict(result)):
+                try:
+                    _post_review_verdict_comment(
+                        _publish_run_gh if publish_gh_runner is None else publish_gh_runner,
+                        d6.get('root') or cwd or os.getcwd(), number, review_text)
+                except Exception:
+                    ack_context['failed'] = True
+                    codes.append('REVIEW_VERDICT_COMMENT_FAILED')
+            if 'review_text' in result:
+                result = dict(result)
+                result.pop('review_text', None)
     elif step == 'DISPATCH_REVIEW':
         rerun_recorded = True
         if rerun_version is not None:
@@ -11283,6 +11398,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     if security_recorded is not None:
         # #3842: the security result this call recorded before its review repair.
         advance_result['security_review_result'] = security_recorded
+    if step == 'DISPATCH_REVIEW' and security_dispatch_version is not None:
+        # #3880: this step dispatched (or tried to dispatch) the security review.
+        advance_result['review_kind'] = review_classify.KIND_SECURITY
+        advance_result['security_review_version'] = security_dispatch_version
     if redispatch_info is not None and redispatch_reason is not None:
         advance_result['redispatch'] = _redispatch_attribution(
             redispatch_from, redispatch_reason, redispatch_info[1],
