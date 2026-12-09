@@ -39,6 +39,7 @@ CLAIMED_AT = '2026-10-27T00:00:00Z'
 POSTED_AT = '2026-10-27T01:00:00Z'
 COMMENT_ID = 7
 TRANSITION_INVALID = 'REVIEW_DISPATCH_CLAIM_TRANSITION_INVALID'
+CLAIM_INVALID = 'REVIEW_DISPATCH_CLAIM_INVALID'
 USAGE = {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15,
          'cached_prompt_tokens': 0}
 
@@ -507,6 +508,14 @@ class ClaudeClaimStoreTransitionTests(unittest.TestCase):
         record = store.get(TASK)
         security = dict(record['review_dispatch_claim'][0], version=91, state='CLAIMED',
                         native_session_id=None, review_kind='security')
+        # security v93 F2: dispatch records the Claude route on formal claims
+        # only, and the store refuses it on a security claim.
+        with self.assertRaises(LLMToolError):
+            store.compare_and_update(
+                TASK, expected={'record_sha256': record['record_sha256']},
+                review_dispatch_claim=record['review_dispatch_claim'] + [security])
+        self.assertEqual(store.get(TASK)['record_sha256'], record['record_sha256'])
+        security.pop('reviewer_route')
         store.compare_and_update(
             TASK, expected={'record_sha256': record['record_sha256']},
             review_dispatch_claim=record['review_dispatch_claim'] + [security])
@@ -561,6 +570,124 @@ class ClaudeClaimStoreTransitionTests(unittest.TestCase):
     def test_store_refuses_completion_from_another_state(self):
         self.assert_refused(self.store_with_event(
             'unknown', state='UNKNOWN', unknown_reason='CAUSE_NOT_ESTABLISHED'))
+
+    # security v93 F1: the stored text itself must match the claim and result.
+
+    def text_result(self, store, text, verdict, **changes):
+        result = {'task_id': TASK, 'run_id': RUN, 'contract_digest': _digest(store),
+                  'head': HEAD, 'verdict': verdict, 'review_text': text,
+                  'comment_id': COMMENT_ID,
+                  'source': {'kind': 'CLAUDE_TRANSCRIPT',
+                             'output_sha256': review_result.review_text_digest(text)}}
+        result.update(changes)
+        return result
+
+    def assert_result_refused(self, store, result):
+        before = store.get(TASK)
+        claim = before['review_dispatch_claim'][0]
+        with self.assertRaises(LLMToolError) as raised:
+            store.compare_and_update(
+                TASK, expected={'record_sha256': before['record_sha256']},
+                review_dispatch_claim=[dict(claim, state='COMPLETED', review_result=result)])
+        self.assertIn(getattr(raised.exception, 'task_store_error_code', None),
+                      (TRANSITION_INVALID, CLAIM_INVALID))
+        self.assertEqual(store.get(TASK)['record_sha256'], before['record_sha256'])
+        self.assertEqual(_claim(store)['state'], 'DISPATCHED')
+
+    def test_store_refuses_a_text_of_another_version(self):
+        store = self.store_with_event('text-version')
+        text = _verdict(_digest(store), version=2).rstrip()
+        self.assert_result_refused(store, self.text_result(store, text, 'PASS'))
+
+    def test_store_refuses_a_text_of_another_head(self):
+        store = self.store_with_event('text-head')
+        text = _verdict(_digest(store), head=OTHER_HEAD).rstrip()
+        self.assert_result_refused(store, self.text_result(store, text, 'PASS'))
+
+    def test_store_refuses_a_fail_text_stored_as_pass(self):
+        # The REVIEW_PASS event the stored verdict word would name exists ...
+        store = self.store_with_event('text-word-pass')
+        text = _verdict(_digest(store), 'FAIL').rstrip()
+        self.assert_result_refused(store, self.text_result(store, text, 'PASS'))
+        # ... and so does the REVIEW_FAIL event the text names: still refused.
+        store = self.store_with_event('text-word-fail', outcome='REVIEW_FAIL')
+        text = _verdict(_digest(store), 'FAIL').rstrip()
+        self.assert_result_refused(store, self.text_result(store, text, 'PASS'))
+
+    def test_store_refuses_a_fail_text_without_its_own_event(self):
+        # Only the REVIEW_PASS event is recorded; the FAIL text names REVIEW_FAIL.
+        store = self.store_with_event('text-event')
+        text = _verdict(_digest(store), 'FAIL').rstrip()
+        self.assert_result_refused(store, self.text_result(store, text, 'FAIL'))
+
+    def test_store_refuses_a_malformed_pass_text(self):
+        store = self.store_with_event('text-malformed')
+        text = _verdict(_digest(store), accept=False).rstrip()
+        self.assert_result_refused(store, self.text_result(store, text, 'PASS'))
+
+    def test_store_refuses_a_text_bound_to_another_run(self):
+        store = self.store_with_event('text-run')
+        text = _verdict(_digest(store)).rstrip().replace(f'run={RUN}', 'run=' + 'd' * 32)
+        self.assert_result_refused(store, self.text_result(store, text, 'PASS'))
+
+    def test_store_refuses_a_source_digest_of_another_text(self):
+        store = self.store_with_event('text-digest')
+        text = _verdict(_digest(store)).rstrip()
+        other = review_result.review_text_digest(text + ' changed')
+        self.assert_result_refused(store, self.text_result(
+            store, text, 'PASS', source={'kind': 'CLAUDE_TRANSCRIPT', 'output_sha256': other}))
+
+    def test_store_accepts_a_fix_marker_fail_text(self):
+        store = self.store_with_event('text-fix', outcome='REVIEW_FAIL')
+        self.complete(store, status='FIX')
+        claim = _claim(store)
+        self.assertEqual(claim['state'], 'COMPLETED')
+        self.assertEqual(claim['review_result']['verdict'], 'FAIL')
+
+
+class ClaudeResultOutcomeTests(unittest.TestCase):
+    """security v93 F1/F3: the store's own reading of a stored Claude result."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = _make_store(Path(os.path.realpath(self.temp.name)) / 'store')
+        self.record = self.store.get(TASK)
+        self.digest = _digest(self.store)
+
+    def outcome(self, text, verdict, **claim_changes):
+        claim = dict(self.record['review_dispatch_claim'][0], state='COMPLETED',
+                     review_result={
+                         'task_id': TASK, 'run_id': RUN, 'contract_digest': self.digest,
+                         'head': HEAD, 'verdict': verdict, 'review_text': text,
+                         'comment_id': COMMENT_ID,
+                         'source': {'kind': 'CLAUDE_TRANSCRIPT',
+                                    'output_sha256': review_result.review_text_digest(text)}})
+        claim.update(claim_changes)
+        return task_store._claude_reviewer_result_outcome(self.record, claim)
+
+    def test_bound_texts_give_their_own_event_outcome(self):
+        self.assertEqual(self.outcome(_verdict(self.digest).rstrip(), 'PASS'), 'REVIEW_PASS')
+        self.assertEqual(self.outcome(_verdict(self.digest, 'FAIL').rstrip(), 'FAIL'),
+                         'REVIEW_FAIL')
+        self.assertEqual(self.outcome(_verdict(self.digest, 'FIX').rstrip(), 'FAIL'),
+                         'REVIEW_FAIL')
+
+    def test_mismatched_texts_give_none(self):
+        self.assertIsNone(self.outcome(_verdict(self.digest, version=2).rstrip(), 'PASS'))
+        self.assertIsNone(self.outcome(_verdict(self.digest, head=OTHER_HEAD).rstrip(), 'PASS'))
+        self.assertIsNone(self.outcome(_verdict(self.digest, 'FAIL').rstrip(), 'PASS'))
+        self.assertIsNone(self.outcome(_verdict(self.digest).rstrip(), 'FAIL'))
+        self.assertIsNone(self.outcome(_verdict(self.digest, accept=False).rstrip(), 'PASS'))
+        self.assertIsNone(self.outcome('no verdict here', 'PASS'))
+
+    def test_security_and_unrouted_claims_give_none(self):
+        text = _verdict(self.digest, version=91).rstrip()
+        self.assertIsNone(self.outcome(text, 'PASS', version=91, review_kind='security'))
+        unrouted = {key: value for key, value in self.record['review_dispatch_claim'][0].items()
+                    if key != 'reviewer_route'}
+        self.record = dict(self.record, review_dispatch_claim=[unrouted])
+        self.assertIsNone(self.outcome(_verdict(self.digest).rstrip(), 'PASS'))
 
 
 if __name__ == '__main__':

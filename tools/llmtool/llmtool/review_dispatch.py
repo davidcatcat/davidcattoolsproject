@@ -3262,10 +3262,11 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
              'rules_sha256': rules_sha256, 'review_kind': kind}
     if reviewer_role.get('account') is not None:
         claim['account'] = reviewer_role['account']
-    if reviewer_key == 'claude-reviewer':
+    if reviewer_key == 'claude-reviewer' and kind == review_classify.KIND_FORMAL:
         # #3899 (security v91 F1): the account mode does not name the route, so
         # the claim records it; only such a claim may later complete from its
-        # Claude session transcript. Codex and AGY claims stay as they were.
+        # Claude session transcript. Codex and AGY claims, and security claims
+        # (security v93 F2), stay as they were on main.
         claim['reviewer_route'] = 'claude-reviewer'
     try:
         store.compare_and_update(task_id, expected={'record_sha256': task['record_sha256']},
