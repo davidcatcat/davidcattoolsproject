@@ -117,9 +117,10 @@ class TimeoutReportTest(unittest.TestCase):
         # The interrupted module's final word never decides the running module.
         self.assertNotIn("  running: test_first", output)
 
-    def test_hosted_unstarted_module_at_total_deadline_is_unknown(self):
+    def test_hosted_deadline_module_is_reported_from_recorded_failure(self):
         # remote_test_receipt.py appends the next planned module with NO_FINAL
-        # and ran=0 when the 540 s total deadline expires before it starts.
+        # and ran=0 when the 540 s total deadline expires. The receipt names
+        # that module in failures and module_results, so it is reported.
         task_id = "f" * 32
         _write_record(self.root, task_id, [_receipt(
             modules=("test_alpha", "test_beta", "test_gamma"),
@@ -132,29 +133,32 @@ class TimeoutReportTest(unittest.TestCase):
         _, output = _run(self.root)
 
         self.assertIn("task=" + task_id, output)
-        self.assertIn("  running: unknown", output)
-        self.assertNotIn("  running: test_gamma", output)
+        self.assertIn("  running: test_gamma", output)
 
-    def test_ec2_timeout_before_a_later_module_is_recorded_is_unknown(self):
-        # remote_test_part1.py can raise TimeoutExpired while executing a later
-        # module, after an earlier module already failed and was recorded. The
-        # interrupted module is absent from both failures and module_results.
-        task_id = "b" * 32
+    def test_hosted_late_module_timeout_without_final_word_is_reported(self):
+        # A hosted module can start with less than the remaining total budget
+        # and time out at the 540 s deadline with no final word or Ran line
+        # (NO_FINAL, ran=0). Its failure and module_results entries still name
+        # it, so it is the running module rather than unknown.
+        task_id = "d" * 32
         _write_record(self.root, task_id, [_receipt(
             modules=("test_alpha", "test_beta", "test_gamma"),
-            failures=("test_beta",), elapsed=100,
+            failures=("test_beta",), elapsed=540,
             module_results=[_module_result("test_alpha", "OK"),
-                            _module_result("test_beta",
-                                           "FAILED (failures=1)")])])
+                            {"module": "test_beta", "ran": 0, "skipped": 0,
+                             "final": "NO_FINAL"}])])
 
         _, output = _run(self.root)
 
         self.assertIn("task=" + task_id, output)
-        self.assertIn("  running: unknown", output)
-        self.assertNotIn("  running: test_beta", output)
+        self.assertIn("  running: test_beta", output)
+        self.assertNotIn("  running: unknown", output)
 
-    def test_ec2_cleanup_timeout_after_a_failed_module_is_unknown(self):
-        task_id = "e" * 32
+    def test_module_timeout_after_a_failed_summary_is_reported(self):
+        # Both producers append the interrupted module to failures and record
+        # it in module_results even when it already emitted a FAILED summary.
+        # The final word therefore never makes the module unknown.
+        task_id = "c" * 32
         _write_record(self.root, task_id, [_receipt(
             modules=("test_alpha", "test_beta"), failures=("test_beta",),
             elapsed=200,
@@ -165,11 +169,46 @@ class TimeoutReportTest(unittest.TestCase):
         _, output = _run(self.root)
 
         self.assertIn("task=" + task_id, output)
+        self.assertIn("  running: test_beta", output)
+        self.assertNotIn("  running: unknown", output)
+
+    def test_ec2_timeout_before_a_later_module_is_recorded_is_unknown(self):
+        # remote_test_part1.py can raise TimeoutExpired while executing a later
+        # module. The interrupted module is absent from both failures and
+        # module_results, so the receipt names no running module.
+        task_id = "b" * 32
+        _write_record(self.root, task_id, [_receipt(
+            modules=("test_alpha", "test_beta", "test_gamma"),
+            failures=(), elapsed=480,
+            module_results=[_module_result("test_alpha", "OK"),
+                            _module_result("test_beta", "OK")])])
+
+        _, output = _run(self.root)
+
+        self.assertIn("task=" + task_id, output)
+        self.assertIn("  running: unknown", output)
+
+    def test_ec2_cleanup_timeout_after_a_failed_module_is_unknown(self):
+        # The cleanup timeout ends the run outside any module. The last
+        # recorded result belongs to a later module that already passed, so the
+        # earlier failure is not the running module.
+        task_id = "e" * 32
+        _write_record(self.root, task_id, [_receipt(
+            modules=("test_alpha", "test_beta", "test_gamma"),
+            failures=("test_beta",), elapsed=540,
+            module_results=[_module_result("test_alpha", "OK"),
+                            _module_result("test_beta",
+                                           "FAILED (failures=1)"),
+                            _module_result("test_gamma", "OK")])])
+
+        _, output = _run(self.root)
+
+        self.assertIn("task=" + task_id, output)
         self.assertIn("  running: unknown", output)
         self.assertIn("test_beta=FAILED (failures=1)", output)
         self.assertIn("TOTALS BY RUNNING MODULE\nunknown: 1\n", output)
         self.assertIn("TOTALS BY ELAPSED BAND\n"
-                      "<60s: 0\n60-179s: 0\n180-539s: 1\n>=540s: 0\n", output)
+                      "<60s: 0\n60-179s: 0\n180-539s: 0\n>=540s: 1\n", output)
 
     def test_totals_group_by_running_module_and_elapsed_band(self):
         fixtures = (
