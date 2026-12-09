@@ -191,7 +191,7 @@ This single recurring schedule (about every 5 minutes in the PM session, for exa
 **Row audit:** each sweep record lists every running and queue row as ref, who is on it now (Task, PR check or sub-agent, with ID) and next step. Nobody is allowed for one sweep only: by the next sweep the row is dispatched, moved to queue or blocked with a real reason, or raised to the Owner. A short no-change record is not allowed while any row says Nobody (Owner 2026-11-07, #763).
 
 <a id="sweep-record"></a>
-**Sweep record:** post a sweep comment on tracking Issue #763 only when there is an unworked row, an Owner item, a dispatch, a state change or an anomaly (E4) (no new Issue, no raw logs), starting with the exact whole-line marker:
+**Sweep record:** post a sweep comment on tracking Issue #3959 (it continues #763, which reached GitHub's 2500-comment limit on 2026-12-10) only when there is an unworked row, an Owner item, a dispatch, a state change or an anomaly (E4) (no new Issue, no raw logs), starting with the exact whole-line marker:
 
 `<!-- activity: type=pm_progress actor=PM target=PM status=SWEEP -->`
 
@@ -207,7 +207,7 @@ Sweep records must never use `target=Owner`, so [llmtool_monitor.py](../../../sc
 **Anomalies, notifications and schedule control:**
 
 - Zero new dispatch while executable work and a free Developer are available below the concurrency cap is an anomaly, not **IDLE**.
-- Normal sweeps are silent in chat (send no chat message) and post a sweep comment on tracking Issue #763 only under the [Sweep record condition](#sweep-record); anomalies, sweep failures, Developer start failures and real Owner decisions also get dedicated GitHub records.
+- Normal sweeps are silent in chat (send no chat message) and post a sweep comment on tracking Issue #3959 only under the [Sweep record condition](#sweep-record); anomalies, sweep failures, Developer start failures and real Owner decisions also get dedicated GitHub records.
 - Owner asks use `<!-- activity: type=waiting_owner actor=PM target=Owner status=WAITING -->`; a relayed Owner answer uses `<!-- activity: type=pm_progress actor=PM target=Owner status=ANSWERED -->` (never an `actor=Owner` marker; the Owner does not use GitHub); verify both with `llmtool_monitor.py --once`.
 - An Owner ask is made only when its `type=waiting_owner` marker is posted and shows in `llmtool_monitor.py --once`. Post it before asking in chat; a chat-only ask does not count, because the Owner does not scroll back (Owner 2026-11-07, #763).
 - Status answers give numbers first (`dispatched`, `merged`, `remaining`).
