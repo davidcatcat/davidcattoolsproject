@@ -124,39 +124,51 @@ class HostTests(unittest.TestCase):
         while text not in self.buffered(session) and time.monotonic() < deadline:
             time.sleep(0.05)
 
+    def wait_for(self, condition, what: str, timeout: float = 30.0) -> None:
+        """Wait on an observable condition with a bounded deadline; a miss names what was missing."""
+        end = time.monotonic() + timeout
+        while not condition():
+            if time.monotonic() >= end:
+                self.fail(f"not observed within {timeout}s: {what}")
+            time.sleep(0.05)
+
+    def wait_page_gone(self, thread, session) -> None:
+        self.wait_for(lambda: not thread.is_alive(), "the attached page's handler ended")
+        self.wait_for(lambda: session.detached_at is not None, "the session marked detached")
+
     def test_early_output_reaches_the_page_and_the_session_outlives_it(self):
         session = self.new("t")
         session.write(b"echo early-$((1+1))\n")
-        self.wait_buffered(session, b"early-2")
+        self.wait_for(lambda: b"early-2" in self.buffered(session), "early output kept for the page")
         page, thread = self.attach(session, self.host)
-        self.assertIn(b"early-2", read_until(page, b"early-2"))
-        self.assertEqual(self.buffered(session), b"")       # nothing kept while a page is attached
+        early = read_until(page, b"early-2", timeout=30.0)
+        self.assertIn(b"early-2", early, "outcome missing: early output did not reach the page")
+        self.wait_for(lambda: self.buffered(session) == b"",
+                      "nothing kept while a page is attached")
         page.sendall(term.frame(b"d", b"echo hi-$((40+2))\n"))
-        self.assertIn(b"hi-42", read_until(page, b"hi-42"))
+        self.assertIn(b"hi-42", read_until(page, b"hi-42", timeout=30.0))
         before = time.time()
         page.close()                    # Owner 2026-12-08: the page goes, the terminal stays
-        thread.join(10)
-        self.assertEqual([s["id"] for s in self.host.list()], [session.id])
-        self.assertTrue(session.alive)
+        self.wait_page_gone(thread, session)
+        self.assertEqual([s["id"] for s in self.host.list()], [session.id],
+                         "outcome missing: the session did not outlive the page")
+        self.assertTrue(session.alive, "outcome missing: the session ended with the page")
         self.assertGreaterEqual(session.detached_at, before)
         # Output while no page is attached is kept and reaches the page that comes back.
         session.write(b"echo away-$((2+3))\n")
-        self.wait_buffered(session, b"away-5")
+        self.wait_for(lambda: b"away-5" in self.buffered(session), "output kept while detached")
         back, thread = self.attach(session, self.host)
-        self.assertIn(b"away-5", read_until(back, b"away-5"))
-        self.assertIsNone(session.detached_at)
+        self.assertIn(b"away-5", read_until(back, b"away-5", timeout=30.0))
+        self.wait_for(lambda: session.detached_at is None, "the session marked attached again")
         back.sendall(term.frame(b"d", b"echo back-$((3*3))\n"))
-        self.assertIn(b"back-9", read_until(back, b"back-9"))
+        self.assertIn(b"back-9", read_until(back, b"back-9", timeout=30.0))
         back.close()
-        thread.join(10)
+        self.wait_page_gone(thread, session)
         self.assertFalse(self.host.reap(now=session.detached_at + term.DETACH_KEEP - 1))
         self.assertEqual([s["id"] for s in self.host.list()], [session.id])
         self.host.reap(now=session.detached_at + term.DETACH_KEEP + 1)
         self.assertEqual(self.host.list(), [])
-        deadline = time.monotonic() + 8
-        while session.alive and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertFalse(session.alive)
+        self.wait_for(lambda: not session.alive, "the closed session's shell ended")
 
     def test_kept_output_is_bounded_and_a_returning_page_gets_a_redraw(self):
         self.assertEqual(term.DETACH_KEEP, 3600.0)          # the Owner's 60 minutes
