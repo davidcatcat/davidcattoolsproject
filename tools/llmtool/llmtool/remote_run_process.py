@@ -36,6 +36,16 @@ LAUNCH_STATE_NOT_LAUNCHED = 'NOT_LAUNCHED'
 LAUNCH_STATE_UNCERTAIN = 'UNCERTAIN'
 LAUNCH_STATES = (LAUNCH_STATE_LAUNCHED, LAUNCH_STATE_NOT_LAUNCHED, LAUNCH_STATE_UNCERTAIN)
 
+# Fixed time, in seconds, that the caller waits for the host's own report past
+# the limit it was given (#3938). The host-side clock starts only after the SSH
+# connection and the host interpreter are up, and the host still needs time to
+# clean up the process tree and send its closing frame. Without this allowance
+# the caller stopped waiting before a host that reached the limit could report
+# its timeout and its confirmed cleanup, so every run that reached its limit
+# ended with cleanup unknown. The caller's total wait for one call stays at
+# most the given limit plus this allowance. Read at each call.
+REMOTE_HOST_REPORT_ALLOWANCE = 10.0
+
 # Host-side user-namespace sandbox tool (bubblewrap). Read when a runner is built.
 SANDBOX_EXECUTABLE = '/usr/bin/bwrap'
 
@@ -1236,6 +1246,14 @@ def _validate_timeout(timeout: Any) -> int | float:
     return timeout
 
 
+def _report_allowance() -> float:
+    allowance = REMOTE_HOST_REPORT_ALLOWANCE
+    if (type(allowance) not in (int, float) or not math.isfinite(allowance) or
+            allowance < 0):
+        raise RouteError(REMOTE_RUN_INVALID)
+    return float(allowance)
+
+
 def _ssh_transport(argv: Sequence[str], script: str, timeout: int | float) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         list(argv),
@@ -1475,6 +1493,16 @@ def build_remote_runner(
     ends the call with ``REMOTE_SANDBOX_REFUSED``. There is no
     unconfined fallback. After each call ``runner.last_launch_state`` names
     the launch state.
+
+    The host gets the call's limit and enforces it on its own clock. The
+    caller waits for the host's report for at most that limit plus
+    ``REMOTE_HOST_REPORT_ALLOWANCE`` (#3938), so a host that reaches the limit
+    can still report its timeout and whether its cleanup was confirmed. The
+    caller's own limit still decides the run: a host exit report that
+    arrives after that limit (but within the allowance) ends the call as a
+    timeout, with the cleanup confirmed by that report. A lost connection,
+    or a host that does not answer within the extended wait, still leaves
+    the cleanup unknown.
     """
     valid_host = _validate_host(host)
     valid_user = _validate_user(user)
@@ -1552,12 +1580,16 @@ def build_remote_runner(
         remaining = caller_deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError('remote runner timed out')
+        # The host's clock starts later than the caller's, so the caller waits
+        # a fixed allowance past its own limit for the host's report (#3938).
+        # The total wait for this call stays within the limit plus it.
+        report_wait = remaining + _report_allowance()
         progress = _new_launch_progress()
         # From here on the command may reach the host: only the host's own
         # frames can prove a launch or a non-launch.
         runner.last_launch_state = LAUNCH_STATE_UNCERTAIN
         try:
-            result = execute_transport(tuple(ssh_argv), script, remaining)
+            result = execute_transport(tuple(ssh_argv), script, report_wait)
         except (subprocess.TimeoutExpired, TimeoutError) as exc:
             partial_stdout = getattr(exc, 'stdout', None)
             if type(partial_stdout) is bytes and partial_stdout.startswith(_STARTED_HEADER):
@@ -1626,7 +1658,16 @@ def build_remote_runner(
         finally:
             runner.last_launch_state = _launch_state_from_progress(progress)
         runner.last_boot_id = boot_id_holder[0]
+        # The host writes its exit report only after it confirmed the cleanup
+        # of the whole process tree, so the cleanup is confirmed either way.
         runner.last_cleanup_status = 'CONFIRMED'
+        # The caller's own limit still decides the run (#3938): the report
+        # allowance only gives the host time to send its report. An exit
+        # report that arrives after the caller's limit ends the call as a
+        # timeout, with the host's confirmed cleanup (so no host hold). The
+        # caller's total wait stays bounded by the transport wait above.
+        if time.monotonic() >= caller_deadline:
+            raise TimeoutError('remote runner timed out')
         return exit_code, stdout_bytes, stderr_bytes
 
     runner.last_cleanup_status = 'UNKNOWN'
