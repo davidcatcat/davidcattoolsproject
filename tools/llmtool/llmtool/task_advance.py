@@ -4003,8 +4003,14 @@ def _merge_security_claim(record, number, head, events, github_get=None):
     A persisted security REVIEWER event has no outcome (only its inbox state).
     It is skipped only when a COMPLETED security claim at this head recorded
     PASS; without such a claim it still fails closed (#3795).
+
+    #3891: a withheld security review is a COMPLETED security claim with
+    verdict BLOCKED and empty review_text. It records no verdict, so it is
+    skipped, but withheld claims alone never pass: a real security PASS at the
+    exact head is still required.
     """
     security_pass_claim = False
+    security_withheld_claim = False
     try:
         if type(record) is not dict:
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
@@ -4039,6 +4045,13 @@ def _merge_security_claim(record, number, head, events, github_get=None):
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'
             if kind != 'security':
                 continue
+            if review_classify.is_withheld_security_review(claim):
+                # #3891: a withheld security review (#981) is stored as a
+                # COMPLETED security claim with verdict BLOCKED and empty text.
+                # It records no verdict, so it neither refuses nor passes; the
+                # head still needs a real security PASS.
+                security_withheld_claim = True
+                continue
             if claim.get('state') != 'COMPLETED':
                 return 'MERGE_SECURITY_REVIEW_NOT_PASS'
             result = claim.get('review_result')
@@ -4066,11 +4079,14 @@ def _merge_security_claim(record, number, head, events, github_get=None):
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'
             if kind != 'security':
                 continue
-            if (security_pass_claim and 'outcome' not in event and
+            if ((security_pass_claim or security_withheld_claim) and
+                    'outcome' not in event and
                     event.get('state') in _INBOX_EVENT_STATES):
                 # #3795: a persisted security REVIEWER event is the inbox
                 # delivery record; it never carries a verdict. Its verdict is
-                # the bound security claim at this head, checked PASS above.
+                # the bound security claim at this head, checked above. #3891:
+                # a withheld claim is also bound here, and its persisted event
+                # still carries no verdict.
                 continue
             outcome = event.get('outcome') or event.get('state')
             if outcome == 'REVIEW_PASS':
@@ -4078,6 +4094,10 @@ def _merge_security_claim(record, number, head, events, github_get=None):
             if outcome in ('REVIEW_FAIL', 'REVIEW_BLOCKED'):
                 return 'MERGE_SECURITY_REVIEW_NOT_PASS'
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
+        if security_withheld_claim and not security_pass_claim:
+            # #3891: withheld claims alone never pass. A real security PASS at
+            # this exact head is still required.
+            return 'MERGE_SECURITY_REVIEW_NOT_PASS'
         if not callable(github_get):
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
         if type(number) is not int or number < 1 or type(head) is not str or _HEX40.fullmatch(head) is None:
