@@ -604,18 +604,23 @@ def _utc(value):
 def auth_refusal_covered(entry, record):
     """True only when ``entry`` proves a recovery after the stored auth refusal ``record``.
 
-    PR 3929 F1: a source alone never covers. Two entries do:
+    PR 3929 F1: a source alone never covers, and nothing covers a refusal
+    before the refused Task record was written. Both covering entries must be
+    observed strictly after the failed start (the developer's own
+    ``created_at``) and strictly after the refused record was last written
+    (its ``updated_at``):
 
     - a verified recovery: an AUTHORIZED_OPERATION entry (the only source the
       worker recovery command writes, after checking its Owner relay) that is
-      PASS, or PASS read as expired (UNKNOWN), observed strictly after the
-      failed start (the developer's own ``created_at``);
-    - an ordinary LOCAL_OBSERVATION observed strictly after the refused Task
-      record was last written (its ``updated_at``). quota_write writes such an
-      entry only over an entry that covered every refusal it saw, and a
-      refusal stored before the observation was taken is always seen, so it
-      carries a verified recovery forward. An ordinary observation taken while
-      the refusal was still unrecorded is never after the record time.
+      PASS, or PASS read as expired (UNKNOWN). A recovery recorded after the
+      start but before the refusal record (another in-flight start that
+      returned 401 or 403 after the recovery, and whose hold write failed)
+      never covers that refusal (PR 3929 security v92 F1);
+    - an ordinary LOCAL_OBSERVATION. quota_write writes such an entry only
+      over an entry that covered every refusal it saw, and a refusal stored
+      before the observation was taken is always seen, so it carries a
+      verified recovery forward. An ordinary observation taken while the
+      refusal was still unrecorded is never after the record time.
 
     #3918 F1: whole-second times cannot order the same second, so it never
     covers. A hold, a FAIL recovery, any other source, a missing or malformed
@@ -628,16 +633,14 @@ def auth_refusal_covered(entry, record):
         recorded = record.get('updated_at')
         observed = entry.get('observed_at')
         if (is_auth_hold(entry) or not _valid_utc_seconds(observed) or
-                not _valid_utc_seconds(started)):
+                not _valid_utc_seconds(started) or not _valid_utc_seconds(recorded)):
+            return False
+        if not (_utc(observed) > _utc(started) and _utc(observed) > _utc(recorded)):
             return False
         source = entry.get('source')
         if source == 'AUTHORIZED_OPERATION':
-            return (entry.get('status') in ('PASS', 'UNKNOWN') and
-                    _utc(observed) > _utc(started))
-        if source == 'LOCAL_OBSERVATION':
-            return (_valid_utc_seconds(recorded) and _utc(observed) > _utc(started) and
-                    _utc(observed) > _utc(recorded))
-        return False
+            return entry.get('status') in ('PASS', 'UNKNOWN')
+        return source == 'LOCAL_OBSERVATION'
     except Exception:
         return False
 

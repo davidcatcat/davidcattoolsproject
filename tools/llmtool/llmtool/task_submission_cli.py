@@ -295,9 +295,10 @@ def _claude_auth_hold_refusal(store, *, now=None):
     Held when the worker's quota entry is an auth hold (also when read as
     expired), or when any stored Task's Claude Developer is an auth refusal
     that the entry does not cover (start_failure.auth_refusal_covered: only a
-    verified recovery after the failed start, or an ordinary observation
+    verified recovery after the refused record, or an ordinary observation
     after the refused record that quota_write wrote over a covering entry;
-    PR 3929 F1, never any later observation by itself). The second case is the one
+    PR 3929 F1, never any later observation by itself, and never a recovery
+    recorded before the refusal). The second case is the one
     where recording the hold failed after the Task was marked refused (#3911
     F1): the hold is then recorded again with one write bound to the entry
     just judged (start_failure.write_bound), so a recovery recorded meanwhile
