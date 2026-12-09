@@ -13,6 +13,7 @@ import hashlib
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -108,6 +109,31 @@ class _SequentialViewStore:
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
+
+
+class _ConcurrentReadStore:
+    """A repair store whose first availability read waits for another reader."""
+
+    def __init__(self, view):
+        self._view = view
+        self.first_read = threading.Event()
+        self.unrelated_read = threading.Event()
+        self._reads = 0
+        self._lock = threading.Lock()
+
+    def get_worker_observations(self):
+        with self._lock:
+            self._reads += 1
+            first = self._reads == 1
+        if first:
+            self.first_read.set()
+            self.unrelated_read.wait(5)
+        return self._view
+
+    @property
+    def reads(self):
+        with self._lock:
+            return self._reads
 
 
 class RepairQuotaBasisTests(unittest.TestCase):
@@ -219,6 +245,26 @@ class RepairQuotaBasisTests(unittest.TestCase):
         _failed, basis = review_repair._repair_quota_gate(store, WORKER, 'agy')
         self.assertEqual(store.reads, 1)
         self.assertEqual(basis, _observed('OK'))
+
+    def test_a_concurrent_unrelated_read_cannot_change_the_captured_basis(self):
+        # F1: the gate must not expose its capture by replacing the store reader.
+        store = _ConcurrentReadStore(_view('PASS'))
+        result = []
+
+        def gate():
+            result.append(review_repair._repair_quota_gate(store, WORKER, 'agy'))
+
+        reader = threading.Thread(target=gate)
+        reader.start()
+        try:
+            self.assertTrue(store.first_read.wait(5))
+            self.assertEqual(store.get_worker_observations(), _view('PASS'))
+        finally:
+            store.unrelated_read.set()
+            reader.join(5)
+        self.assertFalse(reader.is_alive())
+        self.assertEqual(result, [(False, _observed('OK'))])
+        self.assertEqual(store.reads, 2)
 
     def test_review_repair_dispatch_records_ok(self):
         args = self._dispatch(view=_view('PASS'))

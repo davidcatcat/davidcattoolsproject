@@ -465,7 +465,35 @@ def _worker_key(profile):
             'agy': 'agy'}.get(profile)
 
 
-_QUOTA_READ_CAPTURE_LOCK = threading.Lock()
+class _RepairQuotaRead:
+    """#1019: this repair's availability reader; the shared store is unchanged.
+
+    The reader is passed only to this repair's quota check and captures the one
+    view that check reads. Concurrent callers keep the store's own reader, so
+    they can never append to, or observe, this capture. It compares equal to the
+    store it reads, so a caller that records the store sees the same reader.
+    """
+
+    __hash__ = object.__hash__
+
+    def __init__(self, store):
+        self._store = store
+        self.view = None
+
+    def get_worker_observations(self):
+        self.view = self._store.get_worker_observations()
+        return self.view
+
+    def __getattr__(self, name):
+        return getattr(self._store, name)
+
+    def __eq__(self, other):
+        if other is self._store:
+            return True
+        try:
+            return bool(self._store == other)
+        except Exception:
+            return False
 
 
 def _repair_quota_gate(store, worker, provider):
@@ -473,14 +501,15 @@ def _repair_quota_gate(store, worker, provider):
 
     The fresh-quota decision is still worker_availability.fresh_quota_fail on
     the store and worker key, so the existing single-check contract is
-    unchanged. The store's availability reader is wrapped for that one call so
-    the basis comes from the same view the check read, never a second read: a
-    later read could see a different entry (v91 F1). A read that fails or an
-    entry the store would refuse gives the fixed UNKNOWN basis; recording never
-    refuses the repair.
+    unchanged. The check is handed a reader that forwards to the store's own
+    availability reader and keeps the one view it read, so the basis comes from
+    that same view, never a second read: a later read could see a different
+    entry (v91 F1). The store's reader is never replaced, so a concurrent
+    caller (including another repair) cannot append to this capture or be
+    affected by it. A read that fails or an entry the store would refuse gives
+    the fixed UNKNOWN basis; recording never refuses the repair.
     """
     from . import task_submission_cli
-    captured = []
     try:
         original = store.get_worker_observations
     except Exception:
@@ -488,35 +517,9 @@ def _repair_quota_gate(store, worker, provider):
     if not callable(original):
         failed = worker_availability.fresh_quota_fail(store, worker)
         return failed, task_submission_cli._quota_basis(provider, None)
-    instance = getattr(store, '__dict__', None)
-    had_instance_reader = (type(instance) is dict and
-                           'get_worker_observations' in instance)
-
-    def read_worker_observations():
-        view = original()
-        captured.append(view)
-        return view
-
-    # The reader is replaced on this store only for the one check, under a
-    # process-wide lock, so another repair cannot see or capture this read.
-    with _QUOTA_READ_CAPTURE_LOCK:
-        try:
-            store.get_worker_observations = read_worker_observations
-        except Exception:
-            failed = worker_availability.fresh_quota_fail(store, worker)
-            return failed, task_submission_cli._quota_basis(provider, None)
-        try:
-            failed = worker_availability.fresh_quota_fail(store, worker)
-        finally:
-            try:
-                if had_instance_reader:
-                    store.get_worker_observations = original
-                else:
-                    del store.get_worker_observations
-            except Exception:
-                pass
-    view = captured[0] if len(captured) == 1 else None
-    return failed, task_submission_cli._quota_basis(provider, view)
+    read = _RepairQuotaRead(store)
+    failed = worker_availability.fresh_quota_fail(read, worker)
+    return failed, task_submission_cli._quota_basis(provider, read.view)
 
 
 def _delegate_repair(*, task, developer, packet, executor_task, delegate=None,
