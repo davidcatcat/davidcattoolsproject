@@ -23,7 +23,10 @@ from pathlib import Path
 DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "llmtool" / "tasks"
 
 # Timed-out remote tests are bounded by a 180 s module limit and a 540 s total
-# limit, so the bands line up with those producer thresholds.
+# limit. The EC2 producer stops starting work 60 s before that total limit, so
+# the last 60 s are cleanup time rather than any module's own run.
+_TOTAL_LIMIT = 540.0
+_CLEAR_STOP_LIMIT = _TOTAL_LIMIT - 60.0
 ELAPSED_BANDS = (
     (60.0, "<60s"),
     (180.0, "60-179s"),
@@ -128,13 +131,22 @@ def _running_module(receipt, modules, results):
     ``failures`` entry and as the last ``module_results`` entry before they
     stop. That holds whether the module emitted a final word or not, and both
     a finished summary and ``NO_FINAL`` can belong to the interrupted module,
-    so neither the final word nor the ``ran`` count decides this. When the two
-    lists name different modules, when either is empty, or when the name is
-    not a planned module, the receipt names no interrupted module and the
-    running module is unknown.
+    so neither the final word nor the ``ran`` count decides this.
+
+    The same two lists also agree when the run reached the end of its total
+    limit: the hosted producer appends the next planned module with
+    ``NO_FINAL`` before it starts, and either producer can stop between
+    modules or in cleanup after the last module ended. Those receipts do not
+    say which module was running, so only a stop before the producer's final
+    cleanup reserve can be attributed to one module's own run. When the two
+    lists name different modules, when either is empty, when the name is not a
+    planned module, or when the stop is not before that reserve, the running
+    module is unknown.
     """
     failures = receipt["failures"]
     if not failures or not results:
+        return None
+    if receipt["elapsed_s"] >= _CLEAR_STOP_LIMIT:
         return None
     candidate = failures[-1]
     if candidate not in modules:

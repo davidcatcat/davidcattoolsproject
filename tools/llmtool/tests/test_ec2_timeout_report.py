@@ -117,10 +117,11 @@ class TimeoutReportTest(unittest.TestCase):
         # The interrupted module's final word never decides the running module.
         self.assertNotIn("  running: test_first", output)
 
-    def test_hosted_deadline_module_is_reported_from_recorded_failure(self):
+    def test_hosted_deadline_before_next_module_is_unknown(self):
         # remote_test_receipt.py appends the next planned module with NO_FINAL
-        # and ran=0 when the 540 s total deadline expires. The receipt names
-        # that module in failures and module_results, so it is reported.
+        # and ran=0 when the 540 s total deadline expires, although that
+        # module never started. The receipt cannot tell this from a module's
+        # own run hitting the limit, so the running module is unknown.
         task_id = "f" * 32
         _write_record(self.root, task_id, [_receipt(
             modules=("test_alpha", "test_beta", "test_gamma"),
@@ -133,14 +134,33 @@ class TimeoutReportTest(unittest.TestCase):
         _, output = _run(self.root)
 
         self.assertIn("task=" + task_id, output)
-        self.assertIn("  running: test_gamma", output)
+        self.assertIn("  running: unknown", output)
 
-    def test_hosted_late_module_timeout_without_final_word_is_reported(self):
-        # A hosted module can start with less than the remaining total budget
-        # and time out at the 540 s deadline with no final word or Ran line
-        # (NO_FINAL, ran=0). Its failure and module_results entries still name
-        # it, so it is the running module rather than unknown.
+    def test_timeout_after_last_module_ended_is_unknown(self):
+        # A cleanup timeout at the total limit ends the run after the last
+        # module already produced its failed summary. The last failure and the
+        # last module_results entry agree, but no module was running then.
         task_id = "d" * 32
+        _write_record(self.root, task_id, [_receipt(
+            modules=("test_alpha", "test_beta", "test_gamma"),
+            failures=("test_gamma",), elapsed=540,
+            module_results=[_module_result("test_alpha", "OK"),
+                            _module_result("test_beta", "OK"),
+                            _module_result("test_gamma",
+                                           "FAILED (failures=1)")])])
+
+        _, output = _run(self.root)
+
+        self.assertIn("task=" + task_id, output)
+        self.assertIn("  running: unknown", output)
+        self.assertIn("test_gamma=FAILED (failures=1)", output)
+
+    def test_late_module_timeout_without_final_word_is_unknown(self):
+        # A module can start with less than the remaining total budget and
+        # time out at the 540 s limit with no final word or Ran line. That is
+        # indistinguishable from a deadline before or after a module, so the
+        # running module is unknown rather than named.
+        task_id = "a" * 32
         _write_record(self.root, task_id, [_receipt(
             modules=("test_alpha", "test_beta", "test_gamma"),
             failures=("test_beta",), elapsed=540,
@@ -151,8 +171,7 @@ class TimeoutReportTest(unittest.TestCase):
         _, output = _run(self.root)
 
         self.assertIn("task=" + task_id, output)
-        self.assertIn("  running: test_beta", output)
-        self.assertNotIn("  running: unknown", output)
+        self.assertIn("  running: unknown", output)
 
     def test_module_timeout_after_a_failed_summary_is_reported(self):
         # Both producers append the interrupted module to failures and record
