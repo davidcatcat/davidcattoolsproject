@@ -18,6 +18,7 @@ from unittest import mock
 
 from llmtool import review_classify, review_dispatch, review_result, task_advance, task_store
 from llmtool.errors import LLMToolError
+import worker_policy_fixture
 
 try:
     from tests.test_advance_records_security_fix_3842 import (  # noqa: F401
@@ -92,6 +93,7 @@ class AdvanceDispatchesSecurityTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        self.policy_path = worker_policy_fixture.install(self)
         self.real = task_store.TaskStore(Path(self.temp.name).resolve() / 'tasks')
         self.store = _AdvanceStore(self.real)
         self.repairs = []

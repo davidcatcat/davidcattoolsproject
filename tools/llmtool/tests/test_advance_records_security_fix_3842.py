@@ -27,6 +27,7 @@ from llmtool import (
     task_submission_cli,
 )
 from llmtool.errors import LLMToolError
+import worker_policy_fixture
 
 try:
     from tests.test_security_review_bound_dispatch_3628 import (  # noqa: F401
@@ -199,6 +200,7 @@ class AdvanceRecordsSecurityFixTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        self.policy_path = worker_policy_fixture.install(self)
         self.real = task_store.TaskStore(Path(self.temp.name).resolve() / 'tasks')
         self.store = _AdvanceStore(self.real)
 
