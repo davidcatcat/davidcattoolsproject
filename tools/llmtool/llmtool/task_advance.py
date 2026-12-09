@@ -3943,7 +3943,7 @@ def _verdict_marker_status(line):
         return formal.group(2)
     security = review_result._SECURITY_VERDICT_MARKER.fullmatch(line)
     if security is not None:
-        return security.group(1)
+        return security.group('status')
     return None
 
 
@@ -7466,8 +7466,9 @@ def _reviewer_order():
 
     #289 review F1: an invalid policy refuses here. Treating it as absent would
     let a fallback dispatch an explicit Reviewer without the order's checks.
+    The user's own choice (reviewer_setting) comes first.
     """
-    return repair_policy.formal_reviewer_order()
+    return review_dispatch._formal_reviewer_order()
 
 
 def _review_claim_reviewer(record, claim):

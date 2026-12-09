@@ -18,8 +18,10 @@ _CODEX_BINDING = re.compile(
     r'LLMTOOL-REVIEW-BINDING v1 task=([0-9a-f]{32}) run=([0-9a-f]{32}) '
     r'contract=([0-9a-f]{64}) head=([0-9a-f]{40})\Z')
 _SECURITY_VERDICT_MARKER = re.compile(
-    r'<!-- activity: type=security_review_verdict actor=Codex target=PM '
-    r'status=(PASS|FIX|FAIL) -->\Z')
+    r'<!-- activity: type=security_review_verdict actor=(?P<actor>Codex|Claude|AGY) target=PM '
+    r'status=(?P<status>PASS|FIX|FAIL) -->\Z')
+# The model family of each security Reviewer; it may not be a writer's family.
+_SECURITY_ACTOR_FAMILIES = {'Codex': 'codex', 'Claude': 'claude', 'AGY': 'claude'}
 _SECURITY_BINDING = re.compile(
     r'LLMTOOL-SECURITY-REVIEW-BINDING v1 task=([0-9a-f]{32}) run=([0-9a-f]{32}) '
     r'contract=([0-9a-f]{64}) head=([0-9a-f]{40})\Z')
@@ -71,12 +73,13 @@ def _codex_formal_pass(lines, *, head, version, task_id, run_id, contract_digest
     )
 
 
-def _codex_security_pass(lines, *, head, version, task_id, run_id, contract_digest):
-    """Match a structured Codex security PASS header and its exact accept and binding lines."""
+def _codex_security_pass(lines, *, head, version, task_id, run_id, contract_digest,
+                         actor='Codex'):
+    """Match a structured security PASS header and its exact accept and binding lines."""
     if len(lines) < 4:
         return False
     return (
-        lines[0] == ('<!-- activity: type=security_review_verdict actor=Codex '
+        lines[0] == (f'<!-- activity: type=security_review_verdict actor={actor} '
                      'target=PM status=PASS -->') and
         lines[1] == f'Verdict: PASS | Version: v{version} | HEAD: {head}' and
         'SECURITY ACCEPT' in lines[2:] and
@@ -101,7 +104,8 @@ def _security_verdict(text, *, head, version, task, updated_at='2000-01-01T00:00
     if marker is None:
         return None
     writer_families = task_completion._head_writer_families(task, store)
-    if writer_families is None or 'codex' in writer_families:
+    actor = marker.group('actor')
+    if writer_families is None or _SECURITY_ACTOR_FAMILIES[actor] in writer_families:
         return None
     binding = next((match for line in lines[1:]
                     if (match := _SECURITY_BINDING.fullmatch(line)) is not None), None)
@@ -119,7 +123,7 @@ def _security_verdict(text, *, head, version, task, updated_at='2000-01-01T00:00
     if raw_head != head or int(raw_version) != version:
         return None
     marker_word = review_classify.classify_verdict_word(
-        marker.group(1), review_classify.PLACE_MARKER_STATUS)
+        marker.group('status'), review_classify.PLACE_MARKER_STATUS)
     status_word = review_classify.classify_verdict_word(
         status, review_classify.PLACE_STATUS_LINE_VERSION_HEAD)
     if status_word == review_classify.UNKNOWN:
@@ -128,7 +132,7 @@ def _security_verdict(text, *, head, version, task, updated_at='2000-01-01T00:00
                       marker_word == status_word)
     if marker_matches and review_classify.eligible_to_pass(status_word):
         security_pass = _codex_security_pass(
-            lines, head=head, version=version,
+            lines, actor=actor, head=head, version=version,
             task_id=task['task_id'], run_id=task['run_id'],
             contract_digest=task_binding['contract_digest'])
         if not security_pass:

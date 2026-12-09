@@ -321,22 +321,18 @@ class CodexReviewerQuotaTests(unittest.TestCase):
         self.assertEqual(launched, [])
         self.assertEqual(len(store.get(TASK)['review_dispatch_claim']), 1)
 
-    def test_after_codex_quota_fail_security_choice_refuses(self):
+    def test_after_codex_quota_fail_security_selects_claude_reviewer(self):
         store = _make_store(Path(self.temp.name) / 'security_choice')
         self._quota_refusal_dispatch(store, version=91, kind='security')
-
         task = _author(store.get(TASK), 'non_claude')
-        with self.assertRaises(LLMToolError) as raised:
-            self._select(task, store, 'security')
-        self.assertEqual(raised.exception.review_dispatch_code,
-                         worker_availability.REFUSAL_CODE)
+        self.assertEqual(self._select(task, store, 'security'), 'claude-reviewer')
 
+        # A Claude author has no other family to turn to, so it waits.
         result, error, created, launched = self._dispatch(
-            store, version=92, kind='security', dispatch_session=lambda **_: SESSION)
+            store, author='claude', version=92, kind='security')
         self.assertIsNone(result)
         self.assertEqual(error.review_dispatch_code, worker_availability.REFUSAL_CODE)
-        self.assertEqual(created, [])
-        self.assertEqual(launched, [])
+        self.assertEqual((created, launched), ([], []))
         self.assertEqual(len(store.get(TASK)['review_dispatch_claim']), 1)
 
     def test_codex_other_unknown_reasons_record_nothing(self):
