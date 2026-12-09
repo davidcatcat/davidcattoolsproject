@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -447,17 +448,65 @@ class PartialRestoreTests(unittest.TestCase):
         self.assertEqual(read(_injected_run(self.root), 'UNKNOWN'), 'CONFIRMED')
         self.assertEqual(read(object(), 'CONFIRMED'), 'CONFIRMED')
 
-    def test_runner_cleanup_is_reset_at_launch_and_read_from_the_default_runner(self):
-        runner = submission_cli._route_base._default_runner
-        saved = getattr(runner, 'last_cleanup_status', None)
-        self.addCleanup(setattr, runner, 'last_cleanup_status', saved)
-        runner.last_cleanup_status = 'CONFIRMED'
-        self.assertEqual(submission_cli._gw_agent_runner_cleanup(), 'CONFIRMED')
-        submission_cli._gw_agent_runner_reset_cleanup()
+    def test_runner_cleanup_is_reset_at_launch_and_read_from_the_invocation_runner(self):
+        # Security review v91 (HEAD 463b7565) F1: the proof is read from this
+        # invocation's own runner, never from the shared default runner.
+        shared = submission_cli._route_base._default_runner
+        saved = getattr(shared, 'last_cleanup_status', None)
+        self.addCleanup(setattr, shared, 'last_cleanup_status', saved)
+        runner = submission_cli._gw_agent_invocation_runner()
+        self.assertIsNot(runner, shared)
         self.assertEqual(runner.last_cleanup_status, 'UNKNOWN')
-        self.assertEqual(submission_cli._gw_agent_runner_cleanup(), 'UNKNOWN')
+        runner.last_cleanup_status = 'CONFIRMED'
+        self.assertEqual(submission_cli._gw_agent_runner_cleanup(runner), 'CONFIRMED')
+        submission_cli._gw_agent_runner_reset_cleanup(runner)
+        self.assertEqual(runner.last_cleanup_status, 'UNKNOWN')
+        self.assertEqual(submission_cli._gw_agent_runner_cleanup(runner), 'UNKNOWN')
+        # A concurrent route confirming the shared status proves nothing here.
+        shared.last_cleanup_status = 'CONFIRMED'
+        self.assertEqual(submission_cli._gw_agent_runner_cleanup(runner), 'UNKNOWN')
         runner.last_cleanup_status = 'confirmed'
-        self.assertEqual(submission_cli._gw_agent_runner_cleanup(), 'UNKNOWN')
+        self.assertEqual(submission_cli._gw_agent_runner_cleanup(runner), 'UNKNOWN')
+        self.assertEqual(submission_cli._gw_agent_runner_cleanup(object()), 'UNKNOWN')
+
+    def test_invocation_runner_records_its_cleanup_only_on_itself(self):
+        # The invocation runner runs the default runner's own code; its
+        # finally writes the lifecycle cleanup to this runner, and neither the
+        # shared default runner nor another invocation's runner changes.
+        shared = submission_cli._route_base._default_runner
+        saved = getattr(shared, 'last_cleanup_status', None)
+        self.addCleanup(setattr, shared, 'last_cleanup_status', saved)
+        shared.last_cleanup_status = 'shared-sentinel'
+        runner = submission_cli._gw_agent_invocation_runner()
+        other = submission_cli._gw_agent_invocation_runner()
+        self.assertIs(runner.__code__, shared.__code__)
+        env = dict(os.environ)
+        code, out, _err = runner([sys.executable, '-c', 'print(7)'], self.root, env, 30)
+        self.assertEqual((code, out.strip()), (0, b'7'))
+        self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
+        self.assertEqual(other.last_cleanup_status, 'UNKNOWN')
+        self.assertEqual(shared.last_cleanup_status, 'shared-sentinel')
+        # A timeout raises after the runner killed and confirmed the process.
+        with self.assertRaises(TimeoutError):
+            other([sys.executable, '-c', 'import time; time.sleep(30)'], self.root, env, 0.3)
+        self.assertEqual(other.last_cleanup_status, 'CONFIRMED')
+        self.assertEqual(shared.last_cleanup_status, 'shared-sentinel')
+
+    def test_invocation_runner_without_a_plain_default_runner_never_confirms(self):
+        calls = []
+
+        class _Callable:
+            last_cleanup_status = 'CONFIRMED'
+
+            def __call__(self, *args, **kwargs):
+                calls.append(args)
+                return 0, b'', b''
+
+        with patch.object(submission_cli._route_base, '_default_runner', _Callable()):
+            runner = submission_cli._gw_agent_invocation_runner()
+        self.assertEqual(runner('argv', 'cwd', {}, 1), (0, b'', b''))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(runner.last_cleanup_status, 'UNKNOWN')
 
     # Security review v91 F1: a refusal without confirmed process cleanup
     # (the child may still be writing) keeps every write and names the cause.
@@ -732,12 +781,21 @@ class DelegateWiringTests(unittest.TestCase):
                         source.index('partial_restore=partial_hook)'))
         # #3781 finding 1/2: a launched run that raised is judged by its
         # runner's own cleanup proof, and every failure branch gets that proof.
-        raised = source.index('run_cleanup = _gw_agent_runner_cleanup()')
+        raised = source.index('run_cleanup = _gw_agent_runner_cleanup(process_runner)')
         self.assertLess(source.index('result = execute('), raised)
         self.assertLess(raised, assigned)
         self.assertIn("kwargs.setdefault('cleanup_status', run_cleanup)", source)
         self.assertLess(source.index('run_cleanup = None'),
                         source.index('def persist_failure('))
+        # Security review v91 (HEAD 463b7565) F1: one runner per invocation,
+        # made before the launch and given to run_route.
+        self.assertEqual(source.count('process_runner = _gw_agent_invocation_runner()'), 1)
+        made = source.index('process_runner = _gw_agent_invocation_runner()')
+        self.assertLess(made, source.index('def on_launch():'))
+        self.assertIn("{'runner': process_runner} if route_runner is None else {}", source)
+        self.assertLess(source.index("{'runner': process_runner}"),
+                        source.index('result = execute('))
+        self.assertNotIn('_route_base._default_runner', source)
 
     def test_hook_is_armed_only_at_the_launch_boundary(self):
         # A refusal before run_route's launch boundary never calls on_launch,
@@ -748,8 +806,8 @@ class DelegateWiringTests(unittest.TestCase):
         hook = source.index('partial_hook = _gw_agent_partial_hook(')
         self.assertLess(launch, source.index('nonlocal partial_hook'))
         self.assertLess(source.index('nonlocal partial_hook'), hook)
-        self.assertLess(hook, source.index('_gw_agent_runner_reset_cleanup()'))
-        self.assertLess(source.index('_gw_agent_runner_reset_cleanup()'),
+        self.assertLess(hook, source.index('_gw_agent_runner_reset_cleanup(process_runner)'))
+        self.assertLess(source.index('_gw_agent_runner_reset_cleanup(process_runner)'),
                         source.index('_record_gw_agent_skill_not_delivered(task)'))
         self.assertIn('on_launch=on_launch)', source)
         self.assertEqual(source.count('partial_hook = _gw_agent_partial_hook('), 1)

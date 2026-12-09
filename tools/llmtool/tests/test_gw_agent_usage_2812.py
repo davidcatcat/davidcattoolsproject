@@ -167,7 +167,7 @@ class GwAgentUsage2812Tests(unittest.TestCase):
             read_path=['src.py'], write_path=['src.py'], timeout=None)
 
     def _run(self, result, *, requested_model='qwen-authorized', store_wrapper=None,
-             cleanup='CONFIRMED', runner=None, expected_restore=None):
+             cleanup='CONFIRMED', runner=None, expected_restore=None, direct=False):
         temp = tempfile.TemporaryDirectory(prefix='gw-agent-usage-2812-')
         self.addCleanup(temp.cleanup)
         # Resolve the temp path: TaskStore walks each component with O_NOFOLLOW,
@@ -244,9 +244,15 @@ class GwAgentUsage2812Tests(unittest.TestCase):
             settle = stack.enter_context(patch.object(
                 task_submission_cli.gw_agent_partial_restore, 'settle',
                 return_value=None))
+            route_runner = budget_runner if runner is None else runner
+            if direct:
+                # #3781 v91 F1: the delegate's own run_route call, with the
+                # gateway stood in at run_route itself.
+                stack.enter_context(patch.object(task_submission_cli, 'run_route',
+                                                 side_effect=route_runner))
+                route_runner = None
             status = task_submission_cli.run_task_gw_agent_delegate(
-                self.args, store=used_store,
-                route_runner=budget_runner if runner is None else runner)
+                self.args, store=used_store, route_runner=route_runner)
         # The failure writer still ran the restore step once, against the
         # registered D6 root, the run's start head and the Task write paths.
         self.assertEqual(settle.call_count, 1)
@@ -261,22 +267,36 @@ class GwAgentUsage2812Tests(unittest.TestCase):
 
     # #3781 (formal review at 36e2b99a): a refusal run_route raises after the
     # runner returned or timed out carries no execution facts; the runner's
-    # own cleanup proof, recorded on the default runner, decides.
-    def _runner_cleanup_patch(self, before):
-        runner = task_submission_cli._route_base._default_runner
-        saved = getattr(runner, 'last_cleanup_status', None)
-        self.addCleanup(setattr, runner, 'last_cleanup_status', saved)
-        runner.last_cleanup_status = before
-        return runner
+    # own cleanup proof decides. Security review v91 (HEAD 463b7565) F1: that
+    # proof is recorded on this invocation's own runner, never on the shared
+    # default runner another route may write at the same time.
+    def _shared_runner(self):
+        shared = task_submission_cli._route_base._default_runner
+        saved = getattr(shared, 'last_cleanup_status', None)
+        self.addCleanup(setattr, shared, 'last_cleanup_status', saved)
+        return shared
 
-    def _launched_refusal(self, code, runner_cleanup):
-        default_runner = task_submission_cli._route_base._default_runner
+    def _runner_cleanup_patch(self, before):
+        def own_runner(*_args, **_kwargs):
+            raise AssertionError('the injected route starts no process')
+        own_runner.last_cleanup_status = before
+        factory = patch.object(task_submission_cli, '_gw_agent_invocation_runner',
+                               return_value=own_runner)
+        factory.start()
+        self.addCleanup(factory.stop)
+        return own_runner
+
+    def _launched_refusal(self, code, runner_cleanup, own_runner, shared_cleanup=None):
+        shared = self._shared_runner()
 
         def launched(_route_arg, _request, *, on_launch, **_kwargs):
             on_launch()
             if runner_cleanup is not None:
-                # What base._default_runner records in its finally block.
-                default_runner.last_cleanup_status = runner_cleanup
+                # What this run's runner records in its finally block.
+                own_runner.last_cleanup_status = runner_cleanup
+            if shared_cleanup is not None:
+                # A concurrent route's runner, recording on the shared one.
+                shared.last_cleanup_status = shared_cleanup
             raise RouteError(code)
         return launched
 
@@ -285,25 +305,72 @@ class GwAgentUsage2812Tests(unittest.TestCase):
                                  ('GW_AGENT_TIMEOUT', 'DEVELOPER_GW_AGENT_TIMEOUT')):
             for runner_cleanup, restore in (('CONFIRMED', True), ('UNKNOWN', False)):
                 with self.subTest(code=code, runner_cleanup=runner_cleanup):
-                    self._runner_cleanup_patch('UNKNOWN')
+                    own_runner = self._runner_cleanup_patch('UNKNOWN')
                     status, developer, _store = self._run(
                         _result('BUDGET_EXCEEDED', 'TURN_BUDGET_EXCEEDED', None),
-                        runner=self._launched_refusal(code, runner_cleanup),
+                        runner=self._launched_refusal(code, runner_cleanup, own_runner),
                         expected_restore=restore)
                     self.assertEqual(status, 1)
                     self.assertEqual(developer['state'], 'DEVELOPER_UNAVAILABLE')
                     self.assertEqual(developer['error_code'], error_code)
 
     def test_an_earlier_run_cleanup_proof_is_never_reused(self):
-        # A stale CONFIRMED from an earlier run is reset at the launch boundary;
-        # a runner that never records its own cleanup leaves no proof.
-        self._runner_cleanup_patch('CONFIRMED')
+        # A stale CONFIRMED on this runner (a boundary probe before the launch)
+        # is reset at the launch boundary; a runner that never records its own
+        # cleanup leaves no proof.
+        own_runner = self._runner_cleanup_patch('CONFIRMED')
         status, developer, _store = self._run(
             _result('BUDGET_EXCEEDED', 'TURN_BUDGET_EXCEEDED', None),
-            runner=self._launched_refusal('GW_AGENT_TIMEOUT', None),
+            runner=self._launched_refusal('GW_AGENT_TIMEOUT', None, own_runner),
             expected_restore=False)
         self.assertEqual(status, 1)
         self.assertEqual(developer['error_code'], 'DEVELOPER_GW_AGENT_TIMEOUT')
+
+    def test_a_concurrent_route_cannot_confirm_this_run_cleanup(self):
+        # Security review v91 (HEAD 463b7565) F1: this run's cleanup is not
+        # confirmed; another route confirms the shared default runner after
+        # this run's finally and before the delegate reads the proof. The
+        # timeout keeps every write. The reverse never blocks a confirmed run.
+        for own, shared, restore in (('UNKNOWN', 'CONFIRMED', False),
+                                     ('CONFIRMED', 'UNKNOWN', True)):
+            with self.subTest(own=own, shared=shared):
+                own_runner = self._runner_cleanup_patch('UNKNOWN')
+                status, developer, _store = self._run(
+                    _result('BUDGET_EXCEEDED', 'TURN_BUDGET_EXCEEDED', None),
+                    runner=self._launched_refusal('GW_AGENT_TIMEOUT', own, own_runner,
+                                                  shared_cleanup=shared),
+                    expected_restore=restore)
+                self.assertEqual(status, 1)
+                self.assertEqual(developer['error_code'], 'DEVELOPER_GW_AGENT_TIMEOUT')
+
+    def test_run_route_is_given_this_invocation_own_runner(self):
+        # Without an injected route runner the delegate calls run_route with a
+        # runner made for this invocation alone (the real factory), resets its
+        # proof at the launch and reads only that runner's proof after a raise.
+        shared = self._shared_runner()
+        for own, restore in (('CONFIRMED', True), ('UNKNOWN', False)):
+            seen = []
+
+            def gateway(_route_arg, _request, *, on_launch, runner, _own=own, **_kwargs):
+                seen.append(runner)
+                self.assertIsNot(runner, shared)
+                # A boundary probe ran through this runner before the launch.
+                runner.last_cleanup_status = 'CONFIRMED'
+                on_launch()
+                self.assertEqual(runner.last_cleanup_status, 'UNKNOWN')
+                runner.last_cleanup_status = _own
+                shared.last_cleanup_status = 'UNKNOWN' if _own == 'CONFIRMED' else 'CONFIRMED'
+                raise RouteError('GW_AGENT_TIMEOUT')
+
+            with self.subTest(own=own):
+                status, developer, _store = self._run(
+                    _result('BUDGET_EXCEEDED', 'TURN_BUDGET_EXCEEDED', None),
+                    runner=gateway, expected_restore=restore, direct=True)
+                self.assertEqual(status, 1)
+                self.assertEqual(developer['error_code'], 'DEVELOPER_GW_AGENT_TIMEOUT')
+                self.assertEqual(len(seen), 1)
+                self.assertIs(seen[0].__code__,
+                              task_submission_cli._route_base._default_runner.__code__)
 
     def test_budget_result_without_confirmed_cleanup_is_never_restored(self):
         # #3781 security review v91 F1: no cleanup proof, no restore.

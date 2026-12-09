@@ -2578,9 +2578,12 @@ class GwAgentRealStoreTests(unittest.TestCase):
         # runner returned, a timeout) reaches the writer with the runner's own
         # cleanup proof. Confirmed: the run ended, so its write is saved and
         # undone. Not confirmed: every write is kept with the dirty cause.
-        runner_state = base_module._default_runner
-        self.addCleanup(setattr, runner_state, 'last_cleanup_status',
-                        getattr(runner_state, 'last_cleanup_status', 'UNKNOWN'))
+        # Security review v91 (HEAD 463b7565) F1: the proof is this
+        # invocation's own runner's; a concurrent route confirming the shared
+        # default runner never counts.
+        shared = base_module._default_runner
+        self.addCleanup(setattr, shared, 'last_cleanup_status',
+                        getattr(shared, 'last_cleanup_status', 'UNKNOWN'))
         for code, cleanup, ended in (
                 ('GW_AGENT_COLLECT_FAILED', 'CONFIRMED', True),
                 ('GW_AGENT_TIMEOUT', 'CONFIRMED', True),
@@ -2588,15 +2591,25 @@ class GwAgentRealStoreTests(unittest.TestCase):
                 ('GW_AGENT_COLLECT_FAILED', 'UNKNOWN', False)):
             target = f'gw-agent-launched-{code.lower()}-{cleanup.lower()}.md'
 
+            def own_runner(*_args, **_kwargs):
+                raise AssertionError('the injected route starts no process')
+            own_runner.last_cleanup_status = 'UNKNOWN'
+
             def launched(_route, request, *, on_launch, _target=target, _code=code,
-                         _cleanup=cleanup, **_kwargs):
+                         _cleanup=cleanup, _runner=own_runner, **_kwargs):
                 on_launch()
                 Path(request['root'], _target).write_text('partial synthetic\n',
                                                           encoding='utf-8')
-                runner_state.last_cleanup_status = _cleanup
+                # What this run's runner records in its finally block; then
+                # a concurrent route records the opposite on the shared one.
+                _runner.last_cleanup_status = _cleanup
+                shared.last_cleanup_status = ('UNKNOWN' if _cleanup == 'CONFIRMED'
+                                              else 'CONFIRMED')
                 raise RouteError(_code)
 
-            with self.subTest(code=code, cleanup=cleanup):
+            with self.subTest(code=code, cleanup=cleanup), \
+                    patch.object(task_submission_cli, '_gw_agent_invocation_runner',
+                                 return_value=own_runner):
                 self._fresh_store()
                 code_, task = self._delegate(target, route_runner=launched)
                 developer = task['developer']

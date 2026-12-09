@@ -19,7 +19,7 @@ import threading
 import time
 import unicodedata
 from datetime import datetime, timezone
-from types import SimpleNamespace
+from types import FunctionType, SimpleNamespace
 from urllib.parse import urlsplit
 
 from .chat import reply_usage
@@ -10194,23 +10194,62 @@ def _gw_agent_cleanup_status(exc, run_cleanup=None):
     return 'CONFIRMED' if run_cleanup == 'CONFIRMED' else 'UNKNOWN'
 
 
-def _gw_agent_runner_reset_cleanup():
-    """#3781: forget any earlier run's runner cleanup proof at the launch boundary.
+def _gw_agent_invocation_runner():
+    """#3781 security review v91 (HEAD 463b7565) F1: a process runner owned by
+    one gw-agent delegate invocation.
 
-    run_route's default runner records its lifecycle cleanup on itself in a
-    ``finally`` (developer_routes.base._default_runner), also when it raises
-    (a timeout, an oversized output). Resetting it to 'UNKNOWN' right before
-    the launch makes a later 'CONFIRMED' this run's own proof.
+    developer_routes.base._default_runner records its lifecycle cleanup on
+    the process-wide function in a ``finally`` (also when it raises: a
+    timeout, an oversized output), so a concurrent route can overwrite that
+    status between this run's ``finally`` and the delegate's read. This
+    builds a new function from the same code object, whose global
+    ``_default_runner`` name is the new function itself: it runs the process
+    exactly as the default runner does, but its ``finally`` records the
+    cleanup on this invocation's runner only. run_route reads the proof from
+    the runner it was given (the RouteResult's cleanup_status and a
+    refusal's execution facts), and the delegate reads it after a raise, so
+    no other run can confirm or reset it. The shared default runner keeps
+    its own attribute for every other route, unchanged.
+
+    If the default runner is not a plain function, the fallback runner
+    delegates to it and never confirms cleanup (no proof, no restore).
     """
+    source = getattr(_route_base, '_default_runner', None)
+    if type(source) is FunctionType:
+        try:
+            namespace = dict(source.__globals__)
+            runner = FunctionType(source.__code__, namespace, source.__name__,
+                                  source.__defaults__, source.__closure__)
+            runner.__kwdefaults__ = (dict(source.__kwdefaults__)
+                                     if source.__kwdefaults__ else None)
+            namespace['_default_runner'] = runner
+            runner.last_cleanup_status = 'UNKNOWN'
+            return runner
+        except Exception:
+            pass
+
+    def runner(*args, **kwargs):
+        try:
+            return source(*args, **kwargs)
+        finally:
+            runner.last_cleanup_status = 'UNKNOWN'
+    runner.last_cleanup_status = 'UNKNOWN'
+    return runner
+
+
+def _gw_agent_runner_reset_cleanup(runner):
+    """#3781: forget any earlier cleanup proof of this invocation's runner at
+    the launch boundary (run_route's boundary probes run through the same
+    runner before the launch), so a later 'CONFIRMED' is this run's own."""
     try:
-        _route_base._default_runner.last_cleanup_status = 'UNKNOWN'
+        runner.last_cleanup_status = 'UNKNOWN'
     except Exception:
         pass
 
 
-def _gw_agent_runner_cleanup():
-    """#3781: 'CONFIRMED' only when the default runner confirmed this run's cleanup."""
-    value = getattr(getattr(_route_base, '_default_runner', None), 'last_cleanup_status', None)
+def _gw_agent_runner_cleanup(runner):
+    """#3781: 'CONFIRMED' only when this invocation's runner confirmed its cleanup."""
+    value = getattr(runner, 'last_cleanup_status', None)
     return 'CONFIRMED' if value == 'CONFIRMED' else 'UNKNOWN'
 
 
@@ -10718,6 +10757,9 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     # failure branch below reaches the writer with this same proof, and
     # _gw_agent_run_ended alone decides from it whether the run is settled.
     run_cleanup = None
+    # #3781 security review v91 (HEAD 463b7565) F1: the process runner this
+    # invocation alone owns, so its cleanup proof is never another run's.
+    process_runner = _gw_agent_invocation_runner()
 
     def persist_failure(error_code, **kwargs):
         # #3347: the writer itself is _persist_gw_agent_failure; this reads the
@@ -10804,11 +10846,14 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
             nonlocal partial_hook
             partial_hook = _gw_agent_partial_hook(store, task, developer, registration.root,
                                                   snapshot.head, write_paths)
-            # Only this run's runner may now confirm its own cleanup.
-            _gw_agent_runner_reset_cleanup()
+            # Only this run's own runner may now confirm its cleanup.
+            _gw_agent_runner_reset_cleanup(process_runner)
             # #1502 WP-F: gw-agent receives no role cards. run_route records
             # that once per launched run.
             _record_gw_agent_skill_not_delivered(task)
+        # run_route gets this invocation's own runner; an injected route
+        # runner (tests) keeps its own signature.
+        route_kwargs = {'runner': process_runner} if route_runner is None else {}
         try:
             result = execute(route, {'root': registration.root, 'model': model, 'effort': effort,
                 'expected_branch': registration.branch, 'expected_head': snapshot.head,
@@ -10816,14 +10861,14 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                 'prompt': prompt, 'task': task_input, 'timeout': timeout,
                 'state_dirs': (), **site.route_fields()},
                 gate=route_gate, boundary=for_platform(),
-                snapshot=capture_snapshot,
+                snapshot=capture_snapshot, **route_kwargs,
                 on_launch=on_launch)
         except BaseException:
             # #3781: a refusal raised after the launch without execution facts
-            # (a timeout, a collect failure) is judged by the runner's own
-            # cleanup proof; before the launch there is no hook to settle.
+            # (a timeout, a collect failure) is judged by this invocation's
+            # runner's own cleanup proof; before the launch there is no hook.
             if partial_hook is not None:
-                run_cleanup = _gw_agent_runner_cleanup()
+                run_cleanup = _gw_agent_runner_cleanup(process_runner)
             raise
         finally:
             cleanup_audit_copies()
