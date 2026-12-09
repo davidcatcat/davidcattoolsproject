@@ -109,6 +109,16 @@ NEVER_START_FAILURE_CODES = frozenset((
 STATUS_FAILURE_CODE = 'CLAUDE_STATUS_FAILED'
 STATUS_FAILURE_MAX_TURNS = 1
 
+# #3840: a Claude run whose CLI result reports API error status 401 or 403
+# (developer_routes.claude.ClaudeRoute.provider_auth_refused). Like a status
+# failure it is never a start failure (record_checks refuses it); retry_checks
+# admits it with the same no-work evidence, and that record is an account-side
+# failure, so its retry never uses up a start attempt. It also holds dispatch
+# to the worker until a recovery is recorded (worker_availability_quota).
+AUTH_REFUSAL_CODE = 'CLAUDE_AUTH_REFUSED'
+# #3840: the kind bound into an auth refusal hold's evidence digest.
+AUTH_HOLD_KIND = 'CLAUDE_AUTH_REFUSAL_HOLD'
+
 # #2367 P0-B: the quota stop each progress-recording route writes (AGY and
 # Claude; task_store gates 'progress' to these two profiles), and the exact
 # progress shape developer_routes.base records for it.
@@ -337,8 +347,12 @@ def _quota_stop_evidence_check(developer):
     return None
 
 
-def _status_failure_evidence_check(developer):
-    """Return the first failing check (1-4) for an empty status failure, else None."""
+def _status_failure_evidence_check(developer, code=STATUS_FAILURE_CODE):
+    """Return the first failing check (1-4) for an empty status failure, else None.
+
+    #3840: ``code`` is STATUS_FAILURE_CODE or AUTH_REFUSAL_CODE; an auth
+    refusal needs exactly the same no-work evidence.
+    """
     if not (type(developer) is dict and
             developer.get('provider_profile') == 'claude' and
             developer.get('backend_session_semantics') == 'CLI_REPORTED_SESSION_ID' and
@@ -346,7 +360,8 @@ def _status_failure_evidence_check(developer):
         return 1
     evidence = developer.get('claude_failure_evidence')
     turns = evidence.get('num_turns') if type(evidence) is dict else None
-    if (developer.get('error_code') != STATUS_FAILURE_CODE or
+    if (code not in (STATUS_FAILURE_CODE, AUTH_REFUSAL_CODE) or
+            developer.get('error_code') != code or
             type(evidence) is not dict or evidence.get('is_error') is not True or
             type(turns) is not int or not 0 <= turns <= STATUS_FAILURE_MAX_TURNS):
         return 2
@@ -366,14 +381,48 @@ def _status_failure_evidence_check(developer):
 def is_account_side_failure(developer):
     """True only when a stored failed Developer record proves an account-side run.
 
-    #3662: accepts exactly the two shapes retry_checks admits beyond a true
-    start failure (a no-change quota stop on any route in QUOTA_STOP_CODES, or
-    an empty status failure), with the same evidence those checks require.
-    Fails closed on any missing, malformed or unreadable record.
+    #3662: accepts exactly the shapes retry_checks admits beyond a true
+    start failure (a no-change quota stop on any route in QUOTA_STOP_CODES, an
+    empty status failure, or (#3840) an empty auth refusal), with the same
+    evidence those checks require. Fails closed on any missing, malformed or
+    unreadable record.
     """
     try:
         return (_quota_stop_evidence_check(developer) is None or
-                _status_failure_evidence_check(developer) is None)
+                _status_failure_evidence_check(developer) is None or
+                _status_failure_evidence_check(developer, AUTH_REFUSAL_CODE) is None)
+    except Exception:
+        return False
+
+
+def auth_hold_evidence(worker, observed_at, fresh_until):
+    """#3840: the evidence digest of an auth refusal hold (pure).
+
+    It binds only the hold kind, the worker and the entry's own two times, so
+    the hold is recognised from the stored entry alone, also once it reads
+    UNKNOWN. No Task, provider or account value is part of it.
+    """
+    return hashlib.sha256(canonical({
+        'kind': AUTH_HOLD_KIND, 'worker_key': worker,
+        'observed_at': observed_at, 'fresh_until': fresh_until,
+    }).encode('ascii')).hexdigest()
+
+
+def is_auth_hold(entry, worker):
+    """#3840: True when a quota-layer view entry is the worker's auth refusal hold.
+
+    The stored FAIL reads UNKNOWN once its fresh_until passes; it is still a
+    hold, because only a recorded recovery ends it. Any other or malformed
+    value is not a hold.
+    """
+    try:
+        return (type(entry) is dict and type(worker) is str and
+                entry.get('source') == 'LOCAL_OBSERVATION' and
+                entry.get('status') in ('FAIL', 'UNKNOWN') and
+                type(entry.get('observed_at')) is str and
+                type(entry.get('fresh_until')) is str and
+                entry.get('evidence_sha256') == auth_hold_evidence(
+                    worker, entry['observed_at'], entry['fresh_until']))
     except Exception:
         return False
 
@@ -556,8 +605,10 @@ def _status_failure_retry_checks(record):
     record shows the CLI reported an error after at most one turn, with no
     usage, no native session, no progress and no result, and its process was
     cleaned up. Check 6 (the live D6 is unchanged) still applies in classify.
+    #3840: an auth refusal (AUTH_REFUSAL_CODE) is admitted the same way.
     """
-    failed = _status_failure_evidence_check(record['developer'])
+    developer = record['developer']
+    failed = _status_failure_evidence_check(developer, developer.get('error_code'))
     if failed is not None:
         return _not(failed)
     return _check_5(record)
@@ -586,7 +637,7 @@ def retry_checks(record):
     verdict = record_checks(record)
     if verdict.start_failure or verdict.failed_check != 2:
         return verdict
-    if record['developer'].get('error_code') == STATUS_FAILURE_CODE:
+    if record['developer'].get('error_code') in (STATUS_FAILURE_CODE, AUTH_REFUSAL_CODE):
         return _status_failure_retry_checks(record)
     return _quota_retry_checks(record)
 

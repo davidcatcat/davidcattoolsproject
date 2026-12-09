@@ -16,6 +16,12 @@ from .base import (
     usage_reported,
 )
 from .. import github_identity
+from ..start_failure import AUTH_REFUSAL_CODE
+
+# #3840: the CLI result api_error_status values that mean the account login is
+# expired, invalid or not allowed. Only this structured field decides an auth
+# refusal; provider text never does.
+AUTH_API_ERROR_STATUSES = frozenset((401, 403))
 
 # #2302 part 1 (Owner B): the route accepts any well-formed model id; the shared
 # admission check (developer_routes.check_route_model) also needs a known family.
@@ -470,7 +476,40 @@ class ClaudeRoute(DeveloperRoute):
             # fixed code is kept.
             if _is_quota_fallback(parsed):
                 raise RouteError('CLAUDE_QUOTA_EXHAUSTED')
+            if self.provider_auth_refused(parsed):
+                raise self._auth_refusal()
             raise RouteError('CLAUDE_STATUS_FAILED')
+
+    def _auth_refusal(self):
+        """#3840: the fixed auth refusal, carrying no provider text.
+
+        The reply an auth failure gives is the provider's login message, so
+        none of it is kept: the parsed reply a subclass keeps for the PM
+        (task_submission_cli._DiagnosedClaudeRoute.parsed_cli_result) is
+        dropped, and the stderr excerpt is set empty so run_route keeps none.
+        The structured CLI fields (cli_fields) stay; they hold no text.
+        """
+        if getattr(self, 'parsed_cli_result', None) is not None:
+            self.parsed_cli_result = None
+        error = RouteError(AUTH_REFUSAL_CODE)
+        error.stderr_excerpt = ''
+        return error
+
+    def provider_auth_refused(self, parsed):
+        """#3840: only a parsed CLI error result with api_error_status 401 or 403.
+
+        The same provenance as provider_quota_reported: a CLI JSON result of
+        type "result", is_error true, a canonical session matching the parsed
+        one, and an int (never bool) status. Result and stderr text are never
+        read; the quota-fallback result (raw {}) never qualifies.
+        """
+        raw = parsed.get('raw')
+        return (type(raw) is dict and raw.get('type') == 'result' and
+                raw.get('is_error') is True and
+                _is_canonical_uuid(raw.get('session_id')) and
+                parsed.get('session_id') == raw['session_id'] and
+                type(raw.get('api_error_status')) is int and
+                raw['api_error_status'] in AUTH_API_ERROR_STATUSES)
 
     def provider_basis(self, parsed):
         """CLI_USAGE only for a parsed Claude CLI JSON result reporting token usage."""
