@@ -13228,7 +13228,7 @@ def _start_retry_claim(args, store, task, failed, developer, completion, registr
              else _d6_unchanged_probe(args, (registration, snapshot)))
     # #3495 B2: section 2 checks 1-6 for the failed developer's own route. The
     # re-read developer must equal D, so D's command-level check 1 still holds.
-    classify = {'agy': start_failure.agy_classify,
+    classify = {'agy': start_failure.agy_retry_classify,
                 'gw-agent': start_failure.gw_agent_classify}.get(
                     failed.get('provider_profile'), start_failure.classify)
 
@@ -13299,7 +13299,9 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
 
     #3495 B2: a failed AGY start (start_failure.agy_record_checks) is retried
     the same way through run_task_agy_delegate, with the AGY dispatch key and
-    quota gate; its D6 is the stored completion's executor Task. A failed
+    quota gate; its D6 is the stored completion's executor Task. #3887: an AGY
+    no-change quota stop (start_failure.agy_retry_checks) is retried the same
+    way, with the same evidence checks as Claude's #3258 retry. A failed
     home LLM start (_gw_agent_retry_checks) is retried through
     run_task_gw_agent_delegate, after the gw-agent hold check and with the
     gw-agent dispatch key and quota gate (keyed by the llmtool Task, as
@@ -13325,7 +13327,7 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
         profile = failed.get('provider_profile') if type(failed) is dict else None
         agy = profile == 'agy'
         gw_agent = profile == 'gw-agent'
-        verdict = (start_failure.agy_record_checks(task) if agy
+        verdict = (start_failure.agy_retry_checks(task) if agy
                    else _gw_agent_retry_checks(task) if gw_agent
                    else start_failure.retry_checks(task))
         if not verdict.start_failure:

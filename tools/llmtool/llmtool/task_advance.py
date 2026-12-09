@@ -6490,6 +6490,97 @@ def _claude_quota_partial_run_ended(developer, d6=_D6_UNSET, record=None):
     return _d6_clean_at_head(head, d6, record)
 
 
+def _agy_quota_retry_pending(record, developer):
+    """#3887: True for an AGY no-change quota retry still waiting for its run.
+
+    A retry of the AGY no-change quota stop builds a fresh DEVELOPER_PENDING
+    assignment under the same PM_RESPONDED repair Task. That pending shape would
+    otherwise derive RECOVERABLE_DIRECT (an AGY pending record is a direct
+    reassignment candidate), so advance would start another repair instead of
+    waiting for the retried run. The failed stop is named by the pending
+    record's own unchanged quota evidence, by the start_failures entry the
+    retry wrote, or, when that archive is full, by the durable ALLOWED
+    account-side START_RETRY audit entry naming this assignment (#3887 F2).
+    Nothing else is a retry pending.
+    """
+    if not (type(record) is dict and record.get('state') == 'PM_RESPONDED' and
+            type(developer) is dict and
+            developer.get('provider_profile') == 'agy' and
+            developer.get('state') == 'DEVELOPER_PENDING'):
+        return False
+    # A pending record that still holds the stopped run's quota evidence is
+    # judged as the BLOCKED run it records; a committed result or an
+    # unconfirmed cleanup is not that stop.
+    execution = developer.get('execution')
+    if (developer.get('error_code') == start_failure.QUOTA_STOP_CODES['agy'] and
+            developer.get('artifact') is None and
+            developer.get('artifact_sha256') is None and
+            type(execution) is dict and
+            execution.get('cleanup_status') == 'CONFIRMED' and
+            start_failure.quota_stop_no_change(dict(developer, state='BLOCKED'))):
+        return True
+    assignment = developer.get('assignment_id')
+    entries = record.get('start_failures')
+    if type(entries) is list and any(
+            type(entry) is dict and
+            (assignment is None or entry.get('retry_assignment_id') == assignment) and
+            start_failure.quota_stop_no_change(entry.get('failed_developer'))
+            for entry in entries):
+        return True
+    # #3887 F2: once start_failures is full the retry appends no entry, so the
+    # rebuilt pending assignment carries neither quota evidence nor an archive
+    # entry. Its durable ALLOWED account-side START_RETRY audit entry names the
+    # new assignment, so that is the same proof and advance still waits for it.
+    if type(assignment) is not str:
+        return False
+    source_sha = developer.get('source_sha')
+    audit = record.get('dispatch_audit')
+    return type(audit) is list and any(
+        type(item) is dict and
+        item.get('action') == 'START_RETRY' and
+        item.get('decision') == 'ALLOWED' and
+        item.get('reason_code') == start_failure.ACCOUNT_SIDE_RETRY_REASON_CODE and
+        item.get('worker_key') == 'agy' and
+        item.get('assignment_id') == assignment and
+        item.get('source_sha') == source_sha
+        for item in audit)
+
+
+def _agy_quota_no_change_run_ended(developer, d6=_D6_UNSET, record=None):
+    """#3887: True only for an AGY quota stop before any change with a clean D6.
+
+    An AGY repair stopped by quota exhaustion before it changed anything is the
+    no-change quota stop start_failure.agy_retry_checks retries for task
+    retry-start: BLOCKED with AGY_QUOTA_EXHAUSTED and the complete retry
+    evidence that helper requires (the no-change quota progress, no result,
+    usage or top-level changed_files, a confirmed cleanup, and Task check 5:
+    still waiting for the executor, no result head and nothing later started),
+    with no artifact. The live D6 must also be clean at the run's claim head
+    (source_sha, with both observed and recorded result heads on that head). It
+    then derives BLOCKED, so the shared repair readers see the retryable stop
+    instead of UNKNOWN. The record must be readable and hold this Developer, so
+    the Task-level evidence is judged on the same record. A missing or
+    unconfirmed cleanup, a changed file, a non-null usage, a non-empty
+    top-level changed_files, a later started run, a moved head, a dirty or
+    moved D6, a committed result or another route keeps its former outcome.
+    """
+    if (type(developer) is not dict or developer.get('provider_profile') != 'agy' or
+            developer.get('state') != 'BLOCKED' or
+            developer.get('error_code') != 'AGY_QUOTA_EXHAUSTED'):
+        return False
+    # #3887 F1: the full task retry-start evidence, including Task check 5, on a
+    # readable record holding this Developer. A record retry-start refuses must
+    # not derive BLOCKED (or START_FAILED in advance), so a later started run
+    # keeps both readers' former UNKNOWN outcome.
+    if (type(record) is not dict or record.get('developer') != developer or
+            not start_failure.agy_retry_checks(record).start_failure):
+        return False
+    head = developer.get('source_sha')
+    if type(head) is not str or re.fullmatch(r'[0-9a-f]{40}', head) is None:
+        return False
+    return _d6_clean_at_head(head, d6, record)
+
+
 def _empty_direct_diff(developer):
     """#2974: True when a Developer's recorded diff is empty (the one definition).
 
@@ -6520,7 +6611,13 @@ def derive_repair_state(repair_record, *, d6=_D6_UNSET):
 
     #3794: an AGY non-zero exit with a confirmed cleanup and no committed
     result is a no-change answer only when the live D6 is clean at its claim
-    head, so it derives BLOCKED and the existing manual retry admits it. When
+    head, so it derives BLOCKED and the existing manual retry admits it. #3887:
+    an AGY quota stop before any change, with a confirmed cleanup and the
+    complete retry evidence (no-change quota progress, no result, usage or
+    top-level changed_files), derives BLOCKED the same way while its repair
+    Task is still PM_RESPONDED, so task retry-start may retry it after the quota
+    recovers. A retried AGY no-change quota stop then derives PENDING, so
+    advance waits for the retried run instead of opening another repair. When
     d6 is not given, the record's own completion evidence is read for that live
     snapshot; without a readable clean snapshot the outcome stays UNKNOWN. Any
     other outcome keeps its former state.
@@ -6529,6 +6626,10 @@ def derive_repair_state(repair_record, *, d6=_D6_UNSET):
         return 'UNKNOWN'
     developer = repair_record.get('developer')
     state = developer.get('state') if type(developer) is dict else None
+    # #3887: a retried AGY no-change quota stop waits for its new run; it is
+    # not a direct reassignment candidate (both are a pending AGY record).
+    if _agy_quota_retry_pending(repair_record, developer):
+        return 'PENDING'
     # This failure updates only the developer field, so check it before the
     # top-level state, which may still read PM_PENDING.
     if state == 'BLOCKED' and developer.get('error_code') == 'CLAUDE_NO_CHANGES':
@@ -6536,6 +6637,9 @@ def derive_repair_state(repair_record, *, d6=_D6_UNSET):
     if _agy_blocked_run_ended(developer):
         return 'BLOCKED'
     if _agy_exit_nonzero_run_ended(developer, d6, repair_record):
+        return 'BLOCKED'
+    if (repair_record.get('state') == 'PM_RESPONDED' and
+            _agy_quota_no_change_run_ended(developer, d6, repair_record)):
         return 'BLOCKED'
     if _claude_quota_partial_run_ended(developer, d6, repair_record):
         return 'BLOCKED'
@@ -6583,11 +6687,26 @@ def derive_advance_repair_state(repair_record, *, d6=_D6_UNSET):
     failure (start_failure.record_checks).
 
     #3794: d6 is advance's live D6 snapshot, so the AGY non-zero exit retry
-    needs a clean working tree at the claim head.
+    needs a clean working tree at the claim head. #3887: an AGY no-change
+    quota stop is retryable by the same command as a start failure, so advance
+    reads it the same way, but only when its live D6 is clean at the claim head
+    (retry-start check 6). A dirty or moved D6 keeps the former UNKNOWN reading.
     """
-    if (type(repair_record) is dict and
-            start_failure.retry_checks(repair_record).start_failure):
-        return 'START_FAILED'
+    if type(repair_record) is dict:
+        developer = repair_record.get('developer')
+        if type(developer) is dict and developer.get('provider_profile') == 'agy':
+            retryable = start_failure.agy_retry_checks(repair_record).start_failure
+            if developer.get('error_code') == start_failure.QUOTA_STOP_CODES['agy']:
+                # #3887 F1: only the complete no-change quota stop with a clean
+                # D6 at its claim head is retry-start's stop. Without that clean
+                # snapshot the record keeps its prior outcome.
+                if retryable and _agy_quota_no_change_run_ended(
+                        developer, d6, repair_record):
+                    return 'START_FAILED'
+            elif retryable:
+                return 'START_FAILED'
+        elif start_failure.retry_checks(repair_record).start_failure:
+            return 'START_FAILED'
     return derive_repair_state(repair_record, d6=d6)
 
 
