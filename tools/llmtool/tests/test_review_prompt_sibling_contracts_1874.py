@@ -200,24 +200,41 @@ class ReviewPromptSiblingContractsTests(unittest.TestCase):
             self._refuse(_SiblingStore(reviewed, others)),
             'REVIEW_PROMPT_CONTRACT_MISSING')
 
-    def test_eight_siblings_succeed_and_nine_refuse_set_too_large(self):
+    def test_more_than_eight_siblings_show_every_distinct_acceptance_item(self):
         reviewed = _task_record(TASK_ID, created_at=REVIEWED_AT)
-        eight = {
-            f'{index:032x}': _task_record(
-                f'{index:032x}', created_at=f'2026-11-0{index}T10:00:00Z')
-            for index in range(1, 9)
-        }
-        output = self._render(_SiblingStore(reviewed, eight))
-        self.assertEqual(output.count('<<< BEGIN ORIGINAL TASK CONTRACT DATA >>>'), 8)
+        others = {}
+        for index in range(1, 10):
+            task_id = f'{index:032x}'
+            others[task_id] = _task_record(
+                task_id, created_at=f'2026-11-{index:02d}T10:00:00Z',
+                pm_assignment={
+                    'schema_version': 1, 'route': 'agy', 'risk': 'LOW',
+                    'goal': f'Earlier goal {index}.',
+                    'acceptance': [f'Earlier item {index}.'],
+                })
+        output = self._render(_SiblingStore(reviewed, others))
+        self.assertEqual(output.count('<<< BEGIN ORIGINAL TASK CONTRACT DATA >>>'), 9)
+        for index in range(1, 10):
+            self.assertIn(f'Earlier item {index}.', output)
 
-        nine = {
-            **eight,
-            f'{9:032x}': _task_record(
-                f'{9:032x}', created_at='2026-11-09T10:00:00Z'),
+    def test_earlier_contract_set_too_large_still_refuses(self):
+        reviewed = _task_record(TASK_ID, created_at=REVIEWED_AT)
+        plain = self._render(_PlainStore(reviewed))
+        limit = len(plain.encode('utf-8')) + 100
+        oversized_id = '1' * 32
+        others = {
+            oversized_id: _task_record(
+                oversized_id, created_at='2026-11-05T10:00:00Z',
+                pm_assignment={
+                    'schema_version': 1, 'route': 'agy', 'risk': 'LOW',
+                    'goal': 'Earlier goal.',
+                    'acceptance': ['x' * 600],
+                }),
         }
-        self.assertEqual(
-            self._refuse(_SiblingStore(reviewed, nine)),
-            'REVIEW_PROMPT_CONTRACT_SET_TOO_LARGE')
+        with patch.object(task_submission_cli, 'RESPONSE_LIMIT', limit):
+            self.assertEqual(
+                self._refuse(_SiblingStore(reviewed, others)),
+                'REVIEW_PROMPT_CONTRACT_SET_TOO_LARGE')
 
     def test_single_task_d6_prompt_is_byte_identical(self):
         reviewed = _task_record(TASK_ID, created_at=REVIEWED_AT)
