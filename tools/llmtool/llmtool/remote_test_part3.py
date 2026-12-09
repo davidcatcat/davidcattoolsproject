@@ -8,6 +8,7 @@ INCIDENT_SHA_NOT_RECORDED = 'INCIDENT_SHA_NOT_RECORDED'
 INCIDENT_MODULE_NOT_FAILING = 'INCIDENT_MODULE_NOT_FAILING'
 INCIDENT_MODULE_CAP = 'INCIDENT_MODULE_CAP'
 INCIDENT_CONFIG_INVALID = 'CONFIG_INVALID'
+INCIDENT_HOST_UNKNOWN = 'HOST_UNKNOWN'
 INCIDENT_RECEIPT_SENSITIVE = 'RECEIPT_SENSITIVE'
 INCIDENT_RECEIPT_INCONSISTENT = 'RECEIPT_INCONSISTENT'
 _INCIDENT_RECORD_ATTEMPTS = 3
@@ -68,7 +69,7 @@ def _record_incident_result(incident_store, incident_id, entry, root):
 
 
 def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
-                             config_path=None, transport=None, now=None):
+                             config_path=None, transport=None, now=None, host=None):
     """Run a main incident's failing modules at one of its SHAs over EC2 SSH.
 
     Admission (each refusal has a stable code and runs nothing): the incident
@@ -95,6 +96,14 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
     the incident with ``main_incident_store.append_remote_test``, never to a
     Task. ``transport(argv, script, timeout)`` is injectable; ``root`` is the
     TaskStore root the incident store sits beside; ``now`` is an epoch or None.
+
+    #3920: with a multi-host config the host is chosen as for a Task
+    (``_select_host``; ``host`` is the PM's explicit choice by name) and every
+    reply after that choice carries ``host``. The incident store's entry and
+    receipt fields are a fixed allowlist, so the recorded entry itself stays
+    unchanged; the host reaches the stored receipt only through its
+    ``command_digest`` (the SSH command names the host). The single-host
+    config behaves exactly as before.
     """
     from . import main_incident_store as incident_store
     if type(incident_id) is not str or not incident_store.INCIDENT_ID.fullmatch(incident_id):
@@ -117,12 +126,22 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
     except LLMToolError:
         return _incident_denied(INCIDENT_CONFIG_INVALID, incident_id)
     try:
+        host_name, host_entry = _select_host(config, incident_id, host)
+    except LLMToolError:
+        return _incident_denied(INCIDENT_HOST_UNKNOWN, incident_id)
+
+    def on_host(reply):
+        # #3920: every reply after the host choice names that host.
+        if host_name is not None and type(reply) is dict:
+            return dict(reply, host=host_name)
+        return reply
+    try:
         timeout = _ssh_timeout()
         module_timeout, total_timeout = _remote_test_timeouts(
             timeout, module_count=len(selected))
     except LLMToolError:
-        return _incident_denied(INCIDENT_CONFIG_INVALID, incident_id)
-    argv = _ssh_argv(config, sha, sha, selected, module_timeout, total_timeout)
+        return on_host(_incident_denied(INCIDENT_CONFIG_INVALID, incident_id))
+    argv = _ssh_argv(host_entry, sha, sha, selected, module_timeout, total_timeout)
     command_digest = _command_digest(argv)
 
     def finish(result, code, receipt=None):
@@ -158,11 +177,17 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
 
     if transport is None:
         transport = _ssh_transport
+    line_dir, line_unsafe = _host_line_dir(host_name)
+    if line_unsafe:
+        return on_host(_incident_denied(_ec2_line.LINE_UNSAFE, incident_id))
     # #3657: the same per-user EC2 line as the Task path (ec2_test_line).
+    # #3920: a named host waits in its own line, as on the Task path.
     kind, value = _ec2_line.run_in_line(
         session, send=lambda: transport(argv, _REMOTE_SCRIPT, timeout), budget=timeout,
-        place=(incident_id, sha), recheck=lambda _: _incident_check(incident_id, sha, root)[0])
-    return _incident_denied(value, incident_id) if kind == _ec2_line.REFUSED else value
+        place=(incident_id, sha), recheck=lambda _: _incident_check(incident_id, sha, root)[0],
+        **({} if line_dir is None else {'line_dir': line_dir}))
+    return on_host(_incident_denied(value, incident_id) if kind == _ec2_line.REFUSED
+                   else value)
 
 
 def _incident_check(incident_id, sha, root):

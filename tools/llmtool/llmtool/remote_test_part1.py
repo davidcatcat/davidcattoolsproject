@@ -366,7 +366,88 @@ def _now():
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
 
 
+_CONFIG_MISSING = 'ADMISSION_DENIED: remote test config is missing or invalid'
+_CONFIG_INVALID = 'ADMISSION_DENIED: remote test config is invalid'
+_HOST_UNKNOWN = 'ADMISSION_DENIED: remote test host is unknown'
+_CONFIG_REQUIRED = frozenset(('host', 'user', 'repo_path', 'python'))
+# #3920: optional per-host SSH settings. A host that sets none of them gets
+# exactly the pre-#3920 SSH command (ConnectTimeout=10, no keep-alive).
+_CONNECT_TIMEOUT_DEFAULT = 10
+# The connection wait must fit inside the fixed margin between the whole-run
+# limit and the SSH timeout (remote_test_part2 _REMOTE_SSH_TIMEOUT_MARGIN_SECONDS
+# is 60), so a slow cold start cannot eat into the remote run's own time.
+_CONNECT_TIMEOUT_MAX = 59
+_SERVER_ALIVE_INTERVAL_MAX = 300
+_SERVER_ALIVE_COUNT_MAX = 10
+_SSH_INT_OPTIONS = (
+    ('connect_timeout', _CONNECT_TIMEOUT_MAX),
+    ('server_alive_interval', _SERVER_ALIVE_INTERVAL_MAX),
+    ('server_alive_count_max', _SERVER_ALIVE_COUNT_MAX),
+)
+_CONFIG_OPTIONAL = frozenset(key for key, _ in _SSH_INT_OPTIONS)
+# #3920 multi-host config: {"hosts": [entry, ...], "default": name,
+# optional "spread": "by_place"}. Each entry is a single-host config plus a name.
+_HOST_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,31}\Z')
+_MAX_HOSTS = 8
+_HOST_SPREADS = ('by_place',)
+_MULTI_REQUIRED = frozenset(('hosts', 'default'))
+_MULTI_OPTIONAL = frozenset(('spread',))
+
+
+def _ssh_int(entry, key, high):
+    """A validated integer SSH option value in 1..high, or None when unset."""
+    if key not in entry:
+        return None
+    value = entry[key]
+    if type(value) is not int or not 1 <= value <= high:
+        raise LLMToolError(_CONFIG_INVALID)
+    return value
+
+
+def _host_entry(value, *, named):
+    """Validate one host entry (the whole single-host config, or one named entry)."""
+    required = _CONFIG_REQUIRED | ({'name'} if named else frozenset())
+    if (type(value) is not dict or not required <= set(value) or
+            not set(value) <= required | _CONFIG_OPTIONAL or
+            any(type(value[k]) is not str or not value[k] for k in required)):
+        raise LLMToolError(_CONFIG_MISSING)
+    if (re.fullmatch(r'[A-Za-z0-9.-]{1,253}', value['host']) is None or
+            re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,31}', value['user']) is None or
+            re.fullmatch(r'/[A-Za-z0-9._/-]{1,512}', value['repo_path']) is None or
+            '..' in value['repo_path'].split('/') or
+            re.fullmatch(r'/[A-Za-z0-9._/-]{1,256}', value['python']) is None or
+            '..' in value['python'].split('/') or
+            (named and _HOST_NAME.fullmatch(value['name']) is None)):
+        raise LLMToolError(_CONFIG_INVALID)
+    for key, high in _SSH_INT_OPTIONS:
+        _ssh_int(value, key, high)
+    if 'server_alive_count_max' in value and 'server_alive_interval' not in value:
+        raise LLMToolError(_CONFIG_INVALID)
+    return value
+
+
+def _multi_host_config(value):
+    if (not _MULTI_REQUIRED <= set(value) or
+            not set(value) <= _MULTI_REQUIRED | _MULTI_OPTIONAL or
+            type(value['hosts']) is not list or not 1 <= len(value['hosts']) <= _MAX_HOSTS):
+        raise LLMToolError(_CONFIG_MISSING)
+    hosts = [_host_entry(item, named=True) for item in value['hosts']]
+    names = [entry['name'] for entry in hosts]
+    if (len(set(names)) != len(names) or type(value['default']) is not str or
+            value['default'] not in names or
+            ('spread' in value and (type(value['spread']) is not str or
+                                    value['spread'] not in _HOST_SPREADS))):
+        raise LLMToolError(_CONFIG_INVALID)
+    return value
+
+
 def _config(path=None):
+    """Read the remote-test config: the single-host form, or the #3920 multi-host form.
+
+    The single-host form ({host, user, repo_path, python}) is accepted and
+    returned exactly as before; it may also set the optional per-host SSH
+    values. A config with ``hosts`` is the multi-host form.
+    """
     path = Path(path or Path.home() / '.config/llmtool/remote-test.json')
     try:
         info = path.lstat()
@@ -376,18 +457,47 @@ def _config(path=None):
             raise ValueError
         value = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError, json.JSONDecodeError):
-        raise LLMToolError('ADMISSION_DENIED: remote test config is missing or invalid') from None
-    if (type(value) is not dict or set(value) != {'host', 'user', 'repo_path', 'python'} or
-            any(type(value[k]) is not str or not value[k] for k in value)):
-        raise LLMToolError('ADMISSION_DENIED: remote test config is missing or invalid')
-    if (re.fullmatch(r'[A-Za-z0-9.-]{1,253}', value['host']) is None or
-            re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,31}', value['user']) is None or
-            re.fullmatch(r'/[A-Za-z0-9._/-]{1,512}', value['repo_path']) is None or
-            '..' in value['repo_path'].split('/') or
-            re.fullmatch(r'/[A-Za-z0-9._/-]{1,256}', value['python']) is None or
-            '..' in value['python'].split('/')):
-        raise LLMToolError('ADMISSION_DENIED: remote test config is invalid')
-    return value
+        raise LLMToolError(_CONFIG_MISSING) from None
+    if type(value) is not dict:
+        raise LLMToolError(_CONFIG_MISSING)
+    if 'hosts' in value:
+        return _multi_host_config(value)
+    return _host_entry(value, named=False)
+
+
+def _select_host(config, label, requested=None):
+    """#3920: choose the EC2 host for one run; return ``(name, host entry)``.
+
+    Deterministic, with no retry on another host:
+
+    - single-host config: ``(None, config)``; a requested host is refused,
+      since that config names no hosts. ``None`` means the pre-#3920
+      behaviour: no host field, the #3657 line and the unchanged SSH command;
+    - multi-host config, ``requested`` given (the PM's explicit choice): that
+      named host, else refused;
+    - ``"spread": "by_place"``: the host at index SHA-256(label) mod the
+      number of hosts, in config order, so one Task or incident always goes
+      to the same host;
+    - otherwise the config's ``default`` host.
+
+    An unknown requested host raises LLMToolError (``_HOST_UNKNOWN``).
+    """
+    if 'hosts' not in config:
+        if requested is not None:
+            raise LLMToolError(_HOST_UNKNOWN)
+        return None, config
+    hosts = config['hosts']
+    if requested is not None:
+        for entry in hosts:
+            if type(requested) is str and entry['name'] == requested:
+                return entry['name'], entry
+        raise LLMToolError(_HOST_UNKNOWN)
+    if config.get('spread') == 'by_place' and type(label) is str:
+        digest = hashlib.sha256(label.encode('utf-8')).digest()
+        entry = hosts[int.from_bytes(digest[:8], 'big') % len(hosts)]
+        return entry['name'], entry
+    entry = next(item for item in hosts if item['name'] == config['default'])
+    return entry['name'], entry
 
 
 def _ssh_timeout():

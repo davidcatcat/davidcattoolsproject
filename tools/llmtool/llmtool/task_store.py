@@ -525,6 +525,42 @@ def _valid_remote_test_actions(value):
 MAX_REMOTE_TEST_OUTCOMES = 32
 _REMOTE_TEST_OUTCOME_FIELDS = frozenset((
     'result', 'code', 'executor_task', 'sha', 'modules', 'at'))
+# #3920: the optional name of the EC2 host that ran a remote test. Only a
+# multi-host remote-test config names hosts (remote_test._config); receipts
+# and outcomes stored without the field stay valid and are read as before.
+_REMOTE_TEST_HOST_FIELD = 'host'
+_REMOTE_TEST_HOST_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,31}\Z')
+
+
+def _valid_remote_test_host(value):
+    return type(value) is str and _REMOTE_TEST_HOST_NAME.fullmatch(value) is not None
+
+
+def _remote_test_receipt_shape_ok(receipt):
+    """The receipt field set is a known shape, optionally plus a valid EC2 host name.
+
+    A GitHub-hosted receipt (``actions``) never carries a host.
+    """
+    if type(receipt) is not dict:
+        return False
+    fields = set(receipt)
+    if _REMOTE_TEST_HOST_FIELD in fields:
+        if 'actions' in fields or not _valid_remote_test_host(receipt[_REMOTE_TEST_HOST_FIELD]):
+            return False
+        fields.discard(_REMOTE_TEST_HOST_FIELD)
+    return fields in _REMOTE_TEST_RECEIPT_SHAPES
+
+
+def _remote_test_outcome_shape_ok(outcome):
+    """The outcome has the exact fields, optionally plus a valid EC2 host name."""
+    if type(outcome) is not dict:
+        return False
+    fields = set(outcome)
+    if _REMOTE_TEST_HOST_FIELD in fields:
+        if not _valid_remote_test_host(outcome[_REMOTE_TEST_HOST_FIELD]):
+            return False
+        fields.discard(_REMOTE_TEST_HOST_FIELD)
+    return fields == _REMOTE_TEST_OUTCOME_FIELDS
 MAX_REMOTE_TEST_DISPATCHES = 32
 _REMOTE_TEST_DISPATCH_FIELDS = frozenset((
     'nonce', 'sha', 'executor_task', 'modules', 'dispatched_at', 'run_id', 'state'))
@@ -1671,7 +1707,7 @@ def _validate_remote_test_receipts(record):
     # that session is accepted only through the record's verified chain.
     earlier_sessions = _verified_earlier_pm_sessions(record)
     for receipt in receipts:
-        if (type(receipt) is not dict or set(receipt) not in _REMOTE_TEST_RECEIPT_SHAPES or
+        if (type(receipt) is not dict or not _remote_test_receipt_shape_ok(receipt) or
                 ('module_results' in receipt and
                  not _valid_remote_test_module_results(receipt['module_results'])) or
                 ('actions' in receipt and
@@ -1751,7 +1787,7 @@ def _validate_remote_test_outcomes(record):
     if type(outcomes) is not list or len(outcomes) > MAX_REMOTE_TEST_OUTCOMES:
         _fail('REMOTE_TEST_OUTCOME_INVALID')
     for outcome in outcomes:
-        if (type(outcome) is not dict or set(outcome) != _REMOTE_TEST_OUTCOME_FIELDS or
+        if (type(outcome) is not dict or not _remote_test_outcome_shape_ok(outcome) or
                 outcome.get('result') not in ('ADMISSION_DENIED', 'TIMEOUT', 'UNAVAILABLE', 'UNKNOWN') or
                 type(outcome.get('code')) is not str or
                 re.fullmatch(r'[A-Z][A-Z0-9_]{0,63}', outcome['code']) is None or
@@ -6124,7 +6160,7 @@ class TaskStore:
 
     def append_remote_test_receipt(self, task_id, receipt):
         """Append one validated remote test receipt idempotently to its Task."""
-        if (type(receipt) is not dict or set(receipt) not in _REMOTE_TEST_RECEIPT_SHAPES or
+        if (type(receipt) is not dict or not _remote_test_receipt_shape_ok(receipt) or
                 ('module_results' in receipt and
                  not _valid_remote_test_module_results(receipt['module_results']))):
             _fail('REMOTE_TEST_RECEIPT_INVALID')
@@ -6188,7 +6224,7 @@ class TaskStore:
 
     def append_remote_test_outcome(self, task_id, outcome):
         """Persist one bounded no-receipt result; exact replays are idempotent."""
-        if type(outcome) is not dict or set(outcome) != _REMOTE_TEST_OUTCOME_FIELDS:
+        if type(outcome) is not dict or not _remote_test_outcome_shape_ok(outcome):
             _fail('REMOTE_TEST_OUTCOME_INVALID')
         for _ in range(5):
             current = self.get(task_id)
