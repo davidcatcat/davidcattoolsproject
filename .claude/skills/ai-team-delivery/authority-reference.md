@@ -13,7 +13,6 @@ Moved word for word from [AGENTS.md](../../../AGENTS.md) on 2026-12-10 ([#3953](
 - AGY follows its [worker-dispatch.json](../../../tools/llmtool/worker-dispatch.json) row. The current `ALLOWED` entry (since 2026-10-31) permits PM-selected dispatch, subject to the normal scope, privacy, budget, live-availability and review gates. No automatic retry or fallback.
 - Before dispatch, verify the registered D6 worktree, authentication, actual CLI executable and session semantics, actual model, task-local least-privilege writable allowlist and remaining quota. AGY does not wait for Host D4/G3/M2.
 - `ALLOWED` alone does not prove a working adapter.
-- AGY: the AGY model comes from the configuration, and this file names none (Owner decision 2026-11-22, relayed https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-7066719380). Require a formal Reviewer from a different model family (Owner #289: https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-6624144132).
 - On quota exhaustion, record bounded Task progress, SHA, changed files, unfinished checks and state (including UNKNOWN); release Writer ownership before reassignment. Never replay uncertain mutations or buy a fallback.
 
 ## Home LLM `gw-agent` Developer (E9)

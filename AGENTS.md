@@ -38,7 +38,8 @@ The shared rules for every AI on this repository (Owner decision E6, [#1502](htt
 
 - **OpenCode Developer:** OpenCode CLI in a verified registered D6 worktree, on the Owner's paid `opencode-go` subscription; pay-per-use needs Owner spend approval and there is no paid fallback. Details: [authority reference](.claude/skills/ai-team-delivery/authority-reference.md#opencode-developer).
 
-- **AGY direct Developer:** follows its [worker-dispatch.json](tools/llmtool/worker-dispatch.json) row; the model comes from the configuration; no automatic retry or fallback; a formal Reviewer from a different model family is required. Details: [authority reference](.claude/skills/ai-team-delivery/authority-reference.md#agy-direct-developer).
+- **AGY direct Developer:** follows its [worker-dispatch.json](tools/llmtool/worker-dispatch.json) row; no automatic retry or fallback. Details: [authority reference](.claude/skills/ai-team-delivery/authority-reference.md#agy-direct-developer).
+  - AGY: the AGY model comes from the configuration, and this file names none (Owner decision 2026-11-22, relayed https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-7066719380). Require a formal Reviewer from a different model family (Owner #289: https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-6624144132).
 
 - **Home LLM `gw-agent` Developer:** home LLM runs only through the API Agent Gateway; it has no shell, filesystem, Git, credential or approval authority; never send it secrets, private/customer data or restricted logs; every result receives formal cross-family review. Details: [authority reference](.claude/skills/ai-team-delivery/authority-reference.md#home-llm-gw-agent-developer-e9).
 
