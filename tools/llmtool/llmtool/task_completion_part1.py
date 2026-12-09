@@ -488,11 +488,14 @@ def _newer_claim_pending(record, pr_number, head, body):
     if match is None or type(claims) is not list:
         return False
     version = int(match.group(2))
-    # #2680: a claim review_classify does not recognise is skipped.
+    # #2680: a claim review_classify does not recognise is skipped. #3940: a
+    # security claim that ended UNKNOWN no longer blocks a general PASS.
     return any(type(claim) is dict and claim.get('pr') == pr_number and
                claim.get('head_sha') == head and
                type(newer := _rc.classify_item_version(claim)) is int and newer > version and
-               claim.get('state') in ('CLAIMED', 'DISPATCHED', 'UNKNOWN')
+               claim.get('state') in ('CLAIMED', 'DISPATCHED', 'UNKNOWN') and
+               not (claim.get('state') == 'UNKNOWN' and
+                    _rc.classify_item_kind(claim) == _rc.KIND_SECURITY)
                for claim in claims)
 
 

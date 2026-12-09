@@ -70,7 +70,6 @@ class NewerClaimPendingRecognisedTests(unittest.TestCase):
         recognised = {
             'formal, no review_kind': _claim(version=2),
             'formal, review_kind': _claim(review_kind='formal', version=2),
-            'security': _claim(review_kind='security', version=91),
             'ruling': _ruling(2),
         }
         for name, claim in recognised.items():
@@ -81,6 +80,17 @@ class NewerClaimPendingRecognisedTests(unittest.TestCase):
                     self.assertTrue(_pending(dict(claim, state=state)))
             with self.subTest(claim=name, state='COMPLETED'):
                 self.assertFalse(_pending(dict(claim, state='COMPLETED')))
+
+    def test_a_security_claim_blocks_until_it_ends_unknown(self):
+        # #3940: CLAIMED and DISPATCHED still block; UNKNOWN is a lost attempt
+        # and no longer blocks, while COMPLETED never did.
+        security = _claim(review_kind='security', version=91)
+        for state in ('CLAIMED', 'DISPATCHED'):
+            with self.subTest(state=state):
+                self.assertTrue(_pending(dict(security, state=state)))
+        for state in ('UNKNOWN', 'COMPLETED'):
+            with self.subTest(state=state):
+                self.assertFalse(_pending(dict(security, state=state)))
 
     def test_recognised_claim_that_is_not_newer_does_not_block(self):
         self.assertFalse(_pending(_claim(version=1)))
