@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -81,6 +82,89 @@ class FakeTransport:
 
 def _never_transport(*_args, **_kwargs):
     raise AssertionError('no host call is allowed here')
+
+
+class _Sink(io.BytesIO):
+    """A stdin stand-in that keeps what was written after it is closed."""
+
+    data = None
+
+    def close(self):
+        if not self.closed:
+            self.data = self.getvalue()
+        super().close()
+
+
+class _EndlessStream:
+    """A stdout stand-in that never ends; it counts the bytes handed out."""
+
+    def __init__(self):
+        self.handed_out = 0
+        self.closed = False
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            raise AssertionError('an unbounded read is not allowed')
+        self.handed_out += size
+        return b'x' * size
+
+    def close(self):
+        self.closed = True
+
+
+class _BlockingStream:
+    """A stdout stand-in that sends nothing until its process is killed."""
+
+    def __init__(self):
+        self.released = threading.Event()
+
+    def read(self, _size=-1):
+        self.released.wait(5)
+        return b''
+
+    def close(self):
+        pass
+
+
+class FakeProcess:
+    """A Popen stand-in: no process starts; it records calls and kills."""
+
+    def __init__(self, stdout, returncode=0):
+        self.stdin = _Sink()
+        self.stdout = stdout
+        self._final = returncode
+        self.returncode = None
+        self.killed = False
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            self.returncode = self._final
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+        release = getattr(self.stdout, 'released', None)
+        if release is not None:
+            release.set()
+
+
+class FakePopen:
+    """Records each Popen call and hands out prepared fake processes."""
+
+    def __init__(self, make_process):
+        self.make_process = make_process
+        self.calls = []
+        self.processes = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append((list(argv), kwargs))
+        process = self.make_process(argv)
+        self.processes.append(process)
+        return process
 
 
 class RemoteDoctorFixture(unittest.TestCase):
@@ -354,19 +438,89 @@ class HostCallShapeTests(RemoteDoctorFixture):
     def test_host_env_names_are_the_merged_run_list(self):
         self.assertEqual(doctor._REMOTE_HOST_ENV_NAMES, remote_run_process.FIXED_HOST_ENV_NAMES)
 
-    def test_default_transport_makes_the_same_process_call_as_the_merged_run(self):
-        calls = []
-
-        def fake_run(*args, **kwargs):
-            calls.append((args, kwargs))
-            return SimpleNamespace(stdout=b'', stderr=b'', returncode=255)
+    def test_default_transport_sends_the_script_on_stdin_with_no_shell(self):
+        popen = FakePopen(lambda _argv: FakeProcess(io.BytesIO(_reply()), returncode=0))
         argv = ('ssh', '-T', USER + '@' + HOST, 'python3', '-I', '-X', 'utf8', '-')
-        with patch('subprocess.run', fake_run):
-            doctor._remote_doctor_ssh_transport(argv, 'script text', 30)
-            remote_run_process._ssh_transport(argv, 'script text', 30)
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0], calls[1])
-        self.assertIs(calls[0][1]['shell'], False)
+        with patch('subprocess.Popen', popen), \
+                patch('subprocess.run', side_effect=AssertionError('no unbounded capture')):
+            result = doctor._remote_doctor_ssh_transport(argv, 'script text', 30)
+        self.assertEqual(len(popen.calls), 1)
+        called_argv, kwargs = popen.calls[0]
+        self.assertEqual(called_argv, list(argv))
+        self.assertIs(kwargs['shell'], False)
+        self.assertIs(kwargs['stdin'], subprocess.PIPE)
+        self.assertIs(kwargs['stdout'], subprocess.PIPE)
+        # stderr is never captured, so it can hold no host output at all.
+        self.assertIs(kwargs['stderr'], subprocess.DEVNULL)
+        process = popen.processes[0]
+        self.assertEqual(process.stdin.data, b'script text')
+        self.assertFalse(process.killed)
+        self.assertEqual((result.returncode, result.stdout), (0, _reply()))
+
+    def test_default_transport_stops_reading_an_oversized_answer(self):
+        stream = _EndlessStream()
+        popen = FakePopen(lambda _argv: FakeProcess(stream))
+        argv = ('ssh', USER + '@' + HOST, 'python3', '-I', '-X', 'utf8', '-')
+        with patch('subprocess.Popen', popen):
+            with self.assertRaises(doctor._RemoteAnswerTooLarge):
+                doctor._remote_doctor_ssh_transport(argv, 'script text', 30)
+        # The answer is bounded while it is read, not after: reading stops
+        # one chunk past the limit and the call is stopped.
+        self.assertGreater(stream.handed_out, doctor._REMOTE_DOCTOR_ANSWER_LIMIT)
+        self.assertLessEqual(stream.handed_out,
+                             doctor._REMOTE_DOCTOR_ANSWER_LIMIT + doctor._REMOTE_READ_CHUNK)
+        self.assertTrue(popen.processes[0].killed)
+
+    def test_oversized_answer_through_the_default_transport_gives_its_fixed_code(self):
+        self.write_remote()
+        streams = []
+
+        def make(_argv):
+            streams.append(_EndlessStream())
+            return FakeProcess(streams[-1])
+        popen = FakePopen(make)
+        with patch('subprocess.Popen', popen):
+            line = doctor.remote_claude_line(self.setting, account_resolver=lambda: 'main')
+        self.assertEqual(line, 'remote_claude_cli=unknown version=unknown signed_in=unknown '
+                               'code=REMOTE_DOCTOR_ANSWER_TOO_LARGE')
+        self.assertEqual(len(popen.calls), 1)
+        self.assertLessEqual(streams[0].handed_out,
+                             doctor._REMOTE_DOCTOR_ANSWER_LIMIT + doctor._REMOTE_READ_CHUNK)
+        self.assertTrue(popen.processes[0].killed)
+
+    def test_silent_host_through_the_default_transport_times_out(self):
+        self.write_remote()
+        popen = FakePopen(lambda _argv: FakeProcess(_BlockingStream()))
+        with patch('subprocess.Popen', popen), \
+                patch.object(doctor, '_REMOTE_DOCTOR_TIMEOUT_SECONDS', 0.05):
+            line = doctor.remote_claude_line(self.setting, account_resolver=lambda: 'main')
+        self.assertEqual(line, 'remote_claude_cli=unknown version=unknown signed_in=unknown '
+                               'code=REMOTE_DOCTOR_TIMEOUT')
+        self.assertTrue(popen.processes[0].killed)
+
+    def test_unreadable_stream_through_the_default_transport_is_an_invalid_answer(self):
+        self.write_remote()
+
+        class _Broken:
+            def read(self, _size=-1):
+                raise OSError(HOST_TEXT)
+
+            def close(self):
+                pass
+        popen = FakePopen(lambda _argv: FakeProcess(_Broken()))
+        with patch('subprocess.Popen', popen):
+            line = doctor.remote_claude_line(self.setting, account_resolver=lambda: 'main')
+        self.assertEqual(line, 'remote_claude_cli=unknown version=unknown signed_in=unknown '
+                               'code=REMOTE_DOCTOR_ANSWER_INVALID')
+
+    def test_host_unavailable_through_the_default_transport(self):
+        self.write_remote()
+        popen = FakePopen(lambda _argv: FakeProcess(io.BytesIO(HOST_TEXT.encode()),
+                                                    returncode=255))
+        with patch('subprocess.Popen', popen):
+            line = doctor.remote_claude_line(self.setting, account_resolver=lambda: 'main')
+        self.assertEqual(line, 'remote_claude_cli=unknown version=unknown signed_in=unknown '
+                               'code=REMOTE_HOST_UNAVAILABLE')
 
     def test_no_transport_uses_the_doctor_default_transport_once(self):
         self.write_remote()
@@ -408,7 +562,7 @@ class HostCallShapeTests(RemoteDoctorFixture):
 
 
 class HostScriptTests(RemoteDoctorFixture):
-    """Run the host script's own logic locally with a recorded subprocess.run."""
+    """Run the host script's own logic locally with a recorded subprocess.Popen."""
 
     def _script_namespace(self, executable, config_dir):
         script = doctor._remote_doctor_script(executable, config_dir, ('PATH',))
@@ -427,40 +581,62 @@ class HostScriptTests(RemoteDoctorFixture):
         executable = self._fake_cli()
         config_dir = str(self.base / 'claude-config')
         script, namespace = self._script_namespace(executable, config_dir)
-        calls = []
         answers = {
             '--version': b'2.1.3 (Claude Code)\n',
             'auth': b'{"loggedIn": true, "authMethod": "' + HOST_TEXT.encode() + b'"}\n',
         }
-
-        def fake_run(argv, **kwargs):
-            calls.append((list(argv), kwargs))
-            return SimpleNamespace(returncode=0, stdout=answers[argv[1]])
+        popen = FakePopen(lambda argv: FakeProcess(io.BytesIO(answers[argv[1]]), returncode=0))
         before = _snapshot(self.base)
-        with patch('subprocess.run', fake_run), patch('os.geteuid', return_value=1000), \
+        with patch('subprocess.Popen', popen), \
+                patch('subprocess.run', side_effect=AssertionError('no unbounded capture')), \
+                patch('os.geteuid', return_value=1000), \
                 patch.dict(os.environ, {'PATH': '/usr/bin', 'OTHER_NAME': 'x'}, clear=True):
             reply = namespace['main']()
         self.assertEqual(_snapshot(self.base), before)
-        self.assertEqual([call[0] for call in calls],
+        self.assertEqual([call[0] for call in popen.calls],
                          [[executable, '--version'], [executable, 'auth', 'status']])
-        for _argv, kwargs in calls:
+        for _argv, kwargs in popen.calls:
             self.assertEqual(kwargs['env'], {'PATH': '/usr/bin', 'CLAUDE_CONFIG_DIR': config_dir})
             self.assertIs(kwargs['shell'], False)
             self.assertIs(kwargs['stdin'], subprocess.DEVNULL)
+            self.assertIs(kwargs['stderr'], subprocess.DEVNULL)
             self.assertEqual(kwargs['cwd'], '/')
-            self.assertLessEqual(kwargs['timeout'], 10)
+        self.assertLessEqual(namespace['COMMAND_TIMEOUT'], 10)
         self.assertEqual(reply, {'v': 1, 'present': True, 'version': '2.1.3',
                                  'status_exit': 0, 'logged_in': True})
         self.assertNotIn(HOST_TEXT, json.dumps(reply))
-        for writer in ('open(', 'mkstemp', 'unlink', 'rename', 'replace(', 'mkdir', 'chmod'):
+        # No file is opened or changed (subprocess.Popen is not a file open).
+        self.assertIsNone(re.search(r'(?<![A-Za-z_.])open\(', script))
+        for writer in ('mkstemp', 'unlink', 'rename', 'replace(', 'mkdir', 'chmod'):
             self.assertNotIn(writer, script)
+
+    def test_oversized_cli_output_is_bounded_while_it_is_read(self):
+        executable = self._fake_cli()
+        _script, namespace = self._script_namespace(executable, '/srv/c')
+        streams = []
+
+        def make(_argv):
+            streams.append(_EndlessStream())
+            return FakeProcess(streams[-1], returncode=0)
+        popen = FakePopen(make)
+        with patch('subprocess.Popen', popen), patch('os.geteuid', return_value=1000):
+            reply = namespace['main']()
+        self.assertEqual(reply, {'v': 1, 'present': True, 'version': None,
+                                 'status_exit': None, 'logged_in': None})
+        self.assertEqual(len(streams), 2)
+        for stream, process in zip(streams, popen.processes):
+            self.assertGreater(stream.handed_out, namespace['OUTPUT_LIMIT'])
+            self.assertLessEqual(stream.handed_out,
+                                 namespace['OUTPUT_LIMIT'] + namespace['READ_CHUNK'])
+            self.assertTrue(process.killed)
 
     def test_absent_cli_starts_no_command(self):
         script, namespace = self._script_namespace(str(self.base / 'missing' / 'claude'), '/srv/c')
 
         def fake_run(*_args, **_kwargs):
             raise AssertionError('no command may start')
-        with patch('subprocess.run', fake_run), patch('os.geteuid', return_value=1000):
+        with patch('subprocess.run', fake_run), patch('subprocess.Popen', fake_run), \
+                patch('os.geteuid', return_value=1000):
             reply = namespace['main']()
         self.assertEqual(reply, {'v': 1, 'present': False, 'version': None,
                                  'status_exit': None, 'logged_in': None})
@@ -469,18 +645,19 @@ class HostScriptTests(RemoteDoctorFixture):
         executable = self._fake_cli()
         _script, namespace = self._script_namespace(executable, '/srv/c')
 
-        def fake_run(argv, **_kwargs):
+        def make(argv):
             if argv[1] == '--version':
-                return SimpleNamespace(returncode=1, stdout=b'2.1.3\n')
-            return SimpleNamespace(returncode=1, stdout=b'signed in as ' + HOST_TEXT.encode())
-        with patch('subprocess.run', fake_run), patch('os.geteuid', return_value=1000):
+                return FakeProcess(io.BytesIO(b'2.1.3\n'), returncode=1)
+            return FakeProcess(io.BytesIO(b'signed in as ' + HOST_TEXT.encode()), returncode=1)
+        with patch('subprocess.Popen', FakePopen(make)), patch('os.geteuid', return_value=1000):
             reply = namespace['main']()
         self.assertEqual(reply, {'v': 1, 'present': True, 'version': None,
                                  'status_exit': 1, 'logged_in': None})
 
     def test_root_is_refused_before_any_command(self):
         _script, namespace = self._script_namespace(self._fake_cli(), '/srv/c')
-        with patch('subprocess.run', _never_transport), patch('os.geteuid', return_value=0):
+        with patch('subprocess.run', _never_transport), patch('subprocess.Popen', _never_transport), \
+                patch('os.geteuid', return_value=0):
             reply = namespace['main']()
         self.assertEqual(reply, {'v': 1, 'error': 'ROOT_REFUSED'})
 

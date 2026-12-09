@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import threading
+import time
 
 from .config import inspect_config
 from .diagnostics_reader import DiagnosticsReader, ReaderError
@@ -143,10 +145,11 @@ _REMOTE_HOST_ENV_NAMES = (
     'NODE_EXTRA_CA_CERTS',
 )
 
-_REMOTE_DOCTOR_SCRIPT = r'''import base64, json, os, re, stat, subprocess, sys
+_REMOTE_DOCTOR_SCRIPT = r'''import base64, json, os, re, stat, subprocess, sys, threading, time
 
 COMMAND_TIMEOUT = 10
 OUTPUT_LIMIT = 65536
+READ_CHUNK = 4096
 VERSION_RE = re.compile(r'[0-9]{1,6}(?:\.[0-9]{1,6}){1,3}\Z')
 
 
@@ -158,27 +161,76 @@ def _present(path):
     return stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK)
 
 
+def _read_bounded(stream, limit, holder):
+    # Stop reading as soon as the output passes the limit: at most
+    # limit + READ_CHUNK bytes are ever held.
+    chunks = []
+    total = 0
+    try:
+        while True:
+            chunk = stream.read(READ_CHUNK)
+            if not chunk:
+                break
+            if type(chunk) is not bytes:
+                holder['failed'] = True
+                return
+            total += len(chunk)
+            if total > limit:
+                holder['too_large'] = True
+                return
+            chunks.append(chunk)
+    except (OSError, ValueError):
+        holder['failed'] = True
+        return
+    holder['out'] = b''.join(chunks)
+
+
+def _stop(proc):
+    try:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=COMMAND_TIMEOUT)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+
+
 def _run(argv, env):
     try:
-        done = subprocess.run(
+        proc = subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             env=env,
             cwd='/',
-            timeout=COMMAND_TIMEOUT,
             shell=False,
             close_fds=True,
-            check=False,
         )
     except (OSError, ValueError, subprocess.SubprocessError):
         return None, None
-    code = done.returncode if type(done.returncode) is int else None
-    out = done.stdout if type(done.stdout) is bytes else None
-    if out is not None and len(out) > OUTPUT_LIMIT:
-        out = None
-    return code, out
+    deadline = time.monotonic() + COMMAND_TIMEOUT
+    holder = {}
+    reader = threading.Thread(target=_read_bounded,
+                              args=(proc.stdout, OUTPUT_LIMIT, holder), daemon=True)
+    code = None
+    try:
+        reader.start()
+        reader.join(COMMAND_TIMEOUT)
+        if not reader.is_alive() and 'out' in holder:
+            code = proc.wait(timeout=max(deadline - time.monotonic(), 0.001))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        code = None
+    finally:
+        _stop(proc)
+        if not reader.is_alive():
+            try:
+                proc.stdout.close()
+            except (OSError, ValueError):
+                pass
+    if type(code) is not int or 'out' not in holder:
+        # A timeout, an oversized or unreadable output: nothing is reported.
+        return None, None
+    return code, holder['out']
 
 
 def _version(code, out):
@@ -306,23 +358,114 @@ def _remote_reply_line(data):
                         signed_in=signed_in)
 
 
-def _remote_doctor_ssh_transport(argv, script, timeout):
-    """Run the doctor's SSH call the way the merged run's process transport does.
+class _RemoteAnswerTooLarge(Exception):
+    """The host answer passed the byte limit while it was being read."""
 
-    Same shape and call as the merged run's SSH transport: the argv list with
-    no shell, the script on stdin, both output streams captured and the bound
-    timeout. The R-3 boundary keeps the merged process module private to the
-    merged remote run module, so the doctor carries this small copy.
+
+class _RemoteAnswerUnreadable(Exception):
+    """The host answer could not be read."""
+
+
+_REMOTE_READ_CHUNK = 4096
+
+
+def _read_bounded(stream, limit, holder):
+    """Read ``stream`` to EOF, stopping as soon as it passes ``limit`` bytes.
+
+    At most ``limit + _REMOTE_READ_CHUNK`` bytes are ever held. The result goes
+    into ``holder``: ``out`` (the bytes), ``too_large`` or ``failed``.
     """
-    return subprocess.run(
-        list(argv),
-        input=script.encode('utf-8'),
+    chunks = []
+    total = 0
+    try:
+        while True:
+            chunk = stream.read(_REMOTE_READ_CHUNK)
+            if not chunk:
+                break
+            if type(chunk) is not bytes:
+                holder['failed'] = True
+                return
+            total += len(chunk)
+            if total > limit:
+                holder['too_large'] = True
+                return
+            chunks.append(chunk)
+    except (OSError, ValueError):
+        holder['failed'] = True
+        return
+    holder['out'] = b''.join(chunks)
+
+
+def _write_and_close(stream, data):
+    try:
+        stream.write(data)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
+
+
+def _stop_process(proc):
+    try:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+
+
+def _remote_doctor_ssh_transport(argv, script, timeout, *, limit=_REMOTE_DOCTOR_ANSWER_LIMIT):
+    """Run the doctor's SSH call with its time and its output size both bounded.
+
+    The argv list with no shell and the script on stdin, as the merged run's
+    SSH transport does. Unlike a plain ``subprocess.run`` capture, stdout is
+    read in chunks and the call is stopped as soon as the answer passes
+    ``limit`` bytes (``_RemoteAnswerTooLarge``); stderr is never captured, so
+    no host output beyond the bounded answer is held. The whole call, stdin
+    write included, ends by ``timeout`` (``subprocess.TimeoutExpired``). The
+    R-3 boundary keeps the merged process module private to the merged remote
+    run module, so the doctor carries its own transport.
+    """
+    argv = list(argv)
+    deadline = time.monotonic() + timeout
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
+        stderr=subprocess.DEVNULL,
         shell=False,
-        check=False,
+        close_fds=True,
     )
+    holder = {}
+    writer = threading.Thread(target=_write_and_close,
+                              args=(proc.stdin, script.encode('utf-8')), daemon=True)
+    reader = threading.Thread(target=_read_bounded,
+                              args=(proc.stdout, limit, holder), daemon=True)
+    try:
+        writer.start()
+        reader.start()
+        reader.join(max(deadline - time.monotonic(), 0))
+        if reader.is_alive():
+            raise subprocess.TimeoutExpired(argv, timeout)
+        if holder.get('too_large'):
+            raise _RemoteAnswerTooLarge()
+        if 'out' not in holder:
+            raise _RemoteAnswerUnreadable()
+        returncode = proc.wait(timeout=max(deadline - time.monotonic(), 0.001))
+        return subprocess.CompletedProcess(argv, returncode, holder['out'], b'')
+    finally:
+        _stop_process(proc)
+        # Once the process has ended or was stopped, the stdin write ends too.
+        if writer.ident is not None:
+            writer.join(1)
+        if not reader.is_alive():
+            try:
+                proc.stdout.close()
+            except (OSError, ValueError):
+                pass
 
 
 def _remote_probe_line(host_entry, account_resolver, transport):
@@ -359,6 +502,10 @@ def _remote_probe_line(host_entry, account_resolver, transport):
         result = execute(argv, script, _REMOTE_DOCTOR_TIMEOUT_SECONDS)
     except (subprocess.TimeoutExpired, TimeoutError):
         return _remote_line(REMOTE_DOCTOR_TIMEOUT)
+    except _RemoteAnswerTooLarge:
+        return _remote_line(REMOTE_DOCTOR_ANSWER_TOO_LARGE)
+    except _RemoteAnswerUnreadable:
+        return _remote_line(REMOTE_DOCTOR_ANSWER_INVALID)
     except Exception:
         return _remote_line(REMOTE_HOST_UNAVAILABLE)
     returncode = getattr(result, 'returncode', None)
