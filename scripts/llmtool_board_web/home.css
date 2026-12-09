@@ -55,6 +55,9 @@
 .duty { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: space-around; gap: 6px; padding-bottom: 2px; }
 .member { display: flex; flex-direction: column; align-items: center; gap: 3px; min-width: 0; }
 .member .nm { font-size: 12px; }
+/* Owner 2026-12-09: an AI that cannot take work now is half transparent. */
+.member.off .blob { opacity: .35; }
+.member.off .note { color: #8c7f86; }
 .doors { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: space-around; }
 .door { display: flex; flex-direction: column; align-items: center; gap: 4px; color: inherit; text-decoration: none; }
 .door .plate { background: #fff; border: 3px solid var(--ink); padding: 0 8px; font-size: 13px; white-space: nowrap; }

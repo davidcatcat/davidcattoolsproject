@@ -313,8 +313,10 @@
       b.appendChild(el("div", "cap", "從白板現在的狀態自動列出，不是人寫的"));
     });
   }
-  function member(color, state, title, text) {
-    return el("div", "member", null, blob(color, state), el("span", "nm", title), el("span", "note", text));
+  function member(color, state, title, text, off) {
+    var m = el("div", "member" + (off ? " off" : ""), null, blob(color, state), el("span", "nm", title), el("span", "note", text));
+    if (off) m.title = title + "：" + text;
+    return m;
   }
   function drawDuty(d) {
     var rows = [];
@@ -328,18 +330,21 @@
       var run = dev.filter(function (c) { return !!c.running; }).length + fix.length;
       var text = dev.length && fix.length ? "開發 " + dev.length + "・修復 " + fix.length
         : dev.length ? "開發中 " + dev.length + " 張" : fix.length ? "修復中 " + fix.length + " 張" : "休息中";
-      rows.push([r[2], run ? "busy" : dev.length ? "still" : "sleep", r[1], text]);
+      var off = BoardCheck.serviceSay(BoardCheck.serviceOf(d, "dev", r[0]));
+      rows.push([r[2], run ? "busy" : dev.length ? "still" : "sleep", r[1], off || text, !!off]);
     });
     REVIEWERS.forEach(function (r) {
       var mine = d.cards.filter(function (c) { return c.column === "reviewing" && (c.review_by || "").indexOf(r[0]) === 0; });
       var run = mine.filter(function (c) { return c.running || (c.wait || "").indexOf("審查進行中") >= 0; }).length;
-      rows.push([r[2], run ? "busy" : mine.length ? "still" : "sleep", r[1], run ? "審查中 " + run + " 份" : "桌上 " + mine.length + " 份"]);
+      var off = BoardCheck.serviceSay(BoardCheck.serviceOf(d, "rev", r[0]));
+      rows.push([r[2], run ? "busy" : mine.length ? "still" : "sleep", r[1],
+        off || (run ? "審查中 " + run + " 份" : "桌上 " + mine.length + " 份"), !!off]);
     });
     var working = rows.filter(function (r) { return r[1] === "busy"; }).length;
     zones.duty.count.textContent = working ? working + " 位在忙" : "都沒在跑";
     fill("duty", JSON.stringify(rows), function (b) {
       var line = el("div", "duty");
-      rows.forEach(function (r) { line.appendChild(member(r[0], r[1], r[2], r[3])); });
+      rows.forEach(function (r) { line.appendChild(member(r[0], r[1], r[2], r[3], r[4])); });
       b.appendChild(line);
     });
   }

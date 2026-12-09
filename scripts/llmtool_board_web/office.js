@@ -783,9 +783,11 @@
     });
     order = next;
   }
-  function syncWorkers(m) {
+  function syncWorkers(m, d) {
     DESKS.forEach(function (dk, i) {
       var v = m.devs[i], want = [];
+      // Owner 2026-12-09: a route that cannot take work is drawn half transparent.
+      var off = !!BoardCheck.serviceOf(d, "dev", dk.route);
       v.dev.forEach(function (c) { want.push({ key: "dev:" + c.id, c: c, small: v.dev.length > 1, fix: false }); });
       v.fix.forEach(function (c) { want.push({ key: "fix:" + c.id, c: c, small: v.fix.length > 1, fix: true }); });
       if (!want.length) want.push({ key: "rest", c: null });
@@ -806,6 +808,7 @@
         ask(w.fig, x.c ? "work:" + x.c.id : "rest:" + dk.route);
         if (!x.c) setMood(w.fig, false, true, "sleep");
         else setMood(w.fig, !!x.c.running, false, !x.c.running ? "normal" : x.fix ? "worry" : "focus");
+        w.fig.classList.toggle("unavail", off);
         nextWorkers.push(w);
       });
       free.forEach(vanish);
@@ -860,11 +863,14 @@
     REV.forEach(function (r) {
       var v = m.rev[r.key];
       setMood(r.fig, v.now.length > 0, !v.list.length, v.now.length ? "focus" : v.list.length ? "normal" : "sleep");
+      r.fig.classList.toggle("unavail", !!BoardCheck.serviceOf(d, "rev", r.key));
     });
     var ciPrs = Object.keys(m.ciRunning).length, on = [m.ec2, m.linuxRunning, m.macRunning];
     MACH.forEach(function (mc, i) {
+      var off = BoardCheck.serviceOf(d, "machine", mc.key);
       mc.node.classList.toggle("work", on[i] > 0);
-      mc.lab.textContent = mc.name + (on[i] ? " " + on[i] + " 在跑" : " 閒置");
+      mc.node.classList.toggle("unavail", !!off);
+      mc.lab.textContent = mc.name + (on[i] ? " " + on[i] + " 在跑" : off ? " 暫停" : " 閒置");
     });
     ibelt.classList.toggle("on", m.ec2 + m.linuxRunning > 0);
     R.test.cnt.textContent = "測試中 " + rooms.test.length + (ciPrs ? "・CI " + ciPrs : "");
@@ -885,7 +891,7 @@
     var was = model;
     model = m;
     syncTickets(d, m);
-    syncWorkers(m);
+    syncWorkers(m, d);
     drawRooms(d, m);
     drawClock();
     if (first || reduce || document.hidden) snap(); else layout();
@@ -917,6 +923,12 @@
     tip.style.top = (r.bottom + h + 12 > window.innerHeight ? Math.max(8, r.top - h - 6) : r.bottom + 6) + "px";
   }
   function row(k, v) { tip.appendChild(el("div", "kv", null, el("span", "", k), el("span", "", v))); }
+  // The reason a figure is half transparent (Owner 2026-12-09), when it is.
+  var OFF_NAME = { linux: "Linux CI", mac: "Mac CI" };
+  function offRow(kind, name) {
+    var say = BoardCheck.serviceSay(BoardCheck.serviceOf(data, kind, name));
+    if (say) row(OFF_NAME[name] ? OFF_NAME[name] + " 停止服務" : "停止服務", say);
+  }
   function whereOf(t) {
     if (t.mode === "ride") return "電梯裡，往 " + RNAME[t.room];
     if (t.since) return "電梯口，要去 " + RNAME[t.room];
@@ -1033,10 +1045,12 @@
       row("程序", c.running ? (RUN_SAY[c.running] || c.running) : "沒有觀察到程序在跑");
       row("在此區", (c.since_known ? "" : "約 ") + dur(c.column_seconds) + (c.stuck ? "（超過 30 分鐘）" : ""));
       row("修復次數", String(c.repairs || 0));
+      offRow("dev", c.route);
     } else if (kind === "rest") {
       var mine = data.cards.filter(function (x) { return x.kind !== "issue" && x.route === arg && x.column !== "done"; });
       var quota = mine.some(function (x) { return x.quota; });
       head(routeTitle(arg), quota ? "等額度恢復，沒有程序在跑" : "休息中：沒有開發或修復的程序在跑");
+      offRow("dev", arg);
       many("它的單子", mine.map(line), "目前沒有進行中的單子");
     } else if (kind === "pm") {
       var pm = data.pm || { line: "", state: "UNKNOWN" };
@@ -1048,6 +1062,7 @@
     } else if (kind === "rev") {
       var v = m.rev[arg] || { list: [], now: [] };
       head("審查員 " + arg, v.now.length ? "正在審 " + v.now.map(label).join("、") : v.list.length ? "桌上有單子，沒有審查在跑" : "桌上沒有單子");
+      offRow("rev", arg);
       many("桌上", v.list.map(line), "沒有");
     } else if (kind === "adv") {
       head("顧問（獨立開發線）", !m.advisorKnown ? "讀不到 GitHub，不知道有沒有開著的 PR" :
@@ -1065,6 +1080,7 @@
       var again = test.filter(function (x) { return x.resend; });
       var queue = test.filter(function (x) { return x.step === "RUN_REMOTE_TEST" && x.running !== "ec2" && !x.resend; });
       head("EC2 測試機", run.length ? "正在跑 " + run.length + " 件" : "閒置：沒有測試在跑");
+      offRow("machine", "ec2");
       many("正在跑", run.map(function (x) { return label(x) + "　" + (x.title || ""); }), "沒有");
       many("等 EC2", queue.map(line), "沒有");
       many("等重送", again.map(line), "沒有");
@@ -1081,6 +1097,7 @@
             (typeof r.since === "number" ? "；已 " + dur(Math.max(0, data.now - r.since)) : ""));
         });
         head("GitHub CI", rows.length ? rows.length + " 個 CI 在跑或排隊" : "閒置：沒有 CI 在跑");
+        offRow("machine", "linux"); offRow("machine", "mac");
         if (!rows.length) row("正在跑", "沒有");
         rows.forEach(function (text, i) { row(i ? "" : "正在跑 " + rows.length, text); });
         tip.appendChild(el("div", "hint", "資料來自 GitHub（約每分鐘讀一次）：每一張開著的 PR 和 main，沒有 Task 的 PR 也算"));
@@ -1093,6 +1110,7 @@
         if (names.length) rows.push("PR #" + x.pr + "　" + names.join("、") + " 執行中");
       });
       head("GitHub CI", rows.length ? rows.length + " 個 PR 的檢查在跑" : "閒置：沒有檢查在跑");
+      offRow("machine", "linux"); offRow("machine", "mac");
       many("正在跑", rows, "沒有");
       row("說明", "CI 清單暫時讀不到，只列白板上有卡片的 PR");
     } else return;

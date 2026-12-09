@@ -142,6 +142,14 @@
         "optional": true,
         "required_when_loaded": true
       },
+      "service": {
+        "shapes": ["array"],
+        "section": "service_item",
+        "nullable": false,
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
+      },
       "cards": {
         "shapes": ["array"],
         "section": "card",
@@ -551,6 +559,33 @@
         "shapes": ["string"],
         "nullable": false,
         "unknown": true
+      }
+    },
+    "service_item": {
+      "kind": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "key": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "why": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "text": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "until": {
+        "shapes": ["string"],
+        "nullable": true,
+        "unknown": false
       }
     },
     "host": {

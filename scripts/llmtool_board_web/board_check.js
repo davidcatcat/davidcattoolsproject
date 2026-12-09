@@ -124,12 +124,39 @@
   function shown(value) {
     return unavailable(value) ? (table ? table.unknown_marker : "UNKNOWN") : value;
   }
+  // Owner 2026-12-09: an AI that cannot take work (switch paused, out of
+  // quota, unreachable) and a test machine out of service are drawn half
+  // transparent. board.json "service" lists only those; a figure not listed
+  // is drawn as usual. Pages name a Developer by route and a Reviewer by family.
+  var DEV_KEY = { claude: "claude-developer", agy: "agy", opencode: "opencode-developer", "gw-agent": "gw-agent" };
+  var REV_KEY = { codex: "codex-reviewer", claude: "claude-reviewer" };
+  function two(n) { return (n < 10 ? "0" : "") + n; }
+  // The entry for one figure (kind "dev", "rev" or "machine"), or null.
+  function serviceOf(data, kind, name) {
+    var key = kind === "dev" ? DEV_KEY[name] : kind === "rev" ? REV_KEY[name] : name;
+    var list = data && Array.isArray(data.service) ? data.service : [];
+    var want = kind === "machine" ? "machine" : "ai";
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].kind === want && list[i].key === key) return list[i];
+    }
+    return null;
+  }
+  // Its short text: the reason, and for a quota hold the local time it ends.
+  function serviceSay(entry) {
+    if (!entry) return "";
+    var text = entry.text || "停止服務";
+    var at = entry.why === "quota" && entry.until ? new Date(entry.until) : null;
+    if (at && !isNaN(at.getTime())) text += "，約 " + two(at.getHours()) + ":" + two(at.getMinutes()) + " 恢復";
+    return text;
+  }
   global.BoardCheck = {
     load: load,
     check: check,
     outcome: outcome,
     loaded: function () { return !!table; },
     unavailable: unavailable,
-    shown: shown
+    shown: shown,
+    serviceOf: serviceOf,
+    serviceSay: serviceSay
   };
 })(typeof window !== "undefined" ? window : this);
