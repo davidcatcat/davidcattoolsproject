@@ -409,15 +409,14 @@ def _remote_modules(value, failing):
 def receipt_fields_allowed(receipt):
     """True when ``receipt`` is a dict with exactly the allowlisted receipt fields.
 
-    #3920: the optional ``host`` must be a host name.
+    #3920: ``host`` is an optional field name here; like every other field
+    value, its value is checked by the whole-record validation
+    (``_well_formed_receipt``), which refuses INCIDENT_RECORD_INVALID.
     """
     if type(receipt) is not dict:
         return False
     fields = set(receipt)
-    if REMOTE_TEST_HOST in fields:
-        if not _host_name(receipt[REMOTE_TEST_HOST]):
-            return False
-        fields.discard(REMOTE_TEST_HOST)
+    fields.discard(REMOTE_TEST_HOST)
     return fields in (REMOTE_RECEIPT_FIELDS, REMOTE_RECEIPT_FIELDS | REMOTE_RECEIPT_OPTIONAL)
 
 
@@ -543,6 +542,7 @@ def _receipt_invariants(receipt):
 def _well_formed_receipt(receipt, item, incident):
     """Every stored-receipt check except the result invariants and the digest."""
     return (receipt_fields_allowed(receipt) and receipt['result'] == item['result'] and
+            (REMOTE_TEST_HOST not in receipt or _host_name(receipt[REMOTE_TEST_HOST])) and
             receipt.get(REMOTE_TEST_HOST) == item.get(REMOTE_TEST_HOST) and
             receipt['source_sha'] == item['sha'] and
             receipt['modules'] == item['modules'] and
