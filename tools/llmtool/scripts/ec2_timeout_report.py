@@ -139,10 +139,10 @@ def _running_module(receipt, modules, results):
     candidate = failures[-1]
     if candidate not in modules:
         return None
-    last = results[-1]
-    if last["module"] != candidate:
+    last_module, last_final = results[-1]
+    if last_module != candidate:
         return None
-    if len(results) >= len(modules) and _completed_failure(last["final"]):
+    if len(results) >= len(modules) and _completed_failure(last_final):
         return None
     return candidate
 
