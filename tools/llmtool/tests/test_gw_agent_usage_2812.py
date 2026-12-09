@@ -167,7 +167,7 @@ class GwAgentUsage2812Tests(unittest.TestCase):
             read_path=['src.py'], write_path=['src.py'], timeout=None)
 
     def _run(self, result, *, requested_model='qwen-authorized', store_wrapper=None,
-             cleanup='CONFIRMED'):
+             cleanup='CONFIRMED', runner=None, expected_restore=None):
         temp = tempfile.TemporaryDirectory(prefix='gw-agent-usage-2812-')
         self.addCleanup(temp.cleanup)
         # Resolve the temp path: TaskStore walks each component with O_NOFOLLOW,
@@ -245,7 +245,8 @@ class GwAgentUsage2812Tests(unittest.TestCase):
                 task_submission_cli.gw_agent_partial_restore, 'settle',
                 return_value=None))
             status = task_submission_cli.run_task_gw_agent_delegate(
-                self.args, store=used_store, route_runner=budget_runner)
+                self.args, store=used_store,
+                route_runner=budget_runner if runner is None else runner)
         # The failure writer still ran the restore step once, against the
         # registered D6 root, the run's start head and the Task write paths.
         self.assertEqual(settle.call_count, 1)
@@ -254,8 +255,55 @@ class GwAgentUsage2812Tests(unittest.TestCase):
         self.assertEqual(kwargs['start_head'], SOURCE_SHA)
         self.assertEqual(kwargs['write_paths'], ['src.py'])
         # A gateway result restores only with the run's confirmed cleanup.
-        self.assertIs(kwargs['restore'], cleanup == 'CONFIRMED')
+        self.assertIs(kwargs['restore'], (cleanup == 'CONFIRMED' if expected_restore is None
+                                          else expected_restore))
         return status, store.get(TASK_ID)['developer'], store
+
+    # #3781 (formal review at 36e2b99a): a refusal run_route raises after the
+    # runner returned or timed out carries no execution facts; the runner's
+    # own cleanup proof, recorded on the default runner, decides.
+    def _runner_cleanup_patch(self, before):
+        runner = task_submission_cli._route_base._default_runner
+        saved = getattr(runner, 'last_cleanup_status', None)
+        self.addCleanup(setattr, runner, 'last_cleanup_status', saved)
+        runner.last_cleanup_status = before
+        return runner
+
+    def _launched_refusal(self, code, runner_cleanup):
+        default_runner = task_submission_cli._route_base._default_runner
+
+        def launched(_route_arg, _request, *, on_launch, **_kwargs):
+            on_launch()
+            if runner_cleanup is not None:
+                # What base._default_runner records in its finally block.
+                default_runner.last_cleanup_status = runner_cleanup
+            raise RouteError(code)
+        return launched
+
+    def test_post_runner_refusal_without_facts_uses_the_runner_cleanup(self):
+        for code, error_code in (('GW_AGENT_COLLECT_FAILED', 'DEVELOPER_GW_AGENT_COLLECT_FAILED'),
+                                 ('GW_AGENT_TIMEOUT', 'DEVELOPER_GW_AGENT_TIMEOUT')):
+            for runner_cleanup, restore in (('CONFIRMED', True), ('UNKNOWN', False)):
+                with self.subTest(code=code, runner_cleanup=runner_cleanup):
+                    self._runner_cleanup_patch('UNKNOWN')
+                    status, developer, _store = self._run(
+                        _result('BUDGET_EXCEEDED', 'TURN_BUDGET_EXCEEDED', None),
+                        runner=self._launched_refusal(code, runner_cleanup),
+                        expected_restore=restore)
+                    self.assertEqual(status, 1)
+                    self.assertEqual(developer['state'], 'DEVELOPER_UNAVAILABLE')
+                    self.assertEqual(developer['error_code'], error_code)
+
+    def test_an_earlier_run_cleanup_proof_is_never_reused(self):
+        # A stale CONFIRMED from an earlier run is reset at the launch boundary;
+        # a runner that never records its own cleanup leaves no proof.
+        self._runner_cleanup_patch('CONFIRMED')
+        status, developer, _store = self._run(
+            _result('BUDGET_EXCEEDED', 'TURN_BUDGET_EXCEEDED', None),
+            runner=self._launched_refusal('GW_AGENT_TIMEOUT', None),
+            expected_restore=False)
+        self.assertEqual(status, 1)
+        self.assertEqual(developer['error_code'], 'DEVELOPER_GW_AGENT_TIMEOUT')
 
     def test_budget_result_without_confirmed_cleanup_is_never_restored(self):
         # #3781 security review v91 F1: no cleanup proof, no restore.

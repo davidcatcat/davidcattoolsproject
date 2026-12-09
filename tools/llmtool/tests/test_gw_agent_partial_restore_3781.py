@@ -171,15 +171,24 @@ class PartialRestoreTests(unittest.TestCase):
         self.assertEqual(len(self.store.writes), 1)
         return self.store.record['developer'], out.getvalue()
 
-    def persist(self, error_code, state, cleanup_status='CONFIRMED'):
+    def persist(self, error_code, state, cleanup_status='CONFIRMED', **kwargs):
         out = io.StringIO()
         with redirect_stdout(out):
             code = submission_cli._persist_gw_agent_failure(
                 self.store, self.store.get(TASK_ID), copy.deepcopy(self.developer),
                 copy.deepcopy(self.developer), error_code, state=state,
-                partial_restore=self.hook(), cleanup_status=cleanup_status)
+                partial_restore=self.hook(), cleanup_status=cleanup_status, **kwargs)
         self.assertEqual(code, 1)
         return self.store.record['developer'], out.getvalue()
+
+    def assert_saved_and_restored(self):
+        self.assertEqual(self.status(), '')
+        self.assertEqual(_git(self.root, 'rev-parse', 'HEAD').strip(), self.head)
+        self.assertEqual(Path(self.root, CHANGED).read_text(), ORIGINAL)
+        self.assertFalse(Path(self.root, CREATED).exists())
+        saved = json.loads(self.saved.read_text())
+        self.assertEqual(saved['start_head'], self.head)
+        self.assertIn(ADDED_LINE, saved['diff'])
 
     def status(self):
         return _git(self.root, 'status', '--porcelain', '--untracked-files=all')
@@ -283,15 +292,112 @@ class PartialRestoreTests(unittest.TestCase):
         self.assertEqual(written['error_cause'], DIRTY)
 
     def test_a_run_that_may_still_be_writing_is_never_restored(self):
-        for code, state in (('DEVELOPER_INTERRUPTED', 'DEVELOPER_OUTCOME_UNKNOWN'),
-                            ('DEVELOPER_GW_AGENT_TIMEOUT', 'DEVELOPER_UNAVAILABLE')):
-            with self.subTest(code=code):
+        for code, state, cleanup in (
+                ('DEVELOPER_INTERRUPTED', 'DEVELOPER_OUTCOME_UNKNOWN', 'CONFIRMED'),
+                ('DEVELOPER_GW_AGENT_TIMEOUT', 'DEVELOPER_UNAVAILABLE', 'UNKNOWN'),
+                ('DEVELOPER_GW_AGENT_TIMEOUT', 'DEVELOPER_UNAVAILABLE', None)):
+            with self.subTest(code=code, cleanup=cleanup):
                 self.store.record['developer'] = copy.deepcopy(self.developer)
                 self.store.writes.clear()
                 _injected_run(self.root)
-                written, _output = self.persist(code, state)
+                written, _output = self.persist(code, state, cleanup_status=cleanup)
                 self.assert_writes_kept()
                 self.assertEqual(written['error_cause'], DIRTY)
+
+    # #3781 formal review at 36e2b99a, finding 2: a timeout whose cleanup is
+    # confirmed has ended; it is saved and restored like any ended run.
+    def test_a_timeout_with_confirmed_cleanup_is_saved_and_restored(self):
+        _write_partial(self.root)
+        # run_route raises the timeout with no execution facts; the delegate
+        # passes the runner's own confirmed cleanup.
+        written, output = self.refuse(RouteError('GW_AGENT_TIMEOUT'),
+                                      cleanup_status='CONFIRMED')
+        self.assert_saved_and_restored()
+        self.assertEqual(written['state'], 'DEVELOPER_UNAVAILABLE')
+        self.assertEqual(written['error_code'], 'DEVELOPER_GW_AGENT_TIMEOUT')
+        self.assertNotIn('error_cause', written)
+        self.assertNotIn(ADDED_LINE, output)
+
+    def test_a_timeout_without_confirmed_cleanup_keeps_every_write(self):
+        for cleanup in ('UNKNOWN', None):
+            with self.subTest(cleanup=cleanup):
+                self.store.record['developer'] = copy.deepcopy(self.developer)
+                self.store.writes.clear()
+                _write_partial(self.root)
+                written, _output = self.refuse(RouteError('GW_AGENT_TIMEOUT'),
+                                               cleanup_status=cleanup)
+                self.assert_writes_kept()
+                self.assertEqual(written['error_code'], 'DEVELOPER_GW_AGENT_TIMEOUT')
+                self.assertEqual(written['error_cause'], DIRTY)
+
+    # Finding 1: a refusal run_route raises after its runner returned (a
+    # collect failure) carries no execution facts; with the runner's confirmed
+    # cleanup the run is known to have ended and is saved and restored.
+    def test_a_collect_failure_after_the_runner_returned_is_saved_and_restored(self):
+        _write_partial(self.root)
+        written, output = self.refuse(RouteError('GW_AGENT_COLLECT_FAILED'),
+                                      cleanup_status='CONFIRMED')
+        self.assert_saved_and_restored()
+        self.assertEqual(written['state'], 'DEVELOPER_UNAVAILABLE')
+        self.assertEqual(written['error_code'], 'DEVELOPER_GW_AGENT_COLLECT_FAILED')
+        self.assertNotIn('error_cause', written)
+        self.assertNotIn(ADDED_LINE, output)
+
+    def test_execution_facts_on_the_refusal_win_over_the_run_proof(self):
+        _write_partial(self.root)
+        exc = RouteError('GW_AGENT_COLLECT_FAILED')
+        exc.execution_facts = _execution_facts('UNKNOWN')
+        written, _output = self.refuse(exc, cleanup_status='CONFIRMED')
+        self.assert_writes_kept()
+        self.assertEqual(written['error_cause'], DIRTY)
+
+    # Finding 3: a rejected result write settles only an unrecorded result.
+    def test_a_rejected_result_write_not_recorded_is_saved_and_restored(self):
+        _write_partial(self.root)
+        written, output = self.persist(
+            'DEVELOPER_RESULT_PERSISTENCE_REJECTED', 'DEVELOPER_OUTCOME_UNKNOWN',
+            error_cause='TASK_STORE_BUSY', result_recorded=False)
+        self.assert_saved_and_restored()
+        self.assertEqual(written['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+        self.assertEqual(written['error_code'], 'DEVELOPER_RESULT_PERSISTENCE_REJECTED')
+        # The store's fixed refusal code is kept, as before #3781.
+        self.assertEqual(written['error_cause'], 'TASK_STORE_BUSY')
+        self.assertNotIn(ADDED_LINE, output)
+
+    def test_a_rejected_result_write_in_doubt_or_unconfirmed_keeps_every_write(self):
+        for recorded, cleanup in ((None, 'CONFIRMED'), (False, 'UNKNOWN'), (False, None)):
+            with self.subTest(recorded=recorded, cleanup=cleanup):
+                self.store.record['developer'] = copy.deepcopy(self.developer)
+                self.store.writes.clear()
+                _write_partial(self.root)
+                written, _output = self.persist(
+                    'DEVELOPER_RESULT_PERSISTENCE_REJECTED', 'DEVELOPER_OUTCOME_UNKNOWN',
+                    cleanup_status=cleanup, error_cause='TASK_STORE_BUSY',
+                    result_recorded=recorded)
+                self.assert_writes_kept()
+                self.assertEqual(written['error_cause'], 'TASK_STORE_BUSY')
+
+    def test_a_recorded_result_is_never_restored(self):
+        # The hook itself refuses to restore a recorded result.
+        _write_partial(self.root)
+        for code in ('DEVELOPER_RESULT_PERSISTENCE_REJECTED', 'DEVELOPER_GW_AGENT_TIMEOUT'):
+            with self.subTest(code=code):
+                cause = self.hook()('DEVELOPER_UNAVAILABLE', code, 'CONFIRMED', True)
+                self.assertEqual(cause, DIRTY)
+                self.assert_writes_kept()
+
+    def test_result_recorded_reads_the_saved_record(self):
+        read = submission_cli._gw_agent_result_recorded
+        task = self.store.get(TASK_ID)
+        self.assertIs(read(self.store, task, self.developer), True)
+        self.assertIs(read(self.store, task, dict(self.developer, state='DEVELOPER_RESPONDED')),
+                      False)
+
+        class _Unreadable:
+            def get(self, _task_id):
+                raise LLMToolError('store unavailable')
+
+        self.assertIsNone(read(_Unreadable(), task, self.developer))
 
     def test_a_clean_unknown_outcome_carries_no_dirty_cause(self):
         written, _output = self.persist('DEVELOPER_RESULT_UNKNOWN',
@@ -300,22 +406,30 @@ class PartialRestoreTests(unittest.TestCase):
         self.assertEqual(self.status(), '')
 
     def test_run_ended_table(self):
-        for state, code, ended in (
-                ('DEVELOPER_UNAVAILABLE', 'DEVELOPER_GW_AGENT_BUDGET_EXCEEDED', True),
+        rejected = 'DEVELOPER_RESULT_PERSISTENCE_REJECTED'
+        for state, code, recorded, ended in (
+                ('DEVELOPER_UNAVAILABLE', 'DEVELOPER_GW_AGENT_BUDGET_EXCEEDED', None, True),
                 ('DEVELOPER_UNAVAILABLE',
-                 'DEVELOPER_GW_AGENT_BUDGET_EXCEEDED_OUTPUT_TRUNCATED', True),
-                ('DEVELOPER_UNAVAILABLE', 'DEVELOPER_GW_AGENT_OUTPUT_INVALID', True),
-                ('DEVELOPER_UNAVAILABLE', 'DEVELOPER_GW_AGENT_TIMEOUT', False),
-                ('DEVELOPER_OUTCOME_UNKNOWN', 'DEVELOPER_RESULT_UNKNOWN', False),
-                ('DEVELOPER_OUTCOME_UNKNOWN', 'DEVELOPER_INTERRUPTED', False)):
-            with self.subTest(state=state, code=code):
-                self.assertIs(
-                    submission_cli._gw_agent_run_ended(state, code, 'CONFIRMED'), ended)
+                 'DEVELOPER_GW_AGENT_BUDGET_EXCEEDED_OUTPUT_TRUNCATED', None, True),
+                ('DEVELOPER_UNAVAILABLE', 'DEVELOPER_GW_AGENT_OUTPUT_INVALID', None, True),
+                # Formal review at 36e2b99a: a timeout with confirmed cleanup ended.
+                ('DEVELOPER_UNAVAILABLE', 'DEVELOPER_GW_AGENT_TIMEOUT', None, True),
+                ('DEVELOPER_UNAVAILABLE', 'DEVELOPER_GW_AGENT_COLLECT_FAILED', None, True),
+                ('DEVELOPER_UNAVAILABLE', 'DEVELOPER_GW_AGENT_TIMEOUT', True, False),
+                ('DEVELOPER_OUTCOME_UNKNOWN', 'DEVELOPER_RESULT_UNKNOWN', None, False),
+                ('DEVELOPER_OUTCOME_UNKNOWN', 'DEVELOPER_INTERRUPTED', None, False),
+                ('DEVELOPER_OUTCOME_UNKNOWN', rejected, False, True),
+                ('DEVELOPER_OUTCOME_UNKNOWN', rejected, None, False),
+                ('DEVELOPER_OUTCOME_UNKNOWN', rejected, True, False),
+                ('DEVELOPER_OUTCOME_UNKNOWN', rejected, 0, False)):
+            with self.subTest(state=state, code=code, recorded=recorded):
+                self.assertIs(submission_cli._gw_agent_run_ended(
+                    state, code, 'CONFIRMED', recorded), ended)
                 # Security review v91 F1: without confirmed cleanup, no code
                 # is proof that the run ended.
                 for cleanup in (None, 'UNKNOWN', 'confirmed', True):
-                    self.assertIs(
-                        submission_cli._gw_agent_run_ended(state, code, cleanup), False)
+                    self.assertIs(submission_cli._gw_agent_run_ended(
+                        state, code, cleanup, recorded), False)
                 self.assertIs(submission_cli._gw_agent_run_ended(state, code), False)
 
     def test_cleanup_status_is_read_only_from_confirmed_execution_facts(self):
@@ -324,6 +438,26 @@ class PartialRestoreTests(unittest.TestCase):
         self.assertEqual(read(_injected_run(self.root, 'UNKNOWN')), 'UNKNOWN')
         self.assertEqual(read(_injected_run(self.root, None)), 'UNKNOWN')
         self.assertEqual(read(object()), 'UNKNOWN')
+        # #3781: without facts on the refusal, the run's own proof decides;
+        # facts on the refusal always win.
+        self.assertEqual(read(_injected_run(self.root, None), 'CONFIRMED'), 'CONFIRMED')
+        self.assertEqual(read(_injected_run(self.root, None), 'UNKNOWN'), 'UNKNOWN')
+        self.assertEqual(read(_injected_run(self.root, None), True), 'UNKNOWN')
+        self.assertEqual(read(_injected_run(self.root, 'UNKNOWN'), 'CONFIRMED'), 'UNKNOWN')
+        self.assertEqual(read(_injected_run(self.root), 'UNKNOWN'), 'CONFIRMED')
+        self.assertEqual(read(object(), 'CONFIRMED'), 'CONFIRMED')
+
+    def test_runner_cleanup_is_reset_at_launch_and_read_from_the_default_runner(self):
+        runner = submission_cli._route_base._default_runner
+        saved = getattr(runner, 'last_cleanup_status', None)
+        self.addCleanup(setattr, runner, 'last_cleanup_status', saved)
+        runner.last_cleanup_status = 'CONFIRMED'
+        self.assertEqual(submission_cli._gw_agent_runner_cleanup(), 'CONFIRMED')
+        submission_cli._gw_agent_runner_reset_cleanup()
+        self.assertEqual(runner.last_cleanup_status, 'UNKNOWN')
+        self.assertEqual(submission_cli._gw_agent_runner_cleanup(), 'UNKNOWN')
+        runner.last_cleanup_status = 'confirmed'
+        self.assertEqual(submission_cli._gw_agent_runner_cleanup(), 'UNKNOWN')
 
     # Security review v91 F1: a refusal without confirmed process cleanup
     # (the child may still be writing) keeps every write and names the cause.
@@ -567,8 +701,23 @@ class DelegateWiringTests(unittest.TestCase):
                         source.index('partial_restore=partial_hook)'))
         self.assertLess(source.index('partial_restore=partial_hook)'),
                         source.rindex('partial_hook = None'))
+        # #3781 formal review at 36e2b99a, finding 3: the hook stays armed
+        # through the result write; a rejected write reads whether the result
+        # was recorded and passes that to the writer; the hook is cleared only
+        # once the result is recorded (or the write was interrupted).
+        write = source.index('developer=developer, completion=completion)')
+        recorded = source.index('recorded = _gw_agent_result_recorded(store, task, developer)')
+        rejected = source.index('return persist_failure(_GW_AGENT_RESULT_WRITE_REJECTED,')
+        self.assertLess(write, recorded)
+        self.assertLess(recorded, rejected)
+        self.assertLess(rejected, source.index('result_recorded=recorded)'))
+        self.assertEqual(source.count('partial_hook = None'), 3)
+        self.assertLess(source.index('result_recorded=recorded)'),
+                        source.rindex('partial_hook = None'))
         self.assertLess(source.rindex('partial_hook = None'),
-                        source.index("'DEVELOPER_RESULT_PERSISTENCE_REJECTED'"))
+                        source.index('return run_task_direct_result_event('))
+        between = source[source.index('partial_restore=partial_hook)'):recorded]
+        self.assertNotIn('partial_hook = None', between)
         self.assertIn("kwargs.setdefault('partial_restore', partial_hook)", source)
 
     def test_delegate_passes_the_returned_cleanup_proof_only_after_the_run(self):
@@ -581,6 +730,14 @@ class DelegateWiringTests(unittest.TestCase):
         self.assertLess(assigned, source.index('cleanup_status=run_cleanup,'))
         self.assertLess(source.index('cleanup_status=run_cleanup,'),
                         source.index('partial_restore=partial_hook)'))
+        # #3781 finding 1/2: a launched run that raised is judged by its
+        # runner's own cleanup proof, and every failure branch gets that proof.
+        raised = source.index('run_cleanup = _gw_agent_runner_cleanup()')
+        self.assertLess(source.index('result = execute('), raised)
+        self.assertLess(raised, assigned)
+        self.assertIn("kwargs.setdefault('cleanup_status', run_cleanup)", source)
+        self.assertLess(source.index('run_cleanup = None'),
+                        source.index('def persist_failure('))
 
     def test_hook_is_armed_only_at_the_launch_boundary(self):
         # A refusal before run_route's launch boundary never calls on_launch,
@@ -591,7 +748,9 @@ class DelegateWiringTests(unittest.TestCase):
         hook = source.index('partial_hook = _gw_agent_partial_hook(')
         self.assertLess(launch, source.index('nonlocal partial_hook'))
         self.assertLess(source.index('nonlocal partial_hook'), hook)
-        self.assertLess(hook, source.index('_record_gw_agent_skill_not_delivered(task)'))
+        self.assertLess(hook, source.index('_gw_agent_runner_reset_cleanup()'))
+        self.assertLess(source.index('_gw_agent_runner_reset_cleanup()'),
+                        source.index('_record_gw_agent_skill_not_delivered(task)'))
         self.assertIn('on_launch=on_launch)', source)
         self.assertEqual(source.count('partial_hook = _gw_agent_partial_hook('), 1)
 

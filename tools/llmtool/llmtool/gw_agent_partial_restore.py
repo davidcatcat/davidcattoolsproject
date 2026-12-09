@@ -15,9 +15,11 @@ runs Git mutations: Git is only read (``task_completion._git``), and the files
 are put back with plain file operations below the D6 root, never following a
 symlink.
 
-When the run may still be writing (outcome UNKNOWN, a timeout, or no
-confirmed process cleanup from the runner: security review v91 F1), nothing
-is touched; the caller decides this and passes ``restore``.
+When the run may still be writing (no confirmed process cleanup from the
+runner: security review v91 F1, a timeout included), when its outcome is
+UNKNOWN, or when its result is (or may be) recorded, nothing is touched. The
+caller decides this in one place (``task_submission_cli._gw_agent_run_ended``)
+and passes ``restore``; a timeout with confirmed cleanup is restored.
 A touched write path whose content is not plain UTF-8 text is never saved or
 restored (security review v92 F1): an encoded binary patch would hide its
 content from the sensitive screen.
