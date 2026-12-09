@@ -58,22 +58,6 @@ _USER_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_-]{0,31}\Z')
 _ABS_POSIX_PATH_RE = re.compile(r'/[A-Za-z0-9._/-]{1,1023}\Z')
 _STARTED_HEADER = b'LLMTOOL_RUN_V1:STARTED\n'
 
-_REMOTE_SCRIPT_TEMPLATE = r'''import base64, ctypes, json, os, select, selectors, signal, stat, subprocess, sys, tempfile, time
-
-FIXED_ENV_NAMES = (
-    'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE',
-    'TMPDIR', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
-)
-
-SANDBOX_FLAGS = (
-    '--unshare-user', '--unshare-ipc', '--unshare-pid', '--unshare-uts',
-    '--unshare-cgroup-try', '--die-with-parent', '--new-session',
-)
-SANDBOX_SYSTEM_PATHS = (
-    '/usr', '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/etc', '/run/systemd/resolve',
-)
-SANDBOX_PROBE_COMMANDS = ('/usr/bin/true', '/bin/true')
-SANDBOX_PROBE_LIMIT = 10.0
 # The sandboxed command starts with this launch step: a system Python inside
 # the sandbox. It writes the ready byte 'R' to the status pipe (the sandbox
 # tool finished its setup), then forks a child that replaces itself with the
@@ -82,9 +66,9 @@ SANDBOX_PROBE_LIMIT = 10.0
 # file means the CLI image replaced the child; an 'E' byte means the exec
 # failed and the CLI never started. The launch step reports the outcome as one
 # more status byte ('L' launched, 'E' exec failed, 'U' unknown), then waits for
-# the CLI and ends with its exit status. Without 'R' the run ends as
-# unavailable; without 'L' the host never reports a launch.
-SANDBOX_LAUNCH_INTERPRETERS = ('/usr/bin/python3', '/bin/python3')
+# the CLI and ends with its exit status (or by the same signal). Without 'R'
+# the run ends as unavailable; without 'L' the host never reports a launch.
+# The host script carries this exact text (inserted into the template below).
 SANDBOX_LAUNCH_STEP = (
     "import json, os, signal, sys\n"
     "fd = int(sys.argv[1])\n"
@@ -161,6 +145,27 @@ SANDBOX_LAUNCH_STEP = (
     "    os._exit(128 + sig)\n"
     "os._exit(127)\n"
 )
+
+_REMOTE_SCRIPT_TEMPLATE = r'''import base64, ctypes, json, os, select, selectors, signal, stat, subprocess, sys, tempfile, time
+
+FIXED_ENV_NAMES = (
+    'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE',
+    'TMPDIR', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
+)
+
+SANDBOX_FLAGS = (
+    '--unshare-user', '--unshare-ipc', '--unshare-pid', '--unshare-uts',
+    '--unshare-cgroup-try', '--die-with-parent', '--new-session',
+)
+SANDBOX_SYSTEM_PATHS = (
+    '/usr', '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/etc', '/run/systemd/resolve',
+)
+SANDBOX_PROBE_COMMANDS = ('/usr/bin/true', '/bin/true')
+SANDBOX_PROBE_LIMIT = 10.0
+SANDBOX_LAUNCH_INTERPRETERS = ('/usr/bin/python3', '/bin/python3')
+# The launch step text is defined at module level (SANDBOX_LAUNCH_STEP) and
+# inserted here as a Python literal when the module loads.
+SANDBOX_LAUNCH_STEP = __SANDBOX_LAUNCH_STEP_LITERAL__
 
 
 def _within(path, top):
@@ -903,6 +908,8 @@ def _main():
 if __name__ == '__main__':
     raise SystemExit(_main())
 '''
+_REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
+    '__SANDBOX_LAUNCH_STEP_LITERAL__', repr(SANDBOX_LAUNCH_STEP), 1)
 
 
 def _has_control_or_dot_segment(value: str) -> bool:
