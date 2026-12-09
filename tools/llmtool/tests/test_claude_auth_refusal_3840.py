@@ -176,6 +176,48 @@ def _comment(created_at):
             'body': f'{_MARKER_LINE}\nThe {_WORKER} login was renewed.'}
 
 
+def _success_record():
+    """A stored-shape Claude Developer result that classifies AVAILABLE (an ordinary PASS)."""
+    return {'task_id': '7' * 32, 'developer': {
+        'assignment_id': '6' * 32, 'provider_profile': 'claude', 'state': 'BLOCKED',
+        'error_code': None, 'usage': {'total_tokens': 5}, 'artifact': None,
+        'execution': {'status': 'DONE', 'usage_source': 'CLI_REPORTED',
+                      'provider_evidence': {'basis': 'CLI_USAGE', 'accepted': True}}}}
+
+
+class _ShiftedStore:
+    """The real store; only the Task reads of one refused Task are injected.
+
+    ``shift`` moves that record's ``updated_at`` (as if it was written that
+    much earlier or later). ``hide_first_scan`` leaves it out of the first
+    ``task_ids`` read only (as if it was recorded right after that read).
+    Every observation read and write goes to the real store.
+    """
+
+    def __init__(self, store, task_id, shift, *, hide_first_scan=False):
+        self._store = store
+        self._task_id = task_id
+        self._shift = shift
+        self._hide = hide_first_scan
+
+    def __getattr__(self, name):
+        return getattr(self._store, name)
+
+    def task_ids(self):
+        ids = self._store.task_ids()
+        if self._hide:
+            self._hide = False
+            return [task_id for task_id in ids if task_id != self._task_id]
+        return ids
+
+    def get(self, task_id):
+        record = self._store.get(task_id)
+        if task_id == self._task_id and self._shift:
+            record = dict(record, updated_at=_stamp(_parse(record['updated_at']) +
+                                                    self._shift))
+        return record
+
+
 class _Harness(unittest.TestCase):
     """A temporary store with one D6 per Task; runs the real Claude delegate."""
 
@@ -344,6 +386,28 @@ class ClaudeRouteAuthCodeTests(unittest.TestCase):
             route.validate_status(parsed)
         self.assertEqual(caught.exception.code, 'CLAUDE_QUOTA_EXHAUSTED')
 
+    def test_a_structured_auth_status_wins_over_quota_words(self):
+        # PR 3929 F2: quota words in the result or stderr never turn a
+        # structured 401 or 403 into a quota stop; other statuses are unchanged.
+        route = self.route()
+        words = 'Usage limit reached; rate limit; quota'
+        for status in (401, 403):
+            with self.subTest(status=status):
+                parsed = route.parse_output(_error_cli(status, result=words),
+                                            b'usage limit reached\n', '')
+                self.assertFalse(route.quota_exhausted(parsed, b'usage limit reached\n'))
+                self.assertEqual(self.status_code(_error_cli(status, result=words),
+                                                  b'usage limit reached\n'), _AUTH)
+        for status in (429, 500, _DROP):
+            with self.subTest(status=repr(status)):
+                parsed = route.parse_output(_error_cli(status, result=words), b'', '')
+                self.assertTrue(route.quota_exhausted(parsed, b''))
+        parsed = route.parse_output(_error_cli(500), b'', '')
+        self.assertTrue(route.quota_exhausted(parsed, b'usage limit reached\n'))
+        self.assertFalse(route.quota_exhausted(parsed, b''))
+        parsed = route.parse_output(_error_cli(429), b'', '')
+        self.assertTrue(route.quota_exhausted(parsed, b''))
+
     def test_a_mismatched_session_is_not_evidence(self):
         route = self.route()
         parsed = route.parse_output(_error_cli(401), b'', '')
@@ -370,6 +434,23 @@ class AuthRefusalRecordTests(_Harness):
                 self.assertEqual(developer['claude_failure_evidence'], {
                     'subtype': 'SUCCESS', 'is_error': True, 'num_turns': 1,
                     'duration_ms': 900, 'process_exit_code': 1})
+
+    def test_auth_status_with_quota_words_is_recorded_with_the_auth_code(self):
+        # PR 3929 F2 through the real run_route: the auth hold is recorded, not
+        # a quota FAIL that could lapse without a recovery.
+        for number, status in ((1, 401), (2, 403)):
+            with self.subTest(status=status):
+                self.use_store(f'tasks-quota-words-{status}')
+                task_id = self.task(number)
+                process = _process(1, _error_cli(status, result='Usage limit reached.'),
+                                   b'usage limit reached\n')
+                result, _launches, _printed = self.start(task_id, process)
+                self.assertEqual(result, 1)
+                developer = self.store.get(task_id)['developer']
+                self.assertEqual(developer['error_code'], _AUTH)
+                self.assertIsNone(developer.get('progress'))
+                self.assertTrue(start_failure.is_auth_hold(self.quota()))
+                self.assertEqual(cli._claude_auth_hold_refusal(self.store), _HOLD)
 
     def test_no_reply_stderr_or_secret_text_is_stored_or_printed(self):
         first = self.task(1)
@@ -585,29 +666,88 @@ class AuthHoldGateTests(_Harness):
         self.recover(created_at=_stamp(_parse(hold['observed_at']) + timedelta(seconds=1)))
         self.assertIsNone(cli._claude_auth_hold_refusal(self.store))
 
-    def test_an_observation_from_before_or_the_same_second_never_covers(self):
-        # #3918 F1, with the hold write failing so only the Task record holds.
+    def failed_hold_refusal(self):
+        """Task 1 refused with the auth code while the hold write fails (#3911 F1)."""
         started = _now() - timedelta(minutes=10)
         failing = patch.object(self.store, 'record_worker_observation',
                                side_effect=LLMToolError('WORKER_AVAILABILITY_UNAVAILABLE'))
         first = self.refuse_first(started_at=started, extra=(failing,))
+        self.assertFalse(self.sidecar().exists())
         self.assertEqual(self.store.get(first)['developer']['created_at'], _stamp(started))
-        cases = ((-1, _HOLD), (0, _HOLD), (1, None))
-        for offset, expected in cases:
+        return first, started
+
+    def test_an_observation_from_before_or_the_same_second_never_covers(self):
+        # #3918 F1 and PR 3929 F1, with the hold write failing so only the Task
+        # record holds: only a verified recovery after the start covers it, and
+        # an ordinary observation from before the refused record never does.
+        _first, started = self.failed_hold_refusal()
+        cases = (('LOCAL_OBSERVATION', -1, _HOLD), ('LOCAL_OBSERVATION', 0, _HOLD),
+                 ('LOCAL_OBSERVATION', 1, _HOLD), ('TEST_FIXTURE', 1, _HOLD),
+                 ('AUTHORIZED_OPERATION', -1, _HOLD), ('AUTHORIZED_OPERATION', 0, _HOLD),
+                 ('AUTHORIZED_OPERATION', 1, None))
+        for source, offset, expected in cases:
             observed = started + timedelta(seconds=offset)
-            with self.subTest(offset=offset):
+            with self.subTest(source=source, offset=offset):
                 self.store.record_worker_observation(
                     worker_key=_WORKER, layer=wa.QUOTA_LAYER, status='PASS',
                     observed_at=_stamp(observed),
                     fresh_until=_stamp(observed + wa.FRESH_FOR),
-                    source='LOCAL_OBSERVATION',
+                    source=source,
                     evidence_sha256=hashlib.sha256(b'another run').hexdigest())
                 # Keep the entry under test: no hold is re-recorded here.
                 with patch.object(start_failure, 'write_bound', return_value=False):
                     self.assertEqual(cli._claude_auth_hold_refusal(self.store), expected)
 
+    def test_an_ordinary_pass_after_a_failed_hold_write_is_no_recovery(self):
+        # PR 3929 F1: the hold write failed and an already-running Claude Task
+        # then ends with an ordinary PASS. The refused record is read as written
+        # earlier (5 minutes), so the PASS is after it: it is still never taken
+        # as a recovery; the missing hold is recorded instead.
+        first, _started = self.failed_hold_refusal()
+        store = _ShiftedStore(self.store, first, timedelta(minutes=-5))
+        self.assertEqual(wa.observe(store, _success_record(), now=_now()), wa.AVAILABLE)
+        hold = self.quota()
+        self.assertTrue(start_failure.is_auth_hold(hold))
+        self.assertEqual(cli._claude_auth_hold_refusal(store), _HOLD)
+        second = self.task(2)
+        self.assert_refused_before_launch(second, self.start(second, _process(0, _cli())))
+        # A later ordinary PASS still never replaces the hold.
+        wa.observe(store, _success_record(), now=_now())
+        self.assertEqual(self.quota(), hold)
+        # The recovery command releases it, and an ordinary observation after
+        # the recovery carries it forward (quota_write saw it covered).
+        self.recover(created_at=_stamp(_parse(hold['observed_at']) + timedelta(seconds=1)))
+        self.assertIsNone(cli._claude_auth_hold_refusal(store))
+        self.assertEqual(wa.observe(store, _success_record(), now=_now()), wa.AVAILABLE)
+        after = self.quota()
+        self.assertEqual((after['status'], after['source']), ('PASS', 'LOCAL_OBSERVATION'))
+        self.assertIsNone(cli._claude_auth_hold_refusal(store))
+
+    def test_a_refusal_recorded_between_the_scan_and_the_write_is_held(self):
+        # PR 3929 F1 ordering: the refused record is not yet visible when the
+        # ordinary write checks, and appears before its second scan.
+        first, _started = self.failed_hold_refusal()
+        store = _ShiftedStore(self.store, first, timedelta(0), hide_first_scan=True)
+        observed = _now() - timedelta(minutes=1)
+        self.assertEqual(wa.observe(store, _success_record(), now=observed), wa.AVAILABLE)
+        self.assertTrue(start_failure.is_auth_hold(self.quota()))
+        self.assertEqual(cli._claude_auth_hold_refusal(self.store), _HOLD)
+
+    def test_a_task_read_failure_writes_no_ordinary_observation(self):
+        _first, _started = self.failed_hold_refusal()
+        with patch.object(self.store, 'task_ids',
+                          side_effect=LLMToolError('TASK_STORE_UNAVAILABLE')):
+            self.assertFalse(start_failure.quota_write(
+                self.store, worker_key=_WORKER, layer=wa.QUOTA_LAYER, status='PASS',
+                observed_at=_stamp(_now()), fresh_until=_stamp(_now() + wa.FRESH_FOR),
+                source='LOCAL_OBSERVATION',
+                evidence_sha256=hashlib.sha256(b'another run').hexdigest()))
+            self.assertEqual(cli._claude_auth_hold_refusal(self.store), _HOLD)
+        self.assertFalse(self.sidecar().exists())
+
     def test_coverage_compares_whole_seconds_strictly(self):
-        developer = {'created_at': '2026-12-01T10:00:00Z'}
+        record = {'updated_at': '2026-12-01T10:05:00Z',
+                  'developer': {'created_at': '2026-12-01T10:00:00Z'}}
 
         def entry(observed_at, **extra):
             return dict({'status': 'PASS', 'observed_at': observed_at,
@@ -615,15 +755,30 @@ class AuthHoldGateTests(_Harness):
                          'source': 'AUTHORIZED_OPERATION',
                          'evidence_sha256': 'a' * 64}, **extra)
         covered = start_failure.auth_refusal_covered
-        self.assertFalse(covered(entry('2026-12-01T09:59:59Z'), developer))
-        self.assertFalse(covered(entry('2026-12-01T10:00:00Z'), developer))
-        self.assertTrue(covered(entry('2026-12-01T10:00:01Z'), developer))
-        self.assertFalse(covered(entry(None), developer))
-        self.assertFalse(covered(entry('2026-12-01T10:00:01Z'), {'created_at': None}))
-        self.assertFalse(covered(None, developer))
-        hold = start_failure.auth_hold_fields(datetime(2026, 12, 1, 10, 0, 5,
+        self.assertFalse(covered(entry('2026-12-01T09:59:59Z'), record))
+        self.assertFalse(covered(entry('2026-12-01T10:00:00Z'), record))
+        self.assertTrue(covered(entry('2026-12-01T10:00:01Z'), record))
+        self.assertTrue(covered(entry('2026-12-01T10:00:01Z', status='UNKNOWN'), record))
+        self.assertFalse(covered(entry('2026-12-01T10:00:01Z', status='FAIL'), record))
+        self.assertFalse(covered(entry(None), record))
+        self.assertFalse(covered(entry('2026-12-01T10:00:01Z'),
+                                 {'updated_at': record['updated_at'],
+                                  'developer': {'created_at': None}}))
+        self.assertFalse(covered(None, record))
+        self.assertFalse(covered(entry('2026-12-01T10:00:01Z'), None))
+        # Any other source never covers.
+        for source in ('TEST_FIXTURE', None, 'OTHER'):
+            self.assertFalse(covered(entry('2026-12-01T10:10:00Z', source=source), record))
+        # An ordinary observation covers only strictly after the refused record.
+        local = lambda observed_at: entry(observed_at, source='LOCAL_OBSERVATION')
+        self.assertFalse(covered(local('2026-12-01T10:00:01Z'), record))
+        self.assertFalse(covered(local('2026-12-01T10:05:00Z'), record))
+        self.assertTrue(covered(local('2026-12-01T10:05:01Z'), record))
+        self.assertFalse(covered(local('2026-12-01T10:05:01Z'),
+                                 dict(record, updated_at=None)))
+        hold = start_failure.auth_hold_fields(datetime(2026, 12, 1, 10, 6, 0,
                                                        tzinfo=timezone.utc))
-        self.assertFalse(covered(hold, developer))
+        self.assertFalse(covered(hold, record))
 
 
 class AuthRefusalRetryAllowanceTests(unittest.TestCase):

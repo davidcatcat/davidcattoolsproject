@@ -508,6 +508,42 @@ def write_bound(store, observation, entry):
     return False
 
 
+def _hold_observation(now=None):
+    """The Claude Developer auth hold as one observation write, observed now (UTC)."""
+    observed = now or datetime.now(timezone.utc)
+    return dict(worker_key=AUTH_HOLD_WORKER, layer=_QUOTA_LAYER,
+                **auth_hold_fields(observed))
+
+
+def _refusal_key(task_id, record):
+    developer = record['developer']
+    return (task_id, developer.get('assignment_id'), developer.get('created_at'))
+
+
+def auth_refusal_scan(store, entry, *, skip=frozenset()):
+    """#3840: (seen, uncovered) for the stored Claude auth refusals against ``entry``.
+
+    ``seen`` is the key of every auth refusal record read; ``uncovered`` is
+    True when one of them not in ``skip`` is not covered by ``entry``
+    (auth_refusal_covered). A store without a Task reader has no Tasks and
+    gives (empty, False). A Task read that fails raises; callers fail closed.
+    """
+    task_ids = getattr(store, 'task_ids', None)
+    get = getattr(store, 'get', None)
+    if not callable(task_ids) or not callable(get):
+        return frozenset(), False
+    seen, uncovered = set(), False
+    for task_id in task_ids():
+        record = get(task_id)
+        if not is_auth_refusal_record(record):
+            continue
+        key = _refusal_key(task_id, record)
+        seen.add(key)
+        if key not in skip and not auth_refusal_covered(entry, record):
+            uncovered = True
+    return frozenset(seen), uncovered
+
+
 def quota_write(store, **observation):
     """Write one quota observation; a Claude Developer one never replaces an auth hold.
 
@@ -515,8 +551,21 @@ def quota_write(store, **observation):
     write. The write is bound (write_bound) to the view entry it was judged on,
     so a hold recorded between the read and the write makes the store refuse
     it; the entry is then read again (bounded) and a hold found is kept, with
-    nothing written. Every other worker, and a store without an observation
-    reader, writes as before. Returns True when the observation was written.
+    nothing written.
+
+    PR 3929 F1: an ordinary observation also never replaces an entry that
+    leaves a stored auth refusal uncovered (a hold write that failed after the
+    Task was marked refused). The missing hold is written instead, bound to
+    the same entry, and the observation is dropped. An auth refusal recorded
+    after the scan but before the write is caught by a second scan of the
+    refusals not seen before, judged against the entry just written; the hold
+    is then written over it. A Task read that fails writes nothing (the
+    dispatch gate fails closed on the same read). So an ordinary observation
+    reaches the store only when every refusal it can see is covered, which is
+    what lets a later ordinary observation carry a verified recovery forward
+    (auth_refusal_covered). Every other worker, and a store without an
+    observation reader, writes as before. Returns True when the observation
+    was written.
     """
     worker = observation.get('worker_key')
     reader = getattr(store, 'get_worker_observations', None)
@@ -528,27 +577,67 @@ def quota_write(store, **observation):
         entry = reader()[worker][_QUOTA_LAYER]
         if is_auth_hold(entry):
             return False
+        try:
+            seen, uncovered = auth_refusal_scan(store, entry)
+        except Exception:
+            return False
+        if uncovered:
+            if write_bound(store, _hold_observation(), entry):
+                return False
+            continue
         if write_bound(store, observation, entry):
+            written = {name: observation.get(name) for name in _OBSERVATION_FIELDS}
+            try:
+                _seen, late = auth_refusal_scan(store, written, skip=seen)
+                if late:
+                    write_bound(store, _hold_observation(), written)
+            except Exception:
+                pass  # the dispatch gate still judges the written entry
             return True
     return False
 
 
-def auth_refusal_covered(entry, developer):
-    """True when a non-hold quota entry was observed strictly after the failed start.
+def _utc(value):
+    return datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ')
 
-    The start is the failed developer's own ``created_at``. #3918 F1: an
-    observation from before the start never covers its refusal, nor one from
-    the same second, which whole-second times cannot order. A missing or
-    malformed time is never covered.
+
+def auth_refusal_covered(entry, record):
+    """True only when ``entry`` proves a recovery after the stored auth refusal ``record``.
+
+    PR 3929 F1: a source alone never covers. Two entries do:
+
+    - a verified recovery: an AUTHORIZED_OPERATION entry (the only source the
+      worker recovery command writes, after checking its Owner relay) that is
+      PASS, or PASS read as expired (UNKNOWN), observed strictly after the
+      failed start (the developer's own ``created_at``);
+    - an ordinary LOCAL_OBSERVATION observed strictly after the refused Task
+      record was last written (its ``updated_at``). quota_write writes such an
+      entry only over an entry that covered every refusal it saw, and a
+      refusal stored before the observation was taken is always seen, so it
+      carries a verified recovery forward. An ordinary observation taken while
+      the refusal was still unrecorded is never after the record time.
+
+    #3918 F1: whole-second times cannot order the same second, so it never
+    covers. A hold, a FAIL recovery, any other source, a missing or malformed
+    time and an unreadable record are never covered (fail closed). A refused
+    record written again later only makes this stricter.
     """
     try:
+        developer = record.get('developer')
         started = developer.get('created_at')
+        recorded = record.get('updated_at')
         observed = entry.get('observed_at')
-        if (is_auth_hold(entry) or not _valid_utc_seconds(started) or
-                not _valid_utc_seconds(observed)):
+        if (is_auth_hold(entry) or not _valid_utc_seconds(observed) or
+                not _valid_utc_seconds(started)):
             return False
-        parse = lambda value: datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ')
-        return parse(observed) > parse(started)
+        source = entry.get('source')
+        if source == 'AUTHORIZED_OPERATION':
+            return (entry.get('status') in ('PASS', 'UNKNOWN') and
+                    _utc(observed) > _utc(started))
+        if source == 'LOCAL_OBSERVATION':
+            return (_valid_utc_seconds(recorded) and _utc(observed) > _utc(started) and
+                    _utc(observed) > _utc(recorded))
+        return False
     except Exception:
         return False
 

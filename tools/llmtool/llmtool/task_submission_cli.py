@@ -294,8 +294,10 @@ def _claude_auth_hold_refusal(store, *, now=None):
 
     Held when the worker's quota entry is an auth hold (also when read as
     expired), or when any stored Task's Claude Developer is an auth refusal
-    that no later worker observation covers (start_failure.auth_refusal_covered:
-    strictly after the failed start's own second). The second case is the one
+    that the entry does not cover (start_failure.auth_refusal_covered: only a
+    verified recovery after the failed start, or an ordinary observation
+    after the refused record that quota_write wrote over a covering entry;
+    PR 3929 F1, never any later observation by itself). The second case is the one
     where recording the hold failed after the Task was marked refused (#3911
     F1): the hold is then recorded again with one write bound to the entry
     just judged (start_failure.write_bound), so a recovery recorded meanwhile
@@ -314,18 +316,8 @@ def _claude_auth_hold_refusal(store, *, now=None):
         return start_failure.AUTH_HOLD_REFUSAL_CODE
     if start_failure.is_auth_hold(entry):
         return start_failure.AUTH_HOLD_REFUSAL_CODE
-    task_ids = getattr(store, 'task_ids', None)
-    get = getattr(store, 'get', None)
-    if not callable(task_ids) or not callable(get):
-        return None
     try:
-        uncovered = False
-        for task_id in task_ids():
-            record = get(task_id)
-            if (start_failure.is_auth_refusal_record(record) and
-                    not start_failure.auth_refusal_covered(entry, record['developer'])):
-                uncovered = True
-                break
+        _seen, uncovered = start_failure.auth_refusal_scan(store, entry)
     except Exception:
         return start_failure.AUTH_HOLD_REFUSAL_CODE
     if not uncovered:

@@ -479,7 +479,8 @@ class ClaudeRoute(DeveloperRoute):
                 raise RouteError('CLAUDE_QUOTA_EXHAUSTED')
             # #3840: an expired or invalid login has its own fixed code, so the
             # worker is held until a recovery is recorded. Quota stops are
-            # decided earlier by run_route and are unchanged.
+            # decided earlier by run_route and are unchanged; quota_exhausted
+            # never takes a structured 401 or 403 (PR 3929 F2).
             if self.provider_auth_refused(parsed):
                 raise RouteError(AUTH_REFUSAL_CODE)
             raise RouteError('CLAUDE_STATUS_FAILED')
@@ -530,6 +531,12 @@ class ClaudeRoute(DeveloperRoute):
 
     def quota_exhausted(self, parsed, stderr):
         if parsed.get('status') == 'DONE':
+            return False
+        # #3840 (PR 3929 F2): a structured 401 or 403 result is an auth refusal
+        # even when its result or stderr text has quota words, so validate_status
+        # records AUTH_REFUSAL_CODE and the worker is held until recovery. Every
+        # other status is classified exactly as before.
+        if self.provider_auth_refused(parsed):
             return False
         raw = parsed.get('raw')
         if type(raw) is not dict:
