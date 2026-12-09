@@ -2882,37 +2882,72 @@ def _refuse_version_used(claims, *, executor_task, pr_number, version, kind, mes
 # #1019: the direct CLI dispatch refusal when the pre-review test gate that
 # task advance applies would not allow a review of the exact head.
 REVIEW_REMOTE_TEST_REQUIRED = 'REVIEW_REMOTE_TEST_REQUIRED'
+# #3833: the direct CLI dispatch refusal when a read the test gate needs raised,
+# so the gate could not read its inputs; a later retry may pass.
+REVIEW_REMOTE_TEST_INPUT_UNREADABLE = 'REVIEW_REMOTE_TEST_INPUT_UNREADABLE'
 
 
-def cli_test_gate_allows(*, store, task_id, executor_task, pr_number, version):
-    """True only when the direct CLI review dispatch may call dispatch_review.
+def cli_test_gate_refusal(*, store, task_id, executor_task, pr_number, version):
+    """Return None when the direct CLI dispatch may call dispatch_review.
 
     #1019: it reads only; it writes no claim and starts nothing. A replay of a
     bound verdict for the registered D6 head is allowed without test evidence.
     Otherwise that exact head must pass task advance's test-evidence decision.
-    Anything that cannot be read or established returns False, and no detail
-    leaves this function. ``dispatch_review`` itself is not gated: advance
-    applies its own gate.
+    #3833: a Task record read (including a repair Task record the gate reads)
+    or D6 registration read that raises, or any GitHub read that raises,
+    refuses REVIEW_REMOTE_TEST_INPUT_UNREADABLE.
+    Readable inputs that do not admit the head refuse
+    REVIEW_REMOTE_TEST_REQUIRED. No detail leaves this function.
     """
     try:
         record = store.get(task_id)
-        head = _registered_head(record, executor_task)
-        if head is None:
-            return False
-        if _replays_bound_verdict(record, executor_task, pr_number, head, version):
-            return True
-        return _head_passes_test_gate(store, record, pr_number, head)
     except Exception:
-        return False
+        return REVIEW_REMOTE_TEST_INPUT_UNREADABLE
+    try:
+        head = _registered_head(record, executor_task)
+    except Exception:
+        return REVIEW_REMOTE_TEST_INPUT_UNREADABLE
+    if head is None:
+        return REVIEW_REMOTE_TEST_REQUIRED
+    try:
+        if _replays_bound_verdict(record, executor_task, pr_number, head, version):
+            return None
+    except Exception:
+        return REVIEW_REMOTE_TEST_REQUIRED
+    try:
+        allowed = _head_passes_test_gate(store, record, pr_number, head)
+    except _GateInputReadFailed:
+        return REVIEW_REMOTE_TEST_INPUT_UNREADABLE
+    except Exception:
+        return REVIEW_REMOTE_TEST_REQUIRED
+    return None if allowed else REVIEW_REMOTE_TEST_REQUIRED
+
+
+def cli_test_gate_allows(*, store, task_id, executor_task, pr_number, version,
+                         refusals=None):
+    """True only when cli_test_gate_refusal admits the direct CLI dispatch.
+
+    #3833: when ``refusals`` is a list, a refused head appends its one refusal
+    code to it, so the CLI can name the code without running the gate twice.
+    """
+    code = cli_test_gate_refusal(
+        store=store, task_id=task_id, executor_task=executor_task,
+        pr_number=pr_number, version=version)
+    if code is not None and type(refusals) is list:
+        refusals.append(code)
+    return code is None
 
 
 def _registered_head(record, executor_task):
     """Return the head of the Task's registered executor D6, else None."""
-    completion = record.get('completion')
-    if completion.get('executor_task_id') != executor_task:
+    completion = record.get('completion') if type(record) is dict else None
+    evidence = completion.get('evidence') if type(completion) is dict else None
+    if (type(evidence) is not dict or
+            completion.get('executor_task_id') != executor_task or
+            type(evidence.get('common_dir')) is not str):
         return None
     head = task_completion.read_d6_registration(
-        executor_task, completion['evidence']['common_dir'],
+        executor_task, evidence['common_dir'],
         allowed_states=task_completion._D6_EVIDENCE_STATES).result_sha
     if type(head) is not str or re.fullmatch(r'[0-9a-f]{40}', head) is None:
         return None
@@ -2953,6 +2988,18 @@ def _replays_bound_verdict(record, executor_task, pr_number, head, version):
 _REPLAY_CLAIM_KINDS = (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY)
 
 
+class _GateInputReadFailed(Exception):
+    """#3833: a read inside the CLI test gate raised. It carries no detail."""
+
+
+class _GateGithubReadFailed(_GateInputReadFailed):
+    """#3833: a GitHub read inside the CLI test gate raised. It carries no detail."""
+
+
+class _GateRecordReadFailed(_GateInputReadFailed):
+    """#3833 review F1: a repair Task record read inside the gate raised."""
+
+
 def _head_passes_test_gate(store, record, pr_number, head):
     """Apply task advance's pre-review test decision to the registered D6 head.
 
@@ -2960,18 +3007,53 @@ def _head_passes_test_gate(store, record, pr_number, head):
     them: the recorded test evidence, then the #2473 documentation-only proof,
     then the #2491 test modules the PR adds or changes. CI, security and claim
     gates are not test evidence and are not decided here.
+
+    #3833: when any GitHub read raises, even one a task_advance helper
+    catches, this raises _GateGithubReadFailed (without the original detail)
+    instead of returning a decision. A repair Task record read that raises
+    raises _GateRecordReadFailed. Both are _GateInputReadFailed.
     """
+    failed = []
+
+    def get(path):
+        try:
+            return task_completion._github_get(path)
+        except Exception:
+            failed.append(True)
+            raise
+
+    try:
+        allowed = _head_passes_test_gate_with(store, record, pr_number, head, get)
+    except Exception:
+        if failed:
+            raise _GateGithubReadFailed() from None
+        raise
+    if failed:
+        raise _GateGithubReadFailed()
+    return allowed
+
+
+def _head_passes_test_gate_with(store, record, pr_number, head, get):
+    """The _head_passes_test_gate decision, reading GitHub only through get."""
     # task_advance imports this module at load time.
     from . import task_advance
-    get = task_completion._github_get
     d6 = {'result_head': head}
     pr = task_advance._pr_snapshot(pr_number, get)
     repairs = []
     for claim in record.get('review_repair_claims', []):
         if type(claim) is not dict:
             continue
+        if 'repair_task_id' not in claim:
+            repairs.append(dict(claim, repair_state='RECORD_UNAVAILABLE'))
+            continue
+        repair_task_id = claim['repair_task_id']
         try:
-            repair_record = store.get(claim['repair_task_id'])
+            repair_record = store.get(repair_task_id)
+        except Exception:
+            # #3833 review F1: a raising repair record read is an unreadable
+            # gate input, never a RECORD_UNAVAILABLE state the gate may admit.
+            raise _GateRecordReadFailed() from None
+        try:
             state = (task_advance.derive_repair_state(repair_record)
                      if type(repair_record) is dict else 'RECORD_UNAVAILABLE')
         except Exception:

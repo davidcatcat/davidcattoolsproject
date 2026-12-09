@@ -346,7 +346,8 @@ class CommandLineTests(unittest.TestCase):
 
     def test_refusal_carries_no_error_detail(self):
         run = self._run(_record(), Mock(side_effect=LLMToolError(DETAIL)))
-        self._assert_refused(run)
+        self._assert_refused(
+            run, review_dispatch.REVIEW_REMOTE_TEST_INPUT_UNREADABLE)
         for fragment in ('synthetic-detail', '/fixture', 'gate_fixture'):
             self.assertNotIn(fragment, run.output)
 

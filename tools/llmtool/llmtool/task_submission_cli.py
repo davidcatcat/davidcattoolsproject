@@ -19,7 +19,7 @@ import threading
 import time
 import unicodedata
 from datetime import datetime, timezone
-from types import SimpleNamespace
+from types import FunctionType, SimpleNamespace
 from urllib.parse import urlsplit
 
 from .chat import reply_usage
@@ -65,6 +65,7 @@ from .developer_routes import (AgyRoute, ClaudeRoute, GwAgentRoute, RouteError, 
                                resolve_route_max_prompt_bytes,
                                resolve_route_max_task_paths,
                                resolve_route_timeout, run_route)
+from .developer_routes import base as _route_base
 from .developer_routes.base import (WORKFLOW_GRANT_REFUSED, _git_status_paths,
                                     validate_workflow_grants)
 from .developer_routes.base import (_FIXED_CODE_RE as _SNAPSHOT_INNER_CODE,
@@ -80,6 +81,7 @@ from .developer_routes.claude import (CLAUDE_ROUTE_MAC, CLAUDE_ROUTE_REMOTE,
                                       REMOTE_OUTCOME_UNKNOWN, claude_route_setting_path,
                                       run_remote_claude, select_claude_route)
 from . import gw_agent_callsite, gw_agent_wiring
+from . import gw_agent_partial_restore
 from .task_verification import (AcceptanceCriterion, CriterionKind, TaskContract)
 from .test_data_rule import TEST_DATA_RULE
 from .test_output_excerpts import _CLOUD_KEY, _emitted_sensitive
@@ -3381,7 +3383,9 @@ def run_task_review_dispatch(args, *, store=None):
     #1019: after the caller check, a head that fails task advance's pre-review
     test gate gets one refusal line with ``REVIEW_REMOTE_TEST_REQUIRED`` and
     exit 1, before any claim, Reviewer D6 or session. A replay of a bound
-    verdict for the registered D6 head needs no test evidence.
+    verdict for the registered D6 head needs no test evidence. #3833: when a
+    read the gate needs raises, the one line names
+    ``REVIEW_REMOTE_TEST_INPUT_UNREADABLE`` instead.
     """
     from . import pm_caller
     store = TaskStore() if store is None else store
@@ -3395,11 +3399,16 @@ def run_task_review_dispatch(args, *, store=None):
         _print(refusal)
         return 1
     from . import review_dispatch
+    refusals = []
     if not review_dispatch.cli_test_gate_allows(
             store=store, task_id=args.task_id, executor_task=args.executor_task,
-            pr_number=args.pr, version=getattr(args, 'version', 1)):
-        _print(pm_caller.refusal(args.task_id,
-                                 review_dispatch.REVIEW_REMOTE_TEST_REQUIRED))
+            pr_number=args.pr, version=getattr(args, 'version', 1),
+            refusals=refusals):
+        code = (refusals[0] if refusals and refusals[0] in (
+                    review_dispatch.REVIEW_REMOTE_TEST_REQUIRED,
+                    review_dispatch.REVIEW_REMOTE_TEST_INPUT_UNREADABLE)
+                else review_dispatch.REVIEW_REMOTE_TEST_REQUIRED)
+        _print(pm_caller.refusal(args.task_id, code))
         return 1
     from .review_dispatch import dispatch_review
     result = dispatch_review(store=store,
@@ -5583,6 +5592,24 @@ def _mapping_sources(source_files):
     return lambda path: source_files[path]
 
 
+def _artifact_persistence(value, context):
+    """The pending store write record for the exact artifact ``value``.
+
+    ``context`` names the dispatched source revision and executor identity (and
+    may carry any other Developer fields). The artifact and its digest are
+    replaced from ``value``, so the final pre-write screen always consults the
+    store about exactly what it is about to write. A value that is not text has
+    no store context.
+    """
+    if type(value) is not str or type(context) is not dict:
+        return None
+    try:
+        digest = hashlib.sha256(value.encode('utf-8')).hexdigest()
+    except UnicodeError:
+        return None
+    return {**context, 'artifact': value, 'artifact_sha256': digest}
+
+
 def _revision_sources(root, source_sha):
     """Pre-image reader for one revision; reads a blob only when asked."""
     def read(path):
@@ -5732,11 +5759,14 @@ def _invalid_developer_text(value):
 
 
 def _strict_developer_output_rejection(value, write_paths, *, allow_new_files=True,
-                                       sources=None):
+                                       sources=None, persistence=None):
     """Apply the unchanged envelope, strict diff, and write-scope checks.
 
     ``sources`` optionally reads a path's pre-image text so the diff screen
     can prove a Python release against the file's unchanged lines.
+    ``persistence`` optionally names the pending store write (source revision
+    and executor identity); the screen then also consults the task store's own
+    decision for this exact artifact before the write.
     """
     if type(value) is not str or not value.strip():
         return 'DEVELOPER_OUTPUT_INVALID_ENVELOPE'
@@ -5748,7 +5778,9 @@ def _strict_developer_output_rejection(value, write_paths, *, allow_new_files=Tr
         return 'DEVELOPER_OUTPUT_TOO_LARGE'
     if _invalid_developer_text(value):
         return 'DEVELOPER_OUTPUT_INVALID_TEXT'
-    if developer_diff_sensitive(value, _added_diff_content(value), _patch_paths, sources):
+    if developer_diff_sensitive(
+            value, _added_diff_content(value), _patch_paths, sources,
+            _artifact_persistence(value, persistence)):
         return 'DEVELOPER_OUTPUT_SENSITIVE'
     if not value.startswith('diff --git '):
         return 'DEVELOPER_OUTPUT_INVALID_ENVELOPE'
@@ -5766,14 +5798,15 @@ def _strict_developer_output_rejection(value, write_paths, *, allow_new_files=Tr
     return None
 
 
-def _developer_normalized_output(value, write_paths, *, source_files=None):
+def _developer_normalized_output(value, write_paths, *, source_files=None, persistence=None):
     """Normalize salvageable text, then preserve strict rejection categories."""
     original_value = value
     value = _recount_developer_hunks(value) if type(value) is str else value
     recount_tokens = (('HUNK_COUNTS_RECOUNTED',)
                       if value != original_value else ())
     sources = _mapping_sources(source_files)
-    original_rejection = _strict_developer_output_rejection(value, write_paths, sources=sources)
+    original_rejection = _strict_developer_output_rejection(
+        value, write_paths, sources=sources, persistence=persistence)
     if (original_rejection is not None and original_rejection not in
             ('DEVELOPER_OUTPUT_INVALID_ENVELOPE', 'DEVELOPER_OUTPUT_INVALID_DIFF')):
         return None, (), original_rejection
@@ -5784,7 +5817,7 @@ def _developer_normalized_output(value, write_paths, *, source_files=None):
         if normalized == value or not tokens:
             return None, (), original_rejection
     normalized_rejection = _strict_developer_output_rejection(
-        normalized, write_paths, sources=sources)
+        normalized, write_paths, sources=sources, persistence=persistence)
     if source_files is None and normalized_rejection is not None:
         return None, (), normalized_rejection
     if source_files is not None:
@@ -5821,7 +5854,7 @@ def _developer_normalized_output(value, write_paths, *, source_files=None):
         if not valid_anchor:
             return None, (), 'DEVELOPER_OUTPUT_INVALID_DIFF'
         anchored_rejection = _strict_developer_output_rejection(
-            anchored, write_paths, sources=sources)
+            anchored, write_paths, sources=sources, persistence=persistence)
         if anchored_rejection is not None:
             return None, (), anchored_rejection
         normalized = anchored
@@ -5832,13 +5865,15 @@ def _developer_normalized_output(value, write_paths, *, source_files=None):
 
 
 def _developer_output_rejection(value, write_paths, *, normalize=False,
-                                allow_new_files=True, sources=None):
+                                allow_new_files=True, sources=None, persistence=None):
     """Classify output strictly unless a text-proposal route opts into salvage."""
     if not normalize:
         return _strict_developer_output_rejection(value, write_paths,
                                                   allow_new_files=allow_new_files,
-                                                  sources=sources)
-    return _developer_normalized_output(value, write_paths)[2]
+                                                  sources=sources,
+                                                  persistence=persistence)
+    return _developer_normalized_output(value, write_paths,
+                                       persistence=persistence)[2]
 
 
 def _codex_timeout_diff(root, source_sha):
@@ -6078,6 +6113,26 @@ def _check_developer_screen_disposition(store, task_id, developer):
             omitted=record['omitted']), 'DELEGATE_SCREEN_DISPOSITION_REQUIRED')
 
 
+_SENSITIVE_DEVELOPER_TEXT_FIELDS = (
+    'reported', 'stderr_excerpt', 'blocked_reason', 'progress',
+    'no_changes_diagnosis', 'rejected_output_capture', 'outside_reads')
+
+
+def _strip_sensitive_provider_text(developer):
+    """Drop provider-derived text from a Developer record on a sensitive refusal.
+
+    Only structural refusal facts remain: no reply/summary, notes, stderr,
+    diagnosis text, diagnostic capture or outside-read targets. The artifact
+    itself is cleared too, so the refused diff is never persisted.
+    """
+    if type(developer) is not dict:
+        return
+    for field in _SENSITIVE_DEVELOPER_TEXT_FIELDS:
+        developer.pop(field, None)
+    developer['artifact'] = None
+    developer['artifact_sha256'] = None
+
+
 def _persist_developer_output_rejection(store, task_id, developer, error_code,
                                         usage, value, *, expected_developer=None,
                                         screened=None, capture_output=True, **fields):
@@ -6086,14 +6141,18 @@ def _persist_developer_output_rejection(store, task_id, developer, error_code,
     ``screened`` is the output the screen refused when ``value`` (the text
     captured for diagnosis) is a different text. ``capture_output=False``
     makes no diagnostic capture at all, so the refused text is stored nowhere.
+    A sensitive refusal never keeps provider text or a diagnostic capture,
+    whatever the caller asks for.
     """
     if error_code == 'DEVELOPER_OUTPUT_SENSITIVE':
+        _strip_sensitive_provider_text(developer)
         # Written before the Task record so a failed Task update keeps it.
         _record_developer_screen_refusal(
             store, task_id, value if screened is None else screened)
     try:
         capture = (_capture_rejected_output(store, task_id, value)
-                   if capture_output else None)
+                   if (capture_output and
+                       error_code != 'DEVELOPER_OUTPUT_SENSITIVE') else None)
     except Exception:
         capture = None
     developer.pop('rejected_output_capture', None)
@@ -6101,6 +6160,8 @@ def _persist_developer_output_rejection(store, task_id, developer, error_code,
     developer.pop('progress', None)
     developer.update(state='DEVELOPER_OUTPUT_REJECTED', error_code=error_code,
                      usage=None if usage is None else dict(usage), **fields)
+    if error_code == 'DEVELOPER_OUTPUT_SENSITIVE':
+        _strip_sensitive_provider_text(developer)
     if capture is not None:
         developer['rejected_output_capture'] = capture
     try:
@@ -8308,6 +8369,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         _print(_task_view(saved))
         return 1
 
+    rejection = None
     try:
         after = task_completion.collect_git_snapshot(registration.root)
         if (after.root != registration.root or after.common_dir != registration.common_dir or
@@ -8330,7 +8392,6 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         reply_summary = reported.get('summary') if type(reported) is dict else None
         if (not changed_paths and type(reply_summary) is str and
                 reply_summary.strip()):
-            rejection = None
             # A responded OpenCode record reports CLI usage exactly when it
             # holds usage (TaskStore). This path can reach the responded state
             # from a result whose usage source and usage disagree, so normalize
@@ -8340,15 +8401,17 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         else:
             rejection = _developer_output_rejection(
                 artifact, write_paths, normalize=False, allow_new_files=True,
-                sources=_revision_sources(registration.root, snapshot.head))
-        if rejection is not None:
+                sources=_revision_sources(registration.root, snapshot.head),
+                persistence={'source_sha': snapshot.head,
+                             'executor_task_id': registration.task_id})
+        if rejection is not None and rejection != 'DEVELOPER_OUTPUT_SENSITIVE':
             saved = _persist_developer_output_rejection(
                 store, task['task_id'], developer, rejection, result.usage, artifact,
                 provider_type='opencode-cli', model=model,
                 max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
                 execution=execution, expected_developer=expected_developer)
             expected_developer = copy.deepcopy(saved['developer'])
-        else:
+        elif rejection is None:
             developer.update(state='DEVELOPER_RESPONDED',
                 provider_type='opencode-cli', model=model,
                 max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
@@ -8375,6 +8438,17 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
                     developer=developer)
             finally:
                 raise
+    if rejection == 'DEVELOPER_OUTPUT_SENSITIVE':
+        # A sensitive refusal is recorded before the final write, outside the
+        # result-evidence handler above. If its own write fails, the failure
+        # propagates and the prior Task record stays; it is never turned into
+        # an outcome-unknown record.
+        saved = _persist_developer_output_rejection(
+            store, task['task_id'], developer, rejection, result.usage, artifact,
+            provider_type='opencode-cli', model=model,
+            max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
+            execution=execution, expected_developer=expected_developer)
+        expected_developer = copy.deepcopy(saved['developer'])
     final_write = {'developer': developer}
     try:
         try:
@@ -8880,6 +8954,7 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         raise _prelaunch_error('developer assignment already exists; duplicate dispatch refused',
                                'DEVELOPER_ALREADY_ASSIGNED') from None
     owner_gate_denied = False
+    sensitive_refused = False
     result = None
     expected_developer = copy.deepcopy(store.get(task['task_id'])['developer'])
     try:
@@ -8969,11 +9044,16 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
             raise RouteError('AGY_WRITE_SCOPE_VIOLATION')
         artifact = raw.decode('utf-8', 'strict')
         usage = _normalize_agy_usage(result.usage)
-        if developer_diff_sensitive(artifact, _added_diff_content(artifact), _patch_paths):
+        if developer_diff_sensitive(
+                artifact, _added_diff_content(artifact), _patch_paths,
+                persistence=_artifact_persistence(
+                    artifact, {'source_sha': snapshot.head,
+                               'executor_task_id': registration.task_id})):
+            sensitive_refused = True
             saved = _persist_developer_output_rejection(
                 store, task['task_id'], developer, 'DEVELOPER_OUTPUT_SENSITIVE', usage,
                 artifact, provider_type='agy-cli', model=model,
-                expected_developer=expected_developer)
+                expected_developer=expected_developer, capture_output=False)
             _print(_task_view(saved))
             return 1
         summary = getattr(result, 'summary', None)
@@ -9018,10 +9098,15 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         _print(_task_view(store.get(task['task_id'])))
         return 1
     except Exception:
+        if sensitive_refused:
+            # The sensitive refusal itself could not be saved: keep the
+            # outcome-unknown record but never its provider-derived text.
+            _strip_sensitive_provider_text(developer)
         developer.update(state='BLOCKED', provider_type='agy-cli', model=model,
                          error_code='AGY_RESULT_UNKNOWN', artifact=None,
                          artifact_sha256=None)
-        _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
+        if not sensitive_refused:
+            _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
         store.compare_and_update(task['task_id'], expected={'developer': expected_developer},
                                  developer=developer)
         _print(_task_view(store.get(task['task_id'])))
@@ -9030,6 +9115,22 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         saved = store.compare_and_update(task['task_id'], expected={'developer': expected_developer},
                                  developer=developer, completion=completion)
     except Exception as exc:
+        if (getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE' and
+                type(developer.get('artifact')) is str):
+            # #3839: the final pre-write screen should already have refused this
+            # exact artifact; this keeps the same text-free record if the store
+            # refuses it first, and strips every provider-derived text field.
+            refused = developer['artifact']
+            try:
+                developer.update(artifact=None, artifact_sha256=None)
+                saved = _persist_developer_output_rejection(
+                    store, task['task_id'], developer, 'DEVELOPER_OUTPUT_SENSITIVE',
+                    developer.get('usage'), refused, provider_type='agy-cli', model=model,
+                    expected_developer=expected_developer, capture_output=False)
+                _print(_task_view(saved))
+                return 1
+            except Exception:
+                _strip_sensitive_provider_text(developer)
         print(f'AGY_RESULT_PERSISTENCE_REJECTED reason={getattr(exc, "task_store_error_code", None) or type(exc).__name__}', file=sys.stderr)
         developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
             artifact_sha256=None, error_code='AGY_RESULT_PERSISTENCE_REJECTED',
@@ -10081,6 +10182,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         saved = store.update(task['task_id'], developer=developer, completion=completion)
     except Exception as exc:
         saved = None
+        sensitive_refused = False
         if (getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE' and
                 type(developer.get('artifact')) is str):
             # #3450: the store refused the diff's added lines as sensitive. Record
@@ -10088,6 +10190,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             # text-free screen record (rule, line, digest, D6), so the #981
             # disposition applies. The refused text is kept nowhere: the record
             # is written from it in memory, and no diagnostic capture is made.
+            sensitive_refused = True
             refused = developer['artifact']
             observed = copy.deepcopy(developer)
             try:
@@ -10097,12 +10200,16 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     developer.get('usage'), refused, provider_type='claude-cli',
                     model=model, capture_output=False)
             except Exception:
-                # The refusal could not be saved; keep the outcome-unknown record.
+                # The refusal could not be saved; keep the outcome-unknown
+                # record, but never the provider-derived text it carried.
                 saved = None
                 developer.clear()
                 developer.update(observed)
+                _strip_sensitive_provider_text(developer)
             refused = observed = None
         if saved is None:
+            if sensitive_refused:
+                _strip_sensitive_provider_text(developer)
             developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
                 artifact_sha256=None, error_code='CLAUDE_RESULT_PERSISTENCE_REJECTED',
                 execution={**developer['execution'], 'status': 'UNKNOWN',
@@ -10285,16 +10392,188 @@ def _gw_agent_write_landed(store, task, record):
         return False
 
 
+# #3781: the failure code of a result write the store refused (the run itself
+# returned a result, so it has ended once its cleanup is confirmed).
+_GW_AGENT_RESULT_WRITE_REJECTED = 'DEVELOPER_RESULT_PERSISTENCE_REJECTED'
+
+
+def _gw_agent_run_ended(state, error_code, cleanup_status=None, result_recorded=None):
+    """#3781: True only when a failed gw-agent run is known to have ended and
+    its result is not recorded. The one place that decides whether a failure
+    path saves and restores the run's partial write.
+
+    Security review v91 F1: a failure code alone is no proof that the run
+    ended (run_route raises ROUTE_OUTPUT_TOO_LARGE while the child is still
+    running). Only the run's own confirmed process cleanup (``cleanup_status``
+    exactly 'CONFIRMED', read by _gw_agent_cleanup_status) proves no child can
+    still write; without it nothing is restored.
+
+    With it:
+    - ``result_recorded`` exactly False (no result of this run is recorded:
+      every failure the delegate reaches before its result write, whether the
+      route returned or raised, or a rejected result write the store does not
+      hold) restores, whatever the recorded state (security review v92 F1 and
+      formal review at 908d9931 F1: a D6 session refusal, or an unexpected
+      fault after the result returned or inside run_route after its runner
+      confirmed cleanup, is recorded DEVELOPER_OUTCOME_UNKNOWN, yet the run
+      ended);
+    - a recorded result (any other value but None) is never restored;
+    - a rejected result write whose recording is in doubt (None) is never
+      restored;
+    - otherwise (a caller that states nothing about the result, None) a
+      failure recorded as DEVELOPER_UNAVAILABLE restores, a timeout included
+      (the runner kills the process group and confirms it), and a
+      DEVELOPER_OUTCOME_UNKNOWN record keeps every write.
+    An interruption never restores: the stop signal may land inside the
+    restore itself, and the caller re-raises at once.
+    """
+    if cleanup_status != 'CONFIRMED' or type(error_code) is not str:
+        return False
+    if error_code == 'DEVELOPER_INTERRUPTED':
+        return False
+    if result_recorded is False:
+        return True
+    if result_recorded is not None or error_code == _GW_AGENT_RESULT_WRITE_REJECTED:
+        return False
+    return state == 'DEVELOPER_UNAVAILABLE'
+
+
+def _gw_agent_cleanup_status(exc, run_cleanup=None):
+    """#3781 v91 F1: the run's own process cleanup proof, 'CONFIRMED' or 'UNKNOWN'.
+
+    A refusal that carries run_route's execution facts is judged by them.
+    Otherwise (a timeout, a collect failure, a refusal raised by the delegate
+    after the route returned) ``run_cleanup`` is the proof the delegate read
+    for this run: the returned result's cleanup status, or the runner's own
+    cleanup status after it raised (_gw_agent_runner_cleanup).
+    """
+    facts = getattr(exc, 'execution_facts', None)
+    if type(facts) is dict and 'cleanup_status' in facts:
+        return 'CONFIRMED' if facts.get('cleanup_status') == 'CONFIRMED' else 'UNKNOWN'
+    return 'CONFIRMED' if run_cleanup == 'CONFIRMED' else 'UNKNOWN'
+
+
+def _gw_agent_invocation_runner():
+    """#3781 security review v91 (HEAD 463b7565) F1: a process runner owned by
+    one gw-agent delegate invocation.
+
+    developer_routes.base._default_runner records its lifecycle cleanup on
+    the process-wide function in a ``finally`` (also when it raises: a
+    timeout, an oversized output), so a concurrent route can overwrite that
+    status between this run's ``finally`` and the delegate's read. This
+    builds a new function from the same code object, whose global
+    ``_default_runner`` name is the new function itself: it runs the process
+    exactly as the default runner does, but its ``finally`` records the
+    cleanup on this invocation's runner only. run_route reads the proof from
+    the runner it was given (the RouteResult's cleanup_status and a
+    refusal's execution facts), and the delegate reads it after a raise, so
+    no other run can confirm or reset it. The shared default runner keeps
+    its own attribute for every other route, unchanged.
+
+    If the default runner is not a plain function, the fallback runner
+    delegates to it and never confirms cleanup (no proof, no restore).
+    """
+    source = getattr(_route_base, '_default_runner', None)
+    if type(source) is FunctionType:
+        try:
+            namespace = dict(source.__globals__)
+            runner = FunctionType(source.__code__, namespace, source.__name__,
+                                  source.__defaults__, source.__closure__)
+            runner.__kwdefaults__ = (dict(source.__kwdefaults__)
+                                     if source.__kwdefaults__ else None)
+            namespace['_default_runner'] = runner
+            runner.last_cleanup_status = 'UNKNOWN'
+            return runner
+        except Exception:
+            pass
+
+    def runner(*args, **kwargs):
+        try:
+            return source(*args, **kwargs)
+        finally:
+            runner.last_cleanup_status = 'UNKNOWN'
+    runner.last_cleanup_status = 'UNKNOWN'
+    return runner
+
+
+def _gw_agent_runner_reset_cleanup(runner):
+    """#3781: forget any earlier cleanup proof of this invocation's runner at
+    the launch boundary (run_route's boundary probes run through the same
+    runner before the launch), so a later 'CONFIRMED' is this run's own."""
+    try:
+        runner.last_cleanup_status = 'UNKNOWN'
+    except Exception:
+        pass
+
+
+def _gw_agent_runner_cleanup(runner):
+    """#3781: 'CONFIRMED' only when this invocation's runner confirmed its cleanup."""
+    value = getattr(runner, 'last_cleanup_status', None)
+    return 'CONFIRMED' if value == 'CONFIRMED' else 'UNKNOWN'
+
+
+def _gw_agent_result_recorded(store, task, record):
+    """#3781: True when ``record`` is the saved developer, False when another
+    record is saved, None when the store cannot be read (recording in doubt)."""
+    try:
+        current = store.get(task['task_id'])
+    except Exception:
+        return None
+    if type(current) is not dict:
+        return None
+    return current.get('developer') == record
+
+
+def _gw_agent_partial_hook(store, task, developer, root, start_head, write_paths):
+    """#3781: the failure writer's save-and-restore step for one launched run.
+
+    Returns a callable ``(state, error_code, cleanup_status=None,
+    result_recorded=None)`` giving None or the fixed dirty-after-failure cause
+    code. It restores only when _gw_agent_run_ended says the run is known to
+    have ended without a recorded result; otherwise it only reads the write
+    paths.
+    """
+    task_id = task.get('task_id') if type(task) is dict else None
+    assignment_id = developer.get('assignment_id') if type(developer) is dict else None
+    paths = list(write_paths)
+
+    def settle(state, error_code, cleanup_status=None, result_recorded=None):
+        return gw_agent_partial_restore.settle(
+            store, task_id=task_id, assignment_id=assignment_id, root=root,
+            start_head=start_head, write_paths=paths,
+            restore=_gw_agent_run_ended(state, error_code, cleanup_status,
+                                        result_recorded))
+    return settle
+
+
 def _persist_gw_agent_failure(store, task, developer, expected_developer, error_code, *,
                               state='DEVELOPER_UNAVAILABLE', provider_evidence=None,
                               interrupted=False, stderr=None, error_cause=None,
-                              retry_after=None, usage=None, budget=False):
+                              retry_after=None, usage=None, budget=False,
+                              partial_restore=None, cleanup_status=None,
+                              result_recorded=None):
     """The gw-agent delegate's failure writer (its ``persist_failure``).
 
     #3347: moved unchanged out of run_task_gw_agent_delegate, whose local
     persist_failure only forwards here with the last saved record
     (``expected_developer``) read at call time, so the writer itself can be
     tested. Returns 1 after one failure record is saved.
+
+    #3781: ``partial_restore`` (_gw_agent_partial_hook, given only once the
+    run may have been launched) runs before the record is written. A run known
+    to have ended has its partial write saved to private Task state and undone;
+    when the run may still be writing, or the save or restore fails, nothing
+    is deleted and the record carries the dirty-after-failure cause code. That
+    cause wins over a snapshot cause; partial usage counts, which are never
+    saved without their own mark (#1019), are then left out.
+    ``cleanup_status`` is the run's process cleanup proof; only 'CONFIRMED'
+    lets the step restore (security review v91 F1). ``result_recorded`` is
+    False when this run's result is known not to be recorded (every failure
+    the delegate reaches before its result write, or a rejected result write
+    the store does not hold), None when its recording is in doubt or not
+    stated (_gw_agent_run_ended decides).
+    The dirty-after-failure cause wins over any other cause, a rejected result
+    write's store code included (security review v92 F2).
     """
     # #2367: file the failure class in the existing availability record
     # before the Developer failure write, so a later admission sees the
@@ -10305,6 +10584,20 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
             task_id=task.get('task_id'))
     except Exception:
         pass
+    if partial_restore is not None:
+        try:
+            dirty_cause = partial_restore(state, error_code, cleanup_status,
+                                          result_recorded)
+        except Exception:
+            dirty_cause = gw_agent_partial_restore.DIRTY_AFTER_FAILURE
+        # Security review v92 F2: a D6 left dirty always says so, a rejected
+        # result write included. Its error_code still names the store refusal
+        # (DEVELOPER_RESULT_PERSISTENCE_REJECTED); the store's own fixed code
+        # stays in error_cause only when the D6 is clean.
+        if dirty_cause is not None:
+            error_cause = gw_agent_partial_restore.DIRTY_AFTER_FAILURE
+            if type(usage) is dict and usage.get('partial'):
+                usage = None
     # Start from the last saved record, never the in-flight one: the refused
     # write may be what carries the fault, and the saved identity is the only
     # one the store gate lets a failure state keep. A claim refused before
@@ -10392,12 +10685,23 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
 
 
 def _persist_gw_agent_route_refusal(store, task, developer, expected_developer, exc, *,
-                                    owner_gate_denied, route):
+                                    owner_gate_denied, route, partial_restore=None,
+                                    cleanup_status=None, result_recorded=None):
     """The gw-agent delegate's failure write for a route refusal (RouteError).
 
     #3347: moved unchanged out of run_task_gw_agent_delegate, which calls only
     this, so a real refusal can be tested through the real writer.
+    #3781: ``partial_restore`` is passed on to the writer unchanged, with the
+    run's cleanup proof from _gw_agent_cleanup_status: the refusal's own
+    execution facts when it carries them, else the proof the delegate read for
+    this run (``cleanup_status``: the returned result's, or the runner's after
+    it raised, as for a timeout or a collect failure). ``result_recorded`` is
+    False from the delegate (no refusal is raised after its result write, so
+    the result is known not to be recorded), None from a caller that states
+    nothing; the writer passes it to _gw_agent_run_ended, the one place that
+    decides.
     """
+    cleanup_status = _gw_agent_cleanup_status(exc, cleanup_status)
     code = 'DEVELOPER_' + (exc.code if not owner_gate_denied else 'DISPATCH_DENIED')
     gateway_code = exc.facts.get('gateway_code') if type(exc.facts) is dict else None
     if (not owner_gate_denied and type(gateway_code) is str and
@@ -10419,7 +10723,9 @@ def _persist_gw_agent_route_refusal(store, task, developer, expected_developer, 
         budget=budget,
         # #3347: the refusal's fixed snapshot facts, when it carries them.
         # A partial-usage mark set by the writer still wins.
-        error_cause=_snapshot_failure_cause(exc))
+        error_cause=_snapshot_failure_cause(exc),
+        partial_restore=partial_restore, cleanup_status=cleanup_status,
+        result_recorded=result_recorded)
 
 
 def run_task_gw_agent_delegate(args, *, store, route_runner=None,
@@ -10710,10 +11016,33 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
         raise _prelaunch_error('developer assignment already exists; duplicate dispatch refused',
                                'DEVELOPER_ALREADY_ASSIGNED') from None
     expected_developer = copy.deepcopy(claimed['developer'])
+    # #3781: set just before the route may launch, cleared only once the
+    # result is recorded; read at call time by persist_failure.
+    partial_hook = None
+    # #3781 v91 F1: the run's own process cleanup proof, read once the route
+    # returned (the result's) or raised after the launch (the runner's); every
+    # failure branch below reaches the writer with this same proof, and
+    # _gw_agent_run_ended alone decides from it whether the run is settled.
+    run_cleanup = None
+    # #3781 security review v92 F1, formal review at 908d9931 F1: no result is
+    # recorded before the result write below, whether the route returned or
+    # raised (a refusal, a timeout, an unexpected fault inside run_route after
+    # its runner confirmed cleanup). Every failure branch before that write
+    # therefore passes this known fact, result_recorded=False, and reaches the
+    # same save-and-restore decision (_gw_agent_run_ended), which then rests
+    # only on the run's own cleanup proof. The result write alone passes what
+    # it read back from the store (True, False or None when in doubt).
+    no_result_recorded = False
+    # #3781 security review v91 (HEAD 463b7565) F1: the process runner this
+    # invocation alone owns, so its cleanup proof is never another run's.
+    process_runner = _gw_agent_invocation_runner()
 
     def persist_failure(error_code, **kwargs):
         # #3347: the writer itself is _persist_gw_agent_failure; this reads the
         # last saved record (expected_developer) at call time, as before.
+        kwargs.setdefault('partial_restore', partial_hook)
+        kwargs.setdefault('cleanup_status', run_cleanup)
+        kwargs.setdefault('result_recorded', no_result_recorded)
         return _persist_gw_agent_failure(store, task, developer, expected_developer,
                                          error_code, **kwargs)
 
@@ -10784,8 +11113,24 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                 findings.append('PM guidance:\n' + repair_packet['pm_guidance'])
             task_input = dict(task_input, task_id=site.gateway_task_id, findings=findings)
             site.check_scope(task_input)
-        # #1502 WP-F: gw-agent receives no role cards. run_route records that
-        # once per launched run, at the launch boundary after every refusal check.
+        def on_launch():
+            # #3781: armed only at the launch boundary (run_route calls this
+            # right before the process starts, after every refusal check), so a
+            # refusal before any process could write never runs the restore
+            # step and its failure record stays as main writes it. From here a
+            # failure with no recorded result saves and undoes the run's
+            # partial write (or reports the D6 dirty when it cannot).
+            nonlocal partial_hook
+            partial_hook = _gw_agent_partial_hook(store, task, developer, registration.root,
+                                                  snapshot.head, write_paths)
+            # Only this run's own runner may now confirm its cleanup.
+            _gw_agent_runner_reset_cleanup(process_runner)
+            # #1502 WP-F: gw-agent receives no role cards. run_route records
+            # that once per launched run.
+            _record_gw_agent_skill_not_delivered(task)
+        # run_route gets this invocation's own runner; an injected route
+        # runner (tests) keeps its own signature.
+        route_kwargs = {'runner': process_runner} if route_runner is None else {}
         try:
             result = execute(route, {'root': registration.root, 'model': model, 'effort': effort,
                 'expected_branch': registration.branch, 'expected_head': snapshot.head,
@@ -10793,11 +11138,20 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                 'prompt': prompt, 'task': task_input, 'timeout': timeout,
                 'state_dirs': (), **site.route_fields()},
                 gate=route_gate, boundary=for_platform(),
-                snapshot=capture_snapshot,
-                on_launch=lambda: _record_gw_agent_skill_not_delivered(task))
+                snapshot=capture_snapshot, **route_kwargs,
+                on_launch=on_launch)
+        except BaseException:
+            # #3781: a refusal raised after the launch without execution facts
+            # (a timeout, a collect failure) or an unexpected fault raised
+            # inside run_route (908d9931 F1) is judged by this invocation's
+            # runner's own cleanup proof; before the launch there is no hook.
+            if partial_hook is not None:
+                run_cleanup = _gw_agent_runner_cleanup(process_runner)
+            raise
         finally:
             cleanup_audit_copies()
-        after_registration = task_completion.read_d6_registration(
+        run_cleanup = getattr(result, 'cleanup_status', None)
+        after_registration =task_completion.read_d6_registration(
             registration.task_id, registration.common_dir)
         after = task_completion.collect_git_snapshot(registration.root)
         if (after_registration != registration or after.root != registration.root or
@@ -10845,7 +11199,9 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                 registration.native_session_id or '') is not None)
     except _D6SessionRefused as exc:
         # #1895: a bind helper that timed out or did not start is not a session
-        # conflict, so it keeps its own code.
+        # conflict, so it keeps its own code. #3781 v92 F1: no result is
+        # recorded yet, so persist_failure passes result_recorded=False and a
+        # run with confirmed cleanup is saved and restored.
         if exc.code == 'D6_BIND_NATIVE_SESSION_HELPER_UNAVAILABLE':
             return persist_failure('DEVELOPER_GW_AGENT_' + exc.code,
                                    state='DEVELOPER_OUTCOME_UNKNOWN')
@@ -10856,8 +11212,16 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     except RouteError as exc:
         return _persist_gw_agent_route_refusal(
             store, task, developer, expected_developer, exc,
-            owner_gate_denied=owner_gate_denied, route=route)
+            owner_gate_denied=owner_gate_denied, route=route,
+            cleanup_status=run_cleanup,
+            result_recorded=no_result_recorded,
+            partial_restore=partial_hook)
     except Exception:
+        # An unexpected fault, inside run_route or after it returned: the same
+        # settle step as above (result_recorded=False). Formal review at
+        # 908d9931 F1: a fault raised inside run_route after its runner
+        # confirmed cleanup is a known-ended run and is saved and restored;
+        # without that proof (run_cleanup not 'CONFIRMED') every write is kept.
         return persist_failure('DEVELOPER_RESULT_UNKNOWN',
                                state='DEVELOPER_OUTCOME_UNKNOWN')
     except BaseException:
@@ -10866,18 +11230,29 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     finally:
         if site is not None:
             site.__exit__(None, None, None)
+    # #3781: the hook stays armed through the result write. A rejected write
+    # first reads whether the result was in fact recorded: a recorded result
+    # is never undone; an unrecorded one of a known-ended run is saved and
+    # restored before its failure record (_gw_agent_run_ended decides); one in
+    # doubt keeps every write.
     try:
         store.compare_and_update(
             task['task_id'], expected={'developer': expected_developer},
             developer=developer, completion=completion)
     except Exception as exc:
-        if not write_landed(developer):
-            return persist_failure('DEVELOPER_RESULT_PERSISTENCE_REJECTED',
+        recorded = _gw_agent_result_recorded(store, task, developer)
+        if recorded is not True:
+            return persist_failure(_GW_AGENT_RESULT_WRITE_REJECTED,
                                    state='DEVELOPER_OUTCOME_UNKNOWN',
-                                   error_cause=_error_cause(exc))
+                                   error_cause=_error_cause(exc),
+                                   result_recorded=recorded)
     except BaseException:
+        # An interrupted result write is in doubt: nothing is settled.
+        partial_hook = None
         persist_interrupted()
         raise
+    # The result is recorded; nothing after this undoes it.
+    partial_hook = None
     return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
 
 
@@ -11568,9 +11943,11 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
         if not rejection_persisted:
             saved = store.update(task['task_id'], developer=developer,
                                  completion=completion)
-    except Exception:
+    except Exception as exc:
         developer.pop('blocked_reason', None)
         developer.pop('progress', None)
+        if getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE':
+            _strip_sensitive_provider_text(developer)
         developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
             artifact_sha256=None, error_code='CODEX_RESULT_PERSISTENCE_REJECTED',
             execution={**execution, 'status': 'UNKNOWN', 'usage_source': 'UNKNOWN'},
@@ -13225,7 +13602,8 @@ def run_task_delegate(args, *, store=None):
         _print(_task_view(saved))
         return 1
     artifact, normalization_tokens, rejection_code = _developer_normalized_output(
-        result.content, write_paths, source_files=source_files)
+        result.content, write_paths, source_files=source_files,
+        persistence={'source_sha': source_sha, 'executor_task_id': registration.task_id})
     if rejection_code is not None:
         saved = _persist_developer_output_rejection(
             store, task['task_id'], developer, rejection_code, usage, result.content,

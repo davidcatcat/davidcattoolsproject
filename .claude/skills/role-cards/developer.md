@@ -16,6 +16,7 @@ This card holds only Developer rules. The common core (authority, D6, privacy, t
 
 - Do not run tests in the D6. The PM gets the tests run on the exact PR head before review ([validate before review](../ai-team-delivery/pm-continuation.md#validate-a-developer-result-before-review-owner-2026-11-02)).
 - Write tests to the [test data rule](../ai-team-delivery/SKILL.md#test-data-rule-owner-763-a-2026-11-08), all four points.
+- Write the fewest tests that pin each acceptance item and the safety boundary ([AGENTS.md](../../../AGENTS.md#efficiency-first)). Add no test for a case the acceptance does not name, and no test that passes or fails by a real-time margin: pin the value or the order of events.
 
 ## Self-review
 
