@@ -63,8 +63,13 @@ def _diff(path, line):
             f'@@ -1 +1 @@\n-before\n+{line}\n')
 
 
-_RELEASE_DIFF = _diff('src.py', KW + ' = other')
-_REFUSAL_DIFF = _diff('notes.txt', KW + ' = other')
+def _keyword_line(value):
+    """The keyword assignment line, assembled at run time like the tests' own lines."""
+    return KW + ' = ' + value
+
+
+_RELEASE_DIFF = _diff('src.py', _keyword_line('other'))
+_REFUSAL_DIFF = _diff('notes.txt', _keyword_line('other'))
 
 
 def _worktree(path):
