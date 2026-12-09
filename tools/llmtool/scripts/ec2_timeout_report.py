@@ -23,10 +23,10 @@ from pathlib import Path
 DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "llmtool" / "tasks"
 
 # Timed-out remote tests are bounded by a 180 s module limit and a 540 s total
-# limit. The EC2 producer stops starting work 60 s before that total limit, so
-# the last 60 s are cleanup time rather than any module's own run.
+# limit. Both producers only start a module before the total limit, and a
+# deadline that expires at that limit can append an unstarted module, so a
+# receipt at or beyond it does not clearly name a running module.
 _TOTAL_LIMIT = 540.0
-_CLEAR_STOP_LIMIT = _TOTAL_LIMIT - 60.0
 ELAPSED_BANDS = (
     (60.0, "<60s"),
     (180.0, "60-179s"),
@@ -125,34 +125,33 @@ def _finished_modules(receipt, modules):
 
 
 def _running_module(receipt, modules, results):
-    """The module the producer's timeout evidence names, else None.
+    """The module the producer's timeout evidence clearly names, else None.
 
-    Both producers record the module that stopped the run as the last
-    ``failures`` entry and as the last ``module_results`` entry before they
-    stop. That holds whether the module emitted a final word or not, and both
-    a finished summary and ``NO_FINAL`` can belong to the interrupted module,
-    so neither the final word nor the ``ran`` count decides this.
+    Both producers append the module that stopped the run to ``failures`` and
+    to ``module_results`` when that module's own run hits its limit. They do
+    not append anything when cleanup times out, and a deadline that expires
+    before the next module starts appends that unstarted module instead.
 
-    The same two lists also agree when the run reached the end of its total
-    limit: the hosted producer appends the next planned module with
-    ``NO_FINAL`` before it starts, and either producer can stop between
-    modules or in cleanup after the last module ended. Those receipts do not
-    say which module was running, so only a stop before the producer's final
-    cleanup reserve can be attributed to one module's own run. When the two
-    lists name different modules, when either is empty, when the name is not a
-    planned module, or when the stop is not before that reserve, the running
+    A receipt therefore clearly names a running module only when the last
+    ``failures`` and ``module_results`` entries agree, the stop is before the
+    total limit, and a later planned module was never reached. A stop at the
+    last planned module is also what cleanup after that module ended looks
+    like, so it remains unknown. When the lists disagree, either is empty, the
+    name is not a planned module, or a later module was reached, the running
     module is unknown.
     """
     failures = receipt["failures"]
     if not failures or not results:
         return None
-    if receipt["elapsed_s"] >= _CLEAR_STOP_LIMIT:
+    if receipt["elapsed_s"] >= _TOTAL_LIMIT:
         return None
     candidate = failures[-1]
     if candidate not in modules:
         return None
     last_module, _ = results[-1]
     if last_module != candidate:
+        return None
+    if candidate == modules[-1]:
         return None
     return candidate
 

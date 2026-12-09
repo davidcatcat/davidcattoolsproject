@@ -95,12 +95,15 @@ class TimeoutReportTest(unittest.TestCase):
         with_final = "4" * 32
         without_final = "5" * 32
         outside = "6" * 32
+        # A later planned module proves the run stopped while the named module
+        # was running instead of finishing every module.
         _write_record(self.root, with_final, [_receipt(
-            modules=("test_first", "test_second"), failures=("test_second",),
+            modules=("test_first", "test_second", "test_later"),
+            failures=("test_second",),
             module_results=[_module_result("test_first", "OK"),
                             _module_result("test_second", "OK")])])
         _write_record(self.root, without_final, [_receipt(
-            modules=("test_hang",), failures=("test_hang",),
+            modules=("test_hang", "test_later"), failures=("test_hang",),
             module_results=[_module_result("test_hang", "NO_FINAL")])])
         _write_record(self.root, outside, [_receipt(
             modules=("test_alpha", "test_beta"), failures=(),
@@ -179,8 +182,8 @@ class TimeoutReportTest(unittest.TestCase):
         # The final word therefore never makes the module unknown.
         task_id = "c" * 32
         _write_record(self.root, task_id, [_receipt(
-            modules=("test_alpha", "test_beta"), failures=("test_beta",),
-            elapsed=200,
+            modules=("test_alpha", "test_beta", "test_later"),
+            failures=("test_beta",), elapsed=200,
             module_results=[_module_result("test_alpha", "OK"),
                             _module_result("test_beta",
                                            "FAILED (failures=1)")])])
@@ -229,6 +232,43 @@ class TimeoutReportTest(unittest.TestCase):
         self.assertIn("TOTALS BY ELAPSED BAND\n"
                       "<60s: 0\n60-179s: 0\n180-539s: 0\n>=540s: 1\n", output)
 
+    def test_ec2_cleanup_timeout_before_the_total_limit_is_unknown(self):
+        # Cleanup runs after the last planned module failed, so its failure and
+        # module result agree even though the module had already ended and no
+        # module was running. Cleanup can time out well before the total limit.
+        task_id = "1" * 32
+        _write_record(self.root, task_id, [_receipt(
+            modules=("test_alpha", "test_beta", "test_gamma"),
+            failures=("test_gamma",), elapsed=200,
+            module_results=[_module_result("test_alpha", "OK"),
+                            _module_result("test_beta", "OK"),
+                            _module_result("test_gamma",
+                                           "FAILED (failures=1)")])])
+
+        _, output = _run(self.root)
+
+        self.assertIn("task=" + task_id, output)
+        self.assertIn("  running: unknown", output)
+        self.assertIn("test_gamma=FAILED (failures=1)", output)
+
+    def test_ec2_module_timeout_before_the_total_limit_is_reported(self):
+        # A module's own timeout is recorded before the EC2 work deadline, but
+        # cleanup can push elapsed_s past the old 480 s cutoff. The matching
+        # failure and module result with a later planned module still identify
+        # the interrupted module, so it is reported below the total limit.
+        task_id = "2" * 32
+        _write_record(self.root, task_id, [_receipt(
+            modules=("test_alpha", "test_beta", "test_gamma"),
+            failures=("test_beta",), elapsed=500,
+            module_results=[_module_result("test_alpha", "OK"),
+                            _module_result("test_beta", "NO_FINAL")])])
+
+        _, output = _run(self.root)
+
+        self.assertIn("task=" + task_id, output)
+        self.assertIn("  running: test_beta", output)
+        self.assertNotIn("  running: unknown", output)
+
     def test_totals_group_by_running_module_and_elapsed_band(self):
         fixtures = (
             ("7" * 32, "test_a", 10),
@@ -238,14 +278,15 @@ class TimeoutReportTest(unittest.TestCase):
         )
         for task_id, running, elapsed in fixtures:
             if running is None:
+                modules = ("test_alpha",)
                 failures = ()
                 module_results = []
             else:
+                modules = (running, "test_later")
                 failures = (running,)
                 module_results = [_module_result(running, "NO_FINAL")]
             _write_record(self.root, task_id, [_receipt(
-                modules=tuple(m["module"] for m in module_results) or ("test_alpha",),
-                elapsed=elapsed, failures=failures,
+                modules=modules, elapsed=elapsed, failures=failures,
                 module_results=module_results)])
 
         _, output = _run(self.root)
