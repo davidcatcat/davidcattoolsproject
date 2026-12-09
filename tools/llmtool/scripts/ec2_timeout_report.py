@@ -32,6 +32,10 @@ ELAPSED_BANDS = (
 )
 UNKNOWN = "unknown"
 REDACTED = "REDACTED"
+# The producers stop a run at this total limit (remote_test_receipt.py
+# _TOTAL_TIMEOUT); the hosted producer records the next module as unstarted
+# when it expires before that module begins.
+_TOTAL_TIMEOUT_S = 540.0
 _UTC_SECONDS = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\Z")
 _TASK_ID = re.compile(r"[0-9a-f]{32}\Z")
 _MODULE_NAME = re.compile(r"test_[a-z0-9_]{1,80}\Z")
@@ -85,8 +89,13 @@ def _valid_module_results(value):
     return True
 
 
-def _valid_timeout_receipt(receipt, modules):
-    """The fields this report consumes, strictly typed."""
+def _valid_receipt(receipt, modules):
+    """The fields this report consumes, strictly typed.
+
+    Applied to every receipt result, not just TIMEOUT, so a PASS or FAIL
+    receipt with missing, null or wrongly typed fields is counted as malformed
+    instead of disappearing from the malformed count.
+    """
     return (type(receipt.get("started_at")) is str and
             _UTC_SECONDS.fullmatch(receipt["started_at"]) is not None and
             type(receipt.get("ended_at")) is str and
@@ -121,13 +130,40 @@ def _completed_failure(final):
     return final.startswith("FAILED")
 
 
+def _unstarted_module(receipt, module, final):
+    """True when a NO_FINAL result is the producer's unstarted-module placeholder.
+
+    The hosted producer (``remote_test_receipt.py``) appends the next planned
+    module to ``failures`` and ``module_results`` with ``NO_FINAL`` and
+    ``ran=0`` when the 540 s total deadline expires before that module starts.
+    It never ran a test, so this is not the running module even though its name
+    is the last one recorded. A module that did start before the total deadline
+    has either a final word or a non-zero ``ran`` count; only the combination
+    of the total budget being spent and ``NO_FINAL`` with ``ran=0`` matches the
+    unstarted placeholder, so the receipt has no evidence that the module
+    started and the running module is unknown.
+    """
+    if final != "NO_FINAL":
+        return False
+    total = receipt.get("elapsed_s")
+    if not _is_number(total) or total < _TOTAL_TIMEOUT_S:
+        return False
+    entries = receipt.get("module_results")
+    if type(entries) is not list or not entries:
+        return False
+    last = entries[-1]
+    return (type(last) is dict and last.get("module") == module and
+            last.get("ran") == 0)
+
+
 def _running_module(receipt, modules, results):
     """The module the producer's timeout evidence names, else None.
 
     A timeout inside the module loop appends the interrupted module to
     ``failures`` and records it as the last ``module_results`` entry before
     stopping. A timeout that ends the run outside a module (for example the
-    EC2 producer's cleanup after the last module already failed) leaves no
+    EC2 producer's cleanup after the last module already failed, or a later
+    module raising ``TimeoutExpired`` before it is recorded) leaves no
     interrupted entry; in that case the last ``module_results`` entry belongs
     to a module that already completed with a failure, so it is not running.
     The final word alone is never used to choose the module, because an
@@ -142,7 +178,9 @@ def _running_module(receipt, modules, results):
     last_module, last_final = results[-1]
     if last_module != candidate:
         return None
-    if len(results) >= len(modules) and _completed_failure(last_final):
+    if _completed_failure(last_final):
+        return None
+    if _unstarted_module(receipt, candidate, last_final):
         return None
     return candidate
 
@@ -162,11 +200,11 @@ def _rows_for_record(record, task_id):
         if type(result) is not str or result not in _VALID_RESULTS:
             malformed += 1
             continue
-        if result != "TIMEOUT":
-            continue
         modules = receipt.get("modules")
-        if type(modules) is not list or not _valid_timeout_receipt(receipt, modules):
+        if type(modules) is not list or not _valid_receipt(receipt, modules):
             malformed += 1
+            continue
+        if result != "TIMEOUT":
             continue
         finished = _finished_modules(receipt, modules)
         rows.append({
