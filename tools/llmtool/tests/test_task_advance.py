@@ -405,7 +405,7 @@ class TaskAdvanceTests(unittest.TestCase):
                             'ran_total': 1, 'elapsed_s': 0.01,
                             'receipt_digest': store.record['remote_test_receipts'][0]
                                 ['receipt_digest'][:8],
-                            'hosted_run_id': None}})
+                            'hosted_run_id': None, 'host': 'ec2-1'}})
         self.assertEqual(second['step'], 'DISPATCH_REVIEW')
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls, [(HEAD, 'executor-1', 'refs/pull/17/head')])
@@ -1820,16 +1820,17 @@ class TaskAdvanceCiGateTests(unittest.TestCase):
             result = task_advance.advance(task_id=record['task_id'], store=store,
                 pr_number=17, publish_gh_runner=gh_runner)
         summary = result['result']['remote_test']
+        # #3920: an EC2 summary names its host; a receipt without one is ec2-1.
         self.assertEqual(summary, {'result': 'FAIL', 'modules': ['test_task_advance'],
             'ran_total': 12, 'elapsed_s': 3.5,
             'receipt_digest': receipt['receipt_digest'][:8],
-            'hosted_run_id': None})
+            'hosted_run_id': None, 'host': 'ec2-1'})
         self.assertEqual(result['step'], 'RUN_REMOTE_TEST')
         self.assertEqual(calls[0][:3], ['pr', 'comment', '17'])
         body = calls[0][calls[0].index('--body') + 1]
         self.assertTrue(body.startswith(
             '<!-- activity: type=task actor=PM target=PR status=TRACKING -->\n'))
-        self.assertIn('EC2 remote-test', body)
+        self.assertIn('EC2 remote-test (host ec2-1)', body)
         self.assertIn('D6=executor-1', body)
         self.assertNotIn(d6()['root'], body)
         self.assertNotIn('private failure text', body)
@@ -1855,7 +1856,7 @@ class TaskAdvanceCiGateTests(unittest.TestCase):
         self.assertEqual(marker, '<!-- activity: type=task actor=PM target=PR status=TRACKING -->')
         self.assertEqual(
             rest_ec2,
-            f"EC2 remote-test, result=PASS, modules=test_task_advance, tests run=1, seconds=0.01, receipt={ec2_receipt['receipt_digest'][:8]}, Task={record['task_id']}, D6=executor-1, head={HEAD}")
+            f"EC2 remote-test (host ec2-1), result=PASS, modules=test_task_advance, tests run=1, seconds=0.01, receipt={ec2_receipt['receipt_digest'][:8]}, Task={record['task_id']}, D6=executor-1, head={HEAD}")
 
         # Hosted receipt: body text after marker line starts with 'remote-test (GitHub-hosted run <id>), result='
         hosted_receipt = remote_receipt(record, result='PASS', actions={'run_id': 7890})
@@ -1895,7 +1896,7 @@ class TaskAdvanceCiGateTests(unittest.TestCase):
                 self.assertEqual(marker, '<!-- activity: type=task actor=PM target=PR status=TRACKING -->')
                 self.assertEqual(
                     rest_bad,
-                    f"EC2 remote-test, result=PASS, modules=test_task_advance, tests run=1, seconds=0.01, receipt={bad_receipt['receipt_digest'][:8]}, Task={record['task_id']}, D6=executor-1, head={HEAD}")
+                    f"EC2 remote-test (host ec2-1), result=PASS, modules=test_task_advance, tests run=1, seconds=0.01, receipt={bad_receipt['receipt_digest'][:8]}, Task={record['task_id']}, D6=executor-1, head={HEAD}")
 
     def test_remote_test_comment_failure_adds_only_warning_code(self):
         record = base_record(remote_test_outcomes=[])

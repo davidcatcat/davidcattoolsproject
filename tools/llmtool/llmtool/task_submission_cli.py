@@ -1356,6 +1356,9 @@ def add_task_submission_parsers(actions):
     advance.add_argument('--plan', action='store_true',
                          help=('read-only: print the step the next advance would take, with '
                                'the same other options, and stop; advisory only'))
+    advance.add_argument('--remote-test-host', metavar='NAME',
+                         help=('configured EC2 host name for a remote-test step (e.g. '
+                               'ec2-2); default: the configured default host'))
     advance.add_argument('--pm-session',
                          help=('caller PM session (native UUID or pm- ID); default: '
                                'CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID'))
@@ -1377,6 +1380,9 @@ def add_task_submission_parsers(actions):
                        help='merged integration PR containing the reviewed head')
     drive.add_argument('--reviewer-session-done', action='store_true',
                        help='record REVIEW_BLOCKED when the dispatched Reviewer has ended without a verdict')
+    drive.add_argument('--remote-test-host', metavar='NAME',
+                       help=('configured EC2 host name for every remote-test step (e.g. '
+                             'ec2-2); default: the configured default host'))
     drive.add_argument('--pm-session',
                        help=('caller PM session (native UUID or pm- ID); default: '
                              'CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID'))
@@ -1542,6 +1548,10 @@ def add_task_submission_parsers(actions):
     remote_test.add_argument('--pr', type=int, help='PR whose recorded head is the expected SHA')
     remote_test.add_argument('--hosted', action='store_true',
                              help='run on the GitHub-hosted workflow instead of EC2')
+    remote_test.add_argument('--host', metavar='NAME',
+                             help=('configured EC2 host name (e.g. ec2-2); default: the '
+                                   'configured default host; an unknown name is refused '
+                                   'before any SSH call'))
     remote_test.add_argument('--pm-session',
                              help=('caller PM session (native UUID or pm- ID); default: '
                                    'CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID'))
@@ -2646,10 +2656,14 @@ def run_task_replan(args, *, store=None, stdout=None, main_sha_reader=None):
 
 def run_task_remote_test(args, *, store=None, stdout=None):
     from .remote_test import run_remote_test
+    # #3920: --host names one configured EC2 host; without it the configured
+    # default host runs the test, as before.
+    host = getattr(args, 'host', None)
     result = run_remote_test(args.task_id, executor_task=args.executor_task,
                              sha=args.sha, ref=args.ref, modules=args.module,
                              pr=args.pr, store=store,
-                             hosted=getattr(args, 'hosted', False))
+                             hosted=getattr(args, 'hosted', False),
+                             **({} if host is None else {'host': host}))
     return _print(result, stdout)
 
 
@@ -2721,9 +2735,14 @@ def _review_ec2_line(task, head):
     if summary is None:
         return _REVIEW_EC2_NONE
     hosted_run_id = summary.get('hosted_run_id')
-    prefix = (f"remote-test (GitHub-hosted run {hosted_run_id}): result="
-              if hosted_run_id is not None
-              else "EC2 remote-test: result=")
+    # #3920: an EC2 line names the host that ran the receipt (ec2-1 for a
+    # receipt from before host names).
+    if hosted_run_id is not None:
+        prefix = f"remote-test (GitHub-hosted run {hosted_run_id}): result="
+    elif 'host' in summary:
+        prefix = f"EC2 remote-test (host {task_advance.remote_test_host_name(summary)}): result="
+    else:
+        prefix = "EC2 remote-test: result="
     return (f"{prefix}{summary['result']}, "
             f"modules={','.join(summary['modules'])}, tests run={summary['ran_total']}, "
             f"seconds={summary['elapsed_s']}, receipt={summary['receipt_digest']}")
@@ -3501,6 +3520,13 @@ def run_task_advance(args, *, store=None, **adapters):
     if refusal is not None:
         _print(refusal)
         return 1
+    remote_test_host = getattr(args, 'remote_test_host', None)
+    if remote_test_host is not None:
+        refusal = _remote_test_host_refusal(args.task_id, remote_test_host)
+        if refusal is not None:
+            _print(refusal)
+            return 1
+        adapters = dict(adapters, remote_test_host=remote_test_host)
     if owner_acceptance is not None:
         adapters = dict(adapters, owner_acceptance=owner_acceptance)
     if owner_exception is not None:
@@ -3639,6 +3665,13 @@ def run_task_drive(args, *, store=None, sleep=None, advance_call=None,
     refusal = _repair_root_task_refusal(store, args.task_id)
     if refusal is not None:
         return emit(1, refusal)
+    remote_test_host = getattr(args, 'remote_test_host', None)
+    if remote_test_host is not None:
+        # #3920: checked once before the drive starts, and again by every run.
+        refusal = _remote_test_host_refusal(args.task_id, remote_test_host)
+        if refusal is not None:
+            return emit(1, refusal)
+        adapters = dict(adapters, remote_test_host=remote_test_host)
     read_tree = source_freshness.code_tree if code_tree_read is None else code_tree_read
     tree_reads = []
 
@@ -3689,6 +3722,25 @@ def run_task_drive(args, *, store=None, sleep=None, advance_call=None,
                     return launched
     _print(result)
     return exit_code
+
+
+def _remote_test_host_refusal(task_id, host, config_path=None):
+    """#3920: refuse an advance/drive host name that is not configured, before any step.
+
+    The name is checked against the configured host names; nothing connects.
+    Returns None for a configured name. The refusal names only the code.
+    """
+    from . import remote_test
+    try:
+        remote_test._select_host(config_path, host)
+    except remote_test.RemoteHostUnknown:
+        code = remote_test.REMOTE_HOST_UNKNOWN
+    except LLMToolError:
+        code = 'CONFIG_INVALID'
+    else:
+        return None
+    return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
+            'next': 'REFUSED', 'codes': [code], 'acked': []}
 
 
 def _advance_lease_refusal(task_id, exc, fallback='TASK_ADVANCE_LEASE_UNAVAILABLE'):
@@ -6861,6 +6913,11 @@ def _matching_remote_test_receipt(task, *, executor_task, source_sha, paths):
         if type(claimed) is not str or claimed != hashlib.sha256(_json_bytes(digest_input)).hexdigest():
             break
         if remote_test.pass_receipt_covers(receipt, modules):
+            # #3920: a later exact-head host outcome, or one whose order cannot
+            # be established, means this PASS is not the head's latest result.
+            if remote_test.later_host_outcome(
+                    task, receipt, executor_task=executor_task, sha=source_sha) is not None:
+                break
             return receipt, None
         finals = receipt.get('final')
         if type(finals) is list and any(

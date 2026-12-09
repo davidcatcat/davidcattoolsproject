@@ -357,7 +357,7 @@ class IncidentStoreConsumerTests(unittest.TestCase):
         entry = self.entry(VALID)
         saved = self.append(entry)
         self.assertEqual(saved[incident_store.REMOTE_TESTS], [entry])
-        self.assertEqual(incident_store.get(self.incident, self.root)[
+        self.assertEqual(incident_store.get_stored(self.incident, self.root)[
             incident_store.REMOTE_TESTS], [entry])
 
     def test_receipt_with_any_other_path_is_refused_and_not_stored(self):

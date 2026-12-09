@@ -156,7 +156,8 @@ class RemoteTestTimeoutTests(unittest.TestCase):
                                   return_value={'test_example'}), \
                 mock.patch.object(incident_store, 'append_remote_test',
                                   return_value={'record_sha256': 'e' * 64}), \
-                mock.patch.object(remote_test, '_config', return_value=_CONFIG):
+                mock.patch.object(remote_test, '_select_host',
+                                  return_value=('ec2-1', _CONFIG)):
             yield
 
     def test_incident_route_uses_the_configured_timeouts(self):
@@ -241,7 +242,8 @@ class RemoteTestTimeoutTests(unittest.TestCase):
                                   side_effect=lambda: next(values)), \
                 mock.patch.object(remote_test, 'read_d6_registration',
                                   return_value=mock.Mock(result_sha=_SHA)), \
-                mock.patch.object(remote_test, '_config', return_value=_CONFIG), \
+                mock.patch.object(remote_test, '_select_host',
+                                  return_value=('ec2-1', _CONFIG)), \
                 mock.patch.object(remote_test, '_record_outcome',
                                   return_value={'result': 'UNAVAILABLE'}):
             result = remote_test.run_remote_test(

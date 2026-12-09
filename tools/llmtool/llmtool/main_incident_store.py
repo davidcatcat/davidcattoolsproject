@@ -36,6 +36,12 @@ INCIDENT_RECEIPT_INCONSISTENT before anything is written, and such a receipt
 on disk makes the record INCIDENT_RECORD_INVALID even when its receipt and
 record digests were recomputed.
 
+#3920: an entry and its receipt may also carry ``host``, the name of the EC2
+host that ran the test (``ec2-<n>``); entries without it stay valid, and a
+receipt's host must equal its entry's host. ``get`` returns the PM view
+(``pm_view``), which names ec2-1 on older entries and their receipts without
+changing the stored record; ``get_stored`` returns the record as stored.
+
 Every doubt fails closed with a typed code in ``error.incident_code``; error
 messages carry only the code and, when it is a safe identifier, the incident ID.
 """
@@ -129,6 +135,14 @@ REMOTE_RECEIPT_FIELDS = frozenset((
     'failures', 'log_bytes', 'log_sha256', 'remote_log_path',
     'incident_id', 'command_digest', 'receipt_digest'))
 REMOTE_RECEIPT_OPTIONAL = frozenset(('failure_excerpt',))
+# #3920: an entry and its receipt recorded since #3920 name the EC2 host that
+# ran the test (``ec2-<n>``, never an address). Both are optional, so entries
+# recorded before stay valid; when both are present they name the same host.
+REMOTE_TEST_HOST = 'host'
+REMOTE_TEST_HOST_NAME = re.compile(r'ec2-[1-9][0-9]{0,2}\Z')
+# The host every run recorded before #3920 ran on; ``pm_view`` names it.
+LEGACY_REMOTE_TEST_HOST = 'ec2-1'
+_REMOTE_TEST_ENTRY_SHAPES = (REMOTE_TEST_FIELDS, REMOTE_TEST_FIELDS | {REMOTE_TEST_HOST})
 # A recorded final line is a unittest summary line or the remote NO_FINAL
 # marker; remote_test replaces any other line with FINAL_REDACTED.
 _SUMMARY_COUNT = (r'(?:failures|errors|skipped|expected failures|unexpected successes)'
@@ -397,9 +411,21 @@ def _remote_modules(value, failing):
 
 
 def receipt_fields_allowed(receipt):
-    """True when ``receipt`` is a dict with exactly the allowlisted receipt fields."""
-    return type(receipt) is dict and set(receipt) in (
-        REMOTE_RECEIPT_FIELDS, REMOTE_RECEIPT_FIELDS | REMOTE_RECEIPT_OPTIONAL)
+    """True when ``receipt`` is a dict with exactly the allowlisted receipt fields.
+
+    #3920: ``host`` is an optional field name here; like every other field
+    value, its value is checked by the whole-record validation
+    (``_well_formed_receipt``), which refuses INCIDENT_RECORD_INVALID.
+    """
+    if type(receipt) is not dict:
+        return False
+    fields = set(receipt)
+    fields.discard(REMOTE_TEST_HOST)
+    return fields in (REMOTE_RECEIPT_FIELDS, REMOTE_RECEIPT_FIELDS | REMOTE_RECEIPT_OPTIONAL)
+
+
+def _host_name(value):
+    return type(value) is str and REMOTE_TEST_HOST_NAME.fullmatch(value) is not None
 
 
 def _sha256(value):
@@ -520,6 +546,8 @@ def _receipt_invariants(receipt):
 def _well_formed_receipt(receipt, item, incident):
     """Every stored-receipt check except the result invariants and the digest."""
     return (receipt_fields_allowed(receipt) and receipt['result'] == item['result'] and
+            (REMOTE_TEST_HOST not in receipt or _host_name(receipt[REMOTE_TEST_HOST])) and
+            receipt.get(REMOTE_TEST_HOST) == item.get(REMOTE_TEST_HOST) and
             receipt['source_sha'] == item['sha'] and
             receipt['modules'] == item['modules'] and
             receipt['incident_id'] == incident and
@@ -529,7 +557,7 @@ def _well_formed_receipt(receipt, item, incident):
 
 def _receipt_entry_typed(entry):
     """The entry fields a receipt is checked against have their basic types."""
-    return (type(entry) is dict and set(entry) == REMOTE_TEST_FIELDS and
+    return (type(entry) is dict and set(entry) in _REMOTE_TEST_ENTRY_SHAPES and
             type(entry['result']) is str and entry['result'] in REMOTE_RECEIPT_RESULTS and
             type(entry['modules']) is list and
             all(type(name) is str for name in entry['modules']))
@@ -547,7 +575,8 @@ def _valid_receipt(receipt, item, incident):
 
 def _valid_remote_test(item, incident, shas, failing):
     """One remote-test entry, bound to the SHAs and failing modules of its record."""
-    if (type(item) is not dict or set(item) != REMOTE_TEST_FIELDS or
+    if (type(item) is not dict or set(item) not in _REMOTE_TEST_ENTRY_SHAPES or
+            (REMOTE_TEST_HOST in item and not _host_name(item[REMOTE_TEST_HOST])) or
             not _sha40(item['sha']) or item['sha'] not in shas or
             not _remote_modules(item['modules'], failing) or
             item['where'] != REMOTE_TEST_WHERE or
@@ -829,14 +858,43 @@ def create(record, root=None):
     return copy.deepcopy(sealed)
 
 
-def get(incident, root=None):
-    """Return the validated record for ``incident``."""
+def pm_view(record):
+    """#3920 (PR 3945 security v91 F2): ``record`` as the PM reads it.
+
+    A remote-test entry recorded before #3920 has no ``host``; every such run
+    ran on the only host of that time, ec2-1. The view names it on the entry
+    and on its receipt, so ``main-incident show`` names the host of every run.
+    The stored record is never changed: ``record_sha256`` and each
+    ``receipt_digest`` in the view are the stored values and cover the stored
+    record (``get_stored``), not the added display name.
+    """
+    view = copy.deepcopy(record)
+    entries = view.get(REMOTE_TESTS) if type(view) is dict else None
+    for entry in entries if type(entries) is list else ():
+        if type(entry) is not dict or REMOTE_TEST_HOST in entry:
+            continue
+        entry[REMOTE_TEST_HOST] = LEGACY_REMOTE_TEST_HOST
+        if type(entry.get('receipt')) is dict:
+            entry['receipt'][REMOTE_TEST_HOST] = LEGACY_REMOTE_TEST_HOST
+    return view
+
+
+def get_stored(incident, root=None):
+    """Return the validated record for ``incident`` exactly as stored."""
     _record_name(incident)
     directory = _open_directory(root)
     try:
         return _read_at(directory, incident)
     finally:
         os.close(directory)
+
+
+def get(incident, root=None):
+    """Return the validated record for ``incident`` as the PM reads it (``pm_view``).
+
+    Updates still bind to the stored ``record_sha256``, which the view keeps.
+    """
+    return pm_view(get_stored(incident, root))
 
 
 def _acquire_lock(directory, incident):
@@ -987,6 +1045,30 @@ def append_remote_test(incident, expected_sha256, entry, root=None):
         entries.append(copy.deepcopy(entry))
         return body
     return _commit(incident, expected_sha256, mutate, root)
+
+
+def record_remote_test(incident, entry, root=None, attempts=3):
+    """Append one remote-test entry, rereading after a concurrent change.
+
+    Returns the entry with ``incident_id`` and ``persisted`` (plus the new
+    ``record_sha256``, or the refusal ``record_code``). The record is forward
+    only, so a newer version still holds every SHA and failing module the run
+    was admitted on; ``append_remote_test`` re-checks that anyway. (Moved here
+    from remote_test in #3920 to keep each remote_test part within its size.)
+    """
+    code = INCIDENT_RECORD_CONFLICT
+    for _ in range(attempts):
+        try:
+            current = get(incident, root)
+            saved = append_remote_test(incident, current['record_sha256'], entry, root)
+        except LLMToolError as exc:
+            code = getattr(exc, 'incident_code', None) or INCIDENT_RECORD_UNAVAILABLE
+            if code == INCIDENT_RECORD_CONFLICT:
+                continue
+            break
+        return dict(entry, incident_id=incident, persisted=True,
+                    record_sha256=saved['record_sha256'])
+    return dict(entry, incident_id=incident, persisted=False, record_code=code)
 
 
 def advance_outcome(incident, expected_sha256, outcome, *, at, head=None, root=None):
