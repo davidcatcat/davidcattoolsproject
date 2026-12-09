@@ -666,8 +666,15 @@ def classify(record, d6_unchanged):
 
 
 def agy_classify(record, d6_unchanged):
-    """Section 2 checks 1-6 for an AGY developer record; returns a Verdict."""
-    return _classify_with_checks(record, d6_unchanged, agy_record_checks)
+    """Section 2 checks 1-6 for an AGY record; returns a Verdict.
+
+    #3887 F1: checks 1-5 are agy_retry_checks, the same reading ``task
+    retry-start`` uses, so the dispatch gate
+    (worker_dispatch._START_RETRY_CLASSIFIERS) admits an AGY no-change quota
+    stop exactly as the command does. A record that is only an AGY start
+    failure still passes; every other record fails as before.
+    """
+    return _classify_with_checks(record, d6_unchanged, agy_retry_checks)
 
 
 def agy_retry_classify(record, d6_unchanged):

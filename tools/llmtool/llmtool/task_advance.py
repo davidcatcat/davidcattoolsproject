@@ -6477,9 +6477,11 @@ def _agy_quota_retry_pending(record, developer):
     assignment under the same PM_RESPONDED repair Task. That pending shape would
     otherwise derive RECOVERABLE_DIRECT (an AGY pending record is a direct
     reassignment candidate), so advance would start another repair instead of
-    waiting for the retried run. The failed stop is named either by the pending
-    record's own unchanged quota evidence or by the start_failures entry the
-    retry wrote. Nothing else is a retry pending.
+    waiting for the retried run. The failed stop is named by the pending
+    record's own unchanged quota evidence, by the start_failures entry the
+    retry wrote, or, when that archive is full, by the durable ALLOWED
+    account-side START_RETRY audit entry naming this assignment (#3887 F2).
+    Nothing else is a retry pending.
     """
     if not (type(record) is dict and record.get('state') == 'PM_RESPONDED' and
             type(developer) is dict and
@@ -6499,11 +6501,29 @@ def _agy_quota_retry_pending(record, developer):
         return True
     assignment = developer.get('assignment_id')
     entries = record.get('start_failures')
-    return type(entries) is list and any(
-        type(entry) is dict and
-        (assignment is None or entry.get('retry_assignment_id') == assignment) and
-        start_failure.quota_stop_no_change(entry.get('failed_developer'))
-        for entry in entries)
+    if type(entries) is list and any(
+            type(entry) is dict and
+            (assignment is None or entry.get('retry_assignment_id') == assignment) and
+            start_failure.quota_stop_no_change(entry.get('failed_developer'))
+            for entry in entries):
+        return True
+    # #3887 F2: once start_failures is full the retry appends no entry, so the
+    # rebuilt pending assignment carries neither quota evidence nor an archive
+    # entry. Its durable ALLOWED account-side START_RETRY audit entry names the
+    # new assignment, so that is the same proof and advance still waits for it.
+    if type(assignment) is not str:
+        return False
+    source_sha = developer.get('source_sha')
+    audit = record.get('dispatch_audit')
+    return type(audit) is list and any(
+        type(item) is dict and
+        item.get('action') == 'START_RETRY' and
+        item.get('decision') == 'ALLOWED' and
+        item.get('reason_code') == start_failure.ACCOUNT_SIDE_RETRY_REASON_CODE and
+        item.get('worker_key') == 'agy' and
+        item.get('assignment_id') == assignment and
+        item.get('source_sha') == source_sha
+        for item in audit)
 
 
 def _agy_quota_no_change_run_ended(developer, d6=_D6_UNSET, record=None):

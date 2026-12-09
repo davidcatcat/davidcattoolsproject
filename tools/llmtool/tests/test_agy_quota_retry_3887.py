@@ -7,11 +7,12 @@ at the claim head. Such a record must read as the same retryable no-change
 quota stop a Claude repair has (#3258), so task retry-start may retry it after
 the AGY quota recovers and a later advance continues the repair.
 
-What runs for real: start_failure.agy_retry_checks / agy_retry_classify,
-task_advance.derive_repair_state / derive_advance_repair_state and advance's
-repair decision, and run_task_retry_start. What is injected: the route delegate
-and TaskStore writes (the command's own checks run), the quota read and the
-D6 probe. No production check is disabled.
+What runs for real: start_failure.agy_retry_checks / agy_retry_classify /
+agy_classify (the dispatch gate's classifier), task_advance.derive_repair_state /
+derive_advance_repair_state and advance's repair decision, run_task_retry_start,
+and worker_dispatch.authorize_task_store_change. What is injected: the route
+delegate and TaskStore writes (the command's own checks run), the quota read and
+the D6 probe. No production check is disabled.
 
 Test data (Owner #763 A): plain prose and commit digests of fixed prose only.
 No credential-shaped strings.
@@ -24,7 +25,7 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from llmtool import start_failure, task_advance
+from llmtool import start_failure, task_advance, worker_dispatch
 from llmtool import task_submission_cli as cli
 from llmtool.errors import LLMToolError
 
@@ -80,6 +81,26 @@ def _d6(head=SOURCE, **changes):
           'recorded_result_head': head}
     d6.update(changes)
     return d6
+
+
+def _archive_entry(failed, retry_id):
+    return {
+        'failed_developer': failed, 'record_sha256': 'a' * 64,
+        'retry_assignment_id': retry_id, 'd6_head': SOURCE,
+        'retried_at': '2026-12-08T00:00:00Z',
+        'pm_session_id': 'pm-agy-quota-fixture',
+    }
+
+
+def _audit_entry(assignment_id):
+    return {
+        'attempt_id': 'f' * 32, 'worker_key': 'agy', 'action': 'START_RETRY',
+        'decision': 'ALLOWED',
+        'reason_code': start_failure.ACCOUNT_SIDE_RETRY_REASON_CODE,
+        'policy_sha256': None, 'at': '2026-12-08T00:00:00Z',
+        'assignment_id': assignment_id, 'source_sha': SOURCE,
+        'contract_digest': 'c' * 64,
+    }
 
 
 class AgyQuotaRetryChecksTests(unittest.TestCase):
@@ -240,6 +261,50 @@ class AgyQuotaRetryStartCommandTests(unittest.TestCase):
         kwargs = delegate.call_args.kwargs
         self.assertEqual(kwargs['expected_failed_developer'], record['developer'])
 
+    def test_dispatch_gate_admits_the_real_agy_quota_stop(self):
+        # #3887 F1: the TaskStore dispatch gate uses start_failure.agy_classify,
+        # which must read the same no-change quota stop the command does.
+        failed = _quota_developer(assignment_id='a' * 32, session_id='dev-quota-1')
+        retry = {
+            'state': 'DEVELOPER_PENDING', 'provider_profile': 'agy',
+            'backend_session_semantics': 'CLI_REPORTED_SESSION_ID',
+            'source_sha': SOURCE, 'acceptance': ['The note exists.'],
+            'assignment_id': 'd' * 32, 'session_id': 'dev-retry-1',
+            'provider_type': None, 'model': None, 'artifact': None,
+            'artifact_sha256': None, 'execution': None, 'usage': None,
+            'error_code': None,
+        }
+        current = _record(failed)
+        current['task_binding'] = {'contract_digest': 'c' * 64}
+        current['record_sha256'] = 'e' * 64
+        current['start_failures'] = []
+        current['dispatch_audit'] = []
+        entry = {
+            'failed_developer': failed,
+            'retry_assignment_id': retry['assignment_id'],
+            'record_sha256': current['record_sha256'],
+        }
+        changes = {'developer': retry, 'start_failures': [entry]}
+        expected = {
+            'developer': copy.deepcopy(failed),
+            'completion': copy.deepcopy(current['completion']),
+            'd6_unchanged': lambda _sha, write_paths=None: True,
+        }
+        allowed = worker_dispatch.PolicyDecision(
+            'agy', True, 'OWNER_POLICY_ALLOWED', 'b' * 64)
+        with patch.object(worker_dispatch, 'evaluate', return_value=allowed):
+            denial = worker_dispatch.authorize_task_store_change(
+                current, changes, expected)
+        self.assertIsNone(denial)
+        started = [item for item in current['dispatch_audit']
+                   if item.get('action') == 'START_RETRY']
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0]['decision'], 'ALLOWED')
+        self.assertEqual(started[0]['worker_key'], 'agy')
+        self.assertEqual(started[0]['reason_code'],
+                         start_failure.ACCOUNT_SIDE_RETRY_REASON_CODE)
+        self.assertEqual(started[0]['assignment_id'], retry['assignment_id'])
+
     def test_retry_start_refuses_the_bad_evidence_as_on_main(self):
         cases = {
             'changed files present': _record(_quota_developer(progress={
@@ -308,6 +373,34 @@ class AgyQuotaAdvanceTests(unittest.TestCase):
     def test_after_the_retry_a_later_advance_continues_the_repair(self):
         pending = copy.deepcopy(_record(_quota_developer()))
         pending['developer']['state'] = 'DEVELOPER_PENDING'
+        result = self._advance(pending)
+        self.assertEqual(result['step'], 'WAITING_REPAIR')
+
+    def test_full_archive_retry_pending_is_recognized_from_the_audit(self):
+        # #3887 F2: when start_failures is full the retry appends no entry, so
+        # the rebuilt pending developer holds no quota evidence. The durable
+        # account-side START_RETRY audit entry still proves it is that retry.
+        pending = _record(_quota_developer())
+        pending['developer'] = {
+            'state': 'DEVELOPER_PENDING', 'provider_profile': 'agy',
+            'backend_session_semantics': 'CLI_REPORTED_SESSION_ID',
+            'source_sha': SOURCE, 'acceptance': ['The note exists.'],
+            'assignment_id': 'd' * 32, 'session_id': 'dev-retry-full',
+            'provider_type': None, 'model': None, 'artifact': None,
+            'artifact_sha256': None, 'execution': None, 'usage': None,
+            'error_code': None,
+        }
+        pending['start_failures'] = [
+            _archive_entry(_quota_developer(
+                assignment_id='a' * 32, session_id='dev-quota-1'), 'b' * 32),
+            _archive_entry(_quota_developer(
+                assignment_id='c' * 32, session_id='dev-quota-2'), 'e' * 32),
+        ]
+        pending['dispatch_audit'] = [_audit_entry('d' * 32)]
+        self.assertEqual(task_advance.derive_repair_state(pending, d6=_d6()),
+                         'PENDING')
+        self.assertEqual(
+            task_advance.derive_advance_repair_state(pending, d6=_d6()), 'PENDING')
         result = self._advance(pending)
         self.assertEqual(result['step'], 'WAITING_REPAIR')
 
