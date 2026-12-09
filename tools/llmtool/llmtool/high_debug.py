@@ -54,6 +54,13 @@ _RUN_FAILED_CAUSES = (CAUSE_EXIT_FAILED, CAUSE_RESULT_FAILED,
 # read cause is not a used Debug of the work.
 _DEBUG_UNRECORDED_CAUSES = (CAUSE_OUTPUT_TOO_LARGE, CAUSE_OUTPUT_UNREADABLE)
 _RUN_FAILED_CODE = 'HIGH_DEBUG_RUN_FAILED'
+# #3900: every Debug entry with UNKNOWN usage records one fixed reason why.
+USAGE_UNKNOWN_PROVIDER_NOT_STARTED = task_store.HIGH_DEBUG_USAGE_REASON_PROVIDER_NOT_STARTED
+USAGE_UNKNOWN_USAGE_ABSENT = task_store.HIGH_DEBUG_USAGE_REASON_USAGE_ABSENT
+USAGE_UNKNOWN_OUTPUT_UNREADABLE = task_store.HIGH_DEBUG_USAGE_REASON_OUTPUT_UNREADABLE
+USAGE_UNKNOWN_REFUSED_BEFORE_OUTPUT = task_store.HIGH_DEBUG_USAGE_REASON_REFUSED_BEFORE_OUTPUT
+USAGE_UNKNOWN_RESERVATION_NOT_FINISHED = task_store.HIGH_DEBUG_USAGE_REASON_RESERVATION_NOT_FINISHED
+USAGE_UNKNOWN_REASONS = task_store.HIGH_DEBUG_USAGE_REASONS
 _SCREEN_HIT_LIMIT = 32
 _SCREEN_RULES = (
     ('private_key', re.compile(r'-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----', re.I)),
@@ -1445,14 +1452,28 @@ def _claude_usage(raw_usage):
     return 'UNKNOWN'
 
 
+def _usage_unknown_reason(code, cause=None):
+    """#3900: the fixed reason a Debug entry's usage is UNKNOWN."""
+    if code == 'HIGH_DEBUG_RESERVED':
+        return USAGE_UNKNOWN_RESERVATION_NOT_FINISHED
+    if code in ('HIGH_DEBUG_QUOTA_EXHAUSTED', 'HIGH_DEBUG_AUTH_FAILED'):
+        return USAGE_UNKNOWN_REFUSED_BEFORE_OUTPUT
+    if code in ('HIGH_DEBUG_D6_CREATE_FAILED', 'ROLE_MODEL_NOT_ALLOWED'):
+        return USAGE_UNKNOWN_PROVIDER_NOT_STARTED
+    if cause == CAUSE_OUTPUT_UNREADABLE:
+        return USAGE_UNKNOWN_OUTPUT_UNREADABLE
+    return USAGE_UNKNOWN_USAGE_ABSENT
+
+
 def _failed_entry(*, family, failed_corrections, early_reason, head, d6, code,
                   report=None,
                   observed, effort, usage, recorded_at, model_requested=None,
-                  rules_sha256=None, no_pr=None):
+                  rules_sha256=None, no_pr=None, usage_reason=None):
     """The high_debug entry recording one attempt that did not finish.
 
     ``rules_sha256`` (the digest of the rule prefix sent) is recorded when given.
     An omitted model_requested takes the Codex Debug role's configured default.
+    #3900: an UNKNOWN usage also records its one fixed reason.
     """
     if model_requested is None:
         model_requested = _debug_default_model('codex-debug')
@@ -1463,6 +1484,9 @@ def _failed_entry(*, family, failed_corrections, early_reason, head, d6, code,
              'effort_observed': effort, 'status': 'RUN_FAILED',
              'report_sha256': hashlib.sha256(stored_report.encode('utf-8')).hexdigest(),
              'report': stored_report, 'usage': usage, 'recorded_at': recorded_at}
+    if usage == 'UNKNOWN':
+        entry['usage_reason'] = (usage_reason if usage_reason is not None
+                                 else _usage_unknown_reason(code))
     if rules_sha256 is not None:
         entry['rules_sha256'] = rules_sha256
     if no_pr is True:
@@ -2182,7 +2206,8 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
                 early_reason=early_reason, head=head, d6=d6, code=code, report=report,
                 observed=observed, effort=effort, usage=usage,
                 recorded_at=recorded_at, model_requested=model_requested,
-                rules_sha256=rules_sha256, no_pr=no_pr)
+                rules_sha256=rules_sha256, no_pr=no_pr,
+                usage_reason=_usage_unknown_reason(code, cause))
         if no_pr:
             entry['diagnosis_issue'] = issue_number
         try:
@@ -2279,20 +2304,22 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
             except Exception:
                 raise _AttemptFailed(_RUN_FAILED_CODE, CAUSE_OUTPUT_UNREADABLE) from None
         else:
-            if len(result.stdout) > 1024 * 1024 or len(result.stderr) > 65536:
-                # An oversized output of a failing process stays a failure-status
-                # end; only a normal end whose output is too large is uncounted.
-                raise _AttemptFailed(_RUN_FAILED_CODE,
-                                     CAUSE_OUTPUT_TOO_LARGE if result.returncode == 0
-                                     else CAUSE_EXIT_FAILED)
             from .developer_routes.claude import ClaudeRoute
             claude_route = ClaudeRoute({'executable': 'claude', 'config_dir': config_dir})
+            # #3900: read the usage first, so a run refused below for its output
+            # size still records the usage its output carries when readable.
             try:
                 parsed = claude_route.parse_output(result.stdout, result.stderr, '')
             except Exception:
                 parsed = None
             if type(parsed) is dict and type(parsed.get('raw')) is dict:
                 usage = _claude_usage(parsed['raw'].get('usage'))
+            if len(result.stdout) > 1024 * 1024 or len(result.stderr) > 65536:
+                # An oversized output of a failing process stays a failure-status
+                # end; only a normal end whose output is too large is uncounted.
+                raise _AttemptFailed(_RUN_FAILED_CODE,
+                                     CAUSE_OUTPUT_TOO_LARGE if result.returncode == 0
+                                     else CAUSE_EXIT_FAILED)
             if claude_route.quota_exhausted(parsed or {}, result.stderr):
                 raise _AttemptFailed('HIGH_DEBUG_QUOTA_EXHAUSTED')
             if result.returncode != 0:
@@ -2367,6 +2394,8 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
        'effort_observed':effort,'status':status,'report_sha256':hashlib.sha256(report.encode()).hexdigest(),
        'report':report,'usage':usage,'recorded_at':store._completion_now(),
        'rules_sha256':rules_sha256}
+    if usage == 'UNKNOWN':
+        entry['usage_reason'] = USAGE_UNKNOWN_USAGE_ABSENT
     if no_pr:
         entry['no_pr'] = True
         entry['diagnosis_issue'] = issue_number
