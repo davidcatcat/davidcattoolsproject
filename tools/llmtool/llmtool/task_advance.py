@@ -6511,13 +6511,14 @@ def _agy_quota_no_change_run_ended(developer, d6=_D6_UNSET, record=None):
 
     An AGY repair stopped by quota exhaustion before it changed anything is the
     no-change quota stop start_failure.retry_checks now retries: BLOCKED with
-    AGY_QUOTA_EXHAUSTED and the complete no-change progress that
-    quota_stop_no_change requires (head equal to the run's source, no changed
-    files, confirmed cleanup), with no artifact. The live D6 must also be clean
-    at the run's claim head (source_sha, with both observed and recorded result
-    heads on that head). It then derives BLOCKED, so the shared repair readers
-    see the retryable stop instead of UNKNOWN. A missing or unconfirmed
-    cleanup, a changed file, a moved head, a dirty or moved D6, a committed
+    AGY_QUOTA_EXHAUSTED and the complete retry evidence that
+    quota_stop_retry_evidence_ok requires (the quota_stop_no_change progress and
+    no result, usage or top-level changed_files), with no artifact. The live D6
+    must also be clean at the run's claim head (source_sha, with both observed
+    and recorded result heads on that head). It then derives BLOCKED, so the
+    shared repair readers see the retryable stop instead of UNKNOWN. A missing
+    or unconfirmed cleanup, a changed file, a non-null usage, a non-empty
+    top-level changed_files, a moved head, a dirty or moved D6, a committed
     result or another route keeps its former outcome.
     """
     if (type(developer) is not dict or developer.get('provider_profile') != 'agy' or
@@ -6529,7 +6530,9 @@ def _agy_quota_no_change_run_ended(developer, d6=_D6_UNSET, record=None):
     execution = developer.get('execution')
     if type(execution) is not dict or execution.get('cleanup_status') != 'CONFIRMED':
         return False
-    if not start_failure.quota_stop_no_change(developer):
+    # The same complete no-change evidence task retry-start requires (check 3
+    # included), so a record it would refuse never becomes a retryable stop.
+    if not start_failure.quota_stop_retry_evidence_ok(developer):
         return False
     head = developer.get('source_sha')
     if type(head) is not str or re.fullmatch(r'[0-9a-f]{40}', head) is None:
@@ -6569,10 +6572,11 @@ def derive_repair_state(repair_record, *, d6=_D6_UNSET):
     result is a no-change answer only when the live D6 is clean at its claim
     head, so it derives BLOCKED and the existing manual retry admits it. #3887:
     an AGY quota stop before any change, with a confirmed cleanup and the
-    complete no-change progress record, derives BLOCKED the same way while its
-    repair Task is still PM_RESPONDED, so task retry-start may retry it after
-    the quota recovers. A retried AGY no-change quota stop then derives PENDING,
-    so advance waits for the retried run instead of opening another repair. When
+    complete retry evidence (no-change quota progress, no result, usage or
+    top-level changed_files), derives BLOCKED the same way while its repair
+    Task is still PM_RESPONDED, so task retry-start may retry it after the quota
+    recovers. A retried AGY no-change quota stop then derives PENDING, so
+    advance waits for the retried run instead of opening another repair. When
     d6 is not given, the record's own completion evidence is read for that live
     snapshot; without a readable clean snapshot the outcome stays UNKNOWN. Any
     other outcome keeps its former state.

@@ -116,6 +116,25 @@ class AgyQuotaRetryChecksTests(unittest.TestCase):
                 self.assertEqual(start_failure.agy_retry_checks(record),
                                  start_failure.Verdict(False, check))
 
+    def test_derive_requires_the_complete_no_change_evidence(self):
+        # #3887 F1: a record task retry-start refuses at check 3 (a non-null
+        # usage or a non-empty top-level changed_files) must not become BLOCKED.
+        cases = {
+            'usage present': _quota_developer(usage={'input_tokens': 1}),
+            'top-level changed files': _quota_developer(
+                changed_files=['docs/note.md']),
+        }
+        for name, developer in cases.items():
+            with self.subTest(case=name):
+                record = _record(developer)
+                self.assertEqual(start_failure.agy_retry_checks(record),
+                                 start_failure.Verdict(False, 3))
+                self.assertNotEqual(
+                    task_advance.derive_repair_state(record, d6=_d6()), 'BLOCKED')
+                self.assertNotEqual(
+                    task_advance.derive_advance_repair_state(record, d6=_d6()),
+                    'START_FAILED')
+
     def test_dirty_d6_refuses_check_6(self):
         record = _record(_quota_developer())
         self.assertEqual(

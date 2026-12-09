@@ -337,6 +337,20 @@ def _quota_stop_evidence_check(developer):
     return None
 
 
+def quota_stop_retry_evidence_ok(developer):
+    """True only when a quota stop passes retry_checks' complete no-change evidence.
+
+    #3887: the repair-state readers use this so a record task retry-start would
+    refuse (for example a non-null usage, a non-empty top-level changed_files or
+    an unconfirmed cleanup) never changes a repair's derived state. Fails closed
+    on any missing, malformed or unreadable record.
+    """
+    try:
+        return _quota_stop_evidence_check(developer) is None
+    except Exception:
+        return False
+
+
 def _status_failure_evidence_check(developer):
     """Return the first failing check (1-4) for an empty status failure, else None."""
     if not (type(developer) is dict and
