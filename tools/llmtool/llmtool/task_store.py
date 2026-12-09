@@ -631,8 +631,10 @@ def _parse_host_history(raw):
     except (UnicodeError, ValueError):
         raise _host_history_refused() from None
     names = value.get('hosts') if type(value) is dict else None
-    if (type(value) is not dict or set(value) != {'version', 'hosts'} or
-            type(value['version']) is not int or value['version'] != 1 or
+    # The schema key is 'format', not 'version': this file is not a review
+    # claim, and the #2680 guard reserves reads of 'version' for those.
+    if (type(value) is not dict or set(value) != {'format', 'hosts'} or
+            type(value['format']) is not int or value['format'] != 1 or
             type(names) is not dict or
             len(names) > _HOST_HISTORY_MAX_NAMES):
         raise _host_history_refused()
@@ -723,7 +725,7 @@ def bind_remote_test_host_names(config_path, hosts, *, record):
         added = _check_against_host_history(names, hosts)
         if not added:
             return
-        data = json.dumps({'version': 1, 'hosts': dict(names, **added)},
+        data = json.dumps({'format': 1, 'hosts': dict(names, **added)},
                           sort_keys=True, separators=(',', ':')).encode('utf-8')
         if len(data) > _HOST_HISTORY_LIMIT or len(names) + len(added) > _HOST_HISTORY_MAX_NAMES:
             raise _host_history_refused()

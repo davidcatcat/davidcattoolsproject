@@ -200,7 +200,7 @@ class HostConfigTests(unittest.TestCase):
         write_config(self.path, two_hosts())
         remote_test._hosts_config(self.path)
         recorded = {'ec2-1': ['runner', FIRST_ADDRESS], 'ec2-2': ['ubuntu', SECOND_ADDRESS]}
-        self.assertEqual(self.history(), {'version': 1, 'hosts': recorded})
+        self.assertEqual(self.history(), {'format': 1, 'hosts': recorded})
         history = remote_test.host_history_path(self.path)
         self.assertEqual(history.parent, self.path.parent)
         self.assertEqual(stat.S_IMODE(history.stat().st_mode), 0o600)
@@ -254,16 +254,17 @@ class HostConfigTests(unittest.TestCase):
         cases = (
             ('not JSON', 'x', 0o600),
             ('empty', '', 0o600),
-            ('wrong version', json.dumps({'version': 2, 'hosts': {}}), 0o600),
-            ('version true', json.dumps({'version': True, 'hosts': {}}), 0o600),
-            ('extra key', json.dumps({'version': 1, 'hosts': {}, 'x': 1}), 0o600),
-            ('address as a name', json.dumps({'version': 1, 'hosts': {
+            ('wrong format', json.dumps({'format': 2, 'hosts': {}}), 0o600),
+            ('format true', json.dumps({'format': True, 'hosts': {}}), 0o600),
+            ('old version key', json.dumps({'version': 1, 'hosts': {}}), 0o600),
+            ('extra key', json.dumps({'format': 1, 'hosts': {}, 'x': 1}), 0o600),
+            ('address as a name', json.dumps({'format': 1, 'hosts': {
                 SECOND_ADDRESS: ['ubuntu', SECOND_ADDRESS]}}), 0o600),
-            ('bad endpoint', json.dumps({'version': 1, 'hosts': {'ec2-1': ['runner']}}), 0o600),
-            ('one machine under two names', json.dumps({'version': 1, 'hosts': {
+            ('bad endpoint', json.dumps({'format': 1, 'hosts': {'ec2-1': ['runner']}}), 0o600),
+            ('one machine under two names', json.dumps({'format': 1, 'hosts': {
                 'ec2-1': ['runner', FIRST_ADDRESS], 'ec2-2': ['runner', FIRST_ADDRESS]}}),
              0o600),
-            ('group readable', json.dumps({'version': 1, 'hosts': {}}), 0o640),
+            ('group readable', json.dumps({'format': 1, 'hosts': {}}), 0o640),
         )
         for label, content, mode in cases:
             for value in (two_hosts(), LEGACY):
