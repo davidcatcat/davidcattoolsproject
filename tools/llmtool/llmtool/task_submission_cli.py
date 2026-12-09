@@ -7276,8 +7276,30 @@ def _opencode_profile_invalid_error():
                         'user config (~/.config/llmtool/config.yaml)')
 
 
+def _forget_cached_user_config():
+    """Drop cached parses of the user config before a dispatch-time profile read.
+
+    config caches a successful parse by file identity (inode, size, mtime,
+    ctime). A rewrite that keeps the size (steps 1000 -> 1001) can keep the
+    same identity on a filesystem with coarse timestamps, so a later dispatch
+    would validate the cached step limit instead of the file now on disk.
+    Dropping this path's entries forces the strict read to see the current
+    file; config still validates everything it reads.
+    """
+    try:
+        from . import config as config_module
+        path = os.path.abspath(os.fspath(config_module.user_config_path()))
+        cache = getattr(config_module, '_YAML_CACHE', None)
+        if type(cache) is dict:
+            for key in [key for key in cache if key[0] == path]:
+                cache.pop(key, None)
+    except Exception:
+        pass
+
+
 def _opencode_developer_profile():
     """Return the optional OpenCode model and validated agent step limit."""
+    _forget_cached_user_config()
     try:
         yaml_module()
     except LLMToolError:
