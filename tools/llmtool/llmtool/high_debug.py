@@ -2129,6 +2129,15 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
                        if type(claim) is dict and claim.get('pr') == pr_number and
                        type(claim.get('family', '')) is str and
                        claim.get('family', f"pr-{claim.get('pr')}").endswith('-ec2') == wants_ec2})
+    # #3951: a Task with no repair claims of its own (a continuation Task) gives
+    # no family above, yet its repair gates still read one: the review repair
+    # gate reads 'pr-<N>' and the EC2 test repair gate 'pr-<N>-ec2'. A Debug
+    # under any other family could never be found, so it is refused here,
+    # before any entry is reserved or any provider runs.
+    own_claims = [claim for claim in (claims if type(claims) is list else [])
+                  if type(claim) is dict]
+    if pr_number is not None and not own_claims:
+        families = ['pr-' + str(pr_number) + ('-ec2' if wants_ec2 else '')]
     if families and family not in families:
         _refuse('HIGH_DEBUG_FAMILY_MISMATCH', 'expected=' + ','.join(families))
     if evidence is not None:
