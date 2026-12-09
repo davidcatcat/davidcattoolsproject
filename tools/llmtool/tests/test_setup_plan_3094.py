@@ -228,6 +228,30 @@ class NoWriteTests(SetupPlanTestBase):
         for step in plan.steps:
             self.assertIn(step.state, (setup_plan.PLANNED, setup_plan.REFUSED))
 
+    def test_readiness_runs_no_program_from_the_supplied_path(self):
+        # Security finding F1 (v91): a planted gh on the supplied PATH is not run.
+        planted = self.base / 'planted-bin'
+        planted.mkdir()
+        marker = self.base / 'gh-ran'
+        script = planted / 'gh'
+        script.write_text('#!/bin/sh\n: > "' + str(marker) + '"\nexit 0\n',
+                          encoding='utf-8')
+        script.chmod(0o755)
+        self.env = dict(self.env, PATH=str(planted))
+        before = sorted(str(item) for item in self.base.rglob('*'))
+        with patch('llmtool.doctor.subprocess.run',
+                   side_effect=AssertionError('program executed')), \
+                patch('llmtool.doctor.subprocess.Popen',
+                      side_effect=AssertionError('program executed')):
+            plan = self.plan(readiness=True)
+        step = plan.steps[2]
+        self.assertEqual(step.state, setup_plan.PLANNED)
+        by_name = {item['name']: item for item in step.plan['components']}
+        self.assertEqual((by_name['gh']['code'], by_name['gh']['status']),
+                         ('GH_AUTH_NOT_RUN', 'NOT_RUN'))
+        self.assertFalse(marker.exists())
+        self.assertEqual(sorted(str(item) for item in self.base.rglob('*')), before)
+
 
 class DigestTests(SetupPlanTestBase):
     def _plan_with(self, user='1' * 64, register='2' * 64, report=_READY):

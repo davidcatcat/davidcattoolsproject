@@ -51,6 +51,9 @@ _COMPONENT_REMEDIATIONS = {
     ('gh', 'GH_AUTH_UNAUTHENTICATED'): 'Authenticate GitHub CLI using gh auth login.',
     ('gh', 'GH_AUTH_TIMEOUT'): 'Check GitHub CLI responsiveness and re-authenticate with gh auth login if needed.',
     ('gh', 'GH_AUTH_ERROR'): 'Verify GitHub CLI installation and permissions on PATH.',
+    ('gh', 'GH_AUTH_NOT_RUN'): (
+        'Presence check only for a supplied home; run llmtool doctor as that user to check gh auth.'
+    ),
     ('agent_clis', 'AGENT_CLIS_NONE_AVAILABLE'): (
         'Install at least one supported agent CLI (claude, codex, agy, or opencode) on PATH.'
     ),
@@ -318,17 +321,20 @@ def _check_git(scope=_PROCESS):
 
 
 def _check_gh(scope=_PROCESS):
-    """Check gh executable presence and read-only gh auth status."""
+    """Check gh executable presence and read-only gh auth status.
+
+    For a supplied scope gh is looked up on the supplied PATH by presence only
+    and never run: a program found through a caller-supplied PATH is not
+    trusted to execute (CWE-426), and the readiness result for a supplied home
+    runs no program and writes nothing. Its auth status is GH_AUTH_NOT_RUN.
+    Plain ``llmtool doctor`` (the process scope) is unchanged.
+    """
     available, found = _has_abs_executable('gh', scope)
     if not available:
         return _component('gh', 'GH_CLI_MISSING', 'SKIPPED', {'available': False})
-    # A supplied scope runs gh with the supplied environment only (HOME is the
-    # supplied home when the environment names none); the process one is untouched.
-    extra = {}
     if scope.supplied:
-        child_env = dict(scope.environ)
-        child_env.setdefault('HOME', os.fspath(scope.home))
-        extra['env'] = child_env
+        return _component('gh', 'GH_AUTH_NOT_RUN', 'NOT_RUN',
+                          {'available': True, 'auth_checked': False})
     try:
         proc = subprocess.run(
             [found, 'auth', 'status'],
@@ -337,7 +343,6 @@ def _check_gh(scope=_PROCESS):
             stdin=subprocess.DEVNULL,
             timeout=_GH_AUTH_TIMEOUT_SECONDS,
             check=False,
-            **extra,
         )
     except subprocess.TimeoutExpired:
         return _component('gh', 'GH_AUTH_TIMEOUT', 'FAIL', {'available': True})
@@ -570,13 +575,15 @@ def doctor_readiness(*, home=None, environ=None, cwd=None):
     every home- or environment-dependent check then reads only them (the
     configuration, executable lookup, developer routes, the dispatch gate via
     ``worker_dispatch.evaluate_for_home``, the project registry and the
-    diagnostics store location). ``cwd`` optionally names the directory whose
+    diagnostics store location). Executables on the supplied PATH are checked
+    by presence only and never run (gh auth status is ``GH_AUTH_NOT_RUN``).
+    ``cwd`` optionally names the directory whose
     project configuration is read; by default the current directory is read,
     never changed. With neither home nor environ the process values are used,
     exactly as ``doctor --json``.
 
     No process-wide state is changed: no environment variable, no working
-    directory, no file or directory is written.
+    directory, no file or directory is written, and no program is executed.
     """
     if (home is None) != (environ is None):
         raise TypeError('home and environ are given together or not at all')

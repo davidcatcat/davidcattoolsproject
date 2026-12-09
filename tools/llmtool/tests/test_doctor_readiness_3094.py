@@ -198,6 +198,29 @@ class SuppliedHomeTests(ReadinessTestBase):
             self.assertEqual(given_home, home)
             self.assertEqual(given_env, env)
 
+    def test_no_program_on_the_supplied_path_is_executed(self):
+        # Security finding F1 (v91): a gh on the supplied PATH is never run.
+        home = self.make_home('home-gh')
+        planted = self.base / 'planted-bin'
+        planted.mkdir()
+        marker = self.base / 'gh-ran'
+        script = planted / 'gh'
+        script.write_text('#!/bin/sh\n: > "' + str(marker) + '"\nexit 0\n',
+                          encoding='utf-8')
+        script.chmod(0o755)
+        env = self.env_for(home)
+        env['PATH'] = str(planted)
+        with patch('llmtool.doctor.subprocess.run',
+                   side_effect=AssertionError('program executed')), \
+                patch('llmtool.doctor.subprocess.Popen',
+                      side_effect=AssertionError('program executed')):
+            report = doctor.doctor_readiness(home=home, environ=env)
+        gh = _by_name(report)['gh']
+        self.assertEqual((gh['code'], gh['status'], gh['requiredness']),
+                         ('GH_AUTH_NOT_RUN', 'NOT_RUN', 'optional'))
+        self.assertEqual(gh['details'], {'available': True, 'auth_checked': False})
+        self.assertFalse(marker.exists())
+
     def test_home_and_environ_are_given_together(self):
         home = self.make_home('home-args')
         with self.assertRaises(TypeError):
