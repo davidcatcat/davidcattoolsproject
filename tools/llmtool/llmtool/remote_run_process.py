@@ -7,7 +7,9 @@ import json
 import math
 import os
 import re
+import select
 import subprocess
+import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
@@ -36,15 +38,31 @@ LAUNCH_STATE_NOT_LAUNCHED = 'NOT_LAUNCHED'
 LAUNCH_STATE_UNCERTAIN = 'UNCERTAIN'
 LAUNCH_STATES = (LAUNCH_STATE_LAUNCHED, LAUNCH_STATE_NOT_LAUNCHED, LAUNCH_STATE_UNCERTAIN)
 
-# Fixed time, in seconds, that the caller waits for the host's own report past
-# the limit it was given (#3938). The host-side clock starts only after the SSH
-# connection and the host interpreter are up, and the host still needs time to
-# clean up the process tree and send its closing frame. Without this allowance
-# the caller stopped waiting before a host that reached the limit could report
-# its timeout and its confirmed cleanup, so every run that reached its limit
-# ended with cleanup unknown. The caller's total wait for one call stays at
-# most the given limit plus this allowance. Read at each call.
-REMOTE_HOST_REPORT_ALLOWANCE = 10.0
+# Fixed maximum time, in seconds, that the caller waits past the limit it was
+# given for the host's own report (#3938, #3718). The caller's total wait for
+# one call never exceeds the given limit plus this allowance; see
+# remote_call_max_wait(). Read at each call.
+#
+# The host-side clock starts only when the SSH connection and the host
+# interpreter are up, and the host still needs time to clean up the process
+# tree and send its closing frame. A fixed wait counted from the call's own
+# start ended the call before the host's timeout report whenever the host
+# start took longer than that wait (for example the first run after a
+# reboot), so cleanup stayed unknown and a host hold was written. The default
+# SSH transport therefore follows the host's start report (the STARTED
+# header the host writes as its clock starts):
+# - the host must send its start report within REMOTE_HOST_START_BOUND
+#   seconds of the call's start, else the call ends without a host report;
+# - after that report the caller waits the limit plus the rest of this
+#   allowance (REMOTE_HOST_REPORT_ALLOWANCE - REMOTE_HOST_START_BOUND), so a
+#   host that started late still delivers its timeout report.
+# The start bound must be positive and smaller than the allowance.
+REMOTE_HOST_START_BOUND = 60.0
+REMOTE_HOST_REPORT_ALLOWANCE = 70.0
+
+# How often the streaming transport checks its deadlines while no host output
+# arrives, in seconds.
+_STREAM_POLL_SECONDS = 0.05
 
 # Host-side user-namespace sandbox tool (bubblewrap). Read when a runner is built.
 SANDBOX_EXECUTABLE = '/usr/bin/bwrap'
@@ -1246,15 +1264,68 @@ def _validate_timeout(timeout: Any) -> int | float:
     return timeout
 
 
-def _report_allowance() -> float:
+def _wait_bounds() -> tuple[float, float]:
+    """Return (start bound, allowance), both read now; refuse invalid values."""
     allowance = REMOTE_HOST_REPORT_ALLOWANCE
-    if (type(allowance) not in (int, float) or not math.isfinite(allowance) or
-            allowance < 0):
+    start_bound = REMOTE_HOST_START_BOUND
+    for value in (allowance, start_bound):
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise RouteError(REMOTE_RUN_INVALID)
+    if not 0 < start_bound < allowance:
         raise RouteError(REMOTE_RUN_INVALID)
-    return float(allowance)
+    return float(start_bound), float(allowance)
+
+
+def remote_call_max_wait(timeout: int | float) -> float:
+    """Return the fixed maximum the caller waits for one call with ``timeout``.
+
+    The runner's total wait for one call (connection, host start, run, the
+    host's cleanup and its report) never exceeds this value: the given limit
+    plus ``REMOTE_HOST_REPORT_ALLOWANCE``. Raises ``RouteError``
+    (``REMOTE_RUN_INVALID``) for an invalid limit or allowance.
+    """
+    valid_timeout = _validate_timeout(timeout)
+    _start_bound, allowance = _wait_bounds()
+    return float(valid_timeout) + allowance
+
+
+class HostReportWait(float):
+    """The wait a runner call gives its transport (#3718).
+
+    As a number it is the call's remaining fixed maximum wait in seconds, so a
+    transport that does not follow the host's start report still ends within
+    that maximum. The default SSH transport also uses the anchors it carries
+    (``time.monotonic`` values and seconds):
+
+    - ``start_deadline``: the host's start report must arrive by then;
+    - ``report_after_start``: how long to wait for the host's report once its
+      start report arrived (the host's limit plus the report allowance left
+      after the start bound);
+    - ``final_deadline``: the call's fixed maximum; never waited past.
+    """
+
+    start_deadline: float
+    report_after_start: float
+    final_deadline: float
+
+    def __new__(
+        cls,
+        value: float,
+        *,
+        start_deadline: float,
+        report_after_start: float,
+        final_deadline: float,
+    ) -> 'HostReportWait':
+        wait = super().__new__(cls, value)
+        wait.start_deadline = float(start_deadline)
+        wait.report_after_start = float(report_after_start)
+        wait.final_deadline = float(final_deadline)
+        return wait
 
 
 def _ssh_transport(argv: Sequence[str], script: str, timeout: int | float) -> subprocess.CompletedProcess[bytes]:
+    if isinstance(timeout, HostReportWait):
+        return _start_anchored_transport(argv, script, timeout)
     return subprocess.run(
         list(argv),
         input=script.encode('utf-8'),
@@ -1264,6 +1335,114 @@ def _ssh_transport(argv: Sequence[str], script: str, timeout: int | float) -> su
         shell=False,
         check=False,
     )
+
+
+def _start_anchored_transport(
+    argv: Sequence[str],
+    script: str,
+    wait: HostReportWait,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run ``argv`` with ``script`` on stdin; follow the host's start report.
+
+    The command runs in a worker thread through ``subprocess.run`` bounded by
+    the call's fixed maximum (``wait.final_deadline``), with its stdout sent
+    to a pipe that this thread reads as the host writes it. This thread waits
+    for the host's start report (the STARTED header) until
+    ``wait.start_deadline``; once it arrives, it waits for the rest of the
+    host's report until ``wait.report_after_start`` seconds after that moment,
+    and never past ``wait.final_deadline``. When a deadline passes first, it
+    raises ``subprocess.TimeoutExpired`` carrying the output received so far
+    (the caller then treats the cleanup as unknown). The command itself is
+    then still ended by ``subprocess.run`` at the fixed maximum at the latest;
+    the caller no longer waits for it.
+    """
+    argv_list = list(argv)
+    script_bytes = script.encode('utf-8')
+    read_fd, write_fd = os.pipe()
+    state: dict[str, Any] = {}
+    done = threading.Event()
+
+    def _work() -> None:
+        try:
+            state['result'] = subprocess.run(
+                argv_list,
+                input=script_bytes,
+                stdout=write_fd,
+                stderr=subprocess.PIPE,
+                timeout=max(wait.final_deadline - time.monotonic(), 0.001),
+                shell=False,
+                check=False,
+            )
+        except BaseException as exc:  # handed to the waiting thread
+            state['error'] = exc
+        finally:
+            try:
+                os.close(write_fd)
+            except OSError:
+                pass
+            done.set()
+
+    worker = threading.Thread(target=_work, name='llmtool-remote-run', daemon=True)
+    try:
+        worker.start()
+    except BaseException:
+        os.close(read_fd)
+        os.close(write_fd)
+        raise
+
+    received = bytearray()
+    started = False
+    deadline = min(wait.start_deadline, wait.final_deadline)
+    eof = False
+    try:
+        while True:
+            finished = done.is_set()
+            if finished:
+                poll = 0.0
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                poll = min(remaining, _STREAM_POLL_SECONDS)
+            readable, _w, _x = select.select([read_fd], [], [], poll)
+            if readable:
+                chunk = os.read(read_fd, 65536)
+                if not chunk:
+                    eof = True
+                    break
+                received.extend(chunk)
+                if (not started and len(received) >= len(_STARTED_HEADER) and
+                        received.startswith(_STARTED_HEADER)):
+                    # The host's clock started when it wrote this header.
+                    started = True
+                    deadline = min(time.monotonic() + wait.report_after_start, wait.final_deadline)
+                continue
+            if finished:
+                break
+        if eof and not done.is_set():
+            # Every writer closed the pipe; the worker is finishing.
+            done.wait(max(deadline - time.monotonic(), 0.0))
+        if not done.is_set():
+            raise subprocess.TimeoutExpired(argv_list, float(wait), output=bytes(received))
+    finally:
+        os.close(read_fd)
+
+    error = state.get('error')
+    if error is not None:
+        if isinstance(error, subprocess.TimeoutExpired):
+            partial = bytes(received)
+            if not partial and type(error.output) is bytes:
+                partial = error.output
+            raise subprocess.TimeoutExpired(
+                argv_list, float(wait), output=partial, stderr=error.stderr) from None
+        raise error
+    result = state['result']
+    stdout = bytes(received)
+    result_stdout = getattr(result, 'stdout', None)
+    if not stdout and type(result_stdout) is bytes:
+        stdout = result_stdout
+    return subprocess.CompletedProcess(
+        argv_list, getattr(result, 'returncode', None), stdout, getattr(result, 'stderr', None))
 
 
 class _RemoteTimeout(TimeoutError):
@@ -1494,15 +1673,25 @@ def build_remote_runner(
     unconfined fallback. After each call ``runner.last_launch_state`` names
     the launch state.
 
-    The host gets the call's limit and enforces it on its own clock. The
-    caller waits for the host's report for at most that limit plus
-    ``REMOTE_HOST_REPORT_ALLOWANCE`` (#3938), so a host that reaches the limit
-    can still report its timeout and whether its cleanup was confirmed. The
-    caller's own limit still decides the run: a host exit report that
-    arrives after that limit (but within the allowance) ends the call as a
-    timeout, with the cleanup confirmed by that report. A lost connection,
-    or a host that does not answer within the extended wait, still leaves
-    the cleanup unknown.
+    The host gets the call's limit and enforces it on its own clock, which
+    starts only when the host interpreter is up. The caller's wait for the
+    host's report follows the host's start report (#3718): the host must
+    report its start within ``REMOTE_HOST_START_BOUND`` seconds of the call's
+    start, and from that report the caller waits the limit plus the rest of
+    ``REMOTE_HOST_REPORT_ALLOWANCE``, so a host that started late (for
+    example on the first run after a reboot) can still report its timeout
+    and whether its cleanup was confirmed. The default SSH transport follows
+    the start report; the wait it gets is a ``HostReportWait``, whose number
+    is the call's remaining fixed maximum (an injected transport that only
+    reads the number ends within that maximum). The caller's total wait for
+    one call never exceeds the limit plus ``REMOTE_HOST_REPORT_ALLOWANCE``
+    (``remote_call_max_wait``; after each call ``runner.last_max_wait``).
+    The caller's own limit still decides the run: a host exit report that
+    arrives after that limit (but within the wait) ends the call as a
+    timeout, with the cleanup confirmed by that report. A host that does not
+    report its start within the start bound, a lost connection, or a host
+    that sends no timeout report within the wait still leaves the cleanup
+    unknown.
     """
     valid_host = _validate_host(host)
     valid_user = _validate_user(user)
@@ -1552,12 +1741,18 @@ def build_remote_runner(
         runner.last_cleanup_status = 'UNKNOWN'
         runner.last_boot_id = None
         runner.last_launch_state = LAUNCH_STATE_NOT_LAUNCHED
+        runner.last_max_wait = None
         if (type(argv) not in (list, tuple) or not argv or
                 any(type(item) is not str for item in argv) or
                 argv[0] != valid_expected_executable):
             raise RouteError(REMOTE_RUN_INVALID)
         valid_timeout = _validate_timeout(timeout)
-        caller_deadline = time.monotonic() + valid_timeout
+        call_started = time.monotonic()
+        caller_deadline = call_started + valid_timeout
+        start_bound, allowance = _wait_bounds()
+        # The fixed maximum this call waits, stated before anything is sent.
+        final_deadline = caller_deadline + allowance
+        runner.last_max_wait = float(valid_timeout) + allowance
 
         payload = {
             'executable': valid_executable,
@@ -1577,13 +1772,21 @@ def build_remote_runner(
         ).decode('ascii')
         script = _REMOTE_SCRIPT_TEMPLATE.replace('__PAYLOAD_B64__', encoded_payload, 1)
 
-        remaining = caller_deadline - time.monotonic()
-        if remaining <= 0:
+        now = time.monotonic()
+        if caller_deadline - now <= 0:
             raise TimeoutError('remote runner timed out')
-        # The host's clock starts later than the caller's, so the caller waits
-        # a fixed allowance past its own limit for the host's report (#3938).
-        # The total wait for this call stays within the limit plus it.
-        report_wait = remaining + _report_allowance()
+        # The host's clock starts later than the caller's (#3938, #3718): the
+        # caller's wait for the host's report follows the host's start
+        # report. The host must report its start within the start bound; the
+        # caller then waits the host's limit plus the rest of the allowance.
+        # As a number the wait is the call's remaining fixed maximum, so the
+        # total wait for this call never exceeds the limit plus the allowance.
+        report_wait = HostReportWait(
+            final_deadline - now,
+            start_deadline=call_started + start_bound,
+            report_after_start=float(valid_timeout) + (allowance - start_bound),
+            final_deadline=final_deadline,
+        )
         progress = _new_launch_progress()
         # From here on the command may reach the host: only the host's own
         # frames can prove a launch or a non-launch.
@@ -1673,4 +1876,5 @@ def build_remote_runner(
     runner.last_cleanup_status = 'UNKNOWN'
     runner.last_boot_id = None
     runner.last_launch_state = LAUNCH_STATE_NOT_LAUNCHED
+    runner.last_max_wait = None
     return runner
