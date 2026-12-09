@@ -1439,60 +1439,136 @@ _D6_NAME_PROBES = 16
 
 
 # #3900 F1: an oversized Claude stream is never decoded or JSON-parsed whole.
-# The stream is searched for the usage marker, but only these many bytes from
-# a marker are ever decoded, so usage anywhere stays readable with bounded work.
+# Only the final result event's own bounded usage value is decoded, so usage
+# anywhere stays readable with bounded work and the right event supplies it.
 _CLAUDE_USAGE_SCAN_LIMIT = 65536
 
 
-def _claude_usage_in_window(window):
-    """The usage dict carried by one bounded byte window, else UNKNOWN."""
-    marker = b'"usage"'
-    start = window.find(marker)
-    attempts = 0
-    while start != -1 and attempts < 8:
-        attempts += 1
-        cursor = start + len(marker)
-        while cursor < len(window) and window[cursor:cursor + 1] in b' \t\r\n':
-            cursor += 1
-        if window[cursor:cursor + 1] == b':':
-            cursor += 1
-            while cursor < len(window) and window[cursor:cursor + 1] in b' \t\r\n':
-                cursor += 1
-            if window[cursor:cursor + 1] == b'{':
-                try:
-                    value, _end = json.JSONDecoder().raw_decode(
-                        window[cursor:].decode('utf-8', 'replace'))
-                except Exception:
-                    value = None
-                usage = _claude_usage(value) if type(value) is dict else 'UNKNOWN'
-                if usage != 'UNKNOWN':
-                    return usage
-        start = window.find(marker, start + len(marker))
-    return 'UNKNOWN'
+_JSON_WS = b' \t\r\n'
+
+
+def _json_skip_ws(data, index):
+    length = len(data)
+    while index < length and data[index:index + 1] in _JSON_WS:
+        index += 1
+    return index
+
+
+def _json_skip_string(data, index):
+    """Return the index just past the JSON string opening at index."""
+    index += 1
+    length = len(data)
+    while index < length:
+        index = data.find(b'"', index)
+        if index == -1:
+            return length
+        backslashes = 0
+        cursor = index - 1
+        while cursor >= 0 and data[cursor:cursor + 1] == b'\\':
+            backslashes += 1
+            cursor -= 1
+        index += 1
+        if backslashes % 2 == 0:
+            return index
+    return length
+
+
+def _json_skip_value(data, index):
+    """Return the index just past one JSON value beginning at index."""
+    index = _json_skip_ws(data, index)
+    length = len(data)
+    if index >= length:
+        return index
+    char = data[index:index + 1]
+    if char == b'"':
+        return _json_skip_string(data, index)
+    if char in (b'{', b'['):
+        depth = 0
+        while index < length:
+            char = data[index:index + 1]
+            if char == b'"':
+                index = _json_skip_string(data, index)
+                continue
+            if char in (b'{', b'['):
+                depth += 1
+            elif char in (b'}', b']'):
+                depth -= 1
+                if depth == 0:
+                    return index + 1
+            index += 1
+        return length
+    while index < length and data[index:index + 1] not in b',}] \t\r\n':
+        index += 1
+    return index
+
+
+def _claude_event_fields(line):
+    """(is_result, usage) of one top-level JSON object line, never decoded whole.
+
+    Only the object's own top-level fields are read, so a nested usage object
+    (for example in a message event) never supplies the run's usage.
+    """
+    index = _json_skip_ws(line, 0)
+    if line[index:index + 1] != b'{':
+        return False, 'UNKNOWN'
+    index += 1
+    is_result = False
+    usage = 'UNKNOWN'
+    length = len(line)
+    while index < length:
+        index = _json_skip_ws(line, index)
+        char = line[index:index + 1]
+        if char == b'}':
+            break
+        if char != b'"':
+            return is_result, usage
+        key_end = _json_skip_string(line, index)
+        key = line[index:key_end]
+        index = _json_skip_ws(line, key_end)
+        if line[index:index + 1] != b':':
+            return is_result, usage
+        index = _json_skip_ws(line, index + 1)
+        if key == b'"type"':
+            value_end = _json_skip_value(line, index)
+            if line[index:value_end] == b'"result"':
+                is_result = True
+            index = value_end
+        elif key == b'"usage"':
+            try:
+                value, _end = json.JSONDecoder().raw_decode(
+                    line[index:index + _CLAUDE_USAGE_SCAN_LIMIT].decode(
+                        'utf-8', 'replace'))
+            except Exception:
+                value = None
+            usage = _claude_usage(value) if type(value) is dict else 'UNKNOWN'
+            index = _json_skip_value(line, index)
+        else:
+            index = _json_skip_value(line, index)
+        index = _json_skip_ws(line, index)
+        if line[index:index + 1] == b',':
+            index += 1
+            continue
+        break
+    return is_result, usage
 
 
 def _bounded_claude_usage(stdout):
-    """#3900 F1: read usage from a bounded window around any usage marker.
+    """#3900 F1: read the final result event's usage without decoding it whole.
 
-    The raw stream is searched for the marker, but only a fixed-size window
-    from each marker is decoded and JSON-parsed, so a very large provider
-    output cannot cause whole-stream decoding or JSON parsing before refusal.
-    Usage anywhere in the output is found, not only at either end.
+    The stream is scanned line by line and only each object's top-level fields
+    are read, so a very large provider output is never decoded or JSON-parsed
+    whole. Matching ClaudeRoute.parse_output, the last ``type`` ``result``
+    event supplies the usage; an earlier event or a nested usage object never
+    does. Only the bounded usage value is decoded.
     """
     if type(stdout) is not bytes:
         return 'UNKNOWN'
-    marker = b'"usage"'
-    cursor = 0
-    while cursor < len(stdout):
-        start = stdout.find(marker, cursor)
-        if start == -1:
-            return 'UNKNOWN'
-        window = stdout[start:start + _CLAUDE_USAGE_SCAN_LIMIT]
-        usage = _claude_usage_in_window(window)
-        if usage != 'UNKNOWN':
-            return usage
-        cursor = start + len(marker)
-    return 'UNKNOWN'
+    usage = 'UNKNOWN'
+    for line in stdout.split(b'\n'):
+        is_result, line_usage = _claude_event_fields(line)
+        if is_result:
+            usage = line_usage
+    return usage
 
 
 def _claude_usage(raw_usage):

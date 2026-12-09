@@ -264,6 +264,38 @@ class HighDebugUsageReasonTests(unittest.TestCase):
                          {'input': 100, 'cached': 20, 'output': 50, 'reasoning': 0})
         self.assertNotIn('usage_reason', entry)
 
+    def test_claude_oversized_output_uses_final_result_event_usage(self):
+        # F1: an earlier event's nested usage and an earlier result event carry
+        # different counts; only the final result event's own usage may be kept.
+        wrong = {'input_tokens': 1, 'output_tokens': 2,
+                 'cache_read_input_tokens': 3}
+        model = high_debug._debug_default_model('claude-debug')
+        payload = (json.dumps({
+            'type': 'assistant',
+            'message': {'usage': wrong},
+            'padding': 'a' * (1024 * 1024),
+        }) + '\n' + json.dumps({
+            'type': 'result', 'subtype': 'success', 'is_error': False,
+            'session_id': SESSION, 'result': REPORT, 'usage': wrong,
+            'modelUsage': {model: {'outputTokens': 2}},
+            'padding': 'b' * 1024,
+        }) + '\n' + json.dumps({
+            'type': 'result', 'subtype': 'success', 'is_error': False,
+            'session_id': SESSION, 'result': REPORT, 'usage': CLAUDE_USAGE,
+            'modelUsage': {model: {'outputTokens': 50}},
+            'padding': 'c' * 1024,
+        })).encode('utf-8')
+        self.assertGreater(len(payload), 1024 * 1024)
+        store = _Store()
+        error, entry = self.refused(
+            store, _claude_runner(stdout=payload), route='claude')
+        self.assertEqual(error.high_debug_code, high_debug._RUN_FAILED_CODE)
+        self.assertTrue(error.high_debug_detail.startswith(
+            'cause=' + high_debug.CAUSE_OUTPUT_TOO_LARGE))
+        self.assertEqual(entry['usage'],
+                         {'input': 100, 'cached': 20, 'output': 50, 'reasoning': 0})
+        self.assertNotIn('usage_reason', entry)
+
     def test_claude_oversized_output_without_readable_usage_records_reason(self):
         error, entry = self.refused(
             _Store(), _claude_runner(stdout=b'x' * (1024 * 1024 + 1)),
