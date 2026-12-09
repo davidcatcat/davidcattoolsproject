@@ -723,17 +723,63 @@ def _failed_event(task, *, executor_task, pr_number, github_get, body_holder=Non
     return packet, event
 
 
+def _has_later_security_pass(task, claims, *, executor_task, pr_number, failed_head,
+                             failed_version, store=None):
+    """True when a valid COMPLETED security PASS exists at a later head of the same PR."""
+    for item in claims:
+        if type(item) is not dict:
+            continue
+        item_kind = review_classify.classify_item_kind(item)
+        item_version = review_classify.classify_item_version(item)
+        if (item_kind == review_classify.KIND_SECURITY and
+                item_version != review_classify.UNKNOWN and
+                item_version > failed_version and
+                item.get('state') == 'COMPLETED' and
+                item.get('executor_task') == executor_task and
+                item.get('pr') == pr_number and
+                type(item.get('head_sha')) is str and
+                item.get('head_sha') != failed_head and
+                review_classify.eligible_to_pass(
+                    review_classify.classify_stored_verdict(item))):
+            try:
+                latest, _event_id = review_result._completed_claim_result(
+                    task, item, version=item_version, store=store)
+            except LLMToolError:
+                continue
+            outcome_word = review_classify.classify_verdict_word(
+                latest[2], review_classify.PLACE_EVENT_OUTCOME)
+            if review_classify.eligible_to_pass(outcome_word):
+                return True
+    return False
+
+
 def _failed_security_event(task, *, executor_task, pr_number, body_holder=None,
-                           body_out=None, version=None, store=None):
+                           body_out=None, version=None, store=None,
+                           current_head=None):
     """The repair packet of the newest pending security FAIL event, or of one version.
 
     Security reviews never read GitHub comments; the verdict text and outcome
     come from the bound COMPLETED security claim.
+
+    #3878: when current_head is given and version is None, skip a pending
+    security FAIL event whose failed head is not current_head if a COMPLETED
+    security PASS exists at a later head of the same PR. Skipped events are
+    left unchanged.
     """
     claims = task.get('review_dispatch_claim')
     claims = [claims] if isinstance(claims, dict) else claims
     if type(claims) is not list:
         _refuse('REVIEW_FAIL_EVENT_MISSING')
+    resolved_head = None
+    has_resolved_head = False
+
+    def _d6_head():
+        nonlocal resolved_head, has_resolved_head
+        if not has_resolved_head:
+            resolved_head = current_head() if callable(current_head) else current_head
+            has_resolved_head = True
+        return resolved_head
+
     events = task.get('completion_events', [])
     candidates = []
     for event in events:
@@ -755,6 +801,14 @@ def _failed_security_event(task, *, executor_task, pr_number, body_holder=None,
                 matching_claims.append((claim_version, item))
         if matching_claims:
             claim_version, claim = max(matching_claims, key=lambda pair: pair[0])
+            failed_head = claim.get('head_sha')
+            if (current_head is not None and version is None and
+                    _has_later_security_pass(
+                        task, claims, executor_task=executor_task,
+                        pr_number=pr_number, failed_head=failed_head,
+                        failed_version=claim_version, store=store) and
+                    failed_head != _d6_head()):
+                continue
             candidates.append((event.get('received_at', ''), event, claim_version, claim))
     if not candidates:
         _refuse('REVIEW_FAIL_EVENT_MISSING')
@@ -1882,6 +1936,16 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
     if kind is not None and (type(kind) is not str or kind not in ('formal', 'security')):
         _refuse('REVIEW_KIND_UNSUPPORTED')
     packet_kind = 'formal'
+    resolved_d6_head = None
+    has_d6_head = False
+
+    def get_d6_head():
+        nonlocal resolved_d6_head, has_d6_head
+        if not has_d6_head:
+            resolved_d6_head = _current_d6_head(task, executor_task, current_head)
+            has_d6_head = True
+        return resolved_d6_head
+
     if completion_test_failure is not None:
         packet, ci_identity_sha = _completion_test_failure(
             task, executor_task=executor_task, pr_number=pr_number,
@@ -1894,7 +1958,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         if kind == 'security':
             packet, _event = _failed_security_event(
                 task, executor_task=executor_task, pr_number=pr_number,
-                body_holder=body_holder, store=store)
+                body_holder=body_holder, store=store,
+                current_head=get_d6_head)
             packet_kind = 'security'
         elif kind == 'formal':
             packet, _event = _failed_event(
@@ -1904,7 +1969,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             try:
                 packet, _event = _failed_security_event(
                     task, executor_task=executor_task, pr_number=pr_number,
-                    body_holder=body_holder, store=store)
+                    body_holder=body_holder, store=store,
+                    current_head=get_d6_head)
                 packet_kind = 'security'
             except LLMToolError as exc:
                 if getattr(exc, 'review_repair_code', None) != 'REVIEW_FAIL_EVENT_MISSING':
@@ -1916,7 +1982,7 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         packet = _remote_test_failure(task, executor_task=executor_task,
                                       pr_number=pr_number, receipt=remote_test_receipt,
                                       details=remote_test_details)
-    if _current_d6_head(task, executor_task, current_head) != packet['failed_head']:
+    if get_d6_head() != packet['failed_head']:
         _refuse('REPAIR_HEAD_MOVED')
     # #1502 WP-D D13: no review repair while a dispute on this PR head is OPEN.
     if not test_failure and dispute_open_on(task, pr_number, packet['failed_head']):
