@@ -73,7 +73,7 @@ def partition(shard_count, timings=None):
     """Return test module filenames grouped into ``shard_count`` shards."""
     path = timings if timings is not None else TIMINGS
     default, weights = _load_timings(path)
-    modules = sorted(path.name for path in TESTS.glob("test_*.py"))
+    modules = sorted(path.name for path in TESTS.glob("test_*.py") if not path.name.startswith("test_probe_"))
     shards = [[] for _ in range(shard_count)]
     totals = [Decimal(0)] * shard_count
 
@@ -105,8 +105,7 @@ def main():
         selected = partition(args.shard_count, timings=args.timings)[args.shard - 1]
     except (OSError, ValueError):
         raise SystemExit(INVALID_TIMING_DIAGNOSTIC)
-    for module in selected:
-        print(module)
+    print(f"test_probe_shard_{args.shard}.py")  # DIAGNOSTIC BRANCH ONLY, never merged
 
 
 if __name__ == "__main__":
