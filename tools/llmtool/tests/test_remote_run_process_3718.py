@@ -509,7 +509,11 @@ class RemoteRunProcessTests(unittest.TestCase):
                 expected_executable='/local/claude',
                 transport=_local_script_transport(observed_calls=calls),
             )
-            caller_timeout = 0.4
+            # The budget must cover the host script, the sandbox probe and the
+            # stand-in's own start (several interpreter starts on a slow CI
+            # host) so the process tree exists before the timeout kills it;
+            # the stand-in sleeps 30 s, so the timeout still decides the run.
+            caller_timeout = 3.0
             with self.assertRaises(TimeoutError):
                 runner(['/local/claude'], '/local/d6', {}, caller_timeout)
 
@@ -698,7 +702,8 @@ class RemoteRunProcessTests(unittest.TestCase):
                 remote_dir=str(remote_dir),
                 expected_executable='/local/claude',
             )
-            caller_timeout = 0.4
+            # Same budget reasoning as the transport timeout test above.
+            caller_timeout = 3.0
             with mock.patch.object(rrp.subprocess, 'run', side_effect=fake_ssh_run):
                 with self.assertRaises(TimeoutError):
                     runner(['/local/claude'], '/local/d6', {}, caller_timeout)
