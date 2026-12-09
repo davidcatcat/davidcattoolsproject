@@ -230,6 +230,20 @@ class RepairQuotaBasisTests(unittest.TestCase):
                 self.assertEqual(gate_failed, failed)
                 self.assertEqual(basis, expected)
 
+    def test_gate_passes_the_store_itself_and_reads_that_view_once(self):
+        # v93 F1: the quota check receives the store object, never a proxy whose
+        # __eq__ makes an assert_called_once_with pass for a different argument.
+        store = self._store(view=_view('PASS'))
+        with mock.patch.object(
+                review_repair.worker_availability, 'fresh_quota_fail',
+                wraps=review_repair.worker_availability.fresh_quota_fail) as gate:
+            failed, basis = review_repair._repair_quota_gate(store, WORKER, 'agy')
+        self.assertFalse(failed)
+        self.assertEqual(basis, _observed('OK'))
+        gate.assert_called_once_with(store, WORKER)
+        self.assertIs(gate.call_args.args[0], store)
+        self.assertNotIn('get_worker_observations', vars(store))
+
     def test_gate_read_failure_is_not_replaced_by_a_later_successful_read(self):
         store = _SequentialViewStore(
             self.store,
