@@ -77,7 +77,7 @@ class RetryStartReadScopeTests(base.TaskRetryStartTests):
         self.assertEqual(len(route.requests), 1)
         after = self.store.get(record['task_id'])
         developer = after['developer']
-        self.assertEqual(developer['read_paths'], list(failed['read_paths']) + [EXTRA])
+        self.assertEqual(developer['read_paths'], sorted(list(failed['read_paths']) + [EXTRA]))
         for field in ('source_sha', 'executor_task_id', 'write_paths', 'acceptance',
                       'egress_basis', 'owner_assignment_ref'):
             self.assertEqual(developer[field], failed[field], field)
@@ -90,8 +90,7 @@ class RetryStartReadScopeTests(base.TaskRetryStartTests):
         record = self.no_change(self.started_task(lineage=dict(CHILD)))
         status, _route = self.retry_adding(record['task_id'], [EXTRA])
         self.assertEqual(status, 0)
-        self.assertEqual(self.store.get(record['task_id'])['developer']['read_paths'][-1],
-                         EXTRA)
+        self.assertIn(EXTRA, self.store.get(record['task_id'])['developer']['read_paths'])
 
     def test_without_add_read_path_a_no_change_answer_is_still_refused(self):
         record = self.no_change(self.started_task(lineage=dict(REPLAN)))

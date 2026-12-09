@@ -13402,9 +13402,9 @@ def _start_retry_claim(args, store, task, failed, developer, completion, registr
         raise LLMToolError('START_RETRY_D6_CHANGED: the D6 binding differs from the stored '
                            'completion; no Task or D6 write was made')
     added_reads = getattr(args, 'start_retry_added_reads', None) or []
-    # #3925: the retry's read list is the failed start's plus the added paths;
-    # every other scope field is unchanged.
-    kept_scope = (dict(failed, read_paths=list(failed.get('read_paths') or []) + added_reads)
+    # #3925: the retry's read list is the failed start's plus the added paths,
+    # sorted as _assignment_paths stores it; every other scope field is unchanged.
+    kept_scope = (dict(failed, read_paths=sorted(list(failed.get('read_paths') or []) + added_reads))
                   if added_reads else failed)
     if not _start_retry_scope_kept(kept_scope, developer):
         raise LLMToolError('START_RETRY_CONFLICT: the rebuilt request differs from the '
