@@ -339,6 +339,13 @@ _REVIEW_DISPATCH_RESULT_FIELDS = frozenset((
 # #2970: the classified Claude FAIL comment a DISPATCHED claim holds.
 _REVIEW_COMMENT_RESULT_FIELDS = _REVIEW_DISPATCH_RESULT_FIELDS | frozenset((
     'comment_id', 'event_id', 'recorded_at'))
+# #3899: the stored result of a COMPLETED ordinary formal Claude Reviewer claim:
+# the posted verdict's comment id and the transcript source it was read from.
+_REVIEW_CLAUDE_RESULT_FIELDS = _REVIEW_DISPATCH_RESULT_FIELDS | frozenset((
+    'comment_id', 'source'))
+_REVIEW_CLAUDE_SOURCE_KIND = 'CLAUDE_TRANSCRIPT'
+_REVIEW_CLAUDE_VERDICT_MARKER = re.compile(
+    r'<!-- activity: type=review_verdict actor=Claude target=PM status=(?:PASS|FIX|FAIL) -->\Z')
 _REVIEW_USAGE_UNKNOWN_REASONS = frozenset((
     'TRANSCRIPT_UNAVAILABLE', 'USAGE_ABSENT', 'STREAM_USAGE_ABSENT',
     'CAUSE_NOT_ESTABLISHED'))
@@ -3463,6 +3470,26 @@ def _validate(record, *, strict=True, repository_pattern=None):
                                 result['review_text'] != ''):
                             _fail('REVIEW_DISPATCH_CLAIM_INVALID')
                     else:
+                        _fail('REVIEW_DISPATCH_CLAIM_INVALID')
+                elif set(result) == _REVIEW_CLAUDE_RESULT_FIELDS:
+                    # #3899: an ordinary formal Claude Reviewer claim completed from
+                    # its posted verdict and its own session transcript.
+                    source = result.get('source')
+                    text = result['review_text']
+                    lines = [line for line in text.splitlines() if line.strip()]
+                    if (item.get('review_kind') != 'formal' or
+                            item.get('account_mode') == 'CODEX_CLI' or
+                            'comment_result' in item or
+                            type(source) is not dict or
+                            set(source) != frozenset(('kind', 'output_sha256')) or
+                            source.get('kind') != _REVIEW_CLAUDE_SOURCE_KIND or
+                            not _hex64(source.get('output_sha256')) or
+                            type(result.get('comment_id')) is not int or
+                            result['comment_id'] < 1 or
+                            result.get('verdict') not in ('PASS', 'FIX', 'FAIL') or
+                            not lines or
+                            _REVIEW_CLAUDE_VERDICT_MARKER.fullmatch(lines[0]) is None or
+                            len(text.encode('utf-8', 'replace')) > 65536):
                         _fail('REVIEW_DISPATCH_CLAIM_INVALID')
                 else:
                     if (set(result) != _REVIEW_DISPATCH_RESULT_FIELDS or
@@ -7812,6 +7839,11 @@ class TaskStore:
                                 (after.get('state') == 'COMPLETED' or
                                  'review_result' not in after) and
                                 'comment_result' not in after and
+                                # #3899: the Claude transcript result shape is never
+                                # written by this step.
+                                ('purpose' in before or
+                                 type(after.get('review_result')) is not dict or
+                                 'source' not in after['review_result']) and
                                 ('purpose' not in before or after.get('state') != 'COMPLETED' or
                                  (before.get('reviewer') == 'codex-reviewer' and
                                   type(after.get('review_result')) is dict and
@@ -7849,6 +7881,56 @@ class TaskStore:
                                     all(old == new for i, (old, new) in
                                         enumerate(zip(old_claims, new_claims)) if i != index)):
                                 allowed_claim_transition = True
+                            if (not allowed_claim_transition and not ruled_entry and
+                                    'purpose' not in before and
+                                    'purpose' not in after and
+                                    before.get('review_kind') == 'formal' and
+                                    before.get('state') == 'DISPATCHED' and
+                                    after.get('state') == 'COMPLETED'):
+                                # #3899: an ordinary formal Claude Reviewer claim ends
+                                # COMPLETED once, bounded like the dispute-ruling step
+                                # above: only the state changes and only the review
+                                # result is added. It must carry a Claude transcript
+                                # source and match the REVIEWER event already recorded
+                                # for this claim's own head, version and comment.
+                                from .review_result import verdict_event_id
+                                claude_result = after.get('review_result')
+                                claude_source = (claude_result.get('source')
+                                                 if type(claude_result) is dict else None)
+                                claude_event_id = (verdict_event_id(
+                                    current.get('task_id'), current.get('run_id'),
+                                    before.get('head_sha'), before.get('version'),
+                                    'REVIEW_PASS' if claude_result.get('verdict') == 'PASS'
+                                    else 'REVIEW_FAIL',
+                                    claude_result.get('comment_id'))
+                                    if type(claude_source) is dict else None)
+                                allowed_claim_transition = (
+                                    type(claude_source) is dict and
+                                    claude_source.get('kind') == _REVIEW_CLAUDE_SOURCE_KIND and
+                                    set(claude_result) == _REVIEW_CLAUDE_RESULT_FIELDS and
+                                    claude_result.get('head') == before.get('head_sha') and
+                                    before.get('account_mode') != 'CODEX_CLI' and
+                                    type(before.get('native_session_id')) is str and
+                                    type(before.get('reviewer_task')) is str and
+                                    'comment_result' not in before and
+                                    'review_result' not in before and
+                                    set(after) == set(before) | {'review_result'} and
+                                    all(before.get(key) == after.get(key) for key in before
+                                        if key != 'state') and
+                                    (any(type(event) is dict and
+                                         event.get('event_id') == claude_event_id and
+                                         event.get('source') == 'REVIEWER' and
+                                         event.get('source_sha') == before.get('head_sha')
+                                         for event in current.get('completion_events') or ()) or
+                                     # An acknowledged event compacted to a tombstone
+                                     # keeps no source_sha; its id binds the head.
+                                     any(type(event) is dict and
+                                         event.get('event_id') == claude_event_id and
+                                         event.get('source') == 'REVIEWER'
+                                         for event in
+                                         current.get('completion_event_tombstones') or ())) and
+                                    all(old == new for i, (old, new) in
+                                        enumerate(zip(old_claims, new_claims)) if i != index))
                             if (not allowed_claim_transition and not ruled_entry and
                                     'purpose' not in before and
                                     before.get('state') == 'UNKNOWN' and

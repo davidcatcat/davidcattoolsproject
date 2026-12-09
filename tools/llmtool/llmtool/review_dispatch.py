@@ -3130,6 +3130,14 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             _refuse('REVIEW_DISPATCH_CLAIM_MISMATCH')
         if kind == review_classify.KIND_SECURITY:
             _refuse_if_security_already_passed(task, claims, pr_number, head)
+        if (prior.get('state') == 'COMPLETED' and
+                review_result.is_claude_transcript_result(prior)):
+            # #3899: a Claude Reviewer claim completes only from a verdict already
+            # posted on the PR. A replay posts nothing and returns the claim as
+            # its DISPATCHED form was returned, without the stored text.
+            replay = dict(prior)
+            replay.pop('review_result', None)
+            return replay
         if prior.get('state') == 'COMPLETED':
             result = prior.get('review_result')
             output = _review_return(prior)
