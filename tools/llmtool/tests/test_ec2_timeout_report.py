@@ -117,6 +117,24 @@ class TimeoutReportTest(unittest.TestCase):
         # The interrupted module's final word never decides the running module.
         self.assertNotIn("  running: test_first", output)
 
+    def test_ec2_cleanup_timeout_after_a_failed_module_is_unknown(self):
+        task_id = "e" * 32
+        _write_record(self.root, task_id, [_receipt(
+            modules=("test_alpha", "test_beta"), failures=("test_beta",),
+            elapsed=200,
+            module_results=[_module_result("test_alpha", "OK"),
+                            _module_result("test_beta",
+                                           "FAILED (failures=1)")])])
+
+        _, output = _run(self.root)
+
+        self.assertIn("task=" + task_id, output)
+        self.assertIn("  running: unknown", output)
+        self.assertIn("test_beta=FAILED (failures=1)", output)
+        self.assertIn("TOTALS BY RUNNING MODULE\nunknown: 1\n", output)
+        self.assertIn("TOTALS BY ELAPSED BAND\n"
+                      "<60s: 0\n60-179s: 0\n180-539s: 1\n>=540s: 0\n", output)
+
     def test_totals_group_by_running_module_and_elapsed_band(self):
         fixtures = (
             ("7" * 32, "test_a", 10),
@@ -163,6 +181,39 @@ class TimeoutReportTest(unittest.TestCase):
             self.assertNotIn(marker, output)
         self.assertIn("test_alpha=NO_FINAL", output)
 
+    def test_output_derived_final_words_are_redacted(self):
+        _write_record(self.root, TIMEOUT_TASK, [_receipt(
+            modules=("test_alpha",), failures=("test_alpha",),
+            module_results=[_module_result(
+                "test_alpha", "ERROR: /tmp/FINAL_FREE_TEXT_MARKER")])])
+
+        _, output = _run(self.root)
+
+        self.assertNotIn("FINAL_FREE_TEXT_MARKER", output)
+        self.assertNotIn("ERROR: /tmp", output)
+        self.assertIn("test_alpha=REDACTED", output)
+
+    def test_malformed_result_fields_are_counted_not_skipped(self):
+        missing_result = _receipt(
+            modules=("test_alpha",), failures=("test_alpha",),
+            module_results=[_module_result("test_alpha", "NO_FINAL")])
+        del missing_result["result"]
+        _write_record(self.root, "d" * 32, [
+            missing_result,
+            _receipt(result=None),
+            _receipt(result=7),
+            _receipt(result=["TIMEOUT"]),
+            _receipt(result="NOT_A_RESULT"),
+            _receipt(result="PASS", modules=("test_pass",), final=["OK"],
+                     module_results=[_module_result("test_pass", "OK")]),
+        ])
+
+        code, output = _run(self.root)
+
+        self.assertEqual(code, 0)
+        self.assertIn("TIMEOUT RECEIPTS: 0", output)
+        self.assertIn("MALFORMED RECEIPTS: 5", output)
+
     def test_malformed_records_and_receipts_are_counted_and_skipped(self):
         (self.root / "bad-record.json").write_text("{not json", encoding="utf-8")
         _write_record(self.root, "b" * 32, "not-a-list")
@@ -171,6 +222,10 @@ class TimeoutReportTest(unittest.TestCase):
             _receipt(elapsed=None),
             _receipt(module_results=None),
             _receipt(failures=None),
+            _receipt(module_results=[{"module": "test_alpha", "ran": None,
+                                      "skipped": 0, "final": "NO_FINAL"}]),
+            _receipt(module_results=[{"module": "test_alpha", "ran": 1,
+                                      "skipped": 0, "final": 7}]),
             _receipt(modules=("test_alpha",), failures=("test_alpha",),
                      module_results=[_module_result("test_alpha", "NO_FINAL")]),
         ])
@@ -180,7 +235,7 @@ class TimeoutReportTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("TIMEOUT RECEIPTS: 1", output)
         self.assertIn("MALFORMED RECORDS: 2", output)
-        self.assertIn("MALFORMED RECEIPTS: 4", output)
+        self.assertIn("MALFORMED RECEIPTS: 6", output)
 
     def test_script_writes_nothing_into_the_state_directory(self):
         _write_record(self.root, TIMEOUT_TASK, [_receipt(

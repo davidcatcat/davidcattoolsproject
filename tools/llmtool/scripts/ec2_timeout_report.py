@@ -6,9 +6,9 @@ timed out, before deciding what ``task advance`` should do next.
 
 The script only reads Task record JSON files. It never writes, and it prints
 only the fields needed for the measurement: Task id, receipt times, elapsed
-seconds, planned module count, each recorded module with its final word, and
-the module the producer's timeout evidence names. It never prints a receipt's
-log path, failure excerpt or any other free text.
+seconds, planned module count, each recorded module with a fixed final word or
+a redaction, and the module the producer's timeout evidence names. It never
+prints a receipt's log path, failure excerpt or any other free text.
 """
 
 import argparse
@@ -31,7 +31,23 @@ ELAPSED_BANDS = (
     (math.inf, ">=540s"),
 )
 UNKNOWN = "unknown"
+REDACTED = "REDACTED"
 _UTC_SECONDS = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\Z")
+_TASK_ID = re.compile(r"[0-9a-f]{32}\Z")
+_MODULE_NAME = re.compile(r"test_[a-z0-9_]{1,80}\Z")
+# Results both producers can write. Anything else is a malformed receipt, not
+# a non-TIMEOUT receipt to skip, so a missing or wrongly typed result is
+# counted instead of disappearing.
+_VALID_RESULTS = frozenset(("PASS", "FAIL", "TIMEOUT", "SHA_MISMATCH", "UNKNOWN"))
+# Only fixed unittest summaries and producer constants are printed. A final
+# word is output-derived free text, because final_line() accepts any line that
+# starts with ERROR, so anything else is redacted.
+_SAFE_FINAL = re.compile(
+    r"(?:OK|NO_FINAL|LAUNCH_FAILED|CHECKOUT_INVALID|"
+    r"OK \((?:skipped=\d+|expected failures=\d+)"
+    r"(?:, (?:skipped=\d+|expected failures=\d+))*\)|"
+    r"FAILED(?: \((?:failures|errors)=\d+"
+    r"(?:, (?:failures|errors)=\d+)*\))?)\Z")
 
 
 def elapsed_band(seconds):
@@ -51,12 +67,19 @@ def _is_number(value):
         return False
 
 
+def _is_non_negative_int(value):
+    return type(value) is int and value >= 0
+
+
 def _valid_module_results(value):
     if type(value) is not list:
         return False
     for item in value:
         if (type(item) is not dict or
-                type(item.get("module")) is not str or not item["module"] or
+                type(item.get("module")) is not str or
+                _MODULE_NAME.fullmatch(item["module"]) is None or
+                not _is_non_negative_int(item.get("ran")) or
+                not _is_non_negative_int(item.get("skipped")) or
                 type(item.get("final")) is not str):
             return False
     return True
@@ -70,9 +93,11 @@ def _valid_timeout_receipt(receipt, modules):
             _UTC_SECONDS.fullmatch(receipt["ended_at"]) is not None and
             _is_number(receipt.get("elapsed_s")) and receipt["elapsed_s"] >= 0 and
             type(modules) is list and bool(modules) and
-            all(type(module) is str and module for module in modules) and
+            all(type(module) is str and _MODULE_NAME.fullmatch(module)
+                for module in modules) and
             type(receipt.get("failures")) is list and
-            all(type(module) is str for module in receipt["failures"]) and
+            all(type(module) is str and _MODULE_NAME.fullmatch(module)
+                for module in receipt["failures"]) and
             type(receipt.get("final")) is list and
             all(type(line) is str for line in receipt["final"]) and
             ("module_results" not in receipt or
@@ -91,27 +116,35 @@ def _finished_modules(receipt, modules):
     return []
 
 
-def _running_module(receipt, modules):
+def _completed_failure(final):
+    """A unittest failure summary means the module finished before the timeout."""
+    return final.startswith("FAILED")
+
+
+def _running_module(receipt, modules, results):
     """The module the producer's timeout evidence names, else None.
 
-    Both producers append the interrupted module to ``failures`` and record it
-    as the last ``module_results`` entry before stopping. A timeout that ends
-    the run outside any module records no such entry, so it stays unknown; the
-    final word is never used to guess, because an interrupted module can have
-    one recorded too.
+    A timeout inside the module loop appends the interrupted module to
+    ``failures`` and records it as the last ``module_results`` entry before
+    stopping. A timeout that ends the run outside a module (for example the
+    EC2 producer's cleanup after the last module already failed) leaves no
+    interrupted entry; in that case the last ``module_results`` entry belongs
+    to a module that already completed with a failure, so it is not running.
+    The final word alone is never used to choose the module, because an
+    interrupted module can have one recorded too.
     """
     failures = receipt["failures"]
-    if not failures:
+    if not failures or not results:
         return None
     candidate = failures[-1]
     if candidate not in modules:
         return None
-    results = receipt.get("module_results")
-    if type(results) is not list:
-        return candidate
-    if results and results[-1]["module"] == candidate:
-        return candidate
-    return None
+    last = results[-1]
+    if last["module"] != candidate:
+        return None
+    if len(results) >= len(modules) and _completed_failure(last["final"]):
+        return None
+    return candidate
 
 
 def _rows_for_record(record, task_id):
@@ -125,20 +158,25 @@ def _rows_for_record(record, task_id):
         if type(receipt) is not dict:
             malformed += 1
             continue
-        if receipt.get("result") != "TIMEOUT":
+        result = receipt.get("result")
+        if type(result) is not str or result not in _VALID_RESULTS:
+            malformed += 1
+            continue
+        if result != "TIMEOUT":
             continue
         modules = receipt.get("modules")
         if type(modules) is not list or not _valid_timeout_receipt(receipt, modules):
             malformed += 1
             continue
+        finished = _finished_modules(receipt, modules)
         rows.append({
             "task_id": task_id,
             "started_at": receipt["started_at"],
             "ended_at": receipt["ended_at"],
             "elapsed_s": receipt["elapsed_s"],
             "modules_planned": len(modules),
-            "finished": _finished_modules(receipt, modules),
-            "running": _running_module(receipt, modules),
+            "finished": finished,
+            "running": _running_module(receipt, modules, finished),
         })
     return rows, malformed
 
@@ -168,7 +206,7 @@ def timeout_rows(state_dir):
             malformed_records += 1
             continue
         task_id = record.get("task_id")
-        if type(task_id) is not str or not task_id:
+        if type(task_id) is not str or _TASK_ID.fullmatch(task_id) is None:
             malformed_records += 1
             continue
         found, malformed = _rows_for_record(record, task_id)
@@ -194,8 +232,10 @@ def build_report(state_dir):
             "task={} started={} ended={} elapsed_s={} modules_planned={}".format(
                 row["task_id"], row["started_at"], row["ended_at"],
                 _format_number(row["elapsed_s"]), row["modules_planned"]))
-        finished = ", ".join("{}={}".format(module, final)
-                             for module, final in row["finished"])
+        finished = ", ".join(
+            "{}={}".format(module, final if _SAFE_FINAL.fullmatch(final)
+                           else REDACTED)
+            for module, final in row["finished"])
         lines.append("  finished: {}".format(finished) if finished else "  finished:")
         lines.append("  running: {}".format(row["running"] or UNKNOWN))
 
