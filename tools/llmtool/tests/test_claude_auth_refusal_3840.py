@@ -16,11 +16,16 @@ Covers:
   maximum age, and the hold keeps the gate closed after it reads UNKNOWN;
 - a start that failed with the auth code is retried by task retry-start and
   does not use up a retry-start attempt;
-- v92 F1 (PR 3911): when the hold write fails after the real delegate marked
-  the Task refused, the dispatch gate still refuses before launch (also while
-  its own write of the missing hold fails), an ordinary outcome records the
-  hold instead of covering the refusal, and only a recorded recovery releases
-  the worker; other stored failures never refuse.
+- v92 F1 (PR 3911): when the hold write fails, the real delegate still stores
+  the refusal, unmarked; the dispatch gate then refuses before launch (also
+  while its own write of the missing hold fails), an ordinary outcome records
+  the hold instead of covering the refusal, and only a recorded recovery
+  releases the worker; other stored failures never refuse;
+- v91 F1 (PR 3918): the delegate writes the hold before the refusal record and
+  marks the record (error_cause CLAUDE_AUTH_HOLD_RECORDED) only when that hold
+  was written. Coverage is that mark, never an observation time: a PASS
+  recorded after the assignment (same second) and before the refusal, with
+  the hold write failing, leaves the gate closed until a hold and a recovery.
 
 Test data rule (Owner #763 A): no password-, API-key-, token- or other
 credential-shaped string appears here. The provider text is a plain marker
@@ -28,6 +33,7 @@ word; no screen function is touched. Every store lives in a temporary directory.
 """
 
 import contextlib
+import copy
 from datetime import datetime, timedelta, timezone
 import io
 import json
@@ -60,6 +66,7 @@ except ImportError:  # pragma: no cover - package-style test run
     from tests import review_trust_fixture
 
 AUTH = start_failure.AUTH_REFUSAL_CODE
+MARK = start_failure.AUTH_HOLD_RECORDED_CAUSE
 WORKER = 'claude-developer'
 SESSION = '12345678-1234-4234-8234-123456789abc'
 PROSE = evidence._PROSE
@@ -219,6 +226,11 @@ class DelegateAuthRecordTests(evidence.ClaudeFailureEvidenceTests):
                                  ('BLOCKED', AUTH))
                 self.assertEqual(developer['execution']['status'], 'BLOCKED')
                 self.assertEqual(developer[evidence._EVIDENCE], AUTH_EVIDENCE)
+                # v91 F1: the hold was written first, and the record says so.
+                self.assertEqual(developer.get('error_cause'), MARK)
+                self.assertTrue(start_failure.is_auth_hold(self.quota_entry(store), WORKER))
+                self.assertEqual(start_failure.unrecorded_auth_refusals(store, WORKER), [])
+                self.assertEqual(self._gate(store), wa.REFUSAL_CODE)
 
     def test_v91_f1_auth_with_quota_text_is_recorded_as_the_auth_hold(self):
         # The real run_route path: quota words in the reply and stderr do not
@@ -306,15 +318,56 @@ class DelegateAuthRecordTests(evidence.ClaudeFailureEvidenceTests):
                                           policy_task_id=None)
         return refusal
 
+    @contextlib.contextmanager
+    def _failing_observation_writes(self, *, hold_only=False):
+        """Make the delegate store's observation writes fail (hold writes only, or all).
+
+        The store's real write runs for any other observation; ``calls`` names
+        each attempt HOLD or OTHER. No screen or production check is touched.
+        """
+        calls = []
+        real = task_store.TaskStore.record_worker_observation
+
+        def write(store, **observation):
+            try:
+                hold = observation.get('evidence_sha256') == start_failure.auth_hold_evidence(
+                    WORKER, observation.get('observed_at'), observation.get('fresh_until'))
+            except Exception:
+                hold = False
+            calls.append('HOLD' if hold else 'OTHER')
+            if hold or not hold_only:
+                raise LLMToolError('WORKER_AVAILABILITY_UNAVAILABLE')
+            return real(store, **observation)
+
+        with mock.patch.object(evidence._MutatingStore, 'record_worker_observation', new=write):
+            yield calls
+
+    def _recover(self, store, hold):
+        comment_time = wa._stamp(waq._parse_strict_utc(hold['observed_at']) +
+                                 timedelta(seconds=1))
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        with mock.patch.object(recovery.task_completion, '_trusted_slug',
+                               return_value=recovery.REPO['slug']):
+            return wa.record_owner_recovery(
+                store, WORKER, recovery.VALID_RELAY_URL, now=now,
+                github_get=mock.Mock(return_value=recovery._make_comment(
+                    worker=WORKER, created_at=comment_time, updated_at=comment_time)))
+
+    @staticmethod
+    def _available():
+        return recovery._record(recovery._developer(
+            'claude', None, CLI_USAGE, recovery.TOKENS, recovery.REPORTED))
+
     def test_v92_f1_a_failed_hold_write_still_refuses_until_recovery(self):
-        # The real delegate marks the Task refused first; its hold write then fails.
-        code, store, _printed = self._auth_run(401)
-        self.assertEqual(code, 1)
-        record = store.get(evidence._TASK_ID)
-        self.assertEqual(record['developer']['error_code'], AUTH)
-        with mock.patch.object(type(store), 'record_worker_observation',
-                               side_effect=LLMToolError('WORKER_AVAILABILITY_UNAVAILABLE')
-                               ) as write:
+        # Every hold write fails: the one before the refusal record and observe's.
+        with self._failing_observation_writes() as calls:
+            code, store, _printed = self._auth_run(401)
+            self.assertEqual(code, 1)
+            self.assertEqual(calls, ['HOLD'])
+            record = store.get(evidence._TASK_ID)
+            self.assertEqual(record['developer']['error_code'], AUTH)
+            # Stored, but not marked as held.
+            self.assertNotIn('error_cause', record['developer'])
             with self.assertRaises(LLMToolError):
                 wa.observe(store, record)
             self.assertIsNone(self.quota_entry(store)['observed_at'])
@@ -325,26 +378,20 @@ class DelegateAuthRecordTests(evidence.ClaudeFailureEvidenceTests):
             # write of the missing hold keeps failing.
             self.assertEqual(self._gate(store), wa.REFUSAL_CODE)
             self.assertEqual(self._gate(store), wa.REFUSAL_CODE)
-            self.assertEqual(write.call_count, 3)
+            self.assertEqual(calls, ['HOLD'] * 4)
         self.assertIsNone(self.quota_entry(store)['observed_at'])
-        # An ordinary outcome cannot cover the refusal: its write records the hold.
-        available = recovery._record(recovery._developer(
-            'claude', None, CLI_USAGE, recovery.TOKENS, recovery.REPORTED))
+        self.assertNotIn('error_cause', store.get(evidence._TASK_ID)['developer'])
+        # An ordinary outcome cannot cover the refusal: its write records the
+        # hold, and the refusal read before that write is then marked.
+        available = self._available()
         self.assertEqual(wa.observe(store, available), wa.AVAILABLE)
         hold = self.quota_entry(store)
         self.assertTrue(start_failure.is_auth_hold(hold, WORKER))
+        self.assertEqual(store.get(evidence._TASK_ID)['developer'].get('error_cause'), MARK)
         self.assertEqual(self._gate(store), wa.REFUSAL_CODE)
         self.assertEqual(self.quota_entry(store), hold)
         # Only a recorded recovery releases the worker.
-        comment_time = wa._stamp(waq._parse_strict_utc(hold['observed_at']) +
-                                 timedelta(seconds=1))
-        now = datetime.now(timezone.utc).replace(microsecond=0)
-        with mock.patch.object(recovery.task_completion, '_trusted_slug',
-                               return_value=recovery.REPO['slug']):
-            result = wa.record_owner_recovery(
-                store, WORKER, recovery.VALID_RELAY_URL, now=now,
-                github_get=mock.Mock(return_value=recovery._make_comment(
-                    worker=WORKER, created_at=comment_time, updated_at=comment_time)))
+        result = self._recover(store, hold)
         self.assertEqual(result['after']['source'], 'AUTHORIZED_OPERATION')
         self.assertIsNone(self._gate(store))
         # Later ordinary outcomes land as before once the refusal is covered.
@@ -354,6 +401,81 @@ class DelegateAuthRecordTests(evidence.ClaudeFailureEvidenceTests):
         self.assertIsNone(self._gate(store))
         sidecar = (store.root / task_store.WORKER_AVAILABILITY_NAME).read_text()
         self.assertNotIn(PROSE, sidecar)
+        self.assertNotIn(PROSE, json.dumps(store.get(evidence._TASK_ID)))
+
+    def test_v91_f1_a_pass_before_the_refusal_never_covers_it(self):
+        # v91 F1: a PASS recorded after the assignment (in the same second or
+        # later) and before the 401, then the hold write fails. No observation
+        # time may count as coverage; the gate stays closed until recovery.
+        written = []
+
+        def pass_then_refuse(argv, cwd, env, timeout):
+            # The run is in flight: its Developer is assigned, not yet refused.
+            # Another Claude outcome records a PASS through the real write path.
+            observations = task_store.TaskStore(Path(cwd).parent / 'tasks')
+            written.append(wa.observe(observations, self._available()))
+            return 1, evidence._cli(subtype='success', is_error=True, num_turns=1,
+                                    duration_ms=1800, api_error_status=401), b''
+        pass_then_refuse.last_cleanup_status = 'CONFIRMED'
+
+        with self._failing_observation_writes(hold_only=True) as calls:
+            code, store, _printed = self._run(pass_then_refuse)
+            self.assertEqual(code, 1)
+            self.assertEqual(written, [wa.AVAILABLE])
+            self.assertEqual(calls, ['HOLD'])
+            developer = store.get(evidence._TASK_ID)['developer']
+            self.assertEqual(developer['error_code'], AUTH)
+            self.assertNotIn('error_cause', developer)
+            stored_pass = self.quota_entry(store)
+            self.assertEqual((stored_pass['status'], stored_pass['source']),
+                             ('PASS', 'LOCAL_OBSERVATION'))
+            self.assertFalse(start_failure.is_auth_hold(stored_pass, WORKER))
+            # The PASS is at or after the assignment time the old check compared.
+            self.assertGreaterEqual(waq._parse_strict_utc(stored_pass['observed_at']),
+                                    waq._parse_strict_utc(developer['created_at']))
+            # The stored PASS alone would allow dispatch; the gate does not.
+            self.assertIsNone(wa.quota_refusal(store, WORKER))
+            self.assertTrue(start_failure.auth_refusal_unrecorded(store, WORKER))
+            self.assertEqual(self._gate(store), wa.REFUSAL_CODE)
+            self.assertEqual(self._gate(store), wa.REFUSAL_CODE)
+            self.assertEqual(calls, ['HOLD'] * 3)
+            self.assertEqual(self.quota_entry(store), stored_pass)
+            self.assertNotIn('error_cause', store.get(evidence._TASK_ID)['developer'])
+        # Once its hold write lands, the gate writes the hold over that exact
+        # PASS, marks the refusal it read first, and still refuses.
+        self.assertEqual(self._gate(store), wa.REFUSAL_CODE)
+        hold = self.quota_entry(store)
+        self.assertTrue(start_failure.is_auth_hold(hold, WORKER))
+        self.assertEqual(store.get(evidence._TASK_ID)['developer'].get('error_cause'), MARK)
+        self.assertEqual(self._gate(store), wa.REFUSAL_CODE)
+        self.assertEqual(self.quota_entry(store), hold)
+        # Ordinary outcomes do not replace the hold; only a recovery ends it.
+        self.assertEqual(wa.observe(store, self._available()), wa.AVAILABLE)
+        self.assertEqual(self.quota_entry(store), hold)
+        self._recover(store, hold)
+        self.assertIsNone(self._gate(store))
+        self.assertEqual(wa.observe(store, self._available()), wa.AVAILABLE)
+        self.assertFalse(start_failure.is_auth_hold(self.quota_entry(store), WORKER))
+        self.assertIsNone(self._gate(store))
+
+    def test_v91_f1_a_stored_hold_marks_the_refusal_at_the_gate(self):
+        # The hold lands only after the refusal was stored unmarked (observe's
+        # write): the gate reads the refusal, then the hold, and marks it.
+        with self._failing_observation_writes(hold_only=True):
+            code, store, _printed = self._auth_run(403)
+        self.assertEqual(code, 1)
+        self.assertNotIn('error_cause', store.get(evidence._TASK_ID)['developer'])
+        with mock.patch.object(waq, 'mark_auth_refusals'):
+            # observe's own mark is skipped here, so only the gate can mark.
+            self.assertEqual(wa.observe(store, store.get(evidence._TASK_ID)), AUTH)
+        hold = self.quota_entry(store)
+        self.assertTrue(start_failure.is_auth_hold(hold, WORKER))
+        self.assertNotIn('error_cause', store.get(evidence._TASK_ID)['developer'])
+        self.assertEqual(self._gate(store), wa.REFUSAL_CODE)
+        self.assertEqual(store.get(evidence._TASK_ID)['developer'].get('error_cause'), MARK)
+        self.assertEqual(self.quota_entry(store), hold)
+        self._recover(store, hold)
+        self.assertIsNone(self._gate(store))
 
     def test_v92_f1_other_stored_failures_do_not_refuse(self):
         for fields in ({'api_error_status': 500}, {'api_error_status': 429}, {}):
@@ -606,6 +728,83 @@ class AuthHoldMarkerTests(unittest.TestCase):
                 self.assertFalse(start_failure.is_auth_hold(value, worker))
 
 
+class _TaskList:
+    """A store-shaped stub: fixed Task records, a bound developer write, no observation."""
+
+    def __init__(self, records):
+        self.records = records
+        self.updates = []
+
+    def task_ids(self):
+        return list(self.records)
+
+    def get(self, task_id):
+        return copy.deepcopy(self.records[task_id])
+
+    def record_worker_observation(self, **_observation):
+        raise AssertionError('no observation write expected')
+
+    def compare_and_update(self, task_id, *, expected, **changes):
+        if self.records[task_id].get('developer') != expected['developer']:
+            raise LLMToolError('TASK_STORE_CONFLICT')
+        self.updates.append(task_id)
+        self.records[task_id].update(copy.deepcopy(changes))
+
+
+class UnrecordedAuthRefusalTests(unittest.TestCase):
+    """v91 F1: coverage is the stored mark only; no observation time is read."""
+
+    @staticmethod
+    def developer(**fields):
+        return dict({'provider_profile': 'claude', 'state': 'BLOCKED', 'error_code': AUTH,
+                     'assignment_id': 'a' * 32, 'created_at': '2026-12-01T00:00:00Z'},
+                    **fields)
+
+    def store(self):
+        return _TaskList({
+            't1': {'developer': self.developer()},
+            't2': {'developer': self.developer(error_cause=MARK)},
+            't3': {'developer': self.developer(error_code='CLAUDE_STATUS_FAILED')},
+            't4': {'developer': self.developer(provider_profile='agy')},
+            't5': {'developer': None, 'start_failures': [
+                {'failed_developer': self.developer(assignment_id='b' * 32)}]},
+            't6': {'developer': self.developer(error_cause='OTHER_CAUSE')},
+            't7': {'developer': self.developer(error_code='CLAUDE_QUOTA_EXHAUSTED')},
+        })
+
+    def test_only_unmarked_auth_refusals_are_listed(self):
+        store = self.store()
+        found = start_failure.unrecorded_auth_refusals(store, WORKER)
+        self.assertEqual([(task_id, current) for task_id, _developer, current in found],
+                         [('t1', True), ('t5', False), ('t6', True)])
+        self.assertTrue(start_failure.auth_refusal_unrecorded(store, WORKER))
+        for worker in ('agy', 'opencode-developer', 'gw-agent', 'claude-reviewer'):
+            self.assertEqual(start_failure.unrecorded_auth_refusals(store, worker), [])
+        # A store that does not list, read and record is never scanned.
+        self.assertEqual(start_failure.unrecorded_auth_refusals(object(), WORKER), [])
+        marked_only = _TaskList({'t2': {'developer': self.developer(error_cause=MARK)}})
+        self.assertFalse(start_failure.auth_refusal_unrecorded(marked_only, WORKER))
+
+    def test_marking_binds_the_record_read_and_skips_archived(self):
+        store = self.store()
+        waq.mark_auth_refusals(store, start_failure.unrecorded_auth_refusals(store, WORKER))
+        self.assertEqual(store.updates, ['t1', 't6'])
+        self.assertEqual(store.records['t1']['developer']['error_cause'], MARK)
+        # Only the archived refusal, which cannot be marked, stays unrecorded.
+        self.assertEqual([task_id for task_id, _d, _c in
+                          start_failure.unrecorded_auth_refusals(store, WORKER)], ['t5'])
+
+    def test_a_record_changed_after_the_read_is_not_marked(self):
+        store = self.store()
+        refusals = start_failure.unrecorded_auth_refusals(store, WORKER)
+        store.records['t1']['developer'] = self.developer(assignment_id='c' * 32)
+        waq.mark_auth_refusals(store, refusals)
+        self.assertEqual(store.updates, ['t6'])
+        self.assertNotIn('error_cause', store.records['t1']['developer'])
+        self.assertIn('t1', [task_id for task_id, _d, _c in
+                             start_failure.unrecorded_auth_refusals(store, WORKER)])
+
+
 def auth_failed_record(**developer_overrides):
     return status_pure.status_failed_record(
         **dict({'error_code': AUTH, 'claude_failure_evidence': dict(AUTH_EVIDENCE)},
@@ -723,7 +922,7 @@ def load_tests(loader, tests, pattern):
     # Only this module's own tests, not the inherited ones of the reused harnesses.
     suite = unittest.TestSuite()
     for case in (RouteAuthClassificationTests, AuthHoldTests, AuthHoldMarkerTests,
-                 AuthRetryChecksTests):
+                 UnrecordedAuthRefusalTests, AuthRetryChecksTests):
         suite.addTests(loader.loadTestsFromTestCase(case))
     for case in (DelegateAuthRecordTests, AuthRetryStartTests):
         for name in loader.getTestCaseNames(case):

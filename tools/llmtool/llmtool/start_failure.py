@@ -2,7 +2,7 @@
 
 Design: docs/design/start-failure-retry-2188.md, sections 2 and 4 (PR 1, not
 wired). Nothing here writes a Task, a D6 or the network, and nothing reads one
-except auth_refusal_unrecorded (#3840), which reads Tasks only through the
+except unrecorded_auth_refusals (#3840), which reads Tasks only through the
 caller's store. The live D6 check (section 2 check 6) is the caller's injected
 ``d6_unchanged`` probe.
 
@@ -120,6 +120,13 @@ STATUS_FAILURE_MAX_TURNS = 1
 AUTH_REFUSAL_CODE = 'CLAUDE_AUTH_REFUSED'
 # #3840: the kind bound into an auth refusal hold's evidence digest.
 AUTH_HOLD_KIND = 'CLAUDE_AUTH_REFUSAL_HOLD'
+# #3840 v91 F1: the fixed developer.error_cause of a stored auth refusal whose
+# hold is known to have been in place after the refusal happened: written
+# before the refusal record (task_submission_cli._persist_claude_route_refusal),
+# or by a writer that read the stored refusal and then wrote or read the hold
+# (worker_availability_quota.mark_auth_refusals). Only a recorded recovery
+# ends that hold, so the refusal stays covered; no observation time decides it.
+AUTH_HOLD_RECORDED_CAUSE = 'CLAUDE_AUTH_HOLD_RECORDED'
 
 # #2367 P0-B: the quota stop each progress-recording route writes (AGY and
 # Claude; task_store gates 'progress' to these two profiles), and the exact
@@ -474,38 +481,44 @@ def scans_tasks(store):
         return False
 
 
-def auth_refusal_unrecorded(store, worker, entry):
-    """#3840 v92 F1: whether a stored Claude auth refusal has no quota entry after it.
+def unrecorded_auth_refusals(store, worker):
+    """#3840 v91/v92 F1: the stored Claude auth refusals not marked as held.
 
-    The Task is marked refused before its hold is written, so a failed hold
-    write leaves a stored auth refusal whose dispatch time (its Developer
-    created_at) is later than the worker's quota entry ``entry``, or there is
-    no entry at all. The hold, a recovery and every later entry are observed
-    at or after that time, so once one is recorded the refusal is covered.
+    Returns a list of (task_id, developer, current) for each stored Developer
+    record (the Task's current one, ``current`` True, or a failed start it
+    archived) with AUTH_REFUSAL_CODE whose error_cause is not
+    AUTH_HOLD_RECORDED_CAUSE. Such a refusal was stored while its hold write
+    failed, so no quota entry can show it is covered: an entry recorded after
+    its Developer was assigned may still predate the refusal (v91 F1). Coverage
+    is the stored marker only; no observation or Task time is compared.
 
     The only function here that reads anything: it lists and reads Tasks
     through the caller's ``store``, and only for the Claude Developer worker
     and a store whose class lists Tasks, reads them and records observations
-    (a TaskStore); for any other it is False. A Task that cannot be read is
+    (a TaskStore); for any other it is empty. A Task that cannot be read is
     skipped; a failing Task list raises to the caller. It writes nothing.
     """
     if worker != 'claude-developer' or not scans_tasks(store):
-        return False
-    seen = _strict_utc(entry.get('observed_at')) if type(entry) is dict else None
+        return []
+    found = []
     for task_id in store.task_ids():
         try:
             record = store.get(task_id)
         except Exception:
             continue
+        current = record.get('developer') if type(record) is dict else None
         for developer in _stored_developers(record):
-            if (type(developer) is not dict or
-                    developer.get('provider_profile') != 'claude' or
-                    developer.get('error_code') != AUTH_REFUSAL_CODE):
-                continue
-            refused = _strict_utc(developer.get('created_at'))
-            if seen is None or (refused is not None and seen < refused):
-                return True
-    return False
+            if (type(developer) is dict and
+                    developer.get('provider_profile') == 'claude' and
+                    developer.get('error_code') == AUTH_REFUSAL_CODE and
+                    developer.get('error_cause') != AUTH_HOLD_RECORDED_CAUSE):
+                found.append((task_id, developer, developer is current))
+    return found
+
+
+def auth_refusal_unrecorded(store, worker):
+    """#3840 v92 F1: whether any stored Claude auth refusal is not marked as held."""
+    return bool(unrecorded_auth_refusals(store, worker))
 
 
 def is_auth_hold(entry, worker):

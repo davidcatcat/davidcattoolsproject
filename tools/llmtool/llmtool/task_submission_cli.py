@@ -47,6 +47,7 @@ from . import developer_stderr
 from . import codex_direct_developer
 from . import worker_dispatch
 from . import worker_availability
+from . import worker_availability_quota
 from . import gateway_profiles
 from . import repair_policy
 from .developer_output_normalize import _HUNK
@@ -260,45 +261,55 @@ def _quota_basis(provider, view):
 def _quota_gate(store, provider, **gate_args):
     """#1019: run the quota gate unchanged; return (its refusal, its basis).
 
-    #3840 v92 F1: when it does not refuse the Claude Developer, the stored auth
-    refusals are checked too (_auth_hold_refusal).
+    #3840 v92 F1: for the Claude Developer the stored auth refusals are checked
+    too (_auth_hold_refusal), also when the quota gate refuses, so a refusal
+    whose hold is in place is marked; its refusal is used when the gate's is None.
     """
     read = _GateAvailabilityRead(store)
     worker = worker_dispatch.worker_key_for(provider)
     refusal = worker_availability.quota_refusal(read, worker, **gate_args)
-    if refusal is None and worker == 'claude-developer':
-        refusal = _auth_hold_refusal(store, worker, **gate_args)
+    if worker == 'claude-developer':
+        held = _auth_hold_refusal(store, worker, **gate_args)
+        if refusal is None:
+            refusal = held
     return refusal, _quota_basis(provider, read.view)
 
 
 def _auth_hold_refusal(store, worker, *, owner_assignment_ref=None, policy_task_id=None,
                        now=None):
-    """#3840 v92 F1: REFUSAL_CODE when a stored auth refusal has no recorded hold.
+    """#3840 v92/v91 F1: REFUSAL_CODE while a stored auth refusal is not marked as held.
 
-    A Task is marked CLAUDE_AUTH_REFUSED before its hold is written, so a
-    failed hold write must not leave the worker dispatchable. A stored auth
-    refusal with no quota entry at or after it (start_failure.
-    auth_refusal_unrecorded) refuses dispatch. The missing hold is then written
-    once, guarded by the entry read here (create-only or that exact entry), so
-    record_owner_recovery can release it; the refusal stands whether or not
-    that write succeeds. Owner policy comes first, as in quota_refusal. An
-    unreadable Task list does not refuse, as unreadable observations do not.
+    A refusal record carries start_failure.AUTH_HOLD_RECORDED_CAUSE only when
+    its hold was written before it was stored, or was marked later by a writer
+    that read it and then wrote or read the hold. An unmarked refusal (its hold
+    write failed) refuses dispatch whatever the stored quota entry says: an
+    entry recorded after the assignment may still predate the refusal (v91
+    F1), so no observation time is trusted. The Tasks are read first; then a
+    hold already stored marks them, or the missing hold is written once,
+    guarded by the entry read here (create-only or that exact entry), and a
+    written hold marks them, so record_owner_recovery can release it. The
+    refusal stands whether or not that write or mark succeeds. Owner policy
+    comes first, as in quota_refusal. An unreadable Task list does not refuse,
+    as unreadable observations do not.
     """
     if worker != 'claude-developer' or not start_failure.scans_tasks(store):
+        return None
+    try:
+        refusals = start_failure.unrecorded_auth_refusals(store, worker)
+    except Exception:
+        return None
+    if not refusals:
+        return None
+    decision = worker_dispatch.evaluate(worker, owner_assignment_ref, policy_task_id)
+    if not decision.allowed:
         return None
     try:
         entry = store.get_worker_observations()[worker][worker_availability.QUOTA_LAYER]
     except Exception:
         entry = None
-    try:
-        if not start_failure.auth_refusal_unrecorded(store, worker, entry):
-            return None
-    except Exception:
-        return None
-    decision = worker_dispatch.evaluate(worker, owner_assignment_ref, policy_task_id)
-    if not decision.allowed:
-        return None
-    if not start_failure.is_auth_hold(entry, worker):
+    if start_failure.is_auth_hold(entry, worker):
+        worker_availability_quota.mark_auth_refusals(store, refusals)
+    else:
         hold = start_failure.auth_hold_fields(
             worker, now or datetime.now(timezone.utc), worker_availability.MAX_RESET_WINDOW)
         for guard in start_failure.quota_entry_guards(entry):
@@ -306,9 +317,10 @@ def _auth_hold_refusal(store, worker, *, owner_assignment_ref=None, policy_task_
                 store.record_worker_observation(
                     worker_key=worker, layer=worker_availability.QUOTA_LAYER,
                     **hold, **guard)
-                break
             except Exception:
                 continue
+            worker_availability_quota.mark_auth_refusals(store, refusals)
+            break
     return worker_availability.REFUSAL_CODE
 
 
@@ -9473,6 +9485,14 @@ def _persist_claude_route_refusal(store, task_id, developer, exc, error_code, *,
     if exc.progress is not None:
         developer['progress'] = exc.progress
     _attach_partial_work(developer, exc, error_code)
+    if error_code == start_failure.AUTH_REFUSAL_CODE and not owner_gate_denied:
+        # #3840 v91 F1: the hold first (as #2367 files gw-agent holds), so the
+        # refusal is stored already held and says so. A failed hold write
+        # stores it unmarked; the dispatch gate then refuses until a hold is
+        # in place and a recovery is recorded (_auth_hold_refusal).
+        developer.pop('error_cause', None)
+        if worker_availability_quota.record_auth_hold(store):
+            developer['error_cause'] = start_failure.AUTH_HOLD_RECORDED_CAUSE
     # #3347: the refusal's fixed snapshot facts, when it carries them.
     _attach_snapshot_failure_cause(developer, exc)
     store.update(task_id, developer=developer)

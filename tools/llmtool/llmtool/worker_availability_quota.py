@@ -85,9 +85,12 @@ def observe(store, record, *, now=None, reset_at=None):
     developer = record['developer']
     if (worker == 'claude-developer' and
             developer.get('error_code') == _sf.AUTH_REFUSAL_CODE):
+        # v91 F1: the refusals read before the hold write are marked after it.
+        refusals = _unmarked_refusals(store, worker)
         store.record_worker_observation(
             worker_key=worker, layer=_m.QUOTA_LAYER,
             **_sf.auth_hold_fields(worker, observed, _m.MAX_RESET_WINDOW))
+        mark_auth_refusals(store, refusals)
         return _sf.AUTH_REFUSAL_CODE
     if result is not None:
         status = 'PASS' if result == _m.AVAILABLE else 'FAIL'
@@ -112,6 +115,8 @@ def _guarded_write(store, worker, **fields):
     A hold recorded after the read refuses the write; the next read finds it
     and nothing is written (False). An expired entry reads UNKNOWN, so each
     stored status is tried; the other fields bind the exact entry.
+    v92/v91 F1: while a stored auth refusal is not marked as held, the write
+    is that hold instead, and the refusals read before it are then marked.
     """
     for _attempt in range(3):
         try:
@@ -121,18 +126,72 @@ def _guarded_write(store, worker, **fields):
         if _sf.is_auth_hold(entry, worker):
             return False
         write = fields
-        if _sf.auth_refusal_unrecorded(store, worker, entry):  # v92 F1: its hold
+        refusals = _sf.unrecorded_auth_refusals(store, worker)
+        if refusals:
             write = _sf.auth_hold_fields(worker, fields['observed_at'], _m.MAX_RESET_WINDOW)
         for guard in _sf.quota_entry_guards(entry):
             try:
                 store.record_worker_observation(
                     worker_key=worker, layer=_m.QUOTA_LAYER, **write, **guard)
-                return write is fields
             except LLMToolError as exc:
                 if 'WORKER_AVAILABILITY_CHANGED' not in (
                         str(exc), getattr(exc, 'task_store_error_code', None)):
                     raise
+                continue
+            mark_auth_refusals(store, refusals)
+            return write is fields
     raise LLMToolError('WORKER_AVAILABILITY_CHANGED')
+
+
+def _unmarked_refusals(store, worker):
+    """The unmarked stored auth refusals, or none when the Task list fails."""
+    try:
+        return _sf.unrecorded_auth_refusals(store, worker)
+    except Exception:
+        return []
+
+
+def record_auth_hold(store, *, now=None):
+    """#3840 v91 F1: write the Claude Developer auth hold; True when it was written.
+
+    Called before a refusal record is stored, so a refusal stored after a True
+    result is already held (its record then carries AUTH_HOLD_RECORDED_CAUSE).
+    Holds only the hold's own fields; never raises.
+    """
+    worker = 'claude-developer'
+    try:
+        if not callable(getattr(type(store), 'record_worker_observation', None)):
+            return False
+        store.record_worker_observation(
+            worker_key=worker, layer=_m.QUOTA_LAYER,
+            **_sf.auth_hold_fields(worker, _m._utc_now(now), _m.MAX_RESET_WINDOW))
+        return True
+    except Exception:
+        return False
+
+
+def mark_auth_refusals(store, refusals):
+    """#3840 v91 F1: mark stored auth refusals whose hold is now in place.
+
+    ``refusals`` (start_failure.unrecorded_auth_refusals) must have been read
+    before the caller wrote the hold, or before it read the hold as stored, so
+    the hold was in place after each refusal was stored and only a recovery
+    recorded after that can end it. Each current Developer record is marked
+    with AUTH_HOLD_RECORDED_CAUSE by one write bound to the exact record read;
+    an archived one cannot be marked. A failed mark leaves the refusal
+    unmarked, so the dispatch gate keeps refusing (fail closed). Never raises.
+    """
+    if not callable(getattr(type(store), 'compare_and_update', None)):
+        return
+    for task_id, developer, current in refusals or ():
+        if not current or type(developer) is not dict:
+            continue
+        try:
+            store.compare_and_update(
+                task_id, expected={'developer': developer},
+                developer=dict(developer, error_cause=_sf.AUTH_HOLD_RECORDED_CAUSE))
+        except Exception:
+            continue
 
 
 def observe_reviewer(store, worker, *, task_id=None, reviewer_task=None,
