@@ -1037,6 +1037,12 @@ def _task_view(record):
         view['pm_route_binding'] = record['pm_route_binding']
     if 'pm_provenance' in record:
         view['pm_provenance'] = record['pm_provenance']
+    # #3965: keep the published PR, merge evidence and lineage readable on the
+    # Task record, so a delivered-outside close shows its PR, merge SHA and
+    # Owner reference through `task show`.
+    for key in ('issue', 'published_pr', 'merge_attempt', 'merged_into', 'lineage'):
+        if key in record:
+            view[key] = record[key]
     if record['schema_version'] == 2:
         if 'completion' in record:
             view['completion'] = record['completion']
@@ -1144,6 +1150,16 @@ def add_task_submission_parsers(actions):
     supersede.add_argument('--max-tasks', type=int, default=None, metavar='N',
                            help=('lower the number of Tasks per run '
                                  f'(1-{SUPERSEDE_CLOSURE_MAX})'))
+    # #3965: end an OPEN Task as CLOSED when the Owner had its PR merged outside.
+    delivered_outside = actions.add_parser(
+        'delivered-outside',
+        help=('End an OPEN Task as CLOSED when its published PR was merged at its '
+              'recorded head by the Owner relay'))
+    delivered_outside.add_argument('task_id', metavar='ID', help='existing durable Task ID')
+    delivered_outside.add_argument('--owner-ref', required=True, metavar='URL',
+                                   help='Owner relayed-decision issue comment URL')
+    delivered_outside.add_argument('--pm-session', required=True,
+                                   help='native PM session UUID (or stored pm- session ID)')
     submit =actions.add_parser('submit', help='Submit a development request to an explicit PM provider profile')
     submit.add_argument('--provider', required=True, help='configured PM provider profile; no implicit default')
     submit.add_argument('--issue', type=int,
@@ -2259,6 +2275,21 @@ def run_task_supersede_closure(args, *, store=None, stdout=None, gh_runner=None,
             execute=execute)
     return _lineage_cli(store, stdout, call,
                         exit_code=lambda summary: 1 if summary['refusals'] else 0)
+
+
+def run_task_delivered_outside(args, *, store=None, stdout=None, github_get=None):
+    """#3965: end an OPEN Task as CLOSED after the Owner had its PR merged.
+
+    Refuses without writing when the Task is not the PM's, is abandoned, is not
+    open, has no published PR merged at its recorded head, or the Owner
+    reference is not a valid relayed-decision link. The module keeps the
+    evidence in the Task's existing fields.
+    """
+    from . import delivered_outside
+    return _lineage_cli(store, stdout, lambda store: delivered_outside.delivered_outside(
+        store, args.task_id,
+        pm_session=active_pm_inbox.pm_session_key(args.pm_session),
+        owner_ref=getattr(args, 'owner_ref', None), github_get=github_get))
 
 
 def _lineage_cli(store, stdout, call, *, exit_code=None):
