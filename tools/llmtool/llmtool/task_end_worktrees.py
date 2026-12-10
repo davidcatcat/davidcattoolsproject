@@ -10,10 +10,13 @@ Each worktree is reported as deleted or kept with the reason.  Nothing calls
 this module yet; the value it returns is the whole contract.
 
 The facts are worked out from the Task records, the D6 registry, Git and the
-running processes.  A repair Task names the ended Task in its ``repair_packet``
-and a correction Task names it in ``continues``; either has ended with it, even
-though its own record stays open.  A worktree used by a Task with a refusal
-code ending in ``_SENSITIVE`` is kept as evidence.
+running processes.  When the ended Task was merged, its repair Tasks and the
+Tasks it corrects have ended with it, even though their own records stay open.
+An abandoned or dropped Task ends none of them: an open repair or correction
+still at work in the worktree keeps it.  A worktree used by a Task with a
+refusal code ending in ``_SENSITIVE`` (in ``error_code`` or ``error_cause``) or
+one that ended ``DEVELOPER_RESULT_PERSISTENCE_REJECTED`` is kept as evidence.
+A Task record that cannot be read keeps the worktree too.
 
 Safety rules, applied before any removal:
 
@@ -73,8 +76,17 @@ REPAIR_PACKET_FIELD = 'repair_packet'
 # A dropped Task records the end in its lineage, never in derive_state.
 DROPPED_LINEAGE_STATE = 'DROPPED'
 # Stored refusal-code fields; a value ending in ``_SENSITIVE`` is evidence.
-REFUSAL_FIELDS = ('refusal_code', 'error_code', 'blocked_code', 'code')
+# ``error_cause`` is the route's fixed code behind a coarse error_code (#2532),
+# so it can carry the store's refusal of a Developer result.
+REFUSAL_FIELDS = ('refusal_code', 'error_code', 'error_cause',
+                  'blocked_code', 'code')
 SENSITIVE_SUFFIX = '_SENSITIVE'
+# A Developer result the store refused to persist; the worktree is evidence.
+RESULT_PERSISTENCE_REJECTED = 'DEVELOPER_RESULT_PERSISTENCE_REJECTED'
+# The stored code, state or result fields that can carry that rejection.
+RESULT_PERSISTENCE_FIELDS = ('error_code', 'error_cause', 'pm_error_code',
+                             'refusal_code', 'blocked_code', 'code',
+                             'state', 'result', 'outcome')
 
 MAX_SAVE_BYTES = 1024 * 1024
 MAX_REGISTRY_BYTES = 64 * 1024
@@ -175,13 +187,83 @@ def _repair_packet_task(record):
     return packet.get('task') if type(packet) is dict else None
 
 
-def _ended_with(record, ended_task_id):
-    """True when a repair/correction Task ended together with this Task."""
+def _record_merged(record):
+    """True when the record is a merged Task, not merely dropped or abandoned."""
+    if type(record) is not dict:
+        return False
+    lineage = record.get('lineage')
+    if type(lineage) is dict and lineage.get('state') == DROPPED_LINEAGE_STATE:
+        return False
+    dropped_at = record.get('dropped_at')
+    if type(dropped_at) is str and dropped_at != '':
+        return False
+    if 'abandonment' in record:
+        return False
+    try:
+        return derive_state(record) == 'COMPLETED'
+    except Exception:
+        return False
+
+
+def _ended_task_merged(ended_task_id, records):
+    """True only when the ended Task's own record shows a merge."""
+    if ended_task_id is None or type(records) not in (list, tuple):
+        return False
+    for record in records:
+        if type(record) is dict and record.get('task_id') == ended_task_id:
+            return _record_merged(record)
+    return False
+
+
+def _ended_with_ids(records, ended_task_id):
+    """The Task IDs that ended together with the ended Task.
+
+    Only a merged Task carries its repair Tasks and the Tasks it corrects
+    (directly or through one another) to an end. A repair Task names the Task
+    it repairs in its repair packet, and a Task names the Task it corrects in
+    ``continues``, so the ended Task's ``continues`` chain are the Tasks it
+    corrects. An open correction *of* the ended Task is deliberately not
+    added: its ``continues`` points at the ended Task, and it stays unfinished
+    while it is still at work. A dropped or abandoned Task ends nothing this
+    way, so an open repair or correction keeps the worktree.
+    """
+    if not _ended_task_merged(ended_task_id, records):
+        return frozenset()
+    ended = {ended_task_id}
+    by_id = {}
+    repairs = []
+    for record in records:
+        if type(record) is not dict:
+            continue
+        task_id = record.get('task_id')
+        if type(task_id) is not str:
+            continue
+        by_id.setdefault(task_id, record)
+        target = _repair_packet_task(record)
+        if type(target) is str:
+            repairs.append((task_id, target))
+    changed = True
+    while changed:
+        changed = False
+        for task_id, target in repairs:
+            if target in ended and task_id not in ended:
+                ended.add(task_id)
+                changed = True
+        for task_id in tuple(ended):
+            record = by_id.get(task_id)
+            if type(record) is dict:
+                previous = record.get(CONTINUES_FIELD)
+                if type(previous) is str and previous not in ended:
+                    ended.add(previous)
+                    changed = True
+    return frozenset(ended)
+
+
+def _ended_with(record, ended_task_id, records):
+    """True when a repair/correction Task ended with the merged ended Task."""
     if type(record) is not dict or ended_task_id is None:
         return False
-    if record.get(CONTINUES_FIELD) == ended_task_id:
-        return True
-    return _repair_packet_task(record) == ended_task_id
+    return record.get('task_id') in _ended_with_ids(records, ended_task_id)
 
 
 def _users_of(name, records):
@@ -204,22 +286,32 @@ def _users_of(name, records):
 def _all_tasks_ended(name, records, ended_task_id):
     """True when every Task that uses the worktree has ended.
 
-    A repair/correction Task that names ``ended_task_id`` has ended with it.
-    When no record can be found to use the worktree the answer is unknown
-    (None), which keeps the worktree.
+    A repair Task and a Task the ended Task corrects have ended with it only
+    when it was merged; an open correction of it and any open repair or
+    correction of an abandoned or dropped Task do not. When no record can be
+    found to use the worktree the answer is unknown (None), which keeps the
+    worktree.
     """
     users = _users_of(name, records)
     if not users:
         return None
+    ended_with = _ended_with_ids(records, ended_task_id)
     for record in users:
-        if _record_ended(record) or _ended_with(record, ended_task_id):
+        task_id = record.get('task_id')
+        if _record_ended(record) or task_id in ended_with:
             continue
         return False
     return True
 
 
 def _refusal_sensitive(record):
-    """True when the record carries a refusal code ending in _SENSITIVE."""
+    """True when the record carries sensitive-refusal evidence.
+
+    A refusal code ending in ``_SENSITIVE`` is evidence, including the route's
+    ``error_cause``. So is a result the store refused to persist, named by
+    ``RESULT_PERSISTENCE_REJECTED``: the record need not also carry the
+    refusal in ``error_cause``.
+    """
     if type(record) is not dict:
         return False
     holders = [record]
@@ -234,6 +326,9 @@ def _refusal_sensitive(record):
             value = holder.get(field_name)
             if type(value) is str and value.endswith(SENSITIVE_SUFFIX):
                 return True
+        if any(holder.get(field_name) == RESULT_PERSISTENCE_REJECTED
+               for field_name in RESULT_PERSISTENCE_FIELDS):
+            return True
     return False
 
 
@@ -422,7 +517,7 @@ def _keep(entry, reason):
     return WorktreeOutcome(entry.kind, entry.name, KEPT, reason)
 
 
-def _handle(entry, environment, ended, ended_task_id):
+def _handle(entry, environment, ended, ended_task_id, ended_record=None):
     """Decide and act on one named worktree."""
     if not ended:
         return _keep(entry, REASON_TASK_NOT_ENDED)
@@ -435,6 +530,12 @@ def _handle(entry, environment, ended, ended_task_id):
     root = registry_record['root_realpath']
     try:
         records = environment.task_records()
+        if (type(records) in (list, tuple) and type(ended_record) is dict and
+                ended_record.get('task_id') == ended_task_id and
+                not any(type(item) is dict and
+                        item.get('task_id') == ended_task_id
+                        for item in records)):
+            records = list(records) + [ended_record]
         facts = environment.facts(entry.name, root, ended_task_id, records)
     except Exception:
         facts = None
@@ -480,7 +581,7 @@ def end_task_worktrees(record, environment, *, ended_task_id=None):
     if ended_task_id is None and type(record) is dict:
         ended_task_id = record.get('task_id')
     ended = _record_ended(record)
-    outcomes = tuple(_handle(entry, environment, ended, ended_task_id)
+    outcomes = tuple(_handle(entry, environment, ended, ended_task_id, record)
                      for entry in naming.entries)
     return EndResult(outcomes, naming.naming_incomplete)
 
@@ -715,14 +816,15 @@ def default_environment(canonical_root, tasks_root, *, store=None):
         return _read_registry_record(registry_dir / (name + '.json'))
 
     def task_records():
+        # An unreadable Task record makes every worktree answer unknown; the
+        # caller then keeps the worktree instead of deleting it on a partial
+        # view.
         records = []
         for task_id in store.task_ids():
-            try:
-                record = store.get(task_id)
-            except Exception:
-                continue
-            if type(record) is dict:
-                records.append(record)
+            record = store.get(task_id)
+            if type(record) is not dict:
+                raise ValueError('unreadable task record')
+            records.append(record)
         return records
 
     def facts(name, root, ended_task_id, records):
