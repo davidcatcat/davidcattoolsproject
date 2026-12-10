@@ -56,6 +56,11 @@ class SensitivePathsTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(sensitive_paths.is_sensitive(path))
 
+    def test_developer_diff_screen_module_is_sensitive(self):
+        # #3989: a change to the screen's module needs a security review.
+        self.assertTrue(sensitive_paths.is_sensitive(
+            'tools/llmtool/llmtool/developer_diff_screen.py'))
+
     def test_remote_developer_modules_are_sensitive(self):
         # #3921: the EC2 sandbox boundary and the remote Developer run.
         for path in (

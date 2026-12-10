@@ -27,6 +27,7 @@
     "tools/llmtool/llmtool/task_completion_part5.py",
     "tools/llmtool/llmtool/task_store.py",
     "tools/llmtool/llmtool/task_submission_cli.py",
+    "tools/llmtool/llmtool/developer_diff_screen.py",
     "tools/llmtool/llmtool/review_authority.py",
     "tools/llmtool/llmtool/review_dispatch.py",
     "tools/llmtool/llmtool/review_result.py",

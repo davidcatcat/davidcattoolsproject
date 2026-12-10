@@ -11,7 +11,8 @@ is plain code, never a hardcoded value:
 * the contiguous new-side block of added lines holding it parses with ``ast``;
 * the keyword is exactly an assignment target, an annotated target, a walrus
   target, a parameter or a keyword argument, and its value is a name,
-  attribute or call with no string or bytes literal anywhere in it (a bare
+  attribute or call with no string or bytes literal anywhere in it, or has no
+  value at all (``None``) or an empty text (``''`` or ``b''``) (a bare
   annotation has no value; any annotation must itself be literal-free).
 
 Each release removes only that one proven match. Every other shared pattern
@@ -438,6 +439,10 @@ def _target(node, delimiter):
 
 
 def _plain(node):
+    """True for code values, and for None or an empty text that hides nothing."""
+    if isinstance(node, ast.Constant):
+        return node.value is None or (
+            isinstance(node.value, (str, bytes)) and not node.value)
     return isinstance(node, (ast.Name, ast.Attribute, ast.Call)) and _literal_free(node)
 
 
