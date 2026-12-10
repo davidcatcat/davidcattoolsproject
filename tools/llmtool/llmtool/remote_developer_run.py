@@ -228,7 +228,7 @@ sys.stdout.flush()
 '''
 
 _REQUIRED_HOST_KEYS = frozenset(('host', 'user', 'repo_path', 'executable', 'config_dirs'))
-_ALLOWED_HOST_KEYS = _REQUIRED_HOST_KEYS | frozenset(('port', 'base'))
+_ALLOWED_HOST_KEYS = _REQUIRED_HOST_KEYS | frozenset(('port', 'base', 'ssh_config'))
 _DEFAULT_TIMEOUT_SECONDS = 600
 _DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024
 _DEFAULT_MAX_TOTAL_BYTES = 5 * 1024 * 1024
@@ -253,6 +253,9 @@ def _validate_host_entry(host_entry: Any) -> dict[str, Any]:
         raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID)
     keys = set(host_entry.keys())
     if not _REQUIRED_HOST_KEYS.issubset(keys) or not keys.issubset(_ALLOWED_HOST_KEYS):
+        raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID)
+    ssh_config = host_entry.get('ssh_config', False)
+    if type(ssh_config) is not bool:
         raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID)
     try:
         valid_host = remote_run_process._validate_host(host_entry['host'])
@@ -303,6 +306,7 @@ def _validate_host_entry(host_entry: Any) -> dict[str, Any]:
         'config_dirs': validated_dirs,
         'port': valid_port,
         'base': valid_base,
+        'ssh_config': ssh_config,
     }
 
 
@@ -467,17 +471,19 @@ def _build_host_check_ssh_argv(
     user: str,
     port: int | None,
     launch_record_path: str,
+    use_user_ssh_config: bool = False,
 ) -> tuple[str, ...]:
-    ssh_argv: list[str] = [
-        'ssh',
-        '-F', '/dev/null',
+    ssh_argv: list[str] = ['ssh']
+    if not use_user_ssh_config:
+        ssh_argv.extend(['-F', '/dev/null'])
+    ssh_argv.extend([
         '-T',
         '-o', 'BatchMode=yes',
         '-o', 'ForwardAgent=no',
         '-o', 'ForwardX11=no',
         '-o', 'ClearAllForwardings=yes',
         '-o', 'PermitLocalCommand=no',
-    ]
+    ])
     if port is not None:
         ssh_argv.extend(['-p', str(port)])
     ssh_argv.extend([f'{user}@{host}', 'python3', '-I', '-X', 'utf8', '-', launch_record_path])
@@ -493,19 +499,25 @@ def _run_host_check_script(
     script: str,
     timeout: int | float,
     process_transport: Callable[..., Any] | None,
+    use_user_ssh_config: bool = False,
 ) -> dict[str, Any] | None:
     ssh_argv = _build_host_check_ssh_argv(
         host=host,
         user=user,
         port=port,
         launch_record_path=launch_record_path,
+        use_user_ssh_config=use_user_ssh_config,
     )
     execute_transport = process_transport if process_transport is not None else remote_run_process._ssh_transport
+    # A host that is reached through the user's SSH configuration may be
+    # powered on by this first connection, so it gets the run's own wait
+    # (#3987). Other entries keep the short check limit.
+    call_timeout = timeout if use_user_ssh_config else min(timeout, _HOST_CHECK_TIMEOUT_SECONDS)
     try:
         result = execute_transport(
             ssh_argv,
             script,
-            min(timeout, _HOST_CHECK_TIMEOUT_SECONDS),
+            call_timeout,
         )
     except Exception:
         return None
@@ -531,6 +543,7 @@ def _check_host_hold_clearance(
     launch_record_path: str,
     timeout: int | float,
     process_transport: Callable[..., Any] | None,
+    use_user_ssh_config: bool = False,
 ) -> bool:
     data = _run_host_check_script(
         host=host,
@@ -540,6 +553,7 @@ def _check_host_hold_clearance(
         script=_HOST_HOLD_CHECK_SCRIPT,
         timeout=timeout,
         process_transport=process_transport,
+        use_user_ssh_config=use_user_ssh_config,
     )
     if data is None or set(data) != {'ok', 'state'}:
         return False
@@ -554,6 +568,7 @@ def _attempt_cancel_claim(
     launch_record_path: str,
     timeout: int | float,
     process_transport: Callable[..., Any] | None,
+    use_user_ssh_config: bool = False,
 ) -> tuple[str, str | None]:
     data = _run_host_check_script(
         host=host,
@@ -563,6 +578,7 @@ def _attempt_cancel_claim(
         script=_HOST_CANCEL_CLAIM_SCRIPT,
         timeout=timeout,
         process_transport=process_transport,
+        use_user_ssh_config=use_user_ssh_config,
     )
     if data is None:
         return ('UNKNOWN', None)
@@ -802,6 +818,7 @@ def run_remote_developer(
                 launch_record_path=valid_hold_record_path,
                 timeout=timeout,
                 process_transport=process_transport,
+                use_user_ssh_config=entry.get('ssh_config', False),
             ):
                 try:
                     _clear_host_hold(host_key)
@@ -888,6 +905,7 @@ def run_remote_developer(
                 port=effective_port,
                 launch_record_path=launch_record_path,
                 transport=tracked_process_transport,
+                use_user_ssh_config=entry.get('ssh_config', False),
             )
 
             def runner(
@@ -1013,6 +1031,7 @@ def run_remote_developer(
                         launch_record_path=launch_record_path,
                         timeout=timeout,
                         process_transport=process_transport,
+                        use_user_ssh_config=entry.get('ssh_config', False),
                     )
                     if claim_state != 'CANCELLED':
                         # The host holds a launch decision, or its launch
