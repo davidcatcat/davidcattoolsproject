@@ -13,6 +13,9 @@ Facts use Python names; the command line uses TreeGuard's hyphenated spelling:
     retire-execute  name, digest, backup_to, optional generation,
                     optional integrated_into (refs)
     rebind          name
+    verify          name
+    status          name
+    repair          name
     reconcile       none
 """
 
@@ -90,6 +93,18 @@ _SPECS = {
         (("name", _text),),
         (),
     ),
+    "verify": (
+        (("name", _text),),
+        (),
+    ),
+    "status": (
+        (("name", _text),),
+        (),
+    ),
+    "repair": (
+        (("name", _text),),
+        (),
+    ),
     "reconcile": (
         (),
         (),
@@ -141,6 +156,6 @@ def build_arguments(operation: Any, facts: Any) -> Union[List[str], Refusal]:
         arguments.extend(("--digest", facts["digest"],
                           "--backup-to", facts["backup_to"]))
         return arguments
-    if operation == "rebind":
-        return ["rebind", facts["name"]]
+    if operation in ("rebind", "verify", "status", "repair"):
+        return [operation, facts["name"]]
     return ["reconcile"]
