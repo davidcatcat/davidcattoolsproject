@@ -34,7 +34,11 @@ class OpenCodeNoReadSizeLimit3643Tests(unittest.TestCase):
             methodName='test_run_uses_noninteractive_json_cli_and_returns_real_exit_metadata')
         case.root = self.root
         cli = case.fake_cli(case.event('step_start') + '\n')
-        with patch('llmtool.opencode_direct_developer.worker_dispatch.authorize_dispatch'):
+        # The fake CLI is a real process. Give the version probe a bound well
+        # above the 5-second production default and the run the route's own
+        # default bound, so a slow test machine cannot time either one out.
+        with patch('llmtool.opencode_direct_developer.worker_dispatch.authorize_dispatch'), \
+                patch.object(ocd, 'VERSION_TIMEOUT_SECONDS', 60):
             return ocd.run(
                 root=self.root,
                 read_paths=read_paths,
@@ -43,7 +47,6 @@ class OpenCodeNoReadSizeLimit3643Tests(unittest.TestCase):
                 prelaunch_validate=lambda: True,
                 dispatch_store=object(),
                 dispatch_task_id='a' * 32,
-                timeout_seconds=5,
                 executable=cli,
             )
 
