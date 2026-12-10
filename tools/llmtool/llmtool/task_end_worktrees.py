@@ -1,0 +1,733 @@
+"""End-of-Task worktree cleanup (#3364): name, decide, save, remove.
+
+When a Task has ended (was merged, dropped or abandoned), llmtool knows how
+to name the Developer, Reviewer and AI Debug worktrees stored in its record
+(``task_worktree_names``) and how to decide one worktree's fate from plain
+facts (``worktree_end_decision``).  This module joins the two: it names the
+worktrees of an ended Task, works out for each the five facts the decision
+needs, and deletes it through the existing D6 worktree lifecycle script.
+Each worktree is reported as deleted or kept with the reason.  Nothing calls
+this module yet; the value it returns is the whole contract.
+
+The facts are worked out from the Task records, the D6 registry, Git and the
+running processes.  A repair or correction Task that names the ended Task as
+the one it repairs has ended with it, even though its own record stays open.
+A worktree used by a Task with a refusal code ending in ``_SENSITIVE`` is
+kept as evidence.
+
+Safety rules, applied before any removal:
+
+* only names whose registry record is a matching llmtool task worktree are
+  ever sent for removal;
+* a fact that cannot be worked out keeps the worktree; unknown is never a
+  delete;
+* a worktree still used by another unfinished Task, used by a running
+  process, kept as evidence, or holding commits that exist nowhere else is
+  kept;
+* unsaved changes, new files included, are first saved to a small private
+  file and the saved file is checked.  If either step fails the worktree is
+  kept.  Only after the check does the lifecycle script remove it.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+
+from .resource_locator import ResourceLocatorError, locate_resource, script_candidate_dirs
+from .task_status import derive_state
+from .task_worktree_names import worktree_names
+from .worktree_end_decision import FACTS, KEEP, SAVE_THEN_DELETE, decide
+
+
+DELETED = 'DELETED'
+KEPT = 'KEPT'
+
+REASON_TASK_NOT_ENDED = 'TASK_NOT_ENDED'
+REASON_NOT_REGISTERED = 'NOT_REGISTERED'
+REASON_FACT_UNKNOWN = 'FACT_UNKNOWN'
+REASON_TASK_UNFINISHED = 'TASK_UNFINISHED'
+REASON_PROCESS_IN_USE = 'PROCESS_IN_USE'
+REASON_EVIDENCE = 'EVIDENCE'
+REASON_UNIQUE_COMMITS = 'UNIQUE_COMMITS'
+REASON_SAVE_FAILED = 'SAVE_FAILED'
+REASON_SAVE_UNVERIFIED = 'SAVE_UNVERIFIED'
+REASON_REMOVE_REJECTED = 'REMOVE_REJECTED'
+
+# A Task has ended only when llmtool derives a terminal end for it.  A Task
+# that is merely FAILED may still be actionable, so it is not listed here.
+ENDED_STATES = frozenset(('COMPLETED', 'ABANDONED', 'DROPPED'))
+# Stored markers that name the Task a repair/correction Task was done for.
+ENDED_WITH_FIELDS = ('repair_of', 'correction_of', 'parent_task_id',
+                     'merged_into')
+# Stored refusal-code fields; a value ending in ``_SENSITIVE`` is evidence.
+REFUSAL_FIELDS = ('refusal_code', 'error_code', 'blocked_code', 'code')
+SENSITIVE_SUFFIX = '_SENSITIVE'
+
+MAX_SAVE_BYTES = 1024 * 1024
+MAX_REGISTRY_BYTES = 64 * 1024
+GIT_TIMEOUT_SECONDS = 120
+REGISTRY_DIR_NAME = 'llmtool-worktrees'
+LIFECYCLE_SCRIPT = 'd6_worktree_lifecycle.py'
+LIFECYCLE_MISSING_CODE = 'D6_LIFECYCLE_UNAVAILABLE'
+SAVE_DIR_NAME = '.task-end-saves'
+LSOF_CANDIDATES = ('/usr/sbin/lsof', '/usr/bin/lsof')
+
+
+@dataclass(frozen=True)
+class SavedWorktree:
+    """The small private file that holds one worktree's unsaved changes."""
+
+    path: str
+    sha256: str
+    size: int
+
+
+@dataclass(frozen=True)
+class WorktreeOutcome:
+    """Whether one named worktree was deleted or kept, and why."""
+
+    kind: str
+    name: str
+    result: str
+    reason: str = None
+
+
+@dataclass(frozen=True)
+class EndResult:
+    """The outcomes for one ended Task, and whether any name was unreadable."""
+
+    outcomes: tuple = field(default_factory=tuple)
+    naming_incomplete: bool = False
+
+    def deleted(self):
+        return tuple(item for item in self.outcomes if item.result == DELETED)
+
+    def kept(self):
+        return tuple(item for item in self.outcomes if item.result == KEPT)
+
+
+@dataclass
+class EndEnvironment:
+    """The collaborators the cleanup needs; production supplies all of them.
+
+    ``registry_record(name)`` returns the stored llmtool worktree record, or
+    None.  ``task_records()`` returns the stored Task records.
+    ``facts(name, root, ended_task_id, records)`` returns the five facts or a
+    value that cannot be read.  ``save_changes(name, root)`` returns a
+    ``SavedWorktree`` or None.  ``verify_saved(name, saved)`` returns exactly
+    True when the saved file is intact.  ``remove(names, discard)`` sends the
+    names to the lifecycle script and returns a mapping name -> result.
+    """
+
+    registry_record: object
+    task_records: object
+    facts: object
+    save_changes: object
+    verify_saved: object
+    remove: object
+
+
+def _safe_name(name):
+    """A stored worktree name is one path component with no whitespace."""
+    return (type(name) is str and name not in ('', '.', '..') and
+            '/' not in name and '\\' not in name and '\x00' not in name and
+            not any(ch.isspace() for ch in name))
+
+
+def _record_ended(record):
+    """True when the record is a merged, dropped or abandoned Task."""
+    if type(record) is not dict:
+        return False
+    try:
+        if derive_state(record) in ENDED_STATES:
+            return True
+    except Exception:
+        return False
+    dropped_at = record.get('dropped_at')
+    return type(dropped_at) is str and dropped_at != ''
+
+
+def _ended_with(record, ended_task_id):
+    """True when a repair/correction Task ended together with this Task."""
+    if type(record) is not dict or ended_task_id is None:
+        return False
+    return any(record.get(key) == ended_task_id for key in ENDED_WITH_FIELDS)
+
+
+def _users_of(name, records):
+    """The records that name ``name`` as a worktree, or None if unreadable."""
+    if type(records) not in (list, tuple):
+        return None
+    users = []
+    try:
+        for record in records:
+            if type(record) is not dict:
+                return None
+            if (record.get('task_id') == name or
+                    name in worktree_names(record).names()):
+                users.append(record)
+    except Exception:
+        return None
+    return users
+
+
+def _all_tasks_ended(name, records, ended_task_id):
+    """True when every Task that uses the worktree has ended.
+
+    A repair/correction Task that names ``ended_task_id`` has ended with it.
+    When no record can be found to use the worktree the answer is unknown
+    (None), which keeps the worktree.
+    """
+    users = _users_of(name, records)
+    if not users:
+        return None
+    for record in users:
+        if _record_ended(record) or _ended_with(record, ended_task_id):
+            continue
+        return False
+    return True
+
+
+def _refusal_sensitive(record):
+    """True when the record carries a refusal code ending in _SENSITIVE."""
+    if type(record) is not dict:
+        return False
+    holders = [record]
+    for key in ('developer', 'completion'):
+        if type(record.get(key)) is dict:
+            holders.append(record[key])
+    developer = record.get('developer')
+    if type(developer) is dict and type(developer.get('direct_result_callback')) is dict:
+        holders.append(developer['direct_result_callback'])
+    for holder in holders:
+        for field_name in REFUSAL_FIELDS:
+            value = holder.get(field_name)
+            if type(value) is str and value.endswith(SENSITIVE_SUFFIX):
+                return True
+    return False
+
+
+def _is_evidence(records, name):
+    """True when a Task that used the worktree was refused as sensitive."""
+    users = _users_of(name, records)
+    if users is None:
+        return None
+    return any(_refusal_sensitive(record) for record in users)
+
+
+def _git_env():
+    return {
+        'PATH': '/usr/bin:/bin',
+        'HOME': os.path.expanduser('~'),
+        'LC_ALL': 'C',
+        'GIT_CONFIG_NOSYSTEM': '1',
+        'GIT_CONFIG_GLOBAL': os.devnull,
+        'GIT_ATTR_NOSYSTEM': '1',
+        'GIT_OPTIONAL_LOCKS': '0',
+        'GIT_NO_LAZY_FETCH': '1',
+        'GIT_TERMINAL_PROMPT': '0',
+        'GIT_PAGER': 'cat',
+        'PAGER': 'cat',
+    }
+
+
+def _run_git(cwd, *args, text=True):
+    """Run Git read-only; None when the answer cannot be read."""
+    command = ['/usr/bin/git', '--no-optional-locks', '--no-replace-objects',
+               '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
+               *args]
+    try:
+        result = subprocess.run(
+            command, cwd=str(cwd), env=_git_env(), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+            text=text, timeout=GIT_TIMEOUT_SECONDS)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    return result.stdout
+
+
+def _process_uses(root):
+    """True when a running process uses the worktree; None when unknown."""
+    lsof = None
+    for candidate in LSOF_CANDIDATES:
+        try:
+            info = os.lstat(candidate)
+        except OSError:
+            continue
+        if (stat.S_ISREG(info.st_mode) and info.st_uid in (0, os.getuid()) and
+                not stat.S_IMODE(info.st_mode) & (stat.S_IWGRP | stat.S_IWOTH)):
+            lsof = candidate
+            break
+    if lsof is None:
+        return None
+    try:
+        result = subprocess.run(
+            [lsof, '-n', '-P', '-w', '-d', 'cwd', '-Fpn'],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, check=False, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    cwds = []
+    for line in result.stdout.decode('utf-8', 'surrogateescape').splitlines():
+        if line.startswith('n'):
+            cwds.append(line[1:])
+    if not cwds:
+        return None
+    roots = {str(root), os.path.realpath(str(root))}
+    return any(cwd in roots or any(cwd.startswith(item + '/') for item in roots)
+               for cwd in cwds)
+
+
+def _unique_commits(root):
+    """True when HEAD holds commits reachable from no other ref.
+
+    None when Git cannot answer.  HEAD's own local branch is not counted as
+    "somewhere else".
+    """
+    branch = _run_git(root, 'branch', '--show-current')
+    if branch is None:
+        return None
+    branch = branch.strip()
+    if not branch:
+        return None
+    refs = _run_git(root, 'for-each-ref', '--format=%(refname)',
+                    'refs/heads', 'refs/remotes')
+    if refs is None:
+        return None
+    others = [ref for ref in refs.splitlines()
+              if ref and ref != 'refs/heads/' + branch]
+    if not others:
+        return True
+    count = _run_git(root, 'rev-list', '--count', 'HEAD', '--not', *others)
+    if count is None:
+        return None
+    try:
+        return int(count.strip()) > 0
+    except ValueError:
+        return None
+
+
+def _has_unsaved(root):
+    """True when tracked or new files differ from HEAD; None if unknown."""
+    status = _run_git(root, 'status', '--porcelain=v1', '-z',
+                      '--untracked-files=all')
+    if status is None:
+        return None
+    return bool(status)
+
+
+def _worktree_facts(name, root, ended_task_id, records):
+    """The five decision facts for one worktree, each a bool or None."""
+    return {
+        'all_tasks_ended': _all_tasks_ended(name, records, ended_task_id),
+        'process_in_use': _process_uses(root),
+        'keep_as_evidence': _is_evidence(records, name),
+        'unique_commits': _unique_commits(root),
+        'unsaved_changes': _has_unsaved(root),
+    }
+
+
+def _keep_reason(facts):
+    """The reason a keep decision was taken, or FACT_UNKNOWN."""
+    if not isinstance(facts, Mapping) or set(facts) != set(FACTS):
+        return REASON_FACT_UNKNOWN
+    if any(type(facts[key]) is not bool for key in FACTS):
+        return REASON_FACT_UNKNOWN
+    if not facts['all_tasks_ended']:
+        return REASON_TASK_UNFINISHED
+    if facts['process_in_use']:
+        return REASON_PROCESS_IN_USE
+    if facts['keep_as_evidence']:
+        return REASON_EVIDENCE
+    if facts['unique_commits']:
+        return REASON_UNIQUE_COMMITS
+    return REASON_FACT_UNKNOWN
+
+
+def _valid_registration(record, name):
+    """True only for the stored record of this exact llmtool task worktree."""
+    if type(record) is not dict or record.get('task_id') != name:
+        return False
+    if record.get('schema_version') != 1:
+        return False
+    root = record.get('root_realpath')
+    if type(root) is not str or not os.path.isabs(root) or os.path.basename(root) != name:
+        return False
+    return True
+
+
+def _removed(result, name):
+    """True when the lifecycle result says this worktree was removed."""
+    if type(result) is bool:
+        return result
+    if type(result) is str:
+        return result == 'REMOVED'
+    if type(result) is dict:
+        return result.get('result') == 'REMOVED'
+    return False
+
+
+def _removal_reason(result, name):
+    if type(result) is dict:
+        reasons = result.get('reasons')
+        if (type(reasons) is list and reasons and type(reasons[0]) is str and
+                reasons[0]):
+            return reasons[0]
+        reason = result.get('reason')
+        if type(reason) is str and reason:
+            return reason
+        state = result.get('result')
+        if type(state) is str and state:
+            return state
+    if type(result) is str and result:
+        return result
+    return REASON_REMOVE_REJECTED
+
+
+def _keep(entry, reason):
+    return WorktreeOutcome(entry.kind, entry.name, KEPT, reason)
+
+
+def _handle(entry, environment, ended, ended_task_id):
+    """Decide and act on one named worktree."""
+    if not ended:
+        return _keep(entry, REASON_TASK_NOT_ENDED)
+    try:
+        registry_record = environment.registry_record(entry.name)
+    except Exception:
+        return _keep(entry, REASON_NOT_REGISTERED)
+    if not _valid_registration(registry_record, entry.name):
+        return _keep(entry, REASON_NOT_REGISTERED)
+    root = registry_record['root_realpath']
+    try:
+        records = environment.task_records()
+        facts = environment.facts(entry.name, root, ended_task_id, records)
+    except Exception:
+        facts = None
+    decision = decide(facts) if facts is not None else KEEP
+    if decision == KEEP:
+        return _keep(entry, _keep_reason(facts))
+
+    discard = decision == SAVE_THEN_DELETE
+    if discard:
+        try:
+            saved = environment.save_changes(entry.name, root)
+        except Exception:
+            saved = None
+        if saved is None:
+            return _keep(entry, REASON_SAVE_FAILED)
+        try:
+            verified = environment.verify_saved(entry.name, saved)
+        except Exception:
+            verified = False
+        if verified is not True:
+            return _keep(entry, REASON_SAVE_UNVERIFIED)
+
+    try:
+        results = environment.remove([entry.name], discard)
+    except Exception:
+        results = None
+    result = results.get(entry.name) if isinstance(results, Mapping) else None
+    if _removed(result, entry.name):
+        return WorktreeOutcome(entry.kind, entry.name, DELETED)
+    return _keep(entry, _removal_reason(result, entry.name))
+
+
+def end_task_worktrees(record, environment, *, ended_task_id=None):
+    """Delete or keep the worktrees stored in one ended Task's record.
+
+    ``record`` is the ended Task's stored record.  ``environment`` supplies
+    the registry, Task records, fact finder, save/verify pair and lifecycle
+    removal (see ``EndEnvironment``).  ``ended_task_id`` defaults to the
+    record's own ``task_id``.  Returns an ``EndResult`` with one outcome per
+    certain worktree name, in record order.
+    """
+    naming = worktree_names(record)
+    if ended_task_id is None and type(record) is dict:
+        ended_task_id = record.get('task_id')
+    ended = _record_ended(record)
+    outcomes = tuple(_handle(entry, environment, ended, ended_task_id)
+                     for entry in naming.entries)
+    return EndResult(outcomes, naming.naming_incomplete)
+
+
+def _read_registry_record(path):
+    """Read one owner-only registry record without following a symlink."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) |
+                     getattr(os, 'O_NONBLOCK', 0))
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or
+                info.st_size > MAX_REGISTRY_BYTES):
+            return None
+        with os.fdopen(fd, 'rb') as stream:
+            fd = -1
+            raw = stream.read(MAX_REGISTRY_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > MAX_REGISTRY_BYTES:
+        return None
+    try:
+        record = json.loads(raw.decode('utf-8'))
+    except (UnicodeError, ValueError, RecursionError):
+        return None
+    return record if type(record) is dict else None
+
+
+def _common_dir(canonical_root):
+    result = _run_git(canonical_root, 'rev-parse', '--path-format=absolute',
+                      '--git-common-dir')
+    if result is None or not result.strip():
+        raise RuntimeError('git common dir unavailable')
+    return Path(result.strip())
+
+
+def _read_untracked(root, relative):
+    """Bounded bytes of one untracked file or link, or None if unreadable."""
+    parts = relative.split('/')
+    if (not relative or relative.startswith('/') or '\\' in relative or
+            any(part in ('', '.', '..') for part in parts)):
+        return None
+    current = Path(root)
+    for index, part in enumerate(parts):
+        current = current / part
+        try:
+            info = current.lstat()
+        except OSError:
+            return None
+        last = index == len(parts) - 1
+        if stat.S_ISLNK(info.st_mode):
+            if not last:
+                return None
+            try:
+                target = os.readlink(current)
+            except OSError:
+                return None
+            return ('-- symlink ' + target + '\n').encode('utf-8', 'surrogateescape')
+        if last:
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_SAVE_BYTES:
+                return None
+            try:
+                return current.read_bytes()
+            except OSError:
+                return None
+        if not stat.S_ISDIR(info.st_mode):
+            return None
+    return None
+
+
+def _save_private(name, root, tasks_root):
+    """Save one worktree's unsaved changes to a small private file.
+
+    Tracked changes and new files are included.  Returns a ``SavedWorktree``
+    or None; a too large, unreadable or unsafe change is never saved.
+    """
+    diff = _run_git(root, 'diff', '--binary', '--no-ext-diff', 'HEAD', text=False)
+    if diff is None:
+        return None
+    listing = _run_git(root, 'ls-files', '--others', '--exclude-standard', '-z')
+    if listing is None:
+        return None
+    parts = [b'LLMTOOL-TASK-END-SAVE v1\n--- tracked diff ---\n', diff]
+    total = sum(len(part) for part in parts)
+    for relative in listing.split('\0'):
+        if not relative:
+            continue
+        data = _read_untracked(root, relative)
+        if data is None:
+            return None
+        header = ('\n--- file ' + relative + ' ---\n').encode(
+            'utf-8', 'surrogateescape')
+        total += len(header) + len(data)
+        if total > MAX_SAVE_BYTES:
+            return None
+        parts.extend((header, data))
+    payload = b''.join(parts)
+    if len(payload) > MAX_SAVE_BYTES:
+        return None
+
+    directory = Path(tasks_root) / SAVE_DIR_NAME
+    try:
+        directory.mkdir(mode=0o700, exist_ok=True)
+        info = directory.lstat()
+    except OSError:
+        return None
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or
+            info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700):
+        return None
+    temporary = None
+    try:
+        fd, temporary = tempfile.mkstemp(prefix='.' + name + '.', suffix='.tmp',
+                                         dir=str(directory))
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        target = directory / (name + '.patch')
+        os.replace(temporary, target)
+        temporary = None
+        os.chmod(target, 0o600)
+    except OSError:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+        return None
+    return SavedWorktree(str(target), hashlib.sha256(payload).hexdigest(),
+                         len(payload))
+
+
+def _verify_private(saved):
+    """True only when the saved file is intact and private."""
+    if type(saved) is not SavedWorktree:
+        return False
+    try:
+        fd = os.open(saved.path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) |
+                     getattr(os, 'O_NONBLOCK', 0))
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or
+                info.st_size != saved.size or info.st_size > MAX_SAVE_BYTES):
+            return False
+        with os.fdopen(fd, 'rb') as stream:
+            fd = -1
+            raw = stream.read(MAX_SAVE_BYTES + 1)
+    except OSError:
+        return False
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return (len(raw) == saved.size and
+            hashlib.sha256(raw).hexdigest() == saved.sha256)
+
+
+def _lifecycle_results(completed, name):
+    stdout = getattr(completed, 'stdout', '')
+    if isinstance(stdout, bytes):
+        try:
+            stdout = stdout.decode('utf-8')
+        except UnicodeError:
+            return None
+    if type(stdout) is not str:
+        return None
+    found = None
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if type(item) is dict and item.get('task_id') == name:
+            found = item
+    return found
+
+
+def _lifecycle_remove(canonical_root, names, discard):
+    """Send names to the lifecycle script; return name -> lifecycle result."""
+    try:
+        script = locate_resource(
+            LIFECYCLE_SCRIPT, script_candidate_dirs(Path(__file__).resolve()),
+            LIFECYCLE_MISSING_CODE)
+    except ResourceLocatorError:
+        return {}
+    results = {}
+    for name in names:
+        plan = {}
+        base = [sys.executable, '-B', str(script), '--repo-root',
+                str(canonical_root), '--retire-task-id', name]
+        dry = list(base)
+        if discard:
+            dry.extend(('--discard-uncommitted', name))
+        try:
+            planned = subprocess.run(
+                dry, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, check=False, text=True,
+                timeout=GIT_TIMEOUT_SECONDS)
+            plan = _lifecycle_results(planned, name) or {}
+            command = list(dry)
+            if discard:
+                digest = plan.get('unknown_digest')
+                if type(digest) is str:
+                    command.extend(('--retain-blocked-evidence',
+                                    name + '=' + digest))
+            command.append('--execute-approved-retire')
+            completed = subprocess.run(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, check=False, text=True,
+                timeout=GIT_TIMEOUT_SECONDS)
+        except (OSError, subprocess.SubprocessError):
+            results[name] = {'result': 'BLOCKED',
+                             'reason': LIFECYCLE_MISSING_CODE}
+            continue
+        result = _lifecycle_results(completed, name)
+        if result is None:
+            result = {'result': 'BLOCKED', 'reason': 'LIFECYCLE_RESULT_UNKNOWN'}
+        results[name] = result
+    return results
+
+
+def default_environment(canonical_root, tasks_root, *, store=None):
+    """Build the production collaborators for one canonical repo and workspace."""
+    from .task_store import TaskStore
+    store = TaskStore() if store is None else store
+    canonical_root = Path(canonical_root)
+    tasks_root = Path(tasks_root)
+    registry_dir = _common_dir(canonical_root) / REGISTRY_DIR_NAME
+
+    def registry_record(name):
+        if not _safe_name(name):
+            return None
+        return _read_registry_record(registry_dir / (name + '.json'))
+
+    def task_records():
+        records = []
+        for task_id in store.task_ids():
+            try:
+                record = store.get(task_id)
+            except Exception:
+                continue
+            if type(record) is dict:
+                records.append(record)
+        return records
+
+    def facts(name, root, ended_task_id, records):
+        return _worktree_facts(name, root, ended_task_id, records)
+
+    def save_changes(name, root):
+        return _save_private(name, root, tasks_root)
+
+    def verify_saved(name, saved):
+        return _verify_private(saved)
+
+    def remove(names, discard):
+        return _lifecycle_remove(canonical_root, names, discard)
+
+    return EndEnvironment(registry_record, task_records, facts, save_changes,
+                          verify_saved, remove)
