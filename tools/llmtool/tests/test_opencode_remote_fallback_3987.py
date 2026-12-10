@@ -264,6 +264,25 @@ class FallbackTests(_Case):
         self._assert_mac_result(result, dir_t, proc_t)
         self.assertEqual(proc_t.calls, [])
 
+    def test_a_process_connection_failure_proved_not_started_runs_on_the_mac(self):
+        remote = {
+            'ok': False,
+            'code': 'REMOTE_CONNECTION_FAILED',
+            'removal': None,
+            'removal_confirmed': True,
+            'process_cleanup_confirmed': True,
+            'launch_state': 'NOT_LAUNCHED',
+        }
+        dir_t = _Recorder()
+        proc_t = _Recorder()
+        with mock.patch.object(rdr, 'run_remote_developer', return_value=remote):
+            result = self._run(dir_transport=dir_t, process_transport=proc_t)
+        self.assertEqual(result.executed_on, 'MAC')
+        self.assertEqual(result.fallback_reason, 'HOST_UNREACHABLE')
+        self.assertEqual(dir_t.calls, [])
+        self.assertEqual(proc_t.calls, [])
+        self.assertEqual(self._marks(), ['version', 'run'])
+
     def test_a_timeout_before_start_runs_on_the_mac(self):
         dir_t = _Dirs()
         proc_t = _Process('timeout_before_start')

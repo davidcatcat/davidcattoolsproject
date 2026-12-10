@@ -75,7 +75,8 @@ _FIXED_CODE = re.compile(r'[A-Z0-9_]{1,64}\Z')
 # failed or time ran out and the host proved that nothing started there. A
 # reached host's refusal, a launch, or an uncertain launch is never remade.
 _REMOTE_UNREACHABLE_CODES = frozenset((
-    'CONNECTION_FAILED', 'SSH_TIMEOUT', 'HOST_TIMEOUT', 'REMOTE_RUN_TIMEOUT'))
+    'CONNECTION_FAILED', 'SSH_TIMEOUT', 'HOST_TIMEOUT', 'REMOTE_RUN_TIMEOUT',
+    'REMOTE_CONNECTION_FAILED', 'REMOTE_CONNECTION_LOST'))
 _REMOTE_UNREACHABLE_REMOVALS = frozenset(
     ('CONNECTION_FAILED', 'SSH_TIMEOUT', 'HOST_TIMEOUT'))
 _REMOTE_UNREACHABLE_FALLBACK = 'HOST_UNREACHABLE'
