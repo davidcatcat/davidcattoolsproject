@@ -9990,6 +9990,24 @@ def _guarded_call(guard, call):
     return run
 
 
+def _ended_task_worktrees(result, store, task_id):
+    """Attach the worktree outcome to a closed or merged Task's result.
+
+    Runs only after the Task end is decided, so a cleanup refusal changes no
+    step, code or Task record.
+    """
+    if type(result) is not dict or result.get('step') not in ('CLOSED', 'MERGED'):
+        return result
+    try:
+        record = store.get(task_id)
+    except Exception:
+        return result
+    summary = task_submission_cli.cleanup_task_worktrees(record, store)
+    if summary is not None:
+        result['worktrees'] = summary
+    return result
+
+
 def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
             owner_exception=None, executor_task=None, dispatch_review_call=None,
             repair_review_call=None, publish_git_runner=None, publish_gh_runner=None,
@@ -10046,7 +10064,8 @@ def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
         # Still under the advance lease.
         result = _ack_remote_test_events(result, store, task_id, ack_context)
         result = _ack_reviewer_events(result, store, task_id, ack_context)
-        return _ack_lineage_events(result, store, task_id, ack_context)
+        result = _ack_lineage_events(result, store, task_id, ack_context)
+        return _ended_task_worktrees(result, store, task_id)
 
 
 # #1019: read-only plan mode (`task advance --plan`). The plan runs the same

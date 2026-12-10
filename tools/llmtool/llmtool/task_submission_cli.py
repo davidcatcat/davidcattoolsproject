@@ -1628,6 +1628,65 @@ def run_task_adopt(args, *, store=None, stdout=None):
     return 0
 
 
+def _task_worktree_evidence(record):
+    """The stored D6 evidence that names the canonical common dir, or None."""
+    if type(record) is not dict:
+        return None
+    completion = record.get('completion')
+    evidence = completion.get('evidence') if type(completion) is dict else None
+    if type(evidence) is dict and type(evidence.get('common_dir')) is str:
+        return evidence
+    developer = record.get('developer')
+    callback = developer.get('direct_result_callback') if type(developer) is dict else None
+    evidence = callback.get('evidence') if type(callback) is dict else None
+    return evidence if type(evidence) is dict else None
+
+
+def _worktree_summary(outcome):
+    """The result entry: deleted names, and kept names with their reason."""
+    return {'deleted': [item.name for item in outcome.deleted()],
+            'kept': [{'kind': item.kind, 'name': item.name, 'reason': item.reason}
+                     for item in outcome.kept()],
+            'naming_incomplete': bool(getattr(outcome, 'naming_incomplete', False))}
+
+
+def cleanup_task_worktrees(record, store):
+    """Delete or keep one ended Task's worktrees; None when it names no D6.
+
+    The Task end already stands when this runs.  A cleanup refusal or a read
+    failure changes no Task record and returns None; it never raises.
+    """
+    from . import task_end_worktrees
+    try:
+        evidence = _task_worktree_evidence(record)
+        common_dir = evidence.get('common_dir') if evidence is not None else None
+        tasks_root = getattr(store, 'root', None)
+        if tasks_root is None:
+            tasks_root = getattr(store, '_root', None)
+        if (type(common_dir) is not str or not os.path.isabs(common_dir) or
+                os.path.basename(common_dir.rstrip('/')) != '.git' or
+                tasks_root is None):
+            return None
+        environment = task_end_worktrees.default_environment(
+            str(Path(common_dir).parent), tasks_root, store=store)
+        outcome = task_end_worktrees.end_task_worktrees(record, environment)
+        return _worktree_summary(outcome)
+    except Exception:
+        return None
+
+
+def _with_task_worktrees(result, record, store):
+    """Attach the worktree outcome to a result; the end itself is never changed."""
+    if type(result) is not dict:
+        return result
+    summary = cleanup_task_worktrees(record, store)
+    if summary is None:
+        return result
+    result = dict(result)
+    result['worktrees'] = summary
+    return result
+
+
 def run_task_abandon(args, *, store=None, stdout=None):
     """Abandon a Task only when invoked by its stored PM session."""
     store = TaskStore() if store is None else store
@@ -1635,8 +1694,9 @@ def run_task_abandon(args, *, store=None, stdout=None):
     saved = store.abandon(args.task_id, pm_session_id=key, reason=args.reason)
     from . import gw_agent_sessions
     gw_agent_sessions.sweep_quietly(store)
-    _print({'task_id': saved['task_id'], 'state': 'ABANDONED',
-            'abandonment': saved['abandonment']}, stdout=stdout)
+    result = {'task_id': saved['task_id'], 'state': 'ABANDONED',
+              'abandonment': saved['abandonment']}
+    _print(_with_task_worktrees(result, saved, store), stdout=stdout)
     return 0
 
 
@@ -1769,8 +1829,14 @@ def lineage_end(store, task_id, state, *, pm_session, reason, final=False):
     """End one OPEN Task: DROPPED (a child), STOPPED, or FAILED_FINAL (a REPLAN)."""
     # PR #1768 v91 (CWE-362): the end and its roll-up never interleave with a split.
     with _lineage_lock(store):
-        return _lineage_end_locked(store, task_id, state, pm_session=pm_session,
-                                   reason=reason, final=final)
+        result = _lineage_end_locked(store, task_id, state, pm_session=pm_session,
+                                     reason=reason, final=final)
+    # The end is saved: the worktree cleanup reports beside it and never changes it.
+    try:
+        record = store.get(task_id)
+    except Exception:
+        record = None
+    return _with_task_worktrees(result, record, store)
 
 
 def _lineage_end_locked(store, task_id, state, *, pm_session, reason, final=False):
