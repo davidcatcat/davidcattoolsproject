@@ -762,11 +762,12 @@ def run_remote_developer(
     ``cli='opencode'`` asks for an OpenCode run: the caller gives the Task's
     settings (``opencode_settings``) and the ``prompt``, and the host entry
     must name ``opencode_data_dir``, the account's sign-in directory on that
-    host. The sandbox binds that directory instead of a Claude configuration
+    host (the `opencode` child of its data home). The sandbox binds that
+    directory at a fixed sandbox path instead of a Claude configuration
     directory, the Task's settings are a read-only directory outside the
-    writable run directory, and the CLI receives the prompt on its input. The caller's
-    ``run_fn`` starts the OpenCode CLI through the same runner. Every other
-    run is the unchanged Claude run.
+    writable run directory, and the CLI receives the prompt on its input. The
+    caller's ``run_fn`` starts the OpenCode CLI through the same runner. Every
+    other run is the unchanged Claude run.
     """
     not_launched = LAUNCH_STATE_NOT_LAUNCHED
     try:
@@ -780,11 +781,16 @@ def run_remote_developer(
                 'launch_state': not_launched}
     account_config_dir = entry['config_dirs'][account_name]
     if cli == 'opencode':
-        if entry.get('opencode_data_dir') is None:
+        opencode_data_dir = entry.get('opencode_data_dir')
+        if (opencode_data_dir is None or
+                opencode_data_dir.rsplit('/', 1)[-1] !=
+                remote_run_process.OPENCODE_SIGNIN_DIR_NAME):
+            # OpenCode's sign-in is the `opencode` child of its data home; a
+            # parent directory would export unrelated data (#3987 F1/F2).
             return {'ok': False, 'code': REMOTE_HOST_ENTRY_INVALID, 'removal': None,
                     'removal_confirmed': True, 'launch_state': not_launched}
         remote_config_dir = None
-        remote_opencode_data_dir = entry['opencode_data_dir']
+        remote_opencode_data_dir = opencode_data_dir
     else:
         remote_config_dir = account_config_dir
         remote_opencode_data_dir = None

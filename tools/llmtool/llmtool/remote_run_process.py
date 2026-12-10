@@ -68,6 +68,10 @@ _STREAM_POLL_SECONDS = 0.05
 # Host-side user-namespace sandbox tool (bubblewrap). Read when a runner is built.
 SANDBOX_EXECUTABLE = '/usr/bin/bwrap'
 
+# OpenCode keeps its sign-in in the `opencode` child of its data home
+# ($XDG_DATA_HOME/opencode). A host entry names that child directory.
+OPENCODE_SIGNIN_DIR_NAME = 'opencode'
+
 # Most prompt bytes a remote OpenCode run accepts on the CLI's input.
 MAX_PROMPT_BYTES = 5 * 1024 * 1024
 
@@ -217,6 +221,13 @@ SANDBOX_LAUNCH_INTERPRETERS = ('/usr/bin/python3', '/bin/python3')
 # Inside the sandbox, the Task's OpenCode settings are one read-only directory
 # holding its opencode.json, outside the writable run directory.
 SANDBOX_OPENCODE_CONFIG_DIR = '/tmp/llmtool-opencode-config'
+# OpenCode resolves its sign-in as $XDG_DATA_HOME/opencode. The sign-in
+# directory named by the host entry is bound at this fixed path (ending in
+# /opencode), and XDG_DATA_HOME names its parent. Binding it at a fixed path
+# keeps the host's real data-home layout out of the sandbox and never exports
+# a wider data home to make the default sign-in resolvable (#3987 F1).
+SANDBOX_OPENCODE_DATA_HOME = '/tmp/llmtool-opencode-data'
+SANDBOX_OPENCODE_SIGNIN_DIR = SANDBOX_OPENCODE_DATA_HOME + '/opencode'
 # The launch step text is defined at module level (SANDBOX_LAUNCH_STEP) and
 # inserted here as a Python literal when the module loads.
 SANDBOX_LAUNCH_STEP = __SANDBOX_LAUNCH_STEP_LITERAL__
@@ -627,7 +638,13 @@ def _sandbox_plan(remote_dir, config_dir, executable, opencode_data_dir=None, op
         # read-only mount (a failing mount fails the sandbox setup).
         args.extend(config_protection)
     if oc_real is not None:
-        args.extend(['--bind-try', oc_real, oc_real])
+        # Expose the sign-in directory only at the fixed sandbox path OpenCode
+        # resolves ($XDG_DATA_HOME/opencode), never at the host path or as a
+        # wider data home. --dir makes that path's parent first; the bind is
+        # required, so a sign-in directory that disappears after the plan is a
+        # sandbox refusal rather than an unsigned run (#3987 F1).
+        args.extend(['--dir', SANDBOX_OPENCODE_DATA_HOME,
+                     '--bind', oc_real, SANDBOX_OPENCODE_SIGNIN_DIR])
         args.extend(opencode_protection)
     args.extend(['--chdir', run_real])
     return args, cli_real, cfg_real
@@ -1132,10 +1149,11 @@ def _main():
         # protects, never the name as given (#3915 F1).
         host_env['CLAUDE_CONFIG_DIR'] = cfg_real
     if opencode_data_dir is not None:
-        # OpenCode reads its sign-in from the bound data directory and its
-        # Task settings from the read-only file; project and host settings
-        # are disabled so only the Task's settings take effect.
-        host_env['XDG_DATA_HOME'] = os.path.realpath(opencode_data_dir)
+        # OpenCode reads its sign-in from $XDG_DATA_HOME/opencode, which the
+        # plan binds to the host entry's directory, and its Task settings from
+        # the read-only file; project and host settings are disabled so only
+        # the Task's settings take effect.
+        host_env['XDG_DATA_HOME'] = SANDBOX_OPENCODE_DATA_HOME
         host_env['OPENCODE_CONFIG'] = (
             SANDBOX_OPENCODE_CONFIG_DIR + '/opencode.json')
         host_env['OPENCODE_CONFIG_DIR'] = SANDBOX_OPENCODE_CONFIG_DIR
@@ -1907,14 +1925,19 @@ def build_remote_runner(
     the launch state.
 
     An OpenCode run is requested by giving ``opencode_data_dir`` (the
-    account's sign-in directory on the host), ``opencode_settings`` (the
-    Task's settings) and ``prompt`` together; ``config_dir`` must then be
-    omitted. Its sandbox binds the sign-in directory instead of a Claude
-    configuration directory, and the settings are one read-only directory
-    outside the writable run directory at ``SANDBOX_OPENCODE_CONFIG_DIR``.
-    The CLI gets the prompt on its input; every other run still gets no
-    input. The host environment names that settings directory and the bound
-    sign-in directory, and disables project and host OpenCode settings.
+    account's sign-in directory on the host; its basename must be
+    ``opencode``), ``opencode_settings`` (the Task's settings) and
+    ``prompt`` together; ``config_dir`` must then be omitted. Its sandbox
+    binds that sign-in directory at the fixed path
+    ``SANDBOX_OPENCODE_SIGNIN_DIR`` instead of a Claude configuration
+    directory, and the settings are one read-only directory outside the
+    writable run directory at ``SANDBOX_OPENCODE_CONFIG_DIR``. The host
+    environment sets ``XDG_DATA_HOME`` to the bound path's parent, so
+    OpenCode's ``$XDG_DATA_HOME/opencode`` resolves to the bound sign-in
+    directory without exporting any wider data home. The CLI gets the prompt
+    on its input; every other run still gets no input. The host environment
+    names that settings directory and disables project and host OpenCode
+    settings.
 
     The host gets the call's limit and enforces it on its own clock, which
     starts only when the host interpreter is up. The caller's wait for the
@@ -1955,6 +1978,11 @@ def build_remote_runner(
         _validate_remote_path(opencode_data_dir, allow_slash_only=False)
         if opencode_data_dir is not None else None
     )
+    if (valid_opencode_data_dir is not None and
+            valid_opencode_data_dir.rsplit('/', 1)[-1] != OPENCODE_SIGNIN_DIR_NAME):
+        # OpenCode's sign-in is always the `opencode` child of its data home;
+        # a parent directory would export unrelated data (#3987 F1/F2).
+        raise RouteError(REMOTE_RUN_INVALID)
     opencode_requested = (
         valid_opencode_data_dir is not None or
         opencode_settings is not None or prompt is not None

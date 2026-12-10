@@ -29,6 +29,8 @@ SHA = sbx.SHA
 REF = 'refs/heads/task-3987'
 OPENCODE_CONFIG_DIR = '/tmp/llmtool-opencode-config'
 OPENCODE_CONFIG = OPENCODE_CONFIG_DIR + '/opencode.json'
+OPENCODE_DATA_HOME = '/tmp/llmtool-opencode-data'
+OPENCODE_SIGNIN_DIR = OPENCODE_DATA_HOME + '/opencode'
 
 
 def _make_tool(directory: Path, log_path: Path) -> Path:
@@ -130,7 +132,7 @@ class _OpenCodeCase(unittest.TestCase):
         self.tmp = Path(tmp.name)
         self.run_dir = self.tmp / 'host' / 'llmtool-run-dir.0123' / 'files'
         self.run_dir.mkdir(parents=True)
-        self.signin_dir = self.tmp / 'signin-data'
+        self.signin_dir = self.tmp / 'opencode'
         self.signin_dir.mkdir()
         self.marker = self.tmp / 'cli_report.json'
         self.log = self.tmp / 'sandbox_calls.jsonl'
@@ -185,8 +187,13 @@ class StartAndInputTests(_OpenCodeCase):
         self.assertEqual(report['stdin'], 'do the task\n')
         self.assertEqual(report['env'].get('OPENCODE_CONFIG'), OPENCODE_CONFIG)
         self.assertEqual(report['env'].get('OPENCODE_CONFIG_DIR'), OPENCODE_CONFIG_DIR)
+        self.assertEqual(report['env'].get('XDG_DATA_HOME'), OPENCODE_DATA_HOME)
+        # OpenCode resolves $XDG_DATA_HOME/opencode, which is exactly the
+        # fixed path the host entry's sign-in directory is bound at.
         self.assertEqual(
-            report['env'].get('XDG_DATA_HOME'), os.path.realpath(self.signin_dir))
+            os.path.join(report['env']['XDG_DATA_HOME'], 'opencode'),
+            OPENCODE_SIGNIN_DIR,
+        )
         self.assertNotIn('CLAUDE_CONFIG_DIR', report['env'])
 
         self.assertEqual(len(calls), 2)
@@ -198,6 +205,11 @@ class StartAndInputTests(_OpenCodeCase):
             [src for opt, src, _dest in binds if opt in ('--bind', '--bind-try')],
             [run_real, signin_real],
         )
+        self.assertIn(('--bind', signin_real, OPENCODE_SIGNIN_DIR), binds)
+        self.assertNotIn(
+            ('--bind-try', signin_real, signin_real), binds)
+        self.assertIn('--dir', options)
+        self.assertEqual(options[options.index('--dir') + 1], OPENCODE_DATA_HOME)
         settings_binds = [
             (opt, src, dest) for opt, src, dest in binds if dest == OPENCODE_CONFIG_DIR
         ]
@@ -246,11 +258,16 @@ class VisiblePathsTests(_OpenCodeCase):
             [src for opt, src, _dest in binds if opt in ('--bind', '--bind-try')],
             [run_real, signin_real],
         )
-        self.assertIn(('--bind-try', signin_real, signin_real), binds)
+        self.assertIn(('--bind', signin_real, OPENCODE_SIGNIN_DIR), binds)
         self.assertIn(('--ro-bind', cli_real, cli_real), binds)
+        # The named sign-in directory is never bound at its host path, and its
+        # parent (the data home) is never exported.
+        self.assertNotIn(('--bind-try', signin_real, signin_real), binds)
+        self.assertNotIn(('--bind', str(signin.parent), str(signin.parent)), binds)
         for _opt, src, _dest in binds:
             self.assertNotEqual(src, '/')
             self.assertNotEqual(src, str(home))
+            self.assertNotEqual(src, str(signin.parent))
             if sbx._within(src, str(home)):
                 self.assertTrue(
                     src == signin_real or sbx._within(src, signin_real), src)
@@ -426,6 +443,11 @@ class RefusalTests(unittest.TestCase):
             (_host_entry(opencode_data_dir='/'), {
                 'cli': 'opencode', 'opencode_settings': self.settings, 'prompt': 'hi',
             }, rdr.REMOTE_HOST_ENTRY_INVALID),
+            # The sign-in directory is OpenCode's `opencode` child; naming a
+            # wider data home would export unrelated data.
+            (_host_entry(opencode_data_dir='/srv/data'), {
+                'cli': 'opencode', 'opencode_settings': self.settings, 'prompt': 'hi',
+            }, rdr.REMOTE_HOST_ENTRY_INVALID),
         )
         for entry, kwargs, code in cases:
             with self.subTest(code=code, entry=entry.get('opencode_data_dir')):
@@ -434,7 +456,7 @@ class RefusalTests(unittest.TestCase):
                 self.assertEqual(result['code'], code)
 
     def test_wrong_or_incomplete_request_refused_before_connection(self):
-        entry = _host_entry(opencode_data_dir='/srv/opencode-data')
+        entry = _host_entry(opencode_data_dir='/srv/opencode')
         cases = (
             ({'cli': 'opencode', 'prompt': 'hi'}, rdr.REMOTE_ARGUMENT_INVALID),
             ({'cli': 'opencode', 'opencode_settings': {}, 'prompt': 'hi'},
@@ -462,14 +484,16 @@ class RefusalTests(unittest.TestCase):
             'expected_executable': '/local/opencode',
         }
         cases = (
-            {'opencode_data_dir': '/srv/opencode-data'},
+            {'opencode_data_dir': '/srv/opencode'},
             {'opencode_settings': self.settings, 'prompt': 'hi'},
-            {'opencode_data_dir': '/srv/opencode-data',
+            {'opencode_data_dir': '/srv/opencode',
              'opencode_settings': self.settings},
-            {'opencode_data_dir': '/srv/opencode-data', 'prompt': 'hi'},
-            {'opencode_data_dir': '/srv/opencode-data',
+            {'opencode_data_dir': '/srv/opencode', 'prompt': 'hi'},
+            {'opencode_data_dir': '/srv/opencode',
              'opencode_settings': self.settings, 'prompt': 'hi',
              'config_dir': '/srv/claude'},
+            {'opencode_data_dir': '/srv/data',
+             'opencode_settings': self.settings, 'prompt': 'hi'},
         )
         for kwargs in cases:
             with self.subTest(kwargs=sorted(kwargs)):
@@ -497,7 +521,7 @@ class RemoteDeveloperWiringTests(unittest.TestCase):
             result = rdr.run_remote_developer(
                 host_entry=_host_entry(
                     host='opencode-wiring.example',
-                    opencode_data_dir='/srv/opencode-data'),
+                    opencode_data_dir='/srv/opencode'),
                 d6_root=d6,
                 head_sha=SHA,
                 ref=REF,
@@ -517,7 +541,7 @@ class RemoteDeveloperWiringTests(unittest.TestCase):
         self.assertEqual(dir_t.ops, ['prepare', 'collect', 'remove'])
         self.assertEqual(len(captured), 1)
         payload = _payload(captured[0])
-        self.assertEqual(payload['opencode_data_dir'], '/srv/opencode-data')
+        self.assertEqual(payload['opencode_data_dir'], '/srv/opencode')
         self.assertNotIn('config_dir', payload)
         self.assertEqual(
             base64.b64decode(payload['opencode_settings_b64']),
