@@ -25,6 +25,7 @@ for path in (ROOT, Path(__file__).resolve().parent):
 from llmtool import repair_policy  # noqa: E402
 from llmtool import worker_availability as wa  # noqa: E402
 from llmtool import worker_dispatch  # noqa: E402
+from llmtool.developer_routes import RouteError  # noqa: E402
 from llmtool.errors import LLMToolError  # noqa: E402
 from llmtool.task_store import TaskStore  # noqa: E402
 
@@ -204,6 +205,51 @@ class GwAgentPausePolicyTests(unittest.TestCase):
         self.assertEqual(
             wa.gw_agent_refusal(self.store, now=self.at(timedelta(minutes=4))),
             'WORKER_GW_AGENT_MODEL_PAUSED')
+
+    def test_the_pm_resume_ends_a_model_pause_and_leaves_other_holds(self):
+        for step in range(3):
+            wa.record_gw_agent_failure(
+                self.store, 'model', now=self.at(timedelta(minutes=step)),
+                task_id=f'{step:032x}')
+        wa.record_gw_agent_failure(
+            self.store, 'infrastructure', now=self.at(timedelta(minutes=3)))
+        result = wa.resume_route(
+            self.store, 'gw-agent', now=self.at(timedelta(minutes=4)))
+        self.assertTrue(result['was_paused'])
+        self.assertEqual(
+            wa.gw_agent_refusal(self.store, now=self.at(timedelta(minutes=4))),
+            'WORKER_GW_AGENT_UNAVAILABLE')
+
+        report = wa.probe_gw_agent(
+            self.store, now=self.at(timedelta(minutes=5)), call=lambda: {
+                'tcp': 'PASS', 'auth': 'PASS', 'inference': 'PASS'})
+        self.assertEqual(report['status'], 'PASS')
+        self.assertIsNone(wa.gw_agent_refusal(
+            self.store, now=self.at(timedelta(minutes=5))))
+
+        # A new model failure starts a new streak.
+        again = wa.record_gw_agent_failure(
+            self.store, 'model', now=self.at(timedelta(minutes=6)), task_id='d' * 32)
+        self.assertEqual((again['action'], again['count']), ('STEP_DOWN', 1))
+
+    def test_the_resume_writes_nothing_without_a_model_pause(self):
+        result = wa.resume_route(self.store, 'gw-agent', now=self.at())
+        self.assertFalse(result['was_paused'])
+        self.assertFalse(self.sidecar().exists())
+
+    def test_probes_that_meet_a_network_timeout_never_pause_the_model(self):
+        def call():
+            raise RouteError('GW_AGENT_MODEL_ERROR',
+                             facts={'gateway_code': 'NETWORK_TIMEOUT'})
+
+        for step in range(4):
+            report = wa.probe_gw_agent(
+                self.store, now=self.at(timedelta(minutes=step)), call=call)
+            self.assertEqual(report['reason'], 'infrastructure')
+            self.assertTrue(report['provider_call'])
+        self.assertEqual(
+            wa.gw_agent_refusal(self.store, now=self.at(timedelta(minutes=4))),
+            'WORKER_GW_AGENT_UNAVAILABLE')
 
     def test_invalid_policy_raises_policy_invalid_without_fallback(self):
         bad_cases = (

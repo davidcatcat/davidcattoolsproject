@@ -645,8 +645,8 @@ def run_worker_quota_recovered(args, store=None):
 def add_worker_route_resume_parser(subparsers):
     parser = subparsers.add_parser(
         'worker-route-resume',
-        help='Clear an AGY or OpenCode pause after consecutive route failures')
-    parser.add_argument('worker', help='agy, opencode or opencode-developer')
+        help='Clear an AGY, OpenCode or home LLM pause after consecutive failures')
+    parser.add_argument('worker', help='agy, opencode, opencode-developer or gw-agent')
     return parser
 
 

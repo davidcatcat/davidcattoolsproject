@@ -224,18 +224,41 @@ def _observe_route(store, record, worker, observed):
     return None
 
 
-def resume_route(store, worker, *, now=None):
-    """Clear one AGY/OpenCode route pause from the explicit PM resume command.
+def _resume_gw_agent_model(store, observed):
+    """End a gw-agent model pause; a paused model layer had no PM resume (#2622)."""
+    view = _m._observation_view(store)
+    if view in (None, 'UNAVAILABLE'):
+        raise LLMToolError('WORKER_GW_AGENT_AVAILABILITY_UNKNOWN')
+    paused = _m._active_fail(view, _m.GW_AGENT_MODEL_LAYER, observed)
+    if paused:
+        store.record_worker_observation(
+            worker_key=_m.GW_AGENT_WORKER, layer=_m.GW_AGENT_MODEL_LAYER,
+            status='PASS', observed_at=_m._stamp(observed),
+            fresh_until=_m._stamp(observed + _m.FRESH_FOR),
+            source='AUTHORIZED_OPERATION',
+            evidence_sha256=_m._route_count_evidence(_m.GW_AGENT_WORKER, 0))
+    return {'worker': _m.GW_AGENT_WORKER, 'was_paused': paused, 'paused': False,
+            'resumed_at': _m._stamp(observed),
+            'next_action': 'llmtool task gw-agent-probe'}
 
+
+def resume_route(store, worker, *, now=None):
+    """Clear one AGY, OpenCode or gw-agent pause from the explicit PM command.
+
+    For gw-agent this clears the model pause only: an infrastructure, rate or
+    security hold stays, so a passing probe is still needed after an outage.
     The resume is recorded in the existing worker availability record, never in
     worker-dispatch.json. It writes a PASS entry with the plain integer 0, so
     the next route failure starts a new streak at 1.
     """
     normalized = {'opencode': 'opencode-developer'}.get(worker, worker)
-    if type(normalized) is not str or normalized not in _m.ROUTE_PAUSE_WORKERS:
+    if type(normalized) is not str or (normalized not in _m.ROUTE_PAUSE_WORKERS and
+                                       normalized != _m.GW_AGENT_WORKER):
         raise LLMToolError('WORKER_ROUTE_RESUME_WORKER_INVALID')
     observed = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(
         microsecond=0)
+    if normalized == _m.GW_AGENT_WORKER:
+        return _resume_gw_agent_model(store, observed)
     before = _m._route_entry(store, normalized)
     was_paused = bool(_m._route_pause_count(normalized, before))
     _m._write_route_observation(
