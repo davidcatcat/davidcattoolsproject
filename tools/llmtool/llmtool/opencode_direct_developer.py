@@ -71,6 +71,14 @@ _REMOTE_UNCERTAIN = 'UNCERTAIN'
 _REMOTE_LAUNCH_STATES = frozenset(
     (_REMOTE_LAUNCHED, _REMOTE_NOT_LAUNCHED, _REMOTE_UNCERTAIN))
 _FIXED_CODE = re.compile(r'[A-Z0-9_]{1,64}\Z')
+# #3987: a remote attempt may be remade on the Mac only when the connection
+# failed or time ran out and the host proved that nothing started there. A
+# reached host's refusal, a launch, or an uncertain launch is never remade.
+_REMOTE_UNREACHABLE_CODES = frozenset((
+    'CONNECTION_FAILED', 'SSH_TIMEOUT', 'HOST_TIMEOUT', 'REMOTE_RUN_TIMEOUT'))
+_REMOTE_UNREACHABLE_REMOVALS = frozenset(
+    ('CONNECTION_FAILED', 'SSH_TIMEOUT', 'HOST_TIMEOUT'))
+_REMOTE_UNREACHABLE_FALLBACK = 'HOST_UNREACHABLE'
 
 
 class DirectOpenCodeError(LLMToolError):
@@ -82,7 +90,7 @@ class DirectOpenCodeError(LLMToolError):
                  source_manifest_sha256=None, task_id=None, run_id=None,
                  started_at=None, ended_at=None, native_session_id=None,
                  provider_evidence=None, stderr_excerpt=None,
-                 launch_state=None):
+                 launch_state=None, fallback_reason=None):
         super().__init__('OpenCode Developer execution unavailable; details omitted')
         self.direct_opencode_code = code
         self.attempted = attempted
@@ -103,6 +111,9 @@ class DirectOpenCodeError(LLMToolError):
         # #3987: a remote run's own launch state; None for a run on the Mac.
         # An UNCERTAIN launch is never reported as not started.
         self.launch_state = launch_state
+        # #3987: set only when this unreachable remote attempt may be remade on
+        # the Mac in the same call; all other errors leave it None.
+        self.fallback_reason = fallback_reason
         # Set only from parsed CLI events (design c6876861575 items 1-2).
         self.provider_evidence = provider_evidence
         # #2503: the screened, bounded stderr tail (developer_stderr) once the
@@ -134,6 +145,10 @@ class DirectResult:
     stderr_excerpt: str | None = None
     # #3987: a remote run's own launch state; None for a run on the Mac.
     launch_state: str | None = None
+    # #3987: where this result was made and, when a remote attempt could not
+    # reach its host, why the same Task was remade on the Mac.
+    executed_on: str = 'MAC'
+    fallback_reason: str | None = None
 
 
 def _reject(code):
@@ -945,9 +960,31 @@ def _remote_code(remote):
     return code
 
 
+def _remote_fallback_reason(remote):
+    """Name why a remote attempt may be remade on the Mac, else None.
+
+    Only a result that proves nothing started on the host may be remade: the
+    connection failed or time ran out before its process transport. A host that
+    was reached and refused, a launched run and an uncertain launch never can.
+    """
+    if type(remote) is not dict:
+        return None
+    if _remote_launch_state(remote) != _REMOTE_NOT_LAUNCHED:
+        return None
+    code = _remote_code(remote)
+    if code in _REMOTE_UNREACHABLE_CODES:
+        return _REMOTE_UNREACHABLE_FALLBACK
+    if (code == 'REMOTE_REMOVAL_UNCONFIRMED' and
+            remote.get('removal') in _REMOTE_UNREACHABLE_REMOVALS):
+        # A prepare whose connection failed also fails its removal attempt,
+        # so the caller sees REMOTE_REMOVAL_UNCONFIRMED; nothing started.
+        return _REMOTE_UNREACHABLE_FALLBACK
+    return None
+
+
 def _remote_error(remote, *, source_bytes, source_file_count,
                   source_manifest_sha256, task_id, run_id, started_at, ended_at,
-                  elapsed_ms):
+                  elapsed_ms, fallback_reason=None):
     """Build the caller's error from the remote run's own result."""
     launch_state = _remote_launch_state(remote)
     return DirectOpenCodeError(
@@ -967,6 +1004,7 @@ def _remote_error(remote, *, source_bytes, source_file_count,
         started_at=started_at,
         ended_at=ended_at,
         launch_state=launch_state,
+        fallback_reason=fallback_reason,
     )
 
 
@@ -1079,7 +1117,8 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
             source_file_count=source_file_count,
             source_manifest_sha256=source_manifest_sha256,
             task_id=dispatch_task_id, run_id=run_id, started_at=started_at,
-            ended_at=ended_at, elapsed_ms=elapsed)
+            ended_at=ended_at, elapsed_ms=elapsed,
+            fallback_reason=_remote_fallback_reason(remote))
     raw = result.get('stdout') if type(result.get('stdout')) is bytes else b''
     stderr = result.get('stderr') if type(result.get('stderr')) is bytes else b''
     return DirectResult(
@@ -1102,6 +1141,7 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
                            if type(result.get('provider_evidence')) is dict else None),
         stderr_excerpt=developer_stderr.safe_excerpt(stderr),
         launch_state=launch_state,
+        executed_on='HOST',
     )
 
 
@@ -1131,7 +1171,11 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
     entry's sign-in directory. dir_transport and process_transport are test
     seams for the remote run. Every pre-start refusal of a run on the Mac is
     still made, before any connection. Without host_entry the run is the
-    unchanged Mac run.
+    unchanged Mac run. (#3987) When the remote attempt cannot reach its host
+    and its own launch state proves that nothing started there, the same Task
+    is remade on the Mac in this same call, keeping the attempt's one dispatch
+    authorization; a launched or uncertain attempt is never remade. The result
+    then names where it ran and why it fell back.
 
     delivered_callback (optional, no arguments) is called once at the delivery
     boundary (#1502 WP-F design section 2.2 step 5): after os.write has
@@ -1161,23 +1205,35 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
     if dispatch_store is None or type(dispatch_task_id) is not str:
         _reject('WORKER_DISPATCH_CONTEXT_UNAVAILABLE')
     timeout_seconds = resolved_timeout(timeout_seconds)
+    fallback_reason = None
+    fallback_run_id = None
     if host_entry is not None:
-        return _run_remote(
-            host_entry=host_entry, root=root, read_paths=read_paths,
-            write_paths=write_paths, payload=payload,
-            config=configuration(read_paths=read_paths,
-                                 write_paths=write_paths, model=model,
-                                 steps=steps),
-            model=model, steps=steps, timeout_seconds=timeout_seconds,
-            head_sha=head_sha, ref=ref, account_name=account_name,
-            dispatch_store=dispatch_store, dispatch_task_id=dispatch_task_id,
-            prelaunch_validate=prelaunch_validate,
-            spawn_authorization=spawn_authorization,
-            source_bytes=source_bytes,
-            source_file_count=source_file_count,
-            source_manifest_sha256=source_manifest_sha256,
-            source_manifest=source_manifest,
-            dir_transport=dir_transport, process_transport=process_transport)
+        try:
+            return _run_remote(
+                host_entry=host_entry, root=root, read_paths=read_paths,
+                write_paths=write_paths, payload=payload,
+                config=configuration(read_paths=read_paths,
+                                     write_paths=write_paths, model=model,
+                                     steps=steps),
+                model=model, steps=steps, timeout_seconds=timeout_seconds,
+                head_sha=head_sha, ref=ref, account_name=account_name,
+                dispatch_store=dispatch_store, dispatch_task_id=dispatch_task_id,
+                prelaunch_validate=prelaunch_validate,
+                spawn_authorization=spawn_authorization,
+                source_bytes=source_bytes,
+                source_file_count=source_file_count,
+                source_manifest_sha256=source_manifest_sha256,
+                source_manifest=source_manifest,
+                dir_transport=dir_transport, process_transport=process_transport)
+        except DirectOpenCodeError as exc:
+            # #3987: only a connection failure or a timeout that proved nothing
+            # started on the host is remade on the Mac, in this same call. The
+            # remote attempt already authorized the Task once and started no
+            # process there, so the Mac run keeps that one authorization.
+            if exc.fallback_reason is None:
+                raise
+            fallback_reason = exc.fallback_reason
+            fallback_run_id = exc.run_id
     executable = executable or shutil.which('opencode')
     if not executable or not os.path.isabs(executable):
         _reject('OPENCODE_RUNTIME_UNAVAILABLE')
@@ -1193,7 +1249,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                              separators=(',', ':'), allow_nan=False)
     started = time.monotonic()
     started_at = None
-    run_id = None
+    run_id = fallback_run_id
     work_deadline = started + timeout_seconds
     cleanup_deadline = work_deadline + 3
     stdout, stderr = bytearray(), bytearray()
@@ -1225,17 +1281,21 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                         _reject('OPENCODE_D6_BINDING_CHANGED')
                     if valid is not True:
                         _reject('OPENCODE_D6_BINDING_CHANGED')
-                    try:
-                        worker_dispatch.authorize_dispatch(
-                            dispatch_store, dispatch_task_id, 'opencode-developer', 'DISPATCH')
-                    except worker_dispatch.WorkerDispatchDenied as exc:
-                        raise DirectOpenCodeError(exc.dispatch_code) from None
-                    run_id = _observed_run_id(dispatch_store, dispatch_task_id)
-                    if spawn_authorization is not None:
+                    # #3987: a Mac run after an unreachable remote attempt
+                    # reuses that attempt's one dispatch authorization and spawn
+                    # check; every other check below still runs.
+                    if fallback_reason is None:
                         try:
-                            spawn_authorization()
-                        except Exception:
-                            _reject('OPENCODE_SPAWN_AUTHORIZATION_REFUSED')
+                            worker_dispatch.authorize_dispatch(
+                                dispatch_store, dispatch_task_id, 'opencode-developer', 'DISPATCH')
+                        except worker_dispatch.WorkerDispatchDenied as exc:
+                            raise DirectOpenCodeError(exc.dispatch_code) from None
+                        run_id = _observed_run_id(dispatch_store, dispatch_task_id)
+                        if spawn_authorization is not None:
+                            try:
+                                spawn_authorization()
+                            except Exception:
+                                _reject('OPENCODE_SPAWN_AUTHORIZATION_REFUSED')
                     try:
                         process = subprocess.Popen(argv, cwd=str(root), env=env,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -1445,4 +1505,5 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                         dispatch_task_id, run_id, started_at, ended_at,
                         event_summary=summarize_events(raw, step_limit=steps),
                         provider_evidence=step_usage_evidence(_json_event_prefix(raw)[0]),
-                        stderr_excerpt=developer_stderr.safe_excerpt(bytes(stderr)))
+                        stderr_excerpt=developer_stderr.safe_excerpt(bytes(stderr)),
+                        fallback_reason=fallback_reason)
