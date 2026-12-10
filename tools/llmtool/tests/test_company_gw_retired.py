@@ -88,9 +88,9 @@ class CompanyGwRetiredTests(unittest.TestCase):
         self.assertEqual(decision.reason_code, 'OWNER_PAUSED')
         self.assertTrue(gw_agent_decision.allowed)
         self.assertEqual(gw_agent_decision.reason_code, 'OWNER_POLICY_ALLOWED')
-        # #289 c7565015976 (Owner 2026-12-10): claude-developer paused.
-        self.assertFalse(claude_decision.allowed)
-        self.assertEqual(claude_decision.reason_code, 'OWNER_PAUSED')
+        # #289 c7599285543 (Owner 2026-12-11): claude-developer resumed.
+        self.assertTrue(claude_decision.allowed)
+        self.assertEqual(claude_decision.reason_code, 'OWNER_POLICY_ALLOWED')
 
 
 if __name__ == '__main__':
