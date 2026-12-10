@@ -1,5 +1,6 @@
 from .remote_log_path import is_valid_remote_log_path
 from . import ec2_test_line as _ec2_line
+from . import remote_receipt_reason as _receipt_reason
 
 # #2281 row 9: fixed total-deadline reserve and SSH-timeout safety margin.
 _REMOTE_WORK_RESERVE_SECONDS = 60
@@ -91,13 +92,10 @@ def _module_result_ok(entry, module, final):
 def valid_module_results(receipt):
     """#2119 WP-1 part (a), not wired: check receipt module_results per design section 3.
 
-    A receipt without the field is accepted, so pre-WP-1 receipts stay valid.
-    Otherwise there is one {module, ran, skipped, final} entry per executed
-    module, in modules order, and one per final line. ran and skipped are ints
-    >= 0 with no rule between them. final equals the receipt final at the same
-    index and skipped equals its skipped= count. sum(ran) equals ran_total. On
-    PASS the entries cover every module and every final passes. The caller has
-    already checked the other receipt fields.
+    A receipt without the field is accepted. Otherwise there is one {module,
+    ran, skipped, final} entry per executed module and final line, in order;
+    final and skipped match the final line; sum(ran) is ran_total; on PASS the
+    entries cover every module. The caller checked the other fields.
     """
     if type(receipt) is not dict:
         return False
@@ -246,13 +244,11 @@ def _record_outcome(store, task_id, task, *, result, code, executor_task, sha, m
 
 
 def _whole_run_limit(policy_total, module_limit, module_count, ceiling):
-    """#3745: the whole-run limit for a run of module_count modules.
+    """#3745: the whole-run limit for module_count modules.
 
-    The time every module needs at its full per-module limit, plus the fixed
-    reserve, kept at or below ceiling (the largest whole-run value the caller
-    can hold) and never below the policy value. A module_count that is not a
-    positive int counts as one module. The caller has validated the policy
-    values, so the policy value itself is at or below ceiling.
+    Every module at its full per-module limit plus the fixed reserve, kept at
+    or below ceiling and never below the policy value. A non-positive-int
+    count is one module; the caller validated the policy value.
     """
     count = module_count if type(module_count) is int and module_count > 0 else 1
     needed = count * module_limit + _REMOTE_WORK_RESERVE_SECONDS
@@ -485,6 +481,7 @@ def _ec2_session(store, task_id, task, executor_task, sha, selected, command_dig
     parsed = _validate_remote_receipt(stdout, sha=sha, modules=selected)
     if (parsed is None or
             (parsed['result'] == 'PASS' and not pass_receipt_covers(parsed, selected))):
+        _receipt_reason.report_refusal(stdout, limit=_REMOTE_LIMIT, shapes=_RECEIPT_SHAPES)
         return outcome('UNKNOWN', 'RECEIPT_INVALID')
     receipt = dict(parsed, task_id=task_id, run_id=task['run_id'],
                    executor_task=executor_task, pm_session=task['pm_session_id'],

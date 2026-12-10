@@ -108,6 +108,7 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
             return finish('UNAVAILABLE', code)
         parsed = _validate_remote_receipt(stdout, sha=sha, modules=selected)
         if parsed is None:
+            _receipt_reason.report_refusal(stdout, limit=_REMOTE_LIMIT, shapes=_RECEIPT_SHAPES)
             return finish('UNKNOWN', 'RECEIPT_INVALID')
         # #2119 WP-1: keep the incident receipt shape unchanged (design section 5.2).
         parsed.pop('module_results', None)
@@ -212,10 +213,7 @@ def _admitted_modules(task):
 
 
 def _known_receipt(store, task_id, task, executor_task, sha, selected, command_digest):
-    """The cached same-head receipt that makes a new EC2 run unnecessary, else None.
-
-    #3920: not after a later host outcome on the head (later_host_outcome).
-    """
+    """#3920: the cached same-head receipt, else None; not after a later host outcome."""
     for known in reversed(task.get('remote_test_receipts', [])):
         if (known.get('executor_task') != executor_task or known.get('source_sha') != sha):
             continue
@@ -231,12 +229,9 @@ def _known_receipt(store, task_id, task, executor_task, sha, selected, command_d
 
 def _ec2_recheck(store, task_id, executor_task, sha, selected, command_digest, common_dir,
                  denied, pr=None, older=False):
-    """#3657: at its turn, the admission checks decide the head moved or a receipt exists.
+    """#3657: at its turn, admission decides the head moved or a receipt exists.
 
-    Fails closed like admission: a Task that can no longer be read returns the
-    same TASK_UNREADABLE result as admission, without an EC2 call. ``pr`` is
-    given only for a PR call that waited: its fresh PR head must still be
-    ``sha``, with admission's codes (``older``: admission had older heads).
+    Fails closed to TASK_UNREADABLE; ``pr`` must still be ``sha``.
     """
     try:
         task = store.get(task_id)
