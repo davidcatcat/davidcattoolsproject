@@ -133,9 +133,15 @@ class OpenCodeRouteWiringTests(unittest.TestCase):
             return outcome
 
         git = _CardGit(cards, **(git_kwargs or {}))
+        # The route setting is read from a temporary path, never the user's home.
+        setting_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(setting_dir.cleanup)
+        setting_path = Path(setting_dir.name) / 'opencode-route.json'
         # A patched seam may inspect the run's store and Git reads mid-run.
         self.live = SimpleNamespace(store=store, git=git)
         patches = {
+            'setting': patch.object(submission_cli, 'opencode_route_setting_path',
+                                    return_value=setting_path),
             'profile': patch.object(submission_cli, '_opencode_developer_profile',
                                     return_value=(_MODEL, 12)),
             'bind': patch.object(submission_cli.task_completion, 'bind_executor_task',

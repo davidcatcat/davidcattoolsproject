@@ -8202,8 +8202,53 @@ def _persist_opencode_adapter_failure(store, task_id, developer, exc, *, model,
         raise LLMToolError('OpenCode outcome is ambiguous and could not be persisted') from None
 
 
+# #3987: where an OpenCode Developer run executes. The setting file has the
+# same shape and reader as the Claude Developer route setting (#3718 R-4).
+OPENCODE_ROUTE_SETTING_RELATIVE = '.config/llmtool/opencode-route.json'
+OPENCODE_ROUTE_MAC = 'MAC'
+OPENCODE_ROUTE_REMOTE = 'REMOTE'
+OPENCODE_ROUTE_REFUSED = 'REFUSED'
+OPENCODE_ROUTE_SETTING_UNREADABLE = 'ROUTE_SETTING_UNREADABLE'
+
+
+def opencode_route_setting_path(home=None):
+    """The user setting file that chooses where an OpenCode Developer run executes."""
+    return (Path(home) if home is not None else Path.home()) / OPENCODE_ROUTE_SETTING_RELATIVE
+
+
+def select_opencode_route(path):
+    """Return ``(route, host_entry, refusal_code)`` from the setting at ``path``.
+
+    ``route`` is OPENCODE_ROUTE_MAC (no file, or an exact Mac selection),
+    OPENCODE_ROUTE_REMOTE (``host_entry`` is the one validated host entry) or
+    OPENCODE_ROUTE_REFUSED (``refusal_code`` is the reader's fixed code). The
+    reader writes nothing and starts no process or connection.
+    """
+    from . import remote_route_setting
+    try:
+        setting = remote_route_setting.read_route_setting(path)
+    except Exception:
+        return OPENCODE_ROUTE_REFUSED, None, OPENCODE_ROUTE_SETTING_UNREADABLE
+    if type(setting) is not dict:
+        return OPENCODE_ROUTE_REFUSED, None, OPENCODE_ROUTE_SETTING_UNREADABLE
+    code = setting.get('code')
+    if setting.get('ok') is not True:
+        if type(code) is not str or re.fullmatch(r'[A-Z0-9_]{1,64}', code) is None:
+            code = OPENCODE_ROUTE_SETTING_UNREADABLE
+        return OPENCODE_ROUTE_REFUSED, None, code
+    if (setting.get('route') == remote_route_setting.ROUTE_REMOTE and
+            code == remote_route_setting.ROUTE_SETTING_REMOTE and
+            type(setting.get('host_entry')) is dict):
+        return OPENCODE_ROUTE_REMOTE, setting['host_entry'], None
+    if (setting.get('route') == remote_route_setting.ROUTE_MAC and
+            code == remote_route_setting.ROUTE_SETTING_MAC):
+        return OPENCODE_ROUTE_MAC, None, None
+    return OPENCODE_ROUTE_REFUSED, None, OPENCODE_ROUTE_SETTING_UNREADABLE
+
+
 @_serialize_direct_dispatch
-def run_task_opencode_delegate(args, *, store, d6_binding=None):
+def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_path=None,
+                               remote_dir_transport=None, remote_process_transport=None):
     """Claim one PM-bound OpenCode run and capture its real scoped workspace diff.
 
     #3328: a Task whose OpenCode developer record is a never-launched
@@ -8213,8 +8258,19 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
     gate classifies as RECOVERY: it is admitted once per assignment and refused
     WORKER_RECOVERY_LIMIT_REACHED after that. No new Task, assignment or repair
     run is made.
+
+    #3987: the user setting at ``route_setting_path`` (default
+    opencode_route_setting_path()) chooses where the run executes. No setting,
+    or the Mac, runs locally exactly as before. A remote host entry runs the
+    same Task through opencode_direct_developer.run (``remote_dir_transport``
+    and ``remote_process_transport`` are the remote run's transports, for
+    tests). A setting refusal is stored as DEVELOPER_UNAVAILABLE under its own
+    code before any provider run; a remote result is stored under the remote
+    run's own code. There is never a fallback to the Mac.
     """
     timeout = _delegate_timeout(args, 'opencode')
+    opencode_route, remote_entry, setting_refusal = select_opencode_route(
+        opencode_route_setting_path() if route_setting_path is None else route_setting_path)
     task = store.get(args.task_id)
     previous_developer = task.get('developer')
     reassigning = getattr(args, 'reassign_from', None) is not None
@@ -8289,7 +8345,9 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
             raise LLMToolError(
                 'developer assignment already exists; duplicate dispatch refused')
     if reassignment is not None:
-        if shutil.which('opencode') is None:
+        # A remote reassignment uses the host entry's own executable.
+        if (opencode_route == OPENCODE_ROUTE_MAC and
+                shutil.which('opencode') is None):
             raise LLMToolError('DIRECT_REASSIGN_ALTERNATE_UNAVAILABLE')
         decision = worker_dispatch.evaluate('opencode-developer', None, task['task_id'])
         if not decision.allowed:
@@ -8394,6 +8452,15 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
     except TaskStoreConflict:
         raise LLMToolError(
             'developer assignment already exists; duplicate dispatch refused') from None
+    if setting_refusal is not None:
+        # #3987: a refused route setting ends the dispatch before any provider
+        # run, as an unavailable outcome under its own code.
+        developer.update(state='DEVELOPER_UNAVAILABLE', provider_type='opencode-cli',
+                         model=model, error_code=setting_refusal, artifact=None,
+                         artifact_sha256=None, execution=None)
+        saved = store.update(task['task_id'], developer=developer)
+        _print(_task_view(saved))
+        return 1
     try:
         expected_developer = copy.deepcopy(store.get(task['task_id'])['developer'])
         if recovering:
@@ -8468,7 +8535,11 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
             launch_callback=record_opencode_launch,
             spawn_authorization=authorize_opencode_spawn, timeout_seconds=timeout,
             workflow_grant_base_commit=snapshot.head,
-            workflow_grant_issue=task.get('issue'))
+            workflow_grant_issue=task.get('issue'),
+            host_entry=(remote_entry if opencode_route == OPENCODE_ROUTE_REMOTE else None),
+            head_sha=snapshot.head, ref=registration.branch,
+            dir_transport=remote_dir_transport,
+            process_transport=remote_process_transport)
         _record_skill_delivery(task, registration, snapshot, 'opencode', model,
                                card_prefix_sha256, result)
     except opencode_direct_developer.DirectOpenCodeError as exc:
