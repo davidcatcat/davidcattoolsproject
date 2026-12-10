@@ -346,6 +346,27 @@ def _review_by(record: dict) -> tuple[str, int]:
     return who, version if type(version) is int and version > 0 else 0
 
 
+# A review run may last 60 minutes at most; an older unfinished claim is a run
+# that died without a record, not a Reviewer at work.
+REVIEW_RUN_SECONDS = 3600
+
+
+def _review_live(record: dict, head) -> tuple[str, int, float] | None:
+    """(who, version, since) of the review running on the published head, or None.
+
+    A claim is CLAIMED exactly while its Reviewer runs. Security and formal
+    reviews are numbered apart (91, 92, ... and 1, 2, ...), so the one that
+    runs is found by its state, never by the highest number."""
+    live = [(_ts(c.get("claimed_at")), c) for c in _list(record, "review_dispatch_claim")
+            if head and c.get("head_sha") == head and c.get("state") == "CLAIMED"
+            and c.get("failure_reason") is None]
+    live = [(since, c) for since, c in live if since is not None]
+    if not live:
+        return None
+    since, claim = max(live, key=lambda item: item[0])
+    return (*_review_by({"review_dispatch_claim": [claim]}), since)
+
+
 def _review_now(record: dict, head) -> str:
     """State of the newest review claim on the published head: RUNNING, PASS,
     FIX (any other verdict), DONE (no verdict), REFUSED, UNKNOWN, or "" when none."""
@@ -478,6 +499,7 @@ def summarize(record: dict, step: str) -> dict:
         "dev_error": _code(developer.get("error_code")) if developer.get("error_code") else "",
         "reset": _text(reset.group(1).strip(), 40) if reset else "",
         "review_now": _review_now(record, published.get("head_sha")),
+        "review_live": _review_live(record, published.get("head_sha")),
         "ec2_unsent": _ec2_unsent(record, published.get("head_sha")),
         "ec2_last": _ec2_last(record, getattr(monitor._checkout_llmtool_module(
             "selfdev_test_backend", "attempt_backend"), "attempt_backend", None)),
@@ -747,6 +769,7 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
         last = max((r.get("last") or 0 for r in rows), default=0) or None
         running = [live_of(r["id"]) for r in rows if live_of(r["id"])]
         wait = ""
+        review_by, review_version = lead.get("review_by") or "", lead.get("review_version") or 0
         if lead.get("unreadable"):
             column, step = BLOCKED, "RECORD_UNREADABLE"
         elif lead.get("finished"):
@@ -800,6 +823,15 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
             if newest and QUOTA_CODE.search(newest.get("dev_error") or ""):
                 column, wait = "repairing", "修復等額度恢復" + (
                     f"（{newest['reset']}）" if newest.get("reset") else "")
+            # Owner 2026-12-10: a Reviewer at work is always shown at work. The
+            # next step alone misses it: it passes over a security review, and
+            # beside that review's PASS a running formal one read as finished.
+            reviewing = lead.get("review_live")
+            if reviewing and 0 <= now - reviewing[2] <= REVIEW_RUN_SECONDS:
+                review_by, review_version = reviewing[:2]
+                column, wait = "reviewing", "審查進行中"
+                if live_of(lead["id"]):
+                    wait += f"・{live_of(lead['id'])} 執行中"
         root_row = summaries.get(root, lead)
         # Only a creation time that was read counts: with none, the start is
         # not known and the page shows unknown, not a work time of 0 (#3447).
@@ -840,8 +872,8 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
             "model": lead.get("model") or UNKNOWN,
             "quota": wait.startswith(("等額度恢復", "修復等額度恢復")),
             "ec2_unsent": lead.get("ec2_unsent") or "",
-            "review_by": lead.get("review_by") or "",
-            "review_version": lead.get("review_version") or 0,
+            "review_by": review_by,
+            "review_version": review_version,
             "debugs": sum(r.get("debugs") or 0 for r in readable),
             # An AI Debug whose worktree is open and whose result is not
             # recorded yet: who runs it ("" when none) and since when.
