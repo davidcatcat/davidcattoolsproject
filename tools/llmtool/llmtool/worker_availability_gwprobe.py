@@ -221,10 +221,14 @@ def probe_gw_agent(store, *, call=None, now=None):
             # working route nor an outage, so no observation is written.
             return _m._probe_report('FAIL', now, provider_call=True,
                                     reason='GW_AGENT_BUDGET_EXCEEDED')
-        failure = _m.classify_gw_agent_failure(
-            getattr(exc, 'code', None), exception=exc,
-            status_code=getattr(exc, 'status_code', None))
         facts = getattr(exc, 'facts', None)
+        # A model error's cause is in the run's facts: without it a network
+        # timeout counted as a model failure and paused the model.
+        cause = (facts.get('gateway_code') if type(facts) is dict and
+                 getattr(exc, 'code', None) == 'GW_AGENT_MODEL_ERROR' else None)
+        failure = _m.classify_gw_agent_failure(
+            getattr(exc, 'code', None), exception=exc, gateway_code=cause,
+            status_code=getattr(exc, 'status_code', None))
         retry = (getattr(exc, 'retry_after', None) or
                  (facts.get('retry_after') if type(facts) is dict else None) or
                  (facts.get('retry_after_seconds') if type(facts) is dict else None))

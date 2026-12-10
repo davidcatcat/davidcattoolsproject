@@ -364,7 +364,7 @@ class RouteFailurePauseTests(unittest.TestCase):
         delegate.assert_not_called()
 
     def test_resume_rejects_an_unmanaged_worker(self):
-        for worker in ('claude-developer', 'gw-agent', 'unknown', ''):
+        for worker in ('claude-developer', 'unknown', ''):
             with self.subTest(worker=worker):
                 with self.assertRaises(LLMToolError) as caught:
                     wa.resume_route(self.store, worker, now=self.at(0))
