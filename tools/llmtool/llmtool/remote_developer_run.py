@@ -229,7 +229,7 @@ sys.stdout.flush()
 
 _REQUIRED_HOST_KEYS = frozenset(('host', 'user', 'repo_path', 'executable', 'config_dirs'))
 _ALLOWED_HOST_KEYS = _REQUIRED_HOST_KEYS | frozenset(
-    ('port', 'base', 'ssh_config', 'opencode_data_dir', 'places'))
+    ('port', 'base', 'ssh_config', 'opencode_data_dir', 'agy_data_dir', 'places'))
 _DEFAULT_HOST_PLACES = 1
 _DEFAULT_TIMEOUT_SECONDS = 600
 _DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024
@@ -519,6 +519,18 @@ def _validate_host_entry(host_entry: Any) -> dict[str, Any]:
         if not remote_run_dir._absolute(valid_opencode_data_dir):
             raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID)
 
+    agy_data_dir = host_entry.get('agy_data_dir')
+    valid_agy_data_dir = None
+    if agy_data_dir is not None:
+        try:
+            valid_agy_data_dir = remote_run_process._validate_remote_path(
+                agy_data_dir, allow_slash_only=False
+            )
+        except RouteError:
+            raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID) from None
+        if not remote_run_dir._absolute(valid_agy_data_dir):
+            raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID)
+
     return {
         'host': valid_host,
         'user': valid_user,
@@ -526,6 +538,7 @@ def _validate_host_entry(host_entry: Any) -> dict[str, Any]:
         'executable': valid_executable,
         'config_dirs': validated_dirs,
         'opencode_data_dir': valid_opencode_data_dir,
+        'agy_data_dir': valid_agy_data_dir,
         'port': valid_port,
         'base': valid_base,
         'ssh_config': ssh_config,
@@ -1071,8 +1084,16 @@ def run_remote_developer(
     directory at a fixed sandbox path instead of a Claude configuration
     directory, the Task's settings are a read-only directory outside the
     writable run directory, and the CLI receives the prompt on its input. The
-    caller's ``run_fn`` starts the OpenCode CLI through the same runner. Every
-    other run is the unchanged Claude run.
+    caller's ``run_fn`` starts the OpenCode CLI through the same runner.
+
+    ``cli='agy'`` asks for an AGY run: the host entry must name ``agy_data_dir``,
+    the one directory of the login home where AGY keeps its sign-in and state,
+    and the caller gives the prompt (the same value it puts in the CLI's
+    arguments). The sandbox binds that directory writable in place and sets
+    ``AGY_HOME`` to it; the CLI's own arguments (including the prompt and its
+    ``--log-file``) are passed through unchanged. The prompt is validated here
+    and is never written to a hold record, refusal or result. Every other run
+    is the unchanged Claude run.
     """
     not_launched = LAUNCH_STATE_NOT_LAUNCHED
     try:
@@ -1085,6 +1106,7 @@ def run_remote_developer(
         return {'ok': False, 'code': REMOTE_ACCOUNT_MISSING, 'removal': None, 'removal_confirmed': True,
                 'launch_state': not_launched}
     account_config_dir = entry['config_dirs'][account_name]
+    remote_agy_data_dir = None
     if cli == 'opencode':
         opencode_data_dir = entry.get('opencode_data_dir')
         if (opencode_data_dir is None or
@@ -1096,6 +1118,14 @@ def run_remote_developer(
                     'removal_confirmed': True, 'launch_state': not_launched}
         remote_config_dir = None
         remote_opencode_data_dir = opencode_data_dir
+    elif cli == 'agy':
+        remote_agy_data_dir = entry.get('agy_data_dir')
+        if remote_agy_data_dir is None:
+            # An AGY run needs the one directory it keeps its state in.
+            return {'ok': False, 'code': REMOTE_HOST_ENTRY_INVALID, 'removal': None,
+                    'removal_confirmed': True, 'launch_state': not_launched}
+        remote_config_dir = None
+        remote_opencode_data_dir = None
     else:
         remote_config_dir = account_config_dir
         remote_opencode_data_dir = None
@@ -1116,11 +1146,21 @@ def run_remote_developer(
             raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
         if port is not None:
             raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
-        if cli not in ('claude', 'opencode'):
+        if cli not in ('claude', 'opencode', 'agy'):
             raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
         if cli == 'opencode':
             try:
                 remote_run_process._encode_opencode_settings(opencode_settings)
+                remote_run_process._validate_prompt(prompt)
+            except RouteError:
+                raise _InvalidInput(REMOTE_ARGUMENT_INVALID) from None
+        elif cli == 'agy':
+            # AGY takes its prompt as a CLI argument. The request names the
+            # same value so an incomplete run is refused before any
+            # connection; it is not stored anywhere.
+            if opencode_settings is not None:
+                raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
+            try:
                 remote_run_process._validate_prompt(prompt)
             except RouteError:
                 raise _InvalidInput(REMOTE_ARGUMENT_INVALID) from None
@@ -1241,6 +1281,7 @@ def run_remote_developer(
                 config_dir=remote_config_dir,
                 opencode_data_dir=remote_opencode_data_dir,
                 opencode_settings=(opencode_settings if cli == 'opencode' else None),
+                agy_data_dir=remote_agy_data_dir,
                 prompt=(prompt if cli == 'opencode' else None),
                 port=effective_port,
                 launch_record_path=launch_record_path,
