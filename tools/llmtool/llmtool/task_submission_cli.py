@@ -8189,7 +8189,6 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         args, store, task, registration, snapshot, 'opencode', read_paths, write_paths)
     if reassignment is not None:
         registration = reassignment.successor
-    _refuse_other_route_d6_session(registration, 'opencode')
     _validate_delegate_workflow_grants(
         task, registration, snapshot, read_paths, write_paths, honor_issue=True)
     repair_packet = (reassignment.repair_packet if reassignment is not None
@@ -10879,7 +10878,6 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
         raise LLMToolError('no matching low-risk gw-agent recommendation from the selected PM route')
     registration, snapshot = _delegate_d6_binding(args)
     _reject_claude_reserved_d6(registration)
-    _refuse_other_route_d6_session(registration, 'gw-agent')
     read_paths, write_paths = _assignment_paths(args.read_path, args.write_path, route='gw-agent')
     _validate_delegate_workflow_grants(task, registration, snapshot, read_paths, write_paths)
     if type(args.acceptance) is not list or not 1 <= len(args.acceptance) <= 16:
@@ -13390,6 +13388,19 @@ def _delegate_with_scope_advice(args, store, call):
     return result
 
 
+def _refuse_other_route_session_for_dispatch(args, route):
+    """Refuse a dispatch whose D6 holds another route's session, before it runs.
+
+    The pre-launch check is read-only. A D6 binding failure is left to the route
+    delegate, which refuses it unchanged before it starts a run.
+    """
+    try:
+        registration, _snapshot = _delegate_d6_binding(args)
+    except Exception:
+        return
+    _refuse_other_route_d6_session(registration, route)
+
+
 def run_task_delegate(args, *, store=None):
     store = TaskStore() if store is None else store
     if getattr(args, 'provider', None) == 'company-gw':
@@ -13479,6 +13490,8 @@ def run_task_delegate(args, *, store=None):
             raise LLMToolError('D6_SOURCE_BINDING_MISMATCH')
         if previous is None:
             _reject_claude_reserved_d6(registration)
+        if provider == 'opencode':
+            _refuse_other_route_d6_session(registration, provider)
         _check_delegate_repair_cap(args, store, (registration, _snapshot))
         # #1502 WP-D R2: pre-check the chain in the parent, before the fork; the
         # child's claim runs the gate again under the chain locks.
@@ -13509,6 +13522,7 @@ def run_task_delegate(args, *, store=None):
     if provider == 'gw-agent':
         if getattr(args, 'mode', 'proposal') != 'direct':
             raise LLMToolError('--provider gw-agent requires --mode direct')
+        _refuse_other_route_session_for_dispatch(args, 'gw-agent')
         _check_delegate_repair_cap(args, store)
         return _with_quota_observation(
             store, args.task_id, lambda: run_task_gw_agent_delegate(args, store=store))
@@ -13519,6 +13533,7 @@ def run_task_delegate(args, *, store=None):
         _check_delegate_repair_cap(args, store)
         return run_task_codex_delegate(args, store=store)
     if provider == 'opencode':
+        _refuse_other_route_session_for_dispatch(args, 'opencode')
         _check_delegate_repair_cap(args, store)
         return _with_quota_observation(
             store, args.task_id, lambda: run_task_opencode_delegate(args, store=store))
