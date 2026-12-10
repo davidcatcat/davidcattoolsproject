@@ -245,13 +245,13 @@ class LineageDropTests(LineageCase):
         merged(self.store, c2)
         close_res = cli.lineage_close_merged(self.store, c2)
         self.assertEqual(self.state(c2), 'CLOSED')
-        self.assertIsNone(close_res['root'])
-        self.assertEqual(self.state(root), 'PARKED')
+        self.assertEqual(close_res['root'], {'task_id': root, 'state': 'CLOSED', 'owner_notice': None})
+        self.assertEqual(self.state(root), 'CLOSED')
 
         drop_res = cli.lineage_end(self.store, c1, 'DROPPED', pm_session=PM,
                                    reason='C1 superseded by closed C2.')
         self.assertEqual(self.state(c1), 'DROPPED')
-        self.assertEqual(drop_res['root'], {'task_id': root, 'state': 'CLOSED', 'owner_notice': None})
+        self.assertIsNone(drop_res['root'])
         self.assertEqual(self.state(root), 'CLOSED')
 
     def test_a3_wrong_order_drop_last_open_child_refused_lineage_successor_required(self):

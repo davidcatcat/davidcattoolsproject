@@ -172,15 +172,24 @@ def owner_notice(state):
 
 
 def root_outcome(tasks):
-    """OPEN, CLOSED or FAILED for a split ROOT from its child and REPLAN Tasks."""
+    """OPEN, CLOSED or FAILED for a split ROOT from its child and REPLAN Tasks.
+
+    #3898: a child whose work a CLOSED Task took over is ended whatever state
+    it was left in, so a superseded child still recorded OPEN does not keep the
+    whole split OPEN after the newer child has closed.
+    """
     if type(tasks) is not list or not tasks or any(type(task) is not dict for task in tasks):
-        return 'OPEN'
-    if any(task.get('state') not in _m.TERMINAL_STATES for task in tasks):
         return 'OPEN'
     covered = set()
     for task in tasks:
         if task.get('state') == 'CLOSED':
             covered.update(task.get('replaces') or ())
+    for task in tasks:
+        if task.get('state') in _m.TERMINAL_STATES:
+            continue
+        if task.get('id') in covered:
+            continue
+        return 'OPEN'
     for task in tasks:
         if task.get('state') == 'CLOSED':
             continue
