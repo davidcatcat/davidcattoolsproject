@@ -23,7 +23,9 @@ from llmtool import remote_run_process as rrp
 from llmtool.developer_routes.base import RouteError
 
 STARTED = b'LLMTOOL_RUN_V1:STARTED\n'
-SHA = 'a' * 40
+# The scripted directory transport in the shared test helper reports this
+# commit; prepare refuses a different one.
+SHA = sbx.SHA
 REF = 'refs/heads/task-3987'
 OPENCODE_CONFIG_DIR = '/tmp/llmtool-opencode-config'
 OPENCODE_CONFIG = OPENCODE_CONFIG_DIR + '/opencode.json'
@@ -512,8 +514,7 @@ class RemoteDeveloperWiringTests(unittest.TestCase):
 
         self.assertTrue(result['ok'], result)
         self.assertEqual(result['result'][:2], (0, b'ok'))
-        self.assertEqual([op for op, _argv in dir_t.calls],
-                         ['prepare', 'collect', 'remove'])
+        self.assertEqual(dir_t.ops, ['prepare', 'collect', 'remove'])
         self.assertEqual(len(captured), 1)
         payload = _payload(captured[0])
         self.assertEqual(payload['opencode_data_dir'], '/srv/opencode-data')
