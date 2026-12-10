@@ -11,6 +11,11 @@ import re
 
 from . import worker_availability as _m
 
+# #2622: a model pause ends only with the explicit PM command. A probe refused
+# on an active model pause names that command so the PM does not have to ask;
+# a security hold and a rate limit name nothing.
+_MODEL_PAUSE_NEXT_STEP = 'llmtool worker-route-resume gw-agent'
+
 
 def _task_failure_unresolved(store, now, view, *, classes=None):
     """True when a stored gw-agent failure still needs a hold or passing probe.
@@ -140,12 +145,14 @@ def gw_agent_refusal(store, *, now=None):
 
 
 def _probe_report(status, now, *, provider_call, tcp='UNKNOWN', auth='UNKNOWN',
-                  inference='UNKNOWN', reason=None):
+                  inference='UNKNOWN', reason=None, next_step=None):
     report = {'worker': _m.GW_AGENT_WORKER, 'status': status, 'at': _m._stamp(now),
               'observed_at': _m._stamp(now), 'tcp': tcp, 'auth': auth,
               'inference': inference, 'provider_call': provider_call}
     if reason is not None:
         report['reason'] = reason
+    if next_step is not None:
+        report['next_step'] = next_step
     return report
 
 
@@ -177,6 +184,8 @@ def probe_gw_agent(store, *, call=None, now=None):
     A raised failure classified infrastructure, rate_limit or security reports
     that class as its reason. One classified model or unknown reports the run's
     own code when it carries one; what is recorded still follows the class.
+    A probe refused while a model pause is active also names the command that
+    ends the pause (#2622); a security hold and a rate limit name nothing.
     """
     now = _m._utc_now(now)
     key = _m._store_key(store)
@@ -203,7 +212,8 @@ def probe_gw_agent(store, *, call=None, now=None):
                                 reason=_m.GW_AGENT_REFUSALS['security'])
     if _m._active_fail(view, _m.GW_AGENT_MODEL_LAYER, now):
         return _m._probe_report('FAIL', now, provider_call=False, inference='FAIL',
-                                reason=_m.GW_AGENT_REFUSALS['model'])
+                                reason=_m.GW_AGENT_REFUSALS['model'],
+                                next_step=_MODEL_PAUSE_NEXT_STEP)
     if _m._active_fail(view, _m.GW_AGENT_RATE_LAYER, now):
         return _m._probe_report('UNKNOWN', now, provider_call=False,
                                 reason=_m.GW_AGENT_REFUSALS['rate_limit'])
