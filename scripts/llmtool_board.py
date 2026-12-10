@@ -720,7 +720,7 @@ def debug_runs(details, recorded, now: float) -> dict[str, dict]:
 def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
                 active_hours: float = 12.0, done_hours: float = 24.0,
                 step_of=None, closed_prs=None, debugging=None,
-                debug_live=None) -> tuple[list, dict]:
+                debug_live=None, merged_prs=None) -> tuple[list, dict]:
     """(cards, counts). ``live`` maps Task ID (or 8-char prefix) to what runs it now;
     ``step_of(task_id)`` gives the next-step code of an unfinished lead Task (by
     default the summary's own ``step``). It is called only for cards shown."""
@@ -766,6 +766,13 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
         if (root_lineage and not root_lineage.get("unreadable")
                 and root_lineage.get("finished") in ("SPLIT", "CLOSED")):
             lead = root_lineage
+        # Owner 2026-12-10: a PR the independent line merged has no merge record
+        # in its Task, so its ended Task stayed in 審查中. GitHub says it is merged;
+        # a Task whose lineage is still open keeps its own next step.
+        if (not lead.get("unreadable") and not lead.get("finished")
+                and lead.get("pr") in (merged_prs or {})
+                and lead.get("lineage_state") in LINEAGE_END_STATES):
+            lead = dict(lead, finished="MERGED", finished_at=merged_prs[lead["pr"]])
         last = max((r.get("last") or 0 for r in rows), default=0) or None
         running = [live_of(r["id"]) for r in rows if live_of(r["id"])]
         wait = ""
@@ -1571,6 +1578,7 @@ class CiSource:
         self.badges: dict | None = None
         self.ci_runs: list | None = None     # None: not read, or the read failed
         self.closed_prs: set | None = None   # closed, not merged
+        self.merged_prs: dict | None = None  # {number: merge time}; None: not read
         self.issues: list | None = None
         self.issue_total = 0
         self.problem = ""
@@ -1582,7 +1590,10 @@ class CiSource:
         return self.github._graphql(query, owner=owner, name=name)
 
     def _read_extra(self):
-        return github_extra(self._graphql(GITHUB_EXTRA_QUERY))
+        answer = self._graphql(GITHUB_EXTRA_QUERY)
+        extra = github_extra(answer)
+        self.merged_prs = github_merged(answer)
+        return extra
 
     def _read(self):
         self.ci_runs = None
@@ -1629,6 +1640,7 @@ class CiSource:
             self.closed_prs, self.issues, self.issue_total = self.read_extra()
         except Exception as exc:
             self.closed_prs, self.issues, self.issue_total = None, None, 0
+            self.merged_prs = None
             problems.append(f"GITHUB_ISSUES_UNAVAILABLE ({type(exc).__name__})："
                             "待建任務與已關閉 PR 暫不判斷")
         if self.read_asks is not None:
@@ -1744,6 +1756,9 @@ query($owner: String!, $name: String!) {
     pullRequests(states: CLOSED, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
       nodes { number }
     }
+    merged: pullRequests(states: MERGED, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes { number mergedAt }
+    }
     issues(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: DESC}) {
       totalCount
       nodes { number title createdAt }
@@ -1753,6 +1768,16 @@ query($owner: String!, $name: String!) {
 """.strip()
 ISSUE_TITLE_MAX = 120
 PROJECT_NAME = monitor.DEFAULT_GITHUB_REPO.split("/", 1)[1]
+
+
+def github_merged(payload) -> dict[int, float | None]:
+    """{number: merge time} of the newest merged PRs in one GITHUB_EXTRA_QUERY
+    answer. Raises ValueError on any other shape."""
+    try:
+        nodes = payload["data"]["repository"]["merged"]["nodes"]
+        return {n["number"]: _ts(n.get("mergedAt")) for n in nodes if type(n["number"]) is int}
+    except (AttributeError, KeyError, TypeError):
+        raise ValueError("GraphQL merged pull requests") from None
 
 
 def github_extra(payload) -> tuple[set, list, int]:
@@ -2078,6 +2103,7 @@ class Board:
             self.ci.snapshot() if self.ci is not None else (None, None, None, 0))
         if self.ci is not None and self.ci.problem:
             problems.append(self.ci.problem)
+        merged_prs = getattr(self.ci, "merged_prs", None)
         asks = getattr(self.ci, "asks", None)
         advisor = advisor_items(getattr(self.ci, "advisor", None), now, self.done_hours)
         try:
@@ -2092,7 +2118,8 @@ class Board:
                   tuple(sorted((clis or {}).items())),
                   clis is None, tuple(sorted((k, v[0]) for k, v in open_debug.items()
                                              if type(v) is tuple and v)),
-                  json.dumps([badges, sorted(closed_prs or ()), issues, issue_total, asks, advisor],
+                  json.dumps([badges, sorted(closed_prs or ()), issues, issue_total, asks, advisor,
+                              sorted(merged_prs or ())],
                              sort_keys=True, default=str))
         if (not store_changed and inputs == self.inputs and now - self.built_at < 30
                 and self.built_at and not self.steps_deferred):
@@ -2108,7 +2135,7 @@ class Board:
                               else self.scan.clock() + self.step_budget)
         cards, counts = build_cards(summaries, live, now, active_hours=self.active_hours,
                                     done_hours=self.done_hours, step_of=self.scan.step,
-                                    closed_prs=closed_prs,
+                                    closed_prs=closed_prs, merged_prs=merged_prs,
                                     debugging=debug_runs(
                                         open_debug,
                                         {name for s in summaries.values()
