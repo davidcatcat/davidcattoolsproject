@@ -211,10 +211,6 @@ class RecordStepTests(unittest.TestCase):
                                             'state': 'DEVELOPER_UNAVAILABLE'}, **changes)
                 self.assertFalse(self.needs(record))
 
-    def test_a_stopped_lineage_is_still_shown(self):
-        record = _record(lineage={'state': 'STOPPED'}, review_dispatch_claim=[_claim()])
-        self.assertTrue(self.needs(record))
-
     # PR #3228 review findings, one named test each.
 
     def test_record_review_result_is_pm_needed(self):
@@ -516,6 +512,42 @@ class StoreTests(fixture._Case):
     def test_a_task_without_a_developer_route_is_not_attributed(self):
         self._write_record({'task_id': uuid.uuid4().hex})
         self.assertEqual(self._needed(), {})
+
+    def test_an_open_or_parked_lineage_is_still_pm_needed(self):
+        found = []
+        for state in ('OPEN', 'PARKED'):
+            with self.subTest(state=state):
+                task_id = uuid.uuid4().hex
+                self._write_record(_record(
+                    task_id=task_id, lineage={'state': state},
+                    review_dispatch_claim=[_claim()]))
+                found.append(task_id)
+                self.assertEqual(self._needed(), {'codex-developer': sorted(found)})
+
+    def test_a_stopped_or_failed_final_lineage_is_not_pm_needed(self):
+        for state in ('STOPPED', 'FAILED_FINAL'):
+            with self.subTest(state=state):
+                self._write_record(_record(
+                    task_id=uuid.uuid4().hex, lineage={'state': state},
+                    review_dispatch_claim=[_claim()]))
+                self.assertEqual(self._needed(), {})
+
+    def test_a_task_continued_by_a_newer_task_is_left_out(self):
+        older = uuid.uuid4().hex
+        self._write_record(_record(
+            task_id=older,
+            developer={'provider_profile': 'codex',
+                       'state': 'DEVELOPER_UNAVAILABLE'}))
+        # The first scan keeps the older Task in its per-record memo.
+        self.assertEqual(self._needed(), {'codex-developer': [older]})
+        newer = uuid.uuid4().hex
+        self._write_record(_record(
+            task_id=newer, continues=older,
+            developer={'provider_profile': 'codex',
+                       'state': 'DEVELOPER_UNAVAILABLE'}))
+        # The newer record appeared after the first scan; it needs the PM and
+        # is listed, while the older Task it continues is not.
+        self.assertEqual(self._needed(), {'codex-developer': [newer]})
 
     def test_a_repair_task_change_is_seen_through_the_unchanged_parent(self):
         parent = _record(
