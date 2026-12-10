@@ -3,6 +3,7 @@
 import time
 
 from . import github_quota
+from . import review_classify
 from . import source_freshness
 from . import task_advance
 
@@ -114,6 +115,54 @@ def _unknown_repair_claim_stop(task_id, result, claim, completed):
         codes.append(REPAIR_CLAIM_UNKNOWN)
     return dict(result, task_id=task_id, result=body, next=command,
                 next_action=command, codes=codes, steps=completed)
+
+
+# #4006: a drive that records a failed review stops before the next advance
+# dispatches its repair. The PM starts the drive again, and that call dispatches
+# the repair as before.
+REVIEW_FAILED_STOPPED = 'REVIEW_FAILED_STOPPED'
+REVIEW_FAILED_NEXT = ('the review on this PR head failed; start task drive again '
+                      'to dispatch its repair')
+_FAILED_REVIEW_WORDS = frozenset((review_classify.WORD_FAIL,
+                                  review_classify.WORD_BLOCKED))
+
+
+def _failed_review_result(result):
+    """Return the failed-review body of one advance result, or None.
+
+    #4006: only the step that records a review result is read. A passed review,
+    a pending NOT_READY review, a test failure and a repair result all keep
+    their existing drive behaviour.
+    """
+    if type(result) is not dict or result.get('step') != 'RECORD_REVIEW_RESULT':
+        return None
+    body = result.get('result')
+    if type(body) is not dict:
+        return None
+    if any(review_classify.classify_event_outcome(body.get(key)) in _FAILED_REVIEW_WORDS
+           for key in ('state', 'outcome')):
+        return body
+    return None
+
+
+def _review_failed_stop(task_id, result, body, completed):
+    """Stop after a recorded failed review and say why, before its repair runs."""
+    word = next((body.get(key) for key in ('state', 'outcome')
+                 if review_classify.classify_event_outcome(body.get(key))
+                 in _FAILED_REVIEW_WORDS), REVIEW_FAILED_STOPPED)
+    message = (f'{word} was recorded for this PR head; task drive stopped before '
+               f'dispatching a repair. {REVIEW_FAILED_NEXT}')
+    stopped_body = dict(body)
+    stopped_body['reason'] = REVIEW_FAILED_STOPPED
+    stopped_body['message'] = message
+    stopped_body['next_step'] = REVIEW_FAILED_NEXT
+    stopped_body['next_action'] = REVIEW_FAILED_NEXT
+    codes = list(result.get('codes')) if type(result.get('codes')) is list else []
+    if REVIEW_FAILED_STOPPED not in codes:
+        codes.append(REVIEW_FAILED_STOPPED)
+    return dict(result, task_id=task_id, result=stopped_body, codes=codes,
+                next=REVIEW_FAILED_NEXT, next_action=REVIEW_FAILED_NEXT,
+                steps=completed)
 
 
 def drive(*, task_id, store=None, merge=False, max_steps=100, poll_seconds=5,
@@ -291,6 +340,9 @@ def drive(*, task_id, store=None, merge=False, max_steps=100, poll_seconds=5,
             continue
         completed += 1
         next_pause = poll_seconds
+        failed_review = _failed_review_result(result)
+        if failed_review is not None:
+            return _review_failed_stop(task_id, result, failed_review, completed)
         if permanent_executor_stop:
             return dict(result, steps=completed)
         if (step in _TERMINAL or step in _PM_STOPS or step in _UNKNOWN or
