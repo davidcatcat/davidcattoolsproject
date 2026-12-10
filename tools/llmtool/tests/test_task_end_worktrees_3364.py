@@ -403,9 +403,9 @@ class NamingTests(unittest.TestCase):
 
 class LifecycleInvocationTests(unittest.TestCase):
     def test_removal_uses_the_lifecycle_script_with_safe_flags(self):
-        payload = ('{"task_id": "wt-dev", "result": "REMOVED", '
-                   '"unknown_digest": "' + '0' * 64 + '"}\n')
-        completed = SimpleNamespace(returncode=0, stdout=payload, stderr='')
+        completed = SimpleNamespace(
+            returncode=0,
+            stdout='{"task_id": "wt-dev", "result": "REMOVED"}\n', stderr='')
         calls = []
 
         def run(command, **kwargs):
@@ -419,21 +419,16 @@ class LifecycleInvocationTests(unittest.TestCase):
                                             discard=True)
 
         self.assertEqual(results['wt-dev']['result'], 'REMOVED')
-        self.assertEqual(len(calls), 2)
-        for command in calls:
-            self.assertIn('--retire-task-id', command)
-            self.assertEqual(command[command.index('--retire-task-id') + 1],
-                             'wt-dev')
-            self.assertNotIn('--force', command)
-            self.assertNotIn('--force-remove', command)
-        self.assertNotIn('--execute-approved-retire', calls[0])
-        execute = calls[-1]
+        self.assertEqual(len(calls), 1)
+        execute = calls[0]
+        self.assertIn('--retire-task-id', execute)
+        self.assertEqual(execute[execute.index('--retire-task-id') + 1],
+                         'wt-dev')
+        self.assertNotIn('--force', execute)
+        self.assertNotIn('--force-remove', execute)
         self.assertIn('--execute-approved-retire', execute)
         self.assertIn('--discard-uncommitted', execute)
-        self.assertIn('--retain-blocked-evidence', execute)
-        self.assertEqual(
-            execute[execute.index('--retain-blocked-evidence') + 1],
-            'wt-dev=' + '0' * 64)
+        self.assertNotIn('--retain-blocked-evidence', execute)
 
     def test_a_worktree_the_lifecycle_holds_back_is_kept_with_its_reason(self):
         def remove(names, discard):

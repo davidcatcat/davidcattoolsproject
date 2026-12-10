@@ -680,25 +680,12 @@ def _lifecycle_remove(canonical_root, names, discard):
         return {}
     results = {}
     for name in names:
-        plan = {}
-        base = [sys.executable, '-B', str(script), '--repo-root',
-                str(canonical_root), '--retire-task-id', name]
-        dry = list(base)
+        command = [sys.executable, '-B', str(script), '--repo-root',
+                   str(canonical_root), '--retire-task-id', name]
         if discard:
-            dry.extend(('--discard-uncommitted', name))
+            command.extend(('--discard-uncommitted', name))
+        command.append('--execute-approved-retire')
         try:
-            planned = subprocess.run(
-                dry, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, check=False, text=True,
-                timeout=GIT_TIMEOUT_SECONDS)
-            plan = _lifecycle_results(planned, name) or {}
-            command = list(dry)
-            if discard:
-                digest = plan.get('unknown_digest')
-                if type(digest) is str:
-                    command.extend(('--retain-blocked-evidence',
-                                    name + '=' + digest))
-            command.append('--execute-approved-retire')
             completed = subprocess.run(
                 command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, check=False, text=True,
