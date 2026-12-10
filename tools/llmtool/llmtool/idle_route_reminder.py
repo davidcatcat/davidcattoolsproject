@@ -61,11 +61,13 @@ rule is inverted: a Task needs the PM unless its next step is in
 outcome is PM-needed: an unknown or future step code, a missing step, a claim
 in an unknown or unfinished state, an unreadable repair Task and a record that
 cannot be judged. A record that cannot be read at all does not hide the other
-Tasks: it is listed under ``UNATTRIBUTED``. Only a finished Task (abandoned, a closed or dropped lineage,
-a recorded merge, or a valid merged_into marker by ``task_store.valid_merged_into``,
-#3424) and a Task without a Developer route are left out. A
-Developer run that holds its route is already shown by ``busy`` and
-``stale_runs``, so it is a running step here, not a PM-needed one.
+Tasks: it is listed under ``UNATTRIBUTED``. Only a finished Task (abandoned, a
+lineage in an end state, a recorded merge, or a valid merged_into marker by
+``task_store.valid_merged_into``, #3424) and a Task without a Developer route
+are left out. A Task that a newer Task continues (the newer record names it in
+``continues``) is left out too. A Developer run that holds its route is already
+shown by ``busy`` and ``stale_runs``, so it is a running step here, not a
+PM-needed one.
 """
 
 import hashlib
@@ -117,7 +119,7 @@ STEP_REVIEW_CLAIMS_AMBIGUOUS = 'REVIEW_CLAIMS_AMBIGUOUS'
 STEP_REVIEW_CLAIM_REFUSED = 'REVIEW_CLAIM_REFUSED'
 STEP_REPAIR_CLAIM_NOT_LIVE = 'REPAIR_CLAIM_NOT_LIVE'
 STEP_REPAIR_RECORD_UNAVAILABLE = 'REPAIR_TASK_RECORD_UNAVAILABLE'
-_FINISHED_LINEAGE_STATES = ('CLOSED', 'DROPPED')
+_FINISHED_LINEAGE_STATES = ('CLOSED', 'DROPPED', 'STOPPED', 'FAILED_FINAL')
 _REVIEW_CLAIM_STATES = ('CLAIMED', 'DISPATCHED', 'COMPLETED', 'UNKNOWN')
 _HEX32 = re.compile(r'[0-9a-f]{32}')
 _HEX40 = re.compile(r'[0-9a-f]{40}')
@@ -227,8 +229,8 @@ def step_needs_pm(step):
 
 
 def _finished(record):
-    """True for a Task that needs nothing more: abandoned, closed, dropped, merged
-    or carrying a valid merged_into marker (#3424)."""
+    """True for a Task that needs nothing more: abandoned, closed, dropped,
+    stopped, failed_final, merged or carrying a valid merged_into marker (#3424)."""
     from . import task_submission_cli
 
     if record.get('abandonment') is not None:
@@ -253,6 +255,18 @@ def _is_finished(record):
         return type(record) is dict and _finished(record)
     except Exception:
         return False
+
+
+def _continues(record):
+    """The Task ID this record names in ``continues``, or None when absent or unreadable."""
+    try:
+        value = record.get('continues')
+        if (type(value) is str and _HEX32.fullmatch(value) is not None and
+                value != record.get('task_id')):
+            return value
+    except Exception:
+        pass
+    return None
 
 
 def _snapshots(record):
@@ -463,8 +477,11 @@ def _scan_pass(store, memo):
     Task IDs that need the PM by route, Task IDs the route view cannot read).
 
     A record that cannot be read or summarized is listed in the last set and,
-    unless finished, among the Tasks that need the PM; it ends no pass."""
+    unless finished, among the Tasks that need the PM; it ends no pass. A Task
+    named by a readable record's ``continues`` is left out of the PM-needed
+    map, also when that newer record appeared after the previous scan."""
     keys, busy, gw_agent, finished, running, needs = {}, {}, {}, {}, {}, {}
+    continued = set()
     unreadable = set()
     directory = None
     try:
@@ -474,6 +491,7 @@ def _scan_pass(store, memo):
             if (key is not None and cached is not None and cached[0] == key and
                     _children_unchanged(store, cached[2][2])):
                 summary, need = cached[1], cached[2]
+                continues = cached[3] if len(cached) > 3 else None
             else:
                 if directory is None:
                     directory = store._dirfd(create=False)
@@ -489,6 +507,9 @@ def _scan_pass(store, memo):
                     needs.setdefault(UNATTRIBUTED, set()).add(task_id)
                     continue
                 need = _pm_need(store, directory, record)
+                continues = _continues(record)
+                if continues is not None:
+                    continued.add(continues)
                 try:
                     summary = _summarize(record)
                 except Exception:
@@ -501,7 +522,9 @@ def _scan_pass(store, memo):
                     continue
                 # Keep the summary only if the file did not change around the read.
                 if key is not None and record_key(store, task_id) == key:
-                    memo[task_id] = (key, summary, need)
+                    memo[task_id] = (key, summary, need, continues)
+            if continues is not None:
+                continued.add(continues)
             route, facts, runs, age = summary
             if route is not None:
                 busy.setdefault(route, set()).add(task_id)
@@ -516,7 +539,12 @@ def _scan_pass(store, memo):
     finally:
         if directory is not None:
             os.close(directory)
-    return keys, busy, gw_agent, finished, running, needs, unreadable
+    remaining = {}
+    for route, task_ids in needs.items():
+        outstanding = task_ids - continued
+        if outstanding:
+            remaining[route] = outstanding
+    return keys, busy, gw_agent, finished, running, remaining, unreadable
 
 
 def _unchanged(store, keys):
@@ -661,9 +689,10 @@ def observe_runs(store, *, unreadable_records=False, rescan=True):
 def pm_needed(store, *, unreadable_records=False, rescan=False):
     """{route: sorted Task IDs} of the Tasks that need a PM action, or None in doubt.
 
-    The map has an entry only for a route with such a Task. An unreadable Task
-    never hides the others: it is listed under ``UNATTRIBUTED``, a Task whose
-    route cannot be read too. None only when the store itself cannot be scanned
+    The map has an entry only for a route with such a Task. A Task that a newer
+    Task continues is left out. An unreadable Task never hides the others: it
+    is listed under ``UNATTRIBUTED``, a Task whose route cannot be read too. None
+    only when the store itself cannot be scanned
     (a store that keeps changing): the caller must not read it as "no Task needs
     the PM". ``unreadable_records`` (the caller's own validated scan found an
     unreadable Task) does not stop the scan. ``rescan=False`` reuses this store
