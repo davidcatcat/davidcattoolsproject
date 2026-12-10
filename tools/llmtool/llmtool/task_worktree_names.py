@@ -77,13 +77,13 @@ def _list_part(record, key, field_name, kind):
     if type(part) is not list:
         return (), True
     entries = []
-    complete = True
+    malformed = False
     for entry in part:
         if type(entry) is dict and _is_name(entry.get(field_name)):
             entries.append(WorktreeName(kind, entry[field_name]))
         else:
-            complete = False
-    return tuple(entries), complete
+            malformed = True
+    return tuple(entries), malformed
 
 
 def worktree_names(record):
