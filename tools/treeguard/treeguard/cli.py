@@ -71,7 +71,8 @@ def _parser() -> argparse.ArgumentParser:
         retire.add_argument("--integrated-into", action="append", default=[], metavar="REF",
                             help="full ref that must contain the worktree's HEAD")
     retire.add_argument("--digest", required=True, help="digest printed by retire-plan")
-    retire.add_argument("--backup-to", required=True, help="new backup directory")
+    retire.add_argument("--backup-to", required=True,
+                        help="new backup directory; written unless the policy proves the commits published")
     command("rebind", "accept a new device id after a reboot")
     command("reconcile", "report every disagreement; changes nothing", named=False)
     command("repair", "finish one interrupted create or retire")

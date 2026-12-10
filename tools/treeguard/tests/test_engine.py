@@ -335,6 +335,32 @@ class RetireTests(EngineCase):
         self.assertTrue((self.wt / "late.txt").exists())
         self.assertEqual(guard.status("one")["state"], engine.ACTIVE)
 
+    def test_a_published_retire_writes_no_history(self):
+        held = self.finished()
+        guard = TreeGuard(self.main, lambda _c: Decision(allowed=True, reason="YES"), **SEAMS)
+        plan = guard.retire_plan("one", held.owner, held.generation)
+        self.assertEqual(plan.reasons, [])
+        guard.retire_execute("one", plan.digest, str(self.tmp / "bk"),
+                             held.owner, held.generation)
+        self.assertFalse(self.wt.exists())
+        self.assertFalse((self.tmp / "bk").exists())
+
+    def test_a_publish_that_cannot_be_asked_keeps_the_full_backup(self):
+        held = self.finished()
+
+        def cannot_answer(context):
+            if context.action == engine.ACTION_PUBLISHED:
+                raise RuntimeError("no answer")
+            return Decision(allowed=True, reason="YES")
+
+        guard = TreeGuard(self.main, cannot_answer, **SEAMS)
+        plan = guard.retire_plan("one", held.owner, held.generation)
+        self.assertEqual(plan.reasons, [])
+        guard.retire_execute("one", plan.digest, str(self.tmp / "bk"),
+                             held.owner, held.generation)
+        self.assertFalse(self.wt.exists())
+        self.assertTrue((self.tmp / "bk" / "repo.bundle").is_file())
+
     def test_a_retire_that_stopped_halfway_is_reported_and_finished(self):
         held = self.finished()
         guard = self.integrated_guard()
@@ -353,6 +379,23 @@ class RetireTests(EngineCase):
         self.assertEqual(guard.reconcile(), [(str(self.wt), ["UNLOCKED", "RETIRE_INCOMPLETE"])])
         self.assertEqual(guard.repair("one")["state"], engine.ACTIVE)
         self.assertEqual(guard.verify("one"), [])
+
+
+class BackupTests(EngineCase):
+    def test_an_explicit_backup_still_holds_the_whole_history(self):
+        self.create()
+        held = self.guard.lease_acquire("one", "me", 600)
+        self.commit(self.wt, "b.txt")
+        self.guard.record_result("one", held.owner, held.generation)
+        result = self.guard.backup("one", str(self.tmp / "bk"))
+        restored = self.tmp / "restored"
+        done = subprocess.run(
+            [GIT, "clone", "-q", str(result.bundle_path), str(restored)],
+            env=GIT_ENV, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.git(restored, "rev-list", "--count", "HEAD"), "2")
+        self.assertEqual(self.git(restored, "rev-parse", "HEAD"),
+                         self.git(self.wt, "rev-parse", "HEAD"))
 
 
 class CommandLineTests(EngineCase):

@@ -21,6 +21,11 @@ python3 -m treeguard retire-execute task1 --integrated-into refs/heads/main \
   --digest <digest> --backup-to /backups/task1
 ```
 
+`retire-execute` writes a full backup of the branch history before it removes
+the worktree, unless the policy proves the worktree's commits are already
+published; in that case it removes the worktree without writing a backup. A
+`backup` call you make yourself always writes the whole history.
+
 `list`, `status`, `verify` and `reconcile` only read. `backup`, `repair` (finish an
 interrupted create or retire), `rebind` (after a reboot) and `lease-recover` (an
 expired lease whose token is lost) cover the rest. Each call prints one JSON
