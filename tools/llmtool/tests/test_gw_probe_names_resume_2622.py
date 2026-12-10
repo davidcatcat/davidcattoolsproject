@@ -143,7 +143,7 @@ class GwProbeNamesResumeTests(unittest.TestCase):
     def _probe(self, *, active_fail):
         store = _Store()
         original = m._active_fail
-        m._active_fail = lambda view, layer, now: bool(active_fail & layer)
+        m._active_fail = lambda view, layer, now: layer in active_fail
         try:
             report = probe_gw_agent(store, call=None, now=_NOW)
         finally:
