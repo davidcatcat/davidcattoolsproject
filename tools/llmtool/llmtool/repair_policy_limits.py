@@ -60,14 +60,12 @@ def load_policy(path=None):
         _m._refuse('POLICY_INVALID')
     allowed = {'schema_version', *_m.POLICY_KEYS, *_m.OPTIONAL_POLICY_LIMITS,
                *_m.OPTIONAL_POSITIVE_POLICY_KEYS, *_m.OPTIONAL_WAIT_POLICY_KEYS,
-               *_m.OPTIONAL_DISK_POLICY_KEYS,
                'formal_reviewer_order', 'formal_reviewer_by_author_route'}
     if (type(data) is not dict or not {'schema_version', *_m.POLICY_KEYS} <= set(data) <= allowed or
             any(key in data and (type(data[key]) is not int or not low <= data[key] <= high)
                 for key, (low, high) in _m.OPTIONAL_POLICY_LIMITS.items()) or
             any(key in data and (type(data[key]) is not int or data[key] < 1)
-                for key in (*_m.OPTIONAL_POSITIVE_POLICY_KEYS, *_m.OPTIONAL_WAIT_POLICY_KEYS,
-                            *_m.OPTIONAL_DISK_POLICY_KEYS)) or
+                for key in (*_m.OPTIONAL_POSITIVE_POLICY_KEYS, *_m.OPTIONAL_WAIT_POLICY_KEYS)) or
             ('formal_reviewer_order' in data and
              (type(data['formal_reviewer_order']) is not list or
               not data['formal_reviewer_order'] or
@@ -202,23 +200,6 @@ def mac_ci_label_no_run_wait_seconds(path=None):
     policy = _m.load_policy(path)
     return policy.get('mac_ci_label_no_run_wait_seconds',
                       _m.MAC_CI_LABEL_NO_RUN_WAIT_SECONDS)
-
-
-def disk_cleanup_used_percent(path=None):
-    """#3364 goal 3: the disk used-percent above which cleanup is due, or None."""
-    return _m.load_policy(path).get('disk_cleanup_used_percent')
-
-
-def disk_cleanup_due(threshold, used_percent):
-    """#3364 goal 3: True when the measured used-percent is above the threshold."""
-    def _number(value):
-        return type(value) in (int, float) and value == value
-
-    if not _number(threshold) or not _number(used_percent):
-        return False
-    if threshold < 1 or not 0 <= used_percent <= 100:
-        return False
-    return used_percent > threshold
 
 
 def local_test_timeout_seconds(path=None, default=_m.LOCAL_TEST_TIMEOUT_SECONDS):
