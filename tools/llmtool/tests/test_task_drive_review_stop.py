@@ -18,8 +18,8 @@ class ReviewStopDriveTests(unittest.TestCase):
         return task_drive.drive(task_id='task-1', advance_call=advance,
                                 code_tree_read=lambda: _TREE, **kwargs)
 
-    def assert_review_stop(self, result, word):
-        self.assertEqual(result['step'], 'RECORD_REVIEW_RESULT')
+    def assert_review_stop(self, result, word, step='RECORD_REVIEW_RESULT'):
+        self.assertEqual(result['step'], step)
         self.assertIn(task_drive.REVIEW_FAILED_STOPPED, result['codes'])
         self.assertEqual(result['steps'], 1)
         self.assertEqual(result['next'], task_drive.REVIEW_FAILED_NEXT)
@@ -45,16 +45,20 @@ class ReviewStopDriveTests(unittest.TestCase):
 
     def test_security_failed_review_stops_before_dispatching_repair(self):
         calls = []
-        failed = {'task_id': 'task-1', 'step': 'RECORD_REVIEW_RESULT',
-                  'result': {'state': 'REVIEW_BLOCKED', 'review_kind': 'security',
-                             'version': 91},
-                  'codes': []}
-        repair = {'task_id': 'task-1', 'step': 'REPAIR_REVIEW', 'codes': []}
+        # #3842: advance records a failed security review and moves to the
+        # repair in one call, reporting the recorded result beside that step.
+        failed = {'task_id': 'task-1', 'step': 'REPAIR_REVIEW',
+                  'result': None, 'codes': [],
+                  'security_review_result': {
+                      'state': 'REVIEW_FAIL', 'review_kind': 'security',
+                      'version': 91}}
+        repair = {'task_id': 'task-1', 'step': 'WAITING_REPAIR',
+                  'codes': ['WAITING_REPAIR']}
 
         result = self.drive([failed, repair], calls)
 
         self.assertEqual(len(calls), 1)
-        self.assert_review_stop(result, 'REVIEW_BLOCKED')
+        self.assert_review_stop(result, 'REVIEW_FAIL', step='REPAIR_REVIEW')
 
     def test_starting_drive_again_dispatches_the_repair(self):
         state = {'calls': 0}

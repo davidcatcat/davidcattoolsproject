@@ -130,18 +130,25 @@ _FAILED_REVIEW_WORDS = frozenset((review_classify.WORD_FAIL,
 def _failed_review_result(result):
     """Return the failed-review body of one advance result, or None.
 
-    #4006: only the step that records a review result is read. A passed review,
-    a pending NOT_READY review, a test failure and a repair result all keep
-    their existing drive behaviour.
+    #4006: the step that records a formal review keeps its result under
+    ``result``. #3842 records a failed security review and dispatches its repair
+    in the same advance call, so that result arrives under
+    ``security_review_result`` even though the step is already the repair. Both
+    bodies are read. A passed review, a pending NOT_READY review, a test failure
+    and a repair result all keep their existing drive behaviour.
     """
-    if type(result) is not dict or result.get('step') != 'RECORD_REVIEW_RESULT':
+    if type(result) is not dict:
         return None
-    body = result.get('result')
-    if type(body) is not dict:
-        return None
-    if any(review_classify.classify_event_outcome(body.get(key)) in _FAILED_REVIEW_WORDS
-           for key in ('state', 'outcome')):
-        return body
+    bodies = []
+    if result.get('step') == 'RECORD_REVIEW_RESULT':
+        bodies.append(result.get('result'))
+    bodies.append(result.get('security_review_result'))
+    for body in bodies:
+        if type(body) is not dict:
+            continue
+        if any(review_classify.classify_event_outcome(body.get(key)) in _FAILED_REVIEW_WORDS
+               for key in ('state', 'outcome')):
+            return body
     return None
 
 
