@@ -7262,25 +7262,30 @@ D6_SESSION_OTHER_ROUTE_REFUSED = 'D6_SESSION_OTHER_ROUTE_REFUSED'
 
 
 def _refuse_other_route_d6_session(registration, route):
-    """Refuse a dispatch whose D6 already holds another route's session.
+    """Refuse a dispatch whose D6 holds a session this route would refuse.
 
     The D6 registry's native session names its route by its format: OpenCode
-    reports ses_..., the home LLM route a 16-64 character hex id. A D6 with no
-    session yet, or with a session of this route, starts as on main. An
-    UNKNOWN session keeps its existing post-run handling. Raising here is
-    before any Task write, run or run count, so the D6 and counts stay as they
-    were.
+    reports ses_..., the home LLM route a 32-character lowercase hex id. A D6
+    with no session yet, or with a session this route would accept, starts as
+    on main; a gw-agent D6 recorded as UNKNOWN still takes this run's session
+    after the run, so it starts as on main too. Every other value, including
+    an OpenCode D6 recorded as UNKNOWN and a home LLM session id that the
+    post-run check would refuse, is refused now instead of after the run.
+    Raising here is before any Task write, run or run count, so the D6 and
+    counts stay as they were.
     """
     held = getattr(registration, 'native_session_id', None)
-    if held in (None, '', 'UNKNOWN'):
+    if held in (None, ''):
         return
     session_format = (opencode_direct_developer._SESSION
-                      if route == 'opencode' else _GW_AGENT_SESSION)
+                      if route == 'opencode' else gw_agent_wiring._HEX_32)
+    if held == 'UNKNOWN' and route == 'gw-agent':
+        return
     if type(held) is str and session_format.fullmatch(held) is not None:
         return
     raise _prelaunch_error(
-        f'{D6_SESSION_OTHER_ROUTE_REFUSED}: this D6 holds another Developer '
-        "route's session; dispatch this route in a new D6",
+        f'{D6_SESSION_OTHER_ROUTE_REFUSED}: this D6 holds a session this '
+        'route would refuse; dispatch this route in a new D6',
         D6_SESSION_OTHER_ROUTE_REFUSED)
 
 

@@ -21,6 +21,7 @@ _RUN_ID = 'b' * 32
 _HEAD = 'd' * 40
 _OPENCODE_SESSION = 'ses_abc123'
 _GW_AGENT_SESSION_ID = '0123456789abcdef0123456789abcdef'
+_DASHED_SESSION = '01234567-89ab-cdef-0123-456789abcdef'
 
 
 class _Store:
@@ -85,10 +86,14 @@ class D6SessionPrelaunchDecisionTests(unittest.TestCase):
         cases = (
             ('opencode', _OPENCODE_SESSION, False),
             ('opencode', _GW_AGENT_SESSION_ID, True),
+            ('opencode', _DASHED_SESSION, True),
+            ('opencode', 'UNKNOWN', True),
             ('opencode', None, False),
             ('opencode', '', False),
             ('gw-agent', _GW_AGENT_SESSION_ID, False),
             ('gw-agent', _OPENCODE_SESSION, True),
+            ('gw-agent', _DASHED_SESSION, True),
+            ('gw-agent', 'UNKNOWN', False),
             ('gw-agent', None, False),
             ('gw-agent', '', False),
         )
