@@ -22,7 +22,6 @@ from .task_completion import _github_get, _trusted_slug, read_d6_registration
 from .task_store import TaskStore, _emitted_sensitive, _json_bytes
 from .task_store import REMOTE_TEST_HOST_NAME as _HOST_NAME
 from .task_store import later_remote_test_host_outcome as later_host_outcome
-# #3920: host config reader and name history (kept in task_store for #2281 size).
 from .task_store import REMOTE_TEST_DEFAULT_HOST as DEFAULT_HOST_NAME
 from .task_store import REMOTE_TEST_HOST_KEYS as _HOST_KEYS
 from .task_store import REMOTE_TEST_HOST_OPTIONS as _HOST_OPTIONS
@@ -65,7 +64,6 @@ _RECEIPT_FIELDS = frozenset((
     'identity', 'started_at', 'ended_at', 'elapsed_s', 'ran_total', 'final',
     'failures', 'log_bytes', 'log_sha256', 'remote_log_path'))
 _RECEIPT_FIELDS_WITH_EXCERPT = _RECEIPT_FIELDS | frozenset(('failure_excerpt',))
-# #2119 WP-1: module_results is optional until every producer emits it.
 _MODULE_RESULTS_FIELD = frozenset(('module_results',))
 _RECEIPT_SHAPES = (_RECEIPT_FIELDS, _RECEIPT_FIELDS_WITH_EXCERPT)
 _RECEIPT_SHAPES += tuple(shape | _MODULE_RESULTS_FIELD for shape in _RECEIPT_SHAPES)
@@ -168,11 +166,6 @@ def failure_excerpt(outputs,work,home):
             for output in pair:
                 lines.extend(output.decode("utf8","replace").splitlines())
             module_tails.append(tail_lines(lines))
-    # #3811 F1 (v4): select the report-block excerpt exactly as a report-only
-    # run does, then give aborted-module tails the remaining budget. This keeps
-    # the pre-#3811 excerpt byte for byte whenever a failed module prints a
-    # unittest failure/error block, while a bare traceback still keeps its
-    # newest filtered lines when no report block is present.
     report_kept=[]; report_size=0
     for line in blocks:
         encoded=(line+"\n").encode("utf8")
@@ -183,9 +176,6 @@ def failure_excerpt(outputs,work,home):
     remaining_lines=max_lines-len(report_kept)
     remaining_bytes=max_bytes-report_size
     if nonempty and remaining_lines>0 and remaining_bytes>1:
-        # #3811 F1: divide the remaining excerpt budget across aborted modules
-        # so an early long tail cannot consume it and hide a later traceback.
-        # Each module keeps its newest lines, as tail_lines did.
         participants=len(nonempty)
         line_cap=max(1,remaining_lines//participants)
         byte_cap=max(1,remaining_bytes//participants)
@@ -203,8 +193,6 @@ def failure_excerpt(outputs,work,home):
                 kept_tail.append(line); size+=len(encoded)
             kept_tail.reverse(); tails.extend(kept_tail)
     kept=report_kept+tails
-    # #3811 F1: keep the hard excerpt bounds even when many aborted modules each
-    # retain their minimum line.
     if len(kept)>max_lines or sum(len(line.encode("utf8"))+1 for line in kept)>max_bytes:
         bounded=[]; size=0
         for line in kept:
@@ -379,7 +367,6 @@ def _now():
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
 
 
-# #3920: hosts are named ec2-<n>; names, not addresses, reach output.
 REMOTE_HOST_UNKNOWN = 'REMOTE_HOST_UNKNOWN'
 REMOTE_HOST_NOT_EC2 = 'REMOTE_HOST_NOT_EC2'
 
