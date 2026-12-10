@@ -10,10 +10,10 @@ Each worktree is reported as deleted or kept with the reason.  Nothing calls
 this module yet; the value it returns is the whole contract.
 
 The facts are worked out from the Task records, the D6 registry, Git and the
-running processes.  A repair or correction Task that names the ended Task as
-the one it repairs has ended with it, even though its own record stays open.
-A worktree used by a Task with a refusal code ending in ``_SENSITIVE`` is
-kept as evidence.
+running processes.  A repair Task names the ended Task in its ``repair_packet``
+and a correction Task names it in ``continues``; either has ended with it, even
+though its own record stays open.  A worktree used by a Task with a refusal
+code ending in ``_SENSITIVE`` is kept as evidence.
 
 Safety rules, applied before any removal:
 
@@ -65,9 +65,13 @@ REASON_REMOVE_REJECTED = 'REMOVE_REJECTED'
 # A Task has ended only when llmtool derives a terminal end for it.  A Task
 # that is merely FAILED may still be actionable, so it is not listed here.
 ENDED_STATES = frozenset(('COMPLETED', 'ABANDONED', 'DROPPED'))
-# Stored markers that name the Task a repair/correction Task was done for.
-ENDED_WITH_FIELDS = ('repair_of', 'correction_of', 'parent_task_id',
-                     'merged_into')
+# Stored links that name the Task a repair/correction Task was done for: a
+# correction Task names the one before it in ``continues``, while a repair
+# Task names its original Task inside the canonical ``repair_packet`` JSON.
+CONTINUES_FIELD = 'continues'
+REPAIR_PACKET_FIELD = 'repair_packet'
+# A dropped Task records the end in its lineage, never in derive_state.
+DROPPED_LINEAGE_STATE = 'DROPPED'
 # Stored refusal-code fields; a value ending in ``_SENSITIVE`` is evidence.
 REFUSAL_FIELDS = ('refusal_code', 'error_code', 'blocked_code', 'code')
 SENSITIVE_SUFFIX = '_SENSITIVE'
@@ -151,16 +155,33 @@ def _record_ended(record):
         if derive_state(record) in ENDED_STATES:
             return True
     except Exception:
-        return False
+        pass
+    lineage = record.get('lineage')
+    if type(lineage) is dict and lineage.get('state') == DROPPED_LINEAGE_STATE:
+        return True
     dropped_at = record.get('dropped_at')
     return type(dropped_at) is str and dropped_at != ''
+
+
+def _repair_packet_task(record):
+    """The original Task ID named by a repair packet, or None if unreadable."""
+    if type(record) is not dict or REPAIR_PACKET_FIELD not in record:
+        return None
+    from .start_failure import decode_repair_packet
+    try:
+        packet = decode_repair_packet(record.get(REPAIR_PACKET_FIELD))
+    except Exception:
+        return None
+    return packet.get('task') if type(packet) is dict else None
 
 
 def _ended_with(record, ended_task_id):
     """True when a repair/correction Task ended together with this Task."""
     if type(record) is not dict or ended_task_id is None:
         return False
-    return any(record.get(key) == ended_task_id for key in ENDED_WITH_FIELDS)
+    if record.get(CONTINUES_FIELD) == ended_task_id:
+        return True
+    return _repair_packet_task(record) == ended_task_id
 
 
 def _users_of(name, records):

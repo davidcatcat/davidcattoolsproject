@@ -22,11 +22,26 @@ if str(_LLMTOOL_ROOT) not in sys.path:
     sys.path.insert(0, str(_LLMTOOL_ROOT))
 
 from llmtool import task_end_worktrees as tew
+from llmtool.start_failure import canonical
 from llmtool.task_worktree_names import AI_DEBUG, DEVELOPER, REVIEWER
 
 
 MERGE_EVENT = {'source': 'GITHUB', 'marker_type': 'merge',
                'marker_status': 'MERGED'}
+
+
+def _repair_packet(original, *, executor='wt-dev', pr=529):
+    """A canonical synthetic repair packet naming ``original``."""
+    return canonical({
+        'task': original,
+        'pr': pr,
+        'executor_task': executor,
+        'failed_head': 'a' * 40,
+        'version': 1,
+        'verdict_comment_id': 1,
+        'findings_count': 1,
+        'reviewer_text_excerpt_untrusted_data': 'synthetic finding',
+    })
 
 
 def _record(*, task_id='task-root', completion='wt-dev',
@@ -300,10 +315,25 @@ class EndedTasksTests(unittest.TestCase):
 
     def test_a_repair_task_has_ended_with_the_task_it_repairs(self):
         ended = _record(reviewers=(), debugs=())
-        repair = {'task_id': 'repair-1', 'repair_of': 'task-root',
+        repair = {'task_id': 'repair-1',
+                  'repair_packet': _repair_packet('task-root'),
                   'completion': {'executor_task_id': 'wt-dev'}}
         self.assertIs(tew._all_tasks_ended(
             'wt-dev', [ended, repair], 'task-root'), True)
+
+    def test_a_correction_task_has_ended_with_the_task_it_continues(self):
+        ended = _record(reviewers=(), debugs=())
+        correction = {'task_id': 'correction-1', 'continues': 'task-root',
+                      'completion': {'executor_task_id': 'wt-dev'}}
+        self.assertIs(tew._all_tasks_ended(
+            'wt-dev', [ended, correction], 'task-root'), True)
+
+    def test_a_task_dropped_in_its_lineage_is_ended(self):
+        dropped = _record(reviewers=(), debugs=(),
+                          extra={'lineage': {'state': 'DROPPED'}})
+        del dropped['completion_events']
+        self.assertIs(tew._all_tasks_ended(
+            'wt-dev', [dropped], 'task-root'), True)
 
     def test_another_open_task_keeps_the_worktree(self):
         ended = _record(reviewers=(), debugs=())
@@ -401,6 +431,21 @@ class LifecycleInvocationTests(unittest.TestCase):
         self.assertIn('--execute-approved-retire', execute)
         self.assertIn('--discard-uncommitted', execute)
         self.assertIn('--retain-blocked-evidence', execute)
+        self.assertEqual(
+            execute[execute.index('--retain-blocked-evidence') + 1],
+            'wt-dev=' + '0' * 64)
+
+    def test_a_worktree_the_lifecycle_holds_back_is_kept_with_its_reason(self):
+        def remove(names, discard):
+            return {names[0]: {
+                'result': 'RETAIN_BLOCKED',
+                'reasons': ['D6_RETIRE_UNKNOWN_LOCAL_STATE']}}
+
+        result = tew.end_task_worktrees(
+            _record(reviewers=(), debugs=()),
+            _environment(registry=_registry('wt-dev'), remove=remove))
+        self.assertEqual((result.outcomes[0].result, result.outcomes[0].reason),
+                         (tew.KEPT, 'D6_RETIRE_UNKNOWN_LOCAL_STATE'))
 
 
 if __name__ == '__main__':
