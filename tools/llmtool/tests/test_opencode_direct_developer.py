@@ -814,6 +814,18 @@ class DirectOpenCodeDeveloperTests(unittest.TestCase):
         self.assertLessEqual(datetime.fromisoformat(result.started_at.replace('Z', '+00:00')),
                              datetime.fromisoformat(result.ended_at.replace('Z', '+00:00')))
 
+    def test_without_a_host_entry_runs_on_the_mac_as_before(self):
+        with patch('llmtool.opencode_direct_developer._run_remote',
+                   side_effect=AssertionError('remote path used')):
+            result = self.run_with_valid_binding(
+                root=self.root, read_paths=['source.py'], write_paths=['source.py'],
+                prompt='bounded task prompt', timeout_seconds=5,
+                executable=self.fake_cli(self.event('step_start') + '\n'))
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.session_id, 'ses_Abc123')
+        # A run on the Mac has no remote launch state.
+        self.assertIsNone(result.launch_state)
+
     def test_scope_accepts_up_to_1024_read_and_write_paths_2281(self):
         # #2281: a scope of 33 and of 1024 paths runs end to end; 1025 read or
         # write paths is refused before any CLI launch with the existing code.
