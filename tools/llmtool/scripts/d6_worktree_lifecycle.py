@@ -74,6 +74,22 @@ ENV2_PASS_MARKER_SCHEMA2_KEYS = ENV2_PASS_MARKER_SCHEMA1_KEYS | frozenset({
     "carried_from_head_sha",
     "allowed_bootstrap_paths",
 })
+# #3989: TreeGuard creates a new task worktree only when the user's setting
+# names the create operation. An absent setting keeps llmtool's own creation
+# path, exactly as before TreeGuard support existed. The second name is the
+# worktree-operation spelling of the same small setting.
+TREEGUARD_SETTING_PATH = Path.home() / ".config" / "llmtool" / "treeguard.json"
+TREEGUARD_SETTING_ALTERNATE_PATH = (Path.home() / ".config" / "llmtool" /
+                                    "worktrees.json")
+TREEGUARD_SETTING_LIMIT = 4096
+TREEGUARD_ANSWER_LIMIT = 64 * 1024
+TREEGUARD_TIMEOUT_SECONDS = 600
+TREEGUARD_CREATED_FIELD = "treeguard_created"
+TREEGUARD_CREATE_REFUSED = "D6_TREEGUARD_CREATE_REFUSED"
+TREEGUARD_CREATE_UNTRUSTED = "D6_TREEGUARD_CREATE_UNTRUSTED"
+TREEGUARD_CREATE_TIMEOUT = "D6_TREEGUARD_CREATE_TIMEOUT"
+TREEGUARD_CREATE_UNAVAILABLE = "D6_TREEGUARD_CREATE_UNAVAILABLE"
+TREEGUARD_RETIRE_UNAVAILABLE = "D6_TREEGUARD_RETIRE_UNAVAILABLE"
 
 
 class LifecycleError(Exception):
@@ -413,6 +429,133 @@ def _valid_branch(canonical_root, branch):
     return result.returncode == 0
 
 
+def _treeguard_modules():
+    """The merged TreeGuard setting, command and answer modules."""
+    try:
+        from llmtool import treeguard_answer, treeguard_command, treeguard_setting
+    except ImportError:
+        package_root = str(Path(__file__).resolve().parents[1])
+        if package_root not in sys.path:
+            sys.path.append(package_root)
+        try:
+            from llmtool import treeguard_answer, treeguard_command, treeguard_setting
+        except ImportError:
+            _stop(TREEGUARD_CREATE_UNAVAILABLE)
+    return treeguard_setting, treeguard_command, treeguard_answer
+
+
+def _treeguard_operations(setting_path=None):
+    """Read the user's TreeGuard setting, or all-False when no file is present.
+
+    An unreadable or invalid file refuses before any worktree is made. The
+    setting module alone decides what text is valid; this function never
+    guesses a different answer.
+    """
+    if setting_path is None:
+        targets = (TREEGUARD_SETTING_PATH, TREEGUARD_SETTING_ALTERNATE_PATH)
+    else:
+        targets = (Path(setting_path),)
+    raw = None
+    for target in targets:
+        try:
+            fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK |
+                         getattr(os, "O_CLOEXEC", 0))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            setting, _command, _answer = _treeguard_modules()
+            _stop(setting.SETTING_INVALID)
+        try:
+            with os.fdopen(fd, "rb") as stream:
+                raw = stream.read(TREEGUARD_SETTING_LIMIT + 1)
+        except OSError:
+            setting, _command, _answer = _treeguard_modules()
+            _stop(setting.SETTING_INVALID)
+        break
+    if raw is None:
+        # No setting file: TreeGuard does none of the operations, and the
+        # merged modules are not needed for llmtool's own creation path.
+        return {"create": False}
+    setting, _command, _answer = _treeguard_modules()
+    if len(raw) > TREEGUARD_SETTING_LIMIT:
+        _stop(setting.SETTING_INVALID)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeError:
+        _stop(setting.SETTING_INVALID)
+    try:
+        return setting.operations(text)
+    except setting.TreeGuardSettingRefused:
+        _stop(setting.SETTING_INVALID)
+
+
+def _treeguard_environment(canonical_root):
+    """A fixed subprocess environment with the repository's TreeGuard importable."""
+    env = {
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": os.path.expanduser("~"),
+        "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_ATTR_NOSYSTEM": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    package_root = Path(canonical_root) / "tools" / "treeguard"
+    if package_root.is_dir():
+        env["PYTHONPATH"] = str(package_root)
+    return env
+
+
+def _treeguard_create(canonical_root, task_id, root, branch, base_sha):
+    """Create one worktree through TreeGuard, or stop with a stable code.
+
+    The command is worded by TreeGuard's merged command module and its single
+    answer line is classified by its merged answer module. A refusal, an
+    answer that cannot be trusted and a run that does not finish are three
+    distinct stable refusals.
+    """
+    _setting, command, answer = _treeguard_modules()
+    arguments = command.build_arguments("create", {
+        "name": task_id,
+        "path": str(root),
+        "branch": branch,
+        "base": base_sha,
+    })
+    if isinstance(arguments, command.Refusal):
+        _stop(TREEGUARD_CREATE_REFUSED)
+    try:
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "treeguard", "--repo",
+             str(canonical_root), *arguments],
+            cwd=str(canonical_root), env=_treeguard_environment(canonical_root),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, check=False,
+            timeout=TREEGUARD_TIMEOUT_SECONDS, umask=0o077)
+    except subprocess.TimeoutExpired:
+        _stop(TREEGUARD_CREATE_TIMEOUT)
+    except OSError:
+        _stop(TREEGUARD_CREATE_UNAVAILABLE)
+    raw = result.stdout
+    line = None
+    if isinstance(raw, bytes) and len(raw) <= TREEGUARD_ANSWER_LIMIT:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeError:
+            text = None
+        if text is not None:
+            lines = text.splitlines()
+            if len(lines) == 1:
+                line = lines[0]
+    classified = answer.classify(line, result.returncode)
+    if classified.verdict == answer.DONE:
+        return
+    if classified.verdict == answer.REFUSED:
+        _stop(TREEGUARD_CREATE_REFUSED)
+    _stop(TREEGUARD_CREATE_UNTRUSTED)
+
+
 def _atomic_record(path, record):
     payload = (json.dumps(record, ensure_ascii=True, sort_keys=True,
                           separators=(",", ":")) + "\n").encode("ascii")
@@ -724,11 +867,14 @@ def _bootstrap(root, task_id):
 
 def create_worktree(*, canonical_root, task_id, agent_id, session_ref,
                     lease_ref, branch, base_sha, workspace_root=None,
-                    github_login=None, native_session_id=None):
+                    github_login=None, native_session_id=None,
+                    treeguard_setting_path=None):
     """Create, register, lock and bootstrap one task-assigned D6 worktree.
 
     ``github_login`` and ``native_session_id`` are optional bindings that
     ``task complete`` needs for a Reviewer (and a natively pinned Executor).
+    ``treeguard_setting_path`` is the user's setting file; its absence keeps
+    llmtool's own ``git worktree add`` path.
     """
     trust = _load_trust()
     workspace_root = Path(trust["tasks_root"] if workspace_root is None else workspace_root)
@@ -751,6 +897,8 @@ def create_worktree(*, canonical_root, task_id, agent_id, session_ref,
     # #2281 L7: read the lease length before any Git or registry change, so a
     # bad policy refuses without leaving a worktree behind.
     lease_seconds = _lease_seconds()
+    # #3989: an invalid setting refuses before any worktree or branch is made.
+    treeguard_creates = _treeguard_operations(treeguard_setting_path)["create"]
     canonical_root = Path(canonical_root).resolve(strict=True)
     if workspace_root != Path(trust["tasks_root"]) and not os.environ.get("LLMTOOL_D6_TESTING"):
         _stop("D6_WORKSPACE_ROOT_INVALID")
@@ -791,14 +939,24 @@ def create_worktree(*, canonical_root, task_id, agent_id, session_ref,
         _safe_dir(workspace_root, mode=0o700, uid=uid)
         if root.exists() or root.is_symlink() or record_path.exists() or record_path.is_symlink():
             _stop("D6_TASK_ALREADY_EXISTS")
-        subprocess_result = _run_git(canonical_root, "worktree", "add", "-b", branch,
-                                     str(root), base_sha, check=False, timeout=None)
-        if subprocess_result.returncode:
-            _stop("D6_WORKTREE_CREATE_FAILED")
+        if treeguard_creates:
+            _treeguard_create(canonical_root, task_id, root, branch, base_sha)
+        else:
+            subprocess_result = _run_git(canonical_root, "worktree", "add", "-b", branch,
+                                         str(root), base_sha, check=False, timeout=None)
+            if subprocess_result.returncode:
+                _stop("D6_WORKTREE_CREATE_FAILED")
         try:
-            os.chmod(root, 0o700)
-            root_info = root.lstat()
-            if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != uid:
+            # A TreeGuard-created tree is already created with the D6 root
+            # mode and locked by TreeGuard; changing either here would make
+            # TreeGuard's own record disagree with the worktree.
+            if treeguard_creates:
+                root_info = root.lstat()
+            else:
+                os.chmod(root, 0o700)
+                root_info = root.lstat()
+            if (not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != uid or
+                    stat.S_IMODE(root_info.st_mode) != 0o700):
                 _stop("D6_ROOT_INVALID")
             head = _run_git(root, "rev-parse", "HEAD").stdout.strip()
             actual_branch = _run_git(root, "branch", "--show-current").stdout.strip()
@@ -831,15 +989,22 @@ def create_worktree(*, canonical_root, task_id, agent_id, session_ref,
                 "trust_sha256": trust["sha256"],
                 "trust_binding_sha256": trust["binding_sha256"],
             }
+            if treeguard_creates:
+                record[TREEGUARD_CREATED_FIELD] = True
             if github_login is not None:
                 record["github_login"] = github_login
             if native_session_id is not None:
                 record["native_session_id"] = native_session_id
             _atomic_record(record_path, record)
-            lock_result = _run_git(canonical_root, "worktree", "lock", str(root),
-                                   check=False, timeout=None)
-            if lock_result.returncode:
-                _stop("D6_WORKTREE_LOCK_FAILED")
+            if treeguard_creates:
+                listing = _worktree_listing(canonical_root, root)
+                if listing is None or "locked" not in listing:
+                    _stop("D6_WORKTREE_LOCK_FAILED")
+            else:
+                lock_result = _run_git(canonical_root, "worktree", "lock", str(root),
+                                       check=False, timeout=None)
+                if lock_result.returncode:
+                    _stop("D6_WORKTREE_LOCK_FAILED")
             record["state"] = "ACTIVE"
             record["lock_state"] = "LOCKED"
             record["last_verified_at"] = time.strftime(
@@ -1754,6 +1919,14 @@ def _retire_plan(task_id, record, *, canonical_root, common_dir, workspace_root,
     state = record.get("state")
     if state not in RETIRE_STATES and state != "RETAIN_BLOCKED":
         plan["reasons"].append("D6_RETIRE_STATE_NOT_RETIRABLE")
+        return plan
+    if TREEGUARD_CREATED_FIELD in record:
+        # #3989: TreeGuard retirement is a later change. Until then a tree it
+        # created is kept, and a malformed marker is refused as invalid.
+        if record.get(TREEGUARD_CREATED_FIELD) is not True:
+            plan["reasons"].append("D6_RETIRE_RECORD_INVALID")
+        else:
+            plan["reasons"].append(TREEGUARD_RETIRE_UNAVAILABLE)
         return plan
     trust_status = _trust_binding_status(record, _load_trust() if trust is None else trust)
     identity_workspace = workspace_root

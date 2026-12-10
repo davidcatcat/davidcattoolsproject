@@ -120,6 +120,16 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
             side_effect=lambda: self._original_env_load_trust(home=str(self.trust_home)))
         self._env_trust_patch.start()
         self.addCleanup(self._env_trust_patch.stop)
+        # #3989: the real user setting must never decide a lifecycle test.
+        self._setting_path_patch = patch.object(
+            lifecycle, "TREEGUARD_SETTING_PATH", self.root / "no-treeguard-setting.json")
+        self._setting_path_patch.start()
+        self.addCleanup(self._setting_path_patch.stop)
+        self._setting_alternate_patch = patch.object(
+            lifecycle, "TREEGUARD_SETTING_ALTERNATE_PATH",
+            self.root / "no-worktrees-setting.json")
+        self._setting_alternate_patch.start()
+        self.addCleanup(self._setting_alternate_patch.stop)
         # Bootstrapped children run the exact approved blob with ``-I -c``; they
         # read trust only from pwd.getpwuid(...).pw_dir.  The fixture points
         # that lookup at the temp trust home inside the child, so the real
@@ -1509,6 +1519,63 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "D6_REGISTRY_WRITE_FAILED")
         self.assertEqual(json.loads(record_path.read_text()), expected)
         self.assertEqual(list(registry.glob(".atomic-record.json.*.tmp")), [])
+
+    def test_treeguard_create_bootstraps_and_both_records_agree(self):
+        # #3989: a real TreeGuard run creates the tree; ENV-2 then accepts the
+        # same record shape as an llmtool-created one, and TreeGuard's own
+        # verify still agrees with the worktree.
+        shutil.copytree(
+            Path(__file__).resolve().parents[2] / "treeguard",
+            self.source / "tools" / "treeguard",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        subprocess.run(["/usr/bin/git", "add", "tools/treeguard"],
+                       cwd=self.source, check=True, capture_output=True)
+        subprocess.run(["/usr/bin/git", "commit", "-m", "TreeGuard fixture"],
+                       cwd=self.source, check=True, capture_output=True)
+        self.base = subprocess.check_output(
+            ["/usr/bin/git", "rev-parse", "HEAD"], cwd=self.source,
+            text=True).strip()
+        task_id = "d6-treeguard-create"
+        setting = self.root / "treeguard-setting.json"
+        setting.write_text('{"schema_version":1,"operations":["create"]}',
+                           encoding="utf-8")
+        output = io.StringIO()
+        trusted_lifecycle = (self.source / "tools" / "llmtool" / "scripts" /
+                             "d6_worktree_lifecycle.py")
+        with patch.dict(os.environ, {"LLMTOOL_D6_TESTING": "1"}), \
+                patch.object(lifecycle, "__file__", str(trusted_lifecycle)), \
+                contextlib.redirect_stdout(output):
+            root = lifecycle.create_worktree(
+                canonical_root=self.source, workspace_root=self.tasks,
+                task_id=task_id, agent_id="codex-developer-test",
+                session_ref="live test session", lease_ref="live test lease",
+                branch="test/" + task_id, base_sha=self.base,
+                treeguard_setting_path=setting)
+
+        self.assertIn("D6_WORKTREE_READY task_id=" + task_id, output.getvalue())
+        record_path = (self.source / ".git" / "llmtool-worktrees" /
+                       (task_id + ".json"))
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        self.assertIs(record["treeguard_created"], True)
+        self.assertEqual((record["state"], record["lock_state"]),
+                         ("ACTIVE", "LOCKED"))
+        self.assertEqual((record["root_realpath"], record["branch"], record["head_sha"]),
+                         (str(root), "test/" + task_id, self.base))
+        self.assertEqual(record["env2_pass_marker"]["current_head_sha"], self.base)
+        from llmtool import task_completion
+        registration = task_completion.read_d6_registration(
+            task_id, str(self.source / ".git"))
+        self.assertEqual(registration.root, str(root))
+
+        verified = subprocess.run(
+            [sys.executable, "-B", "-m", "treeguard", "--repo",
+             str(self.source), "verify", task_id],
+            cwd=str(self.source), env=lifecycle._treeguard_environment(self.source),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, check=False)
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        answer = json.loads(verified.stdout)
+        self.assertEqual((answer["kind"], answer["code"]), ("ok", "VERIFIED"))
 
     def test_create_register_lock_and_real_bootstrap_happen_before_ready(self):
         output = io.StringIO()
