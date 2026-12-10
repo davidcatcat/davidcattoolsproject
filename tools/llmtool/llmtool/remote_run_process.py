@@ -72,6 +72,10 @@ SANDBOX_EXECUTABLE = '/usr/bin/bwrap'
 # ($XDG_DATA_HOME/opencode). A host entry names that child directory.
 OPENCODE_SIGNIN_DIR_NAME = 'opencode'
 
+# Inside the sandbox, the Task's OpenCode settings are one read-only directory
+# holding its opencode.json, outside the writable run directory.
+SANDBOX_OPENCODE_CONFIG_DIR = '/tmp/llmtool-opencode-config'
+
 # Most prompt bytes a remote OpenCode run accepts on the CLI's input.
 MAX_PROMPT_BYTES = 5 * 1024 * 1024
 
@@ -220,7 +224,7 @@ SANDBOX_PROBE_LIMIT = 10.0
 SANDBOX_LAUNCH_INTERPRETERS = ('/usr/bin/python3', '/bin/python3')
 # Inside the sandbox, the Task's OpenCode settings are one read-only directory
 # holding its opencode.json, outside the writable run directory.
-SANDBOX_OPENCODE_CONFIG_DIR = '/tmp/llmtool-opencode-config'
+SANDBOX_OPENCODE_CONFIG_DIR = __SANDBOX_OPENCODE_CONFIG_DIR_LITERAL__
 # OpenCode resolves its sign-in as $XDG_DATA_HOME/opencode. The sign-in
 # directory named by the host entry is bound at this fixed path (ending in
 # /opencode), and XDG_DATA_HOME names its parent. Binding it at a fixed path
@@ -1449,6 +1453,8 @@ _REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
     '__SANDBOX_LAUNCH_STEP_LITERAL__', repr(SANDBOX_LAUNCH_STEP), 1)
 _REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
     '__SANDBOX_CONFIG_BEHAVIOUR_PATHS_LITERAL__', repr(SANDBOX_CONFIG_BEHAVIOUR_PATHS), 1)
+_REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
+    '__SANDBOX_OPENCODE_CONFIG_DIR_LITERAL__', repr(SANDBOX_OPENCODE_CONFIG_DIR), 1)
 
 
 def _has_control_or_dot_segment(value: str) -> bool:
