@@ -7256,6 +7256,34 @@ def _bind_codex_native_session(registration, native_session_id):
 _GW_AGENT_SESSION = re.compile(r'[0-9a-fA-F-]{16,64}')
 
 
+# #3996: a D6 keeps the first Developer route's session, and a dispatch by
+# another route there is refused after its run. Refuse it before the run.
+D6_SESSION_OTHER_ROUTE_REFUSED = 'D6_SESSION_OTHER_ROUTE_REFUSED'
+
+
+def _refuse_other_route_d6_session(registration, route):
+    """Refuse a dispatch whose D6 already holds another route's session.
+
+    The D6 registry's native session names its route by its format: OpenCode
+    reports ses_..., the home LLM route a 16-64 character hex id. A D6 with no
+    session yet, or with a session of this route, starts as on main. An
+    UNKNOWN session keeps its existing post-run handling. Raising here is
+    before any Task write, run or run count, so the D6 and counts stay as they
+    were.
+    """
+    held = getattr(registration, 'native_session_id', None)
+    if held in (None, '', 'UNKNOWN'):
+        return
+    session_format = (opencode_direct_developer._SESSION
+                      if route == 'opencode' else _GW_AGENT_SESSION)
+    if type(held) is str and session_format.fullmatch(held) is not None:
+        return
+    raise _prelaunch_error(
+        f'{D6_SESSION_OTHER_ROUTE_REFUSED}: this D6 holds another Developer '
+        "route's session; dispatch this route in a new D6",
+        D6_SESSION_OTHER_ROUTE_REFUSED)
+
+
 class _D6SessionRefused(Exception):
     """The D6 did not take, or did not confirm, the session a run reported.
 
@@ -8156,6 +8184,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         args, store, task, registration, snapshot, 'opencode', read_paths, write_paths)
     if reassignment is not None:
         registration = reassignment.successor
+    _refuse_other_route_d6_session(registration, 'opencode')
     _validate_delegate_workflow_grants(
         task, registration, snapshot, read_paths, write_paths, honor_issue=True)
     repair_packet = (reassignment.repair_packet if reassignment is not None
@@ -10845,6 +10874,7 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
         raise LLMToolError('no matching low-risk gw-agent recommendation from the selected PM route')
     registration, snapshot = _delegate_d6_binding(args)
     _reject_claude_reserved_d6(registration)
+    _refuse_other_route_d6_session(registration, 'gw-agent')
     read_paths, write_paths = _assignment_paths(args.read_path, args.write_path, route='gw-agent')
     _validate_delegate_workflow_grants(task, registration, snapshot, read_paths, write_paths)
     if type(args.acceptance) is not list or not 1 <= len(args.acceptance) <= 16:
