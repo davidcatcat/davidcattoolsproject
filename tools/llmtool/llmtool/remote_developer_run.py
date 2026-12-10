@@ -228,7 +228,8 @@ sys.stdout.flush()
 '''
 
 _REQUIRED_HOST_KEYS = frozenset(('host', 'user', 'repo_path', 'executable', 'config_dirs'))
-_ALLOWED_HOST_KEYS = _REQUIRED_HOST_KEYS | frozenset(('port', 'base', 'ssh_config'))
+_ALLOWED_HOST_KEYS = _REQUIRED_HOST_KEYS | frozenset(
+    ('port', 'base', 'ssh_config', 'opencode_data_dir'))
 _DEFAULT_TIMEOUT_SECONDS = 600
 _DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024
 _DEFAULT_MAX_TOTAL_BYTES = 5 * 1024 * 1024
@@ -298,12 +299,25 @@ def _validate_host_entry(host_entry: Any) -> dict[str, Any]:
             raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID) from None
         validated_dirs[acct] = validated_dir
 
+    opencode_data_dir = host_entry.get('opencode_data_dir')
+    valid_opencode_data_dir = None
+    if opencode_data_dir is not None:
+        try:
+            valid_opencode_data_dir = remote_run_process._validate_remote_path(
+                opencode_data_dir, allow_slash_only=False
+            )
+        except RouteError:
+            raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID) from None
+        if not remote_run_dir._absolute(valid_opencode_data_dir):
+            raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID)
+
     return {
         'host': valid_host,
         'user': valid_user,
         'repo_path': valid_repo_path,
         'executable': valid_executable,
         'config_dirs': validated_dirs,
+        'opencode_data_dir': valid_opencode_data_dir,
         'port': valid_port,
         'base': valid_base,
         'ssh_config': ssh_config,
@@ -722,6 +736,9 @@ def run_remote_developer(
     write_paths: Sequence[str],
     account_name: str,
     run_fn: Callable[[Any, Callable[[Any], str | None]], Any],
+    cli: str = 'claude',
+    opencode_settings: Mapping[str, Any] | None = None,
+    prompt: str | bytes | None = None,
     expected_executable: str | None = None,
     base: str | None = None,
     port: int | None = None,
@@ -741,6 +758,16 @@ def run_remote_developer(
     CLI. Contradictory evidence (contradictory frames, an unconfirmed process
     cleanup, or a launch record the host still holds or cannot read) makes the
     run ``UNCERTAIN``.
+
+    ``cli='opencode'`` asks for an OpenCode run: the caller gives the Task's
+    settings (``opencode_settings``) and the ``prompt``, and the host entry
+    must name ``opencode_data_dir``, the account's sign-in directory on that
+    host (the `opencode` child of its data home). The sandbox binds that
+    directory at a fixed sandbox path instead of a Claude configuration
+    directory, the Task's settings are a read-only directory outside the
+    writable run directory, and the CLI receives the prompt on its input. The
+    caller's ``run_fn`` starts the OpenCode CLI through the same runner. Every
+    other run is the unchanged Claude run.
     """
     not_launched = LAUNCH_STATE_NOT_LAUNCHED
     try:
@@ -753,6 +780,20 @@ def run_remote_developer(
         return {'ok': False, 'code': REMOTE_ACCOUNT_MISSING, 'removal': None, 'removal_confirmed': True,
                 'launch_state': not_launched}
     account_config_dir = entry['config_dirs'][account_name]
+    if cli == 'opencode':
+        opencode_data_dir = entry.get('opencode_data_dir')
+        if (opencode_data_dir is None or
+                opencode_data_dir.rsplit('/', 1)[-1] !=
+                remote_run_process.OPENCODE_SIGNIN_DIR_NAME):
+            # OpenCode's sign-in is the `opencode` child of its data home; a
+            # parent directory would export unrelated data (#3987 F1/F2).
+            return {'ok': False, 'code': REMOTE_HOST_ENTRY_INVALID, 'removal': None,
+                    'removal_confirmed': True, 'launch_state': not_launched}
+        remote_config_dir = None
+        remote_opencode_data_dir = opencode_data_dir
+    else:
+        remote_config_dir = account_config_dir
+        remote_opencode_data_dir = None
 
     effective_base = base if base is not None else (entry['base'] or remote_run_dir._DEFAULT_BASE)
     effective_port = port if port is not None else entry['port']
@@ -769,6 +810,16 @@ def run_remote_developer(
                 not callable(run_fn)):
             raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
         if port is not None:
+            raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
+        if cli not in ('claude', 'opencode'):
+            raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
+        if cli == 'opencode':
+            try:
+                remote_run_process._encode_opencode_settings(opencode_settings)
+                remote_run_process._validate_prompt(prompt)
+            except RouteError:
+                raise _InvalidInput(REMOTE_ARGUMENT_INVALID) from None
+        elif opencode_settings is not None or prompt is not None:
             raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
         if (not remote_run_dir._absolute(effective_base) or
                 not remote_run_dir._count(timeout, 1) or
@@ -901,7 +952,10 @@ def run_remote_developer(
                 remote_executable=entry['executable'],
                 remote_dir=remote_dir,
                 expected_executable=effective_expected_exe,
-                config_dir=account_config_dir,
+                config_dir=remote_config_dir,
+                opencode_data_dir=remote_opencode_data_dir,
+                opencode_settings=(opencode_settings if cli == 'opencode' else None),
+                prompt=(prompt if cli == 'opencode' else None),
                 port=effective_port,
                 launch_record_path=launch_record_path,
                 transport=tracked_process_transport,

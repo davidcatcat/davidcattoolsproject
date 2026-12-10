@@ -11,7 +11,8 @@ import select
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Mapping, Sequence
+from collections.abc import Mapping
+from typing import Any, Callable, Sequence
 
 from .developer_routes.base import MAX_STDERR_BYTES, MAX_STDOUT_BYTES, RouteError
 
@@ -66,6 +67,13 @@ _STREAM_POLL_SECONDS = 0.05
 
 # Host-side user-namespace sandbox tool (bubblewrap). Read when a runner is built.
 SANDBOX_EXECUTABLE = '/usr/bin/bwrap'
+
+# OpenCode keeps its sign-in in the `opencode` child of its data home
+# ($XDG_DATA_HOME/opencode). A host entry names that child directory.
+OPENCODE_SIGNIN_DIR_NAME = 'opencode'
+
+# Most prompt bytes a remote OpenCode run accepts on the CLI's input.
+MAX_PROMPT_BYTES = 5 * 1024 * 1024
 
 # Behaviour paths in the account's CLI config directory (#3915): the files and
 # directories that steer the CLI's own behaviour. Under the sandbox each one is
@@ -210,6 +218,16 @@ SANDBOX_SYSTEM_PATHS = (
 SANDBOX_PROBE_COMMANDS = ('/usr/bin/true', '/bin/true')
 SANDBOX_PROBE_LIMIT = 10.0
 SANDBOX_LAUNCH_INTERPRETERS = ('/usr/bin/python3', '/bin/python3')
+# Inside the sandbox, the Task's OpenCode settings are one read-only directory
+# holding its opencode.json, outside the writable run directory.
+SANDBOX_OPENCODE_CONFIG_DIR = '/tmp/llmtool-opencode-config'
+# OpenCode resolves its sign-in as $XDG_DATA_HOME/opencode. The sign-in
+# directory named by the host entry is bound at this fixed path (ending in
+# /opencode), and XDG_DATA_HOME names its parent. Binding it at a fixed path
+# keeps the host's real data-home layout out of the sandbox and never exports
+# a wider data home to make the default sign-in resolvable (#3987 F1).
+SANDBOX_OPENCODE_DATA_HOME = '/tmp/llmtool-opencode-data'
+SANDBOX_OPENCODE_SIGNIN_DIR = SANDBOX_OPENCODE_DATA_HOME + '/opencode'
 # The launch step text is defined at module level (SANDBOX_LAUNCH_STEP) and
 # inserted here as a Python literal when the module loads.
 SANDBOX_LAUNCH_STEP = __SANDBOX_LAUNCH_STEP_LITERAL__
@@ -321,6 +339,38 @@ def _staging_sources():
 def _remove_staging():
     while _STAGING_DIRS:
         shutil.rmtree(_STAGING_DIRS.pop(), ignore_errors=True)
+
+
+def _opencode_staging(settings_bytes):
+    # A private directory holding the Task's OpenCode settings as one
+    # read-only bind source. It is removed when the host script ends.
+    try:
+        stage = os.path.realpath(tempfile.mkdtemp(prefix='llmtool-opencode-config-'))
+    except OSError:
+        return None
+    _STAGING_DIRS.append(stage)
+    try:
+        _write_new_file(os.path.join(stage, 'opencode.json'), settings_bytes, 0o400)
+    except OSError:
+        return None
+    return stage
+
+
+def _prompt_file(prompt_bytes):
+    # A private regular file holding the prompt, used as the CLI's input. A
+    # regular file never blocks delivery when the prompt is large. It is
+    # removed when the host script ends.
+    try:
+        stage = os.path.realpath(tempfile.mkdtemp(prefix='llmtool-prompt-'))
+    except OSError:
+        return None
+    _STAGING_DIRS.append(stage)
+    path = os.path.join(stage, 'prompt')
+    try:
+        _write_new_file(path, prompt_bytes, 0o600)
+        return open(path, 'rb')
+    except OSError:
+        return None
 
 
 def _link_resolution_safe(link_path, allowed):
@@ -479,12 +529,13 @@ def _config_protection(cfg_real, run_real, exposes_protected):
     return args
 
 
-def _sandbox_plan(remote_dir, config_dir, executable):
+def _sandbox_plan(remote_dir, config_dir, executable, opencode_data_dir=None, opencode_settings=None):
     home = _login_home()
     if home is None:
         return None
     run_real = os.path.realpath(remote_dir)
     cfg_real = os.path.realpath(config_dir) if config_dir is not None else None
+    oc_real = os.path.realpath(opencode_data_dir) if opencode_data_dir is not None else None
     cli_real = os.path.realpath(executable)
     try:
         cli_info = os.stat(cli_real)
@@ -505,7 +556,23 @@ def _sandbox_plan(remote_dir, config_dir, executable):
             _within(ssh_dir, path)
         )
 
-    writable = [run_real] + ([cfg_real] if cfg_real is not None else [])
+    if oc_real is not None:
+        # An OpenCode run shows the account's sign-in directory instead of a
+        # Claude configuration directory; the directory must already exist.
+        if cfg_real is not None:
+            return None
+        try:
+            oc_info = os.stat(oc_real)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(oc_info.st_mode):
+            return None
+
+    writable = [run_real]
+    if cfg_real is not None:
+        writable.append(cfg_real)
+    if oc_real is not None:
+        writable.append(oc_real)
     for path in writable + [cli_real]:
         if _exposes_protected(path):
             return None
@@ -530,6 +597,8 @@ def _sandbox_plan(remote_dir, config_dir, executable):
             return None
     if cfg_real is not None and (_within(cfg_real, run_real) or _within(run_real, cfg_real)):
         return None
+    if oc_real is not None and (_within(oc_real, run_real) or _within(run_real, oc_real)):
+        return None
     if cfg_real is not None:
         # The config path as named must not lie in the writable run directory
         # either: such a name (for example a symlink there to the real config
@@ -544,6 +613,19 @@ def _sandbox_plan(remote_dir, config_dir, executable):
         config_protection = _config_protection(cfg_real, run_real, _exposes_protected)
         if config_protection is None:
             return None
+    opencode_protection = []
+    if oc_real is not None:
+        # The Task's settings are a read-only file outside the writable run
+        # directory, so the CLI cannot change them.
+        if opencode_settings is None:
+            return None
+        stage = _opencode_staging(opencode_settings)
+        if stage is None:
+            return None
+        if (_exposes_protected(stage) or _within(stage, run_real) or _within(run_real, stage) or
+                _within(stage, oc_real) or _within(oc_real, stage)):
+            return None
+        opencode_protection = ['--ro-bind', stage, SANDBOX_OPENCODE_CONFIG_DIR]
     args = list(SANDBOX_FLAGS)
     args.extend(['--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp'])
     for system_path in SANDBOX_SYSTEM_PATHS:
@@ -555,6 +637,15 @@ def _sandbox_plan(remote_dir, config_dir, executable):
         # Laid over the writable config bind: each behaviour path is its own
         # read-only mount (a failing mount fails the sandbox setup).
         args.extend(config_protection)
+    if oc_real is not None:
+        # Expose the sign-in directory only at the fixed sandbox path OpenCode
+        # resolves ($XDG_DATA_HOME/opencode), never at the host path or as a
+        # wider data home. --dir makes that path's parent first; the bind is
+        # required, so a sign-in directory that disappears after the plan is a
+        # sandbox refusal rather than an unsigned run (#3987 F1).
+        args.extend(['--dir', SANDBOX_OPENCODE_DATA_HOME,
+                     '--bind', oc_real, SANDBOX_OPENCODE_SIGNIN_DIR])
+        args.extend(opencode_protection)
     args.extend(['--chdir', run_real])
     return args, cli_real, cfg_real
 
@@ -985,17 +1076,27 @@ def _main():
     executable = payload['executable']
     remote_dir = payload['dir']
     config_dir = payload.get('config_dir')
+    opencode_data_dir = payload.get('opencode_data_dir')
+    opencode_settings_b64 = payload.get('opencode_settings_b64')
+    stdin_b64 = payload.get('stdin_b64')
     launch_record_path = payload.get('launch_record_path')
     sandbox_executable = payload['sandbox_executable']
     args = payload['args']
     timeout = payload['timeout']
     max_stdout = payload['max_stdout_bytes']
     max_stderr = payload['max_stderr_bytes']
-
     deadline = time.monotonic() + timeout
     boot_id = _read_boot_id()
     boot_frame = f'B {boot_id}\n'.encode('ascii') if boot_id is not None else b''
     _write_frame(b'LLMTOOL_RUN_V1:STARTED\n' + boot_frame)
+    try:
+        opencode_settings = (base64.b64decode(opencode_settings_b64, validate=True)
+                             if opencode_settings_b64 is not None else None)
+        stdin_bytes = (base64.b64decode(stdin_b64, validate=True)
+                       if stdin_b64 is not None else None)
+    except Exception:
+        _write_frame(b'R SANDBOX_REFUSED\n')
+        return 0
 
     if not sys.platform.startswith('linux'):
         _write_frame(b'R HOST_UNSUPPORTED\n')
@@ -1037,7 +1138,8 @@ def _main():
     if launch_interpreter is None:
         _write_frame(b'R SANDBOX_UNAVAILABLE\n')
         return 0
-    plan = _sandbox_plan(remote_dir, config_dir, executable)
+    plan = _sandbox_plan(
+        remote_dir, config_dir, executable, opencode_data_dir, opencode_settings)
     if plan is None:
         _write_frame(b'R SANDBOX_REFUSED\n')
         return 0
@@ -1046,6 +1148,21 @@ def _main():
         # The CLI gets the resolved config path, the one the plan binds and
         # protects, never the name as given (#3915 F1).
         host_env['CLAUDE_CONFIG_DIR'] = cfg_real
+    if opencode_data_dir is not None:
+        # OpenCode reads its sign-in from $XDG_DATA_HOME/opencode, which the
+        # plan binds to the host entry's directory, and its Task settings from
+        # the read-only file; project and host settings are disabled so only
+        # the Task's settings take effect.
+        host_env['XDG_DATA_HOME'] = SANDBOX_OPENCODE_DATA_HOME
+        host_env['OPENCODE_CONFIG'] = (
+            SANDBOX_OPENCODE_CONFIG_DIR + '/opencode.json')
+        host_env['OPENCODE_CONFIG_DIR'] = SANDBOX_OPENCODE_CONFIG_DIR
+        host_env['OPENCODE_CONFIG_PROJECT_DISABLE'] = '1'
+        host_env['OPENCODE_DISABLE_CLAUDE_CODE'] = '1'
+        host_env['OPENCODE_DISABLE_FFF'] = '1'
+        host_env['OPENCODE_FILEWATCHER_DISABLE'] = '1'
+        host_env['NO_COLOR'] = '1'
+        host_env['TERM'] = 'dumb'
     if not _sandbox_probe(sandbox_executable, sandbox_args, host_env, deadline - time.monotonic()):
         _write_frame(b'R SANDBOX_UNAVAILABLE\n')
         return 0
@@ -1091,12 +1208,24 @@ def _main():
         os.close(status_w)
         _write_terminated_record(launch_record_path, boot_id)
         _resume_term_signals()
+    stdin_source = subprocess.DEVNULL
+    if stdin_bytes is not None:
+        # An OpenCode run takes its prompt on the CLI's input; every other run
+        # still gives the CLI no input.
+        stdin_source = _prompt_file(stdin_bytes)
+        if stdin_source is None:
+            os.close(status_r)
+            os.close(status_w)
+            _write_terminated_record(launch_record_path, boot_id)
+            _resume_term_signals()
+            _write_frame(b'R SANDBOX_REFUSED\n')
+            return 0
     try:
         proc = subprocess.Popen(
             command,
             cwd=remote_dir,
             env=host_env,
-            stdin=subprocess.DEVNULL,
+            stdin=stdin_source,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             shell=False,
@@ -1108,6 +1237,8 @@ def _main():
         os.close(status_r)
         os.close(status_w)
         _write_terminated_record(launch_record_path, boot_id)
+        if stdin_source is not subprocess.DEVNULL:
+            stdin_source.close()
         # Nothing was spawned: a stop noted meanwhile may take effect now.
         _resume_term_signals()
         msg = f'{type(exc).__name__}: {exc}\n'.encode('utf-8', 'replace')[:max_stderr]
@@ -1115,6 +1246,8 @@ def _main():
         _write_frame(f'E {len(msg)}\n'.encode('ascii') + msg)
         _write_frame(b'X 127\n')
         return 0
+    if stdin_source is not subprocess.DEVNULL:
+        stdin_source.close()
     os.close(status_w)
 
     # The CLI starts only after the sandbox setup finished: a sandbox tool
@@ -1327,6 +1460,35 @@ def _validate_expected_executable(executable: Any) -> str:
             any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in executable)):
         raise RouteError(REMOTE_TARGET_INVALID)
     return executable
+
+
+def _validate_prompt(prompt: Any) -> bytes:
+    """Return the prompt bytes a remote OpenCode run puts on the CLI input."""
+    if type(prompt) is str:
+        if not prompt:
+            raise RouteError(REMOTE_RUN_INVALID)
+        try:
+            raw = prompt.encode('utf-8')
+        except UnicodeError:
+            raise RouteError(REMOTE_RUN_INVALID) from None
+    elif type(prompt) is bytes:
+        raw = prompt
+    else:
+        raise RouteError(REMOTE_RUN_INVALID)
+    if not raw or len(raw) > MAX_PROMPT_BYTES:
+        raise RouteError(REMOTE_RUN_INVALID)
+    return raw
+
+
+def _encode_opencode_settings(settings: Any) -> bytes:
+    """Return the canonical bytes of the Task's OpenCode settings."""
+    if not isinstance(settings, Mapping) or not settings:
+        raise RouteError(REMOTE_RUN_INVALID)
+    try:
+        return json.dumps(dict(settings), ensure_ascii=True, sort_keys=True,
+                          separators=(',', ':'), allow_nan=False).encode('ascii')
+    except (TypeError, ValueError):
+        raise RouteError(REMOTE_RUN_INVALID) from None
 
 
 def _validate_port(port: Any) -> int | None:
@@ -1727,6 +1889,9 @@ def build_remote_runner(
     remote_dir: str,
     expected_executable: str,
     config_dir: str | None = None,
+    opencode_data_dir: str | None = None,
+    opencode_settings: Mapping[str, Any] | None = None,
+    prompt: str | bytes | None = None,
     port: int | None = None,
     max_stdout_bytes: int = MAX_STDOUT_BYTES,
     max_stderr_bytes: int = MAX_STDERR_BYTES,
@@ -1758,6 +1923,21 @@ def build_remote_runner(
     ends the call with ``REMOTE_SANDBOX_REFUSED``. There is no
     unconfined fallback. After each call ``runner.last_launch_state`` names
     the launch state.
+
+    An OpenCode run is requested by giving ``opencode_data_dir`` (the
+    account's sign-in directory on the host; its basename must be
+    ``opencode``), ``opencode_settings`` (the Task's settings) and
+    ``prompt`` together; ``config_dir`` must then be omitted. Its sandbox
+    binds that sign-in directory at the fixed path
+    ``SANDBOX_OPENCODE_SIGNIN_DIR`` instead of a Claude configuration
+    directory, and the settings are one read-only directory outside the
+    writable run directory at ``SANDBOX_OPENCODE_CONFIG_DIR``. The host
+    environment sets ``XDG_DATA_HOME`` to the bound path's parent, so
+    OpenCode's ``$XDG_DATA_HOME/opencode`` resolves to the bound sign-in
+    directory without exporting any wider data home. The CLI gets the prompt
+    on its input; every other run still gets no input. The host environment
+    names that settings directory and disables project and host OpenCode
+    settings.
 
     The host gets the call's limit and enforces it on its own clock, which
     starts only when the host interpreter is up. The caller's wait for the
@@ -1794,6 +1974,26 @@ def build_remote_runner(
         _validate_remote_path(config_dir, allow_slash_only=False)
         if config_dir is not None else None
     )
+    valid_opencode_data_dir = (
+        _validate_remote_path(opencode_data_dir, allow_slash_only=False)
+        if opencode_data_dir is not None else None
+    )
+    if (valid_opencode_data_dir is not None and
+            valid_opencode_data_dir.rsplit('/', 1)[-1] != OPENCODE_SIGNIN_DIR_NAME):
+        # OpenCode's sign-in is always the `opencode` child of its data home;
+        # a parent directory would export unrelated data (#3987 F1/F2).
+        raise RouteError(REMOTE_RUN_INVALID)
+    opencode_requested = (
+        valid_opencode_data_dir is not None or
+        opencode_settings is not None or prompt is not None
+    )
+    opencode_settings_bytes = None
+    prompt_bytes = None
+    if opencode_requested:
+        if valid_opencode_data_dir is None or valid_config_dir is not None:
+            raise RouteError(REMOTE_RUN_INVALID)
+        opencode_settings_bytes = _encode_opencode_settings(opencode_settings)
+        prompt_bytes = _validate_prompt(prompt)
     valid_launch_record_path = (
         _validate_remote_path(launch_record_path, allow_slash_only=False)
         if launch_record_path is not None else None
@@ -1871,6 +2071,11 @@ def build_remote_runner(
         }
         if valid_config_dir is not None:
             payload['config_dir'] = valid_config_dir
+        if valid_opencode_data_dir is not None:
+            payload['opencode_data_dir'] = valid_opencode_data_dir
+            payload['opencode_settings_b64'] = base64.b64encode(
+                opencode_settings_bytes).decode('ascii')
+            payload['stdin_b64'] = base64.b64encode(prompt_bytes).decode('ascii')
         if valid_launch_record_path is not None:
             payload['launch_record_path'] = valid_launch_record_path
         encoded_payload = base64.b64encode(
