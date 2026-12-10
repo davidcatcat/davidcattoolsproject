@@ -228,6 +228,15 @@ class PmPackTests(unittest.TestCase):
         cards, _ = cards_for(sums, steps)
         self.assertEqual(cards[0]["short"], OTHER[:8])
 
+    def test_ended_work_whose_pr_is_merged_on_github_is_done(self):
+        for state, column in (("STOPPED", "done"), ("OPEN", "reviewing")):
+            rec = record(ROOT, published_pr={"pr": 3945, "head_sha": "d" * 40},
+                         lineage={"kind": "root", "state": state, "lineage_id": ROOT})
+            for merged, expected in (({3945: NOW - 60}, column), ({}, "reviewing"),
+                                     (None, "reviewing")):
+                cards, _ = cards_for(summaries(rec), {ROOT: "DISPATCH_REVIEW"}, merged_prs=merged)
+                self.assertEqual(cards[0]["column"], expected, (state, merged))
+
     def test_repair_stopped_by_quota_waits(self):
         root = record(ROOT, ago=7200, published_pr={"pr": 77, "head_sha": "d" * 40})
         child = record(CHILD, ago=100, request=f"REPAIR 1/5 of {ROOT}", developer={
@@ -1205,6 +1214,14 @@ class GitHubExtraTests(unittest.TestCase):
             {"number": 42, "title": "worked on", "createdAt": "2026-12-01T00:00:00Z"},
             {"number": 43, "title": "nobody yet", "createdAt": "2026-12-02T00:00:00Z"},
             {"title": "no number"}]}}}}
+
+    def test_merged_prs(self):
+        answer = {"data": {"repository": {"merged": {"nodes": [
+            {"number": 7, "mergedAt": "1970-01-01T00:01:00Z"}]}}}}
+        self.assertEqual(board.github_merged(answer), {7: 60.0})
+        for bad in (None, {}, self.PAYLOAD):
+            with self.assertRaises(ValueError):
+                board.github_merged(bad)
 
     def test_parse(self):
         closed, issues, total = board.github_extra(self.PAYLOAD)
