@@ -7,6 +7,7 @@ and the current configured auth location; this module never reads credential dat
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -62,6 +63,15 @@ _FREE_MODEL = re.compile(
 _OPENCODE_MODEL = re.compile(
     r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}/[A-Za-z0-9][A-Za-z0-9._-]{0,94}(?:#[a-z]{1,16})?\Z')
 
+# #3987: the remote run's own launch states. Only the host's result names one;
+# nothing here observes a launch locally.
+_REMOTE_LAUNCHED = 'LAUNCHED'
+_REMOTE_NOT_LAUNCHED = 'NOT_LAUNCHED'
+_REMOTE_UNCERTAIN = 'UNCERTAIN'
+_REMOTE_LAUNCH_STATES = frozenset(
+    (_REMOTE_LAUNCHED, _REMOTE_NOT_LAUNCHED, _REMOTE_UNCERTAIN))
+_FIXED_CODE = re.compile(r'[A-Z0-9_]{1,64}\Z')
+
 
 class DirectOpenCodeError(LLMToolError):
     """A bounded, non-sensitive adapter failure with a stable reason code."""
@@ -71,7 +81,8 @@ class DirectOpenCodeError(LLMToolError):
                  source_bytes=None, source_file_count=None,
                  source_manifest_sha256=None, task_id=None, run_id=None,
                  started_at=None, ended_at=None, native_session_id=None,
-                 provider_evidence=None, stderr_excerpt=None):
+                 provider_evidence=None, stderr_excerpt=None,
+                 launch_state=None):
         super().__init__('OpenCode Developer execution unavailable; details omitted')
         self.direct_opencode_code = code
         self.attempted = attempted
@@ -89,6 +100,9 @@ class DirectOpenCodeError(LLMToolError):
         self.native_session_id = native_session_id
         self.event_summary = None
         self.stopped_before_prompt = False
+        # #3987: a remote run's own launch state; None for a run on the Mac.
+        # An UNCERTAIN launch is never reported as not started.
+        self.launch_state = launch_state
         # Set only from parsed CLI events (design c6876861575 items 1-2).
         self.provider_evidence = provider_evidence
         # #2503: the screened, bounded stderr tail (developer_stderr) once the
@@ -118,6 +132,8 @@ class DirectResult:
     provider_evidence: dict | None = None
     # #2503: the screened, bounded stderr tail (see DirectOpenCodeError.stderr_excerpt).
     stderr_excerpt: str | None = None
+    # #3987: a remote run's own launch state; None for a run on the Mac.
+    launch_state: str | None = None
 
 
 def _reject(code):
@@ -890,12 +906,213 @@ def _fire_delivered(delivered_callback):
         _reject('OPENCODE_DELIVERY_CALLBACK_FAILED')
 
 
+def _cli_arguments(model):
+    """The CLI arguments after the executable, for the Mac and the host."""
+    return ('run', '--standalone', '--model', model, '--agent', AGENT,
+            '--format', 'json', '--title', 'llmtool-task-developer')
+
+
+def _remote_account_name(host_entry, account_name):
+    """Return the account name the remote run requires for an OpenCode Task.
+
+    A host entry always lists the Claude accounts it knows. An OpenCode run
+    binds the sign-in directory and never an account's config directory, so it
+    needs none of them; when the caller names none, the first listed name only
+    satisfies the shared remote-run request.
+    """
+    if type(account_name) is str:
+        return account_name
+    if isinstance(host_entry, Mapping):
+        config_dirs = host_entry.get('config_dirs')
+        if isinstance(config_dirs, Mapping):
+            names = sorted(name for name in config_dirs if type(name) is str)
+            if names:
+                return names[0]
+    return None
+
+
+def _remote_launch_state(remote):
+    """The remote result's own launch state; a missing one is never not-started."""
+    state = remote.get('launch_state') if type(remote) is dict else None
+    return state if state in _REMOTE_LAUNCH_STATES else _REMOTE_UNCERTAIN
+
+
+def _remote_code(remote):
+    """The remote result's own fixed code, else a fixed invalid-result code."""
+    code = remote.get('code') if type(remote) is dict else None
+    if type(code) is not str or _FIXED_CODE.fullmatch(code) is None:
+        return 'OPENCODE_REMOTE_RESULT_INVALID'
+    return code
+
+
+def _remote_error(remote, *, source_bytes, source_file_count,
+                  source_manifest_sha256, task_id, run_id, started_at, ended_at,
+                  elapsed_ms):
+    """Build the caller's error from the remote run's own result."""
+    launch_state = _remote_launch_state(remote)
+    return DirectOpenCodeError(
+        _remote_code(remote),
+        # An uncertain launch was not proved not to start: never report it as
+        # not started.
+        attempted=launch_state != _REMOTE_NOT_LAUNCHED,
+        cleanup_status=('CONFIRMED' if type(remote) is dict and
+                        remote.get('process_cleanup_confirmed') is True
+                        else 'UNKNOWN'),
+        elapsed_ms=elapsed_ms,
+        source_bytes=source_bytes,
+        source_file_count=source_file_count,
+        source_manifest_sha256=source_manifest_sha256,
+        task_id=task_id,
+        run_id=run_id,
+        started_at=started_at,
+        ended_at=ended_at,
+        launch_state=launch_state,
+    )
+
+
+def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
+                model, steps, timeout_seconds, head_sha, ref, account_name,
+                dispatch_store, dispatch_task_id, prelaunch_validate,
+                spawn_authorization, source_bytes, source_file_count,
+                source_manifest_sha256, source_manifest,
+                dir_transport=None, process_transport=None):
+    """Run the same OpenCode Task through the remote run (#3987).
+
+    Every pre-start refusal of a run on the Mac has already happened; this adds
+    the dispatch and spawn authorizations, then exactly one remote run. The
+    host gets the Task's own settings and prompt, and the returned CLI output
+    is parsed by the same event parser as a run on the Mac.
+    """
+    from . import remote_developer_run as remote_run
+    from .developer_routes.base import RouteError
+
+    # The same pre-start gates as the Mac run, still before any connection.
+    try:
+        valid = prelaunch_validate()
+    except Exception:
+        _reject('OPENCODE_D6_BINDING_CHANGED')
+    if valid is not True:
+        _reject('OPENCODE_D6_BINDING_CHANGED')
+    try:
+        worker_dispatch.authorize_dispatch(
+            dispatch_store, dispatch_task_id, 'opencode-developer', 'DISPATCH')
+    except worker_dispatch.WorkerDispatchDenied as exc:
+        raise DirectOpenCodeError(exc.dispatch_code) from None
+    run_id = _observed_run_id(dispatch_store, dispatch_task_id)
+    if spawn_authorization is not None:
+        try:
+            spawn_authorization()
+        except Exception:
+            _reject('OPENCODE_SPAWN_AUTHORIZATION_REFUSED')
+    _, _, current_manifest_sha256, current_manifest = _screen_sources(
+        root, read_paths)
+    if (current_manifest_sha256 != source_manifest_sha256 or
+            current_manifest != source_manifest):
+        _reject('OPENCODE_SOURCE_CHANGED')
+
+    remote_executable = (host_entry.get('executable')
+                         if isinstance(host_entry, Mapping) else None)
+    cli_arguments = _cli_arguments(model)
+    started = time.monotonic()
+    started_at = _utc_now()
+
+    def run_fn(runner, mapper):
+        del mapper
+        try:
+            code, stdout, stderr = runner(
+                [remote_executable, *cli_arguments], str(root), None,
+                timeout_seconds)
+        except (TimeoutError, subprocess.TimeoutExpired, RouteError):
+            raise
+        except Exception:
+            raise RouteError('OPENCODE_REMOTE_CALL_FAILED') from None
+        if (type(code) is not int or type(stdout) is not bytes or
+                type(stderr) is not bytes):
+            raise RouteError('OPENCODE_REMOTE_RESULT_INVALID')
+        if code != 0:
+            failure_code = (_classify_provider_error(stdout, stderr=stderr) or
+                            'OPENCODE_PROVIDER_FAILED')
+            raise RouteError(failure_code,
+                             provider_evidence=exit_condition_evidence(
+                                 code, failure_code))
+        try:
+            session_id, text, usage = parse_json_events(stdout, step_limit=steps)
+        except DirectOpenCodeError as exc:
+            raise RouteError(exc.direct_opencode_code,
+                             provider_evidence=exc.provider_evidence) from None
+        return {
+            'exit_code': code,
+            'session_id': session_id,
+            'text': text,
+            'usage': usage,
+            'usage_source': 'CLI_REPORTED' if usage is not None else 'UNKNOWN',
+            'stdout': stdout,
+            'stderr': stderr,
+            'stdout_sha256': hashlib.sha256(stdout).hexdigest(),
+            'event_summary': summarize_events(stdout, step_limit=steps),
+            'provider_evidence': step_usage_evidence(_json_event_prefix(stdout)[0]),
+        }
+
+    remote = remote_run.run_remote_developer(
+        host_entry=host_entry,
+        d6_root=root,
+        head_sha=head_sha,
+        ref=ref,
+        write_paths=tuple(write_paths),
+        account_name=_remote_account_name(host_entry, account_name),
+        run_fn=run_fn,
+        cli='opencode',
+        opencode_settings=config,
+        prompt=payload,
+        timeout=timeout_seconds,
+        dir_transport=dir_transport,
+        process_transport=process_transport,
+    )
+    elapsed = max(0, int((time.monotonic() - started) * 1000))
+    ended_at = _utc_now()
+    launch_state = _remote_launch_state(remote)
+    result = remote.get('result') if type(remote) is dict else None
+    if (type(remote) is not dict or remote.get('ok') is not True or
+            launch_state != _REMOTE_LAUNCHED or type(result) is not dict):
+        raise _remote_error(
+            remote, source_bytes=source_bytes,
+            source_file_count=source_file_count,
+            source_manifest_sha256=source_manifest_sha256,
+            task_id=dispatch_task_id, run_id=run_id, started_at=started_at,
+            ended_at=ended_at, elapsed_ms=elapsed)
+    raw = result.get('stdout') if type(result.get('stdout')) is bytes else b''
+    stderr = result.get('stderr') if type(result.get('stderr')) is bytes else b''
+    return DirectResult(
+        result.get('exit_code') if type(result.get('exit_code')) is int else 0,
+        result.get('session_id') if type(result.get('session_id')) is str else None,
+        result.get('text') if type(result.get('text')) is str else None,
+        result.get('usage') if type(result.get('usage')) is dict else None,
+        (result.get('usage_source') if type(result.get('usage_source')) is str
+         else 'UNKNOWN'),
+        (result.get('stdout_sha256') if type(result.get('stdout_sha256')) is str
+         else hashlib.sha256(raw).hexdigest()),
+        elapsed,
+        'CONFIRMED',
+        'UNKNOWN',
+        source_bytes, source_file_count, source_manifest_sha256,
+        dispatch_task_id, run_id, started_at, ended_at,
+        event_summary=(result.get('event_summary')
+                       if type(result.get('event_summary')) is dict else None),
+        provider_evidence=(result.get('provider_evidence')
+                           if type(result.get('provider_evidence')) is dict else None),
+        stderr_excerpt=developer_stderr.safe_excerpt(stderr),
+        launch_state=launch_state,
+    )
+
+
 def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
         dispatch_store=None, dispatch_task_id=None,
         launch_callback=None, delivered_callback=None, spawn_authorization=None,
         timeout_seconds=None, executable=None, model=MODEL,
         steps=DEFAULT_AGENT_STEPS,
-        workflow_grant_base_commit=None, workflow_grant_issue=None):
+        workflow_grant_base_commit=None, workflow_grant_issue=None,
+        host_entry=None, head_sha=None, ref=None, account_name=None,
+        dir_transport=None, process_transport=None):
     """Invoke one bounded OpenCode run in the existing D6 task worktree.
 
     timeout_seconds None uses the opencode route default_timeout; a given value
@@ -907,6 +1124,15 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
     is accepted for read or write only when that module grants that exact path
     for that mode; all other path rules and refusals are unchanged.
 
+    host_entry (optional, #3987) runs the same Task on that remote host through
+    the remote run instead of on the Mac. head_sha and ref name the commit the
+    remote run prepares (the caller's remote run identity); account_name may be
+    omitted because an OpenCode run uses no Claude account, only the host
+    entry's sign-in directory. dir_transport and process_transport are test
+    seams for the remote run. Every pre-start refusal of a run on the Mac is
+    still made, before any connection. Without host_entry the run is the
+    unchanged Mac run.
+
     delivered_callback (optional, no arguments) is called once at the delivery
     boundary (#1502 WP-F design section 2.2 step 5): after os.write has
     accepted every prompt byte and the stdin pipe has closed without error.
@@ -914,7 +1140,8 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
     with OPENCODE_PROMPT_DELIVERY_INCOMPLETE. A DirectOpenCodeError the
     callback raises keeps its code; any other exception gives
     OPENCODE_DELIVERY_CALLBACK_FAILED. Either way the process is stopped and
-    no result is returned.
+    no result is returned. (A remote run has no local prompt pipe; the remote
+    result decides delivery.)
     """
     validate_model(model)
     root = Path(root).resolve(strict=True)
@@ -934,6 +1161,23 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
     if dispatch_store is None or type(dispatch_task_id) is not str:
         _reject('WORKER_DISPATCH_CONTEXT_UNAVAILABLE')
     timeout_seconds = resolved_timeout(timeout_seconds)
+    if host_entry is not None:
+        return _run_remote(
+            host_entry=host_entry, root=root, read_paths=read_paths,
+            write_paths=write_paths, payload=payload,
+            config=configuration(read_paths=read_paths,
+                                 write_paths=write_paths, model=model,
+                                 steps=steps),
+            model=model, steps=steps, timeout_seconds=timeout_seconds,
+            head_sha=head_sha, ref=ref, account_name=account_name,
+            dispatch_store=dispatch_store, dispatch_task_id=dispatch_task_id,
+            prelaunch_validate=prelaunch_validate,
+            spawn_authorization=spawn_authorization,
+            source_bytes=source_bytes,
+            source_file_count=source_file_count,
+            source_manifest_sha256=source_manifest_sha256,
+            source_manifest=source_manifest,
+            dir_transport=dir_transport, process_transport=process_transport)
     executable = executable or shutil.which('opencode')
     if not executable or not os.path.isabs(executable):
         _reject('OPENCODE_RUNTIME_UNAVAILABLE')
