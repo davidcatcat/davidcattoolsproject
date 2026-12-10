@@ -81,7 +81,7 @@ def _valid_failure_excerpt(value):
 
 # This is deliberately a fixed program. Dynamic values arrive as individually
 # validated argv words; no Task value becomes a command or script fragment.
-_REMOTE_SCRIPT = r'''import fcntl,hashlib,json,math,os,re,shutil,stat,subprocess,sys,tempfile,time
+_REMOTE_SCRIPT = r'''import base64,fcntl,hashlib,json,math,os,re,shutil,stat,subprocess,sys,tempfile,time,zlib
 from datetime import datetime,timezone
 if len(sys.argv)<7: sys.exit(40)
 sha,ref,repo,python,ml,tl,*mods=sys.argv[1:]
@@ -368,6 +368,7 @@ receipt={"result":result,"exit_code":code,"source_sha":sha,"tree":tree,"fetch_he
 if result!="PASS": receipt["failure_excerpt"]=failure_excerpt(failed_outputs,work or "<REMOTE_WORKDIR>",os.path.expanduser("~"))
 if module_results: receipt["module_results"]=module_results
 raw=json.dumps(receipt,separators=(",",":"),sort_keys=True).encode()
+if len(raw)>32768: raw=json.dumps({"z":base64.b64encode(zlib.compress(raw,9)).decode("ascii")},separators=(",",":"),sort_keys=True).encode()
 mark("receipt")
 print(raw.decode() if len(raw)<=32768 else "{}")
 os.close(lock_fd)

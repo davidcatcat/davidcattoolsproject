@@ -2,6 +2,9 @@ from .remote_log_path import is_valid_remote_log_path
 from . import ec2_test_line as _ec2_line
 from . import remote_receipt_reason as _receipt_reason
 
+import base64
+import zlib
+
 # #2281 row 9: fixed total-deadline reserve and SSH-timeout safety margin.
 _REMOTE_WORK_RESERVE_SECONDS = 60
 _REMOTE_SSH_TIMEOUT_MARGIN_SECONDS = 60
@@ -12,6 +15,17 @@ def _validate_remote_receipt(raw, *, sha, modules):
         return None
     try:
         receipt = json.loads(raw.decode('utf-8'))
+        if type(receipt) is dict and set(receipt) == {'z'}:
+            # #4038: a compact envelope; decompress no more than this selection can need.
+            data = base64.b64decode(receipt['z'].encode('ascii'), validate=True)
+            limit = 65536 + 1400 * len(modules)
+            stream = zlib.decompressobj()
+            out = stream.decompress(data, limit + 1)
+            if len(out) > limit or stream.unconsumed_tail or not stream.eof:
+                return None
+            receipt = json.loads(out.decode('utf-8'))
+            if type(receipt) is not dict:
+                return None
     except Exception:
         return None
     if (type(receipt) is not dict or
