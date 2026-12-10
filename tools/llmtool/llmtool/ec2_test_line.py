@@ -45,6 +45,7 @@ import json
 import os
 import re
 import stat
+import sys
 import time
 from datetime import datetime, timezone
 
@@ -82,8 +83,20 @@ class LineUnsafe(Exception):
 
     code = LINE_UNSAFE
 
-    def __init__(self):
+    def __init__(self, cause=None):
         super().__init__(LINE_UNSAFE)
+        self.cause = cause
+
+
+def _refusal_line(error):
+    """Write one fixed stderr line naming ``error``; carry no path or task data."""
+    cause = getattr(error, 'cause', None)
+    if not isinstance(cause, BaseException):
+        cause = error
+    try:
+        sys.stderr.write('ec2-test-line refused: %s\n' % type(cause).__name__)
+    except (OSError, ValueError):
+        pass
 
 
 def default_line_dir(env=None, home=None):
@@ -112,8 +125,8 @@ def _open_dir(path):
         if stat.S_ISLNK(os.lstat(path).st_mode):
             raise LineUnsafe()
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError:
-        raise LineUnsafe() from None
+    except OSError as error:
+        raise LineUnsafe(error) from None
     try:
         if not _owned(os.fstat(fd), stat.S_ISDIR):
             raise LineUnsafe()
@@ -354,17 +367,21 @@ def run_in_line(session, *, send, budget, place, recheck=None, line_dir=None):
     Otherwise ``(RAN, session(send_line))``, where ``send_line()`` calls
     ``send`` with the busy retry of ``send_until_free``. An unsafe line
     returns ``(REFUSED, LINE_UNSAFE)`` before anything runs. The place is
-    released on every exit, including exceptions and interrupts.
+    released on every exit, including exceptions and interrupts. A refusal
+    also writes one line to standard error naming the error, with no path,
+    user name or task data, so the cause is not lost.
     """
     label, head = place
     try:
         held = _enter(default_line_dir() if line_dir is None else line_dir, label, head)
-    except (LineUnsafe, OSError):
+    except (LineUnsafe, OSError) as error:
+        _refusal_line(error)
         return REFUSED, LINE_UNSAFE
     try:
         try:
             waited = held.wait_turn()
-        except OSError:  # the line directory failed under the wait; nothing ran
+        except OSError as error:  # the line directory failed under the wait; nothing ran
+            _refusal_line(error)
             return REFUSED, LINE_UNSAFE
         if recheck is not None:
             early = recheck(waited)
