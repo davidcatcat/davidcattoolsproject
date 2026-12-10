@@ -100,10 +100,13 @@ def worktree_names(record):
     entries = []
     incomplete = False
 
-    # The Developer's worktree, in the completion part.
-    if 'executor_task_id' in record:
-        if _is_name(record['executor_task_id']):
-            entries.append(WorktreeName(DEVELOPER, record['executor_task_id']))
+    # The Developer's worktree, stored as executor_task_id in the
+    # record's completion part.
+    if 'completion' in record:
+        if type(record['completion']) is dict and \
+                _is_name(record['completion'].get('executor_task_id')):
+            entries.append(WorktreeName(
+                DEVELOPER, record['completion']['executor_task_id']))
         else:
             incomplete = True
 
