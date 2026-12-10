@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 from llmtool import remote_developer_run as rdr
+from llmtool import remote_run_process
 from llmtool import worker_dispatch
 from llmtool.opencode_direct_developer import (
     AGENT,
@@ -219,7 +220,7 @@ class RemoteOutcomeTests(_RemoteCase):
             self._run(process_transport=_ProcessTransport('not_started'))
         error = caught.exception
         self.assertEqual(error.direct_opencode_code,
-                         rdr.REMOTE_SANDBOX_UNAVAILABLE)
+                         remote_run_process.REMOTE_SANDBOX_UNAVAILABLE)
         self.assertFalse(error.attempted)
         self.assertEqual(error.launch_state, 'NOT_LAUNCHED')
 
