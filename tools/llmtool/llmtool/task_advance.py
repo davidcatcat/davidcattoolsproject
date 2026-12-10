@@ -8966,7 +8966,8 @@ def _merged_review_target(record, claims, events, pr, integration_pr, github_get
             type(result) is not dict or type(review_ci) is not dict):
         return None
     for claim in reversed(claims):
-        if type(claim) is not dict or claim.get('state') not in ('DISPATCHED', 'COMPLETED'):
+        if (type(claim) is not dict or claim.get('state') not in ('DISPATCHED', 'COMPLETED') or
+                review_classify.classify_item_kind(claim) != review_classify.KIND_FORMAL):
             continue
         head = claim.get('head_sha')
         number = claim.get('pr')
@@ -8980,10 +8981,14 @@ def _merged_review_target(record, claims, events, pr, integration_pr, github_get
                    review_classify.classify_event_outcome(event.get('outcome') or event.get('state')) == review_classify.WORD_PASS
                    for event in events):
             continue
-        # #1132 item 1: as in decide(), only the newest claim at this PR and head
-        # counts. A newer claim without a PASS (open, failed or blocked) keeps an
-        # older PASS from closing the Task; a newer PASS returned above.
-        if any(type(other) is dict and other.get('pr') == number and
+        # #1132 item 1: as in decide(), only the newest formal claim at this PR
+        # and head counts. A newer formal claim without a PASS (open, failed or
+        # blocked) keeps an older PASS from closing the Task; a newer formal PASS
+        # returned above. A security or ruling claim never stands in for the
+        # general review (#3940).
+        if any(type(other) is dict and
+               review_classify.classify_item_kind(other) == review_classify.KIND_FORMAL and
+               other.get('pr') == number and
                other.get('head_sha') == head and type(review_classify.recorded_version(other)) is int and
                review_classify.recorded_version(other) > version for other in claims):
             return None
