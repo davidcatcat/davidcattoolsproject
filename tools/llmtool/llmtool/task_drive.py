@@ -240,6 +240,73 @@ def _failed_security_review_on_record(record):
     return None
 
 
+# #4006: the durable acknowledgment that a drive already reported a failed
+# security review and stopped before its repair. The PM's restart then goes on
+# with the repair through advance, exactly as on main. Without it the record is
+# unchanged between two drives, so every start would stop again.
+REVIEW_FAILED_STOPS_FIELD = 'review_failed_stops'
+
+
+def _review_failed_stop_entry(body):
+    """The stable identity of one failed-review stop, or None."""
+    if type(body) is not dict:
+        return None
+    head = body.get('head_sha')
+    if type(head) is not str or not head:
+        return None
+    return {'head_sha': head, 'review_kind': body.get('review_kind'),
+            'version': body.get('version')}
+
+
+def _review_failed_stop_identity(item):
+    """The (head, kind, version) a stored stop entry or a failed body names."""
+    if type(item) is not dict:
+        return None
+    return (item.get('head_sha'), item.get('review_kind'), item.get('version'))
+
+
+def _review_failed_stop_recorded(record, body):
+    """True when the Task record already holds this failed-review stop."""
+    identity = _review_failed_stop_identity(_review_failed_stop_entry(body))
+    if identity is None or type(record) is not dict:
+        return False
+    stops = record.get(REVIEW_FAILED_STOPS_FIELD)
+    if type(stops) is not list:
+        return False
+    return any(_review_failed_stop_identity(item) == identity for item in stops)
+
+
+def _record_review_failed_stop(store, task_id, body):
+    """Persist one failed-review stop so the next drive dispatches its repair.
+
+    Best effort: a store without the writer, or a refused write, leaves the
+    record unchanged and the next drive stops again rather than repairing
+    without the PM's restart.
+    """
+    entry = _review_failed_stop_entry(body)
+    if entry is None or store is None:
+        return
+    update = getattr(store, 'update', None)
+    if not callable(update):
+        return
+    record = None
+    read = getattr(store, 'get', None)
+    if callable(read):
+        try:
+            record = read(task_id)
+        except Exception:
+            record = None
+    stops = record.get(REVIEW_FAILED_STOPS_FIELD) if type(record) is dict else None
+    stops = list(stops) if type(stops) is list else []
+    if any(_review_failed_stop_identity(item) == _review_failed_stop_identity(entry)
+           for item in stops):
+        return
+    try:
+        update(task_id, **{REVIEW_FAILED_STOPS_FIELD: stops + [entry]})
+    except Exception:
+        return
+
+
 def _review_failed_stop(task_id, result, body, completed):
     """Stop after a recorded failed review and say why, before its repair runs."""
     word = next((body.get(key) for key in ('state', 'outcome')
@@ -326,7 +393,12 @@ def drive(*, task_id, store=None, merge=False, max_steps=100, poll_seconds=5,
             except Exception:
                 record = None
             failed_security = _failed_security_review_on_record(record)
-            if failed_security is not None:
+            if (failed_security is not None and
+                    not _review_failed_stop_recorded(record, failed_security)):
+                # Record this stop first. The PM's restart reads it and goes on
+                # to the advance call that records the review and dispatches
+                # the repair as on main.
+                _record_review_failed_stop(store, task_id, failed_security)
                 return _review_failed_stop(
                     task_id,
                     {'task_id': task_id, 'step': 'RECORD_REVIEW_RESULT', 'codes': []},

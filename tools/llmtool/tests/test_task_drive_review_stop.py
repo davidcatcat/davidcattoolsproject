@@ -15,12 +15,12 @@ class _Store:
     def get(self, _task_id):
         return self._record
 
+    def update(self, _task_id, **fields):
+        self._record = dict(self._record, **fields)
+        return self._record
 
-def _security_record(*, recorded_event):
-    events = []
-    if recorded_event:
-        events.append({'source': 'REVIEWER', 'source_sha': _HEAD,
-                       'session_id': 'secreview-' + 'b' * 32})
+
+def _security_record():
     return {
         'task_id': 'task-1',
         'published_pr': {'pr': 7, 'head_sha': _HEAD},
@@ -29,7 +29,7 @@ def _security_record(*, recorded_event):
             'pr': 7, 'head_sha': _HEAD,
             'review_result': {'verdict': 'FAIL'}}],
         'review_repair_claims': [],
-        'completion_events': events,
+        'completion_events': [],
     }
 
 
@@ -80,27 +80,42 @@ class ReviewStopDriveTests(unittest.TestCase):
 
         result = task_drive.drive(
             task_id='task-1', advance_call=advance,
-            store=_Store(_security_record(recorded_event=False)),
+            store=_Store(_security_record()),
             code_tree_read=lambda: _TREE)
 
         self.assertEqual(calls, [])
         self.assert_review_stop(result, 'REVIEW_FAIL', steps=0)
 
+    def test_first_security_stop_is_recorded_on_the_task(self):
+        store = _Store(_security_record())
+        task_drive.drive(
+            task_id='task-1',
+            advance_call=lambda **_kwargs: self.fail(
+                'the first drive advanced past the recorded security review'),
+            store=store,
+            code_tree_read=lambda: _TREE)
+
+        stops = store.get('task-1')[task_drive.REVIEW_FAILED_STOPS_FIELD]
+        self.assertEqual(stops, [{'head_sha': _HEAD, 'review_kind': 'security',
+                                  'version': 91}])
+
     def test_starting_drive_again_after_security_stop_dispatches_the_repair(self):
         calls = []
+        store = _Store(_security_record())
         first = task_drive.drive(
             task_id='task-1',
             advance_call=lambda **_kwargs: self.fail(
                 'the first drive advanced past the recorded security review'),
-            store=_Store(_security_record(recorded_event=False)),
+            store=store,
             code_tree_read=lambda: _TREE)
         self.assert_review_stop(first, 'REVIEW_FAIL', steps=0)
 
-        # The PM starts the drive again once the failed review is recorded.
+        # The PM starts the drive again. The recorded stop lets it go on to the
+        # advance call that records the review and dispatches the repair.
         second = self.drive(
             [{'task_id': 'task-1', 'step': 'REPAIR_REVIEW', 'codes': []},
              {'task_id': 'task-1', 'step': 'CLOSED', 'codes': []}],
-            calls, store=_Store(_security_record(recorded_event=True)))
+            calls, store=store)
 
         self.assertEqual(second['step'], 'CLOSED')
         self.assertEqual(len(calls), 2)
