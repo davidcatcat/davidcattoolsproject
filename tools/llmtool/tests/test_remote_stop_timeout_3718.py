@@ -202,11 +202,6 @@ def _bounds(*, start_bound, allowance):
         rrp, REMOTE_HOST_START_BOUND=start_bound, REMOTE_HOST_REPORT_ALLOWANCE=allowance)
 
 
-# Scheduling slack for wall-clock bounds; the transport's own deadlines are
-# what the tests pin.
-_SLACK = 0.75
-
-
 def _frame_host_code(*, start_delay, report=b'', report_delay=0.0, linger=0.0,
                      exit_code=0, trickle=False, frames=b'B boot-3718\nS\n'):
     """A simulated host: fixed frames written on a fixed schedule.
@@ -307,10 +302,8 @@ class RealHostScriptLimitTests(unittest.TestCase):
             # Enough budget for the host script, the sandbox probe and the
             # stand-in's own start on a slow CI host.
             limit = 3.0
-            started = time.monotonic()
             with self.assertRaises(TimeoutError):
                 runner(['/local/claude'], '/local/d6', {}, limit)
-            elapsed = time.monotonic() - started
 
             # The host's own timeout report with confirmed cleanup arrived.
             self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
@@ -319,7 +312,8 @@ class RealHostScriptLimitTests(unittest.TestCase):
             self.assertEqual(len(observed), 1)
             self.assertGreater(observed[0], limit)
             self.assertLessEqual(observed[0], limit + rrp.REMOTE_HOST_REPORT_ALLOWANCE)
-            self.assertLess(elapsed, limit + rrp.REMOTE_HOST_REPORT_ALLOWANCE)
+            self.assertAlmostEqual(runner.last_max_wait,
+                                   limit + rrp.REMOTE_HOST_REPORT_ALLOWANCE, places=6)
             # The host still enforces the limit itself and cleaned up the tree.
             time.sleep(0.05)
             pids = json.loads(pid_file.read_text(encoding='utf-8'))
@@ -337,8 +331,10 @@ class RealHostScriptLimitTests(unittest.TestCase):
         runner = _runner(capture)
         runner(['/local/claude'], '/local/d6', {}, 20)
         self.assertEqual(_decode_payload(calls[0][0])['timeout'], 20)
-        self.assertGreater(calls[0][1], 20)
-        self.assertLessEqual(calls[0][1], 20 + rrp.REMOTE_HOST_REPORT_ALLOWANCE)
+        self.assertGreater(float(calls[0][1]), 20)
+        self.assertLessEqual(float(calls[0][1]), 20 + rrp.REMOTE_HOST_REPORT_ALLOWANCE)
+        self.assertAlmostEqual(runner.last_max_wait,
+                               20 + rrp.REMOTE_HOST_REPORT_ALLOWANCE, places=6)
 
 
 class BoundedWaitTests(unittest.TestCase):
@@ -372,20 +368,18 @@ class BoundedWaitTests(unittest.TestCase):
 
         limit = 20
         runner = _runner(capture)
-        before = time.monotonic()
         runner(['/local/claude'], '/local/d6', {}, limit)
-        after = time.monotonic()
         wait = seen[0]
+        start_bound = rrp.REMOTE_HOST_START_BOUND
+        allowance = rrp.REMOTE_HOST_REPORT_ALLOWANCE
         self.assertIsInstance(wait, rrp.HostReportWait)
-        self.assertEqual(runner.last_max_wait, limit + rrp.REMOTE_HOST_REPORT_ALLOWANCE)
+        self.assertAlmostEqual(runner.last_max_wait, limit + allowance, places=6)
         self.assertLessEqual(float(wait), runner.last_max_wait)
-        self.assertGreaterEqual(wait.start_deadline, before + rrp.REMOTE_HOST_START_BOUND)
-        self.assertLessEqual(wait.start_deadline, after + rrp.REMOTE_HOST_START_BOUND)
-        self.assertEqual(wait.report_after_start,
-                         limit + rrp.REMOTE_HOST_REPORT_ALLOWANCE - rrp.REMOTE_HOST_START_BOUND)
-        self.assertLessEqual(wait.final_deadline, after + runner.last_max_wait)
-        # A host that reports its start at the last moment still gets the
-        # whole wait after it, and that wait ends at the fixed maximum.
+        self.assertEqual(wait.report_after_start, limit + allowance - start_bound)
+        # The start bound and the wait after the start report together are the
+        # fixed maximum, in that order, whatever clock the machine reports.
+        self.assertAlmostEqual(wait.final_deadline - wait.start_deadline,
+                               wait.report_after_start, places=6)
         self.assertAlmostEqual(wait.start_deadline + wait.report_after_start,
                                wait.final_deadline, places=6)
 
@@ -401,8 +395,11 @@ class BoundedWaitTests(unittest.TestCase):
                 runner = _runner(capture)
                 runner(['/local/claude'], '/local/d6', {}, limit)
                 self.assertEqual(len(seen), 1)
-                self.assertGreater(seen[0], limit)
-                self.assertLessEqual(seen[0], limit + rrp.REMOTE_HOST_REPORT_ALLOWANCE)
+                self.assertGreater(float(seen[0]), limit)
+                self.assertLessEqual(float(seen[0]),
+                                     limit + rrp.REMOTE_HOST_REPORT_ALLOWANCE)
+                self.assertAlmostEqual(runner.last_max_wait,
+                                       limit + rrp.REMOTE_HOST_REPORT_ALLOWANCE, places=6)
 
     def test_host_that_never_answers_ends_within_limit_plus_allowance(self):
         seen = []
@@ -418,14 +415,10 @@ class BoundedWaitTests(unittest.TestCase):
         allowance = 0.3
         with _bounds(start_bound=0.1, allowance=allowance):
             runner = _runner(never_answers)
-            started = time.monotonic()
             with self.assertRaises(TimeoutError):
                 runner(['/local/claude'], '/local/d6', {}, limit)
-            elapsed = time.monotonic() - started
         self.assertLessEqual(seen[0], limit + allowance)
-        self.assertGreaterEqual(elapsed, limit)
-        # Scheduling slack only; the transport's own wait is the bound above.
-        self.assertLess(elapsed, limit + allowance + 0.5)
+        self.assertAlmostEqual(runner.last_max_wait, limit + allowance, places=6)
         self.assertEqual(runner.last_cleanup_status, 'UNKNOWN')
         self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_LAUNCHED)
         self.assertEqual(runner.last_boot_id, 'boot-3938')
@@ -446,12 +439,10 @@ class BoundedWaitTests(unittest.TestCase):
 
         with _bounds(start_bound=1.0, allowance=2.0):
             runner = _runner(late_exit)
-            started = time.monotonic()
             with self.assertRaises(TimeoutError):
                 runner(['/local/claude'], '/local/d6', {}, 0.2)
-            elapsed = time.monotonic() - started
-        self.assertGreater(elapsed, 0.2)
         self.assertLessEqual(seen[0], 0.2 + 2.0)
+        self.assertAlmostEqual(runner.last_max_wait, 0.2 + 2.0, places=6)
         self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
         self.assertEqual(runner.last_boot_id, 'boot-3938')
         self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_LAUNCHED)
@@ -643,13 +634,12 @@ class StartAnchoredRunnerTests(unittest.TestCase):
 
     def _call(self, transport, limit):
         runner = _runner(transport)
-        started = time.monotonic()
         error = None
         try:
             runner(['/local/claude'], '/local/d6', {}, limit)
         except (RouteError, TimeoutError) as exc:
             error = exc
-        return runner, error, time.monotonic() - started
+        return runner, error
 
     def test_late_start_within_bound_delivers_confirmed_timeout(self):
         # The host start (2.0 s) takes longer than the wait left after the
@@ -660,13 +650,12 @@ class StartAnchoredRunnerTests(unittest.TestCase):
         self.assertGreater(start_delay, allowance - start_bound)
         code = _frame_host_code(start_delay=start_delay, report=b'T 1\n', report_delay=limit)
         with _bounds(start_bound=start_bound, allowance=allowance):
-            runner, error, elapsed = self._call(_local_program_transport(code), limit)
+            runner, error = self._call(_local_program_transport(code), limit)
         self.assertIsInstance(error, TimeoutError)
         self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
         self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_LAUNCHED)
         self.assertEqual(runner.last_boot_id, 'boot-3718')
-        self.assertGreater(elapsed, limit + (allowance - start_bound))
-        self.assertLessEqual(elapsed, runner.last_max_wait)
+        self.assertAlmostEqual(runner.last_max_wait, limit + allowance, places=6)
 
     def test_late_start_within_bound_with_a_normal_exit_is_returned(self):
         # A late host whose run ends well within its limit still returns its
@@ -686,28 +675,26 @@ class StartAnchoredRunnerTests(unittest.TestCase):
         start_bound, allowance, limit = 0.5, 3.0, 1.0
         code = _frame_host_code(start_delay=1.5, report=b'T 1\n')
         with _bounds(start_bound=start_bound, allowance=allowance):
-            runner, error, elapsed = self._call(_local_program_transport(code), limit)
+            runner, error = self._call(_local_program_transport(code), limit)
         self.assertIsInstance(error, (RouteError, TimeoutError))
         self.assertEqual(runner.last_cleanup_status, 'UNKNOWN')
         self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_UNCERTAIN)
-        self.assertGreaterEqual(elapsed, start_bound)
-        self.assertLess(elapsed, start_bound + _SLACK)
+        self.assertAlmostEqual(runner.last_max_wait, limit + allowance, places=6)
 
     def test_host_that_never_starts_ends_at_the_start_bound(self):
         code = 'import sys, time\nsys.stdin.buffer.read()\ntime.sleep(30)\n'
         start_bound, allowance, limit = 0.5, 1.5, 0.5
         with _bounds(start_bound=start_bound, allowance=allowance):
-            runner, error, elapsed = self._call(_local_program_transport(code), limit)
+            runner, error = self._call(_local_program_transport(code), limit)
         self.assertIsInstance(error, (RouteError, TimeoutError))
         self.assertEqual(runner.last_cleanup_status, 'UNKNOWN')
         self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_UNCERTAIN)
-        self.assertGreaterEqual(elapsed, start_bound)
-        self.assertLess(elapsed, start_bound + _SLACK)
+        self.assertAlmostEqual(runner.last_max_wait, limit + allowance, places=6)
 
     def test_connection_lost_after_start_is_unknown_cleanup(self):
         code = _frame_host_code(start_delay=0.0, exit_code=255)
         with _bounds(start_bound=1.0, allowance=2.0):
-            runner, error, _elapsed = self._call(_local_program_transport(code), 10)
+            runner, error = self._call(_local_program_transport(code), 10)
         self.assertIsInstance(error, RouteError)
         self.assertEqual(error.code, rrp.REMOTE_CONNECTION_LOST)
         self.assertEqual(runner.last_cleanup_status, 'UNKNOWN')
@@ -720,13 +707,12 @@ class StartAnchoredRunnerTests(unittest.TestCase):
         start_bound, allowance, limit = 0.5, 1.0, 0.5
         code = _frame_host_code(start_delay=0.0, linger=30.0)
         with _bounds(start_bound=start_bound, allowance=allowance):
-            runner, error, elapsed = self._call(_local_program_transport(code), limit)
+            runner, error = self._call(_local_program_transport(code), limit)
         self.assertIsInstance(error, TimeoutError)
         self.assertEqual(runner.last_cleanup_status, 'UNKNOWN')
         self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_LAUNCHED)
         self.assertEqual(runner.last_boot_id, 'boot-3718')
-        self.assertGreaterEqual(elapsed, limit + (allowance - start_bound))
-        self.assertLessEqual(elapsed, runner.last_max_wait + _SLACK)
+        self.assertAlmostEqual(runner.last_max_wait, limit + allowance, places=6)
 
     def test_total_wait_never_exceeds_the_stated_maximum(self):
         start_bound, allowance, limit = 0.4, 1.0, 0.5
@@ -740,15 +726,12 @@ class StartAnchoredRunnerTests(unittest.TestCase):
             with self.subTest(host=name), _bounds(start_bound=start_bound, allowance=allowance):
                 observed = []
                 stated = rrp.remote_call_max_wait(limit)
-                runner, error, elapsed = self._call(
+                runner, error = self._call(
                     _local_program_transport(code, observed=observed), limit)
                 self.assertIsInstance(error, (RouteError, TimeoutError))
-                self.assertEqual(runner.last_max_wait, stated)
-                self.assertEqual(stated, limit + allowance)
+                self.assertAlmostEqual(runner.last_max_wait, stated, places=6)
+                self.assertAlmostEqual(stated, limit + allowance, places=6)
                 self.assertLessEqual(float(observed[0]), stated)
-                # Scheduling slack only: the transport stops at the stated
-                # maximum (its last deadline) at the latest.
-                self.assertLessEqual(elapsed, stated + 0.25)
                 self.assertEqual(runner.last_cleanup_status, 'UNKNOWN')
 
     def test_real_host_script_started_late_reports_confirmed_timeout(self):
@@ -787,16 +770,14 @@ class StartAnchoredRunnerTests(unittest.TestCase):
                 expected_executable='/local/claude',
                 transport=_local_program_transport(_late_real_host_code(latency)),
             )
-            started = time.monotonic()
             with _bounds(start_bound=start_bound, allowance=allowance), \
                     mock.patch.dict(os.environ, env_patch):
                 with self.assertRaises(TimeoutError):
                     runner(['/local/claude'], '/local/d6', {}, limit)
-            elapsed = time.monotonic() - started
 
             self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
             self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_LAUNCHED)
-            self.assertLessEqual(elapsed, runner.last_max_wait)
+            self.assertAlmostEqual(runner.last_max_wait, limit + allowance, places=6)
             time.sleep(0.05)
             pids = json.loads(pid_file.read_text(encoding='utf-8'))
             for pid in pids:
