@@ -7256,6 +7256,39 @@ def _bind_codex_native_session(registration, native_session_id):
 _GW_AGENT_SESSION = re.compile(r'[0-9a-fA-F-]{16,64}')
 
 
+# #3996: a D6 keeps the first Developer route's session, and a dispatch by
+# another route there is refused after its run. Refuse it before the run.
+D6_SESSION_OTHER_ROUTE_REFUSED = 'D6_SESSION_OTHER_ROUTE_REFUSED'
+
+
+def _refuse_other_route_d6_session(registration, route):
+    """Refuse a dispatch whose D6 holds a session this route would refuse.
+
+    The D6 registry's native session names its route by its format: OpenCode
+    reports ses_..., the home LLM route a 32-character lowercase hex id. A D6
+    with no session yet, or with a session this route would accept, starts as
+    on main; a gw-agent D6 recorded as UNKNOWN still takes this run's session
+    after the run, so it starts as on main too. Every other value, including
+    an OpenCode D6 recorded as UNKNOWN and a home LLM session id that the
+    post-run check would refuse, is refused now instead of after the run.
+    Raising here is before any Task write, run or run count, so the D6 and
+    counts stay as they were.
+    """
+    held = getattr(registration, 'native_session_id', None)
+    if held in (None, ''):
+        return
+    session_format = (opencode_direct_developer._SESSION
+                      if route == 'opencode' else gw_agent_wiring._HEX_32)
+    if held == 'UNKNOWN' and route == 'gw-agent':
+        return
+    if type(held) is str and session_format.fullmatch(held) is not None:
+        return
+    raise _prelaunch_error(
+        f'{D6_SESSION_OTHER_ROUTE_REFUSED}: this D6 holds a session this '
+        'route would refuse; dispatch this route in a new D6',
+        D6_SESSION_OTHER_ROUTE_REFUSED)
+
+
 class _D6SessionRefused(Exception):
     """The D6 did not take, or did not confirm, the session a run reported.
 
@@ -13355,6 +13388,19 @@ def _delegate_with_scope_advice(args, store, call):
     return result
 
 
+def _refuse_other_route_session_for_dispatch(args, route):
+    """Refuse a dispatch whose D6 holds another route's session, before it runs.
+
+    The pre-launch check is read-only. A D6 binding failure is left to the route
+    delegate, which refuses it unchanged before it starts a run.
+    """
+    try:
+        registration, _snapshot = _delegate_d6_binding(args)
+    except Exception:
+        return
+    _refuse_other_route_d6_session(registration, route)
+
+
 def run_task_delegate(args, *, store=None):
     store = TaskStore() if store is None else store
     if getattr(args, 'provider', None) == 'company-gw':
@@ -13444,6 +13490,8 @@ def run_task_delegate(args, *, store=None):
             raise LLMToolError('D6_SOURCE_BINDING_MISMATCH')
         if previous is None:
             _reject_claude_reserved_d6(registration)
+        if provider == 'opencode':
+            _refuse_other_route_d6_session(registration, provider)
         _check_delegate_repair_cap(args, store, (registration, _snapshot))
         # #1502 WP-D R2: pre-check the chain in the parent, before the fork; the
         # child's claim runs the gate again under the chain locks.
@@ -13474,6 +13522,7 @@ def run_task_delegate(args, *, store=None):
     if provider == 'gw-agent':
         if getattr(args, 'mode', 'proposal') != 'direct':
             raise LLMToolError('--provider gw-agent requires --mode direct')
+        _refuse_other_route_session_for_dispatch(args, 'gw-agent')
         _check_delegate_repair_cap(args, store)
         return _with_quota_observation(
             store, args.task_id, lambda: run_task_gw_agent_delegate(args, store=store))
@@ -13484,6 +13533,7 @@ def run_task_delegate(args, *, store=None):
         _check_delegate_repair_cap(args, store)
         return run_task_codex_delegate(args, store=store)
     if provider == 'opencode':
+        _refuse_other_route_session_for_dispatch(args, 'opencode')
         _check_delegate_repair_cap(args, store)
         return _with_quota_observation(
             store, args.task_id, lambda: run_task_opencode_delegate(args, store=store))

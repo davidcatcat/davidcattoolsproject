@@ -179,9 +179,11 @@ class MaxTaskPathsTests(unittest.TestCase):
         for route, fn, agent in delegates:
             with self.subTest(route=route):
                 cfg = config_with(route, 8)
+                # #3996: no session yet, so the dispatch reaches the path cap
+                # before the pre-launch other-route session refusal.
                 reg = SimpleNamespace(
                     task_id='d6-1', trusted_agent_id=agent, session_ref='ref',
-                    native_session_id='ses-1', root='/tmp/r', common_dir='/tmp/c',
+                    native_session_id=None, root='/tmp/r', common_dir='/tmp/c',
                     branch='b', source_sha='a' * 40, result_sha='a' * 40,
                 )
                 snap = SimpleNamespace(
