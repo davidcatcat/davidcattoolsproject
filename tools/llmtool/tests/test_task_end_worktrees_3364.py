@@ -313,7 +313,7 @@ class EndedTasksTests(unittest.TestCase):
                          (tew.KEPT, tew.REASON_TASK_NOT_ENDED))
         self.assertEqual(removed, [])
 
-    def test_a_repair_task_has_ended_with_the_task_it_repairs(self):
+    def test_a_repair_task_has_ended_with_the_merged_task_it_repairs(self):
         ended = _record(reviewers=(), debugs=())
         repair = {'task_id': 'repair-1',
                   'repair_packet': _repair_packet('task-root'),
@@ -321,12 +321,52 @@ class EndedTasksTests(unittest.TestCase):
         self.assertIs(tew._all_tasks_ended(
             'wt-dev', [ended, repair], 'task-root'), True)
 
-    def test_a_correction_task_has_ended_with_the_task_it_continues(self):
+    def test_a_merged_correction_ends_the_task_it_corrects(self):
+        corrected = {'task_id': 'task-before',
+                     'completion': {'executor_task_id': 'wt-dev'}}
+        correction = _record(
+            task_id='task-root', reviewers=(), debugs=(),
+            extra={'continues': 'task-before'})
+        self.assertIs(tew._all_tasks_ended(
+            'wt-dev', [corrected, correction], 'task-root'), True)
+
+    def test_an_open_correction_of_the_merged_task_keeps_the_worktree(self):
         ended = _record(reviewers=(), debugs=())
         correction = {'task_id': 'correction-1', 'continues': 'task-root',
                       'completion': {'executor_task_id': 'wt-dev'}}
         self.assertIs(tew._all_tasks_ended(
-            'wt-dev', [ended, correction], 'task-root'), True)
+            'wt-dev', [ended, correction], 'task-root'), False)
+
+    def test_an_open_repair_of_an_abandoned_task_keeps_the_worktree(self):
+        abandoned = _record(reviewers=(), debugs=(),
+                            extra={'abandonment': {'reason': 'synthetic'}})
+        repair = {'task_id': 'repair-1',
+                  'repair_packet': _repair_packet('task-root'),
+                  'completion': {'executor_task_id': 'wt-dev'}}
+        self.assertIs(tew._all_tasks_ended(
+            'wt-dev', [abandoned, repair], 'task-root'), False)
+
+    def test_an_open_correction_of_a_dropped_task_keeps_the_worktree(self):
+        dropped = _record(reviewers=(), debugs=(),
+                          extra={'lineage': {'state': 'DROPPED'}})
+        del dropped['completion_events']
+        correction = {'task_id': 'correction-1', 'continues': 'task-root',
+                      'completion': {'executor_task_id': 'wt-dev'}}
+        self.assertIs(tew._all_tasks_ended(
+            'wt-dev', [dropped, correction], 'task-root'), False)
+
+    def test_repairs_and_corrections_chain_through_one_another(self):
+        corrected = {'task_id': 'task-first',
+                     'completion': {'executor_task_id': 'wt-dev'}}
+        middle = {'task_id': 'task-second', 'continues': 'task-first',
+                  'completion': {'executor_task_id': 'wt-dev'}}
+        ended = _record(task_id='task-root', reviewers=(), debugs=(),
+                        extra={'continues': 'task-second'})
+        repair = {'task_id': 'repair-1',
+                  'repair_packet': _repair_packet('task-first'),
+                  'completion': {'executor_task_id': 'wt-dev'}}
+        self.assertIs(tew._all_tasks_ended(
+            'wt-dev', [corrected, middle, ended, repair], 'task-root'), True)
 
     def test_a_task_dropped_in_its_lineage_is_ended(self):
         dropped = _record(reviewers=(), debugs=(),
@@ -354,6 +394,42 @@ class EndedTasksTests(unittest.TestCase):
                  'completion': {'executor_task_id': 'wt-dev'}}
         self.assertIs(tew._is_evidence([sensitive], 'wt-dev'), True)
         self.assertIs(tew._is_evidence([plain], 'wt-dev'), False)
+
+    def test_a_sensitive_error_cause_is_evidence(self):
+        sensitive = {'task_id': 'blocked-2',
+                     'developer': {'error_cause': 'TASK_STORE_ARTIFACT_SENSITIVE'},
+                     'completion': {'executor_task_id': 'wt-dev'}}
+        self.assertIs(tew._is_evidence([sensitive], 'wt-dev'), True)
+
+    def test_a_result_persistence_rejection_is_evidence(self):
+        rejected = {'task_id': 'blocked-3',
+                    'developer': {
+                        'error_code': 'DEVELOPER_RESULT_PERSISTENCE_REJECTED'},
+                    'completion': {'executor_task_id': 'wt-dev'}}
+        self.assertIs(tew._is_evidence([rejected], 'wt-dev'), True)
+
+
+class UnreadableRecordTests(unittest.TestCase):
+    def test_an_unreadable_task_record_keeps_the_worktree(self):
+        class Store:
+            def task_ids(self):
+                return ['task-root', 'unreadable']
+
+            def get(self, task_id):
+                if task_id == 'unreadable':
+                    raise RuntimeError('synthetic read failure')
+                return _record(reviewers=(), debugs=())
+
+        with patch.object(tew, '_common_dir', return_value=Path('/repo/.git')), \
+                patch.object(tew, '_read_registry_record',
+                             return_value=_registration('wt-dev')):
+            environment = tew.default_environment(
+                Path('/repo'), Path('/tasks'), store=Store())
+            result = tew.end_task_worktrees(
+                _record(reviewers=(), debugs=()), environment)
+
+        self.assertEqual((result.outcomes[0].result, result.outcomes[0].reason),
+                         (tew.KEPT, tew.REASON_FACT_UNKNOWN))
 
 
 class SaveFileTests(unittest.TestCase):
