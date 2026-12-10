@@ -165,6 +165,24 @@ class WaitTests(unittest.TestCase):
         cards, _ = cards_for(summaries(rec), {ROOT: "REVIEW_CLAIM_REFUSED"})
         self.assertEqual((cards[0]["column"], cards[0]["wait"]), (board.BLOCKED, ""))
 
+    def test_a_running_review_is_shown_at_its_reviewer(self):
+        done = self._claim("COMPLETED", 91, review_kind="security", account="codex",
+                           claimed_at=stamp(200), review_result={"verdict": "PASS"})
+        for kind, earlier, version, step in (("security", [], 91, "DISPATCH_REVIEW"),
+                                             ("formal", [done], 1, "REVIEW_OUTCOME_UNKNOWN")):
+            run = self._claim("CLAIMED", version, review_kind=kind, account="claude",
+                              claimed_at=stamp(20))
+            cards, _ = cards_for(summaries(self._published(*earlier, run)), {ROOT: step})
+            self.assertEqual((cards[0]["column"], cards[0]["wait"], cards[0]["review_by"],
+                              cards[0]["review_version"]),
+                             ("reviewing", "審查進行中", "claude", version), kind)
+
+    def test_a_claim_left_by_a_dead_run_is_not_a_running_review(self):
+        run = self._claim("CLAIMED", 91, review_kind="security", account="claude",
+                          claimed_at=stamp(board.REVIEW_RUN_SECONDS + 60))
+        cards, _ = cards_for(summaries(self._published(run)), {ROOT: "DISPATCH_REVIEW"})
+        self.assertEqual(cards[0]["wait"], "")
+
     def test_live_drive_is_named(self):
         rec = self._published(self._claim("CLAIMED", 1))
         cards, _ = cards_for(summaries(rec), {ROOT: "REVIEW_OUTCOME_UNKNOWN"}, live={ROOT: "drive"})

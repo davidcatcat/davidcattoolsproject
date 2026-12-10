@@ -373,8 +373,9 @@
       // An AI Debug that is open on this work: the ticket lies in the clinic until its result is recorded.
       if (c.debug_now && room !== "truck") room = "clinic";
       var linux = c.pr && c.ci && c.ci.linux;
-      // A PR that only waits for its review while Linux CI runs is still in the test room.
-      if (room === "review" && (c.step === "DISPATCH_REVIEW" || c.step === "REVIEW_REDISPATCH") && (linux === "running" || linux === "waiting")) {
+      // A PR that only waits for its review while Linux CI runs is still in the test room;
+      // one whose review runs is at its reviewer's desk.
+      if (room === "review" && !((c.wait || "").indexOf("審查進行中") >= 0) && (c.step === "DISPATCH_REVIEW" || c.step === "REVIEW_REDISPATCH") && (linux === "running" || linux === "waiting")) {
         room = "test"; c._linux = linux;
       } else c._linux = "";
       m.at[c.id] = room;
