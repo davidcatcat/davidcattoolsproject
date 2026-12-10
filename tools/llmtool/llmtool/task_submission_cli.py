@@ -2915,8 +2915,6 @@ def run_task_review_prompt(args, *, store=None):
         siblings = _review_original_task(store, task, args.task_id, args.executor_task)
     except Exception:
         refuse('REVIEW_PROMPT_CONTRACT_MISSING')
-    if len(siblings) > 8:
-        refuse('REVIEW_PROMPT_CONTRACT_SET_TOO_LARGE')
     original_lines = []
     if siblings:
         earlier_items = set()
@@ -2950,6 +2948,8 @@ def run_task_review_prompt(args, *, store=None):
                 'replaces an earlier one, the later item governs; an item not replaced still '
                 'applies, and the current Task contract governs last.',
             ))
+        if len('\n'.join(original_lines).encode('utf-8')) > RESPONSE_LIMIT:
+            refuse('REVIEW_PROMPT_CONTRACT_SET_TOO_LARGE')
     developer_reply_lines = _review_developer_reply_lines(task)
     completion = task.get('completion')
     evidence = completion.get('evidence') if type(completion) is dict else None
@@ -3142,7 +3142,10 @@ def run_task_review_prompt(args, *, store=None):
         ))
     if not all(type(line) is str for line in lines):
         refuse('REVIEW_PROMPT_BINDING_MISSING')
-    print('\n'.join(lines))
+    prompt = '\n'.join(lines)
+    if len(prompt.encode('utf-8')) > RESPONSE_LIMIT:
+        refuse('REVIEW_PROMPT_CONTRACT_SET_TOO_LARGE')
+    print(prompt)
     return 0
 
 
