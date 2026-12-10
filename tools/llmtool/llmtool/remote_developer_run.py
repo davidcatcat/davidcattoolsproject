@@ -509,11 +509,15 @@ def _run_host_check_script(
         use_user_ssh_config=use_user_ssh_config,
     )
     execute_transport = process_transport if process_transport is not None else remote_run_process._ssh_transport
+    # A host that is reached through the user's SSH configuration may be
+    # powered on by this first connection, so it gets the run's own wait
+    # (#3987). Other entries keep the short check limit.
+    call_timeout = timeout if use_user_ssh_config else min(timeout, _HOST_CHECK_TIMEOUT_SECONDS)
     try:
         result = execute_transport(
             ssh_argv,
             script,
-            min(timeout, _HOST_CHECK_TIMEOUT_SECONDS),
+            call_timeout,
         )
     except Exception:
         return None

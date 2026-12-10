@@ -43,13 +43,15 @@ class _DirTransport:
 
     def __init__(self):
         self.calls = []
+        self.timeouts = []
         self.directory = None
 
     def __call__(self, argv, script, timeout):
-        del script, timeout
+        del script
         words = _words(argv)
         op = words[0]
         self.calls.append((op, tuple(argv)))
+        self.timeouts.append((op, timeout))
         if op == 'prepare':
             self.directory = words[3]
             payload = {'ok': True, 'directory': self.directory, 'commit': SHA}
@@ -77,6 +79,155 @@ class _ProcessTransport:
             payload = b'{"ok":true,"state":"REBOOTED"}\n'
             return subprocess.CompletedProcess(argv, 0, payload, b'')
         return subprocess.CompletedProcess(argv, 0, _frames(), b'')
+
+
+def _persist_hold(host):
+    host_key = host.casefold()
+    hold_path = rdr._host_hold_path(host_key)
+    hold_path.unlink(missing_ok=True)
+    rdr._persist_host_hold(host_key, {
+        'host': host_key,
+        'user': 'runner',
+        'remote_dir': '/tmp/llmtool-run-dir.' + '0' * 32 + '/files',
+        'base': '/tmp',
+        'launch_record_path': '/tmp/llmtool-run-launch.' + '1' * 32,
+    })
+    return hold_path
+
+
+def _run_with_hold(host, *, ssh_config, timeout, process_transport):
+    entry = _host_entry(host=host)
+    if ssh_config is not None:
+        entry['ssh_config'] = ssh_config
+    hold_path = _persist_hold(host)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+            result = rdr.run_remote_developer(
+                host_entry=entry,
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                run_fn=lambda runner, _m: runner([EXECUTABLE, '-p', 'hi'], str(d6), {}, 30),
+                timeout=timeout,
+                dir_transport=_DirTransport(),
+                process_transport=process_transport,
+            )
+    finally:
+        hold_path.unlink(missing_ok=True)
+    return result
+
+
+class StatedSshConfigFirstConnectionWaitTest(unittest.TestCase):
+    def test_hold_check_first_connection_gets_the_run_wait(self):
+        host = 'ssh-config-hold-wait.example'
+        proc_t = _ProcessTransport()
+        result = _run_with_hold(
+            host, ssh_config=True, timeout=90, process_transport=proc_t)
+        self.assertTrue(result['ok'], result)
+        hold_timeouts = [timeout for _argv, script, timeout in proc_t.calls
+                         if script == rdr._HOST_HOLD_CHECK_SCRIPT]
+        self.assertEqual(hold_timeouts, [90])
+
+    def test_prepare_first_connection_gets_the_run_wait_without_a_hold(self):
+        host = 'ssh-config-prepare-wait.example'
+        with tempfile.TemporaryDirectory() as tmp:
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+            dir_t = _DirTransport()
+            result = rdr.run_remote_developer(
+                host_entry=_host_entry(host=host, ssh_config=True),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                run_fn=lambda runner, _m: runner([EXECUTABLE, '-p', 'hi'], str(d6), {}, 30),
+                timeout=90,
+                dir_transport=dir_t,
+                process_transport=_ProcessTransport(),
+            )
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(dir_t.timeouts[0], ('prepare', 90))
+
+    def test_default_hold_check_keeps_the_short_check_limit(self):
+        for ssh_config in (None, False):
+            with self.subTest(ssh_config=ssh_config):
+                host = f'default-hold-wait-{ssh_config}.example'
+                proc_t = _ProcessTransport()
+                result = _run_with_hold(
+                    host, ssh_config=ssh_config, timeout=90, process_transport=proc_t)
+                self.assertTrue(result['ok'], result)
+                hold_calls = [(argv, timeout) for argv, script, timeout in proc_t.calls
+                              if script == rdr._HOST_HOLD_CHECK_SCRIPT]
+                self.assertEqual([timeout for _argv, timeout in hold_calls], [30])
+                self.assertIn('-F', hold_calls[0][0])
+                self.assertIn('/dev/null', hold_calls[0][0])
+
+
+class StatedSshConfigCancelClaimTest(unittest.TestCase):
+    def _run_with_failing_launch(self, host, *, ssh_config):
+        calls = []
+        entry = _host_entry(host=host)
+        if ssh_config is not None:
+            entry['ssh_config'] = ssh_config
+
+        def transport(argv, script, timeout):
+            calls.append((tuple(argv), script, timeout))
+            if script == rdr._HOST_CANCEL_CLAIM_SCRIPT:
+                payload = b'{"ok":true,"state":"CANCELLED"}\n'
+                return subprocess.CompletedProcess(argv, 0, payload, b'')
+            raise ConnectionError('synthetic launch transport failure')
+
+        hold_path = rdr._host_hold_path(host.casefold())
+        hold_path.unlink(missing_ok=True)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                d6 = Path(tmp) / 'd6'
+                d6.mkdir()
+                result = rdr.run_remote_developer(
+                    host_entry=entry,
+                    d6_root=d6,
+                    head_sha=SHA,
+                    ref=REF,
+                    write_paths=(),
+                    account_name='acct-alpha',
+                    run_fn=lambda runner, _m: runner([EXECUTABLE, '-p', 'hi'], str(d6), {}, 30),
+                    dir_transport=_DirTransport(),
+                    process_transport=transport,
+                )
+        finally:
+            hold_path.unlink(missing_ok=True)
+        return result, calls
+
+    def test_stated_host_cancel_claim_uses_the_user_ssh_config(self):
+        host = 'ssh-config-cancel-claim.example'
+        result, calls = self._run_with_failing_launch(host, ssh_config=True)
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['code'], rrp.REMOTE_CONNECTION_FAILED)
+        claims = [argv for argv, script, _timeout in calls
+                  if script == rdr._HOST_CANCEL_CLAIM_SCRIPT]
+        self.assertEqual(len(claims), 1)
+        self.assertIn(f'runner@{host}', claims[0])
+        self.assertNotIn('-F', claims[0])
+        self.assertNotIn('/dev/null', claims[0])
+
+    def test_default_cancel_claim_keeps_the_isolated_configuration(self):
+        for ssh_config in (None, False):
+            with self.subTest(ssh_config=ssh_config):
+                host = f'default-cancel-claim-{ssh_config}.example'
+                result, calls = self._run_with_failing_launch(host, ssh_config=ssh_config)
+                self.assertFalse(result['ok'])
+                self.assertEqual(result['code'], rrp.REMOTE_CONNECTION_FAILED)
+                claims = [argv for argv, script, _timeout in calls
+                          if script == rdr._HOST_CANCEL_CLAIM_SCRIPT]
+                self.assertEqual(len(claims), 1)
+                self.assertIn(f'runner@{host}', claims[0])
+                self.assertIn('-F', claims[0])
+                self.assertIn('/dev/null', claims[0])
 
 
 class StatedSshConfigStepsTest(unittest.TestCase):
