@@ -64,7 +64,9 @@ cannot be judged. A record that cannot be read at all does not hide the other
 Tasks: it is listed under ``UNATTRIBUTED``. Only a finished Task (abandoned, a
 lineage in an end state, a recorded merge, or a valid merged_into marker by
 ``task_store.valid_merged_into``, #3424) and a Task without a Developer route
-are left out. A Task that a newer Task continues (the newer record names it in
+are left out. A lineage that ended as STOPPED or FAILED_FINAL is left out here
+even though ``needs_pm`` stays conservative for a record it is given directly.
+A Task that a newer Task continues (the newer record names it in
 ``continues``) is left out too. A Developer run that holds its route is already
 shown by ``busy`` and ``stale_runs``, so it is a running step here, not a
 PM-needed one.
@@ -119,7 +121,8 @@ STEP_REVIEW_CLAIMS_AMBIGUOUS = 'REVIEW_CLAIMS_AMBIGUOUS'
 STEP_REVIEW_CLAIM_REFUSED = 'REVIEW_CLAIM_REFUSED'
 STEP_REPAIR_CLAIM_NOT_LIVE = 'REPAIR_CLAIM_NOT_LIVE'
 STEP_REPAIR_RECORD_UNAVAILABLE = 'REPAIR_TASK_RECORD_UNAVAILABLE'
-_FINISHED_LINEAGE_STATES = ('CLOSED', 'DROPPED', 'STOPPED', 'FAILED_FINAL')
+_FINISHED_LINEAGE_STATES = ('CLOSED', 'DROPPED')
+_ENDED_LINEAGE_STATES = ('STOPPED', 'FAILED_FINAL')
 _REVIEW_CLAIM_STATES = ('CLAIMED', 'DISPATCHED', 'COMPLETED', 'UNKNOWN')
 _HEX32 = re.compile(r'[0-9a-f]{32}')
 _HEX40 = re.compile(r'[0-9a-f]{40}')
@@ -230,7 +233,7 @@ def step_needs_pm(step):
 
 def _finished(record):
     """True for a Task that needs nothing more: abandoned, closed, dropped,
-    stopped, failed_final, merged or carrying a valid merged_into marker (#3424)."""
+    merged or carrying a valid merged_into marker (#3424)."""
     from . import task_submission_cli
 
     if record.get('abandonment') is not None:
@@ -253,6 +256,21 @@ def _is_finished(record):
     """True only for a readable record that ``_finished`` accepts; any doubt is False."""
     try:
         return type(record) is dict and _finished(record)
+    except Exception:
+        return False
+
+
+def _ended_lineage(record):
+    """True when the lineage ended as STOPPED or FAILED_FINAL.
+
+    ``needs_pm`` stays conservative for a record it is given directly; the PM
+    inbox leaves such a Task out because its lineage has ended. Any doubt is
+    False, so the Task stays visible.
+    """
+    try:
+        lineage = record.get('lineage')
+        return (type(lineage) is dict and
+                lineage.get('state') in _ENDED_LINEAGE_STATES)
     except Exception:
         return False
 
@@ -453,7 +471,9 @@ def _pm_need(store, directory, record):
         return store._read_at(directory, task_id, validate=False)
 
     route = _developer_route(record)
-    return route, route is not None and needs_pm(record, read_child), keys
+    needed = (route is not None and not _ended_lineage(record) and
+              needs_pm(record, read_child))
+    return route, needed, keys
 
 
 def _children_unchanged(store, keys):
@@ -516,7 +536,7 @@ def _scan_pass(store, memo):
                     # The route view cannot be trusted; the PM-needed view still
                     # shows it (under its route, else unattributed) unless finished.
                     unreadable.add(task_id)
-                    if not _is_finished(record):
+                    if not _is_finished(record) and not _ended_lineage(record):
                         needs.setdefault(
                             UNATTRIBUTED if need[0] is None else need[0], set()).add(task_id)
                     continue
@@ -689,8 +709,9 @@ def observe_runs(store, *, unreadable_records=False, rescan=True):
 def pm_needed(store, *, unreadable_records=False, rescan=False):
     """{route: sorted Task IDs} of the Tasks that need a PM action, or None in doubt.
 
-    The map has an entry only for a route with such a Task. A Task that a newer
-    Task continues is left out. An unreadable Task never hides the others: it
+    The map has an entry only for a route with such a Task. A Task whose lineage
+    ended as STOPPED or FAILED_FINAL is left out, and so is a Task that a newer
+    Task continues. An unreadable Task never hides the others: it
     is listed under ``UNATTRIBUTED``, a Task whose route cannot be read too. None
     only when the store itself cannot be scanned
     (a store that keeps changing): the caller must not read it as "no Task needs

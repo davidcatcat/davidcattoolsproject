@@ -211,13 +211,6 @@ class RecordStepTests(unittest.TestCase):
                                             'state': 'DEVELOPER_UNAVAILABLE'}, **changes)
                 self.assertFalse(self.needs(record))
 
-    def test_a_stopped_or_failed_final_lineage_is_not_shown(self):
-        for state in ('STOPPED', 'FAILED_FINAL'):
-            with self.subTest(state=state):
-                record = _record(lineage={'state': state},
-                                 review_dispatch_claim=[_claim()])
-                self.assertFalse(self.needs(record))
-
     # PR #3228 review findings, one named test each.
 
     def test_record_review_result_is_pm_needed(self):
@@ -530,6 +523,14 @@ class StoreTests(fixture._Case):
                     review_dispatch_claim=[_claim()]))
                 found.append(task_id)
                 self.assertEqual(self._needed(), {'codex-developer': sorted(found)})
+
+    def test_a_stopped_or_failed_final_lineage_is_not_pm_needed(self):
+        for state in ('STOPPED', 'FAILED_FINAL'):
+            with self.subTest(state=state):
+                self._write_record(_record(
+                    task_id=uuid.uuid4().hex, lineage={'state': state},
+                    review_dispatch_claim=[_claim()]))
+                self.assertEqual(self._needed(), {})
 
     def test_a_task_continued_by_a_newer_task_is_left_out(self):
         older = uuid.uuid4().hex
