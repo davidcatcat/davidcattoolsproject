@@ -27,9 +27,9 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from treeguard import (
-    backup_create, backup_manifest, config_list, create_plan, filesystem,
-    holders, ignored_guard, lease, platform_support, rebind, reconcile,
-    record_result, registry_io, repo_support, retire_execute_gate,
+    backup_create, backup_manifest, backup_scope, config_list, create_plan,
+    filesystem, holders, ignored_guard, lease, platform_support, rebind,
+    reconcile, record_result, registry_io, repo_support, retire_execute_gate,
     retire_plan, status_view, verify, worktree_list,
 )
 from treeguard.git_run import GitError, run_git
@@ -490,6 +490,19 @@ class TreeGuard:
             raise TreeGuardError("BACKUP_NOT_VERIFIED")
         return result
 
+    def _retire_backup_scope(self, record: Mapping[str, Any]) -> backup_scope.BackupScope:
+        """How much history the retirement backup must hold.
+
+        A policy answer that proves the worktree's commit published makes
+        the history safe elsewhere, so no backup history is needed.  Every
+        other answer -- denied, malformed, or raised -- needs the whole
+        history, because the module treats anything but a proved ``True``
+        as uncertain.
+        """
+        seen, _ = self._mismatches(record)
+        published = self._ask(record, seen["HEAD"], ACTION_PUBLISHED).allowed
+        return backup_scope.backup_scope({"commit_published": published})
+
     # -- retire ------------------------------------------------------------
 
     def retire_plan(self, name: str, token: str | None = None, generation: int | None = None) -> RetirePlan:
@@ -542,14 +555,18 @@ class TreeGuard:
                        token: str | None = None, generation: int | None = None) -> dict[str, Any]:
         """Back up, then remove the worktree the approved plan describes (R6).
 
-        The branch is kept.  Git itself refuses to remove a worktree with
-        modified or untracked files that appeared after the last check; it does
-        not refuse over a new ignored file.
+        The branch is kept.  A backup is written with the branch's whole
+        history unless the policy proves the commits are published; then
+        the history is already safe and no backup is written.  Git itself
+        refuses to remove a worktree with modified or untracked files that
+        appeared after the last check; it does not refuse over a new ignored
+        file.
         """
         with self._registry_lock():
             record = self._load(name)
             self._gate(record, digest, token, generation)
-            self._backup(record, backup_dir, ())
+            if self._retire_backup_scope(record).kind != "none":
+                self._backup(record, backup_dir, ())
             # The backup takes time; the facts must still be the approved ones.
             self._gate(record, digest, token, generation)
             path = record["worktree_path"]
