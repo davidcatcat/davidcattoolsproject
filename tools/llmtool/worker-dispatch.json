@@ -9,11 +9,11 @@
       "evidence": "https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-6685246395"
     },
     "claude-developer": {
-      "dispatch": "PAUSED",
+      "dispatch": "ALLOWED",
       "decided_by": "Owner",
-      "decided_at": "2026-12-10",
-      "reason": "Owner decision 2026-12-10 (#289 comment 7565015976): paused claude-developer dispatch.",
-      "evidence": "https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-7565015976"
+      "decided_at": "2026-12-11",
+      "reason": "Owner decision 2026-12-11 (#289 comment 7599285543): resumed claude-developer dispatch after the Codex account test at 07:00 Taipei passed.",
+      "evidence": "https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-7599285543"
     },
     "opencode-developer": {
       "dispatch": "ALLOWED",
@@ -23,11 +23,11 @@
       "evidence": "https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-6560737617"
     },
     "agy": {
-      "dispatch": "PAUSED",
+      "dispatch": "ALLOWED",
       "decided_by": "Owner",
-      "decided_at": "2026-12-10",
-      "reason": "Owner decision 2026-12-10 (#289 comment 7565122476): paused AGY dispatch.",
-      "evidence": "https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-7565122476"
+      "decided_at": "2026-12-11",
+      "reason": "Owner decision 2026-12-11 (#289 comment 7599285543): resumed AGY dispatch after the Codex account test at 07:00 Taipei passed.",
+      "evidence": "https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-7599285543"
     },
     "company-gw": {
       "dispatch": "PAUSED",

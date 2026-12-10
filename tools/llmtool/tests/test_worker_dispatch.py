@@ -162,9 +162,9 @@ class WorkerDispatchTests(unittest.TestCase):
                           Path(worker_dispatch._DEFAULT_POLICY_PATH)):
             decision = worker_dispatch.evaluate('agy')
             gw_agent_decision = worker_dispatch.evaluate('gw-agent')
-        # #289: the Owner paused AGY dispatch on 2026-12-10.
-        self.assertFalse(decision.allowed)
-        self.assertEqual(decision.reason_code, 'OWNER_PAUSED')
+        # #289: the Owner resumed AGY dispatch on 2026-12-11.
+        self.assertTrue(decision.allowed)
+        self.assertEqual(decision.reason_code, 'OWNER_POLICY_ALLOWED')
         self.assertTrue(gw_agent_decision.allowed)
         self.assertEqual(gw_agent_decision.reason_code, 'OWNER_POLICY_ALLOWED')
 
@@ -334,24 +334,24 @@ class WorkerDispatchTests(unittest.TestCase):
             '#issuecomment-7572977321')
         self.assertNotIn('owner_assignments', row)
 
-    def test_real_claude_developer_policy_is_owner_paused(self):
+    def test_real_claude_developer_policy_is_owner_allowed(self):
         with patch.object(worker_dispatch, '_POLICY_PATH',
                           Path(worker_dispatch._DEFAULT_POLICY_PATH)):
             decision = worker_dispatch.evaluate('claude-developer')
-        # #289 c7565015976 (Owner 2026-12-10): claude-developer paused.
-        self.assertFalse(decision.allowed)
-        self.assertEqual(decision.reason_code, 'OWNER_PAUSED')
+        # #289 c7599285543 (Owner 2026-12-11): claude-developer resumed.
+        self.assertTrue(decision.allowed)
+        self.assertEqual(decision.reason_code, 'OWNER_POLICY_ALLOWED')
         real_policy = worker_dispatch._parse_policy(
             Path(worker_dispatch._DEFAULT_POLICY_PATH).read_bytes())
         worker = real_policy['workers']['claude-developer']
-        # #289 c7565015976 (Owner 2026-12-10): claude-developer paused.
-        self.assertEqual(worker['dispatch'], 'PAUSED')
+        # #289 c7599285543 (Owner 2026-12-11): claude-developer resumed.
+        self.assertEqual(worker['dispatch'], 'ALLOWED')
         self.assertNotIn('owner_assignments', worker)
 
-    # #289 (Owner decision 2026-12-10): the real policy pauses AGY dispatch. The
+    # #289 (Owner decision 2026-12-11): the real policy resumes AGY dispatch. The
     # row test reads the live worker-dispatch.json through the real reader and
-    # parser. The refusal tests below exercise the PAUSED behaviour against the
-    # real file and a re-serialized copy of it; each refusal keeps a control
+    # parser. The refusal tests below exercise the PAUSED behaviour against a
+    # re-serialized copy of the real file; each refusal keeps a control
     # under the shared all-ALLOWED policy.
     def _real_policy(self):
         return patch.object(worker_dispatch, '_POLICY_PATH',
@@ -393,33 +393,33 @@ class WorkerDispatchTests(unittest.TestCase):
             current, {'developer': new}, expected=expected)
         return denied, current['dispatch_audit']
 
-    def test_real_policy_agy_row_is_owner_paused_and_other_rows_unchanged(self):
+    def test_real_policy_agy_row_is_owner_allowed_and_other_rows_unchanged(self):
         raw = Path(worker_dispatch._DEFAULT_POLICY_PATH).read_bytes()
         policy = worker_dispatch._parse_policy(raw)
         self.assertEqual(policy['schema_version'], 1)
         agy = policy['workers']['agy']
         self.assertEqual(set(agy), {'dispatch', 'decided_by', 'decided_at', 'reason',
                                     'evidence'})
-        self.assertEqual(agy['dispatch'], 'PAUSED')
+        self.assertEqual(agy['dispatch'], 'ALLOWED')
         self.assertEqual(agy['decided_by'], 'Owner')
-        self.assertEqual(agy['decided_at'], '2026-12-10')
+        self.assertEqual(agy['decided_at'], '2026-12-11')
         self.assertLessEqual(len(agy['reason']), 512)
-        for phrase in ('Owner decision 2026-12-10', 'paused AGY dispatch'):
+        for phrase in ('Owner decision 2026-12-11', 'resumed AGY dispatch'):
             self.assertIn(phrase, agy['reason'])
         # The reason names no model; the model lives in developer-routes.json.
         self.assertNotIn('gemini', agy['reason'].lower())
-        # The #289 relay of the 2026-12-10 Owner decision (an Issue comment URL).
+        # The #289 relay of the 2026-12-11 Owner decision (an Issue comment URL).
         self.assertEqual(
             agy['evidence'],
             'https://github.com/davidcatcat/davidcattoolsproject/issues/289'
-            '#issuecomment-7565122476')
+            '#issuecomment-7599285543')
         self.assertNotIn('owner_assignments', agy)
         self.assertEqual(
             {key: row['dispatch'] for key, row in policy['workers'].items()},
             {'codex-developer': 'PAUSED',
-             # #289 c7565015976 (Owner 2026-12-10): claude-developer paused.
-             'claude-developer': 'PAUSED',
-             'opencode-developer': 'ALLOWED', 'agy': 'PAUSED',
+             # #289 c7599285543 (Owner 2026-12-11): claude-developer resumed.
+             'claude-developer': 'ALLOWED',
+             'opencode-developer': 'ALLOWED', 'agy': 'ALLOWED',
              # #1019 c7232754534 / #289 c7238827457 (Owner 2026-11-28): one AGY Reviewer route.
              'agy-reviewer': 'ALLOWED',
              'company-gw': 'PAUSED', 'gw-agent': 'ALLOWED',
@@ -433,8 +433,8 @@ class WorkerDispatchTests(unittest.TestCase):
             with self.subTest(worker=key):
                 self.assertEqual(decision.policy_sha256, hashlib.sha256(raw).hexdigest())
                 self.assertNotEqual(decision.reason_code, 'WORKER_POLICY_INVALID')
-        self.assertEqual(decisions['agy'].reason_code, 'OWNER_PAUSED')
-        self.assertFalse(decisions['agy'].allowed)
+        self.assertTrue(decisions['agy'].allowed)
+        self.assertEqual(decisions['agy'].reason_code, 'OWNER_POLICY_ALLOWED')
         self.assertTrue(decisions['claude-reviewer'].allowed)
         self.assertEqual(decisions['claude-reviewer'].reason_code, 'OWNER_POLICY_ALLOWED')
         self.assertTrue(decisions['codex-reviewer'].allowed)
@@ -552,16 +552,15 @@ class WorkerDispatchTests(unittest.TestCase):
                 self.assertIsNone(denied)
                 self.assertEqual((audit[-1]['worker_key'], audit[-1]['action'],
                                   audit[-1]['decision']), ('agy', action, 'ALLOWED'))
-                # The real row is PAUSED (Owner 2026-12-10, #289), so it refuses too.
+                # The real row is ALLOWED (Owner 2026-12-11, #289), so it admits too.
                 with self._real_policy():
                     denied, audit = self._agy_gate(
                         old, new, expected=expected, history=history)
-                self.assertIsInstance(denied, worker_dispatch.WorkerDispatchDenied)
-                self.assertEqual(denied.dispatch_code, 'OWNER_PAUSED')
+                self.assertIsNone(denied)
                 self.assertEqual((audit[-1]['worker_key'], audit[-1]['action'],
                                   audit[-1]['decision'], audit[-1]['reason_code'],
                                   audit[-1]['policy_sha256']),
-                                 ('agy', action, 'BLOCKED', 'OWNER_PAUSED',
+                                 ('agy', action, 'ALLOWED', 'OWNER_POLICY_ALLOWED',
                                   real_digest))
                 with self._paused_agy_policy():
                     denied, audit = self._agy_gate(
