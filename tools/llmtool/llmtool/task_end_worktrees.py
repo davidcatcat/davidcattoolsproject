@@ -12,8 +12,8 @@ this module yet; the value it returns is the whole contract.
 The facts are worked out from the Task records, the D6 registry, Git and the
 running processes.  When the ended Task was merged, its repair Tasks and the
 Tasks it corrects have ended with it, even though their own records stay open.
-An abandoned or dropped Task ends none of them: an open repair or correction
-still at work in the worktree keeps it.  A worktree used by a Task with a
+An abandoned, dropped, stopped or finally failed Task ends none of them: an
+open repair or correction still at work in the worktree keeps it.  A worktree used by a Task with a
 refusal code ending in ``_SENSITIVE`` (in ``error_code`` or ``error_cause``) or
 one that ended ``DEVELOPER_RESULT_PERSISTENCE_REJECTED`` is kept as evidence.
 A Task record that cannot be read keeps the worktree too.
@@ -73,8 +73,9 @@ ENDED_STATES = frozenset(('COMPLETED', 'ABANDONED', 'DROPPED'))
 # Task names its original Task inside the canonical ``repair_packet`` JSON.
 CONTINUES_FIELD = 'continues'
 REPAIR_PACKET_FIELD = 'repair_packet'
-# A dropped Task records the end in its lineage, never in derive_state.
-DROPPED_LINEAGE_STATE = 'DROPPED'
+# A dropped, stopped or finally failed Task records the end in its lineage,
+# never in derive_state.  None of them is a merge.
+ENDED_LINEAGE_STATES = ('DROPPED', 'STOPPED', 'FAILED_FINAL')
 # Stored refusal-code fields; a value ending in ``_SENSITIVE`` is evidence.
 # ``error_cause`` is the route's fixed code behind a coarse error_code (#2532),
 # so it can carry the store's refusal of a Developer result.
@@ -160,7 +161,7 @@ def _safe_name(name):
 
 
 def _record_ended(record):
-    """True when the record is a merged, dropped or abandoned Task."""
+    """True when the record is a merged, dropped, stopped or abandoned Task."""
     if type(record) is not dict:
         return False
     try:
@@ -169,7 +170,7 @@ def _record_ended(record):
     except Exception:
         pass
     lineage = record.get('lineage')
-    if type(lineage) is dict and lineage.get('state') == DROPPED_LINEAGE_STATE:
+    if type(lineage) is dict and lineage.get('state') in ENDED_LINEAGE_STATES:
         return True
     dropped_at = record.get('dropped_at')
     return type(dropped_at) is str and dropped_at != ''
@@ -188,11 +189,11 @@ def _repair_packet_task(record):
 
 
 def _record_merged(record):
-    """True when the record is a merged Task, not merely dropped or abandoned."""
+    """True when the record is a merged Task, not merely dropped, stopped or abandoned."""
     if type(record) is not dict:
         return False
     lineage = record.get('lineage')
-    if type(lineage) is dict and lineage.get('state') == DROPPED_LINEAGE_STATE:
+    if type(lineage) is dict and lineage.get('state') in ENDED_LINEAGE_STATES:
         return False
     dropped_at = record.get('dropped_at')
     if type(dropped_at) is str and dropped_at != '':

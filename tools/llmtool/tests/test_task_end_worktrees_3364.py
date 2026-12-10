@@ -375,6 +375,36 @@ class EndedTasksTests(unittest.TestCase):
         self.assertIs(tew._all_tasks_ended(
             'wt-dev', [dropped], 'task-root'), True)
 
+    def test_a_stopped_or_finally_failed_lineage_task_is_ended_but_not_merged(self):
+        for state in ('STOPPED', 'FAILED_FINAL'):
+            with self.subTest(state=state):
+                ended = _record(reviewers=(), debugs=(),
+                                extra={'lineage': {'state': state}})
+                del ended['completion_events']
+                self.assertIs(tew._all_tasks_ended(
+                    'wt-dev', [ended], 'task-root'), True)
+                repair = {'task_id': 'repair-1',
+                          'repair_packet': _repair_packet('task-root'),
+                          'completion': {'executor_task_id': 'wt-dev'}}
+                self.assertIs(tew._all_tasks_ended(
+                    'wt-dev', [ended, repair], 'task-root'), False)
+
+    def test_a_stopped_task_keeps_a_worktree_another_open_task_uses(self):
+        stopped = _record(reviewers=(), debugs=(),
+                          extra={'lineage': {'state': 'STOPPED'}})
+        del stopped['completion_events']
+        other = {'task_id': 'open-1',
+                 'completion': {'executor_task_id': 'wt-dev'}}
+        self.assertIs(tew._all_tasks_ended(
+            'wt-dev', [stopped, other], 'task-root'), False)
+
+    def test_a_stopped_task_keeps_an_evidence_worktree(self):
+        stopped = {'task_id': 'task-root',
+                   'lineage': {'state': 'STOPPED'},
+                   'developer': {'error_code': 'REVIEW_SENSITIVE'},
+                   'completion': {'executor_task_id': 'wt-dev'}}
+        self.assertIs(tew._is_evidence([stopped], 'wt-dev'), True)
+
     def test_another_open_task_keeps_the_worktree(self):
         ended = _record(reviewers=(), debugs=())
         other = {'task_id': 'open-1',
