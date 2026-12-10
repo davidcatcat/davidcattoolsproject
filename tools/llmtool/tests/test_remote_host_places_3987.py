@@ -513,5 +513,144 @@ class ConcurrentResourcesTest(unittest.TestCase):
             self.assertFalse(any(path.exists() for path in holds))
 
 
+class MixedEntryAdmissionTest(unittest.TestCase):
+    def test_a_no_number_entry_and_a_stated_place_entry_exclude_each_other(self):
+        for stated_first in (True, False):
+            with self.subTest(stated_first=stated_first):
+                host = ('stated-first' if stated_first else 'default-first') + '.example'
+                with tempfile.TemporaryDirectory() as tmp:
+                    d6 = Path(tmp) / 'd6'
+                    d6.mkdir()
+                    entered = threading.Event()
+                    release = threading.Event()
+                    first = {}
+
+                    def first_caller(_runner, _mapper):
+                        entered.set()
+                        self.assertTrue(release.wait(timeout=5))
+                        return 'first-done'
+
+                    first_entry = (
+                        _host_entry(host=host, places=2)
+                        if stated_first else _host_entry(host=host))
+                    second_entry = (
+                        _host_entry(host=host)
+                        if stated_first else _host_entry(host=host, places=2))
+
+                    def run_first():
+                        first['result'] = rdr.run_remote_developer(
+                            host_entry=first_entry,
+                            d6_root=d6,
+                            head_sha=SHA,
+                            ref=REF,
+                            write_paths=(),
+                            account_name='acct-alpha',
+                            run_fn=first_caller,
+                            dir_transport=_DirTransport(),
+                            process_transport=_ProcessTransport(),
+                        )
+
+                    thread = threading.Thread(target=run_first)
+                    thread.start()
+                    self.assertTrue(entered.wait(timeout=5))
+
+                    dir_t = _Recorder()
+                    proc_t = _Recorder()
+                    second = rdr.run_remote_developer(
+                        host_entry=second_entry,
+                        d6_root=d6,
+                        head_sha=SHA,
+                        ref=REF,
+                        write_paths=(),
+                        account_name='acct-alpha',
+                        run_fn=lambda _r, _m: AssertionError('must not run'),
+                        dir_transport=dir_t,
+                        process_transport=proc_t,
+                    )
+                    self.assertFalse(second['ok'])
+                    self.assertEqual(second['code'], rdr.REMOTE_HOST_BUSY)
+                    self.assertEqual(dir_t.calls, [])
+                    self.assertEqual(proc_t.calls, [])
+
+                    release.set()
+                    thread.join(timeout=5)
+                    self.assertFalse(thread.is_alive())
+                    self.assertTrue(first['result']['ok'], first['result'])
+
+    def test_a_held_numbered_place_blocks_a_no_number_entry(self):
+        host = 'no-number-vs-held-place.example'
+        host_key = host.casefold()
+        hold = rdr._host_hold_path(host_key, 0)
+        lock = rdr._lock_path(host_key, 0)
+        for path in (hold, lock):
+            path.unlink(missing_ok=True)
+            self.addCleanup(lambda p=path: p.unlink(missing_ok=True))
+        rdr._persist_host_hold(host_key, {
+            'host': host_key,
+            'user': 'runner',
+            'remote_dir': '/tmp/llmtool-run-dir.' + 'a' * 32 + '/files',
+            'base': '/tmp',
+            'launch_record_path': '/tmp/llmtool-run-launch.' + 'b' * 32,
+        }, place=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+            dir_t = _Recorder()
+            result = rdr.run_remote_developer(
+                host_entry=_host_entry(host=host),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                run_fn=lambda _r, _m: AssertionError('must not run while held'),
+                dir_transport=dir_t,
+                process_transport=_held_transport('SAME_BOOT'),
+            )
+            self.assertFalse(result['ok'])
+            self.assertEqual(result['code'], rdr.REMOTE_HOST_HELD)
+            self.assertEqual(dir_t.calls, [])
+            self.assertTrue(hold.exists())
+
+    def test_holds_at_dropped_places_still_reduce_the_stated_places(self):
+        host = 'dropped-places.example'
+        host_key = host.casefold()
+        for index in (2, 3):
+            for path in (rdr._host_hold_path(host_key, index),
+                         rdr._lock_path(host_key, index)):
+                path.unlink(missing_ok=True)
+                self.addCleanup(lambda p=path: p.unlink(missing_ok=True))
+        for index in (2, 3):
+            rdr._persist_host_hold(host_key, {
+                'host': host_key,
+                'user': 'runner',
+                'remote_dir': '/tmp/llmtool-run-dir.' + str(index) * 32 + '/files',
+                'base': '/tmp',
+                'launch_record_path': '/tmp/llmtool-run-launch.' + str(index) * 32,
+            }, place=index)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+            dir_t = _Recorder()
+            result = rdr.run_remote_developer(
+                host_entry=_host_entry(host=host, places=2),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                run_fn=lambda _r, _m: AssertionError('must not run while held'),
+                dir_transport=dir_t,
+                process_transport=_held_transport('SAME_BOOT'),
+            )
+            self.assertFalse(result['ok'])
+            self.assertEqual(result['code'], rdr.REMOTE_HOST_HELD)
+            self.assertEqual(dir_t.calls, [])
+            self.assertTrue(rdr._host_hold_path(host_key, 2).exists())
+            self.assertTrue(rdr._host_hold_path(host_key, 3).exists())
+
+
 if __name__ == '__main__':
     unittest.main()

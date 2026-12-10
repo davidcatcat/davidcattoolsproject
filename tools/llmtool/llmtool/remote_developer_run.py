@@ -238,6 +238,9 @@ _DEFAULT_MAX_ENTRIES = 1024
 
 _ACTIVE_PLACES_LOCK = threading.Lock()
 _ACTIVE_PLACES: set[tuple[str, int]] = set()
+_GATE_STATE_LOCK = threading.Lock()
+_GATE_SHARED_HOLDERS: dict[str, int] = {}
+_GATE_EXCLUSIVE_HOLDERS: set[str] = set()
 
 
 def _place_key(host_key: str, place: int | None) -> tuple[str, int]:
@@ -293,6 +296,97 @@ def _release_host_lock(host_key: str, fd: int, place: int | None = None) -> None
     finally:
         with _ACTIVE_PLACES_LOCK:
             _ACTIVE_PLACES.discard(key)
+
+
+def _acquire_host_gate(host_key: str, *, shared: bool) -> int | None:
+    """Take the host gate: shared for a place run, exclusive for a whole host.
+
+    Every entry for the host takes this same gate, so an entry that states no
+    number and one that states a number always see each other. Cross-process
+    exclusion is the ``flock`` on ``<digest>.lock``; the counters keep the
+    same exclusion between threads of one controller.
+    """
+    with _GATE_STATE_LOCK:
+        if shared:
+            if host_key in _GATE_EXCLUSIVE_HOLDERS:
+                return None
+            _GATE_SHARED_HOLDERS[host_key] = _GATE_SHARED_HOLDERS.get(host_key, 0) + 1
+        else:
+            if host_key in _GATE_EXCLUSIVE_HOLDERS or _GATE_SHARED_HOLDERS.get(host_key):
+                return None
+            _GATE_EXCLUSIVE_HOLDERS.add(host_key)
+
+    fd: int | None = None
+    try:
+        lock_dir = _lock_dir()
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(_lock_path(host_key), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(
+                fd,
+                (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB,
+            )
+        except BlockingIOError:
+            os.close(fd)
+            fd = None
+            _release_gate_bookkeeping(host_key, shared)
+            return None
+        return fd
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        _release_gate_bookkeeping(host_key, shared)
+        raise
+
+
+def _release_gate_bookkeeping(host_key: str, shared: bool) -> None:
+    with _GATE_STATE_LOCK:
+        if shared:
+            count = _GATE_SHARED_HOLDERS.get(host_key, 0) - 1
+            if count > 0:
+                _GATE_SHARED_HOLDERS[host_key] = count
+            else:
+                _GATE_SHARED_HOLDERS.pop(host_key, None)
+        else:
+            _GATE_EXCLUSIVE_HOLDERS.discard(host_key)
+
+
+def _release_host_gate(host_key: str, fd: int, *, shared: bool) -> None:
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    finally:
+        _release_gate_bookkeeping(host_key, shared)
+
+
+def _host_place_indices(host_key: str) -> set[int]:
+    """Return every numbered lock or hold recorded for ``host_key``.
+
+    The files outlive a run, so the set names every place this host has ever
+    used. An entry that states fewer places still has to see the others.
+    """
+    digest = hashlib.sha256(host_key.encode('utf-8')).hexdigest()
+    prefixes = (f'{digest}.lock.', f'{digest}.hold.')
+    try:
+        names = os.listdir(_lock_dir())
+    except OSError:
+        return set()
+    indices: set[int] = set()
+    for name in names:
+        for prefix in prefixes:
+            if name.startswith(prefix):
+                suffix = name[len(prefix):]
+                if (suffix and len(suffix) <= 9 and
+                        all('0' <= ch <= '9' for ch in suffix) and
+                        str(int(suffix)) == suffix):
+                    indices.add(int(suffix))
+                break
+    return indices
 
 
 def _host_hold_path(host_key: str, place: int | None = None) -> Path:
@@ -677,50 +771,21 @@ def _admit_host_place(
     timeout: int | float,
     process_transport: Callable[..., Any] | None,
     use_user_ssh_config: bool,
-) -> tuple[int | None, int | None, str | None]:
+) -> tuple[tuple[int, ...], int | None, str | None]:
     """Take one free place, freeing a held place the way the host is freed.
 
-    Returns ``(lock_fd, place, None)`` when a place was taken, or
-    ``(None, None, REMOTE_HOST_BUSY|REMOTE_HOST_HELD)`` when none is free.
+    Returns ``((gate_fd,), None, None)`` for a whole-host run,
+    ``((gate_fd, place_fd), place, None)`` for a stated-place run, or
+    ``((), None, REMOTE_HOST_BUSY|REMOTE_HOST_HELD)`` when none is free.
+
+    Every entry takes the host gate, so an entry that states no number and an
+    entry that states a number see each other. A numbered lock or hold outside
+    this entry's stated places still reduces the places available, so lowering
+    the number never ignores one already recorded.
     """
-    slots: tuple[int | None, ...] = (
-        (None,) if places <= 1 else tuple(range(places)))
 
-    if places > 1:
-        # The pre-#3987 hold (no place in its name) still holds the whole host.
-        legacy_hold = _read_host_hold(host_key)
-        if legacy_hold is not None and not _clear_hold_if_proven(
-            host_key=host_key,
-            place=None,
-            hold_info=legacy_hold,
-            host=host,
-            user=user,
-            port=port,
-            timeout=timeout,
-            process_transport=process_transport,
-            use_user_ssh_config=use_user_ssh_config,
-        ):
-            return (None, None, REMOTE_HOST_HELD)
-
-    held_places: list[int | None] = []
-    for place in slots:
-        lock_fd = _acquire_host_lock(host_key, place)
-        if lock_fd is None:
-            continue
-        hold_info = _read_host_hold(host_key, place)
-        if hold_info is None:
-            return (lock_fd, place, None)
-        _release_host_lock(host_key, lock_fd, place)
-        held_places.append(place)
-
-    for place in held_places:
-        lock_fd = _acquire_host_lock(host_key, place)
-        if lock_fd is None:
-            continue
-        hold_info = _read_host_hold(host_key, place)
-        if hold_info is None:
-            return (lock_fd, place, None)
-        if _clear_hold_if_proven(
+    def free_hold(place: int | None, hold_info: Mapping[str, Any]) -> bool:
+        return _clear_hold_if_proven(
             host_key=host_key,
             place=place,
             hold_info=hold_info,
@@ -730,13 +795,113 @@ def _admit_host_place(
             timeout=timeout,
             process_transport=process_transport,
             use_user_ssh_config=use_user_ssh_config,
-        ):
-            return (lock_fd, place, None)
-        _release_host_lock(host_key, lock_fd, place)
+        )
 
-    if held_places:
-        return (None, None, REMOTE_HOST_HELD)
-    return (None, None, REMOTE_HOST_BUSY)
+    existing = _host_place_indices(host_key)
+
+    if places <= 1:
+        gate_fd = _acquire_host_gate(host_key, shared=False)
+        if gate_fd is None:
+            return ((), None, REMOTE_HOST_BUSY)
+        refusal: str | None = None
+        try:
+            # The hold with no place in its name holds the whole host.
+            legacy_hold = _read_host_hold(host_key)
+            if legacy_hold is not None and not free_hold(None, legacy_hold):
+                refusal = REMOTE_HOST_HELD
+            else:
+                for place in sorted(existing):
+                    lock_fd = _acquire_host_lock(host_key, place)
+                    if lock_fd is None:
+                        refusal = REMOTE_HOST_BUSY
+                        break
+                    try:
+                        hold_info = _read_host_hold(host_key, place)
+                        if hold_info is not None and not free_hold(place, hold_info):
+                            refusal = REMOTE_HOST_HELD
+                            break
+                    finally:
+                        _release_host_lock(host_key, lock_fd, place)
+            if refusal is None:
+                return ((gate_fd,), None, None)
+        except BaseException:
+            _release_host_gate(host_key, gate_fd, shared=False)
+            raise
+        _release_host_gate(host_key, gate_fd, shared=False)
+        return ((), None, refusal)
+
+    gate_fd = _acquire_host_gate(host_key, shared=True)
+    if gate_fd is None:
+        return ((), None, REMOTE_HOST_BUSY)
+
+    acquired_place: int | None = None
+    acquired_place_fd: int | None = None
+    refusal = None
+    try:
+        # The pre-#3987 hold (no place in its name) still holds the whole host.
+        legacy_hold = _read_host_hold(host_key)
+        if legacy_hold is not None and not free_hold(None, legacy_hold):
+            refusal = REMOTE_HOST_HELD
+        else:
+            # Locks and holds outside this entry's stated places still occupy
+            # places, so a lower number cannot ignore them.
+            extra_occupied = 0
+            extra_held = 0
+            for place in sorted(existing):
+                if place < places:
+                    continue
+                lock_fd = _acquire_host_lock(host_key, place)
+                if lock_fd is None:
+                    extra_occupied += 1
+                    continue
+                try:
+                    hold_info = _read_host_hold(host_key, place)
+                    if hold_info is not None and not free_hold(place, hold_info):
+                        extra_occupied += 1
+                        extra_held += 1
+                finally:
+                    _release_host_lock(host_key, lock_fd, place)
+
+            if extra_occupied >= places:
+                refusal = REMOTE_HOST_HELD if extra_held else REMOTE_HOST_BUSY
+            else:
+                occupied_in_range = 0
+                held_in_range = 0
+                for place in range(places):
+                    if extra_occupied + occupied_in_range >= places:
+                        break
+                    lock_fd = _acquire_host_lock(host_key, place)
+                    if lock_fd is None:
+                        occupied_in_range += 1
+                        continue
+                    hold_info = _read_host_hold(host_key, place)
+                    if hold_info is None:
+                        acquired_place = place
+                        acquired_place_fd = lock_fd
+                        break
+                    if free_hold(place, hold_info):
+                        acquired_place = place
+                        acquired_place_fd = lock_fd
+                        break
+                    _release_host_lock(host_key, lock_fd, place)
+                    occupied_in_range += 1
+                    held_in_range += 1
+
+                if acquired_place_fd is None:
+                    if extra_held or held_in_range:
+                        refusal = REMOTE_HOST_HELD
+                    else:
+                        refusal = REMOTE_HOST_BUSY
+    except BaseException:
+        if acquired_place_fd is not None:
+            _release_host_lock(host_key, acquired_place_fd, acquired_place)
+        _release_host_gate(host_key, gate_fd, shared=True)
+        raise
+
+    if acquired_place_fd is not None:
+        return ((gate_fd, acquired_place_fd), acquired_place, None)
+    _release_host_gate(host_key, gate_fd, shared=True)
+    return ((), None, refusal or REMOTE_HOST_BUSY)
 
 
 def _combined_launch_state(call_states: Sequence[str]) -> str:
@@ -984,7 +1149,7 @@ def run_remote_developer(
                 'launch_state': not_launched}
 
     host_key = entry['host'].casefold()
-    lock_fd, place, refusal_code = _admit_host_place(
+    lock_fds, place, refusal_code = _admit_host_place(
         host_key=host_key,
         places=entry['places'],
         host=entry['host'],
@@ -1255,7 +1420,9 @@ def run_remote_developer(
                     except OSError:
                         cleanup_uncertain = True
         finally:
-            _release_host_lock(host_key, lock_fd, place)
+            for held_fd in lock_fds[1:]:
+                _release_host_lock(host_key, held_fd, place)
+            _release_host_gate(host_key, lock_fds[0], shared=place is not None)
 
     launch_state = _combined_launch_state(call_launch_states)
     if cleanup_uncertain:
