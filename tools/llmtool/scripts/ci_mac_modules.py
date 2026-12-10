@@ -35,6 +35,31 @@ class InvalidManifest(ValueError):
     """The committed Mac-required unittest-ID manifest is invalid."""
 
 
+# One process evaluates many changed paths, so keep each test module's parse
+# while its stat signature is unchanged. A changed, deleted or unreadable file
+# is never served from the cache.
+_PARSE_CACHE: dict[str, tuple[tuple[int, int, int], ast.Module]] = {}
+
+
+def _parse_test_file(test_path: Path) -> ast.Module | None:
+    """Parse one test file, reusing the parse while the file is unchanged."""
+    try:
+        stat = test_path.stat()
+    except OSError:
+        return None
+    signature = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+    key = str(test_path)
+    cached = _PARSE_CACHE.get(key)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    try:
+        tree = ast.parse(test_path.read_text(encoding="utf-8"), filename=str(test_path))
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+        return None
+    _PARSE_CACHE[key] = (signature, tree)
+    return tree
+
+
 def _valid_test_id(test_id: str, repo_root: Path) -> bool:
     """Accept one flat test module or an explicitly named top-level TestCase."""
     parts = test_id.split(".")
@@ -45,9 +70,8 @@ def _valid_test_id(test_id: str, repo_root: Path) -> bool:
     test_path = repo_root / TEST_ROOT / (parts[0] + ".py")
     if not test_path.is_file():
         return False
-    try:
-        tree = ast.parse(test_path.read_text(encoding="utf-8"), filename=str(test_path))
-    except (OSError, UnicodeDecodeError, SyntaxError):
+    tree = _parse_test_file(test_path)
+    if tree is None:
         return False
     if len(parts) == 1:
         return bool(_test_case_classes(tree, repo_root, parts[0])) or any(
@@ -86,10 +110,7 @@ def _flat_test_module_tree(name: str, repo_root: Path) -> ast.Module | None:
     test_path = repo_root / TEST_ROOT / (name + ".py")
     if not test_path.is_file():
         return None
-    try:
-        return ast.parse(test_path.read_text(encoding="utf-8"), filename=str(test_path))
-    except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
-        return None
+    return _parse_test_file(test_path)
 
 
 def _test_case_classes(
@@ -184,9 +205,8 @@ def _module_id(path: str, repo_root: Path) -> str | None:
     test_path = repo_root / path
     if not module.isidentifier() or not test_path.is_file():
         return None
-    try:
-        tree = ast.parse(test_path.read_text(encoding="utf-8"), filename=str(test_path))
-    except (OSError, UnicodeDecodeError, SyntaxError):
+    tree = _parse_test_file(test_path)
+    if tree is None:
         return None
     if not (_test_case_classes(tree, repo_root, module) or any(
             isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -235,18 +255,13 @@ def _importing_test_ids(target: str, repo_root: Path) -> set[str] | None:
     selected: set[str] = set()
     for test_path in paths:
         relative = test_path.relative_to(repo_root).as_posix()
+        tree = _parse_test_file(test_path)
+        if tree is None:
+            # Non-test helper files are ignored; malformed test modules fail closed.
+            return None
         module_id = _module_id(relative, repo_root)
         if module_id is None:
-            # Non-test helper files are ignored; malformed test modules fail closed.
-            try:
-                tree = ast.parse(test_path.read_text(encoding="utf-8"), filename=str(test_path))
-            except (OSError, UnicodeDecodeError, SyntaxError):
-                return None
             continue
-        try:
-            tree = ast.parse(test_path.read_text(encoding="utf-8"), filename=str(test_path))
-        except (OSError, UnicodeDecodeError, SyntaxError):
-            return None
         if _imports_module(tree, target):
             selected.add(module_id)
     return selected

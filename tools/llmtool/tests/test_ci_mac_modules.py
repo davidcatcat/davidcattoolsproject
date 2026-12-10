@@ -293,6 +293,62 @@ class MacTestIdSelectionTests(unittest.TestCase):
         self.assertEqual(report["test_ids"], ["test_sample"])
         self.assertEqual(report["fallback_reasons"], [])
 
+    def test_unchanged_test_module_is_parsed_once_across_evaluations(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            tests = root / "tools/llmtool/tests"
+            tests.mkdir(parents=True)
+            test_path = tests / "test_sample.py"
+            test_path.write_text(
+                "import unittest\nclass SampleTests(unittest.TestCase): pass\n",
+                encoding="utf-8",
+            )
+            manifest = root / "tools/llmtool/ci/mac-modules.txt"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text("test_sample.SampleTests\n", encoding="utf-8")
+            parsed = []
+            real_parse = ast.parse
+
+            def counting_parse(source, *args, **kwargs):
+                parsed.append(kwargs.get("filename"))
+                return real_parse(source, *args, **kwargs)
+
+            changed = "tools/llmtool/tests/test_sample.py"
+            with patch.object(ci_mac_modules, "MODULE_LIST", manifest):
+                with patch.object(ci_mac_modules.ast, "parse", side_effect=counting_parse):
+                    first = ci_mac_modules.selection_report([changed], root)
+                    second = ci_mac_modules.selection_report([changed], root)
+        self.assertEqual(first["test_ids"], ["test_sample"])
+        self.assertEqual(second["test_ids"], first["test_ids"])
+        self.assertEqual(parsed.count(str(test_path)), 1)
+
+    def test_changed_test_module_is_reparsed_between_evaluations(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            tests = root / "tools/llmtool/tests"
+            tests.mkdir(parents=True)
+            test_path = tests / "test_sample.py"
+            test_path.write_text(
+                "import unittest\nclass SampleTests(unittest.TestCase): pass\n",
+                encoding="utf-8",
+            )
+            manifest = root / "tools/llmtool/ci/mac-modules.txt"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text("test_sample.SampleTests\n", encoding="utf-8")
+            changed = "tools/llmtool/tests/test_sample.py"
+            with patch.object(ci_mac_modules, "MODULE_LIST", manifest):
+                before = ci_mac_modules.selection_report([changed], root)
+                # Same path, different content: the old parse must not be reused.
+                test_path.write_text(
+                    "import unittest\nclass RenamedTests(unittest.TestCase): pass\n",
+                    encoding="utf-8",
+                )
+                after = ci_mac_modules.selection_report([changed], root)
+        self.assertEqual(before["level"], "L1")
+        self.assertEqual(before["test_ids"], ["test_sample"])
+        self.assertEqual(after["level"], "L3")
+        self.assertIn("invalid_manifest", after["fallback_reasons"])
+
     def test_unmapped_llmtool_modules_select_direct_and_importing_tests(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
