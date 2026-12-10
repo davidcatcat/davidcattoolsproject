@@ -1733,6 +1733,7 @@ def build_remote_runner(
     launch_record_path: str | None = None,
     transport: Callable[[Sequence[str], str, int | float], Any] | None = None,
     sandbox_executable: str | None = None,
+    use_user_ssh_config: bool = False,
 ) -> Callable[[Sequence[str], Any, Mapping[str, str] | None, int | float], tuple[int, bytes, bytes]]:
     """Return a runner for ``run_route`` that executes the command on a remote host via SSH.
 
@@ -1777,6 +1778,12 @@ def build_remote_runner(
     report its start within the start bound, a lost connection, or a host
     that sends no timeout report within the wait still leaves the cleanup
     unknown.
+
+    With ``use_user_ssh_config`` the SSH call reads the user's SSH
+    configuration instead of ``/dev/null``. Such a host may be started by its
+    first connection, so the caller waits the call's own limit for the start
+    report and then gives the run that limit again plus the report allowance
+    (#3987).
     """
     valid_host = _validate_host(host)
     valid_user = _validate_user(user)
@@ -1798,20 +1805,23 @@ def build_remote_runner(
     valid_port = _validate_port(port)
     valid_max_stdout = _validate_byte_bound(max_stdout_bytes)
     valid_max_stderr = _validate_byte_bound(max_stderr_bytes)
+    if type(use_user_ssh_config) is not bool:
+        raise RouteError(REMOTE_TARGET_INVALID)
     if transport is not None and not callable(transport):
         raise RouteError(REMOTE_TARGET_INVALID)
     execute_transport = transport if transport is not None else _ssh_transport
 
-    ssh_argv: list[str] = [
-        'ssh',
-        '-F', '/dev/null',
+    ssh_argv: list[str] = ['ssh']
+    if not use_user_ssh_config:
+        ssh_argv.extend(['-F', '/dev/null'])
+    ssh_argv.extend([
         '-T',
         '-o', 'BatchMode=yes',
         '-o', 'ForwardAgent=no',
         '-o', 'ForwardX11=no',
         '-o', 'ClearAllForwardings=yes',
         '-o', 'PermitLocalCommand=no',
-    ]
+    ])
     if valid_port is not None:
         ssh_argv.extend(['-p', str(valid_port)])
     ssh_argv.extend([f'{valid_user}@{valid_host}', 'python3', '-'])
@@ -1835,9 +1845,20 @@ def build_remote_runner(
         call_started = time.monotonic()
         caller_deadline = call_started + valid_timeout
         start_bound, allowance = _wait_bounds()
+        if use_user_ssh_config:
+            # The host may be started by this first connection: the caller
+            # waits the call's own limit for the start report, then gives the
+            # run that limit again plus the report allowance (#3987).
+            start_deadline = caller_deadline
+            report_after_start = float(valid_timeout) + allowance
+        else:
+            start_deadline = call_started + start_bound
+            report_after_start = float(valid_timeout) + (allowance - start_bound)
         # The fixed maximum this call waits, stated before anything is sent.
-        final_deadline = caller_deadline + allowance
-        runner.last_max_wait = float(valid_timeout) + allowance
+        final_deadline = start_deadline + report_after_start
+        completion_deadline = (
+            final_deadline if use_user_ssh_config else caller_deadline)
+        runner.last_max_wait = final_deadline - call_started
 
         payload = {
             'executable': valid_executable,
@@ -1862,14 +1883,16 @@ def build_remote_runner(
             raise TimeoutError('remote runner timed out')
         # The host's clock starts later than the caller's (#3938, #3718): the
         # caller's wait for the host's report follows the host's start
-        # report. The host must report its start within the start bound; the
-        # caller then waits the host's limit plus the rest of the allowance.
-        # As a number the wait is the call's remaining fixed maximum, so the
-        # total wait for this call never exceeds the limit plus the allowance.
+        # report. For an ordinary host the host must report its start within
+        # the start bound, and the caller then waits the host's limit plus the
+        # rest of the allowance. A host started by its first connection
+        # (use_user_ssh_config) gets the call's limit to report its start, and
+        # then the run's limit plus the allowance (#3987). As a number the
+        # wait is the call's remaining fixed maximum.
         report_wait = HostReportWait(
             final_deadline - now,
-            start_deadline=call_started + start_bound,
-            report_after_start=float(valid_timeout) + (allowance - start_bound),
+            start_deadline=start_deadline,
+            report_after_start=report_after_start,
             final_deadline=final_deadline,
         )
         progress = _new_launch_progress()
@@ -1906,10 +1929,10 @@ def build_remote_runner(
                     runner.last_boot_id = boot_id_holder[0]
                 finally:
                     runner.last_launch_state = _launch_state_from_progress(progress)
-                if time.monotonic() >= caller_deadline:
+                if time.monotonic() >= completion_deadline:
                     raise TimeoutError('remote runner timed out') from None
                 raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False}) from None
-            if time.monotonic() >= caller_deadline:
+            if time.monotonic() >= completion_deadline:
                 raise TimeoutError('remote runner timed out') from None
             raise RouteError(REMOTE_CONNECTION_FAILED, facts={'result_known': False}) from None
         except (OSError, ConnectionError):
@@ -1952,9 +1975,11 @@ def build_remote_runner(
         # The caller's own limit still decides the run (#3938): the report
         # allowance only gives the host time to send its report. An exit
         # report that arrives after the caller's limit ends the call as a
-        # timeout, with the host's confirmed cleanup (so no host hold). The
-        # caller's total wait stays bounded by the transport wait above.
-        if time.monotonic() >= caller_deadline:
+        # timeout, with the host's confirmed cleanup (so no host hold). A host
+        # started by its first connection gets that connection wait before
+        # its own limit applies (#3987). The caller's total wait stays
+        # bounded by the transport wait above.
+        if time.monotonic() >= completion_deadline:
             raise TimeoutError('remote runner timed out')
         return exit_code, stdout_bytes, stderr_bytes
 
