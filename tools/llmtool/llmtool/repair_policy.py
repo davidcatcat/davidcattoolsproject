@@ -87,12 +87,6 @@ OPTIONAL_POSITIVE_POLICY_KEYS = ('spec_preflight_large_file_lines', 'merge_train
 #           with MAC_CI_LABEL_NO_RUN; caller default
 #           MAC_CI_LABEL_NO_RUN_WAIT_SECONDS below
 OPTIONAL_WAIT_POLICY_KEYS = ('mac_ci_label_no_run_wait_seconds',)
-# #3364 goal 3 (first half): the optional disk threshold. Same type rule as
-# OPTIONAL_POSITIVE_POLICY_KEYS (an integer >= 1, no upper bound), kept in its
-# own tuple so the existing key-set locks of that tuple stay as they are.
-#   disk_cleanup_used_percent: the disk used-percent above which cleanup is due;
-#           an absent key means no threshold, so cleanup is never due by disk use
-OPTIONAL_DISK_POLICY_KEYS = ('disk_cleanup_used_percent',)
 # #3280: how long (seconds) after the latest mac-ci labeled event a head with no
 # Mac CI run created at or after it keeps waiting. The key above is optional; a
 # policy that omits it keeps this value, and tools/llmtool/policy.json records it.
@@ -189,7 +183,7 @@ from .repair_policy_limits import (  # noqa: E402
     _author_route_map_ok, _refuse, ai_debug_excerpt_max_chars,
     assignment_expiry_seconds, assignment_wait_seconds,
     ci_excerpt_max_lines, claude_review_envelope_limit_bytes,
-    committed_result_carries_max, disk_cleanup_due, disk_cleanup_used_percent,
+    committed_result_carries_max,
     formal_reviewer_by_author_route, formal_reviewer_order, gw_agent_max_turns,
     load_policy, local_test_timeout_seconds, mac_ci_label_no_run_wait_seconds,
     monitor_ec2_busy_window_seconds, policy_path, remote_test_module_timeout_seconds,

@@ -383,10 +383,6 @@ RULE_SCHEMAS: dict[str, Any] = {
         # #3280: the skipped-Mac labeller wait; the same optional
         # positive-integer rule as repair_policy's OPTIONAL_WAIT_POLICY_KEYS.
         "mac_ci_label_no_run_wait_seconds": Int(1),
-        # #3364 goal 3: the optional disk used-percent above which cleanup is
-        # due; the same optional positive-integer rule as repair_policy's
-        # OPTIONAL_DISK_POLICY_KEYS.
-        "disk_cleanup_used_percent": Int(1),
         # #289: optional formal Reviewer preference order; each entry is one
         # known Reviewer key, with no repeats and at least one entry.
         "formal_reviewer_order": ListOf(
