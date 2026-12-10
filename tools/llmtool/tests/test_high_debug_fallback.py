@@ -426,7 +426,7 @@ if __name__ == '__main__':
 
 
 class PausedCodexDebugTests(unittest.TestCase):
-    """Owner 2026-11-25 (#289 c7153323324): codex-debug PAUSED runs claude-debug."""
+    """Owner 2026-12-10 (#289 c7572977321): codex-debug PAUSED runs claude-debug."""
 
     def _policy(self, allowed, reason):
         return patch.object(high_debug.worker_dispatch, 'evaluate',
@@ -475,16 +475,33 @@ class PausedCodexDebugTests(unittest.TestCase):
         self.assertTrue(high_debug._consume_claude_grant(grant, 'a' * 32))
         self.assertFalse(high_debug._consume_claude_grant(grant, 'a' * 32))
 
-    def test_real_policy_allows_codex_debug(self):
+    def test_real_policy_pauses_codex_debug_and_allows_claude_debug(self):
         # The repository policy file through the real reader; only the trusted
         # repository config is pinned, as in the other real-policy tests.
-        # Owner 2026-11-27 (#289 c7218927310): codex-debug is ALLOWED again.
+        # Owner 2026-12-10 (#289 c7572977321): codex-debug is PAUSED, so a
+        # Debug runs on the claude-debug path.
         from pathlib import Path
         dispatch = high_debug.worker_dispatch
         with patch.object(dispatch, '_POLICY_PATH', Path(dispatch._DEFAULT_POLICY_PATH)), \
                 patch.object(dispatch, 'repository_config',
                              return_value={'slug': 'davidcatcat/davidcattoolsproject',
                                            'dispatch_issue': 289, 'dispatch_evidence_pr': 283}):
-            self.assertFalse(high_debug._codex_debug_owner_paused('a' * 32))
-            self.assertTrue(dispatch.evaluate('codex-debug', None, 'a' * 32).allowed)
-            self.assertTrue(dispatch.evaluate('claude-debug', None, 'a' * 32).allowed)
+            self.assertTrue(high_debug._codex_debug_owner_paused('a' * 32))
+            codex = dispatch.evaluate('codex-debug', None, 'a' * 32)
+            claude = dispatch.evaluate('claude-debug', None, 'a' * 32)
+            calls = []
+            def fake(*, route, claude_fallback=None, **kwargs):
+                calls.append((route, 'codex_attempt' in kwargs))
+                if route == 'claude':
+                    self.assertTrue(high_debug._consume_claude_grant(
+                        claude_fallback, 'a' * 32))
+                return 'ran-' + route
+            with patch.object(high_debug, 'run_high_debug', side_effect=fake):
+                self.assertEqual(
+                    high_debug.run_high_debug_with_fallback(task_id='a' * 32),
+                    'ran-claude')
+        self.assertEqual(calls, [('claude', False)])
+        self.assertFalse(codex.allowed)
+        self.assertEqual(codex.reason_code, 'OWNER_PAUSED')
+        self.assertTrue(claude.allowed)
+        self.assertEqual(claude.reason_code, 'OWNER_POLICY_ALLOWED')

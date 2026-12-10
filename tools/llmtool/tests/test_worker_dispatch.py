@@ -315,6 +315,25 @@ class WorkerDispatchTests(unittest.TestCase):
             worker_dispatch.evaluate('agy', None, task_id).reason_code,
             'OWNER_ASSIGNMENT_REQUIRED')
 
+    def test_real_codex_debug_policy_is_owner_paused(self):
+        raw = Path(worker_dispatch._DEFAULT_POLICY_PATH).read_bytes()
+        policy = worker_dispatch._parse_policy(raw)
+        row = policy['workers']['codex-debug']
+        self.assertEqual(set(row), {'dispatch', 'decided_by', 'decided_at', 'reason',
+                                    'evidence'})
+        self.assertEqual(row['dispatch'], 'PAUSED')
+        self.assertEqual(row['decided_by'], 'Owner')
+        self.assertEqual(row['decided_at'], '2026-12-10')
+        self.assertLessEqual(len(row['reason']), 512)
+        self.assertIn('Owner decision 2026-12-10', row['reason'])
+        self.assertIn('paused codex-debug dispatch', row['reason'])
+        # The #289 relay of the 2026-12-10 Owner decision (an Issue comment URL).
+        self.assertEqual(
+            row['evidence'],
+            'https://github.com/davidcatcat/davidcattoolsproject/issues/289'
+            '#issuecomment-7572977321')
+        self.assertNotIn('owner_assignments', row)
+
     def test_real_claude_developer_policy_is_owner_paused(self):
         with patch.object(worker_dispatch, '_POLICY_PATH',
                           Path(worker_dispatch._DEFAULT_POLICY_PATH)):
@@ -405,9 +424,9 @@ class WorkerDispatchTests(unittest.TestCase):
              'agy-reviewer': 'ALLOWED',
              'company-gw': 'PAUSED', 'gw-agent': 'ALLOWED',
              # #289 c7181570990 (Owner 2026-11-26): codex-reviewer ALLOWED.
-             # #289 c7218927310 (Owner 2026-11-27): codex-debug ALLOWED.
+             # #289 c7572977321 (Owner 2026-12-10): codex-debug PAUSED.
              'claude-reviewer': 'ALLOWED', 'codex-reviewer': 'ALLOWED',
-             'codex-debug': 'ALLOWED', 'claude-debug': 'ALLOWED'})
+             'codex-debug': 'PAUSED', 'claude-debug': 'ALLOWED'})
         with self._real_policy():
             decisions = {key: worker_dispatch.evaluate(key) for key in policy['workers']}
         for key, decision in decisions.items():
@@ -420,8 +439,10 @@ class WorkerDispatchTests(unittest.TestCase):
         self.assertEqual(decisions['claude-reviewer'].reason_code, 'OWNER_POLICY_ALLOWED')
         self.assertTrue(decisions['codex-reviewer'].allowed)
         self.assertEqual(decisions['codex-reviewer'].reason_code, 'OWNER_POLICY_ALLOWED')
-        self.assertTrue(decisions['codex-debug'].allowed)
-        self.assertEqual(decisions['codex-debug'].reason_code, 'OWNER_POLICY_ALLOWED')
+        self.assertFalse(decisions['codex-debug'].allowed)
+        self.assertEqual(decisions['codex-debug'].reason_code, 'OWNER_PAUSED')
+        self.assertTrue(decisions['claude-debug'].allowed)
+        self.assertEqual(decisions['claude-debug'].reason_code, 'OWNER_POLICY_ALLOWED')
 
     # #289 (Owner decision relayed on c7153323324): claude-reviewer is ALLOWED.
     # #289 c7181570990 (Owner 2026-11-26): codex-reviewer resumed; codex-debug PAUSED.
