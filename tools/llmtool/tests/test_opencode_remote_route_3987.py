@@ -23,7 +23,7 @@ from llmtool.opencode_direct_developer import DirectOpenCodeError
 
 from test_claude_route_wiring import _CardGit
 from test_opencode_route_wiring import (
-    _ACCEPTANCE, _HEAD, _MAIN_PIN, _MODEL, _RUN_ID, _SESSION, _TASK_ID,
+    _ACCEPTANCE, _CARDS, _HEAD, _MAIN_PIN, _MODEL, _RUN_ID, _SESSION, _TASK_ID,
     _Store, _result,
 )
 
@@ -123,7 +123,7 @@ class _Dispatch:
             patch.object(submission_cli, '_task_view', return_value={}),
             patch.object(submission_cli.opencode_direct_developer, 'run',
                          side_effect=self._provider_run),
-            patch.object(submission_cli.skill_manifest, '_run_git', _CardGit()),
+            patch.object(submission_cli.skill_manifest, '_run_git', _CardGit(_CARDS)),
             patch.object(submission_cli.source_freshness, '_fetch_origin_main',
                          return_value=True),
             patch.object(submission_cli.skill_ledger, 'pin_dispatch',
