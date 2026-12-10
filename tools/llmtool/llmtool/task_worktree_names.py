@@ -119,4 +119,4 @@ def worktree_names(record):
     entries.extend(debug_entries)
     incomplete = incomplete or debug_malformed
 
-    return WorktreeNaming(entries, incomplete)
+    return WorktreeNaming(tuple(entries), incomplete)
