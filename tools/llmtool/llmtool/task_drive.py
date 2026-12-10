@@ -131,24 +131,112 @@ def _failed_review_result(result):
     """Return the failed-review body of one advance result, or None.
 
     #4006: the step that records a formal review keeps its result under
-    ``result``. #3842 records a failed security review and dispatches its repair
-    in the same advance call, so that result arrives under
-    ``security_review_result`` even though the step is already the repair. Both
-    bodies are read. A passed review, a pending NOT_READY review, a test failure
-    and a repair result all keep their existing drive behaviour.
+    ``result``. A failed security review is read from the Task record before
+    the advance call that would record it and dispatch its repair (#3842);
+    that call's result is deliberately not read here, because by then the
+    repair has already been dispatched. A passed review, a pending NOT_READY
+    review, a test failure and a repair result all keep their existing drive
+    behaviour.
     """
-    if type(result) is not dict:
+    if type(result) is not dict or result.get('step') != 'RECORD_REVIEW_RESULT':
         return None
-    bodies = []
-    if result.get('step') == 'RECORD_REVIEW_RESULT':
-        bodies.append(result.get('result'))
-    bodies.append(result.get('security_review_result'))
-    for body in bodies:
-        if type(body) is not dict:
+    body = result.get('result')
+    if type(body) is not dict:
+        return None
+    if any(review_classify.classify_event_outcome(body.get(key)) in _FAILED_REVIEW_WORDS
+           for key in ('state', 'outcome')):
+        return body
+    return None
+
+
+def _record_head(record):
+    """The result head a Task record names, or None when it names none."""
+    if type(record) is not dict:
+        return None
+    candidates = []
+    completion = record.get('completion')
+    evidence = completion.get('evidence') if type(completion) is dict else None
+    result = evidence.get('result') if type(evidence) is dict else None
+    if type(result) is dict:
+        candidates.append(result.get('result_head'))
+    published = record.get('published_pr')
+    if type(published) is dict:
+        candidates.append(published.get('head_sha'))
+    developer = record.get('developer')
+    claude = developer.get('claude_result') if type(developer) is dict else None
+    if type(claude) is dict:
+        candidates.append(claude.get('head_sha'))
+    for head in candidates:
+        if type(head) is str and head:
+            return head
+    return None
+
+
+def _security_review_event(claim, events):
+    """True when the failed security claim already has its recorded REVIEWER event."""
+    head = claim.get('head_sha') if type(claim) is dict else None
+    version = review_classify.recorded_version(claim) if type(claim) is dict else None
+    for event in events:
+        if type(event) is not dict or event.get('source') != 'REVIEWER':
             continue
-        if any(review_classify.classify_event_outcome(body.get(key)) in _FAILED_REVIEW_WORDS
-               for key in ('state', 'outcome')):
-            return body
+        if event.get('source_sha') != head:
+            continue
+        if (review_classify.classify_item_kind(event) ==
+                review_classify.KIND_SECURITY):
+            return True
+        session = event.get('session_id')
+        if type(session) is str and session.startswith('secreview-'):
+            return True
+        event_version = review_classify.recorded_version(event)
+        if (type(version) is int and type(event_version) is int and
+                event_version == version):
+            return True
+    return False
+
+
+def _failed_security_review_on_record(record):
+    """The failed security review the Task record holds before advance acts (#4006).
+
+    #3842 records a failed security review and dispatches its repair in one
+    advance call, so that call's result only arrives after the repair. The
+    COMPLETED security claim with its verdict is already in the record before
+    the call. Read it there and stop the drive first. A claim whose REVIEWER
+    event is already recorded, or whose head already has a repair claim, is
+    left to the existing advance path.
+    """
+    if type(record) is not dict:
+        return None
+    head = _record_head(record)
+    if head is None:
+        return None
+    claims = record.get('review_dispatch_claim')
+    if type(claims) is dict:
+        claims = [claims]
+    elif type(claims) is not list:
+        return None
+    repairs = record.get('review_repair_claims')
+    repaired = ({item.get('head_sha') for item in repairs if type(item) is dict}
+                if type(repairs) is list else set())
+    events = record.get('completion_events')
+    events = events if type(events) is list else []
+    for claim in claims:
+        if type(claim) is not dict:
+            continue
+        if (review_classify.classify_item_kind(claim) !=
+                review_classify.KIND_SECURITY):
+            continue
+        if claim.get('state') != 'COMPLETED' or claim.get('head_sha') != head:
+            continue
+        if head in repaired or _security_review_event(claim, events):
+            continue
+        verdict = review_classify.classify_stored_verdict(claim)
+        if verdict not in _FAILED_REVIEW_WORDS:
+            continue
+        return {'state': ('REVIEW_BLOCKED'
+                          if verdict == review_classify.WORD_BLOCKED else 'REVIEW_FAIL'),
+                'review_kind': review_classify.KIND_SECURITY,
+                'version': review_classify.recorded_version(claim),
+                'head_sha': head}
     return None
 
 
@@ -228,6 +316,21 @@ def drive(*, task_id, store=None, merge=False, max_steps=100, poll_seconds=5,
                 'codes': ['LLMTOOL_SOURCE_CHANGED'],
                 'steps': completed,
             }
+        # #4006: the Task record already holds a failed security review before
+        # the advance call that would record it and dispatch its repair. Stop
+        # here, before that call, so the PM can judge the findings first.
+        record_read = getattr(store, 'get', None) if store is not None else None
+        if callable(record_read):
+            try:
+                record = record_read(task_id)
+            except Exception:
+                record = None
+            failed_security = _failed_security_review_on_record(record)
+            if failed_security is not None:
+                return _review_failed_stop(
+                    task_id,
+                    {'task_id': task_id, 'step': 'RECORD_REVIEW_RESULT', 'codes': []},
+                    failed_security, completed)
         if mac_ci_pending:
             advance_adapters = dict(adapters)
             advance_adapters['pr_number'] = pr_number
