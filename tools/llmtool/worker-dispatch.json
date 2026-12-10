@@ -65,11 +65,11 @@
       "evidence": "https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-7238827457"
     },
     "codex-debug": {
-      "dispatch": "ALLOWED",
+      "dispatch": "PAUSED",
       "decided_by": "Owner",
-      "decided_at": "2026-11-27",
-      "reason": "Owner decision 2026-11-27 (#289 comment 7218927310, relayed by PM): codex-debug is ALLOWED again for AI Debug; claude-debug remains the fallback route.",
-      "evidence": "https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-7218927310"
+      "decided_at": "2026-12-10",
+      "reason": "Owner decision 2026-12-10 (#289 comment 7572977321): paused codex-debug; AI Debug runs on claude-debug.",
+      "evidence": "https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-7572977321"
     },
     "claude-debug": {
       "dispatch": "ALLOWED",
