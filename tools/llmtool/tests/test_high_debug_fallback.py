@@ -485,6 +485,6 @@ class PausedCodexDebugTests(unittest.TestCase):
                 patch.object(dispatch, 'repository_config',
                              return_value={'slug': 'davidcatcat/davidcattoolsproject',
                                            'dispatch_issue': 289, 'dispatch_evidence_pr': 283}):
-            self.assertFalse(high_debug._codex_debug_owner_paused('a' * 32))
-            self.assertTrue(dispatch.evaluate('codex-debug', None, 'a' * 32).allowed)
+            self.assertTrue(high_debug._codex_debug_owner_paused('a' * 32))
+            self.assertFalse(dispatch.evaluate('codex-debug', None, 'a' * 32).allowed)
             self.assertTrue(dispatch.evaluate('claude-debug', None, 'a' * 32).allowed)
