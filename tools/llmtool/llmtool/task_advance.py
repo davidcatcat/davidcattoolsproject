@@ -9481,7 +9481,13 @@ def _fast_forward_steps(root, run, seen=None):
     if len(listed) != 2 or listed[1] != _FF_MAIN_REF or not _HEX40.fullmatch(listed[0]):
         raise _FastForwardRefused('FETCH_FAILED')
     target = listed[0]
-    _ff_git(run, root, ['fetch', '--no-auto-gc', '--no-tags', 'origin', _FF_MAIN_REF], 'FETCH_FAILED')
+    try:
+        _ff_git(run, root, ['fetch', '--no-auto-gc', '--no-tags', 'origin', _FF_MAIN_REF], 'FETCH_FAILED')
+    except _FastForwardRefused:
+        # Another process may fetch main at the same moment, so this fetch can
+        # fail after the exact commit the remote named has already arrived.
+        # That commit is all this fast-forward needs; the check below decides.
+        pass
     _ff_git(run, root, ['cat-file', '-e', f'{target}^{{commit}}'], 'FETCH_FAILED')
     if type(seen) is dict:
         seen.setdefault('merged', target)
