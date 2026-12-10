@@ -1,5 +1,6 @@
 from .remote_log_path import is_valid_remote_log_path
 from . import ec2_test_line as _ec2_line
+from . import remote_receipt_reason as _receipt_reason
 
 # #2281 row 9: fixed total-deadline reserve and SSH-timeout safety margin.
 _REMOTE_WORK_RESERVE_SECONDS = 60
@@ -485,6 +486,7 @@ def _ec2_session(store, task_id, task, executor_task, sha, selected, command_dig
     parsed = _validate_remote_receipt(stdout, sha=sha, modules=selected)
     if (parsed is None or
             (parsed['result'] == 'PASS' and not pass_receipt_covers(parsed, selected))):
+        _receipt_reason.report_refusal(stdout, limit=_REMOTE_LIMIT, shapes=_RECEIPT_SHAPES)
         return outcome('UNKNOWN', 'RECEIPT_INVALID')
     receipt = dict(parsed, task_id=task_id, run_id=task['run_id'],
                    executor_task=executor_task, pm_session=task['pm_session_id'],

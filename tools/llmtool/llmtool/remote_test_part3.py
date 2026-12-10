@@ -108,6 +108,7 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
             return finish('UNAVAILABLE', code)
         parsed = _validate_remote_receipt(stdout, sha=sha, modules=selected)
         if parsed is None:
+            _receipt_reason.report_refusal(stdout, limit=_REMOTE_LIMIT, shapes=_RECEIPT_SHAPES)
             return finish('UNKNOWN', 'RECEIPT_INVALID')
         # #2119 WP-1: keep the incident receipt shape unchanged (design section 5.2).
         parsed.pop('module_results', None)
