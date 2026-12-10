@@ -83,6 +83,15 @@ class AcceptedOperationsTests(unittest.TestCase):
         parsed = self.parse(arguments)
         self.assertEqual((parsed.command, parsed.name), ("rebind", "task1"))
 
+    def test_worktree_name_commands_are_accepted(self):
+        for operation in ("verify", "status", "repair"):
+            with self.subTest(operation=operation):
+                arguments = build(operation, {"name": "task1"})
+                self.assertEqual(arguments, [operation, "task1"])
+                parsed = self.parse(arguments)
+                self.assertEqual((parsed.command, parsed.name),
+                                 (operation, "task1"))
+
     def test_reconcile_arguments_are_accepted(self):
         arguments = build("reconcile", {})
         self.assertEqual(arguments, ["reconcile"])
@@ -123,6 +132,9 @@ class RefusalTests(unittest.TestCase):
             ("retire-execute", {"name": "task1", "backup_to": "/b"}, "digest"),
             ("retire-execute", {"name": "task1", "digest": DIGEST}, "backup_to"),
             ("rebind", {}, "name"),
+            ("verify", {}, "name"),
+            ("status", {}, "name"),
+            ("repair", {}, "name"),
         )
         for operation, facts, detail in cases:
             with self.subTest(operation=operation, detail=detail):
@@ -158,6 +170,15 @@ class RefusalTests(unittest.TestCase):
                                 "backup_to": "/b"}, "digest"),
             ("retire-execute", {"name": "task1", "digest": DIGEST,
                                 "backup_to": ""}, "backup_to"),
+            ("verify", {"name": ""}, "name"),
+            ("verify", {"name": "-task1"}, "name"),
+            ("verify", {"name": 5}, "name"),
+            ("status", {"name": ""}, "name"),
+            ("status", {"name": "-task1"}, "name"),
+            ("status", {"name": 5}, "name"),
+            ("repair", {"name": ""}, "name"),
+            ("repair", {"name": "-task1"}, "name"),
+            ("repair", {"name": 5}, "name"),
         )
         for operation, facts, detail in cases:
             with self.subTest(operation=operation, detail=detail, facts=facts):
@@ -172,6 +193,9 @@ class RefusalTests(unittest.TestCase):
             ("retire-execute", {"name": "task1", "digest": DIGEST,
                                 "backup_to": "/b", "branch": "b"}, "branch"),
             ("rebind", {"name": "task1", "path": "/p"}, "path"),
+            ("verify", {"name": "task1", "path": "/p"}, "path"),
+            ("status", {"name": "task1", "digest": DIGEST}, "digest"),
+            ("repair", {"name": "task1", "branch": "b"}, "branch"),
             ("reconcile", {"name": "task1"}, "name"),
         )
         for operation, facts, detail in cases:
