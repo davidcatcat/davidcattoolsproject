@@ -6,6 +6,8 @@ real: threads in this process and separate Python processes share the line
 through the file system. No test data is credential-shaped.
 """
 
+import contextlib
+import io
 import json
 import os
 import signal
@@ -270,6 +272,7 @@ class LineInvariantTests(LineCase):
             return session
 
         results = {}
+        refusals = io.StringIO()
 
         def call(ident):
             barrier.wait(WAIT)
@@ -277,10 +280,13 @@ class LineInvariantTests(LineCase):
                 session_for(ident), send=lambda: None, budget=0,
                 place=(f'thread-{ident}', SHA))
 
-        self.join_all([self.thread(call, ident) for ident in range(count)])
+        with contextlib.redirect_stderr(refusals):
+            self.join_all([self.thread(call, ident) for ident in range(count)])
+        # Check every caller's answer first: a refused caller shows its cause.
+        self.assertEqual(results, {ident: (line.RAN, ident) for ident in range(count)},
+                         refusals.getvalue())
         self.assertEqual(sorted(runs), list(range(count)))  # none lost or doubled
         self.assertEqual(max(peak), 1)                       # never two past the line
-        self.assertEqual(results, {ident: (line.RAN, ident) for ident in range(count)})
         self.assertEqual(line.places(self.dir), [])
 
     def test_processes_run_one_at_a_time_and_each_exactly_once(self):
@@ -289,10 +295,16 @@ class LineInvariantTests(LineCase):
         log = self.base / 'runs.log'
         children = [self.spawn(_RUNNER, self.dir, marker, str(log), str(ident))
                     for ident in range(count)]
+        answers = {}
         for ident, child in enumerate(children):
             out, err = child.communicate(timeout=WAIT * 3)
-            self.assertEqual(child.returncode, 0, err[-2000:])
-            self.assertEqual(out.strip(), f'RAN done-{ident}')
+            answers[ident] = (child.returncode, out.strip(), err[-2000:])
+        # One assertion over every child's answer, so a child that refused or
+        # did not run shows what every caller got back, its refusal cause too.
+        self.assertEqual(
+            {ident: (code, out) for ident, (code, out, _) in answers.items()},
+            {ident: (0, f'RAN done-{ident}') for ident in range(count)},
+            answers)
         entries = log.read_text().split()
         self.assertNotIn('OVERLAP', entries)
         self.assertEqual(sorted(entries, key=int), [str(i) for i in range(count)])
