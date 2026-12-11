@@ -222,16 +222,40 @@ a mark in TreeGuard's record whenever a removal begins. It is rejected: it chang
 TreeGuard's record for the rare case of a refusal right after an allowed plan
 together with a killed script.
 
-**Time limits.** TreeGuard runs `git worktree remove` through `run_git`
-(`tools/treeguard/treeguard/git_run.py`). That file is outside this Task's
-`read_paths`; the review of this note reports that it stops a Git call after a
-time limit. So a large removal can be cut short although the script waits. No
-new state follows. If the stop is reported as `GitError`, TreeGuard locks what is
+### Time limits
+
+**Now.** TreeGuard runs `git worktree remove` through `run_git`
+(`tools/treeguard/treeguard/git_run.py`), which takes no time limit from its
+caller and always stops a Git call after its own `TIMEOUT_SECONDS`, 120. (That
+file is outside this Task's `read_paths`; this is the reviewer's and the PM's
+reading.) So a large removal can be cut short although the script waits. No new
+state follows. If the stop is reported as `GitError`, TreeGuard locks what is
 left and sets `ACTIVE`; if it is another error, TreeGuard's record stays
 `RETIRING` and settle runs `repair`. The table covers both. But a part-removed
-worktree counts as dirty and needs the PM, so a normal large worktree must not
-reach the limit: Package A gives this one call 600 seconds, as a backup's Git
-call has (engine, `BACKUP_GIT_SECONDS`).
+worktree counts as dirty and needs the PM, so a normal worktree must not reach
+the limit.
+
+**The change to `run_git`.** It gains an optional time limit in seconds. The
+`git worktree remove` in `TreeGuard.retire_execute` (engine) is the only call
+that passes one. Every other call, including the `git worktree unlock` just
+before it, passes none and keeps the fixed 120 seconds. Arguments, results and
+errors stay as they are for all calls.
+
+**The value is not decided here.** Nobody has measured how long removing a
+bootstrapped worktree takes.
+
+| Question | Answer |
+|---|---|
+| Where does the value live? | In the user's TreeGuard setting file (lifecycle, `TREEGUARD_SETTING_PATH`), as a new optional key `retire_remove_seconds`, a whole number of at least 1. `operations` in `tools/llmtool/llmtool/treeguard_setting.py` refuses any extra key today, so that module learns this one; a malformed value is refused as `TREEGUARD_SETTING_INVALID`. llmtool passes it on as a new option of the second command, `--remove-seconds`. No code holds a number for it. |
+| Who measures, and when? | The PM, on the first trial removals after Package A is installed: bootstrapped worktrees removed with the PM's command under "A normal retire", not by task-end, so task-end's wait does not stop the script. The script reports how long execute took. That includes TreeGuard's checks, so it is never less than Git's own time. |
+| How is it set? | The PM records the times on #3989, asks for a value above the longest one, and the user's setting gets it. A later measurement changes the setting, not the code. |
+| What holds until then? | No key, so no option, so `run_git`'s 120 seconds. The setting names `retire` only for the trials. If a trial reaches the limit, its worktree ends as the settle table says, with its branch kept. That gives no measurement, only that 120 is too short; the PM then has the key set to a larger trial value, recorded as one. |
+
+The script's wait for the first command and for `repair` is no new value either:
+it is the one creation has (lifecycle, `TREEGUARD_TIMEOUT_SECONDS`). It was not
+measured for these commands; the trials show whether it fits. Being too short
+removes nothing: neither command deletes, and a stopped `repair` leaves the D6
+record `RETIRING`.
 
 A normal retire writes no backup, because the commits are proved published.
 Whether it ends inside the caller's 120 seconds was not measured; if it does not,
@@ -317,13 +341,14 @@ after a restart and was not rebound in TreeGuard (engine, `TreeGuard.rebind`).
 
 | File | Change |
 |---|---|
-| `tools/treeguard/treeguard/engine.py` | `regenerable` and `expected_head` in plan and execute; save HEAD with `RETIRING`; 600 seconds for `git worktree remove` |
-| `tools/treeguard/treeguard/git_run.py` | Only if `run_git` cannot already be given a time limit |
-| `tools/treeguard/treeguard/cli.py` | `--regenerable`, `--expected-head`; `policy` argument of `main`; the removed-files count |
-| `tools/treeguard/README.md` | The two options; the "does not do" line on ignored files |
+| `tools/treeguard/treeguard/engine.py` | `regenerable` and `expected_head` in plan and execute; save HEAD with `RETIRING`; pass the caller's time limit, if any, to `git worktree remove` |
+| `tools/treeguard/treeguard/git_run.py` | `run_git` takes an optional time limit; a call without one keeps the 120 seconds |
+| `tools/treeguard/treeguard/cli.py` | `--regenerable`, `--expected-head`; `--remove-seconds` for `retire-execute`; `policy` argument of `main`; the removed-files count |
+| `tools/treeguard/README.md` | The three options; the "does not do" line on ignored files |
 | `tools/llmtool/scripts/d6_treeguard_retire.py` (new) | The runner and its policy |
-| `tools/llmtool/scripts/d6_worktree_lifecycle.py` | The TreeGuard branch of retire, `RETIRING`, lock handover, settle verb |
-| `tools/llmtool/llmtool/treeguard_command.py` | The two new facts for the retire commands |
+| `tools/llmtool/scripts/d6_worktree_lifecycle.py` | The TreeGuard branch of retire, `RETIRING`, lock handover, settle verb; pass the setting's time limit on; report how long execute took |
+| `tools/llmtool/llmtool/treeguard_command.py` | The two new facts for the retire commands, and the time limit for the second |
+| `tools/llmtool/llmtool/treeguard_setting.py` | The optional key `retire_remove_seconds` |
 | `tools/llmtool/llmtool/task_end_worktrees.py` | `_handle` only: the reason for, and settling of, a `RETIRING` record |
 | the existing test files of these modules | The PM adds their paths at dispatch |
 
@@ -345,6 +370,9 @@ below:
    refused execute gives the previous state when the script read the answer, and
    `REPAIR` when it was killed before that.
 8. A TreeGuard worktree is never removed by llmtool's own `git worktree remove`.
+9. A time limit in the setting reaches `git worktree remove` and no other Git
+   call; without the key every call has `run_git`'s own. Pinned by the value
+   passed, not by time.
 
 ### Package B: end-of-Task merge evidence (llmtool's own gate)
 
@@ -427,15 +455,16 @@ keeps its code.
   PM's text, not from the PR.
 - Whether an existing test pins something item 7 depends on; no test file was in
   `read_paths`.
-- How long a normal removal takes.
+- How long a normal removal takes, or TreeGuard's plan and `repair`. The first
+  trial removals measure it ("Time limits").
 - Who calls task-end. Its module text says nothing does yet; the goal says a
   caller exists. Whether that caller asks again after a timeout is unknown.
 - What llmtool's merge record holds, which Package B needs.
 - TreeGuard modules outside `read_paths`: `verify.py`, `lease.py`, `holders.py`,
   `backup_scope.py`, `git_run.py`, `cli_output.py`. Their behaviour is taken from
-  how the engine uses them. That `run_git` in `git_run.py` has a time limit is the
-  reviewer's finding; its length, whether it can be set per call, and which error
-  it raises must be read in Package A.
+  how the engine uses them. The fixed 120 seconds of `run_git` in `git_run.py` is
+  the reviewer's and the PM's reading; which error it raises at the limit must be
+  read in Package A.
 - Whether every path in `RETENTION_PATHS`, and every `.pyc` file, is ignored by
   Git. One that is not would make TreeGuard refuse as dirty.
 - That the bootstrap, and the code that reads ENV-2 state, refuse `RETIRING`. A
