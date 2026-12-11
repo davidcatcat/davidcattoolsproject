@@ -243,17 +243,21 @@ class UnknownFactTests(unittest.TestCase):
 
     def test_an_unreadable_fact_keeps_the_worktree(self):
         cases = (
-            lambda name, root, ended_id, items: None,
-            lambda name, root, ended_id, items: _facts(unique_commits=None),
-            lambda name, root, ended_id, items: _facts(
+            (lambda name, root, ended_id, items: None,
+             tew.REASON_FACT_UNKNOWN),
+            (lambda name, root, ended_id, items: _facts(unique_commits=None),
+             tew.REASON_FACT_UNKNOWN + ':unique_commits'),
+            (lambda name, root, ended_id, items: _facts(
                 all_tasks_ended=None, process_in_use=None),
-            lambda name, root, ended_id, items: {key: True for key in ()},
+             tew.REASON_FACT_UNKNOWN + ':all_tasks_ended'),
+            (lambda name, root, ended_id, items: {key: True for key in ()},
+             tew.REASON_FACT_UNKNOWN),
         )
-        for facts in cases:
+        for facts, reason in cases:
             result, removed = self._run(facts)
             self.assertEqual(
                 (result.outcomes[0].result, result.outcomes[0].reason),
-                (tew.KEPT, tew.REASON_FACT_UNKNOWN))
+                (tew.KEPT, reason))
             self.assertEqual(removed, [])
 
     def test_a_fact_finder_that_raises_keeps_the_worktree(self):
