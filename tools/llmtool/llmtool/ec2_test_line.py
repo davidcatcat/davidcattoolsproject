@@ -29,9 +29,10 @@ Invariants:
 4. Leaving the line, normally or by any error or interrupt, releases the
    place (``run_in_line`` removes and unlocks it in ``finally``).
 5. A lower place whose file has gone since it was listed belongs to a caller
-   that has left and no longer counts. A call's own place file going missing
-   while it waits is not safe: the call is refused instead of running without
-   a place.
+   that has left and no longer counts, once a second look confirms it. A call's
+   own place file that is absent at one look is looked at once more within the
+   wait; only an absence that lasts is unsafe, and the call is then refused
+   instead of running without a place.
 
 Bounds: when the first call in line gets a busy answer from EC2 (exit 75 with
 no output) it keeps its place and retries every ``BUSY_RETRY_SECONDS`` for no
@@ -57,13 +58,22 @@ from .user_state_paths import UserStateDirError, user_state_dir
 
 __all__ = (
     'BUSY_RETRY_SECONDS', 'LINE_DIRNAME', 'LINE_UNSAFE', 'POLL_SECONDS',
-    'RAN', 'REFUSED', 'SKIPPED', 'LineUnsafe', 'default_line_dir', 'places',
+    'RAN', 'REFUSED', 'SKIPPED', 'STEP_LIST_DIR', 'STEP_OPEN_DIR',
+    'STEP_OWN_PLACE', 'LineUnsafe', 'default_line_dir', 'places',
     'run_in_line', 'send_until_free',
 )
 
 LINE_DIRNAME = 'ec2-test-line'
 ARRIVAL_NAME = 'arrival.lock'
 LINE_UNSAFE = 'EC2_TEST_LINE_UNSAFE'
+# Fixed short names printed beside the error kind; they carry no path or value.
+STEP_LINE_DIR = 'line-dir'
+STEP_OPEN_DIR = 'open-dir'
+STEP_OPEN_FILE = 'open-file'
+STEP_LIST_DIR = 'list-dir'
+STEP_OWN_PLACE = 'own-place'
+STEP_TAKE_TICKET = 'take-ticket'
+STEP_READ_PLACES = 'read-places'
 REFUSED = 'REFUSED'
 SKIPPED = 'SKIPPED'
 RAN = 'RAN'
@@ -87,9 +97,10 @@ class LineUnsafe(Exception):
 
     code = LINE_UNSAFE
 
-    def __init__(self, cause=None):
+    def __init__(self, cause=None, step=None):
         super().__init__(LINE_UNSAFE)
         self.cause = cause
+        self.step = step
 
 
 def _refusal_line(error):
@@ -97,8 +108,15 @@ def _refusal_line(error):
     cause = getattr(error, 'cause', None)
     if not isinstance(cause, BaseException):
         cause = error
+    step = getattr(error, 'step', None)
+    if not isinstance(step, str):
+        step = getattr(cause, 'step', None)
     try:
-        sys.stderr.write('ec2-test-line refused: %s\n' % type(cause).__name__)
+        if isinstance(step, str):
+            sys.stderr.write('ec2-test-line refused: %s: %s\n' % (
+                step, type(cause).__name__))
+        else:
+            sys.stderr.write('ec2-test-line refused: %s\n' % type(cause).__name__)
     except (OSError, ValueError):
         pass
 
@@ -110,7 +128,7 @@ def default_line_dir(env=None, home=None):
     try:
         return os.path.join(user_state_dir(env, home), LINE_DIRNAME)
     except UserStateDirError:
-        raise LineUnsafe() from None
+        raise LineUnsafe(step=STEP_LINE_DIR) from None
 
 
 def _owned(info, kind):
@@ -127,13 +145,13 @@ def _open_dir(path):
         except FileExistsError:
             pass
         if stat.S_ISLNK(os.lstat(path).st_mode):
-            raise LineUnsafe()
+            raise LineUnsafe(step=STEP_OPEN_DIR)
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as error:
-        raise LineUnsafe(error) from None
+        raise LineUnsafe(error, step=STEP_OPEN_DIR) from None
     try:
         if not _owned(os.fstat(fd), stat.S_ISDIR):
-            raise LineUnsafe()
+            raise LineUnsafe(step=STEP_OPEN_DIR)
     except BaseException:
         os.close(fd)
         raise
@@ -142,11 +160,14 @@ def _open_dir(path):
 
 def _open_file(dir_fd, name, flags):
     """Open one owner-only regular file in the line directory."""
-    fd = os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+    try:
+        fd = os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+    except OSError as error:
+        raise LineUnsafe(error, step=STEP_OPEN_FILE) from None
     try:
         info = os.fstat(fd)
         if not _owned(info, stat.S_ISREG) or info.st_nlink != 1:
-            raise LineUnsafe()
+            raise LineUnsafe(step=STEP_OPEN_FILE)
     except BaseException:
         os.close(fd)
         raise
@@ -155,7 +176,10 @@ def _open_file(dir_fd, name, flags):
 
 def _names(dir_fd, path):
     """Return ``[(ticket, name)]`` of the place files, in arrival order."""
-    names = os.listdir(dir_fd) if os.listdir in os.supports_fd else os.listdir(path)
+    try:
+        names = os.listdir(dir_fd) if os.listdir in os.supports_fd else os.listdir(path)
+    except OSError as error:
+        raise LineUnsafe(error, step=STEP_LIST_DIR) from None
     found = []
     for name in names:
         match = _PLACE.fullmatch(name)
@@ -169,12 +193,13 @@ def _held(dir_fd, name, *, remove):
 
     A place whose lock can be taken has no living holder; with ``remove`` it
     is deleted. A place that cannot be opened for another reason than being
-    gone still counts (fail closed).
+    gone still counts (fail closed). A file that is absent at this look raises
+    ``FileNotFoundError`` so the caller can look again before deciding it left.
     """
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
     except FileNotFoundError:
-        return False
+        raise
     except OSError:
         return True
     try:
@@ -216,23 +241,38 @@ class _Place:
         self.path, self.dir_fd, self.ticket, self.name, self.fd = (
             path, dir_fd, ticket, name, fd)
 
+    def _look(self):
+        """One look at this call's own place: its stat, or None when absent."""
+        try:
+            return os.stat(self.name, dir_fd=self.dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            raise LineUnsafe(error, step=STEP_OWN_PLACE) from None
+
     def _still_placed(self):
         """Refuse when this call's own place file has gone or been replaced.
 
         A lower place file that has gone means its caller left (``_held``), but
         this call cannot safely run without its own place: another call could
-        then take the line at the same time.
+        then take the line at the same time. An entry absent at one look is
+        looked at once more within this wait; a brief absence is not unsafe,
+        while a lasting absence or any other sign is.
         """
         if self.fd is None:
-            raise LineUnsafe()
+            raise LineUnsafe(step=STEP_OWN_PLACE)
+        named = self._look()
+        if named is None:
+            named = self._look()
+        if named is None:
+            raise LineUnsafe(FileNotFoundError(), step=STEP_OWN_PLACE)
         try:
-            named = os.stat(self.name, dir_fd=self.dir_fd, follow_symlinks=False)
             held = os.fstat(self.fd)
         except OSError as error:
-            raise LineUnsafe(error) from None
+            raise LineUnsafe(error, step=STEP_OWN_PLACE) from None
         if (not _owned(held, stat.S_ISREG) or held.st_nlink != 1 or
                 (named.st_dev, named.st_ino) != (held.st_dev, held.st_ino)):
-            raise LineUnsafe()
+            raise LineUnsafe(step=STEP_OWN_PLACE)
 
     def wait_turn(self):
         """Block until no earlier place is held (invariants 1 to 3).
@@ -247,14 +287,23 @@ class _Place:
             earlier = [name for ticket, name in _names(self.dir_fd, self.path)
                        if ticket < self.ticket]
             holding = False
+            missing = False
             for name in earlier:
                 try:
                     if _held(self.dir_fd, name, remove=True):
                         holding = True
                         break
                 except FileNotFoundError:
-                    continue  # listed, then left before the look: it has gone
+                    missing = True
+                    continue
             if not holding:
+                if missing:
+                    # A listed place went before this look. Look again within
+                    # the wait already in progress: a brief absence is not a
+                    # departure, and a place present again is still waited for.
+                    waited = True
+                    _wait(POLL_SECONDS)
+                    continue
                 return waited
             waited = True
             _wait(POLL_SECONDS)
@@ -284,7 +333,7 @@ def _enter(path, label, head):
             known = [ticket for ticket, _ in _names(dir_fd, path)]
             ticket = max([_read_counter(lock_fd)] + known) + 1
             if ticket > _TICKET_LIMIT:
-                raise LineUnsafe()
+                raise LineUnsafe(step=STEP_TAKE_TICKET)
             name = 'place-%012d.json' % ticket
             fd = _open_file(dir_fd, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
             place = _Place(path, dir_fd, ticket, name, fd)
@@ -322,11 +371,11 @@ def places(line_dir=None):
     except FileNotFoundError:
         return []
     except OSError:
-        raise LineUnsafe() from None
+        raise LineUnsafe(step=STEP_READ_PLACES) from None
     found = []
     try:
         if not _owned(os.fstat(dir_fd), stat.S_ISDIR):
-            raise LineUnsafe()
+            raise LineUnsafe(step=STEP_READ_PLACES)
         for ticket, name in _names(dir_fd, path):
             try:
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
@@ -400,8 +449,8 @@ def run_in_line(session, *, send, budget, place, recheck=None, line_dir=None):
     ``send`` with the busy retry of ``send_until_free``. An unsafe line
     returns ``(REFUSED, LINE_UNSAFE)`` before anything runs. The place is
     released on every exit, including exceptions and interrupts. A refusal
-    also writes one line to standard error naming the error, with no path,
-    user name or task data, so the cause is not lost.
+    also writes one line to standard error naming the step and the error kind,
+    with no path, user name or task data, so the cause is not lost.
     """
     label, head = place
     try:
