@@ -4,8 +4,8 @@ a free place.
 
 No SSH, network, host access or Claude process: every host call goes through
 the injected transports of test_remote_claude_route_wiring_3718, a full host is
-a real host lock in the temporary lock directory, and a Mac run is the injected
-route runner. Fixed, non-secret values only (Owner #763 A).
+a real host lock and a held host a real hold record in the temporary lock
+directory, and a Mac run is the injected route runner. Fixed, non-secret values only (Owner #763 A).
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from llmtool import remote_route_setting as rrs
 from llmtool.developer_routes import claude as claude_route
 
 from test_remote_claude_route_wiring_3718 import (
-    LOCAL_EXECUTABLE, REMOTE_CONFIG_DIR, REMOTE_EXECUTABLE, _DirTransport,
+    LOCAL_EXECUTABLE, REMOTE_EXECUTABLE, _DirTransport,
     _ProcessTransport, _Run, _TmpCase, _host_entry, _local_runner, _never,
     setUpModule, tearDownModule)
 
@@ -66,14 +66,31 @@ def _full(*hosts):
             rdr._release_host_gate(host, fd, shared=False)
 
 
-def _run_with_full(run, *hosts):
-    with run.active(), _full(*hosts):
+@contextlib.contextmanager
+def _held(*hosts):
+    """Record a hold on each host that this run cannot free (no launch record),
+    as an earlier run with an unconfirmed cleanup leaves one."""
+    try:
+        for host in hosts:
+            rdr._persist_host_hold(host.casefold(), {})
+        yield
+    finally:
+        for host in hosts:
+            rdr._clear_host_hold(host.casefold())
+
+
+def _run_with_full(run, *hosts, held=False):
+    with run.active(), (_held if held else _full)(*hosts):
         return run.delegate()
 
 
 def _first_line(developer):
     excerpt = developer.get('stderr_excerpt')
     return excerpt.split('\n', 1)[0] if type(excerpt) is str else None
+
+
+def _names_no_place(developer):
+    return (_first_line(developer) or '')[:len(PLACE)] != PLACE
 
 
 class SelectionTests(_TmpCase):
@@ -96,8 +113,8 @@ class SelectionTests(_TmpCase):
 
 class HostOrderTests(_TmpCase):
     def test_a_run_goes_to_the_first_host_with_a_free_place(self):
-        for name, full, executable, host in (('a', (), REMOTE_EXECUTABLE, FIRST),
-                                             ('b', (FIRST,), SECOND_EXECUTABLE, SECOND)):
+        for name, full, executable in (('a', (), REMOTE_EXECUTABLE),
+                                       ('b', (FIRST,), SECOND_EXECUTABLE)):
             with self.subTest(full=full):
                 dir_t, proc_t = _DirTransport(), _ProcessTransport()
                 run = _Run(self.tmp, name=name, setting=_setting(_first(), _second()),
@@ -108,12 +125,8 @@ class HostOrderTests(_TmpCase):
                 self.assertEqual(dir_t.ops, ['prepare', 'collect', 'remove'])
                 developer = run.developer
                 self.assertEqual(developer['state'], 'DEVELOPER_RESPONDED')
-                # The result names the host by its setting name and nothing
-                # else about it: no user, path, key or account.
-                self.assertEqual(_first_line(developer), PLACE + host)
-                for detail in ('runner', '/srv/', REMOTE_CONFIG_DIR, 'acct-alpha',
-                               executable):
-                    self.assertNotIn(detail, developer['stderr_excerpt'])
+                # A run on a named host is not named in the result.
+                self.assertTrue(_names_no_place(developer))
                 self.assertNotIn(mock.call('claude'), run.which.call_args_list)
 
     def test_one_host_without_the_value_records_as_before(self):
@@ -122,28 +135,33 @@ class HostOrderTests(_TmpCase):
                    process_transport=_ProcessTransport())
         self.assertEqual(run.run(), 0)
         self.assertEqual(run.developer['state'], 'DEVELOPER_RESPONDED')
-        self.assertNotEqual((_first_line(run.developer) or '')[:len(PLACE)], PLACE)
+        self.assertTrue(_names_no_place(run.developer))
 
 
 class NoFreePlaceTests(_TmpCase):
-    def test_with_the_value_on_the_mac_takes_the_run_with_no_host_call(self):
-        requests = []
-        proc_t = _ProcessTransport()
-        dir_t = _DirTransport()
-        run = _Run(self.tmp, setting=_setting(_first(), _second(), full_to_mac='on'),
-                   route_runner=_local_runner(requests), dir_transport=dir_t,
-                   process_transport=proc_t)
-        self.assertEqual(_run_with_full(run, FIRST, SECOND), 0)
-        self.assertEqual((dir_t.ops, proc_t.runs, proc_t.host_checks), ([], [], 0))
-        self.assertEqual(len(requests), 1)
-        request, kwargs = requests[0]
-        self.assertEqual(request['executable'], LOCAL_EXECUTABLE)
-        self.assertEqual(type(kwargs['boundary']).__name__, 'GatedBoundary')
-        self.assertNotIn('runner', kwargs)
-        run.for_platform.assert_called_once_with(denied_dirs=['.claude'], allow_claude_tmp=True)
-        developer = run.developer
-        self.assertEqual(developer['state'], 'DEVELOPER_RESPONDED')
-        self.assertEqual(_first_line(developer), MAC_LINE)
+    def test_with_the_value_on_the_mac_takes_the_run_when_hosts_are_full_or_held(self):
+        for name, held in (('a', False), ('b', True)):
+            with self.subTest(held=held):
+                requests = []
+                proc_t = _ProcessTransport()
+                dir_t = _DirTransport()
+                run = _Run(self.tmp, name=name,
+                           setting=_setting(_first(), _second(), full_to_mac='on'),
+                           route_runner=_local_runner(requests), dir_transport=dir_t,
+                           process_transport=proc_t)
+                self.assertEqual(_run_with_full(run, FIRST, SECOND, held=held), 0)
+                # Nothing was started for this run on any host.
+                self.assertEqual((dir_t.ops, proc_t.runs), ([], []))
+                self.assertEqual(len(requests), 1)
+                request, kwargs = requests[0]
+                self.assertEqual(request['executable'], LOCAL_EXECUTABLE)
+                self.assertEqual(type(kwargs['boundary']).__name__, 'GatedBoundary')
+                self.assertNotIn('runner', kwargs)
+                run.for_platform.assert_called_once_with(denied_dirs=['.claude'],
+                                                         allow_claude_tmp=True)
+                developer = run.developer
+                self.assertEqual(developer['state'], 'DEVELOPER_RESPONDED')
+                self.assertEqual(_first_line(developer), MAC_LINE)
 
     def test_with_the_value_off_or_absent_the_run_ends_as_on_main(self):
         for name, word in (('a', 'off'), ('b', None)):
@@ -172,7 +190,7 @@ class UncertainOutcomeTests(_TmpCase):
         developer = run.developer
         self.assertEqual(developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
         self.assertEqual(developer['error_code'], rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED)
-        self.assertEqual(_first_line(developer), PLACE + FIRST)
+        self.assertTrue(_names_no_place(developer))
         self.assertNotIn(mock.call('claude'), run.which.call_args_list)
         run.for_platform.assert_not_called()
 

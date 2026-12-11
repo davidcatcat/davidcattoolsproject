@@ -79,7 +79,6 @@ from .developer_routes.gw_agent import (_GATEWAY_DATA_CLASS, _normalize_gw_agent
 from .developer_routes.agy import _CONVERSATION as AGY_CONVERSATION
 from .developer_routes.claude import (CLAUDE_ROUTE_MAC, CLAUDE_ROUTE_REMOTE,
                                       REMOTE_OUTCOME_ACCEPTED, REMOTE_OUTCOME_FAILED,
-                                      REMOTE_OUTCOME_UNAVAILABLE,
                                       REMOTE_OUTCOME_UNKNOWN, claude_route_setting_path,
                                       remote_no_free_place, run_remote_claude,
                                       select_claude_hosts, select_claude_route)
@@ -10074,21 +10073,19 @@ def _claude_remote_d6_cause(registration, snapshot, write_paths, config):
 
 
 def _record_claude_remote_outcome(store, task_id, developer, model, state, code,
-                                  error_cause=None, place=None):
+                                  error_cause=None):
     """#3718 R-4: store a Claude run that ended unavailable or with an unknown outcome.
 
     ``state`` is DEVELOPER_UNAVAILABLE or DEVELOPER_OUTCOME_UNKNOWN and
     ``code`` the fixed code of the setting refusal or of the remote run's own
     result. ``error_cause`` is the fixed code of the post-apply D6 check of a
-    remote run (_claude_remote_d6_cause), else absent. ``place`` names where
-    the run started or may have started (_attach_claude_run_place). No
-    artifact, usage or execution facts are invented.
+    remote run (_claude_remote_d6_cause), else absent. No artifact, usage or
+    execution facts are invented.
     """
     developer.update(state=state, provider_type='claude-cli', model=model,
                      error_code=code, artifact=None, artifact_sha256=None)
     if error_cause is not None:
         developer['error_cause'] = error_cause
-    _attach_claude_run_place(developer, place)
     store.update(task_id, developer=developer)
     _print(_task_view(store.get(task_id)))
     return 1
@@ -10098,12 +10095,6 @@ def _record_claude_remote_outcome(store, task_id, developer, model, state, code,
 _CLAUDE_MAC_FULL_FALLBACK = 'HOST_FULL'
 
 
-def _claude_host_place(entry):
-    """Where a Claude run started on a named host: the entry's setting name only."""
-    host = entry.get('host') if type(entry) is dict else None
-    return SimpleNamespace(executed_host=host) if type(host) is str else None
-
-
 def _claude_mac_place():
     """A Claude run that went to the Mac because no named host had a free place."""
     return SimpleNamespace(executed_host=None, executed_on='MAC',
@@ -10111,13 +10102,13 @@ def _claude_mac_place():
 
 
 def _attach_claude_run_place(developer, place):
-    """Name where a Claude Developer run executed, for the PM.
+    """Say that a Claude Developer run went to the Mac, and why, for the PM.
 
-    ``place`` is _claude_host_place (the host's setting name, nothing else
-    about the host: no address, key path or account) or _claude_mac_place;
-    None (no named host could be chosen, or no remote setting) changes
-    nothing. The line is the first line of ``developer.stderr_excerpt``, as
-    the OpenCode route writes it (_attach_opencode_run_place). Never raises.
+    ``place`` is _claude_mac_place only for a run that went to the Mac with
+    full_to_mac on because no named host had a free place; None (every other
+    run) changes nothing. A run on a named host is not named. The line is the
+    first line of ``developer.stderr_excerpt``, as the OpenCode route writes
+    it (_attach_opencode_run_place). Never raises.
     """
     if place is not None:
         _attach_opencode_run_place(developer, place, True)
@@ -10178,12 +10169,13 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     host call. When every named host has no free place, the run ends as on
     main under the first host's code, unless the setting carries
     ``"full_to_mac": "on"`` (#3987 form): then the same request runs on the
-    Mac, with no host call for it. A refused setting and a launched or
-    uncertain remote run never lead to another host or the Mac. With several
-    hosts or full_to_mac on, the result names where the run executed (the
-    host's setting name, or the Mac and why) as the first line of
-    ``developer.stderr_excerpt``; a one-host setting without full_to_mac, and
-    no setting, record exactly as before.
+    Mac, as the OpenCode route does: each host was only asked for a free place
+    (a host under a hold counts as having none, and checking a hold starts no
+    run), so this run started nothing on any named host. A refused setting
+    and a launched or uncertain remote run never lead to another host or the
+    Mac. A run that goes to the Mac this way says so and why as the first line
+    of ``developer.stderr_excerpt``; every other run records exactly as
+    before, and a run on a named host is not named.
     """
     retry = expected_failed_developer is not None
     owner_ref = getattr(args, 'owner_ref', None)
@@ -10260,10 +10252,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     # free place on any of them go to the Mac.
     claude_route, remote_entries, setting_refusal, full_to_mac = select_claude_hosts(
         claude_route_setting_path() if route_setting_path is None else route_setting_path)
-    # Only these settings name where the run executed; every other one
-    # records exactly as before.
-    place_open = (claude_route == CLAUDE_ROUTE_REMOTE and
-                  (len(remote_entries) > 1 or full_to_mac))
+    # Set only when a run goes to the Mac because no named host had a free place.
     run_place = None
     if claude_route == CLAUDE_ROUTE_MAC:
         executable = shutil.which('claude')
@@ -10465,8 +10454,6 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 if not remote_no_free_place(remote_run):
                     # Launched, uncertain or refused for another reason: the
                     # run ends with this host; no other host and no Mac run.
-                    if place_open and remote_run['kind'] != REMOTE_OUTCOME_UNAVAILABLE:
-                        run_place = _claude_host_place(entry)
                     break
                 # #4028: this host had no free place and launched nothing.
                 if first_full is None:
@@ -10480,8 +10467,10 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     remote_run = None
         if remote_run is None:
             if claude_route == CLAUDE_ROUTE_REMOTE:
-                # #3987: full_to_mac is on and no named host had a free place:
-                # the same request on the Mac, decided before any connection.
+                # #3987: full_to_mac is on and every named host answered with no
+                # free place (busy or held) and NOT_LAUNCHED: this run started
+                # nothing on any host, so the same request runs on the Mac.
+                run_place = _claude_mac_place()
                 executable = shutil.which('claude')
                 if executable is None:
                     raise RouteError('CLAUDE_MAC_UNAVAILABLE')
@@ -10492,7 +10481,6 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     raise RouteError('BLOCKED_WRITE_ISOLATION') from None
                 route.config['executable'] = executable
                 route_request = dict(route_request, executable=executable)
-                run_place = _claude_mac_place()
             execute = run_route if route_runner is None else route_runner
             result = execute(route, route_request, gate=route_gate, boundary=GatedBoundary(),
                              snapshot=capture_snapshot)
@@ -10515,8 +10503,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     if remote_run['kind'] == REMOTE_OUTCOME_UNKNOWN
                     else 'DEVELOPER_UNAVAILABLE', remote_run['code'],
                     error_cause=_claude_remote_d6_cause(
-                        registration, snapshot, write_paths, config),
-                    place=run_place)
+                        registration, snapshot, write_paths, config))
             result = remote_run['result']
         _record_skill_delivery(task, registration, snapshot, 'claude', model,
                                card_prefix_sha256, result)
