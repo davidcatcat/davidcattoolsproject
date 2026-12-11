@@ -346,6 +346,57 @@ class LineInvariantTests(LineCase):
 
     # a place that has left while another call waits -----------------------
 
+    def test_a_transient_absence_opening_the_place_is_looked_at_again(self):
+        # A place name that is briefly absent (or already taken) is looked at
+        # again within the caller's wait, by a stand-in, not by timing.
+        real_open_file = line._open_file
+        looks = []
+        runs = []
+
+        def open_file(dir_fd, name, flags):
+            if name.startswith('place-'):
+                looks.append(name)
+                if len(looks) == 1:
+                    raise line.LineUnsafe(
+                        FileNotFoundError(2, 'gone', name), step=line.STEP_OPEN_FILE)
+            return real_open_file(dir_fd, name, flags)
+
+        with patch.object(line, '_open_file', side_effect=open_file), \
+                patch.object(line, '_wait', lambda seconds: None), \
+                contextlib.redirect_stderr(io.StringIO()):
+            result = line.run_in_line(
+                lambda send: runs.append(1) or 'ran', send=lambda: None, budget=0,
+                place=('retry', SHA), line_dir=self.dir)
+        self.assertEqual(len(looks), 2)
+        self.assertEqual(result, (line.RAN, 'ran'))
+        self.assertEqual(runs, [1])
+        self.assertEqual(line.places(self.dir), [])
+
+    def test_a_lasting_absence_opening_the_place_still_refuses(self):
+        real_open_file = line._open_file
+        runs = []
+
+        def open_file(dir_fd, name, flags):
+            if name.startswith('place-'):
+                raise line.LineUnsafe(
+                    FileNotFoundError(2, 'gone', '/private/state/place.json'),
+                    step=line.STEP_OPEN_FILE)
+            return real_open_file(dir_fd, name, flags)
+
+        errors = io.StringIO()
+        with patch.object(line, '_open_file', side_effect=open_file), \
+                patch.object(line, '_wait', lambda seconds: None), \
+                contextlib.redirect_stderr(errors):
+            result = line.run_in_line(
+                lambda send: runs.append(1) or 'ran', send=lambda: None, budget=0,
+                place=('retry', SHA), line_dir=self.dir)
+        self.assertEqual(result, (line.REFUSED, line.LINE_UNSAFE))
+        self.assertEqual(runs, [])
+        self.assertEqual(errors.getvalue().splitlines(),
+                         ['ec2-test-line refused: open-file: FileNotFoundError'])
+        self.assertNotIn('/private/state', errors.getvalue())
+        self.assertEqual(line.places(self.dir), [])
+
     def test_a_place_that_left_after_the_listing_does_not_refuse_the_next(self):
         gone = line._enter(self.dir, 'gone', SHA)
         real_names = line._names
@@ -549,6 +600,110 @@ class LineInvariantTests(LineCase):
                              (line.REFUSED, line.LINE_UNSAFE))
         self.assertEqual(ran, [])
         self.assertEqual(os.listdir(target), [])
+
+
+class PlaceDecisionTests(LineCase):
+    def _place(self):
+        held = line._enter(self.dir, 'mine', SHA)
+        self.addCleanup(held.leave)
+        return held
+
+    def test_own_place_absent_at_one_look_and_present_at_the_next_runs(self):
+        real_look = line._Place._look
+        looks = []
+        runs = []
+
+        def look(place):
+            looks.append(place.name)
+            if len(looks) == 1:
+                return None  # absent at one look, present at the next
+            return real_look(place)
+
+        with patch.object(line._Place, '_look', look):
+            result = line.run_in_line(
+                lambda send: runs.append(1) or 'ran', send=lambda: None, budget=0,
+                place=('mine', SHA), line_dir=self.dir)
+        self.assertEqual(len(looks), 2)
+        self.assertEqual(result, (line.RAN, 'ran'))
+        self.assertEqual(runs, [1])
+        self.assertEqual(line.places(self.dir), [])
+
+    def test_own_place_absent_for_several_looks_then_present_runs(self):
+        holder = self.hold()
+        real_look = line._Place._look
+        looks = []
+        runs = []
+
+        def look(place):
+            looks.append(place.name)
+            if len(looks) <= 3:
+                return None  # absent for several looks, then present again
+            return real_look(place)
+
+        with patch.object(line._Place, '_look', look):
+            worker = self.thread(self.run_session, 'waiter', runs)
+            self.wait_for_places(2)
+            self.wait_for(lambda: len(looks) >= 3, 'three own-place looks')
+            holder.leave()
+            self.join_all([worker])
+        self.assertGreaterEqual(len(looks), 4)
+        self.assertEqual(runs, ['waiter'])
+        self.assertEqual(line.places(self.dir), [])
+
+    def test_own_place_absent_for_the_whole_wait_is_refused(self):
+        runs = []
+        with patch.object(line._Place, '_look', return_value=None), \
+                contextlib.redirect_stderr(io.StringIO()):
+            result = line.run_in_line(
+                lambda send: runs.append(1) or 'ran', send=lambda: None, budget=0,
+                place=('mine', SHA), line_dir=self.dir)
+        self.assertEqual(result, (line.REFUSED, line.LINE_UNSAFE))
+        self.assertEqual(runs, [])
+        self.assertEqual(line.places(self.dir), [])
+
+    def test_a_listed_place_absent_once_then_present_is_still_waited_for(self):
+        holder = self.hold()
+        real_held = line._held
+        looks = []
+        present = threading.Event()
+
+        def look(dir_fd, name, *, remove):
+            looks.append(name)
+            if len(looks) == 1:
+                raise FileNotFoundError(name)
+            present.set()
+            return real_held(dir_fd, name, remove=remove)
+
+        order = []
+        with patch.object(line, '_held', side_effect=look):
+            worker = self.thread(self.run_session, 'waiter', order)
+            self.wait_for_places(2)
+            self.assertTrue(present.wait(WAIT), 'the waiter never looked again')
+            self.assertEqual(order, [])  # present on the second look: still waiting
+            holder.leave()
+            self.join_all([worker])
+        self.assertEqual(order, ['waiter'])
+        self.assertEqual(line.places(self.dir), [])
+
+    def test_other_unsafe_own_place_signs_still_refuse(self):
+        held = self._place()
+        real = os.fstat(held.fd)
+        owner = SimpleNamespace(st_mode=real.st_mode, st_uid=real.st_uid + 1,
+                                st_nlink=1, st_dev=real.st_dev, st_ino=real.st_ino)
+        replaced = SimpleNamespace(st_dev=real.st_dev, st_ino=real.st_ino + 1)
+        linked = SimpleNamespace(st_mode=real.st_mode, st_uid=real.st_uid,
+                                 st_nlink=2, st_dev=real.st_dev, st_ino=real.st_ino)
+        cases = (
+            ('owner', patch.object(line.os, 'fstat', return_value=owner)),
+            ('replaced', patch.object(line.os, 'stat', return_value=replaced)),
+            ('link-count', patch.object(line.os, 'fstat', return_value=linked)),
+        )
+        for name, patcher in cases:
+            with self.subTest(sign=name), patcher:
+                with self.assertRaises(line.LineUnsafe) as caught:
+                    held._still_placed()
+                self.assertEqual((caught.exception.code, caught.exception.step),
+                                 (line.LINE_UNSAFE, line.STEP_OWN_PLACE))
 
 
 class BusyRetryTests(LineCase):
