@@ -237,19 +237,24 @@ class OpenCodeAdapterAttributionTests(unittest.TestCase):
             prelaunch_validate()
             raise pending.pop(0)
 
+        # The place is taken inside the handler, as task_submission_cli does:
+        # assertRaises drops the caught error's traceback, which raised_in reads.
+        found = None
         with tempfile.TemporaryDirectory() as root, \
                 mock.patch.object(opencode_direct_developer, '_run_remote', one_host):
-            with self.assertRaises(DirectOpenCodeError) as caught:
+            try:
                 opencode_direct_developer.run(
                     root=root, read_paths=['notes.txt'], write_paths=['notes.txt'],
                     prompt='Edit notes.txt.', prelaunch_validate=counter.wrap(lambda: True),
                     dispatch_store=object(), dispatch_task_id='task-1',
                     host_entry=hosts[0], more_host_entries=tuple(hosts[1:]),
                     head_sha='0' * 40, ref='task-branch')
+            except DirectOpenCodeError as error:
+                found = (error.direct_opencode_code, place.opencode(
+                    error, hosts, counter.count, counter.raised_in(error, len(hosts))))
         self.assertEqual(pending, [])
-        error = caught.exception
-        return error.direct_opencode_code, place.opencode(
-            error, hosts, counter.count, counter.raised_in(error, len(hosts)))
+        self.assertIsNotNone(found, 'the run call raised no DirectOpenCodeError')
+        return found
 
     def test_every_host_full_names_the_first_full_host(self):
         unreachable = dict(fallback_reason='HOST_UNREACHABLE')
