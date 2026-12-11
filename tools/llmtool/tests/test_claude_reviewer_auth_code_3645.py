@@ -102,7 +102,10 @@ class ReviewerAuthRefusalCodeTests(unittest.TestCase):
                 'sys.stdin.read()\n'
                 'sys.stderr.write(' + repr(STDERR_MARKER + '\n') + ')\n'
                 'sys.stderr.flush()\n'
-                'sys.stdout.write(' + repr(result) + ')\n')
+                'sys.stdout.write(' + repr(result) + ')\n'
+                # #3645 F1: the CLI reports the refusal with a nonzero exit, as
+                # the Developer route's own fixture does.
+                'sys.exit(1)\n')
             exe.chmod(0o700)
             provider = ClaudeCLIProvider({'model': REVIEW_MODEL}, None)
             with patch('llmtool.task_review.screen',
@@ -120,6 +123,34 @@ class ReviewerAuthRefusalCodeTests(unittest.TestCase):
                 self.assertNotIn(marker, text)
         self.assertIsNone(provider.job_evidence)
         self.assertIsNone(provider.pending_job)
+
+    def test_other_failed_replies_keep_the_process_failure_code(self):
+        cases = {
+            'other status': envelope(is_error=True, api_error_status=500),
+            'malformed': 'not json',
+        }
+        for label, result in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                exe = Path(tmp) / 'fake-failed-envelope'
+                exe.write_text(
+                    '#!' + sys.executable + ' -IB\n'
+                    'import sys\n'
+                    'sys.stdin.read()\n'
+                    'sys.stdout.write(' + repr(result) + ')\n'
+                    'sys.exit(1)\n')
+                exe.chmod(0o700)
+                provider = ClaudeCLIProvider({'model': REVIEW_MODEL}, None)
+                with patch('llmtool.task_review.screen',
+                           side_effect=AssertionError('failed path read reply text')):
+                    with self.assertRaises(LLMToolError) as caught:
+                        provider._invoke_review_job(
+                            str(exe), 'prompt', deadline=time.monotonic() + 30,
+                            auth_home=tmp, launch_nonce='a' * 32,
+                            runtime_pin='b' * 64, forbidden_sessions=())
+                self.assertEqual(caught.exception.review_code,
+                                 'REVIEW_WORKER_PROCESS_FAILED')
+                self.assertIsNone(provider.job_evidence)
+                self.assertIsNone(provider.pending_job)
 
 
 if __name__ == '__main__':
