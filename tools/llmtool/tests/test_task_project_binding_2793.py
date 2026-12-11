@@ -15,6 +15,13 @@ MARKER = {"project_id": "alpha", "legacy_trust_sha256": DIGEST}
 PACKAGE = Path(__file__).resolve().parents[1] / "llmtool"
 
 
+def legacy_record(**extra):
+    """A pre-project record shape: both recorded stamps, and they differ."""
+    record = {"trust_sha256": DIGEST, "trust_binding_sha256": OTHER_DIGEST}
+    record.update(extra)
+    return record
+
+
 class NamedProjectTests(unittest.TestCase):
     def test_record_naming_the_selected_project_is_bound(self):
         result = binding.classify_task_project_binding(
@@ -33,21 +40,28 @@ class NamedProjectTests(unittest.TestCase):
 
 
 class MigrationMarkerTests(unittest.TestCase):
-    def test_valid_marker_binds_a_record_with_no_project(self):
-        for record in ({"trust_binding_sha256": DIGEST},
-                       {"trust_binding": {"sha256": DIGEST}},
-                       {"trust_binding": DIGEST}):
+    def test_valid_marker_binds_a_legacy_record_with_both_stamps(self):
+        result = binding.classify_task_project_binding(
+            legacy_record(), "alpha", MARKER)
+        self.assertIs(result, binding.BindingCode.BOUND_BY_MIGRATION)
+        self.assertEqual(result.code, "PROJECT_RECORD_BOUND_BY_MIGRATION")
+        self.assertTrue(result.bound)
+        self.assertTrue(result.via_migration)
+
+    def test_marker_answers_to_the_trust_digest_not_the_binding_stamp(self):
+        records = (
+            {"trust_sha256": OTHER_DIGEST, "trust_binding_sha256": DIGEST},
+            {"trust_binding_sha256": DIGEST},
+        )
+        for record in records:
             with self.subTest(record=record):
                 result = binding.classify_task_project_binding(
                     record, "alpha", MARKER)
-                self.assertIs(result, binding.BindingCode.BOUND_BY_MIGRATION)
-                self.assertEqual(result.code,
-                                 "PROJECT_RECORD_BOUND_BY_MIGRATION")
-                self.assertTrue(result.via_migration)
+                self.assertIs(result, binding.BindingCode.UNBOUND)
 
     def test_unprojected_record_without_a_marker_is_unbound(self):
         result = binding.classify_task_project_binding(
-            {"trust_binding_sha256": DIGEST}, "alpha", None)
+            legacy_record(), "alpha", None)
         self.assertIs(result, binding.BindingCode.UNBOUND)
         self.assertEqual(result.code, "PROJECT_RECORD_UNBOUND")
         self.assertFalse(result.bound)
@@ -55,13 +69,17 @@ class MigrationMarkerTests(unittest.TestCase):
     def test_marker_naming_another_project_leaves_the_record_unbound(self):
         marker = {"project_id": "beta", "legacy_trust_sha256": DIGEST}
         result = binding.classify_task_project_binding(
-            {"trust_binding_sha256": DIGEST}, "alpha", marker)
+            legacy_record(), "alpha", marker)
         self.assertIs(result, binding.BindingCode.UNBOUND)
 
     def test_record_digest_must_equal_the_recorded_legacy_digest(self):
-        for record in ({"trust_binding_sha256": OTHER_DIGEST},
-                       {"trust_binding_sha256": None},
-                       {}):
+        records = (
+            {"trust_sha256": OTHER_DIGEST,
+             "trust_binding_sha256": DIGEST},
+            {"trust_sha256": None, "trust_binding_sha256": DIGEST},
+            {},
+        )
+        for record in records:
             with self.subTest(record=record):
                 result = binding.classify_task_project_binding(
                     record, "alpha", MARKER)
@@ -70,8 +88,14 @@ class MigrationMarkerTests(unittest.TestCase):
 
 class MalformedInputTests(unittest.TestCase):
     def test_malformed_record_is_refused_and_never_bound(self):
-        for record in (None, [], "record", {"project_id": "alpha",
-                                            "trust_binding_sha256": "short"}):
+        records = (
+            None,
+            [],
+            "record",
+            {"project_id": "alpha", "trust_sha256": "short"},
+            {"trust_sha256": DIGEST, "trust_binding_sha256": "short"},
+        )
+        for record in records:
             with self.subTest(record=record):
                 result = binding.classify_task_project_binding(
                     record, "alpha", None)
@@ -107,7 +131,22 @@ class MalformedInputTests(unittest.TestCase):
         for marker in markers:
             with self.subTest(marker=marker):
                 result = binding.classify_task_project_binding(
-                    {"trust_binding_sha256": DIGEST}, "alpha", marker)
+                    legacy_record(), "alpha", marker)
+                self.assertIs(result, binding.BindingCode.MARKER_INVALID)
+                self.assertEqual(result.code, "PROJECT_REGISTRY_INVALID")
+                self.assertFalse(result.bound)
+
+    def test_malformed_marker_is_refused_even_for_a_named_project(self):
+        markers = (
+            "marker",
+            {"project_id": "alpha", "legacy_trust_sha256": "a" * 63},
+            LegacyMigrationMarker(project_id="alpha",
+                                  legacy_trust_sha256="short"),
+        )
+        for marker in markers:
+            with self.subTest(marker=marker):
+                result = binding.classify_task_project_binding(
+                    {"project_id": "alpha"}, "alpha", marker)
                 self.assertIs(result, binding.BindingCode.MARKER_INVALID)
                 self.assertEqual(result.code, "PROJECT_REGISTRY_INVALID")
                 self.assertFalse(result.bound)
@@ -120,8 +159,8 @@ class PurityTests(unittest.TestCase):
                 mock.patch("os.system", side_effect=AssertionError("process")), \
                 mock.patch("subprocess.Popen", side_effect=AssertionError("process")):
             result = binding.classify_task_project_binding(
-                {"project_id": "alpha"}, "alpha", MARKER)
-        self.assertIs(result, binding.BindingCode.BOUND)
+                legacy_record(), "alpha", MARKER)
+        self.assertIs(result, binding.BindingCode.BOUND_BY_MIGRATION)
 
     def test_module_has_no_caller(self):
         callers = []
