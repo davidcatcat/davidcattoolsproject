@@ -96,7 +96,7 @@ class SettingTests(_TempCase):
                           rrs.ROUTE_SETTING_SHAPE_INVALID))
 
 
-class RunTests(_TempCase):
+class _RunCase(_TempCase):
     """opencode_direct_developer.run with two named hosts."""
 
     def setUp(self):
@@ -134,16 +134,25 @@ class RunTests(_TempCase):
         self.assertIsNotNone(fd)
         self.addCleanup(rdr._release_host_gate, host, fd, shared=False)
 
-    def _run(self):
-        return odd.run(
+    def _run(self, **more):
+        return odd.run(**{**dict(
             root=self.root, read_paths=['src.py'], write_paths=['src.py'],
             prompt='Update the sample value.', prelaunch_validate=lambda: True,
             dispatch_store=object(), dispatch_task_id='a' * 32,
             spawn_authorization=self.spawn, executable='/usr/local/bin/opencode',
             host_entry=_entry(_FIRST), more_host_entries=(_entry(_SECOND),),
             head_sha='d' * 40, ref='refs/heads/task-4028',
-            dir_transport=self.transport, process_transport=self.transport)
+            dir_transport=self.transport, process_transport=self.transport), **more})
 
+    def _assert_error(self, code, calls, **more):
+        with self.assertRaises(odd.DirectOpenCodeError) as caught:
+            self._run(**more)
+        self.assertEqual(caught.exception.direct_opencode_code, code)
+        self.assertEqual(self.calls, calls)
+        return caught.exception
+
+
+class RunTests(_RunCase):
     def _assert_second_ran(self):
         result = self._run()
         self.assertEqual((result.executed_on, result.executed_host), ('HOST', _SECOND))
@@ -151,13 +160,6 @@ class RunTests(_TempCase):
         # Both attempts are one authorized run.
         self.authorize.assert_called_once()
         self.spawn.assert_called_once()
-
-    def _assert_error(self, code, calls):
-        with self.assertRaises(odd.DirectOpenCodeError) as caught:
-            self._run()
-        self.assertEqual(caught.exception.direct_opencode_code, code)
-        self.assertEqual(self.calls, calls)
-        return caught.exception
 
     def test_a_full_first_host_sends_the_run_to_the_second(self):
         self._fill(_FIRST)

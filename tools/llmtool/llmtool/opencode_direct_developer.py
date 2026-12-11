@@ -81,8 +81,13 @@ _REMOTE_UNREACHABLE_REMOVALS = frozenset(
     ('CONNECTION_FAILED', 'SSH_TIMEOUT', 'HOST_TIMEOUT'))
 _REMOTE_UNREACHABLE_FALLBACK = 'HOST_UNREACHABLE'
 # #4028: the remote run's own refusals for a host with no free place. With
-# several named hosts the run moves on to the next one; never to the Mac.
+# several named hosts the run moves on to the next one; to the Mac only when
+# the caller's full_to_mac is on (#3987).
 _REMOTE_NO_FREE_PLACE_CODES = frozenset(('REMOTE_HOST_BUSY', 'REMOTE_HOST_HELD'))
+# #3987: why such a run went to the Mac: every named host was full, or some
+# were full and each other one was proven unreachable.
+_REMOTE_FULL_FALLBACK = 'HOST_FULL'
+_REMOTE_FULL_OR_UNREACHABLE_FALLBACK = 'HOST_FULL_OR_UNREACHABLE'
 
 
 class DirectOpenCodeError(LLMToolError):
@@ -94,7 +99,8 @@ class DirectOpenCodeError(LLMToolError):
                  source_manifest_sha256=None, task_id=None, run_id=None,
                  started_at=None, ended_at=None, native_session_id=None,
                  provider_evidence=None, stderr_excerpt=None,
-                 launch_state=None, fallback_reason=None, executed_host=None):
+                 launch_state=None, fallback_reason=None, executed_host=None,
+                 executed_on=None):
         super().__init__('OpenCode Developer execution unavailable; details omitted')
         self.direct_opencode_code = code
         self.attempted = attempted
@@ -115,11 +121,14 @@ class DirectOpenCodeError(LLMToolError):
         # #3987: a remote run's own launch state; None for a run on the Mac.
         # An UNCERTAIN launch is never reported as not started.
         self.launch_state = launch_state
-        # #3987: set only when this unreachable remote attempt may be remade on
-        # the Mac in the same call; all other errors leave it None.
+        # #3987: set when this unreachable remote attempt may be remade on the
+        # Mac in the same call, and on a failure of the Mac run that a full
+        # host led to (executed_on is then 'MAC'); all other errors leave it
+        # None.
         self.fallback_reason = fallback_reason
         # #4028: the remote host where a launch happened or may have happened.
         self.executed_host = executed_host
+        self.executed_on = executed_on
         # Set only from parsed CLI events (design c6876861575 items 1-2).
         self.provider_evidence = provider_evidence
         # #2503: the screened, bounded stderr tail (developer_stderr) once the
@@ -151,8 +160,8 @@ class DirectResult:
     stderr_excerpt: str | None = None
     # #3987: a remote run's own launch state; None for a run on the Mac.
     launch_state: str | None = None
-    # #3987: where this result was made and, when a remote attempt could not
-    # reach its host, why the same Task was remade on the Mac.
+    # #3987: where this result was made and, when no named host could take it
+    # (unreachable or full), why the same Task ran on the Mac.
     executed_on: str = 'MAC'
     fallback_reason: str | None = None
     # #4028: the name of the remote host that ran it; None for a run on the Mac.
@@ -999,6 +1008,15 @@ def _no_free_place(exc):
             exc.direct_opencode_code in _REMOTE_NO_FREE_PLACE_CODES)
 
 
+def _name_full_host_fallback(exc, fallback_reason):
+    """Name on a Mac run's error that a full host sent it there; return it."""
+    if fallback_reason in (_REMOTE_FULL_FALLBACK,
+                           _REMOTE_FULL_OR_UNREACHABLE_FALLBACK):
+        exc.executed_on = 'MAC'
+        exc.fallback_reason = fallback_reason
+    return exc
+
+
 def _remote_error(remote, *, source_bytes, source_file_count,
                   source_manifest_sha256, task_id, run_id, started_at, ended_at,
                   elapsed_ms, fallback_reason=None, host=None):
@@ -1178,7 +1196,8 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
         steps=DEFAULT_AGENT_STEPS,
         workflow_grant_base_commit=None, workflow_grant_issue=None,
         host_entry=None, head_sha=None, ref=None, account_name=None,
-        dir_transport=None, process_transport=None, more_host_entries=()):
+        dir_transport=None, process_transport=None, more_host_entries=(),
+        full_to_mac=False):
     """Invoke one bounded OpenCode run in the existing D6 task worktree.
 
     timeout_seconds None uses the opencode route default_timeout; a given value
@@ -1209,6 +1228,11 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
     any other outcome ends the call. The Mac fallback needs every named host
     proven unreachable; when any of them was full, the first such refusal is
     raised instead. All attempts share the one dispatch authorization.
+
+    full_to_mac (optional, #3987) True lets the Mac take the run when every
+    named host either has no free place or is proven unreachable, instead of
+    raising that refusal. The proof is unchanged: any attempt that launched or
+    may have launched ends the call.
 
     delivered_callback (optional, no arguments) is called once at the delivery
     boundary (#1502 WP-F design section 2.2 step 5): after os.write has
@@ -1267,7 +1291,8 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
             # remote attempt already authorized the Task once and started no
             # process there, so the Mac run keeps that one authorization.
             # #4028: a host with no free place also lets the next named host
-            # try, under the same one authorization, but never the Mac.
+            # try, under the same one authorization, but the Mac only when
+            # full_to_mac is on (below).
             if _no_free_place(exc):
                 if no_free_place is None:
                     no_free_place = exc
@@ -1277,7 +1302,10 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                 fallback_reason = exc.fallback_reason
             fallback_run_id = exc.run_id
     if no_free_place is not None:
-        raise no_free_place
+        if full_to_mac is not True:
+            raise no_free_place
+        fallback_reason = (_REMOTE_FULL_FALLBACK if fallback_reason is None
+                           else _REMOTE_FULL_OR_UNREACHABLE_FALLBACK)
     executable = executable or shutil.which('opencode')
     if not executable or not os.path.isabs(executable):
         _reject('OPENCODE_RUNTIME_UNAVAILABLE')
@@ -1325,7 +1353,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                         _reject('OPENCODE_D6_BINDING_CHANGED')
                     if valid is not True:
                         _reject('OPENCODE_D6_BINDING_CHANGED')
-                    # #3987: a Mac run after an unreachable remote attempt
+                    # #3987: a Mac run after an unreachable or full remote attempt
                     # reuses that attempt's one dispatch authorization and spawn
                     # check; every other check below still runs.
                     if fallback_reason is None:
@@ -1438,6 +1466,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
             cleanup = 'CONFIRMED' if lifecycle.cleanup_confirmed else 'UNKNOWN'
         except DirectOpenCodeError as exc:
             cleanup = 'CONFIRMED' if lifecycle.cleanup_confirmed else 'UNKNOWN'
+            _name_full_host_fallback(exc, fallback_reason)
             exc.cleanup_status = cleanup
             exc.stderr_excerpt = developer_stderr.safe_excerpt(bytes(stderr))
             exc.attempted = process is not None
@@ -1495,9 +1524,9 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                                   started_at=started_at, ended_at=ended_at,
                                   native_session_id=_observed_native_session(raw),
                                   stderr_excerpt=developer_stderr.safe_excerpt(bytes(stderr)))
-        raise exc
+        raise _name_full_host_fallback(exc, fallback_reason)
     if process is None or process.returncode is None:
-        raise DirectOpenCodeError('OPENCODE_EXIT_UNKNOWN', attempted=process is not None,
+        exc = DirectOpenCodeError('OPENCODE_EXIT_UNKNOWN', attempted=process is not None,
                                   cleanup_status=cleanup,
                                   stdout_sha256=(hashlib.sha256(raw).hexdigest() if raw else None),
                                   elapsed_ms=elapsed, source_bytes=source_bytes,
@@ -1507,10 +1536,11 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                                   started_at=started_at, ended_at=ended_at,
                                   native_session_id=_observed_native_session(raw),
                                   stderr_excerpt=developer_stderr.safe_excerpt(bytes(stderr)))
+        raise _name_full_host_fallback(exc, fallback_reason)
     if process.returncode != 0:
         failure_code = (_classify_provider_error(raw, stderr=bytes(stderr)) or
                         'OPENCODE_PROVIDER_FAILED')
-        raise DirectOpenCodeError(
+        exc = DirectOpenCodeError(
                                   failure_code, attempted=True,
                                   provider_evidence=exit_condition_evidence(
                                       process.returncode, failure_code),
@@ -1523,9 +1553,11 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                                   started_at=started_at, ended_at=ended_at,
                                   native_session_id=_observed_native_session(raw),
                                   stderr_excerpt=developer_stderr.safe_excerpt(bytes(stderr)))
+        raise _name_full_host_fallback(exc, fallback_reason)
     try:
         session_id, text, usage = parse_json_events(raw, step_limit=steps)
     except DirectOpenCodeError as exc:
+        _name_full_host_fallback(exc, fallback_reason)
         exc.attempted = True
         exc.cleanup_status = cleanup
         exc.stderr_excerpt = developer_stderr.safe_excerpt(bytes(stderr))
