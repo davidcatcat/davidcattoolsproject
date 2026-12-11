@@ -443,11 +443,15 @@ def _all_tasks_ended(name, records, ended_task_id):
     ended_with = _ended_with_ids(records, ended_task_id)
     for record in users:
         task_id = record.get('task_id')
-        if task_id in ended_with:
+        line_ended, last_task = line_end(record, records)
+        # A Task that a later link continued is judged only by the end of its
+        # line, even when its own record merged or ended with the ended Task.
+        # An earlier link whose line is still open keeps the worktree.
+        if line_ended:
             continue
-        # A Task that a later link continued is judged by the end of its line,
-        # so an earlier link whose line is still open keeps the worktree.
-        if task_ended_by_line(record, records):
+        # A Task that ended with the merged ended Task is ended only while it
+        # is the last link of its own line; a later open link still keeps it.
+        if task_id in ended_with and last_task == task_id:
             continue
         return False
     return True

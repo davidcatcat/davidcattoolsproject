@@ -194,6 +194,20 @@ class SecondLookTests(unittest.TestCase):
         self.assertEqual(env.removed, [])
         self.assertEqual(env.present, ['wt-dev'])
 
+    def test_an_open_correction_in_another_worktree_keeps_the_earlier_one(self):
+        store, env = self._case([
+            _record('task-root', 'wt-dev', merged=True),
+            _record('correction', 'wt-other', continues='task-root'),
+        ])
+        env.present[:] = ['wt-dev', 'wt-other']
+
+        result = self._run(store, env, task_id='task-root', execute=True)
+        self.assertEqual(result['deleted'], [])
+        self.assertEqual(result['kept'], [{'kind': 'developer', 'name': 'wt-dev',
+                                           'reason': tew.REASON_TASK_UNFINISHED}])
+        self.assertEqual(env.removed, [])
+        self.assertEqual(env.present, ['wt-dev', 'wt-other'])
+
     def test_an_open_task_is_refused_with_a_fixed_code(self):
         store, env = self._case([_record('task-open', 'wt-dev')])
         env.present[:] = ['wt-dev']
@@ -218,6 +232,38 @@ class SecondLookTests(unittest.TestCase):
         self.assertEqual(env.saved, [])
         self.assertEqual(env.removed, [])
         self.assertEqual(env.removals, 0)
+
+    def test_an_unjudged_task_is_kept_with_a_fixed_reason(self):
+        store, env = self._case([
+            _record('task-stopped', 'wt-dev', stopped=True)])
+        del store.records['task-stopped']['completion']['evidence']
+        env.present[:] = ['wt-dev']
+
+        result = self._run(store, env, task_id='task-stopped', execute=True)
+        self.assertIsNone(result.get('code'))
+        self.assertEqual(result['deleted'], [])
+        self.assertEqual(result['kept'], [
+            {'kind': 'developer', 'name': 'wt-dev',
+             'reason': look.WORKTREE_CLEANUP_UNJUDGED}])
+        self.assertEqual(env.removed, [])
+        self.assertEqual(env.present, ['wt-dev'])
+
+    def test_the_sweep_reports_an_unjudged_task_as_kept(self):
+        store, env = self._case([
+            _record('task-stopped', 'wt-a', stopped=True),
+            _record('task-merged', 'wt-b', merged=True),
+        ])
+        del store.records['task-stopped']['completion']['evidence']
+        env.present[:] = ['wt-a', 'wt-b']
+
+        result = self._run(store, env, every_ended=True, execute=True)
+        entries = {entry['task_id']: entry for entry in result['tasks']}
+        self.assertEqual(entries['task-stopped']['deleted'], [])
+        self.assertEqual(entries['task-stopped']['kept'], [
+            {'kind': 'developer', 'name': 'wt-a',
+             'reason': look.WORKTREE_CLEANUP_UNJUDGED}])
+        self.assertEqual(entries['task-merged']['deleted'], ['wt-b'])
+        self.assertEqual(env.removed, ['wt-b'])
 
     def test_the_sweep_goes_over_every_ended_task(self):
         store, env = self._case([

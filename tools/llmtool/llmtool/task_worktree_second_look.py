@@ -30,6 +30,9 @@ TASK_NOT_FOUND = 'TASK_NOT_FOUND'
 TASK_RECORDS_UNAVAILABLE = 'TASK_RECORDS_UNAVAILABLE'
 WORKTREE_SECOND_LOOK_ARGS_INVALID = 'WORKTREE_SECOND_LOOK_ARGS_INVALID'
 WORKTREE_CLEANUP_FAILED = 'WORKTREE_CLEANUP_FAILED'
+# A Task whose worktree cleanup could not judge its worktrees is kept, never
+# reported as an empty success.
+WORKTREE_CLEANUP_UNJUDGED = 'WORKTREE_CLEANUP_UNJUDGED'
 
 
 def _read_records(store):
@@ -55,6 +58,24 @@ def _empty_summary(dry_run):
     return summary
 
 
+def _unjudged_summary(record, dry_run):
+    """Kept entries for a Task whose cleanup could not judge its worktrees.
+
+    The Task's worktree names come from its record, so the answer still lists
+    what was kept and why instead of a successful empty result.
+    """
+    summary = _empty_summary(dry_run)
+    try:
+        naming = task_end_worktrees.worktree_names(record)
+    except Exception:
+        return summary
+    summary['kept'] = [{'kind': entry.kind, 'name': entry.name,
+                        'reason': WORKTREE_CLEANUP_UNJUDGED}
+                       for entry in naming.entries]
+    summary['naming_incomplete'] = bool(naming.naming_incomplete)
+    return summary
+
+
 def _selected(record, records):
     """True when the Task itself ended or its whole line has ended."""
     return bool(task_end_worktrees._record_ended(record) or
@@ -62,7 +83,7 @@ def _selected(record, records):
 
 
 def _cleanup_one(record, records, store, *, dry_run, cleanup):
-    """Run one Task's same end cleanup; None means it names no D6 worktree."""
+    """Run one Task's same end cleanup; None means it could not judge them."""
     line_ended, last_task = task_end_worktrees.line_end(record, records)
     own_ended = task_end_worktrees._record_ended(record)
     ended = bool(own_ended or line_ended)
@@ -125,8 +146,9 @@ def second_look(store, *, task_id=None, every_ended=False, execute=False,
         except Exception:
             return {'task_id': task_id, 'dry_run': dry_run,
                     'code': WORKTREE_CLEANUP_FAILED, **_empty_summary(dry_run)}
-        return {'task_id': task_id, 'dry_run': dry_run,
-                **(summary if summary is not None else _empty_summary(dry_run))}
+        if summary is None:
+            summary = _unjudged_summary(record, dry_run)
+        return {'task_id': task_id, 'dry_run': dry_run, **summary}
     entries, failed = [], False
     for record in records:
         if not _selected(record, records):
@@ -139,7 +161,9 @@ def second_look(store, *, task_id=None, every_ended=False, execute=False,
             entry['code'] = WORKTREE_CLEANUP_FAILED
             failed = True
         else:
-            entry.update(summary if summary is not None else _empty_summary(dry_run))
+            if summary is None:
+                summary = _unjudged_summary(record, dry_run)
+            entry.update(summary)
         entries.append(entry)
     result = {'all': True, 'dry_run': dry_run, 'tasks': entries}
     if failed:
