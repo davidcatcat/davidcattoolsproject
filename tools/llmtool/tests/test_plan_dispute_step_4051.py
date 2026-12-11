@@ -45,7 +45,7 @@ def _event():
             'outcome': 'REVIEW_FAIL', 'findings_count': 1}
 
 
-def _record(disputes=None):
+def _record(disputes=None, repair_state=None):
     record = {
         'task_id': TASK, 'run_id': RUN,
         'developer': {'state': 'DEVELOPER_RESPONDED', 'provider_profile': 'claude'},
@@ -57,6 +57,11 @@ def _record(disputes=None):
             'result': 'ADMISSION_DENIED', 'code': 'MODULE_NOT_ADMITTED',
             'executor_task': EXECUTOR, 'sha': HEAD, 'modules': []}],
     }
+    if repair_state is not None:
+        record['review_repair_claims'] = [{
+            'repair_task_id': '3' * 32, 'head_sha': HEAD,
+            'state': 'DISPATCHED', 'repair_state': repair_state,
+        }]
     if disputes is not None:
         record['review_disputes'] = disputes
     return record
@@ -78,7 +83,9 @@ def _d6():
 
 def _decide(record):
     return task_advance.decide(
-        record, _d6(), PR, {'events': [_event()], 'repair_claims': []})
+        record, _d6(), PR,
+        {'events': [_event()],
+         'repair_claims': record.get('review_repair_claims', [])})
 
 
 class _Store:
@@ -116,6 +123,17 @@ class DisputeStepTests(unittest.TestCase):
 
     def test_a_standing_blocking_finding_still_repairs_as_before(self):
         self.assertEqual(_decide(_record()), 'REPAIR_REVIEW')
+
+    def test_an_open_dispute_waits_instead_of_retrying_a_stopped_repair(self):
+        record = _record([_dispute()], repair_state='UNAVAILABLE')
+        self.assertEqual(_decide(record), 'WAITING_DISPUTE')
+
+    def test_withdrawal_stops_instead_of_retrying_a_stopped_repair(self):
+        record = _record(
+            [_dispute(state='RULED',
+                      ruling={'outcome': 'WITHDRAWN', 'head_sha': HEAD})],
+            repair_state='UNAVAILABLE')
+        self.assertEqual(_decide(record), 'REVIEW_NO_CODE_FINDING')
 
 
 class PlanAndAdvanceAgreeTests(unittest.TestCase):

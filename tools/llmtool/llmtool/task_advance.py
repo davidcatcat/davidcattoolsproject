@@ -7451,16 +7451,25 @@ def decide(record, d6, pr, related, docs_only=False, extra_modules=()):
             if (current_repair is not None and current_repair.get('state') == 'DISPATCHED' and
                     current_repair.get('repair_state') == 'START_FAILED'):
                 return 'DEVELOPER_START_FAILED'
+            # A dispute that is OPEN is waited for, and a FAIL whose blocking
+            # findings were all withdrawn has nothing to repair: neither may
+            # name a retry or REPAIR_REVIEW. The repair gate still refuses them
+            # at action.
             if (current_repair is not None and current_repair.get('state') == 'DISPATCHED' and
                     current_repair.get('repair_state') in (
                         'UNAVAILABLE', 'BLOCKED', 'OUTPUT_REJECTED')):
-                return 'REPAIR_RETRY'
+                fail_step = _review_fail_step(record, claim, result_head)
+                return (fail_step if fail_step != 'REPAIR_REVIEW'
+                        else 'REPAIR_RETRY')
             if (current_repair is not None and current_repair.get('state') == 'DISPATCHED' and
                     current_repair.get('repair_state') in ('RUNNING', 'PENDING')):
                 return 'WAITING_REPAIR'
             if (current_repair is not None and current_repair.get('state') == 'DISPATCHED' and
                     current_repair.get('repair_state') == 'UNKNOWN'):
                 # #2325: same rule as the EC2 path.
+                fail_step = _review_fail_step(record, claim, result_head)
+                if fail_step != 'REPAIR_REVIEW':
+                    return fail_step
                 return ('REPAIR_RETRY' if _unknown_retry_allowed(current_repair)
                         else 'REPAIR_OUTCOME_UNKNOWN')
             if (current_repair is not None and current_repair.get('state') == 'DISPATCHED' and
@@ -7469,9 +7478,6 @@ def decide(record, d6, pr, related, docs_only=False, extra_modules=()):
             if (current_repair is not None and current_repair.get('state') == 'DISPATCHED' and
                     current_repair.get('repair_state') == 'RESPONDED'):
                 return 'PUBLISH'
-            # A dispute that is OPEN is waited for, and a FAIL whose blocking
-            # findings were all withdrawn has nothing to repair: neither may
-            # name REPAIR_REVIEW. The repair gate still refuses them at action.
             fail_step = _review_fail_step(record, claim, result_head)
             if fail_step != 'REPAIR_REVIEW':
                 return fail_step
