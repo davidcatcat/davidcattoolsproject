@@ -487,22 +487,62 @@ class AdvanceRecordsSecurityFixTests(unittest.TestCase):
         self.assertEqual(packet['version'], 91)
         self.assertEqual(packet['failed_head'], HEAD)
 
-    def test_late_pass_not_completed_and_recorded_fix_plan_as_before(self):
-        cases = (('PASS', dict(verdict='PASS'), False),
-                 ('not completed', dict(state='CLAIMED'), False),
-                 ('recorded FIX', {}, True))
-        for label, seed_options, record_first in cases:
+    def test_late_pass_and_not_completed_plan_as_before(self):
+        cases = (('PASS', dict(verdict='PASS')),
+                 ('not completed', dict(state='CLAIMED')))
+        for label, seed_options in cases:
             with self.subTest(case=label):
                 self.real = self._other_store()
                 self.store = _AdvanceStore(self.real)
                 _seed_late(self.real, **seed_options)
-                if record_first:
-                    _manual_review_result(self.real)
-                events_before = _reviewer_events(self.real)
                 before = self._plan_before_3842(outcomes=[FORMAL_PASS_EVENT])
                 self.assertEqual(before['step'], 'RUN_TASK_COMPLETE', before)
                 self.assertEqual(self._plan(outcomes=[FORMAL_PASS_EVENT]), before)
-                self.assertEqual(_reviewer_events(self.real), events_before)
+                self.assertEqual(_reviewer_events(self.real), [])
+
+    def test_later_plain_advance_after_late_recorded_fail_names_the_repair_command(self):
+        """#4045 A4, late case (security v91 F1).
+
+        After a late security FAIL is recorded following the formal PASS, a
+        later plain advance refuses with the unchanged code and names the
+        repair command; it takes neither the completion nor the integration
+        step and starts no repair.
+        """
+        command = f'llmtool task repair {TASK} --executor-task {EXECUTOR} --pr {PR}'
+        for late_step in ('RUN_TASK_COMPLETE', 'READY_FOR_INTEGRATION'):
+            with self.subTest(step=late_step):
+                self.real = self._other_store()
+                self.store = _AdvanceStore(self.real)
+                self.repairs = []
+                _seed_late(self.real)
+                completions = []
+
+                def completion(*_args, **_kwargs):
+                    completions.append(True)
+                    return 0
+
+                with mock.patch.object(task_advance, 'decide', return_value=late_step):
+                    first = self._advance(outcomes=[FORMAL_PASS_EVENT],
+                                          run_task_complete_call=completion)
+                    self.assertEqual(first['step'], 'RECORD_REVIEW_RESULT', first)
+                    events = _reviewer_events(self.real)
+                    self.assertEqual(len(events), 1)
+                    planned = self._plan(outcomes=[FORMAL_PASS_EVENT])
+                    second = self._advance(outcomes=[FORMAL_PASS_EVENT],
+                                           run_task_complete_call=completion)
+                self.assertEqual(planned['step'], NOT_PASS, planned)
+                self.assertEqual(planned['codes'], [NOT_PASS])
+                self.assertEqual(second['step'], NOT_PASS, second)
+                self.assertEqual(second['codes'], [NOT_PASS])
+                self.assertEqual(second['next'], command)
+                self.assertEqual(second['result']['repair_command'], command)
+                self.assertIn(command, second['result']['next_step'])
+                self.assertIn('--guidance', second['result']['next_step'])
+                self.assertIn(command, second['result']['message'])
+                self.assertNotIn('security_review_result', second)
+                self.assertEqual(completions, [])
+                self.assertEqual(self.repairs, [])
+                self.assertEqual(_reviewer_events(self.real), events)
 
     # The helper fails closed on any doubt.
 

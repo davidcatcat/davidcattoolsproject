@@ -5746,6 +5746,18 @@ def _security_fail_repair_command(record, number, head, store, task_id, executor
             f'--pr {number}')
 
 
+def _security_fail_repair_refusal(number, head, task_id, repair_command):
+    """#4045: the REVIEW_SECURITY_NOT_PASS result that names the PM's repair command."""
+    result = _security_merge_refusal(
+        'MERGE_SECURITY_REVIEW_NOT_PASS', number=number, head=head,
+        task_id=task_id)['result']
+    next_step = (f'Judge the security findings, then start the repair: '
+                 f'{repair_command} (optionally with --guidance TEXT).')
+    return dict(result, next_step=next_step, repair_command=repair_command,
+                message=(f'PR #{number} head {head} has a recorded security FAIL. '
+                         f'Next step: {next_step}'))
+
+
 def _security_dispatch_needed(record, number, head, github_get):
     """#3880: True only when the formal dispatch gate (#3628) would refuse SECURITY_REVIEW_REQUIRED.
 
@@ -10943,11 +10955,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             if repair_command is not None:
                 # #4045: a recorded security FAIL waits for the PM's repair
                 # command (with or without --guidance); the code is unchanged.
-                next_step = (f'Judge the security findings, then start the repair: '
-                             f'{repair_command} (optionally with --guidance TEXT).')
-                result = dict(result, next_step=next_step, repair_command=repair_command,
-                              message=(f'PR #{number} head {d6["result_head"]} has a '
-                                       f'recorded security FAIL. Next step: {next_step}'))
+                result = _security_fail_repair_refusal(
+                    number, d6['result_head'], task_id, repair_command)
                 review_unknown_next = repair_command
         elif (rerun_version is None and blocked_reviewer is None and
                 redispatch_reason is None and
@@ -10978,6 +10987,24 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             security_record_claim = late_claim
             step = 'RECORD_REVIEW_RESULT'
             codes, result = [], None
+        elif late_claim is None:
+            # #4045 (security v91 F1): a security FAIL already recorded after the
+            # formal PASS. The record-only lookup `task repair` itself uses
+            # decides first (no read when it returns None), and the same
+            # merge-gate check must agree the head is NOT_PASS. The plain
+            # advance then refuses with the unchanged code and names the PM's
+            # repair command; it starts no repair and no completion step.
+            late_repair_command = _security_fail_repair_command(
+                record, number, d6['result_head'], store, task_id, executor_task)
+            if (late_repair_command is not None and
+                    _merge_security_claim(record, number, d6['result_head'],
+                                          related['events'], github_get=get) ==
+                    'MERGE_SECURITY_REVIEW_NOT_PASS'):
+                step = REVIEW_SECURITY_NOT_PASS
+                codes = [step]
+                result = _security_fail_repair_refusal(
+                    number, d6['result_head'], task_id, late_repair_command)
+                review_unknown_next = late_repair_command
     if (plan and step == 'RECORD_REVIEW_RESULT' and number is not None and
             security_record_claim is None):
         # #3270: the stored result of a COMPLETED claim is read from the Task
