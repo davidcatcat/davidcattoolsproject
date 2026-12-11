@@ -18,9 +18,14 @@ places in the advance review flow against 2.**
   (`_merge_once`), the merge result and its comment (`_merge_success`), and
   advance's final result (`_advance_step`). Every section of this note that needs
   advance is in these three; the merge step is the first of them.
-- Seven more places in that flow change behaviour without being edited, because
+- Eight more places in that flow change behaviour without being edited, because
   they call code that changes (section 3.6). If the Owner counts those too, it is
-  10 against 2.
+  11 against 2.
+- Requiring the label on every same-family verdict, PASS and non-PASS alike
+  (section 4.3), adds no file and no edited place: the checks are in
+  `review_result.py` and `review_dispatch.py`, which are already counted. It adds
+  one inherited place, the stop for an unposted verdict in `_advance_step`, which is
+  in the eight above.
 
 **What would be asked of the Owner:** allow 12 files and 3 places, over six code
 Tasks of at most three files each, or cut the scope. The possible cuts are:
@@ -133,15 +138,15 @@ states (section 9).
 
 | File and function | Mode off (as on main) | Mode on |
 |---|---|---|
-| `review_dispatch._checked_verdict` 779 | Checks against a made-up author of the other family, so it never notices same family | Also needs the label on a same-family PASS |
-| `review_dispatch._parse_agy_review` 1777 | Same family gives `REVIEW_CLASSIFIER_REJECTED` (1866) | Accepted; a PASS needs the label |
-| `review_result._security_verdict` 91 | Same family gives no verdict (108) | Accepted; a PASS needs the label |
-| `review_result._comment_verdict` 289 | Same family gives no verdict (302, 313) or no PASS (367) | Accepted; a PASS needs the label |
-| `review_result._claude_fail_result` 954 | Same family gives no result (972) | Accepted |
-| `review_result._completed_claim_result` 800 | `REVIEW_RESULT_INVALID` | Accepted; a PASS needs the label |
-| `review_transcript.select_verdict` 275 | Calls `_comment_verdict`; same family gives `REVIEWER_VERDICT_NOT_EXACT` | Inherits; not edited |
+| `review_dispatch._checked_verdict` 779 | Checks against a made-up author of the other family (825-828), so it never notices same family | Also checks the real writer families; a same-family verdict of any word needs the label, else `REVIEW_NOT_POSTED` with reason `REVIEW_SAME_FAMILY_LABEL_MISSING` |
+| `review_dispatch._parse_agy_review` 1777 | Same family gives `REVIEW_CLASSIFIER_REJECTED` (1866) | Accepted with the label, any word; without it the same refusal as `_checked_verdict` |
+| `review_result._security_verdict` 91 | Same family gives no verdict (108) | Accepted with the label, any word; without it no verdict |
+| `review_result._comment_verdict` 289 | Same family gives no verdict (302, 313) or no PASS (367) | Accepted with the label, any word; without it no verdict |
+| `review_result._claude_fail_result` 954 | Same family gives no result (972) | Inherits: a FAIL is held only when `_comment_verdict` (975) accepts it, so only with the label. Not edited |
+| `review_result._completed_claim_result` 800 | `REVIEW_RESULT_INVALID` | Accepted with the label, any word; without it `REVIEW_RESULT_INVALID` (844) |
+| `review_transcript.select_verdict` 275 | Calls `_comment_verdict` (286); same family gives `REVIEWER_VERDICT_NOT_EXACT` | Inherits: an unlabelled same-family block of any word is still `REVIEWER_VERDICT_NOT_EXACT`. Not edited |
 | `task_completion._review_family_compatible` 1195, `_review_task_family_compatible` 1240 | False for same family | True when `same_family_allowed` is |
-| `task_completion.collect_github_evidence` 1323 (1498, 1547, 1552) | `REVIEW_DEVELOPER_FAMILY_UNSUPPORTED` | Accepted with the label |
+| `task_completion.collect_github_evidence` 1323 (1498, 1547, 1552) | `REVIEW_DEVELOPER_FAMILY_UNSUPPORTED` | Accepted with the label, any word |
 
 `task_completion._reviewer_author_family` 1175, `_recorded_run_family` 1156 and
 `_head_writer_families` 1230 only say which families wrote the head. They do not
@@ -216,6 +221,7 @@ already carries (`task_submission_cli` 11824), and placed last.
 | `_reviewer_fallback` 7599 | Cross-family only (7625, 7638) | Inherits 3.1 | No |
 | `_blocked_fallback_reviewer` 7645 | Cross-family only (7678) | Inherits 3.1 | No |
 | `_review_outcomes` 8755 | A same-family verdict gives no outcome | Inherits 3.2 | No |
+| `_advance_step`, unposted verdict stop (11158, 11196-11213, 11516, 11630) | A Claude block the transcript reader refuses is not posted: `REVIEW_NOT_POSTED`, "resume the reviewer to post its verdict" | An unlabelled same-family verdict of any word stops here, as any unposted verdict does on main (section 4.3) | No |
 | `derive_repair_state` 6656 (6706) | A pending Codex repair is `PENDING`; none can exist here, the entry is PAUSED | A pending Codex repair is `RECOVERABLE_DIRECT`, as OpenCode and AGY are. Follows the entry, not the mode | No |
 
 ## 4. The label
@@ -277,11 +283,29 @@ The wording is a question for the Owner (section 9).
 
 1. Family is always worked out again from the Task. The label is never proof of
    family, and its absence never means cross-family.
-2. With the mode on, a same-family PASS or ruling without the label is refused. From
-   Codex or AGY it is `REVIEW_NOT_POSTED` with reason
-   `REVIEW_SAME_FAMILY_LABEL_MISSING`. From Claude it is no verdict, so the
-   transcript reader gives `REVIEWER_VERDICT_NOT_EXACT` and nothing is posted.
-3. A same-family FAIL without the label stays a FAIL.
+2. With the mode on, **every** same-family verdict needs the label: PASS, FAIL and
+   any other non-PASS word, formal or security, and every ruling. Without it the
+   verdict is refused, whatever its word. From Codex or AGY it is `REVIEW_NOT_POSTED`
+   with reason `REVIEW_SAME_FAMILY_LABEL_MISSING` (`_checked_verdict`,
+   `_parse_agy_review`), so nothing is stored as a result or posted. From Claude
+   `_comment_verdict` gives no verdict, so the transcript reader gives
+   `REVIEWER_VERDICT_NOT_EXACT`, nothing is posted and `_claude_fail_result` holds
+   nothing on the claim. A comment of that shape already on the PR is no verdict to
+   any reader.
+3. **A refused non-PASS keeps its FAIL disposition.** The refusal never makes it a
+   PASS, never lets the head count as reviewed, and llmtool never adds the label
+   itself (section 4.2):
+   - The head has no PASS at that version, so `_review_outcomes` gives no PASS and
+     the merge gate refuses as for any unreviewed head (`MERGE_REVIEW_NOT_PASS`).
+   - Advance stops as it does for any unposted verdict on main (section 3.6). For
+     Claude the next step it names is "resume the reviewer to post its verdict"
+     (`_advance_step` 11630). The Reviewer re-posts the same verdict with the label,
+     and it then drives a repair as any FAIL does.
+   - For Codex or AGY the refusal names the Reviewer's word next to the reason, so
+     the PM sees it was a FAIL and not a PASS. Nothing else is recorded; a new
+     review version is the PM's step, as after any `REVIEW_NOT_POSTED` on main.
+   - With the mode off no same-family verdict is accepted at all (section 3.2), so
+     this rule changes nothing there.
 4. One function reads the label: a new one in `review_classify.py`, as AGENTS.md
    requires for verdict tokens.
 5. A report adds `same_family_review` only when it applies, so reports with the mode
@@ -324,10 +348,12 @@ the formal PASS and the security PASS that counted:
 | `task_advance._advance_step` 10303 | Shows it in the result |
 | `task_advance._review_outcomes` 8755 | Inherits the check |
 | `task_completion.collect_github_evidence` 1323 | Checks it; shows it in the evidence |
-| `review_result._comment_verdict` 289, `_security_verdict` 91, `_completed_claim_result` 800 | Check it |
+| `review_result._comment_verdict` 289, `_security_verdict` 91, `_completed_claim_result` 800 | Check it on every same-family verdict, any word |
+| `review_result._claude_fail_result` 954, `_hold_claude_fail` 1018 | Inherit the check from `_comment_verdict`, so an unlabelled same-family FAIL is never held on a claim |
 | `review_result.record_review_result` 1297 | Shows it in the output |
-| `review_transcript.select_verdict` 275 | Inherits the check from `_comment_verdict` |
-| `review_dispatch._checked_verdict` 779, `_parse_agy_review` 1777 | Check it before the claim is stored |
+| `review_transcript.select_verdict` 275 | Inherits the check from `_comment_verdict`, any word |
+| `review_dispatch._checked_verdict` 779, `_parse_agy_review` 1777 | Check it on every same-family verdict, any word, before the claim is stored |
+| `task_advance._advance_step`, unposted verdict stop (11196-11213, 11630) | Inherits: stops on an unlabelled same-family verdict, section 4.3 |
 | `review_dispatch._head_has_security_pass` 3263 | Inherits the check, so a formal review cannot start on an unlabelled one |
 | `dispute_arbiter.parse_codex_ruling` 124, `collect_claude_ruling` 349 | Check it in a ruling |
 | `task_submission_cli._arbitrate_step_12` 4961, `_recorded_ruled_result` 4850 | Check it before `RULED`; show it |
@@ -342,7 +368,7 @@ verdict block by its form, and the label's place passes every one of these:
 | `_exact_header` 250 | The label is after the header |
 | `_status_line_verdict` 267 | Reads the second line only |
 | `unposted_verdict` 301 | Returns the block unedited, so it is posted with its label |
-| `_legacy_header` 342, `truncated_fail_repost` 353 | FAIL only; the header they compare ends before the label |
+| `_legacy_header` 342, `truncated_fail_repost` 353 | FAIL only; the header they compare ends before the label. The block reposted comes from `select_verdict` (387), so it is always a labelled one |
 
 **The store** (`task_store.py`, no edit for verdicts). It checks form and digest,
 never family:
@@ -373,13 +399,17 @@ whole text on with the label inside:
   `_completed_result_unrecordable` 5862, `_may_be_review_verdict` 5946,
   `_review_verdict_absent` 5955, `decide` 7358, `_review_event_claim` 8003,
   `_review_pass_bound` 8055, `_merged_review_target` 8947.
-- `review_repair`: `claim_reviewer` 251, `_failed_event` 726,
-  `_has_later_security_pass` 814, `_failed_security_event` 843, `_review_gate` 1569.
+- `review_repair`: `claim_reviewer` 251, `_has_later_security_pass` 814,
+  `_review_gate` 1569.
 - `review_result`: `is_lost_security_attempt` 173, `_comment_result_text` 465,
   `diagnosis_review_body` 503, `_diagnosis_choice` 531,
   `_every_blocking_finding_withdrawn` 596, `diagnosis_findings` 619,
-  `_settle_candidate` 703, `_settle_unknown_claim` 782, `_hold_claude_fail` 1018,
-  `_claude_transcript_block` 1105, `_complete_claude_claim` 1143.
+  `_settle_candidate` 703, `_settle_unknown_claim` 782,
+  `_claude_transcript_block` 1105 (calls `select_verdict`, 1134),
+  `_complete_claude_claim` 1143.
+- `review_repair._failed_event` 726 and `_failed_security_event` 843 build a repair
+  only from a recorded FAIL event or a COMPLETED security claim, which exist only
+  after a reader above accepted the verdict, so only a labelled one.
 - `review_dispatch`: `_reviewer_key_from_text` 326, `_reply_diagnostic` 955,
   `_review_return` 1304, `_verdict_binding_line` 2620, `_comment_verdict_version` 2644,
   `_find_posted_verdict` 2685, `_find_posted_ruling` 2740, `_match_posted` 2796,
@@ -479,7 +509,7 @@ Each module that decides by AI family or by the Codex Developer route:
 | T3 | `task_advance.py` | Merge gate; merge and advance results | T1 |
 | T4 | `review_repair.py`, `dispute_arbiter.py` | Arbiter choice and ruling label; Codex repair | T1 |
 | T5 | `task_submission_cli.py`, `direct_reassignment.py`, `task_store.py` | Prompt, dispute commands, reports; Codex reassignment; same-route reassignment | T1, T4 |
-| T6 | `review_dispatch.py` | Selection, parsing, the new failure reason, arbiter prompt | T2, T3, T4, T5 |
+| T6 | `review_dispatch.py` | Selection, parsing, the label check on every same-family verdict and its failure reason, arbiter prompt | T2, T3, T4, T5 |
 
 - **No file is in two Tasks.** T2, T3 and T4 can run together. T5 can run beside T2
   and T3.
@@ -487,7 +517,13 @@ Each module that decides by AI family or by the Codex Developer route:
   unchanged. Tests set the mode by replacing the reader, never by editing
   `policy.json`.
 - T2 tests a labelled PASS and a labelled FAIL through `review_transcript.select_verdict`
-  and the store, so both are proved to accept the label's place.
+  and the store, so both are proved to accept the label's place. It also tests that,
+  with the mode on, an unlabelled same-family FAIL is no verdict to
+  `_comment_verdict`, `_security_verdict` and `select_verdict`, and is not held by
+  `_claude_fail_result`.
+- T6 tests that `_checked_verdict` and `_parse_agy_review` refuse an unlabelled
+  same-family FAIL with `REVIEW_SAME_FAMILY_LABEL_MISSING` and the word FAIL, and
+  store nothing.
 - T5 tests a same-route reassignment refused with the mode off at
   `direct_reassignment.inspect` and at the store write, and a stored same-route
   history read back with the mode off.
@@ -509,7 +545,7 @@ Not answered here.
 
 1. May the work exceed the stop-loss (12 files against 6, and 3 places against 2), or
    what should be cut? Does the limit on places count only edited ones, or also the
-   seven that inherit?
+   eight that inherit?
 2. Is a same-family **security** review enough for changes to rule and credential files?
 3. When a second AI is installed but out of quota, should the Task wait for it or
    use the same-family Reviewer?
