@@ -6,8 +6,8 @@ a Task record that names the selected project is bound to it, one that names
 another project is refused under the existing cross-project code, and a
 record with no project binding is bound only through a migration marker that
 names the selected project and whose recorded legacy digest equals the
-record's ``trust_sha256`` trust-file digest. ``trust_binding_sha256`` is a
-separate stamp, never a substitute for that digest. Everything else is
+record's ``trust_binding_sha256`` digest. ``trust_sha256`` is a separate
+trust-file stamp, never a substitute for that digest. Everything else is
 unbound and refused with ``PROJECT_RECORD_UNBOUND``.
 
 The check is a pure function over caller-supplied values. It reads no file,
@@ -26,12 +26,12 @@ from .project_migration_marker import LegacyMigrationMarker
 
 _HEX64 = re.compile(r"\A[0-9a-f]{64}\Z")
 _MARKER_KEYS = frozenset({"project_id", "legacy_trust_sha256"})
-# The migration marker's ``legacy_trust_sha256`` is the digest of the raw
-# legacy trust bytes, the same kind of digest that ``project_key`` names
-# ``trust_sha256``. A Task record's ``trust_binding_sha256`` is a different
-# stamp, so the two are validated separately and never merged.
-_MIGRATION_DIGEST_KEY = "trust_sha256"
-_DIGEST_KEYS = (_MIGRATION_DIGEST_KEY, "trust_binding_sha256")
+# The migration marker's ``legacy_trust_sha256`` answers to the Task
+# record's ``trust_binding_sha256`` stamp, per N34 and section 5.3. A
+# record's ``trust_sha256`` trust-file digest is a different stamp: both
+# are shape-checked, but only the trust-binding digest is compared.
+_MIGRATION_DIGEST_KEY = "trust_binding_sha256"
+_DIGEST_KEYS = ("trust_sha256", _MIGRATION_DIGEST_KEY)
 
 
 class BindingCode(str, Enum):
@@ -82,8 +82,11 @@ TaskProjectBinding = BindingCode
 
 def _record_project_id(record):
     """Return ``(project_id, error_code)`` for a record's explicit project."""
-    if "project_id" not in record or record["project_id"] is None:
+    if "project_id" not in record:
         return None, None
+    if record["project_id"] is None:
+        # An explicit null is a malformed record, not an absent binding.
+        return None, BindingCode.RECORD_INVALID
     try:
         return check_key(record["project_id"]), None
     except ProjectKeyError:
@@ -93,13 +96,13 @@ def _record_project_id(record):
 def _record_digest(record):
     """Return ``(migration_digest, error_code)`` for a record's stamps.
 
-    ``trust_sha256`` is the record's trust-file digest, the one the migration
-    marker's ``legacy_trust_sha256`` answers to. ``trust_binding_sha256`` is
-    a distinct stamp: it is checked for shape when present but never compared
-    with the marker, so two different well-formed stamps do not make the
-    record invalid. ``None`` means no ``trust_sha256`` stamp is present. A
-    present but malformed stamp is a malformed record, never a value to
-    compare.
+    ``trust_binding_sha256`` is the record's trust-binding digest, the one
+    the migration marker's ``legacy_trust_sha256`` answers to.
+    ``trust_sha256`` is a distinct trust-file stamp: it is checked for shape
+    when present but never compared with the marker, so two different
+    well-formed stamps do not make the record invalid. ``None`` means no
+    ``trust_binding_sha256`` stamp is present. A present but malformed stamp
+    is a malformed record, never a value to compare.
     """
     for key in _DIGEST_KEYS:
         if key in record and record[key] is not None:
@@ -146,8 +149,9 @@ def resolve_task_project_binding(record, selected_project_key,
     :data:`BindingCode.BOUND` when it equals ``selected_project_key`` and
     :data:`BindingCode.OTHER_PROJECT` when it names another project. A record
     with no ``project_id`` is :data:`BindingCode.BOUND_BY_MIGRATION` only when
-    the marker names ``selected_project_key`` and the record's ``trust_sha256``
-    equals the marker's ``legacy_trust_sha256``; every other such record is
+    the marker names ``selected_project_key`` and the record's
+    ``trust_binding_sha256`` equals the marker's ``legacy_trust_sha256``;
+    every other such record is
     :data:`BindingCode.UNBOUND`. A malformed record, selected key or marker is
     refused with its fixed code and is never reported as bound.
 

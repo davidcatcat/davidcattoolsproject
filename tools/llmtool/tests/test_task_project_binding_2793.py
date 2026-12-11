@@ -17,7 +17,7 @@ PACKAGE = Path(__file__).resolve().parents[1] / "llmtool"
 
 def legacy_record(**extra):
     """A pre-project record shape: both recorded stamps, and they differ."""
-    record = {"trust_sha256": DIGEST, "trust_binding_sha256": OTHER_DIGEST}
+    record = {"trust_sha256": OTHER_DIGEST, "trust_binding_sha256": DIGEST}
     record.update(extra)
     return record
 
@@ -48,10 +48,10 @@ class MigrationMarkerTests(unittest.TestCase):
         self.assertTrue(result.bound)
         self.assertTrue(result.via_migration)
 
-    def test_marker_answers_to_the_trust_digest_not_the_binding_stamp(self):
+    def test_marker_answers_to_the_binding_digest_not_the_trust_stamp(self):
         records = (
-            {"trust_sha256": OTHER_DIGEST, "trust_binding_sha256": DIGEST},
-            {"trust_binding_sha256": DIGEST},
+            {"trust_sha256": DIGEST, "trust_binding_sha256": OTHER_DIGEST},
+            {"trust_sha256": DIGEST},
         )
         for record in records:
             with self.subTest(record=record):
@@ -74,9 +74,9 @@ class MigrationMarkerTests(unittest.TestCase):
 
     def test_record_digest_must_equal_the_recorded_legacy_digest(self):
         records = (
-            {"trust_sha256": OTHER_DIGEST,
-             "trust_binding_sha256": DIGEST},
-            {"trust_sha256": None, "trust_binding_sha256": DIGEST},
+            {"trust_sha256": DIGEST,
+             "trust_binding_sha256": OTHER_DIGEST},
+            {"trust_sha256": OTHER_DIGEST, "trust_binding_sha256": None},
             {},
         )
         for record in records:
@@ -102,6 +102,14 @@ class MalformedInputTests(unittest.TestCase):
                 self.assertIs(result, binding.BindingCode.RECORD_INVALID)
                 self.assertEqual(result.code, "PROJECT_RECORD_INVALID")
                 self.assertFalse(result.bound)
+
+    def test_explicit_null_project_is_malformed_not_absent(self):
+        result = binding.classify_task_project_binding(
+            {"project_id": None, "trust_binding_sha256": DIGEST},
+            "alpha", MARKER)
+        self.assertIs(result, binding.BindingCode.RECORD_INVALID)
+        self.assertEqual(result.code, "PROJECT_RECORD_INVALID")
+        self.assertFalse(result.bound)
 
     def test_malformed_selected_or_record_key_is_refused(self):
         for selected in (None, "", "Alpha", "alpha_", 7):
