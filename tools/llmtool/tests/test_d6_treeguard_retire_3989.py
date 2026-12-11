@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -178,6 +180,54 @@ class D6TreeGuardRetireTests(unittest.TestCase):
         self.assertEqual((plain["state"], plain["lock_state"]),
                          ("REMOVED", "UNLOCKED"))
         self.assertEqual(set(marked) - {lifecycle.TREEGUARD_CREATED_FIELD}, set(plain))
+
+    def test_lifecycle_killed_during_retire_execute_still_records_the_removal(self):
+        # The Task-end caller kills the script when its own time limit passes.
+        root, head = self._task("killed")
+        real_run = subprocess.run
+
+        def run(argv, *args, **kwargs):
+            if "retire-execute" in argv:
+                kwargs.pop("check")
+                kwargs.pop("timeout")
+                subprocess.Popen(argv, *args, **kwargs)
+                os.kill(os.getpid(), signal.SIGKILL)
+            return real_run(argv, *args, **kwargs)
+
+        script = os.fork()
+        if script == 0:
+            try:
+                with patch.object(subprocess, "run", side_effect=run):
+                    self._retire("killed")
+            finally:
+                os._exit(1)
+        _pid, status = os.waitpid(script, 0)
+        self.assertTrue(os.WIFSIGNALED(status), status)
+        # The registry lock is free again only once the removal is settled.
+        with open(self.registry / ".lifecycle.lock", "rb+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        self.assertFalse(os.path.lexists(root))
+        record = self._record("killed")
+        self.assertEqual((record["state"], record["lock_state"], record["head_sha"]),
+                         ("REMOVED", "UNLOCKED", head))
+
+    def test_timeout_after_treeguard_removed_the_tree_records_the_removal(self):
+        root, head = self._task("gone")
+        real_run = subprocess.run
+
+        def run(argv, *args, **kwargs):
+            result = real_run(argv, *args, **kwargs)
+            if "retire-execute" in argv:
+                raise TIMED_OUT
+            return result
+
+        with patch.object(subprocess, "run", side_effect=run):
+            line, _calls = self._retire("gone")
+        self.assertEqual((line["reasons"], line["tree_removed"], line["registry_updated"]),
+                         ([lifecycle.TREEGUARD_RETIRE_TIMEOUT], True, True))
+        self.assertFalse(os.path.lexists(root))
+        record = self._record("gone")
+        self.assertEqual((record["state"], record["head_sha"]), ("REMOVED", head))
 
     def test_real_dry_run_then_failed_head_record_removes_nothing(self):
         root, _head = self._task("head")

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -98,6 +99,7 @@ TREEGUARD_RETIRE_DISCARD_REFUSED = "D6_TREEGUARD_RETIRE_DISCARD_REFUSED"
 TREEGUARD_RETIRE_BACKUP_UNAVAILABLE = "D6_TREEGUARD_RETIRE_BACKUP_UNAVAILABLE"
 # retire-execute may first bundle the branch's whole history; TreeGuard allows
 # one backup Git call 600 seconds, so the whole command needs more than that.
+# A caller may kill this script sooner; _treeguard_removal_watch covers that.
 TREEGUARD_RETIRE_EXECUTE_SECONDS = 1800
 # TreeGuard's record keeps the base commit until record-result moves it, so it
 # refuses every tree with work in it for this one reason until then.
@@ -521,7 +523,8 @@ def _treeguard_environment(canonical_root):
     return env
 
 
-def _treeguard_run(canonical_root, arguments, answer, timeout, lease_token=None):
+def _treeguard_run(canonical_root, arguments, answer, timeout, lease_token=None,
+                   pass_fds=()):
     """Run one TreeGuard command and return its classified answer.
 
     Lets ``subprocess.TimeoutExpired`` and ``OSError`` reach the caller, which
@@ -536,7 +539,8 @@ def _treeguard_run(canonical_root, arguments, answer, timeout, lease_token=None)
          str(canonical_root), *arguments],
         cwd=str(canonical_root), env=env,
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL, check=False, timeout=timeout, umask=0o077)
+        stderr=subprocess.DEVNULL, check=False, timeout=timeout, umask=0o077,
+        pass_fds=pass_fds)
     raw = result.stdout
     line = None
     if isinstance(raw, bytes) and len(raw) <= TREEGUARD_ANSWER_LIMIT:
@@ -583,24 +587,25 @@ def _treeguard_create(canonical_root, task_id, root, branch, base_sha):
 
 
 def _treeguard_retire_command(canonical_root, operation, facts,
-                              timeout=TREEGUARD_TIMEOUT_SECONDS):
+                              timeout=TREEGUARD_TIMEOUT_SECONDS, pass_fds=()):
     """Run one of TreeGuard's two retire commands; stop with a retire code."""
     _setting, command, _answer = _treeguard_modules(TREEGUARD_RETIRE_UNAVAILABLE)
     arguments = command.build_arguments(operation, facts)
     if isinstance(arguments, command.Refusal):
         _stop(TREEGUARD_RETIRE_UNTRUSTED)
-    return _treeguard_retire_run(canonical_root, arguments, timeout)
+    return _treeguard_retire_run(canonical_root, arguments, timeout, pass_fds=pass_fds)
 
 
 def _treeguard_retire_run(canonical_root, arguments, timeout=TREEGUARD_TIMEOUT_SECONDS,
-                          lease_token=None):
+                          lease_token=None, pass_fds=()):
     """Run one TreeGuard command of a retirement; stop with a retire code."""
     _setting, _command, answer = _treeguard_modules(TREEGUARD_RETIRE_UNAVAILABLE)
     # A missing package would look like an empty, untrusted answer.
     if not (Path(canonical_root) / "tools" / "treeguard" / "treeguard").is_dir():
         _stop(TREEGUARD_RETIRE_UNAVAILABLE)
     try:
-        return _treeguard_run(canonical_root, arguments, answer, timeout, lease_token)
+        return _treeguard_run(canonical_root, arguments, answer, timeout, lease_token,
+                              pass_fds)
     except subprocess.TimeoutExpired:
         _stop(TREEGUARD_RETIRE_TIMEOUT)
     except OSError:
@@ -701,6 +706,55 @@ def _treeguard_backup_dir(task_id):
     return target
 
 
+def _record_treeguard_removal(plan, record, record_path, canonical_root):
+    """Record a tree TreeGuard removed, once neither disk nor Git has it."""
+    if (os.path.lexists(plan["root"]) or
+            _worktree_listing(canonical_root, Path(plan["root"])) is not None):
+        return ["D6_RETIRE_REMOVE_UNVERIFIED"]
+    return _record_removal(plan, record, record_path, [])
+
+
+@contextlib.contextmanager
+def _treeguard_removal_watch(settle):
+    """Run ``settle`` in a watcher process if this one dies inside the block.
+
+    The Task-end caller kills this script after a time limit of its own, while
+    TreeGuard lives on and may still remove the tree. The yielded pipe end is
+    for TreeGuard to inherit: the watcher reads its end of file only when both
+    this script and TreeGuard are gone. The watcher shares the registry lock,
+    so no other lifecycle run starts before the removal is settled.
+    """
+    try:
+        read_fd, write_fd = os.pipe()
+        try:
+            watcher = os.fork()
+        except OSError:
+            os.close(read_fd)
+            os.close(write_fd)
+            raise
+    except OSError:
+        _stop(TREEGUARD_RETIRE_UNAVAILABLE)
+    if watcher == 0:
+        try:
+            os.close(write_fd)
+            os.setsid()
+            null_fd = os.open(os.devnull, os.O_RDWR)
+            for standard_fd in (0, 1, 2):
+                os.dup2(null_fd, standard_fd)
+            if not os.read(read_fd, 1):
+                settle()
+        finally:
+            os._exit(0)
+    os.close(read_fd)
+    try:
+        yield write_fd
+        with contextlib.suppress(OSError):
+            os.write(write_fd, b"1")
+    finally:
+        os.close(write_fd)
+        os.waitpid(watcher, 0)
+
+
 def _execute_treeguard_retire(plan, replan, record, record_path, canonical_root):
     """Let TreeGuard remove one gated marked tree; llmtool removes nothing.
 
@@ -718,29 +772,39 @@ def _execute_treeguard_retire(plan, replan, record, record_path, canonical_root)
             reasons, facts = _treeguard_retire_plan(plan, canonical_root)
     if reasons:
         return reasons
-    executing = False
+    def settle():
+        return _record_treeguard_removal(plan, record, record_path, canonical_root)
+
     try:
         fresh = replan()
         if fresh["reasons"]:
             return list(fresh["reasons"])
         if fresh["head"] != plan["head"]:
             return ["D6_RETIRE_HEAD_CHANGED"]
-        facts["backup_to"] =str(_treeguard_backup_dir(plan["task_id"]))
+        facts["backup_to"] = str(_treeguard_backup_dir(plan["task_id"]))
         plan["treeguard_backup"] = facts["backup_to"]
-        executing = True
-        done = _treeguard_retire_command(canonical_root, "retire-execute", facts,
-                                         TREEGUARD_RETIRE_EXECUTE_SECONDS)
-        reasons = _treeguard_failure(done, "RETIRED")
+        with _treeguard_removal_watch(settle) as held_fd:
+            try:
+                done = _treeguard_retire_command(
+                    canonical_root, "retire-execute", facts,
+                    TREEGUARD_RETIRE_EXECUTE_SECONDS, pass_fds=(held_fd,))
+                reasons = _treeguard_failure(done, "RETIRED")
+            except LifecycleError as exc:
+                reasons = [exc.code]
+            if not reasons:
+                return settle()
+            # A failed or killed retire-execute may still have removed the
+            # tree: the failure is reported, and the record still says so.
+            if not os.path.lexists(root):
+                plan["tree_removed"] = True
+                unrecorded = settle()
+                if unrecorded:
+                    reasons.extend(unrecorded)
+                else:
+                    plan["failure_recorded"] = True
+            return reasons
     except LifecycleError as exc:
-        reasons = [exc.code]
-    if reasons:
-        # A failed or killed retire-execute may still have removed the tree.
-        if executing and not os.path.lexists(root):
-            plan["tree_removed"] = True
-        return reasons
-    if os.path.lexists(root) or _worktree_listing(canonical_root, root) is not None:
-        return ["D6_RETIRE_REMOVE_UNVERIFIED"]
-    return _record_removal(plan, record, record_path, [])
+        return [exc.code]
 
 
 def _atomic_record(path, record):
