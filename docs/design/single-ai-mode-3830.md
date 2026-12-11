@@ -3,7 +3,9 @@
 Status: design only, no code. Source: main. Line numbers were taken at `2149aaec`
 and spot-checked unchanged at `b22d2bf9` (`review_dispatch`, `review_result`,
 `review_transcript`, `review_repair`, `direct_reassignment`, `task_advance`,
-`task_store` and the `task_submission_cli` functions named in 3.3 and 3.5). File
+`task_store` and the `task_submission_cli` functions named in 3.3 and 3.5). The
+lines added for the `agy-reviewer` dispute in 3.3 (`review_repair` 190, 251-294;
+`task_submission_cli` 4594-4607, 5341-5345) were read at `e7fcacbf`. File
 names without a folder are in `tools/llmtool/llmtool/`.
 
 **Scope.** This note designs single-AI review only: who may review, the security
@@ -16,15 +18,27 @@ review only and leave the Codex Developer route out.
 ## 1. Result and stop-loss
 
 **Both limits of the stop-loss are exceeded: 12 code files against 6, and 3
-places in the advance review flow against 2.**
+places in the advance review flow against 2.** With tests the design writes at
+least 18 files: the 12 code files and 6 new test files, one per code Task.
 
 | Measure | Limit | This design | Result |
 |---|---|---|---|
 | Code files written | 6 | 12 | **Exceeded** |
+| Test files written, apart from the code files | not limited | at least 6 (one new per Task) | Not compared |
 | Places edited in the advance review flow | 2 | 3 | **Exceeded** |
 
-- The 12 files are 11 existing files and 1 new one (section 8). Tests are not
-  counted. The Codex Developer route is not counted (section 6).
+- **The comparison with the stop-loss is on code files only, 12 against 6,** because
+  12 code files without tests is the figure the Owner answered on. The test files
+  are named apart from them, per Task, in section 8, and are not set against the
+  limit.
+- The 12 code files are 11 existing files and 1 new one (section 8). The Codex
+  Developer route is not counted (section 6).
+- The 6 test files are new ones, one per code Task (section 8). Existing tests that
+  pin a refusal this design changes were outside the read list and were not read;
+  if a Task must edit one, that file is added to the Task's test files and the
+  test count rises. How many is UNKNOWN.
+- A dispute of a finding by a same-family `agy-reviewer` gets no ruling in this
+  design (section 3.3). That needs no file beyond the 12.
 - A place is one function edited in `task_advance.py`. The three are the merge gate
   (`_merge_once`), the merge result and its comment (`_merge_success`), and
   advance's final result (`_advance_step`). Every section of this note that needs
@@ -124,7 +138,9 @@ key's family is known (`reviewer_families.REVIEWER_FAMILIES` 6) and it is in
 **The rule with the mode on:** a same-family Reviewer is accepted only when no
 cross-family Reviewer is ALLOWED by its dispatch entry. The Reviewers looked at are
 the user's own setting when there is one, else the standard formal or security
-ones. `agy-reviewer` does not count, because it is never chosen by itself.
+ones. `agy-reviewer` does not count, because it is never chosen by itself. It can
+still be named by the caller, and then the named-Reviewer row below applies to it
+as to any other key. A dispute of its findings gets no ruling (section 3.3).
 
 The rule is the same whether or not a Reviewer is named. Advance always names the
 one it wants, so without the rule it could move to the same family when the other
@@ -170,7 +186,8 @@ ruling, in either state.
 
 | File and function | Mode off (as on main) | Mode on |
 |---|---|---|
-| `review_repair.choose_arbiter` 270 | Picks a cross-family arbiter (283-292), even one that is not installed | Cross-family first; if none is ALLOWED, the first Reviewer's key in a fresh session |
+| `review_repair.choose_arbiter` 270 | Picks a cross-family arbiter (283-292), even one that is not installed. A first Reviewer outside `ARBITER_REVIEWERS` 190 (Claude and Codex only) gives `DISPUTE_ARBITER_UNAVAILABLE` (280-282) | Cross-family first; if none is ALLOWED, the first Reviewer's key in a fresh session. The refusal at 280-282 stays as it is, so an `agy-reviewer` first Reviewer is still refused (below) |
+| `task_submission_cli.dispute_open` 4594 | On a refusal from `choose_arbiter` the dispute is recorded `OPEN` with the refusal code instead of an arbiter (4602-4604) | Unchanged. No edit |
 | `task_submission_cli._dispute_arbiter` 4560 | Calls `choose_arbiter` | Also passes the mode and which keys are ALLOWED |
 | `task_submission_cli.dispute_arbitrate` 5264 (5343) | `_select_reviewer` refuses same family | Inherits 3.1 |
 | `review_dispatch.dispatch_arbiter` 3827 | Maps a family refusal to `DISPUTE_ARBITER_UNAVAILABLE` (3850-3852) | Same-family arbiter starts |
@@ -180,6 +197,26 @@ ruling, in either state.
 
 `review_repair.developer_family` 218 reads only the Developer record, not every
 writer of the head. That is so today and stays so.
+
+**A dispute of a finding by a same-family `agy-reviewer` gets no ruling.** This
+design takes the case that main's code already supports and adds no arbiter for it:
+
+- `claim_reviewer` 251 names the first Reviewer `agy-reviewer` from its verdict
+  marker (265-266). `choose_arbiter` refuses it at 280-282 because it is not in
+  `ARBITER_REVIEWERS` 190. `dispute_open` records the dispute `OPEN` with
+  `DISPUTE_ARBITER_UNAVAILABLE` (4602-4604), and `dispute_arbitrate` 5264 refuses
+  at `_dispute_arbiter` (5341).
+- So the dispute stays `OPEN` and the finding stays blocking. The way forward is to
+  fix the finding in a repair, or to wait. Nothing rules it.
+- This is what main already does for every dispute of an `agy-reviewer` finding,
+  same family or not, so the mode changes nothing here.
+- `agy-reviewer` stays offered in the mode, but only when it is named (section
+  3.1). The note keeps it, because main's code already gives this case a definite
+  outcome: blocked, not wrongly ruled.
+- No file is added for this. T4's edit to `choose_arbiter` keeps the refusal at
+  280-282 and tests it with the mode on (section 8).
+- Whether a single-AI user should be offered a Reviewer whose findings cannot be
+  disputed is a question for the Owner (section 9).
 
 ### 3.4 The repair route for a same-family author
 
@@ -521,20 +558,28 @@ Each module that decides by AI family or by the Codex Developer route:
 
 The Codex Developer route is not in this split (section 6).
 
-| Task | Files written | Content | After |
-|---|---|---|---|
-| T1 | `repair_policy_limits.py`, `single_ai_mode.py` (new), `review_classify.py` | The value, its check and reader; `same_family_allowed`; the label reader | none |
-| T2 | `review_result.py`, `task_completion.py` | Accept a labelled verdict; evidence shows it | T1 |
-| T3 | `task_advance.py` | Merge gate; merge and advance results | T1 |
-| T4 | `review_repair.py`, `dispute_arbiter.py` | Arbiter choice and ruling label | T1 |
-| T5 | `task_submission_cli.py`, `direct_reassignment.py`, `task_store.py` | Prompt, dispute commands, reports; same-route reassignment | T1, T4 |
-| T6 | `review_dispatch.py` | Selection, parsing, the label check on every same-family verdict and its failure reason, arbiter prompt | T2, T3, T4, T5 |
+| Task | Code files written | Test files written (new) | Content | After |
+|---|---|---|---|---|
+| T1 | `repair_policy_limits.py`, `single_ai_mode.py` (new), `review_classify.py` | `test_single_ai_mode_t1_setting.py` | The value, its check and reader; `same_family_allowed`; the label reader | none |
+| T2 | `review_result.py`, `task_completion.py` | `test_single_ai_mode_t2_verdicts.py` | Accept a labelled verdict; evidence shows it | T1 |
+| T3 | `task_advance.py` | `test_single_ai_mode_t3_merge.py` | Merge gate; merge and advance results | T1 |
+| T4 | `review_repair.py`, `dispute_arbiter.py` | `test_single_ai_mode_t4_arbiter.py` | Arbiter choice and ruling label | T1 |
+| T5 | `task_submission_cli.py`, `direct_reassignment.py`, `task_store.py` | `test_single_ai_mode_t5_cli_reassign.py` | Prompt, dispute commands, reports; same-route reassignment | T1, T4 |
+| T6 | `review_dispatch.py` | `test_single_ai_mode_t6_dispatch.py` | Selection, parsing, the label check on every same-family verdict and its failure reason, arbiter prompt | T2, T3, T4, T5 |
 
-- **No file is in two Tasks.** T2, T3 and T4 can run together. T5 can run beside T2
-  and T3.
-- Each Task also writes its own tests. Every Task tests that mode-off output is
-  unchanged. Tests set the mode by replacing the reader, never by editing
-  `policy.json`.
+- **No file is in two Tasks**, code or test. T2, T3 and T4 can run together. T5 can
+  run beside T2 and T3.
+- **Count:** 12 code files (set against the stop-loss, section 1) and 6 new test
+  files, one per Task, in llmtool's existing tests folder. The test file names are
+  proposals; the Task may rename its own file but not share it.
+- If a Task must also edit an existing test that pins a refusal it changes, it
+  names that file before coding, the file belongs to that Task only, and the test
+  count in section 1 rises. Which existing tests do so is UNKNOWN (not read).
+- Every Task tests that mode-off output is unchanged. Tests set the mode by
+  replacing the reader, never by editing `policy.json`. Tests follow the test data
+  rule (Owner #763 A): no credential-shaped strings.
+- T4 tests that, with the mode on, `choose_arbiter` still refuses an
+  `agy-reviewer` first Reviewer with `DISPUTE_ARBITER_UNAVAILABLE` (section 3.3).
 - T2 tests a labelled PASS and a labelled FAIL through `review_transcript.select_verdict`
   and the store, so both are proved to accept the label's place. It also tests that,
   with the mode on, an unlabelled same-family FAIL is no verdict to
@@ -576,3 +621,5 @@ Not answered here.
    cross-family review?
 7. With one route left, should a stuck Task be handed to a fresh session of that
    same route, or should the user be told to wait?
+8. Should a single-AI user be offered a named same-family `agy-reviewer`, whose
+   disputed findings get no ruling and can only be fixed or waited out?
