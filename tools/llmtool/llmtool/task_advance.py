@@ -7341,11 +7341,14 @@ def _review_fail_step(record, claim, head):
     REPAIR_REVIEW. Text that cannot be read keeps REPAIR_REVIEW, so the repair
     gate remains the fail-closed authority.
     """
+    text = _claim_review_text(claim)
+    if type(record) is not dict or type(text) is not str:
+        # Without the verdict text, the FAIL's findings cannot be read. Keep
+        # REPAIR_REVIEW so the repair gate remains the fail-closed authority.
+        return 'REPAIR_REVIEW'
     if review_repair.dispute_open_on(record, claim.get('pr'), head):
         return 'WAITING_DISPUTE'
-    text = _claim_review_text(claim)
-    if (type(record) is dict and type(text) is str and
-            review_result._every_blocking_finding_withdrawn(record, claim, head, text)):
+    if review_result._every_blocking_finding_withdrawn(record, claim, head, text):
         return 'REVIEW_NO_CODE_FINDING'
     return 'REPAIR_REVIEW'
 
