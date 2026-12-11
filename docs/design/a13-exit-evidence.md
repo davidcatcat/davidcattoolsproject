@@ -8,6 +8,32 @@ runbook.
 - Pinned main: `4ffd749a95b313591c383b13e1148d80c9704cca`.
 - Authority: issue #2793, comment 7210501920; Roadmap A13.0 exit.
 - Advisor-verified snapshot facts, recorded as supplied.
+- Merge window: main's first-parent history read by the Advisor on
+  2026-12-12; the complete 41-merge list is placed below.
+
+## Outstanding rows (closure-blocking order)
+
+Closure is pending. These rows are outstanding, in the order they block
+closure; the Matrix gives each row's evidence and exact gap.
+
+1. Traceable inventory — the item-level mapping of the 43 binding points and
+   40 recheck rows is not done; only admitted aggregates are recorded.
+2. Real profile wiring and non-default regression — combined remote R1+R2
+   evidence and PM verification on a pinned main are pending; the 2026-12-04
+   to 2026-12-09 window adds documentation only.
+3. Migration / rollback — PM confirmation that both checklists are on main
+   and that their four gaps stay recorded is pending.
+
+The fourth row, Test mode interface handoff, is met (see the Matrix).
+
+Later dated follow-ups supersede the Matrix text where they conflict:
+#2837 closed unmerged and is replaced by #2950; the non-default CI name
+workflow and test-path regression sub-item is mapped to merged test modules
+in the 2026-11-28 third update; and the ProjectContext deferral is recorded
+by #2914. Row status is checked against repository snapshot
+`38a3176106c26964adcbf46c8201f3ad6f9b5baf`; the earlier pinned main
+`4ffd749a95b313591c383b13e1148d80c9704cca` stays the historical source
+snapshot.
 
 Admitted source notes (linked; their tables are not copied here):
 - [a13-inventory-count-reconciliation.md](./a13-inventory-count-reconciliation.md)
@@ -20,10 +46,10 @@ Admitted source notes (linked; their tables are not copied here):
 
 | Exit item | Existing evidence | Missing evidence | Next objective PM check |
 |---|---|---|---|
-| Traceable inventory | #2842 merged: inventory counts verified at the snapshot; admitted aggregates recorded in the linked reconciliation note. The two OSR row index notes, [a13-osr-index.md](./a13-osr-index.md) and [a13-osr-index-part2.md](./a13-osr-index-part2.md), give each of the 27 deduplicated OSR identifiers a row. | The 43 binding points and the 40 recheck rows are not mapped item by item; the full item-level row mapping stays outstanding, and no IDs or counts beyond the admitted aggregates are asserted. | PM completes the crosswalk rows using the admitted minimum fields; until a verified record exists, row-level mapping stays unverified. |
-| Real profile wiring and non-default regression | #2838 merged: wiring subset recorded in the linked wiring index (named consumer modules and named regression test modules per merged PR). #2890 merged (merge SHA `9b5730a7`): the blank CI profile identifier regression, carried by the existing regression test [test_ci_profile_bounds.py](../../tools/llmtool/tests/test_ci_profile_bounds.py); its matrix shows constructor rejection coverage only: an empty or all-space identifier in any `CiProfile` field is refused with the fixed error code `CI_PROFILE_NAME_INVALID`, non-printable and 101-character names are refused, and 100-character names are accepted (name validation in `_validate_name`, profile source `tools/llmtool/llmtool/ci_profile.py`). No test run is claimed. | #2837: the dated 2026-11-29 follow-up note below supersedes the earlier statement in this row that #2837 was still open and records its replacement. #2843 is an interface note, not proof that EC2 wiring ran. Also not yet established and kept outstanding (not claimed as run): non-default CI name workflow and test-path regression evidence (the #2890 matrix is constructor rejection only, not workflow or test-path); the remaining missing- or ambiguous-settings refusal cases (invalid-name refusal is covered by the #2890 matrix; missing or ambiguous settings are not); and explicit deferral of unwired ProjectContext consumers. No runtime claim is made for unstated checks. | PM verifies #2837 closure, then checks the combined remote R1+R2 evidence against the wiring index; until then wiring evidence stays the #2838 subset. PM also obtains and verifies the non-default CI name workflow and test-path regression evidence; verifies the remaining refusal tests for missing or ambiguous settings (invalid-name refusal is the #2890 matrix; profile source `tools/llmtool/llmtool/ci_profile.py`, name validation in `_validate_name`); and records the explicit deferral of unwired ProjectContext consumers (placed outside this wiring subset in the linked note). None of these is claimed to have run. |
-| Migration / rollback | 2026-11-29: the #2836 obligation was handed to the independent line by the Owner (relayed on #2793) and is delivered as two checklists: [rollout and rollback](a13-profile-wiring-revision-rollback.md) and [verification](a13-profile-wiring-verification.md). They replace PR #2945. | No rollback drill was run or is demanded. The checklists record four procedure gaps (install pin writer, revert commit step, runtime profile loading, train slice isolation) as gaps, not as done. | PM checks that the two checklists are merged on main and that their gaps stay recorded; no further runbook Task is needed for this row. |
-| Test mode interface handoff | #2834 merged: test mode interface; requirement recorded in `docs/design/a13-test-execution-modes.md` (revised 2026-11-28 per [PR #2923](https://github.com/davidcatcat/davidcattoolsproject/pull/2923) and Owner record [#2793 comment 7236027900](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-7236027900): supersedes only the one-mode-per-project exclusivity in favor of zero, one, or multiple explicitly selected checks with one mode per automated check and no fallback, separate manual acceptance, the no-test `NOT_TESTED` path, evidence binding, and mandatory independent review and merge gates; runner-kind boundary in `tools/llmtool/llmtool/test_profile.py` `TestProfile.kind_for`, `default_profile`, evidence binding, and historical evidence stay binding). Per [Issue #3560](https://github.com/davidcatcat/davidcattoolsproject/issues/3560), the delivery order is push and open PR, `pre-review exact-head` tests on the PR head (runs before a PR exists are outside the first version), independent formal review, then remaining gates and merge; for this repository, `pre-review exact-head` chooses `remote` (EC2 over SSH, staying the Owner-environment default) or optional `github` (hosted) by explicit configuration, and the 2026-11-30 ruling ([historical ruling: #1019 comment 7273924781](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7273924781), which closed the "GitHub pre-PR" option) is withdrawn for this design while historical evidence stays as recorded. | Full mode implementation is A13.2, outside the A13.0 exit. The 2026-11-28 revision takes effect for A13.2 implementation only after formal review. | PM records the A13.2 scope for full mode implementation and verifies formal review of the 2026-11-28 revised notes before any A13.2 implementation; A13.0 hands off at the merged interface and declares no runtime validation or exit closure. |
+| **Outstanding.** Traceable inventory | #2842 merged: inventory counts verified at the snapshot; admitted aggregates recorded in the linked reconciliation note. The two OSR row index notes, [a13-osr-index.md](./a13-osr-index.md) and [a13-osr-index-part2.md](./a13-osr-index-part2.md), give each of the 27 deduplicated OSR identifiers a row. | The 43 binding points and the 40 recheck rows are not mapped item by item; the full item-level row mapping stays outstanding, and no IDs or counts beyond the admitted aggregates are asserted. | PM completes the crosswalk rows using the admitted minimum fields; until a verified record exists, row-level mapping stays unverified. |
+| **Outstanding.** Real profile wiring and non-default regression | #2838 merged: wiring subset recorded in the linked wiring index (named consumer modules and named regression test modules per merged PR). #2890 merged (merge SHA `9b5730a7`): the blank CI profile identifier regression, carried by the existing regression test [test_ci_profile_bounds.py](../../tools/llmtool/tests/test_ci_profile_bounds.py); its matrix shows constructor rejection coverage only: an empty or all-space identifier in any `CiProfile` field is refused with the fixed error code `CI_PROFILE_NAME_INVALID`, non-printable and 101-character names are refused, and 100-character names are accepted (name validation in `_validate_name`, profile source `tools/llmtool/llmtool/ci_profile.py`). No test run is claimed. | #2837: the dated 2026-11-29 follow-up note below supersedes the earlier statement in this row that #2837 was still open and records its replacement. #2843 is an interface note, not proof that EC2 wiring ran. Subsequently mapped in the dated follow-ups (no test run claimed): the non-default CI name workflow and test-path regression and the missing- or ambiguous-settings refusal cases in the 2026-11-28 third update, duplicate-check-name refusal in the CI repair path by #2932, and the ProjectContext deferral by #2914, which stays open. The remaining gap is combined remote R1+R2 evidence and PM verification on a pinned main. No runtime claim is made for unstated checks. | Remaining PM check: checks the combined remote R1+R2 evidence against the wiring index; until then wiring evidence stays the #2838 subset. Already mapped in the dated follow-ups, not re-opened here: the non-default CI name workflow and test-path regression, the missing- or ambiguous-settings refusal tests (invalid-name refusal is the #2890 matrix; profile source `tools/llmtool/llmtool/ci_profile.py`, name validation in `_validate_name`), and the recorded ProjectContext deferral (placed outside this wiring subset in the linked note). None of these is claimed to have run. |
+| **Outstanding.** Migration / rollback | 2026-11-29: the #2836 obligation was handed to the independent line by the Owner (relayed on #2793) and is delivered as two checklists: [rollout and rollback](a13-profile-wiring-revision-rollback.md) and [verification](a13-profile-wiring-verification.md). They replace PR #2945. | No rollback drill was run or is demanded. The checklists record four procedure gaps (install pin writer, revert commit step, runtime profile loading, train slice isolation) as gaps, not as done. | PM checks that the two checklists are merged on main and that their gaps stay recorded; no further runbook Task is needed for this row. |
+| **Met.** Test mode interface handoff | #2834 merged: test mode interface; requirement recorded in `docs/design/a13-test-execution-modes.md` (revised 2026-11-28 per [PR #2923](https://github.com/davidcatcat/davidcattoolsproject/pull/2923) and Owner record [#2793 comment 7236027900](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-7236027900): supersedes only the one-mode-per-project exclusivity in favor of zero, one, or multiple explicitly selected checks with one mode per automated check and no fallback, separate manual acceptance, the no-test `NOT_TESTED` path, evidence binding, and mandatory independent review and merge gates; runner-kind boundary in `tools/llmtool/llmtool/test_profile.py` `TestProfile.kind_for`, `default_profile`, evidence binding, and historical evidence stay binding). Per [Issue #3560](https://github.com/davidcatcat/davidcattoolsproject/issues/3560), the delivery order is push and open PR, `pre-review exact-head` tests on the PR head (runs before a PR exists are outside the first version), independent formal review, then remaining gates and merge; for this repository, `pre-review exact-head` chooses `remote` (EC2 over SSH, staying the Owner-environment default) or optional `github` (hosted) by explicit configuration, and the 2026-11-30 ruling ([historical ruling: #1019 comment 7273924781](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7273924781), which closed the "GitHub pre-PR" option) is withdrawn for this design while historical evidence stays as recorded. | Full mode implementation is A13.2, outside the A13.0 exit. The 2026-11-28 revision takes effect for A13.2 implementation only after formal review. | PM records the A13.2 scope for full mode implementation and verifies formal review of the 2026-11-28 revised notes before any A13.2 implementation; A13.0 hands off at the merged interface and declares no runtime validation or exit closure. |
 
 ### Dated follow-up note (2026-11-28)
 
@@ -212,10 +238,185 @@ validation, or exit closure is claimed):
   the exit evidence note": changed only
   `a13-profile-wiring-evidence.md`.
 
+## Merge window 2026-12-04 to 2026-12-09
+
+The 41 merges below are the complete list the Advisor read from main's
+first-parent history on 2026-12-12 (pull request, day, subject), recorded as
+supplied. Each is placed under the exit row it serves or marked as serving
+none; none is left unknown. A placement records the merge only: it changes no
+decision and closes nothing. An ellipsis marks a supplied subject that is
+truncated. `tools/llmtool/ROADMAP.md` still carries a 2026-12-04 status
+snapshot.
+
+### Real profile wiring and non-default regression — outstanding
+
+Five merges, documentation only. The row stays outstanding on the combined
+remote R1+R2 evidence and PM verification on a pinned main.
+
+- [PR #3456](https://github.com/davidcatcat/davidcattoolsproject/pull/3456)
+  (2026-12-04): recorded the two merged CI-name wiring slices in
+  `docs/design/a13-exit-evidence.md`.
+- [PR #3464](https://github.com/davidcatcat/davidcattoolsproject/pull/3464)
+  (2026-12-04): dated follow-up on the present importers in
+  `docs/design/a13-project-context-consumer-handoff.md`; the ProjectContext
+  deferral stays open.
+- [PR #3466](https://github.com/davidcatcat/davidcattoolsproject/pull/3466)
+  (2026-12-04): that follow-up describes the two importers it had only named,
+  in `docs/design/a13-project-context-consumer-handoff.md`.
+- [PR #3469](https://github.com/davidcatcat/davidcattoolsproject/pull/3469)
+  (2026-12-04): `docs/design/a13-profile-wiring-evidence.md` agrees with this
+  note; documentation, not new wiring evidence.
+- [PR #3473](https://github.com/davidcatcat/davidcattoolsproject/pull/3473)
+  (2026-12-04): `docs/design/a13-exit-evidence.md` records the 2026-12-04
+  handoff follow-up.
+
+### Test mode interface handoff — met
+
+Met, with evidence on main in `docs/design/a13-test-execution-modes.md`
+(revised 2026-11-28 per [PR #2923](https://github.com/davidcatcat/davidcattoolsproject/pull/2923))
+and the runner-kind boundary in `tools/llmtool/llmtool/test_profile.py`
+(`TestProfile.kind_for`, `default_profile`). The twelve merges below are
+#3560 delivery-order and exact-head check-flow slices; the matrix row already
+cites #3560. They extend the merged interface and claim no runtime validation
+or exit closure.
+
+- [PR #3568](https://github.com/davidcatcat/davidcattoolsproject/pull/3568)
+  (2026-12-05): #3560 S0 — five non-rule documents state the real order (PR,
+  then exact-head tests, then review).
+- [PR #3584](https://github.com/davidcatcat/davidcattoolsproject/pull/3584)
+  (2026-12-05): #3560 S0 rule files — `AGENTS.md`, the ai-team-delivery skill
+  and its PM continuation page.
+- [PR #3600](https://github.com/davidcatcat/davidcattoolsproject/pull/3600)
+  (2026-12-05): #3560 S1 part A — task advance chooses the exact-head test
+  backend from an explicit self-development setting.
+- [PR #3605](https://github.com/davidcatcat/davidcattoolsproject/pull/3605)
+  (2026-12-06): #3560 S1 part B — an unreachable or persistently busy EC2
+  test backend stops with the explicit …
+- [PR #3613](https://github.com/davidcatcat/davidcattoolsproject/pull/3613)
+  (2026-12-06): #3560 S2 part 1 — one local self-development check on an
+  exact exported commit, as a standalone …
+- [PR #3626](https://github.com/davidcatcat/davidcattoolsproject/pull/3626)
+  (2026-12-06): #3560 S1 part C complete (split child of 8b872f77, Claude
+  Developer).
+- [PR #3641](https://github.com/davidcatcat/davidcattoolsproject/pull/3641)
+  (2026-12-06): #3560 S2 part B — the local backend can be selected for
+  self-development exact-head tests.
+- [PR #3709](https://github.com/davidcatcat/davidcattoolsproject/pull/3709)
+  (2026-12-07): #3560 S3 package 1 — one pure module decides whether a GitHub
+  check run is bound to the exact commit.
+- [PR #3720](https://github.com/davidcatcat/davidcattoolsproject/pull/3720)
+  (2026-12-07): #3560 S3 package 2 — the GitHub-mode check gate requires the
+  run binding before a check counts.
+- [PR #3736](https://github.com/davidcatcat/davidcattoolsproject/pull/3736)
+  (2026-12-07): #3560 S3 package 3b — one module turns validated project
+  checks into gate and reader inputs.
+- [PR #3739](https://github.com/davidcatcat/davidcattoolsproject/pull/3739)
+  (2026-12-07): #3560 S3 package 3a — one reader fetches a check's result and
+  its workflow-run binding from GitHub.
+- [PR #3755](https://github.com/davidcatcat/davidcattoolsproject/pull/3755)
+  (2026-12-07): #3560 S3 package 4 — one GitHub-mode check flow from
+  validated checks to merge-gate evidence.
+
+### Traceable inventory — outstanding
+
+No merge in this window serves this row. The item-level mapping of the 43
+binding points and 40 recheck rows is still not done; only the admitted
+aggregates in `docs/design/a13-inventory-count-reconciliation.md` are
+recorded.
+
+### Migration / rollback — outstanding
+
+No merge in this window serves this row.
+`docs/design/a13-profile-wiring-revision-rollback.md` and
+`docs/design/a13-profile-wiring-verification.md` stay the evidence, and their
+four recorded gaps stay recorded; no rollback drill was run.
+
+### Serving none of the four rows
+
+Twenty-four merges, in the window record's order:
+
+- [PR #3529](https://github.com/davidcatcat/davidcattoolsproject/pull/3529)
+  (2026-12-05): `worker_availability.py` is split into modules of at most
+  16,384 bytes with no behaviour change.
+- [PR #3530](https://github.com/davidcatcat/davidcattoolsproject/pull/3530),
+  [PR #3532](https://github.com/davidcatcat/davidcattoolsproject/pull/3532),
+  [PR #3533](https://github.com/davidcatcat/davidcattoolsproject/pull/3533),
+  [PR #3537](https://github.com/davidcatcat/davidcattoolsproject/pull/3537),
+  [PR #3540](https://github.com/davidcatcat/davidcattoolsproject/pull/3540),
+  [PR #3541](https://github.com/davidcatcat/davidcattoolsproject/pull/3541),
+  [PR #3543](https://github.com/davidcatcat/davidcattoolsproject/pull/3543),
+  [PR #3544](https://github.com/davidcatcat/davidcattoolsproject/pull/3544)
+  (2026-12-05): #2793 H4 cumulative A13 contract-guard coverage — trust
+  document adapter and D6; OAuth scope header, parser and den…; the shared
+  target-branch rule; project selection, ownership and the c…; project
+  policy gates and the boots…; root identity observation together wit…; the
+  registry write chain (lock, update…); and the project key suggestion, the
+  key ch…. Guard coverage, not the item-level inventory mapping.
+- [PR #3536](https://github.com/davidcatcat/davidcattoolsproject/pull/3536)
+  (2026-12-05): `repair_policy.py` is split into modules of at most 16,384
+  bytes with no behaviour change.
+- [PR #3545](https://github.com/davidcatcat/davidcattoolsproject/pull/3545)
+  (2026-12-05): #3094 D-1 follow-up — the doctor reports the project registry
+  and each registered project.
+- [PR #3559](https://github.com/davidcatcat/davidcattoolsproject/pull/3559)
+  (2026-12-05): review-request and review-wait no longer depend on two fixed
+  session identifiers.
+- [PR #3567](https://github.com/davidcatcat/davidcattoolsproject/pull/3567)
+  (2026-12-05): #3094 D-1 follow-up — the doctor reports the operating system
+  and architecture as a readiness check.
+- [PR #3571](https://github.com/davidcatcat/davidcattoolsproject/pull/3571)
+  (2026-12-05): #2793 A13.2 check-flow note hop table and hop sections; A13.2
+  work, outside the A13.0 exit.
+- [PR #3573](https://github.com/davidcatcat/davidcattoolsproject/pull/3573)
+  (2026-12-05): `review_authority.py` and the llmtool README hold no fixed
+  session identifier.
+- [PR #3576](https://github.com/davidcatcat/davidcattoolsproject/pull/3576)
+  (2026-12-05): #3094 P-1b — a planned project registration can be committed
+  under the registry writer lock.
+- [PR #3577](https://github.com/davidcatcat/davidcattoolsproject/pull/3577)
+  (2026-12-05): #3094 D-1 — every `doctor --json` component states its
+  requiredness and its remediation.
+- [PR #3581](https://github.com/davidcatcat/davidcattoolsproject/pull/3581)
+  (2026-12-05): #3094 P-1c — `llmtool project register --apply --config
+  <file> --plan-digest <hex>` commits a con… (subject truncated).
+- [PR #3630](https://github.com/davidcatcat/davidcattoolsproject/pull/3630)
+  (2026-12-06): #3094 C-1a — per-user config plan (new ROOT on Claude
+  Developer).
+- [PR #3659](https://github.com/davidcatcat/davidcattoolsproject/pull/3659)
+  (2026-12-06): #3094 C-1b — apply a per-user config plan.
+- [PR #3668](https://github.com/davidcatcat/davidcattoolsproject/pull/3668)
+  (2026-12-06): #3182 A13.6 R1 — inclusion definition for the public source;
+  A13.6 work.
+- [PR #3677](https://github.com/davidcatcat/davidcattoolsproject/pull/3677)
+  (2026-12-06): #3094 C-1c — the per-user config plan and apply are reachable
+  as a command.
+- [PR #3796](https://github.com/davidcatcat/davidcattoolsproject/pull/3796)
+  (2026-12-08): #2793 A13.0-OL step 1 — a hardened stdlib-only reader for the
+  Owner anchors file and a read-onl… (subject truncated); owner-anchor
+  portability tooling, which like
+  `tools/llmtool/tests/test_owner_literal_guard.py` serves none of the four
+  rows.
+- [PR #3886](https://github.com/davidcatcat/davidcattoolsproject/pull/3886)
+  (2026-12-09): #3094 split child 2 — project registration planning declares
+  one public fixed set of its refusals.
+
+Files on main read for this revision, and the row each serves:
+
+- `tools/llmtool/ROADMAP.md` — serves none; it carries the 2026-12-04 status
+  snapshot, not an exit-row evidence file.
+- `tools/llmtool/llmtool/ci_profile.py` — Real profile wiring and
+  non-default regression (`CiProfile`, `_validate_name`, `default_profile`).
+- `tools/llmtool/llmtool/test_profile.py` — Test mode interface handoff
+  (`TestProfile.kind_for`, `default_profile`).
+- `tools/llmtool/tests/test_owner_literal_guard.py` — serves none of the
+  four rows; it guards the portability boundary outside this matrix.
+
 ## Status
 
 Closure is **pending**. Blocked work stays blocked: nothing here waives a
-hold, declares runtime validation, or creates new requirements.
+hold, declares runtime validation, or creates new requirements. This revision
+places the window's merges and changes no decision; closure stays pending
+until the outstanding rows are met.
 
 ## Gates
 
