@@ -10077,19 +10077,52 @@ def _guarded_call(guard, call):
     return run
 
 
+def _own_merge_on_record(record):
+    """#4025: True when the Task's stored record shows its own merge.
+
+    The same test as the lineage close (_lineage_close_due): a MERGED
+    merge_attempt, or a merge advance verified and recorded for the Task's
+    published PR (task_submission_cli.recorded_github_merge). Nothing is read
+    from GitHub, the D6 or a worktree.
+    """
+    if type(record) is not dict:
+        return False
+    attempt = record.get('merge_attempt')
+    if type(attempt) is dict and attempt.get('state') == 'MERGED':
+        return True
+    try:
+        return task_submission_cli.recorded_github_merge(record) is not None
+    except Exception:
+        return False
+
+
 def _ended_task_worktrees(result, store, task_id):
     """Attach the worktree outcome to a closed or merged Task's result.
 
     Runs only after the Task end is decided, so a cleanup refusal changes no
     step, code or Task record.
+
+    #4025: once the first cleanup removed the Developer worktree, a later
+    advance stops with D6_BINDING_UNAVAILABLE before any CLOSED step, so a
+    Reviewer worktree kept then would never be looked at again. That stop
+    runs the same cleanup when the Task's own merge is on record; its step
+    and codes stay as they are.
     """
-    if type(result) is not dict or result.get('step') not in ('CLOSED', 'MERGED'):
+    if type(result) is not dict:
+        return result
+    step = result.get('step')
+    if step not in ('CLOSED', 'MERGED', 'D6_BINDING_UNAVAILABLE'):
         return result
     try:
         record = store.get(task_id)
     except Exception:
         return result
-    summary = task_submission_cli.cleanup_task_worktrees(record, store)
+    if step == 'D6_BINDING_UNAVAILABLE' and not _own_merge_on_record(record):
+        return result
+    try:
+        summary = task_submission_cli.cleanup_task_worktrees(record, store)
+    except Exception:
+        summary = None
     if summary is not None:
         result['worktrees'] = summary
     return result
