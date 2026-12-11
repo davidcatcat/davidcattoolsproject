@@ -519,6 +519,11 @@ class StartRetryStoreFlowTests(unittest.TestCase):
     def test_remote_no_free_place_retry_is_stored_as_a_start_retry(self):
         for code in ('REMOTE_HOST_BUSY', 'REMOTE_HOST_HELD'):
             with self.subTest(code=code):
+                # One live Task per D6: each case needs its own store so the
+                # second bind is not a TASK_D6_ALREADY_BOUND conflict.
+                temp = tempfile.TemporaryDirectory()
+                self.addCleanup(temp.cleanup)
+                self.store = TaskStore(Path(temp.name).resolve() / 'tasks')
                 task_id = self._failed_start_task(code)
                 current = self.store.get(task_id)
                 failed = current['developer']
