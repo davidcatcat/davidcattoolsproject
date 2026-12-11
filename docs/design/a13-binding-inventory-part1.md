@@ -114,8 +114,54 @@ partial resolution and project registration acceptance.
 | R04-1 | OSR-04 | `tr` · `_validate_schema`, `_validate_roots`, `TrustConfig`, `_binding`, `load_trust`, `verify_repository` | One repository per user: exactly one `canonical_root`, `workspace_root` and `tasks_root`, with one GitHub slug and one or two `allowed_origins` derived from that slug | Within the read set: `ttw` · `_grant_outside_worktree`; `tr` · `verify_repository`. Other callers of `load_trust` are outside the read list and are not listed. | partial | The values come from the user's trust file. The schema still admits only one repository and one root set. | — |
 | R04-2 | OSR-04 | `tr` · `_read_trust_bytes`, `load_trust` | The location of the trust file: `.config/llmtool/trust.json` under the effective user's home from `pwd`, in a private directory and file | All `load_trust` callers | resolved | Per user, not a fixed machine path. A non-POSIX or Windows host refuses `TRUST_UNSUPPORTED_PLATFORM`. | — |
 | R04-3 | OSR-04 | `lc` · `_load_trust`, `_read_trust_bytes` (a separate copy marked `llmtool-trust-reader v1`), `_trust_binding_status`, `_rotated_record_root` | The same trust file and single root set, read by the script's own reader | `lc` · `create_worktree`, `resume_worktree`, `record_result`, `bind_native_session`, `rebind_device_tasks`, `retire_worktrees`, `reconcile_registry`, `lease_status_report`, `release_expired_lease`, `release_retained_records`, `owner_approved_retain_release`, `_bootstrap`, `_run_approved_lifecycle`, `_trusted_dispatcher_git` | partial | Correction to the OSR-04 note: `create_worktree` reads trust through this script-local `_load_trust`, not through `tr` · `load_trust`. Registry records are stamped with the same identity digest as `tr` · `_binding`. | R04-1 |
-| R04-4 | OSR-04 | `lc` · `create_worktree` (and the same checks in `record_result`, `bind_native_session`, `rebind_device_tasks`, `retire_worktrees`, `reconcile_registry`, `release_expired_lease`, `release_retained_records`, `owner_approved_retain_release`) | The D6 task root defaults to the trust `tasks_root`. Another root refuses `D6_WORKSPACE_ROOT_INVALID`, and a canonical root other than the trust `canonical_root` refuses `D6_REPOSITORY_INVALID`, unless `LLMTOOL_D6_TESTING` is set. The origin must be in the trust origins. | The D6 lifecycle commands in those functions | partial | Matches the OSR-04 note's partial resolution: the roots come from configuration, with canonical-root and origin checks, for one repository | — |
+| R04-4 | OSR-04 | `lc` · `create_worktree`, `rebind_device_tasks`, `retire_worktrees`, `reconcile_registry`, `release_expired_lease` (through `_lease_registry`), `release_retained_records`, `owner_approved_retain_release`, `record_result`, `bind_native_session` | The trust `tasks_root` as the default D6 task root, and, in some of these functions, the trust origins and the trust `canonical_root`. The checks and refusal codes differ by function; see [R04-4 checks per function](#r04-4-checks-per-function) below. | The D6 lifecycle commands in those functions | partial | The roots and origins come from configuration, for one repository. Only `create_worktree` compares the supplied canonical root with the trust `canonical_root`. `record_result` and `bind_native_session` check no origin. | — |
 | R04-5 | OSR-04 | `env` · `_load_trust`, `_read_trust_bytes` (a third copy) | The same trust file, single root set and origins | `env` · `validate_registered_worktree` (origin check), `main` (`--trust-sha256` pin) | partial | A separate reader of the same binding | R04-1 |
+
+#### R04-4 checks per function
+
+Every function below first resolves the supplied canonical root and checks
+that Git reports it as its own top level. The workspace-root check is
+skipped when `LLMTOOL_D6_TESTING` is set.
+
+- `create_worktree`: a task root other than the trust `tasks_root` refuses
+  `D6_WORKSPACE_ROOT_INVALID`. A canonical root that is not its own top
+  level refuses `D6_REPOSITORY_INVALID`. A common directory that fails the
+  check refuses `D6_COMMON_DIR_INVALID`. An origin not in the trust origins
+  refuses `D6_ORIGIN_INVALID`. A canonical root other than the trust
+  `canonical_root` refuses `D6_REPOSITORY_INVALID`, unless
+  `LLMTOOL_D6_TESTING` is set. This is the only function in this list that
+  makes that comparison.
+- `rebind_device_tasks`, `retire_worktrees`: the same workspace-root,
+  top-level, common-directory and origin checks, with the same codes
+  (`D6_WORKSPACE_ROOT_INVALID`, `D6_REPOSITORY_INVALID`,
+  `D6_COMMON_DIR_INVALID`, `D6_ORIGIN_INVALID`). They do not compare the
+  supplied canonical root with the trust `canonical_root`.
+- `reconcile_registry`, `release_retained_records`,
+  `owner_approved_retain_release`, and `release_expired_lease` through
+  `_lease_registry`: the same workspace-root and top-level checks and codes.
+  An origin not in the trust origins is refused in the same condition as
+  the common-directory check, as `D6_COMMON_DIR_INVALID`, not
+  `D6_ORIGIN_INVALID`. They do not compare the supplied canonical root with
+  the trust `canonical_root`.
+- `record_result`: a task root other than the trust `tasks_root` refuses
+  `D6_RECORD_RESULT_WORKSPACE_INVALID`. A canonical root that is not its
+  own top level refuses `D6_RECORD_RESULT_CANONICAL_ROOT`, and a failed
+  common-directory check refuses `D6_RECORD_RESULT_COMMON_DIR_MISMATCH`.
+  It checks no origin and does not compare the supplied canonical root with
+  the trust `canonical_root`. The registry record is checked against the
+  trust through `_require_trust_binding`, which refuses `D6_TRUST_ROTATED`.
+- `bind_native_session`: the same shape as `record_result` with its own
+  codes (`D6_BIND_NATIVE_SESSION_WORKSPACE_INVALID`,
+  `D6_BIND_NATIVE_SESSION_CANONICAL_ROOT`,
+  `D6_BIND_NATIVE_SESSION_COMMON_DIR_MISMATCH`). It checks no origin, does
+  not compare the supplied canonical root with the trust `canonical_root`,
+  and checks the registry record through `_require_trust_binding`
+  (`D6_TRUST_ROTATED`).
+
+`_require_trust_binding` uses `_trust_binding_status`. For a record with
+no trust stamp, that function compares the record's `git_common_dir` with
+the `.git` directory under the trust `canonical_root`. For a stamped record,
+it compares the record's binding digest with the current trust binding.
 
 ### OSR-05 — protected evidence locations
 
@@ -124,8 +170,8 @@ carried).
 
 | Row | source_id | evidence_at_pinned_sha | Binds to | consumer | State | disposition | duplicate_of |
 |---|---|---|---|---|---|---|---|
-| R05-1 | OSR-05 | `rb` · `protected_roots` | The trust `canonical_root` and `workspace_root` as protected locations, read at use time | `rb` · `_private_path` (via `_Inputs.read`, `_Inputs.verify`) | partial | Roots come from `review_trust()` in `review_origins.py`, which is not in the read list, so the reader behind it is not decided here. Recorded for this consumer only. | — |
-| R05-2 | OSR-05 | `rb` · `_private_path`, constant `SECRET_PARTS` | A fixed protected list: `~/.config`, the top-level system directories (including the macOS `System` and `Library`), a secret-name set that includes the macOS login keychain file, and key-file suffixes | `rb` · `_Inputs.read`, `_Inputs.verify` | still hard-coded | A fixed platform list, not read from configuration. It names macOS layout entries alongside Linux ones. It names no repository or Owner value. | — |
+| R05-1 | OSR-05 | `rb` · `protected_roots` | The trust `canonical_root` and `workspace_root` as protected locations, read at use time | `rb` · `_private_path` (via `_Inputs.read`, `_Inputs.verify`, `_write_output`) | partial | Roots come from `review_trust()` in `review_origins.py`, which is not in the read list, so the reader behind it is not decided here. Recorded for this consumer only. | — |
+| R05-2 | OSR-05 | `rb` · `_private_path`, constant `SECRET_PARTS` | A fixed protected list: `~/.config`, the top-level system directories (including the macOS `System` and `Library`), a secret-name set that includes the macOS login keychain file, and key-file suffixes | `rb` · `_Inputs.read`, `_Inputs.verify`, `_write_output` (including its `stable_parent` recheck) | still hard-coded | A fixed platform list, not read from configuration. It names macOS layout entries alongside Linux ones. It names no repository or Owner value. | — |
 | R05-3 | OSR-05 | `safe-git/preflight.py` · `private_write` (named by the OSR-05 note) | Exclusion of the configured protected roots from private writes | Safe-git private writes | unverified | `.claude/skills/safe-git/preflight.py` is not in the read list | — |
 | R05-4 | OSR-05 | `ttw` · `_grant_outside_worktree` | The trust `canonical_root` and `workspace_root` (from `tr` · `load_trust`) as locations a phase-0 grant file may not be in | `ttw` · `load_phase0_grant` | partial | A consumer not recorded in the OSR-05 note. Missing or invalid trust fails closed as an invalid grant. One repository's roots, as in R04-1. | — |
 
