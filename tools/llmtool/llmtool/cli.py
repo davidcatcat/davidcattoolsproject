@@ -102,6 +102,9 @@ TASK_ACTIONS = {
     # PR is live. The handler lives in task_update_branch and is re-exported by
     # task_submission_cli. It keeps the test_cli freshness set unchanged.
     'update-branch': ('run_task_update_branch', False),
+    # #4025: re-runs the local end-of-Task worktree cleanup; it never runs a
+    # Developer or writes GitHub, so it needs no fresh source.
+    'worktree-second-look': ('run_task_worktree_second_look', False),
 }
 
 # #1019: long-running Task actions load the whole package before their handler
