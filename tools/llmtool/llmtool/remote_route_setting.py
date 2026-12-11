@@ -16,6 +16,11 @@ host entry.
   OpenCode Developer route) may use this form; for every other caller it is a
   malformed setting. Each entry passes the same check as a single entry, one
   bad entry refuses the whole setting, and a host named twice is refused.
+* ``"full_to_mac": "on"`` or ``"off"`` beside either remote form (#3987) says
+  whether a run may go to the Mac when no named host has a free place. Only a
+  caller that asks for it (``full_to_mac=True``, the OpenCode Developer route)
+  may use it; for every other caller it is a malformed setting. Any other
+  value refuses the whole setting, and an absent one means off.
 
 Anything else is refused with a fixed code and never falls back to the Mac:
 a malformed setting (including the Mac together with an extra key), an
@@ -78,6 +83,8 @@ MAX_JSON_DEPTH = 16
 _MAC_KEYS = frozenset(('route',))
 _REMOTE_KEYS = frozenset(('route', 'host_entry'))
 _SEVERAL_HOSTS_KEYS = frozenset(('route', 'host_entries'))
+_FULL_TO_MAC_KEY = 'full_to_mac'
+_FULL_TO_MAC_VALUES = {'on': True, 'off': False}
 
 
 class _Refused(Exception):
@@ -234,11 +241,22 @@ def _checked_entries(value: Any) -> list[dict[str, Any]]:
     return entries
 
 
-def _selection(data: Any, several_hosts: bool) -> dict[str, Any]:
+def _full_to_mac(value: Any) -> dict[str, Any]:
+    """Return the result's own part for this value, or refuse the setting."""
+    if type(value) is not str or value not in _FULL_TO_MAC_VALUES:
+        raise _Refused(ROUTE_SETTING_SHAPE_INVALID)
+    return {'full_to_mac': True} if _FULL_TO_MAC_VALUES[value] else {}
+
+
+def _selection(data: Any, several_hosts: bool, full_to_mac: bool) -> dict[str, Any]:
     if type(data) is not dict:
         raise _Refused(ROUTE_SETTING_SHAPE_INVALID)
     keys = frozenset(data)
     route = data.get('route')
+    when_full: dict[str, Any] = {}
+    if full_to_mac and route == ROUTE_REMOTE and _FULL_TO_MAC_KEY in keys:
+        when_full = _full_to_mac(data[_FULL_TO_MAC_KEY])
+        keys -= {_FULL_TO_MAC_KEY}
     if route == ROUTE_MAC and type(route) is str and keys == _MAC_KEYS:
         return _mac()
     if route == ROUTE_REMOTE and type(route) is str and keys == _REMOTE_KEYS:
@@ -247,6 +265,7 @@ def _selection(data: Any, several_hosts: bool) -> dict[str, Any]:
             'code': ROUTE_SETTING_REMOTE,
             'route': ROUTE_REMOTE,
             'host_entry': _checked_entry(data['host_entry']),
+            **when_full,
         }
     if (several_hosts and route == ROUTE_REMOTE and type(route) is str and
             keys == _SEVERAL_HOSTS_KEYS):
@@ -257,11 +276,13 @@ def _selection(data: Any, several_hosts: bool) -> dict[str, Any]:
             'route': ROUTE_REMOTE,
             'host_entry': entries[0],
             'host_entries': entries,
+            **when_full,
         }
     raise _Refused(ROUTE_SETTING_SHAPE_INVALID)
 
 
-def read_route_setting(path: str | Path, *, several_hosts: bool = False) -> dict[str, Any]:
+def read_route_setting(path: str | Path, *, several_hosts: bool = False,
+                       full_to_mac: bool = False) -> dict[str, Any]:
     """Read the route setting at the absolute ``path``.
 
     Returns ``{'ok', 'code', 'route', 'host_entry'}``. ``ok`` is True only
@@ -272,12 +293,15 @@ def read_route_setting(path: str | Path, *, several_hosts: bool = False) -> dict
     With ``several_hosts`` the form that names several hosts is accepted too;
     its result also has ``host_entries``, every entry in order (``host_entry``
     is the first). Without it that form is refused.
+
+    With ``full_to_mac`` a remote form may also carry that value; a result has
+    ``full_to_mac`` True only when it is on. Without it the value is refused.
     """
     try:
         checked = _checked_path(path)
         raw = _read_bytes(checked)
         if raw is None:
             return _mac()
-        return _selection(_parse(raw), several_hosts)
+        return _selection(_parse(raw), several_hosts, full_to_mac)
     except _Refused as exc:
         return _refusal(exc.code)

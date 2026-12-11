@@ -8226,39 +8226,59 @@ def select_opencode_route(path):
     OPENCODE_ROUTE_REFUSED (``refusal_code`` is the reader's fixed code). The
     reader writes nothing and starts no process or connection.
     """
+    return _opencode_route_selection(path)[:3]
+
+
+def _opencode_route_selection(path):
+    """select_opencode_route's answer and, last, whether full_to_mac is on.
+
+    #3987: one read of the setting gives both, so they always agree.
+    """
     from . import remote_route_setting
     try:
-        setting = remote_route_setting.read_route_setting(path, several_hosts=True)
+        setting = remote_route_setting.read_route_setting(
+            path, several_hosts=True, full_to_mac=True)
     except Exception:
-        return OPENCODE_ROUTE_REFUSED, None, OPENCODE_ROUTE_SETTING_UNREADABLE
+        return OPENCODE_ROUTE_REFUSED, None, OPENCODE_ROUTE_SETTING_UNREADABLE, False
     if type(setting) is not dict:
-        return OPENCODE_ROUTE_REFUSED, None, OPENCODE_ROUTE_SETTING_UNREADABLE
+        return OPENCODE_ROUTE_REFUSED, None, OPENCODE_ROUTE_SETTING_UNREADABLE, False
     code = setting.get('code')
     if setting.get('ok') is not True:
         if type(code) is not str or re.fullmatch(r'[A-Z0-9_]{1,64}', code) is None:
             code = OPENCODE_ROUTE_SETTING_UNREADABLE
-        return OPENCODE_ROUTE_REFUSED, None, code
+        return OPENCODE_ROUTE_REFUSED, None, code, False
     if (setting.get('route') == remote_route_setting.ROUTE_REMOTE and
             code == remote_route_setting.ROUTE_SETTING_REMOTE and
             type(setting.get('host_entry')) is dict):
         return (OPENCODE_ROUTE_REMOTE,
-                setting.get('host_entries', setting['host_entry']), None)
+                setting.get('host_entries', setting['host_entry']), None,
+                setting.get('full_to_mac') is True)
     if (setting.get('route') == remote_route_setting.ROUTE_MAC and
             code == remote_route_setting.ROUTE_SETTING_MAC):
-        return OPENCODE_ROUTE_MAC, None, None
-    return OPENCODE_ROUTE_REFUSED, None, OPENCODE_ROUTE_SETTING_UNREADABLE
+        return OPENCODE_ROUTE_MAC, None, None, False
+    return OPENCODE_ROUTE_REFUSED, None, OPENCODE_ROUTE_SETTING_UNREADABLE, False
 
 
-def _attach_opencode_run_place(developer, outcome, several_hosts):
+# #3987: why a run with named hosts ran on the Mac, by its fallback_reason.
+_OPENCODE_MAC_UNREACHABLE = 'no named host could be reached'
+_OPENCODE_MAC_CAUSES = {
+    'HOST_FULL': 'no named host had a free place',
+    'HOST_FULL_OR_UNREACHABLE': ('at least one named host had no free place and '
+                                 'no other could be reached'),
+}
+
+
+def _attach_opencode_run_place(developer, outcome, place_open):
     """#4028: name where a run with several named hosts executed, for the PM.
 
     The TaskStore's Developer shape is closed and has no field for a place, so
     the name is the first line of ``developer.stderr_excerpt`` (the run's own
     runtime text), above any CLI stderr. ``outcome`` is the run's result or
-    error; one that names no place (nothing ran) changes nothing, and so does
-    a setting that names one host or the Mac. Never raises.
+    error; one that names no place (nothing ran) changes nothing. Without
+    ``place_open`` (a setting that names one host without full_to_mac on,
+    #3987, or the Mac) nothing changes either. Never raises.
     """
-    if not several_hosts:
+    if not place_open:
         return
     try:
         host = getattr(outcome, 'executed_host', None)
@@ -8266,7 +8286,9 @@ def _attach_opencode_run_place(developer, outcome, several_hosts):
             line = 'llmtool run host: ' + host
         elif (getattr(outcome, 'executed_on', None) == 'MAC' and
                 getattr(outcome, 'fallback_reason', None) is not None):
-            line = 'llmtool run host: the Mac (no named host could be reached)'
+            cause = _OPENCODE_MAC_CAUSES.get(
+                outcome.fallback_reason, _OPENCODE_MAC_UNREACHABLE)
+            line = f'llmtool run host: the Mac ({cause})'
         else:
             return
         excerpt = developer.get('stderr_excerpt')
@@ -8307,14 +8329,15 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
     code before any provider run; a remote result is stored under the remote
     run's own code. opencode_direct_developer.run decides the only fallbacks:
     to the next named host (#4028), and to the Mac when every named host is
-    proven unreachable.
+    proven unreachable or, with the setting's full_to_mac on, full.
     """
     timeout = _delegate_timeout(args, 'opencode')
-    opencode_route, remote_entry, setting_refusal = select_opencode_route(
+    opencode_route, remote_entry, setting_refusal, full_to_mac = _opencode_route_selection(
         opencode_route_setting_path() if route_setting_path is None else route_setting_path)
     more_entries = []
     if type(remote_entry) is list:
         remote_entry, *more_entries = remote_entry
+    place_open = bool(more_entries) or full_to_mac
     task = store.get(args.task_id)
     previous_developer = task.get('developer')
     reassigning = getattr(args, 'reassign_from', None) is not None
@@ -8584,7 +8607,8 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
             head_sha=snapshot.head, ref=registration.branch,
             dir_transport=remote_dir_transport,
             process_transport=remote_process_transport,
-            **({'more_host_entries': tuple(more_entries)} if more_entries else {}))
+            **({'more_host_entries': tuple(more_entries)} if more_entries else {}),
+            **({'full_to_mac': True} if full_to_mac else {}))
         _record_skill_delivery(task, registration, snapshot, 'opencode', model,
                                card_prefix_sha256, result)
     except opencode_direct_developer.DirectOpenCodeError as exc:
@@ -8611,7 +8635,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
                 }, getattr(exc, 'provider_evidence', None), 'opencode'))
             # #2503: OpenCode's stderr (provider, quota or auth errors) for the PM.
             _attach_stderr_excerpt(developer, getattr(exc, 'stderr_excerpt', None))
-            _attach_opencode_run_place(developer, exc, more_entries)
+            _attach_opencode_run_place(developer, exc, place_open)
         else:
             developer.update(state='DEVELOPER_UNAVAILABLE',
                               error_code=exc.direct_opencode_code)
@@ -8660,7 +8684,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
         # stream, so the end (the final answer) is kept when it must be cut.
         _attach_developer_reply(developer, getattr(result, 'text', None), keep_end=True)
         _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
-        _attach_opencode_run_place(developer, result, more_entries)
+        _attach_opencode_run_place(developer, result, place_open)
         # #2736: mirror the AGY delegate. An unchanged worktree with a
         # non-empty reply is a responded run with no artifact; an empty reply
         # keeps the strict empty-envelope rejection, as does any non-empty diff.
@@ -8707,7 +8731,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
             error_code='OPENCODE_RESULT_EVIDENCE_UNKNOWN',
             error_cause=_error_cause(exc),
             execution=_direct_execution(result, status='UNKNOWN', evidence=True))
-        _attach_opencode_run_place(developer, result, more_entries)
+        _attach_opencode_run_place(developer, result, place_open)
         if not isinstance(exc, Exception):
             try:
                 store.compare_and_update(
@@ -8727,7 +8751,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
             execution=execution, expected_developer=expected_developer)
         expected_developer = copy.deepcopy(saved['developer'])
         # The refusal dropped all provider text; the place is not provider text.
-        _attach_opencode_run_place(developer, result, more_entries)
+        _attach_opencode_run_place(developer, result, place_open)
     final_write = {'developer': developer}
     try:
         try:
