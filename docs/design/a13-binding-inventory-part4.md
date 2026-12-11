@@ -15,7 +15,7 @@ points) and **40** recheck rows (18 resolved, 8 partial, 13 still hard-coded,
 1 gone) are recorded in
 [a13-inventory-count-reconciliation.md](./a13-inventory-count-reconciliation.md).
 They cannot be recovered as item lists from the read files and are **not
-reproduced** here. The 34 rows below are this part's own rows, read for
+reproduced** here. The 40 rows below are this part's own rows, read for
 OSR-22 to OSR-27 and the post-OSR items. They are not added to, subtracted
 from, or used to derive either historical total, and no aggregate is treated
 as an item list.
@@ -33,12 +33,12 @@ added term for rows the read files cannot decide:
 | gone | The OSR note names a binding that the read code no longer contains; a replacement is named when the code shows one. |
 | unverified | The read files cannot decide the row because a named file is not in the read list or was not read. |
 
-**This part has 34 rows: resolved 0, partial 13, still hard-coded 14,
+**This part has 40 rows: resolved 0, partial 17, still hard-coded 16,
 unverified 6, gone 1.** The gone row is the hard-coded legacy remote module
 selection that OSR-27 names: it is not in the read module and is replaced by
 the `TestProfile`-based `expected_remote_modules`, whose replacement row is
 recorded. The CI workflow selector row whose workflow file was not read is
-`unverified`, not `gone`. The 43/40 totals are not reconciled to these 34
+`unverified`, not `gone`. The 43/40 totals are not reconciled to these 40
 rows.
 
 ## Read limits
@@ -168,8 +168,8 @@ the full implementation.
 | Row | `source_id` | `evidence_at_pinned_sha` | `consumer` | `disposition` | `target_milestone` | `duplicate_of` |
 |---|---|---|---|---|---|---|
 | R-27-0 | OSR-27 | Hard-coded legacy remote module selection — not in the read code; replacement at `executor_test_evidence.py` · `expected_remote_modules` | Remote test evidence | gone — replaced; the historical location is not in the read files | A13.2 | UNKNOWN |
-| R-27-1 | OSR-27 | `executor_test_evidence.py` · `expected_remote_modules` (`_unittest_entries`, `_is_remote`) — remote module admission to the default `TestProfile` unittest entries and the `test_` stem rule; the note's hardcoded legacy selection is not located in the read files | Executor test evidence (read code says not wired) | partial — remote set read from `TestProfile`; historical hardcode not located | A13.2 | `R-TM-2` (same `expected_remote_modules` binding; possible overlap, unverified) |
-| R-27-2 | OSR-27 | `remote_test_part1.py` · `_HOSTED_WORKFLOW_PATH`, `_HOSTED_JOB_NAME`, `_HOSTED_LABELS`, `_HOSTED_RUNNER_GROUP`, `_HOSTED_DISPATCH_PATH`; consumed by `remote_test_part3.py` · `_hosted_dispatch`, `_hosted_find_run`, `_hosted_job` — GitHub mode to `.github/workflows/llmtool-remote-test.yml`, job `remote-test`, label `ubuntu-24.04`, runner group `GitHub Actions` and the dispatch path | Hosted remote-test dispatcher | still hard-coded | A13.2 | `R-TM-4` (same hosted-workflow binding; possible overlap, unverified) |
+| R-27-1 | OSR-27 | `executor_test_evidence.py` · `expected_remote_modules` (`_unittest_entries`, `_is_remote`) — remote module admission to the default `TestProfile` unittest entries and the `test_` stem rule; the note's hardcoded legacy selection is not located in the read files | Executor test evidence (read code says not wired) | partial — remote set read from `TestProfile`; historical hardcode not located | A13.2 | Not a duplicate; canonical row for this binding |
+| R-27-2 | OSR-27 | `remote_test_part1.py` · `_HOSTED_WORKFLOW_PATH`, `_HOSTED_JOB_NAME`, `_HOSTED_LABELS`, `_HOSTED_RUNNER_GROUP`, `_HOSTED_DISPATCH_PATH`; consumed by `remote_test_part3.py` · `_hosted_dispatch`, `_hosted_find_run`, `_hosted_job` — GitHub mode to `.github/workflows/llmtool-remote-test.yml`, job `remote-test`, label `ubuntu-24.04`, runner group `GitHub Actions` and the dispatch path | Hosted remote-test dispatcher | still hard-coded | A13.2 | Not a duplicate; canonical row for this binding |
 | R-27-3 | OSR-27 | `remote_test_part1.py` · `_GH_PATH` — GitHub CLI lookup to `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`, a Mac/Homebrew path | Remote-test host-side `gh` lookup | still hard-coded | A13.2 | UNKNOWN |
 | R-27-4 | OSR-27 | `remote_test_part1.py` · `_REMOTE_SCRIPT` — remote mode to the EC2 Linux layout: `/tmp` work/log directories, `sudo -n -u nobody`, a Python venv and `unittest discover` | SSH remote execution | still hard-coded | A13.2 | UNKNOWN |
 | R-27-5 | OSR-27 | `remote_test_part1.py` · `_select_host` (`_hosts_config`, `DEFAULT_HOST_NAME`) — remote host selection to configured host names and the default host name imported from `task_store` (that module was not read) | Remote-test host selection | partial — selector read; default host value not read | A13.2 | UNKNOWN |
@@ -177,6 +177,12 @@ the full implementation.
 | R-27-7 | OSR-27 | `remote_test_part5.py` · `_darwin_only_modules` (`_darwin_skip`, `_MAC_MANIFEST`, `_TESTS_DIR`) and `_darwin_candidates` (`_DEFAULT_TESTS_PREFIX`), consumed by `remote_required_modules` — Linux remote-test exclusion of Darwin-only test modules to this repository's `tools/llmtool/ci/mac-modules.txt` and `tools/llmtool/tests/` | `remote_required_modules` | still hard-coded — fixed repository paths and manifest; no workflow file was read, so no CI scheduler claim is made | A13.2 | UNKNOWN |
 | R-27-8 | OSR-27 | `task_completion.py` · `_GH_PATH`, consumed by `_github_get` and `high_debug.py` · `_post_github_record` — the same fixed Mac/Homebrew PATH as R-27-3 | GitHub evidence reads and Debug comment posting | still hard-coded | A13.2 | `R-27-3` (same fixed PATH value; separate constant) |
 | R-27-9 | OSR-27 | `remote_test.py` · `_load_part` — remote-test module composition to the fixed source filenames `remote_test_part1.py`, `remote_test_part2.py`, `remote_test_part3.py` and `remote_test_part4.py` | All remote-test entry points | still hard-coded — part2 and part4 were not read, so their contents are not asserted | A13.2 | UNKNOWN |
+| R-27-10 | OSR-27 | `remote_test_part5.py` · `_remote_test_profile` — the live default `TestProfile` to `test_profile.default_profile()` and its `unittest`/`script` entries (that module was not read); an unusable profile admits nothing | `_task_path_modules`, `_admitted_modules`, `remote_required_modules` and `_pr_changed_test_modules_for_admission` | partial — profile selection read; the live profile entries are not read | A13.2 | Not a duplicate; separate profile-selection binding |
+| R-27-11 | OSR-27 | `remote_test_part3.py` · `_task_path_modules` and `_admitted_modules` — remote module admission to the Task's declared `read_paths`/`write_paths` through the profile, and to completion or direct-result test evidence when no declared path selects a module | Pre-review remote-test admission | partial — selection read; the profile that decides the stems was not read | A13.2 | Not a duplicate; separate Task-path admission binding |
+| R-27-12 | OSR-27 | `remote_test_part5.py` · `remote_required_modules` — required remote modules to `extra_modules` (PR-changed), `pinned_modules` (D6-pinned) and `_task_path_modules`, minus Darwin-only modules | Linux remote receipt coverage | partial — set construction read; the pinned-module search and live profile are in unread modules | A13.2 | Not a duplicate; separate required-set binding |
+| R-27-13 | OSR-27 | `remote_test_part5.py` · `_pr_changed_test_modules_for_admission` — PR-changed module admission to the exact-head PR file list and the ordered `TestProfile` unittest rule; unreadable PR data yields `()` | Pre-review EC2 admission widening | partial — selection read; `task_advance` and the live profile were not read | A13.2 | Not a duplicate; separate PR-changed admission binding |
+| R-27-14 | OSR-27 | `remote_test_part1.py` · `_HOSTED_APP_ID` — hosted check-run trust to the fixed GitHub Actions app id `15368`; consumed by `remote_test_part3.py` · `_hosted_job` | Hosted remote-test job validation | still hard-coded | A13.2 | `R-27-6` (same fixed GitHub Actions app id `15368`; separate constant) |
+| R-27-15 | OSR-27 | `remote_test_part1.py` · `_HOSTED_ACTORS` — hosted run trust to the repository Owner and AI logins from `github_identity.owner_login()` and `github_identity.ai_login()` (that module was not read); consumed by `remote_test_part3.py` · `_hosted_find_run` for `actor` and `triggering_actor` | Hosted remote-test run selection | still hard-coded — fixed to this Owner and AI identity; live login values not read | A13.2 | Not a duplicate; separate actor-identity binding |
 
 No remote run, hosted run, portable mode or full three-mode implementation is
 claimed for these rows. The possible test-mode overlap is recorded, not
@@ -238,10 +244,18 @@ This revision corrects the prior draft without adding a new requirement:
   consumer file as well as its constant file.
 - R-27-8 is linked to R-27-3 as the same fixed PATH value in a separate
   constant; it is not counted as a new independent platform observation.
-- R-27-1 and R-TM-2 are mutually linked as the same
-  `expected_remote_modules` binding, and R-27-2 and R-TM-4 as the same
-  hosted-workflow binding, so neither overlap is counted twice while the
-  overlap itself stays unverified.
+- R-TM-2 names R-27-1 as the canonical row for the same
+  `expected_remote_modules` binding, and R-TM-4 names R-27-2 for the same
+  hosted-workflow binding; the canonical rows do not point back, so neither
+  overlap is counted twice and no `duplicate_of` pair points at itself.
+- R-27-10 to R-27-13 record the remote runner's module-selection bindings in
+  `_remote_test_profile`, `_task_path_modules`/`_admitted_modules`,
+  `remote_required_modules` and `_pr_changed_test_modules_for_admission`, each
+  with its consumer; rows that depend on the unread `test_profile.py`,
+  `task_advance.py` or `github_identity.py` say so.
+- R-27-14 and R-27-15 record the hosted app-id and actor identity constants
+  `_HOSTED_APP_ID` and `_HOSTED_ACTORS` separately, with their
+  `remote_test_part3.py` consumers.
 - R-23-2 records the `diagnostics_store.py` persistence-platform gate as a
   separate binding, not as OSR-23's siginfo path.
 - R-TM-5 records the missing `test_single_ai_mode_t1_setting.py` file rather
