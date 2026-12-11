@@ -9121,6 +9121,35 @@ def _stored_merge_replay(record, number, head, pr):
             'result': {'pr': number, 'head': head, 'replay': True}}
 
 
+def _record_own_merge_event(store, task_id, number, head, github_get, record_event):
+    """#3989: record the merge event of the PR this call merged, if GitHub names it.
+
+    The event is the one a later advance or poll records: same PR, squash
+    commit and event ID. GitHub is read once, and only when the stored
+    merge_attempt is MERGED for this PR and head. A failed or unclear read, or
+    a store refusal, records nothing and never changes the merge result.
+    """
+    try:
+        record = store.get(task_id)
+        attempt = record.get('merge_attempt')
+        if (type(attempt) is not dict or attempt.get('state') != 'MERGED' or
+                attempt.get('pr') != number or attempt.get('head_sha') != head):
+            return
+        pr = _pr_snapshot(number, github_get)
+        if _stored_merge_replay(record, number, head, pr) is None:
+            return  # GitHub does not report this PR merged at this head
+        merge_sha = pr.get('merge_commit_sha')
+        if type(merge_sha) is not str or _HEX40.fullmatch(merge_sha) is None:
+            return
+        import hashlib
+        event_id = hashlib.sha256(
+            f'GITHUB\0merge\0{number}\0{merge_sha}'.encode()).hexdigest()[:32]
+        record_event(store, record, 'github-task-advance', event_id,
+                     number, None, 'merge', 'MERGED', merge_sha)
+    except Exception:
+        return
+
+
 def _lineage_after_merge(result, store, task_id, record, *, merged_now=False,
                          merged_pr=None):
     """The post-merge path: the lineage close, then the #3308 merge closure.
@@ -10533,6 +10562,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             # #1019: the installed checkout must not run stale source; a refused
             # or failed fast-forward only appends its code (the merge stands).
             _fast_forward_after_merge(merge_result, d6, installed_git_runner or publish_git_runner)
+            # #3989: the cleanup at the end of this call reads the squash commit
+            # from the merge event.
+            _record_own_merge_event(store, task_id, number, d6['result_head'], get,
+                                    record_github_event_call or github_events._record)
         return consume(merge_result, record, store, d6['result_head'])
     if type(d6) is dict and d6.get('state') == 'D6_BINDING_UNAVAILABLE':
         code = d6.get('code') if type(d6.get('code')) is str else 'D6_BINDING_UNAVAILABLE'
