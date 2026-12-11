@@ -1,6 +1,7 @@
 """Offline configuration, executable-presence and read-only diagnostics inspection."""
 
 import base64
+from dataclasses import dataclass
 import importlib
 import json
 import os
@@ -13,9 +14,11 @@ import sys
 import sysconfig
 import threading
 import time
+from typing import Mapping, NamedTuple
 
 from .config import inspect_config
 from .diagnostics_reader import DiagnosticsReader, ReaderError
+from .diagnostics_settings import resolve_diagnostics_home
 from .diagnostics_store import persistence_supported
 from .errors import LLMToolError
 
@@ -51,7 +54,10 @@ _COMPONENT_REMEDIATIONS = {
     ('git', 'GIT_MISSING'): 'Install git and ensure it is available on PATH.',
     ('gh', 'GH_CLI_MISSING'): 'Install GitHub CLI (gh) if GitHub operations are needed.',
     ('gh', 'GH_AUTH_UNAUTHENTICATED'): 'Authenticate GitHub CLI using gh auth login.',
-    ('gh', 'GH_AUTH_TIMEOUT'): 'Check GitHub CLI responsiveness and re-authenticate with gh auth login if needed.',
+    ('gh', 'GH_AUTH_NOT_RUN'): (
+        'Sign-in not checked for a supplied home; check it there if GitHub operations are needed.'
+    ),
+    ('gh', 'GH_AUTH_TIMEOUT'):'Check GitHub CLI responsiveness and re-authenticate with gh auth login if needed.',
     ('gh', 'GH_AUTH_ERROR'): 'Verify GitHub CLI installation and permissions on PATH.',
     ('agent_clis', 'AGENT_CLIS_NONE_AVAILABLE'): (
         'Install at least one supported agent CLI (claude, codex, agy, or opencode) on PATH.'
@@ -556,17 +562,50 @@ def remote_claude_line(route_setting_path=None, *, transport=None, account_resol
         return _remote_line(REMOTE_DOCTOR_FAILED)
 
 
+class _Scope(NamedTuple):
+    """An explicit home and environment a readiness call uses instead of the process's."""
+
+    home: str
+    environ: Mapping
+
+
+def _which(name, scope=None):
+    """Look ``name`` up on the process's search path, or on the scope's own."""
+    if scope is None:
+        return shutil.which(name)
+    path = scope.environ.get('PATH')
+    # shutil.which(path=None) would read the process's PATH.
+    return shutil.which(name, path=os.defpath if path is None else path)
+
+
+def _diagnostics_reader(scope=None):
+    if scope is None:
+        return DiagnosticsReader()
+    if not persistence_supported():
+        # The reader reports this before it uses any location.
+        return DiagnosticsReader(home=scope.home)
+    try:
+        location = resolve_diagnostics_home(environ=scope.environ, home=scope.home)
+    except LLMToolError:
+        raise ReaderError('STORE_UNSAFE') from None
+    return DiagnosticsReader(home=location)
+
+
 def doctor_output(*, remote=True, route_setting_path=None, remote_transport=None,
-                  remote_account_resolver=None):
+                  remote_account_resolver=None, scope=None):
     """Buffer the complete safe projection before touching stdout.
 
     Returns the rendered report and whether diagnostics metadata is degraded.
     With ``remote`` (the text report) a remote Claude route selection adds one
     ``remote_claude_cli=`` line (remote_claude_line); no setting or the Mac
-    adds nothing. The line never changes ``overall`` or the exit status.
+    adds nothing. The line never changes ``overall`` or the exit status. A
+    ``scope`` (readiness for a supplied home) never adds the line; its project
+    configuration is the one in the supplied home, not in the process's
+    working directory.
     """
     try:
-        view = inspect_config()
+        view = (inspect_config() if scope is None else
+                inspect_config(environ=scope.environ, cwd=scope.home, home=scope.home))
     except LLMToolError:
         # Do not render foreign/config strings, even if normally safe to show.
         raise LLMToolError('code=CONFIG_INVALID offline configuration invalid; details omitted') from None
@@ -574,10 +613,10 @@ def doctor_output(*, remote=True, route_setting_path=None, remote_transport=None
     executable = 'not-applicable'
     if kind in ('claude-cli', 'codex-cli'):
         # Same lookup/absolute-path requirement as complete(); never invoke it.
-        found = shutil.which('claude' if kind == 'claude-cli' else 'codex')
+        found = _which('claude' if kind == 'claude-cli' else 'codex', scope)
         executable = 'available' if found is not None and os.path.isabs(found) else 'missing'
     supported = persistence_supported()
-    store = DiagnosticsReader().inspect_store()
+    store = _diagnostics_reader(scope).inspect_store()
     degraded = store['metadata'] == 'degraded'
     settings = view['settings']
     lines = ['Offline checks only; authentication and inference unverified.',
@@ -615,8 +654,8 @@ def doctor_output(*, remote=True, route_setting_path=None, remote_transport=None
     lines.append('Damaged diagnostics metadata reported; nothing repaired, '
                  'displayed or traced.' if degraded else
                  'Metadata validated read-only; trace evidence and write access unverified.')
-    if remote:
-        remote_line = remote_claude_line(route_setting_path, transport=remote_transport,
+    if remote and scope is None:
+        remote_line =remote_claude_line(route_setting_path, transport=remote_transport,
                                          account_resolver=remote_account_resolver)
         if remote_line is not None:
             lines.append(remote_line)
@@ -654,8 +693,8 @@ def _component(name, code, status, details=None, requiredness=None, remediation=
     return entry
 
 
-def _has_abs_executable(name):
-    found = shutil.which(name)
+def _has_abs_executable(name, scope=None):
+    found = _which(name, scope)
     return found is not None and os.path.isabs(found), found
 
 
@@ -737,19 +776,24 @@ def _check_install_mode():
     return _component('install_mode', code, 'PASS', {'mode': decision.mode.value})
 
 
-def _check_git():
+def _check_git(scope=None):
     """Check git executable presence without invoking it."""
-    available, _ = _has_abs_executable('git')
+    available, _ = _has_abs_executable('git', scope)
     if available:
         return _component('git', 'GIT_AVAILABLE', 'PASS', {'available': True})
     return _component('git', 'GIT_MISSING', 'FAIL', {'available': False})
 
 
-def _check_gh():
-    """Check gh executable presence and read-only gh auth status."""
-    available, found = _has_abs_executable('gh')
+def _check_gh(scope=None):
+    """Check gh executable presence and read-only gh auth status.
+
+    For a supplied home no program is started, so the sign-in is not run.
+    """
+    available, found = _has_abs_executable('gh', scope)
     if not available:
         return _component('gh', 'GH_CLI_MISSING', 'SKIPPED', {'available': False})
+    if scope is not None:
+        return _component('gh', 'GH_AUTH_NOT_RUN', 'NOT_RUN', {'available': True})
     try:
         proc = subprocess.run(
             [found, 'auth', 'status'],
@@ -773,9 +817,9 @@ def _check_gh():
     )
 
 
-def _check_agent_clis():
+def _check_agent_clis(scope=None):
     """Check agent CLI executables by presence only; never invoke them."""
-    presence = {name: _has_abs_executable(name)[0] for name in _AGENT_CLI_NAMES}
+    presence = {name: _has_abs_executable(name, scope)[0] for name in _AGENT_CLI_NAMES}
     present_count = sum(1 for available in presence.values() if available)
     if present_count == len(_AGENT_CLI_NAMES):
         return _component('agent_clis', 'AGENT_CLIS_ALL_AVAILABLE', 'PASS', presence)
@@ -784,12 +828,33 @@ def _check_agent_clis():
     return _component('agent_clis', 'AGENT_CLIS_NONE_AVAILABLE', 'FAIL', presence)
 
 
-def _check_developer_routes():
+def _scoped_route_config_path(scope):
+    """The routes file ``load_route_config()`` selects, for an explicit scope.
+
+    The same resolver call as ``developer_routes._default_route_config_path``,
+    which reads the process's environment and home; a test pins them equal.
+    """
+    from . import developer_routes
+    from .config_override import ConfigOverrideError, resolve_config_resource
+    from .resource_locator import ResourceLocatorError
+
+    module_path = Path(developer_routes.__file__).resolve()
+    try:
+        path, _source = resolve_config_resource(
+            scope.environ, Path(scope.home), 'developer-routes.json',
+            (module_path.parents[2], module_path.parents[1]))
+    except (ResourceLocatorError, ConfigOverrideError, RuntimeError):
+        raise developer_routes.RouteError('ROUTE_CONFIG_UNAVAILABLE') from None
+    return path
+
+
+def _check_developer_routes(scope=None):
     """Validate developer routes using the real route configuration loader."""
     from .developer_routes import RouteError, load_route_config
 
     try:
-        config = load_route_config()
+        config = (load_route_config() if scope is None
+                  else load_route_config(_scoped_route_config_path(scope)))
     except (RouteError, OSError, ValueError, TypeError) as exc:
         if (isinstance(exc, RouteError) and (
                 getattr(exc, 'code', None) == 'ROUTE_CONFIG_INVALID' or
@@ -810,7 +875,7 @@ def _check_developer_routes():
     )
 
 
-def _check_dispatch_policy():
+def _check_dispatch_policy(scope=None):
     """Validate dispatch policy through the real worker_dispatch policy parser."""
     from . import worker_dispatch
 
@@ -826,7 +891,9 @@ def _check_dispatch_policy():
         'WORKER_POLICY_ENTRY_MISSING',
     }
     for key in worker_keys:
-        decision = worker_dispatch.evaluate(key)
+        decision = (worker_dispatch.evaluate(key) if scope is None else
+                    worker_dispatch.evaluate_for(
+                        key, home=scope.home, environ=scope.environ))
         if decision.reason_code in parse_error_codes:
             return _component('dispatch_policy', decision.reason_code, 'FAIL')
         if policy_sha256 is None and decision.policy_sha256 is not None:
@@ -850,13 +917,13 @@ def _check_provider_probe():
     )
 
 
-def _check_project_registry():
+def _check_project_registry(scope=None):
     """Validate the A13.1 project registry and per-project trust files read-only."""
     from . import project_cli, project_files_read, project_listing
     from .project_key import ProjectKeyError
     from .trust import TrustError
 
-    home = Path.home()
+    home = Path.home() if scope is None else scope.home
     try:
         registry_read = project_files_read.read_registry(home)
         if registry_read is None:
@@ -910,68 +977,112 @@ def _check_project_registry():
     )
 
 
-def collect_doctor_components():
+def collect_doctor_components(scope=None):
     """Collect read-only readiness checks for all doctor components."""
+    scoped = () if scope is None else (scope,)
     return [
         _check_runtime(),
         _check_platform(),
         _check_install_mode(),
-        _check_git(),
-        _check_gh(),
-        _check_agent_clis(),
-        _check_developer_routes(),
-        _check_dispatch_policy(),
+        _check_git(*scoped),
+        _check_gh(*scoped),
+        _check_agent_clis(*scoped),
+        _check_developer_routes(*scoped),
+        _check_dispatch_policy(*scoped),
         _check_provider_probe(),
-        _check_project_registry(),
+        _check_project_registry(*scoped),
     ]
 
 
-def _doctor_json_report():
-    """Build the JSON readiness report and return (json_text, degraded, overall, any_fail, store_error)."""
+@dataclass(frozen=True)
+class Readiness:
+    """The complete readiness result: what ``doctor --json`` reports.
+
+    As in ``doctor --json``, ``config`` and ``diagnostics_store`` appear among
+    the components only when they fail.
+    """
+
+    components: tuple
+    degraded: bool
+    overall: str
+
+    @property
+    def any_fail(self):
+        return any(item['status'] == 'FAIL' for item in self.components)
+
+    @property
+    def store_error(self):
+        return any(item['name'] == 'diagnostics_store' and item['status'] == 'FAIL'
+                   for item in self.components)
+
+    @property
+    def required_failures(self):
+        """Names of the required components that failed, in report order."""
+        return tuple(item['name'] for item in self.components
+                     if item['requiredness'] == 'required' and item['status'] == 'FAIL')
+
+
+def readiness(*, home=None, environ=None):
+    """Return the complete :class:`Readiness` for one home and environment.
+
+    With neither argument the process's own home and environment are checked,
+    as ``doctor --json`` does. With both, only the supplied home and environment
+    are used and no program is started: the gh sign-in is reported as not run,
+    which is not a failure. No process-wide state is changed either way.
+    """
+    if (home is None) != (environ is None):
+        raise ValueError('home and environ must be given together')
+    scoped = {}
+    if home is not None:
+        home = str(Path(home))
+        if not os.path.isabs(home):
+            raise ValueError('home must be an absolute path')
+        scoped = {'scope': _Scope(home, environ)}
     config_component = None
     store_component = None
-    store_error = False
     degraded = False
     overall = 'not-ready'
     try:
         # The JSON report has no remote line, so it makes no host call.
-        _, degraded, overall = doctor_output(remote=False)
+        _, degraded, overall = doctor_output(remote=False, **scoped)
     except ReaderError as exc:
-        store_error = True
         code = getattr(exc, 'code', None) or 'STORE_UNAVAILABLE'
         store_component = _component('diagnostics_store', code, 'FAIL')
     except LLMToolError:
         config_component = _component('config', 'CONFIG_INVALID', 'FAIL')
         try:
-            store = DiagnosticsReader().inspect_store()
+            store = _diagnostics_reader(**scoped).inspect_store()
             degraded = store['metadata'] == 'degraded'
         except ReaderError as exc:
-            store_error = True
             code = getattr(exc, 'code', None) or 'STORE_UNAVAILABLE'
             store_component = _component('diagnostics_store', code, 'FAIL')
         except BrokenPipeError:
             raise
         except (OSError, ValueError, TypeError, KeyError):
-            store_error = True
             store_component = _component('diagnostics_store', 'STORE_UNAVAILABLE', 'FAIL')
     except BrokenPipeError:
         raise
     except (OSError, ValueError, TypeError, KeyError):
-        store_error = True
         store_component = _component('diagnostics_store', 'STORE_UNAVAILABLE', 'FAIL')
-    components = list(collect_doctor_components())
+    components = list(collect_doctor_components(**scoped))
     if config_component is not None:
         components.append(config_component)
     if store_component is not None:
         components.append(store_component)
-    any_fail = any(item['status'] == 'FAIL' for item in components)
-    if any_fail or degraded or store_error:
+    if degraded or any(item['status'] == 'FAIL' for item in components):
         overall = 'not-ready'
+    return Readiness(tuple(components), degraded, overall)
+
+
+def _doctor_json_report():
+    """Build the JSON readiness report and return (json_text, degraded, overall, any_fail, store_error)."""
+    result = readiness()
+    components = list(result.components)
     report = {
         'schema_version': 1,
         'offline_only': True,
-        'overall': overall,
-        'degraded': degraded,
+        'overall': result.overall,
+        'degraded': result.degraded,
         'components': components,
         'summary': {
             'pass': sum(1 for item in components if item['status'] == 'PASS'),
@@ -980,7 +1091,8 @@ def _doctor_json_report():
             'skipped': sum(1 for item in components if item['status'] == 'SKIPPED'),
         },
     }
-    return json.dumps(report, ensure_ascii=True, indent=2) + '\n', degraded, overall, any_fail, store_error
+    return (json.dumps(report, ensure_ascii=True, indent=2) + '\n', result.degraded,
+            result.overall, result.any_fail, result.store_error)
 
 
 def doctor_json_output():

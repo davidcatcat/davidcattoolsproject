@@ -1,0 +1,170 @@
+"""The read-only setup plan (issue #3094)."""
+
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from llmtool import doctor, project_register_plan, setup_plan, user_config_plan
+from llmtool.trust import TrustError
+
+MARKER = 'input-value-marker'
+READY = doctor.Readiness((), False, 'ready')
+
+
+def user_config_input():
+    return json.dumps({
+        'schema_version': 1,
+        'repository': {'slug': 'example/project', 'dispatch_issue': 1,
+                       'dispatch_evidence_pr': 2},
+        'policy': {
+            'evidence_ref': 'https://github.com/example/project/issues/1#issuecomment-5',
+            'decided_at': '2026-12-01'},
+        'developer_routes': {'agy': {'default_model': 'gemini-3-pro',
+                                     'default_effort': 'high'}},
+    }).encode('utf-8')
+
+
+class SetupPlanTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.home = self.base / 'home'
+        self.home.mkdir(mode=0o755)
+        self.env = {'PATH': str(self.base / 'bin')}
+
+    def build(self, readiness=READY, **inputs):
+        """Build with a fixed readiness result; its own tests cover the real one."""
+        with patch.object(doctor, 'readiness', return_value=readiness):
+            return setup_plan.build_setup_plan(home=self.home, environ=self.env, **inputs)
+
+    def registration(self, key='alpha', **changes):
+        """A registration input that passes every check needing no program."""
+        roots = {'canonical_root': self.base / 'repo',
+                 'workspace_root': self.base / 'work',
+                 'tasks_root': self.base / 'work/tasks'}
+        for path in roots.values():
+            path.mkdir(parents=True, exist_ok=True)
+            path.chmod(0o755)
+        config = {name: str(path) for name, path in roots.items()}
+        config.update({
+            'repository': {'slug': 'example/project', 'allowed_origins': [
+                'https://github.com/example/project.git']},
+            'target_branch': 'main',
+            'github_identity': {'login': 'synthetic-user', 'user_id': 1},
+            'permissions': {name: False for name in (
+                'worktree_write', 'branch_push', 'pull_request_write',
+                'issue_write', 'merge')},
+            'ci_trust': None,
+            'checks': [],
+            'tools': {'git': None, 'gh_path': None, 'lsof': None},
+        })
+        config.update(changes)
+        path = self.base / 'register.json'
+        path.write_text(json.dumps(config), encoding='utf-8')
+        path.chmod(0o600)
+        return setup_plan.Registration(key, str(path))
+
+    def test_plans_in_fixed_order_and_writes_nothing(self):
+        config_dir = self.home / '.config'
+        raw = user_config_input()
+        # The real readiness too: it must not create anything either.
+        plan = setup_plan.build_setup_plan(home=self.home, environ=self.env, user_config=raw)
+        self.assertFalse(config_dir.exists())
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.assertEqual([(step.name, step.state) for step in plan.steps], [
+            ('user_config', 'planned'), ('project_register', 'not_requested')])
+        self.assertEqual(plan.steps[0].digest, user_config_plan.build_user_config_plan(
+            raw, env=self.env, home=str(self.home)).plan_digest)
+
+    def test_a_refused_step_hides_no_other_and_is_not_appliable(self):
+        plan = self.build(user_config=b'not json',
+                          registration=setup_plan.Registration('Bad Key', ''))
+        self.assertEqual([step.refusal for step in plan.steps], [
+            'USER_CONFIG_PLAN_INPUT_NOT_JSON', 'PROJECT_KEY_INVALID'])
+        self.assertFalse(plan.appliable)
+        plan = self.build(user_config=user_config_input(),
+                          registration=setup_plan.Registration('Bad Key', ''))
+        self.assertEqual([step.state for step in plan.steps], ['planned', 'refused'])
+        self.assertFalse(plan.appliable)
+
+    def test_only_a_failing_required_component_is_not_appliable(self):
+        required = doctor._component('config', 'CONFIG_INVALID', 'FAIL')
+        optional = doctor._component('project_registry', 'PROJECT_REGISTRY_MISSING', 'FAIL')
+        for component, appliable in ((required, False), (optional, True)):
+            with self.subTest(component=component['name']):
+                plan = self.build(doctor.Readiness((component,), False, 'not-ready'),
+                                  user_config=user_config_input())
+                self.assertEqual(plan.appliable, appliable)
+
+    def test_combined_digest_changes_with_each_step_only(self):
+        inputs = {'user_config': b'{}',
+                  'registration': setup_plan.Registration('alpha', 'unused')}
+
+        def digest(first, second, readiness=READY, **override):
+            # An upper-case value is a refusal code, any other value a plan digest.
+            def result(value, error_type):
+                if value.isupper():
+                    return Mock(side_effect=error_type(value))
+                return Mock(return_value=SimpleNamespace(plan_digest=value))
+
+            with patch.object(user_config_plan, 'build_user_config_plan',
+                              result(first, user_config_plan.UserConfigPlanError)), \
+                    patch.object(project_register_plan, 'build_register_plan',
+                                 result(second, TrustError)):
+                return self.build(readiness, **dict(inputs, **override)).digest
+
+        base = digest('a', 'b')
+        not_ready = doctor.Readiness(
+            (doctor._component('config', 'CONFIG_INVALID', 'FAIL'),), False, 'not-ready')
+        self.assertEqual(digest('a', 'b', not_ready), base)
+        variants = {
+            'user_config': [digest('c', 'b'), digest('CODE_A', 'b'), digest('CODE_B', 'b'),
+                            digest('a', 'b', user_config=None)],
+            'project_register': [digest('a', 'c'), digest('a', 'CODE_A'), digest('a', 'CODE_B'),
+                                 digest('a', 'b', registration=None)],
+        }
+        self.assertEqual(set(variants), set(setup_plan.STEPS))
+        for step, digests in variants.items():
+            with self.subTest(step=step):
+                self.assertEqual(len({base, *digests}), len(digests) + 1)
+        self.assertNotEqual(digest('a', 'b'), digest('b', 'a'))
+
+    def test_a_refusal_carries_no_input_or_file_value(self):
+        config_dir = self.home / '.config/llmtool'
+        config_dir.mkdir(parents=True)
+        (config_dir / 'worker-dispatch.json').write_text(
+            json.dumps({MARKER: MARKER}), encoding='utf-8')
+        plan = self.build(user_config=user_config_input(),
+                          registration=self.registration(**{MARKER: MARKER}))
+        self.assertEqual([step.refusal for step in plan.steps],
+                         ['WORKER_POLICY_INVALID', 'PLAN_CONFIG_INVALID'])
+        self.assertNotIn(MARKER, repr(plan.steps))
+
+    def test_registration_keeps_its_own_code_until_a_program_is_needed(self):
+        for key, changes in (('Bad Key', {}), ('alpha', {'unknown': 1}),
+                             ('alpha', {'target_branch': 5})):
+            with self.subTest(key=key, changes=changes):
+                registration = self.registration(key, **changes)
+                reader = Mock(return_value=True)
+                with self.assertRaises(Exception) as raised:
+                    project_register_plan.build_register_plan(
+                        registration.key, registration.config_path, home=str(self.home),
+                        check_ref_format=reader)
+                reader.assert_not_called()
+                step = self.build(registration=registration).steps[1]
+                self.assertEqual(step.refusal, raised.exception.code)
+                self.assertNotEqual(step.refusal, setup_plan.SETUP_PLAN_READER_NOT_SCOPED)
+
+        with patch('subprocess.Popen') as started:
+            step = self.build(registration=self.registration()).steps[1]
+        started.assert_not_called()
+        self.assertEqual(step.refusal, setup_plan.SETUP_PLAN_READER_NOT_SCOPED)
+        self.assertIsNone(step.plan)
+
+
+if __name__ == '__main__':
+    unittest.main()

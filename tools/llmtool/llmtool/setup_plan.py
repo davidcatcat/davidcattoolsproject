@@ -1,0 +1,177 @@
+"""Read-only plan of the whole setup for one home (issue #3094, A13.4).
+
+``build_setup_plan`` composes plan forms that already exist and restates none
+of their rules: the per-user configuration plan (``user_config_plan``), the
+project registration plan (``project_register_plan``) and, for readiness,
+``doctor.readiness`` for the supplied home.  It is a library only: it applies
+nothing, registers no command, prompts for nothing, writes nothing and starts
+no program.
+
+Each step is exactly one of: not requested, planned (the operation's own plan
+and digest), or refused (the operation's own code, unchanged).  The one code
+of this module is ``SETUP_PLAN_READER_NOT_SCOPED``: the registration plan
+reached a reader that starts a program or is not scoped to the supplied home.
+Every registration check before that reader keeps its own code.
+
+The combined digest is SHA-256 over the compact, key-sorted JSON of the ordered
+step names, each with its digest or refusal code.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from typing import NamedTuple
+
+from . import doctor, project_register_plan, user_config_plan
+from .config_override import ConfigOverrideError
+from .developer_routes import RouteError
+from .project_github_user import ProjectGitHubUserError
+from .project_key import ProjectKeyError
+from .project_root_stat import ProjectRootStatError
+from .trust import TrustError
+
+SETUP_PLAN_READER_NOT_SCOPED = 'SETUP_PLAN_READER_NOT_SCOPED'
+
+USER_CONFIG_STEP = 'user_config'
+PROJECT_REGISTER_STEP = 'project_register'
+#: The fixed step order.
+STEPS = (USER_CONFIG_STEP, PROJECT_REGISTER_STEP)
+
+NOT_REQUESTED = 'not_requested'
+PLANNED = 'planned'
+REFUSED = 'refused'
+
+# The refusal types of the two plan functions, as their commands catch them.
+_USER_CONFIG_ERRORS = (user_config_plan.UserConfigPlanError, ConfigOverrideError,
+                       RouteError)
+_REGISTER_ERRORS = (TrustError, ProjectKeyError, ProjectRootStatError,
+                    ProjectGitHubUserError)
+
+
+class Registration(NamedTuple):
+    """The inputs of the registration plan: the project key and config file."""
+
+    key: str
+    config_path: str
+
+
+@dataclass(frozen=True)
+class SetupStep:
+    """One step: its name and its plan with digest, its refusal code, or neither."""
+
+    name: str
+    plan: object = None
+    digest: str | None = None
+    refusal: str | None = None
+
+    @property
+    def state(self):
+        if self.refusal is not None:
+            return REFUSED
+        return NOT_REQUESTED if self.digest is None else PLANNED
+
+
+@dataclass(frozen=True)
+class SetupPlan:
+    """Every step in ``STEPS`` order, the readiness result and one digest."""
+
+    steps: tuple
+    readiness: doctor.Readiness
+    digest: str
+
+    @property
+    def appliable(self):
+        """False when a requested step refused or a required component failed."""
+        return not (any(step.state == REFUSED for step in self.steps) or
+                    self.readiness.required_failures)
+
+
+class _UnscopedReaders:
+    """Stand-ins for the registration readers that start a program.
+
+    Each refuses and records that it was reached.  The plan function may turn
+    the refusal into a code of its own, so the record decides, not the code.
+    """
+
+    def __init__(self):
+        self.reached = False
+
+    def refuse(self, *_args, **_kwargs):
+        self.reached = True
+        raise TrustError(SETUP_PLAN_READER_NOT_SCOPED)
+
+    make_git_reader = refuse
+    make_origin_urls_reader = refuse
+    make_repository_reader = refuse
+    make_github_user_reader = refuse
+
+
+def _user_config_step(input_bytes, environ, home):
+    if input_bytes is None:
+        return SetupStep(USER_CONFIG_STEP)
+    try:
+        plan = user_config_plan.build_user_config_plan(
+            input_bytes, env=environ, home=home)
+    except _USER_CONFIG_ERRORS as error:
+        return SetupStep(USER_CONFIG_STEP, refusal=error.code)
+    return SetupStep(USER_CONFIG_STEP, plan=plan, digest=plan.plan_digest)
+
+
+def _project_register_step(registration, home):
+    if registration is None:
+        return SetupStep(PROJECT_REGISTER_STEP)
+    readers = _UnscopedReaders()
+    refusal = None
+    try:
+        plan = project_register_plan.build_register_plan(
+            registration.key, registration.config_path, home=home,
+            readers=readers, verify_legacy_repository=readers.refuse,
+            check_ref_format=readers.refuse)
+    except _REGISTER_ERRORS as error:
+        refusal = error.code
+    if readers.reached:
+        refusal = SETUP_PLAN_READER_NOT_SCOPED
+    if refusal is not None:
+        return SetupStep(PROJECT_REGISTER_STEP, refusal=refusal)
+    return SetupStep(PROJECT_REGISTER_STEP, plan=plan, digest=plan.plan_digest)
+
+
+def _combined_digest(steps):
+    payload = [{'name': step.name, 'digest': step.digest, 'refusal': step.refusal}
+               for step in steps]
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True,
+                         separators=(',', ':')).encode('ascii')
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def build_setup_plan(*, home, environ, user_config=None, registration=None):
+    """Return the :class:`SetupPlan` for the requested operations.
+
+    ``home`` is the absolute home path and ``environ`` the environment mapping.
+    ``user_config`` is the user configuration input document (bytes) and
+    ``registration`` a :class:`Registration`; ``None`` means not requested.
+    Every requested step is reported, whether or not another one refused.
+    """
+    home = os.fspath(home)
+    readiness = doctor.readiness(home=home, environ=environ)
+    steps = (_user_config_step(user_config, environ, home),
+             _project_register_step(registration, home))
+    return SetupPlan(steps, readiness, _combined_digest(steps))
+
+
+__all__ = [
+    'NOT_REQUESTED',
+    'PLANNED',
+    'PROJECT_REGISTER_STEP',
+    'REFUSED',
+    'Registration',
+    'SETUP_PLAN_READER_NOT_SCOPED',
+    'STEPS',
+    'SetupPlan',
+    'SetupStep',
+    'USER_CONFIG_STEP',
+    'build_setup_plan',
+]
