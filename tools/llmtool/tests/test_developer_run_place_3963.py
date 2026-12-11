@@ -174,12 +174,12 @@ class OpenCodeRunPlaceTests(unittest.TestCase):
              _host_entry(host='third-host.example'))
 
     def test_a_run_on_the_mac_says_the_mac(self):
-        self.assertEqual(place.opencode(_opencode_result(), (), 1), MAC)
+        self.assertEqual(place.opencode(_opencode_result(), (), 1, returned=True), MAC)
         failed = DirectOpenCodeError('OPENCODE_PROVIDER_FAILED', attempted=True)
         self.assertEqual(place.opencode(failed, (), 1), MAC)
         # A run that fell back from every named host to the Mac.
         fallback = _opencode_result(fallback_reason='HOST_UNREACHABLE')
-        self.assertEqual(place.opencode(fallback, self.HOSTS[:1], 2), MAC)
+        self.assertEqual(place.opencode(fallback, self.HOSTS[:1], 2, returned=True), MAC)
 
     def test_a_run_on_one_named_host(self):
         hosts = self.HOSTS[:1]
@@ -275,11 +275,13 @@ class OpenCodeAdapterAttributionTests(unittest.TestCase):
             with self.subTest(code=code):
                 self.assertEqual(self._place(self.HOSTS, outcomes), (code, expected))
 
-    def test_a_last_host_refusal_before_any_connection_names_that_host(self):
+    def test_a_last_host_refusal_before_its_boundary_names_no_place(self):
+        # Security v93 F1: the second host's own check ran, but its gate
+        # refused before the remote run was called for it.
         outcomes = (_not_launched(rdr.REMOTE_HOST_BUSY),
                     DirectOpenCodeError('OPENCODE_SOURCE_CHANGED'))
         self.assertEqual(self._place(self.HOSTS[:2], outcomes),
-                         ('OPENCODE_SOURCE_CHANGED', {'where': 'HOST', 'alias': 'buildbox'}))
+                         ('OPENCODE_SOURCE_CHANGED', None))
 
 
 class _WrittenRecord:
@@ -303,10 +305,12 @@ class _WrittenRecord:
 
 
 class OpenCodeEndWriterTests(unittest.TestCase):
-    """Security v92 F1, F2: every end takes the place from the one source.
+    """Security v92 F1, F2, v93 F1: every end takes the place from the one
+    source, and only once the launch boundary was reached.
 
-    The real adapter runs; only its one-host step is replaced, as in
-    OpenCodeAdapterAttributionTests. No connection or process is made.
+    The real adapter runs up to its own pre-launch gates; the version probe,
+    signal lifecycle, process start and dispatch are replaced where a test
+    names it. No connection or process is made.
     """
 
     HOSTS = OpenCodeRunPlaceTests.HOSTS[:2]
@@ -336,37 +340,87 @@ class OpenCodeEndWriterTests(unittest.TestCase):
         self.assertIsNone(written.refusal)
         self.assertNotIn('run_place', written.developer)
 
-    def test_an_interruption_after_a_remote_attempt_names_that_host(self):
-        source = submission_cli._OpenCodeRunPlace(self.HOSTS)
-        pending = [_not_launched(rdr.REMOTE_HOST_BUSY), KeyboardInterrupt()]
-
-        def one_host(*, prelaunch_validate, **kwargs):
-            prelaunch_validate()
-            raise pending.pop(0)
+    def _gate_refusal(self, source, **route):
+        """Run the real adapter with a pre-launch D6 check that is counted and
+        then refuses, as the delegate's DirectOpenCodeError writer records it."""
+        def refused_check():
+            raise LLMToolError('D6 or Git identity changed before OpenCode launch')
 
         written = _WrittenRecord()
         developer = self._developer()
-        with tempfile.TemporaryDirectory() as root, \
-                mock.patch.object(opencode_direct_developer, '_run_remote', one_host):
+        with tempfile.TemporaryDirectory() as root:
             try:
                 opencode_direct_developer.run(
                     root=root, read_paths=['notes.txt'], write_paths=['notes.txt'],
-                    prompt='Edit notes.txt.', prelaunch_validate=source.wrap(lambda: True),
-                    dispatch_store=object(), dispatch_task_id='task-1',
-                    host_entry=self.HOSTS[0], more_host_entries=tuple(self.HOSTS[1:]),
-                    head_sha='0' * 40, ref='task-branch')
-            except KeyboardInterrupt as error:
-                # The delegate's own interruption writer, inside the handler.
-                submission_cli._persist_opencode_interruption(
-                    written, 'task-1', developer, error,
-                    model=opencode_direct_developer.MODEL, expected_developer={},
-                    run_place=source.place(error))
-        self.assertEqual(pending, [])
-        self.assertIsNotNone(written.developer, 'the run call was not interrupted')
+                    prompt='Edit notes.txt.', prelaunch_validate=source.wrap(refused_check),
+                    dispatch_store=object(), dispatch_task_id='task-1', **route)
+            except DirectOpenCodeError as error:
+                developer.update(state='DEVELOPER_UNAVAILABLE',
+                                 error_code=error.direct_opencode_code)
+                submission_cli._record_run_place(developer, source.place(error))
+                written.compare_and_update('task-1', expected={}, developer=developer)
+        self.assertIsNotNone(written.developer, 'the run call raised no DirectOpenCodeError')
+        self.assertEqual(written.developer['error_code'], 'OPENCODE_D6_BINDING_CHANGED')
+        self.assertIsNone(written.refusal)
+        return written
+
+    def test_a_gate_refusal_before_the_mac_launch_names_no_place(self):
+        # Security v93 F1: the Mac run's own pre-launch check ran (one counted
+        # attempt) and refused before any process started. No executable is
+        # run: its version probe and the signal lifecycle are replaced.
+        class _NoLifecycle:
+            cleanup_confirmed = True
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                return False
+
+        source = submission_cli._OpenCodeRunPlace(())
+        with mock.patch.object(opencode_direct_developer, '_version',
+                               return_value='0.0.0'), \
+                mock.patch.object(opencode_direct_developer, '_safe_environment',
+                                  return_value={}), \
+                mock.patch.object(opencode_direct_developer, 'CLIProcessLifecycle',
+                                  _NoLifecycle), \
+                mock.patch.object(opencode_direct_developer.subprocess, 'Popen',
+                                  side_effect=AssertionError('no process may start')):
+            written = self._gate_refusal(source, executable='/opt/opencode-test/opencode')
+        self.assertNotIn('run_place', written.developer)
+
+    def test_a_gate_refusal_before_a_host_boundary_names_no_place(self):
+        # Security v93 F1: the real one-host step refuses at its pre-launch
+        # check, before the remote run is called; no connection is made.
+        source = submission_cli._OpenCodeRunPlace(self.HOSTS[:1])
+        with mock.patch.object(opencode_direct_developer.worker_dispatch,
+                               'authorize_dispatch',
+                               side_effect=AssertionError('no dispatch past the gate')):
+            written = self._gate_refusal(
+                source, host_entry=self.HOSTS[0], head_sha='0' * 40, ref='task-branch')
+        self.assertNotIn('run_place', written.developer)
+
+    def test_an_interruption_after_the_mac_launch_names_the_mac(self):
+        # The adapter's launch callback is the Mac launch boundary; it is
+        # called here as the adapter calls it right after the process starts.
+        source = submission_cli._OpenCodeRunPlace(())
+        source.wrap(lambda: True)()
+        launches = []
+        source.wrap_launch(lambda *args: launches.append(args))(4321, 'started', 4321)
+        self.assertEqual(launches, [(4321, 'started', 4321)])
+        written = _WrittenRecord()
+        error = KeyboardInterrupt()
+        # The delegate's own interruption writer.
+        submission_cli._persist_opencode_interruption(
+            written, 'task-1', self._developer(), error,
+            model=opencode_direct_developer.MODEL, expected_developer={},
+            run_place=source.place(error))
         self.assertEqual(written.developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
         self.assertIsNone(written.refusal)
-        self.assertEqual(written.developer['run_place'],
-                         {'where': 'HOST', 'alias': 'buildbox'})
+        self.assertEqual(written.developer['run_place'], MAC)
 
 
 class StoreFieldTests(unittest.TestCase):

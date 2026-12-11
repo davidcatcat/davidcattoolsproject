@@ -123,8 +123,10 @@ class AttemptCounter:
 
     ``opencode_direct_developer.run`` calls its ``prelaunch_validate`` first in
     each named host's attempt, in order, and once more in the Mac run. Wrapping
-    that check counts the attempts made, so the last one is known: 1 to n for
-    the n named hosts, n + 1 for the Mac.
+    that check counts the attempts begun, so the last one is known: 1 to n for
+    the n named hosts, n + 1 for the Mac. The check runs before the launch
+    boundary (security v93 F1): a count only says which attempt an outcome
+    belongs to, never that the attempt reached its host or the Mac.
 
     Each call also keeps the frame that made it: a named host's attempt runs in
     its own call, and an error that attempt raised carries that call's frame in
@@ -181,60 +183,62 @@ class AttemptCounter:
 
 
 def opencode(outcome: Any, entries: Any, attempts: Any,
-             raised_in: Any = None) -> dict[str, Any] | None:
+             raised_in: Any = None, *, returned: bool = False,
+             mac_launched: bool = False) -> dict[str, Any] | None:
     """The field for one OpenCode run call's result or error.
 
     ``entries`` are the named host entries in order (empty for the Mac route),
     ``attempts`` the AttemptCounter count and ``raised_in`` its ``raised_in``
-    answer for an error (None when not known). The place is stated only from
-    evidence that an attempt was made there (security v92 F1): no counted
-    attempt gives no field, on the Mac route as on a remote one, and the Mac
-    route's one attempt gives the Mac. The result's or the
-    error's own host name decides first; then the named host attempt that
-    raised the error (the first full host when every host was tried, or a
-    host that refused before any connection). A result made on the Mac, or an
-    error of a process started on the Mac, is the Mac. Without ``raised_in``,
-    a remote refusal that started nothing names the host of the last attempt,
-    except a full host's refusal when several hosts were named (which one is
-    not known: no field); a refusal before any process or connection names the
-    attempt it ended, only when that cannot be the Mac run's own refusal.
-    Never raises.
+    answer for an error (None when not known). ``returned`` is True when
+    ``outcome`` is the result the run call returned; ``mac_launched`` is True
+    once the adapter reported the Mac process it started (its launch callback).
+
+    An attempt begins at the launch boundary and nowhere earlier (security
+    v93 F1): on the Mac when the provider process is started, on a named host
+    when the remote run is called for it. Every check before that boundary
+    (validation before launch, D6, dispatch, spawn authorization, source and
+    scope checks) is no attempt, and a refusal or error there gives no field,
+    whatever frames its traceback shows. The place is taken only from a fact
+    recorded at the boundary:
+
+    * a named host: the outcome's own host name, or the remote run's own
+      ``launch_state`` on it (only the remote run's result sets it). The
+      host is the one named, else the attempt whose own call raised it
+      (``raised_in``: the first full host after every host was tried), else
+      the last attempt counted, except a full host's refusal when several
+      hosts were named and which one is not known (no field);
+    * the Mac: a returned result without a host, the launch callback, or an
+      adapter error that says its Mac process started (``attempted`` with no
+      ``launch_state``).
+
+    ``attempts`` and ``raised_in`` only say which named host; they never show
+    that a boundary was reached. Never raises.
     """
     try:
         entries = tuple(entries or ())
-        if type(attempts) is not int or attempts < 1:
-            # No attempt was made: the call was refused before any.
-            return None
-        if not entries:
-            # The Mac route: its one attempt went to the Mac.
-            return mac() if attempts == 1 else None
-        name = getattr(outcome, 'executed_host', None)
-        if type(name) is str:
-            return host_named(entries, name)
-        if (type(raised_in) is int and 1 <= raised_in <= len(entries) and
-                raised_in <= attempts):
-            # The error came from that named host's own attempt.
-            return host(entries, raised_in - 1)
-        executed_on = getattr(outcome, 'executed_on', None)
-        launch_state = getattr(outcome, 'launch_state', None)
-        if launch_state is not None:
-            # The remote run's own refusal: nothing started on that host.
-            if (len(entries) > 1 and
-                    getattr(outcome, 'direct_opencode_code', None) in _NO_FREE_PLACE_CODES):
+        if entries:
+            name = getattr(outcome, 'executed_host', None)
+            if type(name) is str:
+                return host_named(entries, name)
+            if type(getattr(outcome, 'launch_state', None)) is str:
+                # The remote run's own result for one named host's attempt.
+                count = attempts if type(attempts) is int else 0
+                if (type(raised_in) is int and 1 <= raised_in <= len(entries) and
+                        raised_in <= count):
+                    return host(entries, raised_in - 1)
+                if (len(entries) > 1 and
+                        getattr(outcome, 'direct_opencode_code', None) in _NO_FREE_PLACE_CODES):
+                    return None
+                if 1 <= count <= len(entries):
+                    return host(entries, count - 1)
                 return None
-            if 1 <= attempts <= len(entries):
-                return host(entries, attempts - 1)
-            return None
-        if executed_on == 'HOST':
-            return None
-        if executed_on == 'MAC' or getattr(outcome, 'attempted', None) is True:
-            # A result made on the Mac, or a Mac process that started.
-            return mac() if attempts == len(entries) + 1 else None
-        # Nothing started anywhere. Only a count that cannot be the Mac run's
-        # own refusal names a host.
-        if 1 <= attempts < len(entries):
-            return host(entries, attempts - 1)
-        if attempts == len(entries) + 1:
+        if returned is True or mac_launched is True:
+            # A result made on the Mac, or a Mac process the adapter reported.
+            return mac()
+        if (isinstance(outcome, BaseException) and
+                getattr(outcome, 'launch_state', None) is None and
+                getattr(outcome, 'attempted', None) is True):
+            # The adapter's own error for a Mac process that started.
             return mac()
         return None
     except Exception:

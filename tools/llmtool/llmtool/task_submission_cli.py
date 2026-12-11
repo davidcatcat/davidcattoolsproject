@@ -8399,18 +8399,30 @@ class _OpenCodeRunPlace:
     was made there (security v92 F1, F2): no attempt, no place; a known
     attempt, its place, whatever ended it. ``hosts`` are the named host
     entries in setting order (none for the Mac route). The run call's
-    ``prelaunch_validate`` is passed through ``wrap``; ``returned`` keeps the
-    run call's result once it returned, which then decides. Never raises.
+    ``prelaunch_validate`` is passed through ``wrap`` (which attempt, never
+    that it reached its boundary); its ``launch_callback`` through
+    ``wrap_launch``, which records the Mac launch boundary (security v93 F1);
+    ``returned`` keeps the run call's result once it returned, which then
+    decides. Never raises.
     """
 
     def __init__(self, hosts):
         self._hosts = tuple(hosts)
         self._attempts = developer_run_place.AttemptCounter()
+        self._mac_launched = False
         self._returned = False
         self._result = None
 
     def wrap(self, check):
         return self._attempts.wrap(check)
+
+    def wrap_launch(self, callback):
+        # The adapter calls the launch callback only after the Mac provider
+        # process started; that is the Mac run's launch boundary.
+        def launched(*args, **kwargs):
+            self._mac_launched = True
+            return callback(*args, **kwargs)
+        return launched
 
     def returned(self, result):
         self._returned = True
@@ -8422,7 +8434,8 @@ class _OpenCodeRunPlace:
             outcome = self._result if self._returned else error
             return developer_run_place.opencode(
                 outcome, self._hosts, self._attempts.count,
-                self._attempts.raised_in(outcome, len(self._hosts)))
+                self._attempts.raised_in(outcome, len(self._hosts)),
+                returned=self._returned, mac_launched=self._mac_launched)
         except Exception:
             return None
 
@@ -8724,7 +8737,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
             dispatch_store=store, dispatch_task_id=task['task_id'], steps=steps,
             prelaunch_validate=run_place.wrap(validate_prelaunch_d6_binding),
             model=model,
-            launch_callback=record_opencode_launch,
+            launch_callback=run_place.wrap_launch(record_opencode_launch),
             spawn_authorization=authorize_opencode_spawn, timeout_seconds=timeout,
             workflow_grant_base_commit=snapshot.head,
             workflow_grant_issue=task.get('issue'),
@@ -8767,9 +8780,9 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
             developer.update(state='DEVELOPER_UNAVAILABLE',
                               error_code=exc.direct_opencode_code)
         # #3963: where this call sent the run; none when it was refused before
-        # any attempt. The named host attempt that raised the error decides
-        # when known (the first full host after every host was tried, or a
-        # host that refused before any connection).
+        # the launch boundary (security v93 F1). Past a host's boundary, the
+        # named host attempt that raised the error decides when known (the
+        # first full host after every host was tried).
         _record_run_place(developer, run_place.place(exc))
         # #3347: same rule as the run_route routes; a no-op unless the
         # refusal carries fixed snapshot facts.
