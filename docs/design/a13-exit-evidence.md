@@ -8,6 +8,8 @@ runbook.
 - Pinned main: `4ffd749a95b313591c383b13e1148d80c9704cca`.
 - Authority: issue #2793, comment 7210501920; Roadmap A13.0 exit.
 - Advisor-verified snapshot facts, recorded as supplied.
+- Merge window: main's first-parent history read by the Advisor on
+  2026-12-12; the complete 41-merge list is placed below.
 
 ## Outstanding rows (closure-blocking order)
 
@@ -17,7 +19,8 @@ closure; the Matrix gives each row's evidence and exact gap.
 1. Traceable inventory — the item-level mapping of the 43 binding points and
    40 recheck rows is not done; only admitted aggregates are recorded.
 2. Real profile wiring and non-default regression — combined remote R1+R2
-   evidence and PM verification on a pinned main are pending.
+   evidence and PM verification on a pinned main are pending; the 2026-12-04
+   to 2026-12-09 window adds documentation only.
 3. Migration / rollback — PM confirmation that both checklists are on main
    and that their four gaps stay recorded is pending.
 
@@ -237,23 +240,170 @@ validation, or exit closure is claimed):
 
 ## Merge window 2026-12-04 to 2026-12-09
 
-The latest merge record in this note is its 2026-12-04 update; `tools/llmtool/ROADMAP.md`
-carries a 2026-12-04 status snapshot. The merges that update records for
-#2793 are placed under the row they serve:
+The 41 merges below are the complete list the Advisor read from main's
+first-parent history on 2026-12-12 (pull request, day, subject), recorded as
+supplied. Each is placed under the exit row it serves or marked as serving
+none; none is left unknown. A placement records the merge only: it changes no
+decision and closes nothing. An ellipsis marks a supplied subject that is
+truncated. `tools/llmtool/ROADMAP.md` still carries a 2026-12-04 status
+snapshot.
 
+### Real profile wiring and non-default regression — outstanding
+
+Five merges, documentation only. The row stays outstanding on the combined
+remote R1+R2 evidence and PM verification on a pinned main.
+
+- [PR #3456](https://github.com/davidcatcat/davidcattoolsproject/pull/3456)
+  (2026-12-04): recorded the two merged CI-name wiring slices in
+  `docs/design/a13-exit-evidence.md`.
 - [PR #3464](https://github.com/davidcatcat/davidcattoolsproject/pull/3464)
-  (`d9725298`) and
-  [PR #3466](https://github.com/davidcatcat/davidcattoolsproject/pull/3466)
-  (`3ef61aef`) — ProjectContext consumer deferral, under "Real profile
-  wiring and non-default regression"; documentation only, and the deferral
-  stays open.
+  (2026-12-04): dated follow-up on the present importers in
+  `docs/design/a13-project-context-consumer-handoff.md`; the ProjectContext
+  deferral stays open.
+- [PR #3466](https://github.com/davidcatcat/davidcattoolsproject/pull/3466)
+  (2026-12-04): that follow-up describes the two importers it had only named,
+  in `docs/design/a13-project-context-consumer-handoff.md`.
 - [PR #3469](https://github.com/davidcatcat/davidcattoolsproject/pull/3469)
-  (`ebfaa5c4`) — the wiring index agrees with this note, under "Real
-  profile wiring and non-default regression"; it is not new wiring
-  evidence.
+  (2026-12-04): `docs/design/a13-profile-wiring-evidence.md` agrees with this
+  note; documentation, not new wiring evidence.
+- [PR #3473](https://github.com/davidcatcat/davidcattoolsproject/pull/3473)
+  (2026-12-04): `docs/design/a13-exit-evidence.md` records the 2026-12-04
+  handoff follow-up.
+
+### Test mode interface handoff — met
+
+Met, with evidence on main in `docs/design/a13-test-execution-modes.md`
+(revised 2026-11-28 per [PR #2923](https://github.com/davidcatcat/davidcattoolsproject/pull/2923))
+and the runner-kind boundary in `tools/llmtool/llmtool/test_profile.py`
+(`TestProfile.kind_for`, `default_profile`). The twelve merges below are
+#3560 delivery-order and exact-head check-flow slices; the matrix row already
+cites #3560. They extend the merged interface and claim no runtime validation
+or exit closure.
+
+- [PR #3568](https://github.com/davidcatcat/davidcattoolsproject/pull/3568)
+  (2026-12-05): #3560 S0 — five non-rule documents state the real order (PR,
+  then exact-head tests, then review).
+- [PR #3584](https://github.com/davidcatcat/davidcattoolsproject/pull/3584)
+  (2026-12-05): #3560 S0 rule files — `AGENTS.md`, the ai-team-delivery skill
+  and its PM continuation page.
+- [PR #3600](https://github.com/davidcatcat/davidcattoolsproject/pull/3600)
+  (2026-12-05): #3560 S1 part A — task advance chooses the exact-head test
+  backend from an explicit self-development setting.
+- [PR #3605](https://github.com/davidcatcat/davidcattoolsproject/pull/3605)
+  (2026-12-06): #3560 S1 part B — an unreachable or persistently busy EC2
+  test backend stops with the explicit …
+- [PR #3613](https://github.com/davidcatcat/davidcattoolsproject/pull/3613)
+  (2026-12-06): #3560 S2 part 1 — one local self-development check on an
+  exact exported commit, as a standalone …
+- [PR #3626](https://github.com/davidcatcat/davidcattoolsproject/pull/3626)
+  (2026-12-06): #3560 S1 part C complete (split child of 8b872f77, Claude
+  Developer).
+- [PR #3641](https://github.com/davidcatcat/davidcattoolsproject/pull/3641)
+  (2026-12-06): #3560 S2 part B — the local backend can be selected for
+  self-development exact-head tests.
+- [PR #3709](https://github.com/davidcatcat/davidcattoolsproject/pull/3709)
+  (2026-12-07): #3560 S3 package 1 — one pure module decides whether a GitHub
+  check run is bound to the exact commit.
+- [PR #3720](https://github.com/davidcatcat/davidcattoolsproject/pull/3720)
+  (2026-12-07): #3560 S3 package 2 — the GitHub-mode check gate requires the
+  run binding before a check counts.
+- [PR #3736](https://github.com/davidcatcat/davidcattoolsproject/pull/3736)
+  (2026-12-07): #3560 S3 package 3b — one module turns validated project
+  checks into gate and reader inputs.
+- [PR #3739](https://github.com/davidcatcat/davidcattoolsproject/pull/3739)
+  (2026-12-07): #3560 S3 package 3a — one reader fetches a check's result and
+  its workflow-run binding from GitHub.
+- [PR #3755](https://github.com/davidcatcat/davidcattoolsproject/pull/3755)
+  (2026-12-07): #3560 S3 package 4 — one GitHub-mode check flow from
+  validated checks to merge-gate evidence.
+
+### Traceable inventory — outstanding
+
+No merge in this window serves this row. The item-level mapping of the 43
+binding points and 40 recheck rows is still not done; only the admitted
+aggregates in `docs/design/a13-inventory-count-reconciliation.md` are
+recorded.
+
+### Migration / rollback — outstanding
+
+No merge in this window serves this row.
+`docs/design/a13-profile-wiring-revision-rollback.md` and
+`docs/design/a13-profile-wiring-verification.md` stay the evidence, and their
+four recorded gaps stay recorded; no rollback drill was run.
+
+### Serving none of the four rows
+
+Twenty-four merges, in the window record's order:
+
+- [PR #3529](https://github.com/davidcatcat/davidcattoolsproject/pull/3529)
+  (2026-12-05): `worker_availability.py` is split into modules of at most
+  16,384 bytes with no behaviour change.
+- [PR #3530](https://github.com/davidcatcat/davidcattoolsproject/pull/3530),
+  [PR #3532](https://github.com/davidcatcat/davidcattoolsproject/pull/3532),
+  [PR #3533](https://github.com/davidcatcat/davidcattoolsproject/pull/3533),
+  [PR #3537](https://github.com/davidcatcat/davidcattoolsproject/pull/3537),
+  [PR #3540](https://github.com/davidcatcat/davidcattoolsproject/pull/3540),
+  [PR #3541](https://github.com/davidcatcat/davidcattoolsproject/pull/3541),
+  [PR #3543](https://github.com/davidcatcat/davidcattoolsproject/pull/3543),
+  [PR #3544](https://github.com/davidcatcat/davidcattoolsproject/pull/3544)
+  (2026-12-05): #2793 H4 cumulative A13 contract-guard coverage — trust
+  document adapter and D6; OAuth scope header, parser and den…; the shared
+  target-branch rule; project selection, ownership and the c…; project
+  policy gates and the boots…; root identity observation together wit…; the
+  registry write chain (lock, update…); and the project key suggestion, the
+  key ch…. Guard coverage, not the item-level inventory mapping.
+- [PR #3536](https://github.com/davidcatcat/davidcattoolsproject/pull/3536)
+  (2026-12-05): `repair_policy.py` is split into modules of at most 16,384
+  bytes with no behaviour change.
+- [PR #3545](https://github.com/davidcatcat/davidcattoolsproject/pull/3545)
+  (2026-12-05): #3094 D-1 follow-up — the doctor reports the project registry
+  and each registered project.
+- [PR #3559](https://github.com/davidcatcat/davidcattoolsproject/pull/3559)
+  (2026-12-05): review-request and review-wait no longer depend on two fixed
+  session identifiers.
+- [PR #3567](https://github.com/davidcatcat/davidcattoolsproject/pull/3567)
+  (2026-12-05): #3094 D-1 follow-up — the doctor reports the operating system
+  and architecture as a readiness check.
+- [PR #3571](https://github.com/davidcatcat/davidcattoolsproject/pull/3571)
+  (2026-12-05): #2793 A13.2 check-flow note hop table and hop sections; A13.2
+  work, outside the A13.0 exit.
+- [PR #3573](https://github.com/davidcatcat/davidcattoolsproject/pull/3573)
+  (2026-12-05): `review_authority.py` and the llmtool README hold no fixed
+  session identifier.
+- [PR #3576](https://github.com/davidcatcat/davidcattoolsproject/pull/3576)
+  (2026-12-05): #3094 P-1b — a planned project registration can be committed
+  under the registry writer lock.
+- [PR #3577](https://github.com/davidcatcat/davidcattoolsproject/pull/3577)
+  (2026-12-05): #3094 D-1 — every `doctor --json` component states its
+  requiredness and its remediation.
+- [PR #3581](https://github.com/davidcatcat/davidcattoolsproject/pull/3581)
+  (2026-12-05): #3094 P-1c — `llmtool project register --apply --config
+  <file> --plan-digest <hex>` commits a con… (subject truncated).
+- [PR #3630](https://github.com/davidcatcat/davidcattoolsproject/pull/3630)
+  (2026-12-06): #3094 C-1a — per-user config plan (new ROOT on Claude
+  Developer).
+- [PR #3659](https://github.com/davidcatcat/davidcattoolsproject/pull/3659)
+  (2026-12-06): #3094 C-1b — apply a per-user config plan.
+- [PR #3668](https://github.com/davidcatcat/davidcattoolsproject/pull/3668)
+  (2026-12-06): #3182 A13.6 R1 — inclusion definition for the public source;
+  A13.6 work.
+- [PR #3677](https://github.com/davidcatcat/davidcattoolsproject/pull/3677)
+  (2026-12-06): #3094 C-1c — the per-user config plan and apply are reachable
+  as a command.
+- [PR #3796](https://github.com/davidcatcat/davidcattoolsproject/pull/3796)
+  (2026-12-08): #2793 A13.0-OL step 1 — a hardened stdlib-only reader for the
+  Owner anchors file and a read-onl… (subject truncated); owner-anchor
+  portability tooling, which like
+  `tools/llmtool/tests/test_owner_literal_guard.py` serves none of the four
+  rows.
+- [PR #3886](https://github.com/davidcatcat/davidcattoolsproject/pull/3886)
+  (2026-12-09): #3094 split child 2 — project registration planning declares
+  one public fixed set of its refusals.
 
 Files on main read for this revision, and the row each serves:
 
+- `tools/llmtool/ROADMAP.md` — serves none; it carries the 2026-12-04 status
+  snapshot, not an exit-row evidence file.
 - `tools/llmtool/llmtool/ci_profile.py` — Real profile wiring and
   non-default regression (`CiProfile`, `_validate_name`, `default_profile`).
 - `tools/llmtool/llmtool/test_profile.py` — Test mode interface handoff
@@ -261,16 +411,12 @@ Files on main read for this revision, and the row each serves:
 - `tools/llmtool/tests/test_owner_literal_guard.py` — serves none of the
   four rows; it guards the portability boundary outside this matrix.
 
-No other #2793 merge in this window is recorded in the repository files
-read. Any such merge is UNKNOWN here: it is not placed, claimed, or used to
-mark a row met. The missing evidence is the per-PR merge list for the
-window; until it is recorded, the window is not accounted for beyond the
-three PRs above.
-
 ## Status
 
 Closure is **pending**. Blocked work stays blocked: nothing here waives a
-hold, declares runtime validation, or creates new requirements.
+hold, declares runtime validation, or creates new requirements. This revision
+places the window's merges and changes no decision; closure stays pending
+until the outstanding rows are met.
 
 ## Gates
 
