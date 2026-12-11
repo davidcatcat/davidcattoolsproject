@@ -1,11 +1,13 @@
 """Tests for tools/llmtool/npm/build_tree.py."""
 
 from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 import importlib.util
 import io
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 import unittest
 
@@ -54,6 +56,63 @@ def _create_synthetic_tree(root):
     _write_file(root / 'llmtool.egg-info' / 'PKG-INFO', 'Name: llmtool\n')
     _write_file(root / 'llmtool.py', '# top-level wrapper\n')
     _write_file(root / 'README.md', '# readme\n')
+
+
+def _run_git(repo, *args, input_bytes=None):
+    proc = subprocess.run(
+        ['git', '-C', str(repo), *args],
+        input=input_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(
+            f'git {args[0]} failed: {proc.stderr.decode("utf-8", "replace")}'
+        )
+    return proc.stdout
+
+
+def _commit(repo, message):
+    return _run_git(
+        repo,
+        '-c', 'user.name=Build Tree Test',
+        '-c', 'user.email=build-tree-test@example.invalid',
+        '-c', 'commit.gpgsign=false',
+        'commit', '-q', '-m', message,
+    )
+
+
+def _create_git_repo(tmp_path):
+    repo = tmp_path / 'repo'
+    src = repo / 'tools' / 'llmtool'
+    _create_synthetic_tree(src)
+    _run_git(repo, 'init', '-q')
+    _run_git(repo, 'add', '-A')
+    _commit(repo, 'synthetic commit')
+    commit = _run_git(repo, 'rev-parse', 'HEAD').decode('ascii').strip()
+    return repo, src, commit
+
+
+def _ambiguous_object_prefix(repo):
+    """Return a 4-hex prefix that matches two distinct loose blob objects."""
+    object_format = _run_git(
+        repo, 'rev-parse', '--show-object-format'
+    ).decode('ascii').strip()
+    digest = hashlib.sha256 if object_format == 'sha256' else hashlib.sha1
+    seen = {}
+    counter = 0
+    while True:
+        payload = f'ambiguity-probe-{counter}\n'.encode('ascii')
+        header = f'blob {len(payload)}\0'.encode('ascii')
+        oid = digest(header + payload).hexdigest()
+        prefix = oid[:4]
+        if prefix in seen and seen[prefix][0] != oid:
+            for other_payload in (seen[prefix][1], payload):
+                _run_git(repo, 'hash-object', '-w', '--stdin', input_bytes=other_payload)
+            return prefix
+        seen[prefix] = (oid, payload)
+        counter += 1
 
 
 def _snapshot_tree(root):
@@ -134,6 +193,126 @@ class BuildTreeTests(unittest.TestCase):
             self.assertEqual(sorted(snap_a), written_a)
             for rel, (_, mode) in snap_a.items():
                 self.assertEqual(mode, 0o644, rel)
+
+    def test_commit_build_matches_clean_worktree_and_is_deterministic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            _, src, commit = _create_git_repo(tmp_path)
+            out_a = tmp_path / 'out_commit_a'
+            out_b = tmp_path / 'out_commit_b'
+            out_work = tmp_path / 'out_work'
+
+            written_a = build_tree_mod.build_tree(src, out_a, commit=commit)
+            written_b = build_tree_mod.build_tree(src, out_b, commit=commit)
+            written_work = build_tree_mod.build_tree(src, out_work)
+
+            self.assertEqual(written_a, written_b)
+            self.assertEqual(written_a, written_work)
+            snap_a = _snapshot_tree(out_a)
+            self.assertEqual(snap_a, _snapshot_tree(out_b))
+            self.assertEqual(snap_a, _snapshot_tree(out_work))
+            for rel, (_, mode) in snap_a.items():
+                self.assertEqual(mode, 0o644, rel)
+            self.assertIn('python/llmtool/core.py', written_a)
+            self.assertNotIn('python/llmtool/stale.pyc', written_a)
+
+    def test_commit_build_ignores_later_working_tree_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            _, src, commit = _create_git_repo(tmp_path)
+            baseline_out = tmp_path / 'baseline'
+            written_baseline = build_tree_mod.build_tree(src, baseline_out, commit=commit)
+            baseline = _snapshot_tree(baseline_out)
+
+            _write_file(src / 'llmtool' / 'core.py', 'VALUE = 2\n')
+            _write_file(src / 'llmtool' / 'extra.py', 'EXTRA = 1\n')
+
+            work_out = tmp_path / 'work'
+            written_work = build_tree_mod.build_tree(src, work_out)
+            self.assertIn('python/llmtool/extra.py', written_work)
+            self.assertNotEqual(_snapshot_tree(work_out), baseline)
+
+            commit_out = tmp_path / 'commit'
+            written_commit = build_tree_mod.build_tree(src, commit_out, commit=commit)
+            self.assertEqual(written_commit, written_baseline)
+            self.assertEqual(_snapshot_tree(commit_out), baseline)
+
+    def test_refuses_inexact_unknown_and_non_regular_commits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo, src, commit = _create_git_repo(tmp_path)
+            ambiguous = _ambiguous_object_prefix(repo)
+            matches = _run_git(
+                repo, 'rev-parse', f'--disambiguate={ambiguous}'
+            ).decode('ascii').split()
+            self.assertGreaterEqual(len(matches), 2)
+
+            bad_commits = (
+                ('abbreviated', commit[:12]),
+                ('ambiguous', ambiguous),
+                ('unknown', '0' * len(commit)),
+            )
+            for name, bad in bad_commits:
+                with self.subTest(case=name):
+                    out = tmp_path / f'out_{name}'
+                    with self.assertRaises(build_tree_mod.CommitBuildError) as caught:
+                        build_tree_mod.build_tree(src, out, commit=bad)
+                    self.assertEqual(
+                        caught.exception.code, build_tree_mod.COMMIT_REFUSED_CODE
+                    )
+                    self.assertFalse(out.exists() and any(out.iterdir()))
+
+            link = src / 'llmtool' / 'link.py'
+            link.symlink_to('core.py')
+            _run_git(repo, 'add', '-A')
+            _commit(repo, 'add symlink')
+            link_commit = _run_git(repo, 'rev-parse', 'HEAD').decode('ascii').strip()
+            link_out = tmp_path / 'out_symlink'
+            with self.assertRaises(build_tree_mod.CommitBuildError) as caught:
+                build_tree_mod.build_tree(src, link_out, commit=link_commit)
+            self.assertEqual(caught.exception.code, build_tree_mod.COMMIT_REFUSED_CODE)
+            self.assertFalse(link_out.exists() and any(link_out.iterdir()))
+
+            link.unlink()
+            _run_git(repo, 'add', '-A')
+            _commit(repo, 'remove symlink')
+            _run_git(
+                repo, 'update-index', '--add', '--cacheinfo',
+                f'160000,{commit},tools/llmtool/llmtool/vendor_module',
+            )
+            _commit(repo, 'add gitlink')
+            gitlink_commit = _run_git(repo, 'rev-parse', 'HEAD').decode('ascii').strip()
+            gitlink_out = tmp_path / 'out_gitlink'
+            with self.assertRaises(build_tree_mod.CommitBuildError) as caught:
+                build_tree_mod.build_tree(src, gitlink_out, commit=gitlink_commit)
+            self.assertEqual(caught.exception.code, build_tree_mod.COMMIT_REFUSED_CODE)
+            self.assertFalse(gitlink_out.exists() and any(gitlink_out.iterdir()))
+
+    def test_cli_commit_option(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            _, src, commit = _create_git_repo(tmp_path)
+            out = tmp_path / 'out'
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = build_tree_mod.main([str(src), str(out), '--commit', commit])
+            self.assertEqual(code, 0)
+            self.assertEqual(stderr.getvalue(), '')
+            self.assertIn('python/llmtool/core.py', stdout.getvalue().splitlines())
+
+            bad_out = tmp_path / 'bad_out'
+            stdout_err = io.StringIO()
+            stderr_err = io.StringIO()
+            with redirect_stdout(stdout_err), redirect_stderr(stderr_err):
+                bad_code = build_tree_mod.main(
+                    [str(src), str(bad_out), '--commit', commit[:12]]
+                )
+            self.assertEqual(bad_code, 1)
+            self.assertEqual(stdout_err.getvalue(), '')
+            self.assertIn('error:', stderr_err.getvalue())
+            self.assertFalse(bad_out.exists())
 
     def test_refuses_output_inside_repository(self):
         with tempfile.TemporaryDirectory() as tmp:
