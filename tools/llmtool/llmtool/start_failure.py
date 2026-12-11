@@ -43,6 +43,15 @@ START_FAILURE_CODES = frozenset((
     'CLAUDE_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT',
 ))
 
+# #4088: the Claude Developer route's two remote no-free-place codes. A run
+# whose chosen host had no free place for it ended before anything was launched
+# there and was recorded as DEVELOPER_UNAVAILABLE. That shape is never a start
+# failure for record_checks (task advance and the repair count are unchanged);
+# retry_checks alone admits it below.
+REMOTE_HOST_BUSY = 'REMOTE_HOST_BUSY'
+REMOTE_HOST_HELD = 'REMOTE_HOST_HELD'
+REMOTE_NO_FREE_PLACE_CODES = frozenset((REMOTE_HOST_BUSY, REMOTE_HOST_HELD))
+
 # Per-route pre-spawn codes for AGY (developer_routes/agy.py + base.py run_route).
 AGY_START_FAILURE_CODES = frozenset((
     'AGY_PROFILE_INVALID', 'AGY_ENV_INVALID',
@@ -238,6 +247,24 @@ def record_checks(record):
         provider_profile='claude',
         expected_state='BLOCKED',
         admitted_codes=START_FAILURE_CODES,
+    )
+
+
+def _remote_no_place_retry_checks(record):
+    """Checks 1-5 for task retry-start of a Claude remote no-free-place stop.
+
+    #4088: the remote delegate records a run whose chosen host had no free
+    place as DEVELOPER_UNAVAILABLE with REMOTE_HOST_BUSY or REMOTE_HOST_HELD,
+    before anything was launched there. Check 2 admits only those two codes,
+    and checks 3-5 are the start-failure checks, so a usage, artifact,
+    execution or later-step sign that something ran still refuses. record_checks
+    never reads this shape, so task advance and the repair count stay as before.
+    """
+    return _record_checks_for_route(
+        record,
+        provider_profile='claude',
+        expected_state='DEVELOPER_UNAVAILABLE',
+        admitted_codes=REMOTE_NO_FREE_PLACE_CODES,
     )
 
 
@@ -696,18 +723,33 @@ def _valid_utc_seconds(value):
     return stamp.strftime('%Y-%m-%dT%H:%M:%SZ') == value
 
 
+def _valid_archive_state(failed):
+    """True for a state an archive entry may name for this failed route (#4088).
+
+    The stored pre-spawn failure state of the route, or the Claude remote
+    no-free-place state: nothing was launched, so the retry is a start retry.
+    """
+    profile = failed.get('provider_profile')
+    state = failed.get('state')
+    expected_state = _START_FAILURE_ROUTE_STATES.get(profile)
+    if expected_state is None:
+        return False
+    if state == expected_state:
+        return True
+    return (profile == 'claude' and state == 'DEVELOPER_UNAVAILABLE' and
+            failed.get('error_code') in REMOTE_NO_FREE_PLACE_CODES)
+
+
 def _valid_archive_entry(entry, retry_ids):
     if type(entry) is not dict or set(entry) != _START_FAILURE_ENTRY_FIELDS:
         return False
     failed = entry.get('failed_developer')
     if type(failed) is not dict:
         return False
-    expected_state = _START_FAILURE_ROUTE_STATES.get(failed.get('provider_profile'))
     failed_assignment = failed.get('assignment_id')
     retry_id = entry.get('retry_assignment_id')
     return (
-        expected_state is not None and
-        failed.get('state') == expected_state and
+        _valid_archive_state(failed) and
         _hex_n(failed_assignment, 32) and
         _hex_n(entry.get('record_sha256'), 64) and
         _hex_n(retry_id, 32) and
@@ -887,13 +929,24 @@ def retry_checks(record):
     quota stop, then as a status failure that proves no work (#3232); every
     other verdict is the start-failure verdict. record_checks admits neither,
     so task advance and the repair count keep their own reading of a start
-    failure. #3840: an auth refusal is checked as a status failure; whether
-    the worker is still held is the dispatch gate's decision, not this one.
+    failure. #4088: a Claude remote no-free-place stop is the one
+    DEVELOPER_UNAVAILABLE shape admitted here, and only with its two codes and
+    the later no-run checks. #3840: an auth refusal is checked as a status
+    failure; whether the worker is still held is the dispatch gate's decision,
+    not this one.
     """
     verdict = record_checks(record)
-    if verdict.start_failure or verdict.failed_check != 2:
+    if verdict.start_failure:
         return verdict
-    if record['developer'].get('error_code') in _EMPTY_RUN_CODES:
+    developer = record.get('developer') if type(record) is dict else None
+    if (verdict.failed_check == 1 and type(developer) is dict and
+            developer.get('provider_profile') == 'claude' and
+            developer.get('state') == 'DEVELOPER_UNAVAILABLE' and
+            developer.get('error_code') in REMOTE_NO_FREE_PLACE_CODES):
+        return _remote_no_place_retry_checks(record)
+    if verdict.failed_check != 2:
+        return verdict
+    if developer.get('error_code') in _EMPTY_RUN_CODES:
         return _status_failure_retry_checks(record)
     return _quota_retry_checks(record)
 
