@@ -532,12 +532,23 @@ def _worktree_facts(name, root, ended_task_id, records):
     }
 
 
+def _unknown_fact_reason(fact):
+    """A fact that could not be determined: FACT_UNKNOWN and its fixed name."""
+    return REASON_FACT_UNKNOWN + ':' + fact
+
+
 def _keep_reason(facts):
-    """The reason a keep decision was taken, or FACT_UNKNOWN."""
+    """The reason a keep decision was taken.
+
+    A set of facts that cannot be read at all is ``FACT_UNKNOWN``. A single
+    fact that could not be determined is ``FACT_UNKNOWN`` followed by that
+    fact's fixed name, so the reader can tell which one to look at again.
+    """
     if not isinstance(facts, Mapping) or set(facts) != set(FACTS):
         return REASON_FACT_UNKNOWN
-    if any(type(facts[key]) is not bool for key in FACTS):
-        return REASON_FACT_UNKNOWN
+    for key in FACTS:
+        if type(facts[key]) is not bool:
+            return _unknown_fact_reason(key)
     if not facts['all_tasks_ended']:
         return REASON_TASK_UNFINISHED
     if facts['process_in_use']:
