@@ -393,11 +393,14 @@ class ClaudeUnchangedTests(unittest.TestCase):
         )
         self.assertTrue(result['ok'], result)
         payload = _payload(captured[0])
+        # #3484: a Claude host run keeps only the bounded Mac stream, so its
+        # payload gains exactly one key. Nothing of an OpenCode run appears.
         self.assertEqual(set(payload), {
             'executable', 'dir', 'args', 'timeout', 'max_stdout_bytes',
             'max_stderr_bytes', 'sandbox_executable', 'config_dir',
-            'launch_record_path',
+            'claude_stream', 'launch_record_path',
         })
+        self.assertIs(payload['claude_stream'], True)
         self.assertNotIn('opencode_data_dir', payload)
         self.assertNotIn('opencode_settings_b64', payload)
         self.assertNotIn('stdin_b64', payload)
