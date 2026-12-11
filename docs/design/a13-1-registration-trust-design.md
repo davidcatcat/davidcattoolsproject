@@ -447,11 +447,16 @@ Interruption before the commit leaves the marker unset and may leave an
 orphan (section 2.3), whose effect on legacy entry points follows section
 5.1. Existing worktree records and Task state are bound without a bulk
 rewrite (O9 decided): a record without a project binding counts as bound to
-the migrated legacy project only when `legacy_migration` names that project
-and the record's trust-binding digest equals `legacy_trust_sha256` recorded
-at migration, otherwise it refuses `PROJECT_RECORD_UNBOUND` (N34); records
-created after migration carry `project_id` explicitly, and legacy digest
-stamps are never recomputed. Rollback of a committed migration is open (O7).
+the migrated legacy project only when `legacy_migration` names that project,
+the legacy trust file as read by the caller has the bytes digest that the
+marker records in `legacy_trust_sha256`, and the record's trust-binding
+digest equals that file's binding digest; otherwise it refuses
+`PROJECT_RECORD_UNBOUND` (N34). The earlier wording could not hold because a
+record's trust-binding digest is made from the project's identity while the
+marker's `legacy_trust_sha256` is a digest of the legacy trust file's bytes,
+so the two are never equal. Records created after migration carry
+`project_id` explicitly, and legacy digest stamps are never recomputed.
+Rollback of a committed migration is open (O7).
 
 ## 6. Negative cases and refusal codes
 
@@ -521,7 +526,7 @@ deletion.
 | N31 | Legacy bytes change between load and commit | `TRUST_CHANGED_DURING_RUN` (P; name taken from the legacy design) |
 | N32 | A required new value or the confirmation is absent | `PROJECT_INPUT_REQUIRED` (P) |
 | N33 | Registration or migration requested before the entry point inventory is complete (O8) | `PROJECT_OPERATION_UNSUPPORTED` (P) |
-| N34 | Project-scoped mutation of a worktree record or Task state with no explicit `project_id` where either no `legacy_migration` marker names that project or the record's trust-binding digest does not equal the `legacy_trust_sha256` recorded at migration (O9 decided) | `PROJECT_RECORD_UNBOUND` (P) |
+| N34 | Project-scoped mutation of a worktree record or Task state with no explicit `project_id` where any of these does not hold: a `legacy_migration` marker names that project; the legacy trust file as read by the caller has the bytes digest that the marker records in `legacy_trust_sha256`; the record's trust-binding digest equals that file's binding digest (O9 decided) | `PROJECT_RECORD_UNBOUND` (P) |
 
 ## 7. Open questions
 
@@ -539,7 +544,7 @@ refusal.
 | O6 | **Decided** (sections 4.2, 4.3): each project has a `checks` list, which may be empty; every entry is required in v1 (no optional checks); each entry has a unique `name` and a `mode` (`local`, `github` or `remote`) and exactly one of a `command` (an argument list, no shell, for `local` or `remote`) or a GitHub check-run name (for `github`); `ci_trust` is required only when a `github` check exists and must name a trusted workflow for each such check; the rule of at least one code check and one docs check stays for the legacy self-development project only; manual acceptance is never a check entry but a separate record per project and head; an empty list means `NOT_TESTED` per head and automatic merge is prohibited; for a `github` check the test selection is exactly one unit, the check run itself, named by its check name, its single outcome is the run conclusion (`PASS` to passed, `FAIL` to failed; `PENDING` and `NOT_RUN` give no passed outcome), llmtool makes no claim about tests inside the run, any other selection refuses with the gate selection-mismatch state, and `local` and `remote` checks keep per-test selections. Ruling: [issuecomment-7276861852](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-7276861852), [issuecomment-7288972440](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-7288972440) | Missing required `ci_trust` or unconfigured policy refuses (N19); empty `checks` list yields `NOT_TESTED` per head and prohibits automatic merge |
 | O7 | Design of trust update and re-validation, unregistration, key reuse and migration rollback | Refused (N20); stale or mismatched projects stay refused |
 | O8 | **Answered** (section 5.1): inventory of `trust.load_trust` callers, embedded `_load_trust` copies and allowlisted built-in anchors (`tools/safe-git` is outside `test_owner_literal_guard.py`) | Registration and migration refused (N33) |
-| O9 | **Decided** (section 5.3): no bulk rewrite; a record without a project binding counts as bound to the migrated legacy project only when the migration marker names that project and the record trust-binding digest equals the legacy file digest recorded at migration, otherwise it refuses `PROJECT_RECORD_UNBOUND` (N34); records created after migration carry the `project_id` explicitly; legacy digest stamps are never recomputed. Ruling: [issuecomment-7276861852](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-7276861852) | Unbound records refuse (N34) |
+| O9 | **Decided** (section 5.3): no bulk rewrite; a record without a project binding counts as bound to the migrated legacy project only when the three conditions stated in section 5.3 hold, otherwise it refuses `PROJECT_RECORD_UNBOUND` (N34); records created after migration carry the `project_id` explicitly; legacy digest stamps are never recomputed. Ruling: [issuecomment-7276861852](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-7276861852) | Unbound records refuse (N34) |
 | O10 | Do the marker and the legacy separation check need a second anchor against older builds or removal of the registry? | Downgrade or removal is unsupported; no claim that either prevents it |
 | O11 | Are GitHub App or bot identities supported? | Not accepted (N13) |
 | O12 | Is 16 KiB enough for the registry, and what do macOS ACLs and filesystem case behaviour require? macOS behaviour is unverified | Oversize refuses (N5); no macOS support claim |
