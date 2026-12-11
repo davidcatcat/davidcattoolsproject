@@ -18,7 +18,8 @@ _NOT_REPLACED = object()
 
 # #4052: the same optional positive-integer rule as OPTIONAL_POSITIVE_POLICY_KEYS,
 # in its own tuple so the key-set lock of that tuple stays as it is.
-OPTIONAL_RUN_WINDOW_KEYS = ('remote_test_call_margin_seconds',)
+OPTIONAL_RUN_WINDOW_KEYS = ('remote_test_call_margin_seconds',
+                            'remote_test_work_reserve_seconds')
 
 
 def _replacement(name, original, path):
@@ -232,6 +233,12 @@ def remote_test_call_margin_seconds(path=None, *, default):
     """#4052: how long the EC2 SSH call outlasts the whole-run limit, in seconds."""
     policy = _m.load_policy(path)
     return policy.get('remote_test_call_margin_seconds', default)
+
+
+def remote_test_work_reserve_seconds(path=None, *, default):
+    """#4052: what a whole run keeps after its modules, to clean up and report."""
+    policy = _m.load_policy(path)
+    return policy.get('remote_test_work_reserve_seconds', default)
 
 
 def reviewer_excerpt_max_chars(path=None, default=_m.REVIEWER_EXCERPT_MAX_CHARS):

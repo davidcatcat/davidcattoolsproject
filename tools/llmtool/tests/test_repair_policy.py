@@ -42,6 +42,7 @@ class PolicyFileTests(unittest.TestCase):
                               remote_test_module_timeout_seconds=180,
                               remote_test_total_timeout_seconds=540,
                               remote_test_call_margin_seconds=60,
+                              remote_test_work_reserve_seconds=60,
                               formal_reviewer_order=['codex-reviewer', 'claude-reviewer'],
                               # #3572: shipped policy maps gw-agent to codex-reviewer.
                               formal_reviewer_by_author_route={'gw-agent': 'codex-reviewer'},

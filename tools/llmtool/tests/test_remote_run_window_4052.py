@@ -5,8 +5,10 @@ The values handed to the host and to the SSH call are pinned; nothing is timed.
 
 import contextlib
 import json
+import re
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -18,7 +20,8 @@ _CONFIG = {'host': 'ec2.example', 'user': 'runner', 'repo_path': '/srv/repo',
            'python': '/usr/bin/python3'}
 _LIMITS = dict(remote_test_module_timeout_seconds=180,
                remote_test_total_timeout_seconds=540,
-               remote_test_call_margin_seconds=60)
+               remote_test_call_margin_seconds=60,
+               remote_test_work_reserve_seconds=60)
 
 
 class RunWindowTests(unittest.TestCase):
@@ -100,6 +103,24 @@ class RunWindowTests(unittest.TestCase):
                 self.assertEqual(self._run(20, **changed)[1],
                                  [(module, total, total + margin)])
 
+    def test_a_changed_reserve_changes_the_run_and_reaches_the_host(self):
+        with self._policy(remote_test_work_reserve_seconds=90):
+            self.assertEqual(remote_test._run_limits(5), (1800, 180, 5 * 180 + 90))
+            argv = remote_test._ssh_argv(_CONFIG, _SHA, _SHA, ('test_m',), 180, 990)
+        self.assertEqual(argv[-4:], ['180', '990', '90', 'test_m'])
+        # The host program's own first lines, up to its deadlines.
+        script = remote_test._REMOTE_SCRIPT
+        head = script[script.index('if len(sys.argv)'):script.index('def failure_excerpt')]
+        for words, reserve in ((['90', 'test_m'], 90), (['test_m'], 60)):
+            with self.subTest(words=words):
+                state = {'re': re, 'sys': mock.Mock(argv=['-', *argv[8:14], *words]),
+                         'time': mock.Mock(), 'datetime': datetime, 'timezone': timezone}
+                state['sys'].exit.side_effect = SystemExit
+                state['time'].monotonic.return_value = 1000
+                exec(compile(head, '<host program>', 'exec'), state)
+                self.assertEqual((state['work_deadline'], state['deadline'], state['mods']),
+                                 (1990 - reserve, 1990, ['test_m']))
+
     def test_a_small_selection_is_as_on_main(self):
         for count, total in ((1, 540), (2, 540), (3, 600), (5, 960), (9, 1680)):
             with self.subTest(count=count):
@@ -107,6 +128,7 @@ class RunWindowTests(unittest.TestCase):
 
     def test_a_policy_that_cannot_be_honoured_is_refused_before_any_connection(self):
         for changed in ({'remote_test_module_timeout_seconds': 481},
+                        {'remote_test_work_reserve_seconds': 361},
                         {'remote_test_call_margin_seconds': 1260}):
             with self.subTest(changed=changed):
                 error, sent, budgets = self._run(10, **changed)

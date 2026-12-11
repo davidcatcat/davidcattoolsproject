@@ -23,7 +23,7 @@ _MODULE = re.compile(r"test_[a-z0-9_]{1,80}\Z")
 _POLICY_PATH = Path(__file__).resolve().parents[1] / "policy.json"
 _MODULE_TIMEOUT = 180  # for a policy without the key
 _TOTAL_TIMEOUT = 540  # for a policy without the key
-_WORK_RESERVE_SECONDS = 60
+_WORK_RESERVE_SECONDS = 60  # for a policy without the key
 _REMOTE_LIMIT = 32768
 _FAILURE_EXCERPT_LIMIT = 4096
 _FAILURE_EXCERPT_LINES = 40
@@ -379,12 +379,14 @@ def _run_limits(module_count):
         raise ValueError("invalid policy")
     module_limit = policy.get("remote_test_module_timeout_seconds", _MODULE_TIMEOUT)
     total = policy.get("remote_test_total_timeout_seconds", _TOTAL_TIMEOUT)
+    reserve = policy.get("remote_test_work_reserve_seconds", _WORK_RESERVE_SECONDS)
     if (
         type(module_limit) is not int or type(total) is not int or
-        not 1 <= module_limit <= total - _WORK_RESERVE_SECONDS
+        type(reserve) is not int or reserve < 1 or
+        not 1 <= module_limit <= total - reserve
     ):
         raise ValueError("invalid policy limits")
-    return module_limit, max(total, module_count * module_limit + _WORK_RESERVE_SECONDS)
+    return module_limit, max(total, module_count * module_limit + reserve)
 
 
 def _normalize_run_result(raw_result):

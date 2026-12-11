@@ -75,15 +75,19 @@ class HostedWindowTests(unittest.TestCase):
                     receipt_script._run_limits(count),
                     remote_test._remote_test_timeouts(10 ** 7, module_count=count))
         self.assertEqual(
-            (receipt_script._MODULE_TIMEOUT, receipt_script._TOTAL_TIMEOUT),
+            (receipt_script._MODULE_TIMEOUT, receipt_script._TOTAL_TIMEOUT,
+             receipt_script._WORK_RESERVE_SECONDS),
             (repair_policy.REMOTE_TEST_MODULE_TIMEOUT_SECONDS,
-             repair_policy.REMOTE_TEST_TOTAL_TIMEOUT_SECONDS))
+             repair_policy.REMOTE_TEST_TOTAL_TIMEOUT_SECONDS,
+             remote_test._REMOTE_WORK_RESERVE_SECONDS))
 
     def test_a_changed_policy_value_changes_the_limits(self):
         with self._policy(remote_test_module_timeout_seconds=200,
                           remote_test_total_timeout_seconds=700):
             self.assertEqual(self._run(2, 700 - 7)[1], [200, 7])
             self.assertEqual(self._run(20, 20 * 200 + 60 - 7)[1], [200, 7])
+        with self._policy(remote_test_work_reserve_seconds=90):
+            self.assertEqual(self._run(20, 20 * 180 + 90 - 7)[1], [180, 7])
 
     def test_a_policy_that_cannot_be_honoured_runs_no_module(self):
         for value in (481, 0, True, '180'):

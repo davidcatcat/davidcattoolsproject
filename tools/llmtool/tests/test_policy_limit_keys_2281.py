@@ -408,6 +408,7 @@ class PolicyLimitKeysTests(unittest.TestCase):
                                        'remote_test_module_timeout_seconds',
                                        'remote_test_total_timeout_seconds',
                                        'remote_test_call_margin_seconds',
+                                       'remote_test_work_reserve_seconds',
                                        # #1019: the author route to Reviewer map.
                                        'formal_reviewer_by_author_route'})
         self.assertEqual(policy[ROUTE_FAILURE_KEY], 3)

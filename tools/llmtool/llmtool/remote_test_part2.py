@@ -5,9 +5,6 @@ from . import remote_receipt_reason as _receipt_reason
 import base64
 import zlib
 
-_REMOTE_WORK_RESERVE_SECONDS = 60
-_REMOTE_SSH_TIMEOUT_MARGIN_SECONDS = 60  # for a policy without the key
-
 
 def _validate_remote_receipt(raw, *, sha, modules):
     if type(raw) is not bytes or not raw or len(raw) > _REMOTE_LIMIT:
@@ -247,9 +244,10 @@ def _record_outcome(store, task_id, task, *, result, code, executor_task, sha, m
         return reply(outcome, True, 'NOT_DELIVERED_INBOX_UNAVAILABLE')
 
 
-def _whole_run_limit(policy_total, module_limit, module_count, ceiling):
+def _whole_run_limit(policy_total, module_limit, module_count, ceiling,
+                     reserve=_REMOTE_WORK_RESERVE_SECONDS):
     count = module_count if type(module_count) is int and module_count > 0 else 1
-    needed = count * module_limit + _REMOTE_WORK_RESERVE_SECONDS
+    needed = count * module_limit + reserve
     return max(policy_total, min(needed, ceiling))
 
 
@@ -259,8 +257,8 @@ def _remote_test_timeouts(ssh_timeout=None, module_count=1):
         ssh_timeout = _ssh_timeout()
     module_limit = repair_policy.remote_test_module_timeout_seconds()
     total_limit = repair_policy.remote_test_total_timeout_seconds()
-    if (module_limit < 1 or total_limit < _REMOTE_WORK_RESERVE_SECONDS + 1 or
-            module_limit > total_limit - _REMOTE_WORK_RESERVE_SECONDS):
+    reserve = _work_reserve()
+    if module_limit < 1 or module_limit > total_limit - reserve:
         raise LLMToolError(
             'REMOTE_TEST_TIMEOUT_INVALID: module exceeds total minus reserve')
     margin = _call_margin()
@@ -269,19 +267,13 @@ def _remote_test_timeouts(ssh_timeout=None, module_count=1):
             'REMOTE_TEST_TIMEOUT_INVALID: total plus margin reaches the SSH timeout')
     room = ssh_timeout - margin
     ceiling = int(room) - 1 if int(room) == room else int(room)
-    total = _whole_run_limit(total_limit, module_limit, module_count, ceiling)
-    if module_count * module_limit + _REMOTE_WORK_RESERVE_SECONDS > ceiling:
+    total = _whole_run_limit(total_limit, module_limit, module_count, ceiling, reserve)
+    if module_count * module_limit + reserve > ceiling:
         # The policy total is one module plus set-up and reserve; add the rest.
         total = total_limit + (module_count - 1) * module_limit
     if len(str(total)) > 9:  # the host program accepts nine digits
         raise LLMToolError('REMOTE_TEST_TIMEOUT_INVALID: total is too large')
     return module_limit, total
-
-
-def _call_margin():
-    from . import repair_policy, repair_policy_limits  # noqa: F401 - in this order
-    return repair_policy_limits.remote_test_call_margin_seconds(
-        default=_REMOTE_SSH_TIMEOUT_MARGIN_SECONDS)
 
 
 def _run_limits(module_count):
@@ -307,7 +299,7 @@ def _ssh_argv(config, sha, ref, modules, module_timeout, total_timeout):
             'ConnectTimeout=%d' % config.get('connect_timeout', 10), *alive,
             config['user'] + '@' + config['host'], 'python3', '-', sha, ref,
             config['repo_path'], config['python'], str(module_timeout),
-            str(total_timeout), *modules]
+            str(total_timeout), *_work_reserve_words(), *modules]
 
 
 def _host_line_dir(name):

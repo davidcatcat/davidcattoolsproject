@@ -149,16 +149,18 @@ class PolicyNewKeysTests(unittest.TestCase):
             "remote_test_module_timeout_seconds": 180,
             "remote_test_total_timeout_seconds": 540})
         self.assertEqual(policy["remote_test_call_margin_seconds"], 60)
+        self.assertEqual(policy["remote_test_work_reserve_seconds"], 60)
 
-    def test_the_call_margin_key_has_the_positive_integer_rule(self):
-        key = "remote_test_call_margin_seconds"
-        self.assertEqual(rp.load_policy(self._write(dict(BASE, **{key: 1})))[key], 1)
-        self.assertEqual(self._drift(dict(BASE, **{key: 1})), [])
-        for value in INVALID:
-            with self.subTest(value=value):
-                self._refuses(dict(BASE, **{key: value}))
-                self.assertEqual(self._drift(dict(BASE, **{key: value})),
-                                 [self._range_finding(key)])
+    def test_the_run_window_keys_have_the_positive_integer_rule(self):
+        for key in ("remote_test_call_margin_seconds",
+                    "remote_test_work_reserve_seconds"):
+            self.assertEqual(rp.load_policy(self._write(dict(BASE, **{key: 1})))[key], 1)
+            self.assertEqual(self._drift(dict(BASE, **{key: 1})), [])
+            for value in INVALID:
+                with self.subTest(key=key, value=value):
+                    self._refuses(dict(BASE, **{key: value}))
+                    self.assertEqual(self._drift(dict(BASE, **{key: value})),
+                                     [self._range_finding(key)])
 
 
 if __name__ == "__main__":
