@@ -160,11 +160,14 @@ class D6TreeGuardRetireTests(unittest.TestCase):
         self.assertNotIn(str(root), _git(self.source, "worktree", "list"))
         self.assertEqual(_git(self.source, "rev-parse", "refs/heads/test/marked"), head)
 
-        # The digest handed to the second command is the first one's.
-        self.assertEqual(self._commands(calls), ["retire-plan", "retire-execute"])
-        execute = calls[1][0]
+        # TreeGuard records the Task's commit, then gives a plan; the digest
+        # handed to retire-execute is that plan's.
+        self.assertEqual(self._commands(calls), [
+            "retire-plan", "lease-acquire", "record-result", "lease-release",
+            "retire-plan", "retire-execute"])
+        execute = calls[5][0]
         self.assertEqual(execute[execute.index("--digest") + 1],
-                         json.loads(calls[0][1])["digest"])
+                         json.loads(calls[4][1])["digest"])
 
         plain_line, plain_calls = self._retire("plain")
         self.assertEqual((plain_line["result"], plain_calls), ("REMOVED", []))
@@ -175,6 +178,27 @@ class D6TreeGuardRetireTests(unittest.TestCase):
         self.assertEqual((plain["state"], plain["lock_state"]),
                          ("REMOVED", "UNLOCKED"))
         self.assertEqual(set(marked) - {lifecycle.TREEGUARD_CREATED_FIELD}, set(plain))
+
+    def test_real_dry_run_then_failed_head_record_removes_nothing(self):
+        root, _head = self._task("head")
+        before = self._record("head")
+        line, calls = self._retire("head", execute=False)
+        self.assertEqual((line["result"], line.get("treeguard_head_unrecorded")),
+                         ("RETIRE_READY", True))
+        self.assertEqual(self._commands(calls), ["retire-plan"])
+
+        # The real TreeGuard answers but for record-result (None: not scripted).
+        for outcome, reason in ((UNTRUSTED, lifecycle.TREEGUARD_RETIRE_UNTRUSTED),
+                                (TIMED_OUT, lifecycle.TREEGUARD_RETIRE_TIMEOUT)):
+            with self.subTest(reason=reason):
+                line, calls = self._retire("head", None, None, outcome)
+                self.assertEqual((line["result"], line["reasons"]),
+                                 ("BLOCKED", [reason]))
+                # The lease is given back, and no second plan is asked for.
+                self.assertEqual(self._commands(calls), [
+                    "retire-plan", "lease-acquire", "record-result", "lease-release"])
+                self.assertEqual(self._record("head"), before)
+                self._assert_kept(root)
 
     def test_refused_untrusted_or_timed_out_treeguard_removes_nothing(self):
         root, _head = self._task("kept")

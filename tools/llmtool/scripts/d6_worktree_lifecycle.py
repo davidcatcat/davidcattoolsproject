@@ -99,6 +99,10 @@ TREEGUARD_RETIRE_BACKUP_UNAVAILABLE = "D6_TREEGUARD_RETIRE_BACKUP_UNAVAILABLE"
 # retire-execute may first bundle the branch's whole history; TreeGuard allows
 # one backup Git call 600 seconds, so the whole command needs more than that.
 TREEGUARD_RETIRE_EXECUTE_SECONDS = 1800
+# TreeGuard's record keeps the base commit until record-result moves it, so it
+# refuses every tree with work in it for this one reason until then.
+TREEGUARD_HEAD_UNRECORDED = (TREEGUARD_RETIRE_REFUSED, "HEAD_MISMATCH")
+TREEGUARD_LEASE_SECONDS = 600
 
 
 class LifecycleError(Exception):
@@ -517,16 +521,20 @@ def _treeguard_environment(canonical_root):
     return env
 
 
-def _treeguard_run(canonical_root, arguments, answer, timeout):
+def _treeguard_run(canonical_root, arguments, answer, timeout, lease_token=None):
     """Run one TreeGuard command and return its classified answer.
 
     Lets ``subprocess.TimeoutExpired`` and ``OSError`` reach the caller, which
-    names them with its own code.
+    names them with its own code. A lease's owner token goes in the
+    environment, never in the arguments, which other processes can list.
     """
+    env = _treeguard_environment(canonical_root)
+    if lease_token is not None:
+        env["TREEGUARD_LEASE_TOKEN"] = lease_token
     result = subprocess.run(
         [sys.executable, "-B", "-m", "treeguard", "--repo",
          str(canonical_root), *arguments],
-        cwd=str(canonical_root), env=_treeguard_environment(canonical_root),
+        cwd=str(canonical_root), env=env,
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, check=False, timeout=timeout, umask=0o077)
     raw = result.stdout
@@ -577,19 +585,75 @@ def _treeguard_create(canonical_root, task_id, root, branch, base_sha):
 def _treeguard_retire_command(canonical_root, operation, facts,
                               timeout=TREEGUARD_TIMEOUT_SECONDS):
     """Run one of TreeGuard's two retire commands; stop with a retire code."""
-    _setting, command, answer = _treeguard_modules(TREEGUARD_RETIRE_UNAVAILABLE)
-    # A missing package would look like an empty, untrusted answer.
-    if not (Path(canonical_root) / "tools" / "treeguard" / "treeguard").is_dir():
-        _stop(TREEGUARD_RETIRE_UNAVAILABLE)
+    _setting, command, _answer = _treeguard_modules(TREEGUARD_RETIRE_UNAVAILABLE)
     arguments = command.build_arguments(operation, facts)
     if isinstance(arguments, command.Refusal):
         _stop(TREEGUARD_RETIRE_UNTRUSTED)
+    return _treeguard_retire_run(canonical_root, arguments, timeout)
+
+
+def _treeguard_retire_run(canonical_root, arguments, timeout=TREEGUARD_TIMEOUT_SECONDS,
+                          lease_token=None):
+    """Run one TreeGuard command of a retirement; stop with a retire code."""
+    _setting, _command, answer = _treeguard_modules(TREEGUARD_RETIRE_UNAVAILABLE)
+    # A missing package would look like an empty, untrusted answer.
+    if not (Path(canonical_root) / "tools" / "treeguard" / "treeguard").is_dir():
+        _stop(TREEGUARD_RETIRE_UNAVAILABLE)
     try:
-        return _treeguard_run(canonical_root, arguments, answer, timeout)
+        return _treeguard_run(canonical_root, arguments, answer, timeout, lease_token)
     except subprocess.TimeoutExpired:
         _stop(TREEGUARD_RETIRE_TIMEOUT)
     except OSError:
         _stop(TREEGUARD_RETIRE_UNAVAILABLE)
+
+
+def _treeguard_failure(answered, code):
+    """Why an answer is not the trusted success ``code``; empty when it is."""
+    _setting, _command, answer = _treeguard_modules(TREEGUARD_RETIRE_UNAVAILABLE)
+    if answered.verdict == answer.DONE and answered.code == code:
+        return []
+    if answered.verdict != answer.REFUSED:
+        return [TREEGUARD_RETIRE_UNTRUSTED]
+    named = answered.fields.get("reasons")
+    if type(named) is not list or not named:
+        named = [answered.code]
+    return [TREEGUARD_RETIRE_REFUSED, *(item for item in named if type(item) is str)]
+
+
+def _treeguard_record_head(plan, canonical_root):
+    """Have TreeGuard record the gated HEAD as the tree's result.
+
+    record-result needs a lease, so one is taken and given back here; TreeGuard
+    refuses the lease while another writer holds one, and the record when HEAD
+    does not descend from the base. A lease that could not be given back makes
+    TreeGuard refuse the next plan, so the tree is kept.
+    """
+    name = plan["task_id"]
+    try:
+        held = _treeguard_retire_run(canonical_root, [
+            "lease-acquire", name, "--holder", "llmtool-retire",
+            "--ttl", str(TREEGUARD_LEASE_SECONDS)])
+        reasons = _treeguard_failure(held, "LEASED")
+        if reasons:
+            return reasons
+        owner, generation = held.fields.get("token"), held.fields.get("generation")
+        if (type(owner) is not str or not owner or not owner.isprintable() or
+                type(generation) is not int):
+            return [TREEGUARD_RETIRE_UNTRUSTED]
+        leased = [name, "--generation", str(generation)]
+        try:
+            recorded = _treeguard_retire_run(
+                canonical_root, ["record-result", *leased], lease_token=owner)
+            reasons = _treeguard_failure(recorded, "RESULT_RECORDED")
+            if not reasons and recorded.fields.get("head") != plan["head"]:
+                reasons = ["D6_RETIRE_HEAD_CHANGED"]
+        except LifecycleError as exc:
+            reasons = [exc.code]
+        released = _treeguard_retire_run(
+            canonical_root, ["lease-release", *leased], lease_token=owner)
+        return reasons or _treeguard_failure(released, "LEASE_RELEASED")
+    except LifecycleError as exc:
+        return [exc.code]
 
 
 def _treeguard_retire_plan(plan, canonical_root):
@@ -642,10 +706,16 @@ def _execute_treeguard_retire(plan, replan, record, record_path, canonical_root)
 
     llmtool never unlocks, cleans or removes a marked tree, whatever TreeGuard
     answers. ``replan`` evaluates every llmtool gate again, between
-    TreeGuard's two commands.
+    TreeGuard's two commands. When an unrecorded HEAD is TreeGuard's only
+    objection, TreeGuard records it and is asked for a new plan, once; only
+    an allowed plan's own digest ever reaches retire-execute.
     """
     root = Path(plan["root"])
     reasons, facts = _treeguard_retire_plan(plan, canonical_root)
+    if tuple(reasons) == TREEGUARD_HEAD_UNRECORDED:
+        reasons = _treeguard_record_head(plan, canonical_root)
+        if not reasons:
+            reasons, facts = _treeguard_retire_plan(plan, canonical_root)
     if reasons:
         return reasons
     executing = False
@@ -655,20 +725,12 @@ def _execute_treeguard_retire(plan, replan, record, record_path, canonical_root)
             return list(fresh["reasons"])
         if fresh["head"] != plan["head"]:
             return ["D6_RETIRE_HEAD_CHANGED"]
-        _setting, _command, answer = _treeguard_modules(TREEGUARD_RETIRE_UNAVAILABLE)
-        facts["backup_to"] = str(_treeguard_backup_dir(plan["task_id"]))
+        facts["backup_to"] =str(_treeguard_backup_dir(plan["task_id"]))
         plan["treeguard_backup"] = facts["backup_to"]
         executing = True
         done = _treeguard_retire_command(canonical_root, "retire-execute", facts,
                                          TREEGUARD_RETIRE_EXECUTE_SECONDS)
-        if done.verdict == answer.REFUSED:
-            named = done.fields.get("reasons")
-            if type(named) is not list or not named:
-                named = [done.code]
-            reasons = [TREEGUARD_RETIRE_REFUSED,
-                       *(item for item in named if type(item) is str)]
-        elif done.verdict != answer.DONE or done.code != "RETIRED":
-            reasons = [TREEGUARD_RETIRE_UNTRUSTED]
+        reasons = _treeguard_failure(done, "RETIRED")
     except LifecycleError as exc:
         reasons = [exc.code]
     if reasons:
@@ -2686,6 +2748,10 @@ def retire_worktrees(*, canonical_root, task_ids, execute=False, squash_evidence
                 elif not reasons:
                     # retire-plan is read-only, so a dry run asks it too.
                     reasons, _facts = _treeguard_retire_plan(plan, canonical_root)
+                    if tuple(reasons) == TREEGUARD_HEAD_UNRECORDED:
+                        # An execute run has TreeGuard record HEAD first.
+                        result["treeguard_head_unrecorded"] = True
+                        reasons = []
             elif not reasons and execute:
                 reasons = _execute_retire(plan, record, record_path, canonical_root,
                                           common_dir, workspace_root)
