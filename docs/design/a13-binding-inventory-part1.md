@@ -43,11 +43,11 @@ OSR-05, read from the code as it stands.
 
 | State | Rows |
 |---|---|
-| resolved | 2 |
+| resolved | 1 |
 | partial | 7 |
 | still hard-coded | 3 |
 | gone | 0 |
-| unverified (needed file not in the read list) | 5 |
+| unverified (needed file not in the read list) | 6 |
 | **Total rows in this part** | **17** |
 
 By item: OSR-01 has 5 rows, OSR-02 has 1, OSR-03 has 2, OSR-04 has 5 and
@@ -83,7 +83,7 @@ isolation and user-scoped rollout outstanding under A13.1 and A13.4.
 | Row | source_id | evidence_at_pinned_sha | Binds to | consumer | State | disposition | duplicate_of |
 |---|---|---|---|---|---|---|---|
 | R01-1 | OSR-01 | `wd` · `_policy_candidates`, `_policy_path`, `_checkout_policy_path`, `_user_policy_path`, `_installed_layout` | The dispatch policy file `worker-dispatch.json`. There are four candidates: the per-user config directory, the source checkout (`tools/llmtool`), the package directory, and the interpreter data directory. In a source layout, the docstring of `_checkout_policy_path` calls the checkout file the sole source of Owner dispatch authority. A per-user file is admitted there only beside an identical checkout copy. | `wd` · `evaluate_for` (via `evaluate`, `authorize_dispatch`, `authorize_task_store_change`) | partial | A per-user location exists and can decide alone in an installed layout. In a source layout, authority stays bound to this checkout's file, and any differing copy refuses `WORKER_POLICY_AMBIGUOUS`. How the per-user directory is chosen (`user_config_paths.py` · `user_config_dir`) is not in the read list and is not described. | — |
-| R01-2 | OSR-01 | `wd` · `_build_reference_patterns`, `owner_comment_ref` | Owner-assignment and policy-evidence URL patterns, built from the repository slug, the dispatch issue and the dispatch evidence PR | `wd` · `_parse_policy`, `evaluate_for` | resolved | No repository literal in this function: the values come from `repository_config()`. Where that function takes its values is not decided here, because `tools/llmtool/llmtool/config.py` is not in the read list. `tr` · `_validate_schema` does define `approval_refs.worker_dispatch_issue` and `worker_dispatch_evidence_pr`. | — |
+| R01-2 | OSR-01 | `wd` · `_build_reference_patterns`, `owner_comment_ref` | Owner-assignment and policy-evidence URL patterns, built from the repository slug, the dispatch issue and the dispatch evidence PR | `wd` · `_parse_policy`, `evaluate_for` | unverified | No repository literal in this function: the values come from `repository_config()`. Whether that function reads configuration or returns a fixed value is not decided here, because `tools/llmtool/llmtool/config.py` is not in the read list. `tr` · `_validate_schema` does define `approval_refs.worker_dispatch_issue` and `worker_dispatch_evidence_pr`. | — |
 | R01-3 | OSR-01 | `wd` · constants `_GW_AGENT_PAUSED_REF`, `_GW_AGENT_OWNER_REF` | Issue 120 of this repository and one fixed comment on it, as the only evidence accepted for the gw-agent PM pause and the gw-agent Owner allow | `wd` · `_parse_policy` (gw-agent entry checks), and so `evaluate_for` | still hard-coded | The literals name this repository's owner/name. They are on the allowlist of [`test_owner_literal_guard.py`](../../tools/llmtool/tests/test_owner_literal_guard.py) under the `GW_AGENT_POLICY_REFS` label, which keeps the list from growing but does not remove the binding. A PAUSED entry decided by the Owner may cite the trusted repository's evidence (the `is_repository_paused` branch), but the ALLOWED entry still needs the fixed comment. The OSR-01 note does not name these constants. They are placed under OSR-01 because they decide dispatch authorization in the same function. | — |
 | R01-4 | OSR-01 | `wd` · `_parse_policy` (inline literal in the gw-agent `decided_by == 'PM'` check) | The same issue-120 URL as `_GW_AGENT_PAUSED_REF`, written out a second time | `wd` · `_parse_policy` | still hard-coded | A separate literal with the same value, also on the guard allowlist (`GW_AGENT_POLICY_REFS`) | R01-3 |
 | R01-5 | OSR-01 | `pyproject.toml` · `[tool.setuptools.data-files]` (named by the OSR-01 note) | Ships `worker-dispatch.json` as installed data | Installed-layout policy reading (`wd` · `_policy_candidates`, interpreter data-directory candidate) | unverified | `pyproject.toml` is not in the read list. The read code shows only that `_policy_candidates` and `_policy_path` look for an installed data-file copy. | — |
@@ -102,7 +102,7 @@ verification stay open.
 | Row | source_id | evidence_at_pinned_sha | Binds to | consumer | State | disposition | duplicate_of |
 |---|---|---|---|---|---|---|---|
 | R03-1 | OSR-03 | `pyproject.toml` · `[tool.setuptools.packages.find]`, `[tool.setuptools.package-data]` | What the wheel ships from this repository (packages and skill files) | Packaging and distribution | unverified | `pyproject.toml` is not in the read list | — |
-| R03-2 | OSR-03 | `pyproject.toml` · `[tool.setuptools.data-files]` | Ships `worker-dispatch.json`. Its gw-agent entries can only be valid with this repository's issue-120 evidence (R01-3). | Packaging and distribution; installed policy reading | unverified | `pyproject.toml` is not in the read list. The policy file itself is not in the read list either, so its contents are not described. | R01-5 |
+| R03-2 | OSR-03 | `pyproject.toml` · `[tool.setuptools.data-files]` | Ships `worker-dispatch.json`. Its gw-agent entry is accepted by `wd` · `_parse_policy` in three cases: a PM-decided PAUSED entry citing the fixed issue-120 URL (R01-3, R01-4); an Owner-decided PAUSED entry citing evidence that matches the policy-evidence pattern built from `repository_config()` (R01-2); or an Owner-decided ALLOWED entry citing the fixed issue-120 comment (R01-3). Only the ALLOWED entry and the PM pause need the fixed literals. | Packaging and distribution; installed policy reading | unverified | `pyproject.toml` is not in the read list. The policy file itself is not in the read list either, so its contents are not described. | R01-5 |
 
 ### OSR-04 — trusted D6 roots
 
