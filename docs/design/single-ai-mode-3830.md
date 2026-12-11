@@ -1,7 +1,17 @@
 # #3830: single-AI mode (design)
 
-Status: design only, no code. Source: main at `2149aaec`. Line numbers are from
-that commit. File names without a folder are in `tools/llmtool/llmtool/`.
+Status: design only, no code. Source: main. Line numbers were taken at `2149aaec`
+and spot-checked unchanged at `b22d2bf9` (`review_dispatch`, `review_result`,
+`review_transcript`, `review_repair`, `direct_reassignment`, `task_advance`,
+`task_store` and the `task_submission_cli` functions named in 3.3 and 3.5). File
+names without a folder are in `tools/llmtool/llmtool/`.
+
+**Scope.** This note designs single-AI review only: who may review, the security
+Reviewer, the dispute arbiter, the repair route tables (with reassignment to the
+same route), the label and its readers, the setting and the merge gate. The Codex
+Developer route is not designed here; section 6 only lists what was found and
+proposes nothing. The count below and the Task split in section 8 cover single-AI
+review only and leave the Codex Developer route out.
 
 ## 1. Result and stop-loss
 
@@ -13,19 +23,20 @@ places in the advance review flow against 2.**
 | Code files written | 6 | 12 | **Exceeded** |
 | Places edited in the advance review flow | 2 | 3 | **Exceeded** |
 
-- The 12 files are 11 existing files and 1 new one (section 8). Tests are not counted.
+- The 12 files are 11 existing files and 1 new one (section 8). Tests are not
+  counted. The Codex Developer route is not counted (section 6).
 - A place is one function edited in `task_advance.py`. The three are the merge gate
   (`_merge_once`), the merge result and its comment (`_merge_success`), and
   advance's final result (`_advance_step`). Every section of this note that needs
   advance is in these three; the merge step is the first of them.
-- Eight more places in that flow change behaviour without being edited, because
+- Seven more places in that flow change behaviour without being edited, because
   they call code that changes (section 3.6). If the Owner counts those too, it is
-  11 against 2.
+  10 against 2.
 - Requiring the label on every same-family verdict, PASS and non-PASS alike
   (section 4.3), adds no file and no edited place: the checks are in
   `review_result.py` and `review_dispatch.py`, which are already counted. It adds
   one inherited place, the stop for an unposted verdict in `_advance_step`, which is
-  in the eight above.
+  among the seven above.
 
 **What would be asked of the Owner:** allow 12 files and 3 places, over six code
 Tasks of at most three files each, or cut the scope. The possible cuts are:
@@ -33,13 +44,13 @@ Tasks of at most three files each, or cut the scope. The possible cuts are:
 | Cut | Files left | What a single-AI user loses |
 |---|---|---|
 | None | 12 | Nothing |
-| Dispute arbiter | 11 | A disputed finding cannot get a ruling |
-| Codex reassignment | 10 | A Codex-only install cannot reassign a Developer |
-| Both, and Codex repair | 8 | All of the above, and Codex-only repair |
+| Dispute arbiter | 10 | A disputed finding cannot get a ruling |
+| Same-route reassignment | 10 | A stuck Developer on the only direct route cannot be handed to a fresh session |
+| Both | 8 | Both of the above |
 
-**No cut reaches six files.** With every cut made, the eight files left are the ones
-that select, accept, label and merge a same-family verdict. The places can be cut
-to two by leaving out the edit to advance's final result: the recorded review
+**No cut reaches six files.** With both cuts made, the eight files left are the
+ones that select, accept, label and merge a same-family verdict. The places can be
+cut to two by leaving out the edit to advance's final result: the recorded review
 result inside it already shows the label.
 
 **This repository's behaviour is unchanged with the mode off.** The mode is off
@@ -101,7 +112,7 @@ author, every verified handoff successor, and the Developer of every earlier Tas
 in the same lineage that recorded a result. `None` (not known) refuses in both
 states.
 
-### 3.1 Choosing the Reviewer
+### 3.1 Choosing the Reviewer, formal and security
 
 **The one same-family test.** `reviewer_families.reviewer_allowed_for_families` 182
 answers "is this Reviewer of another family than every writer" and stays as it is:
@@ -122,9 +133,9 @@ family's Reviewer is merely busy.
 | File and function | Mode off (as on main) | Mode on |
 |---|---|---|
 | `review_dispatch._select_reviewer` 402, no Reviewer named, no setting | Same-family candidates are dropped (453); none left gives `REVIEWER_NOT_ALLOWED` (467) | Cross-family first; same family by the rule above |
-| `_select_reviewer`, user's setting (425) | `_first_usable_reviewer` 382 gives `REVIEWER_SAME_FAMILY` (388) | By the rule above |
+| `_select_reviewer`, user's setting (425) | `_first_usable_reviewer` 382 gives `REVIEWER_SAME_FAMILY` (386-388) | By the rule above |
 | `_select_reviewer`, Reviewer named by the caller (472) | `REVIEWER_SAME_FAMILY` (473) | Accepted by the rule above, else refused as with the mode off |
-| `_select_reviewer`, security (418) | `SECURITY_REVIEWER_SAME_FAMILY` | As for the formal review |
+| `_select_reviewer`, security (418-421) | `SECURITY_REVIEWER_SAME_FAMILY` | As for the formal review |
 | `_select_reviewer`, writer family unknown (412) | `REVIEWER_FAMILY_UNSUPPORTED` | Unchanged |
 | `_mapped_reviewer` 361 | A same-family mapping gives None (375) | Unchanged; the fallback is in `_select_reviewer` |
 | `_preflight` 515, `dispatch_review` 3303 (3333, 3342) | Repeat the selection before starting | Inherit; a mode change between the two refuses |
@@ -170,43 +181,36 @@ ruling, in either state.
 `review_repair.developer_family` 218 reads only the Developer record, not every
 writer of the head. That is so today and stays so.
 
-### 3.4 The repair route
+### 3.4 The repair route for a same-family author
 
 | File and function | Mode off and mode on |
 |---|---|
-| `review_repair.repair_review` 1930 (2011), `_record_repair_task` 608 (619) | Refuse a Codex author with `REPAIR_CODEX_DEVELOPER_RETIRED`. This becomes a reading of the dispatch entry (section 6) |
-| `review_repair._worker_key` 462 | Has no Codex key; gains one |
+| `review_repair.repair_review` 1930 | Sends the repair to the author's own Developer route. It has no Reviewer-family check, so a same-family author is repaired the same way in both modes. No edit |
+| `review_repair._delegate_repair` 552, `_record_repair_task` 608 | Start and record the repair on that route. No family check; no edit for single-AI review |
+| `review_repair._worker_key` 462 | Maps the route to its dispatch entry; the entry decides, not the mode. No edit |
 
-The repair route follows the dispatch entry, **not the mode**. A Claude author is
-already repaired by Claude on main.
+A Claude author is already repaired by Claude on main, and the formal review of
+that repair is chosen again by 3.1. The Codex refusals in these functions belong to
+section 6.
 
-### 3.5 Reassignment
+### 3.5 Reassignment to the same route
 
-A reassignment is refused for Codex in several places, and a reassignment to the
-same route is refused in three. Codex follows the dispatch entry in both modes.
-The same route is allowed only with the mode on, and only when no other direct
-route is ALLOWED: with one route left, the reassignment is a fresh session on it.
+With one direct Developer route left, a stuck Task can only be handed to a fresh
+session on that same route. On main a reassignment to the same route is refused in
+three places. With the mode on it is allowed only when no other direct route is
+ALLOWED by its dispatch entry. "Direct routes" is `direct_reassignment.AGENTS` 13:
+OpenCode and AGY. This section adds no route to it.
 
-"Direct routes" below is `direct_reassignment.AGENTS` 13: OpenCode and AGY on main.
-Codex joins it as `'codex': 'codex-developer'`, the trusted agent id the Codex D6
-already carries (`task_submission_cli` 11824), and placed last.
-
-| File and function | On main (= mode off after the change) | After the change, mode on |
+| File and function | Mode off (as on main) | Mode on |
 |---|---|---|
-| `task_submission_cli.run_task_delegate` 13615 (13630-13636) | A route not in AGENTS gives `DIRECT_REASSIGN_ROUTE_REFUSED`; Codex is refused here | Codex passes only while its entry is ALLOWED; otherwise the same `DIRECT_REASSIGN_ROUTE_REFUSED` as on main. Same in both modes |
-| `task_submission_cli._auto_direct_replacement` 13414 | Only an AGENTS route is reassigned (13417); "the other" route is taken (13438); its entry is checked (13443): not ALLOWED gives `DIRECT_REASSIGN_NO_AUTHORIZED_ALTERNATE` | Takes the first other AGENTS route that is ALLOWED and not quota-blocked; Codex is last, so OpenCode and AGY choose as today. With none: mode off refuses as today, with the first candidate's reason; mode on chooses the same route when its own entry is ALLOWED. Codex gets the direct-mode branch AGY has (13421) |
-| `direct_reassignment.inspect` 161 | A target not in AGENTS (166), a source not in SOURCE_AGENTS or **the same route** (196-198), or a non-repair source not in AGENTS (230) gives `DIRECT_REASSIGN_ASSIGNMENT_MISMATCH` | Codex is in both maps. The same route: mode off refuses as on main; mode on accepts it only when no other AGENTS route is ALLOWED, checked here again, not taken from the caller |
-| `direct_reassignment._source_identity_matches` 78, `_replay_old_agent_matches` 94 | Check the old writer's agent id through AGENTS | No edit; Codex is covered by its AGENTS entry |
-| `direct_reassignment.replacement_candidate` 44 | Only AGENTS records | No edit; covers Codex. Callers: `_auto_direct_replacement`, `review_repair.repair_review` (2270), `task_advance.derive_repair_state` (6706) |
-| `direct_reassignment.verified_repair_result` 337 | Agent id from AGENTS (364); needs `dispatch_boundary` `STARTING` (363) | No edit; a Codex run must record the boundary (last row) |
-| `direct_reassignment.authoring_route` 438 | A handoff writer outside AGENTS gives `DIRECT_REASSIGN_D6_BINDING_MISMATCH` (455-457) | No edit; covers Codex |
-| `direct_reassignment._install_successor` 240 | Skips when the new D6 record equals the old (243) | No edit; on the same route the successor still differs by its new `handoff-` session ref |
-| `task_store._valid_direct_handoffs` 1320 | Old in `_DIRECT_DISPATCH_SOURCE_PROFILES`, new in `_DIRECT_DISPATCH_PROFILES` (1129-1130), and **old ≠ new** (1332); else the record is invalid | Codex in both sets. Old = new is valid at rest **in both modes**, so a record made with the mode on stays readable after it is turned off |
-| `TaskStore._update_record` 8018 (8247-8273) | Same sets and **old ≠ new** (8256) at the write; else `DIRECT_REASSIGN_EVIDENCE_INVALID` | Codex in the sets. Old = new at the write only while `single_ai_mode` is on; mode off refuses as on main |
-| `task_store._validate` (4430-4431), `_update_record` (8276-8283) | The direct dispatch boundary is only for `_DIRECT_DISPATCH_PROFILES` | Codex in the set. Same in both modes |
-| `task_submission_cli._recover_direct_child_dispatch` 11619 | Agent id from AGENTS | No edit; covers Codex |
-| `worker_dispatch.task_store_attempts` 948 (1037) | A new assignment id is a `REASSIGN` on the new route's entry | **No edit.** The same route is also a `REASSIGN`, so the entry still decides. Here `codex-developer` is PAUSED and gives `OWNER_PAUSED` |
-| `task_submission_cli.run_task_codex_delegate` 11812 | Ignores a reassignment plan; records no dispatch boundary | Takes the plan through `direct_reassignment.inspect` and `claim`, and records the boundary, as `run_task_opencode_delegate` 8311 (8118, 8506) does. Same in both modes |
+| `task_submission_cli.run_task_delegate` 13615 (13630-13636) | A route not in AGENTS gives `DIRECT_REASSIGN_ROUTE_REFUSED`; the same route is not checked here | Unchanged. No edit |
+| `task_submission_cli._auto_direct_replacement` 13414 | Takes "the other" AGENTS route (13438); not ALLOWED gives `DIRECT_REASSIGN_NO_AUTHORIZED_ALTERNATE` (13443-13447); quota-blocked gives `DIRECT_REASSIGN_ALTERNATE_UNAVAILABLE` (13448-13453) | When the other route is not ALLOWED and the same route's entry is ALLOWED, takes the same route. A quota-blocked other route is refused as with the mode off |
+| `direct_reassignment.inspect` 161 | **The same route** gives `DIRECT_REASSIGN_ASSIGNMENT_MISMATCH` (196-198) | Accepted only when no other AGENTS route is ALLOWED, checked here again, not taken from the caller |
+| `direct_reassignment._install_successor` 240 | Skips when the new D6 record equals the old (243) | No edit; on the same route the successor still differs by its new `handoff-` session ref (226-227) |
+| `direct_reassignment.replacement_candidate` 44, `_source_identity_matches` 78, `_replay_old_agent_matches` 94, `verified_repair_result` 337, `authoring_route` 438 | Check routes and agent ids through AGENTS | No edit; the same route is still an AGENTS route |
+| `task_store._valid_direct_handoffs` 1320 | **old ≠ new** (1332); else the record is invalid | Old = new is valid at rest **in both modes**, so a record made with the mode on stays readable after it is turned off |
+| `TaskStore._update_record` 8018 (8247-8273) | **old ≠ new** (8256) at the write; else `DIRECT_REASSIGN_EVIDENCE_INVALID` | Old = new at the write only while `single_ai_mode` is on; mode off refuses as on main |
+| `worker_dispatch.task_store_attempts` 948 (1037) | A new assignment id is a `REASSIGN` on the new route's entry | **No edit.** The same route is also a `REASSIGN`, so the entry still decides |
 
 ### 3.6 Advance (`task_advance.py`)
 
@@ -222,7 +226,9 @@ already carries (`task_submission_cli` 11824), and placed last.
 | `_blocked_fallback_reviewer` 7645 | Cross-family only (7678) | Inherits 3.1 | No |
 | `_review_outcomes` 8755 | A same-family verdict gives no outcome | Inherits 3.2 | No |
 | `_advance_step`, unposted verdict stop (11158, 11196-11213, 11516, 11630) | A Claude block the transcript reader refuses is not posted: `REVIEW_NOT_POSTED`, "resume the reviewer to post its verdict" | An unlabelled same-family verdict of any word stops here, as any unposted verdict does on main (section 4.3) | No |
-| `derive_repair_state` 6656 (6706) | A pending Codex repair is `PENDING`; none can exist here, the entry is PAUSED | A pending Codex repair is `RECOVERABLE_DIRECT`, as OpenCode and AGY are. Follows the entry, not the mode | No |
+
+`derive_repair_state` 6656 is not touched by single-AI review; its Codex row is in
+section 6.
 
 ## 4. The label
 
@@ -445,29 +451,40 @@ Selection changes last (Task T6). Until then no same-family review can start, so
 no merged step leaves a verdict that the merge gate does not yet understand. The
 same-route reassignment (T5) reads the mode from T1, and lands with it off.
 
-## 6. A Codex Developer route
+## 6. The Codex Developer route (not designed here)
 
-This depends on the dispatch entry `codex-developer` in `worker-dispatch.json`
-(PAUSED here, 4-9), not on the mode. A Codex-only install needs **both** the entry
-ALLOWED and the mode on; to reassign it also needs the same-route rule of 3.5.
+The Codex Developer route is designed in a note of its own. This note proposes
+nothing for it, and the Task split (section 8) and the stop-loss count (section 1)
+leave it out. In this repository its dispatch entry `codex-developer` in
+`worker-dispatch.json` stays PAUSED.
 
-| Step | On main | Needed |
-|---|---|---|
-| Develop | Works; `codex_direct_developer.run` authorizes `codex-developer` with the caller's action (370, 412), and `worker_dispatch.evaluate` 311 refuses `OWNER_PAUSED` here (370) | Nothing |
-| Repair: refusal | Two fixed `REPAIR_CODEX_DEVELOPER_RETIRED` refusals (`review_repair` 2011, 619) | Read the entry instead: not ALLOWED gives the same code; ALLOWED goes on |
-| Repair: route | `_worker_key` 462 and the allow-list at 621 lack Codex | Add it |
-| Repair: record | `_record_repair_task` (687) always writes PM runtime `claude-code` | Take it from the Task being repaired |
-| Repair: start | `_delegate_repair` 552 (588) already starts Codex in direct mode | Nothing |
-| Repair: gate | `worker_dispatch.task_store_attempts` 948 audits `REPAIR` on the entry | Nothing |
-| Reassign | Refused by every Codex row of 3.5 | The changes in 3.5 |
-| Quota | `worker_availability.NO_WRITE_WORKERS` 57 never records `codex-developer`; an absent observation never refuses (`worker_availability_quota.fresh_quota_fail` 295) | Nothing to develop, repair or reassign. A Codex quota stop is reported by the run's own code |
+Checks found so far. **This list is open and does not claim to be complete:**
 
-**In this repository the entry is PAUSED, so a Codex dispatch, repair or
-reassignment is still refused, as today, with the same codes**: `OWNER_PAUSED`
-for a dispatch, `REPAIR_CODEX_DEVELOPER_RETIRED` for a repair and
-`DIRECT_REASSIGN_ROUTE_REFUSED` for a reassignment. Only the reason behind the
-last two moves from a fixed rule to the entry. Codex also keeps `TIMEOUT_ROUTE_UNSUPPORTED` for `--timeout`
-(`run_task_delegate` 13639-13643), as on main.
+- `review_repair.repair_review` (2012) and `_record_repair_task` (620):
+  `REPAIR_CODEX_DEVELOPER_RETIRED`.
+- `review_repair._worker_key` 462 and the route allow-list in `_record_repair_task`
+  (621): no Codex key. `_record_repair_task` (687) writes PM runtime `claude-code`.
+- `review_repair._delegate_repair` 552 (588): starts Codex in direct mode.
+- `direct_reassignment.AGENTS` 13: no Codex entry, so `inspect` 161 (166, 196, 230)
+  refuses a Codex target or source.
+- `task_submission_cli.run_task_delegate` 13615: `DIRECT_REASSIGN_ROUTE_REFUSED`
+  (13630-13636) and `TIMEOUT_ROUTE_UNSUPPORTED` (13639-13643).
+- `task_submission_cli._auto_direct_replacement` 13414 (13417, 13421).
+- `task_submission_cli.run_task_codex_delegate` 11812: takes no reassignment plan
+  and records no dispatch boundary.
+- `task_store._DIRECT_DISPATCH_PROFILES` and `_DIRECT_DISPATCH_SOURCE_PROFILES`
+  (1129-1130), read by `_valid_direct_handoffs` 1320, `TaskStore._update_record`
+  8018 (8247-8283) and `_validate` (4430-4431).
+- `task_advance.derive_repair_state` 6656 (6706).
+- `worker_dispatch.evaluate` 311 and `task_store_attempts` 948: `OWNER_PAUSED` from
+  the entry.
+- `codex_direct_developer.run` (370, 412): authorizes `codex-developer` at launch.
+- `worker_availability.NO_WRITE_WORKERS` 57 and
+  `worker_availability_quota.fresh_quota_fail` 295: Codex quota is not recorded.
+
+The Codex note's own Tasks write some of the files T5 writes here
+(`task_submission_cli.py`, `direct_reassignment.py`, `task_store.py`) and
+`review_repair.py` from T4. They must not run together with T4 or T5.
 
 ## 7. Every module of the read list
 
@@ -479,19 +496,19 @@ Each module that decides by AI family or by the Codex Developer route:
 | `review_result.py` | 3.2, 4.5 | T2 |
 | `task_completion.py` | 3.2, 4.5 | T2 |
 | `review_transcript.py` | 4.1, 4.5 | None |
-| `task_store.py` | 3.5, 4.5 | T5 (reassignment only) |
+| `task_store.py` | 3.5, 4.5 | T5 (same-route reassignment only) |
 | `task_advance.py` | 3.6, 4.4, 4.5 | T3 |
-| `task_submission_cli.py` | 3.3, 3.5, 4.2, 4.5, 6 | T5 |
-| `review_repair.py` | 3.3, 3.4, 6 | T4 |
+| `task_submission_cli.py` | 3.3, 3.5, 4.2, 4.5 | T5 |
+| `review_repair.py` | 3.3, 3.4 | T4 (arbiter choice only) |
 | `dispute_arbiter.py` | 4.1, 4.5 | T4 |
 | `direct_reassignment.py` | 3.5 | T5 |
 | `review_classify.py` | 3.3, 4.3 | T1 (label reader) |
 | `repair_policy_limits.py` | 2 | T1 |
 | `reviewer_families.py` | 3, 3.1 | None: it states the writer families and the cross-family fact; the mode is applied by its callers |
 | `repair_policy.py` | 2 | None: `SAME_FAMILY_ROUTE_REVIEWERS` 48 stays, and `load_policy` already serves the new key |
-| `worker_dispatch.py` | 3.5, 6 | None: `evaluate` 311 and `task_store_attempts` 948 already read the entry for every Codex action |
-| `codex_direct_developer.py` | 6 | None: it already authorizes `codex-developer` through the entry at launch (412) |
-| `worker_availability.py`, `worker_availability_quota.py` | 6 | None: Codex quota is not recorded, and nothing missing ever refuses |
+| `worker_dispatch.py` | 3.5 | None for single-AI review: `task_store_attempts` 948 already treats a same-route reassignment as a `REASSIGN` on the entry. Its Codex checks are in section 6 |
+| `codex_direct_developer.py` | 6 | Codex Developer route only: in the open list of section 6 |
+| `worker_availability.py`, `worker_availability_quota.py` | 6 | Codex Developer route only: in the open list of section 6 |
 | `developer_routes/__init__.py` | — | None: `model_family` 85 and the role checks (202-211) only say a model's family; they never pair a Reviewer with an author |
 | `owner_override.py` | — | None: it only refuses an override model that fails its route's family check (60-64) |
 | `role_config.py` | — | None: it maps roles to providers and accounts (34-40, 132-164), never which family may review |
@@ -500,15 +517,17 @@ Each module that decides by AI family or by the Codex Developer route:
 
 `policy.json`, `worker-dispatch.json` and `AGENTS.md` are not written (section 8).
 
-## 8. Code Tasks
+## 8. Code Tasks (single-AI review only)
+
+The Codex Developer route is not in this split (section 6).
 
 | Task | Files written | Content | After |
 |---|---|---|---|
 | T1 | `repair_policy_limits.py`, `single_ai_mode.py` (new), `review_classify.py` | The value, its check and reader; `same_family_allowed`; the label reader | none |
 | T2 | `review_result.py`, `task_completion.py` | Accept a labelled verdict; evidence shows it | T1 |
 | T3 | `task_advance.py` | Merge gate; merge and advance results | T1 |
-| T4 | `review_repair.py`, `dispute_arbiter.py` | Arbiter choice and ruling label; Codex repair | T1 |
-| T5 | `task_submission_cli.py`, `direct_reassignment.py`, `task_store.py` | Prompt, dispute commands, reports; Codex reassignment; same-route reassignment | T1, T4 |
+| T4 | `review_repair.py`, `dispute_arbiter.py` | Arbiter choice and ruling label | T1 |
+| T5 | `task_submission_cli.py`, `direct_reassignment.py`, `task_store.py` | Prompt, dispute commands, reports; same-route reassignment | T1, T4 |
 | T6 | `review_dispatch.py` | Selection, parsing, the label check on every same-family verdict and its failure reason, arbiter prompt | T2, T3, T4, T5 |
 
 - **No file is in two Tasks.** T2, T3 and T4 can run together. T5 can run beside T2
@@ -529,7 +548,8 @@ Each module that decides by AI family or by the Codex Developer route:
   history read back with the mode off.
 - Not written here: `policy.json`, `worker-dispatch.json`, `AGENTS.md`,
   `worker_dispatch.py`, `repair_policy.py`, `review_transcript.py`,
-  `reviewer_families.py`, `codex_direct_developer.py`.
+  `reviewer_families.py`, `codex_direct_developer.py`, `worker_availability.py`,
+  `worker_availability_quota.py`.
 
 **To read before coding.** These were outside this Task's read list and were not
 read. A needed change there would raise the file count.
@@ -545,15 +565,14 @@ Not answered here.
 
 1. May the work exceed the stop-loss (12 files against 6, and 3 places against 2), or
    what should be cut? Does the limit on places count only edited ones, or also the
-   eight that inherit?
+   seven that inherit?
 2. Is a same-family **security** review enough for changes to rule and credential files?
 3. When a second AI is installed but out of quota, should the Task wait for it or
    use the same-family Reviewer?
 4. Must a same-family Reviewer use a separate account? Today the Claude Reviewer
    must, so a user with one account would still be blocked.
 5. What should the label say to the people who read it?
-6. Does the release ship with the Codex Developer entry open or closed?
-7. Which rules text ships to release users, given that AGENTS.md requires
-   cross-family review and the `codex-developer` entry says Codex writes no code?
-8. With one route left, should a stuck Task be handed to a fresh session of that
+6. Which rules text ships to release users, given that AGENTS.md requires
+   cross-family review?
+7. With one route left, should a stuck Task be handed to a fresh session of that
    same route, or should the user be told to wait?
