@@ -125,11 +125,11 @@ class AgyStartAndLogTests(unittest.TestCase):
             os.path.realpath(report['cwd']), os.path.realpath(self.run_dir))
         agy_real = os.path.realpath(self.agy_dir)
         self.assertEqual(report['agy_home'], agy_real)
-        # The AGY log was told where to write and is in the run directory.
-        self.assertTrue((self.run_dir / 'agy.log').is_file())
-        self.assertEqual(
-            (self.run_dir / 'agy.log').read_text(encoding='utf-8'),
-            'agy-log-line\n')
+        # The AGY log was told where to write, came back to the caller, and was
+        # not left in the run directory as Developer work.
+        self.assertEqual(runner.last_log, b'agy-log-line\n')
+        self.assertEqual(runner.last_log_relative, 'agy.log')
+        self.assertFalse((self.run_dir / 'agy.log').exists())
 
         calls = sbx._read_log(self.log)
         self.assertEqual(len(calls), 2)
@@ -170,11 +170,104 @@ class AgyStartAndLogTests(unittest.TestCase):
         self.assertEqual(result['result'][:2], (0, b'ok'))
         payload = _payload(captured[0])
         self.assertEqual(payload['agy_data_dir'], '/srv/agy')
+        self.assertEqual(payload['agy_log_path'], 'agy.log')
         self.assertEqual(payload['args'], AGY_ARGS)
         self.assertNotIn('config_dir', payload)
         self.assertNotIn('opencode_data_dir', payload)
         self.assertNotIn('opencode_settings_b64', payload)
         self.assertNotIn('stdin_b64', payload)
+
+    def test_remote_run_developer_returns_log_without_collecting_it(self):
+        log_entry = {
+            'path': 'agy.log',
+            'status': 'added',
+            'kind': 'file',
+            'size': len(b'agy-log-line\n'),
+            'executable': False,
+            'content_b64': base64.b64encode(b'agy-log-line\n').decode('ascii'),
+        }
+
+        class _LogDirTransport:
+            def __init__(self):
+                self.entries = [log_entry]
+                self.ops = []
+
+            def __call__(self, argv, _script, _timeout):
+                words = list(argv)[list(argv).index('python3') + 5:]
+                op = words[0]
+                self.ops.append(op)
+                if op == 'prepare':
+                    payload = {'ok': True, 'directory': words[3], 'commit': SHA}
+                elif op == 'collect':
+                    payload = {'ok': True, 'entries': self.entries}
+                else:
+                    payload = {'ok': True, 'state': 'REMOVED'}
+                return subprocess.CompletedProcess(
+                    list(argv), 0, json.dumps(payload).encode('utf-8'), b'')
+
+        def process_transport(argv, _script, _timeout):
+            frames = (
+                STARTED + b'B boot-4028\nS\nO 2\nokG 13\nagy-log-line\nE 0\nX 0\n')
+            return subprocess.CompletedProcess(list(argv), 0, frames, b'')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+            dir_t = _LogDirTransport()
+            result = rdr.run_remote_developer(
+                host_entry=_host_entry(
+                    host='agy-log-host.example', agy_data_dir='/srv/agy'),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                cli='agy',
+                prompt=AGY_PROMPT,
+                run_fn=lambda runner, _mapper: runner(
+                    ['/usr/local/bin/agy', *AGY_ARGS], str(d6), {}, 30),
+                dir_transport=dir_t,
+                process_transport=process_transport,
+            )
+
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['log'], 'agy-log-line\n')
+        self.assertEqual(result['applied_paths'], ())
+        self.assertEqual(dir_t.ops, ['prepare', 'collect', 'remove'])
+        self.assertFalse((d6 / 'agy.log').exists())
+
+    def test_absolute_log_path_in_the_agy_directory_is_accepted(self):
+        log_path = str(self.agy_dir / 'agy.log')
+        value, relative = rrp._validate_agy_log_path(
+            log_path, str(self.run_dir), str(self.agy_dir))
+        self.assertEqual(value, log_path)
+        self.assertIsNone(relative)
+
+    def test_agy_runner_refuses_a_missing_or_unsafe_log_path_before_connection(self):
+        calls = _Recorder()
+        runner = rrp.build_remote_runner(
+            host='agy-host.example',
+            user='runner',
+            remote_executable='/usr/local/bin/agy',
+            remote_dir=str(self.run_dir),
+            expected_executable='/local/agy',
+            agy_data_dir=str(self.agy_dir),
+            sandbox_executable=str(self.tool),
+            transport=calls,
+        )
+        wrong = (
+            ['/local/agy', '--sandbox'],
+            ['/local/agy', '--log-file', '../agy.log'],
+            ['/local/agy', '--log-file', '/etc/passwd'],
+            ['/local/agy', '--log-file='],
+            ['/local/agy', '--log-file', 'agy.log', '--log-file', 'other.log'],
+        )
+        for argv in wrong:
+            with self.subTest(argv=argv):
+                with self.assertRaises(RouteError) as ctx:
+                    runner(argv, '/local/d6', {}, 30)
+                self.assertEqual(ctx.exception.code, rrp.REMOTE_RUN_INVALID)
+        self.assertEqual(calls.calls, [])
 
 
 class AgyVisiblePathsTests(unittest.TestCase):
@@ -366,6 +459,31 @@ class AgyRefusalTests(unittest.TestCase):
                 self.assertFalse(result['ok'])
                 self.assertEqual(result['code'], code)
 
+    def test_agy_runner_refuses_a_missing_log_before_any_process_connection(self):
+        dir_t = sbx._DirTransport()
+        proc_t = _Recorder()
+        with tempfile.TemporaryDirectory() as tmp:
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+            result = rdr.run_remote_developer(
+                host_entry=_host_entry(
+                    host='agy-no-log-host.example', agy_data_dir='/srv/agy'),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                cli='agy',
+                prompt=AGY_PROMPT,
+                run_fn=lambda runner, _mapper: runner(
+                    ['/usr/local/bin/agy', '-p', AGY_PROMPT], str(d6), {}, 30),
+                dir_transport=dir_t,
+                process_transport=proc_t,
+            )
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['code'], rrp.REMOTE_RUN_INVALID)
+        self.assertEqual(proc_t.calls, [])
+
     def test_partial_builder_request_is_refused(self):
         base = {
             'host': 'agy-host.example',
@@ -463,6 +581,46 @@ class AgyPromptSecrecyTests(unittest.TestCase):
         self.assertEqual(result['code'], rdr.REMOTE_HOST_ENTRY_INVALID)
         self.assertEqual(dir_t.calls, [])
         self.assertEqual(proc_t.calls, [])
+        self.assertNotIn(AGY_PROMPT, json.dumps(result, sort_keys=True, default=str))
+
+    def test_prompt_is_removed_from_a_returned_agy_log(self):
+        log_line = (AGY_PROMPT + '\n').encode('utf-8')
+
+        def process_transport(argv, _script, _timeout):
+            frames = (
+                STARTED + b'B boot-4028\nS\nO 2\nokG '
+                + str(len(log_line)).encode('ascii') + b'\n' + log_line
+                + b'E 0\nX 0\n')
+            return subprocess.CompletedProcess(list(argv), 0, frames, b'')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+            seen = {}
+
+            def run_fn(runner, _mapper):
+                result = runner(
+                    ['/usr/local/bin/agy', *AGY_ARGS], str(d6), {}, 30)
+                seen['log'] = runner.last_log
+                return result
+
+            result = rdr.run_remote_developer(
+                host_entry=_host_entry(
+                    host='agy-redact-host.example', agy_data_dir='/srv/agy'),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                cli='agy',
+                prompt=AGY_PROMPT,
+                run_fn=run_fn,
+                dir_transport=sbx._DirTransport(),
+                process_transport=process_transport,
+            )
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(seen['log'], b'\n')
+        self.assertEqual(result['log'], '\n')
         self.assertNotIn(AGY_PROMPT, json.dumps(result, sort_keys=True, default=str))
 
     def test_prompt_is_not_in_a_refusal_record_after_a_valid_builder(self):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import base64
 import fcntl
 import hashlib
 import json
@@ -1091,11 +1092,14 @@ def run_remote_developer(
     and the caller gives the prompt (the same value it puts in the CLI's
     arguments). The sandbox binds that directory writable in place and sets
     ``AGY_HOME`` to it; the CLI's own arguments (including the prompt and its
-    ``--log-file``) are passed through unchanged. The prompt is validated here
+    ``--log-file``) are passed through unchanged. The host returns the bounded
+    log content; an AGY result carries it as ``log``, and the log file itself
+    is never applied to the D6 as Developer work. The prompt is validated here
     and is never written to a hold record, refusal or result. Every other run
     is the unchanged Claude run.
     """
     not_launched = LAUNCH_STATE_NOT_LAUNCHED
+    agy_prompt_bytes: bytes | None = None
     try:
         entry = _validate_host_entry(host_entry)
     except _InvalidInput as exc:
@@ -1161,7 +1165,7 @@ def run_remote_developer(
             if opencode_settings is not None:
                 raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
             try:
-                remote_run_process._validate_prompt(prompt)
+                agy_prompt_bytes = remote_run_process._validate_prompt(prompt)
             except RouteError:
                 raise _InvalidInput(REMOTE_ARGUMENT_INVALID) from None
         elif opencode_settings is not None or prompt is not None:
@@ -1225,6 +1229,8 @@ def run_remote_developer(
     hold_persisted = False
     cleanup_uncertain = False
     last_runner_error_code: str | None = None
+    last_log_bytes: bytes | None = None
+    last_log_relative: str | None = None
 
     try:
         prep = remote_run_dir.prepare(
@@ -1296,10 +1302,16 @@ def run_remote_developer(
                 call_timeout: int | float,
             ) -> tuple[int, bytes, bytes]:
                 nonlocal cleanup_uncertain, last_runner_error_code
+                nonlocal last_log_bytes, last_log_relative
                 if cleanup_uncertain:
                     runner.last_cleanup_status = 'UNKNOWN'
                     raise RouteError(REMOTE_PROCESS_CLEANUP_UNCONFIRMED, facts={'result_known': False})
                 calls_before = transport_calls
+                runner.last_log = None
+                runner.last_log_path = None
+                runner.last_log_relative = None
+                last_log_bytes = None
+                last_log_relative = None
                 try:
                     try:
                         result = raw_runner(argv, cwd, env, call_timeout)
@@ -1314,6 +1326,11 @@ def run_remote_developer(
                                 # contradicts "nothing was started".
                                 call_state = LAUNCH_STATE_UNCERTAIN
                             call_launch_states.append(call_state)
+                            runner.last_log = getattr(raw_runner, 'last_log', None)
+                            runner.last_log_path = getattr(raw_runner, 'last_log_path', None)
+                            runner.last_log_relative = getattr(raw_runner, 'last_log_relative', None)
+                            last_log_bytes = runner.last_log
+                            last_log_relative = runner.last_log_relative
                 except BaseException as exc:
                     if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
                         last_runner_error_code = REMOTE_RUN_TIMEOUT
@@ -1336,6 +1353,9 @@ def run_remote_developer(
                 return result
 
             runner.last_cleanup_status = raw_runner.last_cleanup_status
+            runner.last_log = None
+            runner.last_log_path = None
+            runner.last_log_relative = None
             mapper = _build_mapper(remote_dir)
             try:
                 caller_result = run_fn(runner, mapper)
@@ -1367,6 +1387,28 @@ def run_remote_developer(
                     failure_code = collected.get('code', remote_run_dir.HOST_FAILED)
                 else:
                     entries = collected['entries']
+                    if cli == 'agy' and last_log_relative is not None:
+                        # The AGY log is the run's own diagnostic record, not
+                        # Developer work. The host normally removes it before
+                        # collection; if a transport still reports it, take its
+                        # bounded content for the caller and keep it out of the
+                        # write-path screen and the D6.
+                        kept_entries = []
+                        for collected_entry in entries:
+                            if (isinstance(collected_entry, Mapping) and
+                                    collected_entry.get('path') == last_log_relative):
+                                if (last_log_bytes is None and
+                                        collected_entry.get('kind') == 'file'):
+                                    encoded = collected_entry.get('content_b64')
+                                    if type(encoded) is str:
+                                        try:
+                                            last_log_bytes = base64.b64decode(
+                                                encoded, validate=True)
+                                        except Exception:
+                                            pass
+                                continue
+                            kept_entries.append(collected_entry)
+                        entries = kept_entries
                     screen_code, accepted_paths = remote_run_result.check_returned_set(
                         _to_screen_entries(entries),
                         write_paths,
@@ -1466,6 +1508,16 @@ def run_remote_developer(
             _release_host_gate(host_key, lock_fds[0], shared=place is not None)
 
     launch_state = _combined_launch_state(call_launch_states)
+    log_text = ''
+    if cli == 'agy' and last_log_bytes is not None:
+        if agy_prompt_bytes:
+            # The CLI's log may echo its arguments; the returned log never
+            # carries the prompt.
+            last_log_bytes = last_log_bytes.replace(agy_prompt_bytes, b'')
+            if len(last_log_bytes) > remote_run_process.MAX_AGY_LOG_BYTES:
+                last_log_bytes = last_log_bytes[:remote_run_process.MAX_AGY_LOG_BYTES]
+        log_text = last_log_bytes.decode('utf-8', 'replace')
+    log_extra = {'log': log_text} if cli == 'agy' else {}
     if cleanup_uncertain:
         return {
             'ok': False,
@@ -1475,6 +1527,7 @@ def run_remote_developer(
             'process_cleanup_confirmed': False,
             'underlying_code': failure_code,
             'launch_state': launch_state,
+            **log_extra,
         }
     if not removal_confirmed:
         return {
@@ -1484,6 +1537,7 @@ def run_remote_developer(
             'removal_confirmed': False,
             'process_cleanup_confirmed': True,
             'launch_state': launch_state,
+            **log_extra,
         }
     if failure_code is not None:
         return {
@@ -1493,6 +1547,7 @@ def run_remote_developer(
             'removal_confirmed': True,
             'process_cleanup_confirmed': True,
             'launch_state': launch_state,
+            **log_extra,
         }
     return {
         'ok': True,
@@ -1503,4 +1558,5 @@ def run_remote_developer(
         'removal_confirmed': True,
         'process_cleanup_confirmed': True,
         'launch_state': launch_state,
+        **log_extra,
     }

@@ -79,6 +79,10 @@ SANDBOX_OPENCODE_CONFIG_DIR = '/tmp/llmtool-opencode-config'
 # Most prompt bytes a remote OpenCode run accepts on the CLI's input.
 MAX_PROMPT_BYTES = 5 * 1024 * 1024
 
+# Most bytes of an AGY run's own log that the host returns to the caller. The
+# log is read after the CLI exits and is not part of the collected run tree.
+MAX_AGY_LOG_BYTES = MAX_STDOUT_BYTES
+
 # Behaviour paths in the account's CLI config directory (#3915): the files and
 # directories that steer the CLI's own behaviour. Under the sandbox each one is
 # a read-only bind mount laid over the writable config directory bind, so the
@@ -1013,6 +1017,73 @@ def _kill_process_tree(proc, timeout):
     return proc.poll() is not None and descendants is not None and not descendants
 
 
+def _agy_log_raw_path(log_path, run_real):
+    # The path the CLI was given, in the form this host script can remove. A
+    # relative name is resolved against the run directory; only a path inside
+    # that directory is removed here.
+    if type(log_path) is not str or not log_path:
+        return None
+    raw = log_path if os.path.isabs(log_path) else os.path.join(run_real, log_path)
+    raw = os.path.normpath(raw)
+    return raw if _within(raw, run_real) else None
+
+
+def _read_agy_log(log_path, run_real, agy_real, max_bytes):
+    # Read the bounded content of the AGY log, then remove a log that was
+    # written inside the run directory so it is not collected as Developer
+    # work. A symlink or other non-regular entry is never read through: the
+    # target must resolve inside the run or AGY directory and open without
+    # following a final symlink.
+    raw = _agy_log_raw_path(log_path, run_real)
+    if type(log_path) is not str or not log_path:
+        return None
+    if os.path.isabs(log_path):
+        candidate = os.path.realpath(log_path)
+    else:
+        candidate = os.path.realpath(os.path.join(run_real, log_path))
+    inside_run = _within(candidate, run_real)
+    allowed = inside_run or (agy_real is not None and _within(candidate, agy_real))
+    data = None
+    if allowed:
+        try:
+            fd = os.open(
+                candidate,
+                os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) |
+                getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0),
+            )
+        except OSError:
+            fd = None
+        if fd is not None:
+            try:
+                info = os.fstat(fd)
+                if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid():
+                    limit = max(0, int(max_bytes))
+                    chunks = []
+                    while limit > 0:
+                        chunk = os.read(fd, min(65536, limit))
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        limit -= len(chunk)
+                    data = b''.join(chunks)
+            except (OSError, TypeError, ValueError):
+                data = None
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    if raw is not None and _within(os.path.realpath(os.path.dirname(raw)), run_real):
+        # Unlink the entry itself (never follow it): a log the CLI left in the
+        # run directory, including a symlink it made there, is not returned as
+        # Developer work.
+        try:
+            os.unlink(raw)
+        except OSError:
+            pass
+    return data
+
+
 def _read_boot_id():
     try:
         with open('/proc/sys/kernel/random/boot_id', 'r', encoding='utf-8', errors='strict') as fh:
@@ -1107,6 +1178,8 @@ def _main():
     opencode_data_dir = payload.get('opencode_data_dir')
     opencode_settings_b64 = payload.get('opencode_settings_b64')
     agy_data_dir = payload.get('agy_data_dir')
+    agy_log_path = payload.get('agy_log_path')
+    max_log_bytes = payload.get('max_log_bytes')
     stdin_b64 = payload.get('stdin_b64')
     launch_record_path = payload.get('launch_record_path')
     sandbox_executable = payload['sandbox_executable']
@@ -1423,6 +1496,13 @@ def _main():
         if not cleaned:
             return 1
         _write_terminated_record(launch_record_path, boot_id)
+        if agy_log_path is not None:
+            log_data = _read_agy_log(
+                agy_log_path, os.path.realpath(remote_dir),
+                os.path.realpath(agy_data_dir) if agy_data_dir is not None else None,
+                max_log_bytes if type(max_log_bytes) is int else 0)
+            if log_data is not None:
+                _write_frame(f'G {len(log_data)}\n'.encode('ascii') + log_data)
         _write_frame(f'X {code}\n'.encode('ascii'))
         return 0
     except (BrokenPipeError, OSError):
@@ -1514,6 +1594,86 @@ def _validate_prompt(prompt: Any) -> bytes:
     if not raw or len(raw) > MAX_PROMPT_BYTES:
         raise RouteError(REMOTE_RUN_INVALID)
     return raw
+
+
+def _path_within(path: str, top: str) -> bool:
+    if top == '/':
+        return True
+    return path == top or path.startswith(top + '/')
+
+
+def _agy_log_argument(argv: Sequence[str]) -> str:
+    """Return the one value of the AGY run's ``--log-file`` argument."""
+    found = []
+    skip = False
+    for index, item in enumerate(argv):
+        if skip:
+            skip = False
+            continue
+        if item in ('-p', '--prompt'):
+            # The prompt is the next token, whatever it looks like.
+            skip = True
+            continue
+        if item.startswith('--prompt='):
+            continue
+        if item == '--log-file':
+            if index + 1 >= len(argv):
+                raise RouteError(REMOTE_RUN_INVALID)
+            found.append(argv[index + 1])
+        elif item.startswith('--log-file='):
+            found.append(item.split('=', 1)[1])
+    if len(found) != 1:
+        raise RouteError(REMOTE_RUN_INVALID)
+    return found[0]
+
+
+def _agy_prompt_bytes(argv: Sequence[str]) -> bytes | None:
+    """Return the prompt bytes an AGY run carries in its own arguments."""
+    skip = False
+    for index, item in enumerate(argv):
+        if skip:
+            skip = False
+            continue
+        if item == '--log-file':
+            # The log path is the next token, whatever it looks like.
+            skip = True
+            continue
+        if item.startswith('--log-file='):
+            continue
+        if item in ('-p', '--prompt'):
+            if index + 1 < len(argv):
+                return argv[index + 1].encode('utf-8', 'replace')
+        elif item.startswith('--prompt='):
+            return item.split('=', 1)[1].encode('utf-8', 'replace')
+    return None
+
+
+def _validate_agy_log_path(value: Any, remote_dir: str, agy_data_dir: str) -> tuple[str, str | None]:
+    """Refuse a log path that is not a safe file in the run or AGY directory.
+
+    Returns the path as given and, when it names a file inside the run
+    directory, its relative path there so the caller can keep that file out of
+    the collected Developer work.
+    """
+    if (type(value) is not str or not value or '\x00' in value or '\\' in value or
+            any(ord(ch) < 32 or ord(ch) == 127 for ch in value)):
+        raise RouteError(REMOTE_RUN_INVALID)
+    run_real = os.path.realpath(remote_dir)
+    agy_real = os.path.realpath(agy_data_dir)
+    if os.path.isabs(value):
+        resolved = os.path.realpath(os.path.normpath(value))
+        if _path_within(resolved, agy_real):
+            # An absolute log lives in the one state directory the host entry
+            # names, outside the collected run tree.
+            return value, None
+        raise RouteError(REMOTE_RUN_INVALID)
+    parts = value.split('/')
+    if any(part in ('', '.', '..') for part in parts):
+        raise RouteError(REMOTE_RUN_INVALID)
+    resolved = os.path.realpath(os.path.join(run_real, value))
+    if not _path_within(resolved, run_real):
+        raise RouteError(REMOTE_RUN_INVALID)
+    return value, value
 
 
 def _encode_opencode_settings(settings: Any) -> bytes:
@@ -1800,6 +1960,8 @@ def _parse_framed_output(
     max_stdout_bytes: int,
     max_stderr_bytes: int,
     boot_id_holder: list[str | None] | None = None,
+    log_holder: list[bytes | None] | None = None,
+    max_log_bytes: int = MAX_AGY_LOG_BYTES,
     progress: dict[str, bool] | None = None,
 ) -> tuple[int, bytes, bytes]:
     if not raw.startswith(_STARTED_HEADER):
@@ -1889,6 +2051,25 @@ def _parse_framed_output(
                 raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
             if boot_id_holder is not None:
                 boot_id_holder[0] = candidate
+            continue
+
+        if header.startswith(b'G '):
+            try:
+                chunk_len = int(header[2:].decode('ascii'))
+            except (UnicodeError, ValueError):
+                raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False}) from None
+            if chunk_len < 0 or pos + chunk_len > total_len:
+                raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
+            if chunk_len > max_log_bytes:
+                raise RouteError(REMOTE_OUTPUT_TOO_LARGE, facts={'result_known': False})
+            chunk = raw[pos:pos + chunk_len]
+            pos += chunk_len
+            seen['output'] = True
+            if log_holder is not None:
+                current = log_holder[0] or b''
+                if len(current) + chunk_len > max_log_bytes:
+                    raise RouteError(REMOTE_OUTPUT_TOO_LARGE, facts={'result_known': False})
+                log_holder[0] = current + chunk
             continue
 
         if header.startswith(b'O ') or header.startswith(b'E '):
@@ -1982,7 +2163,11 @@ def build_remote_runner(
     CLI's sign-in and state stay in it, and the host environment sets
     ``AGY_HOME`` to the resolved directory. The CLI's own arguments (its
     prompt and ``--log-file`` among them) are passed through unchanged, and it
-    still gets no input. Only one of the Claude, OpenCode and AGY shapes may be
+    still gets no input. The ``--log-file`` path must be a relative file under
+    the run directory or an absolute file in the AGY directory. After the CLI
+    exits the host reads its bounded content and returns it in the stream
+    (``runner.last_log``); a log written in the run directory is removed there
+    so it is not collected as Developer work. Only one of the Claude, OpenCode and AGY shapes may be
     requested at a time; any other combination is refused before a connection.
 
     The host gets the call's limit and enforces it on its own clock, which
@@ -2091,10 +2276,25 @@ def build_remote_runner(
         runner.last_boot_id = None
         runner.last_launch_state = LAUNCH_STATE_NOT_LAUNCHED
         runner.last_max_wait = None
+        runner.last_log = None
+        runner.last_log_path = None
+        runner.last_log_relative = None
         if (type(argv) not in (list, tuple) or not argv or
                 any(type(item) is not str for item in argv) or
                 argv[0] != valid_expected_executable):
             raise RouteError(REMOTE_RUN_INVALID)
+        valid_agy_log_path = None
+        valid_agy_log_relative = None
+        agy_prompt_bytes = None
+        if agy_requested:
+            # An AGY run must name its log file. The path is checked here,
+            # before any connection, and must stay inside the run or AGY
+            # directory the host entry names.
+            valid_agy_log_path, valid_agy_log_relative = _validate_agy_log_path(
+                _agy_log_argument(list(argv)), valid_dir, valid_agy_data_dir)
+            agy_prompt_bytes = _agy_prompt_bytes(list(argv))
+            runner.last_log_path = valid_agy_log_path
+            runner.last_log_relative = valid_agy_log_relative
         valid_timeout = _validate_timeout(timeout)
         call_started = time.monotonic()
         caller_deadline = call_started + valid_timeout
@@ -2134,6 +2334,11 @@ def build_remote_runner(
             # The prompt of an AGY run travels in the caller's own arguments,
             # never in a hold record, refusal or result llmtool writes.
             payload['agy_data_dir'] = valid_agy_data_dir
+        if valid_agy_log_path is not None:
+            # The host reads the bounded log after the CLI exits and returns
+            # it in its own frame; the log is not collected as Developer work.
+            payload['agy_log_path'] = valid_agy_log_path
+            payload['max_log_bytes'] = MAX_AGY_LOG_BYTES
         if valid_launch_record_path is not None:
             payload['launch_record_path'] = valid_launch_record_path
         encoded_payload = base64.b64encode(
@@ -2168,12 +2373,15 @@ def build_remote_runner(
             partial_stdout = getattr(exc, 'stdout', None)
             if type(partial_stdout) is bytes and partial_stdout.startswith(_STARTED_HEADER):
                 boot_id_holder: list[str | None] = [None]
+                log_holder: list[bytes | None] = [None]
                 try:
                     _parse_framed_output(
                         partial_stdout,
                         max_stdout_bytes=valid_max_stdout,
                         max_stderr_bytes=valid_max_stderr,
                         boot_id_holder=boot_id_holder,
+                        log_holder=log_holder,
+                        max_log_bytes=MAX_AGY_LOG_BYTES,
                         progress=progress,
                     )
                 except _RemoteTimeout as rto:
@@ -2192,6 +2400,10 @@ def build_remote_runner(
                     runner.last_boot_id = boot_id_holder[0]
                 finally:
                     runner.last_launch_state = _launch_state_from_progress(progress)
+                    runner.last_log = log_holder[0]
+                    if runner.last_log is not None and agy_prompt_bytes:
+                        runner.last_log = runner.last_log.replace(
+                            agy_prompt_bytes, b'')[:MAX_AGY_LOG_BYTES]
                 if time.monotonic() >= completion_deadline:
                     raise TimeoutError('remote runner timed out') from None
                 raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False}) from None
@@ -2206,12 +2418,15 @@ def build_remote_runner(
             raise RouteError(REMOTE_CONNECTION_FAILED, facts={'result_known': False})
 
         boot_id_holder = [None]
+        log_holder = [None]
         try:
             exit_code, stdout_bytes, stderr_bytes = _parse_framed_output(
                 raw_stdout,
                 max_stdout_bytes=valid_max_stdout,
                 max_stderr_bytes=valid_max_stderr,
                 boot_id_holder=boot_id_holder,
+                log_holder=log_holder,
+                max_log_bytes=MAX_AGY_LOG_BYTES,
                 progress=progress,
             )
         except _RemoteTimeout as rto:
@@ -2231,6 +2446,10 @@ def build_remote_runner(
             raise
         finally:
             runner.last_launch_state = _launch_state_from_progress(progress)
+            runner.last_log = log_holder[0]
+            if runner.last_log is not None and agy_prompt_bytes:
+                runner.last_log = runner.last_log.replace(
+                    agy_prompt_bytes, b'')[:MAX_AGY_LOG_BYTES]
         runner.last_boot_id = boot_id_holder[0]
         # The host writes its exit report only after it confirmed the cleanup
         # of the whole process tree, so the cleanup is confirmed either way.
@@ -2250,4 +2469,7 @@ def build_remote_runner(
     runner.last_boot_id = None
     runner.last_launch_state = LAUNCH_STATE_NOT_LAUNCHED
     runner.last_max_wait = None
+    runner.last_log = None
+    runner.last_log_path = None
+    runner.last_log_relative = None
     return runner
