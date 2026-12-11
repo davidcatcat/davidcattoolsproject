@@ -17,6 +17,7 @@ import functools
 
 from .errors import LLMToolError
 from .codex_event_lines import iter_event_lines
+from .developer_diff_screen import BASE_STATES, BASE_UNKNOWN, FILE_UNKNOWN
 from . import (ai_github_exec, role_config, skill_manifest, task_completion, task_store, trust,
                worker_dispatch)
 from .resource_locator import (
@@ -705,8 +706,12 @@ def _valid_screen_timestamp(value):
 
 
 def _write_screen_record(task_id, family, code, source, hits, byte_count, root=None, *,
-                         screened=None, d6=None):
+                         screened=None, d6=None, where=None):
     """Write one text-free refusal record and append it to the refusal history.
+
+    For Developer output the history event also keeps, for each stored hit,
+    the changed file and whether the line is at the Task's base (#4057).
+    ``where`` maps a hit to that pair; a hit it does not name is unknown.
 
     The record keeps the first hits, the total hit count, a digest of the
     complete hit list and, when ``screened`` (the refused bytes) is given, a
@@ -742,9 +747,39 @@ def _write_screen_record(task_id, family, code, source, hits, byte_count, root=N
         _private_directory(history)
         event = dict(record, event='REFUSAL', task_id=task_id, family=family)
         del event['disposition']
+        if source == 'DEVELOPER_OUTPUT':
+            unknown = (FILE_UNKNOWN, BASE_UNKNOWN)
+            event['where'] = [list((where or {}).get(hit, unknown))
+                              for hit in kept_hits[:_SCREEN_HIT_LIMIT]]
+            if len(_json_bytes(event)) > _SCREEN_RECORD_LIMIT:
+                event['where'] = [list(unknown) for _hit in record['hits']]
         _create_private(history / (record['refusal_id'] + '-refusal.json'), _json_bytes(event))
     except Exception:
         pass
+
+
+def _screen_where(task_id, family, record, root=None):
+    """Return (rule, line, file, base state) per stored hit of a refusal.
+
+    Empty when the refusal holds none: it was written before #4057, is not
+    Developer output, or its history event is missing or unreadable.
+    """
+    try:
+        history = _screen_history_for(_screen_location(task_id, family, root))
+        event = json.loads(_read_bounded(
+            history / (record['refusal_id'] + '-refusal.json'),
+            _SCREEN_RECORD_LIMIT).decode('utf-8'))
+        places = event['where']
+        if event['hits'] != record['hits'] or len(places) != len(record['hits']):
+            return []
+        located = []
+        for (rule, line), (path, state) in zip(record['hits'], places):
+            if type(path) is not str or not path.isprintable() or state not in BASE_STATES:
+                return []
+            located.append((rule, line, path, state))
+        return located
+    except Exception:
+        return []
 
 
 def _read_screen_record(task_id, family, root=None):
@@ -947,6 +982,9 @@ def _confirmed_batches(task_id, family, root, record, all_hits=None):
                                        _SCREEN_RECORD_LIMIT).decode('utf-8'))
     expected = dict(record, event='REFUSAL', task_id=task_id, family=family)
     del expected['disposition']
+    if type(refusal) is dict:
+        # Information beside the hits; the record itself does not hold it.
+        refusal.pop('where', None)
     if refusal != expected:
         raise ValueError('refusal history differs from the record')
     pattern = re.compile(re.escape(refusal_id) + r'-b([0-9]{6})\.json\Z')
@@ -1030,7 +1068,8 @@ def _original_source(record, task_id, d6, source, root):
 def _recovery_state(task_id, family, d6, root, source=None):
     """Prove a pending overflow record still describes its original source.
 
-    Returns the record path, record, rescreened hits and stored batch events.
+    Returns the record path, record, rescreened hits, stored batch events and
+    the reread source text, which stays in memory.
     """
     if (type(task_id) is not str or _SCREEN_TASK_ID.fullmatch(task_id) is None or
             type(family) is not str or _SCREEN_FAMILY.fullmatch(family) is None or
@@ -1055,7 +1094,8 @@ def _recovery_state(task_id, family, d6, root, source=None):
     if hashlib.sha256(raw).hexdigest() != record['source_sha256']:
         _refuse('HIGH_DEBUG_SCREEN_SOURCE_MISMATCH')
     try:
-        all_hits = _rescreen(record['source'], raw.decode('utf-8'))
+        text = raw.decode('utf-8')
+        all_hits = _rescreen(record['source'], text)
     except Exception:
         _refuse('HIGH_DEBUG_SCREEN_SOURCE_MISMATCH')
     if (len(all_hits) != record['total'] or _hits_digest(all_hits) != record['hits_sha256'] or
@@ -1065,7 +1105,7 @@ def _recovery_state(task_id, family, d6, root, source=None):
         events = _confirmed_batches(task_id, family, root, record, all_hits)
     except Exception:
         _refuse('HIGH_DEBUG_SCREEN_HISTORY_INVALID')
-    return path, record, all_hits, events
+    return path, record, all_hits, events, text
 
 
 def _recovery_progress(record, events, state):
@@ -1087,15 +1127,20 @@ def screen_recovery_pending(task_id, family, d6, root=None, source=None):
     If every batch is already stored (an interrupted final confirmation),
     the clearing is recorded and the state is CLEARED.
     """
-    path, record, all_hits, events = _recovery_state(task_id, family, d6, root, source)
+    path, record, all_hits, events, text = _recovery_state(task_id, family, d6, root, source)
     if len(events) == _batch_count(record['total']):
         _finish_recovery(path, record, events[-1]['ref'])
         return _recovery_progress(record, events, 'CLEARED')
     start = len(events) * _SCREEN_HIT_LIMIT
     progress = _recovery_progress(record, events, 'PENDING')
     progress['batch'] = len(events) + 1
-    progress['hits'] = [rule + ':' + str(line)
-                        for rule, line in all_hits[start:start + _SCREEN_HIT_LIMIT]]
+    shown = all_hits[start:start + _SCREEN_HIT_LIMIT]
+    progress['hits'] = [rule + ':' + str(line) for rule, line in shown]
+    if record['source'] == 'DEVELOPER_OUTPUT':
+        from .task_submission_cli import _developer_screen_recovery_places
+        places = _developer_screen_recovery_places(task_id, root, text, shown)
+        # One [file, base state] pair for each hit, in the same order.
+        progress['where'] = [list(places[hit]) for hit in shown]
     return progress
 
 
@@ -1107,7 +1152,8 @@ def confirm_screen_batch(task_id, family, d6, batch, hits, classification, ref, 
     rescreened, sorted hits. Each confirmation is appended to the refusal
     history and is never replaced; nothing clears before full coverage.
     """
-    path, record, all_hits, events = _recovery_state(task_id, family, d6, root, source)
+    path, record, all_hits, events, _text = _recovery_state(
+        task_id, family, d6, root, source)
     batches = _batch_count(record['total'])
     if (classification not in _SCREEN_CLASSIFICATIONS or
             type(ref) is not str or _SCREEN_REF.fullmatch(ref) is None):

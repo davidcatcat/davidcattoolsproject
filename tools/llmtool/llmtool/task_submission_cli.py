@@ -86,7 +86,7 @@ from . import gw_agent_partial_restore
 from .task_verification import (AcceptanceCriterion, CriterionKind, TaskContract)
 from .test_data_rule import TEST_DATA_RULE
 from .test_output_excerpts import _CLOUD_KEY, _emitted_sensitive
-from .developer_diff_screen import developer_diff_sensitive
+from .developer_diff_screen import developer_diff_sensitive, hit_places
 from .developer_output_normalize import (normalize_developer_output,
                                          reanchor_developer_output)
 
@@ -6174,18 +6174,54 @@ def _record_developer_screen_refusal(store, task_id, value):
         return
     try:
         screened = value.encode('utf-8', 'replace') if type(value) is str else None
+        task = None
         try:
-            completion = store.get(task_id).get('completion')
+            task = store.get(task_id)
+            completion = task.get('completion')
             d6 = completion.get('executor_task_id') if type(completion) is dict else None
         except Exception:
             d6 = None
+        hits = _developer_screen_hits(value)
         high_debug._write_screen_record(
             task_id, _DEVELOPER_SCREEN_FAMILY, 'DEVELOPER_OUTPUT_SENSITIVE',
-            _DEVELOPER_SCREEN_SOURCE, _developer_screen_hits(value),
+            _DEVELOPER_SCREEN_SOURCE, hits,
             0 if screened is None else len(screened), root=root,
-            screened=screened, d6=d6)
+            screened=screened, d6=d6, where=_developer_screen_places(task, value, hits))
     except Exception:
         pass
+
+
+def _developer_screen_places(task, value, hits):
+    """Map each hit to its changed file and whether its line is at the Task's base.
+
+    Never raises: what cannot be determined gets a fixed unknown value.
+    """
+    developer = task.get('developer') if type(task) is dict else None
+    developer = developer if type(developer) is dict else {}
+
+    def base_text(path):
+        source_sha = developer['source_sha']
+        if re.fullmatch(r'[0-9a-f]{40}', source_sha) is None:
+            raise ValueError('invalid Task base')
+        completion = task['completion']
+        registration = task_completion.read_d6_registration(
+            completion['executor_task_id'], completion['evidence']['common_dir'],
+            allowed_states=task_completion._D6_EVIDENCE_STATES)
+        if not task_completion._git(
+                registration.root, ('ls-tree', source_sha, '--', path), limit=64 * 1024):
+            return ''
+        return _revision_sources(registration.root, source_sha)(path)
+
+    return hit_places(value, hits, developer.get('write_paths') or (), base_text)
+
+
+def _developer_screen_recovery_places(task_id, root, value, hits):
+    """The places of reread hits during batch recovery; unknown if unreadable."""
+    try:
+        task = (TaskStore() if root is None else TaskStore(root)).get(task_id)
+    except Exception:
+        task = None
+    return _developer_screen_places(task, value, hits)
 
 
 def _developer_screen_source(task_id, d6, root):
@@ -6232,7 +6268,13 @@ def _check_developer_screen_disposition(store, task_id, developer):
     if record.get('source') != _DEVELOPER_SCREEN_SOURCE:
         raise _prelaunch_error(invalid, 'DELEGATE_SCREEN_RECORD_INVALID')
     if record['disposition'] is None:
-        raise _prelaunch_error('DELEGATE_SCREEN_DISPOSITION_REQUIRED: ' + high_debug._screen_detail(
+        # One line per hit beside the refusal, whose own text is a bounded,
+        # fixed form. A record that holds no places (an older one) shows none.
+        for rule, line, path, state in high_debug._screen_where(
+                task_id, _DEVELOPER_SCREEN_FAMILY, record, root):
+            print(f'DELEGATE_SCREEN_WHERE: Task {task_id} rule={rule} line={line} '
+                  f'file={path} base={state}', file=sys.stderr)
+        raise _prelaunch_error('DELEGATE_SCREEN_DISPOSITION_REQUIRED: ' +high_debug._screen_detail(
             [tuple(hit) for hit in record['hits']],
             f'Task {task_id} family={_DEVELOPER_SCREEN_FAMILY}',
             omitted=record['omitted']), 'DELEGATE_SCREEN_DISPOSITION_REQUIRED')
