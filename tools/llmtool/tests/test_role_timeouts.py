@@ -42,21 +42,28 @@ class RoleTimeoutLoaderTests(unittest.TestCase):
         self.path.write_text(json.dumps(data), encoding='utf-8')
         return load_route_config(self.path)
 
-    def test_shipped_config_loads_unchanged_and_defaults_apply(self):
+    def test_shipped_config_loads_and_states_the_remote_test_window(self):
         config = self.load(self.shipped)
         self.assertIn('schema_version', config)
         self.assertIn('routes', config)
-        self.assertNotIn('remote_test_timeout', config)
+        # #4052: the shipped file states the largest window the loader accepts.
+        self.assertEqual(config['remote_test_timeout'], 3600)
         for role in ('codex-reviewer', 'claude-reviewer', 'codex-debug', 'claude-debug'):
             self.assertNotIn('timeout', config['roles'][role])
             # #2281 (Owner 2026-11-19): Reviewer and AI Debug default to 3 hours.
             self.assertEqual(role_timeout(role, self.path), 10800)
             self.assertEqual(role_timeout(role), 10800)
         self.assertEqual(DEFAULT_ROLE_TIMEOUT_SECONDS, 10800)
-        # The EC2 remote test timeout is not an AI run and is unchanged.
+        # The EC2 remote test timeout is not an AI run; its default is unchanged.
         self.assertEqual(DEFAULT_REMOTE_TEST_TIMEOUT_SECONDS, 1800)
+        self.assertEqual(remote_test_timeout(self.path), 3600)
+
+    def test_a_config_without_the_window_keeps_the_default(self):
+        data = copy.deepcopy(self.shipped)
+        data.pop('remote_test_timeout')
+        config = self.load(data)
+        self.assertNotIn('remote_test_timeout', config)
         self.assertEqual(remote_test_timeout(self.path), 1800)
-        self.assertEqual(remote_test_timeout(), 1800)
 
     def test_valid_timeouts_accepted_and_returned(self):
         data = copy.deepcopy(self.shipped)
@@ -159,7 +166,8 @@ class RemoteTestTimeoutTests(unittest.TestCase):
     """Remote test timeout behavior."""
 
     def test_remote_test_ssh_timeout(self):
-        self.assertEqual(remote_test._ssh_timeout(), 1800)
+        # #4052: the shipped configuration now states the 3600 s window.
+        self.assertEqual(remote_test._ssh_timeout(), 3600)
         self.assertEqual(remote_test._SSH_TIMEOUT, 1800)
 
         with patch.object(developer_routes, 'remote_test_timeout', side_effect=RouteError('ROUTE_CONFIG_INVALID')):
