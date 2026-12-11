@@ -7,8 +7,6 @@ import zlib
 
 _REMOTE_WORK_RESERVE_SECONDS = 60
 _REMOTE_SSH_TIMEOUT_MARGIN_SECONDS = 60
-_TRANSPORT_STDOUT_LIMIT = _REMOTE_LIMIT + 1
-_TRANSPORT_STDERR_LIMIT = 65536
 
 
 def _validate_remote_receipt(raw, *, sha, modules):
@@ -297,58 +295,6 @@ def _attempt_stamp():
 def _command_digest(argv):
     return hashlib.sha256(json.dumps(argv, separators=(',', ':')).encode() +
                           _REMOTE_SCRIPT.encode()).hexdigest()
-
-
-def _ssh_transport(argv, script, timeout):
-    """Run one SSH session, keeping only a bounded tail of each stream (#4038)."""
-    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, start_new_session=True)
-    fds = {proc.stdout.fileno(): ('stdout', _TRANSPORT_STDOUT_LIMIT),
-           proc.stderr.fileno(): ('stderr', _TRANSPORT_STDERR_LIMIT)}
-    tails = {name: bytearray() for name, _ in fds.values()}
-    sel = selectors.DefaultSelector()
-    for fd in fds:
-        os.set_blocking(fd, False)
-        sel.register(fd, selectors.EVENT_READ)
-    try:
-        proc.stdin.write(script.encode())
-        proc.stdin.close()
-    except (BrokenPipeError, OSError):
-        pass
-    deadline, timed_out = time.monotonic() + timeout, False
-    while sel.get_map():
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            timed_out = True
-            break
-        over = False
-        for key, _ in sel.select(min(remaining, 0.1)):
-            name, limit = fds[key.fd]
-            chunk = os.read(key.fd, 65536)
-            if not chunk:
-                sel.unregister(key.fd)
-                continue
-            tails[name].extend(chunk)
-            over = over or len(tails[name]) > limit
-            del tails[name][:max(0, len(tails[name]) - limit)]
-        if over:
-            break
-    sel.close()
-    if proc.poll() is None:
-        try:
-            os.killpg(proc.pid, 9)
-        except OSError:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-    proc.wait()
-    proc.stdout.close()
-    proc.stderr.close()
-    stdout, stderr = bytes(tails['stdout']), bytes(tails['stderr'])
-    if timed_out:
-        raise subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr)
-    return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
 
 
 def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
