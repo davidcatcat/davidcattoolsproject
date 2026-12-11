@@ -561,6 +561,43 @@ class HostCallShapeTests(RemoteDoctorFixture):
         self.assertEqual(len(transport.calls), 1)
 
 
+class SshConfigConnectionRuleTests(RemoteDoctorFixture):
+    """#4096: the probe's SSH line follows each entry's own ssh_config rule."""
+
+    def test_the_probe_uses_or_shuts_out_the_user_ssh_config_per_entry(self):
+        # An entry that asks: the user's configuration is not shut out, and
+        # every other option and the command stay as they are.
+        self.write_remote(ssh_config=True)
+        transport = FakeTransport(stdout=_reply())
+        self.remote_line(transport)
+        self.assertEqual(len(transport.calls), 1)
+        argv = transport.calls[0][0]
+        self.assertNotIn('-F', argv)
+        self.assertNotIn('/dev/null', argv)
+        self.assertEqual(argv[-5:], ('python3', '-I', '-X', 'utf8', '-'))
+
+        # An entry that does not ask: the user's configuration is shut out,
+        # exactly as before.
+        self.write_remote(ssh_config=False)
+        transport = FakeTransport(stdout=_reply())
+        self.remote_line(transport)
+        self.assertEqual(transport.calls[0][0][:3], ('ssh', '-F', '/dev/null'))
+
+        # Several entries: each is probed by its own setting, in order, with
+        # the same answers and host labels as before.
+        self.write_setting({'route': 'remote', 'host_entries': [
+            _host_entry(host='first.example'),
+            _host_entry(host='second.example', ssh_config=True)]})
+        transport = FakeTransport(stdout=_reply())
+        line = self.remote_line(transport)
+        self.assertEqual(len(transport.calls), 2)
+        self.assertEqual(len(line.split('\n')), 2)
+        self.assertEqual(transport.calls[0][0][:3], ('ssh', '-F', '/dev/null'))
+        self.assertNotIn('-F', transport.calls[1][0])
+        self.assertTrue(line.split('\n')[0].endswith(' host=first.example'))
+        self.assertTrue(line.split('\n')[1].endswith(' host=second.example'))
+
+
 class HostScriptTests(RemoteDoctorFixture):
     """Run the host script's own logic locally with a recorded subprocess.Popen."""
 

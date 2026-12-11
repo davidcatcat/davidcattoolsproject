@@ -295,6 +295,17 @@ if __name__ == '__main__':
 '''
 
 
+def _uses_user_ssh_config(host_entry):
+    """True only when the entry asks for the user's SSH configuration.
+
+    The same rule the merged remote run applies to a host entry (#3987): an
+    explicit boolean True uses the user's configuration; an absent key or any
+    other value shuts it out. The entry validator refuses a non-boolean value
+    before this point, so this only reads the validated setting.
+    """
+    return host_entry.get('ssh_config', False) is True
+
+
 def _remote_doctor_ssh_argv(host, user, port, use_user_ssh_config=False):
     """The SSH argv of the doctor call: the merged run's options, a fixed command."""
     argv = ['ssh']
@@ -510,7 +521,7 @@ def _remote_probe_line(host_entry, account_resolver, transport):
             type(executable) is not str or type(config_dir) is not str):
         return _remote_line('ROUTE_SETTING_HOST_ENTRY_INVALID')
     argv = _remote_doctor_ssh_argv(host, user, port,
-                                   entry.get('ssh_config', False))
+                                   _uses_user_ssh_config(entry))
     script = _remote_doctor_script(executable, config_dir, _REMOTE_HOST_ENV_NAMES)
     execute = transport if transport is not None else _remote_doctor_ssh_transport
     try:
