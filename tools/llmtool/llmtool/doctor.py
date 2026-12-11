@@ -542,20 +542,41 @@ def remote_claude_line(route_setting_path=None, *, transport=None, account_resol
     the merged run's process-transport shape ``(argv, script, timeout)`` and
     defaults to its SSH transport. ``account_resolver`` returns the account
     name (default: the claude-developer role's account, as the run uses).
+
+    The setting may name several hosts in order (select_claude_hosts, #4028
+    form) and carry ``full_to_mac`` (#3987 form). A setting that names one
+    host gives the one line as before. One that names several gives one line
+    per named host, in order, each ending with ``host=`` and that host's
+    setting name, and makes one bounded call per host.
     """
     from .developer_routes import claude as claude_route
 
     try:
         path = (claude_route.claude_route_setting_path() if route_setting_path is None
                 else route_setting_path)
-        route, host_entry, refusal = claude_route.select_claude_route(path)
+        route, host_entries, refusal, _full_to_mac = claude_route.select_claude_hosts(path)
     except Exception:
         return _remote_line(claude_route.CLAUDE_ROUTE_SETTING_UNREADABLE)
     if route == claude_route.CLAUDE_ROUTE_MAC:
         return None
-    if route != claude_route.CLAUDE_ROUTE_REMOTE or type(host_entry) is not dict:
+    if (route != claude_route.CLAUDE_ROUTE_REMOTE or type(host_entries) is not tuple or
+            not host_entries or any(type(entry) is not dict for entry in host_entries)):
         return _remote_line(refusal if refusal is not None
                             else claude_route.CLAUDE_ROUTE_SETTING_UNREADABLE)
+    if len(host_entries) == 1:
+        return _remote_host_line(host_entries[0], account_resolver, transport)
+    lines = []
+    for entry in host_entries:
+        host = entry.get('host')
+        if (type(host) is not str or not 1 <= len(host) <= 255 or
+                any(char.isspace() or not char.isprintable() for char in host)):
+            return _remote_line('ROUTE_SETTING_HOST_ENTRY_INVALID')
+        lines.append(_remote_host_line(entry, account_resolver, transport) +
+                     ' host=' + host)
+    return '\n'.join(lines)
+
+
+def _remote_host_line(host_entry, account_resolver, transport):
     try:
         return _remote_probe_line(host_entry, account_resolver, transport)
     except Exception:
@@ -597,8 +618,9 @@ def doctor_output(*, remote=True, route_setting_path=None, remote_transport=None
 
     Returns the rendered report and whether diagnostics metadata is degraded.
     With ``remote`` (the text report) a remote Claude route selection adds one
-    ``remote_claude_cli=`` line (remote_claude_line); no setting or the Mac
-    adds nothing. The line never changes ``overall`` or the exit status. A
+    ``remote_claude_cli=`` line (remote_claude_line), one per named host when
+    the setting names several; no setting or the Mac adds nothing. The line
+    never changes ``overall`` or the exit status. A
     ``scope`` (readiness for a supplied home) never adds the line; its project
     configuration is the one in the supplied home, not in the process's
     working directory.

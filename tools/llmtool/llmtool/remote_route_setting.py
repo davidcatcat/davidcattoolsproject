@@ -1,10 +1,10 @@
 """Read the Claude Developer route setting from the user configuration (#3718 R-4).
 
 The setting is one small JSON file whose path the caller passes in. Its
-caller is the Claude Developer route selection
-(``developer_routes.claude.select_claude_route``), which reads the setting
-at ``claude_route_setting_path()`` to choose between the Mac and one remote
-host entry.
+callers are the Claude Developer route selection
+(``developer_routes.claude.select_claude_hosts``, at
+``claude_route_setting_path()``) and the OpenCode Developer route selection,
+which choose between the Mac and the named remote hosts.
 
 * No file at the path means the Mac.
 * ``{"route": "mac"}`` means the Mac.
@@ -12,15 +12,17 @@ host entry.
   entry must pass the same check the merged remote run applies
   (``remote_developer_run._validate_host_entry``).
 * ``{"route": "remote", "host_entries": [{...}, ...]}`` names several hosts in
-  order (#4028). Only a caller that asks for it (``several_hosts=True``, the
-  OpenCode Developer route) may use this form; for every other caller it is a
-  malformed setting. Each entry passes the same check as a single entry, one
-  bad entry refuses the whole setting, and a host named twice is refused.
+  order (#4028). Only a caller that asks for it (``several_hosts=True``: the
+  OpenCode and the Claude Developer routes) may use this form; for every other
+  caller it is a malformed setting. Each entry passes the same check as a
+  single entry, one bad entry refuses the whole setting, and a host named
+  twice is refused.
 * ``"full_to_mac": "on"`` or ``"off"`` beside either remote form (#3987) says
   whether a run may go to the Mac when no named host has a free place. Only a
-  caller that asks for it (``full_to_mac=True``, the OpenCode Developer route)
-  may use it; for every other caller it is a malformed setting. Any other
-  value refuses the whole setting, and an absent one means off.
+  caller that asks for it (``full_to_mac=True``: the OpenCode and the Claude
+  Developer routes) may use it; for every other caller it is a malformed
+  setting. Any other value refuses the whole setting, and an absent one means
+  off.
 
 Anything else is refused with a fixed code and never falls back to the Mac:
 a malformed setting (including the Mac together with an extra key), an
