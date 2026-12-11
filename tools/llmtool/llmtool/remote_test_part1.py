@@ -23,6 +23,7 @@ from .task_store import TaskStore, _emitted_sensitive, _json_bytes
 from .task_store import REMOTE_TEST_HOST_NAME as _HOST_NAME
 from .task_store import _remote_test_receipt_stamp as _store_receipt_stamp
 from .task_store import later_remote_test_host_outcome as later_host_outcome
+from .task_store import REMOTE_TEST_RECEIPT_STALE as _STORE_RECEIPT_STALE
 from .task_store import REMOTE_TEST_DEFAULT_HOST as DEFAULT_HOST_NAME
 from .task_store import REMOTE_TEST_HOST_KEYS as _HOST_KEYS
 from .task_store import REMOTE_TEST_HOST_OPTIONS as _HOST_OPTIONS

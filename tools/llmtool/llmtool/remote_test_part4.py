@@ -348,6 +348,19 @@ def _hosted_later_receipt(store, task_id, task, sha, ended):
     return False
 
 
+def _hosted_stale_pending(store, task_id, task, *, executor_task, sha, modules, nonce):
+    """#4070: close a stale hosted dispatch without appending its receipt."""
+    out = _record_outcome(store, task_id, task, result='UNKNOWN',
+                          code=HOSTED_STALE_PENDING, executor_task=executor_task,
+                          sha=sha, modules=modules)
+    store.update_remote_test_dispatch(task_id, nonce, state='RECORDED')
+    for item in task.get('remote_test_dispatches') or ():
+        if isinstance(item, dict) and item.get('nonce') == nonce:
+            item['state'] = 'RECORDED'
+            break
+    return out
+
+
 def _hosted_start(store, task_id, task, *, executor_task, sha, ref, modules,
                   get=None, post=None, now=None):
     """Start or advance one admitted hosted remote test dispatch step."""
@@ -438,15 +451,9 @@ def _hosted_finish(store, task_id, task, run, nonce, *, executor_task, sha, ref,
     receipt = outcome[1] if outcome[0] == 'RECEIPT' else None
     ended = _hosted_run_end(run, job, receipt)
     if _hosted_later_receipt(store, task_id, task, sha, ended):
-        out = _record_outcome(store, task_id, task, result='UNKNOWN',
-                              code=HOSTED_STALE_PENDING, executor_task=executor_task,
-                              sha=sha, modules=modules_list)
-        store.update_remote_test_dispatch(task_id, nonce, state='RECORDED')
-        for item in task.get('remote_test_dispatches') or ():
-            if isinstance(item, dict) and item.get('nonce') == nonce:
-                item['state'] = 'RECORDED'
-                break
-        return out
+        return _hosted_stale_pending(
+            store, task_id, task, executor_task=executor_task, sha=sha,
+            modules=modules_list, nonce=nonce)
 
     if outcome[0] == 'RECEIPT':
         actions = _hosted_actions_block(run, job, nonce)
@@ -476,7 +483,16 @@ def _hosted_finish(store, task_id, task, run, nonce, *, executor_task, sha, ref,
             actions=actions,
         )
         stored_receipt['receipt_digest'] = hashlib.sha256(_json_bytes(stored_receipt)).hexdigest()
-        saved = store.append_remote_test_receipt(task_id, stored_receipt)
+        try:
+            saved = store.append_remote_test_receipt(task_id, stored_receipt)
+        except LLMToolError as exc:
+            if getattr(exc, 'task_store_error_code', None) != _STORE_RECEIPT_STALE:
+                raise
+            # #4070: a receipt recorded by another process after the check above
+            # made this hosted run stale; the store refused the append atomically.
+            return _hosted_stale_pending(
+                store, task_id, task, executor_task=executor_task, sha=sha,
+                modules=modules_list, nonce=nonce)
         record_remote_test_event(store, task_id, saved)
         store.update_remote_test_dispatch(task_id, nonce, state='RECORDED')
         dispatches = task.get('remote_test_dispatches')
