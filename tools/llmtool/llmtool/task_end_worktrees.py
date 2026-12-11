@@ -26,7 +26,9 @@ Safety rules, applied before any removal:
   delete;
 * a worktree still used by another unfinished Task, used by a running
   process, kept as evidence, or holding commits that exist nowhere else is
-  kept;
+  kept; commits count as published by a squash merge only when the ended
+  Task's own merge record names exactly the worktree's HEAD as the merged PR
+  head (#3989), and the lifecycle script then judges that evidence itself;
 * unsaved changes, new files included, are first saved to a small private
   file and the saved file is checked.  If either step fails the worktree is
   kept.  Only after the check does the lifecycle script remove it.
@@ -40,6 +42,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -97,6 +100,7 @@ LIFECYCLE_SCRIPT = 'd6_worktree_lifecycle.py'
 LIFECYCLE_MISSING_CODE = 'D6_LIFECYCLE_UNAVAILABLE'
 SAVE_DIR_NAME = '.task-end-saves'
 LSOF_CANDIDATES = ('/usr/sbin/lsof', '/usr/bin/lsof')
+SHA40_RE = re.compile(r'[0-9a-f]{40}')
 
 
 @dataclass(frozen=True)
@@ -106,6 +110,14 @@ class SavedWorktree:
     path: str
     sha256: str
     size: int
+
+
+@dataclass(frozen=True)
+class SquashEvidence:
+    """The merged PR head and its squash commit, from a Task's merge record."""
+
+    pr_head: str
+    squash: str
 
 
 @dataclass(frozen=True)
@@ -142,7 +154,9 @@ class EndEnvironment:
     value that cannot be read.  ``save_changes(name, root)`` returns a
     ``SavedWorktree`` or None.  ``verify_saved(name, saved)`` returns exactly
     True when the saved file is intact.  ``remove(names, discard)`` sends the
-    names to the lifecycle script and returns a mapping name -> result.
+    names to the lifecycle script and returns a mapping name -> result.  When
+    the ended Task's record proves a squash merge it is called as
+    ``remove(names, discard, squash)`` with the ``SquashEvidence``.
     """
 
     registry_record: object
@@ -214,6 +228,45 @@ def _ended_task_merged(ended_task_id, records):
         if type(record) is dict and record.get('task_id') == ended_task_id:
             return _record_merged(record)
     return False
+
+
+def _is_sha40(value):
+    return type(value) is str and SHA40_RE.fullmatch(value) is not None
+
+
+def _recorded_squash(ended_task_id, records):
+    """The ``SquashEvidence`` in the ended Task's own merge record, or None.
+
+    Two parts of the stored record must agree: ``merge_attempt``, where
+    llmtool's own merge step names the PR head it merged, and the GITHUB merge
+    event for that head, which names the squash commit. Anything absent,
+    malformed or contradictory gives None, so the worktree is judged without
+    evidence. Nothing reported by a Developer or found in a worktree is read.
+    """
+    if not _ended_task_merged(ended_task_id, records):
+        return None
+    record = next(item for item in records if type(item) is dict and
+                  item.get('task_id') == ended_task_id)
+    attempt = record.get('merge_attempt')
+    if type(attempt) is not dict or attempt.get('state') != 'MERGED':
+        return None
+    pr_head = attempt.get('head_sha')
+    events = record.get('completion_events')
+    if not _is_sha40(pr_head) or type(events) is not list:
+        return None
+    commits = set()
+    for event in events:
+        if (type(event) is not dict or event.get('source') != 'GITHUB' or
+                event.get('marker_type') != 'merge' or
+                event.get('marker_status') != 'MERGED'):
+            continue
+        squash = event.get('merge_sha')
+        if event.get('source_sha') != pr_head or not _is_sha40(squash):
+            return None
+        commits.add(squash)
+    if len(commits) != 1:
+        return None
+    return SquashEvidence(pr_head, commits.pop())
 
 
 def _ended_with_ids(records, ended_task_id):
@@ -447,12 +500,23 @@ def _has_unsaved(root):
 
 
 def _worktree_facts(name, root, ended_task_id, records):
-    """The five decision facts for one worktree, each a bool or None."""
+    """The five decision facts for one worktree, each a bool or None.
+
+    Commits no ref holds still exist elsewhere when the ended Task's merge
+    record says exactly this HEAD was squash-merged.
+    """
+    unique = _unique_commits(root)
+    if unique is True:
+        squash = _recorded_squash(ended_task_id, records)
+        if squash is not None:
+            head = _run_git(root, 'rev-parse', '--verify', 'HEAD')
+            if head is not None and head.strip() == squash.pr_head:
+                unique = False
     return {
         'all_tasks_ended': _all_tasks_ended(name, records, ended_task_id),
         'process_in_use': _process_uses(root),
         'keep_as_evidence': _is_evidence(records, name),
-        'unique_commits': _unique_commits(root),
+        'unique_commits': unique,
         'unsaved_changes': _has_unsaved(root),
     }
 
@@ -529,6 +593,7 @@ def _handle(entry, environment, ended, ended_task_id, ended_record=None):
     if not _valid_registration(registry_record, entry.name):
         return _keep(entry, REASON_NOT_REGISTERED)
     root = registry_record['root_realpath']
+    squash = None
     try:
         records = environment.task_records()
         if (type(records) in (list, tuple) and type(ended_record) is dict and
@@ -538,6 +603,7 @@ def _handle(entry, environment, ended, ended_task_id, ended_record=None):
                         for item in records)):
             records = list(records) + [ended_record]
         facts = environment.facts(entry.name, root, ended_task_id, records)
+        squash = _recorded_squash(ended_task_id, records)
     except Exception:
         facts = None
     decision = decide(facts) if facts is not None else KEEP
@@ -560,7 +626,11 @@ def _handle(entry, environment, ended, ended_task_id, ended_record=None):
             return _keep(entry, REASON_SAVE_UNVERIFIED)
 
     try:
-        results = environment.remove([entry.name], discard)
+        if squash is None:
+            results = environment.remove([entry.name], discard)
+        else:
+            # The script compares the evidence with HEAD and still decides.
+            results = environment.remove([entry.name], discard, squash)
     except Exception:
         results = None
     result = results.get(entry.name) if isinstance(results, Mapping) else None
@@ -772,7 +842,7 @@ def _lifecycle_results(completed, name):
     return found
 
 
-def _lifecycle_remove(canonical_root, names, discard):
+def _lifecycle_remove(canonical_root, names, discard, squash=None):
     """Send names to the lifecycle script; return name -> lifecycle result."""
     try:
         script = locate_resource(
@@ -786,6 +856,9 @@ def _lifecycle_remove(canonical_root, names, discard):
                    str(canonical_root), '--retire-task-id', name]
         if discard:
             command.extend(('--discard-uncommitted', name))
+        if squash is not None:
+            command.extend(('--squash-evidence', name + '=' + squash.pr_head +
+                            ':' + squash.squash))
         command.append('--execute-approved-retire')
         try:
             completed = subprocess.run(
@@ -837,8 +910,8 @@ def default_environment(canonical_root, tasks_root, *, store=None):
     def verify_saved(name, saved):
         return _verify_private(saved)
 
-    def remove(names, discard):
-        return _lifecycle_remove(canonical_root, names, discard)
+    def remove(names, discard, squash=None):
+        return _lifecycle_remove(canonical_root, names, discard, squash)
 
     return EndEnvironment(registry_record, task_records, facts, save_changes,
                           verify_saved, remove)
