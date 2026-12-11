@@ -80,6 +80,9 @@ _REMOTE_UNREACHABLE_CODES = frozenset((
 _REMOTE_UNREACHABLE_REMOVALS = frozenset(
     ('CONNECTION_FAILED', 'SSH_TIMEOUT', 'HOST_TIMEOUT'))
 _REMOTE_UNREACHABLE_FALLBACK = 'HOST_UNREACHABLE'
+# #4028: the remote run's own refusals for a host with no free place. With
+# several named hosts the run moves on to the next one; never to the Mac.
+_REMOTE_NO_FREE_PLACE_CODES = frozenset(('REMOTE_HOST_BUSY', 'REMOTE_HOST_HELD'))
 
 
 class DirectOpenCodeError(LLMToolError):
@@ -91,7 +94,7 @@ class DirectOpenCodeError(LLMToolError):
                  source_manifest_sha256=None, task_id=None, run_id=None,
                  started_at=None, ended_at=None, native_session_id=None,
                  provider_evidence=None, stderr_excerpt=None,
-                 launch_state=None, fallback_reason=None):
+                 launch_state=None, fallback_reason=None, executed_host=None):
         super().__init__('OpenCode Developer execution unavailable; details omitted')
         self.direct_opencode_code = code
         self.attempted = attempted
@@ -115,6 +118,8 @@ class DirectOpenCodeError(LLMToolError):
         # #3987: set only when this unreachable remote attempt may be remade on
         # the Mac in the same call; all other errors leave it None.
         self.fallback_reason = fallback_reason
+        # #4028: the remote host where a launch happened or may have happened.
+        self.executed_host = executed_host
         # Set only from parsed CLI events (design c6876861575 items 1-2).
         self.provider_evidence = provider_evidence
         # #2503: the screened, bounded stderr tail (developer_stderr) once the
@@ -150,6 +155,8 @@ class DirectResult:
     # reach its host, why the same Task was remade on the Mac.
     executed_on: str = 'MAC'
     fallback_reason: str | None = None
+    # #4028: the name of the remote host that ran it; None for a run on the Mac.
+    executed_host: str | None = None
 
 
 def _reject(code):
@@ -983,9 +990,18 @@ def _remote_fallback_reason(remote):
     return None
 
 
+def _no_free_place(exc):
+    """True when the host only refused the run because no place is free.
+
+    The refusal itself must prove that this run started nothing there.
+    """
+    return (exc.launch_state == _REMOTE_NOT_LAUNCHED and
+            exc.direct_opencode_code in _REMOTE_NO_FREE_PLACE_CODES)
+
+
 def _remote_error(remote, *, source_bytes, source_file_count,
                   source_manifest_sha256, task_id, run_id, started_at, ended_at,
-                  elapsed_ms, fallback_reason=None):
+                  elapsed_ms, fallback_reason=None, host=None):
     """Build the caller's error from the remote run's own result."""
     launch_state = _remote_launch_state(remote)
     return DirectOpenCodeError(
@@ -1006,6 +1022,7 @@ def _remote_error(remote, *, source_bytes, source_file_count,
         ended_at=ended_at,
         launch_state=launch_state,
         fallback_reason=fallback_reason,
+        executed_host=(host if launch_state != _REMOTE_NOT_LAUNCHED else None),
     )
 
 
@@ -1014,13 +1031,18 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
                 dispatch_store, dispatch_task_id, prelaunch_validate,
                 spawn_authorization, source_bytes, source_file_count,
                 source_manifest_sha256, source_manifest,
-                dir_transport=None, process_transport=None):
+                dir_transport=None, process_transport=None,
+                authorized=False, run_id=None):
     """Run the same OpenCode Task through the remote run (#3987).
 
     Every pre-start refusal of a run on the Mac has already happened; this adds
     the dispatch and spawn authorizations, then exactly one remote run. The
     host gets the Task's own settings and prompt, and the returned CLI output
     is parsed by the same event parser as a run on the Mac.
+
+    ``authorized`` (#4028) is True only after an earlier named host proved that
+    it started nothing: this attempt keeps that one authorization and its
+    ``run_id``, and every other check still runs.
     """
     from . import remote_developer_run as remote_run
     from .developer_routes.base import RouteError
@@ -1032,17 +1054,18 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
         _reject('OPENCODE_D6_BINDING_CHANGED')
     if valid is not True:
         _reject('OPENCODE_D6_BINDING_CHANGED')
-    try:
-        worker_dispatch.authorize_dispatch(
-            dispatch_store, dispatch_task_id, 'opencode-developer', 'DISPATCH')
-    except worker_dispatch.WorkerDispatchDenied as exc:
-        raise DirectOpenCodeError(exc.dispatch_code) from None
-    run_id = _observed_run_id(dispatch_store, dispatch_task_id)
-    if spawn_authorization is not None:
+    if not authorized:
         try:
-            spawn_authorization()
-        except Exception:
-            _reject('OPENCODE_SPAWN_AUTHORIZATION_REFUSED')
+            worker_dispatch.authorize_dispatch(
+                dispatch_store, dispatch_task_id, 'opencode-developer', 'DISPATCH')
+        except worker_dispatch.WorkerDispatchDenied as exc:
+            raise DirectOpenCodeError(exc.dispatch_code) from None
+        run_id = _observed_run_id(dispatch_store, dispatch_task_id)
+        if spawn_authorization is not None:
+            try:
+                spawn_authorization()
+            except Exception:
+                _reject('OPENCODE_SPAWN_AUTHORIZATION_REFUSED')
     _, _, current_manifest_sha256, current_manifest = _screen_sources(
         root, read_paths)
     if (current_manifest_sha256 != source_manifest_sha256 or
@@ -1051,6 +1074,7 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
 
     remote_executable = (host_entry.get('executable')
                          if isinstance(host_entry, Mapping) else None)
+    host_name = host_entry.get('host') if isinstance(host_entry, Mapping) else None
     cli_arguments = _cli_arguments(model)
     started = time.monotonic()
     started_at = _utc_now()
@@ -1119,7 +1143,7 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
             source_manifest_sha256=source_manifest_sha256,
             task_id=dispatch_task_id, run_id=run_id, started_at=started_at,
             ended_at=ended_at, elapsed_ms=elapsed,
-            fallback_reason=_remote_fallback_reason(remote))
+            fallback_reason=_remote_fallback_reason(remote), host=host_name)
     raw = result.get('stdout') if type(result.get('stdout')) is bytes else b''
     stderr = result.get('stderr') if type(result.get('stderr')) is bytes else b''
     return DirectResult(
@@ -1143,6 +1167,7 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
         stderr_excerpt=developer_stderr.safe_excerpt(stderr),
         launch_state=launch_state,
         executed_on='HOST',
+        executed_host=host_name,
     )
 
 
@@ -1153,7 +1178,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
         steps=DEFAULT_AGENT_STEPS,
         workflow_grant_base_commit=None, workflow_grant_issue=None,
         host_entry=None, head_sha=None, ref=None, account_name=None,
-        dir_transport=None, process_transport=None):
+        dir_transport=None, process_transport=None, more_host_entries=()):
     """Invoke one bounded OpenCode run in the existing D6 task worktree.
 
     timeout_seconds None uses the opencode route default_timeout; a given value
@@ -1177,6 +1202,13 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
     is remade on the Mac in this same call, keeping the attempt's one dispatch
     authorization; a launched or uncertain attempt is never remade. The result
     then names where it ran and why it fell back.
+
+    more_host_entries (optional, #4028) are the hosts named after host_entry,
+    in order. The run goes to the next one only when the host before it has no
+    free place or is proven unreachable, with proof that nothing started there;
+    any other outcome ends the call. The Mac fallback needs every named host
+    proven unreachable; when any of them was full, the first such refusal is
+    raised instead. All attempts share the one dispatch authorization.
 
     delivered_callback (optional, no arguments) is called once at the delivery
     boundary (#1502 WP-F design section 2.2 step 5): after os.write has
@@ -1208,10 +1240,12 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
     timeout_seconds = resolved_timeout(timeout_seconds)
     fallback_reason = None
     fallback_run_id = None
-    if host_entry is not None:
+    no_free_place = None
+    hosts = () if host_entry is None else (host_entry, *more_host_entries)
+    for position, entry in enumerate(hosts):
         try:
             return _run_remote(
-                host_entry=host_entry, root=root, read_paths=read_paths,
+                host_entry=entry, root=root, read_paths=read_paths,
                 write_paths=write_paths, payload=payload,
                 config=configuration(read_paths=read_paths,
                                      write_paths=write_paths, model=model,
@@ -1225,16 +1259,25 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                 source_file_count=source_file_count,
                 source_manifest_sha256=source_manifest_sha256,
                 source_manifest=source_manifest,
-                dir_transport=dir_transport, process_transport=process_transport)
+                dir_transport=dir_transport, process_transport=process_transport,
+                authorized=position > 0, run_id=fallback_run_id)
         except DirectOpenCodeError as exc:
             # #3987: only a connection failure or a timeout that proved nothing
             # started on the host is remade on the Mac, in this same call. The
             # remote attempt already authorized the Task once and started no
             # process there, so the Mac run keeps that one authorization.
-            if exc.fallback_reason is None:
+            # #4028: a host with no free place also lets the next named host
+            # try, under the same one authorization, but never the Mac.
+            if _no_free_place(exc):
+                if no_free_place is None:
+                    no_free_place = exc
+            elif exc.fallback_reason is None:
                 raise
-            fallback_reason = exc.fallback_reason
+            else:
+                fallback_reason = exc.fallback_reason
             fallback_run_id = exc.run_id
+    if no_free_place is not None:
+        raise no_free_place
     executable = executable or shutil.which('opencode')
     if not executable or not os.path.isabs(executable):
         _reject('OPENCODE_RUNTIME_UNAVAILABLE')
