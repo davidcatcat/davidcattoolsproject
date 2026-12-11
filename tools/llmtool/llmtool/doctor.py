@@ -116,9 +116,10 @@ REMOTE_DOCTOR_FAILED = 'REMOTE_DOCTOR_FAILED'
 
 _REMOTE_DOCTOR_TIMEOUT_SECONDS = 30
 _REMOTE_DOCTOR_ANSWER_LIMIT = 4096
-# The same hardening the merged remote run uses for every SSH call.
+# The same hardening the merged remote run uses for every SSH call. The user's
+# SSH configuration is shut out only for an entry that does not ask for it,
+# exactly as the merged run decides it.
 _REMOTE_SSH_OPTIONS = (
-    '-F', '/dev/null',
     '-T',
     '-o', 'BatchMode=yes',
     '-o', 'ForwardAgent=no',
@@ -294,9 +295,12 @@ if __name__ == '__main__':
 '''
 
 
-def _remote_doctor_ssh_argv(host, user, port):
+def _remote_doctor_ssh_argv(host, user, port, use_user_ssh_config=False):
     """The SSH argv of the doctor call: the merged run's options, a fixed command."""
-    argv = ['ssh', *_REMOTE_SSH_OPTIONS]
+    argv = ['ssh']
+    if not use_user_ssh_config:
+        argv.extend(['-F', '/dev/null'])
+    argv.extend(_REMOTE_SSH_OPTIONS)
     if port is not None:
         argv.extend(['-p', str(port)])
     argv.append(f'{user}@{host}')
@@ -505,7 +509,8 @@ def _remote_probe_line(host_entry, account_resolver, transport):
             not (port is None or type(port) is int) or
             type(executable) is not str or type(config_dir) is not str):
         return _remote_line('ROUTE_SETTING_HOST_ENTRY_INVALID')
-    argv = _remote_doctor_ssh_argv(host, user, port)
+    argv = _remote_doctor_ssh_argv(host, user, port,
+                                   entry.get('ssh_config', False))
     script = _remote_doctor_script(executable, config_dir, _REMOTE_HOST_ENV_NAMES)
     execute = transport if transport is not None else _remote_doctor_ssh_transport
     try:
@@ -550,8 +555,9 @@ def remote_claude_line(route_setting_path=None, *, transport=None, account_resol
     The setting may name several hosts in order (select_claude_hosts, #4028
     form) and carry ``full_to_mac`` (#3987 form). A setting that names one
     host gives the one line as before. One that names several gives one line
-    per named host, in order, each ending with ``host=`` and that host's
-    setting name, and makes one bounded call per host.
+    per named host, in order, each ending with ``entry=`` and that entry's
+    1-based place in the setting, and makes one bounded call per host. The
+    line never names the host's address.
     """
     from .developer_routes import claude as claude_route
 
@@ -570,13 +576,13 @@ def remote_claude_line(route_setting_path=None, *, transport=None, account_resol
     if len(host_entries) == 1:
         return _remote_host_line(host_entries[0], account_resolver, transport)
     lines = []
-    for entry in host_entries:
+    for place, entry in enumerate(host_entries, 1):
         host = entry.get('host')
         if (type(host) is not str or not 1 <= len(host) <= 255 or
                 any(char.isspace() or not char.isprintable() for char in host)):
             return _remote_line('ROUTE_SETTING_HOST_ENTRY_INVALID')
         lines.append(_remote_host_line(entry, account_resolver, transport) +
-                     ' host=' + host)
+                     ' entry=' + str(place))
     return '\n'.join(lines)
 
 
