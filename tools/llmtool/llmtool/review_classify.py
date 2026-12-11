@@ -80,6 +80,16 @@ no other withheld marker.
 ``'unknown'``. It reads the version, not the kind: a ruling item has a version
 space too.
 
+``read_same_family_label(text, place)`` reads the same-family review label
+(#3830, docs/design/single-ai-mode-3830.md section 4.1) at the one place the
+note fixes for ``place``: ``LABEL_PLACE_PASS`` (line 5 of a PASS verdict),
+``LABEL_PLACE_OTHER_VERDICT`` (line 4 of any other verdict) or
+``LABEL_PLACE_RULING`` (the fourth non-empty line of a ruling). It returns
+``{'author': family, 'reviewer': family}`` or ``None``. A missing, malformed,
+repeated or misplaced label, a non-str text and an unknown place all give
+``None``; it never raises. The label is never proof of family: callers work
+the family out again from the Task. It is the only reader of the label.
+
 Differences from ``review_result.review_kind`` as it was before it read this
 module (the difference list; the test module test_review_classify_2680 asserts
 both values side by side for each, with a frozen copy of the old function).
@@ -515,6 +525,74 @@ def classify_version_space(item):
 def is_listed_word(word, place):
     """True exactly when section 3 lists word for place (ruling words included)."""
     return _listed_category(word, place) != UNKNOWN
+
+
+# #3830 T1: the same-family review label (design note section 4.1). One line:
+#   LLMTOOL-SAME-FAMILY-REVIEW v1 author=<family> reviewer=<family>
+# A verdict carries it as the first line after the whole header: line 5 of a
+# PASS (marker, Verdict line, ACCEPT line, binding line, label) and line 4 of
+# any other verdict (marker, Verdict line, binding line, label). A ruling
+# carries it as its fourth non-empty line.
+SAME_FAMILY_LABEL_PREFIX = 'LLMTOOL-SAME-FAMILY-REVIEW'
+_SAME_FAMILY_LABEL_VERSION = 'v1'
+LABEL_PLACE_PASS = 'pass_verdict'
+LABEL_PLACE_OTHER_VERDICT = 'other_verdict'
+LABEL_PLACE_RULING = 'ruling'
+LABEL_PLACES = (LABEL_PLACE_PASS, LABEL_PLACE_OTHER_VERDICT, LABEL_PLACE_RULING)
+# Zero-based index of the label line in the lines each place counts.
+_LABEL_LINE_INDEX = {LABEL_PLACE_PASS: 4, LABEL_PLACE_OTHER_VERDICT: 3,
+                     LABEL_PLACE_RULING: 3}
+_FAMILY_FIRST = frozenset('abcdefghijklmnopqrstuvwxyz')
+_FAMILY_CHARS = _FAMILY_FIRST | _DIGITS | frozenset('-')
+_FAMILY_MAX_CHARS = 32
+
+
+def _is_family_token(value):
+    """A lower-case family name: a letter, then letters, digits or '-'."""
+    return (1 <= len(value) <= _FAMILY_MAX_CHARS and value[0] in _FAMILY_FIRST and
+            all(char in _FAMILY_CHARS for char in value))
+
+
+def _label_fields(line):
+    """Return ``(author, reviewer)`` of an exact label line, else None."""
+    parts = line.split(' ')
+    if (len(parts) != 4 or parts[0] != SAME_FAMILY_LABEL_PREFIX or
+            parts[1] != _SAME_FAMILY_LABEL_VERSION or
+            not parts[2].startswith('author=') or
+            not parts[3].startswith('reviewer=')):
+        return None
+    author = parts[2][len('author='):]
+    reviewer = parts[3][len('reviewer='):]
+    if not (_is_family_token(author) and _is_family_token(reviewer)):
+        return None
+    return author, reviewer
+
+
+def read_same_family_label(text, place):
+    """Return ``{'author': family, 'reviewer': family}`` of the label, or None.
+
+    ``place`` is one of ``LABEL_PLACES``. The verdict places count every line
+    of the text (split on LF); the ruling place counts non-empty lines only.
+    CRLF pairs are read as LF. The label is read only when exactly one line of
+    the text starts with the label prefix, that line stands at the place's
+    line, and it has the exact form. Anything else, including a non-str text or
+    an unknown place, is no label (None). Never raises. The label states what
+    the Reviewer wrote; it is never proof of family.
+    """
+    if type(text) is not str or type(place) is not str or place not in _LABEL_LINE_INDEX:
+        return None
+    lines = text.replace('\r\n', '\n').split('\n')
+    if place == LABEL_PLACE_RULING:
+        lines = [line for line in lines if line.strip()]
+    if sum(line.lstrip().startswith(SAME_FAMILY_LABEL_PREFIX) for line in lines) != 1:
+        return None
+    index = _LABEL_LINE_INDEX[place]
+    if len(lines) <= index:
+        return None
+    fields = _label_fields(lines[index])
+    if fields is None:
+        return None
+    return {'author': fields[0], 'reviewer': fields[1]}
 
 
 def is_known(value):
