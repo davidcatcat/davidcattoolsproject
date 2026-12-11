@@ -13,6 +13,7 @@ import itertools
 import json
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -284,6 +285,13 @@ class BoundaryTests(unittest.TestCase):
         def drop():
             for name in [name for name in sys.modules if name.startswith('llmtool.')]:
                 del sys.modules[name]
+            # A submodule left as a package attribute would satisfy
+            # ``from . import name`` without loading it, so the next order
+            # would not start from a clean package.
+            for name in [name for name, value in vars(package).items()
+                         if isinstance(value, types.ModuleType) and
+                         getattr(value, '__name__', '').startswith('llmtool.')]:
+                delattr(package, name)
 
         try:
             for order in itertools.permutations(self.FAMILY_MODULES):
