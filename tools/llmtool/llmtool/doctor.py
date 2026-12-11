@@ -125,6 +125,10 @@ _REMOTE_SSH_OPTIONS = (
     '-o', 'ForwardX11=no',
     '-o', 'ClearAllForwardings=yes',
     '-o', 'PermitLocalCommand=no',
+    # #3718: the same connection and liveness bounds as the merged run.
+    '-o', 'ConnectTimeout=10',
+    '-o', 'ServerAliveInterval=15',
+    '-o', 'ServerAliveCountMax=3',
 )
 # The fixed remote command: the script arrives on stdin, never as arguments.
 _REMOTE_DOCTOR_COMMAND = ('python3', '-I', '-X', 'utf8', '-')
