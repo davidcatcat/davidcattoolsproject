@@ -94,8 +94,6 @@ def failure_excerpt(outputs,work,home):
     def safe_line(line):
         line=line.replace(work,"<REMOTE_WORKDIR>").replace(home,"<REMOTE_HOME>")
         if not SENSITIVE.search(line): return line
-        # A fully-qualified test id can resemble the JWT detector; ignore
-        # only that shape inside a FAIL/ERROR header, still screening the rest.
         if re.fullmatch(r"(?:FAIL|ERROR): [A-Za-z0-9_.-]+ \([A-Za-z0-9_.]+\)",line):
             without_test_id=re.sub(r"\([A-Za-z0-9_.]+\)","()",line)
             if not SENSITIVE.search(without_test_id): return line
@@ -110,7 +108,6 @@ def failure_excerpt(outputs,work,home):
             header=safe_line(lines[index])
             if header is not None: block.append(header)
             index+=1
-            # Skip the dashed separator, then keep the traceback to the next one.
             if index<len(lines) and re.match(r"^(?:={10,}|-{10,})$",lines[index]):
                 index+=1
             while index<len(lines) and not re.match(r"^(?:={10,}|-{10,})$",lines[index]):
@@ -127,7 +124,6 @@ def failure_excerpt(outputs,work,home):
             encoded=(safe+"\n").encode("utf8")
             if len(kept)>=max_lines or size+len(encoded)>max_bytes:
                 if kept: break
-                # #3811 F2: keep a bounded, filtered piece of an oversized line.
                 room=max_bytes-size-1
                 if room<=0: break
                 safe=safe.encode("utf8")[:room].decode("utf8","ignore")
@@ -137,8 +133,6 @@ def failure_excerpt(outputs,work,home):
             kept.append(safe); size+=len(encoded)
         kept.reverse()
         return kept
-    # #3811: failed_outputs pairs stdout/stderr per module; keep report blocks
-    # first, then a filtered tail for a module that printed no report block.
     module_tails=[]
     for offset in range(0,len(outputs),2):
         pair=outputs[offset:offset+2]
@@ -148,9 +142,6 @@ def failure_excerpt(outputs,work,home):
             excerpt_lines,report=report_lines(output.decode("utf8","replace").splitlines())
             found.extend(excerpt_lines)
             matched=matched or report
-        # #3811 F1: a report block that safe_line filters away entirely must
-        # not fall back to unrelated module output; keep the pre-existing
-        # empty result for that module.
         if matched:
             blocks.extend(found)
         else:
@@ -176,8 +167,6 @@ def failure_excerpt(outputs,work,home):
             for line in reversed(tail):
                 encoded=(line+"\n").encode("utf8")
                 if len(kept_tail)>=line_cap or size+len(encoded)>byte_cap:
-                    # #3811 F1: a module whose newest line alone exceeds its
-                    # share still keeps a bounded, filtered final line.
                     if not kept_tail and size==0 and line_cap>0 and byte_cap>1:
                         line=line.encode("utf8")[:byte_cap-1].decode("utf8","ignore")
                         if line: kept_tail.append(line)
