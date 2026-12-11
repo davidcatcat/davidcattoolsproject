@@ -16,12 +16,16 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import tempfile
 import unittest
+from unittest import mock
 
 from llmtool import developer_run_place as place
+from llmtool import opencode_direct_developer
 from llmtool import remote_developer_run as rdr
 from llmtool import remote_route_setting as rrs
 from llmtool import task_store
+from llmtool.developer_routes.base import RouteError
 from llmtool.errors import LLMToolError
 from llmtool.opencode_direct_developer import DirectOpenCodeError, DirectResult
 
@@ -101,6 +105,31 @@ class ClaudeRunPlaceTests(_TmpCase):
                 # The existing excerpt line is unchanged: a host run is not
                 # named there.
                 self.assertTrue(_names_no_place(developer))
+
+    def test_the_mac_is_named_only_once_its_run_reaches_the_launch(self):
+        # Security v91 F3: a refusal before the Mac run's launch boundary ran
+        # nothing there; a run that reached it names the Mac.
+        def refused_before_launch(route, request, *, gate, boundary, snapshot, on_launch):
+            raise RouteError('CLAUDE_DISPATCH_DENIED', blocked_reason='OWNER_DISPATCH_DENIED')
+
+        requests = []
+        local = _local_runner(requests)
+
+        def launched(route, request, *, on_launch, **kwargs):
+            on_launch()
+            return local(route, request, **kwargs)
+
+        mac_setting = json.dumps({'route': 'mac'}).encode('utf-8')
+        refused = _Run(self.tmp, name='refused', setting=mac_setting,
+                       route_runner=refused_before_launch, dir_transport=_never,
+                       process_transport=_never)
+        self.assertEqual(refused.run(), 1)
+        self.assertNotIn('run_place', refused.developer)
+        ran = _Run(self.tmp, name='launched', setting=mac_setting, route_runner=launched,
+                   dir_transport=_never, process_transport=_never)
+        self.assertEqual(ran.run(), 0)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(ran.developer['run_place'], MAC)
 
     def test_a_refused_setting_sends_the_run_nowhere(self):
         run = _Run(self.tmp, setting=_setting(full_to_mac='on'), route_runner=_never,
@@ -184,6 +213,66 @@ class OpenCodeRunPlaceTests(unittest.TestCase):
         counter = place.AttemptCounter()
         check = counter.wrap(lambda: True)
         self.assertEqual((check(), check(), counter.count), (True, True, 2))
+
+
+def _not_launched(code, **changes):
+    return DirectOpenCodeError(code, launch_state=rdr.LAUNCH_STATE_NOT_LAUNCHED, **changes)
+
+
+class OpenCodeAdapterAttributionTests(unittest.TestCase):
+    """Security v91 F1: the real adapter loop names the host its error belongs to.
+
+    Only the adapter's one-host step is replaced: it makes the attempt's own
+    pre-start check, as the real one does first, and then ends that host's
+    attempt with the given error. No connection or process is made.
+    """
+
+    HOSTS = OpenCodeRunPlaceTests.HOSTS
+
+    def _place(self, hosts, outcomes):
+        counter = place.AttemptCounter()
+        pending = list(outcomes)
+
+        def one_host(*, prelaunch_validate, **kwargs):
+            prelaunch_validate()
+            raise pending.pop(0)
+
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(opencode_direct_developer, '_run_remote', one_host):
+            with self.assertRaises(DirectOpenCodeError) as caught:
+                opencode_direct_developer.run(
+                    root=root, read_paths=['notes.txt'], write_paths=['notes.txt'],
+                    prompt='Edit notes.txt.', prelaunch_validate=counter.wrap(lambda: True),
+                    dispatch_store=object(), dispatch_task_id='task-1',
+                    host_entry=hosts[0], more_host_entries=tuple(hosts[1:]),
+                    head_sha='0' * 40, ref='task-branch')
+        self.assertEqual(pending, [])
+        error = caught.exception
+        return error.direct_opencode_code, place.opencode(
+            error, hosts, counter.count, counter.raised_in(error, len(hosts)))
+
+    def test_every_host_full_names_the_first_full_host(self):
+        unreachable = dict(fallback_reason='HOST_UNREACHABLE')
+        cases = (
+            # Unreachable, then two full hosts: the second host's refusal.
+            ((_not_launched('REMOTE_CONNECTION_FAILED', **unreachable),
+              _not_launched(rdr.REMOTE_HOST_BUSY), _not_launched(rdr.REMOTE_HOST_HELD)),
+             rdr.REMOTE_HOST_BUSY, {'where': 'HOST', 'alias': 'buildbox'}),
+            # Full, unreachable, full: the first host's refusal.
+            ((_not_launched(rdr.REMOTE_HOST_HELD),
+              _not_launched('REMOTE_CONNECTION_FAILED', **unreachable),
+              _not_launched(rdr.REMOTE_HOST_BUSY)),
+             rdr.REMOTE_HOST_HELD, _position(1)),
+        )
+        for outcomes, code, expected in cases:
+            with self.subTest(code=code):
+                self.assertEqual(self._place(self.HOSTS, outcomes), (code, expected))
+
+    def test_a_last_host_refusal_before_any_connection_names_that_host(self):
+        outcomes = (_not_launched(rdr.REMOTE_HOST_BUSY),
+                    DirectOpenCodeError('OPENCODE_SOURCE_CHANGED'))
+        self.assertEqual(self._place(self.HOSTS[:2], outcomes),
+                         ('OPENCODE_SOURCE_CHANGED', {'where': 'HOST', 'alias': 'buildbox'}))
 
 
 class StoreFieldTests(unittest.TestCase):

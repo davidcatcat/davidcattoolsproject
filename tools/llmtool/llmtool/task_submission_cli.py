@@ -5,6 +5,7 @@ import contextlib
 import copy
 from functools import wraps
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -8718,8 +8719,12 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
             developer.update(state='DEVELOPER_UNAVAILABLE',
                               error_code=exc.direct_opencode_code)
         # #3963: where this call sent the run; none when it was refused first.
+        # The named host attempt that raised the error decides when known
+        # (the first full host after every host was tried, or a host that
+        # refused before any connection).
         _record_run_place(developer, developer_run_place.opencode(
-            exc, place_hosts, place_attempts.count) if run_called else None)
+            exc, place_hosts, place_attempts.count,
+            place_attempts.raised_in(exc, len(place_hosts))) if run_called else None)
         # #3347: same rule as the run_route routes; a no-op unless the
         # refusal carries fixed snapshot facts.
         _attach_snapshot_failure_cause(developer, exc)
@@ -10142,6 +10147,20 @@ def _claude_mac_place():
                            fallback_reason=_CLAUDE_MAC_FULL_FALLBACK)
 
 
+def _route_runner_takes_on_launch(runner):
+    """True when ``runner`` names an ``on_launch`` keyword (run_route does).
+
+    An injected route runner (tests) without it keeps its own signature.
+    Never raises.
+    """
+    try:
+        parameter = inspect.signature(runner).parameters.get('on_launch')
+    except Exception:
+        return False
+    return parameter is not None and parameter.kind in (
+        inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+
+
 def _attach_claude_run_place(developer, place):
     """Say that a Claude Developer run went to the Mac, and why, for the PM.
 
@@ -10221,7 +10240,9 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     #3963: every outcome after the setting was read also keeps where the run
     was sent as ``developer.run_place`` (developer_run_place): the Mac, or the
     named host the outcome belongs to (the first full one when every host was
-    full), by its SSH alias or its position in the setting.
+    full), by its SSH alias or its position in the setting. The Mac is named
+    only once the Mac run reached its launch boundary (run_route's
+    ``on_launch``); a refusal before it names no place.
     """
     retry = expected_failed_developer is not None
     owner_ref = getattr(args, 'owner_ref', None)
@@ -10300,10 +10321,12 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         claude_route_setting_path() if route_setting_path is None else route_setting_path)
     # Set only when a run goes to the Mac because no named host had a free place.
     run_place = None
-    # #3963: where the run was sent (developer.run_place): the Mac for the Mac
-    # route, else set once a named host is asked, below. Written only with the
-    # outcome, never earlier: the dispatch gate compares the stored record.
-    place_record = developer_run_place.mac() if claude_route == CLAUDE_ROUTE_MAC else None
+    # #3963: where the run was sent (developer.run_place): set once a named
+    # host is asked, or once the Mac run reaches its launch boundary (security
+    # v91 F3: a refusal before that ran nothing and names no place), below.
+    # Written only with the outcome, never earlier: the dispatch gate compares
+    # the stored record.
+    place_record = None
     if claude_route == CLAUDE_ROUTE_MAC:
         executable = shutil.which('claude')
         if executable is None:
@@ -10527,7 +10550,9 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 # free place (busy or held) and NOT_LAUNCHED: this run started
                 # nothing on any host, so the same request runs on the Mac.
                 run_place = _claude_mac_place()
-                place_record = developer_run_place.mac()
+                # #3963 (security v91 F3): the Mac place is set only at the
+                # Mac run's launch boundary, below.
+                place_record = None
                 executable = shutil.which('claude')
                 if executable is None:
                     raise RouteError('CLAUDE_MAC_UNAVAILABLE')
@@ -10539,8 +10564,22 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 route.config['executable'] = executable
                 route_request = dict(route_request, executable=executable)
             execute = run_route if route_runner is None else route_runner
+
+            def mark_mac_launch():
+                # run_route calls this right before the process starts, after
+                # every dispatch, D6 and boundary refusal.
+                nonlocal place_record
+                place_record = developer_run_place.mac()
+
+            if _route_runner_takes_on_launch(execute):
+                launch_kwargs = {'on_launch': mark_mac_launch}
+            else:
+                # An injected route runner (tests) without the launch callback
+                # keeps its own signature; the place is set as it is called.
+                mark_mac_launch()
+                launch_kwargs = {}
             result = execute(route, route_request, gate=route_gate, boundary=GatedBoundary(),
-                             snapshot=capture_snapshot)
+                             snapshot=capture_snapshot, **launch_kwargs)
         else:
             if remote_run['kind'] == REMOTE_OUTCOME_FAILED:
                 # Launched, ended with a known failure and confirmed cleanup:
