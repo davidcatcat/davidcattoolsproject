@@ -123,7 +123,10 @@ class RunBuilderTests(unittest.TestCase):
                 code, out, err = runner(
                     [EXECUTABLE, '-p', 'hi'], '/local/d6', {}, 30)
 
-                self.assertEqual((code, out, err), (0, b'ok', b''))
+                # A Claude run passes the host output through the same line
+                # filter the Mac run uses, which ends a non-JSON line with a
+                # newline; pin the bytes that filter yields.
+                self.assertEqual((code, out, err), (0, b'ok\n', b''))
                 self.assertEqual(len(calls), 1)
                 _assert_liveness(self, calls[0])
                 if use_user_ssh_config:
