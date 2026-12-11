@@ -1752,10 +1752,41 @@ CONTINUES_LOCK_NAME = '.task-continues.lock'
 # #3353: the lock file also holds the holder's Task ID (or pending) and start
 # time while the lock is held; the metadata is cleared before the lock release.
 CONTINUES_LOCK_HOLDER_PENDING = 'pending'
+# #3353 timing: once check_continues starts, the record also names the part of
+# the locked work in progress ('part') and the seconds each finished part took
+# ('parts'), in this order. A record with only holder and started_at (written
+# before this change, or before the first part) reads as before.
+CONTINUES_LOCK_PARTS = ('list_store', 'read_predecessor', 'scan_successors',
+                        'walk_chain', 'create')
 _CONTINUES_LOCK_METADATA_MAX_BYTES = 256
+_CONTINUES_LOCK_TIMED_MAX_BYTES = 512
+# The clock that times the parts; a test replaces it with a stand-in clock.
+_continues_part_clock = time.monotonic
+
+
+def _continues_lock_parts(value):
+    """{part: seconds} for finished parts in CONTINUES_LOCK_PARTS order, or None.
+
+    Only known part names and finite seconds >= 0 are kept; anything else is
+    doubt (None). Never carries anything but part names and seconds.
+    """
+    if type(value) is not dict or any(name not in CONTINUES_LOCK_PARTS for name in value):
+        return None
+    parts = {}
+    for name in CONTINUES_LOCK_PARTS:
+        if name not in value:
+            continue
+        seconds = value[name]
+        if (type(seconds) not in (int, float) or not math.isfinite(seconds) or
+                seconds < 0):
+            return None
+        parts[name] = seconds
+    return parts
 # The continues lock fd and start time of the lock this thread currently holds,
 # so check_continues can name its Task in the metadata without a caller change.
 _CONTINUES_LOCK_STATE = threading.local()
+_CONTINUES_STATE_FIELDS = ('store', 'fd', 'started_at', 'holder', 'part',
+                           'part_since', 'parts')
 CHAIN_LOCK_SUFFIX = '.chain.lock'
 LINEAGE_LOCK_TIMEOUT_SECONDS = 10.0
 ASSIGNMENTS_MAX_BYTES = 256 * 1024
@@ -7280,41 +7311,71 @@ class TaskStore:
         pending and no start time. This never changes the lock itself, so a
         stale record from a crashed holder can never block a later lock.
         """
+        return TaskStore._continues_lock_record_at(directory)[:2]
+
+    @staticmethod
+    def _continues_lock_record_at(directory):
+        """(holder, started_at, part, parts) from the continues lock file.
+
+        A record with only holder and started_at reads exactly as before this
+        change, with part and parts None. A timed record also carries the part
+        in progress and {finished part: seconds}; any doubt in either shape is
+        pending with no start time and no parts.
+        """
+        doubt = (CONTINUES_LOCK_HOLDER_PENDING, None, None, None)
         try:
             fd = os.open(CONTINUES_LOCK_NAME,
                          os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                          dir_fd=directory)
         except OSError:
-            return CONTINUES_LOCK_HOLDER_PENDING, None
+            return doubt
         try:
             info = os.fstat(fd)
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
                     stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or
-                    info.st_size > _CONTINUES_LOCK_METADATA_MAX_BYTES):
-                return CONTINUES_LOCK_HOLDER_PENDING, None
-            raw = os.read(fd, _CONTINUES_LOCK_METADATA_MAX_BYTES + 1)
+                    info.st_size > _CONTINUES_LOCK_TIMED_MAX_BYTES):
+                return doubt
+            raw = os.read(fd, _CONTINUES_LOCK_TIMED_MAX_BYTES + 1)
         except OSError:
-            return CONTINUES_LOCK_HOLDER_PENDING, None
+            return doubt
         finally:
             os.close(fd)
+        if len(raw) > _CONTINUES_LOCK_TIMED_MAX_BYTES:
+            return doubt
         try:
             value = json.loads(raw.decode('utf-8'))
         except Exception:
-            return CONTINUES_LOCK_HOLDER_PENDING, None
-        if (type(value) is not dict or
-                set(value) != {'holder', 'started_at'} or
-                (value['holder'] != CONTINUES_LOCK_HOLDER_PENDING and
-                 not _safe_identifier(value['holder'], TASK_ID))):
-            return CONTINUES_LOCK_HOLDER_PENDING, None
+            return doubt
+        if type(value) is not dict:
+            return doubt
+        if set(value) == {'holder', 'started_at'}:
+            # The two-field record: the size limit and checks it always had.
+            if len(raw) > _CONTINUES_LOCK_METADATA_MAX_BYTES:
+                return doubt
+            part, parts = None, None
+        elif set(value) == {'holder', 'started_at', 'part', 'parts'}:
+            part, parts = value['part'], _continues_lock_parts(value['parts'])
+            if part not in CONTINUES_LOCK_PARTS or parts is None or part in parts:
+                return doubt
+        else:
+            return doubt
+        if (value['holder'] != CONTINUES_LOCK_HOLDER_PENDING and
+                not _safe_identifier(value['holder'], TASK_ID)):
+            return doubt
         started_at = value['started_at']
         if (type(started_at) not in (int, float) or isinstance(started_at, bool) or
                 not math.isfinite(started_at)):
-            return CONTINUES_LOCK_HOLDER_PENDING, None
-        return value['holder'], started_at
+            return doubt
+        return value['holder'], started_at, part, parts
 
     @staticmethod
-    def _write_continues_lock_metadata(lock_fd, holder, started_at):
-        raw = _json_bytes({'holder': holder, 'started_at': started_at})
+    def _write_continues_lock_metadata(lock_fd, holder, started_at, part=None, parts=None):
+        record = {'holder': holder, 'started_at': started_at}
+        if part is not None:
+            record.update(part=part, parts=dict(parts or {}))
+        raw = _json_bytes(record)
+        if len(raw) > _CONTINUES_LOCK_TIMED_MAX_BYTES:
+            raw = _json_bytes({'holder': holder, 'started_at': started_at})
         os.lseek(lock_fd, 0, os.SEEK_SET)
         os.ftruncate(lock_fd, 0)
         offset = 0
@@ -7348,8 +7409,36 @@ class TaskStore:
         started_at = getattr(state, 'started_at', None)
         if started_at is None:
             return
-        self._write_continues_lock_metadata(state.fd, holder, started_at)
+        self._write_continues_lock_metadata(state.fd, holder, started_at,
+                                            getattr(state, 'part', None),
+                                            getattr(state, 'parts', None))
         state.holder = holder
+
+    def continues_lock_part(self, part):
+        """#3353 timing: record that this thread's continues lock enters part.
+
+        The part in progress ends now; its seconds, by _continues_part_clock,
+        join the finished parts. Only a known part name and seconds are
+        recorded. A thread that holds no continues lock, an unknown part or a
+        part already finished is left unchanged. Measuring only: this never
+        changes the lock, a check or what is read.
+        """
+        state = _CONTINUES_LOCK_STATE
+        if (getattr(state, 'store', None) is not self or
+                getattr(state, 'fd', None) is None or
+                getattr(state, 'started_at', None) is None or
+                part not in CONTINUES_LOCK_PARTS):
+            return
+        parts = dict(getattr(state, 'parts', None) or {})
+        if part in parts or part == getattr(state, 'part', None):
+            return
+        now = _continues_part_clock()
+        current, since = getattr(state, 'part', None), getattr(state, 'part_since', None)
+        if current is not None and since is not None:
+            parts[current] = round(max(0.0, float(now - since)), 3)
+        self._write_continues_lock_metadata(state.fd, state.holder, state.started_at,
+                                            part, parts)
+        state.part, state.part_since, state.parts = part, now, parts
 
     @contextlib.contextmanager
     def continues_lock(self, holder=None):
@@ -7360,7 +7449,9 @@ class TaskStore:
         wait is TASK_CONTINUES_LOCK_BUSY. While held, the lock file keeps the
         holder's Task ID (or pending) and its start time; that metadata is
         cleared before the lock is released on every path, including errors.
-        #3353: the refusal carries that metadata and the held seconds.
+        #3353: the refusal carries that metadata and the held seconds and, when
+        the holder's record is timed, the part in progress and the seconds of
+        each finished part.
         """
         if holder != CONTINUES_LOCK_HOLDER_PENDING:
             holder = (holder if _safe_identifier(holder, TASK_ID)
@@ -7374,23 +7465,28 @@ class TaskStore:
                     code='TASK_CONTINUES_LOCK',
                     timeout=LINEAGE_LOCK_TIMEOUT_SECONDS)
             except LLMToolError as error:
-                held_holder, started_at = self._continues_lock_metadata_at(directory)
+                held_holder, started_at, part, parts = self._continues_lock_record_at(
+                    directory)
                 error.continues_holder = held_holder
                 error.continues_held_seconds = (
                     0 if started_at is None
                     else max(0, int(time.time() - started_at)))
+                if part is not None:
+                    error.continues_part = part
+                    error.continues_parts = parts
                 raise
             state = _CONTINUES_LOCK_STATE
-            previous = (getattr(state, 'store', None), getattr(state, 'fd', None),
-                        getattr(state, 'started_at', None), getattr(state, 'holder', None))
+            previous = tuple(getattr(state, name, None) for name in _CONTINUES_STATE_FIELDS)
             started_at = time.time()
             try:
                 self._write_continues_lock_metadata(lock_fd, holder, started_at)
                 state.store, state.fd = self, lock_fd
                 state.started_at, state.holder = started_at, holder
+                state.part, state.part_since, state.parts = None, None, {}
                 yield
             finally:
-                state.store, state.fd, state.started_at, state.holder = previous
+                for name, value in zip(_CONTINUES_STATE_FIELDS, previous):
+                    setattr(state, name, value)
                 try:
                     self._clear_continues_lock_metadata(lock_fd)
                 finally:
