@@ -152,7 +152,8 @@ class IncidentRemoteTestTests(unittest.TestCase):
             config, HEAD, HEAD, ('test_alpha',), *remote_test._remote_test_timeouts()))
         self.assertEqual(argv[:5], ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10'])
         self.assertIs(script, remote_test._REMOTE_SCRIPT)
-        self.assertEqual(timeout, remote_test._SSH_TIMEOUT)
+        # #4052: the call's length is the shipped window, not the old default.
+        self.assertEqual(timeout, remote_test._ssh_timeout())
 
         stored = self.stored()
         self.assertEqual(result['record_sha256'], stored['record_sha256'])
