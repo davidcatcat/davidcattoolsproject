@@ -24,6 +24,10 @@ from . import repair_policy
 from .errors import LLMToolError
 # After repair_policy: repair_policy_limits reads that module object on import.
 from .repair_policy_limits import SINGLE_AI_MODE_KEY
+# Imported at module load, never inside a call: a call may run while the
+# policy source is replaced, and reviewer_families' import chain must never
+# load under a replaced (or refusing) policy reader.
+from . import reviewer_families
 
 
 def enabled():
@@ -53,10 +57,6 @@ def same_family_allowed(families, key):
     Reviewer ``key`` has a known family (``reviewer_families.REVIEWER_FAMILIES``)
     and that family is among ``families``. Every other case is False.
     """
-    # Imported here so this small module stays free of the heavy import chain
-    # of reviewer_families for callers that only ask ``enabled``.
-    from . import reviewer_families
-
     if not _known_families(families) or type(key) is not str:
         return False
     family = reviewer_families.REVIEWER_FAMILIES.get(key)
