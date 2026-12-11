@@ -8,6 +8,7 @@ parses the same arguments and decides with the script's own publication rule.
 No network and no credential-shaped string is used.
 """
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -23,6 +24,7 @@ _LLMTOOL_ROOT = Path(__file__).resolve().parent.parent
 if str(_LLMTOOL_ROOT) not in sys.path:
     sys.path.insert(0, str(_LLMTOOL_ROOT))
 
+from llmtool import github_events
 from llmtool import task_end_worktrees as tew
 
 _SCRIPT = _LLMTOOL_ROOT / 'scripts' / tew.LIFECYCLE_SCRIPT
@@ -33,6 +35,8 @@ _SPEC.loader.exec_module(lifecycle)
 TASK = 'task-root'
 NAME = 'wt-dev'
 BRANCH = 'feat/wt-dev'
+PR = 529
+OTHER_PR = 530
 OTHER_SHA = 'a' * 40
 _REAL_RUN = subprocess.run
 
@@ -83,15 +87,31 @@ class SquashEvidenceTests(unittest.TestCase):
         os.chmod(entry, 0o600)
         self.commands = []
 
-    def _event(self, **overrides):
-        event = {'source': 'GITHUB', 'marker_type': 'merge',
-                 'marker_status': 'MERGED', 'source_sha': self.pr_head,
-                 'merge_sha': self.squash}
+    def _event(self, *, pr=PR, squash=None, **overrides):
+        """A merge event made by ``github_events`` itself, then overridden.
+
+        Only the store is a stand-in; it joins the fields as the Task store
+        does.
+        """
+        squash = self.squash if squash is None else squash
+
+        def record_completion_event(task_id, *, github_metadata, **fields):
+            return {'event': dict(fields, task_id=task_id, **github_metadata)}
+
+        task = {'task_id': TASK, 'run_id': '1' * 32}
+        store = SimpleNamespace(
+            get=lambda task_id: task,
+            record_completion_event=record_completion_event)
+        event_id = hashlib.sha256(
+            f'GITHUB\0merge\0{pr}\0{squash}'.encode()).hexdigest()[:32]
+        event = github_events._record(
+            store, task, f'github-session-{pr}', event_id, pr, None,
+            'merge', 'MERGED', squash)
         event.update(overrides)
         return event
 
     def _attempt(self, **overrides):
-        attempt = {'pr': 529, 'head_sha': self.pr_head, 'state': 'MERGED',
+        attempt = {'pr': PR, 'head_sha': self.pr_head, 'state': 'MERGED',
                    'claimed_at': '2026-12-11T00:00:00Z'}
         attempt.update(overrides)
         return attempt
@@ -156,26 +176,20 @@ class SquashEvidenceTests(unittest.TestCase):
         self.assertFalse(self.root.exists())
 
     def test_a_head_other_than_the_recorded_one_is_kept_despite_forged_state(self):
-        def one_more():
-            return _commit(self.root, 'more.txt', 'more')
-
-        def another():
-            _git(self.root, 'reset', '-q', '--hard', self.base_sha)
-            return _commit(self.root, 'another.txt', 'another')
-
-        for move in (one_more, another):
-            with self.subTest(move=move.__name__):
-                move()
+        for label, parent in (('one-more', self.pr_head),
+                              ('another', self.base_sha)):
+            with self.subTest(head=label):
+                _git(self.root, 'reset', '-q', '--hard', parent)
                 # Everything a Developer can write says this HEAD was merged:
                 # a committed file and message, a tag, and the reported result.
                 (self.root / 'claim.json').write_text(json.dumps(
-                    {'merge_attempt': self._attempt(), 'round': move.__name__}),
+                    {'merge_attempt': self._attempt(), 'round': label}),
                     encoding='utf-8')
                 _git(self.root, 'add', 'claim.json')
                 _git(self.root, 'commit', '-q', '-m',
                      'merged as ' + self.squash + ' from ' + self.pr_head)
                 head = _git(self.root, 'rev-parse', 'HEAD')
-                _git(self.root, 'tag', 'merged-' + move.__name__)
+                _git(self.root, 'tag', 'merged-' + label)
                 self._assert_kept_without_the_script(self._record(
                     developer={'claude_result': {'head_sha': head},
                                'reported': {'summary': 'merged ' + head}}))
@@ -190,14 +204,19 @@ class SquashEvidenceTests(unittest.TestCase):
             'no squash commit': {'completion_events': [
                 self._event(merge_sha=None)]},
             'malformed squash commit': {'completion_events': [
-                self._event(merge_sha=self.squash.upper() + '\n')]},
-            'event for another head': {'completion_events': [
+                self._event(squash=self.squash + '\n')]},
+            'event that contradicts itself': {'completion_events': [
                 self._event(source_sha=OTHER_SHA)]},
+            'event for another PR': {'completion_events': [
+                self._event(pr=OTHER_PR)]},
+            'published PR is another': {'published_pr': {
+                'pr': OTHER_PR, 'head_sha': self.pr_head,
+                'recorded_at': '2026-12-11T00:00:00Z'}},
             'two squash commits': {'completion_events': [
-                self._event(), self._event(merge_sha=OTHER_SHA)]},
+                self._event(), self._event(squash=OTHER_SHA)]},
             'work merged by another Task': {
                 'merge_attempt': None, 'completion_events': None,
-                'merged_into': {'task_id': '1' * 32, 'pr': 529}},
+                'merged_into': {'task_id': '1' * 32, 'pr': PR}},
             'abandoned': {'abandonment': {'reason': 'synthetic'}},
         }
         for label, overrides in cases.items():

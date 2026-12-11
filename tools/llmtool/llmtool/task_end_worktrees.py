@@ -238,10 +238,13 @@ def _recorded_squash(ended_task_id, records):
     """The ``SquashEvidence`` in the ended Task's own merge record, or None.
 
     Two parts of the stored record must agree: ``merge_attempt``, where
-    llmtool's own merge step names the PR head it merged, and the GITHUB merge
-    event for that head, which names the squash commit. Anything absent,
-    malformed or contradictory gives None, so the worktree is judged without
-    evidence. Nothing reported by a Developer or found in a worktree is read.
+    llmtool's own merge step names the PR and the head it merged, and the
+    GITHUB merge event for that PR. ``github_events`` stores the PR number of
+    a merge as ``issue_number`` and the squash commit as both ``source_sha``
+    and ``merge_sha``; it stores no PR head. An event for another PR is not
+    evidence. Anything absent, malformed or contradictory gives None, so the
+    worktree is judged without evidence. Nothing reported by a Developer or
+    found in a worktree is read.
     """
     if not _ended_task_merged(ended_task_id, records):
         return None
@@ -250,18 +253,24 @@ def _recorded_squash(ended_task_id, records):
     attempt = record.get('merge_attempt')
     if type(attempt) is not dict or attempt.get('state') != 'MERGED':
         return None
+    pr = attempt.get('pr')
     pr_head = attempt.get('head_sha')
     events = record.get('completion_events')
-    if not _is_sha40(pr_head) or type(events) is not list:
+    if type(pr) is not int or not _is_sha40(pr_head) or type(events) is not list:
+        return None
+    published = record.get('published_pr')
+    if published is not None and (type(published) is not dict or
+                                  published.get('pr') != pr):
         return None
     commits = set()
     for event in events:
         if (type(event) is not dict or event.get('source') != 'GITHUB' or
                 event.get('marker_type') != 'merge' or
-                event.get('marker_status') != 'MERGED'):
+                event.get('marker_status') != 'MERGED' or
+                event.get('issue_number') != pr):
             continue
         squash = event.get('merge_sha')
-        if event.get('source_sha') != pr_head or not _is_sha40(squash):
+        if not _is_sha40(squash) or event.get('source_sha') != squash:
             return None
         commits.add(squash)
     if len(commits) != 1:
