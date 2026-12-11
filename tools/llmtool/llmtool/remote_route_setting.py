@@ -11,6 +11,11 @@ host entry.
 * ``{"route": "remote", "host_entry": {...}}`` selects one host entry. The
   entry must pass the same check the merged remote run applies
   (``remote_developer_run._validate_host_entry``).
+* ``{"route": "remote", "host_entries": [{...}, ...]}`` names several hosts in
+  order (#4028). Only a caller that asks for it (``several_hosts=True``, the
+  OpenCode Developer route) may use this form; for every other caller it is a
+  malformed setting. Each entry passes the same check as a single entry, one
+  bad entry refuses the whole setting, and a host named twice is refused.
 
 Anything else is refused with a fixed code and never falls back to the Mac:
 a malformed setting (including the Mac together with an extra key), an
@@ -50,6 +55,7 @@ ROUTE_SETTING_TOO_LARGE = 'ROUTE_SETTING_TOO_LARGE'
 ROUTE_SETTING_JSON_INVALID = 'ROUTE_SETTING_JSON_INVALID'
 ROUTE_SETTING_SHAPE_INVALID = 'ROUTE_SETTING_SHAPE_INVALID'
 ROUTE_SETTING_HOST_ENTRY_INVALID = 'ROUTE_SETTING_HOST_ENTRY_INVALID'
+ROUTE_SETTING_HOST_REPEATED = 'ROUTE_SETTING_HOST_REPEATED'
 
 REFUSAL_CODES = frozenset((
     ROUTE_SETTING_PATH_INVALID,
@@ -61,14 +67,17 @@ REFUSAL_CODES = frozenset((
     ROUTE_SETTING_JSON_INVALID,
     ROUTE_SETTING_SHAPE_INVALID,
     ROUTE_SETTING_HOST_ENTRY_INVALID,
+    ROUTE_SETTING_HOST_REPEATED,
 ))
 
 MAX_SETTING_BYTES = 64 * 1024
-# A valid setting nests three levels (setting, host_entry, config_dirs).
+# A valid setting nests at most four levels (setting, host_entries, entry,
+# config_dirs).
 MAX_JSON_DEPTH = 16
 
 _MAC_KEYS = frozenset(('route',))
 _REMOTE_KEYS = frozenset(('route', 'host_entry'))
+_SEVERAL_HOSTS_KEYS = frozenset(('route', 'host_entries'))
 
 
 class _Refused(Exception):
@@ -200,7 +209,32 @@ def _parse(raw: bytes) -> Any:
         raise _Refused(ROUTE_SETTING_JSON_INVALID) from None
 
 
-def _selection(data: Any) -> dict[str, Any]:
+def _checked_entry(entry: Any) -> dict[str, Any]:
+    """Return a fresh copy of one host entry, as written, once it is valid.
+
+    The copy can be handed to run_remote_developer, which validates it again.
+    """
+    try:
+        remote_developer_run._validate_host_entry(entry)
+    except remote_developer_run._InvalidInput:
+        raise _Refused(ROUTE_SETTING_HOST_ENTRY_INVALID) from None
+    copied = {key: value for key, value in entry.items()}
+    copied['config_dirs'] = dict(entry['config_dirs'])
+    return copied
+
+
+def _checked_entries(value: Any) -> list[dict[str, Any]]:
+    """Return every named host entry in order, or refuse the whole setting."""
+    if type(value) is not list or not value:
+        raise _Refused(ROUTE_SETTING_SHAPE_INVALID)
+    entries = [_checked_entry(entry) for entry in value]
+    # The remote run counts a host's places under this same casefolded name.
+    if len({entry['host'].casefold() for entry in entries}) != len(entries):
+        raise _Refused(ROUTE_SETTING_HOST_REPEATED)
+    return entries
+
+
+def _selection(data: Any, several_hosts: bool) -> dict[str, Any]:
     if type(data) is not dict:
         raise _Refused(ROUTE_SETTING_SHAPE_INVALID)
     keys = frozenset(data)
@@ -208,37 +242,42 @@ def _selection(data: Any) -> dict[str, Any]:
     if route == ROUTE_MAC and type(route) is str and keys == _MAC_KEYS:
         return _mac()
     if route == ROUTE_REMOTE and type(route) is str and keys == _REMOTE_KEYS:
-        entry = data['host_entry']
-        try:
-            remote_developer_run._validate_host_entry(entry)
-        except remote_developer_run._InvalidInput:
-            raise _Refused(ROUTE_SETTING_HOST_ENTRY_INVALID) from None
-        # Return the entry as written (a fresh copy), so it can be handed to
-        # run_remote_developer, which validates it again.
-        copied = {key: value for key, value in entry.items()}
-        copied['config_dirs'] = dict(entry['config_dirs'])
         return {
             'ok': True,
             'code': ROUTE_SETTING_REMOTE,
             'route': ROUTE_REMOTE,
-            'host_entry': copied,
+            'host_entry': _checked_entry(data['host_entry']),
+        }
+    if (several_hosts and route == ROUTE_REMOTE and type(route) is str and
+            keys == _SEVERAL_HOSTS_KEYS):
+        entries = _checked_entries(data['host_entries'])
+        return {
+            'ok': True,
+            'code': ROUTE_SETTING_REMOTE,
+            'route': ROUTE_REMOTE,
+            'host_entry': entries[0],
+            'host_entries': entries,
         }
     raise _Refused(ROUTE_SETTING_SHAPE_INVALID)
 
 
-def read_route_setting(path: str | Path) -> dict[str, Any]:
+def read_route_setting(path: str | Path, *, several_hosts: bool = False) -> dict[str, Any]:
     """Read the route setting at the absolute ``path``.
 
     Returns ``{'ok', 'code', 'route', 'host_entry'}``. ``ok`` is True only
     for ``ROUTE_SETTING_MAC`` (no file, or an exact Mac selection) and
     ``ROUTE_SETTING_REMOTE`` (one valid host entry). Every refusal has
     ``ok`` False, a code from ``REFUSAL_CODES`` and ``route`` None.
+
+    With ``several_hosts`` the form that names several hosts is accepted too;
+    its result also has ``host_entries``, every entry in order (``host_entry``
+    is the first). Without it that form is refused.
     """
     try:
         checked = _checked_path(path)
         raw = _read_bytes(checked)
         if raw is None:
             return _mac()
-        return _selection(_parse(raw))
+        return _selection(_parse(raw), several_hosts)
     except _Refused as exc:
         return _refusal(exc.code)
