@@ -26,6 +26,46 @@ REVIEW_ENVELOPE_LIMIT = 128 * 1024
 # use (stdout buffer and JSON parse) and is refused as an invalid policy.
 REVIEW_ENVELOPE_LIMIT_MAX = 4 * 1024 * 1024
 
+# #3645: a structured sign-in refusal in a Reviewer run gets its own fixed code,
+# so a caller can tell an account that needs sign-in from a defect. Every other
+# error status, and every malformed reply, keeps REVIEW_WORKER_ENVELOPE_INVALID.
+REVIEW_AUTH_REFUSED = 'REVIEW_WORKER_AUTH_REFUSED'
+
+
+def review_auth_statuses():
+    """The structured sign-in statuses, stated once in the Claude Developer route.
+
+    #3645: the Reviewer provider must count the same statuses as #3840
+    (AUTH_ERROR_STATUSES in developer_routes.claude). The lazy import keeps the
+    provider module free of an import cycle at load time.
+    """
+    from ..developer_routes.claude import AUTH_ERROR_STATUSES
+    return AUTH_ERROR_STATUSES
+
+
+def _structured_auth_refusal(value, forbidden_sessions=()):
+    """True only for the parsed CLI error result the Developer route counts (#3840).
+
+    Only type, is_error, subtype, session_id and api_error_status are read.
+    Reply text, stderr and any other field are never evidence. A missing or
+    ill-typed structured field is no refusal; the envelope stays malformed. A
+    session the review context forbids is not evidence either, so the normal
+    envelope checks still refuse it.
+    """
+    if (type(value) is not dict or value.get('type') != 'result' or
+            value.get('is_error') is not True or
+            type(value.get('subtype')) is not str):
+        return False
+    session = value.get('session_id')
+    try:
+        canonical = type(session) is str and str(uuid.UUID(session)) == session
+    except (ValueError, AttributeError):
+        canonical = False
+    if not canonical or session in forbidden_sessions:
+        return False
+    status = value.get('api_error_status')
+    return type(status) is int and status in review_auth_statuses()
+
 
 def _review_envelope_limit():
     # #2281 row 12 (basis #131, #165): the Claude review envelope size limit now
@@ -65,6 +105,11 @@ def decode_review_envelope(raw, *, forbidden_sessions=()):
         if type(raw) is bytes:
             raw = raw.decode('utf-8')
         value = load_json(raw, limit)
+        # #3645: a structured sign-in refusal is not a malformed verdict. It is
+        # refused before the success-shape check with its own fixed code; no
+        # reply text or error output is read, kept or recorded.
+        if _structured_auth_refusal(value, forbidden_sessions):
+            reject(REVIEW_AUTH_REFUSED)
         required = {'type', 'subtype', 'is_error', 'session_id', 'result'}
         # Only this documented subset is consumed. Unknown top-level data is
         # rejected rather than reflected into diagnostics or interpreted as pins.
@@ -143,7 +188,11 @@ def decode_review_envelope(raw, *, forbidden_sessions=()):
                 counts = {k: usage[k] for k in counts}
         return dict(content=value['result'], runtime_session_id=value['session_id'],
                     identity_source='CLI_REPORTED_RUNTIME_ID', usage_source='CLI_REPORTED', **counts)
-    except (LLMToolError, ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+    except (LLMToolError, ValueError, TypeError, KeyError, UnicodeError, RecursionError) as exc:
+        # #3645: the fixed sign-in code is the only refusal that survives the
+        # generic malformed-envelope mapping below.
+        if getattr(exc, 'review_code', None) == REVIEW_AUTH_REFUSED:
+            raise
         reject('REVIEW_WORKER_ENVELOPE_INVALID')
 
 
