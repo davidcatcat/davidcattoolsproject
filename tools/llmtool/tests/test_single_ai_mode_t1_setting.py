@@ -258,21 +258,24 @@ def _uses(tree):
 
 class BoundaryTests(unittest.TestCase):
     # T1's own modules, then exactly the modules the design note (section 8)
-    # assigns to T2 through T6. No other module may use the mode or the label.
+    # assigns to T2 through T6, plus T2's one new module holding the shared
+    # same-family reading. No other module may use the mode or the label.
     WRITTEN = frozenset((
         'repair_policy_limits.py', 'review_classify.py', 'single_ai_mode.py',
         'review_result.py', 'task_completion.py',                       # T2
+        'same_family_verdict.py',                                       # T2 (new)
         'task_advance.py',                                              # T3
         'review_repair.py', 'dispute_arbiter.py',                       # T4
         'task_submission_cli.py', 'direct_reassignment.py', 'task_store.py',  # T5
         'review_dispatch.py',                                           # T6
     ))
-    # The mode module, the family module it builds on, and their T2 users.
-    FAMILY_MODULES = ('single_ai_mode', 'reviewer_families', 'task_completion',
-                      'review_result')
+    # The mode module, the family module it builds on, T2's shared module and
+    # its two users.
+    FAMILY_MODULES = ('single_ai_mode', 'reviewer_families', 'same_family_verdict',
+                      'task_completion', 'review_result')
 
     def test_the_allowed_set_is_exactly_the_design_note_modules(self):
-        self.assertEqual(len(self.WRITTEN), 12)
+        self.assertEqual(len(self.WRITTEN), 13)
         self.assertNotIn('review_transcript.py', self.WRITTEN)
         self.assertNotIn('reviewer_families.py', self.WRITTEN)
 

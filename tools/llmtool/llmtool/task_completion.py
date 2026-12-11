@@ -1254,42 +1254,6 @@ def _review_task_family_compatible(task, reviewer_identity, store=None):
         _head_writer_families(task, store), reviewer_identity)
 
 
-def same_family_verdict_label(families, reviewer_identity, body, *, is_pass):
-    """#3830 T2: the same-family field of a formal verdict that may count, else None.
-
-    Design note docs/design/single-ai-mode-3830.md sections 3.2 and 4.3. A
-    verdict of a Reviewer whose family wrote the head counts only when all of
-    these hold, else None:
-
-    * ``single_ai_mode.same_family_allowed(families, reviewer_identity)``: the
-      mode is on (read now), ``families`` is the known writer family set and
-      the Reviewer key's family is in it;
-    * the raw verdict ``body`` carries the label at the place
-      ``review_classify.read_same_family_label`` defines for the verdict's kind
-      (the PASS place when ``is_pass``, else the other-verdict place);
-    * the label states exactly the families llmtool computes: the Reviewer
-      key's family as reviewer, and that same writer family as author.
-
-    The label never proves a family; a label that disagrees is no label. The
-    result is ``{'author': family, 'reviewer': family}``. Security verdicts
-    never come here. The mode module is loaded here, at use, so no loading
-    cycle arises with the family modules it builds on.
-    """
-    if type(body) is not str or type(is_pass) is not bool:
-        return None
-    from . import single_ai_mode
-    if not single_ai_mode.same_family_allowed(families, reviewer_identity):
-        return None
-    from . import reviewer_families
-    family = reviewer_families.REVIEWER_FAMILIES.get(reviewer_identity)
-    place = _rc.LABEL_PLACE_PASS if is_pass else _rc.LABEL_PLACE_OTHER_VERDICT
-    label = _rc.read_same_family_label(body, place)
-    expected = {'author': family, 'reviewer': family}
-    if type(family) is not str or label != expected:
-        return None
-    return expected
-
-
 def _company_gw_text_proposal_pm_session(task_record, executor_identity):
     """Return the PM session of a PM-applied company-gw text-proposal Task, else None.
 
@@ -1435,19 +1399,11 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
         return codex_task_record
 
     def same_family_label(comment_body, verdict_word):
-        """#3830 T2: the same-family field of this Reviewer's labelled verdict, else None."""
-        if not _rc.is_known(verdict_word):
-            return None
-        # Mode off: nothing new is read, so every answer is main's.
-        from . import single_ai_mode
-        if not single_ai_mode.enabled():
-            return None
-        record = load_completion_task_record()
-        if type(record) is not dict:
-            return None
-        return same_family_verdict_label(
-            _head_writer_families(record), reviewer.trusted_agent_id, comment_body,
-            is_pass=_rc.eligible_to_pass(verdict_word))
+        # #3830 T2: the field of a same-family verdict that counts, else None.
+        from . import same_family_verdict
+        return same_family_verdict.evidence_review(
+            load_completion_task_record, reviewer.trusted_agent_id,
+            comment_body, verdict_word)
 
     verdict_word = None
     for comment in comments:
@@ -1716,8 +1672,8 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
             'ci_run_attempt': ci['run_attempt'], 'ci_run_number': ci['run_number'],
             'ci_check_ids': ci['check_ids']}
     if same_family_review is not None:
-        # #3830 T2: only when it applies, so other evidence keeps its bytes.
-        evidence['same_family_review'] = same_family_review
+        from . import same_family_verdict
+        same_family_verdict.add_field(evidence, same_family_review)
     return {'evidence': evidence, 'missing_gates': sorted(set(missing))}
 
 

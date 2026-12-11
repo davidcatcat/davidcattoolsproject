@@ -286,50 +286,6 @@ def security_required(record, number, head, github_get=None):
     return False
 
 
-_ACTOR_REVIEWERS = {'Claude': 'claude-reviewer', 'Codex': 'codex-reviewer',
-                    'AGY': 'agy-reviewer'}
-
-
-def _same_family_label(body, lines, *, actor, families):
-    """#3830 T2: the same-family field of a formal verdict that may count, else None.
-
-    The label place follows the status-line word (PASS or any other word);
-    the label is read from the raw ``body``. ``task_completion``'s one
-    same-family check decides, with the mode read now. Security verdicts
-    never come here (``_security_verdict`` is unchanged).
-    """
-    status = _VERDICT_VERSION_HEAD.fullmatch(lines[1]) if len(lines) > 1 else None
-    if status is None or actor not in _ACTOR_REVIEWERS:
-        return None
-    word = review_classify.classify_verdict_word(
-        status.group(1), review_classify.PLACE_STATUS_LINE_VERSION_HEAD)
-    if word == review_classify.UNKNOWN:
-        return None
-    return task_completion.same_family_verdict_label(
-        families, _ACTOR_REVIEWERS[actor], body,
-        is_pass=review_classify.eligible_to_pass(word))
-
-
-def same_family_review(comment, *, task):
-    """#3830 T2: the same-family field of a verdict comment ``_comment_verdict`` counts.
-
-    None for a cross-family verdict, an unreadable one, or one that does not
-    count. Called only for a verdict ``_comment_verdict`` already accepted.
-    """
-    body = comment.get('body') if type(comment) is dict else None
-    if type(body) is not str:
-        return None
-    lines = [line for line in body.splitlines() if line.strip()]
-    marker = task_completion._VERDICT_MARKER.fullmatch(lines[0]) if lines else None
-    if marker is None:
-        return None
-    families = task_completion._head_writer_families(task)
-    actor_family = {'Claude': 'claude', 'Codex': 'codex', 'AGY': 'claude'}.get(marker.group(1))
-    if families is None or actor_family not in families:
-        return None
-    return _same_family_label(body, lines, actor=marker.group(1), families=families)
-
-
 def _comment_verdict(comment, *, head, version, task):
     body = comment.get('body')
     if type(body) is not str or len(body.encode('utf-8', 'replace')) > 65536:
@@ -348,8 +304,8 @@ def _comment_verdict(comment, *, head, version, task):
     same_family = None
     if (marker is not None and marker.group(1) == 'Claude' and
             writer_families is not None and 'claude' in writer_families):
-        same_family = _same_family_label(body, lines, actor='Claude',
-                                         families=writer_families)
+        from . import same_family_verdict
+        same_family = same_family_verdict.comment_review(body, writer_families)
         if same_family is None:
             return None
     # A structured CLI Reviewer (Codex or the AGY route, #1019) always binds the
@@ -363,8 +319,8 @@ def _comment_verdict(comment, *, head, version, task):
         if writer_families is None:
             return None
         if actor_family in writer_families:
-            same_family = _same_family_label(body, lines, actor=structured_actor,
-                                             families=writer_families)
+            from . import same_family_verdict
+            same_family = same_family_verdict.comment_review(body, writer_families)
             if same_family is None:
                 return None
         binding = next((match for line in lines[1:]
@@ -1024,11 +980,13 @@ def _claude_fail_result(task, claim, comment, *, head, version, event_id):
     claim_version = review_classify.classify_item_version(claim)
     if (kind not in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY) or
             claim_version == review_classify.UNKNOWN or
-            claim.get('account_mode') == 'CODEX_CLI' or type(comment) is not dict or
-            # #3830 T2: a same-family FAIL is held only when it counts (mode on, label).
-            not (task_completion._review_task_family_compatible(task, 'claude-reviewer') or
-                 same_family_review(comment, task=task) is not None)):
+            claim.get('account_mode') == 'CODEX_CLI' or type(comment) is not dict):
         return None
+    if not task_completion._review_task_family_compatible(task, 'claude-reviewer'):
+        # #3830 T2: a same-family FAIL is held only when it counts (mode on, label).
+        from . import same_family_verdict
+        if same_family_verdict.task_review(comment.get('body'), task) is None:
+            return None
     verdict = _comment_verdict(comment, head=head, version=version, task=task)
     if verdict is None:
         return None
@@ -1529,9 +1487,9 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
     if kind == review_classify.KIND_FORMAL and latest is not None:
         # #3830 T2: a same-family verdict that counted says so in its own
         # field, only when it applies; the event and its id are unchanged.
-        same_family = same_family_review({'body': latest_body}, task=task)
-        if same_family is not None:
-            output['same_family_review'] = same_family
+        from . import same_family_verdict
+        same_family_verdict.add_field(
+            output, same_family_verdict.task_review(latest_body, task))
     if (kind == review_classify.KIND_FORMAL and
             result['created'] is True and latest is not None):
         counts = _inline_copies(pr_number, head, latest_body,
