@@ -76,6 +76,8 @@ class NoFreePlaceRepairTests(unittest.TestCase):
             'a change': ([repair_record(tid(903), change='diff --git a/x b/x')],
                          [claim(tid(903))]),
             'unreadable record': ([], [claim(tid(904))]),
+            'no unchanged check result': ([repair_record(tid(905), cause=None)],
+                                          [claim(tid(905))]),
         }
         for name, (records, claims) in cases.items():
             with self.subTest(case=name):

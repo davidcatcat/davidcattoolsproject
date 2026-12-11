@@ -283,7 +283,7 @@ def _test_repair_no_free_place(store, claim):
         return False
     if developer.get('error_code') not in ('REMOTE_HOST_BUSY', 'REMOTE_HOST_HELD'):
         return False
-    if developer.get('error_cause') not in (None, 'REMOTE_D6_UNCHANGED'):
+    if developer.get('error_cause') != 'REMOTE_D6_UNCHANGED':
         return False
     if developer.get('execution') is not None:
         return False
