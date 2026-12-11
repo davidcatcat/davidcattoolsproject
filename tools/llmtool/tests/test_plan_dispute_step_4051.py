@@ -107,6 +107,16 @@ class DisputeStepTests(unittest.TestCase):
         record = _record([_dispute()])
         self.assertEqual(_decide(record), 'WAITING_DISPUTE')
 
+    def test_an_open_dispute_waits_even_before_the_verdict_text_is_held(self):
+        record = _record([_dispute()])
+        del record['review_dispatch_claim'][0]['review_result']['review_text']
+        self.assertEqual(_decide(record), 'WAITING_DISPUTE')
+
+    def test_a_fail_without_verdict_text_keeps_the_repair_when_no_dispute_is_open(self):
+        record = _record()
+        del record['review_dispatch_claim'][0]['review_result']['review_text']
+        self.assertEqual(_decide(record), 'REPAIR_REVIEW')
+
     def test_a_dispute_on_another_head_does_not_change_the_repair(self):
         record = _record([_dispute(head='b' * 40)])
         self.assertEqual(_decide(record), 'REPAIR_REVIEW')

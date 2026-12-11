@@ -7335,19 +7335,24 @@ def _review_fail_step(record, claim, head):
     """The step a formal FAIL takes: wait on an open dispute, or stop when withdrawn.
 
     An OPEN dispute on this PR head is waited for, as review_repair refuses the
-    repair with REPAIR_DISPUTE_OPEN. A FAIL whose every blocking finding a ruling
-    withdrew has nothing to repair, so it takes the no-code-finding step, as
-    review_repair refuses REPAIR_NO_BLOCKING_FINDING. Every other FAIL keeps
-    REPAIR_REVIEW. Text that cannot be read keeps REPAIR_REVIEW, so the repair
-    gate remains the fail-closed authority.
+    repair with REPAIR_DISPUTE_OPEN. That question does not depend on the verdict
+    text, so it is answered first and holds even before the text is held. A FAIL
+    whose every blocking finding a ruling withdrew has nothing to repair, so it
+    takes the no-code-finding step, as review_repair refuses
+    REPAIR_NO_BLOCKING_FINDING. Every other FAIL keeps REPAIR_REVIEW. Text that
+    cannot be read keeps REPAIR_REVIEW, so the repair gate remains the
+    fail-closed authority.
     """
     text = _claim_review_text(claim)
-    if type(record) is not dict or type(text) is not str:
-        # Without the verdict text, the FAIL's findings cannot be read. Keep
-        # REPAIR_REVIEW so the repair gate remains the fail-closed authority.
+    if type(record) is not dict:
         return 'REPAIR_REVIEW'
     if review_repair.dispute_open_on(record, claim.get('pr'), head):
         return 'WAITING_DISPUTE'
+    if type(text) is not str:
+        # Without the verdict text, the FAIL's findings cannot be read, so no
+        # withdrawal can be shown. Keep REPAIR_REVIEW so the repair gate remains
+        # the fail-closed authority.
+        return 'REPAIR_REVIEW'
     if review_result._every_blocking_finding_withdrawn(record, claim, head, text):
         return 'REVIEW_NO_CODE_FINDING'
     return 'REPAIR_REVIEW'
