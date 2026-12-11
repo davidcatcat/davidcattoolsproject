@@ -1651,11 +1651,15 @@ def _worktree_summary(outcome):
             'naming_incomplete': bool(getattr(outcome, 'naming_incomplete', False))}
 
 
-def cleanup_task_worktrees(record, store):
+def cleanup_task_worktrees(record, store, *, ended_task_id=None):
     """Delete or keep one ended Task's worktrees; None when it names no D6.
 
     The Task end already stands when this runs.  A cleanup refusal or a read
     failure changes no Task record and returns None; it never raises.
+
+    ``ended_task_id`` names the Task that ended when it is not the record's
+    own Task: a replaced Task's worktrees are cleaned up with the successor it
+    was merged into as the ended Task (#4025).  None keeps the default.
     """
     from . import task_end_worktrees
     try:
@@ -1670,7 +1674,11 @@ def cleanup_task_worktrees(record, store):
             return None
         environment = task_end_worktrees.default_environment(
             str(Path(common_dir).parent), tasks_root, store=store)
-        outcome = task_end_worktrees.end_task_worktrees(record, environment)
+        if ended_task_id is None:
+            outcome = task_end_worktrees.end_task_worktrees(record, environment)
+        else:
+            outcome = task_end_worktrees.end_task_worktrees(
+                record, environment, ended_task_id=ended_task_id)
         return _worktree_summary(outcome)
     except Exception:
         return None

@@ -33,7 +33,7 @@ from .test_profile import TestProfile
 from . import dispute_arbiter
 from .ai_github_exec import AiIdentityError, verified_ai_env
 from .errors import LLMToolError
-from .task_store import TaskStore, _json_bytes, external_action_refusal
+from .task_store import TaskStore, _json_bytes, external_action_refusal, valid_merged_into
 
 # PR #1794 v91 F1 (I4 allowlist): the merge refusal for each lineage refusal.
 _MERGE_LINEAGE_CODES = {'TASK_LINEAGE_PENDING': 'TASK_LINEAGE_PENDING',
@@ -10096,6 +10096,29 @@ def _own_merge_on_record(record):
         return False
 
 
+def _merged_successor(record, store):
+    """#4025: the ID of the Task a replaced Task was merged into, or None.
+
+    The Task's own valid merged_into mark names the successor; the successor's
+    stored record is read and must show its own merge (_own_merge_on_record).
+    A missing or malformed mark, an unreadable or mismatched successor record,
+    or a successor without a merge on record gives None. Nothing is written.
+    """
+    if type(record) is not dict:
+        return None
+    mark = record.get('merged_into')
+    if not valid_merged_into(mark, task_id=record.get('task_id')):
+        return None
+    successor_id = mark['task_id']
+    try:
+        successor = store.get(successor_id)
+    except Exception:
+        return None
+    if type(successor) is not dict or successor.get('task_id') != successor_id:
+        return None
+    return successor_id if _own_merge_on_record(successor) else None
+
+
 def _ended_task_worktrees(result, store, task_id):
     """Attach the worktree outcome to a closed or merged Task's result.
 
@@ -10106,7 +10129,10 @@ def _ended_task_worktrees(result, store, task_id):
     advance stops with D6_BINDING_UNAVAILABLE before any CLOSED step, so a
     Reviewer worktree kept then would never be looked at again. That stop
     runs the same cleanup when the Task's own merge is on record; its step
-    and codes stay as they are.
+    and codes stay as they are. A replaced Task never merges itself: when its
+    merged_into mark names a successor whose own merge is on record, the
+    cleanup runs for the replaced Task's worktrees with that successor as the
+    Task that ended (_merged_successor).
     """
     if type(result) is not dict:
         return result
@@ -10117,10 +10143,17 @@ def _ended_task_worktrees(result, store, task_id):
         record = store.get(task_id)
     except Exception:
         return result
+    ended_task_id = None
     if step == 'D6_BINDING_UNAVAILABLE' and not _own_merge_on_record(record):
-        return result
+        ended_task_id = _merged_successor(record, store)
+        if ended_task_id is None:
+            return result
     try:
-        summary = task_submission_cli.cleanup_task_worktrees(record, store)
+        if ended_task_id is None:
+            summary = task_submission_cli.cleanup_task_worktrees(record, store)
+        else:
+            summary = task_submission_cli.cleanup_task_worktrees(
+                record, store, ended_task_id=ended_task_id)
     except Exception:
         summary = None
     if summary is not None:
