@@ -1,8 +1,9 @@
 """#4052: a module with no failing test must not fail on its skipped count.
 
 The local exact-head driver runs each module in its own unittest process; these
-tests run that real driver over small synthetic modules, so a class skipped as a
-whole group is counted as skipped but not as ran.
+tests run that real driver over small synthetic modules. A class skipped as a
+whole is counted in both the Ran line and the skipped count, so one module's two
+counts cannot show whether a test truly ran; the run's totals decide that.
 """
 import json
 import os
@@ -96,7 +97,7 @@ class LocalSkippedModuleTests(unittest.TestCase):
             (scratch / "llmtool-local-receipt.json").read_text(encoding="utf-8"))
         return proc.returncode, summary
 
-    def test_group_skipped_module_passes_when_skipped_exceeds_ran(self):
+    def test_group_skipped_module_passes_beside_a_ran_module(self):
         self.write_module("test_group_skipped", GROUP_SKIPPED)
         self.write_module("test_one_pass", ONE_PASS)
 
@@ -105,10 +106,10 @@ class LocalSkippedModuleTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(summary["result"], "PASS")
         self.assertEqual(summary["failures"], [])
-        self.assertEqual(summary["module_results"][0]["ran"], 1)
+        self.assertEqual(summary["module_results"][0]["ran"], 6)
         self.assertEqual(summary["module_results"][0]["skipped"], 5)
 
-    def test_skipped_only_module_does_not_make_the_result_fail(self):
+    def test_all_skipped_module_passes_when_the_run_has_a_ran_module(self):
         self.write_module("test_all_skipped", ALL_SKIPPED)
         self.write_module("test_one_pass", ONE_PASS)
 
@@ -117,17 +118,20 @@ class LocalSkippedModuleTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(summary["result"], "PASS")
         self.assertEqual(summary["failures"], [])
-        self.assertEqual(summary["module_results"][0]["ran"], 0)
+        self.assertEqual(summary["module_results"][0]["ran"], 2)
+        self.assertEqual(summary["module_results"][0]["skipped"], 2)
 
     def test_a_single_module_ran_not_greater_than_skipped_is_not_pass(self):
-        self.write_module("test_group_skipped", GROUP_SKIPPED)
+        self.write_module("test_all_skipped", ALL_SKIPPED)
 
-        code, summary = self.run_driver(["test_group_skipped"])
+        code, summary = self.run_driver(["test_all_skipped"])
 
         self.assertNotEqual(code, 0)
-        self.assertNotEqual(summary["result"], "PASS")
-        self.assertEqual(summary["ran_total"], 1)
-        self.assertEqual(summary["module_results"][0]["skipped"], 5)
+        self.assertEqual(summary["result"], "FAIL")
+        # The module itself did not fail; only the run's totals did not pass.
+        self.assertEqual(summary["failures"], [])
+        self.assertEqual(summary["ran_total"], 2)
+        self.assertEqual(summary["module_results"][0]["skipped"], 2)
 
 
 if __name__ == "__main__":
