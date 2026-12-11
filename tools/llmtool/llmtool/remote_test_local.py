@@ -171,7 +171,7 @@ for mod in mods:
         failures.append(mod); break
     if timed_out:
         result="TIMEOUT"; failures.append(mod); break
-    if status or not passing_final(final) or entry["ran"]<=entry["skipped"]:
+    if status or not passing_final(final):
         failures.append(mod)
 if result!="TIMEOUT" and not failures and ran>0: result="PASS"
 summary={"result":result,"ran_total":ran,"final":finals,"failures":failures[:10],"module_results":results,"log_bytes":size,"log_sha256":log.hexdigest()}

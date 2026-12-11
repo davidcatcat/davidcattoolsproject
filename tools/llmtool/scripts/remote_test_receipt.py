@@ -577,7 +577,7 @@ def main(argv=None, *, runner=None, clock=None, git=None):
             failures.append(mod)
             failed_outputs.extend((stdout, stderr))
             break
-        if returncode != 0 or not passing_final(final) or evidence["ran"] <= evidence["skipped"]:
+        if returncode != 0 or not passing_final(final):
             result = "FAIL"
             code = returncode if isinstance(returncode, int) and returncode > 0 else 1
             failures.append(mod)

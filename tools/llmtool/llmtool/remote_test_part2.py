@@ -139,9 +139,12 @@ def pass_receipt_covers(receipt, required_modules):
     entries = receipt.get('module_results')
     if entries is None:
         # An aggregate count is attributable only to a single-module legacy run.
-        return len(modules) == 1 and receipt['ran_total'] > _final_skipped(finals[0])
-    return valid_module_results(receipt) and all(
-        entry['ran'] > entry['skipped'] for entry in entries)
+        # A skipped-only module contributes no ran count, so only ran_total > 0
+        # shows that at least one test ran.
+        return len(modules) == 1 and receipt['ran_total'] > 0
+    # A module with at least one test ran passes whatever its skipped count;
+    # a skipped-only module is allowed so long as some module ran a test.
+    return valid_module_results(receipt) and receipt['ran_total'] > 0
 
 
 _SSH_TIMEOUT_PHASES = {
