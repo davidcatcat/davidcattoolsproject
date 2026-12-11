@@ -577,6 +577,28 @@ class PlaceDecisionTests(LineCase):
         self.assertEqual(runs, [1])
         self.assertEqual(line.places(self.dir), [])
 
+    def test_own_place_absent_for_several_looks_then_present_runs(self):
+        holder = self.hold()
+        real_look = line._Place._look
+        looks = []
+        runs = []
+
+        def look(place):
+            looks.append(place.name)
+            if len(looks) <= 3:
+                return None  # absent for several looks, then present again
+            return real_look(place)
+
+        with patch.object(line._Place, '_look', look):
+            worker = self.thread(self.run_session, 'waiter', runs)
+            self.wait_for_places(2)
+            self.wait_for(lambda: len(looks) >= 3, 'three own-place looks')
+            holder.leave()
+            self.join_all([worker])
+        self.assertGreaterEqual(len(looks), 4)
+        self.assertEqual(runs, ['waiter'])
+        self.assertEqual(line.places(self.dir), [])
+
     def test_own_place_absent_for_the_whole_wait_is_refused(self):
         runs = []
         with patch.object(line._Place, '_look', return_value=None), \

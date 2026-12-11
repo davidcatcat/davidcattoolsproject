@@ -30,9 +30,10 @@ Invariants:
    place (``run_in_line`` removes and unlocks it in ``finally``).
 5. A lower place whose file has gone since it was listed belongs to a caller
    that has left and no longer counts, once a second look confirms it. A call's
-   own place file that is absent at one look is looked at once more within the
-   wait; only an absence that lasts is unsafe, and the call is then refused
-   instead of running without a place.
+   own place file that is absent at a look is looked at again at the caller's
+   own following polls while it waits; only an absence that lasts until the
+   call's turn is unsafe, and the call is then refused instead of running
+   without a place.
 
 Bounds: when the first call in line gets a busy answer from EC2 (exit 75 with
 no output) it keeps its place and retries every ``BUSY_RETRY_SECONDS`` for no
@@ -74,6 +75,7 @@ STEP_LIST_DIR = 'list-dir'
 STEP_OWN_PLACE = 'own-place'
 STEP_TAKE_TICKET = 'take-ticket'
 STEP_READ_PLACES = 'read-places'
+STEP_UNKNOWN = 'unknown'
 REFUSED = 'REFUSED'
 SKIPPED = 'SKIPPED'
 RAN = 'RAN'
@@ -111,12 +113,11 @@ def _refusal_line(error):
     step = getattr(error, 'step', None)
     if not isinstance(step, str):
         step = getattr(cause, 'step', None)
+    if not isinstance(step, str):
+        step = STEP_UNKNOWN
     try:
-        if isinstance(step, str):
-            sys.stderr.write('ec2-test-line refused: %s: %s\n' % (
-                step, type(cause).__name__))
-        else:
-            sys.stderr.write('ec2-test-line refused: %s\n' % type(cause).__name__)
+        sys.stderr.write('ec2-test-line refused: %s: %s\n' % (
+            step, type(cause).__name__))
     except (OSError, ValueError):
         pass
 
@@ -127,8 +128,8 @@ def default_line_dir(env=None, home=None):
     home = os.path.expanduser('~') if home is None else home
     try:
         return os.path.join(user_state_dir(env, home), LINE_DIRNAME)
-    except UserStateDirError:
-        raise LineUnsafe(step=STEP_LINE_DIR) from None
+    except UserStateDirError as error:
+        raise LineUnsafe(error, step=STEP_LINE_DIR) from None
 
 
 def _owned(info, kind):
@@ -150,7 +151,11 @@ def _open_dir(path):
     except OSError as error:
         raise LineUnsafe(error, step=STEP_OPEN_DIR) from None
     try:
-        if not _owned(os.fstat(fd), stat.S_ISDIR):
+        try:
+            info = os.fstat(fd)
+        except OSError as error:
+            raise LineUnsafe(error, step=STEP_OPEN_DIR) from None
+        if not _owned(info, stat.S_ISDIR):
             raise LineUnsafe(step=STEP_OPEN_DIR)
     except BaseException:
         os.close(fd)
@@ -165,7 +170,10 @@ def _open_file(dir_fd, name, flags):
     except OSError as error:
         raise LineUnsafe(error, step=STEP_OPEN_FILE) from None
     try:
-        info = os.fstat(fd)
+        try:
+            info = os.fstat(fd)
+        except OSError as error:
+            raise LineUnsafe(error, step=STEP_OPEN_FILE) from None
         if not _owned(info, stat.S_ISREG) or info.st_nlink != 1:
             raise LineUnsafe(step=STEP_OPEN_FILE)
     except BaseException:
@@ -251,28 +259,27 @@ class _Place:
             raise LineUnsafe(error, step=STEP_OWN_PLACE) from None
 
     def _still_placed(self):
-        """Refuse when this call's own place file has gone or been replaced.
+        """Check this call's own place file is still its own.
 
-        A lower place file that has gone means its caller left (``_held``), but
-        this call cannot safely run without its own place: another call could
-        then take the line at the same time. An entry absent at one look is
-        looked at once more within this wait; a brief absence is not unsafe,
-        while a lasting absence or any other sign is.
+        Returns False when the entry is absent at this look; the caller looks
+        again at its next poll. Raises when the place has another sign that is
+        not a mere absence: another owner, another file in its place, or a
+        wrong link count.
         """
         if self.fd is None:
             raise LineUnsafe(step=STEP_OWN_PLACE)
-        named = self._look()
-        if named is None:
-            named = self._look()
-        if named is None:
-            raise LineUnsafe(FileNotFoundError(), step=STEP_OWN_PLACE)
         try:
             held = os.fstat(self.fd)
         except OSError as error:
             raise LineUnsafe(error, step=STEP_OWN_PLACE) from None
-        if (not _owned(held, stat.S_ISREG) or held.st_nlink != 1 or
-                (named.st_dev, named.st_ino) != (held.st_dev, held.st_ino)):
+        if not _owned(held, stat.S_ISREG) or held.st_nlink != 1:
             raise LineUnsafe(step=STEP_OWN_PLACE)
+        named = self._look()
+        if named is None:
+            return False
+        if (named.st_dev, named.st_ino) != (held.st_dev, held.st_ino):
+            raise LineUnsafe(step=STEP_OWN_PLACE)
+        return True
 
     def wait_turn(self):
         """Block until no earlier place is held (invariants 1 to 3).
@@ -283,7 +290,7 @@ class _Place:
         """
         waited = False
         while True:
-            self._still_placed()
+            placed = self._still_placed()
             earlier = [name for ticket, name in _names(self.dir_fd, self.path)
                        if ticket < self.ticket]
             holding = False
@@ -296,15 +303,20 @@ class _Place:
                 except FileNotFoundError:
                     missing = True
                     continue
-            if not holding:
-                if missing:
-                    # A listed place went before this look. Look again within
-                    # the wait already in progress: a brief absence is not a
-                    # departure, and a place present again is still waited for.
-                    waited = True
-                    _wait(POLL_SECONDS)
-                    continue
+            if not holding and not missing:
+                if placed:
+                    return waited
+                # It is this call's turn, but its own place was absent at this
+                # look. Wait the poll it already uses and look once more: only
+                # an absence that lasts to the turn is unsafe.
+                waited = True
+                _wait(POLL_SECONDS)
+                if not self._still_placed():
+                    raise LineUnsafe(FileNotFoundError(), step=STEP_OWN_PLACE)
                 return waited
+            # Still behind an earlier place (or a listed place went and must be
+            # looked at again): an absent own place is looked at again at the
+            # next poll within this same wait.
             waited = True
             _wait(POLL_SECONDS)
 
@@ -329,24 +341,36 @@ def _enter(path, label, head):
     try:
         lock_fd = _open_file(dir_fd, ARRIVAL_NAME, os.O_RDWR | os.O_CREAT)
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            known = [ticket for ticket, _ in _names(dir_fd, path)]
-            ticket = max([_read_counter(lock_fd)] + known) + 1
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            except OSError as error:
+                raise LineUnsafe(error, step=STEP_TAKE_TICKET) from None
+            try:
+                known = [ticket for ticket, _ in _names(dir_fd, path)]
+                ticket = max([_read_counter(lock_fd)] + known) + 1
+            except OSError as error:
+                raise LineUnsafe(error, step=STEP_TAKE_TICKET) from None
             if ticket > _TICKET_LIMIT:
                 raise LineUnsafe(step=STEP_TAKE_TICKET)
             name = 'place-%012d.json' % ticket
             fd = _open_file(dir_fd, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
             place = _Place(path, dir_fd, ticket, name, fd)
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError as error:
+                raise LineUnsafe(error, step=STEP_TAKE_TICKET) from None
             record = {
                 'ticket': ticket,
                 'task': label if type(label) is str and _LABEL.fullmatch(label) else None,
                 'head': head if type(head) is str and _HEAD.fullmatch(head) else None,
                 'pid': os.getpid(), 'arrived_at': _stamp()}
-            data = json.dumps(record, sort_keys=True, separators=(',', ':')).encode()
-            while data:
-                data = data[os.write(fd, data):]
-            _write_counter(lock_fd, ticket)
+            try:
+                data = json.dumps(record, sort_keys=True, separators=(',', ':')).encode()
+                while data:
+                    data = data[os.write(fd, data):]
+                _write_counter(lock_fd, ticket)
+            except OSError as error:
+                raise LineUnsafe(error, step=STEP_TAKE_TICKET) from None
         finally:
             os.close(lock_fd)  # closing releases the arrival lock
     except BaseException:
@@ -370,11 +394,15 @@ def places(line_dir=None):
         dir_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError:
         return []
-    except OSError:
-        raise LineUnsafe(step=STEP_READ_PLACES) from None
+    except OSError as error:
+        raise LineUnsafe(error, step=STEP_READ_PLACES) from None
     found = []
     try:
-        if not _owned(os.fstat(dir_fd), stat.S_ISDIR):
+        try:
+            info = os.fstat(dir_fd)
+        except OSError as error:
+            raise LineUnsafe(error, step=STEP_READ_PLACES) from None
+        if not _owned(info, stat.S_ISDIR):
             raise LineUnsafe(step=STEP_READ_PLACES)
         for ticket, name in _names(dir_fd, path):
             try:
