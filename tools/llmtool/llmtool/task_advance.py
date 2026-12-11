@@ -7321,6 +7321,35 @@ def _pre_review_action(record, d6, pr, related, result_head, docs_only=False,
     return 'DISPATCH_REVIEW'
 
 
+def _claim_review_text(claim):
+    """The bound formal review text a completed or comment-held claim stores, or None."""
+    for field in ('review_result', 'comment_result'):
+        value = claim.get(field) if type(claim) is dict else None
+        text = value.get('review_text') if type(value) is dict else None
+        if type(text) is str:
+            return text
+    return None
+
+
+def _review_fail_step(record, claim, head):
+    """The step a formal FAIL takes: wait on an open dispute, or stop when withdrawn.
+
+    An OPEN dispute on this PR head is waited for, as review_repair refuses the
+    repair with REPAIR_DISPUTE_OPEN. A FAIL whose every blocking finding a ruling
+    withdrew has nothing to repair, so it takes the no-code-finding step, as
+    review_repair refuses REPAIR_NO_BLOCKING_FINDING. Every other FAIL keeps
+    REPAIR_REVIEW. Text that cannot be read keeps REPAIR_REVIEW, so the repair
+    gate remains the fail-closed authority.
+    """
+    if review_repair.dispute_open_on(record, claim.get('pr'), head):
+        return 'WAITING_DISPUTE'
+    text = _claim_review_text(claim)
+    if (type(record) is dict and type(text) is str and
+            review_result._every_blocking_finding_withdrawn(record, claim, head, text)):
+        return 'REVIEW_NO_CODE_FINDING'
+    return 'REPAIR_REVIEW'
+
+
 def _events_for_claim(events, claim, head, *, only_claim):
     """Return REVIEWER events that can belong to one claim at head.
 
@@ -7437,6 +7466,12 @@ def decide(record, d6, pr, related, docs_only=False, extra_modules=()):
             if (current_repair is not None and current_repair.get('state') == 'DISPATCHED' and
                     current_repair.get('repair_state') == 'RESPONDED'):
                 return 'PUBLISH'
+            # A dispute that is OPEN is waited for, and a FAIL whose blocking
+            # findings were all withdrawn has nothing to repair: neither may
+            # name REPAIR_REVIEW. The repair gate still refuses them at action.
+            fail_step = _review_fail_step(record, claim, result_head)
+            if fail_step != 'REPAIR_REVIEW':
+                return fail_step
             # Only a COMPLETED claim's outcome carries a count. Without a code
             # finding a Developer has nothing to repair, so the PM decides.
             findings = event.get('findings_count')
@@ -11624,7 +11659,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 else:
                     review_unknown_next = (
                         f"DISPATCH_REVIEW version={review_classify.recorded_version(named)}")
-    elif step in ('WAITING_REPAIR', 'NEEDS_CWD', 'RUNTIME_NOT_ON_PATH',
+    elif step in ('WAITING_REPAIR', 'WAITING_DISPUTE', 'NEEDS_CWD', 'RUNTIME_NOT_ON_PATH',
                   'REVIEW_NO_CODE_FINDING'):
         codes.append(step)
     if step == 'REVIEW_NOT_POSTED':
