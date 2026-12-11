@@ -106,7 +106,7 @@ class PolicyNewKeysTests(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertGreaterEqual(default, 1)
                 self.assertEqual(accessor(path), default)
-                # The repository policy.json omits the key too.
+                # The repository policy.json omits the key or records the same value.
                 self.assertEqual(accessor(), default)
                 # Same shape as local_test_timeout_seconds: the caller may pass
                 # another default.
@@ -142,11 +142,23 @@ class PolicyNewKeysTests(unittest.TestCase):
         self.assertEqual(len(findings), 1)
         self.assertIn('unknown key "unknown_limit"', findings[0])
 
-    def test_repository_policy_is_not_edited(self):
+    def test_repository_policy_records_only_the_remote_test_keys(self):
         policy = rp.load_policy()
-        for key in NEW_KEYS:
-            with self.subTest(key=key):
-                self.assertNotIn(key, policy)
+        # #4052: the EC2 run limits come from the policy file.
+        self.assertEqual({key: policy[key] for key in NEW_KEYS if key in policy}, {
+            "remote_test_module_timeout_seconds": 180,
+            "remote_test_total_timeout_seconds": 540})
+        self.assertEqual(policy["remote_test_call_margin_seconds"], 60)
+
+    def test_the_call_margin_key_has_the_positive_integer_rule(self):
+        key = "remote_test_call_margin_seconds"
+        self.assertEqual(rp.load_policy(self._write(dict(BASE, **{key: 1})))[key], 1)
+        self.assertEqual(self._drift(dict(BASE, **{key: 1})), [])
+        for value in INVALID:
+            with self.subTest(value=value):
+                self._refuses(dict(BASE, **{key: value}))
+                self.assertEqual(self._drift(dict(BASE, **{key: value})),
+                                 [self._range_finding(key)])
 
 
 if __name__ == "__main__":

@@ -16,6 +16,10 @@ _m = sys.modules[__package__ + '.repair_policy']
 # split (#2793).
 _NOT_REPLACED = object()
 
+# #4052: the same optional positive-integer rule as OPTIONAL_POSITIVE_POLICY_KEYS,
+# in its own tuple so the key-set lock of that tuple stays as it is.
+OPTIONAL_RUN_WINDOW_KEYS = ('remote_test_call_margin_seconds',)
+
 
 def _replacement(name, original, path):
     public = getattr(_m, name)
@@ -60,12 +64,14 @@ def load_policy(path=None):
         _m._refuse('POLICY_INVALID')
     allowed = {'schema_version', *_m.POLICY_KEYS, *_m.OPTIONAL_POLICY_LIMITS,
                *_m.OPTIONAL_POSITIVE_POLICY_KEYS, *_m.OPTIONAL_WAIT_POLICY_KEYS,
+               *OPTIONAL_RUN_WINDOW_KEYS,
                'formal_reviewer_order', 'formal_reviewer_by_author_route'}
     if (type(data) is not dict or not {'schema_version', *_m.POLICY_KEYS} <= set(data) <= allowed or
             any(key in data and (type(data[key]) is not int or not low <= data[key] <= high)
                 for key, (low, high) in _m.OPTIONAL_POLICY_LIMITS.items()) or
             any(key in data and (type(data[key]) is not int or data[key] < 1)
-                for key in (*_m.OPTIONAL_POSITIVE_POLICY_KEYS, *_m.OPTIONAL_WAIT_POLICY_KEYS)) or
+                for key in (*_m.OPTIONAL_POSITIVE_POLICY_KEYS, *_m.OPTIONAL_WAIT_POLICY_KEYS,
+                            *OPTIONAL_RUN_WINDOW_KEYS)) or
             ('formal_reviewer_order' in data and
              (type(data['formal_reviewer_order']) is not list or
               not data['formal_reviewer_order'] or
@@ -220,6 +226,12 @@ def remote_test_total_timeout_seconds(
     """#2281 row 9: the whole EC2 remote test run timeout, in seconds."""
     policy = _m.load_policy(path)
     return policy.get('remote_test_total_timeout_seconds', default)
+
+
+def remote_test_call_margin_seconds(path=None, *, default):
+    """#4052: how long the EC2 SSH call outlasts the whole-run limit, in seconds."""
+    policy = _m.load_policy(path)
+    return policy.get('remote_test_call_margin_seconds', default)
 
 
 def reviewer_excerpt_max_chars(path=None, default=_m.REVIEWER_EXCERPT_MAX_CHARS):

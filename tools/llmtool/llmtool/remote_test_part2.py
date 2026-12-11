@@ -6,7 +6,7 @@ import base64
 import zlib
 
 _REMOTE_WORK_RESERVE_SECONDS = 60
-_REMOTE_SSH_TIMEOUT_MARGIN_SECONDS = 60
+_REMOTE_SSH_TIMEOUT_MARGIN_SECONDS = 60  # for a policy without the key
 
 
 def _validate_remote_receipt(raw, *, sha, modules):
@@ -263,12 +263,39 @@ def _remote_test_timeouts(ssh_timeout=None, module_count=1):
             module_limit > total_limit - _REMOTE_WORK_RESERVE_SECONDS):
         raise LLMToolError(
             'REMOTE_TEST_TIMEOUT_INVALID: module exceeds total minus reserve')
-    if total_limit + _REMOTE_SSH_TIMEOUT_MARGIN_SECONDS >= ssh_timeout:
+    margin = _call_margin()
+    if total_limit + margin >= ssh_timeout:
         raise LLMToolError(
             'REMOTE_TEST_TIMEOUT_INVALID: total plus margin reaches the SSH timeout')
-    room = ssh_timeout - _REMOTE_SSH_TIMEOUT_MARGIN_SECONDS
+    room = ssh_timeout - margin
     ceiling = int(room) - 1 if int(room) == room else int(room)
-    return module_limit, _whole_run_limit(total_limit, module_limit, module_count, ceiling)
+    total = _whole_run_limit(total_limit, module_limit, module_count, ceiling)
+    if module_count * module_limit + _REMOTE_WORK_RESERVE_SECONDS > ceiling:
+        # The policy total is one module plus set-up and reserve; add the rest.
+        total = total_limit + (module_count - 1) * module_limit
+    if len(str(total)) > 9:  # the host program accepts nine digits
+        raise LLMToolError('REMOTE_TEST_TIMEOUT_INVALID: total is too large')
+    return module_limit, total
+
+
+def _call_margin():
+    from . import repair_policy, repair_policy_limits  # noqa: F401 - in this order
+    return repair_policy_limits.remote_test_call_margin_seconds(
+        default=_REMOTE_SSH_TIMEOUT_MARGIN_SECONDS)
+
+
+def _run_limits(module_count):
+    """#4052: ``(SSH call, module, whole run)`` seconds for this many modules.
+
+    The call is the configured SSH timeout, or the whole-run limit plus the
+    policy margin when that is longer. A caller behind a long run waits in the
+    EC2 line, with no time limit of its own, until that run ends: usually soon
+    after its modules finish, at worst that run's busy retries (up to its call
+    length) plus one call. Only then do its own call and busy retries start.
+    """
+    window = _ssh_timeout()
+    module_limit, total = _remote_test_timeouts(window, module_count=module_count)
+    return max(window, total + _call_margin()), module_limit, total
 
 
 def _ssh_argv(config, sha, ref, modules, module_timeout, total_timeout):
@@ -409,9 +436,7 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
         return denied(REMOTE_HOST_UNKNOWN)
     except LLMToolError:
         return denied('CONFIG_INVALID')
-    timeout = _ssh_timeout()
-    module_timeout, total_timeout = _remote_test_timeouts(
-        timeout, module_count=len(selected))
+    timeout, module_timeout, total_timeout = _run_limits(len(selected))
     argv = _ssh_argv(config, sha, ref, selected, module_timeout, total_timeout)
     send_timeout = timeout + config.get('connect_timeout', 0)   # #3920 cold start
     try:

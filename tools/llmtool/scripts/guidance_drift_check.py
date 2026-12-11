@@ -383,6 +383,9 @@ RULE_SCHEMAS: dict[str, Any] = {
         # #3280: the skipped-Mac labeller wait; the same optional
         # positive-integer rule as repair_policy's OPTIONAL_WAIT_POLICY_KEYS.
         "mac_ci_label_no_run_wait_seconds": Int(1),
+        # #4052: how long the EC2 SSH call outlasts the whole-run limit; same
+        # rule as repair_policy_limits' OPTIONAL_RUN_WINDOW_KEYS.
+        "remote_test_call_margin_seconds": Int(1),
         # #289: optional formal Reviewer preference order; each entry is one
         # known Reviewer key, with no repeats and at least one entry.
         "formal_reviewer_order": ListOf(
