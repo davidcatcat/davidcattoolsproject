@@ -549,9 +549,11 @@ class ClaudeRoute(DeveloperRoute):
 
 # #3718 R-4: where a Claude Developer run executes.
 #
-# The explicit user setting (read by remote_route_setting) answers the Mac, one
-# remote host entry, or a fixed refusal. No setting file means the Mac. A refusal
-# ends the run under its own code; nothing here ever falls back to the Mac.
+# The explicit user setting (read by remote_route_setting) answers the Mac, the
+# named remote host entries in order, or a fixed refusal. No setting file means
+# the Mac. A refusal ends the run under its own code and never leads to the Mac.
+# Only "full_to_mac": "on" lets a run go to the Mac, and only when every named
+# host refused it for want of a free place before anything started there.
 CLAUDE_ROUTE_SETTING_RELATIVE = '.config/llmtool/claude-route.json'
 CLAUDE_ROUTE_MAC = 'MAC'
 CLAUDE_ROUTE_REMOTE = 'REMOTE'
@@ -582,6 +584,10 @@ def select_claude_route(path):
     CLAUDE_ROUTE_REMOTE (``host_entry`` is the one validated host entry) or
     CLAUDE_ROUTE_REFUSED (``refusal_code`` is the reader's fixed code). The
     reader writes nothing and starts no process or connection.
+
+    This is the one-host reader: it refuses the several-host form and the
+    full_to_mac value. A Claude Developer run and the doctor read the setting
+    through select_claude_hosts, which accepts both.
     """
     from .. import remote_route_setting
     try:
@@ -603,6 +609,68 @@ def select_claude_route(path):
             code == remote_route_setting.ROUTE_SETTING_MAC):
         return CLAUDE_ROUTE_MAC, None, None
     return CLAUDE_ROUTE_REFUSED, None, CLAUDE_ROUTE_SETTING_UNREADABLE
+
+
+def select_claude_hosts(path):
+    """Return ``(route, host_entries, refusal_code, full_to_mac)`` from ``path``.
+
+    The Claude Developer run's selection (#3718, with the OpenCode route's
+    #4028 and #3987 forms). ``route`` is CLAUDE_ROUTE_MAC (no file, or an
+    exact Mac selection), CLAUDE_ROUTE_REMOTE (``host_entries`` is the tuple
+    of validated host entries in order: one for ``host_entry``, every named
+    one for ``host_entries``) or CLAUDE_ROUTE_REFUSED (``refusal_code`` is the
+    reader's fixed code; a malformed setting, one bad entry or a host named
+    twice refuses the whole setting). ``full_to_mac`` is True only for a
+    remote selection whose setting carries ``"full_to_mac": "on"``. One read
+    gives every part, so they always agree. The reader writes nothing and
+    starts no process or connection.
+
+    select_claude_route keeps its one-host answer for its existing callers.
+    """
+    from .. import remote_route_setting
+    refused = CLAUDE_ROUTE_REFUSED, None, CLAUDE_ROUTE_SETTING_UNREADABLE, False
+    try:
+        setting = remote_route_setting.read_route_setting(
+            path, several_hosts=True, full_to_mac=True)
+    except Exception:
+        return refused
+    if type(setting) is not dict:
+        return refused
+    code = setting.get('code')
+    if setting.get('ok') is not True:
+        if type(code) is not str or _FIXED_CODE.fullmatch(code) is None:
+            code = CLAUDE_ROUTE_SETTING_UNREADABLE
+        return CLAUDE_ROUTE_REFUSED, None, code, False
+    if (setting.get('route') == remote_route_setting.ROUTE_REMOTE and
+            code == remote_route_setting.ROUTE_SETTING_REMOTE and
+            type(setting.get('host_entry')) is dict):
+        entries = setting.get('host_entries', [setting['host_entry']])
+        if (type(entries) is not list or not entries or
+                any(type(entry) is not dict for entry in entries)):
+            return refused
+        return (CLAUDE_ROUTE_REMOTE, tuple(entries), None,
+                setting.get('full_to_mac') is True)
+    if (setting.get('route') == remote_route_setting.ROUTE_MAC and
+            code == remote_route_setting.ROUTE_SETTING_MAC):
+        return CLAUDE_ROUTE_MAC, None, None, False
+    return refused
+
+
+def remote_no_free_place(outcome):
+    """True when a run_remote_claude outcome is only a host with no free place.
+
+    The remote run's own result must say the host is busy or held and that
+    nothing was launched (REMOTE_OUTCOME_UNAVAILABLE, ``NOT_LAUNCHED``). Only
+    such an outcome lets the run try the next named host, or the Mac with
+    full_to_mac on; every other outcome (a launch, an uncertain launch, any
+    other refusal) ends the run there.
+    """
+    from .. import remote_developer_run as remote_run
+    return (type(outcome) is dict and
+            outcome.get('kind') == REMOTE_OUTCOME_UNAVAILABLE and
+            outcome.get('launch_state') == remote_run.LAUNCH_STATE_NOT_LAUNCHED and
+            outcome.get('code') in (remote_run.REMOTE_HOST_BUSY,
+                                    remote_run.REMOTE_HOST_HELD))
 
 
 class RemoteRunBoundary:

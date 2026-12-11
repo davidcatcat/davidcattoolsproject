@@ -80,7 +80,8 @@ from .developer_routes.agy import _CONVERSATION as AGY_CONVERSATION
 from .developer_routes.claude import (CLAUDE_ROUTE_MAC, CLAUDE_ROUTE_REMOTE,
                                       REMOTE_OUTCOME_ACCEPTED, REMOTE_OUTCOME_FAILED,
                                       REMOTE_OUTCOME_UNKNOWN, claude_route_setting_path,
-                                      run_remote_claude, select_claude_route)
+                                      remote_no_free_place, run_remote_claude,
+                                      select_claude_hosts, select_claude_route)
 from . import gw_agent_callsite, gw_agent_wiring
 from . import gw_agent_partial_restore
 from .task_verification import (AcceptanceCriterion, CriterionKind, TaskContract)
@@ -10090,6 +10091,51 @@ def _record_claude_remote_outcome(store, task_id, developer, model, state, code,
     return 1
 
 
+# #3987: the Mac run's cause when every named host had no free place.
+_CLAUDE_MAC_FULL_FALLBACK = 'HOST_FULL'
+
+
+def _claude_mac_place():
+    """A Claude run that went to the Mac because no named host had a free place."""
+    return SimpleNamespace(executed_host=None, executed_on='MAC',
+                           fallback_reason=_CLAUDE_MAC_FULL_FALLBACK)
+
+
+def _attach_claude_run_place(developer, place):
+    """Say that a Claude Developer run went to the Mac, and why, for the PM.
+
+    ``place`` is _claude_mac_place only for a run that went to the Mac with
+    full_to_mac on because no named host had a free place; None (every other
+    run) changes nothing. A run on a named host is not named. The line is the
+    first line of ``developer.stderr_excerpt``, as the OpenCode route writes
+    it (_attach_opencode_run_place). Never raises.
+    """
+    if place is not None:
+        _attach_opencode_run_place(developer, place, True)
+
+
+def _claude_mac_write_boundary(route_config, root, write_paths):
+    """The Mac run's write boundary, prepared for the Task write paths.
+
+    Any failure, or an unsupported platform, raises BLOCKED_WRITE_ISOLATION.
+    """
+    try:
+        # #1002's kernel log observed Claude writing <target>.tmp.<pid>.<12 hex>.
+        boundary_impl = for_platform(denied_dirs=route_config['denied_dirs'],
+                                     allow_claude_tmp=True)
+    except Exception:
+        raise LLMToolError('BLOCKED_WRITE_ISOLATION') from None
+    if isinstance(boundary_impl, UnsupportedBoundary):
+        raise LLMToolError('BLOCKED_WRITE_ISOLATION')
+    try:
+        prepared = boundary_impl.prepare(root, write_paths, ())
+    except Exception:
+        raise LLMToolError('BLOCKED_WRITE_ISOLATION') from None
+    if type(prepared) is not tuple or len(prepared) != 2 or not prepared[1]:
+        raise LLMToolError('BLOCKED_WRITE_ISOLATION')
+    return boundary_impl
+
+
 def run_task_claude_delegate(args, *, store, route_runner=None,
                              expected_failed_developer=None, d6_unchanged=None,
                              route_setting_path=None, remote_dir_transport=None,
@@ -10114,8 +10160,22 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     before any provider call; a remote result is stored under the remote
     run's own code (remote_outcome). A remote result that did not end
     accepted still has the D6 judged by the same post-apply checks, kept as
-    ``error_cause`` (_claude_remote_d6_cause). There is never a fallback to
-    the Mac.
+    ``error_cause`` (_claude_remote_d6_cause).
+
+    The setting may name several hosts in order (#4028 form, select_claude_hosts).
+    Each host is tried only after the one before it refused for want of a free
+    place with nothing launched (remote_no_free_place); any other outcome ends
+    the run on that host, and the dispatch gate is re-checked before every
+    host call. When every named host has no free place, the run ends as on
+    main under the first host's code, unless the setting carries
+    ``"full_to_mac": "on"`` (#3987 form): then the same request runs on the
+    Mac, as the OpenCode route does: each host was only asked for a free place
+    (a host under a hold counts as having none, and checking a hold starts no
+    run), so this run started nothing on any named host. A refused setting
+    and a launched or uncertain remote run never lead to another host or the
+    Mac. A run that goes to the Mac this way says so and why as the first line
+    of ``developer.stderr_excerpt``; every other run records exactly as
+    before, and a run on a named host is not named.
     """
     retry = expected_failed_developer is not None
     owner_ref = getattr(args, 'owner_ref', None)
@@ -10187,35 +10247,28 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     route_config = dict(route_value)
     claude_profile = _claude_developer_profile(route_config)
     model, effort, config_dir = claude_profile
-    # #3718 R-4: the explicit route setting; no file means the Mac.
-    claude_route, remote_entry, setting_refusal = select_claude_route(
+    # #3718 R-4: the explicit route setting; no file means the Mac. #4028 and
+    # #3987: it may name several hosts in order, and let a run that finds no
+    # free place on any of them go to the Mac.
+    claude_route, remote_entries, setting_refusal, full_to_mac = select_claude_hosts(
         claude_route_setting_path() if route_setting_path is None else route_setting_path)
+    # Set only when a run goes to the Mac because no named host had a free place.
+    run_place = None
     if claude_route == CLAUDE_ROUTE_MAC:
         executable = shutil.which('claude')
         if executable is None:
             raise LLMToolError('Claude executable is unavailable')
     elif claude_route == CLAUDE_ROUTE_REMOTE:
         # The host's own executable; the remote runner accepts only that one.
-        executable = remote_entry['executable']
+        executable = remote_entries[0]['executable']
     else:
         executable = None
     route_config.update(executable=executable, config_dir=config_dir)
     route = _DiagnosedClaudeRoute(route_config)
+    boundary_impl = None
     if claude_route == CLAUDE_ROUTE_MAC:
-        try:
-            # #1002's kernel log observed Claude writing <target>.tmp.<pid>.<12 hex>.
-            boundary_impl = for_platform(denied_dirs=route_config['denied_dirs'],
-                                         allow_claude_tmp=True)
-        except Exception:
-            raise LLMToolError('BLOCKED_WRITE_ISOLATION') from None
-        if isinstance(boundary_impl, UnsupportedBoundary):
-            raise LLMToolError('BLOCKED_WRITE_ISOLATION')
-        try:
-            prepared = boundary_impl.prepare(registration.root, write_paths, ())
-        except Exception:
-            raise LLMToolError('BLOCKED_WRITE_ISOLATION') from None
-        if type(prepared) is not tuple or len(prepared) != 2 or not prepared[1]:
-            raise LLMToolError('BLOCKED_WRITE_ISOLATION')
+        boundary_impl = _claude_mac_write_boundary(route_config, registration.root,
+                                                   write_paths)
     pm_goal = _screen_text(assignment.get('goal'), REQUEST_LIMIT)
     prompt_packet = {
         'task_id': task['task_id'], 'run_id': task['run_id'],
@@ -10367,34 +10420,71 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             'read_paths': read_paths, 'write_paths': write_paths, 'executable': executable,
             'prompt': prompt, 'timeout': timeout, 'state_dirs': (),
         }
-        if claude_route == CLAUDE_ROUTE_MAC:
+        remote_run = None
+        if claude_route == CLAUDE_ROUTE_REMOTE:
+            first_full = None
+            for entry in remote_entries:
+                # #3718 R-4: a fresh dispatch gate before the remote run starts
+                # admission, a host hold check or the directory preparation: a
+                # revoked dispatch or a changed binding reaches no host at all.
+                # It refuses as run_route's own gate does, through the
+                # RouteError refusal record below; run_route still re-checks it
+                # later. #4028: again before every named host.
+                try:
+                    remote_decision = route_gate()
+                except RouteError:
+                    raise
+                except Exception:
+                    raise RouteError('CLAUDE_DISPATCH_DENIED') from None
+                if (remote_decision is not True and
+                        getattr(remote_decision, 'allowed', None) is not True):
+                    raise RouteError('CLAUDE_DISPATCH_DENIED',
+                                     blocked_reason='OWNER_DISPATCH_DENIED')
+                # The same request on this host, with the host's own
+                # executable. The outcome kind and code come from the remote
+                # run's own result, never re-derived.
+                route.config['executable'] = entry['executable']
+                remote_run = run_remote_claude(
+                    route, dict(route_request, executable=entry['executable']),
+                    host_entry=entry,
+                    account_name=getattr(claude_profile, 'account', None), gate=route_gate,
+                    snapshot=capture_snapshot, run_route_fn=route_runner,
+                    dir_transport=remote_dir_transport,
+                    process_transport=remote_process_transport)
+                if not remote_no_free_place(remote_run):
+                    # Launched, uncertain or refused for another reason: the
+                    # run ends with this host; no other host and no Mac run.
+                    break
+                # #4028: this host had no free place and launched nothing.
+                if first_full is None:
+                    first_full = remote_run
+            else:
+                # Every named host had no free place and nothing started on
+                # any of them. Without full_to_mac the run ends as on main,
+                # under the first host's refusal.
+                remote_run = first_full
+                if full_to_mac:
+                    remote_run = None
+        if remote_run is None:
+            if claude_route == CLAUDE_ROUTE_REMOTE:
+                # #3987: full_to_mac is on and every named host answered with no
+                # free place (busy or held) and NOT_LAUNCHED: this run started
+                # nothing on any host, so the same request runs on the Mac.
+                run_place = _claude_mac_place()
+                executable = shutil.which('claude')
+                if executable is None:
+                    raise RouteError('CLAUDE_MAC_UNAVAILABLE')
+                try:
+                    boundary_impl = _claude_mac_write_boundary(
+                        route_config, registration.root, write_paths)
+                except LLMToolError:
+                    raise RouteError('BLOCKED_WRITE_ISOLATION') from None
+                route.config['executable'] = executable
+                route_request = dict(route_request, executable=executable)
             execute = run_route if route_runner is None else route_runner
             result = execute(route, route_request, gate=route_gate, boundary=GatedBoundary(),
                              snapshot=capture_snapshot)
         else:
-            # #3718 R-4: a fresh dispatch gate before the remote run starts
-            # admission, a host hold check or the directory preparation: a
-            # revoked dispatch or a changed binding reaches no host at all. It
-            # refuses as run_route's own gate does, through the RouteError
-            # refusal record below; run_route still re-checks it later.
-            try:
-                remote_decision = route_gate()
-            except RouteError:
-                raise
-            except Exception:
-                raise RouteError('CLAUDE_DISPATCH_DENIED') from None
-            if (remote_decision is not True and
-                    getattr(remote_decision, 'allowed', None) is not True):
-                raise RouteError('CLAUDE_DISPATCH_DENIED',
-                                 blocked_reason='OWNER_DISPATCH_DENIED')
-            # The same request on the remote host. The outcome kind and code
-            # come from the remote run's own result, never re-derived.
-            remote_run = run_remote_claude(
-                route, route_request, host_entry=remote_entry,
-                account_name=getattr(claude_profile, 'account', None), gate=route_gate,
-                snapshot=capture_snapshot, run_route_fn=route_runner,
-                dir_transport=remote_dir_transport,
-                process_transport=remote_process_transport)
             if remote_run['kind'] == REMOTE_OUTCOME_FAILED:
                 # Launched, ended with a known failure and confirmed cleanup:
                 # the existing Claude refusal record, under the remote run's code.
@@ -10436,6 +10526,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 carry[0], carried_reply.get('result') if type(carried_reply) is dict else None)
             _attach_outside_reads(carry[0], getattr(result, 'outside_reads', None))
             _attach_stderr_excerpt(carry[0], getattr(result, 'stderr_excerpt', None))
+            _attach_claude_run_place(carry[0], run_place)
             try:
                 store.compare_and_update(task['task_id'], expected={'developer': developer},
                                          developer=carry[0], completion=carry[1])
@@ -10465,6 +10556,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             developer, parsed_reply.get('result') if type(parsed_reply) is dict else None)
         _attach_outside_reads(developer, getattr(result, 'outside_reads', None))
         _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
+        _attach_claude_run_place(developer, run_place)
     except _ClaudeCommittedCarry:
         return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
     except RouteError as exc:
@@ -10492,6 +10584,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             # #2503: any other failure keeps the run's final reply when the CLI
             # produced one (output invalid, model or exit checks, scope, size ...).
             _attach_developer_reply(developer, parsed_cli_result.get('result'))
+        _attach_claude_run_place(developer, run_place)
         _persist_claude_route_refusal(store, task['task_id'], developer, exc, error_code,
                                       route=route, result=result,
                                       owner_gate_denied=owner_gate_denied)
@@ -10520,6 +10613,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         if type(parsed_cli_result) is dict and not owner_gate_denied:
             # #2503: an unexpected failure after the run keeps its final reply too.
             _attach_developer_reply(developer, parsed_cli_result.get('result'))
+        _attach_claude_run_place(developer, run_place)
         store.update(task['task_id'], developer=developer)
         _print(_task_view(store.get(task['task_id'])))
         return 1
