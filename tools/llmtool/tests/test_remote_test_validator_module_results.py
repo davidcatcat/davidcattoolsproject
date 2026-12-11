@@ -83,11 +83,18 @@ class ValidatorModuleResultsTests(unittest.TestCase):
             module_results=entries, failures=[])
         self.assertFalse(rt.pass_receipt_covers(receipt, MODULES))
 
-    def test_legacy_receipt_reads_skip_count_above_ran_count(self):
+    def test_legacy_receipt_applies_run_totals_using_its_skipped_count(self):
+        # A legacy receipt has no module_results, so its final line supplies the
+        # skipped count and the run's Ran total must be greater than it.
         receipt = dict(result='PASS', modules=['test_a'],
-                       final=['OK (skipped=5)'], ran_total=3, failures=[])
+                       final=['OK (skipped=5)'], ran_total=6, failures=[])
         self.assertTrue(rt.pass_receipt_covers(receipt, ('test_a',)))
-        self.assertFalse(rt.pass_receipt_covers(dict(receipt, ran_total=0), ('test_a',)))
+        for total in (5, 3, 1, 0):
+            with self.subTest(ran_total=total):
+                self.assertFalse(rt.pass_receipt_covers(
+                    dict(receipt, ran_total=total), ('test_a',)))
+        self.assertFalse(rt.pass_receipt_covers(
+            dict(receipt, final=['OK (skipped=1)'], ran_total=1), ('test_a',)))
 
     def test_unknown_extra_field_is_still_refused(self):
         self.assertIsNone(validate(raw(module_results=results(), note='x')))

@@ -158,8 +158,9 @@ def pass_receipt_covers(receipt, required_modules):
     entries = receipt.get('module_results')
     if entries is None:
         # An aggregate count is attributable only to a single-module legacy run.
-        # A receipt written before module_results stays readable as it was.
-        return len(modules) == 1 and receipt['ran_total'] > 0
+        # Its final line supplies the skipped count; the run's totals must pass,
+        # so a receipt written before module_results stays readable as it was.
+        return len(modules) == 1 and _pass_totals_ok(receipt)
     # A module may skip more than it ran; the run's totals must still pass.
     return valid_module_results(receipt) and _pass_totals_ok(receipt)
 
