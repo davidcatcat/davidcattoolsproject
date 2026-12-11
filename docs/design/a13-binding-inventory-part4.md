@@ -3,9 +3,10 @@
 Status: documentation only. No code, CI, runtime or release changes. This part
 does not close A13.0.
 
-Read at main `16f803f167f92b00d50315149971818d5d71006f` (the Task source SHA).
-Every row below was read from the files at that commit, or is marked where the
-needed file was not read or was not present. No line numbers are used;
+Read at main `a402c1483974ee21b055f3d6d56baac8f0487e6e`, the reference main
+named in the reconciliation note. This reading is not pinned to a Task-branch
+commit. Every row below was read from the files at that commit, or is marked
+where the needed file was not read or was not present. No line numbers are used;
 locations name file and function, constant or TOML table.
 
 ## Totals and state terms
@@ -18,7 +19,7 @@ They cannot be recovered as item lists from the read files and are **not
 reproduced** here. The reconciliation note says the aggregate sources use
 different counting units (inventory entries, findings, recheck rows,
 requirements) and provide no row-level mapping; the read files contain no item
-list for either total. The **64** rows below are this part's own rows, read for
+list for either total. The **70** rows below are this part's own rows, read for
 OSR-22 to OSR-27 and the post-OSR items. They are not added to, subtracted
 from, or used to derive either historical total, and no aggregate is treated as
 an item list.
@@ -36,7 +37,7 @@ added term for rows the read files cannot decide:
 | gone | The OSR note names a binding that the read code no longer contains; a replacement is named when the code shows one. |
 | unverified | The read files cannot decide the row because a named file is not in the read list or was not read. |
 
-**This part has 64 rows: resolved 0, partial 17, still hard-coded 39,
+**This part has 70 rows: resolved 0, partial 17, still hard-coded 45,
 unverified 7, gone 1.** The gone row is the hard-coded legacy remote module
 selection that OSR-27 names: it is not in the read module and is replaced by
 the `TestProfile`-based selector in `remote_test_part3.py` ·
@@ -45,7 +46,7 @@ the `TestProfile`-based selector in `remote_test_part3.py` ·
 `executor_test_evidence.py` · `expected_remote_modules` helper says of itself
 that it is not wired in and is not the replacement (R-27-1). The CI workflow
 selector row whose workflow file was not read is `unverified`, not `gone`.
-The 43/40 totals are not reconciled to these 64 rows.
+The 43/40 totals are not reconciled to these 70 rows.
 
 ## Read limits
 
@@ -192,13 +193,14 @@ same-head hosted PASS for PR #2860, not the full implementation.
 | R-27-1 | OSR-27 | `executor_test_evidence.py` · `expected_remote_modules` (`_unittest_entries`, `_is_remote`) — a pure helper deriving remote modules from the default `TestProfile` unittest entries and the `test_` stem rule; its own module docstring says it is not wired in, so it is not the replacement for R-27-0 | None — the read module says it is not wired in; the active selector is R-27-0's replacement | partial — helper read but not wired into any consumer | A13.2 | Not a duplicate; canonical row for the unwired helper binding |
 | R-27-2a | OSR-27 | `remote_test_part1.py` · `_HOSTED_WORKFLOW_PATH` — `.github/workflows/llmtool-remote-test.yml`; consumed by `remote_test_part3.py` · `_hosted_find_run`, and by `_hosted_workflow_state` through part4 `_HOSTED_WORKFLOW_API_PATH` | Hosted run selection and workflow-state check | still hard-coded | A13.2 | Not a duplicate; canonical row for the hosted workflow path |
 | R-27-2b | OSR-27 | `remote_test_part1.py` · `_HOSTED_JOB_NAME` — job name `remote-test`; consumed by `remote_test_part3.py` · `_hosted_job` | Hosted job selection | still hard-coded | A13.2 | Not a duplicate; canonical row for the hosted job name |
-| R-27-2c | OSR-27 | `remote_test_part1.py` · `_HOSTED_LABELS` — runner label tuple `('ubuntu-24.04',)`; consumed by `remote_test_part3.py` · `_hosted_job` and `_hosted_outcome` | Hosted runner-label trust | still hard-coded | A13.2 | Not a duplicate; canonical row for the hosted labels |
-| R-27-2d | OSR-27 | `remote_test_part1.py` · `_HOSTED_RUNNER_GROUP` — runner group `GitHub Actions`; consumed by `remote_test_part3.py` · `_hosted_job` and `_hosted_outcome` | Hosted runner-group trust | still hard-coded | A13.2 | Not a duplicate; canonical row for the hosted runner group |
+| R-27-2c | OSR-27 | `remote_test_part1.py` · `_HOSTED_LABELS` — runner label tuple `('ubuntu-24.04',)`; consumed by `remote_test_part3.py` · `_hosted_job` and `remote_test_part4.py` · `_hosted_outcome` | Hosted runner-label trust | still hard-coded | A13.2 | Not a duplicate; canonical row for the hosted labels |
+| R-27-2d | OSR-27 | `remote_test_part1.py` · `_HOSTED_RUNNER_GROUP` — runner group `GitHub Actions`; consumed by `remote_test_part3.py` · `_hosted_job` and `remote_test_part4.py` · `_hosted_outcome` | Hosted runner-group trust | still hard-coded | A13.2 | Not a duplicate; canonical row for the hosted runner group |
 | R-27-2e | OSR-27 | `remote_test_part1.py` · `_HOSTED_DISPATCH_PATH` — dispatch path `actions/workflows/llmtool-remote-test.yml/dispatches`; consumed by `remote_test_part3.py` · `_hosted_post` through `_hosted_dispatch` | Hosted dispatch POST | still hard-coded | A13.2 | Not a duplicate; canonical row for the dispatch path |
 | R-27-2f | OSR-27 | `remote_test_part1.py` · `_HOSTED_TITLE_PREFIX` — run-title prefix `llmtool remote-test `; consumed by `remote_test_part3.py` · `_hosted_find_run` | Hosted run matching | still hard-coded | A13.2 | Not a duplicate; canonical row for the run-title prefix |
 | R-27-2g | OSR-27 | `remote_test_part1.py` · `_HOSTED_ARTIFACT_PREFIX` — receipt-artifact name prefix `remote-test-receipt-`; consumed by `remote_test_part4.py` · `_hosted_artifact` | Hosted receipt-artifact selection | still hard-coded | A13.2 | Not a duplicate; canonical row for the artifact prefix |
 | R-27-2h | OSR-27 | `remote_test_part4.py` · `_HOSTED_WORKFLOW_API_PATH` — `actions/workflows/llmtool-remote-test.yml`, derived from `_HOSTED_WORKFLOW_PATH`; consumed by `_hosted_workflow_state` | Hosted workflow-state check | still hard-coded | A13.2 | `R-27-2a` (derived from the same workflow path) |
 | R-27-2i | OSR-27 | `remote_test_part1.py` · `_HOSTED_ARTIFACT_PAGE_LIMIT`, `_HOSTED_ZIP_LIMIT`, `_HOSTED_MEMBER_LIMIT`, `_HOSTED_ZIP_MEMBER_LIMIT`, `_ARTIFACT_ZIP_PATH`; `_HOSTED_PAGE_LIMIT` and `_HOSTED_ZIP_MEMBER_LIMIT` have no consumer in the read files — the bounded artifact download and zip-member validation limits | `remote_test_part4.py` · `_hosted_artifact`; `remote_test_part3.py` · `_hosted_get_bytes` | still hard-coded | A13.2 | Not a duplicate; canonical row for the hosted download limits |
+| R-27-2j | OSR-27 | `remote_test_part3.py` · `_hosted_dispatch` and `_hosted_find_run` — the fixed `main` branch: the dispatch body sends `ref: 'main'`, the run query selects `branch=main`, and a run is kept only when `head_branch` is `main`; consumed by `_hosted_start` and `_hosted_find_run` | Hosted remote-test dispatch and run selection | still hard-coded | A13.2 | Not a duplicate; canonical row for the fixed main branch |
 | R-27-3 | OSR-27 | `remote_test_part1.py` · `_GH_PATH` — GitHub CLI lookup to `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`, a Mac/Homebrew path; consumed by `_hosted_post` and `_hosted_get_bytes` | Remote-test host-side `gh` lookup | still hard-coded | A13.2 | UNKNOWN |
 | R-27-4 | OSR-27 | `remote_test_part1.py` · `_REMOTE_SCRIPT` — remote mode to the EC2 Linux layout: `/tmp` work/log directories, `sudo -n -u nobody`, a Python venv and `unittest discover` | SSH remote execution | still hard-coded | A13.2 | UNKNOWN |
 | R-27-5 | OSR-27 | `remote_test_part1.py` · `_select_host` (`_hosts_config`, `DEFAULT_HOST_NAME`) — remote host selection to configured host names and the default host name imported from `task_store`; the live default value is not asserted here | Remote-test host selection | partial — selector read; default host value not read | A13.2 | UNKNOWN |
@@ -207,17 +209,22 @@ same-head hosted PASS for PR #2860, not the full implementation.
 | R-27-6c | OSR-27 | `task_completion.py` · `_GITHUB_HOSTED_RUNNER_GROUP` — the fixed runner group `GitHub Actions`; consumed by the completion gate CI evidence | Completion gate CI evidence | still hard-coded | A13.1; A13.2 | Not a duplicate; canonical row for the completion runner-group binding |
 | R-27-7 | OSR-27 | `remote_test_part5.py` · `_darwin_only_modules` (`_darwin_skip`, `_MAC_MANIFEST`, `_TESTS_DIR`) and `_darwin_candidates` (`_DEFAULT_TESTS_PREFIX`), consumed by `remote_required_modules` — Linux remote-test exclusion of Darwin-only test modules to this repository's `tools/llmtool/ci/mac-modules.txt` and `tools/llmtool/tests/` | `remote_required_modules` | still hard-coded — fixed repository paths and manifest; no workflow file was read, so no CI scheduler claim is made | A13.2 | UNKNOWN |
 | R-27-8 | OSR-27 | `task_completion.py` · `_GH_PATH`, consumed by `_github_get` and `high_debug.py` · `_post_github_record` — the same fixed Mac/Homebrew PATH as R-27-3 | GitHub evidence reads and Debug comment posting | still hard-coded | A13.2 | `R-27-3` (same fixed PATH value; separate constant) |
-| R-27-9 | OSR-27 | `remote_test.py` · `_load_part` — remote-test module composition to the fixed source filenames `remote_test_part1.py`, `remote_test_part2.py`, `remote_test_part3.py` and `remote_test_part4.py`; `part4` then loads `part5` and the local backend | All remote-test entry points | still hard-coded — part2 and part4 are loaded; part4 is read, part2 only at its head, so its full contents are not asserted | A13.2 | UNKNOWN |
-| R-27-9a | OSR-27 | `remote_test_part4.py` · `_load_part('remote_test_part5.py')` — the fixed part5 filename; loads the profile selector and required-module set into the `remote_test` namespace | `remote_test_part3.py` · `_task_path_modules`, `_admitted_modules`, `remote_required_modules` and `_pr_changed_test_modules_for_admission` | still hard-coded | A13.2 | Not a duplicate; canonical row for the part4-to-part5 loading |
-| R-27-9b | OSR-27 | `remote_test_part4.py` · `_load_part('remote_test_local.py')` — the fixed local-backend filename; loads the local exact-head backend into the `remote_test` namespace | `remote_test_local.py` · `_run_local` and the `run_remote_test(local=True)` path | still hard-coded | A13.2 | Not a duplicate; canonical row for the part4-to-local loading |
-| R-27-9c | OSR-27 | `preload.py` · `EXCLUDED` — `remote_test_part1` through `remote_test_part5` are excluded from package preloading because they are executed only through `llmtool.remote_test` | `module_names`, `preload_package` | still hard-coded | A13.2 | Not a duplicate; canonical row for the preload exclusion of remote parts |
+| R-27-9a | OSR-27 | `remote_test.py` · `_load_part('remote_test_part1.py')` — the fixed part1 source filename, loaded into the `remote_test` module namespace | All remote-test entry points through the `remote_test` namespace | still hard-coded | A13.2 | Not a duplicate; canonical row for the part1 loading |
+| R-27-9b | OSR-27 | `remote_test.py` · `_load_part('remote_test_part2.py')` — the fixed part2 source filename, loaded into the `remote_test` module namespace | All remote-test entry points through the `remote_test` namespace | still hard-coded — the fixed filename is present; part2 was read at its head only, so its full contents are not asserted | A13.2 | Not a duplicate; canonical row for the part2 loading |
+| R-27-9c | OSR-27 | `remote_test.py` · `_load_part('remote_test_part3.py')` — the fixed part3 source filename, loaded into the `remote_test` module namespace | All remote-test entry points through the `remote_test` namespace | still hard-coded | A13.2 | Not a duplicate; canonical row for the part3 loading |
+| R-27-9d | OSR-27 | `remote_test.py` · `_load_part('remote_test_part4.py')` — the fixed part4 source filename, loaded into the `remote_test` module namespace | All remote-test entry points through the `remote_test` namespace | still hard-coded | A13.2 | Not a duplicate; canonical row for the part4 loading |
+| R-27-9e | OSR-27 | `remote_test_part4.py` · `_load_part('remote_test_part5.py')` — the fixed part5 filename; loads the profile selector and required-module set into the `remote_test` namespace | `remote_test_part3.py` · `_task_path_modules`, `_admitted_modules`, `remote_required_modules` and `_pr_changed_test_modules_for_admission` | still hard-coded | A13.2 | Not a duplicate; canonical row for the part4-to-part5 loading |
+| R-27-9f | OSR-27 | `remote_test_part4.py` · `_load_part('remote_test_local.py')` — the fixed local-backend filename; loads the local exact-head backend into the `remote_test` namespace | `remote_test_local.py` · `_run_local` and the `run_remote_test(local=True)` path | still hard-coded | A13.2 | Not a duplicate; canonical row for the part4-to-local loading |
+| R-27-9g | OSR-27 | `preload.py` · `EXCLUDED` — `remote_test_part1` through `remote_test_part5` are excluded from package preloading because they are executed only through `llmtool.remote_test` | `module_names`, `preload_package` | still hard-coded | A13.2 | Not a duplicate; canonical row for the preload exclusion of remote parts |
 | R-27-10 | OSR-27 | `remote_test_part5.py` · `_remote_test_profile` — the live default `TestProfile` to `test_profile.default_profile()` and its `unittest`/`script` entries (that module was not read); an unusable profile admits nothing | `_task_path_modules`, `_admitted_modules`, `remote_required_modules` and `_pr_changed_test_modules_for_admission` | partial — profile selection read; the live profile entries are not read | A13.2 | Not a duplicate; separate profile-selection binding |
 | R-27-11 | OSR-27 | `remote_test_part3.py` · `_task_path_modules` and `_admitted_modules` — remote module admission to the Task's declared `read_paths`/`write_paths` through the profile, and to completion or direct-result test evidence when no declared path selects a module | Pre-review remote-test admission | partial — selection read; the profile that decides the stems was not read | A13.2 | Not a duplicate; separate Task-path admission binding |
 | R-27-12 | OSR-27 | `remote_test_part5.py` · `remote_required_modules` — required remote modules to `extra_modules` (PR-changed), `pinned_modules` (D6-pinned) and `_task_path_modules`, minus Darwin-only modules | Linux remote receipt coverage | partial — set construction read; the pinned-module search in `task_advance.py` and the live profile were not read | A13.2 | Not a duplicate; separate required-set binding |
 | R-27-13 | OSR-27 | `remote_test_part5.py` · `_pr_changed_test_modules_for_admission` — PR-changed module admission to the exact-head PR file list and the ordered `TestProfile` unittest rule; unreadable PR data yields `()` | Pre-review EC2 admission widening | partial — selection read; the `task_advance` helper and the live profile were not read | A13.2 | Not a duplicate; separate PR-changed admission binding |
 | R-27-14 | OSR-27 | `remote_test_part1.py` · `_HOSTED_APP_ID` — hosted check-run trust to the fixed GitHub Actions app id `15368`; consumed by `remote_test_part3.py` · `_hosted_job` | Hosted remote-test job validation | still hard-coded | A13.2 | `R-27-6b` (same fixed GitHub Actions app id `15368`; separate constant) |
 | R-27-15 | OSR-27 | `remote_test_part1.py` · `_HOSTED_ACTORS` — hosted run trust to the repository Owner and AI logins from `github_identity.owner_login()` and `github_identity.ai_login()` (that module was not read); consumed by `remote_test_part3.py` · `_hosted_find_run` for `actor` and `triggering_actor` | Hosted remote-test run selection | still hard-coded — fixed to this Owner and AI identity; live login values not read | A13.2 | Not a duplicate; separate actor-identity binding |
-| R-27-16 | OSR-27 | `task_store.py` · `_REMOTE_TEST_ACTIONS_WORKFLOW_PATH`, `_REMOTE_TEST_ACTIONS_LABELS`, `_REMOTE_TEST_ACTIONS_RUNNER_GROUP`, `_valid_remote_test_actions` — stored hosted receipt provenance to `.github/workflows/llmtool-remote-test.yml`, `('ubuntu-24.04',)` and `GitHub Actions` | Task-store remote-test receipt validation | still hard-coded | A13.2 | Not a duplicate; canonical row for the stored-actions validation |
+| R-27-16a | OSR-27 | `task_store.py` · `_REMOTE_TEST_ACTIONS_WORKFLOW_PATH` — stored hosted receipt provenance to `.github/workflows/llmtool-remote-test.yml`; consumed by `_valid_remote_test_actions` from `_validate_remote_test_receipts` | Task-store remote-test receipt validation | still hard-coded | A13.2 | Not a duplicate; canonical row for the stored workflow path |
+| R-27-16b | OSR-27 | `task_store.py` · `_REMOTE_TEST_ACTIONS_LABELS` — stored hosted receipt provenance to `('ubuntu-24.04',)`; consumed by `_valid_remote_test_actions` from `_validate_remote_test_receipts` | Task-store remote-test receipt validation | still hard-coded | A13.2 | Not a duplicate; canonical row for the stored runner labels |
+| R-27-16c | OSR-27 | `task_store.py` · `_REMOTE_TEST_ACTIONS_RUNNER_GROUP` — stored hosted receipt provenance to `GitHub Actions`; consumed by `_valid_remote_test_actions` from `_validate_remote_test_receipts` | Task-store remote-test receipt validation | still hard-coded | A13.2 | Not a duplicate; canonical row for the stored runner group |
 | R-27-17 | OSR-27 | `project_checks.py` · `_GITHUB_ACTIONS_APP_ID` — fixed app id `15368` in the GitHub-check coverage gate | `_covered_github_checks`, `validate_project_checks` | still hard-coded | A13.1; A13.2 | `R-26-9` (same app-id binding; canonical OSR-26 row) |
 | R-27-18 | OSR-27 | `trust.py` · `_validate_schema` — fixed `github_actions_app_id == 15368` in CI trust | `load_trust`, `verify_repository` | still hard-coded | A13.1; A13.2 | `R-26-6` (same app-id binding; canonical OSR-26 row) |
 | R-27-19 | OSR-27 | `project_trust_schema.py` · `_PLACEHOLDER_CI_TRUST` — fixed app id `15368` and placeholder hosted workflow/labels | `validate_project_trust` | still hard-coded | A13.1; A13.2 | `R-26-7` (same placeholder CI binding; canonical OSR-26 row) |
@@ -260,7 +267,7 @@ runner-kind boundary but was not in the read list.
 | R-TM-1 | Test-mode requirement | `test_selection.py` · `select_test_plan` (`REQUIRED_GATES`, `IMPACT_TEST_MAP`, `_LLMTOOL_CWD`, `_TEST_ROOT`) — advisory L0-L3 test tiers to the repository layout `tools/llmtool`, `make syntax`/`make check`, and gates `exact_head_ci`, `security`, `mac_native` | No runner; the module states it is advisory and executes nothing | still hard-coded | A13.2 | Not a duplicate; related to OSR-27 |
 | R-TM-2 | Test-mode requirement | `executor_test_evidence.py` · `expected_remote_modules` — remote-module admission to the default `TestProfile` (module not read) | None — the read module says it is not wired; R-27-1 is the canonical row | partial | A13.2 | `R-27-1` (same binding; possible overlap, unverified) |
 | R-TM-3 | Test-mode requirement | `task_completion.py` · `_test_profile_snapshot`, `_classify_test_path` (`_profile_kind`) — live test-path classification to one `TestProfile` snapshot and its `kind_for`/`default_profile` boundary in `test_profile.py` (not read) | Completion gate test evidence | partial | A13.2 | Not a duplicate; related to R-27-1 |
-| R-TM-4 | Test-mode requirement | `remote_test_part1.py` · `_HOSTED_WORKFLOW_PATH`, `_HOSTED_LABELS`; consumed by `remote_test_part3.py` · `_hosted_dispatch`, `_hosted_job` and `_hosted_outcome` — GitHub execution mode to one repository workflow path and the `ubuntu-24.04` hosted runner | Hosted remote-test dispatcher | still hard-coded | A13.2 | `R-27-2a` (workflow path) and `R-27-2c` (labels); canonical rows |
+| R-TM-4 | Test-mode requirement | `remote_test_part1.py` · `_HOSTED_WORKFLOW_PATH`, `_HOSTED_LABELS`; consumed by `remote_test_part3.py` · `_hosted_find_run` and `_hosted_job`, and by `remote_test_part4.py` · `_hosted_workflow_state` (path-derived) and `_hosted_outcome` — GitHub execution mode to one repository workflow path and the `ubuntu-24.04` hosted runner | Hosted remote-test dispatcher | still hard-coded | A13.2 | `R-27-2a` (workflow path) and `R-27-2c` (labels); canonical rows |
 | R-TM-5 | Test-mode requirement | `tools/llmtool/tests/test_single_ai_mode_t1_setting.py` — **file not present in the read tree**; the read list names the path, but the file could not be read | UNKNOWN | unverified — the named test file is missing, so no code or test purpose is asserted | A13.2 | OSR-27 (possible overlap, unverified) |
 
 The interface handoff is recorded as met in the closing record; these rows do
@@ -271,19 +278,22 @@ completion.
 
 This revision corrects the prior draft without adding a new requirement:
 
-- The reading pin is the Task source SHA
-  `16f803f167f92b00d50315149971818d5d71006f`; the prior draft's pin and its
-  statement that `task_store.py`, `remote_test_part2.py` and
-  `remote_test_part4.py` were not in the read list are corrected.
+- The reading pin is the reference main
+  `a402c1483974ee21b055f3d6d56baac8f0487e6e` named in the reconciliation note,
+  replacing the prior draft's Task-branch commit
+  `16f803f167f92b00d50315149971818d5d71006f`; the prior draft's statement that
+  `task_store.py`, `remote_test_part2.py` and `remote_test_part4.py` were not
+  in the read list is corrected.
 - Every OSR-27 hosted value now has its own row instead of one grouped row:
-  R-27-2a to R-27-2i cover the workflow path, job name, labels, runner group,
-  dispatch path, title prefix, artifact prefix, workflow API path and download
-  limits. R-27-6b and R-27-6c cover the completion app id and runner group;
-  R-27-14 and R-27-15 cover the part1 app id and actor identity; R-27-16 covers
-  the task-store hosted-actions constants.
-- R-27-9 now records the `remote_test.py` loading of parts 1-4, and
-  R-27-9a to R-27-9c record the part4-to-part5 loading, the part4-to-local
-  loading and the preload exclusion of the remote parts.
+  R-27-2a to R-27-2j cover the workflow path, job name, labels, runner group,
+  dispatch path, title prefix, artifact prefix, workflow API path, download
+  limits and the fixed main branch. R-27-6b and R-27-6c cover the completion
+  app id and runner group; R-27-14 and R-27-15 cover the part1 app id and actor
+  identity; R-27-16a to R-27-16c cover the three task-store hosted-actions
+  provenance constants separately.
+- R-27-9a to R-27-9d record the `remote_test.py` loading of parts 1-4, one row
+  per part, and R-27-9e to R-27-9g record the part4-to-part5 loading, the
+  part4-to-local loading and the preload exclusion of the remote parts.
 - R-27-0 names the active profile-based selector, not the unwired
   `executor_test_evidence.expected_remote_modules` helper; R-27-1 records that
   helper as read but unwired.
@@ -305,8 +315,8 @@ This revision corrects the prior draft without adding a new requirement:
   same hosted-workflow bindings; the canonical rows do not point back.
 - R-22-5 adds the fixed OpenCode free-model, agent and provider-permission
   binding; R-26-10 adds the fixed TreeGuard setting paths.
-- The counts are recounted for 64 rows: resolved 0, partial 17, still
-  hard-coded 39, unverified 7, gone 1.
+- The counts are recounted for 70 rows: resolved 0, partial 17, still
+  hard-coded 45, unverified 7, gone 1.
 
 No formal review, acceptance or runtime run is claimed here.
 
