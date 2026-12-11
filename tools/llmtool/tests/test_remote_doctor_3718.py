@@ -394,6 +394,21 @@ class HostCallShapeTests(RemoteDoctorFixture):
             self.assertIn(option, argv)
         self.assertEqual(argv[-5:], ('python3', '-I', '-X', 'utf8', '-'))
 
+    def test_the_probe_uses_the_user_ssh_config_only_when_the_entry_asks(self):
+        for ssh_config, shut_out in ((False, True), (True, False)):
+            with self.subTest(ssh_config=ssh_config):
+                self.write_remote(ssh_config=ssh_config)
+                transport = FakeTransport(stdout=_reply())
+                self.remote_line(transport)
+                argv = transport.calls[0][0]
+                merged_check = remote_developer_run._build_host_check_ssh_argv(
+                    host=HOST, user=USER, port=None,
+                    launch_record_path='/tmp/record',
+                    use_user_ssh_config=ssh_config)
+                self.assertEqual(argv, merged_check[:-1])
+                self.assertEqual('-F' in argv, shut_out)
+                self.assertEqual('/dev/null' in argv, shut_out)
+
     def test_hostile_values_never_reach_a_remote_shell_string(self):
         hostile_account = 'alt; touch /tmp/pwned $(id) `id` && echo'
         dirs = dict(CONFIG_DIRS)

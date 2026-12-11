@@ -117,7 +117,7 @@ class RemoteDoctorSshConfigTests(unittest.TestCase):
     def test_each_named_entry_is_probed_by_its_own_entry_and_labeled_by_host(self):
         entries = [
             _host_entry(host='first.example', executable='/opt/first/claude',
-                        config_dirs={'main': '/srv/first'}),
+                        config_dirs={'main': '/srv/first'}, ssh_config=False),
             _host_entry(host='second.example', executable='/opt/second/claude',
                         config_dirs={'main': '/srv/second'}, ssh_config=True),
         ]
@@ -143,9 +143,13 @@ class RemoteDoctorSshConfigTests(unittest.TestCase):
         self.assertEqual(
             transport.calls[0][0],
             _expected_ssh_argv(entries[0]['host'], shut_out=True))
+        self.assertIn('-F', transport.calls[0][0])
+        self.assertIn('/dev/null', transport.calls[0][0])
         self.assertEqual(
             transport.calls[1][0],
             _expected_ssh_argv(entries[1]['host'], shut_out=False))
+        self.assertNotIn('-F', transport.calls[1][0])
+        self.assertNotIn('/dev/null', transport.calls[1][0])
 
 
 if __name__ == '__main__':
