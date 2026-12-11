@@ -31,8 +31,9 @@ are separate files and neither tool writes the other's.
 1. **A worktree removed while the D6 record says it is there.** The record says
    `RETIRING` before the first step that can remove anything.
 2. **Setup content removed from a worktree that stays in use without saying so.**
-   No setup content is deleted on its own. If a removal was cut short, the
-   record comes back as `REPAIR` with a line saying why, never as `ACTIVE`.
+   No setup content is deleted on its own. If a removal was cut short, or may
+   have been, the record never comes back as `ACTIVE`: it comes back as `REPAIR`
+   with a line saying why.
 3. **Work lost that llmtool's own gate would have kept.** The whole llmtool gate
    runs first, unchanged. TreeGuard can only add refusals.
 
@@ -159,17 +160,18 @@ Two limits, the same as for llmtool's own removal today:
 a kill of the script only, so a child it started may go on. The lifecycle lock is
 held on a file descriptor of the script (lifecycle, `retire_worktrees`), so it is
 released while the child still works. The D6 record changes only after the
-removal (lifecycle, `_execute_retire`), so it would still say `ACTIVE`. After
-that nothing repairs it: with the directory gone, task-end's `_worktree_facts`
-cannot read its Git facts, and `_handle` keeps the worktree as `FACT_UNKNOWN`
-without calling the script.
+removal (lifecycle, `_execute_retire`), so it would still say `ACTIVE`. Task-end
+does not repair that: with the directory gone, its `_worktree_facts` cannot read
+the Git facts, and `_handle` keeps the worktree as `FACT_UNKNOWN` without calling
+the script. Only the separate reconcile verb (lifecycle, `reconcile_registry`)
+would later mark the record `RETIRED_EXTERNALLY`.
 
 | Option | Judgement |
 |---|---|
 | a. A longer wait, or none | Rejected as the answer. A longer wait only moves the moment; no wait can hang the end of a Task. |
 | b. Run TreeGuard inside the script's process | Rejected. The kill then stops TreeGuard part-way and its Git child still goes on, with both locks released. |
 | c. The script stops TreeGuard before the wait ends | Rejected. It stops a removal part-way on purpose. |
-| d. Record first, keep the lock in the child, settle afterwards | **Chosen.** The removal always runs to its end, nothing else can act meanwhile, and the record never says the worktree is there. |
+| d. Record first, keep the lock in the child, settle afterwards | **Chosen.** Stopping the script does not stop the removal, nothing else can act meanwhile, and the record never says the worktree is there. |
 
 **How it works.**
 
@@ -177,37 +179,63 @@ without calling the script.
    writes state `RETIRING`, with the previous state, HEAD, digest and rule name.
    No reader treats `RETIRING` as usable: `record_result`,
    `bind_native_session`, `release_expired_lease` and `_retire_plan` (all
-   lifecycle) refuse a state they do not list.
+   lifecycle) refuse a state they do not list. `reconcile_registry` (lifecycle)
+   skips only listed states, so Package A adds `RETIRING` to them; settle alone
+   ends that state.
 2. **Keep the lock.** The runner inherits the lifecycle lock's descriptor. The
    lock belongs to the open file, so it stays held until the runner ends, even
    if the script is killed. For this, `retire_worktrees` must close the
    descriptor and no longer call `LOCK_UN`, which would free the lock for both.
    The runner starts in its own session, so an interrupt at the terminal does
-   not reach it, and execute has no time limit.
+   not reach it. The script sets no time limit on execute; TreeGuard's own
+   limits still apply, see "Time limits" below.
 3. **Settle afterwards.** A new verb, `--settle-retire-task-id NAME`, takes the
    lock, which means no runner is alive, and decides from the table below. It
    never starts a removal. The script calls the same code itself when execute
    fails while it is still there. An ordinary retire of a `RETIRING` record is
    refused with `D6_TREEGUARD_RETIRE_UNSETTLED`.
-4. **The caller.** On a timeout, `_lifecycle_remove` reports
-   `REMOVAL_OUTCOME_UNKNOWN` instead of `D6_LIFECYCLE_UNAVAILABLE`. When
-   `_handle` meets a `RETIRING` record it calls the settle verb and skips the
-   facts. This cannot bypass a gate, because the verb removes nothing.
+4. **The caller.** When a removal of a marked worktree did not succeed, `_handle`
+   reads the D6 record again, and if it says `RETIRING` reports
+   `REMOVAL_OUTCOME_UNKNOWN`. When `_handle` starts with a `RETIRING` record it
+   calls the settle verb and skips the facts. This cannot bypass a gate, because
+   the verb removes nothing.
 
 | What settle finds | What it does |
 |---|---|
 | TreeGuard record `RETIRING` | Runs TreeGuard `repair` (engine, `TreeGuard.repair`, which never deletes), then uses the rows below. |
 | TreeGuard `RETIRED`; path absent and not listed by Git | D6 record `REMOVED`. |
-| TreeGuard `ACTIVE`; execute refused with `RETIRE_REFUSED` | D6 record back to its previous state. That code comes only from `TreeGuard._gate`, before anything is touched. |
-| TreeGuard `ACTIVE`; any other case | A previous `ACTIVE` becomes `REPAIR`; any other previous state comes back. An evidence line says the removal was cut short and files may be missing. Reason `D6_TREEGUARD_RETIRE_INTERRUPTED`. |
+| TreeGuard `ACTIVE`; the script is alive and has itself read a trusted `RETIRE_REFUSED` from execute | D6 record back to its previous state. That code comes only from `TreeGuard._gate`, before anything is touched. |
+| TreeGuard `ACTIVE`; no such answer. This is every such case for the separate verb. | A previous `ACTIVE` becomes `REPAIR`; any other previous state comes back. An evidence line says the removal may have been cut short and files may be missing. Reason `D6_TREEGUARD_RETIRE_INTERRUPTED`. |
 | Anything else, such as a directory that is gone but still listed by Git | Stays `RETIRING`, reason `D6_TREEGUARD_RETIRE_UNSETTLED`, for the PM. |
 
 `LEASE_RELEASED` comes back as itself, because `REPAIR` would let the old writer
 record a result again (lifecycle, `record_result`).
 
-In the normal case the wait is not reached: the commits are proved published, so
-TreeGuard writes no backup. Its Git limit for a backup is 600 seconds (engine,
-`BACKUP_GIT_SECONDS`), longer than the caller's whole wait.
+**A refusal nobody read.** If the script is killed, the answer is lost, and
+TreeGuard's `ACTIVE` can mean two things: execute refused and touched nothing, or
+Git failed part-way and TreeGuard set `ACTIVE` again (engine,
+`TreeGuard.retire_execute`). Settle cannot tell them apart and does not try: it
+takes the worse one, so a whole worktree may be marked `REPAIR`. Nothing is lost
+by that. `REPAIR` can still be used and retired (lifecycle, `record_result` and
+`RETIRE_STATES`), and the line says "may". The other option was lasting evidence,
+a mark in TreeGuard's record whenever a removal begins. It is rejected: it changes
+TreeGuard's record for the rare case of a refusal right after an allowed plan
+together with a killed script.
+
+**Time limits.** TreeGuard runs `git worktree remove` through `run_git`
+(`tools/treeguard/treeguard/git_run.py`). That file is outside this Task's
+`read_paths`; the review of this note reports that it stops a Git call after a
+time limit. So a large removal can be cut short although the script waits. No
+new state follows. If the stop is reported as `GitError`, TreeGuard locks what is
+left and sets `ACTIVE`; if it is another error, TreeGuard's record stays
+`RETIRING` and settle runs `repair`. The table covers both. But a part-removed
+worktree counts as dirty and needs the PM, so a normal large worktree must not
+reach the limit: Package A gives this one call 600 seconds, as a backup's Git
+call has (engine, `BACKUP_GIT_SECONDS`).
+
+A normal retire writes no backup, because the commits are proved published.
+Whether it ends inside the caller's 120 seconds was not measured; if it does not,
+the state is the one above and the next settle ends it.
 
 ## Fact 4: HEAD has moved since creation
 
@@ -243,12 +271,12 @@ names `retire`. The PM runs the lifecycle script with `--retire-task-id`,
 | # | Step | Who decides | If it fails: D6 record | If it fails: disk |
 |---|---|---|---|---|
 | 1 | Take the lifecycle lock, read the record | llmtool | unchanged | whole |
-| 2 | Choose the remover: TreeGuard when the record has `treeguard_created` and the setting names `retire`. A TreeGuard worktree without that setting is kept, as now; llmtool never removes it itself. | llmtool | unchanged | whole |
+| 2 | Choose the remover: TreeGuard when the record has `treeguard_created` and the setting names `retire`. A TreeGuard worktree without that setting is kept with today's code; llmtool never removes it itself. The setting is read only for a marked record. | llmtool | unchanged | whole |
 | 3 | llmtool's gate: state, identity, branch, live process, Git locks, publication, tracked changes, unknown files | llmtool, `_retire_plan` | unchanged, or `RETAIN_BLOCKED` where it is written today | whole |
 | 4 | TreeGuard plan: identity, lock, HEAD, lease, clean tree, ignored files, process holders; published, by llmtool's policy | TreeGuard; `treeguard_retire_step.py`, `decide`, reads the answer | unchanged | whole |
 | 5 | Only with `--discard-uncommitted`: see below | llmtool | "Retire failed" line and the discarded paths, as today | the approved changes are gone, the rest is whole |
 | 6 | Write `RETIRING` | llmtool | unchanged | whole |
-| 7 | TreeGuard execute: the same checks again, twice | TreeGuard, `_gate` | previous state | whole |
+| 7 | TreeGuard execute: the same checks again, twice | TreeGuard, `_gate` | previous state when the script read `RETIRE_REFUSED`; after any other failure or a killed script, by settle, `REPAIR` | whole |
 | 8 | TreeGuard saves its own `RETIRING`, unlocks, runs `git worktree remove` | Git, under TreeGuard | by settle: `REPAIR`, `REMOVED`, or still `RETIRING` | whole and locked again, part removed, or gone |
 | 9 | TreeGuard saves `RETIRED` and answers | TreeGuard | by settle: `REMOVED` | gone |
 | 10 | Check the path is absent and unlisted, write `REMOVED` | llmtool | still `RETIRING` | gone |
@@ -269,11 +297,12 @@ nothing is discarded while TreeGuard has another reason to refuse.
 |---|---|---|
 | Before step 6 | unchanged | whole, apart from any step 5 discard |
 | After step 6, before execute starts | `RETIRING`; settle gives `REPAIR` | whole |
-| During steps 7 to 9 | `RETIRING` until settle runs; the runner finishes | whole if TreeGuard refused, otherwise gone |
+| During steps 7 to 9 | `RETIRING`; the runner goes on. Settle then gives `REMOVED` if the worktree is gone, `REPAIR` if TreeGuard refused or Git was cut short, or leaves it for the PM | gone; whole if TreeGuard refused; part removed if Git failed or reached its time limit |
 | The machine itself stops in step 8 | `RETIRING`; settle gives `REMOVED` or `REPAIR`, or leaves it for the PM | whole, part removed, or gone |
 
-After a kill the runner's answer line has no reader. It is printed after
-TreeGuard has saved its record (cli, `main`), so nothing is lost.
+After a kill the runner's answer line has no reader. On success nothing is lost,
+because TreeGuard has saved `RETIRED` by then (cli, `main`). On a refusal the
+reasons are lost, which is why settle answers `REPAIR`.
 
 A dry run does steps 2 to 4 and writes nothing. A setting other than valid is
 refused as it is at creation (lifecycle, `_treeguard_operations`).
@@ -288,19 +317,21 @@ after a restart and was not rebound in TreeGuard (engine, `TreeGuard.rebind`).
 
 | File | Change |
 |---|---|
-| `tools/treeguard/treeguard/engine.py` | `regenerable` and `expected_head` in plan and execute; save HEAD with `RETIRING` |
+| `tools/treeguard/treeguard/engine.py` | `regenerable` and `expected_head` in plan and execute; save HEAD with `RETIRING`; 600 seconds for `git worktree remove` |
+| `tools/treeguard/treeguard/git_run.py` | Only if `run_git` cannot already be given a time limit |
 | `tools/treeguard/treeguard/cli.py` | `--regenerable`, `--expected-head`; `policy` argument of `main`; the removed-files count |
 | `tools/treeguard/README.md` | The two options; the "does not do" line on ignored files |
 | `tools/llmtool/scripts/d6_treeguard_retire.py` (new) | The runner and its policy |
 | `tools/llmtool/scripts/d6_worktree_lifecycle.py` | The TreeGuard branch of retire, `RETIRING`, lock handover, settle verb |
 | `tools/llmtool/llmtool/treeguard_command.py` | The two new facts for the retire commands |
-| `tools/llmtool/llmtool/task_end_worktrees.py` | The timeout reason; calling settle for a `RETIRING` record |
+| `tools/llmtool/llmtool/task_end_worktrees.py` | `_handle` only: the reason for, and settling of, a `RETIRING` record |
 | the existing test files of these modules | The PM adds their paths at dispatch |
 
 `--backup-to` is still required by `build_arguments`. llmtool names a new path
 under its backup root (lifecycle, `BACKUP_ROOT`); nothing is written there.
 
-Suggested acceptance, one test each:
+Suggested acceptance, one test each, beside the first attempt's seven items
+below:
 
 1. A bootstrapped, squash-merged worktree with a Developer commit and no
    containing ref is removed; its D6 record says `REMOVED` and no backup exists.
@@ -310,7 +341,9 @@ Suggested acceptance, one test each:
 5. At the moment Git removes the tree, the D6 record already says `RETIRING`.
 6. With the script killed and the runner alive, the lock is still held; after the
    runner ends, settle writes `REMOVED`. Pinned by order of events, not by time.
-7. Each row of the settle table gives the state named there.
+7. Each row of the settle table gives the state named there. In particular, a
+   refused execute gives the previous state when the script read the answer, and
+   `REPAIR` when it was killed before that.
 8. A TreeGuard worktree is never removed by llmtool's own `git worktree remove`.
 
 ### Package B: end-of-Task merge evidence (llmtool's own gate)
@@ -331,35 +364,78 @@ keeps work, and should be reviewed as that.
 
 ## The first attempt's acceptance items
 
-The first attempt's acceptance list is not in any file this Task could read. The
-items below are taken from the goal text and the merged code. The PM should match
-them to the numbered list before dispatching Package A.
+PR 4043 is bound to seven items, given by the PM and quoted here in order.
+Package A takes them over with the changes named.
 
-| Item | Verdict | Why |
+| # | Item, as written | Verdict |
 |---|---|---|
-| llmtool runs `retire-plan`, then `retire-execute` with its digest | Stands | Step 6 needs the gap between the two. |
-| Arguments come from `treeguard_command.build_arguments` | Stands, extended | Two new optional facts. |
-| Answers are read by `treeguard_answer.classify` and `treeguard_retire_step.decide` | Stands | The runner prints the same lines. |
-| A refusal, an untrusted answer and a run that does not finish are separate codes | Stands, with one change | Execute has no time limit inside the script; "does not finish" is now the `RETIRING` state. |
-| A refused retire leaves worktree and record as they were | Stands | Nothing is deleted before the removal. A cut-short removal is not a refusal and says `REPAIR`. |
-| llmtool's own gate runs first and is not weakened | Stands | |
-| Worktrees TreeGuard did not create go the old way | Stands | They still use `_execute_retire`; only the lock release changes, with no other effect. |
-| The `retire` setting decides | Stands | Settling an already started removal ignores it. |
-| TreeGuard is run as its plain command line | Changes | It must be given a Python policy, so the runner calls `cli.main`. |
-| TreeGuard is not changed | Changes | Facts 1 and 4 cannot be met otherwise. |
-| The record changes only after the removal | Changes | That is what breaks fact 3. |
+| 1 | "A marked worktree whose Task has ended and whose work is published is removed by TreeGuard, its branch is kept as TreeGuard keeps it, and the lifecycle record ends in the same state as after a removal of an unmarked worktree; a test pins it with TreeGuard's real command line against a temporary repository, the way the create test does." | **Changes in the test only.** |
+| 2 | "When TreeGuard refuses the plan, nothing is removed, the record is unchanged and the outcome names TreeGuard's reasons; a test pins it." | **Stands**, with one exception to name. |
+| 3 | "An answer that is not trusted, a time-out or a missing TreeGuard removes nothing and is reported under its own code; nothing falls back to the removal of unmarked worktrees; a test pins each." | **Changes** for the second command. |
+| 4 | "The digest handed to the second command is the one the first command gave, and the second command does not run after a refused or untrusted plan; a test pins it." | **Stands.** |
+| 5 | "The protections of the unmarked removal still hold for a marked worktree: unpublished commits, uncommitted or unknown content, a process in the worktree, a record that does not match the disk; a test pins each that the script decides itself, and the note in the PR says which ones TreeGuard decides." | **Stands.** |
+| 6 | "A dry run of a marked worktree changes nothing on disk and reports what would be done; a test pins it." | **Stands.** |
+| 7 | "An unmarked worktree is planned and removed as on main, and with the setting off no TreeGuard command is run; the existing tests pass unchanged." | **Stands.** |
+
+**Item 1.** The end state stands: `REMOVED`, branch kept. The test must start
+TreeGuard through the runner, because the plain command line can never answer
+"published" (fact 2). It is still TreeGuard's real parser and engine, through
+`cli.main`. The temporary repository must also have what the first attempt met:
+named ignored content, a commit since creation, and no ref that contains it.
+
+**Item 2.** With `--discard-uncommitted` (step 5), the approved changes may
+already be discarded when a second plan refuses, and the record then says so.
+Today's removal of an unmarked worktree does the same (lifecycle,
+`_execute_retire`). No worktree is removed in either case.
+
+**Item 3.** For the first command it stands, with the codes
+`D6_TREEGUARD_RETIRE_UNTRUSTED`, `D6_TREEGUARD_RETIRE_TIMEOUT` and, when the
+canonical checkout has no TreeGuard package, `D6_TREEGUARD_RETIRE_MISSING`.
+Today's `D6_TREEGUARD_RETIRE_UNAVAILABLE` keeps its meaning: marked, but not
+handed over. For the second command "removes nothing" cannot be promised, because
+the removal may have begun. New wording: "An untrusted answer or a missing
+TreeGuard at the second command, or a script stopped during it, leaves the record
+`RETIRING` or settled by the table of fact 3, never `ACTIVE`." The script has no
+time-out of its own there. "Nothing falls back" stands for both.
+
+**Item 4.** With step 5 the plan runs twice; the digest is the last plan's.
+
+**Item 5.** Who decides each protection, for the note in the PR:
+
+| Protection | The script (lifecycle), tested here | TreeGuard (engine) |
+|---|---|---|
+| Unpublished commits | Decides: `_publication`, or the reviewer rules in `_retire_plan` | Checks only that HEAD is still the approved one, through the policy |
+| Uncommitted content | Decides: `_retire_plan` | Decides again: `_cleanliness` |
+| Unknown ignored content | Decides: `_retire_plan` | Decides again for what was not named: `_plan` |
+| A process in the worktree | Decides: `_live_pids` | Decides again: `holders` |
+| The record does not match the disk | Decides for the D6 record: `_identity_reasons` | Decides for its own record: `_mismatches` |
+| TreeGuard's lease, lock and recorded HEAD; repository settings that run programs | not checked | Decides alone: `_plan`, `_require_supported` |
+
+**Item 6.** It includes the plan run, which only reads (engine,
+`TreeGuard.retire_plan`), and takes no lifecycle lock, as now.
+
+**Item 7.** Three points of this design touch shared code and must keep it true:
+the setting is read only for a marked record; the lock is released by closing it,
+which for an unmarked worktree is the same moment; and task-end's new reason is
+given only for a record in state `RETIRING`, so a timeout on an unmarked worktree
+keeps its code.
 
 ## Not verified
 
 - Nothing was run. This note comes from reading the Task's `read_paths` only.
-- The first attempt's acceptance list, code and test results.
+- The first attempt's code and test results. Its seven items are quoted from the
+  PM's text, not from the PR.
+- Whether an existing test pins something item 7 depends on; no test file was in
+  `read_paths`.
+- How long a normal removal takes.
 - Who calls task-end. Its module text says nothing does yet; the goal says a
   caller exists. Whether that caller asks again after a timeout is unknown.
 - What llmtool's merge record holds, which Package B needs.
 - TreeGuard modules outside `read_paths`: `verify.py`, `lease.py`, `holders.py`,
   `backup_scope.py`, `git_run.py`, `cli_output.py`. Their behaviour is taken from
-  how the engine uses them. In particular, that `git_run.py` adds no shorter time
-  limit to `git worktree remove` must be checked in Package A.
+  how the engine uses them. That `run_git` in `git_run.py` has a time limit is the
+  reviewer's finding; its length, whether it can be set per call, and which error
+  it raises must be read in Package A.
 - Whether every path in `RETENTION_PATHS`, and every `.pyc` file, is ignored by
   Git. One that is not would make TreeGuard refuse as dirty.
 - That the bootstrap, and the code that reads ENV-2 state, refuse `RETIRING`. A
