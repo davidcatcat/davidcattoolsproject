@@ -2,7 +2,9 @@ from .remote_log_path import is_valid_remote_log_path
 from . import ec2_test_line as _ec2_line
 from . import remote_receipt_reason as _receipt_reason
 
-# #2281 row 9: fixed total-deadline reserve and SSH-timeout safety margin.
+import base64
+import zlib
+
 _REMOTE_WORK_RESERVE_SECONDS = 60
 _REMOTE_SSH_TIMEOUT_MARGIN_SECONDS = 60
 
@@ -12,6 +14,16 @@ def _validate_remote_receipt(raw, *, sha, modules):
         return None
     try:
         receipt = json.loads(raw.decode('utf-8'))
+        if type(receipt) is dict and set(receipt) == {'z'}:
+            data = base64.b64decode(receipt['z'].encode('ascii'), validate=True)
+            limit = 65536 + 1400 * len(modules)
+            stream = zlib.decompressobj()
+            out = stream.decompress(data, limit + 1)
+            if len(out) > limit or stream.unconsumed_tail or stream.unused_data or not stream.eof:
+                return None
+            receipt = json.loads(out.decode('utf-8'))
+            if type(receipt) is not dict:
+                return None
     except Exception:
         return None
     if (type(receipt) is not dict or
@@ -90,13 +102,7 @@ def _module_result_ok(entry, module, final):
 
 
 def valid_module_results(receipt):
-    """#2119 WP-1 part (a), not wired: check receipt module_results per design section 3.
-
-    A receipt without the field is accepted. Otherwise there is one {module,
-    ran, skipped, final} entry per executed module and final line, in order;
-    final and skipped match the final line; sum(ran) is ran_total; on PASS the
-    entries cover every module. The caller checked the other fields.
-    """
+    """Check optional module_results; the caller checked the other fields."""
     if type(receipt) is not dict:
         return False
     if 'module_results' not in receipt:
@@ -119,7 +125,6 @@ def valid_module_results(receipt):
 
 
 def pass_receipt_covers(receipt, required_modules):
-    """Require proof that every required module ran in this successful invocation."""
     modules = receipt.get('modules')
     finals = receipt.get('final')
     if (receipt.get('result') != 'PASS' or type(modules) is not list or not modules or
@@ -155,7 +160,6 @@ _SSH_TIMEOUT_MAX_MODULES = 1024
 
 
 def _ssh_timeout_diagnostic(exc, *, module_count=None):
-    """Return a fixed, content-free phase diagnostic from TimeoutExpired stderr."""
     raw = getattr(exc, 'stderr', None)
     if type(raw) is bytes:
         text = raw[-65536:].decode('utf-8', 'replace')
@@ -244,24 +248,12 @@ def _record_outcome(store, task_id, task, *, result, code, executor_task, sha, m
 
 
 def _whole_run_limit(policy_total, module_limit, module_count, ceiling):
-    """#3745: the whole-run limit for module_count modules.
-
-    Every module at its full per-module limit plus the fixed reserve, kept at
-    or below ceiling and never below the policy value. A non-positive-int
-    count is one module; the caller validated the policy value.
-    """
     count = module_count if type(module_count) is int and module_count > 0 else 1
     needed = count * module_limit + _REMOTE_WORK_RESERVE_SECONDS
     return max(policy_total, min(needed, ceiling))
 
 
 def _remote_test_timeouts(ssh_timeout=None, module_count=1):
-    """Resolve and validate the #2281 row 9 remote test timeouts before SSH.
-
-    The policy values are validated as before. #3745: the whole-run value then
-    follows the number of modules (_whole_run_limit), up to the largest value
-    for which the total plus the margin stays below the SSH timeout.
-    """
     from . import repair_policy
     if ssh_timeout is None:
         ssh_timeout = _ssh_timeout()
@@ -274,17 +266,12 @@ def _remote_test_timeouts(ssh_timeout=None, module_count=1):
     if total_limit + _REMOTE_SSH_TIMEOUT_MARGIN_SECONDS >= ssh_timeout:
         raise LLMToolError(
             'REMOTE_TEST_TIMEOUT_INVALID: total plus margin reaches the SSH timeout')
-    # The largest whole number of seconds strictly below SSH timeout minus margin.
     room = ssh_timeout - _REMOTE_SSH_TIMEOUT_MARGIN_SECONDS
     ceiling = int(room) - 1 if int(room) == room else int(room)
     return module_limit, _whole_run_limit(total_limit, module_limit, module_count, ceiling)
 
 
 def _ssh_argv(config, sha, ref, modules, module_timeout, total_timeout):
-    """The one EC2 SSH command; every dynamic value is a validated argv word.
-
-    #3920: a host without the optional values gets the original options.
-    """
     _check_host(config, _HOST_KEYS)
     keep = config.get('keepalive_interval')
     alive = () if keep is None else (
@@ -297,7 +284,6 @@ def _ssh_argv(config, sha, ref, modules, module_timeout, total_timeout):
 
 
 def _host_line_dir(name):
-    """#3920: each host has its own Mac-side line; ec2-1 keeps the original (None)."""
     return None if name == DEFAULT_HOST_NAME else _ec2_line.default_line_dir() + '-' + name
 
 
@@ -309,11 +295,6 @@ def _attempt_stamp():
 def _command_digest(argv):
     return hashlib.sha256(json.dumps(argv, separators=(',', ':')).encode() +
                           _REMOTE_SCRIPT.encode()).hexdigest()
-
-
-def _ssh_transport(argv, script, timeout):
-    return subprocess.run(argv, input=script.encode(), stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, timeout=timeout, check=False)
 
 
 def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
@@ -385,7 +366,6 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
             return denied('RECEIPT_HEAD_MISMATCH' if older_heads
                           else 'RECEIPT_HEAD_UNRECORDED')
     if older_heads:
-        # task_submission_cli imports this module and owns the repair chain.
         from .task_submission_cli import result_head_admitted
         if (pr_head != recorded_head or sha != recorded_head or
                 not all(result_head_admitted(
@@ -407,11 +387,9 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
     admitted = remote_required_modules(task)
     if (admitted is not None and pr is not None and
             (not modules or not set(modules).issubset(admitted))):
-        # Derived again even without extras: an unusable profile may be why.
         admitted = remote_required_modules(
             task, _pr_changed_test_modules_for_admission(pr, recorded_head))
     if admitted is None:
-        # #2793: an unusable TestProfile admits nothing; not an admission denial.
         return _record_outcome(store, task_id, task, result='UNKNOWN',
                                code=TEST_PROFILE_INVALID, executor_task=executor_task,
                                sha=sha, modules=modules)
@@ -446,7 +424,6 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
         return known
     if transport is None:
         transport = _ssh_transport
-    # #3657: wait in this user's EC2 line (ec2_test_line); recheck at the turn.
     kind, value = _ec2_line.run_in_line(
         lambda send: _ec2_session(store, task_id, task, executor_task, sha, selected,
                                   command_digest, send, host_name),

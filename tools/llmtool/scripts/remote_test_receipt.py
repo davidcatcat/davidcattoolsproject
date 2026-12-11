@@ -2,6 +2,7 @@
 """Run selected llmtool unittest modules and write a remote-test receipt.json."""
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -384,8 +386,19 @@ def _normalize_run_result(raw_result):
     return returncode, stdout, stderr, timed_out, home
 
 
+def _compact(raw):
+    """#4038: a zlib/base64 envelope so a full selection still fits the limit."""
+    packed = zlib.compress(raw, 9)
+    return json.dumps(
+        {"z": base64.b64encode(packed).decode("ascii")},
+        separators=(",", ":"), sort_keys=True,
+    ).encode("utf-8")
+
+
 def _write_receipt(out_dir, receipt):
     raw = json.dumps(receipt, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if len(raw) > _REMOTE_LIMIT:
+        raw = _compact(raw)
     if len(raw) > _REMOTE_LIMIT:
         raise ValueError("receipt exceeds limit")
     (Path(out_dir) / "receipt.json").write_bytes(raw)

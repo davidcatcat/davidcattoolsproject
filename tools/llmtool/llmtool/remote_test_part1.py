@@ -22,7 +22,6 @@ from .task_completion import _github_get, _trusted_slug, read_d6_registration
 from .task_store import TaskStore, _emitted_sensitive, _json_bytes
 from .task_store import REMOTE_TEST_HOST_NAME as _HOST_NAME
 from .task_store import later_remote_test_host_outcome as later_host_outcome
-# #3920: host config reader and name history (kept in task_store for #2281 size).
 from .task_store import REMOTE_TEST_DEFAULT_HOST as DEFAULT_HOST_NAME
 from .task_store import REMOTE_TEST_HOST_KEYS as _HOST_KEYS
 from .task_store import REMOTE_TEST_HOST_OPTIONS as _HOST_OPTIONS
@@ -57,6 +56,8 @@ _ARTIFACT_ZIP_PATH = re.compile(r'actions/artifacts/[0-9]+/zip\Z')
 _HOSTED_DISPATCH_PATH = 'actions/workflows/llmtool-remote-test.yml/dispatches'
 _GH_PATH = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin'
 _REMOTE_LIMIT = 32768
+_TRANSPORT_STDOUT_LIMIT = _REMOTE_LIMIT + 1
+_TRANSPORT_STDERR_LIMIT = 65536
 _FAILURE_EXCERPT_LIMIT = 4096
 _FAILURE_EXCERPT_LINES = 40
 _SSH_TIMEOUT = 1800
@@ -65,7 +66,6 @@ _RECEIPT_FIELDS = frozenset((
     'identity', 'started_at', 'ended_at', 'elapsed_s', 'ran_total', 'final',
     'failures', 'log_bytes', 'log_sha256', 'remote_log_path'))
 _RECEIPT_FIELDS_WITH_EXCERPT = _RECEIPT_FIELDS | frozenset(('failure_excerpt',))
-# #2119 WP-1: module_results is optional until every producer emits it.
 _MODULE_RESULTS_FIELD = frozenset(('module_results',))
 _RECEIPT_SHAPES = (_RECEIPT_FIELDS, _RECEIPT_FIELDS_WITH_EXCERPT)
 _RECEIPT_SHAPES += tuple(shape | _MODULE_RESULTS_FIELD for shape in _RECEIPT_SHAPES)
@@ -81,7 +81,7 @@ def _valid_failure_excerpt(value):
 
 # This is deliberately a fixed program. Dynamic values arrive as individually
 # validated argv words; no Task value becomes a command or script fragment.
-_REMOTE_SCRIPT = r'''import fcntl,hashlib,json,math,os,re,shutil,stat,subprocess,sys,tempfile,time
+_REMOTE_SCRIPT = r'''import base64,fcntl,hashlib,json,math,os,re,shutil,stat,subprocess,sys,tempfile,time,zlib
 from datetime import datetime,timezone
 if len(sys.argv)<7: sys.exit(40)
 sha,ref,repo,python,ml,tl,*mods=sys.argv[1:]
@@ -96,10 +96,6 @@ def failure_excerpt(outputs,work,home):
     def safe_line(line):
         line=line.replace(work,"<REMOTE_WORKDIR>").replace(home,"<REMOTE_HOME>")
         if not SENSITIVE.search(line): return line
-        # A fully-qualified unittest test id has three dot-separated parts,
-        # which can resemble the broad JWT detector. Ignore only that shape
-        # inside a conventional FAIL/ERROR header, while still screening any
-        # credential marker elsewhere on the header.
         if re.fullmatch(r"(?:FAIL|ERROR): [A-Za-z0-9_.-]+ \([A-Za-z0-9_.]+\)",line):
             without_test_id=re.sub(r"\([A-Za-z0-9_.]+\)","()",line)
             if not SENSITIVE.search(without_test_id): return line
@@ -114,9 +110,6 @@ def failure_excerpt(outputs,work,home):
             header=safe_line(lines[index])
             if header is not None: block.append(header)
             index+=1
-            # unittest places a dashed separator between the failure header
-            # and its traceback. Skip it, then retain the traceback up to the
-            # next report separator (or the closing dashes before the summary).
             if index<len(lines) and re.match(r"^(?:={10,}|-{10,})$",lines[index]):
                 index+=1
             while index<len(lines) and not re.match(r"^(?:={10,}|-{10,})$",lines[index]):
@@ -133,9 +126,6 @@ def failure_excerpt(outputs,work,home):
             encoded=(safe+"\n").encode("utf8")
             if len(kept)>=max_lines or size+len(encoded)>max_bytes:
                 if kept: break
-                # #3811 F2: a single final line larger than the whole excerpt
-                # must still leave a bounded, filtered representation instead
-                # of producing an empty excerpt.
                 room=max_bytes-size-1
                 if room<=0: break
                 safe=safe.encode("utf8")[:room].decode("utf8","ignore")
@@ -145,10 +135,6 @@ def failure_excerpt(outputs,work,home):
             kept.append(safe); size+=len(encoded)
         kept.reverse()
         return kept
-    # failed_outputs holds stdout and stderr for each failed module, in order.
-    # #3811: a module that aborts prints no unittest report block, so keep the
-    # filtered tail of its output instead of returning an empty excerpt. Report
-    # blocks stay first so a module that prints one keeps its earlier excerpt.
     module_tails=[]
     for offset in range(0,len(outputs),2):
         pair=outputs[offset:offset+2]
@@ -158,9 +144,6 @@ def failure_excerpt(outputs,work,home):
             excerpt_lines,report=report_lines(output.decode("utf8","replace").splitlines())
             found.extend(excerpt_lines)
             matched=matched or report
-        # #3811 F1: a report block that safe_line filters away entirely must
-        # not fall back to unrelated module output; keep the pre-existing
-        # empty result for that module.
         if matched:
             blocks.extend(found)
         else:
@@ -168,11 +151,6 @@ def failure_excerpt(outputs,work,home):
             for output in pair:
                 lines.extend(output.decode("utf8","replace").splitlines())
             module_tails.append(tail_lines(lines))
-    # #3811 F1 (v4): select the report-block excerpt exactly as a report-only
-    # run does, then give aborted-module tails the remaining budget. This keeps
-    # the pre-#3811 excerpt byte for byte whenever a failed module prints a
-    # unittest failure/error block, while a bare traceback still keeps its
-    # newest filtered lines when no report block is present.
     report_kept=[]; report_size=0
     for line in blocks:
         encoded=(line+"\n").encode("utf8")
@@ -183,9 +161,6 @@ def failure_excerpt(outputs,work,home):
     remaining_lines=max_lines-len(report_kept)
     remaining_bytes=max_bytes-report_size
     if nonempty and remaining_lines>0 and remaining_bytes>1:
-        # #3811 F1: divide the remaining excerpt budget across aborted modules
-        # so an early long tail cannot consume it and hide a later traceback.
-        # Each module keeps its newest lines, as tail_lines did.
         participants=len(nonempty)
         line_cap=max(1,remaining_lines//participants)
         byte_cap=max(1,remaining_bytes//participants)
@@ -194,8 +169,6 @@ def failure_excerpt(outputs,work,home):
             for line in reversed(tail):
                 encoded=(line+"\n").encode("utf8")
                 if len(kept_tail)>=line_cap or size+len(encoded)>byte_cap:
-                    # #3811 F1: a module whose newest line alone exceeds its
-                    # share still keeps a bounded, filtered final line.
                     if not kept_tail and size==0 and line_cap>0 and byte_cap>1:
                         line=line.encode("utf8")[:byte_cap-1].decode("utf8","ignore")
                         if line: kept_tail.append(line)
@@ -203,8 +176,6 @@ def failure_excerpt(outputs,work,home):
                 kept_tail.append(line); size+=len(encoded)
             kept_tail.reverse(); tails.extend(kept_tail)
     kept=report_kept+tails
-    # #3811 F1: keep the hard excerpt bounds even when many aborted modules each
-    # retain their minimum line.
     if len(kept)>max_lines or sum(len(line.encode("utf8"))+1 for line in kept)>max_bytes:
         bounded=[]; size=0
         for line in kept:
@@ -368,6 +339,7 @@ receipt={"result":result,"exit_code":code,"source_sha":sha,"tree":tree,"fetch_he
 if result!="PASS": receipt["failure_excerpt"]=failure_excerpt(failed_outputs,work or "<REMOTE_WORKDIR>",os.path.expanduser("~"))
 if module_results: receipt["module_results"]=module_results
 raw=json.dumps(receipt,separators=(",",":"),sort_keys=True).encode()
+if len(raw)>32768: raw=json.dumps({"z":base64.b64encode(zlib.compress(raw,9)).decode("ascii")},separators=(",",":"),sort_keys=True).encode()
 mark("receipt")
 print(raw.decode() if len(raw)<=32768 else "{}")
 os.close(lock_fd)
@@ -378,7 +350,6 @@ def _now():
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
 
 
-# #3920: hosts are named ec2-<n>; names, not addresses, reach output.
 REMOTE_HOST_UNKNOWN = 'REMOTE_HOST_UNKNOWN'
 REMOTE_HOST_NOT_EC2 = 'REMOTE_HOST_NOT_EC2'
 
@@ -402,3 +373,55 @@ def _select_host(path=None, name=None):
 
 def _config(path=None):
     return _select_host(path)[1]
+
+
+def _ssh_transport(argv, script, timeout):
+    """Run one SSH session, keeping only a bounded tail of each stream (#4038)."""
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, start_new_session=True)
+    fds = {proc.stdout.fileno(): ('stdout', _TRANSPORT_STDOUT_LIMIT),
+           proc.stderr.fileno(): ('stderr', _TRANSPORT_STDERR_LIMIT)}
+    tails = {name: bytearray() for name, _ in fds.values()}
+    sel = selectors.DefaultSelector()
+    for fd in fds:
+        os.set_blocking(fd, False)
+        sel.register(fd, selectors.EVENT_READ)
+    try:
+        proc.stdin.write(script.encode())
+        proc.stdin.close()
+    except (BrokenPipeError, OSError):
+        pass
+    deadline, timed_out = time.monotonic() + timeout, False
+    while sel.get_map():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
+        over = False
+        for key, _ in sel.select(min(remaining, 0.1)):
+            name, limit = fds[key.fd]
+            chunk = os.read(key.fd, 65536)
+            if not chunk:
+                sel.unregister(key.fd)
+                continue
+            tails[name].extend(chunk)
+            over = over or len(tails[name]) > limit
+            del tails[name][:max(0, len(tails[name]) - limit)]
+        if over:
+            break
+    sel.close()
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, 9)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    proc.wait()
+    proc.stdout.close()
+    proc.stderr.close()
+    stdout, stderr = bytes(tails['stdout']), bytes(tails['stderr'])
+    if timed_out:
+        raise subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr)
+    return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
