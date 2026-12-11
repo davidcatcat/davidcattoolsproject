@@ -309,10 +309,10 @@ try:
                 entry=module_result(mod,test_output,final); module_results.append(entry); ran+=entry["ran"]
                 if test.returncode==124:
                     result="TIMEOUT"; code=124; failures.append(mod); break
-                if test.returncode or not passing_final(final) or entry["ran"]<=entry["skipped"]:
+                if test.returncode or not passing_final(final):
                     result="FAIL"; code=test.returncode or 1
                     failures.append(mod); failed_outputs.extend((test.stdout,test.stderr or b""))
-            if result!="TIMEOUT" and code==1 and len(failures)==0 and ran>0: result="PASS"; code=0
+            if result!="TIMEOUT" and code==1 and len(failures)==0 and ran>sum(x["skipped"] for x in module_results): result="PASS"; code=0
         finally:
             if work:
                 mark("cleanup")

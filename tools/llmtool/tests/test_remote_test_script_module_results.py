@@ -7,6 +7,7 @@ import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -117,11 +118,75 @@ class ScriptModuleResultTests(unittest.TestCase):
         body['module_results'] = receipt['module_results']
         raw = json.dumps(body, separators=(',', ':')).encode()
         parsed = rt._validate_remote_receipt(raw, sha=SHA, modules=('test_a', 'test_b'))
-        self.assertIsNone(parsed)
+        self.assertEqual(parsed['result'], 'PASS')
         body.update(result='FAIL', exit_code=1, failures=['test_b'])
         parsed = rt._validate_remote_receipt(
             json.dumps(body, separators=(',', ':')).encode(), sha=SHA, modules=('test_a', 'test_b'))
         self.assertEqual(parsed['module_results'], receipt['module_results'])
+
+    def run_script_loop(self, runs):
+        """Execute the real _REMOTE_SCRIPT module loop with a fake runner."""
+        parsed = ast.parse(rt._REMOTE_SCRIPT)
+        loop = next(node for node in ast.walk(parsed)
+                    if isinstance(node, ast.For) and
+                    'entry = module_result(' in ast.unparse(node))
+        reset = next(node for node in ast.walk(parsed)
+                     if isinstance(node, ast.If) and
+                     any(isinstance(stmt, ast.Assign) and
+                         any(isinstance(target, ast.Name) and target.id == 'result'
+                             for target in stmt.targets) and
+                         isinstance(stmt.value, ast.Constant) and
+                         stmt.value.value == 'PASS'
+                         for stmt in node.body))
+        helpers = [node for node in parsed.body
+                   if isinstance(node, ast.FunctionDef) and
+                   node.name in ('final_line', 'passing_final', 'module_result')]
+        outputs = {module: (output, returncode) for module, output, returncode in runs}
+
+        def nobody_run(path, argv, limit=None, env=None, capture_stderr=False, **kw):
+            return SimpleNamespace(
+                stdout=outputs[argv[-1].split('.py')[0]][0],
+                stderr=b'', returncode=outputs[argv[-1].split('.py')[0]][1])
+
+        namespace = dict(
+            re=re, mods=[run[0] for run in runs], ml='180', work='/tmp/work',
+            log=b'', finals=[], failures=[], module_results=[], ran=0,
+            result='FAIL', code=1, failed_outputs=[],
+            mark_module=lambda *args: None, nobody_run=nobody_run)
+        exec(compile(ast.Module(body=[*helpers, loop, reset], type_ignores=[]),
+                     '<remote-loop>', 'exec'), namespace)
+        return namespace
+
+    def test_group_skipped_module_passes_when_skipped_exceeds_ran(self):
+        namespace = self.run_script_loop([
+            ('test_a', b'Ran 3 tests in 0.1s\n\nOK (skipped=5)\n', 0),
+            ('test_b', b'Ran 3 tests in 0.1s\n\nOK\n', 0),
+        ])
+
+        self.assertEqual((namespace['result'], namespace['code']), ('PASS', 0))
+        self.assertEqual(namespace['failures'], [])
+        self.assertEqual(namespace['module_results'][0]['ran'], 3)
+        self.assertEqual(namespace['module_results'][0]['skipped'], 5)
+
+    def test_skipped_only_module_beside_a_ran_module_passes(self):
+        namespace = self.run_script_loop([
+            ('test_a', b'Ran 4 tests in 0.1s\n\nOK\n', 0),
+            ('test_b', b'Ran 0 tests in 0.0s\n\nOK (skipped=3)\n', 0),
+        ])
+
+        self.assertEqual((namespace['result'], namespace['code']), ('PASS', 0))
+        self.assertEqual(namespace['failures'], [])
+        self.assertEqual(namespace['module_results'][1]['ran'], 0)
+        self.assertEqual(namespace['module_results'][1]['skipped'], 3)
+
+    def test_a_single_module_ran_not_greater_than_skipped_does_not_make_a_pass(self):
+        namespace = self.run_script_loop([
+            ('test_a', b'Ran 1 test in 0.1s\n\nOK (skipped=1)\n', 0),
+        ])
+
+        self.assertEqual(namespace['result'], 'FAIL')
+        self.assertEqual(namespace['failures'], [])
+        self.assertEqual(namespace['ran'], 1)
 
     def test_script_statements_omit_the_field_when_no_module_ran(self):
         receipt, ran = self.run_emission([])

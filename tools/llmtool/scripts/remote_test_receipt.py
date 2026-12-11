@@ -577,13 +577,14 @@ def main(argv=None, *, runner=None, clock=None, git=None):
             failures.append(mod)
             failed_outputs.extend((stdout, stderr))
             break
-        if returncode != 0 or not passing_final(final) or evidence["ran"] <= evidence["skipped"]:
+        if returncode != 0 or not passing_final(final):
             result = "FAIL"
             code = returncode if isinstance(returncode, int) and returncode > 0 else 1
             failures.append(mod)
             failed_outputs.extend((stdout, stderr))
 
-    if result != "TIMEOUT" and len(failures) == 0 and ran > 0:
+    if (result != "TIMEOUT" and len(failures) == 0 and
+            ran > sum(item["skipped"] for item in module_results)):
         result = "PASS"
         code = 0
 

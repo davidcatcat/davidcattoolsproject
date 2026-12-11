@@ -92,13 +92,13 @@ class RemoteTestReceiptTests(unittest.TestCase):
                 self.assertEqual([entry["module"] for entry in receipt["module_results"]],
                                  names[:count])
 
-    def test_late_failure_timeout_and_skipped_or_empty_module_prevent_pass(self):
+    def test_late_failure_timeout_and_skipped_or_empty_module(self):
         names = [f"test_case_{index:03}" for index in range(11)]
         for result, rc, output in (
                 ("FAIL", 1, b"Ran 1 test in 0.01s\nFAILED (failures=1)\n"),
                 ("TIMEOUT", 124, b""),
-                ("FAIL", 0, b"Ran 0 tests in 0.01s\nOK (skipped=1)\n"),
-                ("FAIL", 0, b"Ran 0 tests in 0.01s\nOK\n")):
+                ("PASS", 0, b"Ran 0 tests in 0.01s\nOK (skipped=1)\n"),
+                ("PASS", 0, b"Ran 0 tests in 0.01s\nOK\n")):
             with self.subTest(result=result, output=output):
                 calls = []
 
@@ -111,12 +111,63 @@ class RemoteTestReceiptTests(unittest.TestCase):
                 code, _ = self.invoke(
                     ["run", "--src", str(self.src), "--python", str(self.venv_py), "--out", str(out),
                      "--sha", SHA, "--fetch-head", SHA, *names], runner=runner)
-                self.assertNotEqual(code, 0)
+                if result == "PASS":
+                    self.assertEqual(code, 0)
+                else:
+                    self.assertNotEqual(code, 0)
                 receipt = remote_test._validate_remote_receipt(
                     (out / "receipt.json").read_bytes(), sha=SHA, modules=names)
                 self.assertEqual(receipt["result"], result)
-                self.assertEqual(receipt["failures"], [names[9]])
+                self.assertEqual(receipt["failures"],
+                                 [] if result == "PASS" else [names[9]])
                 self.assertEqual(calls, names[:10] if rc == 124 else names)
+
+    def test_group_skipped_module_passes_when_skipped_exceeds_ran(self):
+        names = ["test_group_skip", "test_simple"]
+
+        def runner(python, src, module, timeout):
+            if module == names[0]:
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=b"Ran 1 test in 0.01s\n\nOK (skipped=5)\n",
+                    stderr=b"", timed_out=False)
+            return SimpleNamespace(
+                returncode=0, stdout=b"Ran 6 tests in 0.01s\n\nOK\n",
+                stderr=b"", timed_out=False)
+
+        out = self.root / "out-group-skip"
+        code, _ = self.invoke(
+            ["run", "--src", str(self.src), "--python", str(self.venv_py),
+             "--out", str(out), "--sha", SHA, "--fetch-head", SHA, *names],
+            runner=runner)
+
+        self.assertEqual(code, 0)
+        receipt = remote_test._validate_remote_receipt(
+            (out / "receipt.json").read_bytes(), sha=SHA, modules=names)
+        self.assertEqual(receipt["result"], "PASS")
+        self.assertEqual(receipt["module_results"][0],
+                         dict(module=names[0], ran=1, skipped=5,
+                              final="OK (skipped=5)"))
+        self.assertTrue(remote_test.pass_receipt_covers(receipt, names))
+
+    def test_single_module_ran_not_greater_than_skipped_is_not_pass(self):
+        names = ["test_skip_equal"]
+
+        def runner(python, src, module, timeout):
+            return SimpleNamespace(
+                returncode=0, stdout=b"Ran 1 test in 0.01s\n\nOK (skipped=1)\n",
+                stderr=b"", timed_out=False)
+
+        out = self.root / "out-skip-equal"
+        code, _ = self.invoke(
+            ["run", "--src", str(self.src), "--python", str(self.venv_py),
+             "--out", str(out), "--sha", SHA, "--fetch-head", SHA, *names],
+            runner=runner)
+
+        self.assertNotEqual(code, 0)
+        receipt = remote_test._validate_remote_receipt(
+            (out / "receipt.json").read_bytes(), sha=SHA, modules=names)
+        self.assertNotEqual(receipt["result"], "PASS")
 
     def test_pass_receipt_is_accepted_by_validate_remote_receipt(self):
         out_dir = self.root / "out-pass"

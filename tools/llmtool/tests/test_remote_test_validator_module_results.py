@@ -57,6 +57,45 @@ class ValidatorModuleResultsTests(unittest.TestCase):
         self.assertIsNone(validate(raw(module_results=results()[:1])))
         self.assertIsNone(validate(raw(module_results={})))
 
+    def test_pass_accepts_modules_regardless_of_their_skipped_count(self):
+        entries = [
+            dict(module='test_a', ran=0, skipped=1, final='OK (skipped=1)'),
+            dict(module='test_b', ran=8, skipped=5, final='OK (skipped=5)'),
+        ]
+        parsed = validate(raw(
+            ran_total=8, final=['OK (skipped=1)', 'OK (skipped=5)'],
+            module_results=entries))
+
+        self.assertEqual(parsed['module_results'], entries)
+        self.assertTrue(rt.pass_receipt_covers(parsed, MODULES))
+
+    def test_pass_with_no_test_ran_anywhere_is_refused(self):
+        entries = [
+            dict(module='test_a', ran=0, skipped=2, final='OK (skipped=2)'),
+            dict(module='test_b', ran=0, skipped=4, final='OK (skipped=4)'),
+        ]
+        self.assertIsNone(validate(raw(
+            ran_total=0, final=['OK (skipped=2)', 'OK (skipped=4)'],
+            module_results=entries)))
+        receipt = dict(
+            result='PASS', modules=list(MODULES),
+            final=['OK (skipped=2)', 'OK (skipped=4)'], ran_total=0,
+            module_results=entries, failures=[])
+        self.assertFalse(rt.pass_receipt_covers(receipt, MODULES))
+
+    def test_legacy_receipt_applies_run_totals_using_its_skipped_count(self):
+        # A legacy receipt has no module_results, so its final line supplies the
+        # skipped count and the run's Ran total must be greater than it.
+        receipt = dict(result='PASS', modules=['test_a'],
+                       final=['OK (skipped=5)'], ran_total=6, failures=[])
+        self.assertTrue(rt.pass_receipt_covers(receipt, ('test_a',)))
+        for total in (5, 3, 1, 0):
+            with self.subTest(ran_total=total):
+                self.assertFalse(rt.pass_receipt_covers(
+                    dict(receipt, ran_total=total), ('test_a',)))
+        self.assertFalse(rt.pass_receipt_covers(
+            dict(receipt, final=['OK (skipped=1)'], ran_total=1), ('test_a',)))
+
     def test_unknown_extra_field_is_still_refused(self):
         self.assertIsNone(validate(raw(module_results=results(), note='x')))
         self.assertIsNone(validate(raw(note='x')))
