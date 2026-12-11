@@ -112,6 +112,21 @@ def evidence_review(load_task, key, body, word):
     return accepted_label(task_completion._head_writer_families(task), key, body, word)
 
 
+def completion_family(load_task, key, body, word, comment=True):
+    """For ``task_completion``: ``(counts, field)`` of a formal verdict's family.
+
+    The Task record is always loaded first, as main loads it. ``counts`` is
+    True when the Reviewer key's family wrote no part of the head (main's
+    answer, field None), or when ``comment`` is true and a same-family label
+    counts (``evidence_review``); then ``field`` is that label's field. Any
+    other case is ``(False, None)``: REVIEW_DEVELOPER_FAMILY_UNSUPPORTED.
+    """
+    if task_completion._review_task_family_compatible(load_task(), key):
+        return True, None
+    field = evidence_review(load_task, key, body, word) if comment else None
+    return field is not None, field
+
+
 def add_field(report, field):
     """Add ``FIELD`` to ``report`` only when a same-family verdict counted."""
     if field is not None:

@@ -101,6 +101,24 @@ class CallerEntryTests(unittest.TestCase):
             self.assertIsNone(same_family_verdict.task_review(_pass(_label()), {}))
         families.assert_not_called()
 
+    def test_completion_family_answers(self):
+        tc = same_family_verdict.task_completion
+        cases = (
+            ('cross family', True, True, True, _pass(_label()), (True, None)),
+            ('same family, mode off', False, False, True, _pass(_label()), (False, None)),
+            ('same family, no label', False, True, True, _pass(), (False, None)),
+            ('same family, labelled', False, True, True, _pass(_label()), (True, FOUND)),
+            ('not a verdict comment', False, True, False, _pass(_label()), (False, None)),
+        )
+        for name, compatible, mode, comment, body, expected in cases:
+            load = Mock(return_value={})
+            with self.subTest(case=name), _mode(mode), patch.object(
+                    tc, '_review_task_family_compatible', return_value=compatible), \
+                    patch.object(tc, '_head_writer_families', return_value=CLAUDE):
+                self.assertEqual(same_family_verdict.completion_family(
+                    load, 'claude-reviewer', body, PASS, comment), expected)
+                load.assert_called()
+
     def test_the_field_is_added_only_when_it_applies(self):
         self.assertEqual(same_family_verdict.add_field({'a': 1}, None), {'a': 1})
         self.assertEqual(same_family_verdict.add_field({'a': 1}, FOUND),

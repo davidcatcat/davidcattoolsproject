@@ -1398,12 +1398,10 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
             codex_task_record_loaded = True
         return codex_task_record
 
-    def same_family_label(comment_body, verdict_word):
-        # #3830 T2: the field of a same-family verdict that counts, else None.
-        from . import same_family_verdict
-        return same_family_verdict.evidence_review(
-            load_completion_task_record, reviewer.trusted_agent_id,
-            comment_body, verdict_word)
+    def family(text, word, comment=True):  # #3830 T2
+        from . import same_family_verdict as sfv
+        return sfv.completion_family(
+            load_completion_task_record, reviewer.trusted_agent_id, text, word, comment)
 
     verdict_word = None
     for comment in comments:
@@ -1428,9 +1426,7 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
                     _rc.classify_verdict_word(marker.group(2), _rc.PLACE_MARKER_STATUS) and
                     status.group(2) == result_sha)
         marker_pass = standard and _rc.eligible_to_pass(word)
-        if (marker_pass and not _review_task_family_compatible(
-                load_completion_task_record(), reviewer.trusted_agent_id) and
-                same_family_label(body, word) is None):
+        if marker_pass and not family(body, word)[0]:
             unsupported_family_comment = True
         # #1019: Codex and the AGY Reviewer both return a structured, fully
         # binding PASS. Each is accepted only from its own Reviewer D6 and its
@@ -1450,8 +1446,6 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
                     if version_match is None:
                         continue
                     version = int(version_match.group(1))
-                    if not codex_task_record_loaded:
-                        load_completion_task_record()
                     from . import review_result
                     classified = review_result._comment_verdict(
                         comment, head=result_sha,
@@ -1490,9 +1484,7 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
                         type(classified) is tuple and len(classified) >= 3 and
                         _rc.eligible_to_pass(_rc.classify_verdict_word(
                             classified[2], _rc.PLACE_EVENT_OUTCOME)) and
-                        (_review_task_family_compatible(
-                            codex_task_record, reviewer.trusted_agent_id) or
-                         same_family_label(body, word) is not None) and
+                        family(body, word)[0] and
                         len(matching_claims) == 1 and bool(claim_body) and
                         claim_body == comment_body)
                 except (LLMToolError, KeyError, TypeError, ValueError, IndexError):
@@ -1508,11 +1500,8 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
                 is_formal_claude_pass(
                     body, task_id=task_id, run_id=run_id,
                     contract_digest=contract_digest, result_sha=result_sha)):
-            claude_task_record = load_completion_task_record()
             claude_family_compatible = (
-                reviewer.trusted_agent_id == 'claude-reviewer' and
-                (_review_task_family_compatible(claude_task_record, 'claude-reviewer') or
-                 same_family_label(body, word) is not None))
+                reviewer.trusted_agent_id == 'claude-reviewer' and family(body, word)[0])
         else:
             claude_family_compatible = False
         accepted = (marker_pass and (
@@ -1555,19 +1544,13 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
     review_binding_verified = binding_line in body_lines
     accepting_states = ('APPROVED', 'VERDICT_COMMENT')
     missing = []
-    # #3830 T2: set only when the chosen verdict comment is a same-family one
-    # that counts (mode on, valid label); the evidence then says so.
-    same_family_review = None
+    sf_field = None
+    if (not unsupported_family_comment and review is not None and
+            (review.get('state') in accepting_states or review_source == 'PR_COMMENT')):
+        ok, sf_field = family(review_body, verdict_word, review_source == 'PR_COMMENT')
+        unsupported_family_comment = not ok
     if unsupported_family_comment:
         missing.append('REVIEW_DEVELOPER_FAMILY_UNSUPPORTED')
-    if ('REVIEW_DEVELOPER_FAMILY_UNSUPPORTED' not in missing and review is not None and
-            (review.get('state') in accepting_states or review_source == 'PR_COMMENT')):
-        completion_task = load_completion_task_record()
-        if not _review_task_family_compatible(completion_task, reviewer.trusted_agent_id):
-            if review_source == 'PR_COMMENT':
-                same_family_review = same_family_label(review_body, verdict_word)
-            if same_family_review is None:
-                missing.append('REVIEW_DEVELOPER_FAMILY_UNSUPPORTED')
     if review is None:
         missing.append('FORMAL_REVIEW_MISSING')
     elif review.get('state') not in accepting_states or not formal_marker.search(review_body):
@@ -1671,9 +1654,9 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
             'ci_workflow_id': ci['workflow_id'], 'ci_run_id': ci['run_id'],
             'ci_run_attempt': ci['run_attempt'], 'ci_run_number': ci['run_number'],
             'ci_check_ids': ci['check_ids']}
-    if same_family_review is not None:
-        from . import same_family_verdict
-        same_family_verdict.add_field(evidence, same_family_review)
+    if sf_field is not None:
+        from . import same_family_verdict as sfv
+        sfv.add_field(evidence, sf_field)
     return {'evidence': evidence, 'missing_gates': sorted(set(missing))}
 
 
