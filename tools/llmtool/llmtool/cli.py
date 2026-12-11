@@ -48,6 +48,7 @@ from .user_config_cli import (COMMAND as USER_CONFIG_COMMAND,
 from .owner_inbox_cli import add_owner_inbox_parser, run_owner_inbox
 from .consent_cli import add_consent_parser, run_consent
 from .idle_route_notes import add_idle_note_parser, run_idle_note
+from . import dead_run_closure_cli
 
 
 TASK_ACTIONS = {
@@ -102,6 +103,9 @@ TASK_ACTIONS = {
     # PR is live. The handler lives in task_update_branch and is re-exported by
     # task_submission_cli. It keeps the test_cli freshness set unchanged.
     'update-branch': ('run_task_update_branch', False),
+    # #4025: re-runs the local end-of-Task worktree cleanup; it never runs a
+    # Developer or writes GitHub, so it needs no fresh source.
+    'worktree-second-look': ('run_task_worktree_second_look', False),
 }
 
 # #1019: long-running Task actions load the whole package before their handler
@@ -226,6 +230,7 @@ def parser_for_cli():
     from .merge_train_cli import add_train_parser
     add_train_parser(task_actions)
     add_idle_note_parser(task_actions)
+    dead_run_closure_cli.add_dead_run_closure_parser(task_actions)
     add_review_authority_parser(sub)
     add_roles_parser(sub)
     add_dispatch_check_parser(sub)
@@ -702,6 +707,10 @@ def main(argv=None):
         if args.command == 'consent':
             return run_consent(args)
         if args.command == 'task':
+            # #4026: a local report/abandonment action; it never runs a
+            # Developer and needs no fresh source, like abandon.
+            if args.action == 'dead-run-closure':
+                return dead_run_closure_cli.run_task_dead_run_closure(args)
             task_action = TASK_ACTIONS.get(args.action)
             if task_action is not None:
                 function_name, needs_fresh_source = task_action

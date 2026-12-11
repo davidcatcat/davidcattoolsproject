@@ -3,6 +3,7 @@
 import time
 
 from . import github_quota
+from . import review_classify
 from . import source_freshness
 from . import task_advance
 
@@ -44,6 +45,32 @@ _TERMINAL = {'CLOSED', 'MERGED', 'MERGE_REFUSED', 'REFUSED', 'STOPPED'}
 # A stop for the PM, never polled: an ENV CI conclusion is not re-run here.
 _PM_STOPS = {'WAITING_ENV'}
 _MAX_PAUSE_SECONDS = 60
+# #4045: a recorded review FAIL is judged finding by finding before a repair is
+# spent on it, so the drive ends on the call that recorded it.
+REVIEW_FAIL_RECORDED_NEXT = (
+    'judge the review findings, then start the repair with task repair '
+    '(with or without --guidance)')
+_REVIEW_FAIL_FIELDS = ('state', 'event_id', 'created', 'head', 'version')
+
+
+def _recorded_review_fail(result):
+    """Return what one advance step recorded as a review FAIL, else None.
+
+    #4045: only the RECORD_REVIEW_RESULT step records a result. A security
+    FAIL is carried in ``security_review_result``; a formal FAIL is the step's
+    own ``result``. Anything else (NOT_READY, PASS, BLOCKED, a refusal) is None.
+    """
+    if type(result) is not dict or result.get('step') != 'RECORD_REVIEW_RESULT':
+        return None
+    for kind, body in ((review_classify.KIND_SECURITY, result.get('security_review_result')),
+                       (review_classify.KIND_FORMAL, result.get('result'))):
+        if (type(body) is dict and
+                review_classify.classify_event_outcome(body.get('state')) ==
+                review_classify.WORD_FAIL):
+            named = {key: body[key] for key in _REVIEW_FAIL_FIELDS if key in body}
+            named['kind'] = kind
+            return named
+    return None
 
 
 def _quota_stop(task_id, read_quota, last_result, completed):
@@ -291,6 +318,11 @@ def drive(*, task_id, store=None, merge=False, max_steps=100, poll_seconds=5,
             continue
         completed += 1
         next_pause = poll_seconds
+        review_fail = _recorded_review_fail(result)
+        if review_fail is not None:
+            # #4045: end on the call that recorded the FAIL; no repair is started.
+            return dict(result, review_fail=review_fail,
+                        next=REVIEW_FAIL_RECORDED_NEXT, steps=completed)
         if permanent_executor_stop:
             return dict(result, steps=completed)
         if (step in _TERMINAL or step in _PM_STOPS or step in _UNKNOWN or

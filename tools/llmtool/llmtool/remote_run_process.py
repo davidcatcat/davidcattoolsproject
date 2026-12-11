@@ -65,6 +65,18 @@ REMOTE_HOST_REPORT_ALLOWANCE = 70.0
 # arrives, in seconds.
 _STREAM_POLL_SECONDS = 0.05
 
+# #3718: SSH's own connection and liveness bounds for every host call. The
+# values match the remote test route's default connect timeout (10 s) and its
+# alive check: a probe every 15 s, ending after three unanswered probes (about
+# 45 s). A live but quiet run answers the probes, so it is not ended; a peer
+# that stops answering without closing is. Both are given on the command line,
+# so an entry that uses the user's SSH configuration gets them too.
+_SSH_LIVENESS_OPTIONS = (
+    '-o', 'ConnectTimeout=10',
+    '-o', 'ServerAliveInterval=15',
+    '-o', 'ServerAliveCountMax=3',
+)
+
 # Host-side user-namespace sandbox tool (bubblewrap). Read when a runner is built.
 SANDBOX_EXECUTABLE = '/usr/bin/bwrap'
 
@@ -2570,6 +2582,7 @@ def build_remote_runner(
         '-o', 'ForwardX11=no',
         '-o', 'ClearAllForwardings=yes',
         '-o', 'PermitLocalCommand=no',
+        *_SSH_LIVENESS_OPTIONS,
     ])
     if valid_port is not None:
         ssh_argv.extend(['-p', str(valid_port)])

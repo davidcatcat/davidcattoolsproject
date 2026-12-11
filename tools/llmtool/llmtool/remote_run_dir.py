@@ -40,9 +40,11 @@ Safety pattern (as in the EC2 exact-head remote test, separate code):
 the host program is a constant; every dynamic value is validated on the Mac
 and again on the host and travels as one argv word made only of characters a
 shell gives no meaning to. The host program runs as the login user, never
-with sudo, su or root. The SSH process gets a minimal environment and no
-agent or X11 forwarding. The only time limit is the ``timeout`` the caller
-passes for each operation. Nothing in llmtool calls this module yet.
+with sudo, su or root. The SSH process gets a minimal environment, no agent
+or X11 forwarding, and SSH's own connection limit and alive check (#3718), so
+a peer that stops answering ends the call well before the caller's limit.
+The operation itself runs within the ``timeout`` the caller passes. Nothing
+in llmtool calls this module yet.
 
 Every operation returns a dict. ``ok`` is True on success; otherwise
 ``code`` holds one fixed code. A failed prepare or collect also carries
@@ -75,9 +77,18 @@ _PATH_LIMIT = 1024
 # Only these variables reach the local ssh process; ssh forwards nothing of
 # the Mac's environment that is not present.
 _SSH_ENV_KEEP = ('PATH', 'HOME', 'USER', 'LOGNAME', 'SSH_AUTH_SOCK')
+# #3718: SSH's own connection and liveness bounds for every directory call.
+# ConnectTimeout is the remote test route's default (10 s); the alive check
+# asks for an answer every 15 s and ends the call after three unanswered
+# probes (about 45 s), well under a run's limit. A live but quiet run answers
+# the probes. They are on the command line, so the user's SSH configuration
+# cannot remove them.
 _SSH_OPTIONS = ('-o', 'BatchMode=yes', '-o', 'ForwardAgent=no',
                 '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes',
-                '-o', 'PermitLocalCommand=no', '-T')
+                '-o', 'PermitLocalCommand=no',
+                '-o', 'ConnectTimeout=10',
+                '-o', 'ServerAliveInterval=15',
+                '-o', 'ServerAliveCountMax=3', '-T')
 # Isolated mode, UTF-8 mode (paths are written as their UTF-8 bytes on any
 # host locale), program on standard input.
 _HOST_PYTHON_FLAGS = ('-I', '-X', 'utf8', '-')

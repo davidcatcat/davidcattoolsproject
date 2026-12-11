@@ -39,6 +39,19 @@ LAUNCH_STATE_UNCERTAIN = remote_run_process.LAUNCH_STATE_UNCERTAIN
 
 _HOST_CHECK_TIMEOUT_SECONDS = 30
 _HOST_CHECK_ANSWER_LIMIT = 4096
+# #3718: bound every host call by SSH's own liveness options, so a peer that
+# stops answering without closing ends the call well before the run's limit.
+# ConnectTimeout is the remote test route's default; ServerAliveInterval with
+# ServerAliveCountMax asks sshd for an answer every 15 s and ends the call
+# after three unanswered probes (about 45 s), while a live but quiet run keeps
+# answering them. The same values are used by the run, its directory calls and
+# the doctor, so a host entry that uses the user's SSH configuration gets them
+# too.
+_SSH_LIVENESS_OPTIONS = (
+    '-o', 'ConnectTimeout=10',
+    '-o', 'ServerAliveInterval=15',
+    '-o', 'ServerAliveCountMax=3',
+)
 _RUN_DIR_NAME_RE = re.compile(r'/llmtool-run-dir\.([0-9a-f]{32})/files\Z')
 
 _HOST_HOLD_CHECK_SCRIPT = r'''import json, os, stat, sys
@@ -627,6 +640,7 @@ def _build_host_check_ssh_argv(
         '-o', 'ForwardX11=no',
         '-o', 'ClearAllForwardings=yes',
         '-o', 'PermitLocalCommand=no',
+        *_SSH_LIVENESS_OPTIONS,
     ])
     if port is not None:
         ssh_argv.extend(['-p', str(port)])

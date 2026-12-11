@@ -662,6 +662,9 @@ _REMOTE_TEST_RECEIPT_SHAPES = (
 
 
 _REMOTE_TEST_ATTEMPT_RESULTS = frozenset(('TIMEOUT', 'UNAVAILABLE', 'UNKNOWN'))
+# #4070: an append that would put an older hosted run after a newer receipt of
+# its head is refused here, so the hosted command records its stale outcome.
+REMOTE_TEST_RECEIPT_STALE = 'REMOTE_TEST_RECEIPT_STALE'
 
 
 def _remote_test_local_stamp(value):
@@ -693,6 +696,30 @@ def _remote_test_receipt_stamp(receipt):
         return datetime.fromisoformat(ended[:-1] + '+00:00')
     except ValueError:
         return None
+
+
+def _remote_test_receipt_is_stale(receipt, receipts):
+    """#4070: True when ``receipt`` ends before a receipt already stored for its head.
+
+    Only a hosted receipt (one carrying its ``actions`` block) is judged: its
+    stamp is the run's own end. Every stored receipt of the same head is read
+    through the same ``_remote_test_receipt_stamp``, so a hosted receipt and an
+    EC2 receipt compare by one rule. An unreadable stamp cannot prove the new
+    receipt older, so it does not refuse.
+    """
+    if type(receipt) is not dict or type(receipt.get('actions')) is not dict:
+        return False
+    ended = _remote_test_receipt_stamp(receipt)
+    if ended is None:
+        return False
+    head = receipt.get('source_sha')
+    for existing in receipts:
+        if type(existing) is not dict or existing.get('source_sha') != head:
+            continue
+        recorded = _remote_test_receipt_stamp(existing)
+        if recorded is not None and recorded > ended:
+            return True
+    return False
 
 
 def later_remote_test_host_outcome(record, receipt, *, executor_task, sha):
@@ -6790,6 +6817,8 @@ class TaskStore:
                 if existing != receipt:
                     _fail('REMOTE_TEST_RECEIPT_CONFLICT')
                 return existing
+            if _remote_test_receipt_is_stale(receipt, receipts):
+                _fail(REMOTE_TEST_RECEIPT_STALE)
             # Only the current PM session records new receipts; earlier
             # sessions of an adoption chain are accepted on read only.
             if receipt.get('pm_session') != current.get('pm_session_id'):

@@ -129,10 +129,25 @@ class DeadRunClosureTests(unittest.TestCase):
             return target if record.get('task_id') == repairer else None
 
         with mock.patch.object(closure, '_repair_original', side_effect=original):
-            result = closure.dead_run_closure(
+            before = closure.dead_run_closure(
                 [_record(target), _record(repairer, repair_packet='packet')], PM)
-        self.assertEqual(result['safe_to_end'], [repairer])
-        self.assertEqual(_reason(result, target), closure.REPAIRED)
+            after = closure.dead_run_closure(
+                [_record(target, lineage={'state': 'CLOSED'}),
+                 _record(repairer, repair_packet='packet')], PM)
+        self.assertEqual(before['safe_to_end'], [])
+        self.assertEqual(_reason(before, target), closure.REPAIRED)
+        self.assertEqual(_reason(before, repairer),
+                         closure.REPAIRED_TASK_NOT_ENDED)
+        self.assertEqual(after['safe_to_end'], [repairer])
+        self.assertEqual(_reason(after, target), closure.REPAIRED)
+
+    def test_a_record_with_cleanup_evidence_is_left_out(self):
+        # Labelled synthetic refusal code: no credential-shaped string.
+        task_id = _task_id('e')
+        record = _record(task_id, refusal_code='SYNTHETIC_SENSITIVE')
+        result = closure.dead_run_closure([record], PM)
+        self.assertEqual(result['safe_to_end'], [])
+        self.assertEqual(_reason(result, task_id), closure.REFUSAL_EVIDENCE)
 
     def test_another_task_listing_it_in_its_lineage_is_left_out(self):
         target = _task_id('a')

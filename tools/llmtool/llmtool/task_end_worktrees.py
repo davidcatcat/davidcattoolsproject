@@ -63,6 +63,8 @@ KEPT = 'KEPT'
 # The worktree was removed before this call: its registry record says so and
 # its folder is already gone.  It counts among the deleted ones.
 ALREADY_GONE = 'ALREADY_GONE'
+# A dry run reports what it would remove and writes nothing.
+WOULD_DELETE = 'WOULD_DELETE'
 
 REASON_TASK_NOT_ENDED = 'TASK_NOT_ENDED'
 REASON_NOT_REGISTERED = 'NOT_REGISTERED'
@@ -155,6 +157,10 @@ class EndResult:
 
     def kept(self):
         return tuple(item for item in self.outcomes if item.result == KEPT)
+
+    def would_delete(self):
+        return tuple(item for item in self.outcomes
+                     if item.result == WOULD_DELETE)
 
 
 @dataclass
@@ -337,6 +343,67 @@ def _ended_with_ids(records, ended_task_id):
     return frozenset(ended)
 
 
+def _task_lines(records):
+    """The Task records by ID and their continuations, or None when in doubt.
+
+    Every record must be a distinct Task record.  A ``continues`` value points
+    from the later Task to the one before it; anything malformed makes the
+    whole line unknown, so no worktree is removed on a partial view.
+    """
+    if type(records) not in (list, tuple):
+        return None
+    by_id, successors = {}, {}
+    for record in records:
+        if type(record) is not dict:
+            return None
+        task_id = record.get('task_id')
+        if type(task_id) is not str or task_id == '' or task_id in by_id:
+            return None
+        by_id[task_id] = record
+        previous = record.get(CONTINUES_FIELD)
+        if previous is None:
+            continue
+        if type(previous) is not str or previous == '':
+            return None
+        successors.setdefault(previous, []).append(task_id)
+    return by_id, successors
+
+
+def line_end(record, records):
+    """(ended, last task ID) of the ``continues`` line through ``record``.
+
+    A Task without a later link is the last link.  A Task that a later link
+    continued counts as ended only when the last link of that line has ended,
+    whether it merged or not (advisor ruling for the earlier links).  An open
+    last link, a missing record, a cycle, more than one successor or anything
+    malformed returns False, so the caller keeps the worktree.
+    """
+    lines = _task_lines(records)
+    if lines is None or type(record) is not dict:
+        return False, None
+    by_id, successors = lines
+    task_id = record.get('task_id')
+    if type(task_id) is not str or task_id not in by_id:
+        return False, None
+    current, seen = task_id, {task_id}
+    for _round in range(64):
+        following = successors.get(current, ())
+        if not following:
+            return _record_ended(by_id[current]), current
+        if len(following) != 1:
+            return False, None
+        current = following[0]
+        if current in seen:
+            return False, None
+        seen.add(current)
+    return False, None
+
+
+def task_ended_by_line(record, records):
+    """True when the Task's whole line has ended, merged or not."""
+    return line_end(record, records)[0]
+
+
 def _ended_with(record, ended_task_id, records):
     """True when a repair/correction Task ended with the merged ended Task."""
     if type(record) is not dict or ended_task_id is None:
@@ -376,7 +443,15 @@ def _all_tasks_ended(name, records, ended_task_id):
     ended_with = _ended_with_ids(records, ended_task_id)
     for record in users:
         task_id = record.get('task_id')
-        if _record_ended(record) or task_id in ended_with:
+        line_ended, last_task = line_end(record, records)
+        # A Task that a later link continued is judged only by the end of its
+        # line, even when its own record merged or ended with the ended Task.
+        # An earlier link whose line is still open keeps the worktree.
+        if line_ended:
+            continue
+        # A Task that ended with the merged ended Task is ended only while it
+        # is the last link of its own line; a later open link still keeps it.
+        if task_id in ended_with and last_task == task_id:
             continue
         return False
     return True
@@ -636,7 +711,8 @@ def _keep(entry, reason):
     return WorktreeOutcome(entry.kind, entry.name, KEPT, reason)
 
 
-def _handle(entry, environment, ended, ended_task_id, ended_record=None):
+def _handle(entry, environment, ended, ended_task_id, ended_record=None,
+            dry_run=False):
     """Decide and act on one named worktree."""
     if not ended:
         return _keep(entry, REASON_TASK_NOT_ENDED)
@@ -667,6 +743,9 @@ def _handle(entry, environment, ended, ended_task_id, ended_record=None):
     decision = decide(facts) if facts is not None else KEEP
     if decision == KEEP:
         return _keep(entry, _keep_reason(facts))
+    if dry_run:
+        # The same decision, with no save and no lifecycle call.
+        return WorktreeOutcome(entry.kind, entry.name, WOULD_DELETE)
 
     discard = decision == SAVE_THEN_DELETE
     if discard:
@@ -697,20 +776,26 @@ def _handle(entry, environment, ended, ended_task_id, ended_record=None):
     return _keep(entry, _removal_reason(result, entry.name))
 
 
-def end_task_worktrees(record, environment, *, ended_task_id=None):
+def end_task_worktrees(record, environment, *, ended_task_id=None, ended=None,
+                       dry_run=False):
     """Delete or keep the worktrees stored in one ended Task's record.
 
     ``record`` is the ended Task's stored record.  ``environment`` supplies
     the registry, Task records, fact finder, save/verify pair and lifecycle
     removal (see ``EndEnvironment``).  ``ended_task_id`` defaults to the
-    record's own ``task_id``.  Returns an ``EndResult`` with one outcome per
-    certain worktree name, in record order.
+    record's own ``task_id``.  ``ended`` overrides the record's own end when a
+    caller has established the end from the Task's line; the default is
+    unchanged.  ``dry_run`` returns what would be deleted without saving or
+    calling the lifecycle script.  Returns an ``EndResult`` with one outcome
+    per certain worktree name, in record order.
     """
     naming = worktree_names(record)
     if ended_task_id is None and type(record) is dict:
         ended_task_id = record.get('task_id')
-    ended = _record_ended(record)
-    outcomes = tuple(_handle(entry, environment, ended, ended_task_id, record)
+    if ended is None:
+        ended = _record_ended(record)
+    outcomes = tuple(_handle(entry, environment, ended, ended_task_id, record,
+                             dry_run=dry_run)
                      for entry in naming.entries)
     return EndResult(outcomes, naming.naming_incomplete)
 
