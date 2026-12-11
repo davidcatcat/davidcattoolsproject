@@ -212,6 +212,9 @@ class SquashEvidenceTests(unittest.TestCase):
             'published PR is another': {'published_pr': {
                 'pr': OTHER_PR, 'head_sha': self.pr_head,
                 'recorded_at': '2026-12-11T00:00:00Z'}},
+            'published PR is at another head': {'published_pr': {
+                'pr': PR, 'head_sha': OTHER_SHA,
+                'recorded_at': '2026-12-11T00:00:00Z'}},
             'two squash commits': {'completion_events': [
                 self._event(), self._event(squash=OTHER_SHA)]},
             'work merged by another Task': {

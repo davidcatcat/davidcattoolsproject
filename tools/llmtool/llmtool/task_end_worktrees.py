@@ -242,7 +242,8 @@ def _recorded_squash(ended_task_id, records):
     GITHUB merge event for that PR. ``github_events`` stores the PR number of
     a merge as ``issue_number`` and the squash commit as both ``source_sha``
     and ``merge_sha``; it stores no PR head. An event for another PR is not
-    evidence. Anything absent, malformed or contradictory gives None, so the
+    evidence, and neither is a merge whose PR or head differs from the Task's
+    ``published_pr``. Anything absent, malformed or contradictory gives None, so the
     worktree is judged without evidence. Nothing reported by a Developer or
     found in a worktree is read.
     """
@@ -260,7 +261,8 @@ def _recorded_squash(ended_task_id, records):
         return None
     published = record.get('published_pr')
     if published is not None and (type(published) is not dict or
-                                  published.get('pr') != pr):
+                                  published.get('pr') != pr or
+                                  published.get('head_sha') != pr_head):
         return None
     commits = set()
     for event in events:
