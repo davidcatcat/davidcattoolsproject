@@ -317,7 +317,8 @@ class RemoteTestReceiptTests(unittest.TestCase):
         self.assertTrue(printed.endswith("TIMEOUT\n"))
 
         out_budget = self.root / "out-budget-timeout"
-        ticks = iter([100.0, 600.0, 645.0, 645.0])
+        # The shipped route configuration sets the whole-run limit to 3600 s.
+        ticks = iter([100.0, 600.0, 3700.0, 3700.0])
         observed_limits = []
 
         def budget_runner(python, src, module, timeout):
@@ -345,7 +346,7 @@ class RemoteTestReceiptTests(unittest.TestCase):
         )
 
         self.assertEqual(code2, 124)
-        self.assertEqual(observed_limits, [("test_alpha", 40.0)])
+        self.assertEqual(observed_limits, [("test_alpha", 180)])
         budget_receipt = json.loads((out_budget / "receipt.json").read_text(encoding="utf-8"))
         self.assertEqual(budget_receipt["result"], "TIMEOUT")
         self.assertEqual(budget_receipt["failures"], ["test_beta"])

@@ -22,6 +22,8 @@ _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _MODULE = re.compile(r"test_[a-z0-9_]{1,80}\Z")
 _MODULE_TIMEOUT = 180
 _TOTAL_TIMEOUT = 540
+_TOTAL_TIMEOUT_CAP = 3600
+_ROUTE_CONFIG_PATH = Path(__file__).resolve().parents[1] / "developer-routes.json"
 _REMOTE_LIMIT = 32768
 _FAILURE_EXCERPT_LIMIT = 4096
 _FAILURE_EXCERPT_LINES = 40
@@ -45,6 +47,27 @@ SENSITIVE = re.compile(
 
 def _now():
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _total_timeout(config_path=None):
+    """Return the whole-run limit from the trusted route configuration.
+
+    The hosted runner starts this script from the trusted checkout, so that
+    checkout's developer-routes.json is the same setting that bounds the EC2
+    call. A setting that is missing, unreadable, of the wrong type or outside
+    the route config's bounds falls back to the former fixed limit.
+    """
+    path = _ROUTE_CONFIG_PATH if config_path is None else config_path
+    try:
+        config = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError, TypeError, RecursionError):
+        return _TOTAL_TIMEOUT
+    if type(config) is not dict:
+        return _TOTAL_TIMEOUT
+    timeout = config.get("remote_test_timeout")
+    if type(timeout) is not int or not 1 <= timeout <= _TOTAL_TIMEOUT_CAP:
+        return _TOTAL_TIMEOUT
+    return timeout
 
 
 def screen_line(line):
@@ -479,7 +502,7 @@ def main(argv=None, *, runner=None, clock=None, git=None):
         print("FAIL")
         return 1
 
-    deadline = begin + _TOTAL_TIMEOUT
+    deadline = begin + _total_timeout()
     log = b""
     result = "FAIL"
     code = 1
