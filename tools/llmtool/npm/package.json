@@ -9,6 +9,7 @@
   "files": [
     "bin",
     "python_bootstrap.py",
-    "python"
+    "python",
+    "artifact-manifest.json"
   ]
 }
