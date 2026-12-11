@@ -120,6 +120,23 @@ class RemoteNoFreePlaceRetryTests(unittest.TestCase):
         self.assertEqual(start_failure.retry_checks(record),
                          start_failure.Verdict(False, 5))
 
+    def test_the_shared_archive_definition_admits_only_these_two_codes(self):
+        for code in ('REMOTE_HOST_BUSY', 'REMOTE_HOST_HELD'):
+            with self.subTest(code=code):
+                developer = remote_developer(error_code=code)
+                self.assertTrue(start_failure.is_remote_no_free_place_start(developer))
+                self.assertTrue(start_failure.valid_archive_state(developer))
+        refused = (
+            {'error_code': 'REMOTE_HOST_UNKNOWN'},
+            {'provider_profile': 'agy'},
+            {'backend_session_semantics': 'NO_NATIVE_SESSION_ID_EXPOSED'},
+        )
+        for change in refused:
+            with self.subTest(change=change):
+                developer = remote_developer(**change)
+                self.assertFalse(start_failure.is_remote_no_free_place_start(developer))
+                self.assertFalse(start_failure.valid_archive_state(developer))
+
     def test_an_admitted_retry_counts_toward_the_start_limit(self):
         archived = {
             'failed_developer': remote_developer(),
