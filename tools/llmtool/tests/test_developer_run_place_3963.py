@@ -1,0 +1,224 @@
+"""#3963: the Developer record says where a Claude or OpenCode run went.
+
+``developer.run_place`` is the Mac, or a named host by its SSH alias (an entry
+that uses the user's SSH settings and whose host value is a plain alias) or
+else by its position in the route setting; never an address, a user name or a
+path.
+
+No SSH, network, host access or provider process: the Claude runs go through
+the injected transports and route runner of test_remote_claude_route_wiring_3718
+(as test_claude_several_hosts_3718 does), and the OpenCode choice is checked on
+the adapter's own result and error objects. Host values are documentation
+addresses and plain labels; fixed, non-secret values only (Owner #763 A).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import unittest
+
+from llmtool import developer_run_place as place
+from llmtool import remote_developer_run as rdr
+from llmtool import remote_route_setting as rrs
+from llmtool import task_store
+from llmtool.errors import LLMToolError
+from llmtool.opencode_direct_developer import DirectOpenCodeError, DirectResult
+
+from test_claude_several_hosts_3718 import (
+    FIRST, SECOND, _first, _names_no_place, _run_with_full, _second, _setting)
+from test_remote_claude_route_wiring_3718 import (
+    _DirTransport, _ProcessTransport, _Run, _TmpCase, _host_entry, _local_runner,
+    _never, setUpModule, tearDownModule)
+
+__all__ = ('setUpModule', 'tearDownModule')
+
+MAC = {'where': 'MAC'}
+
+
+def _position(n):
+    return {'where': 'HOST', 'position': n}
+
+
+def _ssh_entry(host, **changes):
+    entry = dict(_host_entry(host=host), ssh_config=True)
+    entry.update(changes)
+    return entry
+
+
+class ClaudeRunPlaceTests(_TmpCase):
+    def test_a_run_on_the_mac_says_the_mac(self):
+        requests = []
+        run = _Run(self.tmp, setting=json.dumps({'route': 'mac'}).encode('utf-8'),
+                   route_runner=_local_runner(requests), dir_transport=_never,
+                   process_transport=_never)
+        self.assertEqual(run.run(), 0)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(run.developer['state'], 'DEVELOPER_RESPONDED')
+        self.assertEqual(run.developer['run_place'], MAC)
+
+    def test_a_run_on_a_host_carries_its_position(self):
+        # The first host's value is an address-like name: only its position.
+        for name, full, expected in (('a', (), _position(1)),
+                                     ('b', (FIRST,), _position(2))):
+            with self.subTest(full=full):
+                run = _Run(self.tmp, name=name, setting=_setting(_first(), _second()),
+                           dir_transport=_DirTransport(),
+                           process_transport=_ProcessTransport())
+                self.assertEqual(_run_with_full(run, *full), 0)
+                developer = run.developer
+                self.assertEqual(developer['state'], 'DEVELOPER_RESPONDED')
+                self.assertEqual(developer['run_place'], expected)
+
+    def test_a_run_sent_to_the_mac_by_full_hosts_says_the_mac(self):
+        run = _Run(self.tmp, setting=_setting(_first(), _second(), full_to_mac='on'),
+                   route_runner=_local_runner([]), dir_transport=_DirTransport(),
+                   process_transport=_ProcessTransport())
+        self.assertEqual(_run_with_full(run, FIRST, SECOND), 0)
+        self.assertEqual(run.developer['run_place'], MAC)
+
+    def test_an_unavailable_or_unknown_end_names_the_host_it_was_sent_to(self):
+        cases = (
+            # One full host: unavailable on it.
+            ('a', _setting(_first()), (FIRST,), _ProcessTransport(),
+             'DEVELOPER_UNAVAILABLE', _position(1)),
+            # Every host full: unavailable under the first full host.
+            ('b', _setting(_first(), _second()), (FIRST, SECOND), _never,
+             'DEVELOPER_UNAVAILABLE', _position(1)),
+            # An uncertain launch on the second host, the first being full.
+            ('c', _setting(_first(), _second()), (FIRST,),
+             _ProcessTransport(mode='uncertain'), 'DEVELOPER_OUTCOME_UNKNOWN',
+             _position(2)),
+        )
+        for name, setting, full, proc_t, state, expected in cases:
+            with self.subTest(name=name):
+                run = _Run(self.tmp, name=name, setting=setting,
+                           dir_transport=_DirTransport(), process_transport=proc_t)
+                self.assertEqual(_run_with_full(run, *full), 1)
+                developer = run.developer
+                self.assertEqual(developer['state'], state)
+                self.assertEqual(developer['run_place'], expected)
+                # The existing excerpt line is unchanged: a host run is not
+                # named there.
+                self.assertTrue(_names_no_place(developer))
+
+    def test_a_refused_setting_sends_the_run_nowhere(self):
+        run = _Run(self.tmp, setting=_setting(full_to_mac='on'), route_runner=_never,
+                   dir_transport=_never, process_transport=_never)
+        self.assertEqual(run.run(), 1)
+        self.assertEqual(run.developer['error_code'], rrs.ROUTE_SETTING_SHAPE_INVALID)
+        self.assertNotIn('run_place', run.developer)
+
+
+class HostNameRuleTests(unittest.TestCase):
+    def test_an_alias_entry_gives_its_alias(self):
+        entries = (_first(), _ssh_entry('buildbox'))
+        self.assertEqual(place.host(entries, 1), {'where': 'HOST', 'alias': 'buildbox'})
+
+    def test_an_address_or_any_other_value_gives_the_position_only(self):
+        # Documentation addresses (RFC 5737, RFC 3849), a DNS name and a host
+        # value with a user or a path, each with the user's SSH settings; a
+        # plain label without them; a label equal to the entry's user name.
+        user = _host_entry(host='buildbox')['user']
+        entries = (
+            _ssh_entry('192.0.2.7'), _ssh_entry('2001:db8::7'),
+            _ssh_entry('build.example'), _ssh_entry('ops@buildbox'),
+            _ssh_entry('/srv/buildbox'), _host_entry(host='buildbox'),
+            _ssh_entry(user))
+        for index, entry in enumerate(entries):
+            with self.subTest(host=entry['host']):
+                # Exactly the position: no address, user name or path at all.
+                self.assertEqual(place.host(entries, index), _position(index + 1))
+
+
+def _opencode_result(**changes):
+    base = DirectResult(0, None, None, None, 'UNKNOWN', '0' * 64, 1, 'CONFIRMED',
+                        'UNKNOWN', 0, 0, '0' * 64)
+    return dataclasses.replace(base, **changes)
+
+
+class OpenCodeRunPlaceTests(unittest.TestCase):
+    HOSTS = (_host_entry(host='first-host.example'),
+             _ssh_entry('buildbox'),
+             _host_entry(host='third-host.example'))
+
+    def test_a_run_on_the_mac_says_the_mac(self):
+        self.assertEqual(place.opencode(_opencode_result(), (), 1), MAC)
+        failed = DirectOpenCodeError('OPENCODE_PROVIDER_FAILED', attempted=True)
+        self.assertEqual(place.opencode(failed, (), 1), MAC)
+        # A run that fell back from every named host to the Mac.
+        fallback = _opencode_result(fallback_reason='HOST_UNREACHABLE')
+        self.assertEqual(place.opencode(fallback, self.HOSTS[:1], 2), MAC)
+
+    def test_a_run_on_one_named_host(self):
+        hosts = self.HOSTS[:1]
+        result = _opencode_result(executed_on='HOST', executed_host=hosts[0]['host'],
+                                  launch_state=rdr.LAUNCH_STATE_LAUNCHED)
+        self.assertEqual(place.opencode(result, hosts, 1), _position(1))
+
+    def test_a_run_on_one_of_several_named_hosts(self):
+        for index, expected in ((0, _position(1)),
+                                (1, {'where': 'HOST', 'alias': 'buildbox'}),
+                                (2, _position(3))):
+            with self.subTest(index=index):
+                result = _opencode_result(
+                    executed_on='HOST', executed_host=self.HOSTS[index]['host'].upper(),
+                    launch_state=rdr.LAUNCH_STATE_LAUNCHED)
+                self.assertEqual(place.opencode(result, self.HOSTS, index + 1), expected)
+
+    def test_an_unknown_or_unavailable_remote_end_names_its_host(self):
+        uncertain = DirectOpenCodeError(
+            rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED, attempted=True,
+            launch_state=rdr.LAUNCH_STATE_UNCERTAIN, executed_host='buildbox')
+        self.assertEqual(place.opencode(uncertain, self.HOSTS, 2),
+                         {'where': 'HOST', 'alias': 'buildbox'})
+        # A host that refused before starting anything, on the attempt made.
+        refused = DirectOpenCodeError(rdr.REMOTE_ACCOUNT_MISSING,
+                                      launch_state=rdr.LAUNCH_STATE_NOT_LAUNCHED)
+        self.assertEqual(place.opencode(refused, self.HOSTS, 3), _position(3))
+        full = DirectOpenCodeError(rdr.REMOTE_HOST_BUSY,
+                                   launch_state=rdr.LAUNCH_STATE_NOT_LAUNCHED)
+        self.assertEqual(place.opencode(full, self.HOSTS[:1], 1), _position(1))
+
+    def test_the_attempt_count_follows_the_wrapped_check(self):
+        counter = place.AttemptCounter()
+        check = counter.wrap(lambda: True)
+        self.assertEqual((check(), check(), counter.count), (True, True, 2))
+
+
+class StoreFieldTests(unittest.TestCase):
+    def _developer(self, **changes):
+        developer = {'provider_profile': 'claude'}
+        developer.update(changes)
+        return developer
+
+    def test_the_store_accepts_each_form_and_a_record_without_it(self):
+        task_store._check_developer_run_place(self._developer())
+        for value in (MAC, _position(1), {'where': 'HOST', 'alias': 'buildbox'}):
+            for profile in ('claude', 'opencode'):
+                with self.subTest(value=value, profile=profile):
+                    task_store._check_developer_run_place(
+                        self._developer(provider_profile=profile, run_place=value))
+        self.assertIn('run_place', task_store._DEVELOPER_OPTIONAL_FIELDS)
+
+    def test_the_store_refuses_any_other_form_with_a_fixed_code(self):
+        bad = (None, 'MAC', {}, {'where': 'mac'}, {'where': 'MAC', 'position': 1},
+               {'where': 'HOST'}, {'where': 'HOST', 'position': 0},
+               {'where': 'HOST', 'position': True}, {'where': 'HOST', 'position': '1'},
+               {'where': 'HOST', 'alias': '192.0.2.7'},
+               {'where': 'HOST', 'alias': 'build.example'},
+               {'where': 'HOST', 'alias': 'user@buildbox'},
+               {'where': 'HOST', 'alias': '/srv/build'},
+               {'where': 'HOST', 'alias': 'buildbox', 'position': 1})
+        cases = [self._developer(run_place=value) for value in bad]
+        cases.append(self._developer(provider_profile='agy', run_place=MAC))
+        for developer in cases:
+            with self.subTest(developer=developer):
+                with self.assertRaises(LLMToolError) as caught:
+                    task_store._check_developer_run_place(developer)
+                self.assertEqual(caught.exception.task_store_error_code,
+                                 'DEVELOPER_RUN_PLACE_INVALID')
+
+
+if __name__ == '__main__':
+    unittest.main()

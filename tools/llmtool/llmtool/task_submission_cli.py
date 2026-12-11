@@ -45,6 +45,7 @@ from . import task_completion
 from . import direct_reassignment
 from . import opencode_direct_developer
 from . import developer_stderr
+from . import developer_run_place
 from . import codex_direct_developer
 from . import worker_dispatch
 from . import worker_availability
@@ -8358,6 +8359,22 @@ def _attach_opencode_run_place(developer, outcome, place_open):
         pass
 
 
+def _record_run_place(developer, place):
+    """#3963: keep where a Claude or OpenCode run went as developer.run_place.
+
+    ``place`` is a developer_run_place value. None (nothing was sent anywhere,
+    or the place is not known) leaves no field, so a field from an earlier
+    record is never kept for this run. Never raises.
+    """
+    try:
+        if place is not None and developer_run_place.valid(place):
+            developer[developer_run_place.FIELD] = dict(place)
+        else:
+            developer.pop(developer_run_place.FIELD, None)
+    except Exception:
+        pass
+
+
 @_serialize_direct_dispatch
 def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_path=None,
                                remote_dir_transport=None, remote_process_transport=None):
@@ -8389,6 +8406,12 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
     if type(remote_entry) is list:
         remote_entry, *more_entries = remote_entry
     place_open = bool(more_entries) or full_to_mac
+    # #3963: the named hosts in setting order (none for the Mac), and the
+    # attempts one run call makes, for developer.run_place.
+    place_hosts = ((remote_entry, *more_entries)
+                   if opencode_route == OPENCODE_ROUTE_REMOTE else ())
+    place_attempts = developer_run_place.AttemptCounter()
+    run_called = False
     task = store.get(args.task_id)
     previous_developer = task.get('developer')
     reassigning = getattr(args, 'reassign_from', None) is not None
@@ -8645,11 +8668,13 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
         # its host-bound D6 base commit, never from Developer or provider
         # output. ``issue`` is written only by the Task creation paths
         # (submit/record-pm); a Task without one leaves the W1 grant check closed.
+        run_called = True
         result = opencode_direct_developer.run(
             root=registration.root, read_paths=read_paths,
             write_paths=write_paths, prompt=prompt,
             dispatch_store=store, dispatch_task_id=task['task_id'], steps=steps,
-            prelaunch_validate=validate_prelaunch_d6_binding, model=model,
+            prelaunch_validate=place_attempts.wrap(validate_prelaunch_d6_binding),
+            model=model,
             launch_callback=record_opencode_launch,
             spawn_authorization=authorize_opencode_spawn, timeout_seconds=timeout,
             workflow_grant_base_commit=snapshot.head,
@@ -8660,6 +8685,8 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
             process_transport=remote_process_transport,
             **({'more_host_entries': tuple(more_entries)} if more_entries else {}),
             **({'full_to_mac': True} if full_to_mac else {}))
+        _record_run_place(developer, developer_run_place.opencode(
+            result, place_hosts, place_attempts.count))
         _record_skill_delivery(task, registration, snapshot, 'opencode', model,
                                card_prefix_sha256, result)
     except opencode_direct_developer.DirectOpenCodeError as exc:
@@ -8690,6 +8717,9 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
         else:
             developer.update(state='DEVELOPER_UNAVAILABLE',
                               error_code=exc.direct_opencode_code)
+        # #3963: where this call sent the run; none when it was refused first.
+        _record_run_place(developer, developer_run_place.opencode(
+            exc, place_hosts, place_attempts.count) if run_called else None)
         # #3347: same rule as the run_route routes; a no-op unless the
         # refusal carries fixed snapshot facts.
         _attach_snapshot_failure_cause(developer, exc)
@@ -10081,19 +10111,22 @@ def _claude_remote_d6_cause(registration, snapshot, write_paths, config):
 
 
 def _record_claude_remote_outcome(store, task_id, developer, model, state, code,
-                                  error_cause=None):
+                                  error_cause=None, run_place=None):
     """#3718 R-4: store a Claude run that ended unavailable or with an unknown outcome.
 
     ``state`` is DEVELOPER_UNAVAILABLE or DEVELOPER_OUTCOME_UNKNOWN and
     ``code`` the fixed code of the setting refusal or of the remote run's own
     result. ``error_cause`` is the fixed code of the post-apply D6 check of a
-    remote run (_claude_remote_d6_cause), else absent. No artifact, usage or
-    execution facts are invented.
+    remote run (_claude_remote_d6_cause), else absent. ``run_place`` (#3963)
+    is the developer_run_place value of the host the run was sent to, else
+    None (a refused setting sent it nowhere). No artifact, usage or execution
+    facts are invented.
     """
     developer.update(state=state, provider_type='claude-cli', model=model,
                      error_code=code, artifact=None, artifact_sha256=None)
     if error_cause is not None:
         developer['error_cause'] = error_cause
+    _record_run_place(developer, run_place)
     store.update(task_id, developer=developer)
     _print(_task_view(store.get(task_id)))
     return 1
@@ -10183,7 +10216,12 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     and a launched or uncertain remote run never lead to another host or the
     Mac. A run that goes to the Mac this way says so and why as the first line
     of ``developer.stderr_excerpt``; every other run records exactly as
-    before, and a run on a named host is not named.
+    before, and a run on a named host is not named there.
+
+    #3963: every outcome after the setting was read also keeps where the run
+    was sent as ``developer.run_place`` (developer_run_place): the Mac, or the
+    named host the outcome belongs to (the first full one when every host was
+    full), by its SSH alias or its position in the setting.
     """
     retry = expected_failed_developer is not None
     owner_ref = getattr(args, 'owner_ref', None)
@@ -10262,6 +10300,10 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         claude_route_setting_path() if route_setting_path is None else route_setting_path)
     # Set only when a run goes to the Mac because no named host had a free place.
     run_place = None
+    # #3963: where the run was sent (developer.run_place): the Mac for the Mac
+    # route, else set once a named host is asked, below. Written only with the
+    # outcome, never earlier: the dispatch gate compares the stored record.
+    place_record = developer_run_place.mac() if claude_route == CLAUDE_ROUTE_MAC else None
     if claude_route == CLAUDE_ROUTE_MAC:
         executable = shutil.which('claude')
         if executable is None:
@@ -10431,7 +10473,10 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         remote_run = None
         if claude_route == CLAUDE_ROUTE_REMOTE:
             first_full = None
-            for entry in remote_entries:
+            first_full_place = None
+            for position, entry in enumerate(remote_entries):
+                # #3963: a gate refusal before this host's call belongs to no host.
+                place_record = None
                 # #3718 R-4: a fresh dispatch gate before the remote run starts
                 # admission, a host hold check or the directory preparation: a
                 # revoked dispatch or a changed binding reaches no host at all.
@@ -10452,6 +10497,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 # executable. The outcome kind and code come from the remote
                 # run's own result, never re-derived.
                 route.config['executable'] = entry['executable']
+                place_record = developer_run_place.host(remote_entries, position)
                 remote_run = run_remote_claude(
                     route, dict(route_request, executable=entry['executable']),
                     host_entry=entry,
@@ -10466,11 +10512,13 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 # #4028: this host had no free place and launched nothing.
                 if first_full is None:
                     first_full = remote_run
+                    first_full_place = place_record
             else:
                 # Every named host had no free place and nothing started on
                 # any of them. Without full_to_mac the run ends as on main,
                 # under the first host's refusal.
                 remote_run = first_full
+                place_record = first_full_place
                 if full_to_mac:
                     remote_run = None
         if remote_run is None:
@@ -10479,6 +10527,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 # free place (busy or held) and NOT_LAUNCHED: this run started
                 # nothing on any host, so the same request runs on the Mac.
                 run_place = _claude_mac_place()
+                place_record = developer_run_place.mac()
                 executable = shutil.which('claude')
                 if executable is None:
                     raise RouteError('CLAUDE_MAC_UNAVAILABLE')
@@ -10511,7 +10560,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     if remote_run['kind'] == REMOTE_OUTCOME_UNKNOWN
                     else 'DEVELOPER_UNAVAILABLE', remote_run['code'],
                     error_cause=_claude_remote_d6_cause(
-                        registration, snapshot, write_paths, config))
+                        registration, snapshot, write_paths, config),
+                    run_place=place_record)
             result = remote_run['result']
         _record_skill_delivery(task, registration, snapshot, 'claude', model,
                                card_prefix_sha256, result)
@@ -10535,6 +10585,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             _attach_outside_reads(carry[0], getattr(result, 'outside_reads', None))
             _attach_stderr_excerpt(carry[0], getattr(result, 'stderr_excerpt', None))
             _attach_claude_run_place(carry[0], run_place)
+            _record_run_place(carry[0], place_record)
             try:
                 store.compare_and_update(task['task_id'], expected={'developer': developer},
                                          developer=carry[0], completion=carry[1])
@@ -10565,6 +10616,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         _attach_outside_reads(developer, getattr(result, 'outside_reads', None))
         _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
         _attach_claude_run_place(developer, run_place)
+        _record_run_place(developer, place_record)
     except _ClaudeCommittedCarry:
         return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
     except RouteError as exc:
@@ -10593,6 +10645,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             # produced one (output invalid, model or exit checks, scope, size ...).
             _attach_developer_reply(developer, parsed_cli_result.get('result'))
         _attach_claude_run_place(developer, run_place)
+        _record_run_place(developer, place_record)
         _persist_claude_route_refusal(store, task['task_id'], developer, exc, error_code,
                                       route=route, result=result,
                                       owner_gate_denied=owner_gate_denied)
@@ -10622,6 +10675,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             # #2503: an unexpected failure after the run keeps its final reply too.
             _attach_developer_reply(developer, parsed_cli_result.get('result'))
         _attach_claude_run_place(developer, run_place)
+        _record_run_place(developer, place_record)
         store.update(task['task_id'], developer=developer)
         _print(_task_view(store.get(task['task_id'])))
         return 1

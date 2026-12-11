@@ -30,6 +30,7 @@ from .errors import LLMToolError
 from . import file_ops
 from . import repair_policy, review_classify, run_budget
 from . import start_failure
+from . import developer_run_place
 from .opencode_direct_developer import is_free_model, is_valid_model
 from .remote_log_path import is_valid_remote_log_path
 from .developer_stderr import DEVELOPER_STDERR_EXCERPT_MAX_BYTES
@@ -1177,6 +1178,9 @@ QUOTA_BASIS_UNKNOWN_REASON = 'QUOTA_GATE_READ_UNAVAILABLE'
 _DEVELOPER_OUTSIDE_READS_FIELDS = frozenset(('outside_reads',))
 # #3484: whether the D6 worktree holds partial work after ROUTE_OUTPUT_TOO_LARGE.
 _DEVELOPER_PARTIAL_WORK_FIELDS = frozenset(('d6_partial_work',))
+# #3963: where a Claude or OpenCode Developer run went, the Mac or a named host
+# (developer_run_place). Optional; a record written before it omits it.
+_DEVELOPER_RUN_PLACE_FIELDS = frozenset((developer_run_place.FIELD,))
 MAX_OUTSIDE_READ_TARGETS = 64
 MAX_OUTSIDE_READ_TARGET_CHARS = 256
 MAX_OUTSIDE_READ_COUNT = 1_000_000
@@ -1197,7 +1201,8 @@ _DEVELOPER_OPTIONAL_FIELDS = (frozenset((_DIRECT_DISPATCH_BOUNDARY, _DIRECT_HAND
                               _DEVELOPER_CARD_DELIVERY_FIELDS |
                               _DEVELOPER_QUOTA_BASIS_FIELDS |
                               _DEVELOPER_OUTSIDE_READS_FIELDS |
-                              _DEVELOPER_PARTIAL_WORK_FIELDS)
+                              _DEVELOPER_PARTIAL_WORK_FIELDS |
+                              _DEVELOPER_RUN_PLACE_FIELDS)
 
 
 def valid_outside_reads(value):
@@ -1220,6 +1225,21 @@ def valid_outside_reads(value):
             return False
         seen.add(item)
     return True
+
+
+def _check_developer_run_place(developer):
+    """#3963: refuse developer.run_place in any but its exact forms.
+
+    A record without the field (any record written before it) passes. The
+    field is accepted only on a Claude or OpenCode record and only in one of
+    the forms developer_run_place.valid accepts; anything else refuses with
+    the fixed developer_run_place.RUN_PLACE_INVALID.
+    """
+    if developer_run_place.FIELD not in developer:
+        return
+    if (developer.get('provider_profile') not in developer_run_place.PROFILES or
+            not developer_run_place.valid(developer[developer_run_place.FIELD])):
+        _fail(developer_run_place.RUN_PLACE_INVALID)
 
 
 def valid_quota_basis(basis, provider_profile):
@@ -4546,6 +4566,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
             if ('outside_reads' in developer and
                     not valid_outside_reads(developer['outside_reads'])):
                 _fail('TASK_OUTSIDE_READS_INVALID')
+            _check_developer_run_place(developer)
             if 'd6_partial_work' in developer:
                 partial = developer['d6_partial_work']
                 if (developer.get('provider_profile') not in ('claude', 'agy') or
