@@ -15,6 +15,29 @@ from llmtool.test_runner import (
 )
 
 
+_TESTS_DIR = Path(__file__).resolve().parent
+
+
+def _inside_git_checkout(path):
+    """True only when Git reports path is inside a work tree, not just installed."""
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--is-inside-work-tree"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return completed.returncode == 0 and completed.stdout.strip() == b"true"
+
+
+# Decided once for the module: an unpacked archive has Git but no checkout.
+_requires_git_checkout = unittest.skipUnless(
+    _inside_git_checkout(_TESTS_DIR),
+    "tests directory is not inside a Git checkout",
+)
+
+
 def _base_sha():
     """A base commit that exists in every checkout, including shallow clones.
 
@@ -105,6 +128,7 @@ class TestRunnerTests(unittest.TestCase):
         self.assertEqual(result["counts"]["tests_run"], 0)
         self.assertEqual(result["failure_ids"], [])
 
+    @_requires_git_checkout
     def test_known_impact_executes_only_static_and_selected_test_plan(self):
         root = Path(__file__).resolve().parents[3]
         with tempfile.TemporaryDirectory() as temp:
@@ -130,6 +154,7 @@ class TestRunnerTests(unittest.TestCase):
         self.assertEqual(result["summary"]["provenance"], "CALLER_ASSERTED_UNVERIFIED")
         self.assertFalse(result["summary"]["execution_verified"])
 
+    @_requires_git_checkout
     def test_unknown_impact_keeps_l3_full_check(self):
         root = Path(__file__).resolve().parents[3]
         with tempfile.TemporaryDirectory() as temp:
@@ -160,6 +185,7 @@ class GitTimeoutTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["timeout"], test_runner.GIT_TIMEOUT_SECONDS)
 
 
+@_requires_git_checkout
 class ZeroTestsExitStatusTests(unittest.TestCase):
     """A zero-test observation must never be returned as a success exit code."""
 
