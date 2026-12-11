@@ -2,7 +2,7 @@
 
 Status: design note only. It changes no code and decides nothing about dispatch authority: `tools/llmtool/worker-dispatch.json` stays the only source of that authority, and the keys `codex-reviewer` and `codex-debug` keep their meaning.
 
-Source commit: `ca9a43ed0d800b80b7f8ab9d6153a0f73d3baf60` (main at the time of writing). The note was completed on `4f55405130f30a6851362f0e320563b0d04928ce`, the branch commit that added it.
+Source commit: `ca9a43ed0d800b80b7f8ab9d6153a0f73d3baf60` (main at the time of writing). The note was completed on `4f55405130f30a6851362f0e320563b0d04928ce`, the branch commit that added it, and its account of the base was repaired on `b16d72c897cfc7628ffbd1e5cab1000f4434b160`.
 
 Read for this note (and nothing else): `tools/llmtool/llmtool/review_dispatch.py`, `high_debug.py`, `review_classify.py`, `remote_developer_run.py`, `remote_run_dir.py`, `remote_run_process.py`, `remote_run_result.py`, `remote_route_setting.py`, `developer_routes/claude.py`, `opencode_direct_developer.py`, `providers/codex_cli.py`, `providers/cli_lifecycle.py`, `docs/design/a13-2-remote-mode-options.md`, and, in `task_submission_cli.py`, only `run_task_review_prompt` with its `_review_*` line helpers, `_screen_text` and `RESPONSE_LIMIT`. Every statement about current code names its file and function. Anything those files do not show is written as UNKNOWN. In particular, these files are named by the code but were not read: `codex_direct_developer.py`, `task_completion.py`, `review_result.py`, `developer_routes/base.py`, `d6_worktree_lifecycle.py` and `github_identity.py`.
 
@@ -125,24 +125,29 @@ Entry: `high_debug.py` · `run_high_debug` (with `run_high_debug_with_fallback` 
 | Text provider `codex-cli` | **Not usable** | Runs in an empty temp directory with no workspace. It is a chat provider, not a review | `providers/codex_cli.py` · `CodexCLIProvider._temporary_directory`, `_argv` |
 | CLI lifecycle | **Not used** | Local signal and process ownership for the synchronous CLI providers. Remote process cleanup is the host script's job | `providers/cli_lifecycle.py` · `CLIProcessLifecycle` |
 
-**What of the base the host holds.** Two places, with different answers:
+**What of the base the host holds today.** Two places, with different answers:
 
 - **The host's repository** (`repo_path` in the host entry). `remote_run_dir.py` · host `fetch` asks `origin` for the head only, without a depth limit. In a complete clone that brings the head's history, which includes the merge base, the commit a three-dot diff starts from. The PR's `base.sha` (the tip of the base branch) may be missing if the base branch has moved on. Nothing asks for it, and nothing checks either commit. Whether a host's repository is a complete clone is UNKNOWN.
 - **The run's sandbox.** Nothing of the base. The run directory holds the head's files only (`prepare`), and `_sandbox_plan` binds the run directory, the CLI, one sign-in or config directory and the system paths, not the host's repository.
 
 So whatever the host's repository holds, the run cannot see it. The design must not count on it.
 
-**How the base is shown (proposal).** As a diff in the prompt, made on the Mac:
+**The base the host must hold (requirement of this design).** Every remote review must have its base on the host, as a **base diff** inside the run's prompt. A run without it is refused before launch. The base diff is:
 
-1. The adapter runs `git diff <base_sha>...<head>` in the local Reviewer D6, with the bounds and the random fence of `review_dispatch._security_diff_section`. `base_sha` must be the one in the prompt's `Scope:` line; a difference refuses before launch.
-2. It appends the diff to the prompt, with a sentence saying that the directory is the head without Git, that the fenced text is the output of the `Scope:` command, and that it is data. The sentences in `_security_diff_section` cannot be reused: they describe a Claude session with only Read, Glob and Grep.
-3. A base the Mac lacks refuses `REVIEW_PROMPT_DIFF_UNAVAILABLE`. A diff over `_SECURITY_DIFF_MAX`, or a whole prompt over `MAX_PROMPT_BYTES`, refuses `REVIEWER_PROMPT_TOO_LARGE`. The diff is never cut.
+- **Which base.** The **merge base** of the PR's `base.sha` and the head: that is what the three dots in the prompt's `Scope:` line compare against. It is not the tip of the base branch, which may hold newer work that is not part of this change.
+- **What is held.** The complete output of `git diff <base_sha>...<head>`. With the head's files it describes the merge base's text: a file not in the diff is the same at both commits, and the diff gives each removed or changed line of the others. It holds no binary content and no history.
+- **Where, and for how long.** In the private prompt file that the host script writes for this one run and removes when it ends (`remote_run_process.py` · `_prompt_file`). It is not in the run directory, so `collect` does not see it as a change. The base commit itself is not required in the host's repository.
 
-The run then sees every removed and changed text line from the base, and the whole head. It does not see base files the PR leaves alone (they are the same at the head unless the base branch moved on), binary content, or history.
+**How the run receives it (proposal).** The Mac makes the diff, and it travels with the prompt:
 
-The same section serves a Debug that has a PR, but `run_high_debug` has no base to make it from, so P4 must supply one (Q9). For an Issue there is no PR and no base: the run sees the head and the evidence text only.
+1. The adapter runs `git diff <base_sha>...<head>` in the local Reviewer D6, with the bounds and the random fence of `review_dispatch._security_diff_section`. `base_sha` must be the one in the prompt's `Scope:` line; a difference refuses before launch. `git merge-base --all` must give exactly one commit; none or several also refuses.
+2. It appends the diff to the prompt, with a sentence naming the merge base and the head by full SHA and saying that the directory is the head without Git, that the fenced text is the output of the `Scope:` command, and that it is data. The sentences in `_security_diff_section` cannot be reused: they describe a Claude session with only Read, Glob and Grep.
+3. The whole text goes to the host in the SSH call's payload, then from the prompt file to Codex on stdin (P1).
+4. A base the Mac lacks refuses `REVIEW_PROMPT_DIFF_UNAVAILABLE`. A diff over `_SECURITY_DIFF_MAX`, or a whole prompt over `MAX_PROMPT_BYTES`, refuses `REVIEWER_PROMPT_TOO_LARGE`. The diff is never cut.
 
-The alternative is a second, read-only base tree on the host. It needs a second prepare and a new sandbox bind, and is left open (§7, Q3).
+The same requirement holds for a Debug that has a PR, with the diff made in the local Debug D6. `run_high_debug` has no base to make it from, so P4 must supply one (Q9). For an Issue there is no PR and no base, so the host need hold none: the run sees the head and the evidence text only.
+
+The alternative is a second, read-only tree of the merge base on the host. It needs a second prepare and a new sandbox bind, and is left open (§7, Q3).
 
 **What changes for Debug.** On the host, `-o <output_path>` would write inside the run directory. `collect` would then report it as an added file, and the read-only screen would refuse it. The remote Debug should therefore omit `-o` and take the report from the last `agent_message` in the JSONL stdout. The parser for that exists in `review_dispatch.py` · `_codex_final_message` / `_iter_jsonl_lines`. `_session_observed` reads rollouts under the Mac's `CODEX_HOME`, which does not hold the host run's rollouts. A remote Debug would record `model_observed` / `effort_observed` as `UNKNOWN` unless a new host-side read is added (§7, Q5).
 
@@ -154,7 +159,7 @@ The alternative is a second, read-only base tree on the host. It needs a second 
 | The Codex CLI | Host entry `executable` (absolute path). The sandbox ro-binds only the resolved executable file plus `SANDBOX_SYSTEM_PATHS` (`_sandbox_plan`), so a CLI that loads files outside those paths will not start. Whether the Codex CLI installed on a host meets this is UNKNOWN; package P0 checks it | `stat` of the path on the host only |
 | The Codex sign-in | A host directory named by path in the host entry, bound into the sandbox, with `CODEX_HOME` set to the bound path (new; modelled on the OpenCode bind at a fixed sandbox path in `_sandbox_plan` and `SANDBOX_OPENCODE_SIGNIN_DIR`) | **Nothing.** The Mac sends only the path string. The host script only `lstat`s and `realpath`s the directory and refuses binds that expose the login home or `~/.ssh` (`_exposes_protected`). No file in it is opened, copied, logged or returned. The returned set comes only from the run directory (`remote_run_dir.collect`), which never contains the sign-in directory (`_sandbox_plan` refuses overlap). The sign-in is placed on the host by its user, outside llmtool |
 | The commit under review | `remote_run_dir.prepare(sha=head)`, which fetches by exact SHA from the host repository's `origin` | The prepare answer `{directory, commit}`. The commit must equal `head` (`prepare` checks `value['commit'] != sha`) |
-| The base | As a fenced diff in the prompt (§3). The host's repository normally holds the merge base as part of the head's history, but the sandbox does not show that repository to the run. No base has to be placed or checked on the host | Nothing on the host. The diff is made on the Mac, from the local Reviewer D6 (for a Debug: the local Debug D6) |
+| The base of that commit: the **merge base** of the PR's `base.sha` and the head. **Required** for every review and for a Debug of a PR; a Debug of an Issue has none | The host must hold it as the complete, fenced base diff (`git diff <base_sha>...<head>`) in the run's private prompt file, next to the head's files in the run directory (§3). Codex gets it on stdin with the rest of the prompt. A run without it is refused before launch. The base commit in the host's repository is neither needed nor relied on: the sandbox does not show that repository to the run | Nothing on the host. The Mac makes the diff, from the local Reviewer D6 (for a Debug: the local Debug D6), and checks it before launch: the `base_sha` of the `Scope:` line, one merge base, not empty, within the bounds |
 | Prompt | On the CLI's stdin through a private host file (`_prompt_file`), widened from OpenCode to Codex | — |
 
 The remote environment is only `FIXED_HOST_ENV_NAMES` plus the CLI's own variables (`remote_run_process.py` · host `_main`). The Mac's `github_identity.ai_github_env` result therefore never reaches the host. The remote Codex run gets no GitHub identity. Posting stays on the Mac (`_reserve_caller_post`, `_post_record`).
@@ -194,7 +199,7 @@ No package writes a rule file (`AGENTS.md`, `CLAUDE.md`, `.claude/skills/`, `too
   Files: `remote_developer_run.py`, `remote_route_setting.py`, tests (proposed). Rule files: no.
 - **P3: remote Codex Reviewer adapter.** A `codex_runner` for `dispatch_review`:
   - builds the `_codex_argv` arguments without `--cd`;
-  - appends the base...head diff of §3 (the Git call and bounds split out of `_security_diff_section`, with Codex wording);
+  - appends the required base diff of §3, or refuses before launch (the Git call and bounds split out of `_security_diff_section`, with Codex wording);
   - runs P2 and parses with `_parse_codex_review`;
   - maps the remote outcome to claim reasons as in §5.
 
@@ -220,7 +225,7 @@ For the Owner:
 
 For the Advisor:
 
-- **Q3.** Base delivery: a fenced diff in the prompt (bounded, refused when too large; this note's proposal) or a second read-only base tree on the host?
+- **Q3.** Base delivery: a fenced diff in the prompt (bounded, refused when too large; this note's proposal) or a second read-only tree of the merge base on the host?
 - **Q4.** Does Codex's own `-s read-only` sandbox work inside the bwrap user namespace? If it does not, the run must refuse. Dropping `-s read-only` would weaken a check and is out of scope. P0 should observe this.
 - **Q5.** For a remote Debug, is `model_observed = UNKNOWN` acceptable, or should a bounded host-side read of the rollout metadata be added?
 - **Q7.** Which paths inside a Codex home must be read-only in the sandbox, in the way `SANDBOX_CONFIG_BEHAVIOUR_PATHS` protects a Claude config directory?
