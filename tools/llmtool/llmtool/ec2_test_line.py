@@ -52,6 +52,7 @@ import os
 import re
 import stat
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -92,6 +93,14 @@ _PLACE_LIMIT = 4096
 _monotonic = time.monotonic
 _sleep = time.sleep   # busy retry wait
 _wait = time.sleep    # waiting for the turn
+
+# Threads of this process take their place one at a time even where flock does
+# not serialize two descriptors of one process. The file locks still serialize
+# other processes. An entry step that finds an entry briefly absent (or its
+# own name already taken) is looked at again a few times before refusing.
+_ENTER_LOCK = threading.Lock()
+_ENTER_ATTEMPTS = 4
+_ENTER_RETRY_STEPS = frozenset((STEP_OPEN_DIR, STEP_OPEN_FILE, STEP_LIST_DIR))
 
 
 class LineUnsafe(Exception):
@@ -334,7 +343,7 @@ class _Place:
             os.close(self.dir_fd)
 
 
-def _enter(path, label, head):
+def _enter_once(path, label, head):
     """Take the next place in arrival order and return it held."""
     dir_fd = _open_dir(path)
     place = None
@@ -380,6 +389,26 @@ def _enter(path, label, head):
             os.close(dir_fd)
         raise
     return place
+
+
+def _enter(path, label, head):
+    """Take the next place in arrival order and return it held.
+
+    A place-creation step that finds the line or a name briefly absent (two
+    callers raced to the same ticket) is looked at again within the caller's
+    own wait; a lasting one refuses as before.
+    """
+    with _ENTER_LOCK:
+        for attempt in range(_ENTER_ATTEMPTS):
+            try:
+                return _enter_once(path, label, head)
+            except LineUnsafe as error:
+                transient = (
+                    error.step in _ENTER_RETRY_STEPS and
+                    isinstance(error.cause, (FileNotFoundError, FileExistsError)))
+                if not transient or attempt + 1 == _ENTER_ATTEMPTS:
+                    raise
+                _wait(POLL_SECONDS)
 
 
 def places(line_dir=None):

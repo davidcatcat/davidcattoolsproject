@@ -346,6 +346,57 @@ class LineInvariantTests(LineCase):
 
     # a place that has left while another call waits -----------------------
 
+    def test_a_transient_absence_opening_the_place_is_looked_at_again(self):
+        # A place name that is briefly absent (or already taken) is looked at
+        # again within the caller's wait, by a stand-in, not by timing.
+        real_open_file = line._open_file
+        looks = []
+        runs = []
+
+        def open_file(dir_fd, name, flags):
+            if name.startswith('place-'):
+                looks.append(name)
+                if len(looks) == 1:
+                    raise line.LineUnsafe(
+                        FileNotFoundError(2, 'gone', name), step=line.STEP_OPEN_FILE)
+            return real_open_file(dir_fd, name, flags)
+
+        with patch.object(line, '_open_file', side_effect=open_file), \
+                patch.object(line, '_wait', lambda seconds: None), \
+                contextlib.redirect_stderr(io.StringIO()):
+            result = line.run_in_line(
+                lambda send: runs.append(1) or 'ran', send=lambda: None, budget=0,
+                place=('retry', SHA), line_dir=self.dir)
+        self.assertEqual(len(looks), 2)
+        self.assertEqual(result, (line.RAN, 'ran'))
+        self.assertEqual(runs, [1])
+        self.assertEqual(line.places(self.dir), [])
+
+    def test_a_lasting_absence_opening_the_place_still_refuses(self):
+        real_open_file = line._open_file
+        runs = []
+
+        def open_file(dir_fd, name, flags):
+            if name.startswith('place-'):
+                raise line.LineUnsafe(
+                    FileNotFoundError(2, 'gone', '/private/state/place.json'),
+                    step=line.STEP_OPEN_FILE)
+            return real_open_file(dir_fd, name, flags)
+
+        errors = io.StringIO()
+        with patch.object(line, '_open_file', side_effect=open_file), \
+                patch.object(line, '_wait', lambda seconds: None), \
+                contextlib.redirect_stderr(errors):
+            result = line.run_in_line(
+                lambda send: runs.append(1) or 'ran', send=lambda: None, budget=0,
+                place=('retry', SHA), line_dir=self.dir)
+        self.assertEqual(result, (line.REFUSED, line.LINE_UNSAFE))
+        self.assertEqual(runs, [])
+        self.assertEqual(errors.getvalue().splitlines(),
+                         ['ec2-test-line refused: open-file: FileNotFoundError'])
+        self.assertNotIn('/private/state', errors.getvalue())
+        self.assertEqual(line.places(self.dir), [])
+
     def test_a_place_that_left_after_the_listing_does_not_refuse_the_next(self):
         gone = line._enter(self.dir, 'gone', SHA)
         real_names = line._names
