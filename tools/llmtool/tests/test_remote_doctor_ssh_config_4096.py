@@ -93,7 +93,7 @@ class RemoteDoctorSshConfigTests(unittest.TestCase):
                     self.assertIn('-F', argv)
                     self.assertIn('/dev/null', argv)
 
-    def test_each_named_entry_is_probed_by_its_own_entry_and_labeled_by_place(self):
+    def test_each_named_entry_is_probed_by_its_own_entry_and_labeled_by_host(self):
         entries = [
             _host_entry(host='first.example', executable='/opt/first/claude',
                         config_dirs={'main': '/srv/first'}),
@@ -106,10 +106,12 @@ class RemoteDoctorSshConfigTests(unittest.TestCase):
 
         lines = line.split('\n')
         self.assertEqual(len(lines), 2)
-        self.assertTrue(lines[0].endswith(' entry=1'), line)
-        self.assertTrue(lines[1].endswith(' entry=2'), line)
-        for entry in entries:
-            self.assertNotIn(entry['host'], line)
+        self.assertTrue(lines[0].endswith(' host=' + entries[0]['host']), line)
+        self.assertTrue(lines[1].endswith(' host=' + entries[1]['host']), line)
+        for index, entry in enumerate(entries):
+            self.assertIn(entry['host'], lines[index])
+            other = lines[1 - index]
+            self.assertNotIn(entry['host'], other)
 
         self.assertEqual(len(transport.calls), 2)
         for call, entry in zip(transport.calls, entries):

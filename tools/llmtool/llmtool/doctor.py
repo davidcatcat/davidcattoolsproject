@@ -555,9 +555,8 @@ def remote_claude_line(route_setting_path=None, *, transport=None, account_resol
     The setting may name several hosts in order (select_claude_hosts, #4028
     form) and carry ``full_to_mac`` (#3987 form). A setting that names one
     host gives the one line as before. One that names several gives one line
-    per named host, in order, each ending with ``entry=`` and that entry's
-    1-based place in the setting, and makes one bounded call per host. The
-    line never names the host's address.
+    per named host, in order, each ending with ``host=`` and that host's name,
+    and makes one bounded call per host.
     """
     from .developer_routes import claude as claude_route
 
@@ -576,13 +575,13 @@ def remote_claude_line(route_setting_path=None, *, transport=None, account_resol
     if len(host_entries) == 1:
         return _remote_host_line(host_entries[0], account_resolver, transport)
     lines = []
-    for place, entry in enumerate(host_entries, 1):
+    for entry in host_entries:
         host = entry.get('host')
         if (type(host) is not str or not 1 <= len(host) <= 255 or
                 any(char.isspace() or not char.isprintable() for char in host)):
             return _remote_line('ROUTE_SETTING_HOST_ENTRY_INVALID')
         lines.append(_remote_host_line(entry, account_resolver, transport) +
-                     ' entry=' + str(place))
+                     ' host=' + host)
     return '\n'.join(lines)
 
 
