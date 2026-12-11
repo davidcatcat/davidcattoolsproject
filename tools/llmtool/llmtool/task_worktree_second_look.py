@@ -63,9 +63,12 @@ def _selected(record, records):
 
 def _cleanup_one(record, records, store, *, dry_run, cleanup):
     """Run one Task's same end cleanup; None means it names no D6 worktree."""
-    ended, last_task = task_end_worktrees.line_end(record, records)
-    ended = bool(task_end_worktrees._record_ended(record) or ended)
-    if last_task == record.get('task_id'):
+    line_ended, last_task = task_end_worktrees.line_end(record, records)
+    own_ended = task_end_worktrees._record_ended(record)
+    ended = bool(own_ended or line_ended)
+    # A Task with an end of its own keeps its own end, so the cleanup reads its
+    # own merge evidence; only a Task without one takes the later link's end.
+    if own_ended or last_task == record.get('task_id'):
         last_task = None
     return cleanup(record, store, ended_task_id=last_task, ended=ended,
                    dry_run=dry_run, strict=True)

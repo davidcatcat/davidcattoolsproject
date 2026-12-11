@@ -137,6 +137,34 @@ class SecondLookTests(unittest.TestCase):
         self.assertEqual(env.removed, ['wt-dev'])
         self.assertEqual(env.present, [])
 
+    def test_a_merged_earlier_task_uses_its_own_merge_evidence(self):
+        head = 'a' * 40
+        squash = 'b' * 40
+        earlier = _record('task-early', 'wt-dev', merged=True)
+        earlier['merge_attempt'] = {'state': 'MERGED', 'pr': 7, 'head_sha': head}
+        earlier['completion_events'] = [dict(
+            MERGE_EVENT, issue_number=7, source_sha=squash, merge_sha=squash)]
+        store, env = self._case([
+            earlier,
+            _record('task-late', 'wt-late', continues='task-early', stopped=True),
+        ])
+        env.present[:] = ['wt-dev']
+        # The worktree holds commits only this Task's merge record publishes.
+        env.facts = lambda name, root, ended_task_id, records: {
+            'all_tasks_ended': tew._all_tasks_ended(name, records, ended_task_id),
+            'process_in_use': False,
+            'keep_as_evidence': tew._is_evidence(records, name),
+            'unique_commits': tew._recorded_squash(ended_task_id, records) is None,
+            'unsaved_changes': False,
+        }
+
+        result = self._run(store, env, task_id='task-early', execute=True)
+        self.assertIsNone(result.get('code'))
+        self.assertEqual(result['deleted'], ['wt-dev'])
+        self.assertEqual(result['kept'], [])
+        self.assertEqual(env.removed, ['wt-dev'])
+        self.assertEqual(env.present, [])
+
     def test_an_open_last_link_keeps_the_worktree_with_its_reason(self):
         store, env = self._case([
             _record('task-early', 'wt-dev', stopped=True),
