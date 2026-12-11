@@ -285,15 +285,51 @@ The judgement uses the re-run markers and their outcomes on Task records, and
 the CI repair claims in `-ec2` families. Thresholds are `PROPOSED`, not
 measured.
 
-- **Judge** after the first 20 re-runs or 30 days, whichever comes first. The
-  figure is the share of re-runs that end with `CI_RERUN_PASSED`. Each one is a
-  repair that was not spent.
+- **Judge** once 20 re-runs have been recorded. The figure is the share of
+  re-runs that end with `CI_RERUN_PASSED`. Each one is a repair that was not
+  spent.
+- **Lower volume.** If fewer than 20 re-runs are recorded after 30 days, no
+  judgement on the pass share is made. The period runs on until 20 re-runs are
+  recorded, and the PM reports the count reached at day 30. The other two stop
+  conditions below still apply during the whole period, at any volume.
 - **Stop** by setting `ci_rerun_before_repair_max` back to `0` if any of these
   happens:
-  - fewer than 2 of 20 re-runs pass;
-  - any head that passed on a re-run later fails the same test on `main` or on
-    the next head of the same chain, which means a flaky test was masked;
+  - fewer than 2 of the first 20 re-runs pass;
+  - a masked change fault is shown, as defined below;
   - a re-run request is refused or left unrecorded more than once.
 - **Baseline:** the share of CI repairs that ended no-change or were later
   reverted is `NOT MEASURED` today. The work package's first report states it
   from the same records before the switch is turned on.
+
+#### When a later failure counts against the re-run
+
+A later failure of the same test counts against the re-run only when the
+records tie it to the change whose check was re-run. Both must hold:
+
+- **Not before.** No record shows the same test failing before that change's
+  first failed attempt: not on `main`, not on the PR's base, and not on the
+  first attempt of any other head.
+- **After.** The same test fails after that change merged, on `main` or on a
+  later head that does not change that test.
+
+A failure that the test already showed before the change counts **for** the
+re-run: it is the pre-existing flaky test this option is meant to handle. A
+failure for which "not before" cannot be shown counts neither way.
+
+Today the records cannot tell the two cases apart. llmtool keeps no flake
+history and no record of CI results on `main` or on a PR's base (see
+[What the record holds at that moment](#what-the-record-holds-at-that-moment)).
+The failing test names reach the repair packet (`review_repair._ci_failure`,
+field `failing_tests`), but whether a stored repair claim keeps them in a form
+that can be searched later is `UNKNOWN` from the code read here. Until the
+following are recorded, this condition is not used, and the stop rests on the
+other two conditions only:
+
+- for every first failed attempt on a head, whether or not a re-run follows:
+  head, check, time and failing test names;
+- for every re-run: the same fields for both attempts, and the outcome;
+- the merge time of the change, so that "before" and "after" can be ordered.
+
+The first work package adds the first two records to the re-run marker and its
+outcome. Failures on `main` and on the base stay outside llmtool records; a
+later failure there is used only if a named record shows it.
