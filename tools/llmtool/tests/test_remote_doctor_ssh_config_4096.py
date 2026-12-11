@@ -15,12 +15,34 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from llmtool import doctor
-from llmtool import remote_developer_run
 
 HOST = 'doctor-host.example'
 USER = 'runner'
 EXECUTABLE = '/opt/claude/bin/claude'
 CONFIG_DIRS = {'main': '/srv/claude-config/main'}
+# The probe's fixed SSH options and command, unchanged on main except for the
+# one line that either shuts the user's SSH configuration out or keeps it.
+_FIXED_SSH_OPTIONS = (
+    '-T',
+    '-o', 'BatchMode=yes',
+    '-o', 'ForwardAgent=no',
+    '-o', 'ForwardX11=no',
+    '-o', 'ClearAllForwardings=yes',
+    '-o', 'PermitLocalCommand=no',
+    '-o', 'ConnectTimeout=10',
+    '-o', 'ServerAliveInterval=15',
+    '-o', 'ServerAliveCountMax=3',
+)
+_FIXED_COMMAND = ('python3', '-I', '-X', 'utf8', '-')
+
+
+def _expected_ssh_argv(host, *, shut_out):
+    argv = ['ssh']
+    if shut_out:
+        argv.extend(['-F', '/dev/null'])
+    argv.extend(_FIXED_SSH_OPTIONS)
+    argv.extend([f'{USER}@{host}', *_FIXED_COMMAND])
+    return tuple(argv)
 
 
 def _host_entry(**overrides):
@@ -80,12 +102,11 @@ class RemoteDoctorSshConfigTests(unittest.TestCase):
                 self.assertIn('code=REMOTE_CLI_PRESENT', line)
                 self.assertEqual(len(transport.calls), 1)
                 argv = transport.calls[0][0]
-                merged = remote_developer_run._build_host_check_ssh_argv(
-                    host=HOST, user=USER, port=None,
-                    launch_record_path='/tmp/record',
-                    use_user_ssh_config=ssh_config is True)
-                # The merged host check's argv, without its launch-record word.
-                self.assertEqual(argv, merged[:-1])
+                # The whole line is fixed; only the isolation of the user's
+                # SSH configuration follows this entry's setting.
+                self.assertEqual(
+                    argv, _expected_ssh_argv(HOST, shut_out=ssh_config is not True))
+                self.assertEqual(argv[-len(_FIXED_COMMAND):], _FIXED_COMMAND)
                 if ssh_config is True:
                     self.assertNotIn('-F', argv)
                     self.assertNotIn('/dev/null', argv)
@@ -119,10 +140,12 @@ class RemoteDoctorSshConfigTests(unittest.TestCase):
             self.assertEqual(payload['executable'], entry['executable'])
             self.assertEqual(payload['config_dir'], entry['config_dirs']['main'])
         # Each entry keeps its own connection rule, in the setting's order.
-        self.assertIn('-F', transport.calls[0][0])
-        self.assertIn('/dev/null', transport.calls[0][0])
-        self.assertNotIn('-F', transport.calls[1][0])
-        self.assertNotIn('/dev/null', transport.calls[1][0])
+        self.assertEqual(
+            transport.calls[0][0],
+            _expected_ssh_argv(entries[0]['host'], shut_out=True))
+        self.assertEqual(
+            transport.calls[1][0],
+            _expected_ssh_argv(entries[1]['host'], shut_out=False))
 
 
 if __name__ == '__main__':
