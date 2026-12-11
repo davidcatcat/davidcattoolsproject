@@ -99,6 +99,58 @@ def developer_diff_sensitive(value, added, patch_paths, sources=None, persistenc
         return True
 
 
+FILE_UNKNOWN = 'FILE_UNKNOWN'
+AT_BASE, NOT_AT_BASE, BASE_UNKNOWN = 'AT_BASE', 'NOT_AT_BASE', 'BASE_UNKNOWN'
+BASE_STATES = frozenset((AT_BASE, NOT_AT_BASE, BASE_UNKNOWN))
+
+
+def hit_places(value, hits, write_paths, base_text):
+    """Map each (rule, output line) hit to its (changed file, base state) (#4057).
+
+    ``base_text(path)`` returns a file's text at the Task's base ('' when the
+    base has no such file) and raises when it cannot tell. A file is named only
+    when it is one of the Task's ``write_paths``, so a path the Developer made
+    up is never repeated. The base state says whether the line the hit starts
+    on is, as a whole, also a line of that file at the base. Anything that
+    cannot be determined keeps its fixed unknown value; no line text is
+    returned. This is information only and takes no part in the screen.
+    """
+    places = {tuple(hit): (FILE_UNKNOWN, BASE_UNKNOWN) for hit in hits}
+    try:
+        lines, bases = _added_line_files(value), {}
+        for hit in places:
+            path, text = lines.get(hit[1], (None, None))
+            if (path is None or path not in write_paths or not path.isprintable() or
+                    _emitted_sensitive(path)):
+                continue
+            if path not in bases:
+                try:
+                    bases[path] = frozenset(base_text(path).splitlines())
+                except Exception:
+                    bases[path] = None
+            known = bases[path]
+            places[hit] = (path, BASE_UNKNOWN if known is None else
+                           AT_BASE if text in known else NOT_AT_BASE)
+    except Exception:
+        pass
+    return places
+
+
+def _added_line_files(value):
+    """Map each 1-based output line that is an added line to (path or None, text)."""
+    added, path, in_hunk = {}, None, False
+    for number, line in enumerate(value.splitlines(), 1):
+        if line.startswith('diff --git '):
+            header = _DIFF_HEADER.fullmatch(line)
+            path = header[1] if header is not None and header[1] == header[2] else None
+            in_hunk = False
+        elif line.startswith('@@ '):
+            in_hunk = True
+        elif in_hunk and line.startswith('+'):
+            added[number] = (path, line[1:])
+    return added
+
+
 def _all_released(value, added, patch_paths, sources=None):
     if (type(value) is not str or type(added) is not str
             or any(char in _FOREIGN_BREAKS for char in value)
