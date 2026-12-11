@@ -14,6 +14,7 @@ addresses and plain labels; fixed, non-secret values only (Owner #763 A).
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import tempfile
@@ -25,6 +26,7 @@ from llmtool import opencode_direct_developer
 from llmtool import remote_developer_run as rdr
 from llmtool import remote_route_setting as rrs
 from llmtool import task_store
+from llmtool import task_submission_cli as submission_cli
 from llmtool.developer_routes.base import RouteError
 from llmtool.errors import LLMToolError
 from llmtool.opencode_direct_developer import DirectOpenCodeError, DirectResult
@@ -278,6 +280,93 @@ class OpenCodeAdapterAttributionTests(unittest.TestCase):
                     DirectOpenCodeError('OPENCODE_SOURCE_CHANGED'))
         self.assertEqual(self._place(self.HOSTS[:2], outcomes),
                          ('OPENCODE_SOURCE_CHANGED', {'where': 'HOST', 'alias': 'buildbox'}))
+
+
+class _WrittenRecord:
+    """Keeps the Developer record a writer hands to the store's write, after
+    the store's own check of the field (task_store._check_developer_run_place).
+    """
+
+    def __init__(self):
+        self.developer = None
+        self.refusal = None
+
+    def compare_and_update(self, task_id, *, expected, developer):
+        # A refusal is kept, not raised: the interruption writer would turn
+        # it into the original interrupt.
+        try:
+            task_store._check_developer_run_place(developer)
+        except LLMToolError as error:
+            self.refusal = getattr(error, 'task_store_error_code', 'REFUSED')
+        self.developer = copy.deepcopy(developer)
+        return {'developer': self.developer}
+
+
+class OpenCodeEndWriterTests(unittest.TestCase):
+    """Security v92 F1, F2: every end takes the place from the one source.
+
+    The real adapter runs; only its one-host step is replaced, as in
+    OpenCodeAdapterAttributionTests. No connection or process is made.
+    """
+
+    HOSTS = OpenCodeRunPlaceTests.HOSTS[:2]
+
+    def _developer(self):
+        # A field left from an earlier record is never kept for this run.
+        return {'provider_profile': 'opencode', 'run_place': dict(MAC)}
+
+    def test_a_refusal_before_any_attempt_on_the_mac_route_names_no_place(self):
+        source = submission_cli._OpenCodeRunPlace(())
+        written = _WrittenRecord()
+        developer = self._developer()
+        with tempfile.TemporaryDirectory() as root:
+            try:
+                opencode_direct_developer.run(
+                    root=root, read_paths=['notes.txt'], write_paths=['notes.txt'],
+                    prompt='Edit notes.txt.', prelaunch_validate=source.wrap(lambda: True),
+                    dispatch_store=None, dispatch_task_id='task-1')
+            except DirectOpenCodeError as error:
+                # As the delegate's DirectOpenCodeError writer records it.
+                developer.update(state='DEVELOPER_UNAVAILABLE',
+                                 error_code=error.direct_opencode_code)
+                submission_cli._record_run_place(developer, source.place(error))
+                written.compare_and_update('task-1', expected={}, developer=developer)
+        self.assertIsNotNone(written.developer, 'the run call raised no DirectOpenCodeError')
+        self.assertEqual(written.developer['error_code'], 'WORKER_DISPATCH_CONTEXT_UNAVAILABLE')
+        self.assertIsNone(written.refusal)
+        self.assertNotIn('run_place', written.developer)
+
+    def test_an_interruption_after_a_remote_attempt_names_that_host(self):
+        source = submission_cli._OpenCodeRunPlace(self.HOSTS)
+        pending = [_not_launched(rdr.REMOTE_HOST_BUSY), KeyboardInterrupt()]
+
+        def one_host(*, prelaunch_validate, **kwargs):
+            prelaunch_validate()
+            raise pending.pop(0)
+
+        written = _WrittenRecord()
+        developer = self._developer()
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(opencode_direct_developer, '_run_remote', one_host):
+            try:
+                opencode_direct_developer.run(
+                    root=root, read_paths=['notes.txt'], write_paths=['notes.txt'],
+                    prompt='Edit notes.txt.', prelaunch_validate=source.wrap(lambda: True),
+                    dispatch_store=object(), dispatch_task_id='task-1',
+                    host_entry=self.HOSTS[0], more_host_entries=tuple(self.HOSTS[1:]),
+                    head_sha='0' * 40, ref='task-branch')
+            except KeyboardInterrupt as error:
+                # The delegate's own interruption writer, inside the handler.
+                submission_cli._persist_opencode_interruption(
+                    written, 'task-1', developer, error,
+                    model=opencode_direct_developer.MODEL, expected_developer={},
+                    run_place=source.place(error))
+        self.assertEqual(pending, [])
+        self.assertIsNotNone(written.developer, 'the run call was not interrupted')
+        self.assertEqual(written.developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+        self.assertIsNone(written.refusal)
+        self.assertEqual(written.developer['run_place'],
+                         {'where': 'HOST', 'alias': 'buildbox'})
 
 
 class StoreFieldTests(unittest.TestCase):

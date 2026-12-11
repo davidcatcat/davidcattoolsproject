@@ -184,10 +184,12 @@ def opencode(outcome: Any, entries: Any, attempts: Any,
              raised_in: Any = None) -> dict[str, Any] | None:
     """The field for one OpenCode run call's result or error.
 
-    ``entries`` are the named host entries in order (empty for the Mac route,
-    which always gives the Mac), ``attempts`` the AttemptCounter count and
-    ``raised_in`` its ``raised_in`` answer for an error (None when not known).
-    The caller asks only once the run call was made. The result's or the
+    ``entries`` are the named host entries in order (empty for the Mac route),
+    ``attempts`` the AttemptCounter count and ``raised_in`` its ``raised_in``
+    answer for an error (None when not known). The place is stated only from
+    evidence that an attempt was made there (security v92 F1): no counted
+    attempt gives no field, on the Mac route as on a remote one, and the Mac
+    route's one attempt gives the Mac. The result's or the
     error's own host name decides first; then the named host attempt that
     raised the error (the first full host when every host was tried, or a
     host that refused before any connection). A result made on the Mac, or an
@@ -200,11 +202,12 @@ def opencode(outcome: Any, entries: Any, attempts: Any,
     """
     try:
         entries = tuple(entries or ())
-        if not entries:
-            # The Mac route: every run of the call went to the Mac.
-            return mac()
-        if type(attempts) is not int or attempts < 0:
+        if type(attempts) is not int or attempts < 1:
+            # No attempt was made: the call was refused before any.
             return None
+        if not entries:
+            # The Mac route: its one attempt went to the Mac.
+            return mac() if attempts == 1 else None
         name = getattr(outcome, 'executed_host', None)
         if type(name) is str:
             return host_named(entries, name)

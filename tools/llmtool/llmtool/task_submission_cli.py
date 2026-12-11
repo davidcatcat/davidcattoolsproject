@@ -7577,9 +7577,20 @@ def _interrupted_execution(exc):
     return value
 
 
+_RUN_PLACE_KEPT = object()
+
+
 def _persist_opencode_interruption(store, task_id, developer, exc, *, model,
-                                  expected_developer, result=None):
-    """Persist an ambiguous outcome without replaying the provider request."""
+                                  expected_developer, result=None,
+                                  run_place=_RUN_PLACE_KEPT):
+    """Persist an ambiguous outcome without replaying the provider request.
+
+    ``run_place`` (#3963) is the run call's developer_run_place value
+    (_OpenCodeRunPlace.place); None records none. Omitted, the record's
+    field is left as it is.
+    """
+    if run_place is not _RUN_PLACE_KEPT:
+        _record_run_place(developer, run_place)
     developer.update(
         state='DEVELOPER_OUTCOME_UNKNOWN',
         provider_type='opencode-cli', model=model,
@@ -8224,15 +8235,18 @@ def _env_bootstrap_redispatch_scope_matches(
 
 
 def _persist_opencode_adapter_failure(store, task_id, developer, exc, *, model,
-                                      expected_developer):
+                                      expected_developer, run_place=_RUN_PLACE_KEPT):
     """The OpenCode delegate's failure writer for any other adapter failure.
 
     This covers a route refusal (RouteError) that reaches the adapter. #3347:
     moved unchanged out of run_task_opencode_delegate, which calls only this,
     so the writer itself can be tested with a real refusal. It updates
     ``developer`` in place, writes it with one compare-and-update and returns
-    the saved Task.
+    the saved Task. ``run_place`` (#3963) is as for
+    _persist_opencode_interruption.
     """
+    if run_place is not _RUN_PLACE_KEPT:
+        _record_run_place(developer, run_place)
     developer.update(state='DEVELOPER_OUTCOME_UNKNOWN',
         provider_type='opencode-cli', model=model,
         max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
@@ -8376,6 +8390,43 @@ def _record_run_place(developer, place):
         pass
 
 
+class _OpenCodeRunPlace:
+    """#3963: the one source of developer.run_place for one OpenCode run call.
+
+    Every writer of the delegate's Developer end (success, failure,
+    unavailable, unknown outcome, interruption and unexpected error) takes the
+    place from ``place``, which states it only from evidence that an attempt
+    was made there (security v92 F1, F2): no attempt, no place; a known
+    attempt, its place, whatever ended it. ``hosts`` are the named host
+    entries in setting order (none for the Mac route). The run call's
+    ``prelaunch_validate`` is passed through ``wrap``; ``returned`` keeps the
+    run call's result once it returned, which then decides. Never raises.
+    """
+
+    def __init__(self, hosts):
+        self._hosts = tuple(hosts)
+        self._attempts = developer_run_place.AttemptCounter()
+        self._returned = False
+        self._result = None
+
+    def wrap(self, check):
+        return self._attempts.wrap(check)
+
+    def returned(self, result):
+        self._returned = True
+        self._result = result
+
+    def place(self, error=None):
+        """The field for this call's end: its result, else ``error``."""
+        try:
+            outcome = self._result if self._returned else error
+            return developer_run_place.opencode(
+                outcome, self._hosts, self._attempts.count,
+                self._attempts.raised_in(outcome, len(self._hosts)))
+        except Exception:
+            return None
+
+
 @_serialize_direct_dispatch
 def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_path=None,
                                remote_dir_transport=None, remote_process_transport=None):
@@ -8407,12 +8458,10 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
     if type(remote_entry) is list:
         remote_entry, *more_entries = remote_entry
     place_open = bool(more_entries) or full_to_mac
-    # #3963: the named hosts in setting order (none for the Mac), and the
-    # attempts one run call makes, for developer.run_place.
-    place_hosts = ((remote_entry, *more_entries)
-                   if opencode_route == OPENCODE_ROUTE_REMOTE else ())
-    place_attempts = developer_run_place.AttemptCounter()
-    run_called = False
+    # #3963: the one source of developer.run_place for every end of this
+    # call, over the named hosts in setting order (none for the Mac).
+    run_place = _OpenCodeRunPlace(
+        (remote_entry, *more_entries) if opencode_route == OPENCODE_ROUTE_REMOTE else ())
     task = store.get(args.task_id)
     previous_developer = task.get('developer')
     reassigning = getattr(args, 'reassign_from', None) is not None
@@ -8669,12 +8718,11 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
         # its host-bound D6 base commit, never from Developer or provider
         # output. ``issue`` is written only by the Task creation paths
         # (submit/record-pm); a Task without one leaves the W1 grant check closed.
-        run_called = True
         result = opencode_direct_developer.run(
             root=registration.root, read_paths=read_paths,
             write_paths=write_paths, prompt=prompt,
             dispatch_store=store, dispatch_task_id=task['task_id'], steps=steps,
-            prelaunch_validate=place_attempts.wrap(validate_prelaunch_d6_binding),
+            prelaunch_validate=run_place.wrap(validate_prelaunch_d6_binding),
             model=model,
             launch_callback=record_opencode_launch,
             spawn_authorization=authorize_opencode_spawn, timeout_seconds=timeout,
@@ -8686,8 +8734,8 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
             process_transport=remote_process_transport,
             **({'more_host_entries': tuple(more_entries)} if more_entries else {}),
             **({'full_to_mac': True} if full_to_mac else {}))
-        _record_run_place(developer, developer_run_place.opencode(
-            result, place_hosts, place_attempts.count))
+        run_place.returned(result)
+        _record_run_place(developer, run_place.place())
         _record_skill_delivery(task, registration, snapshot, 'opencode', model,
                                card_prefix_sha256, result)
     except opencode_direct_developer.DirectOpenCodeError as exc:
@@ -8718,13 +8766,11 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
         else:
             developer.update(state='DEVELOPER_UNAVAILABLE',
                               error_code=exc.direct_opencode_code)
-        # #3963: where this call sent the run; none when it was refused first.
-        # The named host attempt that raised the error decides when known
-        # (the first full host after every host was tried, or a host that
-        # refused before any connection).
-        _record_run_place(developer, developer_run_place.opencode(
-            exc, place_hosts, place_attempts.count,
-            place_attempts.raised_in(exc, len(place_hosts))) if run_called else None)
+        # #3963: where this call sent the run; none when it was refused before
+        # any attempt. The named host attempt that raised the error decides
+        # when known (the first full host after every host was tried, or a
+        # host that refused before any connection).
+        _record_run_place(developer, run_place.place(exc))
         # #3347: same rule as the run_route routes; a no-op unless the
         # refusal carries fixed snapshot facts.
         _attach_snapshot_failure_cause(developer, exc)
@@ -8744,13 +8790,13 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
         # remain UNKNOWN, and this path never replays the provider request.
         saved = _persist_opencode_interruption(
             store, task['task_id'], developer, exc, model=model,
-            expected_developer=expected_developer)
+            expected_developer=expected_developer, run_place=run_place.place(exc))
         _print_without_masking_interrupt(saved)
         raise
     except Exception as exc:
         saved = _persist_opencode_adapter_failure(
             store, task['task_id'], developer, exc, model=model,
-            expected_developer=expected_developer)
+            expected_developer=expected_developer, run_place=run_place.place(exc))
         _print(_task_view(saved))
         return 1
 
@@ -8808,7 +8854,8 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
         if isinstance(exc, (KeyboardInterrupt, CLIHostTermination)):
             saved = _persist_opencode_interruption(
                 store, task['task_id'], developer, exc, model=model,
-                expected_developer=expected_developer, result=result)
+                expected_developer=expected_developer, result=result,
+                run_place=run_place.place())
             _print_without_masking_interrupt(saved)
             raise
         developer.update(state='DEVELOPER_OUTCOME_UNKNOWN',
@@ -8899,7 +8946,8 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
     except (KeyboardInterrupt, CLIHostTermination) as exc:
         saved = _persist_opencode_interruption(
             store, task['task_id'], developer, exc, model=model,
-            expected_developer=expected_developer, result=result)
+            expected_developer=expected_developer, result=result,
+            run_place=run_place.place())
         _print_without_masking_interrupt(saved)
         raise
     if developer['state'] == 'DEVELOPER_RESPONDED':
