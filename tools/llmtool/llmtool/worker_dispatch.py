@@ -151,6 +151,23 @@ def _policy_path(environ=None, home=None):
 
 _DEFAULT_POLICY_PATH = _policy_path()
 _POLICY_PATH = _DEFAULT_POLICY_PATH
+# The per-user location that startup selection looked at, whether or not a file
+# was there. A supplied home naming this same location is this process's own.
+_STARTUP_USER_POLICY_PATH = _user_policy_path()
+
+
+def _selected_policy_paths(environ=None, home=None):
+    """Return the (selected, default) policy paths for a home and environment.
+
+    The process's own location, also when supplied explicitly, keeps the path
+    selected at startup: a per-user file added or removed since then must give
+    the same decision through both entry points. Any other location is selected
+    now, as a process started with it would.
+    """
+    if environ is None or _user_policy_path(environ, home) == _STARTUP_USER_POLICY_PATH:
+        return _POLICY_PATH, _DEFAULT_POLICY_PATH
+    selected = _policy_path(environ, home)
+    return selected, selected
 
 
 def _build_reference_patterns(repository=None):
@@ -325,7 +342,9 @@ def evaluate_for(worker_key, owner_assignment_ref=None, task_id=None, *, home, e
     ``home`` (an absolute path) and ``environ`` (a mapping) name the trust file
     and the per-user policy location. Both None means the process's own values:
     its trusted repository and the policy path selected when it started, which
-    is how ``evaluate`` calls this. Read-only; no process state is changed.
+    is how ``evaluate`` calls this. Supplied values that name the process's own
+    per-user location keep that startup-selected path too. Read-only; no process
+    state is changed.
     """
     if (home is None) != (environ is None):
         raise ValueError('home and environ must be given together')
@@ -346,10 +365,7 @@ def evaluate_for(worker_key, owner_assignment_ref=None, task_id=None, *, home, e
         # RETIRED_WORKER_ALIASES names its replacement (#1502 WP-E).
         return PolicyDecision(worker_key, False, 'WORKER_ID_RETIRED_ALIAS', None)
     digest = None
-    if own_process:
-        path, default_path = _POLICY_PATH, _DEFAULT_POLICY_PATH
-    else:
-        path = default_path = _policy_path(environ, home)
+    path, default_path = _selected_policy_paths(environ, home)
     try:
         # In the source-checkout layout the checkout policy must exist on every
         # call, whichever file was selected; a per-user file never stands in for

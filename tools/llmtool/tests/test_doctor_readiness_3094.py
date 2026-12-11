@@ -187,6 +187,29 @@ class ReadinessTests(unittest.TestCase):
                 self.assertEqual(scoped, process)
                 self.assertEqual(scoped_path, process_path)
 
+    def test_gate_matches_the_process_after_its_policy_file_is_removed(self):
+        home, env = self.make_home('home'), self.make_env('bin')
+        policy = home / '.config/llmtool/worker-dispatch.json'
+        policy.write_text('{}', encoding='utf-8')
+        keys = sorted(worker_dispatch.WORKERS | worker_dispatch.DEBUG_WORKERS)
+        with patch.object(worker_dispatch, 'repository_config', return_value=REPOSITORY), \
+                patch.dict(os.environ, dict(env, HOME=str(home)), clear=True):
+            # The values a process started with this home would hold.
+            with patch.multiple(
+                    worker_dispatch, _POLICY_PATH=worker_dispatch._policy_path(),
+                    _DEFAULT_POLICY_PATH=worker_dispatch._policy_path(),
+                    _STARTUP_USER_POLICY_PATH=worker_dispatch._user_policy_path()):
+                self.assertEqual(worker_dispatch._POLICY_PATH, policy)
+                policy.unlink()
+                process = [worker_dispatch.evaluate(key) for key in keys]
+                scoped = [worker_dispatch.evaluate_for(key, home=home, environ=env)
+                          for key in keys]
+                component = doctor._check_dispatch_policy(doctor._Scope(str(home), env))
+        self.assertEqual(scoped, process)
+        self.assertEqual({item.reason_code for item in process}, {'WORKER_POLICY_MISSING'})
+        self.assertEqual((component['code'], component['status']),
+                         ('WORKER_POLICY_MISSING', 'FAIL'))
+
 
 if __name__ == '__main__':
     unittest.main()
