@@ -60,16 +60,16 @@ class RefusalCauseTests(unittest.TestCase):
         send.assert_not_called()
         self.assertTrue(held.left)
 
-    def test_refusal_line_holds_no_path_user_or_task_data(self):
+    def test_refusal_line_holds_no_path_file_name_or_environment_value(self):
         error = PermissionError(
-            13, 'denied /home/example-user/task-3979',
-            '/home/example-user/task-3979')
+            13, 'denied for XDG_STATE_HOME=/srv/private-state',
+            '/home/example-user/state/ec2-test-line/place-000000000001.json')
         result, err, send, _ = self._run(enter_error=error)
         self.assertEqual(result, (ec2_test_line.REFUSED, ec2_test_line.LINE_UNSAFE))
         self.assertEqual(len(err.splitlines()), 1)
-        self.assertNotIn('/home', err)
-        self.assertNotIn('example-user', err)
-        self.assertNotIn('task-3979', err)
+        for value in ('/home', 'example-user', '/srv/private-state',
+                      'XDG_STATE_HOME', 'place-000000000001.json'):
+            self.assertNotIn(value, err)
         send.assert_not_called()
 
 

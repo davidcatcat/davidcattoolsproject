@@ -558,20 +558,28 @@ class PlaceDecisionTests(LineCase):
         return held
 
     def test_own_place_absent_at_one_look_and_present_at_the_next_runs(self):
-        real_stat = os.stat
+        real_look = line._Place._look
+        looks = []
         runs = []
-        with patch.object(line.os, 'stat',
-                          side_effect=[FileNotFoundError(), real_stat]):
+
+        def look(place):
+            looks.append(place.name)
+            if len(looks) == 1:
+                return None  # absent at one look, present at the next
+            return real_look(place)
+
+        with patch.object(line._Place, '_look', look):
             result = line.run_in_line(
                 lambda send: runs.append(1) or 'ran', send=lambda: None, budget=0,
                 place=('mine', SHA), line_dir=self.dir)
+        self.assertEqual(len(looks), 2)
         self.assertEqual(result, (line.RAN, 'ran'))
         self.assertEqual(runs, [1])
         self.assertEqual(line.places(self.dir), [])
 
     def test_own_place_absent_for_the_whole_wait_is_refused(self):
         runs = []
-        with patch.object(line.os, 'stat', side_effect=FileNotFoundError), \
+        with patch.object(line._Place, '_look', return_value=None), \
                 contextlib.redirect_stderr(io.StringIO()):
             result = line.run_in_line(
                 lambda send: runs.append(1) or 'ran', send=lambda: None, budget=0,
