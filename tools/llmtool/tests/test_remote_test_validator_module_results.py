@@ -60,10 +60,10 @@ class ValidatorModuleResultsTests(unittest.TestCase):
     def test_pass_accepts_modules_regardless_of_their_skipped_count(self):
         entries = [
             dict(module='test_a', ran=0, skipped=1, final='OK (skipped=1)'),
-            dict(module='test_b', ran=3, skipped=5, final='OK (skipped=5)'),
+            dict(module='test_b', ran=8, skipped=5, final='OK (skipped=5)'),
         ]
         parsed = validate(raw(
-            ran_total=3, final=['OK (skipped=1)', 'OK (skipped=5)'],
+            ran_total=8, final=['OK (skipped=1)', 'OK (skipped=5)'],
             module_results=entries))
 
         self.assertEqual(parsed['module_results'], entries)

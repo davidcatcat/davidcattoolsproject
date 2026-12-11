@@ -57,6 +57,16 @@ import unittest
 class OnePass(unittest.TestCase):
     def test_one(self):
         self.assertTrue(True)
+    def test_two(self):
+        self.assertTrue(True)
+    def test_three(self):
+        self.assertTrue(True)
+    def test_four(self):
+        self.assertTrue(True)
+    def test_five(self):
+        self.assertTrue(True)
+    def test_six(self):
+        self.assertTrue(True)
 """
 
 
@@ -109,14 +119,15 @@ class LocalSkippedModuleTests(unittest.TestCase):
         self.assertEqual(summary["failures"], [])
         self.assertEqual(summary["module_results"][0]["ran"], 0)
 
-    def test_a_run_with_no_test_ran_anywhere_is_not_pass(self):
-        self.write_module("test_all_skipped", ALL_SKIPPED)
+    def test_a_single_module_ran_not_greater_than_skipped_is_not_pass(self):
+        self.write_module("test_group_skipped", GROUP_SKIPPED)
 
-        code, summary = self.run_driver(["test_all_skipped"])
+        code, summary = self.run_driver(["test_group_skipped"])
 
         self.assertNotEqual(code, 0)
         self.assertNotEqual(summary["result"], "PASS")
-        self.assertEqual(summary["ran_total"], 0)
+        self.assertEqual(summary["ran_total"], 1)
+        self.assertEqual(summary["module_results"][0]["skipped"], 5)
 
 
 if __name__ == "__main__":

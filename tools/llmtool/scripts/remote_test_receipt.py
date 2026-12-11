@@ -583,7 +583,8 @@ def main(argv=None, *, runner=None, clock=None, git=None):
             failures.append(mod)
             failed_outputs.extend((stdout, stderr))
 
-    if result != "TIMEOUT" and len(failures) == 0 and ran > 0:
+    if (result != "TIMEOUT" and len(failures) == 0 and
+            ran > sum(item["skipped"] for item in module_results)):
         result = "PASS"
         code = 0
 

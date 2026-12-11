@@ -173,7 +173,7 @@ for mod in mods:
         result="TIMEOUT"; failures.append(mod); break
     if status or not passing_final(final):
         failures.append(mod)
-if result!="TIMEOUT" and not failures and ran>0: result="PASS"
+if result!="TIMEOUT" and not failures and ran>sum(x["skipped"] for x in results): result="PASS"
 summary={"result":result,"ran_total":ran,"final":finals,"failures":failures[:10],"module_results":results,"log_bytes":size,"log_sha256":log.hexdigest()}
 fd=os.open(os.path.join(scratch,"llmtool-local-receipt.json"),os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,"O_NOFOLLOW",0),0o600)
 with os.fdopen(fd,"wb") as handle: handle.write(json.dumps(summary,separators=(",",":"),sort_keys=True).encode())

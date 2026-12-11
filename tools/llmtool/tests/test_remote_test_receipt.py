@@ -132,7 +132,7 @@ class RemoteTestReceiptTests(unittest.TestCase):
                     stdout=b"Ran 1 test in 0.01s\n\nOK (skipped=5)\n",
                     stderr=b"", timed_out=False)
             return SimpleNamespace(
-                returncode=0, stdout=b"Ran 2 tests in 0.01s\n\nOK\n",
+                returncode=0, stdout=b"Ran 6 tests in 0.01s\n\nOK\n",
                 stderr=b"", timed_out=False)
 
         out = self.root / "out-group-skip"
@@ -150,15 +150,15 @@ class RemoteTestReceiptTests(unittest.TestCase):
                               final="OK (skipped=5)"))
         self.assertTrue(remote_test.pass_receipt_covers(receipt, names))
 
-    def test_run_with_no_tests_anywhere_is_not_pass(self):
-        names = ["test_empty_a", "test_empty_b"]
+    def test_single_module_ran_not_greater_than_skipped_is_not_pass(self):
+        names = ["test_skip_equal"]
 
         def runner(python, src, module, timeout):
             return SimpleNamespace(
-                returncode=0, stdout=b"Ran 0 tests in 0.01s\n\nOK\n",
+                returncode=0, stdout=b"Ran 1 test in 0.01s\n\nOK (skipped=1)\n",
                 stderr=b"", timed_out=False)
 
-        out = self.root / "out-no-tests"
+        out = self.root / "out-skip-equal"
         code, _ = self.invoke(
             ["run", "--src", str(self.src), "--python", str(self.venv_py),
              "--out", str(out), "--sha", SHA, "--fetch-head", SHA, *names],

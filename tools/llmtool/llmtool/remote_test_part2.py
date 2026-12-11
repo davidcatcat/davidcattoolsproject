@@ -62,7 +62,9 @@ def _validate_remote_receipt(raw, *, sha, modules):
             return None
     if receipt['result'] == 'PASS' and (receipt['exit_code'] != 0 or
             type(receipt['identity']['uid']) is not int or receipt['identity']['uid'] == 0 or
-            receipt['fetch_head'] != sha or receipt['ran_total'] <= 0 or receipt['failures'] or
+            receipt['fetch_head'] != sha or receipt['ran_total'] <= 0 or
+            ('module_results' in receipt and not _pass_totals_ok(receipt)) or
+            receipt['failures'] or
             receipt['tree'] is None or len(receipt['final']) < len(modules) or
             any(not (line.endswith('OK') or
                      re.fullmatch(r'OK \(skipped=[1-9][0-9]{0,5}\)', line))
@@ -86,6 +88,22 @@ _PASSING_SKIP_FINAL = re.compile(r'OK \(skipped=[1-9][0-9]{0,5}\)')
 def _final_skipped(final):
     match = _FINAL_SKIPPED.search(final)
     return int(match.group(1)) if match else 0
+
+
+def _skipped_total(receipt):
+    entries = receipt.get('module_results')
+    if (type(entries) is list and all(
+            type(e) is dict and type(e.get('skipped')) is int and e['skipped'] >= 0
+            for e in entries)):
+        return sum(e['skipped'] for e in entries)
+    finals = receipt.get('final')
+    return (sum(_final_skipped(f) for f in finals if type(f) is str)
+            if type(finals) is list else 0)
+
+
+def _pass_totals_ok(receipt):
+    total = receipt.get('ran_total')
+    return type(total) is int and total > _skipped_total(receipt)
 
 
 def _module_result_ok(entry, module, final):
@@ -121,7 +139,8 @@ def valid_module_results(receipt):
     if receipt.get('result') != 'PASS':
         return True
     passing = [final.endswith('OK') or _PASSING_SKIP_FINAL.fullmatch(final) for final in finals]
-    return len(entries) == len(modules) and all(passing)
+    return (len(entries) == len(modules) and all(passing) and
+            _pass_totals_ok(receipt))
 
 
 def pass_receipt_covers(receipt, required_modules):
@@ -139,12 +158,10 @@ def pass_receipt_covers(receipt, required_modules):
     entries = receipt.get('module_results')
     if entries is None:
         # An aggregate count is attributable only to a single-module legacy run.
-        # A skipped-only module contributes no ran count, so only ran_total > 0
-        # shows that at least one test ran.
+        # A receipt written before module_results stays readable as it was.
         return len(modules) == 1 and receipt['ran_total'] > 0
-    # A module with at least one test ran passes whatever its skipped count;
-    # a skipped-only module is allowed so long as some module ran a test.
-    return valid_module_results(receipt) and receipt['ran_total'] > 0
+    # A module may skip more than it ran; the run's totals must still pass.
+    return valid_module_results(receipt) and _pass_totals_ok(receipt)
 
 
 _SSH_TIMEOUT_PHASES = {
