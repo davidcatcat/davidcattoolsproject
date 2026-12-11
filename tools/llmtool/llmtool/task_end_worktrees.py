@@ -60,7 +60,6 @@ KEPT = 'KEPT'
 REASON_TASK_NOT_ENDED = 'TASK_NOT_ENDED'
 REASON_NOT_REGISTERED = 'NOT_REGISTERED'
 REASON_FACT_UNKNOWN = 'FACT_UNKNOWN'
-REASON_UNSAVED_CHANGES = 'UNSAVED_CHANGES'
 REASON_TASK_UNFINISHED = 'TASK_UNFINISHED'
 REASON_PROCESS_IN_USE = 'PROCESS_IN_USE'
 REASON_EVIDENCE = 'EVIDENCE'
@@ -544,8 +543,6 @@ def _keep_reason(facts):
     A set of facts that cannot be read at all is ``FACT_UNKNOWN``. A single
     fact that could not be determined is ``FACT_UNKNOWN`` followed by that
     fact's fixed name, so the reader can tell which one to look at again.
-    Known unsaved changes with nothing else keeping the worktree have their
-    own reason.
     """
     if not isinstance(facts, Mapping) or set(facts) != set(FACTS):
         return REASON_FACT_UNKNOWN
@@ -560,8 +557,6 @@ def _keep_reason(facts):
         return REASON_EVIDENCE
     if facts['unique_commits']:
         return REASON_UNIQUE_COMMITS
-    if facts['unsaved_changes']:
-        return REASON_UNSAVED_CHANGES
     return REASON_FACT_UNKNOWN
 
 

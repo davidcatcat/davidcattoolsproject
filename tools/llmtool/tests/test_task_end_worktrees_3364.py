@@ -260,6 +260,17 @@ class UnknownFactTests(unittest.TestCase):
                 (tew.KEPT, reason))
             self.assertEqual(removed, [])
 
+    def test_each_unreadable_fact_is_reported_by_its_name_in_the_end_result(self):
+        for fact in tew.FACTS:
+            with self.subTest(fact=fact):
+                result, removed = self._run(
+                    lambda name, root, ended_id, items, fact=fact:
+                    _facts(**{fact: None}))
+                self.assertEqual(
+                    (result.outcomes[0].result, result.outcomes[0].reason),
+                    (tew.KEPT, tew.REASON_FACT_UNKNOWN + ':' + fact))
+                self.assertEqual(removed, [])
+
     def test_a_fact_finder_that_raises_keeps_the_worktree(self):
         def facts(name, root, ended_id, items):
             raise RuntimeError('synthetic fact failure')

@@ -39,13 +39,6 @@ def _main_decision(values):
     return SAVE_THEN_DELETE if values['unsaved_changes'] else DELETE
 
 
-class UnsavedChangesReasonTests(unittest.TestCase):
-    def test_unsaved_changes_have_their_own_reason(self):
-        reason = tew._keep_reason(_facts(unsaved_changes=True))
-        self.assertEqual(reason, tew.REASON_UNSAVED_CHANGES)
-        self.assertNotEqual(reason, tew.REASON_FACT_UNKNOWN)
-
-
 class UnknownFactReasonTests(unittest.TestCase):
     def test_each_unknown_fact_is_reported_by_its_fixed_name(self):
         for fact in FACTS:
@@ -65,7 +58,11 @@ class DecisionUnchangedTests(unittest.TestCase):
 
 class ReasonContentTests(unittest.TestCase):
     def test_no_worktree_detail_appears_in_a_reason(self):
-        reasons = {tew._keep_reason(_facts(unsaved_changes=True))}
+        reasons = {tew._keep_reason(None), tew._keep_reason({}),
+                   tew._keep_reason(_facts(all_tasks_ended=False)),
+                   tew._keep_reason(_facts(process_in_use=True)),
+                   tew._keep_reason(_facts(keep_as_evidence=True)),
+                   tew._keep_reason(_facts(unique_commits=True))}
         for fact in FACTS:
             reasons.add(tew._keep_reason(_facts(**{fact: None})))
         for reason in reasons:
