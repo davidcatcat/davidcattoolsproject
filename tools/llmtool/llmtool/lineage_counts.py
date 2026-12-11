@@ -260,8 +260,8 @@ def _test_repair_no_free_place(store, claim):
     The run must have ended DEVELOPER_UNAVAILABLE with REMOTE_HOST_BUSY or
     REMOTE_HOST_HELD, which the remote run reports only when admission found no
     free place and nothing was launched. The post-apply check must say the D6
-    was unchanged, no execution or progress was recorded, and no artifact,
-    changed file or result head is present. Any other state or code, a
+    was unchanged, no execution, progress or provider usage was recorded, and no
+    artifact, changed file or result head is present. Any other state or code, a
     different check result, a malformed value, a missing/unreadable record or
     any sign that a run started makes the claim count as before (fail closed).
     """
@@ -284,6 +284,8 @@ def _test_repair_no_free_place(store, claim):
     if developer.get('error_code') not in ('REMOTE_HOST_BUSY', 'REMOTE_HOST_HELD'):
         return False
     if developer.get('error_cause') != 'REMOTE_D6_UNCHANGED':
+        return False
+    if developer.get('usage') is not None:
         return False
     if developer.get('execution') is not None:
         return False

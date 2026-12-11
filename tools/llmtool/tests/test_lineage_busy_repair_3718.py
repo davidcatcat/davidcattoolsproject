@@ -37,7 +37,7 @@ def claim(repair_task_id, *, family=FAMILY):
 
 
 def repair_record(repair_task_id, *, code='REMOTE_HOST_BUSY', launch=None,
-                  change=None, cause='REMOTE_D6_UNCHANGED'):
+                  change=None, cause='REMOTE_D6_UNCHANGED', usage=None):
     """A stored repair Task as the Claude remote path records a non-accepted run."""
     developer = {
         'state': 'DEVELOPER_UNAVAILABLE', 'error_code': code,
@@ -45,6 +45,8 @@ def repair_record(repair_task_id, *, code='REMOTE_HOST_BUSY', launch=None,
     }
     if cause is not None:
         developer['error_cause'] = cause
+    if usage is not None:
+        developer['usage'] = usage
     return {'task_id': repair_task_id, 'developer': developer,
             'completion': {'state': 'WAITING_EXECUTOR',
                            'evidence': {'source_sha': HEAD, 'result_head': None}}}
@@ -66,7 +68,7 @@ class NoFreePlaceRepairTests(unittest.TestCase):
                     {'chain': [TASK], 'review_repairs': 0, 'review_heads': {},
                      'test_fails': 0})
 
-    def test_any_launch_another_code_a_change_or_an_unreadable_record_counts(self):
+    def test_any_launch_another_code_a_change_usage_or_unreadable_record_counts(self):
         cases = {
             'launch recorded': ([repair_record(
                 tid(901), launch={'status': 'BLOCKED', 'cleanup_status': 'CONFIRMED'})],
@@ -78,6 +80,10 @@ class NoFreePlaceRepairTests(unittest.TestCase):
             'unreadable record': ([], [claim(tid(904))]),
             'no unchanged check result': ([repair_record(tid(905), cause=None)],
                                           [claim(tid(905))]),
+            'provider usage recorded': ([repair_record(
+                tid(906), usage={'prompt_tokens': 10, 'completion_tokens': 5,
+                                 'total_tokens': 15})],
+                [claim(tid(906))]),
         }
         for name, (records, claims) in cases.items():
             with self.subTest(case=name):
