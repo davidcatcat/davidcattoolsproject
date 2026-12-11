@@ -7331,22 +7331,31 @@ def _claim_review_text(claim):
     return None
 
 
-def _review_fail_step(record, claim, head):
+def _review_fail_step(record, claim, head, event=None):
     """The step a formal FAIL takes: wait on an open dispute, or stop when withdrawn.
 
     An OPEN dispute on this PR head is waited for, as review_repair refuses the
     repair with REPAIR_DISPUTE_OPEN. That question does not depend on the verdict
-    text, so it is answered first and holds even before the text is held. A FAIL
-    whose every blocking finding a ruling withdrew has nothing to repair, so it
-    takes the no-code-finding step, as review_repair refuses
-    REPAIR_NO_BLOCKING_FINDING. Every other FAIL keeps REPAIR_REVIEW. Text that
-    cannot be read keeps REPAIR_REVIEW, so the repair gate remains the
-    fail-closed authority.
+    text, so it is answered first and holds even before the text is held, but
+    only for a formal FAIL that names its verdict: a stored claim result, a
+    completed claim, or an event with a finding count. An event-only FAIL that
+    names no finding count keeps REPAIR_REVIEW, so a dispute that cannot be tied
+    to the decided verdict changes nothing. A FAIL whose every blocking finding
+    a ruling withdrew has nothing to repair, so it takes the no-code-finding
+    step, as review_repair refuses REPAIR_NO_BLOCKING_FINDING. Every other FAIL
+    keeps REPAIR_REVIEW. Text that cannot be read keeps REPAIR_REVIEW, so the
+    repair gate remains the fail-closed authority.
     """
     text = _claim_review_text(claim)
     if type(record) is not dict:
         return 'REPAIR_REVIEW'
-    if review_repair.dispute_open_on(record, claim.get('pr'), head):
+    holds_verdict = (type(claim) is dict and
+                     (claim.get('state') == 'COMPLETED' or
+                      type(claim.get('review_result')) is dict or
+                      type(claim.get('comment_result')) is dict or
+                      (type(event) is dict and
+                       type(event.get('findings_count')) is int)))
+    if holds_verdict and review_repair.dispute_open_on(record, claim.get('pr'), head):
         return 'WAITING_DISPUTE'
     if type(text) is not str:
         # Without the verdict text, the FAIL's findings cannot be read, so no
@@ -7463,7 +7472,7 @@ def decide(record, d6, pr, related, docs_only=False, extra_modules=()):
             if (current_repair is not None and current_repair.get('state') == 'DISPATCHED' and
                     current_repair.get('repair_state') in (
                         'UNAVAILABLE', 'BLOCKED', 'OUTPUT_REJECTED')):
-                fail_step = _review_fail_step(record, claim, result_head)
+                fail_step = _review_fail_step(record, claim, result_head, event=event)
                 return (fail_step if fail_step != 'REPAIR_REVIEW'
                         else 'REPAIR_RETRY')
             if (current_repair is not None and current_repair.get('state') == 'DISPATCHED' and
@@ -7472,7 +7481,7 @@ def decide(record, d6, pr, related, docs_only=False, extra_modules=()):
             if (current_repair is not None and current_repair.get('state') == 'DISPATCHED' and
                     current_repair.get('repair_state') == 'UNKNOWN'):
                 # #2325: same rule as the EC2 path.
-                fail_step = _review_fail_step(record, claim, result_head)
+                fail_step = _review_fail_step(record, claim, result_head, event=event)
                 if fail_step != 'REPAIR_REVIEW':
                     return fail_step
                 return ('REPAIR_RETRY' if _unknown_retry_allowed(current_repair)
@@ -7483,7 +7492,7 @@ def decide(record, d6, pr, related, docs_only=False, extra_modules=()):
             if (current_repair is not None and current_repair.get('state') == 'DISPATCHED' and
                     current_repair.get('repair_state') == 'RESPONDED'):
                 return 'PUBLISH'
-            fail_step = _review_fail_step(record, claim, result_head)
+            fail_step = _review_fail_step(record, claim, result_head, event=event)
             if fail_step != 'REPAIR_REVIEW':
                 return fail_step
             # Only a COMPLETED claim's outcome carries a count. Without a code
