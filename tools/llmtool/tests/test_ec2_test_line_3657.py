@@ -344,6 +344,55 @@ class LineInvariantTests(LineCase):
         self.join_all([worker])
         self.assertTrue(done.is_set())
 
+    # a place that has left while another call waits -----------------------
+
+    def test_a_place_that_left_after_the_listing_does_not_refuse_the_next(self):
+        gone = line._enter(self.dir, 'gone', SHA)
+        real_names = line._names
+        removed = []
+
+        def list_then_leave(dir_fd, path):
+            found = real_names(dir_fd, path)
+            # The caller leaves after this listing and before the look at the
+            # names just returned; no timing is involved.
+            if len(found) > 1 and not removed:
+                removed.append(True)
+                gone.leave()
+            return found
+
+        runs = []
+        with patch.object(line, '_names', side_effect=list_then_leave), \
+                contextlib.redirect_stderr(io.StringIO()):
+            result = line.run_in_line(
+                lambda send: runs.append(1) or 'ran', send=lambda: None, budget=0,
+                place=('next', SHA), line_dir=self.dir)
+        self.assertTrue(removed)
+        self.assertEqual(result, (line.RAN, 'ran'))
+        self.assertEqual(runs, [1])
+        self.assertEqual(line.places(self.dir), [])
+
+    def test_own_place_going_while_waiting_is_refused(self):
+        holder = self.hold()
+        removed = []
+
+        def leave_own(seconds):
+            names = sorted(name for name in os.listdir(self.dir)
+                           if name.startswith('place-'))
+            os.unlink(os.path.join(self.dir, names[-1]))
+            removed.append(names[-1])
+
+        runs = []
+        with patch.object(line, '_wait', side_effect=leave_own), \
+                contextlib.redirect_stderr(io.StringIO()):
+            result = line.run_in_line(
+                lambda send: runs.append(1) or 'ran', send=lambda: None, budget=0,
+                place=('mine', SHA), line_dir=self.dir)
+        self.assertEqual(len(removed), 1)
+        self.assertEqual(result, (line.REFUSED, line.LINE_UNSAFE))
+        self.assertEqual(runs, [])
+        holder.leave()
+        self.assertEqual(line.places(self.dir), [])
+
     # invariant 2: a dead process stops counting at once --------------------
 
     def test_a_killed_holding_process_stops_counting_at_once(self):

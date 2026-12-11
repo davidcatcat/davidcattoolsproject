@@ -28,6 +28,10 @@ Invariants:
    tickets.
 4. Leaving the line, normally or by any error or interrupt, releases the
    place (``run_in_line`` removes and unlocks it in ``finally``).
+5. A lower place whose file has gone since it was listed belongs to a caller
+   that has left and no longer counts. A call's own place file going missing
+   while it waits is not safe: the call is refused instead of running without
+   a place.
 
 Bounds: when the first call in line gets a busy answer from EC2 (exit 75 with
 no output) it keeps its place and retries every ``BUSY_RETRY_SECONDS`` for no
@@ -212,17 +216,45 @@ class _Place:
         self.path, self.dir_fd, self.ticket, self.name, self.fd = (
             path, dir_fd, ticket, name, fd)
 
+    def _still_placed(self):
+        """Refuse when this call's own place file has gone or been replaced.
+
+        A lower place file that has gone means its caller left (``_held``), but
+        this call cannot safely run without its own place: another call could
+        then take the line at the same time.
+        """
+        if self.fd is None:
+            raise LineUnsafe()
+        try:
+            named = os.stat(self.name, dir_fd=self.dir_fd, follow_symlinks=False)
+            held = os.fstat(self.fd)
+        except OSError as error:
+            raise LineUnsafe(error) from None
+        if (not _owned(held, stat.S_ISREG) or held.st_nlink != 1 or
+                (named.st_dev, named.st_ino) != (held.st_dev, held.st_ino)):
+            raise LineUnsafe()
+
     def wait_turn(self):
         """Block until no earlier place is held (invariants 1 to 3).
 
         Returns True when the call had to wait behind an earlier held place,
-        False when it was first at once.
+        False when it was first at once. An earlier place whose file has gone
+        has left and does not count.
         """
         waited = False
         while True:
+            self._still_placed()
             earlier = [name for ticket, name in _names(self.dir_fd, self.path)
                        if ticket < self.ticket]
-            if not any(_held(self.dir_fd, name, remove=True) for name in earlier):
+            holding = False
+            for name in earlier:
+                try:
+                    if _held(self.dir_fd, name, remove=True):
+                        holding = True
+                        break
+                except FileNotFoundError:
+                    continue  # listed, then left before the look: it has gone
+            if not holding:
                 return waited
             waited = True
             _wait(POLL_SECONDS)
@@ -380,7 +412,7 @@ def run_in_line(session, *, send, budget, place, recheck=None, line_dir=None):
     try:
         try:
             waited = held.wait_turn()
-        except OSError as error:  # the line directory failed under the wait; nothing ran
+        except (LineUnsafe, OSError) as error:  # the wait failed; nothing ran
             _refusal_line(error)
             return REFUSED, LINE_UNSAFE
         if recheck is not None:
