@@ -404,6 +404,11 @@ class PolicyLimitKeysTests(unittest.TestCase):
                                        *LATER_LIMITS, ROUTE_FAILURE_KEY,
                                        MAC_LABEL_WAIT_KEY,
                                        FORMAL_REVIEWER_ORDER_KEY,
+                                       # #4052: the EC2 run limits.
+                                       'remote_test_module_timeout_seconds',
+                                       'remote_test_total_timeout_seconds',
+                                       'remote_test_call_margin_seconds',
+                                       'remote_test_work_reserve_seconds',
                                        # #1019: the author route to Reviewer map.
                                        'formal_reviewer_by_author_route'})
         self.assertEqual(policy[ROUTE_FAILURE_KEY], 3)

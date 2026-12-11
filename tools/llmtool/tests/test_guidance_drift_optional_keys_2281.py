@@ -129,9 +129,12 @@ class GuidanceDriftOptionalKeysTests(unittest.TestCase):
     def test_repository_policy_is_not_edited(self):
         repository = Path(__file__).resolve().parents[1] / "policy.json"
         policy = json.loads(repository.read_text(encoding="utf-8"))
+        # #4052: the remote test limits are recorded there.
+        recorded = {"remote_test_module_timeout_seconds",
+                    "remote_test_total_timeout_seconds"}
         for key in OPTIONAL_DEFAULTS:
             with self.subTest(key=key):
-                self.assertNotIn(key, policy)
+                self.assertEqual(key in policy, key in recorded)
 
 
 if __name__ == "__main__":

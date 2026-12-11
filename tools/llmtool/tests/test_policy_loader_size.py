@@ -69,6 +69,11 @@ class PolicyLoaderSizeTests(unittest.TestCase):
             GOOD, parent_debug_max=3, timeout_continuation_max=1,
             route_failure_pause_after=3,
             mac_ci_label_no_run_wait_seconds=1800,
+            # #4052: the EC2 run limits.
+            remote_test_module_timeout_seconds=180,
+            remote_test_total_timeout_seconds=540,
+            remote_test_call_margin_seconds=60,
+            remote_test_work_reserve_seconds=60,
             formal_reviewer_order=['codex-reviewer', 'claude-reviewer'],
             # #3572: shipped policy maps gw-agent to codex-reviewer.
             formal_reviewer_by_author_route={'gw-agent': 'codex-reviewer'},

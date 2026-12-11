@@ -61,6 +61,8 @@ _TRANSPORT_STDERR_LIMIT = 65536
 _FAILURE_EXCERPT_LIMIT = 4096
 _FAILURE_EXCERPT_LINES = 40
 _SSH_TIMEOUT = 1800
+_REMOTE_WORK_RESERVE_SECONDS = 60  # for a policy, or a host program, given none
+_REMOTE_SSH_TIMEOUT_MARGIN_SECONDS = 60  # for a policy without the key
 _RECEIPT_FIELDS = frozenset((
     'result', 'exit_code', 'source_sha', 'tree', 'fetch_head', 'modules',
     'identity', 'started_at', 'ended_at', 'elapsed_s', 'ran_total', 'final',
@@ -85,11 +87,12 @@ _REMOTE_SCRIPT = r'''import base64,fcntl,hashlib,json,math,os,re,shutil,stat,sub
 from datetime import datetime,timezone
 if len(sys.argv)<7: sys.exit(40)
 sha,ref,repo,python,ml,tl,*mods=sys.argv[1:]
+rs=int(mods.pop(0)) if mods and re.fullmatch(r"[0-9]{1,9}",mods[0]) else 60
 R=re.compile(r"[0-9a-f]{40}\Z"); F=re.compile(r"(?:refs/pull/[0-9]+/head|[A-Za-z0-9][A-Za-z0-9._/-]{0,99})\Z"); M=re.compile(r"test_[a-z0-9_]{1,80}\Z"); D=re.compile(r"[0-9]{1,9}\Z")
 SENSITIVE=re.compile(r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|(?:(?<![A-Za-z0-9_])(?:AKIA|ASIA)[A-Z0-9]{16}\b|(?<!(?-i:[A-Za-z0-9_]))(?:AKIA|ASIA)[A-Z0-9]{16}(?=(?-i:[^\W\x00-\x7f])))|\bsk-[A-Za-z0-9_-]{12,}|\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}|\bxox[abprs]-[A-Za-z0-9-]{20,}|\b(?:bearer|basic)\s+\S+|\b[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@|\b[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b|[\"']?\b(?:api[_-]?key|password|passwd|token|secret|access[_-]?token|client[_-]?secret|aws_secret_access_key)[\"']?\s*[:=]",re.I)
-if not R.fullmatch(sha) or not F.fullmatch(ref) or not mods or any(not M.fullmatch(x) for x in mods) or not D.fullmatch(ml) or not D.fullmatch(tl) or int(ml)<1 or int(tl)<61 or int(ml)>int(tl)-60: sys.exit(40)
+if not R.fullmatch(sha) or not F.fullmatch(ref) or not mods or any(not M.fullmatch(x) for x in mods) or not D.fullmatch(ml) or not D.fullmatch(tl) or int(ml)<1 or rs<1 or int(ml)>int(tl)-rs: sys.exit(40)
 started=datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00","Z"); begin=time.monotonic(); work_deadline=begin+int(tl)-60; deadline=begin+int(tl); log=b""; result="FAIL"; code=1; tree=None; fetch=None; finals=[]; failures=[]; ran=0; uid=None; log_path=None; work=None
-module_results=[]
+work_deadline=deadline-rs; module_results=[]
 def failure_excerpt(outputs,work,home):
     max_lines=40; max_bytes=4096
     blocks=[]
@@ -344,6 +347,24 @@ mark("receipt")
 print(raw.decode() if len(raw)<=32768 else "{}")
 os.close(lock_fd)
 '''
+
+
+def _call_margin():
+    from . import repair_policy, repair_policy_limits  # noqa: F401 - in this order
+    return repair_policy_limits.remote_test_call_margin_seconds(
+        default=_REMOTE_SSH_TIMEOUT_MARGIN_SECONDS)
+
+
+def _work_reserve():
+    from . import repair_policy, repair_policy_limits  # noqa: F401 - in this order
+    return repair_policy_limits.remote_test_work_reserve_seconds(
+        default=_REMOTE_WORK_RESERVE_SECONDS)
+
+
+def _work_reserve_words():
+    """#4052: the host program's optional word, sent when the policy value is not its own."""
+    reserve = _work_reserve()
+    return () if reserve == _REMOTE_WORK_RESERVE_SECONDS else (str(reserve),)
 
 
 def _now():

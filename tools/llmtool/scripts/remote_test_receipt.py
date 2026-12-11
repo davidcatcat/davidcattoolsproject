@@ -20,8 +20,10 @@ from types import SimpleNamespace
 
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _MODULE = re.compile(r"test_[a-z0-9_]{1,80}\Z")
-_MODULE_TIMEOUT = 180
-_TOTAL_TIMEOUT = 540
+_POLICY_PATH = Path(__file__).resolve().parents[1] / "policy.json"
+_MODULE_TIMEOUT = 180  # for a policy without the key
+_TOTAL_TIMEOUT = 540  # for a policy without the key
+_WORK_RESERVE_SECONDS = 60  # for a policy without the key
 _REMOTE_LIMIT = 32768
 _FAILURE_EXCERPT_LIMIT = 4096
 _FAILURE_EXCERPT_LINES = 40
@@ -364,6 +366,29 @@ def _parse_and_validate(argv):
     return args
 
 
+def _run_limits(module_count):
+    """#4052: ``(module, whole run)`` seconds, by the rule of the EC2 run.
+
+    The whole run gets the policy total, or every module's own limit plus the
+    reserve when that is longer. The EC2 rule's SSH call window has no
+    counterpart here, and set-up is done before this script starts. A policy
+    that cannot be read or honoured raises OSError or ValueError.
+    """
+    policy = json.loads(_POLICY_PATH.read_text(encoding="utf-8"))
+    if type(policy) is not dict:
+        raise ValueError("invalid policy")
+    module_limit = policy.get("remote_test_module_timeout_seconds", _MODULE_TIMEOUT)
+    total = policy.get("remote_test_total_timeout_seconds", _TOTAL_TIMEOUT)
+    reserve = policy.get("remote_test_work_reserve_seconds", _WORK_RESERVE_SECONDS)
+    if (
+        type(module_limit) is not int or type(total) is not int or
+        type(reserve) is not int or reserve < 1 or
+        not 1 <= module_limit <= total - reserve
+    ):
+        raise ValueError("invalid policy limits")
+    return module_limit, max(total, module_count * module_limit + reserve)
+
+
 def _normalize_run_result(raw_result):
     if isinstance(raw_result, tuple):
         returncode, stdout, stderr = raw_result[:3]
@@ -411,6 +436,8 @@ def main(argv=None, *, runner=None, clock=None, git=None):
     git_runner = run_git if git is None else git
     try:
         args = _parse_and_validate(argv)
+        if args.command == "run":
+            module_timeout, total_timeout = _run_limits(len(args.modules))
         os.makedirs(args.out, mode=0o700, exist_ok=False)
     except (OSError, ValueError):
         return 40
@@ -479,7 +506,7 @@ def main(argv=None, *, runner=None, clock=None, git=None):
         print("FAIL")
         return 1
 
-    deadline = begin + _TOTAL_TIMEOUT
+    deadline = begin + total_timeout
     log = b""
     result = "FAIL"
     code = 1
@@ -501,7 +528,7 @@ def main(argv=None, *, runner=None, clock=None, git=None):
             module_results.append(module_result(mod, b"", "NO_FINAL"))
             printed_summaries.append((None, "NO_FINAL"))
             break
-        limit = min(_MODULE_TIMEOUT, remaining)
+        limit = min(module_timeout, remaining)
         launch_failed = False
         try:
             raw_res = execute_module(args.python, args.src, mod, limit)

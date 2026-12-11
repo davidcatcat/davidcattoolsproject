@@ -16,6 +16,10 @@
   "d6_writer_lease_hours": 24,
   "route_failure_pause_after": 3,
   "mac_ci_label_no_run_wait_seconds": 1800,
+  "remote_test_module_timeout_seconds": 180,
+  "remote_test_total_timeout_seconds": 540,
+  "remote_test_call_margin_seconds": 60,
+  "remote_test_work_reserve_seconds": 60,
   "formal_reviewer_order": ["codex-reviewer", "claude-reviewer"],
   "formal_reviewer_by_author_route": {"gw-agent": "codex-reviewer"}
 }
