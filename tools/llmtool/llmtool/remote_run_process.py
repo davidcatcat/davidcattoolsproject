@@ -209,7 +209,7 @@ SANDBOX_LAUNCH_STEP = (
     "os._exit(127)\n"
 )
 
-_REMOTE_SCRIPT_TEMPLATE = r'''import base64, ctypes, json, os, select, selectors, shutil, signal, stat, subprocess, sys, tempfile, time
+_REMOTE_SCRIPT_TEMPLATE = r'''import base64, ctypes, json, os, re, select, selectors, shutil, signal, stat, subprocess, sys, tempfile, time
 
 FIXED_ENV_NAMES = (
     'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE',
@@ -779,6 +779,134 @@ def _write_frame(data):
     sys.stdout.buffer.flush()
 
 
+# #3484: keep only the bounded part a Mac run keeps (same rule as
+# _ClaudeStreamFilter in the caller). Memory is bounded by the byte bound.
+_CLAUDE_DISCARD_PREFIX = re.compile(rb'^\s*\{\s*"type"\s*:\s*"(?:user|system)"\s*[,}]')
+_CLAUDE_OBSERVED_READ_TOOLS = frozenset(('Read', 'Glob', 'Grep'))
+
+
+class _ClaudeStreamTooLarge(Exception):
+    pass
+
+
+def _claude_unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate JSON key')
+        result[key] = value
+    return result
+
+
+def _claude_reject_constant(_value):
+    raise ValueError('invalid JSON constant')
+
+
+def _claude_kept_assistant_line(item):
+    message = item.get('message')
+    if type(message) is not dict:
+        return None
+    content = message.get('content')
+    if type(content) is not list:
+        return None
+    kept_blocks = []
+    for block in content:
+        if type(block) is not dict or block.get('type') != 'tool_use':
+            continue
+        name = block.get('name')
+        if name not in _CLAUDE_OBSERVED_READ_TOOLS:
+            continue
+        tool_input = block.get('input')
+        kept_input = (
+            {key: tool_input[key] for key in ('file_path', 'path') if key in tool_input}
+            if type(tool_input) is dict else None
+        )
+        kept_blocks.append({'type': 'tool_use', 'name': name, 'input': kept_input})
+    if not kept_blocks:
+        return None
+    compact = {'type': 'assistant', 'message': {'content': kept_blocks}}
+    return json.dumps(compact, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
+
+
+class _ClaudeStreamFilter:
+    def __init__(self, max_bytes):
+        self.max_bytes = max_bytes
+        self._kept_count = 0
+        self._line_buf = bytearray()
+        self._discard_until_newline = False
+
+    def _process_line(self, raw_line):
+        stripped = raw_line.rstrip(b'\r')
+        if not stripped.strip():
+            return None
+        try:
+            text = stripped.decode('utf-8')
+            item = json.loads(text, object_pairs_hook=_claude_unique_pairs,
+                              parse_constant=_claude_reject_constant)
+        except (UnicodeError, ValueError, TypeError, RecursionError):
+            return stripped + b'\n'
+        if type(item) is not dict:
+            return stripped + b'\n'
+        event_type = item.get('type')
+        if type(event_type) is not str:
+            return stripped + b'\n'
+        if event_type == 'result':
+            return stripped + b'\n'
+        if event_type == 'assistant':
+            return _claude_kept_assistant_line(item)
+        return None
+
+    def _keep(self, data, out):
+        if data is None:
+            return
+        self._kept_count += len(data)
+        if self._kept_count > self.max_bytes:
+            raise _ClaudeStreamTooLarge()
+        out.extend(data)
+
+    def feed(self, chunk):
+        out = bytearray()
+        if not chunk:
+            return bytes(out)
+        pos = 0
+        if self._discard_until_newline:
+            nl = chunk.find(b'\n')
+            if nl == -1:
+                return bytes(out)
+            self._discard_until_newline = False
+            pos = nl + 1
+        while pos < len(chunk):
+            nl = chunk.find(b'\n', pos)
+            if nl == -1:
+                tail = chunk[pos:]
+                if len(self._line_buf) + len(tail) > self.max_bytes:
+                    self._line_buf.extend(tail[:self.max_bytes - len(self._line_buf) + 1])
+                    if _CLAUDE_DISCARD_PREFIX.match(self._line_buf):
+                        self._discard_until_newline = True
+                        self._line_buf.clear()
+                        return bytes(out)
+                    raise _ClaudeStreamTooLarge()
+                self._line_buf.extend(tail)
+                return bytes(out)
+            if self._line_buf:
+                self._line_buf.extend(chunk[pos:nl])
+                line = bytes(self._line_buf)
+                self._line_buf.clear()
+            else:
+                line = chunk[pos:nl]
+            self._keep(self._process_line(line), out)
+            pos = nl + 1
+        return bytes(out)
+
+    def finish(self):
+        out = bytearray()
+        if self._line_buf:
+            line = bytes(self._line_buf)
+            self._line_buf.clear()
+            self._keep(self._process_line(line), out)
+        return bytes(out)
+
+
 def _stdout_closed(poller):
     if poller is None:
         return False
@@ -1187,6 +1315,7 @@ def _main():
     timeout = payload['timeout']
     max_stdout = payload['max_stdout_bytes']
     max_stderr = payload['max_stderr_bytes']
+    claude_stream = payload.get('claude_stream') is True
     deadline = time.monotonic() + timeout
     boot_id = _read_boot_id()
     boot_frame = f'B {boot_id}\n'.encode('ascii') if boot_id is not None else b''
@@ -1419,6 +1548,7 @@ def _main():
 
     out_total = 0
     err_total = 0
+    claude_filter = _ClaudeStreamFilter(max_stdout) if claude_stream else None
     selector = None
     cleanup_done = False
     # Everything from here to the end of the run, including the spawn frame
@@ -1454,9 +1584,34 @@ def _main():
             for key, _ in selector.select(min(remaining, 0.1)):
                 chunk = os.read(key.fileobj.fileno(), 8192)
                 if not chunk:
+                    if key.data == b'O' and claude_filter is not None:
+                        try:
+                            kept = claude_filter.finish()
+                        except _ClaudeStreamTooLarge:
+                            cleaned = _kill_process_tree(proc, timeout)
+                            cleanup_done = True
+                            if cleaned:
+                                _write_terminated_record(launch_record_path, boot_id)
+                            _write_frame(b'L stdout 1\n' if cleaned else b'L stdout 0\n')
+                            return 0
+                        if kept:
+                            _write_frame(b'O ' + f'{len(kept)}\n'.encode('ascii') + kept)
                     selector.unregister(key.fileobj)
                     continue
                 if key.data == b'O':
+                    if claude_filter is not None:
+                        try:
+                            kept = claude_filter.feed(chunk)
+                        except _ClaudeStreamTooLarge:
+                            cleaned = _kill_process_tree(proc, timeout)
+                            cleanup_done = True
+                            if cleaned:
+                                _write_terminated_record(launch_record_path, boot_id)
+                            _write_frame(b'L stdout 1\n' if cleaned else b'L stdout 0\n')
+                            return 0
+                        if kept:
+                            _write_frame(b'O ' + f'{len(kept)}\n'.encode('ascii') + kept)
+                        continue
                     out_total += len(chunk)
                     if out_total > max_stdout:
                         cleaned = _kill_process_tree(proc, timeout)
@@ -1954,6 +2109,144 @@ def _frame_allowed_after_not_spawned(header: bytes) -> bool:
     return header.startswith(b'E ') or header.startswith(b'X ') or header in (b'T', b'T 1')
 
 
+# #3484 on a host (#3718): count only the part of a Claude stream-json that the
+# Mac run keeps. A user or system line is dropped without buffering past the
+# bound; a result line is kept whole and an assistant line is trimmed to its
+# Read/Glob/Grep inputs, exactly as the Mac collector trims it. A line with no
+# string "type" is not a stream event and is kept, so a runner's own output is
+# never lost. The host script carries the same filter (see the template).
+_CLAUDE_DISCARD_PREFIX = re.compile(rb'^\s*\{\s*"type"\s*:\s*"(?:user|system)"\s*[,}]')
+_CLAUDE_OBSERVED_READ_TOOLS = frozenset(('Read', 'Glob', 'Grep'))
+
+
+class _ClaudeStreamTooLarge(Exception):
+    """The kept part of a Claude stream exceeds its byte bound."""
+
+
+def _claude_unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate JSON key')
+        result[key] = value
+    return result
+
+
+def _claude_reject_constant(_value):
+    raise ValueError('invalid JSON constant')
+
+
+def _claude_kept_assistant_line(item):
+    message = item.get('message')
+    if type(message) is not dict:
+        return None
+    content = message.get('content')
+    if type(content) is not list:
+        return None
+    kept_blocks = []
+    for block in content:
+        if type(block) is not dict or block.get('type') != 'tool_use':
+            continue
+        name = block.get('name')
+        if name not in _CLAUDE_OBSERVED_READ_TOOLS:
+            continue
+        tool_input = block.get('input')
+        kept_input = (
+            {key: tool_input[key] for key in ('file_path', 'path') if key in tool_input}
+            if type(tool_input) is dict else None
+        )
+        kept_blocks.append({'type': 'tool_use', 'name': name, 'input': kept_input})
+    if not kept_blocks:
+        return None
+    compact = {'type': 'assistant', 'message': {'content': kept_blocks}}
+    return json.dumps(compact, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
+
+
+class _ClaudeStreamFilter:
+    """Keep and count only the bounded part a Mac run keeps (#3484).
+
+    Memory stays bounded by ``max_bytes`` plus one line: a user or system line
+    over the bound is discarded as it arrives, without being held whole.
+    """
+
+    def __init__(self, max_bytes):
+        self.max_bytes = max_bytes
+        self._kept_count = 0
+        self._line_buf = bytearray()
+        self._discard_until_newline = False
+
+    def _process_line(self, raw_line):
+        stripped = raw_line.rstrip(b'\r')
+        if not stripped.strip():
+            return None
+        try:
+            text = stripped.decode('utf-8')
+            item = json.loads(text, object_pairs_hook=_claude_unique_pairs,
+                              parse_constant=_claude_reject_constant)
+        except (UnicodeError, ValueError, TypeError, RecursionError):
+            return stripped + b'\n'
+        if type(item) is not dict:
+            return stripped + b'\n'
+        event_type = item.get('type')
+        if type(event_type) is not str:
+            return stripped + b'\n'
+        if event_type == 'result':
+            return stripped + b'\n'
+        if event_type == 'assistant':
+            return _claude_kept_assistant_line(item)
+        return None
+
+    def _keep(self, data, out):
+        if data is None:
+            return
+        self._kept_count += len(data)
+        if self._kept_count > self.max_bytes:
+            raise _ClaudeStreamTooLarge()
+        out.extend(data)
+
+    def feed(self, chunk):
+        out = bytearray()
+        if not chunk:
+            return bytes(out)
+        pos = 0
+        if self._discard_until_newline:
+            nl = chunk.find(b'\n')
+            if nl == -1:
+                return bytes(out)
+            self._discard_until_newline = False
+            pos = nl + 1
+        while pos < len(chunk):
+            nl = chunk.find(b'\n', pos)
+            if nl == -1:
+                tail = chunk[pos:]
+                if len(self._line_buf) + len(tail) > self.max_bytes:
+                    self._line_buf.extend(tail[:self.max_bytes - len(self._line_buf) + 1])
+                    if _CLAUDE_DISCARD_PREFIX.match(self._line_buf):
+                        self._discard_until_newline = True
+                        self._line_buf.clear()
+                        return bytes(out)
+                    raise _ClaudeStreamTooLarge()
+                self._line_buf.extend(tail)
+                return bytes(out)
+            if self._line_buf:
+                self._line_buf.extend(chunk[pos:nl])
+                line = bytes(self._line_buf)
+                self._line_buf.clear()
+            else:
+                line = chunk[pos:nl]
+            self._keep(self._process_line(line), out)
+            pos = nl + 1
+        return bytes(out)
+
+    def finish(self):
+        out = bytearray()
+        if self._line_buf:
+            line = bytes(self._line_buf)
+            self._line_buf.clear()
+            self._keep(self._process_line(line), out)
+        return bytes(out)
+
+
 def _parse_framed_output(
     raw: bytes,
     *,
@@ -1963,6 +2256,7 @@ def _parse_framed_output(
     log_holder: list[bytes | None] | None = None,
     max_log_bytes: int = MAX_AGY_LOG_BYTES,
     progress: dict[str, bool] | None = None,
+    claude_stream: bool = False,
 ) -> tuple[int, bytes, bytes]:
     if not raw.startswith(_STARTED_HEADER):
         raise RouteError(REMOTE_CONNECTION_FAILED, facts={'result_known': False})
@@ -1971,6 +2265,7 @@ def _parse_framed_output(
     total_len = len(raw)
     out_buf = bytearray()
     err_buf = bytearray()
+    claude_filter = _ClaudeStreamFilter(max_stdout_bytes) if claude_stream else None
     seen = {'spawned': False, 'not_spawned': False, 'refused': False, 'output': False}
     if progress is None:
         progress = _new_launch_progress()
@@ -2040,6 +2335,11 @@ def _parse_framed_output(
                 raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False}) from None
             if seen['not_spawned']:
                 progress['not_spawned'] = True
+            if claude_filter is not None:
+                try:
+                    out_buf.extend(claude_filter.finish())
+                except _ClaudeStreamTooLarge:
+                    raise _RemoteOutputTooLarge(True) from None
             return exit_code, bytes(out_buf), bytes(err_buf)
 
         if header.startswith(b'B '):
@@ -2084,9 +2384,15 @@ def _parse_framed_output(
             pos += chunk_len
             seen['output'] = True
             if tag == b'O':
-                if len(out_buf) + chunk_len > max_stdout_bytes:
-                    raise RouteError(REMOTE_OUTPUT_TOO_LARGE, facts={'result_known': False})
-                out_buf.extend(chunk)
+                if claude_filter is not None:
+                    try:
+                        out_buf.extend(claude_filter.feed(chunk))
+                    except _ClaudeStreamTooLarge:
+                        raise _RemoteOutputTooLarge(True) from None
+                else:
+                    if len(out_buf) + chunk_len > max_stdout_bytes:
+                        raise RouteError(REMOTE_OUTPUT_TOO_LARGE, facts={'result_known': False})
+                    out_buf.extend(chunk)
             else:
                 if len(err_buf) + chunk_len > max_stderr_bytes:
                     raise RouteError(REMOTE_OUTPUT_TOO_LARGE, facts={'result_known': False})
@@ -2233,6 +2539,10 @@ def build_remote_runner(
             raise RouteError(REMOTE_RUN_INVALID)
         opencode_settings_bytes = _encode_opencode_settings(opencode_settings)
         prompt_bytes = _validate_prompt(prompt)
+    # A Claude run is the only shape that names a config directory (OpenCode
+    # names a sign-in directory and AGY its own directory). Only that shape
+    # keeps the bounded Mac stream on the host and on receipt (#3484).
+    is_claude_stream = valid_config_dir is not None
     valid_launch_record_path = (
         _validate_remote_path(launch_record_path, allow_slash_only=False)
         if launch_record_path is not None else None
@@ -2323,6 +2633,9 @@ def build_remote_runner(
             'max_stderr_bytes': valid_max_stderr,
             'sandbox_executable': valid_sandbox_executable,
         }
+        if is_claude_stream:
+            # The host keeps only the bounded part a Mac run would keep.
+            payload['claude_stream'] = True
         if valid_config_dir is not None:
             payload['config_dir'] = valid_config_dir
         if valid_opencode_data_dir is not None:
@@ -2383,6 +2696,7 @@ def build_remote_runner(
                         log_holder=log_holder,
                         max_log_bytes=MAX_AGY_LOG_BYTES,
                         progress=progress,
+                        claude_stream=is_claude_stream,
                     )
                 except _RemoteTimeout as rto:
                     runner.last_boot_id = boot_id_holder[0]
@@ -2428,6 +2742,7 @@ def build_remote_runner(
                 log_holder=log_holder,
                 max_log_bytes=MAX_AGY_LOG_BYTES,
                 progress=progress,
+                claude_stream=is_claude_stream,
             )
         except _RemoteTimeout as rto:
             runner.last_boot_id = boot_id_holder[0]
