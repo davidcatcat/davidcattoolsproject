@@ -967,7 +967,11 @@ class StaticTests(unittest.TestCase):
         for node in ast.walk(tree):
             if isinstance(node, ast.keyword) and node.arg == 'timeout':
                 self.assertIsInstance(node.value, ast.Name)
-        self.assertNotIn('ConnectTimeout', self.source)
+        # #3718: SSH's connection bound and alive check are not a run limit of
+        # this module's own; they still sit on the command line.
+        self.assertIn("'ConnectTimeout=10'", self.source)
+        self.assertIn("'ServerAliveInterval=15'", self.source)
+        self.assertIn("'ServerAliveCountMax=3'", self.source)
         self.assertEqual(re.findall(r'timeout=([A-Za-z0-9_.]+)', rrd._HOST_SCRIPT), ['left'])
 
 
