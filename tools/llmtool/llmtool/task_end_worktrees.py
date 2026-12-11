@@ -6,8 +6,12 @@ to name the Developer, Reviewer and AI Debug worktrees stored in its record
 facts (``worktree_end_decision``).  This module joins the two: it names the
 worktrees of an ended Task, works out for each the five facts the decision
 needs, and deletes it through the existing D6 worktree lifecycle script.
-Each worktree is reported as deleted or kept with the reason.  Nothing calls
-this module yet; the value it returns is the whole contract.
+Each worktree is reported as deleted, already gone, or kept with the reason.
+A worktree whose registry record already says it was removed, and whose folder
+is absent, is reported as already gone without reading facts or calling the
+lifecycle script; a record that says removed while its folder still exists is
+handled as it was before.  Nothing calls this module yet; the value it returns
+is the whole contract.
 
 The facts are worked out from the Task records, the D6 registry, Git and the
 running processes.  When the ended Task was merged, its repair Tasks and the
@@ -56,6 +60,9 @@ from .worktree_end_decision import FACTS, KEEP, SAVE_THEN_DELETE, decide
 
 DELETED = 'DELETED'
 KEPT = 'KEPT'
+# The worktree was removed before this call: its registry record says so and
+# its folder is already gone.  It counts among the deleted ones.
+ALREADY_GONE = 'ALREADY_GONE'
 
 REASON_TASK_NOT_ENDED = 'TASK_NOT_ENDED'
 REASON_NOT_REGISTERED = 'NOT_REGISTERED'
@@ -76,6 +83,11 @@ ENDED_STATES = frozenset(('COMPLETED', 'ABANDONED', 'DROPPED'))
 # Task names its original Task inside the canonical ``repair_packet`` JSON.
 CONTINUES_FIELD = 'continues'
 REPAIR_PACKET_FIELD = 'repair_packet'
+# Registry states that say the worktree was removed earlier: by a previous
+# cleanup (``REMOVED``) or by reconcile/release outside this call
+# (``RETIRED_EXTERNALLY``).  The state alone is not enough: a record can say
+# removed while its folder still exists.
+GONE_REGISTRY_STATES = frozenset(('REMOVED', 'RETIRED_EXTERNALLY'))
 # A dropped, stopped or finally failed Task records the end in its lineage,
 # never in derive_state.  None of them is a merge.
 ENDED_LINEAGE_STATES = ('DROPPED', 'STOPPED', 'FAILED_FINAL')
@@ -122,7 +134,7 @@ class SquashEvidence:
 
 @dataclass(frozen=True)
 class WorktreeOutcome:
-    """Whether one named worktree was deleted or kept, and why."""
+    """Whether one named worktree was deleted, already gone, or kept, and why."""
 
     kind: str
     name: str
@@ -138,7 +150,8 @@ class EndResult:
     naming_incomplete: bool = False
 
     def deleted(self):
-        return tuple(item for item in self.outcomes if item.result == DELETED)
+        return tuple(item for item in self.outcomes
+                     if item.result in (DELETED, ALREADY_GONE))
 
     def kept(self):
         return tuple(item for item in self.outcomes if item.result == KEPT)
@@ -572,6 +585,25 @@ def _valid_registration(record, name):
     return True
 
 
+def _folder_absent(root):
+    """True only when nothing exists at ``root``; an unreadable path is not gone."""
+    try:
+        os.lstat(root)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _already_gone(record):
+    """True when the registry says removed and its folder is already gone."""
+    if type(record) is not dict or record.get('state') not in GONE_REGISTRY_STATES:
+        return False
+    root = record.get('root_realpath')
+    return type(root) is str and _folder_absent(root)
+
+
 def _removed(result, name):
     """True when the lifecycle result says this worktree was removed."""
     if type(result) is bool:
@@ -615,6 +647,10 @@ def _handle(entry, environment, ended, ended_task_id, ended_record=None):
     if not _valid_registration(registry_record, entry.name):
         return _keep(entry, REASON_NOT_REGISTERED)
     root = registry_record['root_realpath']
+    if _already_gone(registry_record):
+        # The folder is gone, so no fact can be read; the record already says
+        # why, and there is nothing for the lifecycle script to remove.
+        return WorktreeOutcome(entry.kind, entry.name, ALREADY_GONE)
     squash = None
     try:
         records = environment.task_records()
