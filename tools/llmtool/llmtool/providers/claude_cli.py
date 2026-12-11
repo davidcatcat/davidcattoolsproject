@@ -26,6 +26,126 @@ REVIEW_ENVELOPE_LIMIT = 128 * 1024
 # use (stdout buffer and JSON parse) and is refused as an invalid policy.
 REVIEW_ENVELOPE_LIMIT_MAX = 4 * 1024 * 1024
 
+# #3645: a structured sign-in refusal in a Reviewer run gets its own fixed code,
+# so a caller can tell an account that needs sign-in from a defect. Every other
+# error status, and every malformed reply, keeps REVIEW_WORKER_ENVELOPE_INVALID.
+REVIEW_AUTH_REFUSED = 'REVIEW_WORKER_AUTH_REFUSED'
+
+
+def review_auth_statuses():
+    """The structured sign-in statuses, stated once in the Claude Developer route.
+
+    #3645: the Reviewer provider must count the same statuses as #3840
+    (AUTH_ERROR_STATUSES in developer_routes.claude). The lazy import keeps the
+    provider module free of an import cycle at load time.
+    """
+    from ..developer_routes.claude import AUTH_ERROR_STATUSES
+    return AUTH_ERROR_STATUSES
+
+
+def _structured_auth_refusal(value, forbidden_sessions=()):
+    """True only for the parsed CLI error result the Developer route counts (#3840).
+
+    Only type, is_error, subtype, session_id and api_error_status are read.
+    Reply text, stderr and any other field are never evidence. A missing or
+    ill-typed structured field is no refusal; the envelope stays malformed. A
+    session the review context forbids is not evidence either, so the normal
+    envelope checks still refuse it.
+    """
+    if (type(value) is not dict or value.get('type') != 'result' or
+            value.get('is_error') is not True or
+            type(value.get('subtype')) is not str):
+        return False
+    session = value.get('session_id')
+    try:
+        canonical = type(session) is str and str(uuid.UUID(session)) == session
+    except (ValueError, AttributeError):
+        canonical = False
+    if not canonical or session in forbidden_sessions:
+        return False
+    status = value.get('api_error_status')
+    return type(status) is int and status in review_auth_statuses()
+
+
+def _review_envelope_shape_ok(value, forbidden_sessions, verdict_limit):
+    """True only when a parsed Claude review envelope passes the #3645 checks.
+
+    Only structure and bounded values are read; reply text is read for presence
+    and length, never as evidence. The decoder and the failed-exit sign-in check
+    share this predicate, so a reply that fails any shape check never names the
+    sign-in cause.
+    """
+    required = {'type', 'subtype', 'is_error', 'session_id', 'result'}
+    # Only this documented subset is consumed. Unknown top-level data is
+    # rejected rather than reflected into diagnostics or interpreted as pins.
+    allowed = required | {'usage', 'duration_ms', 'duration_api_ms',
+                          'num_turns', 'total_cost_usd', 'stop_reason', 'uuid',
+                          'permission_denials', 'modelUsage',
+                          'api_error_status', 'terminal_reason', 'fast_mode_state',
+                          'fast_mode_disabled_reason', 'ttft_ms', 'ttft_stream_ms',
+                          'time_to_request_ms', 'first_content_frame_ms',
+                          'queued_turn_count', 'result_index', 'safety_stops',
+                          'subagent_stats'}
+    if (type(value) is not dict or not required <= set(value) <= allowed or
+            value['type'] != 'result' or type(value['subtype']) is not str or
+            type(value['is_error']) is not bool or
+            type(value['session_id']) is not str or
+            str(uuid.UUID(value['session_id'])) != value['session_id'] or
+            value['session_id'] in forbidden_sessions or
+            type(value['result']) is not str or
+            len(value['result'].encode('utf-8')) > verdict_limit):
+        return False
+    for key in ('duration_ms', 'duration_api_ms', 'num_turns', 'ttft_ms', 'ttft_stream_ms',
+                'time_to_request_ms', 'first_content_frame_ms', 'queued_turn_count',
+                'result_index', 'safety_stops'):
+        if key in value and value[key] is not None and (
+                type(value[key]) is not int or not 0 <= value[key] <= 10**12):
+            return False
+    if 'terminal_reason' in value and value['terminal_reason'] not in (None, 'completed'):
+        return False
+    if 'fast_mode_state' in value and value['fast_mode_state'] not in (None, 'off', 'on', 'cooldown'):
+        return False
+    if 'fast_mode_disabled_reason' in value and value['fast_mode_disabled_reason'] is not None and (
+            type(value['fast_mode_disabled_reason']) is not str or
+            len(value['fast_mode_disabled_reason']) > 128):
+        return False
+    if 'subagent_stats' in value and value['subagent_stats'] is not None and (
+            type(value['subagent_stats']) is not dict or len(value['subagent_stats']) > 32):
+        return False
+    if 'total_cost_usd' in value and (type(value['total_cost_usd']) not in (int, float) or
+            not math.isfinite(value['total_cost_usd']) or value['total_cost_usd'] < 0):
+        return False
+    if 'stop_reason' in value and value['stop_reason'] not in (None, 'end_turn', 'stop_sequence'):
+        return False
+    if 'uuid' in value and (type(value['uuid']) is not str or str(uuid.UUID(value['uuid'])) != value['uuid']):
+        return False
+    if 'permission_denials' in value and value['permission_denials'] != []:
+        return False
+    if 'modelUsage' in value and (type(value['modelUsage']) is not dict or
+            len(value['modelUsage']) > 16):
+        return False
+    return True
+
+
+def _reject_review_auth_refusal_on_failed_exit(raw, envelope_limit, forbidden_sessions):
+    """Raise the fixed sign-in code for a shape-valid refusal despite exit != 0.
+
+    #3645: the CLI exits nonzero on an error result, so the process-failure
+    decision must not hide a structured sign-in refusal. Any other output,
+    including malformed JSON, returns and leaves that decision as on main.
+    Only structured fields are read; reply text and stderr are never kept.
+    """
+    from ..task_review import load_json, reject, VERDICT_LIMIT
+    try:
+        if type(raw) is bytes:
+            raw = raw.decode('utf-8')
+        value = load_json(raw, envelope_limit)
+        shape_ok = _review_envelope_shape_ok(value, forbidden_sessions, VERDICT_LIMIT)
+    except (LLMToolError, ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+        return
+    if shape_ok and _structured_auth_refusal(value, forbidden_sessions):
+        reject(REVIEW_AUTH_REFUSED)
+
 
 def _review_envelope_limit():
     # #2281 row 12 (basis #131, #165): the Claude review envelope size limit now
@@ -65,25 +185,21 @@ def decode_review_envelope(raw, *, forbidden_sessions=()):
         if type(raw) is bytes:
             raw = raw.decode('utf-8')
         value = load_json(raw, limit)
-        required = {'type', 'subtype', 'is_error', 'session_id', 'result'}
-        # Only this documented subset is consumed. Unknown top-level data is
-        # rejected rather than reflected into diagnostics or interpreted as pins.
-        allowed = required | {'usage', 'duration_ms', 'duration_api_ms',
-                              'num_turns', 'total_cost_usd', 'stop_reason', 'uuid',
-                              'permission_denials', 'modelUsage',
-                              'api_error_status', 'terminal_reason', 'fast_mode_state',
-                              'fast_mode_disabled_reason', 'ttft_ms', 'ttft_stream_ms',
-                              'time_to_request_ms', 'first_content_frame_ms',
-                              'queued_turn_count', 'result_index', 'safety_stops',
-                              'subagent_stats'}
-        if (type(value) is not dict or not required <= set(value) <= allowed or
-                value['type'] != 'result' or value['subtype'] != 'success' or
-                type(value['is_error']) is not bool or value['is_error'] or
-                type(value['session_id']) is not str or
-                str(uuid.UUID(value['session_id'])) != value['session_id'] or
-                value['session_id'] in forbidden_sessions or
-                type(value['result']) is not str or not value['result'] or
-                len(value['result'].encode('utf-8')) > VERDICT_LIMIT):
+        # #3645: the reply's shape is judged before its cause is named. These
+        # structural checks accept a well-formed error result, but a reply that
+        # fails any of them keeps REVIEW_WORKER_ENVELOPE_INVALID whatever status
+        # it carries. No reply text or error output is read as evidence.
+        if not _review_envelope_shape_ok(value, forbidden_sessions, VERDICT_LIMIT):
+            reject('REVIEW_WORKER_ENVELOPE_INVALID')
+        # #3645: only a shape-valid structured sign-in refusal gets the fixed
+        # sign-in code; no reply text or error output is read, kept or recorded.
+        if _structured_auth_refusal(value, forbidden_sessions):
+            reject(REVIEW_AUTH_REFUSED)
+        # Every other error result, and a success result missing its reply, is
+        # malformed as before.
+        if value['is_error'] or value['subtype'] != 'success' or not value['result']:
+            reject('REVIEW_WORKER_ENVELOPE_INVALID')
+        if 'api_error_status' in value and value['api_error_status'] is not None:
             reject('REVIEW_WORKER_ENVELOPE_INVALID')
         screen(raw)
         def screen_strings(item):
@@ -98,37 +214,6 @@ def decode_review_envelope(raw, *, forbidden_sessions=()):
         # The result is itself JSON DATA. Decode it for privacy checks so JSON
         # escapes cannot hide secrets/paths before the strict verdict parser.
         screen_strings(load_json(value['result'], VERDICT_LIMIT))
-        for key in ('duration_ms', 'duration_api_ms', 'num_turns', 'ttft_ms', 'ttft_stream_ms',
-                    'time_to_request_ms', 'first_content_frame_ms', 'queued_turn_count',
-                    'result_index', 'safety_stops'):
-            if key in value and value[key] is not None and (
-                    type(value[key]) is not int or not 0 <= value[key] <= 10**12):
-                reject('REVIEW_WORKER_ENVELOPE_INVALID')
-        if 'api_error_status' in value and value['api_error_status'] is not None:
-            reject('REVIEW_WORKER_ENVELOPE_INVALID')
-        if 'terminal_reason' in value and value['terminal_reason'] not in (None, 'completed'):
-            reject('REVIEW_WORKER_ENVELOPE_INVALID')
-        if 'fast_mode_state' in value and value['fast_mode_state'] not in (None, 'off', 'on', 'cooldown'):
-            reject('REVIEW_WORKER_ENVELOPE_INVALID')
-        if 'fast_mode_disabled_reason' in value and value['fast_mode_disabled_reason'] is not None and (
-                type(value['fast_mode_disabled_reason']) is not str or
-                len(value['fast_mode_disabled_reason']) > 128):
-            reject('REVIEW_WORKER_ENVELOPE_INVALID')
-        if 'subagent_stats' in value and value['subagent_stats'] is not None and (
-                type(value['subagent_stats']) is not dict or len(value['subagent_stats']) > 32):
-            reject('REVIEW_WORKER_ENVELOPE_INVALID')
-        if 'total_cost_usd' in value and (type(value['total_cost_usd']) not in (int, float) or
-                not math.isfinite(value['total_cost_usd']) or value['total_cost_usd'] < 0):
-            reject('REVIEW_WORKER_ENVELOPE_INVALID')
-        if 'stop_reason' in value and value['stop_reason'] not in (None, 'end_turn', 'stop_sequence'):
-            reject('REVIEW_WORKER_ENVELOPE_INVALID')
-        if 'uuid' in value and (type(value['uuid']) is not str or str(uuid.UUID(value['uuid'])) != value['uuid']):
-            reject('REVIEW_WORKER_ENVELOPE_INVALID')
-        if 'permission_denials' in value and value['permission_denials'] != []:
-            reject('REVIEW_WORKER_ENVELOPE_INVALID')
-        if 'modelUsage' in value and (type(value['modelUsage']) is not dict or
-                len(value['modelUsage']) > 16):
-            reject('REVIEW_WORKER_ENVELOPE_INVALID')
         # modelUsage is explicitly ignored; no per-model billing is inferred.
         usage = value.get('usage')
         counts = dict(input_tokens=None, output_tokens=None)
@@ -143,7 +228,11 @@ def decode_review_envelope(raw, *, forbidden_sessions=()):
                 counts = {k: usage[k] for k in counts}
         return dict(content=value['result'], runtime_session_id=value['session_id'],
                     identity_source='CLI_REPORTED_RUNTIME_ID', usage_source='CLI_REPORTED', **counts)
-    except (LLMToolError, ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+    except (LLMToolError, ValueError, TypeError, KeyError, UnicodeError, RecursionError) as exc:
+        # #3645: the fixed sign-in code is the only refusal that survives the
+        # generic malformed-envelope mapping below.
+        if getattr(exc, 'review_code', None) == REVIEW_AUTH_REFUSED:
+            raise
         reject('REVIEW_WORKER_ENVELOPE_INVALID')
 
 
@@ -526,6 +615,12 @@ class ClaudeCLIProvider:
                         except subprocess.TimeoutExpired:
                             pass
                     if process.returncode != 0:
+                        # #3645: the CLI reports a structured sign-in refusal as
+                        # an error result with a nonzero exit; name that cause
+                        # before the process-failure decision. Every other
+                        # nonzero exit keeps REVIEW_WORKER_PROCESS_FAILED.
+                        _reject_review_auth_refusal_on_failed_exit(
+                            bytes(output), envelope_limit, forbidden_sessions)
                         reject('REVIEW_WORKER_PROCESS_FAILED')
                     parsed = decode_review_envelope(bytes(output), forbidden_sessions=forbidden_sessions)
                     if time.monotonic() >= work_deadline:
