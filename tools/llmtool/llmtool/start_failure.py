@@ -52,6 +52,23 @@ REMOTE_HOST_BUSY = 'REMOTE_HOST_BUSY'
 REMOTE_HOST_HELD = 'REMOTE_HOST_HELD'
 REMOTE_NO_FREE_PLACE_CODES = frozenset((REMOTE_HOST_BUSY, REMOTE_HOST_HELD))
 
+
+def is_remote_no_free_place_start(developer):
+    """#4088: True only for a Claude record whose remote host had no free place.
+
+    The one shared definition of the case the retry check, the dispatch gate
+    and the store's archive validation admit: a Claude Developer record in
+    DEVELOPER_UNAVAILABLE with REMOTE_HOST_BUSY or REMOTE_HOST_HELD. It says
+    nothing about the later no-run checks; retry_checks makes those, and an
+    archive entry was already admitted through them.
+    """
+    return (type(developer) is dict and
+            developer.get('provider_profile') == 'claude' and
+            developer.get('backend_session_semantics') == 'CLI_REPORTED_SESSION_ID' and
+            developer.get('state') == 'DEVELOPER_UNAVAILABLE' and
+            developer.get('error_code') in REMOTE_NO_FREE_PLACE_CODES)
+
+
 # Per-route pre-spawn codes for AGY (developer_routes/agy.py + base.py run_route).
 AGY_START_FAILURE_CODES = frozenset((
     'AGY_PROFILE_INVALID', 'AGY_ENV_INVALID',
@@ -260,6 +277,9 @@ def _remote_no_place_retry_checks(record):
     execution or later-step sign that something ran still refuses. record_checks
     never reads this shape, so task advance and the repair count stay as before.
     """
+    developer = record.get('developer') if type(record) is dict else None
+    if not is_remote_no_free_place_start(developer):
+        return _not(1)
     return _record_checks_for_route(
         record,
         provider_profile='claude',
@@ -723,21 +743,25 @@ def _valid_utc_seconds(value):
     return stamp.strftime('%Y-%m-%dT%H:%M:%SZ') == value
 
 
-def _valid_archive_state(failed):
+def valid_archive_state(failed):
     """True for a state an archive entry may name for this failed route (#4088).
 
     The stored pre-spawn failure state of the route, or the Claude remote
-    no-free-place state: nothing was launched, so the retry is a start retry.
+    no-free-place state admitted by is_remote_no_free_place_start: nothing was
+    launched, so the retry is a start retry.
     """
-    profile = failed.get('provider_profile')
-    state = failed.get('state')
-    expected_state = _START_FAILURE_ROUTE_STATES.get(profile)
+    if type(failed) is not dict:
+        return False
+    expected_state = _START_FAILURE_ROUTE_STATES.get(failed.get('provider_profile'))
     if expected_state is None:
         return False
-    if state == expected_state:
+    if failed.get('state') == expected_state:
         return True
-    return (profile == 'claude' and state == 'DEVELOPER_UNAVAILABLE' and
-            failed.get('error_code') in REMOTE_NO_FREE_PLACE_CODES)
+    return is_remote_no_free_place_start(failed)
+
+
+# The pre-#4088 private name, kept for callers and tests that import it.
+_valid_archive_state = valid_archive_state
 
 
 def _valid_archive_entry(entry, retry_ids):
@@ -749,7 +773,7 @@ def _valid_archive_entry(entry, retry_ids):
     failed_assignment = failed.get('assignment_id')
     retry_id = entry.get('retry_assignment_id')
     return (
-        _valid_archive_state(failed) and
+        valid_archive_state(failed) and
         _hex_n(failed_assignment, 32) and
         _hex_n(entry.get('record_sha256'), 64) and
         _hex_n(retry_id, 32) and
@@ -939,10 +963,7 @@ def retry_checks(record):
     if verdict.start_failure:
         return verdict
     developer = record.get('developer') if type(record) is dict else None
-    if (verdict.failed_check == 1 and type(developer) is dict and
-            developer.get('provider_profile') == 'claude' and
-            developer.get('state') == 'DEVELOPER_UNAVAILABLE' and
-            developer.get('error_code') in REMOTE_NO_FREE_PLACE_CODES):
+    if verdict.failed_check == 1 and is_remote_no_free_place_start(developer):
         return _remote_no_place_retry_checks(record)
     if verdict.failed_check != 2:
         return verdict

@@ -445,7 +445,7 @@ class StartRetryStoreFlowTests(unittest.TestCase):
         self.addCleanup(repository.stop)
         self.store = TaskStore(Path(temp.name).resolve() / 'tasks')
 
-    def _failed_start_task(self):
+    def _failed_start_task(self, error_code=None):
         request = 'Bounded plain Developer task.'
         task_id, run_id = new_id(), new_id()
         task = _record(task_id, run_id, 'pm-' + new_id(), 'pm-profile', request,
@@ -476,7 +476,10 @@ class StartRetryStoreFlowTests(unittest.TestCase):
         dispatching = dict(pending, state='DEVELOPER_DISPATCHING',
                            provider_type='claude-cli', model='claude-test-1')
         self.store.update(task_id, developer=dispatching)
-        self.store.update(task_id, developer=blocked(dispatching))
+        failed = (blocked(dispatching) if error_code is None else
+                  dict(dispatching, state='DEVELOPER_UNAVAILABLE',
+                       error_code=error_code))
+        self.store.update(task_id, developer=failed)
         return task_id
 
     def test_store_retry_is_audited_then_dispatch_is_found_by_the_adapter_gate(self):
@@ -512,6 +515,37 @@ class StartRetryStoreFlowTests(unittest.TestCase):
         self.assertEqual((adapter['decision'], adapter['authorization_id'],
                           adapter['assignment_id']),
                          ('ALLOWED', transition['attempt_id'], retry['assignment_id']))
+
+    def test_remote_no_free_place_retry_is_stored_as_a_start_retry(self):
+        for code in ('REMOTE_HOST_BUSY', 'REMOTE_HOST_HELD'):
+            with self.subTest(code=code):
+                task_id = self._failed_start_task(code)
+                current = self.store.get(task_id)
+                failed = current['developer']
+                self.assertEqual((failed['state'], failed['error_code']),
+                                 ('DEVELOPER_UNAVAILABLE', code))
+                # The record-only check advance and the repair count read is unchanged.
+                self.assertEqual(start_failure.record_checks(current),
+                                 start_failure.Verdict(False, 1))
+                retry = retry_of(failed)
+                changes = {'developer': retry,
+                           'start_failures': [archive_entry(current, failed, retry)]}
+                self.assertEqual(worker_dispatch.task_store_attempts(current, changes),
+                                 [('claude-developer', 'START_RETRY')])
+                saved = self.store.d6_bind_compare_and_update(
+                    task_id, executor_task_id=D6,
+                    expected={'schema_version': 2, 'state': 'PM_RESPONDED',
+                              'developer': failed,
+                              'completion': current['completion'],
+                              'd6_unchanged': lambda s, write_paths=None: True},
+                    developer=retry, start_failures=changes['start_failures'])
+                self.assertEqual(saved['developer'], retry)
+                self.assertEqual(saved['developer']['state'], 'DEVELOPER_PENDING')
+                self.assertEqual(saved['start_failures'][0]['failed_developer'], failed)
+                entry = saved['dispatch_audit'][-1]
+                self.assertEqual((entry['action'], entry['decision'],
+                                  entry['assignment_id']),
+                                 ('START_RETRY', 'ALLOWED', retry['assignment_id']))
 
     def test_store_refusal_keeps_its_audited_denial(self):
         task_id = self._failed_start_task()
