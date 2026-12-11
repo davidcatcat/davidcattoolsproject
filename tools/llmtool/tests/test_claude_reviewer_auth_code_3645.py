@@ -71,6 +71,10 @@ class ReviewerAuthRefusalCodeTests(unittest.TestCase):
             'missing status': envelope(is_error=True, api_error_status=_DROP),
             'missing subtype': envelope(is_error=True, api_error_status=401,
                                         subtype=_DROP),
+            'sign-in status without result': envelope(
+                is_error=True, api_error_status=401, result=_DROP),
+            'sign-in status with an unknown key': envelope(
+                is_error=True, api_error_status=401, extra='private'),
             'bad session': envelope(is_error=True, api_error_status=401,
                                     session_id='not-a-uuid'),
             'broken json': envelope(is_error=True, api_error_status=401)[:-1],

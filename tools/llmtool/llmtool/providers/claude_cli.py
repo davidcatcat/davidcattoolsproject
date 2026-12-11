@@ -105,11 +105,6 @@ def decode_review_envelope(raw, *, forbidden_sessions=()):
         if type(raw) is bytes:
             raw = raw.decode('utf-8')
         value = load_json(raw, limit)
-        # #3645: a structured sign-in refusal is not a malformed verdict. It is
-        # refused before the success-shape check with its own fixed code; no
-        # reply text or error output is read, kept or recorded.
-        if _structured_auth_refusal(value, forbidden_sessions):
-            reject(REVIEW_AUTH_REFUSED)
         required = {'type', 'subtype', 'is_error', 'session_id', 'result'}
         # Only this documented subset is consumed. Unknown top-level data is
         # rejected rather than reflected into diagnostics or interpreted as pins.
@@ -121,36 +116,25 @@ def decode_review_envelope(raw, *, forbidden_sessions=()):
                               'time_to_request_ms', 'first_content_frame_ms',
                               'queued_turn_count', 'result_index', 'safety_stops',
                               'subagent_stats'}
+        # #3645: the reply's shape is judged before its cause is named. These
+        # structural checks accept a well-formed error result, but a reply that
+        # fails any of them keeps REVIEW_WORKER_ENVELOPE_INVALID whatever status
+        # it carries. No reply text or error output is read as evidence.
         if (type(value) is not dict or not required <= set(value) <= allowed or
-                value['type'] != 'result' or value['subtype'] != 'success' or
-                type(value['is_error']) is not bool or value['is_error'] or
+                value['type'] != 'result' or type(value['subtype']) is not str or
+                type(value['is_error']) is not bool or
                 type(value['session_id']) is not str or
                 str(uuid.UUID(value['session_id'])) != value['session_id'] or
                 value['session_id'] in forbidden_sessions or
-                type(value['result']) is not str or not value['result'] or
+                type(value['result']) is not str or
                 len(value['result'].encode('utf-8')) > VERDICT_LIMIT):
             reject('REVIEW_WORKER_ENVELOPE_INVALID')
-        screen(raw)
-        def screen_strings(item):
-            if type(item) is str:
-                screen(item)
-            elif type(item) is dict:
-                for key, child in item.items():
-                    screen(key); screen_strings(child)
-            elif type(item) is list:
-                for child in item: screen_strings(child)
-        screen_strings(value)
-        # The result is itself JSON DATA. Decode it for privacy checks so JSON
-        # escapes cannot hide secrets/paths before the strict verdict parser.
-        screen_strings(load_json(value['result'], VERDICT_LIMIT))
         for key in ('duration_ms', 'duration_api_ms', 'num_turns', 'ttft_ms', 'ttft_stream_ms',
                     'time_to_request_ms', 'first_content_frame_ms', 'queued_turn_count',
                     'result_index', 'safety_stops'):
             if key in value and value[key] is not None and (
                     type(value[key]) is not int or not 0 <= value[key] <= 10**12):
                 reject('REVIEW_WORKER_ENVELOPE_INVALID')
-        if 'api_error_status' in value and value['api_error_status'] is not None:
-            reject('REVIEW_WORKER_ENVELOPE_INVALID')
         if 'terminal_reason' in value and value['terminal_reason'] not in (None, 'completed'):
             reject('REVIEW_WORKER_ENVELOPE_INVALID')
         if 'fast_mode_state' in value and value['fast_mode_state'] not in (None, 'off', 'on', 'cooldown'):
@@ -174,6 +158,29 @@ def decode_review_envelope(raw, *, forbidden_sessions=()):
         if 'modelUsage' in value and (type(value['modelUsage']) is not dict or
                 len(value['modelUsage']) > 16):
             reject('REVIEW_WORKER_ENVELOPE_INVALID')
+        # #3645: only a shape-valid structured sign-in refusal gets the fixed
+        # sign-in code; no reply text or error output is read, kept or recorded.
+        if _structured_auth_refusal(value, forbidden_sessions):
+            reject(REVIEW_AUTH_REFUSED)
+        # Every other error result, and a success result missing its reply, is
+        # malformed as before.
+        if value['is_error'] or value['subtype'] != 'success' or not value['result']:
+            reject('REVIEW_WORKER_ENVELOPE_INVALID')
+        if 'api_error_status' in value and value['api_error_status'] is not None:
+            reject('REVIEW_WORKER_ENVELOPE_INVALID')
+        screen(raw)
+        def screen_strings(item):
+            if type(item) is str:
+                screen(item)
+            elif type(item) is dict:
+                for key, child in item.items():
+                    screen(key); screen_strings(child)
+            elif type(item) is list:
+                for child in item: screen_strings(child)
+        screen_strings(value)
+        # The result is itself JSON DATA. Decode it for privacy checks so JSON
+        # escapes cannot hide secrets/paths before the strict verdict parser.
+        screen_strings(load_json(value['result'], VERDICT_LIMIT))
         # modelUsage is explicitly ignored; no per-model billing is inferred.
         usage = value.get('usage')
         counts = dict(input_tokens=None, output_tokens=None)
