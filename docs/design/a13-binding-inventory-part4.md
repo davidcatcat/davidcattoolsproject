@@ -3,10 +3,10 @@
 Status: documentation only. No code, CI, runtime or release changes. This part
 does not close A13.0.
 
-Read at main `340ac5ac9b252f06227769d575ab59a810ee6333` (the Task source
-SHA). Every row below was read from the files at that commit, or is marked
-where the needed file was not read. No line numbers are used; locations name
-file and function, constant or TOML table.
+Read at main `acba0d0bae220fd346df830b08578a0317525a6e` (the Task source SHA).
+Every row below was read from the files at that commit, or is marked where the
+needed file was not read or was not present. No line numbers are used;
+locations name file and function, constant or TOML table.
 
 ## Totals and state terms
 
@@ -15,15 +15,17 @@ points) and **40** recheck rows (18 resolved, 8 partial, 13 still hard-coded,
 1 gone) are recorded in
 [a13-inventory-count-reconciliation.md](./a13-inventory-count-reconciliation.md).
 They cannot be recovered as item lists from the read files and are **not
-reproduced** here. The 30 rows below are this part's own rows, read for
+reproduced** here. The 34 rows below are this part's own rows, read for
 OSR-22 to OSR-27 and the post-OSR items. They are not added to, subtracted
 from, or used to derive either historical total, and no aggregate is treated
 as an item list.
 
-State terms follow the reconciliation note's recheck vocabulary, with one
+Every table uses the reconciliation note's six fields: `source_id`,
+`evidence_at_pinned_sha`, `consumer`, `disposition`, `target_milestone` and
+`duplicate_of`. State terms follow that note's recheck vocabulary, with one
 added term for rows the read files cannot decide:
 
-| State | Meaning in this part |
+| State | Meaning in this part's `disposition` |
 |---|---|
 | resolved | The read code and the cited note close the binding. |
 | partial | The binding is present and read, but an owning phase or evidence item remains open. |
@@ -31,36 +33,49 @@ added term for rows the read files cannot decide:
 | gone | The OSR note names a binding that the read code no longer contains; a replacement is named when the code shows one. |
 | unverified | The read files cannot decide the row because a named file is not in the read list or was not read. |
 
-**This part has 30 rows: resolved 0, partial 13, still hard-coded 10,
+**This part has 34 rows: resolved 0, partial 13, still hard-coded 14,
 unverified 6, gone 1.** The gone row is the hard-coded legacy remote module
 selection that OSR-27 names: it is not in the read module and is replaced by
 the `TestProfile`-based `expected_remote_modules`, whose replacement row is
-recorded. The two CI rows whose workflow file was not read are `unverified`,
-not `gone`. The 43/40 totals are not reconciled to these 30 rows.
+recorded. The CI workflow selector row whose workflow file was not read is
+`unverified`, not `gone`. The 43/40 totals are not reconciled to these 34
+rows.
 
 ## Read limits
 
-- `review_dispatch.py` and `llmtool_monitor.py` are too large for this
-  part's reads and were not read. OSR-22's rows name them as not read.
+- `review_dispatch.py` and `llmtool_monitor.py` are not in the read list and
+  were not read. OSR-22's rows name them as not read.
 - No workflow file was read. OSR-25's CI rows therefore come from
-  `pyproject.toml` and the notes only, and the Darwin-only CI row in OSR-27
-  is marked `unverified`.
-- `test_profile.py` and `task_store.py` are imported by the read code but
-  were not in the read list; rows that depend on their live values say so.
-- `a13-dry-run-acceptance-crosswalk.md` and the cited #2793 comments were not
-  in the read list, so the two trial-run findings are keyed only by their
-  order in the read notes.
+  `pyproject.toml` and the notes only. The Darwin-only exclusion in OSR-27 is
+  read from `remote_test_part5.py`; no assertion is made about the workflow
+  that schedules it.
+- `test_profile.py`, `task_store.py` and `ci_profile.py` are imported by the
+  read code but were not in the read list; rows that depend on their live
+  values say so.
+- `remote_test_part2.py` and `remote_test_part4.py` are loaded by
+  `remote_test.py`, but are not in the read list; their contents are not
+  asserted.
+- `a13-dry-run-acceptance-crosswalk.md` and the cited #2793 comment
+  6723140835 were not in the read list, so the two trial-run findings are
+  keyed only by their order in the read notes.
+- `tools/llmtool/tests/test_single_ai_mode_t1_setting.py` is named in the read
+  list but was not present in the read tree; row R-TM-5 says so and asserts
+  nothing about its code.
 - The code files read for these rows are `role_config.py`, `high_debug.py`,
   `opencode_worker.py`, `project_context.py`, `review_authority.py`,
-  `remote_test.py`, `remote_test_part1.py`, `executor_test_evidence.py`,
-  `task_completion.py`, `test_selection.py`, `diagnostics_store.py`,
-  `task_submission_cli.py`, `scripts/d6_worktree_lifecycle.py` and
-  `pyproject.toml`.
+  `remote_test.py`, `remote_test_part1.py`, `remote_test_part3.py`,
+  `remote_test_part5.py`, `executor_test_evidence.py`, `task_completion.py`,
+  `test_selection.py`, `diagnostics_store.py`,
+  `scripts/d6_worktree_lifecycle.py` and `pyproject.toml`.
+  `task_submission_cli.py` was also consulted as route context and contributes
+  no separate row.
 
-Rows R-25-2 and R-27-7 are note-only CI records: no workflow file was read,
-so they name the missing file and assert nothing about code. Rows R-DR-1 and
-R-DR-2 likewise name the missing dry-run note. Every other row carries a
-file and a function, constant or TOML table from the read code.
+Rows R-25-2, R-22-3, R-22-4, R-DR-1, R-DR-2 and R-TM-5 are the rows whose
+deciding file was not read or not present; each names that file. R-25-2 is a
+note-only CI record: no workflow file was read, and the note names no
+workflow file, so it asserts nothing about the workflow. R-27-7 is read from
+the code-side Darwin-only classifier, not from a workflow file. Every other
+row carries a file and a function, constant or TOML table from the read code.
 
 ## OSR-22 — Personal default routes and task-manifest discovery
 
@@ -68,12 +83,12 @@ Source: [a13-osr-personal-defaults-crosswalk.md](./a13-osr-personal-defaults-cro
 (OSR-22-a, OSR-22-b, OSR-22-x, OSR-22-y). The item's disposition is a
 verified subset with first-run portability open; this part keeps that state.
 
-| Row | source_id | Location (file · function/constant) | Binds to | Consumer | State | target_milestone | duplicate_of |
-|---|---|---|---|---|---|---|---|
-| R-22-1 | OSR-22-a | `role_config.py` · `resolve_role` (`ROUTE_ROLES`, `LEGACY_ROLE_ALIASES`, `_load_user`, `_env_values`) | Developer role ids to `developer-routes.json` routes; user role/account configuration; configured provider config directories; CLI/env one-shot precedence | `high_debug.py` · `_resolve_debug_role`; `review_dispatch.py` · `_resolve_reviewer_role` (not read) | partial | A13.5; A13.7 | UNKNOWN — historical duplicate identity not verified |
-| R-22-2 | OSR-22-a | `high_debug.py` · `_resolve_debug_role` | The High Debug route to `role_config.resolve_role` and the shared registry model check | High Debug launch path | partial | A13.5 | UNKNOWN |
-| R-22-3 | OSR-22-a | `review_dispatch.py` · `_resolve_reviewer_role` — **file not read** (module too large for this part) | The Reviewer route to `role_config.resolve_role`, as the personal-defaults note states | Review dispatch | unverified — `review_dispatch.py` not read | A13.5 | UNKNOWN |
-| R-22-4 | OSR-22-b | `llmtool_monitor.py` · `scan_tasks`, `TASK_GLOB` — **file not read** (script too large for this part) | Task-manifest discovery to a required regular manifest and the macOS temporary-directory default pattern | Monitor `scan_tasks` | unverified — `llmtool_monitor.py` not read | A13.7 | UNKNOWN |
+| Row | `source_id` | `evidence_at_pinned_sha` | `consumer` | `disposition` | `target_milestone` | `duplicate_of` |
+|---|---|---|---|---|---|---|
+| R-22-1 | OSR-22-a | `role_config.py` · `resolve_role` (`ROUTE_ROLES`, `LEGACY_ROLE_ALIASES`, `_load_user`, `_env_values`) — Developer role ids to `developer-routes.json` routes; user role/account configuration; configured provider config directories; CLI/env one-shot precedence | `high_debug.py` · `_resolve_debug_role`; `review_dispatch.py` · `_resolve_reviewer_role` (not read) | partial — code read; clean-machine route evidence remains open | A13.5; A13.7 | UNKNOWN — historical duplicate identity not verified |
+| R-22-2 | OSR-22-a | `high_debug.py` · `_resolve_debug_role` — the High Debug route to `role_config.resolve_role` and the shared registry model check | High Debug launch path | partial | A13.5 | UNKNOWN |
+| R-22-3 | OSR-22-a | `review_dispatch.py` · `_resolve_reviewer_role` — **file not read** (module too large for this part); no code is asserted from the unread file | Review dispatch | unverified — `review_dispatch.py` not read | A13.5 | UNKNOWN |
+| R-22-4 | OSR-22-b | `llmtool_monitor.py` · `scan_tasks`, `TASK_GLOB` — **file not read** (script too large for this part); the personal-defaults note records the regular-manifest and macOS temporary-directory default, but no code is asserted from the unread file | Monitor `scan_tasks` | unverified — `llmtool_monitor.py` not read | A13.7 | UNKNOWN |
 
 OSR-22-x (provider account setup and clean-machine runtime evidence) and
 OSR-22-y (discovery portability and clean-install evidence) are the open
@@ -85,14 +100,10 @@ files. No row claims the launchers work on a clean machine.
 Source: [a13-osr-platform-crosswalk.md](./a13-osr-platform-crosswalk.md).
 The note says a configured ARM runner does not prove that the path ran.
 
-| Row | source_id | Location (file · function/constant) | Binds to | Consumer | State | target_milestone | duplicate_of |
-|---|---|---|---|---|---|---|---|
-| R-23-1 | OSR-23 | `opencode_worker.py` · `_libc_waitid_binding` (`_SigInfo`, `_WAITID_FALLBACK`); consumed by `_observe_exit_without_reap` | The Darwin/Apple `waitid(2)` signature and the empirically pinned `siginfo_t` prefix (104-byte structure; `si_signo`, `si_errno`, `si_code`, `si_pid`, `si_uid`, `si_status` at the documented offsets) | OpenCode worker child-exit observation and cleanup evidence | partial — code path present; no ARM run is proven | A13.4; A13.7 | Unknown (preserved) |
-
-No `diagnostics_store.py` platform gate is asserted as part of OSR-23: the
-note's OSR-23 row names the siginfo path, and `diagnostics_store.py` ·
-`persistence_supported` is a separate persistence-platform check, not that
-path.
+| Row | `source_id` | `evidence_at_pinned_sha` | `consumer` | `disposition` | `target_milestone` | `duplicate_of` |
+|---|---|---|---|---|---|---|
+| R-23-1 | OSR-23 | `opencode_worker.py` · `_libc_waitid_binding` (`_SigInfo`, `_WAITID_FALLBACK`); consumed by `_observe_exit_without_reap` — the Darwin/Apple `waitid(2)` signature and the empirically pinned `siginfo_t` prefix (104-byte structure; `si_signo`, `si_errno`, `si_code`, `si_pid`, `si_uid`, `si_status` at the documented offsets) | OpenCode worker child-exit observation and cleanup evidence | partial — code path present; no ARM run is proven | A13.4; A13.7 | Unknown (preserved) |
+| R-23-2 | OSR-23 | `diagnostics_store.py` · `persistence_supported` — opt-in diagnostics persistence to Darwin or Linux and to the presence of `O_NOFOLLOW`, `O_DIRECTORY` and `geteuid` | `DiagnosticsStore.start` | still hard-coded — the POSIX platform allow-list is fixed; this is a separate persistence-platform check, not OSR-23's siginfo path, and no runtime run is claimed | A13.4; A13.7 | Not a duplicate of R-23-1 (separate platform binding) |
 
 ## OSR-24 — Registration and packaging metadata
 
@@ -100,12 +111,12 @@ Source: [a13-osr-registration-packaging-crosswalk.md](./a13-osr-registration-pac
 The note records source- and metadata-level observations only; no installed
 artifact or wheel run is claimed.
 
-| Row | source_id | Location (file · function/constant) | Binds to | Consumer | State | target_milestone | duplicate_of |
-|---|---|---|---|---|---|---|---|
-| R-24-1 | OSR-24 | `pyproject.toml` · `[project]` | Distribution identity and metadata (`name = "llmtool"`, `version = "0.1.0"`, description); no `readme`, `license`, `urls` or `authors` fields at this snapshot | Installer and release-metadata consumers | partial — absence recorded; A13.4 owns metadata | A13.4 | Unverified — no duplicate identity; OSR-08 is cross-referenced, not duplicated |
-| R-24-2 | OSR-24 | `pyproject.toml` · `[build-system]` | Build backend and build requirement (`setuptools>=68`, `setuptools.build_meta`) | Installer/build consumers | still hard-coded | A13.4 | Unverified |
-| R-24-3 | OSR-24 | `pyproject.toml` · `[project.scripts]` | Installed console script `llmtool = "llmtool.entrypoint:main"` | Installed CLI entry point | still hard-coded | A13.4 | Unverified |
-| R-24-4 | OSR-24 | `pyproject.toml` · `[tool.setuptools.data-files]` | Installed data file `worker-dispatch.json` under the `llmtool` data destination | Worker-dispatch policy loading (OSR-01) | still hard-coded | A13.4 | Not a duplicate; cross-reference OSR-08 |
+| Row | `source_id` | `evidence_at_pinned_sha` | `consumer` | `disposition` | `target_milestone` | `duplicate_of` |
+|---|---|---|---|---|---|---|
+| R-24-1 | OSR-24 | `pyproject.toml` · `[project]` — distribution identity and metadata (`name = "llmtool"`, `version = "0.1.0"`, description); no `readme`, `license`, `urls` or `authors` fields at this snapshot | Installer and release-metadata consumers | partial — absence recorded; A13.4 owns metadata | A13.4 | Unverified — no duplicate identity; OSR-08 is cross-referenced, not duplicated |
+| R-24-2 | OSR-24 | `pyproject.toml` · `[build-system]` — build backend and build requirement (`setuptools>=68`, `setuptools.build_meta`) | Installer/build consumers | still hard-coded | A13.4 | Unverified |
+| R-24-3 | OSR-24 | `pyproject.toml` · `[project.scripts]` — installed console script `llmtool = "llmtool.entrypoint:main"` | Installed CLI entry point | still hard-coded | A13.4 | Unverified |
+| R-24-4 | OSR-24 | `pyproject.toml` · `[tool.setuptools.data-files]` — installed data file `worker-dispatch.json` under the `llmtool` data destination | Worker-dispatch policy loading (OSR-01) | still hard-coded | A13.4 | Not a duplicate; cross-reference OSR-08 |
 
 The note's update/removal evidence, artifact inspection and installed-layout
 verification remain A13.4 work. No wheel or installation is claimed.
@@ -115,10 +126,10 @@ verification remain A13.4 work. No wheel or installation is claimed.
 Source: [a13-osr-platform-crosswalk.md](./a13-osr-platform-crosswalk.md).
 Only the packaging file and the note were read; no workflow file was read.
 
-| Row | source_id | Location (file · function/constant) | Binds to | Consumer | State | target_milestone | duplicate_of |
-|---|---|---|---|---|---|---|---|
-| R-25-1 | OSR-25 | `pyproject.toml` · `[project] requires-python` | Declared interpreter floor `>=3.9` | Installer and CI consumers | partial — floor verified at the file; the note's CI selectors are not verified here | A13.4; A13.7 | Unknown (preserved) |
-| R-25-2 | OSR-25 | CI workflow selector — **no workflow file read**; the platform note names no file | CI scheduling facts from the note: normal Linux CI selects 3.14, optional Linux 3.9 is configured, Mac CI selects 3.13 | Linux and Mac CI | unverified — workflow file not in the read list, so the selectors are note facts only | A13.4; A13.7 | Unknown (preserved) |
+| Row | `source_id` | `evidence_at_pinned_sha` | `consumer` | `disposition` | `target_milestone` | `duplicate_of` |
+|---|---|---|---|---|---|---|
+| R-25-1 | OSR-25 | `pyproject.toml` · `[project] requires-python` — declared interpreter floor `>=3.9` | Installer and CI consumers | partial — floor verified at the file; the note's CI selectors are not verified here | A13.4; A13.7 | Unknown (preserved) |
+| R-25-2 | OSR-25 | CI workflow selector — **no workflow file read**; the platform note names no file and states normal Linux CI selects 3.14, optional Linux 3.9 is configured, Mac CI selects 3.13 | Linux and Mac CI | unverified — workflow file not in the read list, so the selectors are note facts only | A13.4; A13.7 | Unknown (preserved) |
 
 No CI run, platform support claim or clean-install result is made. The note's
 "no runs are claimed" limit is preserved.
@@ -131,13 +142,13 @@ Sources: [a13-osr-crosswalk.md](./a13-osr-crosswalk.md) (OSR-26 row) and
 impose the common-dir basename restriction, and the remaining guarded layout
 limit stays open.
 
-| Row | source_id | Location (file · function/constant) | Binds to | Consumer | State | target_milestone | duplicate_of |
-|---|---|---|---|---|---|---|---|
-| R-26-1 | OSR-26 | `project_context.py` · `ProjectContext.from_trust` (`_validate_slug`, `_validate_origins`) | Project identity to one GitHub slug and exactly the GitHub SSH/HTTPS origins derived from that slug | Project registration and origin-gated review | partial | A13.1 | Unverified — no historical matching-row linkage |
-| R-26-2 | OSR-26 | `project_context.py` · `_validate_roots` | The three configured roots (`canonical_root`, `workspace_root`, `tasks_root`); the tasks root is a strict child of the workspace root and the canonical root is kept apart | Project registration and project context | partial | A13.1 | Unverified |
-| R-26-3 | OSR-26 | `d6_worktree_lifecycle.py` · `_load_trust` (`_read_trust_bytes`, `_recheck_trust_after_lock`) | D6 trust to the user's private `trust.json`, exactly one repository slug, its allowed origins, the three roots and the CI-trust fields | D6 create, resume and result recording | partial | A13.1 | Unverified |
-| R-26-4 | OSR-26 | `d6_worktree_lifecycle.py` · `create_worktree` | D6 worktree root to the trusted tasks root, the canonical checkout and the trusted origin; the common directory name must be `.git` | D6 creation | partial | A13.1 | Unverified |
-| R-26-5 | OSR-26 | `review_authority.py` · `RegisteredAgent` | A registered review agent to an allowed origin, a `common_dir` ending in `/.git`, and a venv at `<root>/tools/llmtool/.venv` | Review-host registration | still hard-coded | A13.1 | Unverified |
+| Row | `source_id` | `evidence_at_pinned_sha` | `consumer` | `disposition` | `target_milestone` | `duplicate_of` |
+|---|---|---|---|---|---|---|
+| R-26-1 | OSR-26 | `project_context.py` · `ProjectContext.from_trust` (`_validate_slug`, `_validate_origins`) — project identity to one GitHub slug and exactly the GitHub SSH/HTTPS origins derived from that slug | Project registration and origin-gated review | partial | A13.1 | Unverified — no historical matching-row linkage |
+| R-26-2 | OSR-26 | `project_context.py` · `_validate_roots` — the three configured roots (`canonical_root`, `workspace_root`, `tasks_root`); the tasks root is a strict child of the workspace root and the canonical root is kept apart | Project registration and project context | partial | A13.1 | Unverified |
+| R-26-3 | OSR-26 | `d6_worktree_lifecycle.py` · `_load_trust` (`_read_trust_bytes`, `_recheck_trust_after_lock`) — D6 trust to the user's private `trust.json`, exactly one repository slug, its allowed origins, the three roots and the CI-trust fields | D6 create, resume and result recording | partial | A13.1 | Unverified |
+| R-26-4 | OSR-26 | `d6_worktree_lifecycle.py` · `create_worktree` — D6 worktree root to the trusted tasks root, the canonical checkout and the trusted origin; the common directory name must be `.git` | D6 creation | partial | A13.1 | Unverified |
+| R-26-5 | OSR-26 | `review_authority.py` · `RegisteredAgent` — a registered review agent to an allowed origin, a `common_dir` ending in `/.git`, and a venv at `<root>/tools/llmtool/.venv` | Review-host registration | still hard-coded | A13.1 | Unverified |
 
 No project-registration acceptance or every-consumer revalidation is claimed.
 The ProjectContext deferral recorded in the closing record stays open.
@@ -149,24 +160,28 @@ The note's pinned-base disposition is pending on the hard-coded legacy remote
 module selection and the Darwin-only exclusion. This reading finds the
 hard-coded selection gone from the read module, replaced by the
 `TestProfile`-based `expected_remote_modules` (row R-27-0); the Darwin-only
-exclusion remains unverified and the full three-mode implementation remains
-A13.2. The note's 2026-11-28 follow-up records a same-head hosted PASS for PR
-#2860, not the full implementation.
+exclusion is now read from `remote_test_part5.py` (row R-27-7), not inferred
+from a workflow note. The full three-mode implementation remains A13.2. The
+note's 2026-11-28 follow-up records a same-head hosted PASS for PR #2860, not
+the full implementation.
 
-| Row | source_id | Location (file · function/constant) | Binds to | Consumer | State | target_milestone | duplicate_of |
-|---|---|---|---|---|---|---|---|
-| R-27-0 | OSR-27 | Hard-coded legacy remote module selection — not in the read code; replacement at `executor_test_evidence.py` · `expected_remote_modules` | The historical fixed remote module list named by the note; replaced in the read module by admission from the default `TestProfile` | Remote test evidence | gone — replaced; the historical location is not in the read files | A13.2 | UNKNOWN |
-| R-27-1 | OSR-27 | `executor_test_evidence.py` · `expected_remote_modules` (`_unittest_entries`, `_is_remote`) | Remote module admission to the default `TestProfile` unittest entries and the `test_` stem rule; the note's hardcoded legacy selection is not located in the read files | Executor test evidence (read code says not wired) | partial — remote set read from `TestProfile`; historical hardcode not located | A13.2 | Possible overlap with the test-mode item (unverified); not collapsed |
-| R-27-2 | OSR-27 | `remote_test_part1.py` · `_HOSTED_WORKFLOW_PATH`, `_HOSTED_JOB_NAME`, `_HOSTED_LABELS`, `_HOSTED_RUNNER_GROUP` | GitHub mode to `.github/workflows/llmtool-remote-test.yml`, job `remote-test`, label `ubuntu-24.04`, runner group `GitHub Actions` | Hosted remote-test dispatcher | still hard-coded | A13.2 | Possible overlap with the test-mode item (unverified) |
-| R-27-3 | OSR-27 | `remote_test_part1.py` · `_GH_PATH` | GitHub CLI lookup to `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`, a Mac/Homebrew path | Remote-test host-side `gh` lookup | still hard-coded | A13.2 | UNKNOWN |
-| R-27-4 | OSR-27 | `remote_test_part1.py` · `_REMOTE_SCRIPT` | Remote mode to the EC2 Linux layout: `/tmp` work/log directories, `sudo -n -u nobody`, a Python venv and `unittest discover` | SSH remote execution | still hard-coded | A13.2 | UNKNOWN |
-| R-27-5 | OSR-27 | `remote_test_part1.py` · `_select_host` (`_hosts_config`, `DEFAULT_HOST_NAME`) | Remote host selection to configured host names and the default host name imported from `task_store` (that module was not read) | Remote-test host selection | partial — selector read; default host value not read | A13.2 | UNKNOWN |
-| R-27-6 | OSR-27 | `task_completion.py` · `_MAC_CHECK`, `_GITHUB_ACTIONS_APP_ID` | Completion CI to the default profile's Mac check name and GitHub Actions app id `15368` | Completion/CI evidence collector | still hard-coded | A13.1; A13.2 | UNKNOWN |
-| R-27-7 | OSR-27 | Darwin-only CI exclusion — **workflow file not read** | The note's Darwin-only exclusion of the Mac check from the Linux-only path | Linux CI and completion evidence | unverified — the workflow file is not in the read list | A13.2 | UNKNOWN |
+| Row | `source_id` | `evidence_at_pinned_sha` | `consumer` | `disposition` | `target_milestone` | `duplicate_of` |
+|---|---|---|---|---|---|---|
+| R-27-0 | OSR-27 | Hard-coded legacy remote module selection — not in the read code; replacement at `executor_test_evidence.py` · `expected_remote_modules` | Remote test evidence | gone — replaced; the historical location is not in the read files | A13.2 | UNKNOWN |
+| R-27-1 | OSR-27 | `executor_test_evidence.py` · `expected_remote_modules` (`_unittest_entries`, `_is_remote`) — remote module admission to the default `TestProfile` unittest entries and the `test_` stem rule; the note's hardcoded legacy selection is not located in the read files | Executor test evidence (read code says not wired) | partial — remote set read from `TestProfile`; historical hardcode not located | A13.2 | `R-TM-2` (same `expected_remote_modules` binding; possible overlap, unverified) |
+| R-27-2 | OSR-27 | `remote_test_part1.py` · `_HOSTED_WORKFLOW_PATH`, `_HOSTED_JOB_NAME`, `_HOSTED_LABELS`, `_HOSTED_RUNNER_GROUP`, `_HOSTED_DISPATCH_PATH`; consumed by `remote_test_part3.py` · `_hosted_dispatch`, `_hosted_find_run`, `_hosted_job` — GitHub mode to `.github/workflows/llmtool-remote-test.yml`, job `remote-test`, label `ubuntu-24.04`, runner group `GitHub Actions` and the dispatch path | Hosted remote-test dispatcher | still hard-coded | A13.2 | `R-TM-4` (same hosted-workflow binding; possible overlap, unverified) |
+| R-27-3 | OSR-27 | `remote_test_part1.py` · `_GH_PATH` — GitHub CLI lookup to `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`, a Mac/Homebrew path | Remote-test host-side `gh` lookup | still hard-coded | A13.2 | UNKNOWN |
+| R-27-4 | OSR-27 | `remote_test_part1.py` · `_REMOTE_SCRIPT` — remote mode to the EC2 Linux layout: `/tmp` work/log directories, `sudo -n -u nobody`, a Python venv and `unittest discover` | SSH remote execution | still hard-coded | A13.2 | UNKNOWN |
+| R-27-5 | OSR-27 | `remote_test_part1.py` · `_select_host` (`_hosts_config`, `DEFAULT_HOST_NAME`) — remote host selection to configured host names and the default host name imported from `task_store` (that module was not read) | Remote-test host selection | partial — selector read; default host value not read | A13.2 | UNKNOWN |
+| R-27-6 | OSR-27 | `task_completion.py` · `_MAC_CHECK`, `_GITHUB_ACTIONS_APP_ID` — completion CI to `ci_profile.default_profile().macos_check` (that module was not read) and the fixed GitHub Actions app id `15368` | Completion/CI evidence collector | still hard-coded — the app id is a literal; the check name is profile-supplied but the profile was not read | A13.1; A13.2 | UNKNOWN |
+| R-27-7 | OSR-27 | `remote_test_part5.py` · `_darwin_only_modules` (`_darwin_skip`, `_MAC_MANIFEST`, `_TESTS_DIR`) and `_darwin_candidates` (`_DEFAULT_TESTS_PREFIX`), consumed by `remote_required_modules` — Linux remote-test exclusion of Darwin-only test modules to this repository's `tools/llmtool/ci/mac-modules.txt` and `tools/llmtool/tests/` | `remote_required_modules` | still hard-coded — fixed repository paths and manifest; no workflow file was read, so no CI scheduler claim is made | A13.2 | UNKNOWN |
+| R-27-8 | OSR-27 | `task_completion.py` · `_GH_PATH`, consumed by `_github_get` and `high_debug.py` · `_post_github_record` — the same fixed Mac/Homebrew PATH as R-27-3 | GitHub evidence reads and Debug comment posting | still hard-coded | A13.2 | `R-27-3` (same fixed PATH value; separate constant) |
+| R-27-9 | OSR-27 | `remote_test.py` · `_load_part` — remote-test module composition to the fixed source filenames `remote_test_part1.py`, `remote_test_part2.py`, `remote_test_part3.py` and `remote_test_part4.py` | All remote-test entry points | still hard-coded — part2 and part4 were not read, so their contents are not asserted | A13.2 | UNKNOWN |
 
 No remote run, hosted run, portable mode or full three-mode implementation is
 claimed for these rows. The possible test-mode overlap is recorded, not
-collapsed.
+collapsed. The prior note-only Darwin row is replaced by the code-side row
+R-27-7; the workflow that schedules the Mac check remains unread.
 
 ## Items found after the OSR list
 
@@ -182,10 +197,10 @@ individual names or code locations. The dry-run crosswalk and the cited
 #2793 comment 6723140835 are not in the read list. Each row is therefore keyed
 by its order in those notes, and no code is asserted about it.
 
-| Row | source_id | Location (file · function/constant) | Binds to | Consumer | State | target_milestone | duplicate_of |
-|---|---|---|---|---|---|---|---|
-| R-DR-1 | Dry-run finding 1 of 2 (#1230) | unknown — `a13-dry-run-acceptance-crosswalk.md` not in the read list; #2793 comment 6723140835 not readable | Trial-run finding, distinct from the 40 recheck rows and the 27 OSR findings | UNKNOWN | unverified — the naming note is not in the read list | A13.0 | UNKNOWN |
-| R-DR-2 | Dry-run finding 2 of 2 (#1230) | unknown — `a13-dry-run-acceptance-crosswalk.md` not in the read list; #2793 comment 6723140835 not readable | Second trial-run finding, same distinct counting unit | UNKNOWN | unverified — the naming note is not in the read list | A13.0 | UNKNOWN |
+| Row | `source_id` | `evidence_at_pinned_sha` | `consumer` | `disposition` | `target_milestone` | `duplicate_of` |
+|---|---|---|---|---|---|---|
+| R-DR-1 | Dry-run finding 1 of 2 (#1230) | unknown — `a13-dry-run-acceptance-crosswalk.md` not in the read list; #2793 comment 6723140835 not readable | UNKNOWN | unverified — the naming note is not in the read list | A13.0 | UNKNOWN |
+| R-DR-2 | Dry-run finding 2 of 2 (#1230) | unknown — `a13-dry-run-acceptance-crosswalk.md` not in the read list; #2793 comment 6723140835 not readable | UNKNOWN | unverified — the naming note is not in the read list | A13.0 | UNKNOWN |
 
 ### Test-execution-mode item
 
@@ -195,16 +210,44 @@ interface) and the reconciliation note calls it the test-mode requirement
 the CI/remote note and is not counted twice. `test_profile.py` supplies the
 runner-kind boundary but was not in the read list.
 
-| Row | source_id | Location (file · function/constant) | Binds to | Consumer | State | target_milestone | duplicate_of |
-|---|---|---|---|---|---|---|---|
-| R-TM-1 | Test-mode requirement | `test_selection.py` · `select_test_plan` (`REQUIRED_GATES`, `IMPACT_TEST_MAP`, `_LLMTOOL_CWD`, `_TEST_ROOT`) | Advisory L0-L3 test tiers to the repository layout `tools/llmtool`, `make syntax`/`make check`, and gates `exact_head_ci`, `security`, `mac_native` | No runner; the module states it is advisory and executes nothing | still hard-coded | A13.2 | OSR-27 (possible overlap, unverified) |
-| R-TM-2 | Test-mode requirement | `executor_test_evidence.py` · `expected_remote_modules` | Remote-module admission to the default `TestProfile` (module not read) | Executor test evidence; read code says not wired | partial | A13.2 | OSR-27 (possible overlap, unverified) |
-| R-TM-3 | Test-mode requirement | `task_completion.py` · `_test_profile_snapshot`, `_classify_test_path` (`_profile_kind`) | Live test-path classification to one `TestProfile` snapshot and its `kind_for`/`default_profile` boundary in `test_profile.py` (not read) | Completion gate test evidence | partial | A13.2 | OSR-27 (possible overlap, unverified) |
-| R-TM-4 | Test-mode requirement | `remote_test_part1.py` · `_HOSTED_WORKFLOW_PATH`, `_HOSTED_LABELS` | GitHub execution mode to one repository workflow path and the `ubuntu-24.04` hosted runner | Hosted remote-test dispatcher | still hard-coded | A13.2 | OSR-27 (possible overlap, unverified) |
+| Row | `source_id` | `evidence_at_pinned_sha` | `consumer` | `disposition` | `target_milestone` | `duplicate_of` |
+|---|---|---|---|---|---|---|
+| R-TM-1 | Test-mode requirement | `test_selection.py` · `select_test_plan` (`REQUIRED_GATES`, `IMPACT_TEST_MAP`, `_LLMTOOL_CWD`, `_TEST_ROOT`) — advisory L0-L3 test tiers to the repository layout `tools/llmtool`, `make syntax`/`make check`, and gates `exact_head_ci`, `security`, `mac_native` | No runner; the module states it is advisory and executes nothing | still hard-coded | A13.2 | Not a duplicate; related to OSR-27 |
+| R-TM-2 | Test-mode requirement | `executor_test_evidence.py` · `expected_remote_modules` — remote-module admission to the default `TestProfile` (module not read) | Executor test evidence; read code says not wired | partial | A13.2 | `R-27-1` (same binding; possible overlap, unverified) |
+| R-TM-3 | Test-mode requirement | `task_completion.py` · `_test_profile_snapshot`, `_classify_test_path` (`_profile_kind`) — live test-path classification to one `TestProfile` snapshot and its `kind_for`/`default_profile` boundary in `test_profile.py` (not read) | Completion gate test evidence | partial | A13.2 | Not a duplicate; related to R-27-1 |
+| R-TM-4 | Test-mode requirement | `remote_test_part1.py` · `_HOSTED_WORKFLOW_PATH`, `_HOSTED_LABELS`; consumed by `remote_test_part3.py` · `_hosted_dispatch` and `_hosted_job` — GitHub execution mode to one repository workflow path and the `ubuntu-24.04` hosted runner | Hosted remote-test dispatcher | still hard-coded | A13.2 | `R-27-2` (same binding; possible overlap, unverified) |
+| R-TM-5 | Test-mode requirement | `tools/llmtool/tests/test_single_ai_mode_t1_setting.py` — **file not present in the read tree**; the read list names the path, but the file could not be read | UNKNOWN | unverified — the named test file is missing, so no code or test purpose is asserted | A13.2 | OSR-27 (possible overlap, unverified) |
 
 The interface handoff is recorded as met in the closing record; these rows do
 not claim a runtime validation, a full three-mode implementation or A13.2
 completion.
+
+## Corrections and duplicate handling
+
+This revision corrects the prior draft without adding a new requirement:
+
+- Every row now carries the reconciliation note's own fields
+  (`source_id`, `evidence_at_pinned_sha`, `consumer`, `disposition`,
+  `target_milestone`, `duplicate_of`), instead of the earlier
+  location/state-only columns.
+- R-27-7 is corrected from a note-only, unverified Darwin row to a row read
+  from `remote_test_part5.py`; it no longer asserts anything about an unread
+  workflow file.
+- R-27-2 and R-TM-4 now name the `remote_test_part3.py` functions that
+  consume the hosted constants, so the workflow binding is read from its
+  consumer file as well as its constant file.
+- R-27-8 is linked to R-27-3 as the same fixed PATH value in a separate
+  constant; it is not counted as a new independent platform observation.
+- R-27-1 and R-TM-2 are mutually linked as the same
+  `expected_remote_modules` binding, and R-27-2 and R-TM-4 as the same
+  hosted-workflow binding, so neither overlap is counted twice while the
+  overlap itself stays unverified.
+- R-23-2 records the `diagnostics_store.py` persistence-platform gate as a
+  separate binding, not as OSR-23's siginfo path.
+- R-TM-5 records the missing `test_single_ai_mode_t1_setting.py` file rather
+  than inferring its contents.
+
+No formal review, acceptance or runtime run is claimed here.
 
 ## Links and gates
 
