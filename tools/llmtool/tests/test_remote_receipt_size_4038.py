@@ -1,4 +1,5 @@
 """#4038: a full-selection remote-test receipt fits the limit and is still accepted."""
+import ast
 import base64
 import contextlib
 import importlib.util
@@ -149,6 +150,68 @@ class ReceiptSizeTests(unittest.TestCase):
         self.assertLessEqual(len(envelope), 32768)
         self.assertIsNone(rt._validate_remote_receipt(
             envelope, sha=SHA, modules=("test_a", "test_b")))
+
+        # Bytes after the zlib stream end do not extend the envelope.
+        body = {
+            "result": "PASS", "exit_code": 0, "source_sha": SHA, "tree": "c" * 40,
+            "fetch_head": SHA, "modules": ["test_a"], "identity": {"uid": 65534},
+            "started_at": "2026-11-16T00:00:00Z",
+            "ended_at": "2026-11-16T00:00:01Z", "elapsed_s": 1.0,
+            "ran_total": 1, "final": ["OK"], "failures": [],
+            "log_bytes": 0, "log_sha256": "d" * 64, "remote_log_path": None,
+        }
+        packed = zlib.compress(json.dumps(body, separators=(",", ":")).encode(), 9)
+        clean = json.dumps(
+            {"z": base64.b64encode(packed).decode("ascii")},
+            separators=(",", ":")).encode()
+        self.assertIsNotNone(rt._validate_remote_receipt(
+            clean, sha=SHA, modules=("test_a",)))
+        trailing = json.dumps(
+            {"z": base64.b64encode(packed + b"extra").decode("ascii")},
+            separators=(",", ":")).encode()
+        self.assertIsNone(rt._validate_remote_receipt(
+            trailing, sha=SHA, modules=("test_a",)))
+
+    def test_transport_reads_at_most_the_cap_and_stops_the_host(self):
+        for stream, limit in (("stdout", rt._TRANSPORT_STDOUT_LIMIT),
+                              ("stderr", rt._TRANSPORT_STDERR_LIMIT)):
+            with self.subTest(stream=stream):
+                marker = self.root / f"host-finished-{stream}"
+                program = (
+                    "import sys\n"
+                    f"sys.{stream}.write('x' * 10_000_000)\n"
+                    f"sys.{stream}.flush()\n"
+                    "open(sys.argv[1], 'w').close()\n"
+                )
+                result = rt._ssh_transport(
+                    [sys.executable, "-", str(marker)], program, 60)
+                self.assertLessEqual(len(getattr(result, stream)), limit)
+                self.assertFalse(marker.exists())
+        self.assertIsNone(rt._validate_remote_receipt(
+            rt._ssh_transport(
+                [sys.executable, "-"], "import sys; sys.stdout.write('x' * 10_000_000)\n", 60
+            ).stdout,
+            sha=SHA, modules=ALL_MODULES))
+
+    def test_ec2_script_compaction_line_matches_the_written_receipt(self):
+        code, raw = self._build(ALL_MODULES, self._ok)
+        self.assertEqual(code, 0)
+        self.assertEqual(set(json.loads(raw.decode())), {"z"})
+        original = zlib.decompress(base64.b64decode(json.loads(raw.decode())["z"]))
+        parsed = ast.parse(rt._REMOTE_SCRIPT)
+        node = next(
+            item for item in parsed.body
+            if isinstance(item, ast.If) and any(
+                isinstance(stmt, ast.Assign) and any(
+                    isinstance(target, ast.Name) and target.id == "raw"
+                    for target in stmt.targets)
+                for stmt in item.body)
+            and any(isinstance(part, ast.Constant) and part.value == 32768
+                    for part in ast.walk(item.test)))
+        namespace = {"base64": base64, "json": json, "zlib": zlib, "raw": original}
+        exec(compile(ast.Module(body=[node], type_ignores=[]),
+                     "<remote-compact>", "exec"), namespace)
+        self.assertEqual(namespace["raw"], raw)
 
     def test_pass_is_refused_when_it_does_not_cover_every_selected_module(self):
         code, raw = self._build(("test_a", "test_b"), self._ok)
