@@ -248,13 +248,15 @@ class AdvanceRecordsSecurityFixTests(unittest.TestCase):
                                return_value=None):
             return self._plan(outcomes)
 
-    def _repair(self, *, head_side_effect):
+    def _repair(self, *, head_side_effect, pm_guidance=None):
+        """The repair command's call (`task repair`, run_task_repair), provider injected."""
         packets = []
 
         def recorder(*, task, developer, packet, attempt, store, repair_task_id):
             packets.append(packet)
             return {'task_id': repair_task_id}
 
+        guidance = {} if pm_guidance is None else {'pm_guidance': pm_guidance}
         with mock.patch.object(review_repair.worker_dispatch, 'evaluate',
                                return_value=SimpleNamespace(allowed=True,
                                                             reason_code='ALLOWED')), \
@@ -266,10 +268,12 @@ class AdvanceRecordsSecurityFixTests(unittest.TestCase):
                 review_dispatcher=lambda **kwargs: {'state': 'COMPLETED',
                                                     'version': kwargs['version']},
                 repair_task_recorder=recorder,
-                dispatch_adapter=lambda **_kw: {'state': 'DISPATCHED'})
+                dispatch_adapter=lambda **_kw: {'state': 'DISPATCHED'},
+                **guidance)
         return result, packets
 
-    # A1: the plan and the real advance take the result-recording step.
+    # A1: the plan and the real advance take the result-recording step. Since
+    # #4045 the advance ends there; the PM starts the repair (`task repair`).
 
     def test_plan_names_the_result_recording_step(self):
         for verdict in ('FIX', 'FAIL'):
@@ -283,18 +287,18 @@ class AdvanceRecordsSecurityFixTests(unittest.TestCase):
                 self.assertEqual(planned['codes'], [])
                 self.assertEqual(_reviewer_events(self.real), [])
 
-    def test_advance_records_the_fix_then_runs_the_review_repair(self):
+    def test_advance_records_the_fix_and_starts_no_repair(self):
+        # #4045 A1: the call ends at the recording step, as a formal FAIL does.
         _seed(self.real)
         result = self._advance()
-        self.assertEqual(result['step'], 'REPAIR_REVIEW', result)
-        self.assertEqual(result['next'], 'REPAIR_REVIEW')
+        self.assertEqual(result['step'], 'RECORD_REVIEW_RESULT', result)
+        self.assertEqual(result['next'], 'RECORD_REVIEW_RESULT')
         self.assertEqual(result['codes'], [])
-        self.assertEqual(result['result'],
-                         {'attempt': 1, 'repair_task_id': 'repair-placeholder'})
         recorded = result['security_review_result']
         self.assertEqual(recorded['state'], 'REVIEW_FAIL')
         self.assertIs(recorded['created'], True)
         self.assertEqual(recorded['version'], 91)
+        self.assertEqual(result['result'], recorded)
         events = _reviewer_events(self.real)
         self.assertEqual(len(events), 1)
         event = events[0]
@@ -303,46 +307,29 @@ class AdvanceRecordsSecurityFixTests(unittest.TestCase):
         self.assertEqual(event['session_id'], 'secreview-' + event['event_id'])
         self.assertEqual(event['source_sha'], HEAD)
         self.assertEqual(event['state'], 'PENDING')
-        # The review repair ran in the same call, after the event was recorded,
-        # with the arguments of the formal REPAIR_REVIEW step.
-        self.assertEqual(len(self.repairs), 1)
-        started = self.repairs[0]
-        self.assertEqual([item['event_id'] for item in started['events']],
-                         [event['event_id']])
-        kwargs = started['kwargs']
-        self.assertEqual((kwargs['task_id'], kwargs['executor_task'], kwargs['pr_number']),
-                         (TASK, EXECUTOR, PR))
-        self.assertIs(kwargs['auto'], True)
-        self.assertIs(kwargs['auto_review'], False)
-        self.assertIsNone(kwargs['retry_claim_id'])
+        self.assertEqual(self.repairs, [])
 
-    def test_drive_continuation_starts_the_repair_once(self):
-        """Security v91 F1: two advance calls (what task drive makes) start the repair.
+    def test_later_plain_advance_names_the_repair_command(self):
+        """#4045 A4: the refusal keeps its code and names the repair command.
 
-        The first call records the FIX and starts the repair. The second sees
-        the recorded FIX, which plans as before, so it neither records again
-        nor starts a second repair.
+        The first call records the FIX and starts nothing. The second sees the
+        recorded FIX, refuses with the unchanged code, starts no repair and
+        names `task repair` as the next step.
         """
         _seed(self.real)
         first = self._advance()
-        self.assertEqual(first['step'], 'REPAIR_REVIEW', first)
+        self.assertEqual(first['step'], 'RECORD_REVIEW_RESULT', first)
         second = self._advance()
         self.assertEqual(second['step'], NOT_PASS, second)
-        self.assertEqual(len(self.repairs), 1)
-        self.assertEqual(len(_reviewer_events(self.real)), 1)
-
-    def test_repair_refusal_after_recording_keeps_the_repair_stop(self):
-        _seed(self.real)
-
-        def refuse(**_kwargs):
-            error = LLMToolError('REVIEW_REPAIR_PM_REQUIRED: placeholder refusal')
-            error.review_repair_code = 'REVIEW_REPAIR_PM_REQUIRED'
-            raise error
-
-        result = self._advance(repair_call=refuse)
-        self.assertEqual(result['step'], 'STOPPED', result)
-        self.assertEqual(result['codes'], ['REVIEW_REPAIR_PM_REQUIRED'])
-        self.assertEqual(result['security_review_result']['state'], 'REVIEW_FAIL')
+        self.assertEqual(second['codes'], [NOT_PASS])
+        command = f'llmtool task repair {TASK} --executor-task {EXECUTOR} --pr {PR}'
+        self.assertEqual(second['next'], command)
+        self.assertEqual(second['result']['repair_command'], command)
+        self.assertIn(command, second['result']['next_step'])
+        self.assertIn('--guidance', second['result']['next_step'])
+        self.assertIn(command, second['result']['message'])
+        self.assertNotIn('security_review_result', second)
+        self.assertEqual(self.repairs, [])
         self.assertEqual(len(_reviewer_events(self.real)), 1)
 
     def test_recording_refusal_starts_no_repair(self):
@@ -384,31 +371,35 @@ class AdvanceRecordsSecurityFixTests(unittest.TestCase):
     # A3: task repair no longer refuses REVIEW_FAIL_EVENT_MISSING.
 
     def test_repair_is_refused_before_and_accepted_after_advance_records(self):
-        _seed(self.real)
-        with self.assertRaises(LLMToolError) as before:
-            self._repair(head_side_effect=lambda *_a, **_k: HEAD)
-        self.assertEqual(getattr(before.exception, 'review_repair_code', None),
-                         'REVIEW_FAIL_EVENT_MISSING')
-        handed_off = []
-
-        def real_repair(**_kwargs):
-            # The repair advance starts is accepted: the real repair_review runs
-            # against the same temporary store (provider and recorder injected).
-            packet, _event = review_repair._failed_security_event(
-                self.real.get(TASK), executor_task=EXECUTOR, pr_number=PR,
-                store=self.real)
-            self.assertEqual(packet['version'], 91)
-            self.assertEqual(packet['failed_head'], HEAD)
-            outcome, packets = self._repair(head_side_effect=[HEAD, NEW_HEAD])
-            handed_off.append(packets)
-            return {'attempt': outcome['attempt'],
-                    'repair_task_id': outcome['repair_task_id']}
-
-        result = self._advance(repair_call=real_repair)
-        self.assertEqual(result['step'], 'REPAIR_REVIEW', result)
-        self.assertEqual(result['result']['attempt'], 1)
-        self.assertEqual(len(handed_off), 1)
-        self.assertEqual(handed_off[0][0]['version'], 91)
+        # #4045 A2: after the recording advance, the PM's repair command starts
+        # the security repair, without guidance and with it.
+        guidance_text = 'Repair finding F1 only and keep the public names.'
+        for guidance in (None, guidance_text):
+            with self.subTest(guidance=guidance):
+                self.real = self._other_store()
+                self.store = _AdvanceStore(self.real)
+                self.repairs = []
+                _seed(self.real)
+                with self.assertRaises(LLMToolError) as before:
+                    self._repair(head_side_effect=lambda *_a, **_k: HEAD)
+                self.assertEqual(getattr(before.exception, 'review_repair_code', None),
+                                 'REVIEW_FAIL_EVENT_MISSING')
+                recorded = self._advance()
+                self.assertEqual(recorded['step'], 'RECORD_REVIEW_RESULT', recorded)
+                self.assertEqual(self.repairs, [])
+                outcome, packets = self._repair(head_side_effect=[HEAD, NEW_HEAD],
+                                                pm_guidance=guidance)
+                self.assertEqual(outcome['attempt'], 1)
+                self.assertEqual(len(packets), 1)
+                packet = packets[0]
+                self.assertEqual(packet['version'], 91)
+                self.assertEqual(packet['failed_head'], HEAD)
+                if guidance is None:
+                    self.assertNotIn('pm_guidance', packet)
+                else:
+                    self.assertEqual(packet['pm_guidance'], guidance)
+                # Only the PM's command started it; advance started nothing.
+                self.assertEqual(self.repairs, [])
 
     # A4: the other security claims plan exactly as before.
 
@@ -460,7 +451,8 @@ class AdvanceRecordsSecurityFixTests(unittest.TestCase):
         self.assertEqual(planned, _planned_record_step())
         self.assertEqual(_reviewer_events(self.real), [])
 
-    def test_late_fix_after_formal_pass_is_recorded_then_repaired(self):
+    def test_late_fix_after_formal_pass_is_recorded_and_starts_no_repair(self):
+        # #4045 A1, late case: the call ends at the recording step.
         _seed_late(self.real)
         completions = []
 
@@ -470,8 +462,8 @@ class AdvanceRecordsSecurityFixTests(unittest.TestCase):
 
         result = self._advance(outcomes=[FORMAL_PASS_EVENT],
                                run_task_complete_call=completion)
-        self.assertEqual(result['step'], 'REPAIR_REVIEW', result)
-        self.assertEqual(result['next'], 'REPAIR_REVIEW')
+        self.assertEqual(result['step'], 'RECORD_REVIEW_RESULT', result)
+        self.assertEqual(result['next'], 'RECORD_REVIEW_RESULT')
         self.assertEqual(result['codes'], [])
         self.assertEqual(completions, [])
         recorded = result['security_review_result']
@@ -481,9 +473,7 @@ class AdvanceRecordsSecurityFixTests(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]['event_id'], recorded['event_id'])
         self.assertEqual(events[0]['review_kind'], 'security')
-        self.assertEqual(len(self.repairs), 1)
-        self.assertEqual([item['event_id'] for item in self.repairs[0]['events']],
-                         [recorded['event_id']])
+        self.assertEqual(self.repairs, [])
         # A2 on this path: the event equals the manual task review-result event.
         manual_store = self._other_store()
         _seed_late(manual_store)
@@ -497,22 +487,62 @@ class AdvanceRecordsSecurityFixTests(unittest.TestCase):
         self.assertEqual(packet['version'], 91)
         self.assertEqual(packet['failed_head'], HEAD)
 
-    def test_late_pass_not_completed_and_recorded_fix_plan_as_before(self):
-        cases = (('PASS', dict(verdict='PASS'), False),
-                 ('not completed', dict(state='CLAIMED'), False),
-                 ('recorded FIX', {}, True))
-        for label, seed_options, record_first in cases:
+    def test_late_pass_and_not_completed_plan_as_before(self):
+        cases = (('PASS', dict(verdict='PASS')),
+                 ('not completed', dict(state='CLAIMED')))
+        for label, seed_options in cases:
             with self.subTest(case=label):
                 self.real = self._other_store()
                 self.store = _AdvanceStore(self.real)
                 _seed_late(self.real, **seed_options)
-                if record_first:
-                    _manual_review_result(self.real)
-                events_before = _reviewer_events(self.real)
                 before = self._plan_before_3842(outcomes=[FORMAL_PASS_EVENT])
                 self.assertEqual(before['step'], 'RUN_TASK_COMPLETE', before)
                 self.assertEqual(self._plan(outcomes=[FORMAL_PASS_EVENT]), before)
-                self.assertEqual(_reviewer_events(self.real), events_before)
+                self.assertEqual(_reviewer_events(self.real), [])
+
+    def test_later_plain_advance_after_late_recorded_fail_names_the_repair_command(self):
+        """#4045 A4, late case (security v91 F1).
+
+        After a late security FAIL is recorded following the formal PASS, a
+        later plain advance refuses with the unchanged code and names the
+        repair command; it takes neither the completion nor the integration
+        step and starts no repair.
+        """
+        command = f'llmtool task repair {TASK} --executor-task {EXECUTOR} --pr {PR}'
+        for late_step in ('RUN_TASK_COMPLETE', 'READY_FOR_INTEGRATION'):
+            with self.subTest(step=late_step):
+                self.real = self._other_store()
+                self.store = _AdvanceStore(self.real)
+                self.repairs = []
+                _seed_late(self.real)
+                completions = []
+
+                def completion(*_args, **_kwargs):
+                    completions.append(True)
+                    return 0
+
+                with mock.patch.object(task_advance, 'decide', return_value=late_step):
+                    first = self._advance(outcomes=[FORMAL_PASS_EVENT],
+                                          run_task_complete_call=completion)
+                    self.assertEqual(first['step'], 'RECORD_REVIEW_RESULT', first)
+                    events = _reviewer_events(self.real)
+                    self.assertEqual(len(events), 1)
+                    planned = self._plan(outcomes=[FORMAL_PASS_EVENT])
+                    second = self._advance(outcomes=[FORMAL_PASS_EVENT],
+                                           run_task_complete_call=completion)
+                self.assertEqual(planned['step'], NOT_PASS, planned)
+                self.assertEqual(planned['codes'], [NOT_PASS])
+                self.assertEqual(second['step'], NOT_PASS, second)
+                self.assertEqual(second['codes'], [NOT_PASS])
+                self.assertEqual(second['next'], command)
+                self.assertEqual(second['result']['repair_command'], command)
+                self.assertIn(command, second['result']['next_step'])
+                self.assertIn('--guidance', second['result']['next_step'])
+                self.assertIn(command, second['result']['message'])
+                self.assertNotIn('security_review_result', second)
+                self.assertEqual(completions, [])
+                self.assertEqual(self.repairs, [])
+                self.assertEqual(_reviewer_events(self.real), events)
 
     # The helper fails closed on any doubt.
 

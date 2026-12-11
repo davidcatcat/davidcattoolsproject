@@ -229,17 +229,18 @@ class AdvanceDispatchesSecurityTests(unittest.TestCase):
                 self.assertNotIn('review_kind', planned)
                 self.assertEqual(dispatch.calls, [])
 
-    # A4: a security FAIL at the head goes to the existing security repair path.
+    # A4: a security FAIL at the head is recorded for the PM's security repair
+    # (#4045: the recording call starts no repair; `task repair` does).
 
-    def test_security_fail_at_head_goes_to_the_security_repair(self):
+    def test_security_fail_at_head_is_recorded_for_the_security_repair(self):
         _seed(self.real, verdict='FIX')
         dispatch = _Dispatch()
         result = self._advance(dispatch)
-        self.assertEqual(result['step'], 'REPAIR_REVIEW', result)
+        self.assertEqual(result['step'], 'RECORD_REVIEW_RESULT', result)
         self.assertEqual(result['security_review_result']['state'], 'REVIEW_FAIL')
         self.assertNotIn('review_kind', result)
         self.assertEqual(dispatch.calls, [])
-        self.assertEqual(len(self.repairs), 1)
+        self.assertEqual(self.repairs, [])
         self.assertEqual(len(_reviewer_events(self.real)), 1)
 
     # A5: a head that needs no security review keeps its formal dispatch.

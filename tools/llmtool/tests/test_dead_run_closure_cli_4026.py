@@ -81,14 +81,17 @@ class _Store:
         return copy.deepcopy(current)
 
 
-def _args(execute=False):
-    return SimpleNamespace(pm_session=PM, execute=execute)
+def _args(execute=False, tasks=None):
+    args = SimpleNamespace(pm_session=PM, execute=execute)
+    if tasks is not None:
+        args.tasks = tasks
+    return args
 
 
-def _run(store, execute=False):
+def _run(store, execute=False, tasks=None):
     out = io.StringIO()
     code = cmd.run_task_dead_run_closure(
-        _args(execute), store=store, stdout=out)
+        _args(execute, tasks), store=store, stdout=out)
     return code, json.loads(out.getvalue())
 
 
@@ -189,6 +192,38 @@ class DeadRunClosureCliTests(unittest.TestCase):
         self.assertEqual(store.abandoned, [mine])
         self.assertEqual(store.records[theirs].get('abandonment'), None)
         self.assertEqual(result['ended_count'], 1)
+
+    def test_a_named_list_ends_only_the_listed_safe_tasks(self):
+        first = _task_id('a')
+        second = _task_id('b')
+        running = _task_id('c')
+        store = _Store([_record(first), _record(second),
+                        _record(running, developer=_developer(
+                            state='DEVELOPER_DISPATCHING'))])
+        with mock.patch.object(task_submission_cli, '_with_task_worktrees',
+                               side_effect=lambda ended, _r, _s: ended), \
+                mock.patch('llmtool.gw_agent_sessions.sweep_quietly'):
+            code, result = _run(store, execute=True, tasks=[second, running])
+        self.assertEqual(code, 0)
+        self.assertEqual(store.abandoned, [second])
+        self.assertEqual(result['would_end'], [second])
+        self.assertEqual(result['ended_count'], 1)
+        self.assertEqual(
+            result['named_left_out'],
+            [{'task_id': running, 'reason': 'RUN_NOT_FINISHED'}])
+        self.assertEqual(store.records[running].get('abandonment'), None)
+
+    def test_a_named_list_without_execute_ends_nothing(self):
+        first = _task_id('a')
+        second = _task_id('b')
+        store = _Store([_record(first), _record(second)])
+        before = copy.deepcopy(store.records)
+        code, result = _run(store, tasks=[second])
+        self.assertEqual(code, 0)
+        self.assertFalse(result['execute'])
+        self.assertEqual(result['would_end'], [second])
+        self.assertEqual(store.abandoned, [])
+        self.assertEqual(store.records, before)
 
 
 if __name__ == '__main__':

@@ -37,7 +37,41 @@ def add_dead_run_closure_parser(subparsers):
     parser.add_argument('--execute', '--end', dest='execute', action='store_true',
                         default=False,
                         help=('end the named Tasks; without it nothing is written'))
+    parser.add_argument('--task', '--task-id', '--task-ids', dest='task_ids',
+                        action='append', default=None, metavar='TASK_ID',
+                        help=('end only these Task IDs (repeatable); the others '
+                              'are reported with their reason and not ended'))
+    parser.add_argument('--tasks', dest='tasks', nargs='+', default=None,
+                        metavar='TASK_ID',
+                        help='end only these Task IDs')
+    parser.add_argument('--only', dest='only', nargs='+', default=None,
+                        metavar='TASK_ID',
+                        help='end only these Task IDs')
     return parser
+
+
+def _requested_tasks(args):
+    """The Task IDs the caller named, or None when no list was given."""
+    named = []
+    given = False
+    for name in ('task_ids', 'tasks', 'task', 'task_id', 'only',
+                 'requested', 'requested_tasks'):
+        value = getattr(args, name, None)
+        if value is None:
+            continue
+        given = True
+        if type(value) is str:
+            named.append(value)
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            named.extend(item for item in value if type(item) is str)
+    if not given:
+        return None
+    unique = []
+    for task_id in named:
+        if task_id not in unique:
+            unique.append(task_id)
+    # An empty default list means no selection, not "select nothing".
+    return unique or None
 
 
 def _read_records(store):
@@ -85,18 +119,41 @@ def _left_out_by_reason(report):
     return counts
 
 
-def _report(report, pm_session, execute):
+def _report(report, pm_session, execute, requested=None, decision_left_out=None):
     """The printed result; the dry-run keys stay the same in both modes."""
     counts = _left_out_by_reason(report)
+    safe_to_end = list(report['safe_to_end'])
+    if requested is None:
+        selected = list(safe_to_end)
+        named_left_out = []
+    else:
+        wanted = set(requested)
+        selected = [task_id for task_id in safe_to_end if task_id in wanted]
+        selected_set = set(selected)
+        reasons = {}
+        for item in list(decision_left_out or ()) + list(report['left_out']):
+            task_id = item['task_id']
+            if task_id is not None:
+                reasons.setdefault(task_id, item['reason'])
+        named_left_out = [
+            {'task_id': task_id,
+             'reason': reasons.get(task_id, dead_run_closure.DOUBT)}
+            for task_id in requested if task_id not in selected_set]
     result = {
         'command': COMMAND,
         'pm_session_id': pm_session,
         'execute': execute,
-        'safe_to_end': list(report['safe_to_end']),
-        'end': list(report['end']),
-        'would_end': list(report['safe_to_end']),
-        'would_end_count': len(report['safe_to_end']),
-        'none_to_end': not report['safe_to_end'],
+        'safe_to_end': safe_to_end,
+        'selected': list(selected),
+        'end': list(selected),
+        'would_end': list(selected),
+        'would_end_count': len(selected),
+        'none_to_end': not selected,
+        'requested': list(requested) if requested is not None else [],
+        'named_left_out': named_left_out,
+        'requested_left_out': list(named_left_out),
+        'skipped': list(named_left_out),
+        'not_ended': list(named_left_out),
         'left_out': list(report['left_out']),
         'left_out_count': len(report['left_out']),
         'left_out_by_reason': counts,
@@ -151,12 +208,14 @@ def run_task_dead_run_closure(args, *, store=None, stdout=None):
     pm_session = active_pm_inbox.pm_session_key(args.pm_session)
     execute = getattr(args, 'execute', False) is True
     records, unreadable = _read_records(store)
-    report = dead_run_closure.dead_run_closure(
+    decision = dead_run_closure.dead_run_closure(
         list(records.values()), pm_session)
-    report = _session_report(report, records, pm_session, unreadable)
-    result = _report(report, pm_session, execute)
+    report = _session_report(decision, records, pm_session, unreadable)
+    requested = _requested_tasks(args)
+    result = _report(report, pm_session, execute, requested,
+                     decision_left_out=decision['left_out'])
     if execute:
-        for task_id in report['safe_to_end']:
+        for task_id in result['end']:
             try:
                 ended = _abandon_one(store, task_id, records[task_id],
                                      pm_session)
