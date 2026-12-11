@@ -52,7 +52,8 @@ def _hex40(value):
     return type(value) is str and _HEX40.fullmatch(value) is not None
 
 
-def _refuse(code, successor=None, *, detail=None, holder=None, held_seconds=None):
+def _refuse(code, successor=None, *, detail=None, holder=None, held_seconds=None,
+            part=None, parts=None):
     error = LLMToolError(code if detail is None else f'{code} {detail}')
     error.continues_code = code
     if successor is not None:
@@ -61,6 +62,10 @@ def _refuse(code, successor=None, *, detail=None, holder=None, held_seconds=None
         error.continues_holder = holder
     if held_seconds is not None:
         error.continues_held_seconds = held_seconds
+    if part is not None:
+        # #3353 timing: the holder's part in progress and finished parts' seconds.
+        error.continues_part = part
+        error.continues_parts = parts
     raise error from None
 
 
@@ -520,7 +525,10 @@ def check_continues(store, task_id, predecessor):
     A CONTINUES_PREDECESSOR_HAS_SUCCESSOR refusal sets continues_successor to
     the successor's ID only when that successor is empty (#2188 section 6).
     #3353: under record-pm's continues lock, this names the new Task as the
-    lock's holder; the metadata is best effort and never changes a check.
+    lock's holder and marks each part of the locked work as it starts (list
+    the store, read the predecessor, scan for a successor, walk the chain, then
+    the create that follows); the metadata is best effort and never changes a
+    check, its order or what is read.
     """
     if _hex32(task_id):
         name_holder = getattr(store, 'set_continues_lock_holder', None)
@@ -533,12 +541,14 @@ def check_continues(store, task_id, predecessor):
         _refuse('CONTINUES_TASK_INVALID')
     if predecessor == task_id:
         _refuse('CONTINUES_SELF')
+    _mark_part(store, 'list_store')
     try:
         task_ids = list(store.task_ids())
     except Exception:
         _refuse('CONTINUES_STORE_UNAVAILABLE')
     if predecessor not in task_ids:
         _refuse('CONTINUES_TASK_UNKNOWN')
+    _mark_part(store, 'read_predecessor')
     try:
         record = store.get(predecessor)
     except Exception:
@@ -550,6 +560,7 @@ def check_continues(store, task_id, predecessor):
         _refuse('CONTINUES_LINEAGE_CONFLICT')
     if 'lineage' in record and type(lineage) is not dict:
         _refuse('CONTINUES_CHAIN_INVALID')
+    _mark_part(store, 'scan_successors')
     for other_id in task_ids:
         if other_id == predecessor:
             continue
@@ -565,6 +576,7 @@ def check_continues(store, task_id, predecessor):
             _refuse('CONTINUES_PREDECESSOR_HAS_SUCCESSOR',
                     successor=_empty_successor(other, other_id))
     # The new Task plus the predecessor's chain: no cycle, at most MAX_CHAIN Tasks.
+    _mark_part(store, 'walk_chain')
     seen, current = {task_id, predecessor}, record
     length = 2
     while 'continues' in current:
@@ -585,7 +597,19 @@ def check_continues(store, task_id, predecessor):
         seen.add(previous)
     if length > MAX_CHAIN:
         _refuse('CONTINUES_CHAIN_TOO_LONG')
+    # record-pm's create follows under the same lock.
+    _mark_part(store, 'create')
     return None
+
+
+def _mark_part(store, part):
+    """#3353 timing: best effort; never changes a check or what is read."""
+    mark = getattr(store, 'continues_lock_part', None)
+    if callable(mark):
+        try:
+            mark(part)
+        except Exception:
+            pass
 
 
 # Process-local locks stand in for the file locks only for stores that are not
@@ -623,6 +647,21 @@ def _local_lock(name, *, holder=None):
         lock.release()
 
 
+def _held_parts(error):
+    """(part, {finished part: seconds}) a busy lock reported, or (None, None).
+
+    Only known part names and seconds pass; anything else reports no parts.
+    """
+    from .task_store import CONTINUES_LOCK_PARTS, _continues_lock_parts
+    part = getattr(error, 'continues_part', None)
+    if type(part) is not str or part not in CONTINUES_LOCK_PARTS:
+        return None, None
+    parts = _continues_lock_parts(getattr(error, 'continues_parts', None))
+    if parts is None or part in parts:
+        return None, None
+    return part, parts
+
+
 def _continues_holder(holder):
     """Only a Task ID or the word pending is recorded; anything else is pending."""
     return holder if holder == 'pending' or _hex32(holder) else 'pending'
@@ -656,9 +695,13 @@ def continues_lock(store, holder=None):
         held_seconds = getattr(error, 'continues_held_seconds', 0)
         if type(held_seconds) is not int or held_seconds < 0:
             held_seconds = 0
-        _refuse('CONTINUES_LOCK_UNAVAILABLE',
-                detail=f'holder={held_holder} held_seconds={held_seconds}',
-                holder=held_holder, held_seconds=held_seconds)
+        detail = f'holder={held_holder} held_seconds={held_seconds}'
+        part, parts = _held_parts(error)
+        if part is not None:
+            finished = ','.join(f'{name}:{seconds:.3f}' for name, seconds in parts.items())
+            detail += f' part={part} parts={finished or "none"}'
+        _refuse('CONTINUES_LOCK_UNAVAILABLE', detail=detail,
+                holder=held_holder, held_seconds=held_seconds, part=part, parts=parts)
     except Exception:
         _refuse('CONTINUES_LOCK_UNAVAILABLE')
     with stack:
