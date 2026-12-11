@@ -1254,6 +1254,42 @@ def _review_task_family_compatible(task, reviewer_identity, store=None):
         _head_writer_families(task, store), reviewer_identity)
 
 
+def same_family_verdict_label(families, reviewer_identity, body, *, is_pass):
+    """#3830 T2: the same-family field of a formal verdict that may count, else None.
+
+    Design note docs/design/single-ai-mode-3830.md sections 3.2 and 4.3. A
+    verdict of a Reviewer whose family wrote the head counts only when all of
+    these hold, else None:
+
+    * ``single_ai_mode.same_family_allowed(families, reviewer_identity)``: the
+      mode is on (read now), ``families`` is the known writer family set and
+      the Reviewer key's family is in it;
+    * the raw verdict ``body`` carries the label at the place
+      ``review_classify.read_same_family_label`` defines for the verdict's kind
+      (the PASS place when ``is_pass``, else the other-verdict place);
+    * the label states exactly the families llmtool computes: the Reviewer
+      key's family as reviewer, and that same writer family as author.
+
+    The label never proves a family; a label that disagrees is no label. The
+    result is ``{'author': family, 'reviewer': family}``. Security verdicts
+    never come here. The mode module is loaded here, at use, so no loading
+    cycle arises with the family modules it builds on.
+    """
+    if type(body) is not str or type(is_pass) is not bool:
+        return None
+    from . import single_ai_mode
+    if not single_ai_mode.same_family_allowed(families, reviewer_identity):
+        return None
+    from . import reviewer_families
+    family = reviewer_families.REVIEWER_FAMILIES.get(reviewer_identity)
+    place = _rc.LABEL_PLACE_PASS if is_pass else _rc.LABEL_PLACE_OTHER_VERDICT
+    label = _rc.read_same_family_label(body, place)
+    expected = {'author': family, 'reviewer': family}
+    if type(family) is not str or label != expected:
+        return None
+    return expected
+
+
 def _company_gw_text_proposal_pm_session(task_record, executor_identity):
     """Return the PM session of a PM-applied company-gw text-proposal Task, else None.
 
@@ -1398,6 +1434,22 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
             codex_task_record_loaded = True
         return codex_task_record
 
+    def same_family_label(comment_body, verdict_word):
+        """#3830 T2: the same-family field of this Reviewer's labelled verdict, else None."""
+        if not _rc.is_known(verdict_word):
+            return None
+        # Mode off: nothing new is read, so every answer is main's.
+        from . import single_ai_mode
+        if not single_ai_mode.enabled():
+            return None
+        record = load_completion_task_record()
+        if type(record) is not dict:
+            return None
+        return same_family_verdict_label(
+            _head_writer_families(record), reviewer.trusted_agent_id, comment_body,
+            is_pass=_rc.eligible_to_pass(verdict_word))
+
+    verdict_word = None
     for comment in comments:
         login = (comment.get('user') or {}).get('login')
         body = comment.get('body')
@@ -1420,8 +1472,9 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
                     _rc.classify_verdict_word(marker.group(2), _rc.PLACE_MARKER_STATUS) and
                     status.group(2) == result_sha)
         marker_pass = standard and _rc.eligible_to_pass(word)
-        if marker_pass and not _review_task_family_compatible(
-                load_completion_task_record(), reviewer.trusted_agent_id):
+        if (marker_pass and not _review_task_family_compatible(
+                load_completion_task_record(), reviewer.trusted_agent_id) and
+                same_family_label(body, word) is None):
             unsupported_family_comment = True
         # #1019: Codex and the AGY Reviewer both return a structured, fully
         # binding PASS. Each is accepted only from its own Reviewer D6 and its
@@ -1481,8 +1534,9 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
                         type(classified) is tuple and len(classified) >= 3 and
                         _rc.eligible_to_pass(_rc.classify_verdict_word(
                             classified[2], _rc.PLACE_EVENT_OUTCOME)) and
-                        _review_task_family_compatible(
-                            codex_task_record, reviewer.trusted_agent_id) and
+                        (_review_task_family_compatible(
+                            codex_task_record, reviewer.trusted_agent_id) or
+                         same_family_label(body, word) is not None) and
                         len(matching_claims) == 1 and bool(claim_body) and
                         claim_body == comment_body)
                 except (LLMToolError, KeyError, TypeError, ValueError, IndexError):
@@ -1501,7 +1555,8 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
             claude_task_record = load_completion_task_record()
             claude_family_compatible = (
                 reviewer.trusted_agent_id == 'claude-reviewer' and
-                _review_task_family_compatible(claude_task_record, 'claude-reviewer'))
+                (_review_task_family_compatible(claude_task_record, 'claude-reviewer') or
+                 same_family_label(body, word) is not None))
         else:
             claude_family_compatible = False
         accepted = (marker_pass and (
@@ -1523,6 +1578,7 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
             latest_outcomes.add(accepted)
         if verdict is None or key > verdict[0]:
             verdict = (key, comment, accepted)
+            verdict_word = word
     review_source = None if review is None else 'PR_REVIEW'
     # Equal timestamps give no reliable order: across the two endpoints, or
     # between an accepting and a non-accepting verdict comment (the id is
@@ -1543,13 +1599,19 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
     review_binding_verified = binding_line in body_lines
     accepting_states = ('APPROVED', 'VERDICT_COMMENT')
     missing = []
+    # #3830 T2: set only when the chosen verdict comment is a same-family one
+    # that counts (mode on, valid label); the evidence then says so.
+    same_family_review = None
     if unsupported_family_comment:
         missing.append('REVIEW_DEVELOPER_FAMILY_UNSUPPORTED')
     if ('REVIEW_DEVELOPER_FAMILY_UNSUPPORTED' not in missing and review is not None and
             (review.get('state') in accepting_states or review_source == 'PR_COMMENT')):
         completion_task = load_completion_task_record()
         if not _review_task_family_compatible(completion_task, reviewer.trusted_agent_id):
-            missing.append('REVIEW_DEVELOPER_FAMILY_UNSUPPORTED')
+            if review_source == 'PR_COMMENT':
+                same_family_review = same_family_label(review_body, verdict_word)
+            if same_family_review is None:
+                missing.append('REVIEW_DEVELOPER_FAMILY_UNSUPPORTED')
     if review is None:
         missing.append('FORMAL_REVIEW_MISSING')
     elif review.get('state') not in accepting_states or not formal_marker.search(review_body):
@@ -1628,7 +1690,7 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
             missing.append('REQUIRED_CI_FAILED')
         elif 'PENDING' in ci.get('check_outcomes', {}).values():
             missing.append('REQUIRED_CI_PENDING')
-    return {'evidence': {'pr_number': pr_number, 'head_sha': result_sha,
+    evidence = {'pr_number': pr_number, 'head_sha': result_sha,
             'pr_state': 'MERGED' if is_merged_pr else 'OPEN',
             'merge_commit_sha': pr.get('merge_commit_sha') if is_merged_pr else None,
             'formal_review_state': 'ACCEPTED' if reviewer_bound else 'UNVERIFIED',
@@ -1652,8 +1714,11 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
             'ci_workflow_name': ci['workflow_name'],
             'ci_workflow_id': ci['workflow_id'], 'ci_run_id': ci['run_id'],
             'ci_run_attempt': ci['run_attempt'], 'ci_run_number': ci['run_number'],
-            'ci_check_ids': ci['check_ids']},
-            'missing_gates': sorted(set(missing))}
+            'ci_check_ids': ci['check_ids']}
+    if same_family_review is not None:
+        # #3830 T2: only when it applies, so other evidence keeps its bytes.
+        evidence['same_family_review'] = same_family_review
+    return {'evidence': evidence, 'missing_gates': sorted(set(missing))}
 
 
 # #2281: names moved to the part modules are re-exported here, so every

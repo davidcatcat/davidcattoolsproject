@@ -8,7 +8,10 @@ No credential-shaped string is used. No subprocess, no network.
 """
 
 import ast
+import importlib
+import itertools
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -253,8 +256,48 @@ def _uses(tree):
 
 
 class BoundaryTests(unittest.TestCase):
-    WRITTEN = frozenset(('repair_policy_limits.py', 'review_classify.py',
-                         'single_ai_mode.py'))
+    # T1's own modules, then exactly the modules the design note (section 8)
+    # assigns to T2 through T6. No other module may use the mode or the label.
+    WRITTEN = frozenset((
+        'repair_policy_limits.py', 'review_classify.py', 'single_ai_mode.py',
+        'review_result.py', 'task_completion.py',                       # T2
+        'task_advance.py',                                              # T3
+        'review_repair.py', 'dispute_arbiter.py',                       # T4
+        'task_submission_cli.py', 'direct_reassignment.py', 'task_store.py',  # T5
+        'review_dispatch.py',                                           # T6
+    ))
+    # The mode module, the family module it builds on, and their T2 users.
+    FAMILY_MODULES = ('single_ai_mode', 'reviewer_families', 'task_completion',
+                      'review_result')
+
+    def test_the_allowed_set_is_exactly_the_design_note_modules(self):
+        self.assertEqual(len(self.WRITTEN), 12)
+        self.assertNotIn('review_transcript.py', self.WRITTEN)
+        self.assertNotIn('reviewer_families.py', self.WRITTEN)
+
+    def test_family_modules_load_in_any_order(self):
+        package = sys.modules['llmtool']
+        saved_modules = {name: module for name, module in sys.modules.items()
+                         if name.startswith('llmtool.')}
+        saved_attrs = dict(vars(package))
+
+        def drop():
+            for name in [name for name in sys.modules if name.startswith('llmtool.')]:
+                del sys.modules[name]
+
+        try:
+            for order in itertools.permutations(self.FAMILY_MODULES):
+                with self.subTest(order=order):
+                    drop()
+                    for name in order:
+                        importlib.import_module('llmtool.' + name)
+        finally:
+            drop()
+            sys.modules.update(saved_modules)
+            for name in [name for name in vars(package) if name not in saved_attrs]:
+                delattr(package, name)
+            for name, value in saved_attrs.items():
+                setattr(package, name, value)
 
     def test_no_other_module_uses_the_new_module_or_the_label_reader(self):
         users = []
