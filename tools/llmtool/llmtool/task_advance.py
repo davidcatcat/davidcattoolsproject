@@ -2454,10 +2454,19 @@ def _test_repair_scope_precheck(record, executor_task, d6, failure_receipt):
     so those older codes never hide it. A live repair claim on the head is left
     to review_repair, which replays it before its own gate. Returns the
     (step, codes, result) stop, or None when the repair path is unchanged.
+
+    #4106: judged first here, a failing module that ran no test and has no file
+    of its name tracked at the head stops with TEST_FILE_ABSENT_AT_HEAD, also
+    when another failing module is tracked, so the absent file never reaches a
+    Developer.
     """
     head = d6.get('result_head') if type(d6) is dict else None
     if type(record) is not dict or type(head) is not str or _live_repair_claim(record, head):
         return None
+    absent = _test_files_absent(record, executor_task, head,
+                                lambda: review_repair.no_test_modules(failure_receipt))
+    if absent:
+        return _test_file_absent_result(absent, head)
     try:
         details, _extra_read = _remote_test_failure_details(
             failure_receipt, executor_task, d6.get('root'))
@@ -2475,7 +2484,8 @@ def _test_repair_scope_precheck(record, executor_task, d6, failure_receipt):
     return _test_repair_scope_result(missing)
 
 
-def _ci_test_repair_scope_precheck(record, executor_task, d6, failing_modules, run):
+def _ci_test_repair_scope_precheck(record, executor_task, d6, failing_modules, run,
+                                   no_test_modules=()):
     """#3775: the scope stop for a hosted workflow job failure, before the shortcuts.
 
     failing_modules are the failing test modules advance read from the failed
@@ -2484,11 +2494,18 @@ def _ci_test_repair_scope_precheck(record, executor_task, d6, failing_modules, r
     before the same-failure and repair-limit shortcuts; a live repair claim on
     the head is left to review_repair's replay. Returns the (step, codes,
     result) stop naming the check, or None when the repair path is unchanged.
+
+    #4106: no_test_modules are the modules the check shows ran no test
+    (_ci_no_test_modules). One with no file of its name tracked at the head
+    stops first with TEST_FILE_ABSENT_AT_HEAD, whatever the other modules are.
     """
     head = d6.get('result_head') if type(d6) is dict else None
-    if (type(record) is not dict or type(head) is not str or
-            type(failing_modules) is not list or not failing_modules or
-            _live_repair_claim(record, head)):
+    if type(record) is not dict or type(head) is not str or _live_repair_claim(record, head):
+        return None
+    absent = _test_files_absent(record, executor_task, head, lambda: list(no_test_modules or ()))
+    if absent:
+        return _ci_test_repair_scope_result(_test_file_absent_result(absent, head), run, head)
+    if type(failing_modules) is not list or not failing_modules:
         return None
     try:
         missing = review_repair.test_repair_scope_missing(
@@ -2526,6 +2543,74 @@ def _test_repair_scope_result(raw):
             f"Next step: {TEST_REPAIR_SCOPE_NEXT}."),
     }
     return 'STOPPED', [code], result
+
+
+TEST_FILE_ABSENT_NEXT = (
+    'the PM brings the PR branch up to date with main so the tests run again on '
+    'the new head; no test repair was claimed or counted')
+
+
+def _test_files_absent(record, executor_task, head, modules_call):
+    """#4106: review_repair.test_files_absent_at_head on modules_call(); [] on any error."""
+    try:
+        return review_repair.test_files_absent_at_head(
+            record, modules_call(), executor_task, head)
+    except Exception:
+        return []
+
+
+def _test_file_absent_result(raw, head):
+    """#4106: (step, codes, result) of a TEST_FILE_ABSENT_AT_HEAD stop naming raw's modules."""
+    code = review_repair.TEST_FILE_ABSENT_AT_HEAD
+    modules = ([item for item in raw if type(item) is str and item]
+               [:review_repair.TEST_FILE_ABSENT_MAX_MODULES]
+               if type(raw) in (list, tuple) else [])
+    head = head if type(head) is str else None
+    result = {
+        'code': code,
+        'absent_test_modules': modules,
+        'head': head,
+        'next_step': TEST_FILE_ABSENT_NEXT,
+        'message': (
+            f"The failing test modules ({', '.join(modules) or 'unavailable'}) ran no "
+            f"test and no test file of that name is tracked at head "
+            f"{head or 'unavailable'}, so the branch is behind. "
+            f"Next step: {TEST_FILE_ABSENT_NEXT}."),
+    }
+    return 'STOPPED', [code], result
+
+
+def _test_file_absent_stop(exc):
+    """#4106: the stop for a TEST_FILE_ABSENT_AT_HEAD repair refusal."""
+    return _test_file_absent_result(getattr(exc, 'review_repair_modules', None),
+                                    getattr(exc, 'review_repair_head', None))
+
+
+def _ci_no_test_modules(run, shard_job_ids, fetch):
+    """#4106: the test modules a failed check shows ran no test (unittest loader failures).
+
+    Read from the check run's own output and, when that names no failing test,
+    from the failed shard job logs and then the check's own job log, stopping
+    at the first log that names a failing test, as _ci_failure_details reads
+    them. A log that cannot be read is skipped; fetch is the caller's cache.
+    """
+    output = run.get('output') if type(run) is dict else None
+    parts = ([output.get(key) for key in ('title', 'summary', 'text')
+              if type(output.get(key)) is str and output.get(key)]
+             if type(output) is dict else [])
+    text = '\n'.join(parts)
+    if not _failing_test_names(text):
+        _workflow_run_id, job_id = _ci_run_identity(run)
+        job_ids = list(shard_job_ids or ()) + ([job_id] if job_id is not None else [])
+        for target in job_ids:
+            try:
+                log_text = _ci_job_log_text(fetch(target))
+            except Exception:
+                continue
+            if type(log_text) is str and _failing_test_names(log_text):
+                text = text + '\n' + log_text
+                break
+    return review_repair.loader_failed_modules(text)
 
 
 def _same_failure_code(result):
@@ -2915,8 +3000,12 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
             )
         # #3775: a failing test module in neither read nor write stops before the
         # same-failure and repair-limit shortcuts below; nothing is claimed or counted.
+        # #4106: a module that ran no test with no file tracked at the head stops
+        # first (TEST_FILE_ABSENT_AT_HEAD); a live claim is left to the replay.
+        no_test = ([] if _live_repair_claim(record, head) else
+                   _ci_no_test_modules(run, shard_job_ids or (), cached_job_log_fetch))
         scope_stop = _ci_test_repair_scope_precheck(
-            record, executor_task, d6, failing_modules, run)
+            record, executor_task, d6, failing_modules, run, no_test_modules=no_test)
         if scope_stop is not None:
             return scope_stop
         # #3319: the same failing set outside write as after the last counted repair.
@@ -2989,6 +3078,9 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
             # #3775: a failing test module in neither read nor write; nothing
             # was claimed or counted.
             return _ci_test_repair_scope_result(_test_repair_scope_stop(exc), run, head)
+        if code == review_repair.TEST_FILE_ABSENT_AT_HEAD:
+            # #4106: the branch is behind; nothing was claimed or counted.
+            return _ci_test_repair_scope_result(_test_file_absent_stop(exc), run, head)
         return 'CI_FAILED', [fail_code, code], None
     # No codes: task drive goes on to WAITING_REPAIR like the EC2 repair path.
     return 'CI_FAILED', [], result
@@ -11522,6 +11614,9 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                             # #3775: a failing test module in neither read nor
                             # write; nothing was claimed or counted.
                             step, codes, result = _test_repair_scope_stop(exc)
+                        elif code == review_repair.TEST_FILE_ABSENT_AT_HEAD:
+                            # #4106: the branch is behind; nothing was claimed.
+                            step, codes, result = _test_file_absent_stop(exc)
                         else:
                             codes.append(code)
     elif step == 'RUN_TASK_COMPLETE':

@@ -1550,6 +1550,151 @@ def ci_failure_scope_details(ci_failure):
     return {'failing_modules': list(modules)}
 
 
+# #4106: a failing test module that ran no test and has no file of its name
+# tracked at the failed head is a branch behind main, not a defect a Developer
+# can repair. The step stops for the PM, who brings the branch up to date so the
+# tests run again; no test repair is claimed or counted.
+TEST_FILE_ABSENT_AT_HEAD = 'TEST_FILE_ABSENT_AT_HEAD'
+TEST_FILE_ABSENT_MAX_MODULES = 8
+_LOADER_FAILED_TEST = re.compile(
+    r'(?:^|\n)[ \t]*(?:ERROR:[ \t]+)?([A-Za-z0-9_.]{1,256})[ \t]+'
+    r'\(unittest\.loader\._FailedTest[A-Za-z0-9_.]*\)')
+_IMPORT_FAILED_TEST = re.compile(r'Failed to import test module:[ \t]*([A-Za-z0-9_.]{1,256})')
+_ABSENT_MODULE_NAME = re.compile(r'[A-Za-z0-9_./-]{1,256}')
+
+
+def loader_failed_modules(text):
+    """#4106: the test modules a unittest loader failure in text names, first-seen order.
+
+    A loader failure (``unittest.loader._FailedTest``, ``Failed to import test
+    module``) means the module ran no test. Only the last dotted part of a name
+    that is a test module name (test_*) is kept.
+    """
+    found = []
+    if type(text) is not str or not text:
+        return found
+    for pattern in (_LOADER_FAILED_TEST, _IMPORT_FAILED_TEST):
+        for match in pattern.finditer(text):
+            name = match.group(1).strip('.').rsplit('.', 1)[-1]
+            if _TEST_FILE_NAME.fullmatch(name + '.py') and name not in found:
+                found.append(name)
+    return found
+
+
+def no_test_modules(receipt):
+    """#4106: the failing modules of a FAIL receipt that ran no test, first-seen order.
+
+    A failed module_results entry whose ran count is 0 ran no test, as does a
+    module a unittest loader failure in the receipt's failure excerpt names. A
+    receipt without either gives an empty list.
+    """
+    found = []
+
+    def add(value):
+        if type(value) is str and value.strip() and len(value) <= 256:
+            value = value.strip()
+            if value not in found:
+                found.append(value)
+
+    if type(receipt) is not dict:
+        return found
+    results = receipt.get('module_results')
+    if type(results) is list:
+        for entry in results:
+            if type(entry) is not dict:
+                continue
+            final = entry.get('final')
+            if final in ('OK', None) or str(final).startswith('OK ('):
+                continue
+            if type(entry.get('ran')) is int and entry['ran'] == 0:
+                add(entry.get('module'))
+    for name in loader_failed_modules(receipt.get('failure_excerpt')):
+        add(name)
+    return found
+
+
+def ci_no_test_modules(ci_failure):
+    """#4106: the test modules a hosted job failure shows ran no test (loader failures)."""
+    if type(ci_failure) is not dict:
+        return []
+    parts = []
+    tests = ci_failure.get('failing_tests')
+    if type(tests) is list:
+        parts.extend(item for item in tests if type(item) is str)
+    if type(ci_failure.get('excerpt')) is str:
+        parts.append(ci_failure['excerpt'])
+    return loader_failed_modules('\n'.join(parts))
+
+
+def _test_module_absent(module, tracked):
+    """#4106: True only when a clear test module name has no tracked file of that name.
+
+    The name is read as _test_module_file reads it (path, dotted or bare), but
+    against every tracked file, so a file of that name anywhere keeps the
+    present path. An unclear name is never absent.
+    """
+    name = module.strip()
+    while name.startswith('./'):
+        name = name[2:]
+    if not _ABSENT_MODULE_NAME.fullmatch(name):
+        return False
+    if '/' not in name and not name.endswith('.py') and _DOTTED_MODULE.fullmatch(name):
+        name = name.replace('.', '/') + '.py'
+    if '/' in name:
+        if (not name.endswith('.py') or '..' in name.split('/') or name.startswith('/') or
+                not _TEST_FILE_NAME.fullmatch(name.rsplit('/', 1)[-1])):
+            return False
+        return name not in tracked and not any(path.endswith('/' + name) for path in tracked)
+    file_name = name if name.endswith('.py') else name + '.py'
+    if not _TEST_FILE_NAME.fullmatch(file_name):
+        return False
+    return not any(path.rsplit('/', 1)[-1] == file_name for path in tracked)
+
+
+def test_files_absent_at_head(task, modules, executor_task, failed_head):
+    """#4106: the modules (each ran no test) with no file of their name tracked at failed_head.
+
+    modules come from no_test_modules or ci_no_test_modules. Returned in
+    first-seen order, without a cap. No module, or a D6 whose tracked files
+    cannot be read, gives an empty list, so the repair path is unchanged. It
+    reads only; task advance also calls it before its same-failure and
+    repair-limit shortcuts, where the TEST_REPAIR_SCOPE_MISSING stop is judged.
+    """
+    from . import read_scope_advice
+    names = []
+    for item in modules if type(modules) in (list, tuple) else ():
+        if type(item) is str and item.strip() and item.strip() not in names:
+            names.append(item.strip())
+    if not names or type(failed_head) is not str:
+        return []
+    try:
+        registration, _snapshot = _registered_d6(task, executor_task)
+        tracked = read_scope_advice.git_tracked_files(registration.root, failed_head)
+    except Exception:
+        return []
+    if type(tracked) is not list:
+        return []
+    tracked = [path for path in tracked if type(path) is str and path]
+    if not tracked:
+        return []
+    return [name for name in names if _test_module_absent(name, tracked)]
+
+
+def _test_file_absent_gate(task, modules, executor_task, failed_head):
+    """#4106: refuse TEST_FILE_ABSENT_AT_HEAD before any claim or count.
+
+    The refusal names at most TEST_FILE_ABSENT_MAX_MODULES modules and the head.
+    None found: the repair proceeds unchanged.
+    """
+    absent = test_files_absent_at_head(task, modules, executor_task, failed_head)
+    if absent:
+        error = LLMToolError('Review repair refused; details omitted')
+        error.review_repair_code = TEST_FILE_ABSENT_AT_HEAD
+        error.review_repair_modules = tuple(absent[:TEST_FILE_ABSENT_MAX_MODULES])
+        error.review_repair_head = failed_head
+        raise error from None
+
+
 def _test_scope_gate(task, developer, receipt, details, executor_task, failed_head):
     """#3775: refuse a test repair whose failing test module is in neither read nor write.
 
@@ -2336,11 +2481,17 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         if lineage_counts.chain_key(store, task) != key:
             _refuse('REPAIR_COUNT_UNAVAILABLE')
         if remote_test_receipt is not None:
+            # #4106: a failing module that ran no test and has no file tracked at
+            # the head stops first; the PM brings the branch up to date.
+            _test_file_absent_gate(task, no_test_modules(remote_test_receipt),
+                                   executor_task, packet['failed_head'])
             # #3775: a failing test module in neither read nor write stops here,
             # before any count is read or claim written, for a PM spec correction.
             _test_scope_gate(task, scope_developer, remote_test_receipt,
                              remote_test_details, executor_task, packet['failed_head'])
         elif ci_failure is not None:
+            _test_file_absent_gate(task, ci_no_test_modules(ci_failure),
+                                   executor_task, packet['failed_head'])
             # #3775: the same stop for a hosted workflow job failure, on the
             # failing modules of the validated ci_failure.
             _test_scope_gate(task, scope_developer, None,
