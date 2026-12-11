@@ -57,7 +57,10 @@ class D6TreeGuardRetireTests(unittest.TestCase):
         _git(self.source, "config", "user.email", "d6@example.invalid")
         _git(self.source, "remote", "add", "origin", ORIGIN)
         (self.source / "README.md").write_text("base\n", encoding="utf-8")
-        _git(self.source, "add", "README.md")
+        (self.source / ".gitignore").write_text(
+            ".venv/\n.worktree-env.lock\n.d6-bootstrap-report.json\n"
+            "*.egg-info/\n__pycache__/\nbuild/\n", encoding="utf-8")
+        _git(self.source, "add", "README.md", ".gitignore")
         _git(self.source, "commit", "-m", "base")
         self.base = _git(self.source, "rev-parse", "HEAD")
         self.treeguard = self.source / "tools" / "treeguard"
@@ -79,10 +82,20 @@ class D6TreeGuardRetireTests(unittest.TestCase):
         for patcher in (
                 patch.object(lifecycle, "_load_trust", side_effect=lambda: dict(trust)),
                 patch.object(lifecycle, "BACKUP_ROOT", self.backups),
-                patch.object(lifecycle, "_bootstrap"),
+                patch.object(lifecycle, "_bootstrap", side_effect=self._setup_content),
                 patch.dict(os.environ, {"LLMTOOL_D6_TESTING": "1"})):
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def _setup_content(self, root, _task_id):
+        """Every registered setup path on disk, as a real bootstrap leaves it."""
+        for relative in lifecycle.RETENTION_PATHS:
+            path = root / relative
+            if relative.endswith("/"):
+                path = path / "content.txt"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("setup\n", encoding="utf-8")
+        (root / "tools/llmtool/.venv/link").symlink_to(self.top)
 
     def _task(self, task_id, *, marked=True, publish=True):
         """One real worktree with one commit of work; returns (root, head)."""
@@ -145,8 +158,10 @@ class D6TreeGuardRetireTests(unittest.TestCase):
     def _commands(self, calls):
         return [arguments[0] for arguments, _stdout in calls]
 
-    def _assert_kept(self, root):
+    def _assert_kept(self, root, *, setup=True):
         self.assertTrue((root / "work.txt").is_file())
+        for relative in lifecycle.RETENTION_PATHS:
+            self.assertEqual((root / relative).exists(), setup, relative)
         self.assertIn("worktree " + str(root) + "\n", _git(
             self.source, "worktree", "list", "--porcelain"))
 
@@ -154,6 +169,7 @@ class D6TreeGuardRetireTests(unittest.TestCase):
         # The Task has a real commit, as a Task that did any work has.
         root, head = self._task("marked")
         plain_root, _head = self._task("plain", marked=False)
+        self._assert_kept(root)  # with the registered setup content on disk
         with patch.object(lifecycle, "_execute_retire") as unmarked:
             line, calls = self._retire("marked")
         unmarked.assert_not_called()
@@ -180,6 +196,38 @@ class D6TreeGuardRetireTests(unittest.TestCase):
         self.assertEqual((plain["state"], plain["lock_state"]),
                          ("REMOVED", "UNLOCKED"))
         self.assertEqual(set(marked) - {lifecycle.TREEGUARD_CREATED_FIELD}, set(plain))
+
+    def test_refusal_after_the_setup_content_is_cleared_says_so(self):
+        root, _head = self._task("cleared")
+        record = dict(self._record("cleared"), env2_pass_marker={"result": "PASS"})
+        lifecycle._replace_record(self.registry / "cleared.json", record)
+        # The real TreeGuard answers until the plan after the clearing.
+        line, calls = self._retire("cleared", None, None, None, None, REFUSED)
+        self.assertEqual(self._commands(calls), [
+            "retire-plan", "lease-acquire", "record-result", "lease-release",
+            "retire-plan"])
+        self.assertEqual(line["reasons"], [
+            lifecycle.TREEGUARD_RETIRE_REFUSED, "LEASE_HELD", "PROCESS_HOLDERS_PRESENT",
+            lifecycle.TREEGUARD_RETIRE_SETUP_CLEARED])
+        self.assertTrue(line["setup_content_removed"])
+        self.assertIn("bootstrap", line["next_step"])
+        self._assert_kept(root, setup=False)
+        after = self._record("cleared")
+        self.assertEqual((after["state"], after["lock_state"]), ("REPAIR", "LOCKED"))
+        self.assertNotIn("env2_pass_marker", after)
+
+    def test_other_ignored_file_keeps_the_tree_and_its_setup_content(self):
+        root, _head = self._task("other")
+        other = root / "__pycache__" / "other.pyc"
+        other.parent.mkdir()
+        other.write_text("cached\n", encoding="utf-8")
+        before = self._record("other")
+        line, calls = self._retire("other")
+        self.assertIn(lifecycle.TREEGUARD_IGNORED_FILES, line["reasons"])
+        self.assertEqual(self._commands(calls), ["retire-plan"])
+        self.assertEqual(self._record("other"), before)
+        self.assertTrue(other.is_file())
+        self._assert_kept(root)
 
     def test_lifecycle_killed_during_retire_execute_still_records_the_removal(self):
         # The Task-end caller kills the script when its own time limit passes.
@@ -233,8 +281,10 @@ class D6TreeGuardRetireTests(unittest.TestCase):
         root, _head = self._task("head")
         before = self._record("head")
         line, calls = self._retire("head", execute=False)
-        self.assertEqual((line["result"], line.get("treeguard_head_unrecorded")),
-                         ("RETIRE_READY", True))
+        self.assertEqual((line["result"], line.get("treeguard_head_unrecorded"),
+                          line.get("setup_content_removed_first")),
+                         ("RETIRE_READY", True, True))
+        self._assert_kept(root)
         self.assertEqual(self._commands(calls), ["retire-plan"])
 
         # The real TreeGuard answers but for record-result (None: not scripted).

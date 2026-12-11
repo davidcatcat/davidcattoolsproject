@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -102,8 +103,14 @@ TREEGUARD_RETIRE_BACKUP_UNAVAILABLE = "D6_TREEGUARD_RETIRE_BACKUP_UNAVAILABLE"
 # A caller may kill this script sooner; _treeguard_removal_watch covers that.
 TREEGUARD_RETIRE_EXECUTE_SECONDS = 1800
 # TreeGuard's record keeps the base commit until record-result moves it, so it
-# refuses every tree with work in it for this one reason until then.
-TREEGUARD_HEAD_UNRECORDED = (TREEGUARD_RETIRE_REFUSED, "HEAD_MISMATCH")
+# refuses every tree with work in it for this reason until then.
+TREEGUARD_HEAD_UNRECORDED = "HEAD_MISMATCH"
+# TreeGuard refuses every tree with an ignored file, and the bootstrap leaves
+# the registered setup content, all of it ignored and rebuildable, in each D6.
+TREEGUARD_IGNORED_FILES = "IGNORED_FILES_WOULD_BE_LOST"
+TREEGUARD_RETIRE_SETUP_CLEAR_FAILED = "D6_TREEGUARD_RETIRE_SETUP_CLEAR_FAILED"
+# The tree was kept without its setup content: bootstrap it again before use.
+TREEGUARD_RETIRE_SETUP_CLEARED = "D6_TREEGUARD_RETIRE_SETUP_CLEARED"
 TREEGUARD_LEASE_SECONDS = 600
 
 
@@ -755,32 +762,103 @@ def _treeguard_removal_watch(settle):
         os.waitpid(watcher, 0)
 
 
-def _execute_treeguard_retire(plan, replan, record, record_path, canonical_root):
-    """Let TreeGuard remove one gated marked tree; llmtool removes nothing.
+def _treeguard_settleable(reasons, plan):
+    """Whether llmtool may settle every objection TreeGuard named.
 
-    llmtool never unlocks, cleans or removes a marked tree, whatever TreeGuard
-    answers. ``replan`` evaluates every llmtool gate again, between
-    TreeGuard's two commands. When an unrecorded HEAD is TreeGuard's only
-    objection, TreeGuard records it and is asked for a new plan, once; only
-    an allowed plan's own digest ever reaches retire-execute.
+    An unrecorded HEAD can be recorded. Ignored files can be cleared only when
+    the registered setup content is all there is: with any other untracked
+    file TreeGuard would refuse again, so the content is then left in place.
     """
-    root = Path(plan["root"])
-    reasons, facts = _treeguard_retire_plan(plan, canonical_root)
-    if tuple(reasons) == TREEGUARD_HEAD_UNRECORDED:
-        reasons = _treeguard_record_head(plan, canonical_root)
-        if not reasons:
-            reasons, facts = _treeguard_retire_plan(plan, canonical_root)
+    settleable = {TREEGUARD_HEAD_UNRECORDED}
+    if plan["targets"] and not plan["pycache"] and not plan["unknown_paths"]:
+        settleable.add(TREEGUARD_IGNORED_FILES)
+    return (reasons[:1] == [TREEGUARD_RETIRE_REFUSED] and
+            set(reasons[1:]) <= settleable)
+
+
+def _treeguard_gates_again(plan, replan):
+    """Every llmtool gate, evaluated afresh; empty when all still pass."""
+    fresh = replan()
+    if fresh["reasons"]:
+        return list(fresh["reasons"])
+    if fresh["head"] != plan["head"]:
+        return ["D6_RETIRE_HEAD_CHANGED"]
+    return []
+
+
+def _clear_setup_content(plan, replan, record, record_path):
+    """Remove a marked tree's registered setup content, and nothing else.
+
+    Every gate runs again first. The record stops claiming a bootstrapped tree
+    before the first file goes, so it is true even if this script is killed;
+    ``record`` is updated in place because the removal is recorded against it.
+    """
+    reasons = _treeguard_gates_again(plan, replan)
     if reasons:
         return reasons
+    if _read_registry_record(record_path) != record:
+        return ["D6_REGISTRY_CHANGED"]
+    now = _now()
+    updated = dict(record)
+    updated.pop("env2_pass_marker", None)
+    if updated.get("state") == "ACTIVE":
+        updated["state"] = "REPAIR"
+    updated.update(last_verified_at=now, evidence_refs=list(
+        record.get("evidence_refs") or []) + [
+            "Retire " + now + ": registered setup content removed before TreeGuard's "
+            "removal; bootstrap again before use"])
+    _replace_record(record_path, updated)
+    record.clear()
+    record.update(updated)
+    plan["setup_cleared"] = True
+    root = Path(plan["root"])
+    try:
+        for relative, is_dir in plan["targets"]:
+            target = _retention_target(root, root.lstat().st_dev, relative, is_dir)
+            if isinstance(target, str):
+                return [target]
+            if target is not None:
+                shutil.rmtree(target) if is_dir else os.unlink(target)
+    except OSError:
+        return [TREEGUARD_RETIRE_SETUP_CLEAR_FAILED]
+    return []
+
+
+def _execute_treeguard_retire(plan, replan, record, record_path, canonical_root):
+    """Let TreeGuard remove one gated marked tree.
+
+    llmtool never unlocks or removes a marked tree, whatever TreeGuard
+    answers; the one thing it clears is the registered setup content, because
+    TreeGuard rightly refuses a tree with ignored files. ``replan`` evaluates
+    every llmtool gate again before that and before retire-execute. When
+    TreeGuard's first plan objects only to what llmtool may settle, that is
+    settled and TreeGuard is asked for a new plan, once; only an allowed
+    plan's own digest ever reaches retire-execute.
+    """
+    root = Path(plan["root"])
+
     def settle():
         return _record_treeguard_removal(plan, record, record_path, canonical_root)
 
     try:
-        fresh = replan()
-        if fresh["reasons"]:
-            return list(fresh["reasons"])
-        if fresh["head"] != plan["head"]:
-            return ["D6_RETIRE_HEAD_CHANGED"]
+        reasons, facts = _treeguard_retire_plan(plan, canonical_root)
+        if reasons:
+            if not _treeguard_settleable(reasons, plan):
+                return reasons
+            objections = reasons
+            reasons = []
+            if TREEGUARD_HEAD_UNRECORDED in objections:
+                reasons = _treeguard_record_head(plan, canonical_root)
+            if not reasons and TREEGUARD_IGNORED_FILES in objections:
+                reasons = _clear_setup_content(plan, replan, record, record_path)
+            if reasons:
+                return reasons
+            reasons, facts = _treeguard_retire_plan(plan, canonical_root)
+            if reasons:
+                return reasons
+        reasons = _treeguard_gates_again(plan, replan)
+        if reasons:
+            return reasons
         facts["backup_to"] = str(_treeguard_backup_dir(plan["task_id"]))
         plan["treeguard_backup"] = facts["backup_to"]
         with _treeguard_removal_watch(settle) as held_fd:
@@ -2483,7 +2561,8 @@ def _record_removal(plan, record, record_path, discarded_paths):
                      plan["head"] + "; branch kept."),
         evidence_refs=list(record.get("evidence_refs") or []) + [
             "Retire " + now + ": publication=" + plan["publication"] +
-            " head=" + plan["head"] + " retention removed by git=" + removed +
+            " head=" + plan["head"] + " retention removed by " +
+            ("llmtool=" if plan.get("setup_cleared") else "git=") + removed +
             " pycache files=" + str(len(plan["pycache"])) +
             (" accepted unknown digest=" + plan["unknown_digest"]
              if plan["accepted_unknown"] else "")])
@@ -2791,8 +2870,10 @@ def retire_worktrees(*, canonical_root, task_ids, execute=False, squash_evidence
                 result["unknown_accepted"] = True
             if plan.get("legacy_unstamped"):
                 result["legacy_unstamped"] = True
-            result["git_removes_retention_paths"] = [relative + ("/" if is_dir else "")
-                                       for relative, is_dir in plan["targets"]]
+            result["setup_content_paths" if plan.get("treeguard") else
+                   "git_removes_retention_paths"] = [
+                       relative + ("/" if is_dir else "")
+                       for relative, is_dir in plan["targets"]]
             result["pycache_discard_count"] = len(plan["pycache"])
             uncommitted = sorted(plan["discard_tracked"] + plan["discard_untracked"])
             if uncommitted:
@@ -2809,12 +2890,23 @@ def retire_worktrees(*, canonical_root, task_ids, execute=False, squash_evidence
                 if not reasons and execute:
                     reasons = _execute_treeguard_retire(plan, gates, record, record_path,
                                                         canonical_root)
+                    if plan.get("setup_cleared"):
+                        result["setup_content_removed"] = True
+                        if reasons and not plan.get("tree_removed"):
+                            reasons.append(TREEGUARD_RETIRE_SETUP_CLEARED)
+                            result["next_step"] = (
+                                "setup content is gone; bootstrap this worktree "
+                                "again before use")
+                            plan["failure_recorded"] = True
                 elif not reasons:
                     # retire-plan is read-only, so a dry run asks it too.
                     reasons, _facts = _treeguard_retire_plan(plan, canonical_root)
-                    if tuple(reasons) == TREEGUARD_HEAD_UNRECORDED:
-                        # An execute run has TreeGuard record HEAD first.
-                        result["treeguard_head_unrecorded"] = True
+                    if reasons and _treeguard_settleable(reasons, plan):
+                        # An execute run settles these first.
+                        if TREEGUARD_HEAD_UNRECORDED in reasons:
+                            result["treeguard_head_unrecorded"] = True
+                        if TREEGUARD_IGNORED_FILES in reasons:
+                            result["setup_content_removed_first"] = True
                         reasons = []
             elif not reasons and execute:
                 reasons = _execute_retire(plan, record, record_path, canonical_root,
