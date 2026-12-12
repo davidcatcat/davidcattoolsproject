@@ -154,9 +154,12 @@ def _refuse(code, message='Reviewer dispatch refused; details omitted', *, reaso
             claim_reason=None, mismatch_keys=None, excerpt=None,
             reply_diagnostic=None, reply_diagnostic_label=None,
             stream_diagnostic=None, bind_reason=None, binding_diagnostic=None,
-            exit_facts=None, native_session_id=None):
+            exit_facts=None, native_session_id=None, quota_reset_at=None):
     error = LLMToolError(message)
     error.review_dispatch_code = code
+    if quota_reset_at is not None:
+        # #4150: only a fixed UTC stamp the limit message stated; no text.
+        error.review_quota_reset_at = quota_reset_at
     if exit_facts is not None:
         # #3253: process exit code, session-seen flag and elapsed seconds only.
         error.review_exit_facts = exit_facts
@@ -2024,6 +2027,17 @@ def _dispatch_claude_security(*, reviewer_root, prompt, task, head, version, mod
             usage_out['usage'] = parsed['usage']
         except Exception:
             usage_out['usage_unknown'] = {'reason': 'USAGE_ABSENT'}
+    final_answer = parsed['raw'].get('result') if parsed is not None else None
+    if session_seen and _limit_only_answer(final_answer):
+        # #4150: the session started but its only answer is the provider's
+        # limit message: a quota stop, as when the launch itself is refused.
+        abnormal = bool(result.returncode) or parsed['status'] != 'DONE'
+        _refuse('REVIEW_NOT_POSTED',
+                'Claude Reviewer reached its usage limit; details omitted',
+                claim_reason='QUOTA_OR_USAGE_LIMIT',
+                exit_facts=(_exit_facts(result.returncode, started, session_seen)
+                            if abnormal else None),
+                quota_reset_at=_limit_reset_at(final_answer))
     if result.returncode or (parsed is not None and parsed['status'] != 'DONE'):
         # Fixed words only; no output text reaches the message.
         _refuse('REVIEW_NOT_POSTED',
@@ -2064,6 +2078,84 @@ def _claude_launch_quota_refusal(stdout, stderr):
     from .developer_routes.claude import _QUOTA as _CLAUDE_QUOTA
     return any(_CLAUDE_QUOTA.search(text) or _QUOTA_OR_USAGE_LIMIT_RE.search(text)
                for text in _scan_output_texts(stdout, stderr))
+
+
+# #4150: a Reviewer session whose only answer is the provider's limit message.
+# The whole answer must be the limit message: a limit statement, then at most
+# a reset time and the CLI's upgrade hint. A verdict, a ruling, a partial
+# answer or any other text that merely names a quota or a limit word is never
+# taken for one.
+_LIMIT_ANSWER_MAX_CHARS = 1024
+_LIMIT_PLAN = r'(?:(?:5|five)[ _-]?hour|weekly|session|opus|sonnet)'
+_LIMIT_STATEMENT = (
+    r'(?:you(?:[\'’]ve|\s+have)\s+(?:hit|reached|exceeded)\s+your\s+'
+    rf'(?:{_LIMIT_PLAN}\s+)?(?:usage\s+)?limit'
+    rf'|(?:claude(?:\s+ai)?\s+)?(?:{_LIMIT_PLAN}\s+(?:usage\s+)?|usage\s+)'
+    r'limit\s+(?:reached|exceeded))')
+_LIMIT_SEP = r'\s*[.;,:!|·∙•–—-]*\s*'
+_LIMIT_RESET_VALUE = (
+    r'(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z'
+    r'|(?:[a-z]{3,9}\.?\s+\d{1,2},?\s+(?:at\s+)?)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?'
+    r'(?:\s*\(?[a-z_]+(?:/[a-z_]+)*\)?)?)')
+_LIMIT_RESET = (
+    r'(?:your\s+limit\s+)?(?:will\s+)?resets?\s+(?:at\s+|on\s+)?' + _LIMIT_RESET_VALUE)
+_LIMIT_UPGRADE = r'(?:run\s+)?/upgrade\s+to\s+(?:increase|raise)\s+your\s+usage\s+limit'
+_LIMIT_ONLY_ANSWER_RE = re.compile(
+    rf'{_LIMIT_STATEMENT}(?:\|\s*\d{{9,11}}|{_LIMIT_SEP}{_LIMIT_RESET})?'
+    rf'(?:{_LIMIT_SEP}{_LIMIT_UPGRADE})?\s*[.!]?',
+    re.IGNORECASE)
+_LIMIT_RESET_ISO_RE = re.compile(
+    r'\bresets?\b[^\n]{0,40}?\b(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(:\d{2})?Z\b',
+    re.IGNORECASE)
+_LIMIT_RESET_EPOCH_RE = re.compile(r'\|\s*(\d{9,11})\s*\Z')
+QUOTA_RESET_STAMP_RE = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z')
+
+
+def _limit_only_answer(text):
+    """True when a session's answer text is only a provider usage-limit message."""
+    if type(text) is not str:
+        return False
+    stripped = text.strip()
+    if not stripped or len(stripped) > _LIMIT_ANSWER_MAX_CHARS:
+        return False
+    return _LIMIT_ONLY_ANSWER_RE.fullmatch(stripped) is not None
+
+
+def _limit_reset_at(text):
+    """The UTC reset time a limit message states, as a fixed stamp, else None.
+
+    Only an explicit UTC date-time ("resets at 2026-12-05T22:00:00Z") or the
+    CLI's "...limit reached|<epoch seconds>" form counts. A local clock time
+    with no date gives None, so the default hold applies. No text is kept.
+    """
+    if type(text) is not str:
+        return None
+    stripped = text.strip()
+    match = _LIMIT_RESET_ISO_RE.search(stripped)
+    try:
+        if match is not None:
+            value = datetime.strptime(
+                f'{match.group(1)}T{match.group(2)}{match.group(3) or ":00"}',
+                '%Y-%m-%dT%H:%M:%S').replace(tzinfo=timezone.utc)
+        else:
+            epoch = _LIMIT_RESET_EPOCH_RE.search(stripped)
+            if epoch is None:
+                return None
+            value = datetime.fromtimestamp(int(epoch.group(1)), timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+    return value.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def _quota_reset_kwargs(exc):
+    """observe_reviewer's reset_at for a stated reset time that is valid now, else {}."""
+    reset_at = getattr(exc, 'review_quota_reset_at', None)
+    if type(reset_at) is not str or QUOTA_RESET_STAMP_RE.fullmatch(reset_at) is None:
+        return {}
+    observed = worker_availability._utc_now(None)
+    if worker_availability._reset_time(reset_at, observed) is None:
+        return {}
+    return {'reset_at': reset_at}
 
 
 def _dispatch(*, task_id, prompt, repo_root, env, model,
@@ -2132,6 +2224,12 @@ def _dispatch(*, task_id, prompt, repo_root, env, model,
         receipt_reason = receipt.get('reason') if type(receipt) is dict else None
         if receipt_reason in ('QUOTA_OR_USAGE_LIMIT', 'LOGIN_REFUSED'):
             error.review_claim_reason = receipt_reason
+            reset_at = receipt.get('quota_reset_at')
+            if (receipt_reason == 'QUOTA_OR_USAGE_LIMIT' and type(reset_at) is str and
+                    QUOTA_RESET_STAMP_RE.fullmatch(reset_at) is not None):
+                # #4150: the bridge's fixed reset stamp from a session whose
+                # only answer was the limit message; no provider text.
+                error.review_quota_reset_at = reset_at
         elif not has_session and receipt_reason == 'REVIEWER_NOT_STARTED':
             # #3572 F1: a generic not-started receipt is still a usage-limit
             # refusal when the launch output carries the account limit message.
@@ -3723,7 +3821,8 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             try:
                 worker_availability.observe_reviewer(
                     store, reviewer_key, task_id=task_id,
-                    reviewer_task=reviewer_task, reason='QUOTA_OR_USAGE_LIMIT')
+                    reviewer_task=reviewer_task, reason='QUOTA_OR_USAGE_LIMIT',
+                    **_quota_reset_kwargs(exc))
             except Exception:
                 pass
         if claim_updated and reason in REVIEW_FAILURE_REASONS:
@@ -4273,6 +4372,17 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
                         review_disputes=fresh_disputes)
                 except Exception:
                     pass
+                if (selected in ('claude-reviewer', 'codex-reviewer') and
+                        unknown.get('unknown_reason') == 'QUOTA_OR_USAGE_LIMIT'):
+                    # #4150: a usage-limit arbiter run holds the Reviewer as a
+                    # formal review does, so the next dispatch is refused first.
+                    try:
+                        worker_availability.observe_reviewer(
+                            store, selected, task_id=task_id,
+                            reviewer_task=reviewer_task, reason='QUOTA_OR_USAGE_LIMIT',
+                            **_quota_reset_kwargs(exc))
+                    except Exception:
+                        pass
         if getattr(exc, 'dispute_code', None) or getattr(exc, 'review_dispatch_code', None):
             raise
         outcome_error = LLMToolError('Reviewer dispatch refused; details omitted')
