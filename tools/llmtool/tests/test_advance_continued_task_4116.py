@@ -297,7 +297,10 @@ class AdvanceMergeActionContinuationTests(unittest.TestCase):
         self.assertEqual(store.writes, [])
 
     def test_a_continuation_recorded_after_the_claim_does_not_stop_the_merge(self):
-        store = _MergeStore(advance_fixture.base_record(task_id=A))
+        # The merge claim write binds the record's own digest; the fixture needs
+        # the production record's record_sha256 to reach the merge command.
+        store = _MergeStore(dict(advance_fixture.base_record(task_id=A),
+                                 record_sha256='0' * 64))
         claimed_state = []
 
         def outside(_root, args, *_rest, **_kwargs):
