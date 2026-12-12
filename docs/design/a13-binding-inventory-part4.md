@@ -3,11 +3,14 @@
 Status: documentation only. No code, CI, runtime or release changes. This part
 does not close A13.0.
 
-Read at main `a402c1483974ee21b055f3d6d56baac8f0487e6e`, the reference main
-named in the reconciliation note. This reading is not pinned to a Task-branch
-commit. Every row below was read from the files at that commit, or is marked
-where the needed file was not read or was not present. No line numbers are used;
-locations name file and function, constant or TOML table.
+Read at main `340ac5ac9b252f06227769d575ab59a810ee6333`, the commit this
+part's code rows were read at. Every row below was read from the files at that
+commit, or is marked where the needed file was not read or was not present. The
+cited notes carry their own pin, `a402c1483974ee21b055f3d6d56baac8f0487e6e`,
+the reference main named in the reconciliation note; facts taken only from those
+notes, such as the 43/40 totals and R-25-2, are note facts, while every row that
+cites code was read at `340ac5ac`. No line numbers are used; locations name file
+and function, constant or TOML table.
 
 ## Totals and state terms
 
@@ -265,7 +268,7 @@ runner-kind boundary but was not in the read list.
 | Row | `source_id` | `evidence_at_pinned_sha` | `consumer` | `disposition` | `target_milestone` | `duplicate_of` |
 |---|---|---|---|---|---|---|
 | R-TM-1 | Test-mode requirement | `test_selection.py` · `select_test_plan` (`REQUIRED_GATES`, `IMPACT_TEST_MAP`, `_LLMTOOL_CWD`, `_TEST_ROOT`) — advisory L0-L3 test tiers to the repository layout `tools/llmtool`, `make syntax`/`make check`, and gates `exact_head_ci`, `security`, `mac_native` | No runner; the module states it is advisory and executes nothing | still hard-coded | A13.2 | Not a duplicate; related to OSR-27 |
-| R-TM-2 | Test-mode requirement | `executor_test_evidence.py` · `expected_remote_modules` — remote-module admission to the default `TestProfile` (module not read) | None — the read module says it is not wired; R-27-1 is the canonical row | partial | A13.2 | `R-27-1` (same binding; possible overlap, unverified) |
+| R-TM-2 | Test-mode requirement | `executor_test_evidence.py` · `expected_remote_modules` — remote-module admission to the default `TestProfile` (the `test_profile.py` module was not read) | None — the read module says it is not wired; R-27-1 is the canonical row | partial | A13.2 | `R-27-1` (same binding; possible overlap, unverified) |
 | R-TM-3 | Test-mode requirement | `task_completion.py` · `_test_profile_snapshot`, `_classify_test_path` (`_profile_kind`) — live test-path classification to one `TestProfile` snapshot and its `kind_for`/`default_profile` boundary in `test_profile.py` (not read) | Completion gate test evidence | partial | A13.2 | Not a duplicate; related to R-27-1 |
 | R-TM-4 | Test-mode requirement | `remote_test_part1.py` · `_HOSTED_WORKFLOW_PATH`, `_HOSTED_LABELS`; consumed by `remote_test_part3.py` · `_hosted_find_run` and `_hosted_job`, and by `remote_test_part4.py` · `_hosted_workflow_state` (path-derived) and `_hosted_outcome` — GitHub execution mode to one repository workflow path and the `ubuntu-24.04` hosted runner | Hosted remote-test dispatcher | still hard-coded | A13.2 | `R-27-2a` (workflow path) and `R-27-2c` (labels); canonical rows |
 | R-TM-5 | Test-mode requirement | `tools/llmtool/tests/test_single_ai_mode_t1_setting.py` — **file not present in the read tree**; the read list names the path, but the file could not be read | UNKNOWN | unverified — the named test file is missing, so no code or test purpose is asserted | A13.2 | OSR-27 (possible overlap, unverified) |
@@ -278,12 +281,16 @@ completion.
 
 This revision corrects the prior draft without adding a new requirement:
 
-- The reading pin is the reference main
-  `a402c1483974ee21b055f3d6d56baac8f0487e6e` named in the reconciliation note,
-  replacing the prior draft's Task-branch commit
-  `16f803f167f92b00d50315149971818d5d71006f`; the prior draft's statement that
-  `task_store.py`, `remote_test_part2.py` and `remote_test_part4.py` were not
-  in the read list is corrected.
+- The reading pin moved from the reference main
+  `a402c1483974ee21b055f3d6d56baac8f0487e6e` named in the reconciliation note
+  to main `340ac5ac9b252f06227769d575ab59a810ee6333`, the tree the code rows
+  were read from; the note pin stays a note pin and no code row is recorded
+  against it. This replaces the prior draft's Task-branch commit
+  `16f803f167f92b00d50315149971818d5d71006f`, and the prior draft's statement
+  that `task_store.py`, `remote_test_part2.py` and `remote_test_part4.py` were
+  not in the read list is corrected. Rows R-26-7 to R-26-9, R-27-0, R-27-1,
+  R-27-6a, R-27-9f, R-27-9g and R-TM-2 were rechecked at the new pin; none
+  changed disposition, so the row counts are unchanged.
 - Every OSR-27 hosted value now has its own row instead of one grouped row:
   R-27-2a to R-27-2j cover the workflow path, job name, labels, runner group,
   dispatch path, title prefix, artifact prefix, workflow API path, download
