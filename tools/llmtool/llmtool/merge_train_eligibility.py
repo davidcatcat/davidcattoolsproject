@@ -15,6 +15,7 @@ import re
 import time
 
 from . import mac_full_due, merge_train_store, repair_policy, sensitive_paths, task_advance, task_completion
+from . import formal_review_setting
 from .errors import LLMToolError
 
 TRAIN_MEMBER_RECORD_UNAVAILABLE = 'TRAIN_MEMBER_RECORD_UNAVAILABLE'
@@ -355,12 +356,25 @@ def member_check(store, task_id, pr, github_get, train_root=None, sleep=None, *,
     # 6. Formal review PASS bound to this PR and head. A Codex PASS also needs
     # its exact verdict posted under the verified login, as the single-PR merge
     # requires (#2769).
-    review_version = _review_version(record, pr, head, get)
-    verdict_code = _codex_verdict_code(record, pr, head, review_version, get)
-    if verdict_code is not None:
-        return _refused(verdict_code)
-    if type(review_version) is not int:
-        return _refused(review_version)
+    if formal_review_setting.required():
+        review_version = _review_version(record, pr, head, get)
+        verdict_code = _codex_verdict_code(record, pr, head, review_version, get)
+        if verdict_code is not None:
+            return _refused(verdict_code)
+        if type(review_version) is not int:
+            return _refused(review_version)
+    else:
+        # #4139 (Owner 2026-12-12): no formal review is asked for or read; the
+        # member is stored with no review version, never a made-up one. Its
+        # completion (step 2) must be ready at this exact head, and a PR that
+        # needs a security review needs its security PASS (#3628 codes).
+        review_version = None
+        if not task_advance._completion_ready_at(record, head):
+            return _refused(TRAIN_MEMBER_NOT_READY)
+        security_code = formal_review_setting.security_gate_code(
+            record, pr, head, github_get=get)
+        if security_code is not None:
+            return _refused(security_code)
 
     # 7. Exact-head CI under every routed rule (allow_missing_macos=False).
     code, run_ids = _ci_gate(record, pr, head, pull, get, profile=resolved_profile)
