@@ -29,6 +29,7 @@ from llmtool import claude_run_commands as commands
 from llmtool import remote_run_process as rrp
 from llmtool import task_store
 from llmtool import task_submission_cli as cli
+from llmtool import test_output_excerpts
 from llmtool.developer_routes import RouteError, load_route_config, resolve_route_max_diff_bytes
 from llmtool.developer_routes.base import MAX_STDOUT_BYTES
 from llmtool.developer_routes.claude import ClaudeRoute, _ClaudeStdoutCollector
@@ -455,6 +456,98 @@ class HostStreamFilterTests(unittest.TestCase):
         kept = receipt.feed(_lines(very_long)) + receipt.finish()
         self.assertEqual(_events(kept), [_kept_command(
             'toolu_long', ('echo ' + 'w' * 8192)[:commands.MAX_COMMAND_CHARS])])
+
+
+def _host_script_namespace():
+    """The host script's own definitions, loaded without running it."""
+    namespace = {'__name__': 'llmtool_host_script_4139'}
+    exec(compile(rrp._REMOTE_SCRIPT_TEMPLATE, '<host-script>', 'exec'), namespace)
+    return namespace
+
+
+def _withhold_build(text):
+    """The injected decision: withhold only the build command."""
+    return text == BUILD_COMMAND
+
+
+def _failing_decision(_text):
+    raise RuntimeError('decision failed')
+
+
+# What crosses from the host for _command_stream() when the build command is
+# withheld: its call id and the marker, in its place, with its result flag.
+EXPECTED_WITHHELD_KEPT = [
+    _kept_command('toolu_a', TEST_COMMAND), _kept_result('toolu_a', False),
+    _kept_command('toolu_b', commands.WITHHELD), _kept_result('toolu_b', True),
+    _kept_command('toolu_c', LIST_COMMAND), RESULT_EVENT]
+
+EXPECTED_WITHHELD_COMMANDS = [
+    {'command': TEST_COMMAND, 'end': commands.END_SUCCEEDED},
+    {'command': commands.WITHHELD, 'end': commands.END_FAILED},
+    {'command': LIST_COMMAND, 'end': commands.END_NO_RESULT}]
+
+
+class HostWithheldMarkerTests(unittest.TestCase):
+    """A command the Mac would withhold leaves the host only as the marker."""
+
+    def setUp(self):
+        self.host = _host_script_namespace()
+
+    def _host_sent(self, decision):
+        host_filter = self.host['_ClaudeStreamFilter'](
+            MAX_STDOUT_BYTES, commands=True, withheld=decision)
+        raw = _command_stream()
+        return host_filter.feed(raw) + host_filter.finish()
+
+    def test_the_host_filter_sends_the_marker_only_for_a_withheld_command(self):
+        sent = self._host_sent(_withhold_build)
+        self.assertEqual(_events(sent), EXPECTED_WITHHELD_KEPT)
+        for text in (BUILD_COMMAND, TEST_OUTPUT, BUILD_OUTPUT):
+            self.assertNotIn(text.encode('utf-8'), sent)
+        # A decision that withholds nothing sends every bounded command.
+        self.assertEqual(_events(self._host_sent(lambda _text: False)), EXPECTED_KEPT)
+        # A decision that fails withholds.
+        self.assertEqual(
+            [event['message']['content'][0]['input']['command']
+             for event in _events(self._host_sent(_failing_decision))
+             if event['type'] == 'assistant'],
+            [commands.WITHHELD] * 3)
+
+    def test_the_host_decides_with_the_mac_screen(self):
+        self.assertNotEqual(commands.host_screen_source(), commands._HOST_SCREEN_FALLBACK)
+        self.assertEqual(self.host['_CLAUDE_COMMAND_LIMITS'][4], commands.WITHHELD)
+        for name in commands._HOST_SCREEN_PATTERNS:
+            with self.subTest(pattern=name):
+                self.assertEqual(self.host[name].pattern,
+                                 getattr(test_output_excerpts, name).pattern)
+                self.assertEqual(self.host[name].flags,
+                                 getattr(test_output_excerpts, name).flags)
+        for text in (TEST_COMMAND, BUILD_COMMAND, LIST_COMMAND, commands.WITHHELD):
+            with self.subTest(text=text):
+                self.assertIs(self.host['_claude_command_withheld'](text),
+                              commands.command_withheld(text))
+
+    def test_a_withheld_command_keeps_its_place_and_end_in_the_record(self):
+        host_sent = self._host_sent(_withhold_build)
+        # The Mac-side filter, fed what the host sent, keeps it unchanged.
+        receipt = rrp._ClaudeStreamFilter(MAX_STDOUT_BYTES, commands=True)
+        received = receipt.feed(host_sent) + receipt.finish()
+        self.assertEqual(received, host_sent)
+        # The Mac-side filter with the same decision, fed the recorded stream,
+        # keeps what the host sent.
+        direct = rrp._ClaudeStreamFilter(MAX_STDOUT_BYTES, commands=True,
+                                         withheld=_withhold_build)
+        self.assertEqual(direct.feed(_command_stream()) + direct.finish(), host_sent)
+        collector = _ClaudeStdoutCollector(MAX_STDOUT_BYTES, commands=True)
+        collector.feed(received)
+        route = ClaudeRoute({'executable': LOCAL_EXECUTABLE})
+        route._command_tool = True
+        parsed = route.parse_output(collector.finish(), b'', '')
+        self.assertEqual(parsed['status'], 'DONE')
+        self.assertEqual(route.run_commands(), EXPECTED_WITHHELD_COMMANDS)
+        # The record's own screen accepts it.
+        task_store._check_developer_commands(
+            {'provider_profile': 'claude', commands.FIELD: route.run_commands()})
 
 
 class StoreFieldTests(unittest.TestCase):

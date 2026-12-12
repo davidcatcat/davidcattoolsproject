@@ -17,7 +17,9 @@ Actions and never on the Owner's Mac, and the PM is told what was run.
   (tool_use and tool_result blocks), never from the model's reply. It is
   bounded (MAX_COMMANDS items of at most MAX_COMMAND_CHARS characters) and
   holds no command output. A command text that the sensitive screen flags is
-  kept only as WITHHELD.
+  kept only as WITHHELD. The host script carries the same screen
+  (host_screen_source) and sends WITHHELD in place of such a text, so it
+  never leaves the host; the Mac keeps that marker in the command's place.
 
 This module imports nothing from llmtool at load time.
 """
@@ -89,11 +91,79 @@ def _tool_use_id(value):
     return None
 
 
-def kept_tool_use(block, command_ids):
+def command_withheld(text):
+    """True when the Developer record would withhold this command text.
+
+    The Mac's own screen (test_output_excerpts._emitted_sensitive). A screen
+    that fails withholds. The host script carries the same screen
+    (host_screen_source), so a withheld command never leaves the host as text.
+    """
+    try:
+        from .test_output_excerpts import _emitted_sensitive
+        return bool(_emitted_sensitive(text))
+    except Exception:
+        return True
+
+
+def kept_command_text(command, withheld=None):
+    """The bounded command, or WITHHELD when the decision withholds it.
+
+    ``withheld`` is the decision (command_withheld when None); a decision
+    that fails withholds.
+    """
+    text = bounded_command(command)
+    decide = command_withheld if withheld is None else withheld
+    try:
+        hidden = bool(decide(text))
+    except Exception:
+        hidden = True
+    return WITHHELD if hidden else text
+
+
+# The Mac screen's patterns and functions the host script carries, by name.
+_HOST_SCREEN_PATTERNS = ('_SENSITIVE', '_JWT_SEGMENT', '_JWT_START', '_JWT_END',
+                         '_JWT_END_NON_ASCII', '_URL_SCHEME', '_URL_AUTHORITY')
+_HOST_SCREEN_FUNCTIONS = ('_sensitive_jwt', '_sensitive_url', '_sensitive',
+                          '_emitted_sensitive')
+# Used only when the screen's source cannot be read: every command is withheld.
+_HOST_SCREEN_FALLBACK = 'def _emitted_sensitive(text):\n    return True\n'
+
+
+def host_screen_source():
+    """Python source of the Mac's command screen, for the host script.
+
+    Defines ``_emitted_sensitive`` and the names it uses, built from the
+    patterns and function sources of test_output_excerpts (comment lines
+    left out), so the host decides exactly as command_withheld does. When the
+    source cannot be read, a screen that withholds every command. Never
+    raises.
+    """
+    try:
+        import inspect
+        from . import test_output_excerpts as screen
+        lines = []
+        for name in _HOST_SCREEN_PATTERNS:
+            pattern = getattr(screen, name)
+            lines.append('%s = re.compile(%r, %d)' % (name, pattern.pattern, int(pattern.flags)))
+        for name in _HOST_SCREEN_FUNCTIONS:
+            source = inspect.getsource(getattr(screen, name))
+            lines.append('')
+            lines.extend(line for line in source.splitlines()
+                         if line.strip() and not line.lstrip().startswith('#'))
+        source = '\n'.join(lines) + '\n'
+        compile(source, '<host-screen>', 'exec')
+        return source
+    except Exception:
+        return _HOST_SCREEN_FALLBACK
+
+
+def kept_tool_use(block, command_ids, withheld=None):
     """The compact form of one command tool_use block, else None.
 
     Only the call id and the bounded command are kept; the id is added to
-    ``command_ids`` so the matching tool_result can be kept.
+    ``command_ids`` so the matching tool_result can be kept. A command the
+    decision ``withheld`` (command_withheld when None) withholds keeps only
+    WITHHELD as its text.
     """
     if (type(block) is not dict or block.get('type') != 'tool_use' or
             block.get('name') != COMMAND_TOOL):
@@ -101,7 +171,7 @@ def kept_tool_use(block, command_ids):
     tool_input = block.get('input')
     command = tool_input.get('command') if type(tool_input) is dict else None
     kept = {'type': 'tool_use', 'name': COMMAND_TOOL,
-            'input': {'command': bounded_command(command)}}
+            'input': {'command': kept_command_text(command, withheld)}}
     tool_id = _tool_use_id(block.get('id'))
     if tool_id is not None:
         kept['id'] = tool_id
@@ -139,11 +209,8 @@ def kept_result_line(item, command_ids):
 
 
 def _screened(command):
-    from .test_output_excerpts import _emitted_sensitive
-    try:
-        return WITHHELD if _emitted_sensitive(command) else command
-    except Exception:
-        return WITHHELD
+    # A command that crossed from the host as WITHHELD stays WITHHELD.
+    return WITHHELD if command_withheld(command) else command
 
 
 def collect_commands(events):

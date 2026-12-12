@@ -24,6 +24,7 @@ _CLAUDE_COMMAND_LIMITS = (
     claude_run_commands.MAX_COMMAND_CHARS,
     claude_run_commands.MAX_TOOL_USE_ID_CHARS,
     claude_run_commands.NO_COMMAND,
+    claude_run_commands.WITHHELD,
 )
 # #4139: the exact CLI arguments by which the Claude route gives a run the
 # command tool (ClaudeRoute.build_argv). Only a call whose arguments hold
@@ -823,8 +824,21 @@ def _write_frame(data):
 _CLAUDE_DISCARD_PREFIX = re.compile(rb'^\s*\{\s*"type"\s*:\s*"(?:user|system)"\s*[,}]')
 _CLAUDE_OBSERVED_READ_TOOLS = frozenset(('Read', 'Glob', 'Grep'))
 # #4139: (command tool name, most command characters, most call id
-# characters, empty-command word), inserted from claude_run_commands.
+# characters, empty-command word, withheld marker), inserted from
+# claude_run_commands.
 _CLAUDE_COMMAND_LIMITS = __CLAUDE_COMMAND_LIMITS_LITERAL__
+# #4139: the Mac's command screen (claude_run_commands.host_screen_source),
+# inserted so a command whose text the Mac would withhold never leaves the
+# host as text.
+__CLAUDE_COMMAND_SCREEN_SOURCE__
+
+
+def _claude_command_withheld(text):
+    # A screen that fails withholds.
+    try:
+        return bool(_emitted_sensitive(text))
+    except Exception:
+        return True
 
 
 class _ClaudeStreamTooLarge(Exception):
@@ -853,12 +867,19 @@ def _claude_bounded_command(value):
     return text or _CLAUDE_COMMAND_LIMITS[3]
 
 
-def _claude_kept_command(block, command_ids):
-    # #4139: only the call id and the bounded command of a command call.
+def _claude_kept_command(block, command_ids, withheld):
+    # #4139: only the call id and the bounded command of a command call; a
+    # command the decision withholds (or whose decision fails) only as the
+    # withheld marker.
     tool_input = block.get('input')
     command = tool_input.get('command') if type(tool_input) is dict else None
+    text = _claude_bounded_command(command)
+    try:
+        hidden = bool(withheld(text))
+    except Exception:
+        hidden = True
     kept = {'type': 'tool_use', 'name': _CLAUDE_COMMAND_LIMITS[0],
-            'input': {'command': _claude_bounded_command(command)}}
+            'input': {'command': _CLAUDE_COMMAND_LIMITS[4] if hidden else text}}
     tool_id = block.get('id')
     if type(tool_id) is str and 1 <= len(tool_id) <= _CLAUDE_COMMAND_LIMITS[2]:
         kept['id'] = tool_id
@@ -866,7 +887,7 @@ def _claude_kept_command(block, command_ids):
     return kept
 
 
-def _claude_kept_assistant_line(item, command_ids=None):
+def _claude_kept_assistant_line(item, command_ids=None, withheld=None):
     message = item.get('message')
     if type(message) is not dict:
         return None
@@ -879,7 +900,9 @@ def _claude_kept_assistant_line(item, command_ids=None):
             continue
         name = block.get('name')
         if command_ids is not None and name == _CLAUDE_COMMAND_LIMITS[0]:
-            kept_blocks.append(_claude_kept_command(block, command_ids))
+            kept_blocks.append(_claude_kept_command(
+                block, command_ids,
+                _claude_command_withheld if withheld is None else withheld))
             continue
         if name not in _CLAUDE_OBSERVED_READ_TOOLS:
             continue
@@ -922,9 +945,12 @@ def _claude_kept_result_line(item, command_ids):
 
 
 class _ClaudeStreamFilter:
-    def __init__(self, max_bytes, commands=False):
+    def __init__(self, max_bytes, commands=False, withheld=None):
+        # #4139: withheld is the command decision (_claude_command_withheld,
+        # the Mac's own screen, unless one is given).
         self.max_bytes = max_bytes
         self._command_ids = set() if commands is True else None
+        self._withheld = _claude_command_withheld if withheld is None else withheld
         self._kept_count = 0
         self._line_buf = bytearray()
         self._discard_until_newline = False
@@ -947,7 +973,7 @@ class _ClaudeStreamFilter:
         if event_type == 'result':
             return stripped + b'\n'
         if event_type == 'assistant':
-            return _claude_kept_assistant_line(item, self._command_ids)
+            return _claude_kept_assistant_line(item, self._command_ids, self._withheld)
         if event_type == 'user' and self._command_ids is not None:
             return _claude_kept_result_line(item, self._command_ids)
         return None
@@ -1790,6 +1816,8 @@ _REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
     '__SANDBOX_OPENCODE_CONFIG_DIR_LITERAL__', repr(SANDBOX_OPENCODE_CONFIG_DIR), 1)
 _REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
     '__CLAUDE_COMMAND_LIMITS_LITERAL__', repr(_CLAUDE_COMMAND_LIMITS), 1)
+_REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
+    '__CLAUDE_COMMAND_SCREEN_SOURCE__', claude_run_commands.host_screen_source(), 1)
 
 
 def _has_control_or_dot_segment(value: str) -> bool:
@@ -2236,7 +2264,7 @@ def _claude_reject_constant(_value):
     raise ValueError('invalid JSON constant')
 
 
-def _claude_kept_assistant_line(item, command_ids=None):
+def _claude_kept_assistant_line(item, command_ids=None, withheld=None):
     message = item.get('message')
     if type(message) is not dict:
         return None
@@ -2249,8 +2277,10 @@ def _claude_kept_assistant_line(item, command_ids=None):
             continue
         name = block.get('name')
         if command_ids is not None and name == claude_run_commands.COMMAND_TOOL:
-            # #4139: only the call id and the bounded command.
-            kept_blocks.append(claude_run_commands.kept_tool_use(block, command_ids))
+            # #4139: only the call id and the bounded command, or the
+            # withheld marker for a command the decision withholds.
+            kept_blocks.append(claude_run_commands.kept_tool_use(
+                block, command_ids, withheld))
             continue
         if name not in _CLAUDE_OBSERVED_READ_TOOLS:
             continue
@@ -2274,12 +2304,16 @@ class _ClaudeStreamFilter:
 
     #4139: with ``commands`` True (the call's arguments gave the run the
     command tool) a command call keeps only its id and bounded command, and
-    its result only its id and error flag; the same bound counts them.
+    its result only its id and error flag; the same bound counts them. A
+    command the decision ``withheld`` (claude_run_commands.command_withheld,
+    the screen the host carries, unless one is given) withholds keeps only
+    the withheld marker, as the host sends it.
     """
 
-    def __init__(self, max_bytes, commands=False):
+    def __init__(self, max_bytes, commands=False, withheld=None):
         self.max_bytes = max_bytes
         self._command_ids = set() if commands is True else None
+        self._withheld = withheld
         self._kept_count = 0
         self._line_buf = bytearray()
         self._discard_until_newline = False
@@ -2302,7 +2336,7 @@ class _ClaudeStreamFilter:
         if event_type == 'result':
             return stripped + b'\n'
         if event_type == 'assistant':
-            return _claude_kept_assistant_line(item, self._command_ids)
+            return _claude_kept_assistant_line(item, self._command_ids, self._withheld)
         if event_type == 'user' and self._command_ids is not None:
             return claude_run_commands.kept_result_line(item, self._command_ids)
         return None
