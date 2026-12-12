@@ -1,5 +1,6 @@
 """Best-effort metadata index for read-only Task status listings."""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -143,6 +144,50 @@ def _index_path(store):
     return root.parent / _INDEX_NAME
 
 
+class _RebuildLock:
+    """An exclusive advisory lock, released by closing the held directory."""
+
+    def __init__(self, descriptor):
+        self._descriptor = descriptor
+
+    def release(self):
+        descriptor, self._descriptor = self._descriptor, None
+        if descriptor is None:
+            return
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+
+
+def _acquire_rebuild_lock(directory):
+    """The lock guarding a full index rebuild, or None when it cannot be held.
+
+    The lock is the index's own private directory: no lock file is created, and
+    the kernel drops the lock if the rebuilding process ends. None is a normal
+    answer; every caller then reads the store by itself as before.
+    """
+    try:
+        flags = (os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) |
+                 getattr(os, 'O_NOFOLLOW', 0))
+        descriptor = os.open(Path(directory), flags)
+    except Exception:
+        return None
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+    except Exception:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        return None
+    return _RebuildLock(descriptor)
+
+
 def _load(path, fingerprint):
     """(entries, None) or (None, reason); reason is missing, unreadable or stale."""
     try:
@@ -227,6 +272,7 @@ class TaskStatusIndex:
         self.entries = {}
         self.enabled = False
         self.changed = False
+        self._lock = None
         try:
             path = _index_path(store)
             if path is None:
@@ -234,11 +280,22 @@ class TaskStatusIndex:
             self.path = path
             self.fingerprint = validator_fingerprint()
             try:
-                self.entries = self._read()
+                entries, reason = _load(path, self.fingerprint)
             except Exception:
-                self.entries = {}
+                entries, reason = None, 'unreadable'
+            if entries is None and reason in ('missing', 'stale'):
+                # A full rebuild is needed: only one call may do it. A call that
+                # waited here reloads the index the other call wrote.
+                self._lock = _acquire_rebuild_lock(path.parent)
+                if self._lock is not None:
+                    try:
+                        entries, _reason = _load(path, self.fingerprint)
+                    except Exception:
+                        entries = None
+            self.entries = {} if entries is None else entries
             self.enabled = True
         except Exception:
+            self._release_lock()
             self.path = None
             self.entries = {}
 
@@ -246,49 +303,99 @@ class TaskStatusIndex:
         entries, _reason = _load(self.path, self.fingerprint)
         return {} if entries is None else entries
 
-    def _save(self):
-        if not self.enabled or self.path is None:
-            return
-        payload = self._payload(self.entries)
-        if len(payload) > _MAX_INDEX_BYTES:
-            # The TUI projection is optional: keep the status and inbox metadata within the bound.
-            payload = self._payload({
-                task_id: {key: item for key, item in value.items() if key != 'tui'}
-                for task_id, value in self.entries.items()})
-        if len(payload) > _MAX_INDEX_BYTES:
-            payload = self._payload({
-                task_id: {key: item for key, item in value.items()
-                          if key not in ('tui', 'inbox')}
-                for task_id, value in self.entries.items()})
-        if len(payload) > _MAX_INDEX_BYTES:
-            return
-        temp_path = self.path.parent / ('.task-status-index-' + uuid.uuid4().hex)
-        descriptor = None
+    def _entry_is_stale(self, task_id):
+        """True unless this index entry names the record's exact current stat."""
         try:
-            descriptor = os.open(
-                temp_path,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                0o600,
-            )
-            os.fchmod(descriptor, 0o600)
-            with os.fdopen(descriptor, 'wb') as stream:
-                descriptor = None
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temp_path, self.path)
+            entry = self.entries.get(task_id)
+            if type(entry) is not dict:
+                return True
+            key = list(_stat_key(Path(self.store.root) / (task_id + '.json')))
+            return entry.get('stat') != key
         except Exception:
-            pass
-        finally:
-            if descriptor is not None:
+            return True
+
+    def _rebuild_if_all_unusable(self, task_ids):
+        """Serialize a full rebuild after a bulk rewrite of every record.
+
+        The fingerprint can still match while every recorded stat is out of
+        date. Only when no entry is usable is every record read anyway, so that
+        read is done under the same lock and after reloading the written index.
+        """
+        if not self.enabled or self.path is None or self._lock is not None:
+            return
+        if not task_ids or any(not self._entry_is_stale(task_id)
+                               for task_id in task_ids):
+            return
+        self._lock = _acquire_rebuild_lock(self.path.parent)
+        if self._lock is None:
+            return
+        try:
+            entries, _reason = _load(self.path, self.fingerprint)
+        except Exception:
+            entries = None
+        if entries is not None:
+            self.entries = entries
+
+    def _save(self):
+        try:
+            if not self.enabled or self.path is None:
+                return
+            payload = self._payload(self.entries)
+            if len(payload) > _MAX_INDEX_BYTES:
+                # The TUI projection is optional: keep the status and inbox metadata within the bound.
+                payload = self._payload({
+                    task_id: {key: item for key, item in value.items() if key != 'tui'}
+                    for task_id, value in self.entries.items()})
+            if len(payload) > _MAX_INDEX_BYTES:
+                payload = self._payload({
+                    task_id: {key: item for key, item in value.items()
+                              if key not in ('tui', 'inbox')}
+                    for task_id, value in self.entries.items()})
+            if len(payload) > _MAX_INDEX_BYTES:
+                return
+            temp_path = self.path.parent / ('.task-status-index-' + uuid.uuid4().hex)
+            descriptor = None
+            try:
+                descriptor = os.open(
+                    temp_path,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                )
+                os.fchmod(descriptor, 0o600)
+                with os.fdopen(descriptor, 'wb') as stream:
+                    descriptor = None
+                    stream.write(payload)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temp_path, self.path)
+            except Exception:
+                pass
+            finally:
+                if descriptor is not None:
+                    try:
+                        os.close(descriptor)
+                    except OSError:
+                        pass
                 try:
-                    os.close(descriptor)
+                    os.unlink(temp_path)
                 except OSError:
                     pass
+        finally:
+            self._release_lock()
+
+    def _release_lock(self):
+        lock, self._lock = getattr(self, '_lock', None), None
+        if lock is not None:
             try:
-                os.unlink(temp_path)
-            except OSError:
+                lock.release()
+            except Exception:
                 pass
+
+    def __del__(self):
+        try:
+            self._release_lock()
+        except Exception:
+            pass
 
     def _payload(self, entries):
         return json.dumps({
@@ -299,8 +406,11 @@ class TaskStatusIndex:
 
     def flush(self):
         """Persist refreshed entries once after the status selection."""
-        if self.changed:
-            self._save()
+        try:
+            if getattr(self, 'changed', False):
+                self._save()
+        finally:
+            self._release_lock()
 
     def _record_entry(self, task_id, key, record):
         entry = {
@@ -372,6 +482,8 @@ class TaskStatusIndex:
         """Return (records, unreadable) for ``session_key``, failing closed on any doubt."""
         from .errors import LLMToolError
 
+        task_ids = list(task_ids)
+        self._rebuild_if_all_unusable(task_ids)
         records = []
         unreadable = 0
         root = self.store.root
@@ -436,6 +548,8 @@ class TaskStatusIndex:
 
     def scan(self, task_ids):
         """Return metadata rows and the number of known unreadable records."""
+        task_ids = list(task_ids)
+        self._rebuild_if_all_unusable(task_ids)
         rows = []
         unreadable = 0
         for task_id in task_ids:
@@ -525,4 +639,5 @@ class TaskStatusIndex:
     def discard(self):
         self.entries = {}
         self.enabled = False
+        self._release_lock()
 
