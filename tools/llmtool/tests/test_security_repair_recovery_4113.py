@@ -6,16 +6,21 @@ runtime records it, and is left PM_RESPONDED with no Developer. The recovery
 runs with the real D6 process reader (process_status=None); only the registered
 D6 Git read is injected, as in the #2418 and #2492 tests.
 """
+import contextlib
+import io
 import json
 import os
 import tempfile
 import unittest
+from argparse import Namespace
 from pathlib import Path
+from unittest import mock
 
 from test_recover_ec2_claim_2475 import (EXECUTOR, HEAD, PM_SESSION, PR, _arm_root,
                                          _clean_d6, _make_root, _record_pm)
 from test_recover_unavailable_neighbour_2418 import _neighbour_on_d6
-from llmtool import codex_direct_developer, review_repair, review_repair_recovery as rec
+from llmtool import (codex_direct_developer, review_repair, review_repair_recovery as rec,
+                     task_submission_cli)
 from llmtool.errors import LLMToolError
 from llmtool.task_store import TaskStore, new_id
 
@@ -89,6 +94,28 @@ class SecurityRepairRecoveryTests(unittest.TestCase):
         result = self._recover()
         self.assertTrue(result['recovered'])
         self.assertEqual(result['claim']['state'], 'CLAIMED')
+        self.assertEqual(self.store.get(self.task_id)['review_repair_claims'],
+                         [dict(item, state='CLAIMED')
+                          for item in before['review_repair_claims']])
+        self.assertIsNone(self.store.get(self.repair).get('developer'))
+
+    def test_recover_claim_command_restores_the_security_claim(self):
+        # The command adapter `task repair --recover-claim` uses, with the real PM
+        # caller check and the real D6 process reader; only the registered D6 Git
+        # read is replaced, as in the #2418 and #2492 tests.
+        before = self.store.get(self.task_id)
+        args = Namespace(
+            task_id=self.task_id, executor_task=EXECUTOR, pr=PR, recover_claim=self.repair,
+            pm_session=PM_SESSION, from_hosted_linux=False, auto_review=False, family=None,
+            high_debug_task=None, high_debug_ref=None, high_debug_family=None, guidance=None)
+        out = io.StringIO()
+        with mock.patch.object(review_repair, '_registered_d6', _clean_d6(HEAD)), \
+                contextlib.redirect_stdout(out):
+            task_submission_cli.run_task_repair(args, store=self.store)
+        answer = json.loads(out.getvalue())
+        self.assertTrue(answer['recovered'])
+        self.assertEqual(answer['claim']['state'], 'CLAIMED')
+        self.assertEqual(answer['claim']['repair_task_id'], self.repair)
         self.assertEqual(self.store.get(self.task_id)['review_repair_claims'],
                          [dict(item, state='CLAIMED')
                           for item in before['review_repair_claims']])
