@@ -9811,6 +9811,7 @@ def _claude_no_changes_diagnosis(raw, sent_texts):
 # developer.reported.summary (Developer-reported, unverified). The bound is the
 # TaskStore limit for the reported object as ASCII JSON.
 CLAUDE_REPLY_MAX_REPORTED_BYTES = 8 * 1024
+CLAUDE_BLOCKED_RESULT = 'CLAUDE_BLOCKED_RESULT'
 # The whole reply is screened before any cut (#2281: 5 MiB screen bound).
 _CLAUDE_REPLY_SCREEN_LIMIT = 5 * 1024 * 1024
 CLAUDE_REPLY_TRUNCATED = ' [truncated]'
@@ -9955,15 +9956,15 @@ def _stored_developer_reply_summary(record):
 
 
 def _advance_no_change_reply(record):
-    """#2324: the bounded, screened stored reply of a CLAUDE_NO_CHANGES record, else None.
+    """Return the screened reply for a no-change or marker stop, else None.
 
-    Only a Task whose own Developer is BLOCKED with CLAUDE_NO_CHANGES and keeps
+    Only a Task whose own Developer is BLOCKED with either code and keeps
     developer.reported.summary gives a reply. The stored text is screened and
     bounded again before output; text that fails gives the fixed
     CLAUDE_REPLY_WITHHELD text, never a reworded reply."""
     developer = record.get('developer') if type(record) is dict else None
     if (type(developer) is not dict or developer.get('state') != 'BLOCKED' or
-            developer.get('error_code') != 'CLAUDE_NO_CHANGES'):
+            developer.get('error_code') not in ('CLAUDE_NO_CHANGES', CLAUDE_BLOCKED_RESULT)):
         return None
     summary = _stored_developer_reply_summary(record)
     if summary is None:
@@ -10769,6 +10770,12 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         # CLAUDE_OUTPUT_TOO_LARGE (#1815, #2049) or CLAUDE_WRITE_SCOPE_VIOLATION.
         if check_code is not None:
             raise RouteError(check_code)
+        # #4144: only a leading Developer card marker stops an otherwise
+        # deliverable diff. Leave the edits in D6 for the PM.
+        parsed_reply = getattr(route, 'parsed_cli_result', None)
+        reply = parsed_reply.get('result') if type(parsed_reply) is dict else None
+        if type(reply) is str and reply.lstrip().startswith(('BLOCKED:', 'SPEC_MISMATCH:')):
+            raise RouteError(CLAUDE_BLOCKED_RESULT)
         artifact = raw.decode('utf-8', 'strict')
         usage = _normalize_agy_usage(result.usage)
         _record_provider_model(developer, getattr(result, 'model', None))
@@ -10784,9 +10791,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 getattr(result, 'provider_evidence', None), 'claude'), usage=usage)
         # #2503: keep Claude's final reply for the PM when it changed files too
         # (a partial result can say what it did not do).
-        parsed_reply = getattr(route, 'parsed_cli_result', None)
-        _attach_developer_reply(
-            developer, parsed_reply.get('result') if type(parsed_reply) is dict else None)
+        _attach_developer_reply(developer, reply)
         _attach_outside_reads(developer, getattr(result, 'outside_reads', None))
         _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
         _attach_claude_run_place(developer, run_place)

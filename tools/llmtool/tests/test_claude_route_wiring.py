@@ -113,7 +113,7 @@ def tearDownModule():
 class ClaudeRouteWiringTests(unittest.TestCase):
     def _setup(self, *, trusted_agent='claude-developer', runner_error=None,
                changed_paths=('src.py',), raw=b'diff --git a/src.py b/src.py\n',
-               boundary_digest='f' * 64):
+               boundary_digest='f' * 64, root='/registered/root'):
         task_id = 'a' * 32
         executor_id = 'executor-d6'
         task = {
@@ -156,7 +156,7 @@ class ClaudeRouteWiringTests(unittest.TestCase):
                 return dict(self.task)
 
         store = Store()
-        snapshot = SimpleNamespace(root='/registered/root', common_dir='/repo/.git',
+        snapshot = SimpleNamespace(root=root, common_dir='/repo/.git',
                                    branch='task-branch', head='d' * 40, clean=True)
         # source_sha: the chain gate checks the continuation link on the D6 base.
         registration = SimpleNamespace(task_id=executor_id, root=snapshot.root,
