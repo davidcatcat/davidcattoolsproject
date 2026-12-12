@@ -105,9 +105,18 @@ class RemotePrepareRetryTests(unittest.TestCase):
                 self.assertEqual(start_failure.retry_checks(prepare_record(error_code=code)),
                                  start_failure.Verdict(True, None))
 
+    def test_a_missing_account_on_the_host_entry_is_admitted(self):
+        # The role's account has no folder on the host entry: refused on the
+        # Mac before any call to the host, so nothing ran and it is retried.
+        self.assertIn('REMOTE_ACCOUNT_MISSING', start_failure.REMOTE_PREPARE_CODES)
+        record = prepare_record(error_code='REMOTE_ACCOUNT_MISSING')
+        self.assertTrue(start_failure.is_remote_prepare_start(record['developer']))
+        self.assertEqual(start_failure.retry_checks(record),
+                         start_failure.Verdict(True, None))
+
     def test_a_code_that_is_not_the_preparation_steps_is_refused(self):
         for code in ('REMOTE_SANDBOX_UNAVAILABLE', 'REMOTE_REMOVAL_UNCONFIRMED',
-                     'REMOTE_ACCOUNT_MISSING', 'CLAUDE_CONFIG_INVALID', None):
+                     'REMOTE_HOST_ENTRY_INVALID', 'CLAUDE_CONFIG_INVALID', None):
             with self.subTest(code=code):
                 developer = prepare_developer(error_code=code)
                 self.assertFalse(start_failure.is_remote_prepare_start(developer))

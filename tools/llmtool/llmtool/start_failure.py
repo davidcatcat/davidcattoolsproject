@@ -77,12 +77,17 @@ def is_remote_no_free_place_start(developer):
 # advance and the repair count) stays unchanged. The codes are the preparation
 # step's own: its Mac-side refusals and the refusals its fixed host program can
 # answer. No import of the module that holds that step is taken here.
+# REMOTE_ACCOUNT_MISSING is refused even earlier, on the Mac, before any call
+# to the host: the host entry names no folder for the role's account (for
+# example after the role moved to another account). Nothing was launched, so
+# it is retried the same way once the setting or the place is put right.
 REMOTE_PREPARE_D6_UNCHANGED = 'REMOTE_D6_UNCHANGED'
 REMOTE_PREPARE_CODES = frozenset((
     'ARGUMENT_INVALID', 'DIRECTORY_REFUSED', 'SSH_TIMEOUT', 'CONNECTION_FAILED',
     'HOST_FAILED', 'ANSWER_MALFORMED', 'ANSWER_TOO_LARGE', 'ROOT_REFUSED',
     'COMMIT_UNAVAILABLE', 'COMMIT_MISMATCH', 'TREE_INVALID', 'PATH_INVALID',
     'PATH_UNSUPPORTED', 'DIRECTORY_EXISTS', 'HOST_TIMEOUT', 'PREPARE_FAILED',
+    'REMOTE_ACCOUNT_MISSING',
 ))
 
 
