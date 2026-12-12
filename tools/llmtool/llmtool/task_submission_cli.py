@@ -9538,8 +9538,11 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
             raise RouteError('AGY_WRITE_SCOPE_VIOLATION')
         artifact = raw.decode('utf-8', 'strict')
         usage = _normalize_agy_usage(result.usage)
+        # #3989: give the screen the same base-revision reader as the OpenCode
+        # route, so a release in an existing file is decided on the diff alone.
         if developer_diff_sensitive(
                 artifact, _added_diff_content(artifact), _patch_paths,
+                _revision_sources(registration.root, snapshot.head),
                 persistence=_artifact_persistence(
                     artifact, {'source_sha': snapshot.head,
                                'executor_task_id': registration.task_id})):
