@@ -1986,7 +1986,8 @@ class TaskSubmissionCLITests(unittest.TestCase):
                  ('opencode', 36000, 'TIMEOUT_OVER_HARD_CAP', None),
                  ('claude', 0, 'TIMEOUT_INVALID', None),
                  ('opencode', -5, 'TIMEOUT_INVALID', None),
-                 ('codex', 600, 'TIMEOUT_ROUTE_UNSUPPORTED', None))
+                 # Owner 2026-12-12 (#289): codex takes --timeout up to the hard cap.
+                 ('codex', 18001, 'TIMEOUT_OVER_HARD_CAP', None))
         for provider, timeout, code, short in cases:
             for background in (False, True):
                 with self.subTest(provider=provider, timeout=timeout, background=background):

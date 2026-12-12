@@ -126,8 +126,8 @@ class QuotaGateBasisTests(_Case):
 
     def test_worker_the_gate_never_reads_is_the_fixed_unknown(self):
         with mock.patch.object(self.store, 'get_worker_observations') as reader:
-            self.assertEqual(self.gate(provider='codex'),
-                             (None, _unknown('codex-developer')))
+            self.assertEqual(self.gate(provider='company-gw'),
+                             (None, _unknown('company-gw')))
         reader.assert_not_called()
 
     def test_dispatch_basis_uses_only_this_workers_gate_read(self):

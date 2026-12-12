@@ -69,6 +69,47 @@ def is_remote_no_free_place_start(developer):
             developer.get('error_code') in REMOTE_NO_FREE_PLACE_CODES)
 
 
+# #3962: the Claude remote run's preparation step: the host refuses to obtain
+# the commit or write the run directory, before anything is launched there. The
+# delegate records that stop as DEVELOPER_UNAVAILABLE with the preparation
+# step's own code, the unchanged-D6 cause and no execution. Like the
+# no-free-place stop (#4088), retry_checks alone admits it; record_checks (task
+# advance and the repair count) stays unchanged. The codes are the preparation
+# step's own: its Mac-side refusals and the refusals its fixed host program can
+# answer. No import of the module that holds that step is taken here.
+# REMOTE_ACCOUNT_MISSING is refused even earlier, on the Mac, before any call
+# to the host: the host entry names no folder for the role's account (for
+# example after the role moved to another account). Nothing was launched, so
+# it is retried the same way once the setting or the place is put right.
+REMOTE_PREPARE_D6_UNCHANGED = 'REMOTE_D6_UNCHANGED'
+REMOTE_PREPARE_CODES = frozenset((
+    'ARGUMENT_INVALID', 'DIRECTORY_REFUSED', 'SSH_TIMEOUT', 'CONNECTION_FAILED',
+    'HOST_FAILED', 'ANSWER_MALFORMED', 'ANSWER_TOO_LARGE', 'ROOT_REFUSED',
+    'COMMIT_UNAVAILABLE', 'COMMIT_MISMATCH', 'TREE_INVALID', 'PATH_INVALID',
+    'PATH_UNSUPPORTED', 'DIRECTORY_EXISTS', 'HOST_TIMEOUT', 'PREPARE_FAILED',
+    'REMOTE_ACCOUNT_MISSING',
+))
+
+
+def is_remote_prepare_start(developer):
+    """#3962: True only for a Claude record whose remote run stopped in preparation.
+
+    The one shared definition of the case the retry check, the dispatch gate
+    and the store's archive validation admit: a Claude Developer record in
+    DEVELOPER_UNAVAILABLE with a code the host's preparation step can return,
+    the recorded cause REMOTE_D6_UNCHANGED, and no execution. It says nothing
+    about the later no-run checks; retry_checks makes those, and an archive
+    entry was already admitted through them.
+    """
+    return (type(developer) is dict and
+            developer.get('provider_profile') == 'claude' and
+            developer.get('backend_session_semantics') == 'CLI_REPORTED_SESSION_ID' and
+            developer.get('state') == 'DEVELOPER_UNAVAILABLE' and
+            developer.get('error_code') in REMOTE_PREPARE_CODES and
+            developer.get('error_cause') == REMOTE_PREPARE_D6_UNCHANGED and
+            developer.get('execution') is None)
+
+
 # Per-route pre-spawn codes for AGY (developer_routes/agy.py + base.py run_route).
 AGY_START_FAILURE_CODES = frozenset((
     'AGY_PROFILE_INVALID', 'AGY_ENV_INVALID',
@@ -285,6 +326,29 @@ def _remote_no_place_retry_checks(record):
         provider_profile='claude',
         expected_state='DEVELOPER_UNAVAILABLE',
         admitted_codes=REMOTE_NO_FREE_PLACE_CODES,
+    )
+
+
+def _remote_prepare_retry_checks(record):
+    """Checks 1-5 for task retry-start of a Claude remote preparation stop.
+
+    #3962: the remote delegate records a run whose host refused the preparation
+    of its run directory (for example the commit it cannot provide) as
+    DEVELOPER_UNAVAILABLE with the preparation step's own code, the
+    unchanged-D6 cause and no execution, before anything was launched. Check 2
+    admits only those codes with that cause, and checks 3-5 are the
+    start-failure checks, so a usage, artifact, execution or later-step sign
+    that something ran still refuses. record_checks never reads this shape, so
+    task advance and the repair count stay as before.
+    """
+    developer = record.get('developer') if type(record) is dict else None
+    if not is_remote_prepare_start(developer):
+        return _not(1)
+    return _record_checks_for_route(
+        record,
+        provider_profile='claude',
+        expected_state='DEVELOPER_UNAVAILABLE',
+        admitted_codes=REMOTE_PREPARE_CODES,
     )
 
 
@@ -747,8 +811,8 @@ def valid_archive_state(failed):
     """True for a state an archive entry may name for this failed route (#4088).
 
     The stored pre-spawn failure state of the route, or the Claude remote
-    no-free-place state admitted by is_remote_no_free_place_start: nothing was
-    launched, so the retry is a start retry.
+    no-free-place (#4088) or preparation (#3962) state: nothing was launched,
+    so the retry is a start retry.
     """
     if type(failed) is not dict:
         return False
@@ -757,7 +821,8 @@ def valid_archive_state(failed):
         return False
     if failed.get('state') == expected_state:
         return True
-    return is_remote_no_free_place_start(failed)
+    return (is_remote_no_free_place_start(failed) or
+            is_remote_prepare_start(failed))
 
 
 # The pre-#4088 private name, kept for callers and tests that import it.
@@ -953,11 +1018,12 @@ def retry_checks(record):
     quota stop, then as a status failure that proves no work (#3232); every
     other verdict is the start-failure verdict. record_checks admits neither,
     so task advance and the repair count keep their own reading of a start
-    failure. #4088: a Claude remote no-free-place stop is the one
-    DEVELOPER_UNAVAILABLE shape admitted here, and only with its two codes and
-    the later no-run checks. #3840: an auth refusal is checked as a status
-    failure; whether the worker is still held is the dispatch gate's decision,
-    not this one.
+    failure. #4088: a Claude remote no-free-place stop is admitted here, and
+    only with its two codes and the later no-run checks. #3962: a Claude remote
+    preparation stop is admitted the same way, with the preparation step's
+    codes, the unchanged-D6 cause and the same later no-run checks. #3840: an
+    auth refusal is checked as a status failure; whether the worker is still
+    held is the dispatch gate's decision, not this one.
     """
     verdict = record_checks(record)
     if verdict.start_failure:
@@ -965,6 +1031,8 @@ def retry_checks(record):
     developer = record.get('developer') if type(record) is dict else None
     if verdict.failed_check == 1 and is_remote_no_free_place_start(developer):
         return _remote_no_place_retry_checks(record)
+    if verdict.failed_check == 1 and is_remote_prepare_start(developer):
+        return _remote_prepare_retry_checks(record)
     if verdict.failed_check != 2:
         return verdict
     if developer.get('error_code') in _EMPTY_RUN_CODES:
