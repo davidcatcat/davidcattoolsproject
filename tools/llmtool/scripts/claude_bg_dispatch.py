@@ -67,7 +67,8 @@ from llmtool.task_completion import read_d6_registration  # noqa: E402
 from llmtool import worker_dispatch  # noqa: E402
 from llmtool import active_pm_inbox, developer_assignment_inbox  # noqa: E402
 from llmtool import role_config  # noqa: E402
-from llmtool.review_dispatch import _claude_launch_quota_refusal  # noqa: E402
+from llmtool.review_dispatch import (  # noqa: E402
+    _claude_launch_quota_refusal, _limit_only_answer, _limit_reset_at)
 from llmtool.task_store import TaskStore  # noqa: E402
 
 ASSIGNMENT_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
@@ -332,6 +333,62 @@ def first_action_since(session_id, since_ms, offsets=None, paths=None):
     return None
 
 
+# #4150: Claude Code records a provider error (such as the usage-limit message)
+# as an assistant entry it made itself, not as a model answer.
+SYNTHETIC_MODEL = "<synthetic>"
+
+
+def limit_only_answer_since(paths, since_ms):
+    """``(True, reset_at)`` when the session's only answer since ``since_ms`` is the limit message.
+
+    Every assistant entry at or after ``since_ms`` must be a CLI-made error
+    entry (``isApiErrorMessage`` or the synthetic model) holding only text that
+    is a provider usage-limit message, and there must be at least one. A tool
+    call, a model answer (a verdict, a partial answer) or any other error gives
+    ``(False, None)``. ``reset_at`` is the fixed UTC stamp the message states,
+    else None. No transcript text is returned or kept.
+    """
+    seen = False
+    reset_at = None
+    for path in paths:
+        for entry in _entries(path):
+            if entry.get("type") != "assistant":
+                continue
+            at = _entry_ms(entry)
+            if at is None or at < since_ms:
+                continue
+            message = entry.get("message")
+            content = message.get("content") if type(message) is dict else None
+            if type(content) is not list or not content:
+                return False, None
+            if not (entry.get("isApiErrorMessage") is True or
+                    message.get("model") == SYNTHETIC_MODEL):
+                return False, None
+            texts = []
+            for item in content:
+                if (type(item) is not dict or item.get("type") != "text" or
+                        type(item.get("text")) is not str):
+                    return False, None
+                texts.append(item["text"])
+            text = "\n".join(texts)
+            if not _limit_only_answer(text):
+                return False, None
+            seen = True
+            reset_at = _limit_reset_at(text)
+    return (True, reset_at) if seen else (False, None)
+
+
+def _mark_limit_answer(receipt, session_id, launch_ms, role_settings):
+    """Make ``receipt`` a quota stop when the started session only answered the limit message."""
+    limited, reset_at = limit_only_answer_since(
+        transcript_paths(session_id, role_settings), launch_ms)
+    if not limited:
+        return False
+    receipt["reason"] = "QUOTA_OR_USAGE_LIMIT"
+    receipt["quota_reset_at"] = reset_at
+    return True
+
+
 def _row(rows, session_id):
     return next((row for row in rows if row["sessionId"] == session_id), None)
 
@@ -531,6 +588,7 @@ def dispatch(*, claude, target, role, task_id, prompt, repo_root, timeout, poll_
         if started is not None and row is None:
             receipt["reason"] = "SESSION_GONE"
             receipt["stop"] = stop_session(claude, started, env=account_env)
+            _mark_limit_answer(receipt, started, launch_ms, role_settings)
             return receipt
         if row is not None:
             receipt["status"], receipt["state"] = row.get("status"), row.get("state")
@@ -545,11 +603,14 @@ def dispatch(*, claude, target, role, task_id, prompt, repo_root, timeout, poll_
                                    receipt_at=_iso(_now_ms()))
                 else:
                     receipt["reason"] = "SESSION_DONE"
+                    _mark_limit_answer(receipt, started, launch_ms, role_settings)
                 return receipt
             reason = "PROMPT_NOT_DELIVERED" if no_prompt else _failure_reason(row)
             if reason is not None:
                 receipt["reason"] = reason
                 receipt["stop"] = stop_session(claude, row, env=account_env)
+                if not no_prompt:
+                    _mark_limit_answer(receipt, started, launch_ms, role_settings)
                 return receipt
             if row.get("status") in RECEIPT_STATUSES:
                 action = first_action_since(started, launch_ms, offsets,
@@ -557,6 +618,10 @@ def dispatch(*, claude, target, role, task_id, prompt, repo_root, timeout, poll_
                 if action is not None:
                     receipt.update(result="DELIVERED", reason=None, first_action=action,
                                    receipt_at=_iso(_now_ms()))
+                    return receipt
+                if (row.get("status") == "idle" and
+                        _mark_limit_answer(receipt, started, launch_ms, role_settings)):
+                    # #4150: the session ended its turn on the limit message alone.
                     return receipt
         if time.monotonic() >= deadline:
             if row is not None:
@@ -570,6 +635,8 @@ def dispatch(*, claude, target, role, task_id, prompt, repo_root, timeout, poll_
                                  row.get("status") in RECEIPT_STATUSES else
                                  "SESSION_TIMEOUT" if row is not None else
                                  "PROMPT_NOT_DELIVERED" if no_prompt else "SESSION_NOT_STARTED")
+            if row is not None:
+                _mark_limit_answer(receipt, started, launch_ms, role_settings)
             return receipt
         time.sleep(poll_interval)
 

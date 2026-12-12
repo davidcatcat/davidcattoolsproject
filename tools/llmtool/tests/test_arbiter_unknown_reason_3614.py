@@ -1,5 +1,6 @@
 """#3614: unit tests for UNKNOWN dispute arbiter claim reason and session status."""
 
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import subprocess
@@ -14,6 +15,7 @@ from llmtool import (  # noqa: E402
     review_dispatch,
     task_store,
     task_submission_cli,
+    worker_availability,
 )
 from llmtool.errors import LLMToolError  # noqa: E402
 
@@ -204,6 +206,51 @@ class ArbiterUnknownReasonDispatchTests(tdal._ArbitrateLaunchCase):
         self.assertEqual(ac['native_session_id'], tdal.CLAUDE_SESSION)
         self.assertNotIn('session_status', ac)
         self.assertEqual(ac['unknown_reason'], 'CAUSE_NOT_ESTABLISHED')
+
+    def test_claude_arbiter_session_with_only_the_limit_message_is_a_quota_stop(self):
+        # #4150: the bridge receipt for a started session whose only answer was
+        # the limit message (pinned from a recorded transcript in
+        # test_reviewer_limit_session_4150). It carries no provider text.
+        self._seed(claims=[tdal._formal_claim(actor='Codex', account_mode='CODEX_CLI')])
+        reset = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(
+            microsecond=0).strftime('%Y-%m-%dT%H:%M:%SZ')
+        receipt = {
+            'result': 'NOT_DELIVERED',
+            'actual_session_id': tdal.CLAUDE_SESSION,
+            'reason': 'QUOTA_OR_USAGE_LIMIT',
+            'quota_reset_at': reset,
+        }
+        with patch.object(review_dispatch, '_helper_script',
+                          return_value=Path('/tmp/claude_bg_dispatch.py')), \
+             patch.object(review_dispatch.subprocess, 'run',
+                          return_value=SimpleNamespace(
+                              returncode=1,
+                              stdout=json.dumps(receipt).encode('utf-8'),
+                              stderr=b'')):
+            with self.assertRaises(LLMToolError) as caught:
+                task_submission_cli.dispute_arbitrate(
+                    self.store, TASK, pr=PR, finding_id=FINDING,
+                    current_head=lambda _r, _p: HEAD,
+                    github_get=lambda _p: tdal._dispute_comment(),
+                    create_d6=self.fake_create_d6,
+                    bind_session=self.fake_bind,
+                )
+        self.assertEqual(caught.exception.review_dispatch_code, 'REVIEW_DISPATCH_OUTCOME_UNKNOWN')
+        ac = self._arbiter_claim_from_store()
+        self.assertEqual(ac['state'], 'UNKNOWN')
+        self.assertEqual(ac['unknown_reason'], 'QUOTA_OR_USAGE_LIMIT')
+        self.assertEqual(ac['native_session_id'], tdal.CLAUDE_SESSION)
+        self.assertNotIn('quota_reset_at', ac)
+        quota = self.store.get_worker_observations()['claude-reviewer']['quota']
+        self.assertEqual(quota['status'], 'FAIL')
+        self.assertEqual(quota['fresh_until'], reset)
+        # The next dispatch to that Reviewer is refused by the selection gate
+        # every arbiter and review dispatch passes before any run.
+        with self.assertRaises(LLMToolError) as refused:
+            review_dispatch._select_reviewer(
+                self.store.get(TASK), 'claude-reviewer', store=self.store)
+        self.assertEqual(refused.exception.review_dispatch_code,
+                         worker_availability.REFUSAL_CODE)
 
     def test_codex_timeout_preserves_thread_id_from_stdout(self):
         self._seed()
