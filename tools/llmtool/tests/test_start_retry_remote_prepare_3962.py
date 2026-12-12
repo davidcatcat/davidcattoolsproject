@@ -10,9 +10,13 @@ credential-shaped strings (Owner #763 A).
 """
 
 import unittest
+from unittest.mock import patch
 
 from llmtool import start_failure
+from llmtool import task_advance
 from llmtool import task_submission_cli as cli
+
+import test_task_advance as advance_fixture
 
 SOURCE = 'a' * 40
 ASSIGNMENT = '3' * 32
@@ -20,6 +24,14 @@ RETRY_ASSIGNMENT = '4' * 32
 D6_HEAD = 'c' * 40
 PM_SESSION = 'pm-start-retry'
 CAUSE = 'REMOTE_D6_UNCHANGED'
+
+
+def setUpModule():
+    advance_fixture.setUpModule()
+
+
+def tearDownModule():
+    advance_fixture.tearDownModule()
 
 
 def prepare_developer(**overrides):
@@ -192,6 +204,64 @@ class RemotePrepareRetryTests(unittest.TestCase):
         }
         # The same limit worker_dispatch.MAX_START_RETRIES_PER_TASK uses.
         self.assertEqual(start_failure.count_true_start_retries(record, limit=2), 1)
+
+
+class RemotePrepareAdvanceTests(unittest.TestCase):
+    """#3962/#3258: task advance reads this stop as task retry-start does."""
+
+    def _repair_record(self):
+        record = prepare_record()
+        record.update(state='PM_RESPONDED', completion_events=[],
+                      review_repair_claims=[])
+        return record
+
+    def test_the_shared_start_failure_reading_still_refuses_it(self):
+        record = self._repair_record()
+        # Task advance's own start-failure check and the repair count keep the
+        # narrower reading: only task retry-start admits this stop (#3258).
+        self.assertEqual(start_failure.record_checks(record),
+                         start_failure.Verdict(False, 1))
+        self.assertEqual(start_failure.retry_checks(record),
+                         start_failure.Verdict(True, None))
+        self.assertEqual(start_failure.is_account_side_failure(record['developer']),
+                         False)
+        self.assertEqual(task_advance.derive_repair_state(record), 'UNKNOWN')
+        self.assertEqual(task_advance.derive_advance_repair_state(record),
+                         'START_FAILED')
+
+    def test_advance_stops_at_the_start_failed_step_without_a_repair_claim(self):
+        repair = self._repair_record()
+        root = advance_fixture.base_record(
+            review_dispatch_claim=[{'pr': 17, 'head_sha': advance_fixture.HEAD,
+                                    'version': 1, 'state': 'DISPATCHED'}],
+            review_repair_claims=[{'head_sha': advance_fixture.HEAD,
+                                   'state': 'DISPATCHED',
+                                   'repair_task_id': repair['task_id']}])
+        writes = []
+
+        class Store:
+            def get(self, task_id):
+                return repair if task_id == repair['task_id'] else root
+
+            def compare_and_update(self, *args, **kwargs):
+                writes.append((args, kwargs))
+
+        with patch.object(task_advance, '_d6_snapshot',
+                          return_value=advance_fixture.d6()), \
+             patch.object(task_advance, '_pr_snapshot',
+                          return_value=advance_fixture.PR), \
+             patch.object(task_advance, '_review_outcomes', return_value=[{
+                 'source': 'REVIEWER', 'source_sha': advance_fixture.HEAD,
+                 'version': 1, 'outcome': 'REVIEW_FAIL', 'findings_count': 1}]):
+            result = task_advance.advance(
+                task_id=root['task_id'], store=Store(), pr_number=17,
+                github_get=lambda _path: [],
+                repair_review_call=lambda **_kwargs: self.fail('no repair may start'),
+                dispatch_review_call=lambda **_kwargs: self.fail('no review may start'))
+        self.assertEqual(writes, [])
+        self.assertEqual(result['step'], 'DEVELOPER_START_FAILED')
+        self.assertEqual(result['codes'], ['DEVELOPER_START_FAILED'])
+        self.assertEqual(result['result'], {'repair_task_id': repair['task_id']})
 
 
 if __name__ == '__main__':
