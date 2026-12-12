@@ -137,7 +137,9 @@ class CiShardFailureDetails1019Tests(unittest.TestCase):
         listing = _listing(_shard(SHARD_3, 3), _shard(SHARD_2, 2), _shard(SHARD_1, 1),
                            _job(AGGREGATE, LINUX_CHECK))
         failure = self._route(listing, {SHARD_2: BETA_LOG, SHARD_3: ALPHA_LOG})
-        self.assertEqual(self.fetched, [SHARD_1, SHARD_2])
+        # #4106 security v91 F2: the no-test scan reads every failed shard log
+        # once (shard name order); the packet still takes the first named shard.
+        self.assertEqual(self.fetched, [SHARD_1, SHARD_2, SHARD_3])
         self.assertEqual(failure['job_id'], SHARD_2)
         self.assertEqual(failure['failing_modules'], [BETA])
         self.assertNotIn('test_alpha', failure['excerpt'])
@@ -213,7 +215,9 @@ class CiShardFailureDetails1019Tests(unittest.TestCase):
         with patch.object(task_submission_cli, '_screen_text', side_effect=_ScreenStop):
             with self.assertRaises(_ScreenStop):
                 self._route(listing, {SHARD_1: ALPHA_LOG, SHARD_2: BETA_LOG})
-        self.assertEqual(self.fetched, [SHARD_1])
+        # #4106 security v91 F2: the no-test scan read both failed shard logs
+        # before the screen stop; no log is read after it and no repair is made.
+        self.assertEqual(self.fetched, [SHARD_1, SHARD_2])
         self.assertEqual(self.repairs, [])
 
 
