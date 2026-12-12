@@ -102,9 +102,13 @@ class _RepoCase(unittest.TestCase):
             path = origin / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
+        # ``files`` is the commit's tracked content.  The ignore rule arrives
+        # afterwards, as a rule added after a file was tracked, so it does not
+        # stop a listed file from being committed and tracked.
+        _git('-C', origin, 'add', '-A')
         if gitignore is not None:
             (origin / '.gitignore').write_bytes(gitignore)
-        _git('-C', origin, 'add', '-A')
+            _git('-C', origin, 'add', '-A')
         _git('-C', origin, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
              '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'one')
         sha = _git('-C', origin, 'rev-parse', 'HEAD')
