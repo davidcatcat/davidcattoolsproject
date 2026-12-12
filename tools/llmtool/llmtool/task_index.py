@@ -291,6 +291,9 @@ class TaskStatusIndex:
         self.enabled = False
         self.changed = False
         self._lock = None
+        # True once a rebuild lock attempt failed: this call must scan the store
+        # by itself as before, never wait a second bounded period.
+        self._lock_failed = False
         try:
             path = _index_path(store)
             if path is None:
@@ -305,7 +308,9 @@ class TaskStatusIndex:
                 # A full rebuild is needed: only one call may do it. A call that
                 # waited here reloads the index the other call wrote.
                 self._lock = _acquire_rebuild_lock(path.parent)
-                if self._lock is not None:
+                if self._lock is None:
+                    self._lock_failed = True
+                else:
                     try:
                         entries, _reason = _load(path, self.fingerprint)
                     except Exception:
@@ -339,13 +344,15 @@ class TaskStatusIndex:
         date. Only when no entry is usable is every record read anyway, so that
         read is done under the same lock and after reloading the written index.
         """
-        if not self.enabled or self.path is None or self._lock is not None:
+        if (not self.enabled or self.path is None or self._lock is not None or
+                self._lock_failed):
             return
         if not task_ids or any(not self._entry_is_stale(task_id)
                                for task_id in task_ids):
             return
         self._lock = _acquire_rebuild_lock(self.path.parent)
         if self._lock is None:
+            self._lock_failed = True
             return
         try:
             entries, _reason = _load(self.path, self.fingerprint)
