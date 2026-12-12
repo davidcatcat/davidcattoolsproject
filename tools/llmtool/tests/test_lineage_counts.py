@@ -607,6 +607,34 @@ class ContinuesLockTests(RecordPmCase):
         self.assertNotIn('continues', plain)
 
 
+class ContinuationCheckStoreTests(StoreCase):
+    """#4116 follow-up: the advance continuation check's shared lock and link read."""
+
+    def test_checks_share_the_lock_and_record_pm_waits_for_them(self):
+        with patch.object(task_store_module, 'LINEAGE_LOCK_TIMEOUT_SECONDS', 0.05):
+            with self.store.continues_read_lock(), self.store.continues_read_lock():
+                with self.assertRaises(LLMToolError) as caught:
+                    with self.store.continues_lock():
+                        pass
+                self.assertEqual(caught.exception.task_store_error_code,
+                                 'TASK_CONTINUES_LOCK_BUSY')
+            with self.store.continues_lock():
+                with self.assertRaises(lineage_counts.ContinuationCheckUnmade):
+                    with lineage_counts.continues_read_lock(self.store):
+                        pass
+            with lineage_counts.continues_read_lock(self.store):
+                pass   # released on every path
+
+    def test_links_read_every_record_and_an_unreadable_one_is_unmade(self):
+        first = self.task()
+        second = self.task(continues=first)
+        self.assertEqual(lineage_counts.continuation_links(self.store),
+                         {first: (None, False), second: (first, False)})
+        (self.store.root / (second + '.json')).write_bytes(b'not json')
+        with self.assertRaises(lineage_counts.ContinuationCheckUnmade):
+            lineage_counts.continuation_links(self.store)
+
+
 class ContractDigestTests(RecordPmCase):
     """F3: continues is part of the Task contract digest."""
 

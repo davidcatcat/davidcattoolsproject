@@ -7630,6 +7630,53 @@ class TaskStore:
         finally:
             os.close(directory)
 
+    @contextlib.contextmanager
+    def continues_read_lock(self):
+        """#4116 follow-up: hold the store-wide continues lock shared.
+
+        The continuation check of `task advance` (#4116) holds it while it
+        reads the continues links, so checks of many advances run side by side
+        while record-pm's exclusive continues_lock excludes them all. It writes
+        no holder metadata. A writer past the bounded wait is
+        TASK_CONTINUES_LOCK_BUSY.
+        """
+        directory = self._dirfd()
+        try:
+            lock_fd = self._lock_sidecar(
+                directory, CONTINUES_LOCK_NAME, exclusive=False,
+                code='TASK_CONTINUES_LOCK', timeout=LINEAGE_LOCK_TIMEOUT_SECONDS)
+        finally:
+            os.close(directory)
+        try:
+            yield
+        finally:
+            self._unlock_sidecar(lock_fd)
+
+    def continues_links(self):
+        """#4116 follow-up: {task_id: (continues or None, abandoned)} for every stored Task.
+
+        Read-only and cheap: each record gets the file checks and strict JSON
+        parse of _read_at but not _validate, as completion_d6_task_ids does,
+        and only its continues link and abandonment mark are kept. Nothing is
+        skipped: a record that cannot be opened, read or parsed, or whose
+        task_id does not match its file name, raises.
+        """
+        task_ids = self.task_ids()
+        directory = self._dirfd(create=False)
+        if directory is None:
+            return {}
+        try:
+            links = {}
+            for task_id in task_ids:
+                record = self._read_at(directory, task_id, validate=False)
+                if type(record) is not dict or record.get('task_id') != task_id:
+                    _fail()
+                links[task_id] = (record.get('continues'),
+                                  record.get('abandonment') is not None)
+        finally:
+            os.close(directory)
+        return links
+
     def chain_lock(self, chain_key):
         """#1502 WP-D L1: hold one continuation chain's lock exclusively.
 

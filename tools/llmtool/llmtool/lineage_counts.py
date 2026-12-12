@@ -680,18 +680,52 @@ def _mark_part(store, part):
 
 # Process-local locks stand in for the file locks only for stores that are not
 # a TaskStore (in-memory test stores, which no other process can share). A
-# TaskStore always takes its flock sidecar.
+# TaskStore always takes its flock sidecar. #4116 follow-up: each local lock is a
+# readers-writer lock, as the flock sidecar is: the continuation check of
+# task advance holds the continues lock shared, record-pm holds it exclusive.
 _LOCAL_GUARD = threading.Lock()
 _LOCAL_LOCKS = {}
 _LOCAL_HOLDERS = {}
 
 
+class _LocalReadWrite:
+    """A bounded-wait readers-writer lock for one process-local lock name."""
+
+    def __init__(self):
+        self._cond = threading.Condition(threading.Lock())
+        self._readers = 0
+        self._writer = False
+
+    def acquire(self, *, shared, timeout):
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while self._writer or (not shared and self._readers):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(remaining)
+            if shared:
+                self._readers += 1
+            else:
+                self._writer = True
+            return True
+
+    def release(self, *, shared):
+        with self._cond:
+            if shared:
+                self._readers -= 1
+            else:
+                self._writer = False
+            self._cond.notify_all()
+
+
 @contextlib.contextmanager
-def _local_lock(name, *, holder=None):
+def _local_lock(name, *, holder=None, shared=False):
     from .task_store import LINEAGE_LOCK_TIMEOUT_SECONDS
     with _LOCAL_GUARD:
-        lock = _LOCAL_LOCKS.setdefault(name, threading.Lock())
-    if not lock.acquire(timeout=LINEAGE_LOCK_TIMEOUT_SECONDS):
+        lock = _LOCAL_LOCKS.setdefault(name, _LocalReadWrite())
+    named = type(name) is tuple and name[0] == 'continues' and not shared
+    if not lock.acquire(shared=shared, timeout=LINEAGE_LOCK_TIMEOUT_SECONDS):
         error = LLMToolError('LINEAGE_LOCK_BUSY')
         if type(name) is tuple and name[0] == 'continues':
             with _LOCAL_GUARD:
@@ -701,16 +735,16 @@ def _local_lock(name, *, holder=None):
             error.continues_held_seconds = (
                 0 if started_at is None else max(0, int(time.time() - started_at)))
         raise error
-    if type(name) is tuple and name[0] == 'continues':
+    if named:
         with _LOCAL_GUARD:
             _LOCAL_HOLDERS[name] = (holder or 'pending', time.time())
     try:
         yield
     finally:
-        if type(name) is tuple and name[0] == 'continues':
+        if named:
             with _LOCAL_GUARD:
                 _LOCAL_HOLDERS.pop(name, None)
-        lock.release()
+        lock.release(shared=shared)
 
 
 def _held_parts(error):
@@ -772,6 +806,79 @@ def continues_lock(store, holder=None):
         _refuse('CONTINUES_LOCK_UNAVAILABLE')
     with stack:
         yield
+
+
+# #4116 follow-up: the continuation check of `task advance`. It reads only the
+# continues link and the abandonment mark of every stored Task, holding the
+# continues lock shared: checks of any number of advances run side by side,
+# and record-pm --continues, which holds the lock exclusive across its check
+# and create, can record no continuation while a check reads. A continuation
+# is therefore either recorded before the check took the lock (and seen by
+# it) or after the check let it go (and seen by the next check).
+class ContinuationCheckUnmade(LLMToolError):
+    """The continuation check could not be made: the lock or a record failed."""
+
+
+@contextlib.contextmanager
+def continues_read_lock(store):
+    """Hold the store-wide continues lock shared for one continuation check.
+
+    A TaskStore (or a store with its own continues_read_lock) takes its shared
+    flock; any other store takes the process-local readers-writer lock that
+    continues_lock takes exclusive. A lock that cannot be taken in its bounded
+    wait raises ContinuationCheckUnmade; the lock is released on every path.
+    """
+    from .task_store import TaskStore
+    own = getattr(store, 'continues_read_lock', None)
+    stack = contextlib.ExitStack()
+    try:
+        if isinstance(store, TaskStore) or callable(own):
+            stack.enter_context(own())
+        else:
+            stack.enter_context(_local_lock(('continues', None), shared=True))
+    except Exception:
+        raise ContinuationCheckUnmade('CONTINUATION_CHECK_LOCK_BUSY') from None
+    with stack:
+        yield
+
+
+def continuation_links(store):
+    """{task_id: (continues or None, abandoned)} for every stored Task.
+
+    A store with continues_links (TaskStore) reads each record's file once,
+    without the full record validation, which this check does not need; any
+    other store is read through store_records. Raises ContinuationCheckUnmade
+    when the store cannot be listed, a record cannot be read, an ID or link is
+    malformed or the store lists more than STORE_SCAN_MAX Tasks. Nothing is
+    written.
+    """
+    if store is None:
+        raise ContinuationCheckUnmade('CONTINUATION_CHECK_RECORD_UNREADABLE')
+    read_links = getattr(store, 'continues_links', None)
+    if callable(read_links):
+        try:
+            links = read_links()
+        except Exception:
+            raise ContinuationCheckUnmade(
+                'CONTINUATION_CHECK_RECORD_UNREADABLE') from None
+    else:
+        records = store_records(store)
+        if records is None:
+            raise ContinuationCheckUnmade('CONTINUATION_CHECK_RECORD_UNREADABLE')
+        links = {}
+        for task_id, record in records.items():
+            if record.get('task_id') != task_id:
+                raise ContinuationCheckUnmade('CONTINUATION_CHECK_RECORD_UNREADABLE')
+            links[task_id] = (record.get('continues'),
+                              record.get('abandonment') is not None)
+    if type(links) is not dict or len(links) > STORE_SCAN_MAX:
+        raise ContinuationCheckUnmade('CONTINUATION_CHECK_RECORD_UNREADABLE')
+    for task_id, value in links.items():
+        if (type(task_id) is not str or not task_id or type(value) is not tuple or
+                len(value) != 2 or type(value[1]) is not bool or
+                (value[0] is not None and type(value[0]) is not str)):
+            raise ContinuationCheckUnmade('CONTINUATION_CHECK_RECORD_UNREADABLE')
+    return links
 
 
 def acquire_chain_lock(store, key):
