@@ -2,11 +2,11 @@
   "schema_version": 1,
   "workers": {
     "codex-developer": {
-      "dispatch": "PAUSED",
+      "dispatch": "ALLOWED",
       "decided_by": "Owner",
-      "decided_at": "2026-11-11",
-      "reason": "Owner decision O1 (#1502): Codex writes no code and serves only as Reviewer (codex-reviewer) and AI Debug (codex-debug); no Codex Developer dispatch, repair or timeout continuation",
-      "evidence": "https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-6685246395"
+      "decided_at": "2026-12-12",
+      "reason": "Owner decision 2026-12-12 (relayed #289 comment 7641882105, correcting 7641610993): add a Codex Developer for large project tasks; the PM selects it and records the reason for each choice (a text rule llmtool does not enforce); its formal Reviewer is claude-reviewer; the model comes from the configuration.",
+      "evidence": "https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-7641882105"
     },
     "claude-developer": {
       "dispatch": "ALLOWED",

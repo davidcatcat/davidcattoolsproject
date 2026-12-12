@@ -68,7 +68,7 @@ Refusals not to retry unchanged:
 - **`CONTINUES_*` and `CONTINUATION_LINK_REQUIRED`:** the chain shape is refused with no override ([lineage_counts.py](llmtool/lineage_counts.py)).
 - **`MODULE_NOT_ADMITTED`, `RECEIPT_HEAD_UNRECORDED`, `RECEIPT_HEAD_MISMATCH`:** fix the Task read paths or the recorded result head first, since an unchanged rerun refuses again ([remote_test.py](llmtool/remote_test.py)).
 - **`MERGE_ACCEPTANCE_CARRY_*`:** ask the Owner again for the current head ([escalation](../../.claude/skills/ai-team-delivery/pm-continuation.md#escalate-only-when-continuing-is-not-allowed)).
-- **`REPAIR_CODEX_DEVELOPER_RETIRED`, `COMPANY_GW_DIRECT_RETIRED`:** the route is retired, so choose an `ALLOWED` Developer route ([AGENTS.md Current authority](../../AGENTS.md#current-authority-restructured-per-owner-decision-010-step-2)).
+- **`COMPANY_GW_DIRECT_RETIRED`:** the route is retired, so choose an `ALLOWED` Developer route ([AGENTS.md Current authority](../../AGENTS.md#current-authority-restructured-per-owner-decision-010-step-2)).
 
 ## Limits
 
