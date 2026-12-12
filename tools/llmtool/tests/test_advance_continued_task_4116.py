@@ -58,6 +58,17 @@ class _Store:
         raise AssertionError('a refusal must write nothing')
 
 
+class _MergeStore(_Store):
+    """Reads every stored Task and applies merge-claim writes."""
+
+    def compare_and_update(self, task_id, **kwargs):
+        self.writes.append(('compare_and_update', task_id, kwargs))
+        updates = {key: copy.deepcopy(value) for key, value in kwargs.items()
+                   if key != 'expected'}
+        self.records[task_id].update(updates)
+        return self.records[task_id]
+
+
 def record(task_id, continues=None, **changes):
     value = advance_fixture.base_record(task_id=task_id, **changes)
     value.pop('completion', None)
@@ -284,6 +295,33 @@ class AdvanceMergeActionContinuationTests(unittest.TestCase):
         self.assertNotIn('merge_attempt', store.records[A])
         outside.assert_not_called()
         self.assertEqual(store.writes, [])
+
+    def test_a_continuation_recorded_after_the_claim_does_not_stop_the_merge(self):
+        store = _MergeStore(advance_fixture.base_record(task_id=A))
+        claimed_state = []
+
+        def outside(_root, args, *_rest, **_kwargs):
+            if args[:2] == ['pr', 'merge']:
+                claimed_state.append(
+                    copy.deepcopy(store.records[A]['merge_attempt']['state']))
+                store.records[B] = record(B, continues=A)
+            return Mock(returncode=0)
+
+        result = self.merge_advance(store, outside)
+        self.assertEqual(result['step'], 'MERGED')
+        self.assertEqual(claimed_state, ['CLAIMED'])
+        self.assertIn(B, store.records)
+        self.assertEqual(store.records[A]['merge_attempt']['state'], 'MERGED')
+
+    def test_the_merge_command_is_not_passed_through_the_continuation_check(self):
+        calls = []
+        runner = Mock(return_value=Mock(returncode=0))
+        guarded = task_advance._guarded_runner(
+            lambda **_kwargs: calls.append(True), runner, gh=True)
+        guarded('/repo/task', ['pr', 'merge', '17', '--squash',
+                               '--match-head-commit', HEAD])
+        self.assertEqual(calls, [])
+        runner.assert_called_once()
 
 
 if __name__ == '__main__':

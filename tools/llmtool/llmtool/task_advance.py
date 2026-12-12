@@ -4726,8 +4726,10 @@ def _merge_once(*, store, record, number, head, pr, events, github_get,
         # Every gate passed: a real advance claims and merges from here.
         return {'step': 'MERGED', 'codes': [], 'result': None}
     if guard is not None:
-        # #4116: the second continuation check, immediately before the merge
-        # claim (the merge's outside action). A refusal here writes no claim.
+        # #4116: the merge has exactly one continuation check, made here
+        # immediately before the merge claim and never again before the merge
+        # command. A refusal after the claim would leave a claim on the Task
+        # record, so the command itself is not checked (see _READ_OR_CLEANUP_GH).
         guard(chain_only=True)
     claimed_at_time = datetime.now(timezone.utc)
     claimed_at = claimed_at_time.isoformat(timespec='microseconds').replace('+00:00', 'Z')
@@ -10274,8 +10276,11 @@ def _repair_chain_refusal(record, store, executor_task, d6, *, main_commit_call=
 _EXTERNAL_GIT = frozenset(('add', 'commit', 'merge', 'push'))
 _READ_OR_CLEANUP_GH = (['pr', 'list'], ['pr', 'view'], ['api', 'user'],
                        # The merge claim, a locked compare-and-set that the store
-                       # refuses for a PENDING or ended Task, is the re-check of
-                       # the merge.
+                       # refuses for a PENDING or ended Task, is the merge's
+                       # lineage re-check. #4116: the merge has exactly one
+                       # continuation check, placed before that claim; the merge
+                       # command is never checked again, because a refusal after
+                       # the claim was written would leave a claim.
                        ['pr', 'merge'])
 _RECORD_COMMENT_PREFIXES = (_ACTIVITY_MARKER + '\n',
                             'llmtool task advance merge provenance: ')
