@@ -1068,7 +1068,9 @@ def task_store_attempts(current, changes):
                     len(stored_failures) >= MAX_START_RETRIES_PER_TASK)
     same_profile = new_developer.get('provider_profile') == old_profile
     if (new_developer.get('state') == 'DEVELOPER_PENDING' and (
-            (old_profile == 'claude' and old_state == 'BLOCKED' and
+            (old_profile == 'claude' and
+             (old_state == 'BLOCKED' or
+              start_failure.is_remote_no_free_place_start(old_developer)) and
              (same_profile or 'start_failures' in changes)) or
             (('start_failures' in changes or (archive_full and same_profile)) and (
                 (old_profile == 'agy' and old_state == 'BLOCKED') or

@@ -295,11 +295,7 @@ _MERGED_INTO_FIELDS = frozenset(('task_id', 'pr'))
 MAX_MERGED_INTO_PR = 9999999
 # #2188 design section 3 / #3495 B1: the append-only archive of failed starts.
 MAX_START_FAILURES = 2
-_START_FAILURE_ROUTE_STATES = {
-    'claude': 'BLOCKED',
-    'agy': 'BLOCKED',
-    'gw-agent': 'DEVELOPER_UNAVAILABLE',
-}
+_START_FAILURE_ROUTE_STATES = start_failure._START_FAILURE_ROUTE_STATES
 _START_FAILURE_ENTRY_FIELDS = frozenset((
     'failed_developer', 'record_sha256', 'retry_assignment_id', 'd6_head',
     'retried_at', 'pm_session_id'))
@@ -3669,12 +3665,9 @@ def _validate_start_failures(record):
     retry_ids = set()
     for item in entries:
         failed = item.get('failed_developer') if type(item) is dict else None
-        failed_profile = failed.get('provider_profile') if type(failed) is dict else None
-        expected_state = _START_FAILURE_ROUTE_STATES.get(failed_profile)
         if (type(item) is not dict or set(item) != _START_FAILURE_ENTRY_FIELDS or
                 type(failed) is not dict or
-                expected_state is None or
-                failed.get('state') != expected_state or
+                not start_failure.valid_archive_state(failed) or
                 not _hex32(failed.get('assignment_id')) or
                 type(item['record_sha256']) is not str or
                 re.fullmatch(r'[0-9a-f]{64}', item['record_sha256']) is None or
