@@ -90,6 +90,9 @@ TREEGUARD_CREATE_UNTRUSTED = "D6_TREEGUARD_CREATE_UNTRUSTED"
 TREEGUARD_CREATE_TIMEOUT = "D6_TREEGUARD_CREATE_TIMEOUT"
 TREEGUARD_CREATE_UNAVAILABLE = "D6_TREEGUARD_CREATE_UNAVAILABLE"
 TREEGUARD_RETIRE_UNAVAILABLE = "D6_TREEGUARD_RETIRE_UNAVAILABLE"
+TREEGUARD_RETIRE_UNTRUSTED = "D6_TREEGUARD_RETIRE_UNTRUSTED"
+TREEGUARD_RETIRE_TIMEOUT = "D6_TREEGUARD_RETIRE_TIMEOUT"
+TREEGUARD_REMOVE_SECONDS = 300
 
 
 class LifecycleError(Exception):
@@ -475,7 +478,7 @@ def _treeguard_operations(setting_path=None):
     if raw is None:
         # No setting file: TreeGuard does none of the operations, and the
         # merged modules are not needed for llmtool's own creation path.
-        return {"create": False}
+        return {"create": False, "retire": False}
     setting, _command, _answer = _treeguard_modules()
     if len(raw) > TREEGUARD_SETTING_LIMIT:
         _stop(setting.SETTING_INVALID)
@@ -525,6 +528,20 @@ def _treeguard_create(canonical_root, task_id, root, branch, base_sha):
     })
     if isinstance(arguments, command.Refusal):
         _stop(TREEGUARD_CREATE_REFUSED)
+    classified = _treeguard_run(canonical_root, arguments, answer)
+    if classified.verdict == answer.DONE:
+        return
+    if classified.verdict == answer.REFUSED:
+        _stop(TREEGUARD_CREATE_REFUSED)
+    _stop(TREEGUARD_CREATE_UNTRUSTED)
+
+
+def _treeguard_run(canonical_root, arguments, answer):
+    creating = arguments[0] == "create"
+    # Execute can spend a full Git timeout bundling history before removal.
+    timeout = TREEGUARD_TIMEOUT_SECONDS
+    if arguments[0] == "retire-execute":
+        timeout += TREEGUARD_REMOVE_SECONDS + TREEGUARD_TIMEOUT_SECONDS
     try:
         result = subprocess.run(
             [sys.executable, "-B", "-m", "treeguard", "--repo",
@@ -532,11 +549,11 @@ def _treeguard_create(canonical_root, task_id, root, branch, base_sha):
             cwd=str(canonical_root), env=_treeguard_environment(canonical_root),
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, check=False,
-            timeout=TREEGUARD_TIMEOUT_SECONDS, umask=0o077)
+            timeout=timeout, umask=0o077)
     except subprocess.TimeoutExpired:
-        _stop(TREEGUARD_CREATE_TIMEOUT)
+        _stop(TREEGUARD_CREATE_TIMEOUT if creating else TREEGUARD_RETIRE_TIMEOUT)
     except OSError:
-        _stop(TREEGUARD_CREATE_UNAVAILABLE)
+        _stop(TREEGUARD_CREATE_UNAVAILABLE if creating else TREEGUARD_RETIRE_UNAVAILABLE)
     raw = result.stdout
     line = None
     if isinstance(raw, bytes) and len(raw) <= TREEGUARD_ANSWER_LIMIT:
@@ -548,12 +565,10 @@ def _treeguard_create(canonical_root, task_id, root, branch, base_sha):
             lines = text.splitlines()
             if len(lines) == 1:
                 line = lines[0]
-    classified = answer.classify(line, result.returncode)
-    if classified.verdict == answer.DONE:
-        return
-    if classified.verdict == answer.REFUSED:
-        _stop(TREEGUARD_CREATE_REFUSED)
-    _stop(TREEGUARD_CREATE_UNTRUSTED)
+    try:
+        return answer.classify(line, result.returncode)
+    except RecursionError:
+        _stop(TREEGUARD_CREATE_UNTRUSTED if creating else TREEGUARD_RETIRE_UNTRUSTED)
 
 
 def _atomic_record(path, record):
@@ -1896,11 +1911,94 @@ def _is_reviewer_record(record):
     return marked and type(branch) is str and branch.startswith("review/")
 
 
+def _treeguard_retire_command(canonical_root, operation, facts):
+    _setting, command, answer = _treeguard_modules()
+    arguments = command.build_arguments(operation, facts)
+    if isinstance(arguments, command.Refusal):
+        _stop(TREEGUARD_RETIRE_UNTRUSTED)
+    return _treeguard_run(canonical_root, arguments, answer)
+
+
+def _treeguard_refusal(reply):
+    if reply.verdict != "refused" or not isinstance(reply.code, str) or not reply.code:
+        return [TREEGUARD_RETIRE_UNTRUSTED]
+    reasons = reply.fields.get("reasons", [])
+    if not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons):
+        return [TREEGUARD_RETIRE_UNTRUSTED]
+    return [reply.code, *reasons]
+
+
+def _treeguard_plan(plan, canonical_root, execute):
+    # The setting reader already arranged the script's llmtool import path.
+    try:
+        from llmtool import treeguard_retire_step as step
+    except ImportError:
+        _stop(TREEGUARD_RETIRE_UNAVAILABLE)
+
+    head = plan["head"]
+    refs = _task_git(canonical_root, "for-each-ref", "--format=%(refname)",
+                     "--contains=" + head, "refs/remotes/origin/").stdout.splitlines()
+    if not refs and plan["publication"] in (
+            "squash_evidence", "train_squash_evidence", "reviewed_pr_merged_descendant"):
+        # Squashing breaks ancestry. Preserve the exact approved commit under
+        # a separate local branch that TreeGuard can check independently.
+        # Never move an existing ref, even on retry. Dry runs only observe.
+        archive = "refs/heads/llmtool-retired/" + head
+        if execute and _task_git(canonical_root, "update-ref", "--no-deref", archive,
+                                 head, "0" * 40, check=False).returncode:
+            existing = _task_git(canonical_root, "rev-parse", "--verify", archive, check=False)
+            if existing.returncode or existing.stdout.strip() != head:
+                _stop("D6_RETIRE_ARCHIVE_FAILED")
+        refs = [archive]
+        plan["treeguard_archive_ref"] = archive
+    paths = [path + ("/" if directory else "") for path, directory in plan["targets"]]
+    facts = dict(name=plan["task_id"], expected_head=head, integrated_into=refs[:1],
+                 regenerable=paths + plan["pycache"])
+    reply = _treeguard_retire_command(canonical_root, "retire-plan", facts)
+    decision = step.decide(reply.verdict, reply.code, reply.fields)
+    if decision.outcome == step.PROCEED:
+        plan["treeguard_facts"] = dict(facts, digest=decision.digest)
+    elif decision.outcome == step.STOP:
+        plan["reasons"].extend([reply.code, *decision.reasons])
+    elif reply.verdict == step.REFUSED and reply.code != step.RETIRE_REFUSED:
+        plan["reasons"].extend(_treeguard_refusal(reply))
+        return
+    else:
+        plan["reasons"].append(TREEGUARD_RETIRE_UNTRUSTED)
+        return
+    plan["treeguard_plan"] = {"code": reply.code, **reply.fields}
+
+
+def _treeguard_execute(plan, record_path, canonical_root):
+    facts = plan["treeguard_facts"]
+    try:
+        private = Path(tempfile.mkdtemp(prefix="treeguard-", dir=record_path.parent))
+    except OSError:
+        return ["D6_RETIRE_BACKUP_UNAVAILABLE"]
+    backup = str(private / "backup")
+    plan["treeguard_backup"] = backup
+    reply = _treeguard_retire_command(canonical_root, "retire-execute", dict(
+        facts, backup_to=backup, remove_seconds=TREEGUARD_REMOVE_SECONDS))
+    if reply.verdict != "done" or reply.code != "RETIRED":
+        return _treeguard_refusal(reply)
+    expected = {"branch": plan["branch"], "head": plan["head"]}
+    if facts["regenerable"]:
+        count = reply.fields.get("ignored_removed")
+        if type(count) is not int or count < 0:
+            return [TREEGUARD_RETIRE_UNTRUSTED]
+        expected["ignored_removed"] = count
+    return [] if reply.fields == expected else [TREEGUARD_RETIRE_UNTRUSTED]
+
+
 def _retire_plan(task_id, record, *, canonical_root, common_dir, workspace_root, squash,
+                 treeguard_setting_path=None, execute=False,
                  train_squash=None,
                  discard_uncommitted=False, unknown_evidence=None,
                  reviewed_pr_evidence=None, trust=None, owner_discard=None):
-    """Evaluate every retire gate for one task without changing anything.
+    """Evaluate every retire gate for one task. Dry runs change nothing.
+
+    Only execution may preserve a squash-merged HEAD in a separate local ref
+    after all D6 gates pass and before requesting TreeGuard's plan.
 
     With ``discard_uncommitted`` (an Owner-approved task), tracked changes and
     untracked non-ignored files become discard candidates instead of blocks.
@@ -1921,13 +2019,12 @@ def _retire_plan(task_id, record, *, canonical_root, common_dir, workspace_root,
         plan["reasons"].append("D6_RETIRE_STATE_NOT_RETIRABLE")
         return plan
     if TREEGUARD_CREATED_FIELD in record:
-        # #3989: TreeGuard retirement is a later change. Until then a tree it
-        # created is kept, and a malformed marker is refused as invalid.
         if record.get(TREEGUARD_CREATED_FIELD) is not True:
             plan["reasons"].append("D6_RETIRE_RECORD_INVALID")
-        else:
+            return plan
+        if not _treeguard_operations(treeguard_setting_path)["retire"]:
             plan["reasons"].append(TREEGUARD_RETIRE_UNAVAILABLE)
-        return plan
+            return plan
     trust_status = _trust_binding_status(record, _load_trust() if trust is None else trust)
     identity_workspace = workspace_root
     if trust_status == "rotated":
@@ -2085,10 +2182,24 @@ def _retire_plan(task_id, record, *, canonical_root, common_dir, workspace_root,
     if unknown and not plan["accepted_unknown"]:
         plan["reasons"].append("D6_RETIRE_UNKNOWN_LOCAL_STATE")
         plan["content_block"] = True
+    if not plan["reasons"] and TREEGUARD_CREATED_FIELD in record:
+        _treeguard_plan(plan, canonical_root, execute)
     return plan
 
 
 def _execute_retire(plan, record, record_path, canonical_root, common_dir, workspace_root):
+    if TREEGUARD_CREATED_FIELD in record:
+        if not plan.get("treeguard_facts"):
+            return [TREEGUARD_RETIRE_UNAVAILABLE]
+        reasons = _treeguard_execute(plan, record_path, canonical_root)
+    else:
+        reasons = _remove_local(plan, record, record_path, canonical_root, common_dir, workspace_root)
+    if reasons:
+        return reasons
+    return _record_removal(plan, record, record_path, canonical_root)
+
+
+def _remove_local(plan, record, record_path, canonical_root, common_dir, workspace_root):
     """Discard approved/regenerable files, unlock and remove one gated tree.
 
     This code deletes only exact files (Owner-approved uncommitted changes and
@@ -2198,6 +2309,12 @@ def _execute_retire(plan, record, record_path, canonical_root, common_dir, works
             except LifecycleError as exc:
                 reasons.append(exc.code)
         return reasons
+    return []
+
+
+def _record_removal(plan, record, record_path, canonical_root):
+    root = Path(plan["root"])
+    discarded_paths = sorted(plan["discard_tracked"] + plan["discard_untracked"])
     if os.path.lexists(root) or _worktree_listing(canonical_root, root) is not None:
         return ["D6_RETIRE_REMOVE_UNVERIFIED"]
     # The tree is gone from here on; a registry failure is reported, not raised.
@@ -2223,6 +2340,8 @@ def _execute_retire(plan, record, record_path, canonical_root, common_dir, works
             " pycache files=" + str(len(plan["pycache"])) +
             (" accepted unknown digest=" + plan["unknown_digest"]
              if plan["accepted_unknown"] else "")])
+    if plan.get("treeguard_backup"):
+        updated["evidence_refs"].append("TreeGuard backup: " + plan["treeguard_backup"])
     if plan.get("owner_discard"):
         # #1331 audit: task, discarded head, approval, backup and digest, time.
         approval, bundle, digest = plan["owner_discard"]
@@ -2429,7 +2548,7 @@ def rebind_device_tasks(*, canonical_root, task_ids, execute=False,
 
 
 def retire_worktrees(*, canonical_root, task_ids, execute=False, squash_evidence=None,
-                     train_evidence=None,
+                     train_evidence=None, treeguard_setting_path=None,
                      discard_uncommitted=(), unknown_evidence=None,
                      reviewed_pr_evidence=None,
                      workspace_root=None, owner_discard=None):
@@ -2489,6 +2608,7 @@ def retire_worktrees(*, canonical_root, task_ids, execute=False, squash_evidence
             try:
                 record = _read_registry_record(record_path)
                 plan = _retire_plan(task_id, record, canonical_root=canonical_root,
+                                    execute=execute, treeguard_setting_path=treeguard_setting_path,
                                     common_dir=common_dir, workspace_root=workspace_root,
                                     squash=squash_evidence.get(task_id),
                                     train_squash=train_evidence.get(task_id),
@@ -2506,7 +2626,7 @@ def retire_worktrees(*, canonical_root, task_ids, execute=False, squash_evidence
             result.update({key: plan[key] for key in (
                 "root", "branch", "head", "publication", "live_pids", "unknown_paths",
                 "unknown_count", "unknown_truncated", "unknown_digest",
-                "reviewed_pr_number") if plan.get(key)})
+                "reviewed_pr_number", "treeguard_plan", "treeguard_archive_ref") if plan.get(key)})
             if plan.get("publication") == "origin_branch":
                 result["publication_note"] = "pushed to origin/<branch>; merge not proven"
             elif plan.get("publication") == "origin_pr_head":
@@ -2529,8 +2649,13 @@ def retire_worktrees(*, canonical_root, task_ids, execute=False, squash_evidence
             retain_blocked = ((plan["content_block"] and record is not None and
                                set(reasons) <= CONTENT_REASONS) or trust_rotated)
             if not reasons and execute:
-                reasons = _execute_retire(plan, record, record_path, canonical_root,
-                                          common_dir, workspace_root)
+                try:
+                    reasons = _execute_retire(plan, record, record_path, canonical_root,
+                                              common_dir, workspace_root)
+                except LifecycleError as exc:
+                    reasons = [exc.code]
+                if plan.get("treeguard_backup"):
+                    result["treeguard_backup"] = plan["treeguard_backup"]
             if reasons:
                 all_ok = False
                 result["reasons"] = reasons

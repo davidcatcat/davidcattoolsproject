@@ -77,6 +77,17 @@ class AcceptedOperationsTests(unittest.TestCase):
                          ("task1", 3, DIGEST, "/backups/task1"))
         self.assertEqual(parsed.integrated_into, ["refs/heads/main"])
 
+    def test_retirement_binds_paths_and_head_and_limits_only_removal(self):
+        facts = {"name": "task1", "expected_head": BASE,
+                 "regenerable": ["build/", "__pycache__/module.pyc"]}
+        plan = self.parse(build("retire-plan", facts))
+        execute = self.parse(build("retire-execute", dict(
+            facts, digest=DIGEST, backup_to="/backups/task1", remove_seconds=300)))
+        for parsed in (plan, execute):
+            self.assertEqual(parsed.expected_head, BASE)
+            self.assertEqual(parsed.regenerable, facts["regenerable"])
+        self.assertEqual(execute.remove_seconds, 300)
+
     def test_rebind_arguments_are_accepted(self):
         arguments = build("rebind", {"name": "task1"})
         self.assertEqual(arguments, ["rebind", "task1"])
