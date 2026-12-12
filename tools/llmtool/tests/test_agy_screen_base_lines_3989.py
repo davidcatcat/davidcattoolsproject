@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from argparse import Namespace
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -122,6 +123,8 @@ class AgyScreenBaseLinesTests(unittest.TestCase):
             git_calls.append((tuple(argv), limit))
             if base_error:
                 raise OSError('base revision unavailable')
+            if argv[0] == 'cat-file':
+                return b''
             if argv[0] == 'show':
                 return source.encode('utf-8')
             if argv[0] == 'ls-tree':
@@ -146,57 +149,84 @@ class AgyScreenBaseLinesTests(unittest.TestCase):
             executor_task='executor-d6', read_path=[PY], write_path=[PY],
             repair_packet=None)
 
-        with patch.object(task_submission_cli, '_delegate_timeout', return_value=60), \
+        # One static block: entering every patch on an ExitStack keeps this
+        # below Python's statically nested block limit.
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(task_submission_cli, '_delegate_timeout', return_value=60))
+            stack.enter_context(
                 patch.object(task_submission_cli.repair_policy, 'load_policy',
                              return_value={'repair_max': 5, 'test_fail_max': 5,
                                            'child_max': 3, 'replan_max': 1,
                                            'review_fail_max': 6, 'parent_debug_max': 3,
                                            'group_debug_max': 3,
-                                           'waiting_notify_after_hours': 24}), \
+                                           'waiting_notify_after_hours': 24}))
+            stack.enter_context(
                 patch.object(task_submission_cli, '_delegate_d6_binding',
-                             return_value=(registration, snapshot)), \
+                             return_value=(registration, snapshot)))
+            stack.enter_context(
                 patch.object(task_submission_cli.task_completion,
-                             'validate_task_binding'), \
-                patch.object(task_submission_cli, '_reject_claude_reserved_d6'), \
+                             'validate_task_binding'))
+            stack.enter_context(
+                patch.object(task_submission_cli, '_reject_claude_reserved_d6'))
+            stack.enter_context(
                 patch.object(task_submission_cli.worker_dispatch, 'evaluate',
-                             return_value=allowed), \
+                             return_value=allowed))
+            stack.enter_context(
                 patch.object(task_submission_cli, '_assignment_paths',
-                             return_value=([PY], [PY])), \
-                patch.object(task_submission_cli, '_validate_delegate_workflow_grants'), \
+                             return_value=([PY], [PY])))
+            stack.enter_context(
+                patch.object(task_submission_cli, '_validate_delegate_workflow_grants'))
+            stack.enter_context(
                 patch.object(task_submission_cli, 'load_route_config',
                              return_value={'routes': {'agy': {
                                  'executable': 'agy', 'default_model': 'gemini-test',
                                  'default_effort': 'high', 'denied_dirs': ['.gemini'],
-                                 'state_dirs': {'policy': 'private-temp-only'}}}}), \
+                                 'state_dirs': {'policy': 'private-temp-only'}}}}))
+            stack.enter_context(
                 patch.object(task_submission_cli, '_agy_developer_profile',
-                             return_value=('gemini-test', 'high')), \
+                             return_value=('gemini-test', 'high')))
+            stack.enter_context(
                 patch.object(task_submission_cli.shutil, 'which',
-                             return_value='/usr/bin/agy'), \
+                             return_value='/usr/bin/agy'))
+            stack.enter_context(
                 patch.object(task_submission_cli, 'for_platform',
-                             return_value=boundary), \
+                             return_value=boundary))
+            stack.enter_context(
                 patch.object(task_submission_cli, '_developer_card_prefix',
-                             return_value=('', 'f' * 64)), \
-                patch.object(task_submission_cli, '_record_skill_delivery'), \
+                             return_value=('', 'f' * 64)))
+            stack.enter_context(
+                patch.object(task_submission_cli, '_record_skill_delivery'))
+            stack.enter_context(
                 patch.object(task_submission_cli, 'resolve_route_max_diff_bytes',
-                             return_value=1024 * 1024), \
+                             return_value=1024 * 1024))
+            stack.enter_context(
                 patch.object(task_submission_cli, 'resolve_route_max_prompt_bytes',
-                             return_value=5 * 1024 * 1024), \
+                             return_value=5 * 1024 * 1024))
+            stack.enter_context(
                 patch.object(task_submission_cli, '_remote_receipt_test_policy',
-                             return_value='LOCAL'), \
+                             return_value='LOCAL'))
+            stack.enter_context(
                 patch.object(task_submission_cli.task_completion,
-                             'read_d6_registration', return_value=registration), \
+                             'read_d6_registration', return_value=registration))
+            stack.enter_context(
                 patch.object(task_submission_cli.task_completion,
                              'bind_executor_task',
-                             return_value=(registration, snapshot)), \
+                             return_value=(registration, snapshot)))
+            stack.enter_context(
                 patch.object(task_submission_cli.task_completion,
-                             'collect_git_snapshot', return_value=snapshot), \
+                             'collect_git_snapshot', return_value=snapshot))
+            stack.enter_context(
                 patch.object(task_submission_cli.task_completion, '_worktree_diff',
-                             return_value=([PY], diff.encode('utf-8'))), \
+                             return_value=([PY], diff.encode('utf-8'))))
+            stack.enter_context(
                 patch.object(task_submission_cli.task_completion, '_git',
-                             side_effect=read_git), \
-                patch.object(task_submission_cli, '_task_view', return_value={}), \
+                             side_effect=read_git))
+            stack.enter_context(
+                patch.object(task_submission_cli, '_task_view', return_value={}))
+            stack.enter_context(
                 patch.object(task_submission_cli, 'run_task_direct_result_event',
-                             return_value=0):
+                             return_value=0))
             status = task_submission_cli.run_task_agy_delegate(
                 args, store=store, route_runner=route_runner)
         return status, store.task, git_calls, root
