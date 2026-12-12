@@ -26,6 +26,26 @@ the worktree, unless the policy proves the worktree's commits are already
 published; in that case it removes the worktree without writing a backup. A
 `backup` call you make yourself always writes the whole history.
 
+Both retire commands take three optional options. Without them, behaviour is as before.
+
+- `--regenerable PATH` (repeatable) names an ignored path that can be rebuilt.
+  A path ending in `/` covers what is below it; any other path is one exact
+  file. The named paths are part of the plan, so the digest covers them, and
+  `retire-execute` must name the same ones. Nothing is deleted first: the one
+  `git worktree remove` takes them, and the `RETIRED` answer carries
+  `ignored_removed`, the number of ignored files that went with it. An ignored
+  file that was not named still refuses the retire, and a tracked or unignored
+  file is judged as before whatever is named. An absolute path, or one with an
+  empty, `.`, `..` or `.git` part, is bad input (exit status 3).
+- `--expected-head SHA` names the HEAD the caller approved. A worktree whose
+  HEAD moved since it was recorded is refused with `HEAD_MISMATCH`; with this
+  option it goes on only if its HEAD is that commit and descends from the
+  recorded one. It is part of the digest, and `retire-execute` must name the
+  same one.
+- `--remove-seconds N` (`retire-execute` only; a whole number of at least 1)
+  sets the wait for the `git worktree remove` call and for no other Git call.
+  Without it every Git call keeps its fixed 120 seconds.
+
 `list`, `status`, `verify` and `reconcile` only read. `backup`, `repair` (finish an
 interrupted create or retire), `rebind` (after a reboot) and `lease-recover` (an
 expired lease whose token is lost) cover the rest. Each call prints one JSON
@@ -38,7 +58,8 @@ supplies the publication evidence and approvals; without one everything is denie
 
 - The lease is cooperative: it cannot stop a writer that does not use TreeGuard.
 - It never forces, cleans, resets or discards. A worktree with uncommitted or
-  ignored files is not removed; remove them yourself first.
+  unnamed ignored files is not removed; remove them yourself first, or name
+  the ones that can be rebuilt with `--regenerable`.
 - A squash-merged branch is not contained in `main`, so `--integrated-into`
   refuses it; supplying other evidence needs a policy in Python.
 - Repositories with configured Git filters, partial clones, submodules, config

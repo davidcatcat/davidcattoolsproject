@@ -14,7 +14,10 @@ from typing import Any, NoReturn, Sequence
 
 from treeguard import worktree_list
 from treeguard.cli_output import OutcomeKind, render
-from treeguard.engine import REFUSALS, LocalPolicy, TreeGuard
+from treeguard.engine import (
+    REFUSALS, LocalPolicy, TreeGuard, TreeGuardError, check_expected_head,
+    check_remove_seconds, normalize_regenerable,
+)
 
 TOKEN_VARIABLE = "TREEGUARD_LEASE_TOKEN"
 
@@ -70,9 +73,15 @@ def _parser() -> argparse.ArgumentParser:
         leased(retire, required=False)
         retire.add_argument("--integrated-into", action="append", default=[], metavar="REF",
                             help="full ref that must contain the worktree's HEAD")
+        retire.add_argument("--regenerable", action="append", default=[], metavar="PATH",
+                            help="ignored path that can be rebuilt; a trailing / covers what is below it")
+        retire.add_argument("--expected-head", metavar="SHA",
+                            help="the HEAD the caller approved; it must descend from the recorded one")
     retire.add_argument("--digest", required=True, help="digest printed by retire-plan")
     retire.add_argument("--backup-to", required=True,
                         help="new backup directory; written unless the policy proves the commits published")
+    retire.add_argument("--remove-seconds", type=int, metavar="N",
+                        help="seconds to wait for the removal of the worktree (default: Git's usual wait)")
     command("rebind", "accept a new device id after a reboot")
     command("reconcile", "report every disagreement; changes nothing", named=False)
     command("repair", "finish one interrupted create or retire")
@@ -86,6 +95,15 @@ def _as_json(value: Any) -> str:
 def _run(args: argparse.Namespace, engine: dict) -> tuple[str, str, dict]:
     """Run one command; return its outcome kind, code and extra fields."""
     recover = (args.holder, args.generation) if args.command == "lease-recover" else None
+    regenerable, expected_head, remove_seconds = (), None, None
+    if args.command in ("retire-plan", "retire-execute"):
+        # Bad input is refused before the repository is touched.
+        try:
+            regenerable = normalize_regenerable(args.regenerable)
+            expected_head = check_expected_head(args.expected_head)
+            remove_seconds = check_remove_seconds(getattr(args, "remove_seconds", None))
+        except TreeGuardError as exc:
+            return OutcomeKind.INVALID_INPUT, exc.reason, {}
     policy = LocalPolicy(getattr(args, "integrated_into", ()), recover)
     guard = TreeGuard(args.repo, policy, **engine)
     policy.guard = guard
@@ -125,14 +143,18 @@ def _run(args: argparse.Namespace, engine: dict) -> tuple[str, str, dict]:
         result = guard.backup(args.name, os.path.abspath(args.to), args.exclude)
         return ok, "BACKED_UP", {"backup_dir": str(result.backup_dir), "report": result.report}
     if command == "retire-plan":
-        plan = guard.retire_plan(args.name, token, args.generation)
+        plan = guard.retire_plan(args.name, token, args.generation, regenerable, expected_head)
         if plan.reasons:
             return OutcomeKind.REFUSED, "RETIRE_REFUSED", {"reasons": plan.reasons, "digest": plan.digest}
         return ok, "RETIRE_ALLOWED", {"digest": plan.digest}
     if command == "retire-execute":
         record = guard.retire_execute(args.name, args.digest, os.path.abspath(args.backup_to),
-                                      token, args.generation)
-        return ok, "RETIRED", {"branch": record["branch"], "head": record["head"]}
+                                      token, args.generation, regenerable, expected_head,
+                                      remove_seconds)
+        answer = {"branch": record["branch"], "head": record["head"]}
+        if regenerable:
+            answer["ignored_removed"] = record["ignored_removed"]
+        return ok, "RETIRED", answer
     if command == "rebind":
         guard.rebind(args.name)
         return ok, "REBOUND", {}
