@@ -1398,6 +1398,12 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
             codex_task_record_loaded = True
         return codex_task_record
 
+    def family(text, word, comment=True):  # #3830 T2
+        from . import same_family_verdict as sfv
+        return sfv.completion_family(
+            load_completion_task_record, reviewer.trusted_agent_id, text, word, comment)
+
+    verdict_word = None
     for comment in comments:
         login = (comment.get('user') or {}).get('login')
         body = comment.get('body')
@@ -1420,8 +1426,7 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
                     _rc.classify_verdict_word(marker.group(2), _rc.PLACE_MARKER_STATUS) and
                     status.group(2) == result_sha)
         marker_pass = standard and _rc.eligible_to_pass(word)
-        if marker_pass and not _review_task_family_compatible(
-                load_completion_task_record(), reviewer.trusted_agent_id):
+        if marker_pass and not family(body, word)[0]:
             unsupported_family_comment = True
         # #1019: Codex and the AGY Reviewer both return a structured, fully
         # binding PASS. Each is accepted only from its own Reviewer D6 and its
@@ -1441,8 +1446,6 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
                     if version_match is None:
                         continue
                     version = int(version_match.group(1))
-                    if not codex_task_record_loaded:
-                        load_completion_task_record()
                     from . import review_result
                     classified = review_result._comment_verdict(
                         comment, head=result_sha,
@@ -1481,8 +1484,7 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
                         type(classified) is tuple and len(classified) >= 3 and
                         _rc.eligible_to_pass(_rc.classify_verdict_word(
                             classified[2], _rc.PLACE_EVENT_OUTCOME)) and
-                        _review_task_family_compatible(
-                            codex_task_record, reviewer.trusted_agent_id) and
+                        family(body, word)[0] and
                         len(matching_claims) == 1 and bool(claim_body) and
                         claim_body == comment_body)
                 except (LLMToolError, KeyError, TypeError, ValueError, IndexError):
@@ -1498,10 +1500,8 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
                 is_formal_claude_pass(
                     body, task_id=task_id, run_id=run_id,
                     contract_digest=contract_digest, result_sha=result_sha)):
-            claude_task_record = load_completion_task_record()
             claude_family_compatible = (
-                reviewer.trusted_agent_id == 'claude-reviewer' and
-                _review_task_family_compatible(claude_task_record, 'claude-reviewer'))
+                reviewer.trusted_agent_id == 'claude-reviewer' and family(body, word)[0])
         else:
             claude_family_compatible = False
         accepted = (marker_pass and (
@@ -1523,6 +1523,7 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
             latest_outcomes.add(accepted)
         if verdict is None or key > verdict[0]:
             verdict = (key, comment, accepted)
+            verdict_word = word
     review_source = None if review is None else 'PR_REVIEW'
     # Equal timestamps give no reliable order: across the two endpoints, or
     # between an accepting and a non-accepting verdict comment (the id is
@@ -1543,13 +1544,13 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
     review_binding_verified = binding_line in body_lines
     accepting_states = ('APPROVED', 'VERDICT_COMMENT')
     missing = []
+    sf_field = None
+    if (not unsupported_family_comment and review is not None and
+            (review.get('state') in accepting_states or review_source == 'PR_COMMENT')):
+        ok, sf_field = family(review_body, verdict_word, review_source == 'PR_COMMENT')
+        unsupported_family_comment = not ok
     if unsupported_family_comment:
         missing.append('REVIEW_DEVELOPER_FAMILY_UNSUPPORTED')
-    if ('REVIEW_DEVELOPER_FAMILY_UNSUPPORTED' not in missing and review is not None and
-            (review.get('state') in accepting_states or review_source == 'PR_COMMENT')):
-        completion_task = load_completion_task_record()
-        if not _review_task_family_compatible(completion_task, reviewer.trusted_agent_id):
-            missing.append('REVIEW_DEVELOPER_FAMILY_UNSUPPORTED')
     if review is None:
         missing.append('FORMAL_REVIEW_MISSING')
     elif review.get('state') not in accepting_states or not formal_marker.search(review_body):
@@ -1628,7 +1629,7 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
             missing.append('REQUIRED_CI_FAILED')
         elif 'PENDING' in ci.get('check_outcomes', {}).values():
             missing.append('REQUIRED_CI_PENDING')
-    return {'evidence': {'pr_number': pr_number, 'head_sha': result_sha,
+    evidence = {'pr_number': pr_number, 'head_sha': result_sha,
             'pr_state': 'MERGED' if is_merged_pr else 'OPEN',
             'merge_commit_sha': pr.get('merge_commit_sha') if is_merged_pr else None,
             'formal_review_state': 'ACCEPTED' if reviewer_bound else 'UNVERIFIED',
@@ -1652,8 +1653,11 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
             'ci_workflow_name': ci['workflow_name'],
             'ci_workflow_id': ci['workflow_id'], 'ci_run_id': ci['run_id'],
             'ci_run_attempt': ci['run_attempt'], 'ci_run_number': ci['run_number'],
-            'ci_check_ids': ci['check_ids']},
-            'missing_gates': sorted(set(missing))}
+            'ci_check_ids': ci['check_ids']}
+    if sf_field is not None:
+        from . import same_family_verdict as sfv
+        sfv.add_field(evidence, sf_field)
+    return {'evidence': evidence, 'missing_gates': sorted(set(missing))}
 
 
 # #2281: names moved to the part modules are re-exported here, so every
