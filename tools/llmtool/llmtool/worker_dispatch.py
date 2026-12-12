@@ -1056,7 +1056,8 @@ def task_store_attempts(current, changes):
         return attempts
 
     # #2188 design section 3 / #3495 B1: a failed pre-spawn developer moved to
-    # PENDING is a START_RETRY for claude (BLOCKED), agy (BLOCKED with
+    # PENDING is a START_RETRY for claude (BLOCKED, or the remote no-free-place
+    # #4088 / remote preparation #3962 stops), agy (BLOCKED with
     # start_failures in changes; without start_failures, BLOCKED -> PENDING
     # stays a REASSIGN) or gw-agent (DEVELOPER_UNAVAILABLE with start_failures
     # in changes; gw-agent RECOVERY without start_failures keeps its own branch
@@ -1070,7 +1071,8 @@ def task_store_attempts(current, changes):
     if (new_developer.get('state') == 'DEVELOPER_PENDING' and (
             (old_profile == 'claude' and
              (old_state == 'BLOCKED' or
-              start_failure.is_remote_no_free_place_start(old_developer)) and
+              start_failure.is_remote_no_free_place_start(old_developer) or
+              start_failure.is_remote_prepare_start(old_developer)) and
              (same_profile or 'start_failures' in changes)) or
             (('start_failures' in changes or (archive_full and same_profile)) and (
                 (old_profile == 'agy' and old_state == 'BLOCKED') or

@@ -483,8 +483,8 @@ class StartRetryStoreFlowTests(unittest.TestCase):
         self.store.update(task_id, developer=failed)
         return task_id
 
-    def _stored_no_free_place_start(self, error_code):
-        """A stored Claude start that ended with no free place, shaped as its delegate leaves it."""
+    def _stored_no_free_place_start(self, error_code, error_cause=None):
+        """A stored Claude start that ended before a launch, shaped as its delegate leaves it."""
         request = 'Bounded plain Developer task.'
         task_id, run_id = new_id(), new_id()
         task = _record(task_id, run_id, 'pm-' + new_id(), 'pm-profile', request,
@@ -530,6 +530,8 @@ class StartRetryStoreFlowTests(unittest.TestCase):
                            provider_type='claude-cli', model='claude-test-1')
         self.store.update(task_id, developer=dispatching)
         failed = dict(dispatching, state='DEVELOPER_UNAVAILABLE', error_code=error_code)
+        if error_cause is not None:
+            failed['error_cause'] = error_cause
         self.store.update(task_id, developer=failed)
         return task_id, registration
 
@@ -602,6 +604,55 @@ class StartRetryStoreFlowTests(unittest.TestCase):
                 self.assertEqual((entry['action'], entry['decision'],
                                   entry['assignment_id']),
                                  ('START_RETRY', 'ALLOWED', retry['assignment_id']))
+
+    def test_remote_prepare_retry_is_stored_as_a_start_retry(self):
+        for code in ('COMMIT_UNAVAILABLE', 'PREPARE_FAILED'):
+            with self.subTest(code=code):
+                # One live Task per D6: each case needs its own store so the
+                # second bind is not a TASK_D6_ALREADY_BOUND conflict.
+                temp = tempfile.TemporaryDirectory()
+                self.addCleanup(temp.cleanup)
+                self.store = TaskStore(Path(temp.name).resolve() / 'tasks')
+                task_id, _registration = self._stored_no_free_place_start(
+                    code, error_cause=start_failure.REMOTE_PREPARE_D6_UNCHANGED)
+                current = self.store.get(task_id)
+                failed = current['developer']
+                self.assertEqual(
+                    (failed['state'], failed['error_code'], failed['error_cause'],
+                     failed['execution'], failed['artifact'], failed['usage']),
+                    ('DEVELOPER_UNAVAILABLE', code,
+                     start_failure.REMOTE_PREPARE_D6_UNCHANGED, None, None, None))
+                # The record-only check advance and the repair count read is unchanged.
+                self.assertEqual(start_failure.record_checks(current),
+                                 start_failure.Verdict(False, 1))
+                retry = retry_of(failed)
+                changes = {'developer': retry,
+                           'start_failures': [archive_entry(current, failed, retry)]}
+                self.assertEqual(worker_dispatch.task_store_attempts(current, changes),
+                                 [('claude-developer', 'START_RETRY')])
+                saved = self.store.d6_bind_compare_and_update(
+                    task_id, executor_task_id=D6,
+                    expected={'schema_version': 2, 'state': 'PM_RESPONDED',
+                              'developer': failed,
+                              'completion': current['completion'],
+                              'd6_unchanged': lambda s, write_paths=None: True},
+                    developer=retry, start_failures=changes['start_failures'])
+                self.assertEqual(saved['developer'], retry)
+                self.assertEqual(saved['start_failures'][0]['failed_developer'], failed)
+                entry = saved['dispatch_audit'][-1]
+                self.assertEqual((entry['action'], entry['decision'],
+                                  entry['assignment_id']),
+                                 ('START_RETRY', 'ALLOWED', retry['assignment_id']))
+                # The retried Task can then be dispatched.
+                dispatching = dict(retry, state='DEVELOPER_DISPATCHING',
+                                   provider_type='claude-cli', model='claude-test-1')
+                saved = self.store.update(task_id, developer=dispatching)
+                transition = saved['dispatch_audit'][-1]
+                self.assertEqual((transition['action'], transition['decision'],
+                                  transition['assignment_id']),
+                                 ('DISPATCH', 'ALLOWED', retry['assignment_id']))
+                self.assertTrue(worker_dispatch.authorize_dispatch(
+                    self.store, task_id, 'claude-developer', 'DISPATCH').allowed)
 
     def test_start_again_command_archives_the_no_free_place_attempt(self):
         class RetryWritten(Exception):
