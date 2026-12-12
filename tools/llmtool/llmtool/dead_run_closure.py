@@ -17,6 +17,9 @@ A Task is named only when all of these hold:
 * no other given Task continues it (its ``continues`` names this Task), repairs
   it (its ``repair_packet`` names this Task) or lists it in its lineage as the
   Task it took over from (``lineage.replaces``);
+* it is not itself a repair run whose repaired Task has not ended;
+* a record whose refusal the end-of-Task worktree cleanup keeps as evidence is
+  not named (the cleanup's own ``_refusal_sensitive`` test decides that);
 * its lineage is absent or ended (CLOSED, DROPPED, STOPPED, FAILED_FINAL);
 * it is not already ended (abandoned, merged, or a valid ``merged_into``);
 * it belongs to the given PM session.
@@ -56,6 +59,16 @@ REVIEW_CLAIM = 'REVIEW_CLAIM'
 REPAIR_CLAIM = 'REPAIR_CLAIM'
 CONTINUED = 'CONTINUED'
 REPAIRED = 'REPAIRED'
+REPAIRED_TASK_NOT_ENDED = 'REPAIRED_TASK_NOT_ENDED'
+# A repair run named by a repair packet whose original may not have ended.
+REPAIR_ORIGINAL_NOT_ENDED = REPAIRED_TASK_NOT_ENDED
+REPAIR_TASK_NOT_ENDED = REPAIRED_TASK_NOT_ENDED
+REPAIR_NOT_ENDED = REPAIRED_TASK_NOT_ENDED
+REFUSAL_EVIDENCE = 'REFUSAL_EVIDENCE'
+# The cleanup's evidence reason, under the names callers may use for it.
+KEPT_AS_EVIDENCE = REFUSAL_EVIDENCE
+EVIDENCE_REFUSAL = REFUSAL_EVIDENCE
+REFUSAL_KEPT = REFUSAL_EVIDENCE
 LINEAGE_TAKEN_OVER = 'LINEAGE_TAKEN_OVER'
 LINEAGE_NOT_ENDED = 'LINEAGE_NOT_ENDED'
 ALREADY_ENDED = 'ALREADY_ENDED'
@@ -166,8 +179,40 @@ def _lineage_reason(record):
     return None if state in _LINEAGE_ENDED else LINEAGE_NOT_ENDED
 
 
-def _reason(record, pm_session, continued, repaired, replaced):
+def _task_ended(record):
+    """True when the cleanup would treat this record as an ended Task."""
+    if type(record) is not dict:
+        return False
+    lineage = record.get('lineage')
+    if type(lineage) is dict and lineage.get('state') in _LINEAGE_ENDED:
+        return True
+    try:
+        from . import task_end_worktrees
+        return bool(task_end_worktrees._record_ended(record))
+    except Exception:
+        return False
+
+
+def _repair_original_not_ended(record, records_by_id):
+    """True when the Task a repair packet names has not ended (or is unknown)."""
+    original = _repair_original(record)
+    if original is None:
+        return False
+    return not _task_ended(records_by_id.get(original))
+
+
+def _refusal_evidence(record):
+    """True when the cleanup keeps this record's refusal as evidence."""
+    try:
+        from . import task_end_worktrees
+        return bool(task_end_worktrees._refusal_sensitive(record))
+    except Exception:
+        return False
+
+
+def _reason(record, pm_session, continued, repaired, replaced, records_by_id=None):
     """(task_id or None, reason or None) for one given record."""
+    records_by_id = records_by_id or {}
     if type(record) is not dict:
         return None, DOUBT
     task_id = record.get('task_id')
@@ -178,6 +223,8 @@ def _reason(record, pm_session, continued, repaired, replaced):
     try:
         if _already_ended(record):
             return task_id, ALREADY_ENDED
+        if _refusal_evidence(record):
+            return task_id, REFUSAL_EVIDENCE
         developer_reason = _developer_reason(record.get('developer'))
         if developer_reason is not None:
             return task_id, developer_reason
@@ -197,6 +244,8 @@ def _reason(record, pm_session, continued, repaired, replaced):
             return task_id, REPAIRED
         if task_id in replaced:
             return task_id, LINEAGE_TAKEN_OVER
+        if _repair_original_not_ended(record, records_by_id):
+            return task_id, REPAIRED_TASK_NOT_ENDED
         return task_id, _lineage_reason(record)
     except Exception:
         return task_id, DOUBT
@@ -208,9 +257,16 @@ def dead_run_closure(records, pm_session):
         raise ValueError('invalid PM session')
     given = _as_records(records)
     continued, repaired, replaced = _links(given)
+    records_by_id = {}
+    for record in given:
+        if type(record) is dict:
+            task_id = record.get('task_id')
+            if _hex32(task_id):
+                records_by_id.setdefault(task_id, record)
     safe_to_end, left_out = [], []
     for record in given:
-        task_id, reason = _reason(record, pm_session, continued, repaired, replaced)
+        task_id, reason = _reason(record, pm_session, continued, repaired,
+                                  replaced, records_by_id)
         if reason is None:
             safe_to_end.append(task_id)
         else:

@@ -10,7 +10,8 @@
   var POLL_MS = 3000;
   var INK = "#3b2f3a";
   var ROUTES = [["claude", "Claude Dev", "#ff9a5a"], ["agy", "AGY", "#5aa9ff"],
-    ["opencode", "OpenCode", "#5fcf9a"], ["gw-agent", "家用 LLM", "#a98bff"]];
+    ["opencode", "OpenCode", "#5fcf9a"], ["gw-agent", "家用 LLM", "#a98bff"],
+    ["codex", "Codex Dev", "#8b93a6"]];
   var OTHER = "#b9aec0";
   var reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -115,6 +116,11 @@
   function ask(node, key) { node.setAttribute("data-info", key); return node; }
 
   var belts = {}, lamps = {}, car, ibelt, truck, puff, shipBig, wall = {}, MACH, REV, DESKS = [], pmFig, pmLab, DOCS = [], advFig;
+  // Owner 2026-12-12: desks and repair benches belong to no AI. An AI that is
+  // working takes a free desk (or bench) and keeps it while it works there.
+  var SEATS = { desk: [], bench: [] };
+  // where each AI sits in the rest room (left edge from the room's left): sofa, sofa, armchair
+  var REST_SEATS = [8, 48, 102, 142, 204];
   var BEDS = [[R.clinic.x + 18, R.clinic.y + 118], [R.clinic.x + 184, R.clinic.y + 118]];
   var winN = 0;
   function win(room, dx, w) {
@@ -190,19 +196,30 @@
     dec("mailbox", R.owner.x + 16, R.owner.y + 50, 5); dec("cabinet", R.owner.x + 24, R.owner.y + 116, 4);
     dec("desk", R.advisor.x + 20, R.advisor.y + 110, 4); dec("shelf", R.advisor.x + 150, R.advisor.y + 90, 4);
     dec("lamp", R.advisor.x + 104, R.advisor.y + 100, 4); dec("tall", R.advisor.x + 196, R.advisor.y + 150, 3);
+    // One desk and one bench per AI, so every AI that works finds a free one;
+    // past four AIs the desks close up and the benches go three to a row.
+    var deskStep = Math.min(126, Math.floor(500 / ROUTES.length));
+    var benchCols = ROUTES.length > 4 ? 3 : 2, benchStep = benchCols === 3 ? 120 : 180;
     ROUTES.forEach(function (r, i) {
-      var d = { route: r[0], title: r[1], color: r[2], ri: i, desk: R.dev.x + 26 + i * 126,
-        bench: R.repair.x + 24 + (i % 2) * 180, brow: Math.floor(i / 2) * 64, workers: [] };
-      DESKS.push(d);
-      dec("desk", d.desk - 6, R.dev.y + 112, 4); dec("monitor", d.desk + 46, R.dev.y + 92, 3);
-      lab(r[1], d.desk + 30, R.dev.y + 152);
-      dec("bench", d.bench - 4, R.repair.y + 76 + d.brow, 4); lab(r[1], d.bench + 24, R.repair.y + 94 + d.brow);
+      DESKS.push({ route: r[0], title: r[1], color: r[2], ri: i, step: deskStep, bstep: benchStep,
+        desk: null, bench: null, brow: 0, workers: [] });
+      var desk = { x: R.dev.x + 26 + i * deskStep, route: null };
+      dec("desk", desk.x - 6, R.dev.y + 112, 4); dec("monitor", desk.x + 46, R.dev.y + 92, 3);
+      desk.lab = lab("", desk.x + 30, R.dev.y + 152); desk.lab.style.visibility = "hidden";
+      SEATS.desk.push(desk);
+      var bench = { x: R.repair.x + 24 + (i % benchCols) * benchStep, row: Math.floor(i / benchCols) * 64, route: null };
+      dec("bench", bench.x - 4, R.repair.y + 76 + bench.row, 4);
+      bench.lab = lab("", bench.x + 24, R.repair.y + 94 + bench.row); bench.lab.style.visibility = "hidden";
+      SEATS.bench.push(bench);
     });
     dec("tall", R.dev.x + 506, R.dev.y + 118, 3);
-    dec("sofa", R.rest.x + 16, R.rest.y + 70, 6); dec("sofa", R.rest.x + 150, R.rest.y + 70, 6);
-    dec("cooler", R.rest.x + 20, R.rest.y + 130, 3); dec("coffee", R.rest.x + 60, R.rest.y + 150, 4);
-    dec("plant", R.rest.x + 232, R.rest.y + 138, 4); dec("books", R.rest.x + 150, R.rest.y + 160, 3);
-    var rrug = box("v-rug", R.rest.x + 100, R.rest.y + 136, 110, 44); rrug.style.background = "#b4dc7c";
+    // Owner 2026-12-12: one seat per AI. Two sofas and an armchair in a row,
+    // the drinks and the rug below.
+    dec("sofa", R.rest.x + 8, R.rest.y + 70, 6); dec("sofa", R.rest.x + 102, R.rest.y + 70, 6);
+    dec("armchair", R.rest.x + 200, R.rest.y + 70, 6);
+    dec("cooler", R.rest.x + 14, R.rest.y + 130, 3); dec("coffee", R.rest.x + 46, R.rest.y + 152, 4);
+    dec("plant", R.rest.x + 240, R.rest.y + 138, 4); dec("books", R.rest.x + 196, R.rest.y + 162, 3);
+    var rrug = box("v-rug", R.rest.x + 90, R.rest.y + 136, 110, 44); rrug.style.background = "#b4dc7c";
     dec("rack", R.test.x + 262, R.test.y + 40, 4);
     dec("sign", R.ext.x + 76, R.ext.y + 150, 4); dec("bench2", R.ext.x + 10, R.ext.y + 160, 4);
     dec("lamp", R.review.x + 262, R.review.y + 118, 4); dec("stamp", R.review.x + 136, R.review.y + 100, 3);
@@ -353,6 +370,30 @@
     if (c.issue) return "#" + c.issue;
     return c.short || "UNKNOWN";
   }
+  // Give each working AI a desk (or bench): the one it already holds, else the
+  // first free one. The seat's sign shows who sits there; a free seat has none.
+  function seat(kind, working) {
+    var list = SEATS[kind];
+    list.forEach(function (s) {
+      var i = routeIndex(s.route);
+      if (i < 0 || !working(i)) s.route = null;
+    });
+    DESKS.forEach(function (dk, i) {
+      var held = null;
+      list.forEach(function (s) { if (s.route === dk.route) held = s; });
+      if (!held && working(i)) {
+        held = list.filter(function (s) { return s.route === null; })[0] || null;
+        if (held) held.route = dk.route;
+      }
+      if (kind === "desk") dk.desk = held ? held.x : null;
+      else { dk.bench = held ? held.x : null; dk.brow = held ? held.row : 0; }
+    });
+    list.forEach(function (s) {
+      var i = routeIndex(s.route);
+      s.lab.textContent = i < 0 ? "" : ROUTES[i][1];
+      s.lab.style.visibility = i < 0 ? "hidden" : "visible";
+    });
+  }
   function reviewing(c) { return !!c.running || (c.wait || "").indexOf("審查進行中") >= 0; }
   // Every card gets a room; the ones a figure or a machine is working on also
   // get a fixed spot next to it. The rest wait in the room's queue area.
@@ -390,17 +431,22 @@
     // spots: developers' desks (three tickets a desk), repair benches (two), reviewers, machines
     m.rooms.dev.forEach(function (c) { var i = routeIndex(c.route); if (i >= 0 && m.devs[i].dev.length < 3) m.devs[i].dev.push(c); });
     m.rooms.repair.forEach(function (c) { var i = routeIndex(c.route); if (i >= 0 && c.running && m.devs[i].fix.length < 2) m.devs[i].fix.push(c); });
+    seat("desk", function (i) { return m.devs[i].dev.length > 0; });
+    seat("bench", function (i) { return m.devs[i].fix.length > 0; });
     DESKS.forEach(function (dk, i) {
       var v = m.devs[i], n = v.dev.length, k = v.fix.length;
       v.dev.forEach(function (c, j) {
-        var fx = n > 1 ? dk.desk + j * 38 - 10 : dk.desk;
+        var gap = Math.min(38, Math.floor((dk.step - 24) / 3));
+        var fx = n > 1 ? dk.desk + j * gap - 10 : dk.desk;
         c._fig = [fx, R.dev.y + 72];
-        m.spot[c.id] = n > 1 ? [fx - 2, R.dev.y + (j === 1 ? 37 : 53), j === 1 ? 96 : 72] : [dk.desk - 4, R.dev.y + 132, 118];
+        m.spot[c.id] = n > 1 ? [fx - 2, R.dev.y + (j === 1 ? 37 : 53), Math.min(j === 1 ? 96 : 72, dk.step - 8)]
+          : [dk.desk - 4, R.dev.y + 132, Math.min(118, dk.step - 8)];
       });
       v.fix.forEach(function (c, j) {
         var fx = k > 1 ? dk.bench + j * 38 - 6 : dk.bench;
         c._fig = [fx, R.repair.y + 32 + dk.brow];
-        m.spot[c.id] = k > 1 ? [dk.bench + 74, R.repair.y + 30 + dk.brow + j * 16, 100] : [dk.bench + 56, R.repair.y + 44 + dk.brow, 118];
+        m.spot[c.id] = k > 1 ? [dk.bench + 74, R.repair.y + 30 + dk.brow + j * 16, Math.min(100, dk.bstep - 78)]
+          : [dk.bench + 56, R.repair.y + 44 + dk.brow, Math.min(118, dk.bstep - 60)];
       });
     });
     REV.forEach(function (r) { m.rev[r.key] = { list: [], now: [] }; });
@@ -796,7 +842,7 @@
       dk.workers.forEach(function (w) { if (want.some(function (x) { return x.key === w.key; })) keep[w.key] = w; else free.push(w); });
       var nextWorkers = [];
       want.forEach(function (x) {
-        var w = keep[x.key], pos = x.c ? x.c._fig : [R.rest.x + 12 + (i % 2) * 52 + Math.floor(i / 2) * 134, R.rest.y + 46];
+        var w = keep[x.key], pos = x.c ? x.c._fig : [R.rest.x + (REST_SEATS[i] !== undefined ? REST_SEATS[i] : 12 + i * 40), R.rest.y + 46];
         if (!w) {
           w = free.shift();
           if (w) { w.key = x.key; moveFig(w, pos[0], pos[1]); }

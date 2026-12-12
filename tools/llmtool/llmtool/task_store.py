@@ -28,6 +28,7 @@ from .action_contract import TaskBinding
 from .diagnostics import validate_provider_usage
 from .errors import LLMToolError
 from . import file_ops
+from . import project_key
 from . import repair_policy, review_classify, run_budget
 from . import start_failure
 from . import developer_run_place
@@ -291,16 +292,45 @@ FIELDS = _FIELDS_V2_ROUTE_COMPLETION | frozenset((
     'review_exception', 'lineage', 'review_disputes', 'waiting', 'continues',
     'file_ops', 'file_ops_evidence', 'file_ops_reservation',
     'start_failures', 'repair_packet', 'read_scope_advice', 'issue', 'merged_into'))
+# #3560: the optional project binding the A13.1 binding rule
+# (task_project_binding.resolve_task_project_binding) reads: the project the
+# Task belongs to, the binding digest of that project's trust and the audit
+# digest of the trust file. All three are given together when the Task is
+# created and never at any other time; a record without them is unchanged.
+# They are not in FIELDS, so no update can write them.
+PROJECT_BINDING_FIELDS = frozenset(('project_id', 'trust_binding_sha256', 'trust_sha256'))
+_PROJECT_BINDING_DIGEST_FIELDS = ('trust_binding_sha256', 'trust_sha256')
+TASK_PROJECT_BINDING_INVALID = 'TASK_PROJECT_BINDING_INVALID'
+TASK_PROJECT_BINDING_IMMUTABLE = 'TASK_PROJECT_BINDING_IMMUTABLE'
+
+
+def _valid_project_binding(record):
+    """True when ``record`` carries no project binding or a whole, well-formed one.
+
+    A binding is all three fields: a project key the strict project key check
+    accepts and two 64-character lower-case hexadecimal digests. A partial
+    binding, a null, a wrong type or a malformed value is refused.
+    """
+    present = PROJECT_BINDING_FIELDS & set(record)
+    if not present:
+        return True
+    if present != PROJECT_BINDING_FIELDS:
+        return False
+    try:
+        project_key.check_key(record['project_id'])
+    except project_key.ProjectKeyError:
+        return False
+    return all(type(record[key]) is str and
+               re.fullmatch(r'[0-9a-f]{64}', record[key]) is not None
+               for key in _PROJECT_BINDING_DIGEST_FIELDS)
+
+
 # #3308: optional marker on a Task whose work went into another Task's merged PR.
 _MERGED_INTO_FIELDS = frozenset(('task_id', 'pr'))
 MAX_MERGED_INTO_PR = 9999999
 # #2188 design section 3 / #3495 B1: the append-only archive of failed starts.
 MAX_START_FAILURES = 2
-_START_FAILURE_ROUTE_STATES = {
-    'claude': 'BLOCKED',
-    'agy': 'BLOCKED',
-    'gw-agent': 'DEVELOPER_UNAVAILABLE',
-}
+_START_FAILURE_ROUTE_STATES = start_failure._START_FAILURE_ROUTE_STATES
 _START_FAILURE_ENTRY_FIELDS = frozenset((
     'failed_developer', 'record_sha256', 'retry_assignment_id', 'd6_head',
     'retried_at', 'pm_session_id'))
@@ -667,6 +697,9 @@ _REMOTE_TEST_RECEIPT_SHAPES = (
 
 
 _REMOTE_TEST_ATTEMPT_RESULTS = frozenset(('TIMEOUT', 'UNAVAILABLE', 'UNKNOWN'))
+# #4070: an append that would put an older hosted run after a newer receipt of
+# its head is refused here, so the hosted command records its stale outcome.
+REMOTE_TEST_RECEIPT_STALE = 'REMOTE_TEST_RECEIPT_STALE'
 
 
 def _remote_test_local_stamp(value):
@@ -698,6 +731,30 @@ def _remote_test_receipt_stamp(receipt):
         return datetime.fromisoformat(ended[:-1] + '+00:00')
     except ValueError:
         return None
+
+
+def _remote_test_receipt_is_stale(receipt, receipts):
+    """#4070: True when ``receipt`` ends before a receipt already stored for its head.
+
+    Only a hosted receipt (one carrying its ``actions`` block) is judged: its
+    stamp is the run's own end. Every stored receipt of the same head is read
+    through the same ``_remote_test_receipt_stamp``, so a hosted receipt and an
+    EC2 receipt compare by one rule. An unreadable stamp cannot prove the new
+    receipt older, so it does not refuse.
+    """
+    if type(receipt) is not dict or type(receipt.get('actions')) is not dict:
+        return False
+    ended = _remote_test_receipt_stamp(receipt)
+    if ended is None:
+        return False
+    head = receipt.get('source_sha')
+    for existing in receipts:
+        if type(existing) is not dict or existing.get('source_sha') != head:
+            continue
+        recorded = _remote_test_receipt_stamp(existing)
+        if recorded is not None and recorded > ended:
+            return True
+    return False
 
 
 def later_remote_test_host_outcome(record, receipt, *, executor_task, sha):
@@ -1649,6 +1706,12 @@ def _valid_pm_session_binding(record, provenance):
 
 # An adoption audit entry: the original three fields, or those plus each side's
 # runtime, the new account and the liveness evidence the move relied on (#683).
+# #4109: every PM switch adds one entry to every open Task of the old session, so
+# a small bound was reached by age alone (32 switches in five weeks) and then
+# refused the whole switch. Old entries cannot be dropped instead: remote test
+# receipts stay bound to earlier sessions through this chain. An entry is about
+# 320 bytes, so this bound costs a record about 330 KiB at most.
+PM_SESSION_ADOPTIONS_MAX = 1024
 _PM_ADOPTION_FIELDS = frozenset(('old_session_key', 'new_session_key', 'at'))
 _PM_ADOPTION_AUDIT_FIELDS = _PM_ADOPTION_FIELDS | frozenset((
     'old_runtime', 'new_runtime', 'new_account', 'liveness'))
@@ -3656,12 +3719,9 @@ def _validate_start_failures(record):
     retry_ids = set()
     for item in entries:
         failed = item.get('failed_developer') if type(item) is dict else None
-        failed_profile = failed.get('provider_profile') if type(failed) is dict else None
-        expected_state = _START_FAILURE_ROUTE_STATES.get(failed_profile)
         if (type(item) is not dict or set(item) != _START_FAILURE_ENTRY_FIELDS or
                 type(failed) is not dict or
-                expected_state is None or
-                failed.get('state') != expected_state or
+                not start_failure.valid_archive_state(failed) or
                 not _hex32(failed.get('assignment_id')) or
                 type(item['record_sha256']) is not str or
                 re.fullmatch(r'[0-9a-f]{64}', item['record_sha256']) is None or
@@ -3782,6 +3842,11 @@ def _validate(record, *, strict=True, repository_pattern=None):
         keys.discard('issue')
         if type(record['issue']) is not int or not 1 <= record['issue'] <= MAX_TASK_ISSUE:
             _fail('TASK_ISSUE_INVALID')
+    if PROJECT_BINDING_FIELDS & keys:
+        # #3560: optional; a record without the binding stays valid and reads as before.
+        keys -= PROJECT_BINDING_FIELDS
+        if not _valid_project_binding(record):
+            _fail(TASK_PROJECT_BINDING_INVALID)
     if 'merged_into' in keys:
         # #3308: optional; a record without it stays valid and reads exactly as before.
         keys.discard('merged_into')
@@ -3878,7 +3943,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
             _fail('TASK_ABANDONMENT_INVALID')
     if 'pm_session_adoptions' in record:
         adoptions = record['pm_session_adoptions']
-        if type(adoptions) is not list or len(adoptions) > 32:
+        if type(adoptions) is not list or len(adoptions) > PM_SESSION_ADOPTIONS_MAX:
             _fail('PM_SESSION_ADOPTION_INVALID')
         for item in adoptions:
             if (type(item) is not dict or
@@ -5814,6 +5879,9 @@ class TaskStore:
                 time.sleep(TASK_UPDATE_LOCK_POLL_SECONDS)
 
     def create(self, record):
+        if type(record) is dict and not _valid_project_binding(record):
+            # #3560: refused before any gate, lock or write, so nothing is written.
+            _fail(TASK_PROJECT_BINDING_INVALID)
         if type(record) is dict and 'lineage' in record:
             # #1502 WP-D D10: a new Task is created first, then labelled by record_lineage.
             _fail('TASK_LINEAGE_TRANSITION_INVALID')
@@ -6487,7 +6555,7 @@ class TaskStore:
         current = self.get(task_id)
         if current.get('pm_session_id') != old_session_key:
             raise TaskStoreConflict() from None
-        if len(current.get('pm_session_adoptions', [])) >= 32:
+        if len(current.get('pm_session_adoptions', [])) >= PM_SESSION_ADOPTIONS_MAX:
             _fail('PM_SESSION_ADOPTION_LIMIT')
         audit = list(current.get('pm_session_adoptions', []))
         audit.append({'old_session_key': old_session_key,
@@ -6818,6 +6886,8 @@ class TaskStore:
                 if existing != receipt:
                     _fail('REMOTE_TEST_RECEIPT_CONFLICT')
                 return existing
+            if _remote_test_receipt_is_stale(receipt, receipts):
+                _fail(REMOTE_TEST_RECEIPT_STALE)
             # Only the current PM session records new receipts; earlier
             # sessions of an adoption chain are accepted on read only.
             if receipt.get('pm_session') != current.get('pm_session_id'):
@@ -8157,6 +8227,10 @@ class TaskStore:
         if 'issue' in changes:
             # #1817 W2a F1: issue is written once, when submit/record-pm creates the Task.
             _fail('TASK_ISSUE_IMMUTABLE')
+        if PROJECT_BINDING_FIELDS & set(changes):
+            # #3560: the project binding is given only when the Task is created;
+            # no update adds, changes or removes it. Refused before the lock.
+            _fail(TASK_PROJECT_BINDING_IMMUTABLE)
         if 'file_ops' in changes:
             _fail('TASK_FILE_OPS_IMMUTABLE')
         if 'file_ops_evidence' in changes and (
@@ -8805,7 +8879,7 @@ class TaskStore:
             _check_start_failures_write(current, changes)
             immutable = {'schema_version', 'task_id', 'run_id', 'pm_session_id',
                          'created_at', 'task_contract', 'task_binding', 'record_sha256',
-                         'continues', 'file_ops', 'issue'}
+                         'continues', 'file_ops', 'issue'} | PROJECT_BINDING_FIELDS
             writable = FIELDS - immutable
             if trusted_pm_session_adoption:
                 writable = writable | {'pm_session_id'}

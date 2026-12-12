@@ -3828,11 +3828,19 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
                      review_version, disputed_head, reviewer_key,
                      finding_section, dispute_text, dispute_text_sha256,
                      create_d6=None, dispatch_session=None, bind_session=None,
-                     codex_runner=None):
-    """Claim once, create a read-only arbiter D6, bind and launch the arbiter."""
+                     codex_runner=None, review_kind=review_classify.KIND_FORMAL):
+    """Claim once, create a read-only arbiter D6, bind and launch the arbiter.
+
+    #4111: review_kind is the kind of the disputed review. A finding of a
+    security FAIL is arbitrated in the security kind: the disputed version is
+    checked in the security version space and the arbiter claim's version
+    must fit that space too. A formal dispute keeps the formal kind.
+    """
     from . import dispute_arbiter
     from .review_repair import dispute_refuse
 
+    if review_kind not in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY):
+        dispute_refuse('DISPUTE_ARGUMENT_INVALID')
     task = store.get(task_id)
     if type(task) is not dict or task.get('task_id') != task_id:
         dispute_refuse('DISPUTE_TASK_INVALID')
@@ -3842,12 +3850,13 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
     try:
         _, executor, head, _base, selected = _preflight(
             store, task_id, executor_task, pr_number, review_version,
-            task=task, reviewer=reviewer_key, kind='formal')
+            task=task, reviewer=reviewer_key, kind=review_kind)
     except LLMToolError as exc:
         code = getattr(exc, 'review_dispatch_code', None)
         if code == 'REVIEW_PROMPT_PR_HEAD_MISMATCH':
             dispute_refuse('DISPUTE_STALE')
         if code in ('REVIEWER_NOT_ALLOWED', 'REVIEWER_SAME_FAMILY',
+                    'SECURITY_REVIEWER_SAME_FAMILY',
                     'REVIEWER_FAMILY_UNSUPPORTED', 'REVIEWER_INVALID'):
             dispute_refuse('DISPUTE_ARBITER_UNAVAILABLE')
         raise
@@ -3898,6 +3907,9 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
         type(review_classify.recorded_version(c)) is int and not isinstance(review_classify.recorded_version(c), bool)
     ]
     version = max([review_version, *recorded_versions]) + 1
+    if (review_kind == review_classify.KIND_SECURITY and
+            not review_classify.version_fits_kind(version, review_kind)):
+        _refuse('REVIEW_VERSION_RANGE_INVALID')
     reviewer_task = 'reviewer-' + os.urandom(10).hex()
     now = _now()
     claim = {
@@ -4002,7 +4014,7 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
         try:
             _, _, current_head, _, _ = _preflight(
                 store, task_id, executor_task, pr_number, review_version,
-                reviewer=selected, kind='formal')
+                reviewer=selected, kind=review_kind)
         except LLMToolError as exc:
             if getattr(exc, 'review_dispatch_code', None) == 'REVIEW_PROMPT_PR_HEAD_MISMATCH':
                 dispute_refuse('DISPUTE_STALE')
@@ -4078,7 +4090,7 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
         try:
             _, _, current_head, _, _ = _preflight(
                 store, task_id, executor_task, pr_number, review_version,
-                reviewer=selected, kind='formal')
+                reviewer=selected, kind=review_kind)
         except LLMToolError as exc:
             if getattr(exc, 'review_dispatch_code', None) == 'REVIEW_PROMPT_PR_HEAD_MISMATCH':
                 dispute_refuse('DISPUTE_STALE')

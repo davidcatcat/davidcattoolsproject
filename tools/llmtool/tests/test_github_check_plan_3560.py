@@ -432,7 +432,7 @@ class PurityTest(unittest.TestCase):
                      'http', 'shutil'):
             self.assertNotIn(name, names)
 
-    def test_only_the_flow_module_imports_the_new_one(self):
+    def test_only_the_flow_and_project_merge_gate_modules_import_it(self):
         package = Path(github_check_plan.__file__).resolve().parent
         importers = []
         for path in sorted(package.rglob('*.py')):
@@ -440,7 +440,8 @@ class PurityTest(unittest.TestCase):
                 continue
             if 'github_check_plan' in path.read_text(encoding='utf-8'):
                 importers.append(path.name)
-        self.assertEqual(importers, ['github_check_flow.py'])
+        self.assertEqual(importers,
+                         ['github_check_flow.py', 'project_merge_gate.py'])
 
 
 if __name__ == '__main__':

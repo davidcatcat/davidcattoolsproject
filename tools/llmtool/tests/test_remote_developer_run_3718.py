@@ -241,7 +241,10 @@ class FullRunOrderAndD6StateTests(unittest.TestCase):
                 ['prepare', 'caller',
                  ('ssh', '-F', '/dev/null', '-T', '-o', 'BatchMode=yes',
                   '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes',
-                  '-o', 'PermitLocalCommand=no', 'runner@build-host.example', 'python3', '-'),
+                  '-o', 'PermitLocalCommand=no',
+                  '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15',
+                  '-o', 'ServerAliveCountMax=3',
+                  'runner@build-host.example', 'python3', '-'),
                  'caller', 'collect', 'remove'],
             )
             self.assertEqual([c[0] for c in dir_t.calls], ['prepare', 'collect', 'remove'])

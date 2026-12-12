@@ -104,6 +104,9 @@ _UNKNOWN_CONCLUSIONS = frozenset({
     'cancelled', 'skipped', 'neutral', 'stale', 'action_required', 'startup_failure'
 })
 HOSTED_WORKFLOW_DISABLED = 'HOSTED_WORKFLOW_DISABLED'
+# A hosted run that ended before an already-recorded receipt for its head is
+# closed as an outcome, so the later receipt stays the head's newest.
+HOSTED_STALE_PENDING = 'HOSTED_STALE_PENDING'
 _HOSTED_WORKFLOW_API_PATH = 'actions/workflows/' + _HOSTED_WORKFLOW_PATH.rsplit('/', 1)[-1]
 
 
@@ -303,6 +306,61 @@ def _parse_dispatched_at(val):
     return dt.astimezone(timezone.utc)
 
 
+def _hosted_stamp(value):
+    try:
+        return _parse_dispatched_at(value) if type(value) is str else None
+    except (AttributeError, ValueError):
+        return None
+
+
+def _hosted_run_end(run, job, receipt=None):
+    """The hosted run's own end stamp, or None when it cannot be read."""
+    if type(receipt) is dict:
+        ended = _hosted_stamp(receipt.get('ended_at'))
+        if ended is not None:
+            return ended
+    for source, field in ((job, 'completed_at'), (run, 'updated_at')):
+        ended = _hosted_stamp(source.get(field)) if type(source) is dict else None
+        if ended is not None:
+            return ended
+    return None
+
+
+def _hosted_later_receipt(store, task_id, task, sha, ended):
+    """True when a receipt for this head was recorded after ``ended``."""
+    if ended is None:
+        return False
+    try:
+        current = store.get(task_id)
+    except Exception:
+        current = None
+    for record in (current, task):
+        receipts = record.get('remote_test_receipts') if type(record) is dict else None
+        for receipt in receipts if type(receipts) is list else ():
+            if type(receipt) is not dict or receipt.get('source_sha') != sha:
+                continue
+            try:
+                recorded = _store_receipt_stamp(receipt)
+            except Exception:
+                continue
+            if recorded is not None and recorded > ended:
+                return True
+    return False
+
+
+def _hosted_stale_pending(store, task_id, task, *, executor_task, sha, modules, nonce):
+    """#4070: close a stale hosted dispatch without appending its receipt."""
+    out = _record_outcome(store, task_id, task, result='UNKNOWN',
+                          code=HOSTED_STALE_PENDING, executor_task=executor_task,
+                          sha=sha, modules=modules)
+    store.update_remote_test_dispatch(task_id, nonce, state='RECORDED')
+    for item in task.get('remote_test_dispatches') or ():
+        if isinstance(item, dict) and item.get('nonce') == nonce:
+            item['state'] = 'RECORDED'
+            break
+    return out
+
+
 def _hosted_start(store, task_id, task, *, executor_task, sha, ref, modules,
                   get=None, post=None, now=None):
     """Start or advance one admitted hosted remote test dispatch step."""
@@ -390,8 +448,14 @@ def _hosted_finish(store, task_id, task, run, nonce, *, executor_task, sha, ref,
     raw = _hosted_artifact(run_id, nonce, get=get, get_bytes=get_bytes) if isinstance(job, dict) else None
     outcome = _hosted_outcome(run, job, raw, sha=sha, modules=modules_list)
 
+    receipt = outcome[1] if outcome[0] == 'RECEIPT' else None
+    ended = _hosted_run_end(run, job, receipt)
+    if _hosted_later_receipt(store, task_id, task, sha, ended):
+        return _hosted_stale_pending(
+            store, task_id, task, executor_task=executor_task, sha=sha,
+            modules=modules_list, nonce=nonce)
+
     if outcome[0] == 'RECEIPT':
-        receipt = outcome[1]
         actions = _hosted_actions_block(run, job, nonce)
         if actions is None:
             out = _record_outcome(store, task_id, task, result='UNKNOWN', code='RECEIPT_INVALID',
@@ -419,7 +483,16 @@ def _hosted_finish(store, task_id, task, run, nonce, *, executor_task, sha, ref,
             actions=actions,
         )
         stored_receipt['receipt_digest'] = hashlib.sha256(_json_bytes(stored_receipt)).hexdigest()
-        saved = store.append_remote_test_receipt(task_id, stored_receipt)
+        try:
+            saved = store.append_remote_test_receipt(task_id, stored_receipt)
+        except LLMToolError as exc:
+            if getattr(exc, 'task_store_error_code', None) != _STORE_RECEIPT_STALE:
+                raise
+            # #4070: a receipt recorded by another process after the check above
+            # made this hosted run stale; the store refused the append atomically.
+            return _hosted_stale_pending(
+                store, task_id, task, executor_task=executor_task, sha=sha,
+                modules=modules_list, nonce=nonce)
         record_remote_test_event(store, task_id, saved)
         store.update_remote_test_dispatch(task_id, nonce, state='RECORDED')
         dispatches = task.get('remote_test_dispatches')
@@ -452,23 +525,32 @@ def _hosted_finish(store, task_id, task, run, nonce, *, executor_task, sha, ref,
 
 def _run_hosted(store, task_id, task, *, executor_task, sha, ref, modules,
                 get=None, post=None, get_bytes=None, now=None):
-    """Run one GitHub-hosted remote test step: start dispatch then finish if run is found."""
-    start_res = _hosted_start(
-        store, task_id, task,
-        executor_task=executor_task, sha=sha, ref=ref, modules=modules,
-        get=get, post=post, now=now,
-    )
-    if start_res[0] == 'OUTCOME':
-        _, result, code, *rest = start_res
-        return _record_outcome(store, task_id, task, result=result, code=code,
-                               executor_task=executor_task, sha=sha, modules=modules)
-    if start_res[0] == 'RUN':
-        _, run, nonce = start_res
-        return _hosted_finish(
-            store, task_id, task, run, nonce,
+    """Start a hosted step; a stale pending dispatch is closed before a fresh run."""
+    finished = None
+    for _ in range(2):
+        start_res = _hosted_start(
+            store, task_id, task,
             executor_task=executor_task, sha=sha, ref=ref, modules=modules,
-            get=get, get_bytes=get_bytes,
+            get=get, post=post, now=now,
         )
+        if start_res[0] == 'OUTCOME':
+            _, result, code, *rest = start_res
+            return _record_outcome(store, task_id, task, result=result, code=code,
+                                   executor_task=executor_task, sha=sha, modules=modules)
+        if start_res[0] == 'RUN':
+            _, run, nonce = start_res
+            finished = _hosted_finish(
+                store, task_id, task, run, nonce,
+                executor_task=executor_task, sha=sha, ref=ref, modules=modules,
+                get=get, get_bytes=get_bytes,
+            )
+            if finished.get('code') == HOSTED_STALE_PENDING:
+                continue
+            return finished
+        return _record_outcome(store, task_id, task, result='UNKNOWN', code='HOSTED_RUN_UNKNOWN',
+                               executor_task=executor_task, sha=sha, modules=modules)
+    if finished is not None:
+        return finished
     return _record_outcome(store, task_id, task, result='UNKNOWN', code='HOSTED_RUN_UNKNOWN',
                            executor_task=executor_task, sha=sha, modules=modules)
 

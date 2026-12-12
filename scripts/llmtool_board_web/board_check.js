@@ -128,7 +128,8 @@
   // quota, unreachable) and a test machine out of service are drawn half
   // transparent. board.json "service" lists only those; a figure not listed
   // is drawn as usual. Pages name a Developer by route and a Reviewer by family.
-  var DEV_KEY = { claude: "claude-developer", agy: "agy", opencode: "opencode-developer", "gw-agent": "gw-agent" };
+  var DEV_KEY = { claude: "claude-developer", agy: "agy", opencode: "opencode-developer", "gw-agent": "gw-agent",
+    codex: "codex-developer" };
   var REV_KEY = { codex: "codex-reviewer", claude: "claude-reviewer" };
   function two(n) { return (n < 10 ? "0" : "") + n; }
   // The entry for one figure (kind "dev", "rev" or "machine"), or null.

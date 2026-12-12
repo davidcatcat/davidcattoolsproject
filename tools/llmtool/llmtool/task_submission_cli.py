@@ -1296,6 +1296,20 @@ def add_task_submission_parsers(actions):
                                help=('caller PM session (native UUID or pm- ID); '
                                      'default: CLAUDE_CODE_SESSION_ID or '
                                      'CODEX_THREAD_ID'))
+    # #4025: run the end-of-Task worktree cleanup again for an ended Task (or
+    # every ended Task of the store); without --execute it only lists.
+    second_look = actions.add_parser(
+        'worktree-second-look',
+        help=('Re-run the end-of-Task worktree cleanup for an ended Task '
+              '(dry run unless --execute)'))
+    second_look.add_argument('task_id', nargs='?', default=None,
+                             help='existing durable Task ID; omit with --all')
+    second_look.add_argument('--all', '--every-ended', dest='all',
+                             action='store_true', default=False,
+                             help='go over every ended Task of the store, one at a time')
+    second_look.add_argument('--execute', action='store_true', default=False,
+                             help=('remove what the cleanup would remove; without it '
+                                   'nothing changes'))
     delegate = actions.add_parser('delegate', help='Dispatch an explicitly selected Developer for an existing task')
     delegate.add_argument('task_id', help='existing durable Task ID')
     delegate.add_argument('--provider', required=True,
@@ -1645,23 +1659,30 @@ def _task_worktree_evidence(record):
     return evidence if type(evidence) is dict else None
 
 
-def _worktree_summary(outcome):
+def _worktree_summary(outcome, *, dry_run=False):
     """The result entry: deleted names, and kept names with their reason."""
-    return {'deleted': [item.name for item in outcome.deleted()],
-            'kept': [{'kind': item.kind, 'name': item.name, 'reason': item.reason}
-                     for item in outcome.kept()],
-            'naming_incomplete': bool(getattr(outcome, 'naming_incomplete', False))}
+    summary = {'deleted': [item.name for item in outcome.deleted()],
+               'kept': [{'kind': item.kind, 'name': item.name, 'reason': item.reason}
+                        for item in outcome.kept()],
+               'naming_incomplete': bool(getattr(outcome, 'naming_incomplete', False))}
+    if dry_run:
+        summary['would_delete'] = [item.name for item in outcome.would_delete()]
+    return summary
 
 
-def cleanup_task_worktrees(record, store, *, ended_task_id=None):
+def cleanup_task_worktrees(record, store, *, ended_task_id=None, ended=None,
+                           dry_run=False, strict=False):
     """Delete or keep one ended Task's worktrees; None when it names no D6.
 
     The Task end already stands when this runs.  A cleanup refusal or a read
-    failure changes no Task record and returns None; it never raises.
+    failure changes no Task record and returns None; it never raises unless
+    ``strict`` asks the caller to see the failure.
 
     ``ended_task_id`` names the Task that ended when it is not the record's
     own Task: a replaced Task's worktrees are cleaned up with the successor it
     was merged into as the ended Task (#4025).  None keeps the default.
+    ``ended`` overrides the record's own end when the Task's line establishes
+    it.  ``dry_run`` lists what would be removed and writes nothing.
     """
     from . import task_end_worktrees
     try:
@@ -1676,14 +1697,31 @@ def cleanup_task_worktrees(record, store, *, ended_task_id=None):
             return None
         environment = task_end_worktrees.default_environment(
             str(Path(common_dir).parent), tasks_root, store=store)
+        # Keep the existing end-of-Task call byte-for-byte when the new options
+        # are not used, so existing test doubles keep their signature.
+        options = {}
+        if ended is not None:
+            options['ended'] = ended
+        if dry_run:
+            options['dry_run'] = True
         if ended_task_id is None:
-            outcome = task_end_worktrees.end_task_worktrees(record, environment)
+            outcome = task_end_worktrees.end_task_worktrees(
+                record, environment, **options)
         else:
             outcome = task_end_worktrees.end_task_worktrees(
-                record, environment, ended_task_id=ended_task_id)
-        return _worktree_summary(outcome)
+                record, environment, ended_task_id=ended_task_id, **options)
+        return _worktree_summary(outcome, dry_run=dry_run)
     except Exception:
+        if strict:
+            raise
         return None
+
+
+def run_task_worktree_second_look(args, *, store=None, stdout=None):
+    """#4025: list or re-run the end-of-Task worktree cleanup."""
+    from . import task_worktree_second_look
+    return task_worktree_second_look.run(
+        args, store=store, stdout=stdout)
 
 
 def _with_task_worktrees(result, record, store):
@@ -5350,8 +5388,14 @@ def dispute_arbitrate(store, task_id, *, pr, finding_id, current_head=None,
         _dispute_refuse('DISPUTE_FINDING_NOT_FOUND')
 
     chosen = _dispute_arbiter(record, disputed_claim)
+    # #4111: a finding of a security FAIL is arbitrated in the security kind
+    # and its version space; a formal dispute keeps exactly its former path.
+    security = (review_classify.classify_item_kind(disputed_claim) ==
+                review_classify.KIND_SECURITY)
+    kind_args = {'review_kind': review_classify.KIND_SECURITY} if security else {}
+    select_args = {'kind': review_classify.KIND_SECURITY} if security else {}
     try:
-        reviewer_key = review_dispatch._select_reviewer(record, chosen['reviewer'])
+        reviewer_key = review_dispatch._select_reviewer(record, chosen['reviewer'], **select_args)
     except LLMToolError:
         _dispute_refuse('DISPUTE_ARBITER_UNAVAILABLE')
 
@@ -5368,7 +5412,7 @@ def dispute_arbitrate(store, task_id, *, pr, finding_id, current_head=None,
         finding_section=finding_section, dispute_text=dispute_text,
         dispute_text_sha256=dispute_text_sha256,
         create_d6=create_d6, dispatch_session=dispatch_session,
-        bind_session=bind_session, codex_runner=codex_runner)
+        bind_session=bind_session, codex_runner=codex_runner, **kind_args)
     if (type(dispatch_result) is dict and dispatch_result.get('state') == 'COMPLETED' and
             review_classify.ruling_result_word(dispatch_result) == review_classify.WORD_RULING):
         fresh_record = store.get(task_id)

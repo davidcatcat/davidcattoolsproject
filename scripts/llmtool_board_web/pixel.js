@@ -5,7 +5,8 @@
   "use strict";
   var INK = "#3b2f3a";
   var ROUTES = [["claude", "Claude Dev", "#ff9a5a"], ["agy", "AGY", "#5aa9ff"],
-    ["opencode", "OpenCode", "#5fcf9a"], ["gw-agent", "家用 LLM", "#a98bff"]];
+    ["opencode", "OpenCode", "#5fcf9a"], ["gw-agent", "家用 LLM", "#a98bff"],
+    ["codex", "Codex Dev", "#8b93a6"]];
   var OTHER = "#b9aec0";
   function el(tag, cls) {
     var node = document.createElement(tag);
@@ -49,6 +50,8 @@
     monitor: [["oooooooo", "osssssso", "osssssso", "oooooooo", "...oo...", "..oooo.."], { s: "#7fb7ff" }],
     bed: [["o............o", "oooooooooooooo", "owwwwwPPPPPPPo", "oooooooooooooo", "o............o"], { w: "#ffffff", P: "#c9b8f2" }],
     sofa: [["..oooooooooo..", ".oSSSSSSSSSSo.", "ooSSSSSSSSSSoo", "osooooooooooso", "osssssssssssso", "oooooooooooooo", ".oo........oo."],
+      { s: "#ffb3c7", S: "#ffd0dc" }],
+    armchair: [["..oooooo..", ".oSSSSSSo.", "ooSSSSSSoo", "osooooooso", "osssssssso", "oooooooooo", ".oo....oo."],
       { s: "#ffb3c7", S: "#ffd0dc" }],
     truck: [["......oooooo..", "......owwwbbo.", "ooooooowwwbbbo", "occccccwwwwwwo", "occccccwwwwwwo", "oooooooooooooo", ".okko....okko.", "..oo......oo.."],
       { c: "#ffd76b", w: "#ffffff", b: "#8fd3ff", k: "#8b93a6" }],
