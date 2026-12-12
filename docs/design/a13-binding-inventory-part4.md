@@ -12,6 +12,10 @@ notes, such as the 43/40 totals and R-25-2, are note facts, while every row that
 cites code was read at `340ac5ac`. No line numbers are used; locations name file
 and function, constant or TOML table.
 
+The rows are the bindings found in the read files during this work and its
+reviews; this part does not claim that no other binding exists, and a binding
+found later is added through a follow-up Issue.
+
 ## Totals and state terms
 
 The historical totals **43** binding points (9 trust anchors + 3 deny-list
@@ -22,7 +26,7 @@ They cannot be recovered as item lists from the read files and are **not
 reproduced** here. The reconciliation note says the aggregate sources use
 different counting units (inventory entries, findings, recheck rows,
 requirements) and provide no row-level mapping; the read files contain no item
-list for either total. The **79** rows below are this part's own rows, read for
+list for either total. The **82** rows below are this part's own rows, read for
 OSR-22 to OSR-27 and the post-OSR items. They are not added to, subtracted
 from, or used to derive either historical total, and no aggregate is treated as
 an item list.
@@ -40,7 +44,7 @@ added term for rows the read files cannot decide:
 | gone | The OSR note names a binding that the read code no longer contains; a replacement is named when the code shows one. |
 | unverified | The read files cannot decide the row because a named file is not in the read list or was not read. |
 
-**This part has 79 rows: resolved 0, partial 17, still hard-coded 54,
+**This part has 82 rows: resolved 0, partial 17, still hard-coded 57,
 unverified 7, gone 1.** The gone row is the hard-coded legacy remote module
 selection that OSR-27 names: it is not in the read module and is replaced by
 the `TestProfile`-based selector in `remote_test_part3.py` ·
@@ -49,7 +53,7 @@ the `TestProfile`-based selector in `remote_test_part3.py` ·
 `executor_test_evidence.py` · `expected_remote_modules` helper says of itself
 that it is not wired in and is not the replacement (R-27-1). The CI workflow
 selector row whose workflow file was not read is `unverified`, not `gone`.
-The 43/40 totals are not reconciled to these 79 rows.
+The 43/40 totals are not reconciled to these 82 rows.
 
 ## Read limits
 
@@ -236,6 +240,9 @@ same-head hosted PASS for PR #2860, not the full implementation.
 | R-27-16a | OSR-27 | `task_store.py` · `_REMOTE_TEST_ACTIONS_WORKFLOW_PATH` — stored hosted receipt provenance to `.github/workflows/llmtool-remote-test.yml`; consumed by `_valid_remote_test_actions` from `_validate_remote_test_receipts` | Task-store remote-test receipt validation | still hard-coded | A13.2 | `R-27-2a` (same workflow path; separate constant) |
 | R-27-16b | OSR-27 | `task_store.py` · `_REMOTE_TEST_ACTIONS_LABELS` — stored hosted receipt provenance to `('ubuntu-24.04',)`; consumed by `_valid_remote_test_actions` from `_validate_remote_test_receipts` | Task-store remote-test receipt validation | still hard-coded | A13.2 | `R-27-2c` (same runner labels; separate constant) |
 | R-27-16c | OSR-27 | `task_store.py` · `_REMOTE_TEST_ACTIONS_RUNNER_GROUP` — stored hosted receipt provenance to `GitHub Actions`; consumed by `_valid_remote_test_actions` from `_validate_remote_test_receipts` | Task-store remote-test receipt validation | still hard-coded | A13.2 | `R-27-2d` (same runner group; separate constant) |
+| R-27-16d | OSR-27 | `task_store.py` · `_REMOTE_TEST_ACTIONS_FIELDS` — the exact stored hosted-run provenance field set (`run_id`, `run_attempt`, `job_id`, `check_run_id`, `workflow_path`, `workflow_sha`, `labels`, `runner_group`, `nonce`); consumed by `_valid_remote_test_actions` from `_validate_remote_test_receipts` | Task-store remote-test receipt validation | still hard-coded | A13.2 | Not a duplicate; canonical row for the stored hosted-actions field set |
+| R-27-16e | OSR-27 | `task_store.py` · `_REMOTE_TEST_ACTIONS_ID_MAX` — stored hosted-run ID ceiling `2 ** 53`; consumed by `_valid_remote_test_actions` from `_validate_remote_test_receipts` | Task-store remote-test receipt validation | still hard-coded | A13.2 | Not a duplicate; canonical row for the stored hosted-actions ID ceiling |
+| R-27-16f | OSR-27 | `task_store.py` · `_REMOTE_TEST_ACTIONS_ATTEMPT_MAX` — stored hosted-run attempt ceiling `100`; consumed by `_valid_remote_test_actions` from `_validate_remote_test_receipts` | Task-store remote-test receipt validation | still hard-coded | A13.2 | Not a duplicate; canonical row for the stored hosted-actions attempt ceiling |
 | R-27-17 | OSR-27 | `project_checks.py` · `_GITHUB_ACTIONS_APP_ID` — fixed app id `15368` in the GitHub-check coverage gate | `_covered_github_checks`, `validate_project_checks` | still hard-coded | A13.1; A13.2 | `R-26-9` (same app-id binding; canonical OSR-26 row) |
 | R-27-18 | OSR-27 | `trust.py` · `_validate_schema` — fixed `github_actions_app_id == 15368` in CI trust | `load_trust`, `verify_repository` | still hard-coded | A13.1; A13.2 | `R-26-9` (same fixed GitHub Actions app id `15368`; R-26-9 is the canonical app-id row; separate constant) |
 | R-27-19 | OSR-27 | `project_trust_schema.py` · `_PLACEHOLDER_CI_TRUST` — fixed app id `15368` and placeholder hosted workflow/labels | `validate_project_trust` | still hard-coded | A13.1; A13.2 | `R-26-7` (same placeholder CI binding; canonical OSR-26 row) |
@@ -280,7 +287,7 @@ runner-kind boundary but was not in the read list.
 | R-TM-3 | Test-mode requirement | `task_completion.py` · `_test_profile_snapshot`, `_classify_test_path` (`_profile_kind`) — live test-path classification to one `TestProfile` snapshot and its `kind_for`/`default_profile` boundary in `test_profile.py` (not read) | Completion gate test evidence | partial | A13.2 | Not a duplicate; related to R-27-1 |
 | R-TM-4a | Test-mode requirement | `remote_test_part1.py` · `_HOSTED_WORKFLOW_PATH` — GitHub execution mode to one repository workflow path; consumed by `remote_test_part3.py` · `_hosted_find_run` (and through `remote_test_part4.py` · `_HOSTED_WORKFLOW_API_PATH` in `_hosted_workflow_state`) | Hosted remote-test dispatcher | still hard-coded | A13.2 | `R-27-2a` (same workflow path; canonical row) |
 | R-TM-4b | Test-mode requirement | `remote_test_part1.py` · `_HOSTED_LABELS` — GitHub execution mode to the `ubuntu-24.04` hosted runner tuple; consumed by `remote_test_part3.py` · `_hosted_job` and `remote_test_part4.py` · `_hosted_outcome` | Hosted remote-test dispatcher | still hard-coded | A13.2 | `R-27-2c` (same runner labels; canonical row) |
-| R-TM-5 | Test-mode requirement | `tools/llmtool/tests/test_single_ai_mode_t1_setting.py` — **file not present in the read tree**; the read list names the path, but the file could not be read | UNKNOWN | unverified — the named test file is missing, so no code or test purpose is asserted | A13.2 | `R-TM-1` (test-mode requirement row; the possible overlap with OSR-27 stays unverified because the named test file is missing) |
+| R-TM-5 | Test-mode requirement | `tools/llmtool/tests/test_single_ai_mode_t1_setting.py` — **file not present in the read tree**; the read list names the path, but the file could not be read | UNKNOWN | unverified — the named test file is missing, so no code or test purpose is asserted | A13.2 | UNKNOWN — nothing read establishes a duplicate; the named test file was not present |
 
 The interface handoff is recorded as met in the closing record; these rows do
 not claim a runtime validation, a full three-mode implementation or A13.2
@@ -307,7 +314,7 @@ This revision corrects the prior draft without adding a new requirement:
   main branch, and the nine artifact-download constants now split into
   R-27-2i-1 to R-27-2i-9. R-27-6b and R-27-6c cover the completion app id and
   runner group; R-27-14 and R-27-15 cover the part1 app id and actor identity;
-  R-27-16a to R-27-16c cover the three task-store hosted-actions provenance
+  R-27-16a to R-27-16f cover the task-store hosted-actions provenance
   constants separately.
 - The former R-27-2i is split one row per constant read at
   `remote_test_part1.py`: `_HOSTED_ARTIFACT_PAGE_LIMIT`, `_HOSTED_ZIP_LIMIT`,
@@ -341,13 +348,14 @@ This revision corrects the prior draft without adding a new requirement:
   duplicate.
 - R-TM-2 names R-27-1 as the canonical row for the same
   `expected_remote_modules` binding; R-TM-4a and R-TM-4b name R-27-2a and
-  R-27-2c for the same hosted-workflow bindings; R-TM-5 names R-TM-1 because
-  the named test file is missing and the possible OSR-27 overlap stays
-  unverified. The canonical rows do not point back.
+  R-27-2c for the same hosted-workflow bindings; R-TM-5 records the duplicate
+  as unknown because the named test file is missing, so it names no row and
+  the possible OSR-27 overlap stays unverified. The canonical rows do not
+  point back.
 - R-22-5 adds the fixed OpenCode free-model, agent and provider-permission
   binding; R-26-10 adds the fixed TreeGuard setting paths.
-- The counts are recounted for 79 rows: resolved 0, partial 17, still
-  hard-coded 54, unverified 7, gone 1.
+- The counts are recounted for 82 rows: resolved 0, partial 17, still
+  hard-coded 57, unverified 7, gone 1.
 
 No formal review, acceptance or runtime run is claimed here.
 
