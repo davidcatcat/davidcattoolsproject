@@ -126,6 +126,29 @@ class RebuildOnceTests(unittest.TestCase):
         self.assertEqual(rows, self.expected_rows())
         self.assertEqual(unreadable, 0)
 
+    def test_stalled_rebuild_lock_wait_is_bounded_and_scans(self):
+        # A rebuilder stays alive holding the lock, so the bound passes. The
+        # bound is replaced, never slept through.
+        nonblocking = task_index.fcntl.LOCK_EX | task_index.fcntl.LOCK_NB
+        operations = []
+
+        def busy(_descriptor, operation):
+            operations.append(operation)
+            raise BlockingIOError
+
+        with patch.object(task_index, '_REBUILD_LOCK_TIMEOUT_SECONDS', 0.0), \
+                patch.object(task_index.fcntl, 'flock', busy):
+            self.assertIsNone(task_index._acquire_rebuild_lock(self.state))
+            index = task_index.TaskStatusIndex(self.store)
+            self.assertIsNone(index._lock)
+            rows, unreadable = index.scan(self.ids)
+            index.flush()
+        # Only non-blocking attempts: the call never waits without end.
+        self.assertEqual(operations, [nonblocking, nonblocking])
+        self.assertEqual(sorted(self.store.gets), self.ids)
+        self.assertEqual(rows, self.expected_rows())
+        self.assertEqual(unreadable, 0)
+
     def test_stale_entry_is_never_used_right_after_a_rebuild(self):
         locks = _ScriptedLocks()
         changed = self.ids[0]

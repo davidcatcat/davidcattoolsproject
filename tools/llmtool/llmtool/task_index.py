@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import stat
+import time
 import uuid
 from pathlib import Path
 
@@ -12,6 +13,11 @@ from pathlib import Path
 _INDEX_NAME = 'task-status-index.json'
 _MAX_INDEX_BYTES = 4 * 1024 * 1024
 _SCHEMA_VERSION = 1
+# A full rebuild can take minutes on a large store (Issue 4120). The wait for a
+# rebuild lock is longer than that observation, yet bounded: a rebuilder that
+# stays alive but stalls must not block a call without end.
+_REBUILD_LOCK_TIMEOUT_SECONDS = 900.0
+_REBUILD_LOCK_POLL_SECONDS = 0.5
 _BASE_KEYS = frozenset({'stat', 'readable', 'created_at', 'pm_session_id'})
 INBOX_NONE = 'NONE'
 INBOX_IDLE = 'IDLE'
@@ -170,6 +176,10 @@ def _acquire_rebuild_lock(directory):
     The lock is the index's own private directory: no lock file is created, and
     the kernel drops the lock if the rebuilding process ends. None is a normal
     answer; every caller then reads the store by itself as before.
+
+    The wait is bounded: when a live rebuilder holds the lock past
+    ``_REBUILD_LOCK_TIMEOUT_SECONDS``, None is returned and the caller scans
+    the store itself instead of waiting without end.
     """
     try:
         flags = (os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) |
@@ -178,7 +188,15 @@ def _acquire_rebuild_lock(directory):
     except Exception:
         return None
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        deadline = time.monotonic() + _REBUILD_LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(_REBUILD_LOCK_POLL_SECONDS)
     except Exception:
         try:
             os.close(descriptor)
