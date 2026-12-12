@@ -108,25 +108,35 @@ class ClaudeRunPlaceTests(_TmpCase):
                 # named there.
                 self.assertTrue(_names_no_place(developer))
 
-    def test_the_mac_is_named_only_once_its_run_reaches_the_launch(self):
-        # Security v91 F3: a refusal before the Mac run's launch boundary ran
-        # nothing there; a run that reached it names the Mac.
-        def refused_before_launch(route, request, *, gate, boundary, snapshot, on_launch):
+    def test_the_mac_is_named_only_once_its_process_started(self):
+        # Security v91 F3: a refusal before the Mac process started ran nothing
+        # there. Security v94 F1: neither did a failed process creation, which
+        # run_route reports as CLAUDE_RUNNER_FAILED without calling on_child.
+        # A run whose process started (on_child) names the Mac.
+        def refused_before_launch(route, request, *, gate, boundary, snapshot, on_child):
             raise RouteError('CLAUDE_DISPATCH_DENIED', blocked_reason='OWNER_DISPATCH_DENIED')
+
+        def process_not_created(route, request, *, gate, boundary, snapshot, on_child):
+            raise RouteError('CLAUDE_RUNNER_FAILED', facts={'exception_type': 'OSError'})
 
         requests = []
         local = _local_runner(requests)
 
-        def launched(route, request, *, on_launch, **kwargs):
-            on_launch()
+        def launched(route, request, *, on_child, **kwargs):
+            on_child(4321)
             return local(route, request, **kwargs)
 
         mac_setting = json.dumps({'route': 'mac'}).encode('utf-8')
-        refused = _Run(self.tmp, name='refused', setting=mac_setting,
-                       route_runner=refused_before_launch, dir_transport=_never,
-                       process_transport=_never)
-        self.assertEqual(refused.run(), 1)
-        self.assertNotIn('run_place', refused.developer)
+        for name, runner, code in (
+                ('refused', refused_before_launch, 'CLAUDE_DISPATCH_DENIED'),
+                ('not-created', process_not_created, 'CLAUDE_RUNNER_FAILED')):
+            with self.subTest(name=name):
+                refused = _Run(self.tmp, name=name, setting=mac_setting,
+                               route_runner=runner, dir_transport=_never,
+                               process_transport=_never)
+                self.assertEqual(refused.run(), 1)
+                self.assertEqual(refused.developer['error_code'], code)
+                self.assertNotIn('run_place', refused.developer)
         ran = _Run(self.tmp, name='launched', setting=mac_setting, route_runner=launched,
                    dir_transport=_never, process_transport=_never)
         self.assertEqual(ran.run(), 0)

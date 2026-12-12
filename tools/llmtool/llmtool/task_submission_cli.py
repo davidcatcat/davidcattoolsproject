@@ -10208,14 +10208,15 @@ def _claude_mac_place():
                            fallback_reason=_CLAUDE_MAC_FULL_FALLBACK)
 
 
-def _route_runner_takes_on_launch(runner):
-    """True when ``runner`` names an ``on_launch`` keyword (run_route does).
+def _route_runner_takes_keyword(runner, keyword):
+    """True when ``runner`` names the ``keyword`` parameter (run_route names
+    ``on_launch`` and ``on_child``).
 
     An injected route runner (tests) without it keeps its own signature.
     Never raises.
     """
     try:
-        parameter = inspect.signature(runner).parameters.get('on_launch')
+        parameter = inspect.signature(runner).parameters.get(keyword)
     except Exception:
         return False
     return parameter is not None and parameter.kind in (
@@ -10302,8 +10303,9 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     was sent as ``developer.run_place`` (developer_run_place): the Mac, or the
     named host the outcome belongs to (the first full one when every host was
     full), by its SSH alias or its position in the setting. The Mac is named
-    only once the Mac run reached its launch boundary (run_route's
-    ``on_launch``); a refusal before it names no place.
+    only once the Mac process was started (run_route's ``on_child``, after
+    ``Popen`` returned); a refusal before it, or a failed process creation,
+    names no place.
     """
     retry = expected_failed_developer is not None
     owner_ref = getattr(args, 'owner_ref', None)
@@ -10383,8 +10385,9 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     # Set only when a run goes to the Mac because no named host had a free place.
     run_place = None
     # #3963: where the run was sent (developer.run_place): set once a named
-    # host is asked, or once the Mac run reaches its launch boundary (security
-    # v91 F3: a refusal before that ran nothing and names no place), below.
+    # host is asked, or once the Mac process was started (security v91 F3,
+    # v94 F1: a refusal or failed process creation before that ran nothing
+    # and names no place), below.
     # Written only with the outcome, never earlier: the dispatch gate compares
     # the stored record.
     place_record = None
@@ -10611,8 +10614,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 # free place (busy or held) and NOT_LAUNCHED: this run started
                 # nothing on any host, so the same request runs on the Mac.
                 run_place = _claude_mac_place()
-                # #3963 (security v91 F3): the Mac place is set only at the
-                # Mac run's launch boundary, below.
+                # #3963 (security v91 F3, v94 F1): the Mac place is set only
+                # once the Mac process was started, below.
                 place_record = None
                 executable = shutil.which('claude')
                 if executable is None:
@@ -10626,18 +10629,20 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 route_request = dict(route_request, executable=executable)
             execute = run_route if route_runner is None else route_runner
 
-            def mark_mac_launch():
-                # run_route calls this right before the process starts, after
-                # every dispatch, D6 and boundary refusal.
+            def mark_mac_started(_pid):
+                # run_route passes this to its default runner as on_child, which
+                # calls it only once Popen returned and the lifecycle owns the
+                # process (security v94 F1): a refusal before it, or a failed
+                # process creation (<ROUTE>_RUNNER_FAILED), names no place.
                 nonlocal place_record
                 place_record = developer_run_place.mac()
 
-            if _route_runner_takes_on_launch(execute):
-                launch_kwargs = {'on_launch': mark_mac_launch}
+            if _route_runner_takes_keyword(execute, 'on_child'):
+                launch_kwargs = {'on_child': mark_mac_started}
             else:
-                # An injected route runner (tests) without the launch callback
+                # An injected route runner (tests) without the child callback
                 # keeps its own signature; the place is set as it is called.
-                mark_mac_launch()
+                mark_mac_started(None)
                 launch_kwargs = {}
             result = execute(route, route_request, gate=route_gate, boundary=GatedBoundary(),
                              snapshot=capture_snapshot, **launch_kwargs)
