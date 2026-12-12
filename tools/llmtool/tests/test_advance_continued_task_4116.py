@@ -9,6 +9,7 @@ pinned too. All values are synthetic; no git, GitHub or provider call is made.
 """
 
 import copy
+import contextlib
 import json
 import unittest
 from unittest.mock import Mock, patch
@@ -219,6 +220,68 @@ class AdvanceActionContinuationTests(unittest.TestCase):
             result = self.advance_to_publish(store, outside)
         self.assertEqual((result['step'], result['codes'], result['result']),
                          ('REFUSED', [CODE], None))
+        outside.assert_not_called()
+        self.assertEqual(store.writes, [])
+
+
+class AdvanceMergeActionContinuationTests(unittest.TestCase):
+    """#4116: the merge's outside action takes the same second check."""
+
+    def merge_advance(self, store, outside, *, after_start=None, lock_refuses=False):
+        pr = {'number': 17, 'head': {'sha': HEAD}, 'state': 'open',
+              'merged': False, 'mergeable': True}
+
+        def snapshot(*_args, **_kwargs):
+            if after_start is not None:
+                after_start()
+            return advance_fixture.d6()
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(task_advance, '_d6_snapshot',
+                                             side_effect=snapshot))
+            stack.enter_context(patch.object(task_advance, '_pr_snapshot',
+                                             return_value=pr))
+            stack.enter_context(patch.object(task_advance, '_review_outcomes',
+                                             return_value=[]))
+            # The merge gates themselves are already covered elsewhere; this
+            # test reaches the merge claim so the continuation check can refuse.
+            stack.enter_context(patch.object(task_advance, '_merge_pass_claim',
+                                             return_value=1))
+            stack.enter_context(patch.object(task_advance, '_merge_security_claim',
+                                             return_value=None))
+            stack.enter_context(patch.object(task_advance, '_merge_checks',
+                                             return_value=None))
+            stack.enter_context(patch.object(task_advance, '_merge_main_gate',
+                                             return_value=(None, 0)))
+            if lock_refuses:
+                stack.enter_context(patch.object(
+                    task_advance.lineage_counts, 'continues_lock',
+                    side_effect=LLMToolError('synthetic lock unavailable')))
+            return task_advance.advance(
+                task_id=A, store=store, merge=True, pr_number=17,
+                github_get=lambda _path: pr, publish_gh_runner=outside,
+                merge_gh_runner=outside)
+
+    def test_a_continuation_recorded_before_the_merge_refuses_it_without_a_claim(self):
+        store = _Store(advance_fixture.base_record(task_id=A))
+        outside = Mock()
+        result = self.merge_advance(
+            store, outside,
+            after_start=lambda: store.records.__setitem__(
+                B, record(B, continues=A)))
+        self.assertEqual((result['step'], result['codes'], result['result']),
+                         ('REFUSED', [CODE], None))
+        self.assertNotIn('merge_attempt', store.records[A])
+        outside.assert_not_called()
+        self.assertEqual(store.writes, [])
+
+    def test_the_merge_is_refused_when_the_continues_lock_cannot_be_taken(self):
+        store = _Store(advance_fixture.base_record(task_id=A))
+        outside = Mock()
+        result = self.merge_advance(store, outside, lock_refuses=True)
+        self.assertEqual((result['step'], result['codes'], result['result']),
+                         ('REFUSED', [CODE], None))
+        self.assertNotIn('merge_attempt', store.records[A])
         outside.assert_not_called()
         self.assertEqual(store.writes, [])
 

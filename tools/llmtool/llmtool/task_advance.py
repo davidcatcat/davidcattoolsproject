@@ -4544,7 +4544,7 @@ def _owner_acceptance_code(url, number, head, github_get, *, carry_out=None):
 
 def _merge_once(*, store, record, number, head, pr, events, github_get,
                 gh_runner, root, owner_acceptance=None, owner_exception=None,
-                sleep_fn=None, sleep=None, profile=_UNSET, plan=False):
+                sleep_fn=None, sleep=None, profile=_UNSET, plan=False, guard=None):
     """Run every merge gate, then label, or claim and merge, one exact PR head.
 
     plan (#1019) runs the same gates and returns the step before any label,
@@ -4725,6 +4725,10 @@ def _merge_once(*, store, record, number, head, pr, events, github_get,
     if plan:
         # Every gate passed: a real advance claims and merges from here.
         return {'step': 'MERGED', 'codes': [], 'result': None}
+    if guard is not None:
+        # #4116: the second continuation check, immediately before the merge
+        # claim (the merge's outside action). A refusal here writes no claim.
+        guard(chain_only=True)
     claimed_at_time = datetime.now(timezone.utc)
     claimed_at = claimed_at_time.isoformat(timespec='microseconds').replace('+00:00', 'Z')
     if prior is not None and claimed_at == prior.get('claimed_at'):
@@ -10294,7 +10298,7 @@ def _external_action_guard(store, task_id):
     check = getattr(store, 'check_external_action', None)
     read_chains = callable(getattr(store, 'task_ids', None))
 
-    def guard():
+    def guard(*, chain_only=False):
         if read_chains:
             # #4116: the second continuation check, immediately before an
             # action that changes something outside the Task store. It reads
@@ -10302,9 +10306,10 @@ def _external_action_guard(store, task_id):
             # continuation can be recorded during the read. A lock that cannot
             # be taken is doubt and refuses the action.
             #
-            # The limit of this promise is deliberate: a continuation recorded
-            # after this check and before the action finishes is not seen by
-            # this one action. Every later advance on the Task refuses.
+            # The limit of this promise is deliberate and covers the merge too:
+            # a continuation recorded after this check and before the action
+            # (the merge included) finishes is not seen by that one action.
+            # Every later advance on the Task refuses.
             try:
                 with lineage_counts.continues_lock(store):
                     newest, doubt = _newest_live_continuation(store, task_id)
@@ -10312,6 +10317,10 @@ def _external_action_guard(store, task_id):
                 raise _ExternalActionRefused(TASK_ADVANCE_CONTINUED) from None
             if doubt or newest is not None:
                 raise _ExternalActionRefused(TASK_ADVANCE_CONTINUED)
+        if chain_only:
+            # The merge's own lineage re-check stays in its claim write; only
+            # the continuation check above is added before it.
+            return
         if not callable(check):
             return  # an injected test double; TaskStore always has the check
         try:
@@ -10943,7 +10952,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             gh_runner=_publish_run_gh if merge_gh_runner is None else merge_gh_runner,
             root=d6.get('root') or cwd or os.getcwd(), owner_acceptance=owner_acceptance,
             owner_exception=owner_exception,
-            sleep_fn=sleep_fn, sleep=sleep, profile=ci, **plan_kwargs)
+            sleep_fn=sleep_fn, sleep=sleep, profile=ci, guard=guard, **plan_kwargs)
         if (owner_exception is None and type(number) is int and ci is not None and
                 merge_result.get('step') == 'MERGE_REFUSED' and
                 merge_result.get('codes') == ['MERGE_CHECKS_NOT_GREEN']):
