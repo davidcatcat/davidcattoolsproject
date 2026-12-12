@@ -21,9 +21,19 @@ Declare read and write paths at task claude-bind, including an admitted test mod
 2. Open or reuse the branch's PR and record its number and exact HEAD on the Task.
 3. On the next advance, run the Task's admitted test modules on EC2 (`task remote-test`) using `refs/pull/<N>/head`. If EC2 fails, repair and retest the updated HEAD on the same PR.
 4. Wait for exact-head Linux CI: `check (Linux 3.14)`, or `check (docs)` for a documentation-only PR, must pass before review.
-5. Dispatch the formal cross-family review of that exact head.
-6. After PASS, `task advance` adds the `mac-ci` label; exact-head `check (macOS 3.13)` must be SUCCESS where required.
+5. Dispatch the security review of that exact head when the PR needs one (a sensitive path, a rule file or an earlier security claim). Dispatch the formal cross-family review of that exact head only while the [formal review setting](#formal-review-setting-owner-2026-12-12-4139) requires it.
+6. After PASS, or with the setting off once the PR is otherwise ready to merge, `task advance` runs completion and adds the `mac-ci` label; exact-head `check (macOS 3.13)` must be SUCCESS where required.
 7. Merge without syncing main when there is no conflict (M1, Owner decision #1317).
+
+### Formal review setting (Owner 2026-12-12, #4139)
+
+The Owner decided on 2026-12-12 (decision 3, relayed by the PM on [#4139](https://github.com/davidcatcat/davidcattoolsproject/issues/4139), relay `c7648178479`; a relayed record): "no formal review on every PR; a QA review before an integrated delivery stage". It changes the every-PR formal review point of decision 023:A; the rule text is in [AGENTS.md, Formal review per PR](../../AGENTS.md#formal-review-per-pr-owner-2026-12-12-4139).
+
+- The one setting is a user-level settings file of the machine that runs llmtool, beside that user's other llmtool settings: `~/.config/llmtool/formal-review.json`. It is not in the repository, and `tools/llmtool/policy.json` does not hold it. Its two allowed values are `{"formal_review": "not_required"}` (off) and `{"formal_review": "required"}`. A file that is absent, unreadable, not a regular file owned by the user, or of any other shape or value keeps the formal PASS required, as before #4139. It is read fresh at each use; turning it back on means the `required` value or removing the file.
+- Off: after the exact-head tests, Linux CI and any needed security PASS, `task advance` dispatches no formal review. It runs completion (`task complete --pr N`, no `--reviewer-task`; the record reads `formal_review_state` `NOT_REQUIRED`), labels `mac-ci` when the PR is otherwise ready to merge, and reaches `READY_FOR_INTEGRATION`. The merge step requires that completion at the exact head. A merge-train member joins with no review version.
+- The security review gate and every exact-head CI gate stay unchanged. A PR that needs a security review and has no security PASS at its head is refused `SECURITY_REVIEW_REQUIRED` (or `SECURITY_REVIEW_REQUIRED_UNKNOWN`) by completion, the merge step and the merge train.
+- The PM arranges a QA review before an integrated delivery stage.
+- On, or with no settings file: every step behaves as it did before #4139.
 
 Check-status rules: required exact-head checks must be SUCCESS, non-applicable checks are NOT_RUN and skipped/cancelled/pending is never PASS — see [AGENTS.md, Merge gates](../../AGENTS.md#merge-gates-owner-decision-425-issuecomment-6434005860). Environment problems (an EC2 timeout, an unreachable runner or EC2, a cancelled or startup-failed CI check) are not test failures: `task advance` reruns an EC2 timeout once on the same commit. A required CI check that ends `timed_out` is a test failure and counts like `failure` (#2094, PR #2108). An EC2, Linux CI or Mac CI failure goes back to the original Developer as a test-failure repair, on a count kept apart from review failures (#1502 WP-D D11; chain-wide caps #2026, #2048); an environment conclusion waits uncounted, and a used-up count stops with `TEST_FAIL_LIMIT_REACHED`.
 

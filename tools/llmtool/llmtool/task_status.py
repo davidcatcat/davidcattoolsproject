@@ -172,6 +172,14 @@ def _summary(record):
                         outcome, review_classify.PLACE_EVENT_OUTCOME) ==
                         review_classify.WORD_FAIL):
                     claim_state = outcome
+    if claim is None:
+        # #4139: a completion made with no formal review reads as such.
+        completion_evidence = completion.get('evidence')
+        review_evidence = (completion_evidence.get('review_pr_ci')
+                           if type(completion_evidence) is dict else None)
+        if (type(review_evidence) is dict and
+                review_evidence.get('formal_review_state') == 'NOT_REQUIRED'):
+            claim_state = 'NOT_REQUIRED'
     return {
         'task_id': record['task_id'],
         'pm_session_id': record.get('pm_session_id'),

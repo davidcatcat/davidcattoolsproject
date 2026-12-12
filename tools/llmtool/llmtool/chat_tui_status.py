@@ -268,6 +268,11 @@ def reviewer(record):
                     + value(receipt, "execution_status"))
         return identity, value(receipt, "verdict") + " (review receipt)"
     _completion, review_ci = _review_ci(record)
+    if (review_ci is not None and
+            review_ci.get("formal_review_state") == "NOT_REQUIRED"):
+        # #4139: completed with no formal review; no Reviewer is named.
+        return ("no formal review",
+                "NOT_REQUIRED (completed without a formal review, #4139)")
     if review_ci is not None and review_ci.get("stage") != "EXECUTOR_RESULT":
         identity = (value(review_ci, "review_actor") + ", D6 "
                     + value(review_ci, "reviewer_d6_identity"))
@@ -1086,6 +1091,9 @@ def _reviewer_evidence(record, review_ci):
     if receipt is not None:
         return ("review receipt（provenance " + value(receipt, "provenance") + "）；reviewer "
                 + value(receipt, "reviewer_identity"))
+    if (review_ci is not None and
+            review_ci.get("formal_review_state") == "NOT_REQUIRED"):
+        return "NOT_REQUIRED（無正式 review，#4139；completion review_pr_ci.formal_review_state）"
     if review_ci is not None and review_ci.get("stage") != "EXECUTOR_RESULT":
         source = review_ci.get("review_source")
         if source not in ("PR_REVIEW", "PR_COMMENT"):

@@ -291,6 +291,51 @@ class EligibleMemberTests(_Base):
         self.assertTrue(self.check()['eligible'])
 
 
+class NoFormalReviewTests(_Base):
+    """#4139: the formal review setting off (injected); no formal review is read."""
+
+    def _ready_record(self):
+        record = _record(review_dispatch_claim=[], completion_events=[])
+        record['completion'] = {
+            'state': 'PM_EVIDENCE_READY', 'executor_task_id': EXECUTOR,
+            'evidence': {'result': {'result_head': HEAD},
+                         'review_pr_ci': {'head_sha': HEAD,
+                                          'formal_review_state': 'NOT_REQUIRED'}}}
+        return record
+
+    def _check_off(self, security_code=None, routes=None):
+        with mock.patch('llmtool.formal_review_setting.required', return_value=False), \
+             mock.patch('llmtool.formal_review_setting.security_gate_code',
+                        return_value=security_code) as gate:
+            result = self.check(record=self._ready_record(), routes=routes)
+        return result, gate
+
+    def test_member_joins_with_no_review_version(self):
+        # Acceptance 2 and 9: stored with no review version, never a made-up one.
+        result, gate = self._check_off()
+        self.assertTrue(result['eligible'], result)
+        self.assertIsNone(result['member']['review_version'])
+        self.assertTrue(merge_train_store._valid_member(result['member']))
+        self.assertEqual(gate.call_args.args[1:], (PR, HEAD))
+
+    def test_member_needing_security_review_is_refused(self):
+        # Acceptance 3: the security gate stays.
+        result, _ = self._check_off('SECURITY_REVIEW_REQUIRED')
+        self.assertRefused(result, 'SECURITY_REVIEW_REQUIRED')
+
+    def test_member_with_failed_required_check_is_refused(self):
+        # Acceptance 4: every exact-head CI condition stays.
+        routes = _routes(**{CHECKS: _checks(_run(101, LINUX, 'failure'), _run(120, MACOS))})
+        result, _ = self._check_off(routes=routes)
+        self.assertFalse(result['eligible'])
+
+    def test_setting_on_still_needs_formal_pass(self):
+        # Acceptance 5: with the formal PASS required, the member is refused as on main.
+        with mock.patch('llmtool.formal_review_setting.required', return_value=True):
+            result = self.check(record=self._ready_record())
+        self.assertFalse(result['eligible'])
+
+
 class RecordAndPrRefusalTests(_Base):
     def test_record_unavailable(self):
         store = MemoryStore({})
