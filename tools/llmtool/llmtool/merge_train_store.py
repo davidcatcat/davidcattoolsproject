@@ -138,7 +138,10 @@ def _valid_member(member):
             _hex(member['head'], _SHA40) and
             type(member['executor_task']) is str and
             _EXECUTOR_TASK.fullmatch(member['executor_task']) is not None and
-            type(member['review_version']) is int and member['review_version'] >= 1 and
+            # None (#4139): a member that joined with no formal review; a
+            # version, when present, is a real one (an int of at least 1).
+            (member['review_version'] is None or
+             (type(member['review_version']) is int and member['review_version'] >= 1)) and
             _optional_run_id(member['linux_check_run_id']) and
             _optional_run_id(member['macos_check_run_id']) and
             # None: a docs-only or scripts-only member PR with no EC2 receipt.

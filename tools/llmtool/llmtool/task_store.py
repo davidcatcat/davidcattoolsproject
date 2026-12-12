@@ -5441,6 +5441,26 @@ def _validate(record, *, strict=True, repository_pattern=None):
                             (completion['pm_recommendation'] is not None and
                              completion['pm_recommendation']['decision'] == 'ACCEPT')):
                         _fail()
+                elif review_ci.get('formal_review_state') == 'NOT_REQUIRED':
+                    # #4139 (Owner 2026-12-12): a completion made while the
+                    # formal review PASS was not required. It names no Reviewer
+                    # and no review, and still holds every exact-head CI fact.
+                    checks = review_ci.get('successful_checks')
+                    required = review_ci.get('required_checks')
+                    if (review_ci.get('head_sha') != result_head or
+                            review_ci.get('ci_head_sha') != result_head or
+                            review_ci.get('review_task_id') != record['task_id'] or
+                            review_ci.get('review_run_id') != record['run_id'] or
+                            review_ci.get('review_contract_digest') != record['task_binding']['contract_digest'] or
+                            completion['reviewer_task_id'] is not None or
+                            any(review_ci.get(name) is not None for name in (
+                                'reviewer_task_id', 'review_actor', 'review_commit_sha',
+                                'review_source', 'reviewer_d6_identity')) or
+                            review_ci.get('review_binding_verified') is not False or
+                            type(checks) is not list or type(required) is not list or
+                            not required or any(type(item) is not str for item in checks + required) or
+                            not set(required).issubset(set(checks))):
+                        _fail()
                 else:
                     checks = review_ci.get('successful_checks')
                     required = review_ci.get('required_checks')

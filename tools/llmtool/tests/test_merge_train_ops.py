@@ -214,10 +214,11 @@ class MergeTrainOpsTest(unittest.TestCase):
         self.github.files[TRAIN_PR] = [{'filename': 'tools/llmtool/llmtool/example.py'}]
         self.github.checks[head] = [_run(LINUX, head), _run(MACOS, head)]
 
-    def _create(self, head=None, train_pr=TRAIN_PR):
+    def _create(self, head=None, train_pr=TRAIN_PR, members=None):
         record = {
             'schema_version': 1, 'train_id': TRAIN_ID, 'main_sha': self.main,
-            'members': [_member(TASK_A, PR_A, self.head_a), _member(TASK_B, PR_B, self.head_b)],
+            'members': members or [_member(TASK_A, PR_A, self.head_a),
+                                   _member(TASK_B, PR_B, self.head_b)],
             'excluded': [], 'train_branch': 'llmtool/train-' + TRAIN_ID,
             'train_head': head or self.train_head, 'train_pr': train_pr, 'state': 'BUILT',
             'merge_attempt': None, 'merge_sha': None, 'created_at': '2026-11-08T00:00:00Z'}
@@ -319,6 +320,49 @@ class MergeTrainOpsTest(unittest.TestCase):
         self._set_train_head(self.extra_head)
         self._assert_refused(self._merge(), merge_train_ops.TRAIN_DELTA_UNVERIFIED)
         self.assertEqual(self.gh.calls, [])
+
+    def _create_without_formal_review_a(self):
+        """#4139: member A joined with no formal review; its completion is ready at its head."""
+        self.store.records[TASK_A].update(
+            review_dispatch_claim=[], completion_events=[],
+            completion={'state': 'PM_EVIDENCE_READY', 'evidence': {
+                'result': {'result_head': self.head_a},
+                'review_pr_ci': {'head_sha': self.head_a,
+                                 'formal_review_state': 'NOT_REQUIRED'}}})
+        self._create(members=[dict(_member(TASK_A, PR_A, self.head_a), review_version=None),
+                              _member(TASK_B, PR_B, self.head_b)])
+
+    def _merge_with_setting(self, required, security_code=None):
+        with mock.patch('llmtool.formal_review_setting.required', return_value=required), \
+             mock.patch('llmtool.formal_review_setting.security_gate_code',
+                        return_value=security_code) as gate:
+            return self._merge(), gate
+
+    def test_member_without_formal_review_merges_while_setting_off(self):
+        # #4139 acceptance 2 and 9: no formal review is read for member A, which
+        # is stored and reported with no review version; member B is checked as on main.
+        self._create_without_formal_review_a()
+        result, gate = self._merge_with_setting(False)
+        self.assertEqual(result['step'], 'MERGED', result)
+        gate.assert_called_once()
+        self.assertEqual(gate.call_args.args[1:], (PR_A, self.head_a))
+        self.assertIsNone(self._record()['members'][0]['review_version'])
+        self.assertEqual(self._record()['members'][1]['review_version'], 1)
+        body = self.gh.named('comment')[0][-1]
+        self.assertIn('formal_review=not_required', body)
+        self.assertIn('review_version=1', body)
+
+    def test_member_without_formal_review_needs_security_pass(self):
+        # #4139 acceptance 3: a member that needs a security review is not merged.
+        self._create_without_formal_review_a()
+        result, _ = self._merge_with_setting(False, 'SECURITY_REVIEW_REQUIRED')
+        self._assert_refused(result, 'SECURITY_REVIEW_REQUIRED')
+
+    def test_member_without_formal_review_refuses_once_setting_is_on(self):
+        # #4139 acceptance 5: with the formal PASS required again, it is refused.
+        self._create_without_formal_review_a()
+        result, _ = self._merge_with_setting(True)
+        self._assert_refused(result, merge_train_ops.TRAIN_MEMBER_CHANGED)
 
     def test_member_with_newer_review_claim_refuses(self):
         self._create()

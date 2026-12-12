@@ -4523,6 +4523,78 @@ class TaskCompletionTests(unittest.TestCase):
         self.assertEqual(view['completion']['missing_gates'], ['TEST_FAILED'])
         self.assertNotIn('active_pm_handoff', view)
 
+    def _complete_without_reviewer(self, *, required, security_code=None):
+        """#4139: `task complete --pr 10` with no --reviewer-task, the setting injected."""
+        task = self._active_pm_task(self._task())
+        store = TaskStore(self.base / ('no-formal-review-' + new_id()))
+        store.create(task)
+        git, tests, _ = self._mock_complete_evidence(task)
+        # The evidence shape formal_review_setting.no_review_evidence records.
+        gh = {'evidence': {'pr_number': 10, 'head_sha': '7' * 40, 'pr_state': 'OPEN',
+             'merge_commit_sha': None, 'formal_review_state': 'NOT_REQUIRED',
+             'review_actor': None, 'reviewer_github_login': None,
+             'review_commit_sha': None, 'review_source': None,
+             'reviewer_d6_identity': None, 'reviewer_task_id': None,
+             'reviewer_session_ref': None, 'review_session_identity': None,
+             'review_task_id': task['task_id'], 'review_run_id': task['run_id'],
+             'review_contract_digest': task['task_binding']['contract_digest'],
+             'review_binding_verified': False,
+             'required_checks': ['check (Linux 3.14)'],
+             'successful_checks': ['check (Linux 3.14)'], 'ci_head_sha': '7' * 40},
+             'missing_gates': []}
+        out = StringIO()
+        forbidden = AssertionError('no provider call')
+        with patch('llmtool.formal_review_setting.required', return_value=required), \
+             patch('llmtool.formal_review_setting.security_gate_code',
+                   return_value=security_code) as security, \
+             patch('llmtool.task_submission_cli.task_completion.collect_executor_result',
+                   return_value=git), \
+             patch('llmtool.task_submission_cli.task_completion.run_bounded_tests',
+                   return_value=tests), \
+             patch('llmtool.formal_review_setting.no_review_evidence',
+                   return_value=gh) as github, \
+             patch('llmtool.task_submission_cli.task_completion.collect_github_evidence',
+                   side_effect=AssertionError('no formal review read')) as formal, \
+             patch('llmtool.task_submission_cli.resolve_profile_config', side_effect=forbidden), \
+             redirect_stdout(out):
+            code = run_task_complete(Namespace(task_id=task['task_id'],
+                executor_task=self.task_id, reviewer_task=None, pr=10), store=store)
+        formal.assert_not_called()
+        return code, store, task, github, security
+
+    def test_no_formal_review_completion_is_accepted_stored_and_shown(self):
+        # #4139 acceptance 2 and 7: with the setting off, a PR alone completes;
+        # no Reviewer is read, the stored record is valid and status reads it.
+        from llmtool import task_status
+        code, store, task, github, security = self._complete_without_reviewer(required=False)
+        self.assertEqual(code, 0)
+        github.assert_called_once()
+        self.assertEqual(github.call_args.kwargs['pr_number'], 10)
+        self.assertNotIn('reviewer_task_id', github.call_args.kwargs)
+        security.assert_called_once()
+        saved = store.get(task['task_id'])
+        completion = saved['completion']
+        self.assertEqual(completion['state'], 'PM_EVIDENCE_READY')
+        self.assertEqual(completion['missing_gates'], [])
+        self.assertIsNone(completion['reviewer_task_id'])
+        self.assertEqual(completion['evidence']['review_pr_ci']['formal_review_state'],
+                         'NOT_REQUIRED')
+        self.assertEqual(task_status._summary(saved)['review_claim_state'], 'NOT_REQUIRED')
+
+    def test_no_formal_review_completion_still_needs_security_pass(self):
+        # #4139 acceptance 3: a PR that needs a security review is not completed.
+        code, store, task, _, _ = self._complete_without_reviewer(
+            required=False, security_code='SECURITY_REVIEW_REQUIRED')
+        self.assertEqual(code, 1)
+        completion = store.get(task['task_id'])['completion']
+        self.assertEqual(completion['state'], 'WAITING_REVIEW')
+        self.assertEqual(completion['missing_gates'], ['SECURITY_REVIEW_REQUIRED'])
+
+    def test_setting_on_keeps_reviewer_task_and_pr_together(self):
+        # #4139 acceptance 5: with the formal PASS required, the rule is as on main.
+        with self.assertRaisesRegex(LLMToolError, 'reviewer task and PR must be supplied together'):
+            self._complete_without_reviewer(required=True)
+
     def test_evidence_ready_state_is_rejected_for_provider_pm_tasks(self):
         def ready(task):
             git, tests, _ = self._mock_complete_evidence(task)

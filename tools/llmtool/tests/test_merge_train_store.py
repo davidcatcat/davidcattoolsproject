@@ -116,6 +116,16 @@ class MergeTrainStoreTest(unittest.TestCase):
         self.assertEqual(store.get('t-1', root=self.root), created)
         self.assertEqual(json.loads(self.path().read_text('utf-8')), created)
 
+    def test_member_without_formal_review_stores_no_version(self):
+        # #4139: a member merged with no formal review is stored with no
+        # review version (None), never a made-up one; a version is still >= 1.
+        created = self.create(members=[dict(_member(1), review_version=None), _member(2)])
+        self.assertIsNone(store.get('t-1', root=self.root)['members'][0]['review_version'])
+        self.assertEqual(created['members'][1]['review_version'], 1)
+        self.assertRefused('TRAIN_RECORD_INVALID', self.create, train_id='t-2',
+                           train_branch='llmtool/train-t-2',
+                           members=[dict(_member(1), review_version=0), _member(2)])
+
     def test_create_ignores_supplied_digest_and_detaches_input(self):
         source = _record(record_sha256='0' * 64)
         created = store.create(source, root=self.root)
