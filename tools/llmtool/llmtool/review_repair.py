@@ -465,7 +465,7 @@ def _merge_repair_read_paths(read_paths, extra_read_paths, write_paths):
 def _worker_key(profile):
     return {'company-gw': 'company-gw', 'gw-agent': 'gw-agent',
             'opencode': 'opencode-developer', 'claude': 'claude-developer',
-            'agy': 'agy'}.get(profile)
+            'agy': 'agy', 'codex': 'codex-developer'}.get(profile)
 
 
 _REPAIR_QUOTA_READ_GUARD = threading.Lock()
@@ -619,9 +619,8 @@ def _record_repair_task(*, task, developer, packet, attempt, store, repair_task_
             type(provenance.get('pm_cwd')) is not str):
         _refuse('REPAIR_PM_SESSION_UNAVAILABLE')
     route = developer.get('provider_profile')
-    if route == 'codex':   # #1502 O1 / WP-C: Codex is Reviewer and AI Debug only
-        _refuse('REPAIR_CODEX_DEVELOPER_RETIRED')
-    if route not in ('opencode', 'agy', 'claude', 'gw-agent'):
+    # Owner 2026-12-12 (#289): codex is a direct Developer route again.
+    if route not in ('opencode', 'agy', 'claude', 'gw-agent', 'codex'):
         _refuse('REPAIR_DEVELOPER_ROUTE_UNSUPPORTED')
     pm_assignment = task.get('pm_assignment')
     if type(pm_assignment) is not dict or type(pm_assignment.get('goal')) is not str:
@@ -2156,8 +2155,6 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                   developer.get('backend_session_semantics') == 'CLI_REPORTED_SESSION_ID')
     if provider_profile == 'claude' and not claude_cli:
         _refuse('REPAIR_DEVELOPER_ROUTE_UNSUPPORTED')
-    if provider_profile == 'codex':   # #1502 O1 / WP-C: Codex is Reviewer and AI Debug only
-        _refuse('REPAIR_CODEX_DEVELOPER_RETIRED')
     worker = _worker_key(provider_profile)
     if worker is None:
         _refuse('REPAIR_DEVELOPER_ROUTE_UNSUPPORTED')

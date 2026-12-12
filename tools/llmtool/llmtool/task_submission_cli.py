@@ -24,7 +24,8 @@ from types import FunctionType, SimpleNamespace
 from urllib.parse import urlsplit
 
 from .chat import reply_usage
-from .config import (CODEX_DIRECT_DEFAULT_TIMEOUT_SECONDS, api_key,
+from .config import (CODEX_DIRECT_DEFAULT_TIMEOUT_SECONDS,
+                     CODEX_DIRECT_MAX_TIMEOUT_SECONDS, api_key,
                      codex_direct_timeout, resolve_profile_config,
                      selected_provider, yaml_module)
 from .errors import LLMToolError
@@ -427,12 +428,11 @@ def _run_background_delegate(args, *, provider, store, d6_binding):
                 write_fd, {'kind': 'launched', 'pid': pid})
             try:
                 with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-                    result = (run_task_codex_delegate(
-                        args, store=store, d6_binding=d6_binding)
-                        if provider == 'codex' else
-                        _with_quota_observation(
-                            store, args.task_id, lambda: run_task_opencode_delegate(
-                                args, store=store, d6_binding=d6_binding)))
+                    delegate = (run_task_codex_delegate if provider == 'codex'
+                                else run_task_opencode_delegate)
+                    result = _with_quota_observation(
+                        store, args.task_id, lambda: delegate(
+                            args, store=store, d6_binding=d6_binding))
                 _background_send(write_fd, {'kind': 'finished', 'return_code': result,
                                             'output': output.getvalue()})
             except BaseException as exc:
@@ -1344,9 +1344,10 @@ def add_task_submission_parsers(actions):
     delegate.add_argument('--high-debug-family',
                           help='root-cause family matching the confirmed High Debug diagnosis')
     delegate.add_argument('--timeout', type=int, default=None, metavar='SECONDS',
-                          help=('Claude, OpenCode, AGY and gw-agent direct runs: wall-clock '
-                                'limit in seconds (default: the route default_timeout; at most '
-                                'the route max_timeout and never above 18000)'))
+                          help=('Claude, OpenCode, AGY, gw-agent and Codex direct runs: '
+                                'wall-clock limit in seconds (default: the route default_timeout, '
+                                'for Codex the configured codex_direct timeout; at most the route '
+                                'max_timeout and never above 18000)'))
     delegate.add_argument('--context-stdin', action='store_true',
                           help='codex text proposals only: read bounded, sensitive-screened context from stdin')
     delegate.add_argument('--read-scope-reason', metavar='TEXT',
@@ -8168,6 +8169,26 @@ def _delegate_timeout(args, route):
             exc.code) from None
 
 
+def _codex_delegate_timeout(args):
+    """Owner 2026-12-12 (#289): the Codex route's --timeout, or None when omitted.
+
+    The Codex route has no developer-routes.json entry; its bound is the Codex
+    direct maximum (CODEX_DIRECT_MAX_TIMEOUT_SECONDS, the same 5-hour hard cap).
+    A refusal uses the shared codes (TIMEOUT_INVALID, TIMEOUT_OVER_HARD_CAP)
+    before any Task mutation. Omitted keeps the configured codex_direct timeout.
+    """
+    value = getattr(args, 'timeout', None)
+    if value is None:
+        return None
+    if type(value) is not int or value < 1:
+        code = 'TIMEOUT_INVALID'
+    elif value > CODEX_DIRECT_MAX_TIMEOUT_SECONDS:
+        code = 'TIMEOUT_OVER_HARD_CAP'
+    else:
+        return value
+    raise _prelaunch_error(f'{code}: --timeout refused for the codex Developer route', code)
+
+
 def _validate_delegate_workflow_grants(task, registration, snapshot, read_paths, write_paths,
                                        *, honor_issue=False):
     """Refuse any ungranted .github/workflows path before any durable Task write.
@@ -12248,7 +12269,11 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
     _screen_text(task['request'], REQUEST_LIMIT)
     _screen_text(task['response'], RESPONSE_LIMIT)
     provider, reasoning_effort = _codex_developer_profile()
-    effective_timeout = codex_direct_timeout(cwd=registration.root)
+    # Owner 2026-12-12 (#289): a delegate --timeout (or a repair's recorded one)
+    # is this run's limit; omitted keeps the configured codex_direct timeout.
+    requested_timeout = _codex_delegate_timeout(args)
+    effective_timeout = (requested_timeout if requested_timeout is not None
+                         else codex_direct_timeout(cwd=registration.root))
     prompt = _codex_direct_prompt(task, source_sha=task_source_sha,
         read_paths=read_paths, write_paths=write_paths, acceptance=acceptance,
         pm_goal=(pm_assignment['goal'] if args.selection_source == 'PM'
@@ -12283,6 +12308,8 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
         'artifact_sha256': None, 'usage': None, 'error_code': None,
         'execution': None, 'created_at': _timestamp(),
         'quota_basis': _dispatch_quota_basis(args, 'codex'),
+        **({'timeout_seconds': requested_timeout}
+           if requested_timeout is not None else {}),
         'direct_result_callback': _direct_result_callback(
             task, registration, task_source_sha,
             result_head=(snapshot.head if recovering_timeout else None),
@@ -13983,10 +14010,12 @@ def run_task_delegate(args, *, store=None):
                                'DIRECT_REASSIGN_ROUTE_REFUSED')
     if selected_route in TIMEOUT_ROUTES:
         _delegate_timeout(args, selected_route)
+    elif selected_route == 'codex':
+        _codex_delegate_timeout(args)
     elif getattr(args, 'timeout', None) is not None:
         raise _prelaunch_error(
             'TIMEOUT_ROUTE_UNSUPPORTED: --timeout applies only to the '
-            'Claude, OpenCode, AGY and gw-agent Developer routes',
+            'Claude, OpenCode, AGY, gw-agent and Codex Developer routes',
             'TIMEOUT_ROUTE_UNSUPPORTED')
     args = _auto_direct_replacement(args, store)
     if getattr(args, 'background', False):
@@ -14089,7 +14118,8 @@ def run_task_delegate(args, *, store=None):
         if provider != 'codex':
             raise LLMToolError('--mode direct is supported only for the Codex Developer route')
         _check_delegate_repair_cap(args, store)
-        return run_task_codex_delegate(args, store=store)
+        return _with_quota_observation(
+            store, args.task_id, lambda: run_task_codex_delegate(args, store=store))
     if provider == 'opencode':
         _refuse_other_route_session_for_dispatch(args, 'opencode')
         _check_delegate_repair_cap(args, store)

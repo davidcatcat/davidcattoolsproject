@@ -296,6 +296,31 @@ def _usage_from_events(raw):
     return usage
 
 
+def _quota_exhausted_from_events(raw):
+    """Whether the run's own rate-limit report shows a used-up usage window.
+
+    Owner 2026-12-12 (#289), security review v91: a Codex Developer run that
+    the provider ends on its usage limit is recognised only from the newest
+    ``rate_limits`` report in the JSONL event output, read by the same parser
+    the Codex Reviewer path uses (review_dispatch._extract_codex_quota). A
+    window whose ``used_percent`` is 100 or more is exhausted. Error wording is
+    never read; no report, or an unreadable one, gives False.
+    """
+    try:
+        from .review_dispatch import _extract_codex_quota
+        report = _extract_codex_quota(bytes(raw))
+    except Exception:
+        return False
+    if type(report) is not dict:
+        return False
+    for section in ('primary', 'secondary'):
+        window = report.get(section)
+        used = window.get('used_percent') if type(window) is dict else None
+        if type(used) in (int, float) and used >= 100:
+            return True
+    return False
+
+
 def _has_valid_final_result(raw):
     try:
         _result_from_events(raw)
@@ -500,7 +525,10 @@ def run(*, root, prompt, model, reasoning_effort, dispatch_store, dispatch_task_
         if process.returncode is not None and process.returncode < 0:
             _fail('CODEX_INTERRUPTED')
         if process.returncode != 0:
-            _fail('CODEX_EXIT_NONZERO')
+            # #289 / v91: the route's quota code comes only from the run's own
+            # rate-limit report; otherwise a non-zero exit stays as on main.
+            _fail('CODEX_QUOTA_EXHAUSTED' if _quota_exhausted_from_events(output)
+                  else 'CODEX_EXIT_NONZERO')
         parsed = _result_from_events(bytes(output))
         thread_id, result, usage = parsed
         close_lifecycle()
