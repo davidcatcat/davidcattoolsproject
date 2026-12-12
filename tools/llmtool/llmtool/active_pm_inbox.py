@@ -60,7 +60,8 @@ from . import idle_route_notes, idle_route_reminder, review_classify
 from .errors import LLMToolError
 from .store_fingerprint import fingerprint_directory
 from .task_index import TaskStatusIndex, record_key
-from .task_store import PM_NATIVE_SESSION_ID, SESSION_ID, TASK_ID, TaskStoreConflict
+from .task_store import (PM_NATIVE_SESSION_ID, PM_SESSION_ADOPTIONS_MAX, SESSION_ID, TASK_ID,
+                         TaskStoreConflict)
 
 DEFAULT_WAIT_SECONDS = 540
 MAX_WAIT_SECONDS = 3600
@@ -993,7 +994,7 @@ def _adoption_candidates(store, old_session_key, old_native_id, cwd):
             _refuse_adoption('PM_SESSION_ADOPTION_CWD_MISMATCH')
         # Refused here, before the fence: a Task at its limit could never leave a
         # fenced session.
-        if len(record.get('pm_session_adoptions', [])) >= 32:
+        if len(record.get('pm_session_adoptions', [])) >= PM_SESSION_ADOPTIONS_MAX:
             _refuse_adoption('PM_SESSION_ADOPTION_LIMIT')
         runtimes.add(provenance['pm_runtime'])
         candidates.append((task_id, record))
