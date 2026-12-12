@@ -827,6 +827,68 @@ class SummaryTests(unittest.TestCase):
         self.assertNotIn("SYNTHETIC-RESPONSE", blob)
 
 
+class RunPlaceAndCommandsTests(unittest.TestCase):
+    """#3963, #4139: where a Developer run went and what it ran there."""
+
+    def _dev(self, **extra):
+        dev = {"state": "DEVELOPER_RESPONDED", "provider_profile": "claude",
+               "model": "claude-sonnet-5-5", "created_at": stamp(60)}
+        dev.update(extra)
+        return dev
+
+    def test_run_place_forms(self):
+        cases = [({"where": "MAC"}, "MAC"), ({"where": "HOST", "position": 1}, "HOST #1"),
+                 ({"where": "HOST", "alias": "ec2-1"}, "HOST ec2-1"),
+                 ({"where": "HOST", "alias": "user@10.0.0.1"}, "HOST"),
+                 ({"where": "ELSEWHERE"}, ""), ("HOST", ""), (None, "")]
+        for place, want in cases:
+            s = board.summarize(record(ROOT, developer=self._dev(run_place=place)), "")
+            self.assertEqual(s["place"], want, place)
+
+    def test_commands_are_counted_bounded_and_screened(self):
+        commands = [{"command": f"ls dir{i}", "end": "SUCCEEDED"} for i in range(40)]
+        commands[3]["end"] = "FAILED"
+        commands.append({"command": "x" * 500, "end": "not a code"})
+        commands.append("not a dict")
+        s = board.summarize(record(ROOT, developer=self._dev(commands=commands)), "")
+        self.assertEqual((s["commands_total"], s["commands_failed"]), (41, 1))
+        self.assertEqual(len(s["commands"]), board.COMMANDS_SHOWN)
+        last = s["commands"][-1]
+        self.assertEqual(last["end"], "UNKNOWN")
+        self.assertLessEqual(len(last["text"]), board.COMMAND_MAX)
+        with mock.patch.object(board.monitor, "_state_redact", return_value="[screened]"):
+            s = board.summarize(record(ROOT, developer=self._dev(commands=commands[:2])), "")
+        self.assertEqual([c["text"] for c in s["commands"]], ["[screened]", "[screened]"])
+
+    def test_no_commands_field_gives_an_empty_list(self):
+        s = board.summarize(record(ROOT), "")
+        self.assertEqual((s["commands"], s["commands_total"], s["commands_failed"], s["place"]),
+                         ([], 0, 0, ""))
+
+    def test_card_carries_place_and_commands_of_the_lead(self):
+        dev = self._dev(run_place={"where": "HOST", "position": 2},
+                        commands=[{"command": "ls", "end": "SUCCEEDED"}])
+        sums = summaries(record(ROOT, developer=dev))
+        cards, _ = cards_for(sums, {ROOT: "DEVELOPER_RUNNING"})
+        card = cards[0]
+        self.assertEqual((card["place"], card["commands_total"], card["commands_failed"]),
+                         ("HOST #2", 1, 0))
+        self.assertEqual(card["commands"], [{"text": "ls", "end": "SUCCEEDED"}])
+
+    def test_formal_review_mode_is_strict(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = os.path.join(tmp_dir, "formal-review.json")
+            self.assertEqual(board.formal_review_mode(path), "required")
+            for text, want in (('{"formal_review": "not_required"}', "not_required"),
+                               ('{"formal_review": "required"}', "required"),
+                               ('{"formal_review": "not_required", "x": 1}', "required"),
+                               ('{"formal_review": "off"}', "required"),
+                               ('["not_required"]', "required"), ("not json", "required")):
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(text)
+                self.assertEqual(board.formal_review_mode(path), want, text)
+
+
 class ScanTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

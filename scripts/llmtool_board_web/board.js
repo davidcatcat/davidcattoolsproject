@@ -390,7 +390,7 @@
     node.title = c.step + " · 最後活動 " + clock(c.last);
   }
   function signature(c) {
-    return [office, c.column, c.step, c.wait, c.merged_open, c.merged_part, c.title, c.issue, c.pr, c.route, c.model, c.repairs, c.verdict,
+    return [office, c.column, c.step, c.wait, c.merged_open, c.merged_part, c.title, c.issue, c.pr, c.route, c.model, c.place, c.commands_total, c.repairs, c.verdict,
       c.running, c.ready, c.stage, c.stuck, c.since_known, c.review_by, c.review_version, c.debugs, c.debug_now, c.rca, c.duplicate, c.resend, c.short,
       Math.floor((c.column_seconds || 0) / 60), Math.floor((c.work_seconds || 0) / 60), Math.floor((c.waiting_seconds || 0) / 60),
       JSON.stringify(c.ci || null), offSay("dev", c.route)].join("|");
@@ -895,6 +895,8 @@
     row("PR", c.pr ? "#" + c.pr : "尚未發布");
     row("Developer", c.route);
     row("Model", c.model);
+    if (c.place) row("執行地點", c.place === "MAC" ? "Mac" : c.place.indexOf("HOST #") === 0 ? "遠端主機（EC2，設定裡的第 " + c.place.slice(6) + " 台）" : c.place.indexOf("HOST ") === 0 ? "遠端主機 " + c.place.slice(5) : "遠端主機");
+    if (c.commands_total) row("執行過的指令", c.commands_total + " 筆" + (c.commands_failed ? "（" + c.commands_failed + " 筆失敗）" : ""));
     row("修復次數", String(c.repairs));
     row("最新審查", c.verdict || "尚無");
     row("CI", ciText(c.ci));
@@ -907,6 +909,13 @@
     row("任務數", String(c.tasks) + "（含修復與接續）");
     box.appendChild(kv);
     if (c.goal) { box.appendChild(el("h3", null, "目標")); box.appendChild(el("div", "goal", c.goal)); }
+    if (c.commands && c.commands.length) {
+      // #4139: what a remote Developer run started; command text and end state only.
+      box.appendChild(el("h3", null, "執行過的指令（最後 " + c.commands.length + " 筆，共 " + c.commands_total + " 筆）"));
+      c.commands.forEach(function (x) {
+        box.appendChild(el("div", "goal", (x.end === "FAILED" ? "✗ " : x.end === "SUCCEEDED" ? "✓ " : "？ ") + x.text));
+      });
+    }
     box.appendChild(el("h3", null, "工作紀錄"));
     var log = el("ul", "log");
     c.events.slice().reverse().forEach(function (e) {

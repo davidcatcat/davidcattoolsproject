@@ -438,6 +438,64 @@ def wait_reason(step: str, lead: dict, running: str):
     return column, text
 
 
+COMMAND_MAX = 160
+COMMANDS_SHOWN = 30
+PLACE_ALIAS = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,62}")
+FORMAL_REVIEW_FILE = os.path.join("~", ".config", "llmtool", "formal-review.json")
+
+
+def _run_place(developer: dict) -> str:
+    """Where the Developer run went (developer.run_place, #3963): "" when not recorded.
+
+    "MAC", "HOST <alias>" or "HOST #<position>"; never an address or a user name.
+    """
+    place = developer.get("run_place")
+    if not isinstance(place, dict):
+        return ""
+    where = place.get("where")
+    if where == "MAC":
+        return "MAC"
+    if where != "HOST":
+        return ""
+    alias, position = place.get("alias"), place.get("position")
+    if type(alias) is str and PLACE_ALIAS.fullmatch(alias):
+        return "HOST " + alias
+    if type(position) is int and 1 <= position <= 1024:
+        return f"HOST #{position}"
+    return "HOST"
+
+
+def _commands(developer: dict) -> tuple[list, int, int]:
+    """The commands a remote Developer run started (developer.commands, #4139).
+
+    (the last COMMANDS_SHOWN as {text, end}, how many in all, how many FAILED).
+    The record holds no command output; the text is screened and bounded again.
+    """
+    items = developer.get("commands")
+    if type(items) is not list:
+        return [], 0, 0
+    rows = [(c.get("command"), c.get("end")) for c in items if isinstance(c, dict)]
+    shown = [{"text": _text(text, COMMAND_MAX) or UNKNOWN, "end": _code(end)}
+             for text, end in rows[-COMMANDS_SHOWN:]]
+    return shown, len(rows), sum(1 for _, end in rows if end == "FAILED")
+
+
+def formal_review_mode(path: str = FORMAL_REVIEW_FILE) -> str:
+    """"not_required" only for the exact user-level setting (#4139); else "required".
+
+    The same strict reading llmtool applies: a file that is absent, unreadable
+    or of any other shape or value keeps the formal PASS required.
+    """
+    try:
+        with open(os.path.expanduser(path), "rb") as handle:
+            doc = json.loads(handle.read(4096).decode("utf-8"))
+    except (OSError, ValueError):
+        return "required"
+    if type(doc) is dict and doc == {"formal_review": "not_required"}:
+        return "not_required"
+    return "required"
+
+
 def summarize(record: dict, step: str) -> dict:
     """The card facts of one Task record. ``step`` is its next-step code."""
     developer = record.get("developer") if isinstance(record.get("developer"), dict) else {}
@@ -468,6 +526,7 @@ def summarize(record: dict, step: str) -> dict:
     reported = developer.get("reported") if isinstance(developer.get("reported"), dict) else {}
     reset = RESET_AT.search(reported.get("summary") or "") if type(
         reported.get("summary")) is str else None
+    commands, commands_total, commands_failed = _commands(developer)
     return {
         "id": record.get("task_id") if HEX32.fullmatch(str(record.get("task_id"))) else "",
         "created": _ts(record.get("created_at")),
@@ -482,6 +541,10 @@ def summarize(record: dict, step: str) -> dict:
         "pr": published.get("pr") if type(published.get("pr")) is int else None,
         "route": route,
         "model": model if type(model) is str and MODEL.fullmatch(model) else "",
+        "place": _run_place(developer),
+        "commands": commands,
+        "commands_total": commands_total,
+        "commands_failed": commands_failed,
         "repair_of": repair.group(2) if repair else "",
         "repair_no": int(repair.group(1)) if repair else 0,
         "repair_ids": [c.get("repair_task_id") for c in _list(record, "review_repair_claims")
@@ -877,6 +940,11 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
             "pr": lead.get("pr") or root_row.get("pr"),
             "route": lead.get("route") or UNKNOWN,
             "model": lead.get("model") or UNKNOWN,
+            # Where the newest run went and what it ran there (#3963, #4139).
+            "place": lead.get("place") or "",
+            "commands": lead.get("commands") or [],
+            "commands_total": lead.get("commands_total") or 0,
+            "commands_failed": lead.get("commands_failed") or 0,
             "quota": wait.startswith(("等額度恢復", "修復等額度恢復")),
             "ec2_unsent": lead.get("ec2_unsent") or "",
             "review_by": review_by,
@@ -2187,6 +2255,8 @@ class Board:
             "issues_open": issue_total if issues is not None else None,
             # AIs and test machines that cannot work now: drawn half transparent.
             "service": service,
+            # Whether a formal review PASS is needed on this machine (#4139).
+            "formal_review": formal_review_mode(),
             "cards": cards,
         }
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
