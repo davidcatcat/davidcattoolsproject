@@ -15,8 +15,10 @@ standard input:
   are UTF-8 and at most 1024 bytes long; a commit holding any other path is
   refused with ``PATH_UNSUPPORTED`` before anything is created.
 * ``collect`` - the host reports every entry of that directory that differs
-  from the commit, and returns the bytes of added and changed regular files,
-  within the caller's bounds.
+  from the commit, except an added path that the commit's own ignore rules
+  cover, and returns the bytes of added and changed regular files, within the
+  caller's bounds.  Ignore rules are read from the commit, never from the run
+  directory.
 * ``remove`` - the host deletes the directory.
 
 Layout. ``prepare`` creates ``<base>/llmtool-run-dir.<32 hex>`` (mode 0700)
@@ -118,7 +120,7 @@ HOST_CODES = frozenset((
 # The fixed host program. Run as `python3 -I -X utf8 - <op> <seconds> <base>
 # <directory> ...`; it validates every word again, prints one JSON answer
 # and uses no shell, sudo, su or root.
-_HOST_SCRIPT = r'''import base64,fcntl,hashlib,json,os,re,shutil,signal,stat,subprocess,sys,time
+_HOST_SCRIPT = r'''import base64,fcntl,hashlib,json,os,re,shutil,signal,stat,subprocess,sys,tempfile,time
 SHA=re.compile(r"[0-9a-f]{40}\Z")
 REF=re.compile(r"(?:refs/pull/[0-9]+/head|[A-Za-z0-9][A-Za-z0-9._/-]{0,99})\Z")
 ABS=re.compile(r"/[A-Za-z0-9._/-]{1,512}\Z")
@@ -234,6 +236,59 @@ def blobs(repo,oids):
         found[oid]=data[start:stop]
         pos=stop+1
     return found
+
+
+def ignored(paths,folders,rules):
+    """The subset of added paths that the committed ignore rules cover.
+
+    ``rules`` maps each committed ``.gitignore`` path to its bytes.  A fresh
+    temporary work tree holds those files and the directories of the added
+    paths, and Git applies its own ignore matching to the paths.  Nothing from
+    the run directory is read as a rule, so a command cannot hide a file by
+    writing an ignore file there.  A path under Git's metadata directory is
+    never ignored: it must reach the caller as on main, where it is refused.
+    """
+    if not rules or not paths:
+        return set()
+    root=tempfile.mkdtemp(prefix="llmtool-ignore-")
+    try:
+        for path,data in sorted(rules.items()):
+            full=root+"/"+path
+            folder=os.path.dirname(full)
+            if folder:
+                os.makedirs(folder,0o700,exist_ok=True)
+            fd=os.open(full,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|CLOEXEC,0o600)
+            try:
+                view=memoryview(data)
+                while view:
+                    view=view[os.write(fd,view):]
+            finally:
+                os.close(fd)
+        for path in paths:
+            folder=os.path.dirname(root+"/"+path)
+            if folder:
+                os.makedirs(folder,0o700,exist_ok=True)
+        for path in sorted(folders):
+            os.makedirs(root+"/"+path,0o700,exist_ok=True)
+        if run(GIT+[root,"-c","core.excludesFile=/dev/null","init","-q"]).returncode:
+            raise Fail("COLLECT_FAILED")
+        feed=b"".join((path+"\0").encode("utf-8") for path in paths)
+        done=run(GIT+[root,"-c","core.excludesFile=/dev/null","check-ignore",
+                      "--no-index","-z","--stdin"],feed)
+        if done.returncode not in (0,1):
+            raise Fail("COLLECT_FAILED")
+        got=set()
+        for raw in done.stdout.split(b"\0"):
+            if not raw:
+                continue
+            path=raw.decode("utf-8")
+            if path.startswith("./"):
+                path=path[2:]
+            if not any(part.casefold()==".git" for part in path.split("/")):
+                got.add(path)
+        return got
+    finally:
+        shutil.rmtree(root,ignore_errors=True)
 
 
 def owned(path):
@@ -465,12 +520,41 @@ def collect(directory,repo,sha,max_file,max_total,max_entries):
     if owned(directory) is None:
         raise Fail("DIRECTORY_MISSING")
     items=tree(repo,sha)
-    links=blobs(repo,[entry[1] for entry in items.values() if entry[0]=="symlink"])
+    rule_oids={}
+    for path,entry in items.items():
+        if entry[0]=="file" and (path==".gitignore" or path.endswith("/.gitignore")):
+            rule_oids[path]=entry[1]
+    content=blobs(repo,[entry[1] for entry in items.values() if entry[0]=="symlink"]+
+                  list(rule_oids.values()))
+    links=content
+    rules={path:content[oid] for path,oid in rule_oids.items()}
     implied=set()
     for path in items:
         parts=path.split("/")
         for index in range(1,len(parts)):
             implied.add("/".join(parts[:index]))
+    # Collect the added paths before reading any file: the ignore rules decide
+    # what counts and what is returned, so an ignored cache is never charged
+    # against the limits.
+    added=set()
+    folders=set()
+
+    def scan(folder,prefix):
+        for name in sorted(os.listdir(folder)):
+            in_time()
+            path=relative(prefix+name,False)
+            full=folder+"/"+name
+            info=os.lstat(full)
+            if (items.get(path) is None and path not in implied and
+                    not any(part.casefold()==".git" for part in path.split("/"))):
+                added.add(path)
+                if stat.S_ISDIR(info.st_mode):
+                    folders.add(path)
+            if stat.S_ISDIR(info.st_mode):
+                scan(full,path+"/")
+
+    scan(directory,"")
+    skip=ignored(sorted(added),folders,rules)
     report=[]
     seen=set()
     used=[0]
@@ -498,6 +582,10 @@ def collect(directory,repo,sha,max_file,max_total,max_entries):
             full=folder+"/"+name
             info=os.lstat(full)
             mode=info.st_mode
+            if path in skip:
+                if not stat.S_ISDIR(mode):
+                    seen.add(path)
+                continue
             expected=items.get(path)
             seen.add(path)
             # A path the commit has, as an entry or as a directory implied
@@ -777,6 +865,10 @@ def _parse_entries(value, max_file_bytes, max_total_bytes, max_entries):
 def collect(*, user, host, repo_path, directory, sha, max_file_bytes, max_total_bytes,
             max_entries, timeout, base=_DEFAULT_BASE, transport=None):
     """Report every entry of ``directory`` that differs from commit ``sha``.
+
+    An added path that the commit's own ignore rules cover is omitted: it is
+    neither counted nor returned.  The rules come from the commit, never from
+    the run directory.
 
     Success: ``{'ok': True, 'entries': [...]}``; each entry has ``path``
     (relative, '/'-separated), ``status`` (added, changed, removed) and
