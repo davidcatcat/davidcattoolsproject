@@ -634,6 +634,40 @@ class ContinuationCheckStoreTests(StoreCase):
         with self.assertRaises(lineage_counts.ContinuationCheckUnmade):
             lineage_counts.continuation_links(self.store)
 
+    def test_a_record_the_store_would_not_trust_leaves_the_check_unmade(self):
+        # Security review v91 F1: a live successor whose stored digest is stale,
+        # or whose abandonment mark has a shape the store refuses, must not be
+        # read as abandoned; the check is not made (the advance answers
+        # TASK_ADVANCE_CONTINUATION_UNCHECKED) instead of "not continued".
+        first = self.task()
+        second = self.task(continues=first)
+        path = self.store.root / (second + '.json')
+        original = path.read_bytes()
+        self.assertEqual(task_advance._newest_live_continuation(self.store, first),
+                         (second, True))
+
+        def write(value, *, fresh_digest):
+            value = dict(value)
+            if fresh_digest:
+                value['record_sha256'] = task_store_module._digest(value)
+            path.write_bytes(task_store_module._json_bytes(value))
+
+        stored = json.loads(original)
+        cases = {
+            'stale digest': (dict(stored, abandonment=False), False),
+            'wrong-shaped abandonment': (dict(stored, abandonment=False), True),
+        }
+        for name, (value, fresh_digest) in cases.items():
+            with self.subTest(name):
+                write(value, fresh_digest=fresh_digest)
+                with self.assertRaises(LLMToolError):
+                    self.store.get(second)   # the store itself refuses it
+                with self.assertRaises(lineage_counts.ContinuationCheckUnmade):
+                    task_advance._newest_live_continuation(self.store, first)
+                path.write_bytes(original)
+        self.assertEqual(task_advance._newest_live_continuation(self.store, first),
+                         (second, True))
+
 
 class ContractDigestTests(RecordPmCase):
     """F3: continues is part of the Task contract digest."""
