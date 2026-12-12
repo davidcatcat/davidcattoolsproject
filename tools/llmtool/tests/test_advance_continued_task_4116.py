@@ -4,8 +4,11 @@ The continuation chain is followed forward through ``continues`` links. The
 newest live Task is named so the PM can rerun the step there. An abandoned
 continuation does not hold the Task unless a live Task lies below it. Doubt (a
 fork of two live continuations, a loop, an unreadable record) refuses without
-naming a Task. The second check at each outside action and its lock refusal are
-pinned too. All values are synthetic; no git, GitHub or provider call is made.
+naming a Task. The second check at each outside action is pinned too. #4116 follow-up:
+a check that cannot be made (an unreadable record, a continues lock busy past
+its wait) answers TASK_ADVANCE_CONTINUATION_UNCHECKED, never the continued
+code, and takes no outside action. All values are synthetic; no git, GitHub or
+provider call is made.
 """
 
 import copy
@@ -14,7 +17,8 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
-from llmtool import task_advance
+from llmtool import lineage_counts, task_advance
+from llmtool import task_store as task_store_module
 from llmtool.errors import LLMToolError
 
 import test_task_advance as advance_fixture
@@ -31,6 +35,15 @@ def tearDownModule():
 HEAD = advance_fixture.HEAD
 A, B, C, R = ('a' * 32, 'b' * 32, 'c' * 32, 'd' * 32)
 CODE = task_advance.TASK_ADVANCE_CONTINUED
+UNCHECKED = task_advance.TASK_ADVANCE_CONTINUATION_UNCHECKED
+
+
+@contextlib.contextmanager
+def continues_lock_held_elsewhere(store):
+    """A record-pm continues lock held across the advance; the check's wait is short."""
+    with patch.object(task_store_module, 'LINEAGE_LOCK_TIMEOUT_SECONDS', 0.05), \
+         lineage_counts.continues_lock(store):
+        yield
 
 
 class _Store:
@@ -160,15 +173,27 @@ class AdvanceContinuedTaskTests(unittest.TestCase):
         self.assertEqual(store.records, before)
         self.assertEqual(store.writes, [])
 
-    def test_unreadable_chain_record_refuses_without_naming_a_task(self):
+    def test_unreadable_record_answers_unchecked_not_continued(self):
+        # #4116 follow-up: an unreadable record means the check was not made; the answer
+        # is its own code, never the continued code, and nothing is done.
         store = _Store(record(A), record(B, continues=A))
         store.unreadable.add(B)
+        for merge in (False, True):
+            with self.subTest(merge=merge):
+                result, publish = self.advance(store, A, merge=merge)
+                self.assertEqual(result['step'],
+                                 'MERGE_REFUSED' if merge else 'REFUSED')
+                self.assertEqual(result['codes'], [UNCHECKED])
+                self.assertIsNone(result['result'])
+                self.assertNotIn(B, json.dumps(result))
+                publish.assert_not_called()
+        self.assertEqual(store.writes, [])
+        # Once the record reads again, the same advance gives the real answer.
+        store.unreadable.clear()
         result, publish = self.advance(store, A)
         self.assertEqual(result['codes'], [CODE])
-        self.assertIsNone(result['result'])
-        self.assertNotIn(B, json.dumps(result))
+        self.assertEqual(result['result'], {'continued_task_id': B})
         publish.assert_not_called()
-        self.assertEqual(store.writes, [])
 
     def test_a_loop_refuses_without_naming_a_task(self):
         store = _Store(record(A, continues=B), record(B, continues=A))
@@ -223,14 +248,23 @@ class AdvanceActionContinuationTests(unittest.TestCase):
         outside.assert_not_called()
         self.assertEqual(store.writes, [])
 
-    def test_the_action_is_refused_when_the_continues_lock_cannot_be_taken(self):
+    def test_a_busy_continues_lock_answers_unchecked_and_takes_no_action(self):
         store = _Store(advance_fixture.base_record(task_id=A))
         outside = Mock()
-        with patch.object(task_advance.lineage_counts, 'continues_lock',
-                          side_effect=LLMToolError('synthetic lock unavailable')):
+        with continues_lock_held_elsewhere(store):
             result = self.advance_to_publish(store, outside)
         self.assertEqual((result['step'], result['codes'], result['result']),
-                         ('REFUSED', [CODE], None))
+                         ('REFUSED', [UNCHECKED], None))
+        outside.assert_not_called()
+        self.assertEqual(store.writes, [])
+
+    def test_an_unreadable_record_at_the_action_answers_unchecked(self):
+        store = _Store(advance_fixture.base_record(task_id=A), record(R))
+        outside = Mock()
+        result = self.advance_to_publish(
+            store, outside, after_start=lambda: store.unreadable.add(R))
+        self.assertEqual((result['step'], result['codes'], result['result']),
+                         ('REFUSED', [UNCHECKED], None))
         outside.assert_not_called()
         self.assertEqual(store.writes, [])
 
@@ -265,9 +299,7 @@ class AdvanceMergeActionContinuationTests(unittest.TestCase):
             stack.enter_context(patch.object(task_advance, '_merge_main_gate',
                                              return_value=(None, 0)))
             if lock_refuses:
-                stack.enter_context(patch.object(
-                    task_advance.lineage_counts, 'continues_lock',
-                    side_effect=LLMToolError('synthetic lock unavailable')))
+                stack.enter_context(continues_lock_held_elsewhere(store))
             return task_advance.advance(
                 task_id=A, store=store, merge=True, pr_number=17,
                 github_get=lambda _path: pr, publish_gh_runner=outside,
@@ -286,12 +318,12 @@ class AdvanceMergeActionContinuationTests(unittest.TestCase):
         outside.assert_not_called()
         self.assertEqual(store.writes, [])
 
-    def test_the_merge_is_refused_when_the_continues_lock_cannot_be_taken(self):
+    def test_a_busy_continues_lock_refuses_the_merge_as_unchecked(self):
         store = _Store(advance_fixture.base_record(task_id=A))
         outside = Mock()
         result = self.merge_advance(store, outside, lock_refuses=True)
         self.assertEqual((result['step'], result['codes'], result['result']),
-                         ('REFUSED', [CODE], None))
+                         ('REFUSED', [UNCHECKED], None))
         self.assertNotIn('merge_attempt', store.records[A])
         outside.assert_not_called()
         self.assertEqual(store.writes, [])

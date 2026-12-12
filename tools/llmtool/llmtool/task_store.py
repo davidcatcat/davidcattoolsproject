@@ -3839,6 +3839,28 @@ def _agy_start_retry_boundary_admitted(current, changes, old, new, before, after
             proposed[-1].get('retry_assignment_id') == new.get('assignment_id'))
 
 
+def _validate_abandonment(item, pm_session_id):
+    """The abandonment mark rule of _validate, shared with continues_links."""
+    if (type(item) is not dict or set(item) !=
+            frozenset(('reason', 'abandoned_at', 'pm_session_id'))):
+        _fail('TASK_ABANDONMENT_INVALID')
+    reason = item['reason']
+    abandoned_at = item['abandoned_at']
+    try:
+        parsed_time = (datetime.strptime(abandoned_at, '%Y-%m-%dT%H:%M:%SZ')
+                       if type(abandoned_at) is str and re.fullmatch(
+                           r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z',
+                           abandoned_at) else None)
+    except (TypeError, ValueError):
+        parsed_time = None
+    if (type(reason) is not str or not 1 <= len(reason) <= 500 or
+            not reason.strip() or not all(char.isprintable() for char in reason) or
+            _emitted_sensitive(reason) or parsed_time is None or
+            not _safe_identifier(item['pm_session_id'], SESSION_ID) or
+            item['pm_session_id'] != pm_session_id):
+        _fail('TASK_ABANDONMENT_INVALID')
+
+
 def _validate(record, *, strict=True, repository_pattern=None):
     keys = set(record) - {'abandonment'} if type(record) is dict else set()
     merge_attempt = record.get('merge_attempt') if type(record) is dict else None
@@ -3946,25 +3968,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
             type(record['created_at']) is not str or type(record['updated_at']) is not str):
         _fail()
     if 'abandonment' in record:
-        item = record['abandonment']
-        if (type(item) is not dict or set(item) !=
-                frozenset(('reason', 'abandoned_at', 'pm_session_id'))):
-            _fail('TASK_ABANDONMENT_INVALID')
-        reason = item['reason']
-        abandoned_at = item['abandoned_at']
-        try:
-            parsed_time = (datetime.strptime(abandoned_at, '%Y-%m-%dT%H:%M:%SZ')
-                           if type(abandoned_at) is str and re.fullmatch(
-                               r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z',
-                               abandoned_at) else None)
-        except (TypeError, ValueError):
-            parsed_time = None
-        if (type(reason) is not str or not 1 <= len(reason) <= 500 or
-                not reason.strip() or not all(char.isprintable() for char in reason) or
-                _emitted_sensitive(reason) or parsed_time is None or
-                not _safe_identifier(item['pm_session_id'], SESSION_ID) or
-                item['pm_session_id'] != record['pm_session_id']):
-            _fail('TASK_ABANDONMENT_INVALID')
+        _validate_abandonment(record['abandonment'], record['pm_session_id'])
     if 'pm_session_adoptions' in record:
         adoptions = record['pm_session_adoptions']
         if type(adoptions) is not list or len(adoptions) > PM_SESSION_ADOPTIONS_MAX:
@@ -7629,6 +7633,71 @@ class TaskStore:
                     self._unlock_sidecar(lock_fd)
         finally:
             os.close(directory)
+
+    @contextlib.contextmanager
+    def continues_read_lock(self):
+        """#4116 follow-up: hold the store-wide continues lock shared.
+
+        The continuation check of `task advance` (#4116) holds it while it
+        reads the continues links, so checks of many advances run side by side
+        while record-pm's exclusive continues_lock excludes them all. It writes
+        no holder metadata. A writer past the bounded wait is
+        TASK_CONTINUES_LOCK_BUSY.
+        """
+        directory = self._dirfd()
+        try:
+            lock_fd = self._lock_sidecar(
+                directory, CONTINUES_LOCK_NAME, exclusive=False,
+                code='TASK_CONTINUES_LOCK', timeout=LINEAGE_LOCK_TIMEOUT_SECONDS)
+        finally:
+            os.close(directory)
+        try:
+            yield
+        finally:
+            self._unlock_sidecar(lock_fd)
+
+    def continues_links(self):
+        """#4116 follow-up: {task_id: (continues or None, abandoned)} for every stored Task.
+
+        Read-only and cheap: each record gets the file checks and strict JSON
+        parse of _read_at but not the full _validate, and only its continues
+        link and abandonment mark are kept. Those two facts are trusted only as
+        get() would trust them: the stored record_sha256 must match the record,
+        and a present continues link or abandonment mark must have the shape
+        _validate accepts. Nothing is skipped: a record that cannot be opened,
+        read or parsed, whose task_id does not match its file name, whose
+        digest is stale, or whose link or mark is malformed, raises.
+        """
+        task_ids = self.task_ids()
+        directory = self._dirfd(create=False)
+        if directory is None:
+            return {}
+        try:
+            links = {}
+            for task_id in task_ids:
+                record = self._read_at(directory, task_id, validate=False)
+                if type(record) is not dict or record.get('task_id') != task_id:
+                    _fail()
+                # Security review v91 F1: trust the two facts only as far as
+                # get() would. The stored digest must bind the record, and a
+                # present continues link or abandonment mark must have the
+                # shape _validate accepts; otherwise the record is unreadable
+                # and the check is not made.
+                if (type(record.get('record_sha256')) is not str or
+                        record['record_sha256'] != _digest(record)):
+                    _fail()
+                if 'continues' in record and (
+                        not _hex32(record['continues']) or
+                        record['continues'] == task_id):
+                    _fail('TASK_CONTINUES_INVALID')
+                if 'abandonment' in record:
+                    _validate_abandonment(record['abandonment'],
+                                          record.get('pm_session_id'))
+                links[task_id] = (record.get('continues'),
+                                  'abandonment' in record)
+        finally:
+            os.close(directory)
+        return links
 
     def chain_lock(self, chain_key):
         """#1502 WP-D L1: hold one continuation chain's lock exclusively.

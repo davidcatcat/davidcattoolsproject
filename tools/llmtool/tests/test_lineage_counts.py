@@ -607,6 +607,68 @@ class ContinuesLockTests(RecordPmCase):
         self.assertNotIn('continues', plain)
 
 
+class ContinuationCheckStoreTests(StoreCase):
+    """#4116 follow-up: the advance continuation check's shared lock and link read."""
+
+    def test_checks_share_the_lock_and_record_pm_waits_for_them(self):
+        with patch.object(task_store_module, 'LINEAGE_LOCK_TIMEOUT_SECONDS', 0.05):
+            with self.store.continues_read_lock(), self.store.continues_read_lock():
+                with self.assertRaises(LLMToolError) as caught:
+                    with self.store.continues_lock():
+                        pass
+                self.assertEqual(caught.exception.task_store_error_code,
+                                 'TASK_CONTINUES_LOCK_BUSY')
+            with self.store.continues_lock():
+                with self.assertRaises(lineage_counts.ContinuationCheckUnmade):
+                    with lineage_counts.continues_read_lock(self.store):
+                        pass
+            with lineage_counts.continues_read_lock(self.store):
+                pass   # released on every path
+
+    def test_links_read_every_record_and_an_unreadable_one_is_unmade(self):
+        first = self.task()
+        second = self.task(continues=first)
+        self.assertEqual(lineage_counts.continuation_links(self.store),
+                         {first: (None, False), second: (first, False)})
+        (self.store.root / (second + '.json')).write_bytes(b'not json')
+        with self.assertRaises(lineage_counts.ContinuationCheckUnmade):
+            lineage_counts.continuation_links(self.store)
+
+    def test_a_record_the_store_would_not_trust_leaves_the_check_unmade(self):
+        # Security review v91 F1: a live successor whose stored digest is stale,
+        # or whose abandonment mark has a shape the store refuses, must not be
+        # read as abandoned; the check is not made (the advance answers
+        # TASK_ADVANCE_CONTINUATION_UNCHECKED) instead of "not continued".
+        first = self.task()
+        second = self.task(continues=first)
+        path = self.store.root / (second + '.json')
+        original = path.read_bytes()
+        self.assertEqual(task_advance._newest_live_continuation(self.store, first),
+                         (second, True))
+
+        def write(value, *, fresh_digest):
+            value = dict(value)
+            if fresh_digest:
+                value['record_sha256'] = task_store_module._digest(value)
+            path.write_bytes(task_store_module._json_bytes(value))
+
+        stored = json.loads(original)
+        cases = {
+            'stale digest': (dict(stored, abandonment=False), False),
+            'wrong-shaped abandonment': (dict(stored, abandonment=False), True),
+        }
+        for name, (value, fresh_digest) in cases.items():
+            with self.subTest(name):
+                write(value, fresh_digest=fresh_digest)
+                with self.assertRaises(LLMToolError):
+                    self.store.get(second)   # the store itself refuses it
+                with self.assertRaises(lineage_counts.ContinuationCheckUnmade):
+                    task_advance._newest_live_continuation(self.store, first)
+                path.write_bytes(original)
+        self.assertEqual(task_advance._newest_live_continuation(self.store, first),
+                         (second, True))
+
+
 class ContractDigestTests(RecordPmCase):
     """F3: continues is part of the Task contract digest."""
 

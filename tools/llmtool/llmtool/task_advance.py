@@ -10187,60 +10187,55 @@ def _advance_refused(task_id, code):
 
 # #4116: a Task that another live Task continues must not run a step itself.
 TASK_ADVANCE_CONTINUED = 'TASK_ADVANCE_CONTINUED'
-
-
-def _is_abandoned(record):
-    """True when a Task records an abandonment (the #1019 closed marker)."""
-    return type(record) is dict and record.get('abandonment') is not None
+# #4116 follow-up: the continuation check could not be made (its lock was busy past the
+# bounded wait, or a record could not be read). Nothing was done; it is never
+# the continued answer, and the same advance can simply be run again.
+TASK_ADVANCE_CONTINUATION_UNCHECKED = 'TASK_ADVANCE_CONTINUATION_UNCHECKED'
 
 
 def _newest_live_continuation(store, task_id):
-    """(newest live Task continuing task_id, in_doubt).
+    """(newest live Task continuing task_id, continued).
 
     Follows ``continues`` links forward through the whole chain, an abandoned
     Task included: an abandoned Task is not live, but a live Task below it
     still continues task_id. The newest live Task is the deepest live Task
     reachable; a live Task above it was itself continued, so it is not named.
-    A Task whose continuations are all abandoned has no live continuation
-    (None, False). Two live branches (a fork, also one below an abandoned
-    Task), a loop, an over-long chain or an unreadable record is doubt
-    (None, True), so the caller names no Task rather than guessing.
+    A Task with no continuation, or whose continuations are all abandoned, is
+    not continued (None, False). Two live branches (a fork, also one below an
+    abandoned Task), a loop or an over-long chain is a continuation whose
+    newest Task is in doubt (None, True), so the caller names no Task rather
+    than guessing.
+
+    #4116 follow-up: only each Task's continues link and abandonment mark are read
+    (lineage_counts.continuation_links). When they cannot be read (the store,
+    a record, a malformed link) the check is not made: this raises
+    lineage_counts.ContinuationCheckUnmade, never a continued answer.
     """
+    unmade = lineage_counts.ContinuationCheckUnmade
     if type(task_id) is not str or not task_id:
-        return None, True
-    records = lineage_counts.store_records(store)
-    if records is None or task_id not in records:
-        return None, True
-    start = records.get(task_id)
-    if type(start) is not dict or start.get('task_id') != task_id:
-        return None, True
+        raise unmade('CONTINUATION_CHECK_RECORD_UNREADABLE')
+    links = lineage_counts.continuation_links(store)
+    if task_id not in links:
+        raise unmade('CONTINUATION_CHECK_RECORD_UNREADABLE')
     children = {}
-    for other_id, other in records.items():
-        if (type(other) is not dict or type(other_id) is not str or
-                other.get('task_id') != other_id):
-            return None, True
-        link = other.get('continues')
-        if link is not None and type(link) is not str:
-            # A malformed continuation link leaves the forward walk unreadable.
-            return None, True
+    for other_id, (link, _abandoned) in links.items():
         if type(link) is str:
             children.setdefault(link, []).append(other_id)
+    if not children.get(task_id):
+        return None, False
     seen = {task_id}
 
     def newest_live(node_id):
-        """{newest live Task} below node_id, or None on any doubt."""
+        """{newest live Task} below node_id, or None for a loop or over-long chain."""
         found = set()
         for child in children.get(node_id, []):
             if child in seen or len(seen) >= lineage_counts.MAX_CHAIN:
                 return None
             seen.add(child)
-            record = records.get(child)
-            if type(record) is not dict or record.get('task_id') != child:
-                return None
             below = newest_live(child)
             if below is None:
                 return None
-            if _is_abandoned(record) or below:
+            if links[child][1] or below:
                 found.update(below)
             else:
                 found.add(child)
@@ -10250,8 +10245,15 @@ def _newest_live_continuation(store, task_id):
     if newest is None or len(newest) > 1:
         return None, True
     if newest:
-        return next(iter(newest)), False
+        return next(iter(newest)), True
     return None, False
+
+
+def _continuation_unchecked_refusal(task_id, *, merge):
+    """#4116 follow-up: the check was not made; nothing was done and the same advance may run again."""
+    step = 'MERGE_REFUSED' if merge else 'REFUSED'
+    return {'task_id': task_id, 'step': step, 'result': None, 'next': step,
+            'codes': [TASK_ADVANCE_CONTINUATION_UNCHECKED], 'acked': []}
 
 
 def _continued_refusal(task_id, newest, *, merge):
@@ -10461,21 +10463,26 @@ def _external_action_guard(store, task_id):
     def guard(*, chain_only=False):
         if read_chains:
             # #4116: the second continuation check, immediately before an
-            # action that changes something outside the Task store. It reads
-            # the chain under the store-wide continues lock, so no
-            # continuation can be recorded during the read. A lock that cannot
-            # be taken is doubt and refuses the action.
+            # action that changes something outside the Task store. #4116 follow-up: it
+            # reads the continues links holding the store-wide continues lock
+            # shared, so checks of other advances never wait on it, while
+            # record-pm, which holds that lock exclusive across its check and
+            # create, records no continuation during the read. A check that
+            # cannot take the lock in its bounded wait, or cannot read a
+            # record, is not made: TASK_ADVANCE_CONTINUATION_UNCHECKED, never
+            # the continued code, and the action is not taken.
             #
             # The limit of this promise is deliberate and covers the merge too:
             # a continuation recorded after this check and before the action
             # (the merge included) finishes is not seen by that one action.
             # Every later advance on the Task refuses.
             try:
-                with lineage_counts.continues_lock(store):
-                    newest, doubt = _newest_live_continuation(store, task_id)
+                with lineage_counts.continues_read_lock(store):
+                    _newest, continued = _newest_live_continuation(store, task_id)
             except Exception:
-                raise _ExternalActionRefused(TASK_ADVANCE_CONTINUED) from None
-            if doubt or newest is not None:
+                raise _ExternalActionRefused(
+                    TASK_ADVANCE_CONTINUATION_UNCHECKED) from None
+            if continued:
                 raise _ExternalActionRefused(TASK_ADVANCE_CONTINUED)
         if chain_only:
             # The merge's own lineage re-check stays in its claim write; only
@@ -10920,9 +10927,14 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         return _advance_refused(task_id, 'TASK_RECORD_UNAVAILABLE')
     # #4116: refuse before any step when another live Task continues this one.
     # The check runs under the caller's advance lease (plan mode reads only).
+    # #4116 follow-up: a check that cannot read a record is not made; it refuses with
+    # its own code and takes no step.
     if callable(getattr(store, 'task_ids', None)):
-        newest, doubt = _newest_live_continuation(store, task_id)
-        if doubt or newest is not None:
+        try:
+            newest, continued = _newest_live_continuation(store, task_id)
+        except Exception:
+            return _continuation_unchecked_refusal(task_id, merge=merge)
+        if continued:
             return _continued_refusal(task_id, newest, merge=merge)
     # #1019: taken now, so an outcome stored during this call is not in it.
     read_outcomes = _outcome_digests(record)
