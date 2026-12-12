@@ -70,7 +70,7 @@ def verify_artifact_applied(*args, **kwargs):
     return _m.verify_artifact_applied(*args, **kwargs)
 
 
-def _merge_resolution_paths(root, commit, first_parent, second_parent):
+def _merge_resolution_paths(root, commit, first_parent, second_parent, *, allow_digest=True):
     """Return the paths a two-parent merge resolved by hand or conflicted on."""
     from . import task_completion as _m
     resolution_raw = _m._remerge_diff_paths_raw(root, commit)
@@ -89,15 +89,19 @@ def _merge_resolution_paths(root, commit, first_parent, second_parent):
             _stop('GIT_INSPECTION_FAILED')
     except UnicodeError:
         _stop('GIT_INSPECTION_FAILED')
-    return resolution_paths | set(conflict_paths)
+    paths = resolution_paths | set(conflict_paths)
+    if allow_digest and conflict_paths:
+        from . import guidance_conflict
+        if (paths == {guidance_conflict.CONFIG_REL_PATH} and
+                guidance_conflict.is_merge(root, commit, first_parent, second_parent)):
+            return set()
+    return paths
 
 
 def _guidance_refresh_commit(root, commit, parent):
     """True for llmtool's own publish hash-refresh commit (#2497, #2640).
 
-    It may change only guidance-drift.json, and only to the exact bytes the
-    refresh writes from the parent tree (guidance_refresh.is_refresh_content),
-    so it adds no Developer content. Any git failure or doubt is False.
+    Check the exact bytes, path and regular file mode.
     """
     from . import guidance_refresh as _g
     try:
@@ -105,6 +109,10 @@ def _guidance_refresh_commit(root, commit, parent):
                             '--name-only', '-z', parent, commit), limit=4096)
         if [p for p in paths.decode('utf-8').split('\x00') if p] != [_g.CONFIG_REL_PATH]:
             return False
+        for sha in (parent, commit):
+            if not _git(root, ('ls-tree', sha, '--', _g.CONFIG_REL_PATH),
+                        limit=4096).startswith(b'100644 blob '):
+                return False
         blob = lambda sha, path: _git(root, ('cat-file', 'blob', f'{sha}:{path}'),
                                       limit=1024 * 1024)
         return _g.is_refresh_content(
@@ -115,30 +123,25 @@ def _guidance_refresh_commit(root, commit, parent):
 
 
 def _developer_tip(root, start_sha, head_sha, trusted_base_sha=None):
-    """Return head_sha with its trailing clean trusted-main merges stripped.
-
-    llmtool's own guidance hash-refresh commit (_guidance_refresh_commit) is
-    stripped too: it carries no Developer content (#2640).
-
-    A stripped merge has exactly two parents, a trusted second parent and no
-    resolution or conflict path, so it adds nothing to its first parent except
-    trusted main. The first commit that fails is returned, or else start_sha.
-    """
+    """Strip trusted merges and refreshes. A digest conflict needs both (#4147)."""
     from . import task_completion as _m
     if trusted_base_sha is None:
         trusted_base_sha = start_sha
     current = head_sha
+    refreshed = False
     while current != start_sha:
         raw = _git(root, ('rev-list', '--parents', '-n', '1', current), limit=4096)
         parents = raw.decode('ascii').split()[1:]
         if len(parents) == 1 and _guidance_refresh_commit(root, current, parents[0]):
+            refreshed = True
             current = parents[0]
             continue
         if len(parents) == 2:
             _require_trusted_base(root, trusted_base_sha)
         if (len(parents) != 2 or not _m._is_ancestor(root, parents[1], trusted_base_sha) or
-                _merge_resolution_paths(root, current, parents[0], parents[1])):
+                _merge_resolution_paths(root, current, *parents, allow_digest=refreshed)):
             return current
+        refreshed = False
         current = parents[0]
     return start_sha
 
@@ -219,17 +222,10 @@ def _diff_paths(root, start_sha, end_sha):
 
 
 @contextmanager
-def _private_git_repository(root):
-    """Yield run(args, **git_options): Git reads in one private bare repository.
+def _private_git_repository(root, *, persist_objects=False):
+    """Isolate merge drivers, attributes, refs and index in a bare repository.
 
-    A merge in the Developer repository would honour its merge.* config,
-    custom merge drivers, info/attributes and .gitattributes: a driver could
-    run a command here and hide a conflict path. The private repository has
-    only core.bare=true config, an unborn HEAD (so no attribute tree), no
-    index and no attributes. Repository objects are reachable only as
-    read-only alternates, and every object a command writes stays private
-    and is deleted when the context ends. Failures raise whatever _git
-    classifies; _private_merge_read maps them to GIT_INSPECTION_FAILED.
+    Objects stay private except when advance builds a verified candidate.
     """
     objects = _git(root, ('rev-parse', '--path-format=absolute', '--git-path', 'objects'),
                    limit=4096).decode('utf-8', 'strict').strip()
@@ -244,10 +240,12 @@ def _private_git_repository(root):
         (private / 'config').write_text(
             '[core]\n\trepositoryformatversion = 0\n\tbare = true\n',
             encoding='ascii')
-        yield lambda args, **git_options: _git(str(private), args, env_overrides={
-            'GIT_DIR': str(private),
-            'GIT_ALTERNATE_OBJECT_DIRECTORIES': objects,
-        }, **git_options)
+        key = 'GIT_OBJECT_DIRECTORY' if persist_objects else 'GIT_ALTERNATE_OBJECT_DIRECTORIES'
+        yield lambda args, **opts: _git(str(private), args, env_overrides={
+            'GIT_DIR': str(private), key: objects,
+            'GIT_AUTHOR_NAME': 'llmtool', 'GIT_COMMITTER_NAME': 'llmtool',
+            'GIT_AUTHOR_EMAIL': 'llmtool@invalid', 'GIT_COMMITTER_EMAIL': 'llmtool@invalid',
+        }, **opts)
 
 
 def _private_merge_read(root, args, **git_options):

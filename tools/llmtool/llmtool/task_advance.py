@@ -8136,6 +8136,90 @@ def _pr_snapshot(number, github_get):
     return value if type(value) is dict else None
 
 
+def _guidance_candidate(d6, pr, runner, *, plan):
+    """Return the authenticated pin only for the one reproducible conflict."""
+    from . import guidance_conflict
+    try:
+        root, head, branch = d6['root'], d6['result_head'], d6['branch']
+        if (d6['dirty'] is not False or d6['recorded_result_head'] != head or
+                not branch or branch in ('main', 'master', 'default') or
+                pr['state'] != 'open' or pr['merged'] is not False or
+                pr['head']['ref'] != branch or pr['base']['ref'] != 'main'):
+            return None
+        slug = task_completion._trusted_slug()
+        if any(pr[side]['repo']['full_name'] != slug for side in ('head', 'base')):
+            return None
+        snapshot = task_completion.collect_git_snapshot(root)
+        if (not snapshot.clean or snapshot.branch != branch or snapshot.head != head or
+                snapshot.common_dir != d6['common_dir']):
+            return None
+        main = task_completion.read_authenticated_main_sha()
+        if not task_completion._commit_present(root, main):
+            if plan:
+                return None
+            _publish_command(runner, root, ['fetch', '--no-auto-gc', '--no-tags',
+                                            '--no-write-fetch-head', 'origin', main])
+        if guidance_conflict.can_resolve(root, head, main):
+            return main
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_guidance(record, store, d6, number, main, runner, guard, record_result, get):
+    """Publish one fast-forward through the same lease and identity as PUBLISH."""
+    from . import guidance_conflict, task_update_branch
+    task_id, root = record['task_id'], d6['root']
+    branch, old = d6['branch'], d6['result_head']
+    try:
+        live, related = task_update_branch.scan_pr_tasks(store, number)
+        if task_update_branch.in_flight_claims(store, number, live):
+            return _advance_refused(task_id, task_update_branch.REPAIR_IN_FLIGHT)
+        refusal = task_update_branch.owner_refusal_code(related, record.get('pm_session_id'))
+        if refusal:
+            return _advance_refused(task_id, refusal)
+        chain = _repair_chain_refusal(record, store, d6['task_id'], d6)
+        if chain:
+            return _advance_refused(task_id, chain)
+        paths = record['developer']['write_paths']
+        if (record['developer']['state'] != 'DEVELOPER_RESPONDED' or
+                type(paths) is not list or not guidance_refresh.GUIDANCE_FILES.intersection(paths)):
+            return _advance_refused(task_id, 'PUBLISH_BINDING_UNAVAILABLE')
+        guard()
+        _require_published_head(runner, root, branch, old)
+        candidate = guidance_conflict.build(root, old, main)
+        current = _pr_snapshot(number, get)
+        if (not _pr_open_for_head(current, number, old) or
+                current['head']['ref'] != branch or current['base']['ref'] != 'main' or
+                current['head']['repo']['full_name'] != task_completion._trusted_slug()):
+            return _advance_refused(task_id, 'PUBLISH_HEAD_MOVED')
+        snapshot = task_completion.collect_git_snapshot(root)
+        if (not snapshot.clean or snapshot.head != old or snapshot.branch != branch or
+                snapshot.common_dir != d6['common_dir'] or
+                task_completion.read_authenticated_main_sha() != main):
+            return _advance_refused(task_id, 'PUBLISH_HEAD_MOVED')
+        _require_published_head(runner, root, branch, old)
+        # Push the verified object first. An interrupted local update can then
+        # use normal publish's trusted-main adoption on the next advance.
+        _publish_command(runner, root, ['push', 'origin', f'{candidate}:refs/heads/{branch}'],
+                         code='PUBLISH_PUSH_FAILED', cause=True)
+        _publish_command(runner, root, ['merge', '--ff-only', '--no-overwrite-ignore', candidate])
+        _require_published_head(runner, root, branch, candidate)
+        guard()
+        recorded = (record_result or _record_d6_result)(
+            task_id=d6['task_id'], canonical_root=str(Path(d6['common_dir']).parent),
+            root=root, write_paths=paths)
+        if recorded not in (None, candidate):
+            return _advance_refused(task_id, 'PUBLISH_RESULT_RECORD_FAILED')
+        store.record_published_pr(task_id, number, candidate)
+    except _PublishRefusal as exc:
+        return _publish_refusal_result(store, task_id, exc)
+    except Exception:
+        return _advance_refused(task_id, 'GUIDANCE_UPDATE_FAILED')
+    return {'task_id': task_id, 'step': 'RESOLVE_GUIDANCE', 'codes': [],
+            'pr': number, 'head': candidate, 'next': f'llmtool task advance {task_id}'}
+
+
 def _dirty_bound_pr(pr, number, d6, record):
     """True when the bound open PR snapshot at the result head is 'dirty' (#3213).
 
@@ -10818,7 +10902,8 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
             # module constant, never read back from the result (#2680 guard).
             planned['review_kind'] = review_classify.KIND_SECURITY
             planned['security_review_version'] = result['security_review_version']
-        if ((COMPLETED_REVIEW_RESULT_UNRECORDABLE in planned['codes'] or
+        if (('MERGE_PR_CONFLICT' in planned['codes'] or
+                COMPLETED_REVIEW_RESULT_UNRECORDABLE in planned['codes'] or
                 MAC_CI_LABEL_NO_RUN in planned['codes']) and
                 type(result.get('next')) is str):
             # #3270, #3280: the stop names its next step, as the real advance does.
@@ -11011,14 +11096,33 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             pr = None
     except Exception:
         pr = None
+    published = record.get('published_pr')
+    if (not merge and pr_number is not None and type(pr) is dict and
+            pr.get('mergeable_state') == 'dirty' and type(published) is dict and
+            published.get('pr') == number and type(pr.get('head')) is dict and
+            (published.get('head_sha') == pr['head'].get('sha') or
+             (type(d6) is dict and d6.get('result_head') != pr['head'].get('sha'))) and
+            not _dirty_bound_pr(pr, number, d6, record)):
+        # An explicit retry on a bound conflict must never publish local edits.
+        return _advance_refused(task_id, 'PUBLISH_D6_MISMATCH')
     if not merge and _dirty_bound_pr(pr, number, d6, record):
         # #3213: GitHub starts no Mac CI run on a PR conflicting with main, so a
-        # WAITING_CI wait would never end. Stop every ordinary step, plan or real,
-        # before any label, review or EC2 action and let the PM reapply the branch.
+        # WAITING_CI wait would never end. Only an explicit bound PR may take
+        # the digest recovery step before any label, review or EC2 action.
         # An explicit merge keeps its merge gate, which already reports
         # MERGE_PR_CONFLICT as a MERGE_REFUSED step.
-        return {'task_id': task_id, 'step': 'STOPPED', 'result': None,
+        stop = {'task_id': task_id, 'step': 'STOPPED', 'result': None,
                 'next': 'STOPPED', 'codes': ['MERGE_PR_CONFLICT']}
+        main = _guidance_candidate(d6, pr, publish_git_runner, plan=plan)
+        if main and integration_pr is None and d6.get('task_id') == executor_task:
+            if pr_number is None:
+                stop['next'] = f'llmtool task advance {task_id} --pr {number}'
+            elif plan:
+                return {'step': 'RESOLVE_GUIDANCE', 'codes': []}
+            else:
+                return _resolve_guidance(record, store, d6, number, main,
+                                         publish_git_runner, guard, record_result_call, get)
+        return stop
     related = {'events': record.get('completion_events', []),
                'repair_claims': record.get('review_repair_claims', [])}
     repair_claims = []
@@ -11151,6 +11255,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 merge_result = {'step': routed[0], 'codes': list(routed[1]),
                                 'result': routed[2]}
         merge_result.update(task_id=task_id, next=merge_result['step'])
+        if ('MERGE_PR_CONFLICT' in merge_result.get('codes', []) and
+                _dirty_bound_pr(pr, number, d6, record) and
+                _guidance_candidate(d6, pr, publish_git_runner, plan=plan)):
+            merge_result['next'] = f'llmtool task advance {task_id} --pr {number}'
         merged_result = merge_result.get('result')
         if merge_result.get('step') == 'MERGED' and type(merged_result) is dict:
             # #3830 T3: an accepted same-family PASS is named in the final

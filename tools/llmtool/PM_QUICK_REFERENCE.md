@@ -35,6 +35,8 @@ An index for the Claude Integrator/PM, not a rule source (#1502 WP-H). Each item
 
 ## Failure recovery
 
+- **Guidance digest conflict (#4147)** When `MERGE_PR_CONFLICT` names `llmtool task advance <task> --pr <N>`, run that command on the clean, published D6 to merge authenticated main and regenerate `tools/llmtool/guidance-drift.json`, then resume ordinary advance for fresh tests and reviews on the new head ([advance](llmtool/task_advance.py), [digest-only check](llmtool/guidance_conflict.py)).
+
 Legal recovery commands (the manual flow only when `task advance` cannot run):
 
 - **Manual flow:** commit in the D6, run `d6_worktree_lifecycle.py --record-result-task-id <d6>`, run `llmtool task remote-test`, then request review ([manual recovery flow](../../.claude/skills/ai-team-delivery/pm-continuation.md#manual-recovery-flow)).
