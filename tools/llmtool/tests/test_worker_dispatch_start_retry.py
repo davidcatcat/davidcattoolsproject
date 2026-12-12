@@ -6,6 +6,7 @@ prose with no credential-shaped strings (Owner #763 A).
 """
 
 import copy
+from datetime import datetime, timedelta, timezone
 import hashlib
 import os
 import tempfile
@@ -482,6 +483,56 @@ class StartRetryStoreFlowTests(unittest.TestCase):
         self.store.update(task_id, developer=failed)
         return task_id
 
+    def _stored_no_free_place_start(self, error_code):
+        """A stored Claude start that ended with no free place, shaped as its delegate leaves it."""
+        request = 'Bounded plain Developer task.'
+        task_id, run_id = new_id(), new_id()
+        task = _record(task_id, run_id, 'pm-' + new_id(), 'pm-profile', request,
+                       state='PM_RESPONDED', provider_type='openai-compatible',
+                       model='pm-model', backend='NO_NATIVE_SESSION_ID_EXPOSED',
+                       request_sha=hashlib.sha256(request.encode()).hexdigest())
+        task.update(pm_route_binding={'type': 'openai-compatible', 'model': 'pm-model',
+                                      'base_url': None},
+                    response='PM accepted a bounded request.', error_code=None,
+                    pm_assignment={'schema_version': 1, 'route': 'claude', 'risk': 'LOW',
+                                   'goal': 'Add a focused test.',
+                                   'acceptance': ['the focused test passes']})
+        self.store.create(task)
+        registration = SimpleNamespace(
+            task_id=D6, root='/registered/root', common_dir='/repo/.git',
+            branch='task-branch', trusted_agent_id='claude-developer',
+            session_ref='session-ref', native_session_id=None, source_sha=SOURCE)
+        callback = task_submission_cli._direct_result_callback(
+            task, registration, SOURCE, test_policy='LOCAL')
+        completion = {
+            'state': 'WAITING_EXECUTOR', 'executor_task_id': D6,
+            'reviewer_task_id': None,
+            'evidence': {
+                'task_id': task_id, 'run_id': run_id,
+                'contract_digest': task['task_binding']['contract_digest'],
+                'executor_identity': registration.trusted_agent_id,
+                'executor_session_ref': registration.session_ref,
+                'executor_native_session_id': registration.native_session_id,
+                'executor_native_session': 'UNKNOWN',
+                'execution_mode': 'DIRECT_D6', 'root': registration.root,
+                'common_dir': registration.common_dir, 'branch': registration.branch,
+                'source_sha': SOURCE, 'result_head': None},
+            'missing_gates': [], 'pm_dispatch': 'NOT_STARTED', 'pm_response': None,
+            'pm_recommendation': None, 'pm_usage': None, 'pm_error_code': None,
+        }
+        pending = claude_developer(direct_result_callback=callback)
+        self.store.d6_bind_compare_and_update(
+            task_id, executor_task_id=D6,
+            expected={'schema_version': 2, 'state': 'PM_RESPONDED',
+                      'developer': None, 'completion': None},
+            developer=pending, completion=completion)
+        dispatching = dict(pending, state='DEVELOPER_DISPATCHING',
+                           provider_type='claude-cli', model='claude-test-1')
+        self.store.update(task_id, developer=dispatching)
+        failed = dict(dispatching, state='DEVELOPER_UNAVAILABLE', error_code=error_code)
+        self.store.update(task_id, developer=failed)
+        return task_id, registration
+
     def test_store_retry_is_audited_then_dispatch_is_found_by_the_adapter_gate(self):
         task_id = self._failed_start_task()
         current = self.store.get(task_id)
@@ -551,6 +602,89 @@ class StartRetryStoreFlowTests(unittest.TestCase):
                 self.assertEqual((entry['action'], entry['decision'],
                                   entry['assignment_id']),
                                  ('START_RETRY', 'ALLOWED', retry['assignment_id']))
+
+    def test_start_again_command_archives_the_no_free_place_attempt(self):
+        class RetryWritten(Exception):
+            pass
+
+        class ObservedStore(TaskStore):
+            """The real store, stopped right after it accepts the start-retry write."""
+
+            def d6_bind_compare_and_update(self, task_id, **kwargs):
+                saved = super().d6_bind_compare_and_update(task_id, **kwargs)
+                developer = kwargs.get('developer')
+                if ('start_failures' in kwargs and type(developer) is dict and
+                        developer.get('state') == 'DEVELOPER_PENDING'):
+                    raise RetryWritten
+                return saved
+
+        for code in ('REMOTE_HOST_BUSY', 'REMOTE_HOST_HELD'):
+            with self.subTest(code=code):
+                temp = tempfile.TemporaryDirectory()
+                self.addCleanup(temp.cleanup)
+                self.store = ObservedStore(Path(temp.name).resolve() / 'tasks')
+                task_id, registration = self._stored_no_free_place_start(code)
+                before = self.store.get(task_id)
+                now = datetime.now(timezone.utc).replace(microsecond=0)
+                self.store.record_worker_observation(
+                    worker_key='claude-developer', layer='quota', status='PASS',
+                    observed_at=now.strftime('%Y-%m-%dT%H:%M:%SZ'),
+                    fresh_until=(now + timedelta(days=1)).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                    source='LOCAL_OBSERVATION', evidence_sha256='a' * 64)
+                args = SimpleNamespace(
+                    task_id=task_id, pm_session=before['pm_session_id'],
+                    executor_task=D6, high_debug_ref=None, high_debug_task=None,
+                    high_debug_family=None)
+                snapshot = SimpleNamespace(head=SOURCE)
+                with patch.object(task_submission_cli, '_delegate_d6_binding',
+                                  return_value=(registration, snapshot)), \
+                        patch.object(task_submission_cli, 'load_route_config',
+                                     return_value={'routes': {'claude': {}}}), \
+                        patch.object(task_submission_cli, '_claude_developer_profile',
+                                     return_value=('claude-test-1', 'low',
+                                                   '/tmp/claude-config')), \
+                        patch.object(task_submission_cli, 'select_claude_hosts',
+                                     return_value=(
+                                         task_submission_cli.CLAUDE_ROUTE_MAC, [],
+                                         None, False)), \
+                        patch.object(task_submission_cli, '_claude_mac_write_boundary',
+                                     return_value=SimpleNamespace()), \
+                        patch.object(task_submission_cli, '_DiagnosedClaudeRoute',
+                                     new=lambda config: SimpleNamespace(
+                                         config=config)), \
+                        patch.object(task_submission_cli, '_developer_card_prefix',
+                                     return_value=('cards', 'b' * 64)), \
+                        patch.object(task_submission_cli,
+                                     'resolve_route_max_prompt_bytes',
+                                     return_value=5 * 1024 * 1024), \
+                        patch.object(task_submission_cli,
+                                     '_validate_delegate_workflow_grants',
+                                     return_value=None), \
+                        patch.object(task_submission_cli.shutil, 'which',
+                                     return_value='/usr/bin/true'):
+                    with self.assertRaises(RetryWritten):
+                        task_submission_cli.run_task_retry_start(
+                            args, store=self.store,
+                            d6_unchanged=lambda source_sha, write_paths=None: True)
+                saved = self.store.get(task_id)
+                self.assertEqual((before['developer']['state'],
+                                  before['developer']['error_code']),
+                                 ('DEVELOPER_UNAVAILABLE', code))
+                self.assertEqual(saved['developer']['state'], 'DEVELOPER_PENDING')
+                self.assertNotEqual(saved['developer']['assignment_id'],
+                                    before['developer']['assignment_id'])
+                self.assertEqual(saved['completion'], before['completion'])
+                self.assertEqual(len(saved['start_failures']), 1)
+                archived = saved['start_failures'][0]
+                self.assertEqual(archived['failed_developer'], before['developer'])
+                self.assertEqual(archived['retry_assignment_id'],
+                                 saved['developer']['assignment_id'])
+                self.assertEqual(archived['record_sha256'], before['record_sha256'])
+                entry = saved['dispatch_audit'][-1]
+                self.assertEqual((entry['action'], entry['decision'],
+                                  entry['assignment_id']),
+                                 ('START_RETRY', 'ALLOWED',
+                                  saved['developer']['assignment_id']))
 
     def test_store_refusal_keeps_its_audited_denial(self):
         task_id = self._failed_start_task()
