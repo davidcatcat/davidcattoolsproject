@@ -615,6 +615,10 @@ def load_local_check_results(
         check_name, result = _parse_record(
             raw, validated_project, validated_head, None
         )
+        if _record_filename(check_name) != name:
+            raise LocalCheckResultStoreError(
+                LOCAL_CHECK_RESULT_MISMATCHED
+            )
         if check_name in results:
             raise LocalCheckResultStoreError(
                 LOCAL_CHECK_RESULT_MALFORMED

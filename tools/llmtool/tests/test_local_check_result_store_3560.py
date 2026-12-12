@@ -261,6 +261,29 @@ class LocalCheckResultStoreTest(unittest.TestCase):
             forbidden=(PROJECT, HEAD, CHECK),
         )
 
+    def test_a_record_under_another_check_filename_is_refused_by_both_readers(
+        self,
+    ):
+        target = store.save_local_check_result(PROJECT, HEAD, CHECK, _result())
+        other_target = store.local_check_result_path(PROJECT, HEAD, OTHER_CHECK)
+        os.replace(target, other_target)
+
+        self._assert_refusal(
+            store.LOCAL_CHECK_RESULT_MISMATCHED,
+            store.load_local_check_result,
+            PROJECT,
+            HEAD,
+            OTHER_CHECK,
+            forbidden=(PROJECT, HEAD, CHECK, OTHER_CHECK, str(other_target)),
+        )
+        self._assert_refusal(
+            store.LOCAL_CHECK_RESULT_MISMATCHED,
+            store.load_local_check_results,
+            PROJECT,
+            HEAD,
+            forbidden=(PROJECT, HEAD, CHECK, OTHER_CHECK, str(other_target)),
+        )
+
     def test_symbolic_link_file_or_directory_is_refused(self):
         target, _payload = self._save_payload()
         decoy = self.home / "decoy.json"
