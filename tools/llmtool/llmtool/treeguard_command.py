@@ -1,7 +1,7 @@
 """Build TreeGuard command-line arguments from plain facts (issue #3989).
 
-This module is pure: it reads no file, environment, clock, process or network,
-and nothing calls it yet. Given an operation name and a mapping of plain facts,
+This module reads no file, environment, clock, process or network.
+Given an operation name and a mapping of plain facts,
 :func:`build_arguments` returns the arguments that ``python -m treeguard``
 accepts for that operation, or a :class:`Refusal` with a stable code and no
 arguments.
@@ -9,9 +9,8 @@ arguments.
 Facts use Python names; the command line uses TreeGuard's hyphenated spelling:
 
     create          name, path, branch, base (40-character commit id)
-    retire-plan     name, optional generation, optional integrated_into (refs)
-    retire-execute  name, digest, backup_to, optional generation,
-                    optional integrated_into (refs)
+    retire-plan     name, optional generation, integrated_into, regenerable, expected_head
+    retire-execute  retire-plan facts plus digest, backup_to, optional remove_seconds
     rebind          name
     verify          name
     status          name
@@ -71,8 +70,16 @@ def _refs(value: Any) -> bool:
     return all(_ref(ref) for ref in value)
 
 
-def _generation(value: Any) -> bool:
+def _positive_integer(value: Any) -> bool:
     return type(value) is int and value >= 1
+
+
+def _paths(value: Any) -> bool:
+    return isinstance(value, (list, tuple)) and all(_text(path) for path in value)
+
+
+_RETIRE_OPTIONS = (("generation", _positive_integer), ("integrated_into", _refs),
+                   ("regenerable", _paths), ("expected_head", _commit))
 
 
 # operation -> (required facts, optional facts), each a tuple of (name, check).
@@ -83,11 +90,11 @@ _SPECS = {
     ),
     "retire-plan": (
         (("name", _text),),
-        (("generation", _generation), ("integrated_into", _refs)),
+        _RETIRE_OPTIONS,
     ),
     "retire-execute": (
         (("name", _text), ("digest", _digest), ("backup_to", _text)),
-        (("generation", _generation), ("integrated_into", _refs)),
+        _RETIRE_OPTIONS + (("remove_seconds", _positive_integer),),
     ),
     "rebind": (
         (("name", _text),),
@@ -121,6 +128,12 @@ def _retire_options(arguments: List[str], facts: Mapping) -> None:
         arguments.extend(("--generation", str(facts["generation"])))
     for ref in facts.get("integrated_into", ()):
         arguments.extend(("--integrated-into", ref))
+    for path in facts.get("regenerable", ()):
+        arguments.extend(("--regenerable", path))
+    if "expected_head" in facts:
+        arguments.extend(("--expected-head", facts["expected_head"]))
+    if "remove_seconds" in facts:
+        arguments.extend(("--remove-seconds", str(facts["remove_seconds"])))
 
 
 def build_arguments(operation: Any, facts: Any) -> Union[List[str], Refusal]:

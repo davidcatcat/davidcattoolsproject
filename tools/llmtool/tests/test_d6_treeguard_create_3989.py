@@ -29,7 +29,7 @@ def _git(cwd, *args, check=True):
                           capture_output=True, text=True).stdout.strip()
 
 
-class D6TreeGuardCreateTests(unittest.TestCase):
+class TreeGuardFixture:
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -102,6 +102,8 @@ class D6TreeGuardCreateTests(unittest.TestCase):
 
         return run
 
+
+class D6TreeGuardCreateTests(TreeGuardFixture, unittest.TestCase):
     def test_absent_or_non_create_setting_keeps_llmtool_creation(self):
         self._write_setting('{"schema_version":1,"operations":["retire"]}')
         cases = (("absent", self.absent_setting),
@@ -194,7 +196,7 @@ class D6TreeGuardCreateTests(unittest.TestCase):
                 contextlib.redirect_stdout(output):
             self.assertFalse(lifecycle.retire_worktrees(
                 canonical_root=self.source, task_ids=[task_id],
-                workspace_root=self.tasks))
+                workspace_root=self.tasks, treeguard_setting_path=self.setting))
         line = json.loads(output.getvalue())
         self.assertEqual((line["result"], line["reasons"]),
                          ("BLOCKED", [lifecycle.TREEGUARD_RETIRE_UNAVAILABLE]))
@@ -206,7 +208,7 @@ class D6TreeGuardCreateTests(unittest.TestCase):
                 contextlib.redirect_stdout(output):
             self.assertFalse(lifecycle.retire_worktrees(
                 canonical_root=self.source, task_ids=[task_id], execute=True,
-                workspace_root=self.tasks))
+                workspace_root=self.tasks, treeguard_setting_path=self.setting))
         self.assertIn(lifecycle.TREEGUARD_RETIRE_UNAVAILABLE, output.getvalue())
         self.assertEqual(self._record(task_id), before)
         self.assertTrue(root.is_dir())
