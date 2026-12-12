@@ -194,7 +194,7 @@ class D6TreeGuardCreateTests(unittest.TestCase):
                 contextlib.redirect_stdout(output):
             self.assertFalse(lifecycle.retire_worktrees(
                 canonical_root=self.source, task_ids=[task_id],
-                workspace_root=self.tasks))
+                workspace_root=self.tasks, treeguard_setting_path=self.setting))
         line = json.loads(output.getvalue())
         self.assertEqual((line["result"], line["reasons"]),
                          ("BLOCKED", [lifecycle.TREEGUARD_RETIRE_UNAVAILABLE]))
@@ -206,7 +206,7 @@ class D6TreeGuardCreateTests(unittest.TestCase):
                 contextlib.redirect_stdout(output):
             self.assertFalse(lifecycle.retire_worktrees(
                 canonical_root=self.source, task_ids=[task_id], execute=True,
-                workspace_root=self.tasks))
+                workspace_root=self.tasks, treeguard_setting_path=self.setting))
         self.assertIn(lifecycle.TREEGUARD_RETIRE_UNAVAILABLE, output.getvalue())
         self.assertEqual(self._record(task_id), before)
         self.assertTrue(root.is_dir())
