@@ -8,6 +8,9 @@ Actions and never on the Owner's Mac, and the PM is told what was run.
   the plain word ``"on"`` or ``"off"``; the route configuration reader
   refuses any other value. Absent, off, or a configuration that cannot be
   read means the file tools of main (remote_commands_on).
+* #4159: the user's own Claude route setting (claude-route.json) may carry the
+  same value with the same two plain words. When it does, it decides; when it
+  does not, the route configuration decides as above (command_tool_wanted).
 * Only a run that executes on a named remote host gets the command tool. The
   remote run sets REQUEST_KEY on the request it hands to run_route, from
   inside its own run step, so a run on the Mac (also one that a full host
@@ -74,6 +77,19 @@ def remote_commands_on(config):
         return type(claude) is dict and claude.get(SETTING_KEY) == SETTING_ON
     except Exception:
         return False
+
+
+def command_tool_wanted(stated, config):
+    """Whether the user's setting or, failing it, the route configuration says on.
+
+    ``stated`` is the user route setting's own remote_commands value
+    (select_claude_hosts_and_commands): True or False decides; anything else
+    (None: not stated) leaves the decision to remote_commands_on(config).
+    Only a run sent to a named host may use the answer. Never raises.
+    """
+    if type(stated) is bool:
+        return stated
+    return remote_commands_on(config)
 
 
 def bounded_command(value):

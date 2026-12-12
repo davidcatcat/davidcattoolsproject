@@ -23,6 +23,13 @@ which choose between the Mac and the named remote hosts.
   Developer routes) may use it; for every other caller it is a malformed
   setting. Any other value refuses the whole setting, and an absent one means
   off.
+* ``"remote_commands": "on"`` or ``"off"`` beside any form (#4159) is the
+  user's own word on the Claude route's command tool. Only a caller that asks
+  for it (``remote_commands=True``: the Claude Developer route) may use it;
+  for every other caller (the OpenCode route among them) it is a malformed
+  setting, as any unknown key is. Any other value refuses the whole setting.
+  A result carries ``remote_commands`` (True or False) only when the setting
+  states it; absent, the route configuration decides.
 
 Anything else is refused with a fixed code and never falls back to the Mac:
 a malformed setting (including the Mac together with an extra key), an
@@ -87,6 +94,8 @@ _REMOTE_KEYS = frozenset(('route', 'host_entry'))
 _SEVERAL_HOSTS_KEYS = frozenset(('route', 'host_entries'))
 _FULL_TO_MAC_KEY = 'full_to_mac'
 _FULL_TO_MAC_VALUES = {'on': True, 'off': False}
+_REMOTE_COMMANDS_KEY = 'remote_commands'
+_REMOTE_COMMANDS_VALUES = {'on': True, 'off': False}
 
 
 class _Refused(Exception):
@@ -250,24 +259,35 @@ def _full_to_mac(value: Any) -> dict[str, Any]:
     return {'full_to_mac': True} if _FULL_TO_MAC_VALUES[value] else {}
 
 
-def _selection(data: Any, several_hosts: bool, full_to_mac: bool) -> dict[str, Any]:
+def _remote_commands(value: Any) -> dict[str, Any]:
+    """Return the result's own part for this value, or refuse the setting."""
+    if type(value) is not str or value not in _REMOTE_COMMANDS_VALUES:
+        raise _Refused(ROUTE_SETTING_SHAPE_INVALID)
+    return {'remote_commands': _REMOTE_COMMANDS_VALUES[value]}
+
+
+def _selection(data: Any, several_hosts: bool, full_to_mac: bool,
+               remote_commands: bool = False) -> dict[str, Any]:
     if type(data) is not dict:
         raise _Refused(ROUTE_SETTING_SHAPE_INVALID)
     keys = frozenset(data)
     route = data.get('route')
-    when_full: dict[str, Any] = {}
+    stated: dict[str, Any] = {}
     if full_to_mac and route == ROUTE_REMOTE and _FULL_TO_MAC_KEY in keys:
-        when_full = _full_to_mac(data[_FULL_TO_MAC_KEY])
+        stated = _full_to_mac(data[_FULL_TO_MAC_KEY])
         keys -= {_FULL_TO_MAC_KEY}
+    if remote_commands and _REMOTE_COMMANDS_KEY in keys:
+        stated = {**stated, **_remote_commands(data[_REMOTE_COMMANDS_KEY])}
+        keys -= {_REMOTE_COMMANDS_KEY}
     if route == ROUTE_MAC and type(route) is str and keys == _MAC_KEYS:
-        return _mac()
+        return {**_mac(), **stated}
     if route == ROUTE_REMOTE and type(route) is str and keys == _REMOTE_KEYS:
         return {
             'ok': True,
             'code': ROUTE_SETTING_REMOTE,
             'route': ROUTE_REMOTE,
             'host_entry': _checked_entry(data['host_entry']),
-            **when_full,
+            **stated,
         }
     if (several_hosts and route == ROUTE_REMOTE and type(route) is str and
             keys == _SEVERAL_HOSTS_KEYS):
@@ -278,13 +298,14 @@ def _selection(data: Any, several_hosts: bool, full_to_mac: bool) -> dict[str, A
             'route': ROUTE_REMOTE,
             'host_entry': entries[0],
             'host_entries': entries,
-            **when_full,
+            **stated,
         }
     raise _Refused(ROUTE_SETTING_SHAPE_INVALID)
 
 
 def read_route_setting(path: str | Path, *, several_hosts: bool = False,
-                       full_to_mac: bool = False) -> dict[str, Any]:
+                       full_to_mac: bool = False,
+                       remote_commands: bool = False) -> dict[str, Any]:
     """Read the route setting at the absolute ``path``.
 
     Returns ``{'ok', 'code', 'route', 'host_entry'}``. ``ok`` is True only
@@ -298,12 +319,16 @@ def read_route_setting(path: str | Path, *, several_hosts: bool = False,
 
     With ``full_to_mac`` a remote form may also carry that value; a result has
     ``full_to_mac`` True only when it is on. Without it the value is refused.
+
+    With ``remote_commands`` any form may also carry that value (#4159); a
+    result then has ``remote_commands`` True (on) or False (off), and none
+    when the setting does not state it. Without it the value is refused.
     """
     try:
         checked = _checked_path(path)
         raw = _read_bytes(checked)
         if raw is None:
             return _mac()
-        return _selection(_parse(raw), several_hosts, full_to_mac)
+        return _selection(_parse(raw), several_hosts, full_to_mac, remote_commands)
     except _Refused as exc:
         return _refusal(exc.code)

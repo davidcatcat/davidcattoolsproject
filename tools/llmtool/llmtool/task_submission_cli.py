@@ -86,7 +86,8 @@ from .developer_routes.claude import (CLAUDE_ROUTE_MAC, CLAUDE_ROUTE_REMOTE,
                                       REMOTE_OUTCOME_ACCEPTED, REMOTE_OUTCOME_FAILED,
                                       REMOTE_OUTCOME_UNKNOWN, claude_route_setting_path,
                                       remote_no_free_place, run_remote_claude,
-                                      select_claude_hosts, select_claude_route)
+                                      select_claude_hosts, select_claude_hosts_and_commands,
+                                      select_claude_route)
 from . import gw_agent_callsite, gw_agent_wiring
 from . import gw_agent_partial_restore
 from .task_verification import (AcceptanceCriterion, CriterionKind, TaskContract)
@@ -10484,15 +10485,19 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     # #3718 R-4: the explicit route setting; no file means the Mac. #4028 and
     # #3987: it may name several hosts in order, and let a run that finds no
     # free place on any of them go to the Mac.
-    claude_route, remote_entries, setting_refusal, full_to_mac = select_claude_hosts(
+    # #4159: the same one read also gives the setting's own remote_commands
+    # value (None when it does not state one).
+    (claude_route, remote_entries, setting_refusal, full_to_mac,
+     stated_commands) = select_claude_hosts_and_commands(
         claude_route_setting_path() if route_setting_path is None else route_setting_path)
     # #4139 (Owner 2026-12-12, #4139 relay c7648178479 decision 2): only a run
-    # sent to a named host may get the command tool, and only with the route's
-    # remote_commands setting on. run_remote_claude marks only the request it
-    # hands to run_route inside the remote run; a Mac run, also one a full
-    # host sends to the Mac, never carries it.
+    # sent to a named host may get the command tool, and only with the
+    # remote_commands value on: the user route setting's when it states one
+    # (#4159), else the route configuration's. run_remote_claude marks only
+    # the request it hands to run_route inside the remote run; a Mac run,
+    # also one a full host sends to the Mac, never carries it.
     command_tool = (claude_route == CLAUDE_ROUTE_REMOTE and
-                    claude_run_commands.remote_commands_on(config))
+                    claude_run_commands.command_tool_wanted(stated_commands, config))
     # Set only when a run goes to the Mac because no named host had a free place.
     run_place = None
     # #3963: where the run was sent (developer.run_place): set once a named
