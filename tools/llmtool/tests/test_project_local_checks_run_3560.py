@@ -40,6 +40,7 @@ FAILING_CHECK = "lint"
 THIRD_CHECK = "types"
 SYNTHETIC_COMMAND = "synthetic-command-marker"
 SYNTHETIC_EXCEPTION = "synthetic-run-value-marker"
+SYNTHETIC_OUTCOME_EXCEPTION = "synthetic-outcome-value-marker"
 SAVE_FAILURE_PATH = "/synthetic/exported/path"
 SAVE_FAILURE_COMMAND = "synthetic-save-command-marker"
 SAVE_FAILURE_OUTPUT = "synthetic save output marker"
@@ -410,13 +411,52 @@ class ProjectLocalChecksRunTests(unittest.TestCase):
                 run=explode,
                 save=save,
             )
+        error = raised.exception
+        self.assertEqual(error.code, runner.PROJECT_LOCAL_CHECKS_RUN_FAILED)
         self.assertEqual(
-            raised.exception.code, runner.PROJECT_LOCAL_CHECKS_RUN_FAILED
+            str(error), runner.PROJECT_LOCAL_CHECKS_RUN_FAILED
         )
         self.assertEqual(
-            str(raised.exception), runner.PROJECT_LOCAL_CHECKS_RUN_FAILED
+            error.args, (runner.PROJECT_LOCAL_CHECKS_RUN_FAILED,)
         )
-        self.assertNotIn(SYNTHETIC_EXCEPTION, str(raised.exception))
+        self.assertIsNone(error.__cause__)
+        self.assertIsNone(error.__context__)
+        self.assertNotIn(SYNTHETIC_EXCEPTION, str(error))
+        self.assertNotIn(SYNTHETIC_EXCEPTION, repr(error))
+        self.assertNotIn(SYNTHETIC_EXCEPTION, repr(error.args))
+
+    def test_an_outcome_read_failure_is_sanitized(self):
+        class _ExplodingRunResult:
+            @property
+            def outcome(self):
+                raise RuntimeError(SYNTHETIC_OUTCOME_EXCEPTION)
+
+        def run(*_args, **_kwargs):
+            return _ExplodingRunResult()
+
+        with self.assertRaises(runner.ProjectLocalChecksError) as raised:
+            runner.run_project_local_checks(
+                PROJECT,
+                (_local(PASSING_CHECK),),
+                REPOSITORY,
+                HEAD,
+                run=run,
+                save=_SaveRecorder(),
+            )
+
+        error = raised.exception
+        self.assertEqual(error.code, runner.PROJECT_LOCAL_CHECKS_RUN_FAILED)
+        self.assertEqual(
+            str(error), runner.PROJECT_LOCAL_CHECKS_RUN_FAILED
+        )
+        self.assertEqual(
+            error.args, (runner.PROJECT_LOCAL_CHECKS_RUN_FAILED,)
+        )
+        self.assertIsNone(error.__cause__)
+        self.assertIsNone(error.__context__)
+        self.assertNotIn(SYNTHETIC_OUTCOME_EXCEPTION, str(error))
+        self.assertNotIn(SYNTHETIC_OUTCOME_EXCEPTION, repr(error))
+        self.assertNotIn(SYNTHETIC_OUTCOME_EXCEPTION, repr(error.args))
 
 
 if __name__ == "__main__":

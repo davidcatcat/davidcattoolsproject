@@ -154,9 +154,14 @@ def _validated_checks(checks):
 
 
 def _checked_inputs(project, checks, head, run, save):
+    project_invalid = False
     try:
         check_key(project)
     except ProjectKeyError:
+        project_invalid = True
+    if project_invalid:
+        # Raised outside the handler so the original exception is not
+        # attached as this error's cause or context.
         raise ProjectLocalChecksError(PROJECT_LOCAL_CHECKS_INVALID) from None
     if not is_full_commit_head(head):
         raise ProjectLocalChecksError(PROJECT_LOCAL_CHECKS_INVALID)
@@ -191,6 +196,7 @@ def run_project_local_checks(
     for check in local_checks:
         if check.mode != _LOCAL_MODE:
             continue
+        run_failed = False
         try:
             run_result = run(
                 repository,
@@ -207,12 +213,22 @@ def run_project_local_checks(
             )
             break
         except Exception:
+            run_failed = True
+            run_result = None
+        if run_failed:
+            # Raised outside the handler so the original exception is not
+            # attached as this error's cause or context.
             raise ProjectLocalChecksError(
                 PROJECT_LOCAL_CHECKS_RUN_FAILED
             ) from None
         try:
             outcome = run_result.outcome
         except Exception:
+            run_failed = True
+            outcome = None
+        if run_failed:
+            # Raised outside the handler so the original exception is not
+            # attached as this error's cause or context.
             raise ProjectLocalChecksError(
                 PROJECT_LOCAL_CHECKS_RUN_FAILED
             ) from None
