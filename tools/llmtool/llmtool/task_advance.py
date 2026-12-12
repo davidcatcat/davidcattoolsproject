@@ -31,6 +31,7 @@ from . import merge_import_gate
 from . import test_profile
 from .test_profile import TestProfile
 from . import dispute_arbiter
+from . import formal_review_setting
 from .ai_github_exec import AiIdentityError, verified_ai_env
 from .errors import LLMToolError
 from .task_store import TaskStore, _json_bytes, external_action_refusal, valid_merged_into
@@ -4542,6 +4543,23 @@ def _owner_acceptance_code(url, number, head, github_get, *, carry_out=None):
                                   carry_out)
 
 
+# #4139: the merge step's refusal while the formal review PASS is not required
+# and the Task's completion is not ready at the exact head.
+MERGE_COMPLETION_NOT_READY = 'MERGE_COMPLETION_NOT_READY'
+
+
+def _completion_ready_at(record, head):
+    """#4139: True when the stored completion is PM_EVIDENCE_READY at this exact head."""
+    completion = record.get('completion') if type(record) is dict else None
+    evidence = completion.get('evidence') if type(completion) is dict else None
+    result = evidence.get('result') if type(evidence) is dict else None
+    review_ci = evidence.get('review_pr_ci') if type(evidence) is dict else None
+    return (type(completion) is dict and completion.get('state') == 'PM_EVIDENCE_READY' and
+            type(result) is dict and type(review_ci) is dict and
+            type(head) is str and result.get('result_head') == head and
+            review_ci.get('head_sha') == head)
+
+
 def _merge_once(*, store, record, number, head, pr, events, github_get,
                 gh_runner, root, owner_acceptance=None, owner_exception=None,
                 sleep_fn=None, sleep=None, profile=_UNSET, plan=False):
@@ -4608,6 +4626,18 @@ def _merge_once(*, store, record, number, head, pr, events, github_get,
             'url': owner_exception,
             'evidence': v_evidence,
         }
+    elif not formal_review_setting.required():
+        # #4139 (Owner 2026-12-12): no formal review PASS is asked for or read.
+        # The Task's completion must be ready at this exact head (its tests and
+        # exact-head CI evidence), and a PR that needs a security review needs
+        # its security PASS here (#3628 codes). Every check below is unchanged.
+        review_version = None
+        if not _completion_ready_at(record, head):
+            return _merge_refusal(MERGE_COMPLETION_NOT_READY)
+        security_gate = formal_review_setting.security_gate_code(
+            record, number, head, github_get=github_get)
+        if security_gate is not None:
+            return _merge_refusal(security_gate)
     else:
         review_version = _merge_pass_claim(record, number, head, events)
         if type(review_version) is not int:
@@ -4878,8 +4908,12 @@ def _reconcile_exception_merge(store, record, number, head, pr, prior, owner_exc
 def _merge_success(record, number, head, review_version, gh_runner, root, warning_codes,
                    *, owner_acceptance=None, acceptance_carry=None, review_exception=None,
                    github_get=None):
+    # #4139: a merge without a formal review names no version, never a made-up one.
+    review_text = ('formal_review=not_required'
+                   if review_version is None and review_exception is None
+                   else f'review_version={review_version}')
     body = (f'llmtool task advance merge provenance: task={record["task_id"]} '
-            f'head={head} review_version={review_version} checks=exact-head-success-or-skipped')
+            f'head={head} {review_text} checks=exact-head-success-or-skipped')
     if owner_acceptance is not None:
         body += f' owner_acceptance={owner_acceptance}'
     if review_exception is not None:
@@ -9225,46 +9259,66 @@ def _merged_review_target(record, claims, events, pr, integration_pr, github_get
                other.get('head_sha') == head and type(review_classify.recorded_version(other)) is int and
                review_classify.recorded_version(other) > version for other in claims):
             return None
+        merged = _merged_target_at(record, number, head, pr, integration_pr, train,
+                                   github_get, root=root, git_runner=git_runner)
+        if merged is not None:
+            return merged
+    # #4139: a completion made with no formal review (formal_review_state
+    # NOT_REQUIRED) is its own target: its PR and exact head, read from the
+    # stored evidence, take the same merged checks as a formal PASS above.
+    if (review_ci.get('formal_review_state') == formal_review_setting.NOT_REQUIRED and
+            type(review_ci.get('pr_number')) is int and
+            type(result.get('result_head')) is str and
+            re.fullmatch(r'[0-9a-f]{40}', result['result_head']) is not None and
+            review_ci.get('head_sha') == result['result_head']):
+        return _merged_target_at(record, review_ci['pr_number'], result['result_head'], pr,
+                                 integration_pr, train, github_get, root=root,
+                                 git_runner=git_runner)
+    return None
 
-        if train is not None:
-            try:
-                integration = _pr_snapshot(integration_pr, github_get)
-            except Exception:
-                continue
-            if _train_member_merged(train, record.get('task_id'), number, head, integration,
-                                    integration_pr, root, git_runner):
-                return integration_pr, train['merge_sha']
-            continue
 
-        if type(pr) is dict and pr.get('number', number) == number and pr.get('merged') is True:
-            pr_head = pr.get('head')
-            merge_sha = pr.get('merge_commit_sha')
-            if (type(pr_head) is dict and pr_head.get('sha') == head and
-                    type(merge_sha) is str and re.fullmatch(r'[0-9a-f]{40}', merge_sha)):
-                return number, merge_sha
-
-        if integration_pr is None:
-            continue
+def _merged_target_at(record, number, head, pr, integration_pr, train, github_get, *,
+                      root=None, git_runner=None):
+    """The verified merged (PR, merge sha) for one reviewed PR head, or None."""
+    if train is not None:
         try:
             integration = _pr_snapshot(integration_pr, github_get)
-            integration_head = integration.get('head') if type(integration) is dict else None
-            merge_sha = integration.get('merge_commit_sha') if type(integration) is dict else None
-            if (type(integration) is not dict or integration.get('merged') is not True or
-                    type(integration_head) is not dict or
-                    type(integration_head.get('sha')) is not str or
-                    type(merge_sha) is not str or
-                    re.fullmatch(r'[0-9a-f]{40}', merge_sha) is None):
-                continue
-            integration_sha = integration_head.get('sha')
-            if type(integration_sha) is not str or re.fullmatch(r'[0-9a-f]{40}', integration_sha) is None:
-                continue
-            compare = github_get(f'compare/{head}...{integration_sha}')
-            if (type(compare) is dict and compare.get('status') in ('ahead', 'identical') and
-                    _integration_delta_verified(root, head, integration_sha, merge_sha,
-                                                integration_pr, git_runner)):
-                return integration_pr, merge_sha
         except Exception:
-            continue
+            return None
+        if _train_member_merged(train, record.get('task_id'), number, head, integration,
+                                integration_pr, root, git_runner):
+            return integration_pr, train['merge_sha']
+        return None
+
+    if type(pr) is dict and pr.get('number', number) == number and pr.get('merged') is True:
+        pr_head = pr.get('head')
+        merge_sha = pr.get('merge_commit_sha')
+        if (type(pr_head) is dict and pr_head.get('sha') == head and
+                type(merge_sha) is str and re.fullmatch(r'[0-9a-f]{40}', merge_sha)):
+            return number, merge_sha
+
+    if integration_pr is None:
+        return None
+    try:
+        integration = _pr_snapshot(integration_pr, github_get)
+        integration_head = integration.get('head') if type(integration) is dict else None
+        merge_sha = integration.get('merge_commit_sha') if type(integration) is dict else None
+        if (type(integration) is not dict or integration.get('merged') is not True or
+                type(integration_head) is not dict or
+                type(integration_head.get('sha')) is not str or
+                type(merge_sha) is not str or
+                re.fullmatch(r'[0-9a-f]{40}', merge_sha) is None):
+            return None
+        integration_sha = integration_head.get('sha')
+        if type(integration_sha) is not str or re.fullmatch(r'[0-9a-f]{40}', integration_sha) is None:
+            return None
+        compare = github_get(f'compare/{head}...{integration_sha}')
+        if (type(compare) is dict and compare.get('status') in ('ahead', 'identical') and
+                _integration_delta_verified(root, head, integration_sha, merge_sha,
+                                            integration_pr, git_runner)):
+            return integration_pr, merge_sha
+    except Exception:
+        return None
     return None
 
 
@@ -11112,6 +11166,25 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             # selection and claim rules). The formal review follows only after
             # a security PASS at this head.
             security_dispatch_version = _security_dispatch_version(record)
+    formal_review_skipped = False
+    if (step == 'DISPATCH_REVIEW' and security_dispatch_version is None and
+            security_record_claim is None and not formal_review_setting.required()):
+        # #4139 (Owner 2026-12-12): the tests, the exact-head CI gate and the
+        # security checks above have passed; no formal review is dispatched or
+        # waited for. A head that needs a security review still needs its
+        # security PASS (#3628 codes); otherwise it goes on to completion, or to
+        # integration once its completion is ready at this head.
+        security_gate = formal_review_setting.security_gate_code(
+            record, number, d6['result_head'], github_get=get)
+        if security_gate is not None:
+            ack_context['failed'] = True
+            step, codes, result = 'REFUSED', [security_gate], None
+        else:
+            formal_review_skipped = True
+            step = ('READY_FOR_INTEGRATION' if _completion_ready_at(record, d6['result_head'])
+                    else 'RUN_TASK_COMPLETE')
+            codes, result = [], None
+            redispatch_reason = None
     if (step in _SECURITY_FIX_LATE_STEPS and security_record_claim is None and
             number is not None and integration_pr is None and type(pr) is dict and
             pr.get('state') == 'open' and pr.get('merged') is not True):
@@ -11672,8 +11745,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         else:
                             codes.append(code)
     elif step == 'RUN_TASK_COMPLETE':
-        claim = next(c for c in reversed(_non_ruling_claims(record)) if type(c) is dict and
-                     c.get('pr') == number and c.get('head_sha') == d6['result_head'])
+        # #4139: a completion reached with no formal review names no Reviewer.
+        claim = ({} if formal_review_skipped else
+                 next(c for c in reversed(_non_ruling_claims(record)) if type(c) is dict and
+                      c.get('pr') == number and c.get('head_sha') == d6['result_head']))
         invoke = run_task_complete_call or task_submission_cli.run_task_complete
         completion_missing = None
         if _completion_test_hold(record, d6, executor_task, related):

@@ -1320,12 +1320,58 @@ def _not_run_checks(docs_only):
     return base + skipped
 
 
+def _no_formal_review_evidence(pr, *, pr_number, result_sha, task_id, run_id,
+                               contract_digest, changed_paths, is_merged_pr, profile):
+    """#4139: completion evidence with no formal review and every exact-head CI gate."""
+    missing = []
+    ci = _collect_ci_evidence(pr_number=pr_number, result_sha=result_sha,
+                              changed_paths=changed_paths, pr_merged=is_merged_pr,
+                              pr_head_ref=pr['head'].get('ref'), profile=profile)
+    successful = set(ci['successful_checks'])
+    required_checks = set(ci['required_checks'])
+    if not required_checks.issubset(successful):
+        missing.append('REQUIRED_CI_MISSING')
+        if 'FAILED' in ci.get('check_outcomes', {}).values():
+            missing.append('REQUIRED_CI_FAILED')
+        elif 'PENDING' in ci.get('check_outcomes', {}).values():
+            missing.append('REQUIRED_CI_PENDING')
+    evidence = {'pr_number': pr_number, 'head_sha': result_sha,
+            'pr_state': 'MERGED' if is_merged_pr else 'OPEN',
+            'merge_commit_sha': pr.get('merge_commit_sha') if is_merged_pr else None,
+            'formal_review_state': 'NOT_REQUIRED',
+            'review_actor': None, 'reviewer_github_login': None,
+            'review_commit_sha': None, 'review_source': None,
+            'reviewer_d6_identity': None, 'reviewer_task_id': None,
+            'reviewer_session_ref': None, 'review_session_identity': None,
+            'review_task_id': task_id, 'review_run_id': run_id,
+            'review_contract_digest': contract_digest,
+            'review_binding_verified': False,
+            'required_checks': sorted(required_checks),
+            'successful_checks': sorted(successful), 'ci_head_sha': result_sha,
+            'not_run_checks': [{'name': name, 'status': 'NOT_RUN'}
+                               for name in _not_run_checks(ci['docs_only'])],
+            'ci_workflow_path': ci['workflow_path'],
+            'ci_workflow_name': ci['workflow_name'],
+            'ci_workflow_id': ci['workflow_id'], 'ci_run_id': ci['run_id'],
+            'ci_run_attempt': ci['run_attempt'], 'ci_run_number': ci['run_number'],
+            'ci_check_ids': ci['check_ids']}
+    return {'evidence': evidence, 'missing_gates': sorted(set(missing))}
+
+
 def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
                             contract_digest, executor_identity,
                             executor_session_ref, executor_native_session_id,
                             reviewer_task_id, common_dir, changed_paths=None,
-                            task_record=None):
-    """Read a public PR, formal review marker and exact-head required check runs."""
+                            task_record=None, formal_review=True):
+    """Read a public PR, formal review marker and exact-head required check runs.
+
+    formal_review False (#4139, only while formal_review_setting.required() is
+    False, with no Reviewer task) reads no review at all: the evidence records
+    formal_review_state NOT_REQUIRED and every exact-head CI fact as before.
+    """
+    if formal_review is not True and (formal_review is not False or
+                                      reviewer_task_id is not None):
+        _stop('FORMAL_REVIEW_BINDING_MISMATCH')
     profile = _resolve_ci_profile()
     if (type(pr_number) is not int or not 1 <= pr_number <= 9999999 or
             type(result_sha) is not str or _HEX40.fullmatch(result_sha) is None or
@@ -1348,6 +1394,11 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
             pr['base']['repo'].get('full_name') != _trusted_slug() or
             type((pr.get('user') or {}).get('login')) is not str):
         _stop('PR_HEAD_MISMATCH')
+    if formal_review is False:
+        return _no_formal_review_evidence(
+            pr, pr_number=pr_number, result_sha=result_sha, task_id=task_id,
+            run_id=run_id, contract_digest=contract_digest,
+            changed_paths=changed_paths, is_merged_pr=is_merged_pr, profile=profile)
     reviews = _github_get(f'pulls/{pr_number}/reviews?per_page=100')
     if type(reviews) is not list or len(reviews) >= 100 or any(
             type(review) is not dict for review in reviews):

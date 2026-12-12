@@ -30,6 +30,7 @@ import stat
 from . import mac_full_due
 from . import merge_train as _train_build
 from . import merge_train_store, task_advance, task_completion
+from . import formal_review_setting
 
 _HEX40 = re.compile(r'[0-9a-f]{40}\Z')
 _CODE = re.compile(r'[A-Z][A-Z0-9_]{0,63}\Z')
@@ -178,6 +179,13 @@ def _member_unchanged(member, store, github_get):
             return False
         if not _open_at(_read_pr(github_get, member['pr']), member['head']):
             return False
+        if member['review_version'] is None:
+            # #4139: a member stored with no formal review merges only while the
+            # formal PASS is still not required, read now, and only while its
+            # completion is still ready at the recorded head. Its security
+            # gate is checked by the caller.
+            return (not formal_review_setting.required() and
+                    task_advance._completion_ready_at(record, member['head']))
         # Events exactly as task_advance.advance builds them for _merge_once.
         events = record.get('completion_events', [])
         try:
@@ -207,8 +215,11 @@ def _provenance(record, merge_sha):
              f'head={record["train_head"]} merge={merge_sha} '
              'checks=exact-head-success-or-skipped']
     for member in record['members']:
+        # #4139: a member with no formal review names none, never a made-up version.
+        review = ('formal_review=not_required' if member['review_version'] is None
+                  else f'review_version={member["review_version"]}')
         lines.append(f'- task={member["task_id"]} pr={member["pr"]} head={member["head"]} '
-                     f'review_version={member["review_version"]}')
+                     f'{review}')
     return '\n'.join(lines)
 
 
@@ -389,6 +400,13 @@ def _merge_locked(train_id, store, github_get, gh_runner, root, train_root):
             return task_advance._security_merge_refusal(
                 security_code, task_id=member['task_id'],
                 number=member['pr'], head=member['head'])
+        if member['review_version'] is None:
+            # #4139: with no formal review, a member that needs a security
+            # review needs its security PASS at its head (#3628 codes).
+            gate_code = formal_review_setting.security_gate_code(
+                member_record, member['pr'], member['head'], github_get=github_get)
+            if gate_code is not None:
+                return _refused(gate_code, {'task_id': member['task_id']})
 
     # Train-head CI only; member-head checks are never read here.
     code = task_advance._merge_checks({}, train_pr, train_head, pr, github_get,

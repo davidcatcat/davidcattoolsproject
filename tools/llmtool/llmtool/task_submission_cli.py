@@ -52,6 +52,7 @@ from . import worker_dispatch
 from . import worker_availability
 from . import gateway_profiles
 from . import repair_policy
+from . import formal_review_setting
 from .developer_output_normalize import _HUNK
 from . import role_config
 from . import skill_gate
@@ -15712,7 +15713,12 @@ def run_task_complete(args, *, store=None, reviewer_adapter=None):
         raise LLMToolError('CLAUDE_TASK_ABANDONED')
     completion = task.get('completion')
     executor_result_only = args.reviewer_task is None and args.pr is None
-    if (args.reviewer_task is None) != (args.pr is None):
+    # #4139 (Owner 2026-12-12): while the formal review PASS is not required
+    # (formal_review_setting, read now), a PR alone completes with no Reviewer.
+    # With the setting on, the rule is as before: both or neither.
+    no_formal_review = (args.reviewer_task is None and args.pr is not None and
+                        not formal_review_setting.required())
+    if (args.reviewer_task is None) != (args.pr is None) and not no_formal_review:
         raise LLMToolError('reviewer task and PR must be supplied together')
     direct_callback = (task.get('developer') or {}).get('direct_result_callback')
     if (executor_result_only and type(direct_callback) is dict and
@@ -15896,6 +15902,25 @@ def run_task_complete(args, *, store=None, reviewer_adapter=None):
                 'formal_review_state': 'NOT_STARTED',
                 'ci_state': 'NOT_STARTED',
             }
+        elif no_formal_review:
+            # #4139: no Reviewer is asked for or read; the exact-head CI gates
+            # and the security review gate (#3628 codes) still apply.
+            github = task_completion.collect_github_evidence(
+                pr_number=args.pr, result_sha=git_evidence['result_head'],
+                task_id=task['task_id'], run_id=task['run_id'],
+                contract_digest=task['task_binding']['contract_digest'],
+                executor_identity=git_evidence['executor_identity'],
+                executor_session_ref=initial.get('executor_session_ref'),
+                executor_native_session_id=None, reviewer_task_id=None,
+                common_dir=git_evidence['common_dir'],
+                changed_paths=_attributed_paths(git_evidence), formal_review=False)
+            evidence['review_pr_ci'] = github['evidence']
+            missing.extend(github['missing_gates'])
+            security_code = formal_review_setting.security_gate_code(
+                task, args.pr, git_evidence['result_head'],
+                github_get=task_completion._github_get)
+            if security_code is not None:
+                missing.append(security_code)
         else:
             reviewer_independence_session = initial.get('executor_native_session_id')
             direct_execution = developer.get('execution')
@@ -15979,7 +16004,8 @@ def run_task_complete(args, *, store=None, reviewer_adapter=None):
     missing = sorted(set(missing))
     if missing:
         state = ('WAITING_REVIEW' if any(code.startswith(('REVIEW_', 'REVIEWER_')) or
-                 code.startswith('FORMAL_REVIEW') for code in missing) else
+                 code.startswith('FORMAL_REVIEW') or
+                 code.startswith('SECURITY_REVIEW_REQUIRED') for code in missing) else
                  'WAITING_CI' if any(code.startswith('PR_') or code.startswith('CI_') or
                  code.startswith('REQUIRED_CI') for code in missing) else
                  'WAITING_EXECUTOR')
