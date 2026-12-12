@@ -30,13 +30,6 @@ def _replacement(name, original, path):
 # policy value. Absent means off. It is read only by llmtool.single_ai_mode.
 SINGLE_AI_MODE_KEY = 'single_ai_mode'
 
-# #4139 (Owner 2026-12-12, decision 3): the optional value that says whether a
-# formal review PASS is required. When present it must be exactly JSON true or
-# false; any other value refuses POLICY_INVALID. It is read only by
-# llmtool.formal_review_setting; absent (the shipped policy) means off.
-FORMAL_REVIEW_REQUIRED_KEY = 'formal_review_required'
-_BOOL_POLICY_KEYS = (SINGLE_AI_MODE_KEY, FORMAL_REVIEW_REQUIRED_KEY)
-
 
 def _refuse(code):
     raise _m.LLMToolError(code) from None
@@ -75,9 +68,9 @@ def load_policy(path=None):
     allowed = {'schema_version', *_m.POLICY_KEYS, *_m.OPTIONAL_POLICY_LIMITS,
                *_m.OPTIONAL_POSITIVE_POLICY_KEYS, *_m.OPTIONAL_WAIT_POLICY_KEYS,
                'formal_reviewer_order', 'formal_reviewer_by_author_route',
-               *_BOOL_POLICY_KEYS}
+               SINGLE_AI_MODE_KEY}
     if (type(data) is not dict or not {'schema_version', *_m.POLICY_KEYS} <= set(data) <= allowed or
-            any(key in data and type(data[key]) is not bool for key in _BOOL_POLICY_KEYS) or
+            (SINGLE_AI_MODE_KEY in data and type(data[SINGLE_AI_MODE_KEY]) is not bool) or
             any(key in data and (type(data[key]) is not int or not low <= data[key] <= high)
                 for key, (low, high) in _m.OPTIONAL_POLICY_LIMITS.items()) or
             any(key in data and (type(data[key]) is not int or data[key] < 1)

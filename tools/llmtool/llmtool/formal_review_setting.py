@@ -4,16 +4,22 @@ Source: Owner decision of 2026-12-12 (#4139, relay c7648178479, decision 3,
 a relayed record): "no formal review on every PR; a QA review before an
 integrated delivery stage". It changes the earlier decision 023:A for every PR.
 
-The value is ``"formal_review_required"`` in tools/llmtool/policy.json.
-``repair_policy_limits.load_policy`` checks it strictly: when present it must be
-exactly JSON ``true`` or ``false``; any other value refuses ``POLICY_INVALID``.
-The shipped value is off: the shipped policy.json does not hold the key, which
-means ``false`` (as ``single_ai_mode`` is absent and off).
+The setting is a user-level settings file of the machine that runs llmtool,
+beside that user's other llmtool settings files (``claude-route.json``,
+``opencode-route.json``): ``~/.config/llmtool/formal-review.json``. It is not a
+value in the repository; the shipped policy.json does not hold it.
 
-``required()`` reads the policy at every call and never caches the answer, so a
-changed policy changes it with no restart. It is True (the formal PASS stays
-required, every gate as before #4139) when the value is ``true`` and when the
-policy cannot be read. Turning it back on is that one value.
+The file has exactly one of two allowed values:
+
+* ``{"formal_review": "required"}``: the formal PASS is required (as on main);
+* ``{"formal_review": "not_required"}``: the formal PASS is not required.
+
+``required()`` reads the file at every call and never caches the answer, so a
+changed file changes it with no restart. It is False only for the exact
+``not_required`` file. A file that is absent, unreadable, not a regular file
+owned by this user, too large, not JSON, of another shape or with another value
+keeps the formal PASS required, every gate as before #4139. Turning it back on
+is the ``required`` value or removing the file.
 
 With the requirement off, the security review gate stays as it was: a PR that
 needs a security review (a path of the sensitive list, a rule file, or an
@@ -26,10 +32,10 @@ and ``SECURITY_REVIEW_REQUIRED_UNKNOWN``.
 without a formal review (``formal_review_state`` ``NOT_REQUIRED``).
 """
 
-from . import repair_policy
-from .errors import LLMToolError
-# After repair_policy: repair_policy_limits reads that module object on import.
-from .repair_policy_limits import FORMAL_REVIEW_REQUIRED_KEY
+import json
+import os
+from pathlib import Path
+import stat
 
 # The completion evidence value of a completion made without a formal review.
 NOT_REQUIRED = 'NOT_REQUIRED'
@@ -37,20 +43,66 @@ NOT_REQUIRED = 'NOT_REQUIRED'
 SECURITY_REVIEW_REQUIRED = 'SECURITY_REVIEW_REQUIRED'
 SECURITY_REVIEW_REQUIRED_UNKNOWN = 'SECURITY_REVIEW_REQUIRED_UNKNOWN'
 
+# Beside the other llmtool user settings files (developer_routes.claude
+# CLAUDE_ROUTE_SETTING_RELATIVE, task_submission_cli OPENCODE_ROUTE_SETTING_RELATIVE).
+SETTING_RELATIVE = '.config/llmtool/formal-review.json'
+SETTING_KEY = 'formal_review'
+VALUE_REQUIRED = 'required'
+VALUE_NOT_REQUIRED = 'not_required'
+MAX_SETTING_BYTES = 4096
 
-def required():
-    """True when the policy, read now, holds the value true or cannot be read.
 
-    Absent (the shipped policy) or ``false`` is off. A policy that refuses to
-    load keeps the formal PASS required. Read at each call; never cached.
+def setting_path(home=None):
+    """The user settings file that says whether a formal review PASS is required."""
+    return (Path(home) if home is not None else Path.home()) / SETTING_RELATIVE
+
+
+def _read_bytes(path):
+    """The file bytes, or None for anything that is not a small regular file of this user."""
+    try:
+        before = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(before.st_mode):
+        return None
+    flags = (os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) |
+             getattr(os, 'O_CLOEXEC', 0) | getattr(os, 'O_NOCTTY', 0))
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or
+                (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino) or
+                info.st_uid != os.getuid() or info.st_size > MAX_SETTING_BYTES):
+            return None
+        raw = os.read(fd, MAX_SETTING_BYTES + 1)
+        return raw if len(raw) <= MAX_SETTING_BYTES else None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def required(path=None):
+    """True unless the settings file, read now, is exactly the ``not_required`` value.
+
+    ``path`` is the settings file to read (tests pass one in a temporary
+    place); None reads ``setting_path()``. Absent, unreadable, another shape or
+    another value keeps the formal PASS required. Read at each call; never cached.
     """
     try:
-        policy = repair_policy.load_policy()
-    except LLMToolError:
+        raw = _read_bytes(str(setting_path() if path is None else path))
+        if raw is None:
+            return True
+        data = json.loads(raw.decode('utf-8'))
+    except Exception:
         return True
-    if type(policy) is not dict:
-        return True
-    return policy.get(FORMAL_REVIEW_REQUIRED_KEY, False) is not False
+    if (type(data) is dict and set(data) == {SETTING_KEY} and
+            type(data[SETTING_KEY]) is str and data[SETTING_KEY] == VALUE_NOT_REQUIRED):
+        return False
+    return True
 
 
 def security_gate_code(record, number, head, github_get=None):
