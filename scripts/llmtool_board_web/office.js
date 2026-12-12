@@ -119,6 +119,8 @@
   // Owner 2026-12-12: desks and repair benches belong to no AI. An AI that is
   // working takes a free desk (or bench) and keeps it while it works there.
   var SEATS = { desk: [], bench: [] };
+  // where each AI sits in the rest room (left edge from the room's left): sofa, sofa, armchair
+  var REST_SEATS = [8, 48, 102, 142, 204];
   var BEDS = [[R.clinic.x + 18, R.clinic.y + 118], [R.clinic.x + 184, R.clinic.y + 118]];
   var winN = 0;
   function win(room, dx, w) {
@@ -211,10 +213,13 @@
       SEATS.bench.push(bench);
     });
     dec("tall", R.dev.x + 506, R.dev.y + 118, 3);
-    dec("sofa", R.rest.x + 16, R.rest.y + 70, 6); dec("sofa", R.rest.x + 150, R.rest.y + 70, 6);
-    dec("cooler", R.rest.x + 20, R.rest.y + 130, 3); dec("coffee", R.rest.x + 60, R.rest.y + 150, 4);
-    dec("plant", R.rest.x + 232, R.rest.y + 138, 4); dec("books", R.rest.x + 150, R.rest.y + 160, 3);
-    var rrug = box("v-rug", R.rest.x + 100, R.rest.y + 136, 110, 44); rrug.style.background = "#b4dc7c";
+    // Owner 2026-12-12: one seat per AI. Two sofas and an armchair in a row,
+    // the drinks and the rug below.
+    dec("sofa", R.rest.x + 8, R.rest.y + 70, 6); dec("sofa", R.rest.x + 102, R.rest.y + 70, 6);
+    dec("armchair", R.rest.x + 200, R.rest.y + 70, 6);
+    dec("cooler", R.rest.x + 14, R.rest.y + 130, 3); dec("coffee", R.rest.x + 46, R.rest.y + 152, 4);
+    dec("plant", R.rest.x + 240, R.rest.y + 138, 4); dec("books", R.rest.x + 196, R.rest.y + 162, 3);
+    var rrug = box("v-rug", R.rest.x + 90, R.rest.y + 136, 110, 44); rrug.style.background = "#b4dc7c";
     dec("rack", R.test.x + 262, R.test.y + 40, 4);
     dec("sign", R.ext.x + 76, R.ext.y + 150, 4); dec("bench2", R.ext.x + 10, R.ext.y + 160, 4);
     dec("lamp", R.review.x + 262, R.review.y + 118, 4); dec("stamp", R.review.x + 136, R.review.y + 100, 3);
@@ -837,8 +842,7 @@
       dk.workers.forEach(function (w) { if (want.some(function (x) { return x.key === w.key; })) keep[w.key] = w; else free.push(w); });
       var nextWorkers = [];
       want.forEach(function (x) {
-        var w = keep[x.key], pos = x.c ? x.c._fig : i < 4 ? [R.rest.x + 12 + (i % 2) * 52 + Math.floor(i / 2) * 134, R.rest.y + 46]
-          : [R.rest.x + 176 + (i - 4) * 44, R.rest.y + 104];
+        var w = keep[x.key], pos = x.c ? x.c._fig : [R.rest.x + (REST_SEATS[i] !== undefined ? REST_SEATS[i] : 12 + i * 40), R.rest.y + 46];
         if (!w) {
           w = free.shift();
           if (w) { w.key = x.key; moveFig(w, pos[0], pos[1]); }

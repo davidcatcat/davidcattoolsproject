@@ -51,6 +51,8 @@
     bed: [["o............o", "oooooooooooooo", "owwwwwPPPPPPPo", "oooooooooooooo", "o............o"], { w: "#ffffff", P: "#c9b8f2" }],
     sofa: [["..oooooooooo..", ".oSSSSSSSSSSo.", "ooSSSSSSSSSSoo", "osooooooooooso", "osssssssssssso", "oooooooooooooo", ".oo........oo."],
       { s: "#ffb3c7", S: "#ffd0dc" }],
+    armchair: [["..oooooo..", ".oSSSSSSo.", "ooSSSSSSoo", "osooooooso", "osssssssso", "oooooooooo", ".oo....oo."],
+      { s: "#ffb3c7", S: "#ffd0dc" }],
     truck: [["......oooooo..", "......owwwbbo.", "ooooooowwwbbbo", "occccccwwwwwwo", "occccccwwwwwwo", "oooooooooooooo", ".okko....okko.", "..oo......oo.."],
       { c: "#ffd76b", w: "#ffffff", b: "#8fd3ff", k: "#8b93a6" }],
     mailbox: [["oooooooo..", "owwwwwwo..", "orrrrrrooo", "orrrrrrokk", "orrrrrrooo", "oooooooo..", "...oo.....", "...oo.....", "..oooo...."],
