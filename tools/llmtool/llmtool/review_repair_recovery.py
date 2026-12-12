@@ -138,18 +138,30 @@ def check_identity(root, repair, claim):
 
     The request, summary and last acceptance item must all name one
     denominator: the current policy bound, or the legacy 2 of an old record.
+
+    The last item has the wording review_repair._record_repair_task writes for
+    the claim's version space: the security wording ('security verdict comment
+    id', 'security review version') for a security version, the formal wording
+    otherwise. Any other wording, attempt, total, comment id, head or version
+    refuses.
     """
+    from . import review_classify
     try:
         attempt, root_id = claim['attempt'], root['task_id']
         summary = json.loads(repair['response'])['summary']
         last = repair['pm_assignment']['acceptance'][-1]
         sessions = [record['pm_provenance']['pm_native_session_id']
                     for record in (root, repair)]
+        # The same space test review_repair._record_repair_task applies to its packet.
+        security = review_classify.classify_version_space(
+            {'review_kind': review_classify.KIND_SECURITY,
+             'version': claim['version']}) == review_classify.KIND_SECURITY
+        kind = 'security ' if security else ''
 
         def matches(total):
-            start = (f"Repair attempt {attempt}/{total} for verdict comment id "
-                     f"{claim['comment_id']}, failed HEAD {claim['head_sha']}, review version "
-                     f"{claim['version']}, findings count ")
+            start = (f"Repair attempt {attempt}/{total} for {kind}verdict comment id "
+                     f"{claim['comment_id']}, failed HEAD {claim['head_sha']}, {kind}review "
+                     f"version {claim['version']}, findings count ")
             # The runtime writes the count from an int: canonical digits only.
             return (repair['request'] == f"REPAIR {attempt}/{total} of {root_id}" and
                     summary == (f"LLMTOOL_RUNTIME recorded bounded repair continuation "
@@ -391,6 +403,8 @@ def _d6_process_status(store, executor_task):
     A process is bound to the D6 through a Developer execution of a Task whose
     completion or developer names that D6. A record that cannot be read, or a
     recorded process whose identity cannot be checked, is UNKNOWN (fail closed).
+    An abandoned Task is left out unless it records a process: with no recorded
+    process it holds none, and a recorded process is checked like any other.
     """
     try:
         task_ids = list(store.task_ids())
@@ -430,6 +444,12 @@ def _d6_process_status(store, executor_task):
             # record naming a process is checked above, another route keeps UNKNOWN,
             # and a gw-agent record in any other non-terminal state stays UNKNOWN
             # (DEVELOPER_DISPATCHING and DEVELOPER_OUTCOME_UNKNOWN included).
+            # An abandoned Task (a PM-only terminal record) with no recorded
+            # process holds none, whatever its Developer state. An abandoned Task
+            # whose recorded process is alive is ALIVE above; one whose process
+            # cannot be checked stays UNKNOWN above; one verifiably gone is DEAD.
+            if record.get('abandonment') is not None:
+                continue
             gateway_unavailable = (
                 type(developer) is dict and
                 developer.get('state') == 'DEVELOPER_UNAVAILABLE' and
