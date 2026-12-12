@@ -2,9 +2,10 @@
 
 The continuation chain is followed forward through ``continues`` links. The
 newest live Task is named so the PM can rerun the step there. An abandoned
-continuation does not hold the Task, and doubt (a fork of two live
-continuations, a loop, an unreadable record) refuses without naming a Task.
-All values are synthetic; no git, GitHub or provider call is made.
+continuation does not hold the Task unless a live Task lies below it. Doubt (a
+fork of two live continuations, a loop, an unreadable record) refuses without
+naming a Task. The second check at each outside action and its lock refusal are
+pinned too. All values are synthetic; no git, GitHub or provider call is made.
 """
 
 import copy
@@ -74,6 +75,20 @@ class AdvanceContinuedTaskTests(unittest.TestCase):
         with patch.object(task_advance, '_publish_task', publish):
             result = task_advance.advance(task_id=task_id, store=store, **options)
         return result, publish
+
+    def test_a_live_task_below_an_abandoned_continuation_is_named(self):
+        store = _Store(record(A),
+                       record(B, continues=A, abandonment={'reason': 'synthetic'}),
+                       record(C, continues=B))
+        for merge in (False, True):
+            with self.subTest(merge=merge):
+                result, publish = self.advance(store, A, merge=merge)
+                self.assertEqual(result['step'],
+                                 'MERGE_REFUSED' if merge else 'REFUSED')
+                self.assertEqual(result['codes'], [CODE])
+                self.assertEqual(result['result'], {'continued_task_id': C})
+                publish.assert_not_called()
+        self.assertEqual(store.writes, [])
 
     def test_advance_on_a_and_b_names_c_and_c_advances(self):
         store = chain_store()
@@ -150,6 +165,58 @@ class AdvanceContinuedTaskTests(unittest.TestCase):
         self.assertIsNone(result['result'])
         self.assertNotIn(B, json.dumps(result))
         publish.assert_not_called()
+        self.assertEqual(store.writes, [])
+
+
+class AdvanceActionContinuationTests(unittest.TestCase):
+    """#4116: the second check runs immediately before an outside action."""
+
+    def advance_to_publish(self, store, outside, *, after_start=None):
+        def publish_task(_record, _d6, _executor, *, git_runner=None, **_kwargs):
+            git_runner('/repo/task', ['push', 'origin', 'HEAD:refs/heads/feat'])
+            return {'pr': 17, 'head': HEAD}
+
+        binding = {'root': '/repo/task', 'common_dir': '/repo/.git',
+                   'branch': 'feat/test', 'task_id': 'executor',
+                   'result_head': HEAD, 'recorded_result_head': HEAD,
+                   'dirty': False, 'state': 'CLEAN'}
+
+        def snapshot(*_args, **_kwargs):
+            if after_start is not None:
+                after_start()
+            return binding
+
+        with patch.object(task_advance, '_publish_task', publish_task), \
+             patch.object(task_advance, '_d6_snapshot', side_effect=snapshot), \
+             patch.object(task_advance, '_review_outcomes', return_value=[]), \
+             patch.object(task_advance.task_submission_cli,
+                          '_continuation_repair_members', return_value=[]):
+            return task_advance.advance(
+                task_id=A, store=store, publish_git_runner=outside,
+                publish_gh_runner=outside)
+
+    def test_a_continuation_recorded_between_start_and_action_refuses_it(self):
+        store = _Store(advance_fixture.base_record(task_id=A))
+        outside = Mock()
+        result = self.advance_to_publish(
+            store, outside,
+            after_start=lambda: store.records.__setitem__(
+                B, record(B, continues=A)))
+        self.assertEqual((result['step'], result['codes'], result['result']),
+                         ('REFUSED', [CODE], None))
+        self.assertIn(B, store.records)
+        outside.assert_not_called()
+        self.assertEqual(store.writes, [])
+
+    def test_the_action_is_refused_when_the_continues_lock_cannot_be_taken(self):
+        store = _Store(advance_fixture.base_record(task_id=A))
+        outside = Mock()
+        with patch.object(task_advance.lineage_counts, 'continues_lock',
+                          side_effect=LLMToolError('synthetic lock unavailable')):
+            result = self.advance_to_publish(store, outside)
+        self.assertEqual((result['step'], result['codes'], result['result']),
+                         ('REFUSED', [CODE], None))
+        outside.assert_not_called()
         self.assertEqual(store.writes, [])
 
 

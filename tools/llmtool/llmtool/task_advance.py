@@ -10036,11 +10036,14 @@ def _is_abandoned(record):
 def _newest_live_continuation(store, task_id):
     """(newest live Task continuing task_id, in_doubt).
 
-    Follows ``continues`` links forward from task_id. An abandoned Task is not
-    live, so a Task whose continuations are all abandoned has no live
-    continuation (None, False). A fork of two live continuations, a loop, an
-    over-long chain or an unreadable record is doubt (None, True), so the
-    caller names no Task rather than guessing.
+    Follows ``continues`` links forward through the whole chain, an abandoned
+    Task included: an abandoned Task is not live, but a live Task below it
+    still continues task_id. The newest live Task is the deepest live Task
+    reachable; a live Task above it was itself continued, so it is not named.
+    A Task whose continuations are all abandoned has no live continuation
+    (None, False). Two live branches (a fork, also one below an abandoned
+    Task), a loop, an over-long chain or an unreadable record is doubt
+    (None, True), so the caller names no Task rather than guessing.
     """
     if type(task_id) is not str or not task_id:
         return None, True
@@ -10061,28 +10064,33 @@ def _newest_live_continuation(store, task_id):
             return None, True
         if type(link) is str:
             children.setdefault(link, []).append(other_id)
-    newest = None
     seen = {task_id}
-    current = task_id
-    while True:
-        found = children.get(current, [])
-        live = []
-        for child in found:
-            child_record = records.get(child)
-            if type(child_record) is not dict or child_record.get('task_id') != child:
-                return None, True
-            if not _is_abandoned(child_record):
-                live.append(child)
-        if len(live) > 1:
-            return None, True
-        if not live:
-            return newest, False
-        child = live[0]
-        if child in seen or len(seen) >= lineage_counts.MAX_CHAIN:
-            return None, True
-        seen.add(child)
-        newest = child
-        current = child
+
+    def newest_live(node_id):
+        """{newest live Task} below node_id, or None on any doubt."""
+        found = set()
+        for child in children.get(node_id, []):
+            if child in seen or len(seen) >= lineage_counts.MAX_CHAIN:
+                return None
+            seen.add(child)
+            record = records.get(child)
+            if type(record) is not dict or record.get('task_id') != child:
+                return None
+            below = newest_live(child)
+            if below is None:
+                return None
+            if _is_abandoned(record) or below:
+                found.update(below)
+            else:
+                found.add(child)
+        return found
+
+    newest = newest_live(task_id)
+    if newest is None or len(newest) > 1:
+        return None, True
+    if newest:
+        return next(iter(newest)), False
+    return None, False
 
 
 def _continued_refusal(task_id, newest, *, merge):
@@ -10282,10 +10290,28 @@ class _ExternalActionRefused(BaseException):
 
 
 def _external_action_guard(store, task_id):
-    """Return guard(): re-check the Task under its update lock, else raise."""
+    """Return guard(): re-check the Task and its continuation chain, else raise."""
     check = getattr(store, 'check_external_action', None)
+    read_chains = callable(getattr(store, 'task_ids', None))
 
     def guard():
+        if read_chains:
+            # #4116: the second continuation check, immediately before an
+            # action that changes something outside the Task store. It reads
+            # the chain under the store-wide continues lock, so no
+            # continuation can be recorded during the read. A lock that cannot
+            # be taken is doubt and refuses the action.
+            #
+            # The limit of this promise is deliberate: a continuation recorded
+            # after this check and before the action finishes is not seen by
+            # this one action. Every later advance on the Task refuses.
+            try:
+                with lineage_counts.continues_lock(store):
+                    newest, doubt = _newest_live_continuation(store, task_id)
+            except Exception:
+                raise _ExternalActionRefused(TASK_ADVANCE_CONTINUED) from None
+            if doubt or newest is not None:
+                raise _ExternalActionRefused(TASK_ADVANCE_CONTINUED)
         if not callable(check):
             return  # an injected test double; TaskStore always has the check
         try:
