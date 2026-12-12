@@ -11,7 +11,7 @@
   var INK = "#3b2f3a";
   var ROUTES = [["claude", "Claude Dev", "#ff9a5a"], ["agy", "AGY", "#5aa9ff"],
     ["opencode", "OpenCode", "#5fcf9a"], ["gw-agent", "家用 LLM", "#a98bff"],
-    ["codex", "Codex Dev", "#4fd6e0"]];
+    ["codex", "Codex Dev", "#8b93a6"]];
   var OTHER = "#b9aec0";
   var reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 

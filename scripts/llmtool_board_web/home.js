@@ -9,7 +9,7 @@
   var INK = "#3b2f3a";
   var ROUTES = [["claude", "Claude Dev", "#ff9a5a"], ["agy", "AGY", "#5aa9ff"],
     ["opencode", "OpenCode", "#5fcf9a"], ["gw-agent", "家用 LLM", "#a98bff"],
-    ["codex", "Codex Dev", "#4fd6e0"]];
+    ["codex", "Codex Dev", "#8b93a6"]];
   var REVIEWERS = [["codex", "Codex 審查", "#8b93a6"], ["claude", "Claude 審查", "#ffc48a"]];
   var PM_SAY = { busy: "工作中", idle: "待命中", waiting: "在等你回覆", running: "在線", away: "不在線", UNKNOWN: "狀態不明" };
   var UNKNOWN = "UNKNOWN";
