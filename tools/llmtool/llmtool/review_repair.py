@@ -270,29 +270,68 @@ def claim_reviewer(claim):
     return _REVIEW_ACCOUNT_MODES.get(claim.get('account_mode'))
 
 
+def _arbiter_key_allowed(key):
+    """Whether the Reviewer key's dispatch entry is ALLOWED right now.
+
+    Reads the one worker policy through ``worker_dispatch.evaluate``, as a
+    dispatch does. Anything unusable is not allowed (fail closed).
+    """
+    try:
+        return getattr(worker_dispatch.evaluate(key), 'allowed', False) is True
+    except Exception:
+        return False
+
+
 def choose_arbiter(*, developer_family, first_reviewer, first_review_session):
-    """Pure arbiter choice (#1502 section 4): llmtool picks; the PM cannot.
+    """Arbiter choice (#1502 section 4): llmtool picks; the PM cannot.
 
     The arbiter's family differs from the actual Developer family and, when
     possible, from the first Reviewer's. Otherwise it is the cross-family first
     Reviewer again, in a fresh session. The first review session never rules.
     Refuses DISPUTE_ARBITER_UNAVAILABLE when no such Reviewer exists.
+
+    #3830 T4: with single-AI mode on, only Reviewers whose dispatch entry is
+    ALLOWED are chosen. When no cross-family Reviewer is ALLOWED, the first
+    Reviewer's own key is chosen in a fresh session, but only when its entry is
+    ALLOWED and ``single_ai_mode.same_family_allowed`` answers yes. With the
+    mode off this is exactly main's choice.
     """
+    from . import single_ai_mode
+
     families = dict(ARBITER_REVIEWERS)
     if (type(developer_family) is not str or not developer_family or
             first_reviewer not in families or
             type(first_review_session) is not str or not first_review_session):
         dispute_refuse('DISPUTE_ARBITER_UNAVAILABLE')
     cross = [(key, family) for key, family in ARBITER_REVIEWERS if family != developer_family]
-    other = [(key, family) for key, family in cross if family != families[first_reviewer]]
-    if other:
-        reviewer, family = other[0]
-        fresh = False
-    elif any(key == first_reviewer for key, _ in cross):
-        reviewer, family = first_reviewer, families[first_reviewer]
-        fresh = True
+    if single_ai_mode.enabled():
+        allowed_cross = [(key, family) for key, family in cross
+                         if _arbiter_key_allowed(key)]
+        other = [(key, family) for key, family in allowed_cross
+                 if family != families[first_reviewer]]
+        if other:
+            reviewer, family = other[0]
+            fresh = False
+        elif allowed_cross:
+            reviewer, family = allowed_cross[0]
+            fresh = True
+        elif (single_ai_mode.same_family_allowed(
+                frozenset({developer_family}), first_reviewer) and
+              _arbiter_key_allowed(first_reviewer)):
+            reviewer, family = first_reviewer, families[first_reviewer]
+            fresh = True
+        else:
+            dispute_refuse('DISPUTE_ARBITER_UNAVAILABLE')
     else:
-        dispute_refuse('DISPUTE_ARBITER_UNAVAILABLE')
+        other = [(key, family) for key, family in cross if family != families[first_reviewer]]
+        if other:
+            reviewer, family = other[0]
+            fresh = False
+        elif any(key == first_reviewer for key, _ in cross):
+            reviewer, family = first_reviewer, families[first_reviewer]
+            fresh = True
+        else:
+            dispute_refuse('DISPUTE_ARBITER_UNAVAILABLE')
     return {'reviewer': reviewer, 'family': family, 'fresh_session': fresh,
             'excluded_session': first_review_session}
 

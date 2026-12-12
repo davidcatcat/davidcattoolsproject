@@ -27,6 +27,42 @@ _DISPUTE_RULING_MARKER_ANY = re.compile(r'^<!--\s*activity:\s*type=dispute_rulin
 _REVIEW_VERDICT_MARKER_ANY = re.compile(r'^<!--\s*activity:\s*type=review_verdict\b', re.M)
 _VERDICT_ANY_LINE = re.compile(r'^Verdict:', re.M)
 
+# #3830 T4 (design section 4.3): a ruling by an arbiter of a family that wrote
+# the head counts only with single-AI mode on and the label at the ruling place.
+DISPUTE_RULING_SAME_FAMILY_LABEL_MISSING = 'DISPUTE_RULING_SAME_FAMILY_LABEL_MISSING'
+REVIEW_SAME_FAMILY_LABEL_MISSING = 'REVIEW_SAME_FAMILY_LABEL_MISSING'
+_RULING_ACTOR_KEYS = {'Claude': 'claude-reviewer', 'Codex': 'codex-reviewer'}
+
+
+def same_family_ruling_refused(text, *, actor, same_family=False, writer_families=None):
+    """True when a same-family ruling may not count.
+
+    A ruling whose actor's family is among ``writer_families`` counts only when
+    ``single_ai_mode.same_family_allowed`` answers yes (the mode is on) and the
+    label stands at the ruling place naming that family as both author and
+    reviewer. ``same_family=True`` lets a caller that already knows the arbiter
+    shares a writer's family say so without the family set. A cross-family
+    ruling is left to the caller's existing checks, so the mode off changes
+    nothing there.
+    """
+    from . import reviewer_families, single_ai_mode
+
+    key = _RULING_ACTOR_KEYS.get(actor)
+    family = reviewer_families.REVIEWER_FAMILIES.get(key)
+    if type(family) is not str:
+        return same_family is True
+    families = writer_families
+    if same_family is True:
+        if not (isinstance(families, (set, frozenset)) and family in families):
+            families = frozenset({family})
+    elif not (isinstance(families, (set, frozenset)) and family in families):
+        return False
+    if not single_ai_mode.same_family_allowed(families, key):
+        return True
+    expected = {'author': family, 'reviewer': family}
+    return review_classify.read_same_family_label(
+        text, review_classify.LABEL_PLACE_RULING) != expected
+
 
 def render_ruling_prompt(*, rules_prefix, binding_line, finding_section,
                          dispute_text, output_contract, token_source=None):
@@ -74,7 +110,8 @@ def render_ruling_prompt(*, rules_prefix, binding_line, finding_section,
     )
 
 
-def parse_ruling(text, *, actor, finding_id, pr, review_version, head, binding_line):
+def parse_ruling(text, *, actor, finding_id, pr, review_version, head, binding_line,
+                 same_family=False, writer_families=None):
     """Validate an arbiter's ruling text and return its outcome ('UPHELD' or 'WITHDRAWN')."""
     from .task_submission_cli import _RULING_ANY_LINE, _RULING_MARKER
 
@@ -118,11 +155,17 @@ def parse_ruling(text, *, actor, finding_id, pr, review_version, head, binding_l
             _VERDICT_ANY_LINE.search(normalized) is not None):
         dispute_refuse('DISPUTE_RULING_OUTPUT_INVALID')
 
+    if same_family_ruling_refused(
+            normalized, actor=actor, same_family=same_family,
+            writer_families=writer_families):
+        dispute_refuse(DISPUTE_RULING_SAME_FAMILY_LABEL_MISSING)
+
     return marker_status
 
 
 def parse_codex_ruling(raw, *, task_id, run_id, contract_digest, head,
-                       finding_id, pr, review_version):
+                       finding_id, pr, review_version,
+                       same_family=False, writer_families=None):
     """Parse captured Codex JSONL stdout for a dispute arbiter run."""
     from .review_dispatch import (
         _CODEX_REVIEW_MAX_OUTPUT,
@@ -212,8 +255,13 @@ def parse_codex_ruling(raw, *, task_id, run_id, contract_digest, head,
             review_version=review_version,
             head=head,
             binding_line=binding_line,
+            same_family=same_family,
+            writer_families=writer_families,
         )
-    except LLMToolError:
+    except LLMToolError as error:
+        if (getattr(error, 'dispute_code', None) ==
+                DISPUTE_RULING_SAME_FAMILY_LABEL_MISSING):
+            _refuse('REVIEW_NOT_POSTED', reason=REVIEW_SAME_FAMILY_LABEL_MISSING)
         _refuse('REVIEW_NOT_POSTED', reason='REVIEW_HEADER_MISMATCH')
 
     if parsed_outcome != inner_outcome:
@@ -455,6 +503,13 @@ def collect_claude_ruling(store, task, entry, claim, *, run=subprocess.run,
     )
     if code is not None:
         return code
+
+    # C6b (#3830 T4): a same-family ruling counts only with the mode on and
+    # the label naming the shared family; anything else is refused unrecorded.
+    writer_families = task_completion._head_writer_families(task, store)
+    if same_family_ruling_refused(
+            block, actor='Claude', writer_families=writer_families):
+        return DISPUTE_RULING_SAME_FAMILY_LABEL_MISSING
 
     # C7: Screen
     withheld = False
