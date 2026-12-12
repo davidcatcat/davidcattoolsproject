@@ -125,6 +125,14 @@ def _load_bridge():
     return module
 
 
+# #4150: short plain answers that name a quota or limit word but are not the
+# limit message; each must be handled as on main.
+_SHORT_QUOTA_WORD_ANSWERS = (
+    ('short_verdict', 'PASS: the usage limit and quota reset are handled.'),
+    ('short_partial', "I hit your 5-hour limit check in review; partial: quota path looks fine."),
+)
+
+
 def _user_entry():
     return {'type': 'user', 'timestamp': '2026-12-13T10:00:01.000Z',
             'message': {'role': 'user', 'content': 'prompt'}}
@@ -209,6 +217,10 @@ class BridgeLimitSessionTests(unittest.TestCase):
                 'FAIL: the quota check is missing a reset bound.')),
             ('other_error', _limit_entry('API Error: 500 Internal server error')),
         )
+        cases += tuple((f'{name}_{form}', make(text))
+                       for name, text in _SHORT_QUOTA_WORD_ANSWERS
+                       for form, make in (('model', _model_answer_entry),
+                                          ('cli_entry', _limit_entry)))
         for name, entry in cases:
             with self.subTest(case=name):
                 receipt = self._run_bridge([_user_entry(), entry])
@@ -330,6 +342,17 @@ class SecurityReviewLimitSessionTests(unittest.TestCase):
                 self.assertEqual(review_dispatch._quota_reset_kwargs(exc),
                                  {'reset_at': reset})
                 self.assertNotIn('5-hour', str(exc))
+
+    def test_short_answer_naming_quota_words_is_not_a_limit_stop(self):
+        for name, text in _SHORT_QUOTA_WORD_ANSWERS:
+            with self.subTest(case=name):
+                self.assertFalse(review_dispatch._limit_only_answer(text))
+                exc = self._run_security(text, returncode=0, is_error=False)
+                self.assertNotEqual(
+                    review_dispatch._unknown_claim_reason(exc, reviewer_started=True),
+                    'QUOTA_OR_USAGE_LIMIT')
+                self.assertIsNone(getattr(exc, 'review_claim_reason', None))
+                self.assertEqual(review_dispatch._quota_reset_kwargs(exc), {})
 
     def test_another_error_answer_is_as_on_main(self):
         exc = self._run_security('API Error: 500 Internal server error',

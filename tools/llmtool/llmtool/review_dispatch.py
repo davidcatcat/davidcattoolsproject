@@ -2081,9 +2081,29 @@ def _claude_launch_quota_refusal(stdout, stderr):
 
 
 # #4150: a Reviewer session whose only answer is the provider's limit message.
-# The message is short plain text; a verdict, a ruling or any longer or
-# structured answer is never taken for one.
+# The whole answer must be the limit message: a limit statement, then at most
+# a reset time and the CLI's upgrade hint. A verdict, a ruling, a partial
+# answer or any other text that merely names a quota or a limit word is never
+# taken for one.
 _LIMIT_ANSWER_MAX_CHARS = 1024
+_LIMIT_PLAN = r'(?:(?:5|five)[ _-]?hour|weekly|session|opus|sonnet)'
+_LIMIT_STATEMENT = (
+    r'(?:you(?:[\'’]ve|\s+have)\s+(?:hit|reached|exceeded)\s+your\s+'
+    rf'(?:{_LIMIT_PLAN}\s+)?(?:usage\s+)?limit'
+    rf'|(?:claude(?:\s+ai)?\s+)?(?:{_LIMIT_PLAN}\s+(?:usage\s+)?|usage\s+)'
+    r'limit\s+(?:reached|exceeded))')
+_LIMIT_SEP = r'\s*[.;,:!|·∙•–—-]*\s*'
+_LIMIT_RESET_VALUE = (
+    r'(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z'
+    r'|(?:[a-z]{3,9}\.?\s+\d{1,2},?\s+(?:at\s+)?)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?'
+    r'(?:\s*\(?[a-z_]+(?:/[a-z_]+)*\)?)?)')
+_LIMIT_RESET = (
+    r'(?:your\s+limit\s+)?(?:will\s+)?resets?\s+(?:at\s+|on\s+)?' + _LIMIT_RESET_VALUE)
+_LIMIT_UPGRADE = r'(?:run\s+)?/upgrade\s+to\s+(?:increase|raise)\s+your\s+usage\s+limit'
+_LIMIT_ONLY_ANSWER_RE = re.compile(
+    rf'{_LIMIT_STATEMENT}(?:\|\s*\d{{9,11}}|{_LIMIT_SEP}{_LIMIT_RESET})?'
+    rf'(?:{_LIMIT_SEP}{_LIMIT_UPGRADE})?\s*[.!]?',
+    re.IGNORECASE)
 _LIMIT_RESET_ISO_RE = re.compile(
     r'\bresets?\b[^\n]{0,40}?\b(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(:\d{2})?Z\b',
     re.IGNORECASE)
@@ -2096,10 +2116,9 @@ def _limit_only_answer(text):
     if type(text) is not str:
         return False
     stripped = text.strip()
-    if (not stripped or len(stripped) > _LIMIT_ANSWER_MAX_CHARS or
-            '{' in stripped or '}' in stripped):
+    if not stripped or len(stripped) > _LIMIT_ANSWER_MAX_CHARS:
         return False
-    return _QUOTA_OR_USAGE_LIMIT_RE.search(stripped) is not None
+    return _LIMIT_ONLY_ANSWER_RE.fullmatch(stripped) is not None
 
 
 def _limit_reset_at(text):
