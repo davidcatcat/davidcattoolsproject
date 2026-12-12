@@ -306,11 +306,13 @@ class HostedCheckTest(unittest.TestCase):
         self.assertEqual(harness.recorded, [])
 
     def _route(self, task, run, overlap, fetch):
+        # An explicit profile names CHECK as the Linux code check: with no profile,
+        # _route_ci_failure prefers the loaded module-level check names over
+        # _default_ci_profile, so CHECK would not be the Linux check there.
+        profile = types.SimpleNamespace(macos_check='mac-check-4106', linux_code_check=CHECK)
         patches = [
-            mock.patch.object(task_advance, '_default_ci_profile',
-                              lambda: types.SimpleNamespace(
-                                  macos_check='mac-check-4106',
-                                  linux_code_check=CHECK)),
+            mock.patch.object(task_advance, '_resolve_ci_profile',
+                              lambda value=None: value),
             mock.patch.object(task_advance, '_ci_failure_overlap_status',
                               lambda *args, **kwargs: overlap),
             mock.patch.object(task_advance, '_failed_linux_shard_job_ids',
@@ -324,7 +326,7 @@ class HostedCheckTest(unittest.TestCase):
             store=_Store(task), record=task, task_id=TASK_ID, executor_task=EXECUTOR,
             number=PR, d6=D6, related={}, run=run, fail_code='REQUIRED_CI_FAILED',
             github_get=None, repair_review_call=lambda **kwargs: calls.append(kwargs),
-            job_log_fetch=fetch)
+            job_log_fetch=fetch, profile=profile)
         return answer, calls
 
     def test_absent_module_beside_an_outside_scope_module_wins(self):
