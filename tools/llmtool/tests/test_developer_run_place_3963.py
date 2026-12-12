@@ -8,7 +8,8 @@ path.
 No SSH, network, host access or provider process: the Claude runs go through
 the injected transports and route runner of test_remote_claude_route_wiring_3718
 (as test_claude_several_hosts_3718 does), and the OpenCode choice is checked on
-the adapter's own result and error objects. Host values are documentation
+the adapter's own result and error objects and, through the delegate's writer
+steps, in the stored Developer record. Host values are documentation
 addresses and plain labels; fixed, non-secret values only (Owner #763 A).
 """
 
@@ -431,6 +432,127 @@ class OpenCodeEndWriterTests(unittest.TestCase):
         self.assertEqual(written.developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
         self.assertIsNone(written.refusal)
         self.assertEqual(written.developer['run_place'], MAC)
+
+
+class OpenCodeStoredPlaceTests(unittest.TestCase):
+    """Review v1 F1: the Developer record an OpenCode run with named hosts
+    stores, through the delegate's own writer steps (_OpenCodeRunPlace and
+    _record_run_place, then the store's check of the field).
+
+    The real adapter loop runs; only its one-host step is replaced. That step
+    makes the attempt's own pre-launch check first, as the real remote run
+    does (so the attempt is counted), and then returns the given result or
+    raises the given error. No connection or process is made.
+    """
+
+    HOSTS = OpenCodeRunPlaceTests.HOSTS
+
+    def _stored(self, hosts, outcomes):
+        source = submission_cli._OpenCodeRunPlace(hosts)
+        pending = list(outcomes)
+
+        def one_host(*, prelaunch_validate, **kwargs):
+            prelaunch_validate()
+            outcome = pending.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        written = _WrittenRecord()
+        # A field left from an earlier record is never kept for this run.
+        developer = {'provider_profile': 'opencode', 'run_place': dict(MAC)}
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(opencode_direct_developer, '_run_remote', one_host):
+            try:
+                result = opencode_direct_developer.run(
+                    root=root, read_paths=['notes.txt'], write_paths=['notes.txt'],
+                    prompt='Edit notes.txt.', prelaunch_validate=source.wrap(lambda: True),
+                    dispatch_store=object(), dispatch_task_id='task-1',
+                    host_entry=hosts[0], more_host_entries=tuple(hosts[1:]),
+                    head_sha='0' * 40, ref='task-branch')
+            except DirectOpenCodeError as error:
+                # As the delegate's DirectOpenCodeError writer records it.
+                developer.update(
+                    state=('DEVELOPER_OUTCOME_UNKNOWN' if error.attempted
+                           else 'DEVELOPER_UNAVAILABLE'),
+                    error_code=error.direct_opencode_code)
+                submission_cli._record_run_place(developer, source.place(error))
+            else:
+                # As the delegate's success path records it.
+                source.returned(result)
+                developer.update(state='DEVELOPER_RESPONDED')
+                submission_cli._record_run_place(developer, source.place())
+        written.compare_and_update('task-1', expected={}, developer=developer)
+        self.assertEqual(pending, [])
+        self.assertIsNone(written.refusal)
+        return written.developer
+
+    def _ran_on(self, host_value):
+        return _opencode_result(executed_on='HOST', executed_host=host_value,
+                                launch_state=rdr.LAUNCH_STATE_LAUNCHED)
+
+    def test_a_run_on_one_named_host_stores_its_alias_or_position(self):
+        for hosts, expected in (
+                (self.HOSTS[:1], _position(1)),
+                (self.HOSTS[1:2], {'where': 'HOST', 'alias': 'buildbox'})):
+            with self.subTest(host=hosts[0]['host']):
+                developer = self._stored(hosts, (self._ran_on(hosts[0]['host']),))
+                self.assertEqual(developer['state'], 'DEVELOPER_RESPONDED')
+                self.assertEqual(developer['run_place'], expected)
+
+    def test_a_run_on_one_of_several_hosts_stores_that_host(self):
+        full = _not_launched(rdr.REMOTE_HOST_BUSY)
+        cases = (
+            # The first host is full; the second (an alias entry) runs it.
+            ((full, self._ran_on('buildbox')),
+             {'where': 'HOST', 'alias': 'buildbox'}),
+            # The first two are full; the third (an address-like name) runs it.
+            ((_not_launched(rdr.REMOTE_HOST_BUSY), _not_launched(rdr.REMOTE_HOST_HELD),
+              self._ran_on('third-host.example')), _position(3)),
+        )
+        for outcomes, expected in cases:
+            with self.subTest(expected=expected):
+                developer = self._stored(self.HOSTS, outcomes)
+                self.assertEqual(developer['state'], 'DEVELOPER_RESPONDED')
+                self.assertEqual(developer['run_place'], expected)
+
+    def test_an_unavailable_remote_end_stores_the_host_it_was_sent_to(self):
+        cases = (
+            # One named host, full: nothing started there.
+            (self.HOSTS[:1], (_not_launched(rdr.REMOTE_HOST_BUSY),),
+             rdr.REMOTE_HOST_BUSY, _position(1)),
+            # Several: the first is full, the second refuses before starting.
+            (self.HOSTS, (_not_launched(rdr.REMOTE_HOST_BUSY),
+                          _not_launched(rdr.REMOTE_ACCOUNT_MISSING)),
+             rdr.REMOTE_ACCOUNT_MISSING, {'where': 'HOST', 'alias': 'buildbox'}),
+        )
+        for hosts, outcomes, code, expected in cases:
+            with self.subTest(code=code):
+                developer = self._stored(hosts, outcomes)
+                self.assertEqual(developer['state'], 'DEVELOPER_UNAVAILABLE')
+                self.assertEqual(developer['error_code'], code)
+                self.assertEqual(developer['run_place'], expected)
+
+    def test_an_unknown_remote_end_stores_the_host_it_was_sent_to(self):
+        def uncertain(host_value):
+            return DirectOpenCodeError(
+                rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED, attempted=True,
+                launch_state=rdr.LAUNCH_STATE_UNCERTAIN, executed_host=host_value)
+
+        cases = (
+            # One named host.
+            (self.HOSTS[:1], (uncertain('first-host.example'),), _position(1)),
+            # Several: the first is full, the second's outcome is unknown.
+            (self.HOSTS, (_not_launched(rdr.REMOTE_HOST_BUSY), uncertain('buildbox')),
+             {'where': 'HOST', 'alias': 'buildbox'}),
+        )
+        for hosts, outcomes, expected in cases:
+            with self.subTest(hosts=len(hosts)):
+                developer = self._stored(hosts, outcomes)
+                self.assertEqual(developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+                self.assertEqual(developer['error_code'],
+                                 rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED)
+                self.assertEqual(developer['run_place'], expected)
 
 
 class StoreFieldTests(unittest.TestCase):
