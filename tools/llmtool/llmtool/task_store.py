@@ -32,6 +32,7 @@ from . import project_key
 from . import repair_policy, review_classify, run_budget
 from . import start_failure
 from . import developer_run_place
+from . import claude_run_commands
 from .opencode_direct_developer import is_free_model, is_valid_model
 from .remote_log_path import is_valid_remote_log_path
 from .developer_stderr import DEVELOPER_STDERR_EXCERPT_MAX_BYTES
@@ -1238,6 +1239,9 @@ _DEVELOPER_PARTIAL_WORK_FIELDS = frozenset(('d6_partial_work',))
 # #3963: where a Claude or OpenCode Developer run went, the Mac or a named host
 # (developer_run_place). Optional; a record written before it omits it.
 _DEVELOPER_RUN_PLACE_FIELDS = frozenset((developer_run_place.FIELD,))
+# #4139: the commands a Claude run on a remote host started and how each ended
+# (claude_run_commands). Optional; a record written before it omits it.
+_DEVELOPER_COMMANDS_FIELDS = frozenset((claude_run_commands.FIELD,))
 MAX_OUTSIDE_READ_TARGETS = 64
 MAX_OUTSIDE_READ_TARGET_CHARS = 256
 MAX_OUTSIDE_READ_COUNT = 1_000_000
@@ -1259,7 +1263,8 @@ _DEVELOPER_OPTIONAL_FIELDS = (frozenset((_DIRECT_DISPATCH_BOUNDARY, _DIRECT_HAND
                               _DEVELOPER_QUOTA_BASIS_FIELDS |
                               _DEVELOPER_OUTSIDE_READS_FIELDS |
                               _DEVELOPER_PARTIAL_WORK_FIELDS |
-                              _DEVELOPER_RUN_PLACE_FIELDS)
+                              _DEVELOPER_RUN_PLACE_FIELDS |
+                              _DEVELOPER_COMMANDS_FIELDS)
 
 
 def valid_outside_reads(value):
@@ -1297,6 +1302,25 @@ def _check_developer_run_place(developer):
     if (developer.get('provider_profile') not in developer_run_place.PROFILES or
             not developer_run_place.valid(developer[developer_run_place.FIELD])):
         _fail(developer_run_place.RUN_PLACE_INVALID)
+
+
+def _check_developer_commands(developer):
+    """#4139: refuse developer.commands in any but its stated bounded shape.
+
+    A record without the field (any record written before it) passes. The
+    field is accepted only on a Claude record and only as a list that
+    claude_run_commands.valid_commands accepts (an empty list included);
+    anything else refuses with the fixed claude_run_commands.COMMANDS_INVALID.
+    """
+    if claude_run_commands.FIELD not in developer:
+        return
+    try:
+        valid = (developer.get('provider_profile') == 'claude' and
+                 claude_run_commands.valid_commands(developer[claude_run_commands.FIELD]))
+    except Exception:
+        valid = False
+    if not valid:
+        _fail(claude_run_commands.COMMANDS_INVALID)
 
 
 def valid_quota_basis(basis, provider_profile):
@@ -4632,6 +4656,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                     not valid_outside_reads(developer['outside_reads'])):
                 _fail('TASK_OUTSIDE_READS_INVALID')
             _check_developer_run_place(developer)
+            _check_developer_commands(developer)
             if 'd6_partial_work' in developer:
                 partial = developer['d6_partial_work']
                 if (developer.get('provider_profile') not in ('claude', 'agy') or

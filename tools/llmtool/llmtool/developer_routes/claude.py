@@ -17,6 +17,7 @@ from .base import (
     run_route,
     usage_reported,
 )
+from .. import claude_run_commands
 from .. import github_identity
 
 # #2302 part 1 (Owner B): the route accepts any well-formed model id; the shared
@@ -189,8 +190,12 @@ def _collect_outside_reads(events, root, read_scope):
 _DISCARDABLE_LINE_PREFIX = re.compile(rb'^\s*\{\s*"type"\s*:\s*"(?:user|system)"\s*[,}]')
 
 
-def _kept_assistant_line(item):
-    """Return a compact JSONL line with only Read/Glob/Grep tool_use blocks, or None."""
+def _kept_assistant_line(item, command_ids=None):
+    """Return a compact JSONL line with only Read/Glob/Grep tool_use blocks, or None.
+
+    #4139: with ``command_ids`` (a run offered the command tool) a command
+    tool_use block is kept too, as its id and bounded command only.
+    """
     message = item.get('message')
     if type(message) is not dict:
         return None
@@ -202,6 +207,9 @@ def _kept_assistant_line(item):
         if type(block) is not dict or block.get('type') != 'tool_use':
             continue
         name = block.get('name')
+        if command_ids is not None and name == claude_run_commands.COMMAND_TOOL:
+            kept_blocks.append(claude_run_commands.kept_tool_use(block, command_ids))
+            continue
         if name not in _OBSERVED_READ_TOOLS:
             continue
         tool_input = block.get('input')
@@ -217,10 +225,16 @@ def _kept_assistant_line(item):
 
 
 class _ClaudeStdoutCollector:
-    """#3484: Keep only the bounded result and read-tool metadata from stream-json."""
+    """#3484: Keep only the bounded result and read-tool metadata from stream-json.
 
-    def __init__(self, max_bytes=MAX_STDOUT_BYTES):
+    #4139: with ``commands`` True (a run offered the command tool) command
+    calls and the id and error flag of their results are kept too, never the
+    results' content.
+    """
+
+    def __init__(self, max_bytes=MAX_STDOUT_BYTES, commands=False):
         self.max_bytes = max_bytes
+        self._command_ids = set() if commands is True else None
         self._kept = bytearray()
         self._line_buf = bytearray()
         self._discard_until_newline = False
@@ -248,7 +262,11 @@ class _ClaudeStdoutCollector:
         if event_type == 'result':
             self._append_kept(stripped + b'\n')
         elif event_type == 'assistant':
-            kept = _kept_assistant_line(item)
+            kept = _kept_assistant_line(item, self._command_ids)
+            if kept is not None:
+                self._append_kept(kept)
+        elif event_type == 'user' and self._command_ids is not None:
+            kept = claude_run_commands.kept_result_line(item, self._command_ids)
             if kept is not None:
                 self._append_kept(kept)
 
@@ -301,6 +319,11 @@ class ClaudeRoute(DeveloperRoute):
     _read_scope_root = None
     _read_scope = None
     _outside_reads = None
+    # #4139: whether this run was offered the command tool (set by
+    # validate_request from the request the remote run hands it), and the
+    # commands its stream shows (parse_output), else None.
+    _command_tool = False
+    _run_commands = None
 
     @property
     def family(self):
@@ -315,10 +338,17 @@ class ClaudeRoute(DeveloperRoute):
 
     def build_argv(self, executable, request):
         # --tools is variadic, so -- ends it before the user prompt.
+        # #4139: only a request the remote run marked gets the command tool;
+        # every other request has exactly the file tools of main.
+        if request.get(claude_run_commands.REQUEST_KEY) is True:
+            tools = ['--tools', claude_run_commands.FILE_AND_COMMAND_TOOLS,
+                     '--allowedTools', claude_run_commands.COMMAND_TOOL]
+        else:
+            tools = ['--tools', claude_run_commands.FILE_TOOLS]
         return [executable, '-p', '--output-format', 'stream-json', '--verbose',
                 '--model', request['model'], '--effort', request['effort'],
                 '--no-session-persistence', '--restricted',
-                '--tools', 'Read,Edit,Write,Glob,Grep', '--permission-mode', 'acceptEdits',
+                *tools, '--permission-mode', 'acceptEdits',
                 '--permission-prompts', 'none', '--strict-mcp-config', '--', request['prompt']]
 
     def build_env(self, tmpdir):
@@ -339,6 +369,9 @@ class ClaudeRoute(DeveloperRoute):
         return github_identity.ai_github_env(env, home)
 
     def validate_request(self, request):
+        # #4139: no earlier request's command tool or command list carries over.
+        self._command_tool = False
+        self._run_commands = None
         value = super().validate_request(request)
         # #3236: Claude Code protects its own .claude directory, so a headless
         # run cannot edit it even when the Task write list names it. Refuse the
@@ -353,6 +386,9 @@ class ClaudeRoute(DeveloperRoute):
         max_prompt_bytes = resolve_route_max_prompt_bytes(self)
         if prompt_size is None or prompt_size > max_prompt_bytes:
             raise RouteError('CLAUDE_REQUEST_INVALID')
+        command_tool = value.get(claude_run_commands.REQUEST_KEY, False)
+        if type(command_tool) is not bool:
+            raise RouteError('CLAUDE_REQUEST_INVALID')
         if type(self.config.get('executable')) is not str:
             raise RouteError('CLAUDE_CONFIG_INVALID')
         if 'config_dir' in self.config:
@@ -362,12 +398,15 @@ class ClaudeRoute(DeveloperRoute):
         self._read_scope_root = value['root']
         self._read_scope = tuple(dict.fromkeys(
             (*value.get('read_paths', ()), *value['write_paths'])))
+        self._command_tool = command_tool
+        self._run_commands = None
         return value
 
     def parse_output(self, stdout, stderr, log_text):
         self._model_usage = None
         self.cli_fields = {}
         self._outside_reads = None
+        self._run_commands = None
         try:
             text = stdout.decode('utf-8')
             events = []
@@ -386,6 +425,10 @@ class ClaudeRoute(DeveloperRoute):
             if _QUOTA.search(stderr.decode('utf-8', 'replace')):
                 return _quota_fallback()
             raise RouteError('CLAUDE_OUTPUT_INVALID') from None
+        if self._command_tool is True:
+            # #4139: from the run's own event stream, also when the result
+            # object is missing or refused below.
+            self._run_commands = claude_run_commands.collect_commands(events)
         obj = None
         for event in events:
             if event.get('type') == 'result':
@@ -418,9 +461,18 @@ class ClaudeRoute(DeveloperRoute):
         """Metadata-only count and bounded targets of out-of-scope Read/Glob/Grep calls."""
         return self._outside_reads
 
+    def run_commands(self):
+        """#4139: the commands this run started and their ends, else None.
+
+        A list (claude_run_commands.collect_commands) only for a run offered
+        the command tool whose stream was parsed; None for every other run.
+        """
+        value = self._run_commands
+        return [dict(item) for item in value] if type(value) is list else None
+
     def stdout_collector(self):
         """#3484: Incremental collector that discards verbose tool_result volume."""
-        return _ClaudeStdoutCollector(MAX_STDOUT_BYTES)
+        return _ClaudeStdoutCollector(MAX_STDOUT_BYTES, commands=self._command_tool is True)
 
     @staticmethod
     def _normalized_usage(value):
@@ -815,7 +867,8 @@ def remote_outcome(remote):
 
 
 def run_remote_claude(route, request, *, host_entry, account_name, gate, snapshot,
-                      run_route_fn=None, dir_transport=None, process_transport=None):
+                      run_route_fn=None, dir_transport=None, process_transport=None,
+                      command_tool=False):
     """Run one Claude Developer request on the remote host (#3718 R-4).
 
     The same request (so the same CLI arguments and prompt) goes through
@@ -831,11 +884,21 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
     run_route raised, else None) and ``launch_state`` (the remote result's
     own launch state, else None). No local launch observation is made: only
     the remote result says whether the host started the CLI.
+
+    #4139: with ``command_tool`` True (the route's remote_commands setting is
+    on) the request handed to run_route from inside the remote run's own run
+    step carries claude_run_commands.REQUEST_KEY, so only the CLI started in
+    the remote run's confined directory gets the command tool. The request
+    the caller holds is never changed, so a later Mac run never carries it.
     """
     from .. import remote_developer_run as remote_run
     execute = run_route if run_route_fn is None else run_route_fn
     observed = {'result': None, 'error': None}
     boundary = RemoteRunBoundary(gate)
+    run_request = dict(request)
+    run_request.pop(claude_run_commands.REQUEST_KEY, None)
+    if command_tool is True:
+        run_request[claude_run_commands.REQUEST_KEY] = True
 
     def run_fn(runner, mapper):
         def mapped_runner(argv, cwd, env, timeout):
@@ -848,7 +911,7 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
 
         mapped_runner.last_cleanup_status = getattr(runner, 'last_cleanup_status', 'UNKNOWN')
         try:
-            result = execute(route, request, gate=gate, runner=mapped_runner,
+            result = execute(route, run_request, gate=gate, runner=mapped_runner,
                              boundary=boundary, snapshot=snapshot)
         except RouteError as exc:
             observed['error'] = exc

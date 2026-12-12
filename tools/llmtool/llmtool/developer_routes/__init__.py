@@ -11,6 +11,7 @@ from .base import (
 from .agy import AgyRoute, owner_assignment_gate
 from .claude import ClaudeRoute
 from .gw_agent import GwAgentRoute
+from .. import claude_run_commands
 from .write_boundary import (
     SandboxExecBoundary,
     UnsupportedBoundary,
@@ -46,6 +47,8 @@ def _timeout_value_ok(v, cap=HARD_TIMEOUT_CAP_SECONDS):
     return type(v) is int and 1 <= v <= cap
 
 _MAX_ALLOWED_MODELS = 16
+# #4139: whether a Claude run on a remote host also gets the command tool.
+_REMOTE_COMMANDS_KEY = claude_run_commands.SETTING_KEY
 _GENERIC_MODEL_PATTERN = r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}'
 _CLAUDE_MODEL_PATTERN = r'claude-[a-z0-9][a-z0-9.-]{0,120}'
 # Owner #289: any well-formed OpenCode model id (free or paid, any provider
@@ -556,7 +559,12 @@ def load_route_config(path=None):
         claude = routes['claude']
         expected_claude = {'executable', 'default_model', 'default_effort',
                            'denied_dirs', 'state_dirs'}
-        if (set(claude) - ROUTE_LIMIT_KEYS - {'allowed_models'} != expected_claude or
+        # #4139: the optional remote_commands setting is the plain word "on"
+        # or "off"; any other value refuses the whole configuration.
+        if (set(claude) - ROUTE_LIMIT_KEYS - {'allowed_models', _REMOTE_COMMANDS_KEY} !=
+                expected_claude or
+                (_REMOTE_COMMANDS_KEY in claude and
+                 not claude_run_commands.setting_value_ok(claude[_REMOTE_COMMANDS_KEY])) or
                 claude.get('executable') != 'claude' or
                 not _developer_model_ok(claude.get('default_model')) or
                 type(claude.get('default_effort')) is not str or

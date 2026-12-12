@@ -14,7 +14,35 @@ import time
 from collections.abc import Mapping
 from typing import Any, Callable, Sequence
 
+from . import claude_run_commands
 from .developer_routes.base import MAX_STDERR_BYTES, MAX_STDOUT_BYTES, RouteError
+
+# #4139: the command limits the host script and the receipt filter keep a
+# command call to, the same as the Claude route's own collector.
+_CLAUDE_COMMAND_LIMITS = (
+    claude_run_commands.COMMAND_TOOL,
+    claude_run_commands.MAX_COMMAND_CHARS,
+    claude_run_commands.MAX_TOOL_USE_ID_CHARS,
+    claude_run_commands.NO_COMMAND,
+    claude_run_commands.WITHHELD,
+)
+# #4139: the exact CLI arguments by which the Claude route gives a run the
+# command tool (ClaudeRoute.build_argv). Only a call whose arguments hold
+# them, before the prompt separator, keeps command calls in its stream.
+_CLAUDE_COMMAND_TOOL_ARGS = (
+    '--tools', claude_run_commands.FILE_AND_COMMAND_TOOLS,
+    '--allowedTools', claude_run_commands.COMMAND_TOOL,
+)
+
+
+def _claude_command_tool_requested(args: Sequence[str]) -> bool:
+    """True only when the CLI arguments give the run the command tool."""
+    head = list(args)
+    if '--' in head:
+        head = head[:head.index('--')]
+    size = len(_CLAUDE_COMMAND_TOOL_ARGS)
+    return any(tuple(head[index:index + size]) == _CLAUDE_COMMAND_TOOL_ARGS
+               for index in range(len(head) - size + 1))
 
 REMOTE_TARGET_INVALID = 'REMOTE_TARGET_INVALID'
 REMOTE_RUN_INVALID = 'REMOTE_RUN_INVALID'
@@ -795,6 +823,22 @@ def _write_frame(data):
 # _ClaudeStreamFilter in the caller). Memory is bounded by the byte bound.
 _CLAUDE_DISCARD_PREFIX = re.compile(rb'^\s*\{\s*"type"\s*:\s*"(?:user|system)"\s*[,}]')
 _CLAUDE_OBSERVED_READ_TOOLS = frozenset(('Read', 'Glob', 'Grep'))
+# #4139: (command tool name, most command characters, most call id
+# characters, empty-command word, withheld marker), inserted from
+# claude_run_commands.
+_CLAUDE_COMMAND_LIMITS = __CLAUDE_COMMAND_LIMITS_LITERAL__
+# #4139: the Mac's command screen (claude_run_commands.host_screen_source),
+# inserted so a command whose text the Mac would withhold never leaves the
+# host as text.
+__CLAUDE_COMMAND_SCREEN_SOURCE__
+
+
+def _claude_command_withheld(text):
+    # A screen that fails withholds.
+    try:
+        return bool(_emitted_sensitive(text))
+    except Exception:
+        return True
 
 
 class _ClaudeStreamTooLarge(Exception):
@@ -814,7 +858,36 @@ def _claude_reject_constant(_value):
     raise ValueError('invalid JSON constant')
 
 
-def _claude_kept_assistant_line(item):
+def _claude_bounded_command(value):
+    # #4139: the same one printable bounded line the caller keeps.
+    if type(value) is not str:
+        return _CLAUDE_COMMAND_LIMITS[3]
+    text = ' '.join(''.join(char if char.isprintable() else ' ' for char in value).split())
+    text = text[:_CLAUDE_COMMAND_LIMITS[1]].rstrip()
+    return text or _CLAUDE_COMMAND_LIMITS[3]
+
+
+def _claude_kept_command(block, command_ids, withheld):
+    # #4139: only the call id and the bounded command of a command call; a
+    # command the decision withholds (or whose decision fails) only as the
+    # withheld marker.
+    tool_input = block.get('input')
+    command = tool_input.get('command') if type(tool_input) is dict else None
+    text = _claude_bounded_command(command)
+    try:
+        hidden = bool(withheld(text))
+    except Exception:
+        hidden = True
+    kept = {'type': 'tool_use', 'name': _CLAUDE_COMMAND_LIMITS[0],
+            'input': {'command': _CLAUDE_COMMAND_LIMITS[4] if hidden else text}}
+    tool_id = block.get('id')
+    if type(tool_id) is str and 1 <= len(tool_id) <= _CLAUDE_COMMAND_LIMITS[2]:
+        kept['id'] = tool_id
+        command_ids.add(tool_id)
+    return kept
+
+
+def _claude_kept_assistant_line(item, command_ids=None, withheld=None):
     message = item.get('message')
     if type(message) is not dict:
         return None
@@ -826,6 +899,11 @@ def _claude_kept_assistant_line(item):
         if type(block) is not dict or block.get('type') != 'tool_use':
             continue
         name = block.get('name')
+        if command_ids is not None and name == _CLAUDE_COMMAND_LIMITS[0]:
+            kept_blocks.append(_claude_kept_command(
+                block, command_ids,
+                _claude_command_withheld if withheld is None else withheld))
+            continue
         if name not in _CLAUDE_OBSERVED_READ_TOOLS:
             continue
         tool_input = block.get('input')
@@ -840,9 +918,39 @@ def _claude_kept_assistant_line(item):
     return json.dumps(compact, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
 
 
+def _claude_kept_result_line(item, command_ids):
+    # #4139: only the call id and the error flag of a kept command's result;
+    # never its content (the command's output).
+    if not command_ids:
+        return None
+    message = item.get('message')
+    content = message.get('content') if type(message) is dict else None
+    if type(content) is not list:
+        return None
+    kept = []
+    for block in content:
+        if type(block) is not dict or block.get('type') != 'tool_result':
+            continue
+        tool_id = block.get('tool_use_id')
+        if type(tool_id) is not str or tool_id not in command_ids:
+            continue
+        entry = {'type': 'tool_result', 'tool_use_id': tool_id}
+        if type(block.get('is_error')) is bool:
+            entry['is_error'] = block['is_error']
+        kept.append(entry)
+    if not kept:
+        return None
+    compact = {'type': 'user', 'message': {'content': kept}}
+    return json.dumps(compact, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
+
+
 class _ClaudeStreamFilter:
-    def __init__(self, max_bytes):
+    def __init__(self, max_bytes, commands=False, withheld=None):
+        # #4139: withheld is the command decision (_claude_command_withheld,
+        # the Mac's own screen, unless one is given).
         self.max_bytes = max_bytes
+        self._command_ids = set() if commands is True else None
+        self._withheld = _claude_command_withheld if withheld is None else withheld
         self._kept_count = 0
         self._line_buf = bytearray()
         self._discard_until_newline = False
@@ -865,7 +973,9 @@ class _ClaudeStreamFilter:
         if event_type == 'result':
             return stripped + b'\n'
         if event_type == 'assistant':
-            return _claude_kept_assistant_line(item)
+            return _claude_kept_assistant_line(item, self._command_ids, self._withheld)
+        if event_type == 'user' and self._command_ids is not None:
+            return _claude_kept_result_line(item, self._command_ids)
         return None
 
     def _keep(self, data, out):
@@ -1328,6 +1438,7 @@ def _main():
     max_stdout = payload['max_stdout_bytes']
     max_stderr = payload['max_stderr_bytes']
     claude_stream = payload.get('claude_stream') is True
+    claude_commands = claude_stream and payload.get('claude_commands') is True
     deadline = time.monotonic() + timeout
     boot_id = _read_boot_id()
     boot_frame = f'B {boot_id}\n'.encode('ascii') if boot_id is not None else b''
@@ -1560,7 +1671,8 @@ def _main():
 
     out_total = 0
     err_total = 0
-    claude_filter = _ClaudeStreamFilter(max_stdout) if claude_stream else None
+    claude_filter = (_ClaudeStreamFilter(max_stdout, commands=claude_commands)
+                     if claude_stream else None)
     selector = None
     cleanup_done = False
     # Everything from here to the end of the run, including the spawn frame
@@ -1702,6 +1814,10 @@ _REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
     '__SANDBOX_CONFIG_BEHAVIOUR_PATHS_LITERAL__', repr(SANDBOX_CONFIG_BEHAVIOUR_PATHS), 1)
 _REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
     '__SANDBOX_OPENCODE_CONFIG_DIR_LITERAL__', repr(SANDBOX_OPENCODE_CONFIG_DIR), 1)
+_REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
+    '__CLAUDE_COMMAND_LIMITS_LITERAL__', repr(_CLAUDE_COMMAND_LIMITS), 1)
+_REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
+    '__CLAUDE_COMMAND_SCREEN_SOURCE__', claude_run_commands.host_screen_source(), 1)
 
 
 def _has_control_or_dot_segment(value: str) -> bool:
@@ -2148,7 +2264,7 @@ def _claude_reject_constant(_value):
     raise ValueError('invalid JSON constant')
 
 
-def _claude_kept_assistant_line(item):
+def _claude_kept_assistant_line(item, command_ids=None, withheld=None):
     message = item.get('message')
     if type(message) is not dict:
         return None
@@ -2160,6 +2276,12 @@ def _claude_kept_assistant_line(item):
         if type(block) is not dict or block.get('type') != 'tool_use':
             continue
         name = block.get('name')
+        if command_ids is not None and name == claude_run_commands.COMMAND_TOOL:
+            # #4139: only the call id and the bounded command, or the
+            # withheld marker for a command the decision withholds.
+            kept_blocks.append(claude_run_commands.kept_tool_use(
+                block, command_ids, withheld))
+            continue
         if name not in _CLAUDE_OBSERVED_READ_TOOLS:
             continue
         tool_input = block.get('input')
@@ -2179,10 +2301,19 @@ class _ClaudeStreamFilter:
 
     Memory stays bounded by ``max_bytes`` plus one line: a user or system line
     over the bound is discarded as it arrives, without being held whole.
+
+    #4139: with ``commands`` True (the call's arguments gave the run the
+    command tool) a command call keeps only its id and bounded command, and
+    its result only its id and error flag; the same bound counts them. A
+    command the decision ``withheld`` (claude_run_commands.command_withheld,
+    the screen the host carries, unless one is given) withholds keeps only
+    the withheld marker, as the host sends it.
     """
 
-    def __init__(self, max_bytes):
+    def __init__(self, max_bytes, commands=False, withheld=None):
         self.max_bytes = max_bytes
+        self._command_ids = set() if commands is True else None
+        self._withheld = withheld
         self._kept_count = 0
         self._line_buf = bytearray()
         self._discard_until_newline = False
@@ -2205,7 +2336,9 @@ class _ClaudeStreamFilter:
         if event_type == 'result':
             return stripped + b'\n'
         if event_type == 'assistant':
-            return _claude_kept_assistant_line(item)
+            return _claude_kept_assistant_line(item, self._command_ids, self._withheld)
+        if event_type == 'user' and self._command_ids is not None:
+            return claude_run_commands.kept_result_line(item, self._command_ids)
         return None
 
     def _keep(self, data, out):
@@ -2269,6 +2402,7 @@ def _parse_framed_output(
     max_log_bytes: int = MAX_AGY_LOG_BYTES,
     progress: dict[str, bool] | None = None,
     claude_stream: bool = False,
+    claude_commands: bool = False,
 ) -> tuple[int, bytes, bytes]:
     if not raw.startswith(_STARTED_HEADER):
         raise RouteError(REMOTE_CONNECTION_FAILED, facts={'result_known': False})
@@ -2277,7 +2411,9 @@ def _parse_framed_output(
     total_len = len(raw)
     out_buf = bytearray()
     err_buf = bytearray()
-    claude_filter = _ClaudeStreamFilter(max_stdout_bytes) if claude_stream else None
+    claude_filter = (
+        _ClaudeStreamFilter(max_stdout_bytes, commands=claude_commands is True)
+        if claude_stream else None)
     seen = {'spawned': False, 'not_spawned': False, 'refused': False, 'output': False}
     if progress is None:
         progress = _new_launch_progress()
@@ -2618,6 +2754,10 @@ def build_remote_runner(
             agy_prompt_bytes = _agy_prompt_bytes(list(argv))
             runner.last_log_path = valid_agy_log_path
             runner.last_log_relative = valid_agy_log_relative
+        # #4139: only a Claude call whose own arguments give the CLI the
+        # command tool keeps command calls; every other call is as on main.
+        is_claude_commands = (is_claude_stream and
+                              _claude_command_tool_requested(argv[1:]))
         valid_timeout = _validate_timeout(timeout)
         call_started = time.monotonic()
         caller_deadline = call_started + valid_timeout
@@ -2649,6 +2789,11 @@ def build_remote_runner(
         if is_claude_stream:
             # The host keeps only the bounded part a Mac run would keep.
             payload['claude_stream'] = True
+        if is_claude_commands:
+            # #4139: the CLI was given the command tool, so the host keeps
+            # each command call's id and bounded command and its result's id
+            # and error flag; never the command output.
+            payload['claude_commands'] = True
         if valid_config_dir is not None:
             payload['config_dir'] = valid_config_dir
         if valid_opencode_data_dir is not None:
@@ -2710,6 +2855,7 @@ def build_remote_runner(
                         max_log_bytes=MAX_AGY_LOG_BYTES,
                         progress=progress,
                         claude_stream=is_claude_stream,
+                        claude_commands=is_claude_commands,
                     )
                 except _RemoteTimeout as rto:
                     runner.last_boot_id = boot_id_holder[0]
@@ -2756,6 +2902,7 @@ def build_remote_runner(
                 max_log_bytes=MAX_AGY_LOG_BYTES,
                 progress=progress,
                 claude_stream=is_claude_stream,
+                claude_commands=is_claude_commands,
             )
         except _RemoteTimeout as rto:
             runner.last_boot_id = boot_id_holder[0]
