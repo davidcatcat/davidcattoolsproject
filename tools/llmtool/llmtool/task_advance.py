@@ -4560,6 +4560,92 @@ def _completion_ready_at(record, head):
             review_ci.get('head_sha') == head)
 
 
+# #3830 T3 (docs/design/single-ai-mode-3830.md section 4.4): the merge gate's
+# two same-family refusals.
+MERGE_SAME_FAMILY_MODE_OFF = 'MERGE_SAME_FAMILY_MODE_OFF'
+MERGE_SAME_FAMILY_LABEL_MISSING = 'MERGE_SAME_FAMILY_LABEL_MISSING'
+
+
+def _counted_pass_texts(record, number, head, review_version):
+    """#3830 T3: ``(claim, stored text)`` of each PASS that counted for this head.
+
+    The formal PASS claims at ``review_version`` (none when no formal PASS
+    counted: an Owner exception, or no formal PASS required, #4139), then every
+    COMPLETED security claim at the head whose stored word is PASS, as the
+    security gate counts it. A claim that holds no stored text (a Claude claim
+    with only its PR comment) is left out: the review outcome reading checks
+    its comment.
+    """
+    counted = []
+    for claim in _claims(record):
+        if (type(claim) is not dict or review_classify.has_purpose(claim) or
+                claim.get('pr') != number or claim.get('head_sha') != head or
+                claim.get('state') != 'COMPLETED'):
+            continue
+        kind = review_result.review_kind(claim)
+        if kind == review_classify.KIND_FORMAL:
+            if (type(review_version) is not int or
+                    review_classify.recorded_version(claim) != review_version):
+                continue
+        elif kind != review_classify.KIND_SECURITY:
+            continue
+        result = claim.get('review_result')
+        if type(result) is not dict or not review_classify.eligible_to_pass(
+                review_classify.formal_result_word(result)):
+            continue
+        text = result.get('review_text')
+        if type(text) is str:
+            counted.append((claim, text))
+    return counted
+
+
+def _same_family_merge_gate(record, number, head, review_version):
+    """#3830 T3: ``(refusal code or None, same-family field or None)`` for a merge.
+
+    Design note section 4.4. Only the PASSes that counted are looked at.
+    With the mode off (or its value malformed) a counted PASS whose stored text
+    carries the same-family label refuses ``MERGE_SAME_FAMILY_MODE_OFF``; one
+    without it goes on as on main, and no family is read. With the mode on a
+    PASS by a Reviewer of a family that wrote the head counts only with the
+    label naming that family as author and reviewer, else it refuses
+    ``MERGE_SAME_FAMILY_LABEL_MISSING``; so does a labelled PASS whose family
+    cannot be established. A cross-family PASS is as on main. The field is
+    that of the first accepted same-family PASS, else None.
+    """
+    counted = _counted_pass_texts(record, number, head, review_version)
+    if not counted:
+        return None, None
+    from . import same_family_verdict, single_ai_mode, reviewer_families
+    if not single_ai_mode.enabled():
+        if any(review_classify.read_same_family_label(
+                text, review_classify.LABEL_PLACE_PASS) is not None
+               for _claim, text in counted):
+            return MERGE_SAME_FAMILY_MODE_OFF, None
+        return None, None
+    try:
+        families = task_completion._head_writer_families(record)
+    except Exception:
+        families = None
+    known = (isinstance(families, (set, frozenset)) and bool(families) and
+             all(type(item) is str and item for item in families))
+    field = None
+    for claim, text in counted:
+        key = review_repair.claim_reviewer(claim)
+        family = reviewer_families.REVIEWER_FAMILIES.get(key)
+        accepted = same_family_verdict.accepted_label(
+            families, key, text, review_classify.WORD_PASS)
+        if accepted is not None:
+            if field is None:
+                field = accepted
+            continue
+        if known and type(family) is str and family in families:
+            return MERGE_SAME_FAMILY_LABEL_MISSING, None
+        if (not known or type(family) is not str) and review_classify.read_same_family_label(
+                text, review_classify.LABEL_PLACE_PASS) is not None:
+            return MERGE_SAME_FAMILY_LABEL_MISSING, None
+    return None, field
+
+
 def _merge_once(*, store, record, number, head, pr, events, github_get,
                 gh_runner, root, owner_acceptance=None, owner_exception=None,
                 sleep_fn=None, sleep=None, profile=_UNSET, plan=False, guard=None):
@@ -4657,6 +4743,11 @@ def _merge_once(*, store, record, number, head, pr, events, github_get,
     security_code = _merge_security_claim(record, number, head, events, github_get=github_get)
     if security_code is not None:
         return _security_merge_refusal(security_code, number=number, head=head)
+    # #3830 T3: after the formal and security gates, before the checks gate.
+    same_family_code, same_family = _same_family_merge_gate(
+        record, number, head, review_version)
+    if same_family_code is not None:
+        return _merge_refusal(same_family_code)
     acceptance_out = {}
     code = _merge_checks(record, number, head, pr, github_get,
                          allow_missing_macos=True, owner_acceptance=owner_acceptance,
@@ -4824,7 +4915,7 @@ def _merge_once(*, store, record, number, head, pr, events, github_get,
                                      warning_codes, owner_acceptance=owner_acceptance,
                                      acceptance_carry=acceptance_carry,
                                      review_exception=review_exception,
-                                     github_get=github_get)
+                                     github_get=github_get, same_family=same_family)
             outcome['result']['main_behind_by'] = behind_by
             return outcome
         claim['state'] = 'UNKNOWN'
@@ -4856,7 +4947,7 @@ def _merge_once(*, store, record, number, head, pr, events, github_get,
                              warning_codes, owner_acceptance=owner_acceptance,
                              acceptance_carry=acceptance_carry,
                              review_exception=review_exception,
-                             github_get=github_get)
+                             github_get=github_get, same_family=same_family)
     outcome['result']['main_behind_by'] = behind_by
     return outcome
 
@@ -4913,7 +5004,12 @@ def _reconcile_exception_merge(store, record, number, head, pr, prior, owner_exc
 
 def _merge_success(record, number, head, review_version, gh_runner, root, warning_codes,
                    *, owner_acceptance=None, acceptance_carry=None, review_exception=None,
-                   github_get=None):
+                   github_get=None, same_family=None):
+    # #3830 T3: same_family is the field of an accepted same-family PASS; when
+    # it is None the comment and the result are byte for byte as on main.
+    same_family_verdict = None
+    if same_family is not None:
+        from . import same_family_verdict
     # #4139: a merge without a formal review names no version, never a made-up one.
     review_text = ('formal_review=not_required'
                    if review_version is None and review_exception is None
@@ -4924,6 +5020,9 @@ def _merge_success(record, number, head, review_version, gh_runner, root, warnin
         body += f' owner_acceptance={owner_acceptance}'
     if review_exception is not None:
         body += f' review_exception={review_exception["type"]}'
+    if same_family is not None:
+        body += (f' {same_family_verdict.FIELD}=author:{same_family["author"]},'
+                 f'reviewer:{same_family["reviewer"]}')
     if acceptance_carry:
         acceptance_carry = dict(acceptance_carry, h1_review_version=review_version)
         files = ','.join(f"{item['path']}(+{item['additions']}/-{item['deletions']})"
@@ -4948,6 +5047,8 @@ def _merge_success(record, number, head, review_version, gh_runner, root, warnin
         result['owner_acceptance_carry'] = acceptance_carry
     if review_exception is not None:
         result['review_exception'] = review_exception
+    if same_family is not None:
+        same_family_verdict.add_field(result, dict(same_family))
     return {'step': 'MERGED', 'codes': warning_codes, 'result': result}
 
 
@@ -11038,6 +11139,13 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 merge_result = {'step': routed[0], 'codes': list(routed[1]),
                                 'result': routed[2]}
         merge_result.update(task_id=task_id, next=merge_result['step'])
+        merged_result = merge_result.get('result')
+        if merge_result.get('step') == 'MERGED' and type(merged_result) is dict:
+            # #3830 T3: an accepted same-family PASS is named in the final
+            # result too; with none the result is as on main.
+            from . import same_family_verdict
+            same_family_verdict.add_field(
+                merge_result, merged_result.get(same_family_verdict.FIELD))
         if not plan and merge_result.get('step') == 'MERGED':
             _lineage_after_merge(merge_result, store, task_id, record, merged_now=True)
             # #1019: the installed checkout must not run stale source; a refused
