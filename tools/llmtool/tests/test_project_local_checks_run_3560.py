@@ -180,9 +180,9 @@ class ProjectLocalChecksRunTests(unittest.TestCase):
         outcomes = runner.run_project_local_checks(
             PROJECT,
             (
-                _local(PASSING_CHECK),
-                _local(FAILING_CHECK),
-                _local(THIRD_CHECK),
+                _local(PASSING_CHECK, "first-synthetic-command"),
+                _local(FAILING_CHECK, "second-synthetic-command"),
+                _local(THIRD_CHECK, "third-synthetic-command"),
             ),
             REPOSITORY,
             HEAD,
@@ -192,7 +192,10 @@ class ProjectLocalChecksRunTests(unittest.TestCase):
 
         self.assertEqual(
             [call[2] for call in run.calls],
-            [PASSING_CHECK, FAILING_CHECK],
+            [
+                ["first-synthetic-command"],
+                ["second-synthetic-command"],
+            ],
         )
         self.assertEqual([call[2] for call in save.calls], [PASSING_CHECK])
         self.assertEqual(
