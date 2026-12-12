@@ -186,8 +186,11 @@ class AdvanceActionContinuationTests(unittest.TestCase):
                 after_start()
             return binding
 
+        # The PR-recovery read is not the guarded action under test; without
+        # this patch that read would run before the action and be counted.
         with patch.object(task_advance, '_publish_task', publish_task), \
              patch.object(task_advance, '_d6_snapshot', side_effect=snapshot), \
+             patch.object(task_advance, '_find_published_pr', return_value=None), \
              patch.object(task_advance, '_review_outcomes', return_value=[]), \
              patch.object(task_advance.task_submission_cli,
                           '_continuation_repair_members', return_value=[]):
