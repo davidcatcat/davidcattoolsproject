@@ -2586,13 +2586,16 @@ def _test_file_absent_stop(exc):
                                     getattr(exc, 'review_repair_head', None))
 
 
-def _ci_no_test_modules(run, shard_job_ids, fetch):
+def _ci_no_test_modules(run, shard_job_ids, fetch, *, shard_logs=False):
     """#4106: the test modules a failed check shows ran no test (unittest loader failures).
 
     Read from the check run's own output and, when that names no failing test,
     from the failed shard job logs and then the check's own job log, stopping
     at the first log that names a failing test, as _ci_failure_details reads
     them. A log that cannot be read is skipped; fetch is the caller's cache.
+
+    Security v91 F2: with shard_logs, an output that names failing tests also
+    has every failed shard job log read, so an absent module in any shard is found.
     """
     output = run.get('output') if type(run) is dict else None
     parts = ([output.get(key) for key in ('title', 'summary', 'text')
@@ -2610,6 +2613,14 @@ def _ci_no_test_modules(run, shard_job_ids, fetch):
             if type(log_text) is str and _failing_test_names(log_text):
                 text = text + '\n' + log_text
                 break
+    elif shard_logs:
+        for target in shard_job_ids or ():
+            try:
+                log_text = _ci_job_log_text(fetch(target))
+            except Exception:
+                continue
+            if type(log_text) is str and log_text:
+                text = text + '\n' + log_text
     return review_repair.loader_failed_modules(text)
 
 
@@ -2983,6 +2994,22 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
             shard_job_ids=shard_job_ids or (), job_log_fetch=cached_job_log_fetch,
             head=head)
         if overlap_status == ci_failure_overlap.NO_OVERLAP:
+            # #4106 security v91 F1: a module that ran no test with no file tracked
+            # at the head wins over the out-of-scope wait. Judged only from what is
+            # already known: the check output and the logs the overlap read fetched.
+            if not _live_repair_claim(record, head):
+
+                def fetched_only(target_job_id):
+                    if target_job_id not in fetched_logs:
+                        raise LookupError('job log not fetched')
+                    return cached_job_log_fetch(target_job_id)
+
+                absent_stop = _ci_test_repair_scope_precheck(
+                    record, executor_task, d6, [], run,
+                    no_test_modules=_ci_no_test_modules(
+                        run, shard_job_ids or (), fetched_only))
+                if absent_stop is not None:
+                    return absent_stop
             return (
                 'WAITING_ENV',
                 ['CI_FAILURE_OUTSIDE_PR_SCOPE'],
@@ -3002,8 +3029,16 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
         # same-failure and repair-limit shortcuts below; nothing is claimed or counted.
         # #4106: a module that ran no test with no file tracked at the head stops
         # first (TEST_FILE_ABSENT_AT_HEAD); a live claim is left to the replay.
-        no_test = ([] if _live_repair_claim(record, head) else
-                   _ci_no_test_modules(run, shard_job_ids or (), cached_job_log_fetch))
+        # Security v91 F2: the failed shard logs are read for it also when the
+        # check output names failing tests, through the same per-job cache.
+        if _live_repair_claim(record, head):
+            no_test = []
+        else:
+            if (shard_job_ids is None and conclusion == 'failure' and
+                    run.get('name') == linux_check):
+                shard_job_ids = _failed_linux_shard_job_ids(run, head, github_get)
+            no_test = _ci_no_test_modules(run, shard_job_ids or (), cached_job_log_fetch,
+                                          shard_logs=True)
         scope_stop = _ci_test_repair_scope_precheck(
             record, executor_task, d6, failing_modules, run, no_test_modules=no_test)
         if scope_stop is not None:

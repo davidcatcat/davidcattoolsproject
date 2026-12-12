@@ -269,6 +269,9 @@ class ReceiptPrecheckTest(unittest.TestCase):
 CHECK = 'hosted-job-4106'
 CHECK_RUN = 41060
 LOADER_LINE = f'ERROR: {ABSENT} (unittest.loader._FailedTest.{ABSENT})'
+OUTSIDE_LINE = 'FAIL: test_case (test_outside_4106.OutsideTests.test_case)'
+TRACKED_LINE = 'FAIL: test_case (test_tracked_4106.TrackedTests.test_case)'
+SHARD_JOB = 41061
 
 
 class HostedCheckTest(unittest.TestCase):
@@ -301,6 +304,66 @@ class HostedCheckTest(unittest.TestCase):
         self.assertEqual((result['check'], result['check_run_id']), (CHECK, CHECK_RUN))
         self.assertEqual(calls, [])
         self.assertEqual(harness.recorded, [])
+
+    def _route(self, task, run, overlap, fetch):
+        patches = [
+            mock.patch.object(task_advance, '_default_ci_profile',
+                              lambda: types.SimpleNamespace(
+                                  macos_check='mac-check-4106',
+                                  linux_code_check=CHECK)),
+            mock.patch.object(task_advance, '_ci_failure_overlap_status',
+                              lambda *args, **kwargs: overlap),
+            mock.patch.object(task_advance, '_failed_linux_shard_job_ids',
+                              lambda run, head, get: [SHARD_JOB]),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        calls = []
+        answer = task_advance._route_ci_failure(
+            store=_Store(task), record=task, task_id=TASK_ID, executor_task=EXECUTOR,
+            number=PR, d6=D6, related={}, run=run, fail_code='REQUIRED_CI_FAILED',
+            github_get=None, repair_review_call=lambda **kwargs: calls.append(kwargs),
+            job_log_fetch=fetch)
+        return answer, calls
+
+    def test_absent_module_beside_an_outside_scope_module_wins(self):
+        # Security v91 F1: the absent-file stop wins over CI_FAILURE_OUTSIDE_PR_SCOPE.
+        task = _task()
+        harness = _Harness(self, task)
+        fetched = []
+        run = {'name': CHECK, 'id': CHECK_RUN, 'conclusion': 'failure',
+               'output': {'summary': f'{OUTSIDE_LINE}\n{LOADER_LINE}\nFAILED (errors=2)'}}
+        (step, codes, result), calls = self._route(
+            task, run, (task_advance.ci_failure_overlap.NO_OVERLAP, ['test_outside_4106']),
+            fetched.append)
+        self.assertEqual((step, codes), ('STOPPED', [CODE]))
+        self.assertEqual((result['absent_test_modules'], result['head']), ([ABSENT], HEAD))
+        self.assertEqual(fetched, [])
+        self.assertEqual(calls, [])
+        self.assertEqual(harness.recorded, [])
+
+    def test_absent_module_in_a_shard_beside_a_named_failure_stops(self):
+        # Security v91 F2: the output names a real failure; the shard log holds the
+        # absent module, read once, before any repair claim.
+        task = _task()
+        harness = _Harness(self, task)
+        fetched = []
+
+        def fetch(job_id):
+            fetched.append(job_id)
+            return f'{LOADER_LINE}\nFAILED (errors=1)\n' if job_id == SHARD_JOB else ''
+
+        run = {'name': CHECK, 'id': CHECK_RUN, 'conclusion': 'failure',
+               'output': {'summary': f'{TRACKED_LINE}\nFAILED (failures=1)'}}
+        (step, codes, result), calls = self._route(
+            task, run, (task_advance.ci_failure_overlap.UNKNOWN, [WRITE_TEST]), fetch)
+        self.assertEqual((step, codes), ('STOPPED', [CODE]))
+        self.assertEqual((result['absent_test_modules'], result['head']), ([ABSENT], HEAD))
+        self.assertEqual(fetched, [SHARD_JOB])
+        self.assertEqual(calls, [])
+        self.assertEqual(harness.recorded, [])
+        self.assertEqual(harness.store.get(TASK_ID)['review_repair_claims'], [])
 
     def test_repair_gate_refuses_a_hosted_failure_naming_an_absent_module(self):
         task = _task()
