@@ -822,6 +822,8 @@ def _write_frame(data):
 # #3484: keep only the bounded part a Mac run keeps (same rule as
 # _ClaudeStreamFilter in the caller). Memory is bounded by the byte bound.
 _CLAUDE_DISCARD_PREFIX = re.compile(rb'^\s*\{\s*"type"\s*:\s*"(?:user|system)"\s*[,}]')
+# #4151: a user line over the bound may still be a command result line.
+_CLAUDE_USER_PREFIX = re.compile(rb'^\s*\{\s*"type"\s*:\s*"user"\s*[,}]')
 _CLAUDE_OBSERVED_READ_TOOLS = frozenset(('Read', 'Glob', 'Grep'))
 # #4139: (command tool name, most command characters, most call id
 # characters, empty-command word, withheld marker), inserted from
@@ -831,6 +833,10 @@ _CLAUDE_COMMAND_LIMITS = __CLAUDE_COMMAND_LIMITS_LITERAL__
 # inserted so a command whose text the Mac would withhold never leaves the
 # host as text.
 __CLAUDE_COMMAND_SCREEN_SOURCE__
+# #4151: the bounded scan of an oversized command result line
+# (claude_run_commands.result_scan_source), so the host keeps the same call
+# id and failed flag the Mac keeps.
+__CLAUDE_RESULT_SCAN_SOURCE__
 
 
 def _claude_command_withheld(text):
@@ -954,6 +960,9 @@ class _ClaudeStreamFilter:
         self._kept_count = 0
         self._line_buf = bytearray()
         self._discard_until_newline = False
+        # #4151: a bounded scan while an oversized command-result line is
+        # read, so only its call id and failed flag are kept.
+        self._scan = None
 
     def _process_line(self, raw_line):
         stripped = raw_line.rstrip(b'\r')
@@ -986,6 +995,11 @@ class _ClaudeStreamFilter:
             raise _ClaudeStreamTooLarge()
         out.extend(data)
 
+    def _scan_line(self):
+        scan = self._scan
+        self._scan = None
+        return scan.kept_line() if scan is not None else None
+
     def feed(self, chunk):
         out = bytearray()
         if not chunk:
@@ -998,11 +1012,30 @@ class _ClaudeStreamFilter:
             self._discard_until_newline = False
             pos = nl + 1
         while pos < len(chunk):
+            if self._scan is not None:
+                nl = chunk.find(b'\n', pos)
+                if nl == -1:
+                    self._scan.feed(chunk[pos:])
+                    return bytes(out)
+                self._scan.feed(chunk[pos:nl])
+                self._keep(self._scan_line(), out)
+                pos = nl + 1
+                continue
             nl = chunk.find(b'\n', pos)
             if nl == -1:
                 tail = chunk[pos:]
                 if len(self._line_buf) + len(tail) > self.max_bytes:
-                    self._line_buf.extend(tail[:self.max_bytes - len(self._line_buf) + 1])
+                    take = self.max_bytes - len(self._line_buf) + 1
+                    self._line_buf.extend(tail[:take])
+                    if (self._command_ids is not None and
+                            _CLAUDE_USER_PREFIX.match(self._line_buf)):
+                        # #4151: keep only the call id and failed flag of a
+                        # command result line, never the line itself.
+                        self._scan = _CommandResultLineScan(self._command_ids)
+                        self._scan.feed(bytes(self._line_buf))
+                        self._line_buf.clear()
+                        pos += take
+                        continue
                     if _CLAUDE_DISCARD_PREFIX.match(self._line_buf):
                         self._discard_until_newline = True
                         self._line_buf.clear()
@@ -1016,12 +1049,23 @@ class _ClaudeStreamFilter:
                 self._line_buf.clear()
             else:
                 line = chunk[pos:nl]
+            if (self._command_ids is not None and len(line) > self.max_bytes and
+                    _CLAUDE_USER_PREFIX.match(line[:self.max_bytes + 1])):
+                # #4151: a whole oversized command result line delivered in
+                # one chunk is scanned too.
+                scan = _CommandResultLineScan(self._command_ids)
+                scan.feed(line)
+                self._keep(scan.kept_line(), out)
+                pos = nl + 1
+                continue
             self._keep(self._process_line(line), out)
             pos = nl + 1
         return bytes(out)
 
     def finish(self):
         out = bytearray()
+        if self._scan is not None:
+            self._keep(self._scan_line(), out)
         if self._line_buf:
             line = bytes(self._line_buf)
             self._line_buf.clear()
@@ -1818,6 +1862,12 @@ _REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
     '__CLAUDE_COMMAND_LIMITS_LITERAL__', repr(_CLAUDE_COMMAND_LIMITS), 1)
 _REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
     '__CLAUDE_COMMAND_SCREEN_SOURCE__', claude_run_commands.host_screen_source(), 1)
+_REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
+    '__CLAUDE_RESULT_SCAN_SOURCE__', claude_run_commands.result_scan_source(), 1)
+
+# #4151: the module-level filter and the host script carry the same bounded
+# scan of an oversized command-result line.
+_CommandResultLineScan = claude_run_commands._CommandResultLineScan
 
 
 def _has_control_or_dot_segment(value: str) -> bool:
@@ -2244,6 +2294,8 @@ def _frame_allowed_after_not_spawned(header: bytes) -> bool:
 # string "type" is not a stream event and is kept, so a runner's own output is
 # never lost. The host script carries the same filter (see the template).
 _CLAUDE_DISCARD_PREFIX = re.compile(rb'^\s*\{\s*"type"\s*:\s*"(?:user|system)"\s*[,}]')
+# #4151: a user line over the bound may still be a command result line.
+_CLAUDE_USER_PREFIX = re.compile(rb'^\s*\{\s*"type"\s*:\s*"user"\s*[,}]')
 _CLAUDE_OBSERVED_READ_TOOLS = frozenset(('Read', 'Glob', 'Grep'))
 
 
@@ -2317,6 +2369,9 @@ class _ClaudeStreamFilter:
         self._kept_count = 0
         self._line_buf = bytearray()
         self._discard_until_newline = False
+        # #4151: a bounded scan while an oversized command-result line is
+        # read, so only its call id and failed flag are kept.
+        self._scan = None
 
     def _process_line(self, raw_line):
         stripped = raw_line.rstrip(b'\r')
@@ -2349,6 +2404,11 @@ class _ClaudeStreamFilter:
             raise _ClaudeStreamTooLarge()
         out.extend(data)
 
+    def _scan_line(self):
+        scan = self._scan
+        self._scan = None
+        return scan.kept_line() if scan is not None else None
+
     def feed(self, chunk):
         out = bytearray()
         if not chunk:
@@ -2361,11 +2421,30 @@ class _ClaudeStreamFilter:
             self._discard_until_newline = False
             pos = nl + 1
         while pos < len(chunk):
+            if self._scan is not None:
+                nl = chunk.find(b'\n', pos)
+                if nl == -1:
+                    self._scan.feed(chunk[pos:])
+                    return bytes(out)
+                self._scan.feed(chunk[pos:nl])
+                self._keep(self._scan_line(), out)
+                pos = nl + 1
+                continue
             nl = chunk.find(b'\n', pos)
             if nl == -1:
                 tail = chunk[pos:]
                 if len(self._line_buf) + len(tail) > self.max_bytes:
-                    self._line_buf.extend(tail[:self.max_bytes - len(self._line_buf) + 1])
+                    take = self.max_bytes - len(self._line_buf) + 1
+                    self._line_buf.extend(tail[:take])
+                    if (self._command_ids is not None and
+                            _CLAUDE_USER_PREFIX.match(self._line_buf)):
+                        # #4151: keep only the call id and failed flag of a
+                        # command result line, never the line itself.
+                        self._scan = _CommandResultLineScan(self._command_ids)
+                        self._scan.feed(bytes(self._line_buf))
+                        self._line_buf.clear()
+                        pos += take
+                        continue
                     if _CLAUDE_DISCARD_PREFIX.match(self._line_buf):
                         self._discard_until_newline = True
                         self._line_buf.clear()
@@ -2379,12 +2458,23 @@ class _ClaudeStreamFilter:
                 self._line_buf.clear()
             else:
                 line = chunk[pos:nl]
+            if (self._command_ids is not None and len(line) > self.max_bytes and
+                    _CLAUDE_USER_PREFIX.match(line[:self.max_bytes + 1])):
+                # #4151: a whole oversized command result line delivered in
+                # one chunk is scanned too.
+                scan = _CommandResultLineScan(self._command_ids)
+                scan.feed(line)
+                self._keep(scan.kept_line(), out)
+                pos = nl + 1
+                continue
             self._keep(self._process_line(line), out)
             pos = nl + 1
         return bytes(out)
 
     def finish(self):
         out = bytearray()
+        if self._scan is not None:
+            self._keep(self._scan_line(), out)
         if self._line_buf:
             line = bytes(self._line_buf)
             self._line_buf.clear()

@@ -224,6 +224,287 @@ def kept_result_line(item, command_ids):
     return json.dumps(compact, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
 
 
+class _CommandResultLineScan:
+    """#4151: bounded incremental scan of one oversized command-result line.
+
+    Reads the JSON line as it arrives and keeps only the tool_result entries
+    that answer one of the run's command calls: each entry's tool_use_id and,
+    when readable, its boolean is_error. A result's content, and every other
+    value, is skipped as it arrives and never held, so memory stays small
+    however long the line is. Only a tool_result block that is a direct
+    element of the event's ``message.content`` array can be kept.
+    """
+
+    MAX_DEPTH = 64
+    MAX_RESULTS = 64
+    MAX_ID_CHARS = 128
+    MAX_KEY_CHARS = 32
+
+    def __init__(self, command_ids):
+        self._command_ids = command_ids
+        self._stack = []
+        self._results = []
+        self._mode = None
+        self._buf = None
+        self._cap = 0
+        self._truncated = False
+        self._escape = False
+        self._is_key = False
+        self._word = None
+        self._invalid = False
+        self._done = False
+
+    def feed(self, data):
+        if self._invalid or self._done:
+            return
+        for byte in data:
+            self._consume(byte)
+            if self._invalid or self._done:
+                return
+
+    def kept_line(self):
+        if self._invalid or not self._done or not self._results:
+            return None
+        compact = {'type': 'user', 'message': {'content': self._results}}
+        return json.dumps(compact, ensure_ascii=False,
+                          separators=(',', ':')).encode('utf-8') + b'\n'
+
+    def _consume(self, c):
+        if self._mode == 'string':
+            self._string_byte(c)
+            return
+        if self._mode == 'number':
+            if c in b' \t\r\n,:]}':
+                self._mode = None
+                self._token('num', None)
+                self._consume(c)
+            return
+        if self._mode == 'word':
+            if c in b' \t\r\n,:]}':
+                word = bytes(self._word).decode('ascii', 'replace')
+                self._mode = None
+                self._word = None
+                self._token('lit', word)
+                self._consume(c)
+            elif len(self._word) >= 5:
+                self._invalid = True
+            else:
+                self._word.append(c)
+            return
+        if c in b' \t\r\n':
+            return
+        if c == 0x7b:
+            self._token('{', None)
+        elif c == 0x7d:
+            self._token('}', None)
+        elif c == 0x5b:
+            self._token('[', None)
+        elif c == 0x5d:
+            self._token(']', None)
+        elif c == 0x2c:
+            self._token(',', None)
+        elif c == 0x3a:
+            self._token(':', None)
+        elif c == 0x22:
+            self._start_string()
+        elif c in (0x74, 0x66, 0x6e):
+            self._mode = 'word'
+            self._word = bytearray((c,))
+        elif c == 0x2d or 0x30 <= c <= 0x39:
+            self._mode = 'number'
+        else:
+            self._invalid = True
+
+    def _start_string(self):
+        top = self._stack[-1] if self._stack else None
+        if top is not None and top['kind'] == 'object' and top['mode'] == 'key':
+            self._is_key = True
+            self._buf = bytearray()
+            self._cap = self.MAX_KEY_CHARS
+        elif top is not None and (
+                (top['kind'] == 'object' and top['mode'] == 'value') or
+                (top['kind'] == 'array' and top['mode'] == 'value')):
+            self._is_key = False
+            key = top.get('key') if top['kind'] == 'object' else None
+            if key in ('type', 'tool_use_id'):
+                self._buf = bytearray()
+                self._cap = (self.MAX_ID_CHARS if key == 'tool_use_id'
+                             else self.MAX_KEY_CHARS)
+            else:
+                self._buf = None
+                self._cap = 0
+        else:
+            self._invalid = True
+            return
+        self._truncated = False
+        self._escape = False
+        self._mode = 'string'
+
+    def _string_byte(self, c):
+        if self._escape:
+            self._escape = False
+            self._hold(c)
+            return
+        if c == 0x5c:
+            self._escape = True
+            return
+        if c == 0x22:
+            value = (bytes(self._buf).decode('utf-8', 'replace')
+                     if self._buf is not None and not self._truncated else None)
+            self._mode = None
+            if self._is_key:
+                if not self._stack or value is None:
+                    self._invalid = True
+                    return
+                top = self._stack[-1]
+                top['key'] = value
+                top['mode'] = 'colon'
+            else:
+                self._token('str', value)
+            return
+        self._hold(c)
+
+    def _hold(self, c):
+        if self._buf is None:
+            return
+        if len(self._buf) < self._cap:
+            self._buf.append(c)
+        else:
+            self._truncated = True
+
+    def _token(self, kind, value):
+        if self._invalid:
+            return
+        if not self._stack:
+            if kind == '{':
+                self._push('object', None)
+            else:
+                self._invalid = True
+            return
+        top = self._stack[-1]
+        if top['kind'] == 'object':
+            mode = top['mode']
+            if mode == 'key':
+                if kind == 'str' and value is not None:
+                    top['key'] = value
+                    top['mode'] = 'colon'
+                elif kind == '}':
+                    self._close()
+                else:
+                    self._invalid = True
+            elif mode == 'colon':
+                if kind == ':':
+                    top['mode'] = 'value'
+                else:
+                    self._invalid = True
+            elif mode == 'value':
+                self._value(kind, value)
+            else:
+                if kind == ',':
+                    top['mode'] = 'key'
+                elif kind == '}':
+                    self._close()
+                else:
+                    self._invalid = True
+        else:
+            if top['mode'] == 'value':
+                if kind == ']':
+                    self._close()
+                else:
+                    self._value(kind, value)
+            else:
+                if kind == ',':
+                    top['mode'] = 'value'
+                elif kind == ']':
+                    self._close()
+                else:
+                    self._invalid = True
+
+    def _value(self, kind, value):
+        top = self._stack[-1]
+        key = top.get('key') if top['kind'] == 'object' else None
+        if kind == '{':
+            self._push('object', key)
+        elif kind == '[':
+            self._push('array', key)
+        elif top['kind'] == 'object':
+            if key in ('type', 'tool_use_id', 'is_error'):
+                if kind == 'str':
+                    if value is not None:
+                        top['fields'][key] = value
+                elif kind == 'lit' and value in ('true', 'false'):
+                    top['fields'][key] = value == 'true'
+            top['mode'] = 'comma'
+            top['key'] = None
+        else:
+            top['mode'] = 'comma'
+
+    def _push(self, kind, key):
+        if len(self._stack) >= self.MAX_DEPTH:
+            self._invalid = True
+            return
+        if self._stack:
+            parent = self._stack[-1]
+            parent['mode'] = 'comma'
+            parent['key'] = None
+        frame = {'kind': kind, 'mode': 'key' if kind == 'object' else 'value',
+                 'key': None, 'open_key': key, 'fields': {}}
+        self._stack.append(frame)
+        if (kind == 'object' and len(self._stack) == 4 and
+                self._stack[1].get('kind') == 'object' and
+                self._stack[1].get('open_key') == 'message' and
+                self._stack[2].get('kind') == 'array' and
+                self._stack[2].get('open_key') == 'content'):
+            frame['block'] = True
+
+    def _close(self):
+        if not self._stack:
+            self._invalid = True
+            return
+        frame = self._stack.pop()
+        if frame.get('block') is True:
+            self._keep_block(frame['fields'])
+        if not self._stack:
+            self._done = True
+
+    def _keep_block(self, fields):
+        tool_id = fields.get('tool_use_id')
+        if (fields.get('type') != 'tool_result' or type(tool_id) is not str or
+                tool_id not in self._command_ids):
+            return
+        entry = {'type': 'tool_result', 'tool_use_id': tool_id}
+        if type(fields.get('is_error')) is bool:
+            entry['is_error'] = fields['is_error']
+        # A command run keeps at most MAX_COMMANDS ends; any further result
+        # in one event is not needed, and is never held.
+        if len(self._results) < self.MAX_RESULTS:
+            self._results.append(entry)
+
+
+def result_scan_source():
+    """Python source of the oversized command-result scanner, for the host.
+
+    The host script carries this exact class so it keeps the same result
+    entries as the Mac filter. When the source cannot be read, a scanner that
+    keeps nothing (the line is discarded, as on main). Never raises.
+    """
+    try:
+        import inspect
+        source = inspect.getsource(_CommandResultLineScan)
+        compile(source, '<result-scan>', 'exec')
+        return source
+    except Exception:
+        return ('class _CommandResultLineScan:\n'
+                '    def __init__(self, command_ids):\n'
+                '        self._command_ids = command_ids\n'
+                '\n'
+                '    def feed(self, data):\n'
+                '        del data\n'
+                '\n'
+                '    def kept_line(self):\n'
+                '        return None\n')
+
+
 def _screened(command):
     # A command that crossed from the host as WITHHELD stays WITHHELD.
     return WITHHELD if command_withheld(command) else command
