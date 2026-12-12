@@ -2596,6 +2596,10 @@ def _ci_no_test_modules(run, shard_job_ids, fetch, *, shard_logs=False):
 
     Security v91 F2: with shard_logs, an output that names failing tests also
     has every failed shard job log read, so an absent module in any shard is found.
+    Security v91 F1 (head 2e8dcc85): with shard_logs, an output that names no
+    failing test also has every failed shard job log read, not only up to the
+    first one naming a failure; the check's own job log is then read only when
+    no shard log named a failing test, as before.
     """
     output = run.get('output') if type(run) is dict else None
     parts = ([output.get(key) for key in ('title', 'summary', 'text')
@@ -2604,7 +2608,20 @@ def _ci_no_test_modules(run, shard_job_ids, fetch, *, shard_logs=False):
     text = '\n'.join(parts)
     if not _failing_test_names(text):
         _workflow_run_id, job_id = _ci_run_identity(run)
-        job_ids = list(shard_job_ids or ()) + ([job_id] if job_id is not None else [])
+        named = False
+        if shard_logs:
+            for target in shard_job_ids or ():
+                try:
+                    log_text = _ci_job_log_text(fetch(target))
+                except Exception:
+                    continue
+                if type(log_text) is str and log_text:
+                    text = text + '\n' + log_text
+                    if _failing_test_names(log_text):
+                        named = True
+            job_ids = [job_id] if job_id is not None and not named else []
+        else:
+            job_ids = list(shard_job_ids or ()) + ([job_id] if job_id is not None else [])
         for target in job_ids:
             try:
                 log_text = _ci_job_log_text(fetch(target))

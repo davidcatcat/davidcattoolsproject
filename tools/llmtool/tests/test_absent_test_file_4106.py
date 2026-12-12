@@ -305,7 +305,7 @@ class HostedCheckTest(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(harness.recorded, [])
 
-    def _route(self, task, run, overlap, fetch):
+    def _route(self, task, run, overlap, fetch, shards=(SHARD_JOB,)):
         # An explicit profile names CHECK as the Linux code check: with no profile,
         # _route_ci_failure prefers the loaded module-level check names over
         # _default_ci_profile, so CHECK would not be the Linux check there.
@@ -316,7 +316,7 @@ class HostedCheckTest(unittest.TestCase):
             mock.patch.object(task_advance, '_ci_failure_overlap_status',
                               lambda *args, **kwargs: overlap),
             mock.patch.object(task_advance, '_failed_linux_shard_job_ids',
-                              lambda run, head, get: [SHARD_JOB]),
+                              lambda run, head, get: list(shards)),
         ]
         for patch in patches:
             patch.start()
@@ -363,6 +363,32 @@ class HostedCheckTest(unittest.TestCase):
         self.assertEqual((step, codes), ('STOPPED', [CODE]))
         self.assertEqual((result['absent_test_modules'], result['head']), ([ABSENT], HEAD))
         self.assertEqual(fetched, [SHARD_JOB])
+        self.assertEqual(calls, [])
+        self.assertEqual(harness.recorded, [])
+        self.assertEqual(harness.store.get(TASK_ID)['review_repair_claims'], [])
+
+    def test_absent_module_in_a_later_shard_after_a_named_failure_stops(self):
+        # Security v91 F1 (head 2e8dcc85): the output names nothing; shard one has a
+        # named real failure, shard two the absent module. Both are read, once each.
+        task = _task()
+        harness = _Harness(self, task)
+        fetched = []
+        later_shard = SHARD_JOB + 1
+        logs = {SHARD_JOB: f'{TRACKED_LINE}\nFAILED (failures=1)\n',
+                later_shard: f'{LOADER_LINE}\nFAILED (errors=1)\n'}
+
+        def fetch(job_id):
+            fetched.append(job_id)
+            return logs.get(job_id, '')
+
+        run = {'name': CHECK, 'id': CHECK_RUN, 'conclusion': 'failure',
+               'output': {'summary': 'FAILED'}}
+        (step, codes, result), calls = self._route(
+            task, run, (task_advance.ci_failure_overlap.UNKNOWN, [WRITE_TEST]), fetch,
+            shards=(SHARD_JOB, later_shard))
+        self.assertEqual((step, codes), ('STOPPED', [CODE]))
+        self.assertEqual((result['absent_test_modules'], result['head']), ([ABSENT], HEAD))
+        self.assertEqual(fetched, [SHARD_JOB, later_shard])
         self.assertEqual(calls, [])
         self.assertEqual(harness.recorded, [])
         self.assertEqual(harness.store.get(TASK_ID)['review_repair_claims'], [])
