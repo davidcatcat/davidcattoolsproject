@@ -69,14 +69,14 @@ def is_remote_no_free_place_start(developer):
             developer.get('error_code') in REMOTE_NO_FREE_PLACE_CODES)
 
 
-# #3962: the Claude remote run's preparation step (remote_run_dir.prepare): the
-# host refuses to obtain the commit or write the run directory, before anything
-# is launched there. The delegate records that stop as DEVELOPER_UNAVAILABLE
-# with the preparation step's own code, the unchanged-D6 cause and no execution.
-# Like the no-free-place stop (#4088), retry_checks alone admits it; record_checks
-# (task advance and the repair count) stays unchanged. The codes are the
-# preparation step's own: remote_run_dir.prepare's Mac-side refusals and the
-# refusals its fixed host program can answer. No import of that module is taken.
+# #3962: the Claude remote run's preparation step: the host refuses to obtain
+# the commit or write the run directory, before anything is launched there. The
+# delegate records that stop as DEVELOPER_UNAVAILABLE with the preparation
+# step's own code, the unchanged-D6 cause and no execution. Like the
+# no-free-place stop (#4088), retry_checks alone admits it; record_checks (task
+# advance and the repair count) stays unchanged. The codes are the preparation
+# step's own: its Mac-side refusals and the refusals its fixed host program can
+# answer. No import of the module that holds that step is taken here.
 REMOTE_PREPARE_D6_UNCHANGED = 'REMOTE_D6_UNCHANGED'
 REMOTE_PREPARE_CODES = frozenset((
     'ARGUMENT_INVALID', 'DIRECTORY_REFUSED', 'SSH_TIMEOUT', 'CONNECTION_FAILED',
