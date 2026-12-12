@@ -1146,7 +1146,7 @@ def host_status() -> dict:
 
 # worker-dispatch.json keys of the figures the pages draw.
 SERVICE_AI = ("claude-developer", "agy", "opencode-developer", "gw-agent",
-              "codex-reviewer", "claude-reviewer")
+              "codex-developer", "codex-reviewer", "claude-reviewer")
 # An EC2 run that could not reach the runner (task_advance._UNREACHABLE_OUTCOME_CODES).
 EC2_UNREACHABLE = frozenset(("SSH_UNAVAILABLE", "SSH_FAILED"))
 CI_WORKFLOWS = (("linux", ".github/workflows/llmtool-linux-ci.yml"),
