@@ -34,6 +34,17 @@ the caller's pre-image source, and every context and removed line must match
 that source at its stated position. If those lines are unavailable or do not
 match, the match stays refused.
 
+Partial statements (#3989): an added line that is not a whole statement alone
+(a changed function header whose body is unchanged, one argument line inside
+an existing call) has no block proof. Such a match gets a second, file-wide
+chance: the complete new file is rebuilt from the diff and the file's earlier
+lines (the pre-image, or no lines for a new file) and parsed as a whole. The
+match is released only if that tree shows the name on the added line, at that
+exact position, in one of the same roles with one of the same values as the
+block proof. Earlier lines that are unavailable or do not match the diff, or a
+complete file that does not parse, leave the match refused. The value is
+judged in the whole tree, so a literal on an unchanged line still refuses.
+
 Fail closed: a malformed diff, an unknown file type, a block that does not
 parse, a prefix that is unknown or does not tokenize, any parser error, or any
 unexpected state keeps the shared result. No decision depends on value
@@ -171,8 +182,9 @@ def _all_released(value, added, patch_paths, sources=None):
         if _sensitive_jwt(text) or _sensitive_url(text):
             return False
     proofs = {}
-    # Pre-image lines per path, read at most once and only when a proof needs them.
-    origins = (paths, sources, {})
+    # Pre-image lines per path, read at most once and only when a proof needs
+    # them, and the complete new file's proof per path, built at most once.
+    origins = (paths, sources, {}, {})
     for text, mapping in texts:
         # Visit every match start, not only non-overlapping ones.
         position = 0
@@ -211,7 +223,8 @@ def _layout(value, paths):
                 block = len(blocks)
                 blocks.append([])
                 heads.append((path, events, len(events)))
-            entries.append((path, block, len(blocks[block])))
+            # The last item is this line's index among its file's hunk events.
+            entries.append((path, block, len(blocks[block]), len(events)))
             blocks[block].append(line[1:])
             lines.append(line[1:])
             events.append(('+', line[1:]))
@@ -269,8 +282,32 @@ def _new_side_prefix(events, upto, old):
     ``old`` is the pre-image as lines. When it is None, only the diff's own
     lines are available, so no unchanged line may precede any hunk.
     """
-    new, cursor = [], 0
-    for kind, item in events[:upto]:
+    walked = _walk(events, upto, old)
+    return None if walked is None else walked[0]
+
+
+def _new_file(events, old):
+    """Rebuild a file's complete new side from all its events and its pre-image.
+
+    Return (lines, rows), where rows maps each added line's event index to its
+    0-based line in the new file, or None when the lines are unknown or do not
+    match the diff.
+    """
+    if old is None:
+        return None
+    walked = _walk(events, len(events), old)
+    if walked is None:
+        return None
+    new, rows, cursor = walked
+    if cursor > len(old):
+        return None
+    return new + old[cursor:], rows
+
+
+def _walk(events, upto, old):
+    """Apply the first ``upto`` events; return (new lines, added rows, cursor)."""
+    new, rows, cursor = [], {}, 0
+    for index, (kind, item) in enumerate(events[:upto]):
         if kind == '@':
             if item is None:
                 return None
@@ -291,19 +328,25 @@ def _new_side_prefix(events, upto, old):
                 new.append(item)
             cursor += 1
         elif kind == '+':
+            rows[index] = len(new)
             new.append(item)
         else:
             return None
-    return new
+    return new, rows, cursor
+
+
+def _cached_old(path, origins):
+    paths, sources, cache, _files = origins
+    if path not in cache:
+        cache[path] = _old_lines(path, paths.get(path), sources)
+    return cache[path]
 
 
 def _opens_nothing(head, origins):
     """True only if the lines before the block provably end outside strings."""
     path, events, upto = head
-    paths, sources, cache = origins
-    if path not in cache:
-        cache[path] = _old_lines(path, paths.get(path), sources)
-    old = cache[path]
+    paths, sources = origins[0], origins[1]
+    old = _cached_old(path, origins)
     if sources is not None and old is None and paths.get(path) != 'new':
         return False  # A source was promised for this file and is unavailable.
     prefix = _new_side_prefix(events, upto, old)
@@ -394,7 +437,7 @@ def _released(layout, proofs, added, match, mapping, origins):
     column = start - starts[index]
     if lines[index][column:column + len(keyword)] != keyword:
         return False
-    path, block, row = entries[index]
+    path, block, row, event = entries[index]
     if path is None or not path.endswith('.py'):
         return False
     if block not in proofs:
@@ -402,14 +445,56 @@ def _released(layout, proofs, added, match, mapping, origins):
         proofs[block] = (_block_proofs(blocks[block])
                          if _opens_nothing(heads[block], origins) else None)
     proof = proofs[block]
+    if proof is not None:
+        indent, positions = proof
+        line = blocks[block][row]
+        if column >= indent and line.strip(' \t'):
+            offset = len(line[indent:column].encode('utf-8'))
+            if positions.get((row + 1, offset)) == (keyword, delimiter):
+                return True
+    # No block proof: the added line may be part of a statement whose other
+    # lines are unchanged. Only the complete new file can prove it (#3989).
+    return _file_released(heads[block], event, lines[index], column, keyword,
+                          delimiter, origins)
+
+
+def _file_released(head, event, line, column, keyword, delimiter, origins):
+    """True only if the complete new file proves this one added-line match."""
+    proof = _file_proof(head, origins)
     if proof is None:
         return False
-    indent, positions = proof
-    line = blocks[block][row]
-    if column < indent or not line.strip(' \t'):
+    new, rows, positions = proof
+    row = rows.get(event)
+    if row is None or new[row] != line or not line.strip(' \t'):
         return False
-    offset = len(line[indent:column].encode('utf-8'))
+    if line[column:column + len(keyword)] != keyword:
+        return False
+    offset = len(line[:column].encode('utf-8'))
     return positions.get((row + 1, offset)) == (keyword, delimiter)
+
+
+def _file_proof(head, origins):
+    """Parse a file's complete new side once; return (lines, rows, positions) or None."""
+    path, events, _upto = head
+    files = origins[3]
+    # One entry per file section of the diff: a path repeated in a second
+    # section has its own events and never reuses another section's rows.
+    key = (path, id(events))
+    if key not in files:
+        files[key] = None
+        built = _new_file(events, _cached_old(path, origins))
+        if built is not None:
+            new, rows = built
+            source = ''.join(item + '\n' for item in new)
+            if '\r' not in source and '\0' not in source:
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter('ignore')
+                        tree = ast.parse(source)
+                    files[path] = (new, rows, _proven_positions(tree))
+                except Exception:
+                    files[path] = None
+    return files[path]
 
 
 def _block_proofs(lines):

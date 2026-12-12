@@ -118,6 +118,41 @@ class AgreementTests(unittest.TestCase):
                 store_refused = task_store._artifact_refused_at_write(context)
                 self.assertEqual(route_with_store, store_refused or route_alone)
 
+    def test_route_and_store_agree_on_partial_statements(self):
+        # #3989: a changed function header whose body stays unchanged is
+        # proved through the complete new file, by the route and the store alike.
+        source = ('def load(other):\n    return other\n\n\n'
+                  'def run(other):\n    first = load(other)\n    return first\n')
+        old = source.split('\n')[:-1]
+
+        def header_diff(header):
+            return (f'diff --git a/{PY} b/{PY}\n--- a/{PY}\n+++ b/{PY}\n@@ -2,6 +2,6 @@\n'
+                    + ''.join(' ' + line + '\n' for line in old[1:4])
+                    + '-' + old[4] + '\n+' + header + '\n'
+                    + ''.join(' ' + line + '\n' for line in old[5:7]))
+
+        def reader(path):
+            return source
+
+        for header, refused in ((f'def run(other, {KW}=load):', False),
+                                (f'def run(other, {KW}=7):', True)):
+            value = header_diff(header)
+            added = _added_diff_content(value)
+            with self.subTest(refused=refused):
+                self.assertTrue(task_store._emitted_sensitive(added))
+                route = developer_diff_sensitive(value, added, _patch_paths, reader)
+                with mock.patch.object(task_store, '_admission_sources', return_value=reader):
+                    store = task_store._artifact_refused_at_write(_context(value))
+                    both = developer_diff_sensitive(
+                        value, added, _patch_paths, reader, _context(value))
+                self.assertEqual(route, refused)
+                self.assertEqual(store, refused)
+                self.assertEqual(both, refused)
+                # Without the earlier lines both screens refuse.
+                with mock.patch.object(task_store, '_admission_sources', return_value=None):
+                    self.assertTrue(task_store._artifact_refused_at_write(_context(value)))
+                self.assertTrue(developer_diff_sensitive(value, added, _patch_paths))
+
     def test_previous_refusals_and_admissions_are_unchanged(self):
         cases = (
             (_diff(PY, [f'{KW} = "{VALUE}"']), PY, True),

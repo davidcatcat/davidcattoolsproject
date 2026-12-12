@@ -130,6 +130,16 @@ class CaseTableTests(unittest.TestCase):
                     _diff(case.path, case.lines), [case.path])
                 self.assertEqual(rejection, CODE if case.refused else None)
 
+    def test_table_with_known_earlier_lines(self):
+        # #3989: with the file's earlier lines known, the complete new file is
+        # also a proof source. Every row keeps its result.
+        for case in _cases():
+            with self.subTest(case.name):
+                rejection = _strict_developer_output_rejection(
+                    _diff(case.path, case.lines), [case.path],
+                    sources=lambda path: 'previous_line\n')
+                self.assertEqual(rejection, CODE if case.refused else None)
+
     def test_every_row_is_a_shared_screen_match(self):
         # Each row is meaningful only if the unchanged shared screen refuses it.
         for case in _cases():
