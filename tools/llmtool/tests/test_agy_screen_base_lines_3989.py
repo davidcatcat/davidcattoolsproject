@@ -92,7 +92,9 @@ class _Store:
 
 class AgyScreenBaseLinesTests(unittest.TestCase):
     def _run(self, diff, *, source=SOURCE, base_error=False):
-        task_id = 'a' * 32
+        # A distinct Task id keeps this module independent of other tests that
+        # use the same screen family in the shared temporary area.
+        task_id = '9' * 32
         task = {
             'schema_version': 2, 'task_id': task_id, 'run_id': 'b' * 32,
             'state': 'PM_RESPONDED', 'response': 'PM response', 'request': 'AGY goal',
@@ -103,7 +105,12 @@ class AgyScreenBaseLinesTests(unittest.TestCase):
         }
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        root = Path(temporary.name).resolve()
+        sandbox = Path(temporary.name).resolve()
+        # The screen record sits beside the store root, in the folder that
+        # holds it. One level below the removed temporary folder keeps the
+        # record and its history inside this test's own sandbox.
+        root = sandbox / 'tasks'
+        root.mkdir()
         store = _Store(root, task)
         snapshot = SimpleNamespace(root='/registered/root', common_dir='/repo/.git',
                                    branch='task-branch', head=HEAD, clean=True)
@@ -253,7 +260,7 @@ class AgyScreenBaseLinesTests(unittest.TestCase):
         self.assertNotIn(VALUE, repr(record))
         self.assertNotIn(f'{KW} = "{VALUE}"', repr(record))
         self.assertNotIn(VALUE, repr(task['developer']))
-        for path in root.rglob('*'):
+        for path in root.parent.rglob('*'):
             if path.is_file():
                 text = path.read_text(encoding='utf-8', errors='replace')
                 self.assertNotIn(VALUE, text)
