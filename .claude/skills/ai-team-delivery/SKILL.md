@@ -21,7 +21,7 @@ Before dispatch, record:
 
 For D8 Host/Worker admission and review controls, see the [D8 Host/Worker reference](pm-continuation-reference.md#d8-hostworker-admission-and-review).
 
-**Developer routing (Owner direction, 2026-10-21; O1):** Codex Developer is a Developer route the PM selects only for large project tasks, with the reason recorded ([Owner relay, 2026-12-12, #289](https://github.com/davidcatcat/davidcattoolsproject/issues/289)); its formal Reviewer is the Claude Reviewer. Codex stays the formal Reviewer and AI Debug route for the other routes. PM-selected Developer routes are OpenCode, Claude Developer, AGY, Codex Developer, and Home LLM `gw-agent` under [worker-dispatch.json](../../../tools/llmtool/worker-dispatch.json). Work in a verified registered D6 worktree with the Task Contract's file scope, bounded repairs and required self-review. D8 provider caps, retry stops, timeout and cleanup apply to llmtool Host/Worker jobs. For current dispatch, route-specific and Reviewer rules, follow [AGENTS.md](../../../AGENTS.md).
+**Developer routing (Owner direction, 2026-10-21; O1):** Codex Developer is a Developer route the PM selects only for large project tasks, with the reason recorded ([Owner relay, 2026-12-12, #289](https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-7641882105)); its formal Reviewer is the Claude Reviewer. Codex stays the formal Reviewer and AI Debug route for the other routes. PM-selected Developer routes are OpenCode, Claude Developer, AGY, Codex Developer, and Home LLM `gw-agent` under [worker-dispatch.json](../../../tools/llmtool/worker-dispatch.json). Work in a verified registered D6 worktree with the Task Contract's file scope, bounded repairs and required self-review. D8 provider caps, retry stops, timeout and cleanup apply to llmtool Host/Worker jobs. For current dispatch, route-specific and Reviewer rules, follow [AGENTS.md](../../../AGENTS.md).
 
 **AGY direct Developer:** Follow the [AGY direct Developer skill](../agy-direct-developer/SKILL.md) and the current route authorization in [AGENTS.md](../../../AGENTS.md).
 
@@ -29,7 +29,7 @@ For D8 Host/Worker admission and review controls, see the [D8 Host/Worker refere
 
 | Route | Role | Who triggers it | Limits |
 | --- | --- | --- | --- |
-| Codex Developer | Implements and self-reviews the bounded Task (large project tasks only; PM selects with the reason recorded, [Owner relay, 2026-12-12, #289](https://github.com/davidcatcat/davidcattoolsproject/issues/289)) | PM, large project tasks only (reason recorded) | Formal Reviewer: Claude Reviewer |
+| Codex Developer | Implements and self-reviews the bounded Task (large project tasks only; PM selects with the reason recorded, [Owner relay, 2026-12-12, #289](https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-7641882105)) | PM, large project tasks only (reason recorded) | Formal Reviewer: Claude Reviewer |
 | Codex AI Debug | Read-only diagnostic task after two failed reviews/repairs | PM, under High Debug policy | Read-only in D6; no write authority; Codex high-tier model |
 | OpenCode Developer | Implements and self-reviews the bounded Task | PM, through the current worker-dispatch gate | Registered D6, task-local permissions and currently free approved model; no paid fallback; required independent review and CI |
 | Claude Developer | Implements and self-reviews the bounded Task | PM, through the current worker-dispatch gate | Registered D6, task scope, independent review and CI |
