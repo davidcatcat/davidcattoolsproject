@@ -5386,8 +5386,14 @@ def dispute_arbitrate(store, task_id, *, pr, finding_id, current_head=None,
         _dispute_refuse('DISPUTE_FINDING_NOT_FOUND')
 
     chosen = _dispute_arbiter(record, disputed_claim)
+    # #4111: a finding of a security FAIL is arbitrated in the security kind
+    # and its version space; a formal dispute keeps exactly its former path.
+    security = (review_classify.classify_item_kind(disputed_claim) ==
+                review_classify.KIND_SECURITY)
+    kind_args = {'review_kind': review_classify.KIND_SECURITY} if security else {}
+    select_args = {'kind': review_classify.KIND_SECURITY} if security else {}
     try:
-        reviewer_key = review_dispatch._select_reviewer(record, chosen['reviewer'])
+        reviewer_key = review_dispatch._select_reviewer(record, chosen['reviewer'], **select_args)
     except LLMToolError:
         _dispute_refuse('DISPUTE_ARBITER_UNAVAILABLE')
 
@@ -5404,7 +5410,7 @@ def dispute_arbitrate(store, task_id, *, pr, finding_id, current_head=None,
         finding_section=finding_section, dispute_text=dispute_text,
         dispute_text_sha256=dispute_text_sha256,
         create_d6=create_d6, dispatch_session=dispatch_session,
-        bind_session=bind_session, codex_runner=codex_runner)
+        bind_session=bind_session, codex_runner=codex_runner, **kind_args)
     if (type(dispatch_result) is dict and dispatch_result.get('state') == 'COMPLETED' and
             review_classify.ruling_result_word(dispatch_result) == review_classify.WORD_RULING):
         fresh_record = store.get(task_id)

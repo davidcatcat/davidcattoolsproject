@@ -195,7 +195,9 @@ _PROFILE_FAMILIES = {'claude': 'claude', 'codex': 'codex',
 _REVIEW_ACCOUNT_MODES = {'CODEX_CLI': 'codex-reviewer',
                          'EXPLICIT_CLAUDE_CONFIG_DIR': 'claude-reviewer',
                          'DEFAULT_SECOND_ACCOUNT': 'claude-reviewer'}
-_VERDICT_ACTOR = re.compile(r'<!-- activity: type=review_verdict actor=(Claude|Codex|AGY) ')
+# #4111: a security verdict marker names its actor just as the formal one does.
+_VERDICT_ACTOR = re.compile(
+    r'<!-- activity: type=(?:security_)?review_verdict actor=(Claude|Codex|AGY) ')
 
 
 # Model-name markers, in the fixed order used for a route that can serve more
@@ -251,8 +253,9 @@ def developer_family(developer):
 def claim_reviewer(claim):
     """The Reviewer key of one COMPLETED review claim, or None when unknown.
 
-    The verdict marker names the actor; a claim without one falls back to its
-    account mode. Any other account mode is unknown.
+    The verdict marker (formal or security, #4111) names the actor, whatever
+    the claim's account mode; a claim without one falls back to its account
+    mode. Any other account mode is unknown.
     """
     if type(claim) is not dict:
         return None
