@@ -1213,7 +1213,9 @@ class AdvanceChainTests(unittest.TestCase):
 
     def test_an_ancestor_fork_stops_the_test_repair_from_every_member(self):
         # Review F1 (v2): B continues A; C and D both continue B. The other
-        # branch holds the spent EC2 repairs; from any member advance stops.
+        # branch holds the spent EC2 repairs. #4116: an advance on A or B, which
+        # a live Task continues, refuses before any step; C and D are the newest
+        # live members, where the shared count still stops the repair.
         spent = [ec2_claim('pr-17-ec2', OLD_HEAD), ec2_claim('pr-17-ec2', OTHER_HEAD,
                                                              attempt=2)]
         for start, opposite in ((1, 4), (2, 3), (3, 4), (4, 3)):
@@ -1233,8 +1235,13 @@ class AdvanceChainTests(unittest.TestCase):
                         github_get=_linux_failure_get(calls),
                         dispatch_review_call=lambda **_kw: self.fail('no review'),
                         repair_review_call=lambda **kw: repaired.append(kw) or {'r': 1})
-                self.assertEqual((result['step'], result['codes']),
-                                 ('STOPPED', ['TEST_FAIL_LIMIT_REACHED']))
+                if start in (1, 2):
+                    self.assertEqual((result['step'], result['codes']),
+                                     ('REFUSED', [task_advance.TASK_ADVANCE_CONTINUED]))
+                    self.assertIsNone(result['result'])
+                else:
+                    self.assertEqual((result['step'], result['codes']),
+                                     ('STOPPED', ['TEST_FAIL_LIMIT_REACHED']))
                 self.assertEqual(repaired, [])
                 self.assertEqual(task_advance._test_fail_count(
                     store.get(tid(start)), 17, store), UNKNOWN)
@@ -1430,11 +1437,20 @@ class AutoReviewRepairTests(unittest.TestCase):
 
     def test_a_later_tasks_repair_stops_the_auto_repair_of_an_earlier_task(self):
         store = self.chain(c_claims=[claim('pr-5', OLD_HEAD, pr=5)])
+        before = self.snapshot(store)
+        # #4116: B is continued by the live C, so its advance refuses first.
+        refused = self.advance(store, CHAIN_B)
+        self.assertEqual((refused['step'], refused['codes']),
+                         ('REFUSED', [task_advance.TASK_ADVANCE_CONTINUED]))
+        self.assertEqual(refused['result'], {'continued_task_id': CHAIN_C})
+        self.assertEqual(self.snapshot(store), before)
+        self.assertEqual((self.recorded, self.calls), ([], []))
+        # The newest live Task still stops on the chain's shared repair count.
         with self.advance_patched('REPAIR_REVIEW'):
-            result = self.advance(store, CHAIN_B)
+            result = self.advance(store, CHAIN_C)
         self.assertEqual((result['step'], result['codes']),
                          ('STOPPED', ['REVIEW_REPAIR_PM_REQUIRED']))
-        self.assertEqual(store.get(CHAIN_B)['review_repair_claims'], [])
+        self.assertEqual(self.snapshot(store), before)
         self.assertEqual((self.recorded, self.calls), ([], []))
         # Manual task repair (auto False) with RCA evidence is still admitted per D1.
         with self.patched():
@@ -1445,8 +1461,17 @@ class AutoReviewRepairTests(unittest.TestCase):
 
     def test_two_concurrent_auto_repairs_with_none_used_admit_exactly_one(self):
         store = self.chain()
+        before = self.snapshot(store)
+        # #4116: B is continued by the live C, so its advance refuses first.
+        refused = self.advance(store, CHAIN_B)
+        self.assertEqual((refused['step'], refused['codes']),
+                         ('REFUSED', [task_advance.TASK_ADVANCE_CONTINUED]))
+        self.assertEqual(refused['result'], {'continued_task_id': CHAIN_C})
+        self.assertEqual(self.snapshot(store), before)
+        # The newest live Task takes both concurrent automatic repairs, and the
+        # shared chain lock still admits exactly one.
         with self.advance_patched('REPAIR_REVIEW'):
-            results = run_concurrently(lambda: self.advance(store, CHAIN_B, hold=0.3),
+            results = run_concurrently(lambda: self.advance(store, CHAIN_C, hold=0.3),
                                        lambda: self.advance(store, CHAIN_C, hold=0.3))
         self.assertEqual([kind for kind, _value in results], ['ok', 'ok'], results)
         outcomes = sorted((value['step'], tuple(value['codes'])) for _kind, value in results)
