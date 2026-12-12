@@ -40,7 +40,9 @@ class PolicyFileTests(unittest.TestCase):
                               mac_ci_label_no_run_wait_seconds=1800,
                               formal_reviewer_order=['codex-reviewer', 'claude-reviewer'],
                               # #3572: shipped policy maps gw-agent to codex-reviewer.
-                              formal_reviewer_by_author_route={'gw-agent': 'codex-reviewer'},
+                              # Owner 2026-12-12 (#289): codex maps to claude-reviewer.
+                              formal_reviewer_by_author_route={'gw-agent': 'codex-reviewer',
+                                                               'codex': 'claude-reviewer'},
                               **LIMIT_TABLE_2281))
         self.assertEqual(rp.policy_path().name, 'policy.json')
 
