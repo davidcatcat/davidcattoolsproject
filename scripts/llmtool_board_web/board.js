@@ -213,7 +213,7 @@
   // ---- office-style card: the office's paper ticket, enlarged (#3867) -------
   // The same facts as the plain card, laid out as: route stripe; label and ids;
   // title; what happens now; a row of small marks.
-  var ROUTE_SHORT = { claude: "Claude", agy: "AGY", opencode: "OpenCode", "gw-agent": "家用 LLM" };
+  var ROUTE_SHORT = { claude: "Claude", agy: "AGY", opencode: "OpenCode", "gw-agent": "家用 LLM", codex: "Codex" };
   var GEAR = [["ec2", "⚙ EC2", "EC2 測試中"], ["linux", "⚙ Linux CI", "Linux CI 執行中"], ["mac", "⚙ Mac CI", "Mac CI 執行中"]];
   var RUN_SAY = { developer: "開發程序在跑", drive: "drive 在跑", ec2: "EC2 測試在跑" };
   function routeColor(route) {

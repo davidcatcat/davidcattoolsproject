@@ -7,6 +7,7 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 .lg::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 4px; border: 2px solid var(--ink); vertical-align: -1px; }
 .lg.claude::before { background: #ff9a5a; } .lg.agy::before { background: #5aa9ff; }
 .lg.opencode::before { background: #5fcf9a; } .lg.gw::before { background: #a98bff; }
+.lg.codex::before { background: #4fd6e0; }
 .office { flex: 1 1 auto; min-height: 0; padding: 10px 14px 12px; display: flex; overflow: auto; color: var(--ink);
   font: 12px/1.35 ui-monospace, "SF Mono", Menlo, "PingFang TC", "Noto Sans TC", monospace; }
 .spr { image-rendering: pixelated; flex: none; display: block; }

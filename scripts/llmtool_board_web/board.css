@@ -79,6 +79,7 @@ button { cursor: pointer; }
 .chip.route { color: #fff; background: var(--grey); }
 .chip.route.claude { background: #c2703d; } .chip.route.agy { background: #3a7bd5; }
 .chip.route.opencode { background: #2b9a77; } .chip.route.gw-agent { background: #8a63c9; }
+.chip.route.codex { background: #1f8f9a; }
 .chip.warn { background: rgba(224,138,30,.2); color: var(--orange); }
 .chip.ok { background: rgba(31,157,85,.18); color: var(--green); }
 .chip.bad { background: rgba(214,69,69,.16); color: var(--red); }
