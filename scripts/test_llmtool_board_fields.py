@@ -188,6 +188,8 @@ def _build_real_payload(tmp_dir: str, process_source=None) -> dict:
                 "model": "claude-sonnet-5-5",
                 "created_at": _stamp(500),
                 "execution": {"elapsed_ms": 12000},
+                "run_place": {"where": "HOST", "position": 1},
+                "commands": [{"command": "ls tests", "end": "SUCCEEDED"}],
             },
             "published_pr": {"pr": 77, "head_sha": SHA, "recorded_at": _stamp(300)},
             "review_dispatch_claim": [

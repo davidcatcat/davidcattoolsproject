@@ -150,6 +150,12 @@
         "optional": true,
         "required_when_loaded": true
       },
+      "formal_review": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
       "cards": {
         "shapes": ["array"],
         "section": "card",
@@ -247,6 +253,31 @@
         "shapes": ["string"],
         "nullable": false,
         "unknown": true
+      },
+      "place": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "commands": {
+        "shapes": ["array"],
+        "section": "command",
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "commands_total": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "commands_failed": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
       },
       "quota": {
         "shapes": ["boolean"],
@@ -408,6 +439,18 @@
         "shapes": ["boolean"],
         "nullable": false,
         "unknown": false
+      }
+    },
+    "command": {
+      "text": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": true
+      },
+      "end": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": true
       }
     },
     "event": {

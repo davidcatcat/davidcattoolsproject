@@ -1039,6 +1039,13 @@
   var CI_NAME = { linux: "Linux", mac: "Mac", docs: "Docs", all: "CI" };
   var RUN_SAY = { developer: "開發程序在跑", drive: "drive 在跑", ec2: "EC2 測試在跑" };
   function doing(c) { return c.wait || c.step_text || "UNKNOWN"; }
+  // Where a Developer run went (card.place: "MAC", "HOST <alias>" or "HOST #<n>").
+  function placeSay(p) {
+    if (p === "MAC") return "Mac";
+    if (p.indexOf("HOST #") === 0) return "遠端主機（EC2，設定裡的第 " + p.slice(6) + " 台）";
+    if (p.indexOf("HOST ") === 0) return "遠端主機 " + p.slice(5);
+    return p === "HOST" ? "遠端主機" : p;
+  }
   function line(c) { return label(c) + "　" + doing(c); }
   // Owner 2026-12-07: a click on a room's name plate says what the room is for,
   // which work comes in and how it leaves. The words follow sortInto above and
@@ -1090,6 +1097,11 @@
       head(routeTitle(c.route) + (c.model && c.model !== "UNKNOWN" ? "・" + c.model : ""), "正在做 " + label(c) + "：" + (c.title || ""));
       row("現在", doing(c));
       row("程序", c.running ? (RUN_SAY[c.running] || c.running) : "沒有觀察到程序在跑");
+      if (c.place) row("執行地點", placeSay(c.place));
+      if (c.commands_total) {
+        row("執行過的指令", c.commands_total + " 筆" + (c.commands_failed ? "（" + c.commands_failed + " 筆失敗）" : "") + "，只記指令和結果，不存輸出");
+        many("最後幾筆", (c.commands || []).slice(-5).map(function (x) { return (x.end === "FAILED" ? "✗ " : x.end === "SUCCEEDED" ? "✓ " : "？ ") + x.text; }), "沒有");
+      }
       row("在此區", (c.since_known ? "" : "約 ") + dur(c.column_seconds) + (c.stuck ? "（超過 30 分鐘）" : ""));
       row("修復次數", String(c.repairs || 0));
       offRow("dev", c.route);
@@ -1110,6 +1122,7 @@
       var v = m.rev[arg] || { list: [], now: [] };
       head("審查員 " + arg, v.now.length ? "正在審 " + v.now.map(label).join("、") : v.list.length ? "桌上有單子，沒有審查在跑" : "桌上沒有單子");
       offRow("rev", arg);
+      if (data.formal_review === "not_required") row("正式審查", "這台機器設定為不需要：不逐張 PR 派正式審查，需要安全審查的 PR 仍會派");
       many("桌上", v.list.map(line), "沒有");
     } else if (kind === "adv") {
       head("顧問（獨立開發線）", !m.advisorKnown ? "讀不到 GitHub，不知道有沒有開著的 PR" :
