@@ -39,7 +39,7 @@ Source: [AGENTS.md](../../../AGENTS.md#efficiency-first).
 ## Dispatch
 
 - Before every dispatch, reassignment, retry, repair, recovery or Reviewer hand-off, reread [worker-dispatch.json](../../../tools/llmtool/worker-dispatch.json) through the dispatch gate. Refuse if the file is missing or malformed, `schema_version` is not `1`, the entry is missing or `dispatch` is unknown. `PAUSED` binds. `OWNER_ASSIGNMENT_ONLY` needs an Owner reference. `ALLOWED` still passes scope, privacy, budget, availability and review gates.
-- Developer routes are Claude Developer, OpenCode, AGY and `gw-agent`. Codex reviews and debugs only. Prefer `gw-agent` for small, low-risk, bounded Tasks.
+- Developer routes are Claude Developer, OpenCode, AGY, `gw-agent` and Codex Developer. The PM selects Codex Developer only for large project tasks and records why; its formal Reviewer is the Claude Reviewer. Codex stays the formal Reviewer and AI Debug for the other routes (Owner 2026-12-12, PM-relayed on #289: [#289 c7641610993](https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-7641610993), corrected by [#289 c7641882105](https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-7641882105), and [#289 c7641629505](https://github.com/davidcatcat/davidcattoolsproject/issues/289#issuecomment-7641629505)). Prefer `gw-agent` for small, low-risk, bounded Tasks.
 - Before every Developer dispatch or repair, apply the [read scope rule (#2503)](../../../AGENTS.md) to the spec `read` list.
 - Route preflight:
   - **OpenCode:** check the Owner's subscription models, session, permissions, write allowlist and budget (pay-per-use needs Owner spend approval; no paid fallback). Pause on a quota or usage-limit refusal or after two consecutive failures.

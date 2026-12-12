@@ -416,7 +416,7 @@ class WorkerDispatchTests(unittest.TestCase):
         self.assertNotIn('owner_assignments', agy)
         self.assertEqual(
             {key: row['dispatch'] for key, row in policy['workers'].items()},
-            {'codex-developer': 'PAUSED',
+            {'codex-developer': 'ALLOWED',
              # #289 c7599285543 (Owner 2026-12-11): claude-developer resumed.
              'claude-developer': 'ALLOWED',
              'opencode-developer': 'ALLOWED', 'agy': 'ALLOWED',

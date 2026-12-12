@@ -212,7 +212,8 @@ class ObserveTest(_StoreCase):
 
     def test_none_and_no_write_workers_write_nothing(self):
         cases = (('claude', 'CLAUDE_EXIT_NONZERO', None), ('agy', None, None),
-                 ('codex', 'CODEX_PROVIDER_FAILED', QUOTA), ('company-gw', None, QUOTA))
+                 # Owner 2026-12-12 (#289): codex quota evidence is now written.
+                 ('codex', 'CODEX_PROVIDER_FAILED', None), ('company-gw', None, QUOTA))
         for profile, code, evidence in cases:
             with self.subTest(profile=profile):
                 self.assertIsNone(self.observe(profile, code, evidence))

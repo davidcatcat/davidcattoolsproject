@@ -67,10 +67,11 @@ class ExecutionResourcesTests(unittest.TestCase):
         self.assertTrue(all(path.name == 'worker-dispatch.json'
                             for path in worker_dispatch._policy_candidates()))
 
-    def test_codex_writes_no_code_and_agy_reason_names_no_model(self):
-        # #1502 O1 / WP-C: Codex is Reviewer and AI Debug only.
+    def test_codex_developer_allowed_and_agy_reason_names_no_model(self):
+        # Owner 2026-12-12 (#289 c7641882105): Codex Developer is a PM-selected
+        # large-project-task route; Codex stays formal Reviewer and Debug is paused.
         workers = worker_dispatch._parse_policy(POLICY_PATH.read_bytes())['workers']
-        self.assertEqual(workers['codex-developer']['dispatch'], 'PAUSED')
+        self.assertEqual(workers['codex-developer']['dispatch'], 'ALLOWED')
         # Owner 2026-11-26 (#289 c7181570990): Codex Reviewer resumed.
         self.assertEqual(workers['codex-reviewer']['dispatch'], 'ALLOWED')
         # Owner 2026-12-10 (#289 c7572977321): Codex Debug paused; Claude Debug stays allowed.

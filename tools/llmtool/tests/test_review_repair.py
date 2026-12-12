@@ -1128,19 +1128,43 @@ class ReviewRepairTests(unittest.TestCase):
         self.assertEqual(recorded, [])
         self.assertNotIn('review_repair_claims', self.store.get(TASK))
 
-    def test_codex_developer_repair_is_retired_before_claim(self):
-        # #1502 O1 / WP-C: a Codex Developer Task gets no repair route.
+    def test_codex_developer_direct_repair_is_admitted_through_the_same_gates(self):
+        # Owner 2026-12-12 (#289): a Codex Developer Task is repaired like the
+        # other direct routes; the worker key is codex-developer.
         record = self.store.get(TASK)
         record['developer']['provider_profile'] = 'codex'
         record['pm_assignment']['route'] = 'codex'
         self.store = TempTaskStore(self.temp.name, record)
+        evaluated = []
+        def capture_eval(*args, **kwargs):
+            evaluated.append(args)
+            return type('Decision', (), {'allowed': True})()
+        self.dispatch(evaluate=capture_eval)
+        self.assertEqual([call['provider_profile'] for call in self.calls], ['codex'])
+        self.assertEqual(self.store.get(TASK)['review_repair_claims'][0]['state'], 'DISPATCHED')
+        self.assertEqual(evaluated[0], ('codex-developer', None, TASK))
+        self.assertEqual(review_repair._worker_key('codex'), 'codex-developer')
+
+    def test_codex_paused_policy_refused_before_claim(self):
+        # Owner 2026-12-12 (#289): a PAUSED codex-developer refuses its repair
+        # exactly as for the other workers, before any Task record or claim.
+        record = self.store.get(TASK)
+        record['developer']['provider_profile'] = 'codex'
+        record['pm_assignment']['route'] = 'codex'
+        self.store = TempTaskStore(self.temp.name, record)
+        decision = type('Decision', (), {'allowed': False, 'reason_code': 'PAUSED'})()
+        evaluated = []
         recorded = []
+        def capture_eval(*args, **kwargs):
+            evaluated.append(args)
+            return decision
         with self.assertRaises(LLMToolError) as caught:
-            self.dispatch(repair_task_recorder=lambda **kwargs: recorded.append(kwargs))
-        self.assertEqual(caught.exception.review_repair_code, 'REPAIR_CODEX_DEVELOPER_RETIRED')
+            self.dispatch(evaluate=capture_eval,
+                          repair_task_recorder=lambda **kwargs: recorded.append(kwargs))
+        self.assertEqual(caught.exception.review_repair_code, 'PAUSED')
+        self.assertEqual(evaluated, [('codex-developer', None, TASK)])
         self.assertEqual((recorded, self.calls), ([], []))
         self.assertNotIn('review_repair_claims', self.store.get(TASK))
-        self.assertIsNone(review_repair._worker_key('codex'))
 
     def test_missing_provider_runtime_refused_before_claim(self):
         # #1502 WP-C: the runtime check applies to the Claude CLI route.
@@ -1466,6 +1490,25 @@ class ReviewRepairTests(unittest.TestCase):
         self.assertTrue(return_record)
         self.assertEqual(recorded_task_id, repair_task_id)
         self.assertEqual(result['task_id'], repair_task_id)
+
+    def test_codex_repair_task_records_the_bounded_continuation(self):
+        # Owner 2026-12-12 (#289): the bounded continuation keeps the codex route.
+        task = _record()
+        task['developer']['provider_profile'] = 'codex'
+        task['pm_assignment']['route'] = 'codex'
+        packet = {'verdict_comment_id': 9, 'failed_head': HEAD, 'version': 1,
+                  'findings_count': 1}
+        seen = []
+        def record_pm(args, *, store, input_stream, return_record, task_id=None):
+            seen.append(json.loads(input_stream.getvalue()))
+            return {'task_id': task_id}
+        result = review_repair._record_repair_task(
+            task=task, developer=task['developer'], packet=packet,
+            attempt=1, store=self.store, repair_task_id='1' * 32, record_pm=record_pm)
+        assignment = json.loads(seen[0]['response'])['developer_assignment']
+        self.assertEqual(assignment['route'], 'codex')
+        self.assertIn('comment id 9', assignment['acceptance'][-1])
+        self.assertEqual(result['task_id'], '1' * 32)
 
     def test_repair_task_rejects_recorder_without_task_id(self):
         task = _record()

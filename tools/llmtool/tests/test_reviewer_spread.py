@@ -18,7 +18,8 @@ from llmtool.errors import LLMToolError
 
 ORDER = ['codex-reviewer', 'claude-reviewer']
 # #3572: the shipped policy maps gw-agent to codex-reviewer.
-MAPPING = {'gw-agent': 'codex-reviewer'}
+# Owner 2026-12-12 (#289): it maps codex to claude-reviewer.
+MAPPING = {'gw-agent': 'codex-reviewer', 'codex': 'claude-reviewer'}
 GOOD = {'schema_version': 1, 'repair_max': 5, 'parent_debug_max': 3,
         'group_debug_max': 3, 'child_max': 3, 'replan_max': 1,
         'test_fail_max': 5, 'review_fail_max': 6,
@@ -238,6 +239,24 @@ class AuthorRouteMappingTests(_SelectionCase):
             self._select(task, order=['claude-reviewer'],
                          mapping={'gw-agent': 'codex-reviewer'}),
             'codex-reviewer')
+
+    def test_codex_developer_task_gets_claude_reviewer_never_codex_reviewer(self):
+        # Owner 2026-12-12 (#289): the shipped policy maps codex to claude-reviewer.
+        codex = {'provider_profile': 'codex'}
+        allowed = SimpleNamespace(allowed=True, reason_code='ALLOWED')
+        for pr in (None, EVEN_PR, ODD_PR):
+            with self.subTest(pr=pr):
+                with patch.object(review_dispatch, '_policy', return_value=allowed):
+                    self.assertEqual(
+                        review_dispatch._select_reviewer(_task(codex, pr)),
+                        'claude-reviewer')
+                for order in (None, ORDER, ['codex-reviewer']):
+                    self.assertNotEqual(self._select(_task(codex, pr), order=order),
+                                        'codex-reviewer')
+                self._refused('REVIEWER_NOT_ALLOWED', _task(codex, pr),
+                              denied=('claude-reviewer',))
+                self._refused(worker_availability.REFUSAL_CODE, _task(codex, pr),
+                              quota_blocked=('claude-reviewer',))
 
     def test_a_mapping_never_selects_agy_reviewer(self):
         self.assertEqual(

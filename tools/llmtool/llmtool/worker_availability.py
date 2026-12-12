@@ -53,8 +53,9 @@ QUOTA_LAYER = 'quota'
 REFUSAL_CODE = 'WORKER_QUOTA_UNAVAILABLE'
 FRESH_FOR = timedelta(minutes=30)
 MAX_RESET_WINDOW = timedelta(days=30)  # TaskStore WORKER_AVAILABILITY_MAX_AGE_DAYS
-# codex-developer is PAUSED and company-gw is retired: never written.
-NO_WRITE_WORKERS = frozenset(('codex-developer', 'company-gw'))
+# company-gw is retired: never written. Owner 2026-12-12 (#289): codex-developer
+# is a Developer route again, so its quota layer is written like the others.
+NO_WRITE_WORKERS = frozenset(('company-gw',))
 
 
 def _profile(record):

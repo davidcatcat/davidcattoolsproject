@@ -171,6 +171,44 @@ class RecordOwnerRecoveryTest(_StoreCase):
         self.assertEqual(result['before']['status'], 'FAIL')
         self.assertEqual(result['after']['status'], 'PASS')
 
+    def test_codex_developer_recovery_follows_the_developer_rules(self):
+        # Owner 2026-12-12 (#289): codex-developer is a written Developer worker;
+        # its Owner-reported recovery follows the same rules as the others.
+        with self.assertRaises(LLMToolError) as caught:
+            wa.record_owner_recovery(self.store, 'codex-developer', VALID_RELAY_URL,
+                                     now=self.now)
+        self.assertEqual(str(caught.exception), 'WORKER_QUOTA_RECOVERY_NO_FAIL')
+        self.assertEqual(self.quota('codex-developer')['status'], 'UNKNOWN')
+
+        fail_time = self.now - timedelta(minutes=10)
+        comment_time = self.now - timedelta(minutes=2)
+        self.assertEqual(self.observe('codex', 'CODEX_QUOTA_EXHAUSTED', now=fail_time),
+                         wa.QUOTA_EXHAUSTED)
+        self.assertTrue(wa.fresh_quota_fail(self.store, 'codex-developer'))
+
+        fake_comment = _make_comment(
+            worker='codex-developer',
+            created_at=wa._stamp(comment_time),
+            updated_at=wa._stamp(comment_time),
+        )
+        fake_github_get = mock.Mock(return_value=fake_comment)
+        result = wa.record_owner_recovery(
+            self.store, 'codex-developer', VALID_RELAY_URL, now=self.now,
+            github_get=fake_github_get)
+
+        fake_github_get.assert_called_once_with('issues/comments/6894474079')
+        self.assertFalse(wa.fresh_quota_fail(self.store, 'codex-developer'))
+        entry = self.quota('codex-developer')
+        self.assertEqual(entry['status'], 'PASS')
+        self.assertEqual(entry['source'], 'AUTHORIZED_OPERATION')
+        self.assertEqual(entry['evidence_sha256'],
+                         hashlib.sha256(VALID_RELAY_URL.encode('utf-8')).hexdigest())
+        self.assertEqual(result['worker'], 'codex-developer')
+        self.assertEqual(result['before']['status'], 'FAIL')
+        self.assertEqual(result['after']['status'], 'PASS')
+        # The other Developer workers' observations are untouched.
+        self.assertEqual(self.quota('opencode-developer')['status'], 'UNKNOWN')
+
     def test_invalid_url_refuses_and_writes_nothing(self):
         bad_urls = [
             None,
@@ -225,7 +263,7 @@ class RecordOwnerRecoveryTest(_StoreCase):
     def test_invalid_worker_refuses_and_writes_nothing(self):
         # #3826: codex-reviewer is now a task-store worker key (see the recovery
         # test above); agy-reviewer is a dispatch worker with no store key.
-        for bad_worker in ('codex-developer', 'company-gw', 'agy-reviewer', 'unknown-worker', 'other', '', None):
+        for bad_worker in ('company-gw', 'agy-reviewer', 'unknown-worker', 'other', '', None):
             with self.subTest(bad_worker=bad_worker):
                 with self.assertRaises(LLMToolError) as caught:
                     wa.record_owner_recovery(self.store, bad_worker, VALID_RELAY_URL)
