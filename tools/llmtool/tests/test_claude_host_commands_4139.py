@@ -190,6 +190,42 @@ class HostRunToolTests(_TmpCase):
         self.assertIsNone(developer['artifact'])
         self.assertEqual(developer[commands.FIELD], EXPECTED_COMMANDS)
 
+    def test_a_route_configuration_that_cannot_be_read_refuses_before_any_run(self):
+        real_load = load_route_config
+        # A directory where the routes file should be: reading it fails.
+        unreadable = self.tmp / 'unreadable-routes.json'
+        unreadable.mkdir()
+        # A routes file whose remote_commands value is not a plain on or off.
+        routes = real_load()['routes']
+        not_plain = self.tmp / 'not-plain-routes.json'
+        not_plain.write_text(json.dumps({'schema_version': 1, 'routes': {
+            'agy': routes['agy'],
+            'claude': dict(routes['claude'], **{commands.SETTING_KEY: 'yes'})}}))
+        for name, path in (('a', unreadable), ('b', not_plain)):
+            with self.subTest(path=path.name):
+                # The code main gives for this file.
+                with self.assertRaises(RouteError) as main_caught:
+                    real_load(path)
+                self.assertEqual(main_caught.exception.code, 'ROUTE_CONFIG_INVALID')
+                run = _Run(self.tmp, name=name, setting=_remote_setting(),
+                           route_runner=_never, dir_transport=_DirTransport(),
+                           process_transport=_CommandTransport())
+                # The real reader, sent to this file in place of the default one.
+                run.patches.append(mock.patch.object(
+                    cli, 'load_route_config',
+                    side_effect=lambda path=None, bad=path: real_load(
+                        bad if path is None else path)))
+                with run.active():
+                    with self.assertRaises(RouteError) as caught:
+                        run.delegate()
+                self.assertEqual(caught.exception.code, main_caught.exception.code)
+                # Refused before the Task write, any host call or any run.
+                self.assertEqual(run.store.writes, 0)
+                self.assertIsNone(run.developer)
+                self.assertEqual(run.dir_transport.ops, [])
+                self.assertEqual(run.process_transport.runs, [])
+                self.assertEqual(run.process_transport.host_checks, 0)
+
 
 class MacRunToolTests(_TmpCase):
     def _assert_file_tools(self, requests):
@@ -245,7 +281,7 @@ class SettingReaderTests(_TmpCase):
                     load_route_config(self._write(value))
                 self.assertEqual(caught.exception.code, 'ROUTE_CONFIG_INVALID')
 
-    def test_a_configuration_that_cannot_be_read_gives_the_file_tools_only(self):
+    def test_the_shipped_or_a_malformed_loaded_configuration_gives_the_file_tools_only(self):
         self.assertFalse(commands.remote_commands_on(load_route_config()))
         for config in (None, {}, {'routes': None}, {'routes': {'claude': None}},
                        {'routes': {'claude': {commands.SETTING_KEY: True}}}):
