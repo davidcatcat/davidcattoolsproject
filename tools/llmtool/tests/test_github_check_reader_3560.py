@@ -636,7 +636,7 @@ class SafetyTest(unittest.TestCase):
             with self.subTest(name=forbidden):
                 self.assertNotIn(forbidden, names | attributes)
 
-    def test_only_the_flow_module_imports_the_reader(self):
+    def test_only_the_flow_and_project_merge_gate_modules_import_it(self):
         package = Path(g.__file__).resolve().parent
         importers = set()
         for path in sorted(package.rglob('*.py')):
@@ -654,7 +654,8 @@ class SafetyTest(unittest.TestCase):
                     if (module == 'github_check_reader'
                             or module.endswith('.github_check_reader')):
                         importers.add(path.name)
-        self.assertEqual(sorted(importers), ['github_check_flow.py'])
+        self.assertEqual(sorted(importers),
+                         ['github_check_flow.py', 'project_merge_gate.py'])
 
 
 if __name__ == '__main__':
