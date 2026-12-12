@@ -478,7 +478,7 @@ def _treeguard_operations(setting_path=None):
     if raw is None:
         # No setting file: TreeGuard does none of the operations, and the
         # merged modules are not needed for llmtool's own creation path.
-        return {"create": False, "retire": False}
+        return dict.fromkeys(("create", "retire", "rebind", "reconcile"), False)
     setting, _command, _answer = _treeguard_modules()
     if len(raw) > TREEGUARD_SETTING_LIMIT:
         _stop(setting.SETTING_INVALID)
@@ -537,7 +537,8 @@ def _treeguard_create(canonical_root, task_id, root, branch, base_sha):
 
 
 def _treeguard_run(canonical_root, arguments, answer):
-    creating = arguments[0] == "create"
+    operation = arguments[0].split("-")[0]
+    error_prefix = "D6_TREEGUARD_" + operation.upper() + "_"
     # Execute can spend a full Git timeout bundling history before removal.
     timeout = TREEGUARD_TIMEOUT_SECONDS
     if arguments[0] == "retire-execute":
@@ -551,9 +552,9 @@ def _treeguard_run(canonical_root, arguments, answer):
             stderr=subprocess.DEVNULL, check=False,
             timeout=timeout, umask=0o077)
     except subprocess.TimeoutExpired:
-        _stop(TREEGUARD_CREATE_TIMEOUT if creating else TREEGUARD_RETIRE_TIMEOUT)
+        _stop(error_prefix + "TIMEOUT")
     except OSError:
-        _stop(TREEGUARD_CREATE_UNAVAILABLE if creating else TREEGUARD_RETIRE_UNAVAILABLE)
+        _stop(error_prefix + "UNAVAILABLE")
     raw = result.stdout
     line = None
     if isinstance(raw, bytes) and len(raw) <= TREEGUARD_ANSWER_LIMIT:
@@ -568,7 +569,7 @@ def _treeguard_run(canonical_root, arguments, answer):
     try:
         return answer.classify(line, result.returncode)
     except RecursionError:
-        _stop(TREEGUARD_CREATE_UNTRUSTED if creating else TREEGUARD_RETIRE_UNTRUSTED)
+        _stop(error_prefix + "UNTRUSTED")
 
 
 def _atomic_record(path, record):
@@ -602,7 +603,7 @@ def _atomic_record(path, record):
         _stop("D6_REGISTRY_WRITE_FAILED")
 
 
-def _replace_record(path, record):
+def _replace_record(path, record, *, before_replace=None):
     try:
         info = path.lstat()
         if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or
@@ -612,6 +613,14 @@ def _replace_record(path, record):
         if temporary.exists() or temporary.is_symlink():
             _stop("D6_REGISTRY_TEMP_EXISTS")
         _atomic_record(temporary, record)
+        if before_replace is not None:
+            # Finish local preparation before asking TreeGuard to commit.
+            try:
+                _read_registry_record(temporary)
+                before_replace()
+            except BaseException:
+                temporary.unlink()
+                raise
         os.replace(temporary, path)
         directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
@@ -1911,11 +1920,11 @@ def _is_reviewer_record(record):
     return marked and type(branch) is str and branch.startswith("review/")
 
 
-def _treeguard_retire_command(canonical_root, operation, facts):
+def _treeguard_command(canonical_root, operation, facts):
     _setting, command, answer = _treeguard_modules()
     arguments = command.build_arguments(operation, facts)
     if isinstance(arguments, command.Refusal):
-        _stop(TREEGUARD_RETIRE_UNTRUSTED)
+        _stop("D6_TREEGUARD_" + operation.split("-")[0].upper() + "_UNTRUSTED")
     return _treeguard_run(canonical_root, arguments, answer)
 
 
@@ -1954,7 +1963,7 @@ def _treeguard_plan(plan, canonical_root, execute):
     paths = [path + ("/" if directory else "") for path, directory in plan["targets"]]
     facts = dict(name=plan["task_id"], expected_head=head, integrated_into=refs[:1],
                  regenerable=paths + plan["pycache"])
-    reply = _treeguard_retire_command(canonical_root, "retire-plan", facts)
+    reply = _treeguard_command(canonical_root, "retire-plan", facts)
     decision = step.decide(reply.verdict, reply.code, reply.fields)
     if decision.outcome == step.PROCEED:
         plan["treeguard_facts"] = dict(facts, digest=decision.digest)
@@ -1977,7 +1986,7 @@ def _treeguard_execute(plan, record_path, canonical_root):
         return ["D6_RETIRE_BACKUP_UNAVAILABLE"]
     backup = str(private / "backup")
     plan["treeguard_backup"] = backup
-    reply = _treeguard_retire_command(canonical_root, "retire-execute", dict(
+    reply = _treeguard_command(canonical_root, "retire-execute", dict(
         facts, backup_to=backup, remove_seconds=TREEGUARD_REMOVE_SECONDS))
     if reply.verdict != "done" or reply.code != "RETIRED":
         return _treeguard_refusal(reply)
@@ -2384,8 +2393,25 @@ def _mark_retain_blocked(record_path, record, reasons, note="", action="Retire")
 REBIND_STATES = frozenset(("ACTIVE", "REPAIR", "RETIRE_READY", "INTEGRATED"))
 
 
+def _treeguard_rebind(canonical_root, task_id, result):
+    try:
+        from llmtool import treeguard_rebound as step
+    except ImportError:
+        _stop("D6_TREEGUARD_REBIND_UNAVAILABLE")
+    reply = _treeguard_command(canonical_root, "rebind", {"name": task_id})
+    decision = step.decide(reply.verdict, reply.code, reply.fields)
+    if decision.outcome == step.REBOUNDED:
+        return
+    if decision.outcome == step.REFUSED_OUTCOME:
+        result["reasons"] = [reply.code, *decision.reasons]
+        _stop(reply.code)
+    if decision.outcome == step.RECORD_NOT_IN_USE:
+        _stop(decision.state_code)
+    _stop("D6_TREEGUARD_REBIND_UNTRUSTED")
+
+
 def rebind_device_tasks(*, canonical_root, task_ids, execute=False,
-                        workspace_root=None):
+                        workspace_root=None, treeguard_setting_path=None):
     """Audit and optionally repair only a D6 record's changed device number."""
     trust = _load_trust()
     if (not task_ids or len(task_ids) != len(set(task_ids)) or
@@ -2508,6 +2534,12 @@ def rebind_device_tasks(*, canonical_root, task_ids, execute=False,
                 reason, current = assess(task_id, record)
                 if reason:
                     raise LifecycleError(reason)
+                marked = TREEGUARD_CREATED_FIELD in record
+                if marked:
+                    if record[TREEGUARD_CREATED_FIELD] is not True:
+                        _stop("D6_REBIND_RECORD_SCHEMA_INVALID")
+                    if not _treeguard_operations(treeguard_setting_path)["rebind"]:
+                        _stop("D6_TREEGUARD_REBIND_UNAVAILABLE")
                 old_device = record["physical_identity"]["device"]
                 new_device = current[1].st_dev
                 result.update(root=str(current[0]), old_device=old_device,
@@ -2523,7 +2555,11 @@ def rebind_device_tasks(*, canonical_root, task_ids, execute=False,
                         evidence += " (worktree HEAD %s ahead of record)" % current[2]
                     updated["evidence_refs"] = list(record["evidence_refs"]) + [
                         evidence]
-                    _replace_record(record_path, updated)
+                    if marked:
+                        _replace_record(record_path, updated, before_replace=lambda:
+                                        _treeguard_rebind(canonical_root, task_id, result))
+                    else:
+                        _replace_record(record_path, updated)
                     confirmed = _read_registry_record(record_path)
                     verify_reason, _ = assess(task_id, confirmed,
                                               require_device_mismatch=False)
@@ -2538,7 +2574,7 @@ def rebind_device_tasks(*, canonical_root, task_ids, execute=False,
             except LifecycleError as exc:
                 all_ok = False
                 result["result"] = "BLOCKED"
-                result["reasons"] = [exc.code]
+                result.setdefault("reasons", [exc.code])
             print(json.dumps(result, sort_keys=True, separators=(",", ":")))
     finally:
         if lock_fd is not None:
@@ -2711,7 +2747,33 @@ def _parse_train_evidence(values):
     return evidence
 
 
-def reconcile_registry(*, canonical_root, execute=False, workspace_root=None):
+def _treeguard_reconcile(canonical_root, setting_path):
+    """Read one repository-wide snapshot. No reconcile answer authorizes retirement."""
+    if not _treeguard_operations(setting_path)["reconcile"]:
+        _stop("D6_TREEGUARD_RECONCILE_UNAVAILABLE")
+    try:
+        from llmtool import treeguard_findings
+    except ImportError:
+        _stop("D6_TREEGUARD_RECONCILE_UNAVAILABLE")
+    reply = _treeguard_command(canonical_root, "reconcile", {})
+    if reply.verdict == "refused" and isinstance(reply.code, str) and reply.code:
+        _stop(reply.code)
+    if reply.verdict != "done":
+        _stop("D6_TREEGUARD_RECONCILE_UNTRUSTED")
+    try:
+        findings = treeguard_findings.parse_findings(reply.code, reply.fields)
+    except RecursionError:
+        findings = None
+    if findings is None:
+        _stop("D6_TREEGUARD_RECONCILE_UNTRUSTED")
+    by_item = {}
+    for finding in findings:
+        by_item.setdefault(finding["item"], []).append(finding)
+    return reply.code, by_item
+
+
+def reconcile_registry(*, canonical_root, execute=False, workspace_root=None,
+                       treeguard_setting_path=None):
     """Report missing-worktree registry entries, optionally retire their records."""
     trust = _load_trust()
     workspace_root = Path(trust["tasks_root"] if workspace_root is None else workspace_root)
@@ -2772,16 +2834,39 @@ def reconcile_registry(*, canonical_root, execute=False, workspace_root=None):
                 root = workspace_root / task_id
                 if os.path.realpath(record["root_realpath"]) != os.path.realpath(root):
                     continue
-            if os.path.lexists(root) or os.path.realpath(root) in listed:
+            # Git can still list a missing locked tree. TreeGuard also reports
+            # disagreements for trees that are present.
+            if TREEGUARD_CREATED_FIELD not in record and (
+                    os.path.lexists(root) or os.path.realpath(root) in listed):
                 continue
             candidates.append((task_id, record_path, record, trust_status))
         results = []
+        snapshot = failure = None
         for task_id, record_path, record, trust_status in candidates:
             result = {"task_id": task_id, "mode": "execute" if execute else "dry-run",
                       "result": "RETIRED_EXTERNALLY" if execute else "RECONCILE_READY"}
             if trust_status == "legacy":
                 result["legacy_unstamped"] = True
-            if trust_status == "rotated":
+            if TREEGUARD_CREATED_FIELD in record:
+                if record[TREEGUARD_CREATED_FIELD] is not True:
+                    result.update(result="BLOCKED", reason="D6_REGISTRY_INVALID")
+                else:
+                    if snapshot is None and failure is None:
+                        try:
+                            snapshot = _treeguard_reconcile(canonical_root, treeguard_setting_path)
+                        except LifecycleError as exc:
+                            failure = exc.code
+                    if failure:
+                        result.update(result="BLOCKED", reason=failure)
+                    else:
+                        code, by_item = snapshot
+                        findings = (by_item.get(record["root_realpath"], []) +
+                                    by_item.get(task_id, []))
+                        result.update(result="REPORTED", treeguard_code=code,
+                                      treeguard_findings=findings)
+                        if trust_status == "rotated":
+                            result.update(result="BLOCKED", reason="D6_TRUST_ROTATED")
+            elif trust_status == "rotated":
                 # A rotated record is never retired by reconcile. Execute keeps
                 # it as RETAIN_BLOCKED, so only --release-retain with an Owner
                 # approval from the current trust can release it (7.3).
