@@ -211,7 +211,9 @@ class RemotePrepareAdvanceTests(unittest.TestCase):
 
     def _repair_record(self):
         record = prepare_record()
-        record.update(state='PM_RESPONDED', completion_events=[],
+        # A repair Task is its own record: its id must differ from the root
+        # Task's, or the test store returns this record for the root read too.
+        record.update(task_id='3' * 32, state='PM_RESPONDED', completion_events=[],
                       review_repair_claims=[])
         return record
 
@@ -225,7 +227,9 @@ class RemotePrepareAdvanceTests(unittest.TestCase):
                          start_failure.Verdict(True, None))
         self.assertEqual(start_failure.is_account_side_failure(record['developer']),
                          False)
-        self.assertEqual(task_advance.derive_repair_state(record), 'UNKNOWN')
+        # As on main, any DEVELOPER_UNAVAILABLE record derives UNAVAILABLE in
+        # the shared reader; advance's own retry-start reading derives START_FAILED.
+        self.assertEqual(task_advance.derive_repair_state(record), 'UNAVAILABLE')
         self.assertEqual(task_advance.derive_advance_repair_state(record),
                          'START_FAILED')
 
