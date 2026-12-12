@@ -28,6 +28,7 @@ from .action_contract import TaskBinding
 from .diagnostics import validate_provider_usage
 from .errors import LLMToolError
 from . import file_ops
+from . import project_key
 from . import repair_policy, review_classify, run_budget
 from . import start_failure
 from .opencode_direct_developer import is_free_model, is_valid_model
@@ -290,6 +291,39 @@ FIELDS = _FIELDS_V2_ROUTE_COMPLETION | frozenset((
     'review_exception', 'lineage', 'review_disputes', 'waiting', 'continues',
     'file_ops', 'file_ops_evidence', 'file_ops_reservation',
     'start_failures', 'repair_packet', 'read_scope_advice', 'issue', 'merged_into'))
+# #3560: the optional project binding the A13.1 binding rule
+# (task_project_binding.resolve_task_project_binding) reads: the project the
+# Task belongs to, the binding digest of that project's trust and the audit
+# digest of the trust file. All three are given together when the Task is
+# created and never at any other time; a record without them is unchanged.
+# They are not in FIELDS, so no update can write them.
+PROJECT_BINDING_FIELDS = frozenset(('project_id', 'trust_binding_sha256', 'trust_sha256'))
+_PROJECT_BINDING_DIGEST_FIELDS = ('trust_binding_sha256', 'trust_sha256')
+TASK_PROJECT_BINDING_INVALID = 'TASK_PROJECT_BINDING_INVALID'
+TASK_PROJECT_BINDING_IMMUTABLE = 'TASK_PROJECT_BINDING_IMMUTABLE'
+
+
+def _valid_project_binding(record):
+    """True when ``record`` carries no project binding or a whole, well-formed one.
+
+    A binding is all three fields: a project key the strict project key check
+    accepts and two 64-character lower-case hexadecimal digests. A partial
+    binding, a null, a wrong type or a malformed value is refused.
+    """
+    present = PROJECT_BINDING_FIELDS & set(record)
+    if not present:
+        return True
+    if present != PROJECT_BINDING_FIELDS:
+        return False
+    try:
+        project_key.check_key(record['project_id'])
+    except project_key.ProjectKeyError:
+        return False
+    return all(type(record[key]) is str and
+               re.fullmatch(r'[0-9a-f]{64}', record[key]) is not None
+               for key in _PROJECT_BINDING_DIGEST_FIELDS)
+
+
 # #3308: optional marker on a Task whose work went into another Task's merged PR.
 _MERGED_INTO_FIELDS = frozenset(('task_id', 'pr'))
 MAX_MERGED_INTO_PR = 9999999
@@ -3795,6 +3829,11 @@ def _validate(record, *, strict=True, repository_pattern=None):
         keys.discard('issue')
         if type(record['issue']) is not int or not 1 <= record['issue'] <= MAX_TASK_ISSUE:
             _fail('TASK_ISSUE_INVALID')
+    if PROJECT_BINDING_FIELDS & keys:
+        # #3560: optional; a record without the binding stays valid and reads as before.
+        keys -= PROJECT_BINDING_FIELDS
+        if not _valid_project_binding(record):
+            _fail(TASK_PROJECT_BINDING_INVALID)
     if 'merged_into' in keys:
         # #3308: optional; a record without it stays valid and reads exactly as before.
         keys.discard('merged_into')
@@ -5826,6 +5865,9 @@ class TaskStore:
                 time.sleep(TASK_UPDATE_LOCK_POLL_SECONDS)
 
     def create(self, record):
+        if type(record) is dict and not _valid_project_binding(record):
+            # #3560: refused before any gate, lock or write, so nothing is written.
+            _fail(TASK_PROJECT_BINDING_INVALID)
         if type(record) is dict and 'lineage' in record:
             # #1502 WP-D D10: a new Task is created first, then labelled by record_lineage.
             _fail('TASK_LINEAGE_TRANSITION_INVALID')
@@ -8171,6 +8213,10 @@ class TaskStore:
         if 'issue' in changes:
             # #1817 W2a F1: issue is written once, when submit/record-pm creates the Task.
             _fail('TASK_ISSUE_IMMUTABLE')
+        if PROJECT_BINDING_FIELDS & set(changes):
+            # #3560: the project binding is given only when the Task is created;
+            # no update adds, changes or removes it. Refused before the lock.
+            _fail(TASK_PROJECT_BINDING_IMMUTABLE)
         if 'file_ops' in changes:
             _fail('TASK_FILE_OPS_IMMUTABLE')
         if 'file_ops_evidence' in changes and (
@@ -8819,7 +8865,7 @@ class TaskStore:
             _check_start_failures_write(current, changes)
             immutable = {'schema_version', 'task_id', 'run_id', 'pm_session_id',
                          'created_at', 'task_contract', 'task_binding', 'record_sha256',
-                         'continues', 'file_ops', 'issue'}
+                         'continues', 'file_ops', 'issue'} | PROJECT_BINDING_FIELDS
             writable = FIELDS - immutable
             if trusted_pm_session_adoption:
                 writable = writable | {'pm_session_id'}
