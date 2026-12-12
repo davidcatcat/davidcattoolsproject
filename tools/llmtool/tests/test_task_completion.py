@@ -4529,7 +4529,7 @@ class TaskCompletionTests(unittest.TestCase):
         store = TaskStore(self.base / ('no-formal-review-' + new_id()))
         store.create(task)
         git, tests, _ = self._mock_complete_evidence(task)
-        # The evidence shape task_completion._no_formal_review_evidence records.
+        # The evidence shape formal_review_setting.no_review_evidence records.
         gh = {'evidence': {'pr_number': 10, 'head_sha': '7' * 40, 'pr_state': 'OPEN',
              'merge_commit_sha': None, 'formal_review_state': 'NOT_REQUIRED',
              'review_actor': None, 'reviewer_github_login': None,
@@ -4551,12 +4551,15 @@ class TaskCompletionTests(unittest.TestCase):
                    return_value=git), \
              patch('llmtool.task_submission_cli.task_completion.run_bounded_tests',
                    return_value=tests), \
-             patch('llmtool.task_submission_cli.task_completion.collect_github_evidence',
+             patch('llmtool.formal_review_setting.no_review_evidence',
                    return_value=gh) as github, \
+             patch('llmtool.task_submission_cli.task_completion.collect_github_evidence',
+                   side_effect=AssertionError('no formal review read')) as formal, \
              patch('llmtool.task_submission_cli.resolve_profile_config', side_effect=forbidden), \
              redirect_stdout(out):
             code = run_task_complete(Namespace(task_id=task['task_id'],
                 executor_task=self.task_id, reviewer_task=None, pr=10), store=store)
+        formal.assert_not_called()
         return code, store, task, github, security
 
     def test_no_formal_review_completion_is_accepted_stored_and_shown(self):
@@ -4565,8 +4568,9 @@ class TaskCompletionTests(unittest.TestCase):
         from llmtool import task_status
         code, store, task, github, security = self._complete_without_reviewer(required=False)
         self.assertEqual(code, 0)
-        self.assertEqual(github.call_args.kwargs['formal_review'], False)
-        self.assertIsNone(github.call_args.kwargs['reviewer_task_id'])
+        github.assert_called_once()
+        self.assertEqual(github.call_args.kwargs['pr_number'], 10)
+        self.assertNotIn('reviewer_task_id', github.call_args.kwargs)
         security.assert_called_once()
         saved = store.get(task['task_id'])
         completion = saved['completion']

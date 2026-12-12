@@ -28,13 +28,16 @@ security PASS at the exact head. ``security_gate_code`` answers that question
 with the codes the formal dispatch gate uses (#3628): ``SECURITY_REVIEW_REQUIRED``
 and ``SECURITY_REVIEW_REQUIRED_UNKNOWN``.
 
-``completion_ready_without_formal_review`` reads a stored completion record made
-without a formal review (``formal_review_state`` ``NOT_REQUIRED``).
+``no_review_evidence`` gathers the exact-head PR and CI completion evidence with
+no review read. ``completion_ready_without_formal_review`` reads a stored
+completion record made without a formal review (``formal_review_state``
+``NOT_REQUIRED``).
 """
 
 import json
 import os
 from pathlib import Path
+import re
 import stat
 
 # The completion evidence value of a completion made without a formal review.
@@ -128,6 +131,76 @@ def security_gate_code(record, number, head, github_get=None):
         return SECURITY_REVIEW_REQUIRED
     except Exception:
         return SECURITY_REVIEW_REQUIRED_UNKNOWN
+
+
+def no_review_evidence(*, pr_number, result_sha, task_id, run_id, contract_digest,
+                       changed_paths=None):
+    """Completion evidence with no formal review and every exact-head CI gate.
+
+    ``task complete --pr`` uses it in place of
+    ``task_completion.collect_github_evidence`` only while ``required()`` is
+    False. It reads and checks the public PR at the exact head with the same
+    conditions and codes (``PR_NUMBER_INVALID``, ``PR_HEAD_MISMATCH``), reads no
+    review, and gathers the exact-head required check facts and refusal codes
+    as for a formal one. It lives here so task_completion keeps its #2281 size.
+    """
+    from . import task_completion as tc
+    profile = tc._resolve_ci_profile()
+    if (type(pr_number) is not int or not 1 <= pr_number <= 9999999 or
+            type(result_sha) is not str or tc._HEX40.fullmatch(result_sha) is None or
+            type(task_id) is not str or re.fullmatch(r'[0-9a-f]{32}', task_id) is None or
+            type(run_id) is not str or re.fullmatch(r'[0-9a-f]{32}', run_id) is None or
+            type(contract_digest) is not str or
+            tc._HEX64.fullmatch(contract_digest) is None):
+        tc._stop('PR_NUMBER_INVALID')
+    pr = tc._github_get(f'pulls/{pr_number}')
+    is_open_pr = (type(pr) is dict and pr.get('state') == 'open' and
+                  pr.get('merged') is False)
+    is_merged_pr = (
+        type(pr) is dict and pr.get('state') == 'closed' and pr.get('merged') is True and
+        type(pr.get('merge_commit_sha')) is str and
+        tc._HEX40.fullmatch(pr['merge_commit_sha']) is not None and
+        type(pr.get('base')) is dict and pr['base'].get('ref') == 'main')
+    if (type(pr) is not dict or not (is_open_pr or is_merged_pr) or
+            type(pr.get('head')) is not dict or pr['head'].get('sha') != result_sha or
+            type(pr.get('base')) is not dict or
+            type(pr['base'].get('repo')) is not dict or
+            pr['base']['repo'].get('full_name') != tc._trusted_slug() or
+            type((pr.get('user') or {}).get('login')) is not str):
+        tc._stop('PR_HEAD_MISMATCH')
+    missing = []
+    ci = tc._collect_ci_evidence(pr_number=pr_number, result_sha=result_sha,
+                                 changed_paths=changed_paths, pr_merged=is_merged_pr,
+                                 pr_head_ref=pr['head'].get('ref'), profile=profile)
+    successful = set(ci['successful_checks'])
+    required_checks = set(ci['required_checks'])
+    if not required_checks.issubset(successful):
+        missing.append('REQUIRED_CI_MISSING')
+        if 'FAILED' in ci.get('check_outcomes', {}).values():
+            missing.append('REQUIRED_CI_FAILED')
+        elif 'PENDING' in ci.get('check_outcomes', {}).values():
+            missing.append('REQUIRED_CI_PENDING')
+    evidence = {'pr_number': pr_number, 'head_sha': result_sha,
+                'pr_state': 'MERGED' if is_merged_pr else 'OPEN',
+                'merge_commit_sha': pr.get('merge_commit_sha') if is_merged_pr else None,
+                'formal_review_state': NOT_REQUIRED,
+                'review_actor': None, 'reviewer_github_login': None,
+                'review_commit_sha': None, 'review_source': None,
+                'reviewer_d6_identity': None, 'reviewer_task_id': None,
+                'reviewer_session_ref': None, 'review_session_identity': None,
+                'review_task_id': task_id, 'review_run_id': run_id,
+                'review_contract_digest': contract_digest,
+                'review_binding_verified': False,
+                'required_checks': sorted(required_checks),
+                'successful_checks': sorted(successful), 'ci_head_sha': result_sha,
+                'not_run_checks': [{'name': name, 'status': 'NOT_RUN'}
+                                   for name in tc._not_run_checks(ci['docs_only'])],
+                'ci_workflow_path': ci['workflow_path'],
+                'ci_workflow_name': ci['workflow_name'],
+                'ci_workflow_id': ci['workflow_id'], 'ci_run_id': ci['run_id'],
+                'ci_run_attempt': ci['run_attempt'], 'ci_run_number': ci['run_number'],
+                'ci_check_ids': ci['check_ids']}
+    return {'evidence': evidence, 'missing_gates': sorted(set(missing))}
 
 
 def completion_ready_without_formal_review(record, head):

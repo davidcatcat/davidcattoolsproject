@@ -15905,15 +15905,11 @@ def run_task_complete(args, *, store=None, reviewer_adapter=None):
         elif no_formal_review:
             # #4139: no Reviewer is asked for or read; the exact-head CI gates
             # and the security review gate (#3628 codes) still apply.
-            github = task_completion.collect_github_evidence(
+            github = formal_review_setting.no_review_evidence(
                 pr_number=args.pr, result_sha=git_evidence['result_head'],
                 task_id=task['task_id'], run_id=task['run_id'],
                 contract_digest=task['task_binding']['contract_digest'],
-                executor_identity=git_evidence['executor_identity'],
-                executor_session_ref=initial.get('executor_session_ref'),
-                executor_native_session_id=None, reviewer_task_id=None,
-                common_dir=git_evidence['common_dir'],
-                changed_paths=_attributed_paths(git_evidence), formal_review=False)
+                changed_paths=_attributed_paths(git_evidence))
             evidence['review_pr_ci'] = github['evidence']
             missing.extend(github['missing_gates'])
             security_code = formal_review_setting.security_gate_code(
