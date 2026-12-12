@@ -86,6 +86,12 @@ function placeSection(sectionName, secVal) {
     payload.cards = [card];
     return payload;
   }
+  if (sectionName === "command") {
+    const card = validSection("card");
+    card.commands = [secVal];
+    payload.cards = [card];
+    return payload;
+  }
   if (sectionName === "ci") {
     const card = validSection("card");
     card.ci = secVal;
