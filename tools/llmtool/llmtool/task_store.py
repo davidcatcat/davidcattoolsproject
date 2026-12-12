@@ -1656,6 +1656,12 @@ def _valid_pm_session_binding(record, provenance):
 
 # An adoption audit entry: the original three fields, or those plus each side's
 # runtime, the new account and the liveness evidence the move relied on (#683).
+# #4109: every PM switch adds one entry to every open Task of the old session, so
+# a small bound was reached by age alone (32 switches in five weeks) and then
+# refused the whole switch. Old entries cannot be dropped instead: remote test
+# receipts stay bound to earlier sessions through this chain. An entry is about
+# 320 bytes, so this bound costs a record about 330 KiB at most.
+PM_SESSION_ADOPTIONS_MAX = 1024
 _PM_ADOPTION_FIELDS = frozenset(('old_session_key', 'new_session_key', 'at'))
 _PM_ADOPTION_AUDIT_FIELDS = _PM_ADOPTION_FIELDS | frozenset((
     'old_runtime', 'new_runtime', 'new_account', 'liveness'))
@@ -3885,7 +3891,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
             _fail('TASK_ABANDONMENT_INVALID')
     if 'pm_session_adoptions' in record:
         adoptions = record['pm_session_adoptions']
-        if type(adoptions) is not list or len(adoptions) > 32:
+        if type(adoptions) is not list or len(adoptions) > PM_SESSION_ADOPTIONS_MAX:
             _fail('PM_SESSION_ADOPTION_INVALID')
         for item in adoptions:
             if (type(item) is not dict or
@@ -6493,7 +6499,7 @@ class TaskStore:
         current = self.get(task_id)
         if current.get('pm_session_id') != old_session_key:
             raise TaskStoreConflict() from None
-        if len(current.get('pm_session_adoptions', [])) >= 32:
+        if len(current.get('pm_session_adoptions', [])) >= PM_SESSION_ADOPTIONS_MAX:
             _fail('PM_SESSION_ADOPTION_LIMIT')
         audit = list(current.get('pm_session_adoptions', []))
         audit.append({'old_session_key': old_session_key,

@@ -461,10 +461,26 @@ class HistoryTests(AdoptionCase):
         self.assertEqual([item['new_session_key'] for item in record['pm_session_adoptions']],
                          ['pm-' + second, 'pm-' + third])
 
+    def test_a_task_with_a_long_history_still_moves_and_keeps_every_entry(self):
+        # #4109: 32 earlier switches refused the whole PM switch. Receipts stay
+        # bound to earlier sessions through this chain, so no entry is dropped.
+        old, _, task = self.stopped_claude()
+        entry = {'old_session_key': 'pm-' + str(uuid.uuid4()),
+                 'new_session_key': 'pm-' + old, 'at': AT}
+        self.store_adoptions(task, [entry] * 32)
+        new = self.new_claude()
+        self.adopt(old, new)
+        record = self.store.get(task['task_id'])
+        self.assertEqual(record['pm_session_id'], 'pm-' + new)
+        self.assertEqual(record['pm_session_adoptions'][:32], [entry] * 32)
+        self.assertEqual(len(record['pm_session_adoptions']), 33)
+        self.assertEqual(record['pm_session_adoptions'][-1]['new_session_key'], 'pm-' + new)
+
     def test_a_task_at_the_history_limit_refuses_before_any_fence(self):
         old, _, task = self.stopped_claude()
         self.store_adoptions(task, [{'old_session_key': 'pm-' + str(uuid.uuid4()),
-                                     'new_session_key': 'pm-' + old, 'at': AT}] * 32)
+                                     'new_session_key': 'pm-' + old, 'at': AT}]
+                             * task_store_module.PM_SESSION_ADOPTIONS_MAX)
         self.assert_refused('PM_SESSION_ADOPTION_LIMIT', old, self.new_claude(), task)
         self.assertIsNone(self.fence(old))
 
