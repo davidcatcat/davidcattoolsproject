@@ -44,6 +44,7 @@ __all__ = [
     'PROJECT_LOCAL_CHECKS_INVALID',
     'PROJECT_LOCAL_CHECKS_PROJECT_INVALID',
     'PROJECT_LOCAL_CHECKS_RUN_FAILED',
+    'PROJECT_LOCAL_CHECKS_SAVE_FAILED',
     'ProjectLocalCheckOutcome',
     'ProjectLocalCheckRun',
     'ProjectLocalCheckRunResult',
@@ -60,10 +61,12 @@ PROJECT_LOCAL_CHECKS_PROJECT_INVALID = PROJECT_LOCAL_CHECKS_INVALID
 PROJECT_LOCAL_CHECKS_HEAD_INVALID = PROJECT_LOCAL_CHECKS_INVALID
 PROJECT_LOCAL_CHECKS_CHECKS_INVALID = PROJECT_LOCAL_CHECKS_INVALID
 PROJECT_LOCAL_CHECKS_RUN_FAILED = 'PROJECT_LOCAL_CHECKS_RUN_FAILED'
+PROJECT_LOCAL_CHECKS_SAVE_FAILED = 'PROJECT_LOCAL_CHECKS_SAVE_FAILED'
 
 _REFUSAL_CODES = frozenset((
     PROJECT_LOCAL_CHECKS_INVALID,
     PROJECT_LOCAL_CHECKS_RUN_FAILED,
+    PROJECT_LOCAL_CHECKS_SAVE_FAILED,
 ))
 
 _EXECUTION_MODES = frozenset(('local', 'remote', 'github'))
@@ -215,6 +218,17 @@ def run_project_local_checks(
             ) from None
         if type(outcome) is not LocalCheckResult:
             raise ProjectLocalChecksError(PROJECT_LOCAL_CHECKS_RUN_FAILED)
-        save(project, head, check.name, outcome)
+        try:
+            save(project, head, check.name, outcome)
+        except Exception:
+            save_failed = True
+        else:
+            save_failed = False
+        if save_failed:
+            # Raised outside the handler so the original exception is not
+            # attached as this error's cause or context.
+            raise ProjectLocalChecksError(
+                PROJECT_LOCAL_CHECKS_SAVE_FAILED
+            ) from None
         outcomes.append(ProjectLocalCheckRun(name=check.name, result=outcome))
     return tuple(outcomes)

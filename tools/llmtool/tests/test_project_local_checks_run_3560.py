@@ -40,6 +40,9 @@ FAILING_CHECK = "lint"
 THIRD_CHECK = "types"
 SYNTHETIC_COMMAND = "synthetic-command-marker"
 SYNTHETIC_EXCEPTION = "synthetic-run-value-marker"
+SAVE_FAILURE_PATH = "/synthetic/exported/path"
+SAVE_FAILURE_COMMAND = "synthetic-save-command-marker"
+SAVE_FAILURE_OUTPUT = "synthetic save output marker"
 
 
 def _digest(letter: str) -> StreamDigest:
@@ -96,6 +99,20 @@ class _SaveRecorder:
 
     def __call__(self, project, head, check_name, result):
         self.calls.append((project, head, check_name, result))
+        return Path("/synthetic/ignored")
+
+
+class _SaveRecorderFailingSecond:
+    """A save stand-in whose second call raises the given exception."""
+
+    def __init__(self, error):
+        self.calls = []
+        self._error = error
+
+    def __call__(self, project, head, check_name, result):
+        self.calls.append((project, head, check_name, result))
+        if len(self.calls) == 2:
+            raise self._error
         return Path("/synthetic/ignored")
 
 
@@ -207,6 +224,56 @@ class ProjectLocalChecksRunTests(unittest.TestCase):
         self.assertEqual(
             outcomes[1].refusal_code, SELFDEV_LOCAL_TREE_DIRTY
         )
+
+    def test_a_save_failure_is_sanitized_and_stops_the_remaining_checks(self):
+        first = _result()
+        save_error = RuntimeError(
+            " ".join(
+                (SAVE_FAILURE_PATH, SAVE_FAILURE_COMMAND, SAVE_FAILURE_OUTPUT)
+            )
+        )
+        run = _RunRecorder((first, _result(), _result()))
+        save = _SaveRecorderFailingSecond(save_error)
+
+        with self.assertRaises(runner.ProjectLocalChecksError) as raised:
+            runner.run_project_local_checks(
+                PROJECT,
+                (
+                    _local(PASSING_CHECK, "first-synthetic-command"),
+                    _local(FAILING_CHECK, "second-synthetic-command"),
+                    _local(THIRD_CHECK, "third-synthetic-command"),
+                ),
+                REPOSITORY,
+                HEAD,
+                run=run,
+                save=save,
+            )
+
+        error = raised.exception
+        self.assertEqual(
+            error.code, runner.PROJECT_LOCAL_CHECKS_SAVE_FAILED
+        )
+        self.assertEqual(
+            str(error), runner.PROJECT_LOCAL_CHECKS_SAVE_FAILED
+        )
+        # The first result was saved before the failure and the later check
+        # was never run.
+        self.assertEqual(
+            [call[2] for call in save.calls],
+            [PASSING_CHECK, FAILING_CHECK],
+        )
+        self.assertEqual(len(run.calls), 2)
+        self.assertIsNone(error.__cause__)
+        self.assertIsNone(error.__context__)
+        self.assertNotIn(save_error, error.args)
+        for text in (
+            SAVE_FAILURE_PATH,
+            SAVE_FAILURE_COMMAND,
+            SAVE_FAILURE_OUTPUT,
+        ):
+            self.assertNotIn(text, str(error))
+            self.assertNotIn(text, repr(error))
+            self.assertNotIn(text, repr(error.args))
 
     def test_other_modes_are_neither_run_nor_saved_nor_reported(self):
         remote = ProjectCheck(
