@@ -30,8 +30,12 @@ class GitError(Exception):
         super().__init__(f"{reason}: git {subcommand}")
 
 
-def run_git(cwd: str, args: Sequence[str], *, ok_statuses: Sequence[int] = (0,)) -> tuple[int, str]:
+def run_git(cwd: str, args: Sequence[str], *, ok_statuses: Sequence[int] = (0,),
+            timeout: float | None = None) -> tuple[int, str]:
     """Run ``git <args>`` in ``cwd``; return its exit status and output text.
+
+    ``timeout`` is the wait in seconds for this call; without it the call
+    waits ``TIMEOUT_SECONDS``.
 
     Raises :class:`GitError` for a refused request, a call that did not start
     or finish, and any exit status outside ``ok_statuses``.  Git's own error
@@ -45,13 +49,17 @@ def run_git(cwd: str, args: Sequence[str], *, ok_statuses: Sequence[int] = (0,))
     built = git_cmdline(args)
     if built is None:
         raise GitError("GIT_ARGUMENTS_REFUSED", subcommand)
+    if timeout is None:
+        timeout = TIMEOUT_SECONDS
+    elif type(timeout) not in (int, float) or not timeout > 0:
+        raise GitError("GIT_TIMEOUT_INVALID", subcommand)
     command, env = built
     started, timed_out, status, output = True, False, 0, b""
     try:
         done = subprocess.run(
             command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=TIMEOUT_SECONDS, check=False,
+            timeout=timeout, check=False,
         )
         status, output = done.returncode, done.stdout
     except subprocess.TimeoutExpired:
