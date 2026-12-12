@@ -434,6 +434,91 @@ class OpenCodeEndWriterTests(unittest.TestCase):
         self.assertEqual(written.developer['run_place'], MAC)
 
 
+class _InterruptWithFacts(KeyboardInterrupt):
+    """An interrupt that carries facts recorded at a host's launch boundary."""
+
+    def __init__(self, **facts):
+        super().__init__()
+        for name, value in facts.items():
+            setattr(self, name, value)
+
+
+class OpenCodeInterruptedHostTests(unittest.TestCase):
+    """Security v93 F1: an interrupted remote run call names a host only from a
+    fact recorded at its launch boundary, never from the attempt count alone.
+
+    The real adapter loop runs; only its one-host step is replaced. That step
+    makes the attempt's own pre-launch check (so the attempt is counted) and
+    then ends the attempt with the given outcome. The interruption is saved
+    through the delegate's own interruption writer and the store's check of
+    the field. No connection or process is made.
+    """
+
+    HOSTS = OpenCodeRunPlaceTests.HOSTS[:2]
+
+    def _interrupted(self, hosts, outcomes):
+        source = submission_cli._OpenCodeRunPlace(hosts)
+        pending = list(outcomes)
+
+        def one_host(*, prelaunch_validate, **kwargs):
+            prelaunch_validate()
+            raise pending.pop(0)
+
+        written = _WrittenRecord()
+        # A field left from an earlier record is never kept for this run.
+        developer = {'provider_profile': 'opencode', 'run_place': dict(MAC)}
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(opencode_direct_developer, '_run_remote', one_host):
+            try:
+                opencode_direct_developer.run(
+                    root=root, read_paths=['notes.txt'], write_paths=['notes.txt'],
+                    prompt='Edit notes.txt.', prelaunch_validate=source.wrap(lambda: True),
+                    dispatch_store=object(), dispatch_task_id='task-1',
+                    host_entry=hosts[0], more_host_entries=tuple(hosts[1:]),
+                    head_sha='0' * 40, ref='task-branch')
+            except KeyboardInterrupt as error:
+                # As the delegate's interruption writer records it.
+                submission_cli._persist_opencode_interruption(
+                    written, 'task-1', developer, error,
+                    model=opencode_direct_developer.MODEL, expected_developer={},
+                    run_place=source.place(error))
+        self.assertEqual(pending, [])
+        self.assertIsNotNone(written.developer, 'the run call was not interrupted')
+        self.assertEqual(written.developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+        self.assertEqual(written.developer['error_code'], 'OPENCODE_INTERRUPTED')
+        # The saved record passes the store's check of the field.
+        self.assertIsNone(written.refusal)
+        return written.developer
+
+    def test_an_interruption_without_a_boundary_fact_saves_no_place(self):
+        cases = (
+            # One named host, interrupted in its attempt.
+            (self.HOSTS[:1], (KeyboardInterrupt(),)),
+            # The first host is full; the second's attempt is interrupted.
+            (self.HOSTS, (_not_launched(rdr.REMOTE_HOST_BUSY), KeyboardInterrupt())),
+        )
+        for hosts, outcomes in cases:
+            with self.subTest(hosts=len(hosts)):
+                developer = self._interrupted(hosts, outcomes)
+                self.assertNotIn('run_place', developer)
+
+    def test_an_interruption_with_a_boundary_fact_saves_that_host(self):
+        cases = (
+            # The interrupt names the host it was launched on.
+            (self.HOSTS, (_not_launched(rdr.REMOTE_HOST_BUSY),
+                          _InterruptWithFacts(executed_host='buildbox')),
+             {'where': 'HOST', 'alias': 'buildbox'}),
+            # The interrupt carries the remote run's own launch state.
+            (self.HOSTS[:1],
+             (_InterruptWithFacts(launch_state=rdr.LAUNCH_STATE_LAUNCHED),),
+             _position(1)),
+        )
+        for hosts, outcomes, expected in cases:
+            with self.subTest(expected=expected):
+                developer = self._interrupted(hosts, outcomes)
+                self.assertEqual(developer['run_place'], expected)
+
+
 class OpenCodeStoredPlaceTests(unittest.TestCase):
     """Review v1 F1: the Developer record an OpenCode run with named hosts
     stores, through the delegate's own writer steps (_OpenCodeRunPlace and
