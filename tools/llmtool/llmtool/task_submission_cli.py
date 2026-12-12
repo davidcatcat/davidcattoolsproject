@@ -889,6 +889,12 @@ def _direct_result_packet(task, developer, executor_task_id, evidence):
         if outside_reads is not None:
             packet['developer_outside_reads'] = _developer_outside_reads_packet(
                 outside_reads)
+    commands = developer.get(claude_run_commands.FIELD)
+    if type(commands) is list and claude_run_commands.valid_commands(commands):
+        # #4139: the commands the run started and their ends, from the run's
+        # own event stream; no command output.
+        packet['developer_commands'] = {'label': DEVELOPER_OUTSIDE_READS_LABEL,
+                                        'commands': [dict(item) for item in commands]}
     if 'stderr_excerpt' in developer:
         # #2503: the CLI's stderr tail, kept apart from the Developer's own claims.
         packet['developer_stderr'] = {'label': 'Developer-runtime, unverified',

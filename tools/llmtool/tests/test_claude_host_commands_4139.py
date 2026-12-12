@@ -6,22 +6,32 @@ never on the Owner's Mac; the PM is told what was run).
 
 No SSH, network, host access or provider process: the Claude runs go through
 the injected transports and route runner of test_remote_claude_route_wiring_3718
-(as test_developer_run_place_3963 does). Commands and outputs are fixed,
-non-secret words only (Owner #763 A).
+(as test_developer_run_place_3963 does). The stream-filter tests run the real
+host script locally through the stand-in sandbox of
+test_remote_run_process_3718, with a stand-in CLI that only prints a recorded
+event stream (as test_remote_claude_stream_bound_3718 does). Commands and
+outputs are fixed, non-secret words only (Owner #763 A).
 """
 
 from __future__ import annotations
 
+import base64
 import json
+import shutil
 import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from llmtool import claude_run_commands as commands
+from llmtool import remote_run_process as rrp
 from llmtool import task_store
 from llmtool import task_submission_cli as cli
 from llmtool.developer_routes import RouteError, load_route_config, resolve_route_max_diff_bytes
-from llmtool.developer_routes.claude import ClaudeRoute
+from llmtool.developer_routes.base import MAX_STDOUT_BYTES
+from llmtool.developer_routes.claude import ClaudeRoute, _ClaudeStdoutCollector
 from llmtool.errors import LLMToolError
 
 from test_claude_several_hosts_3718 import FIRST, SECOND, _first, _run_with_full, _second, _setting
@@ -29,6 +39,8 @@ from test_remote_claude_route_wiring_3718 import (
     EFFORT, LOCAL_EXECUTABLE, MODEL, SESSION, STARTED, _DirTransport, _ProcessTransport, _Run,
     _TmpCase, _expected_args, _local_runner, _never, _payload, _remote_setting, setUpModule,
     tearDownModule)
+from test_remote_run_process_3718 import (
+    _STANDIN_SANDBOX_BODY, _local_script_transport, _make_standin_executable)
 
 __all__ = ('setUpModule', 'tearDownModule')
 
@@ -69,19 +81,26 @@ def _bash_result(tool_id, is_error, text):
          'content': text}]}}
 
 
+RESULT_EVENT = {'type': 'result', 'subtype': 'success', 'is_error': False,
+                'session_id': SESSION, 'result': 'Changed src.py.',
+                'usage': {'input_tokens': 3, 'output_tokens': 2},
+                'modelUsage': {MODEL: {'outputTokens': 2}}}
+
+
+def _lines(events):
+    return b''.join(json.dumps(event).encode('utf-8') + b'\n' for event in events)
+
+
 def _command_stream():
     """A recorded run: a test run that passed, a build that failed, and a
     listing whose result never came back."""
-    events = [
+    return _lines([
         {'type': 'system', 'subtype': 'init'},
         _bash('toolu_a', TEST_COMMAND), _bash_result('toolu_a', False, TEST_OUTPUT),
         _bash('toolu_b', BUILD_COMMAND), _bash_result('toolu_b', True, BUILD_OUTPUT),
         _bash('toolu_c', LIST_COMMAND),
-        {'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': SESSION,
-         'result': 'Changed src.py.', 'usage': {'input_tokens': 3, 'output_tokens': 2},
-         'modelUsage': {MODEL: {'outputTokens': 2}}},
-    ]
-    return b''.join(json.dumps(event).encode('utf-8') + b'\n' for event in events)
+        RESULT_EVENT,
+    ])
 
 
 class _CommandTransport(_ProcessTransport):
@@ -247,6 +266,159 @@ class CommandRecordTests(unittest.TestCase):
         self.assertEqual(found[1], {'command': 'make build make test',
                                     'end': commands.END_NO_RESULT})
         self.assertTrue(commands.valid_commands(found))
+
+
+def _kept_command(tool_id, command):
+    return {'type': 'assistant', 'message': {'content': [
+        {'type': 'tool_use', 'name': 'Bash', 'input': {'command': command}, 'id': tool_id}]}}
+
+
+def _kept_result(tool_id, is_error):
+    return {'type': 'user', 'message': {'content': [
+        {'type': 'tool_result', 'tool_use_id': tool_id, 'is_error': is_error}]}}
+
+
+# What may cross from the host for _command_stream(): ids, bounded commands
+# and failure flags only.
+EXPECTED_KEPT = [_kept_command('toolu_a', TEST_COMMAND), _kept_result('toolu_a', False),
+                 _kept_command('toolu_b', BUILD_COMMAND), _kept_result('toolu_b', True),
+                 _kept_command('toolu_c', LIST_COMMAND), RESULT_EVENT]
+
+
+def _events(stream):
+    return [json.loads(line) for line in stream.decode('utf-8').splitlines() if line.strip()]
+
+
+def _file_tool_args(prompt):
+    return ClaudeRoute({'executable': LOCAL_EXECUTABLE}).build_argv(
+        LOCAL_EXECUTABLE, {'model': MODEL, 'effort': EFFORT, 'prompt': prompt})[1:]
+
+
+def _host_stdout(frames):
+    """The stdout bytes the host script itself sent, from its raw frames."""
+    pos = frames.index(b'\n') + 1
+    out = bytearray()
+    while pos < len(frames):
+        nl = frames.index(b'\n', pos)
+        header = frames[pos:nl]
+        pos = nl + 1
+        if header[:2] in (b'O ', b'E ', b'G '):
+            size = int(header[2:])
+            if header[:1] == b'O':
+                out.extend(frames[pos:pos + size])
+            pos += size
+    return bytes(out)
+
+
+def _script_payload(script):
+    marker = "base64.b64decode('"
+    start = script.index(marker) + len(marker)
+    return json.loads(base64.b64decode(script[start:script.index("'", start)]).decode('utf-8'))
+
+
+class HostStreamFilterTests(unittest.TestCase):
+    """The real host script and the Mac receipt filter, from one recorded stream."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._sandbox_dir = tempfile.mkdtemp(prefix='commands-sandbox-')
+        tool = Path(cls._sandbox_dir) / 'bwrap'
+        tool.write_text(f'#!{sys.executable} -IS\n{_STANDIN_SANDBOX_BODY}', encoding='utf-8')
+        tool.chmod(0o755)
+        cls._sandbox_tool = str(tool)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._sandbox_dir, ignore_errors=True)
+
+    def setUp(self):
+        handle = tempfile.TemporaryDirectory()
+        self.addCleanup(handle.cleanup)
+        self.tmp = Path(handle.name)
+        self.remote = self.tmp / 'remote'
+        self.remote.mkdir()
+        self.config = self.tmp / 'config'
+        self.config.mkdir()
+        self.frames = []
+        self.scripts = []
+
+    def _run(self, raw, args, *, max_stdout_bytes=65536):
+        body = ('import sys\n'
+                f'sys.stdout.buffer.write({raw!r})\n'
+                'sys.stdout.buffer.flush()\n')
+        cli_path = _make_standin_executable(self.tmp, 'fake_claude.py', body)
+        inner = _local_script_transport()
+
+        def transport(argv, script, timeout):
+            self.scripts.append(script)
+            result = inner(argv, script, timeout)
+            self.frames.append(result.stdout)
+            return result
+
+        runner = rrp.build_remote_runner(
+            host='host.example', user='runner', remote_executable=str(cli_path),
+            remote_dir=str(self.remote), expected_executable=LOCAL_EXECUTABLE,
+            config_dir=str(self.config), max_stdout_bytes=max_stdout_bytes,
+            sandbox_executable=self._sandbox_tool, transport=transport)
+        return runner([LOCAL_EXECUTABLE, *args], str(self.remote), {}, 30)
+
+    def test_with_the_setting_on_only_ids_commands_and_failure_flags_cross(self):
+        raw = _command_stream()
+        code, out, _err = self._run(raw, _command_args('prompt'))
+        self.assertEqual(code, 0)
+        self.assertIs(_script_payload(self.scripts[0]).get('claude_commands'), True)
+        # The host-side filter: what the host itself sent.
+        host_sent = _host_stdout(self.frames[0])
+        self.assertEqual(_events(host_sent), EXPECTED_KEPT)
+        for text in (TEST_OUTPUT, BUILD_OUTPUT, 'step'):
+            self.assertNotIn(text.encode('utf-8'), host_sent)
+        # The Mac-side filter, fed the same recorded stream, keeps the same.
+        receipt = rrp._ClaudeStreamFilter(MAX_STDOUT_BYTES, commands=True)
+        self.assertEqual(receipt.feed(raw) + receipt.finish(), host_sent)
+        self.assertEqual(out, host_sent)
+        collector = _ClaudeStdoutCollector(MAX_STDOUT_BYTES, commands=True)
+        collector.feed(raw)
+        self.assertEqual(collector.finish(), host_sent)
+        # The Developer record is filled from that filtered stream.
+        route = ClaudeRoute({'executable': LOCAL_EXECUTABLE})
+        route._command_tool = True
+        parsed = route.parse_output(out, b'', '')
+        self.assertEqual(parsed['status'], 'DONE')
+        self.assertEqual(route.run_commands(), EXPECTED_COMMANDS)
+
+    def test_with_the_setting_off_the_stream_is_that_of_main(self):
+        raw = _command_stream()
+        code, out, _err = self._run(raw, _file_tool_args('prompt'))
+        self.assertEqual(code, 0)
+        self.assertNotIn('claude_commands', _script_payload(self.scripts[0]))
+        self.assertEqual(_events(out), [RESULT_EVENT])
+        self.assertEqual(_host_stdout(self.frames[0]), out)
+        receipt = rrp._ClaudeStreamFilter(MAX_STDOUT_BYTES)
+        self.assertEqual(receipt.feed(raw) + receipt.finish(), out)
+
+    def test_many_or_very_long_commands_are_cut_at_the_bound_of_main(self):
+        many = []
+        for index in range(200):
+            many.append(_bash('toolu_%d' % index, LIST_COMMAND))
+            many.append(_bash_result('toolu_%d' % index, False, TEST_OUTPUT))
+        very_long = [_bash('toolu_long', 'echo ' + 'w' * 8192)]
+        for name, events in (('many', many), ('long', very_long)):
+            raw = _lines(events + [RESULT_EVENT])
+            with self.subTest(stream=name):
+                with self.assertRaises(RouteError) as caught:
+                    self._run(raw, _command_args('prompt'), max_stdout_bytes=4096)
+                self.assertEqual(caught.exception.code, rrp.REMOTE_OUTPUT_TOO_LARGE)
+                # Fed as the host reads it: chunks of at most 8192 bytes.
+                receipt = rrp._ClaudeStreamFilter(4096, commands=True)
+                with self.assertRaises(rrp._ClaudeStreamTooLarge):
+                    for start in range(0, len(raw), 8192):
+                        receipt.feed(raw[start:start + 8192])
+                    receipt.finish()
+        # Under a larger bound one long command keeps only its bounded text.
+        receipt = rrp._ClaudeStreamFilter(65536, commands=True)
+        kept = receipt.feed(_lines(very_long)) + receipt.finish()
+        self.assertEqual(_events(kept), [_kept_command(
+            'toolu_long', ('echo ' + 'w' * 8192)[:commands.MAX_COMMAND_CHARS])])
 
 
 class StoreFieldTests(unittest.TestCase):
