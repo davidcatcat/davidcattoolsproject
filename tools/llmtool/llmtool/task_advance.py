@@ -10024,6 +10024,83 @@ def _advance_refused(task_id, code):
             'next': 'REFUSED', 'codes': [code], 'acked': []}
 
 
+# #4116: a Task that another live Task continues must not run a step itself.
+TASK_ADVANCE_CONTINUED = 'TASK_ADVANCE_CONTINUED'
+
+
+def _is_abandoned(record):
+    """True when a Task records an abandonment (the #1019 closed marker)."""
+    return type(record) is dict and record.get('abandonment') is not None
+
+
+def _newest_live_continuation(store, task_id):
+    """(newest live Task continuing task_id, in_doubt).
+
+    Follows ``continues`` links forward from task_id. An abandoned Task is not
+    live, so a Task whose continuations are all abandoned has no live
+    continuation (None, False). A fork of two live continuations, a loop, an
+    over-long chain or an unreadable record is doubt (None, True), so the
+    caller names no Task rather than guessing.
+    """
+    if type(task_id) is not str or not task_id:
+        return None, True
+    records = lineage_counts.store_records(store)
+    if records is None or task_id not in records:
+        return None, True
+    start = records.get(task_id)
+    if type(start) is not dict or start.get('task_id') != task_id:
+        return None, True
+    children = {}
+    for other_id, other in records.items():
+        if (type(other) is not dict or type(other_id) is not str or
+                other.get('task_id') != other_id):
+            return None, True
+        link = other.get('continues')
+        if link is not None and type(link) is not str:
+            # A malformed continuation link leaves the forward walk unreadable.
+            return None, True
+        if type(link) is str:
+            children.setdefault(link, []).append(other_id)
+    newest = None
+    seen = {task_id}
+    current = task_id
+    while True:
+        found = children.get(current, [])
+        live = []
+        for child in found:
+            child_record = records.get(child)
+            if type(child_record) is not dict or child_record.get('task_id') != child:
+                return None, True
+            if not _is_abandoned(child_record):
+                live.append(child)
+        if len(live) > 1:
+            return None, True
+        if not live:
+            return newest, False
+        child = live[0]
+        if child in seen or len(seen) >= lineage_counts.MAX_CHAIN:
+            return None, True
+        seen.add(child)
+        newest = child
+        current = child
+
+
+def _continued_refusal(task_id, newest, *, merge):
+    """The TASK_ADVANCE_CONTINUED refusal, naming newest when it is known."""
+    if newest is None:
+        result = None
+        next_action = 'MERGE_REFUSED' if merge else 'REFUSED'
+    else:
+        result = {'continued_task_id': newest}
+        next_action = (f'llmtool task advance {newest} --merge' if merge
+                       else f'llmtool task advance {newest}')
+    if merge:
+        return {'task_id': task_id, 'step': 'MERGE_REFUSED', 'result': result,
+                'next': next_action, 'codes': [TASK_ADVANCE_CONTINUED], 'acked': []}
+    return {'task_id': task_id, 'step': 'REFUSED', 'result': result,
+            'next': next_action, 'codes': [TASK_ADVANCE_CONTINUED], 'acked': []}
+
+
 def _repair_has_result(developer):
     """True when a repair Developer recorded a result that can carry a commit.
 
@@ -10551,6 +10628,11 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
             # advance does.
             planned['next'] = result['next']
             planned['result'] = result.get('result')
+        if TASK_ADVANCE_CONTINUED in planned['codes']:
+            # #4116: the refusal names the Task to rerun, as the real advance does.
+            if type(result.get('next')) is str:
+                planned['next'] = result['next']
+            planned['result'] = result.get('result')
         if (VERDICT_POST_IN_PROGRESS in planned['codes'] and
                 type(result.get('next')) is str):
             # #3273: the wait names its detail and next step, as the real advance does.
@@ -10641,6 +10723,12 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         record = store.get(task_id)
     except Exception:
         return _advance_refused(task_id, 'TASK_RECORD_UNAVAILABLE')
+    # #4116: refuse before any step when another live Task continues this one.
+    # The check runs under the caller's advance lease (plan mode reads only).
+    if callable(getattr(store, 'task_ids', None)):
+        newest, doubt = _newest_live_continuation(store, task_id)
+        if doubt or newest is not None:
+            return _continued_refusal(task_id, newest, merge=merge)
     # #1019: taken now, so an outcome stored during this call is not in it.
     read_outcomes = _outcome_digests(record)
     lineage = record.get('lineage') if isinstance(record, dict) else None
