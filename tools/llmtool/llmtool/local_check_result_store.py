@@ -424,6 +424,12 @@ def save_local_check_result(
             raise LocalCheckResultStoreError(
                 LOCAL_CHECK_RESULT_WRITE_FAILED
             )
+        if target_stat.st_uid != os.geteuid() or (
+            stat.S_IMODE(target_stat.st_mode) & 0o077
+        ) != 0:
+            raise LocalCheckResultStoreError(
+                LOCAL_CHECK_RESULT_FILE_UNSAFE
+            )
 
     try:
         return write_project_file(target, raw)

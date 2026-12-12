@@ -352,6 +352,29 @@ class LocalCheckResultStoreTest(unittest.TestCase):
                 finally:
                     directory.chmod(0o700)
 
+    def test_saving_over_a_file_with_group_or_other_bits_is_refused_unchanged(
+        self,
+    ):
+        target = store.save_local_check_result(PROJECT, HEAD, CHECK, _result())
+        original = target.read_bytes()
+
+        for mode in (0o640, 0o604):
+            with self.subTest(mode=oct(mode)):
+                target.chmod(mode)
+                self._assert_refusal(
+                    store.LOCAL_CHECK_RESULT_FILE_UNSAFE,
+                    store.save_local_check_result,
+                    PROJECT,
+                    HEAD,
+                    CHECK,
+                    _result(STATUS_TIMEOUT, None),
+                    forbidden=(PROJECT, HEAD, CHECK, str(target)),
+                )
+                self.assertEqual(target.read_bytes(), original)
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), mode)
+
+        target.chmod(0o600)
+
     def test_invalid_inputs_are_refused_before_any_file_is_touched(self):
         result = _result()
         for bad_project in ("Bad_Project", "../bad", "", None):
