@@ -348,21 +348,38 @@ class CodexDirectDeveloperTests(unittest.TestCase):
         self.assertEqual(caught.exception.direct_codex_code, 'CODEX_INTERRUPTED')
         self.assertEqual(caught.exception.process_exit_code, -15)
 
-    def test_stdout_cap_error_survives_cleanup_signal_with_observed_facts(self):
+    def test_large_usage_line_before_final_result(self):
+        thread, final, _, _ = self.events(self.final).split('\n')
+        usage = json.dumps({'type': 'turn.completed', 'detail': 'x' * (3 * 1024 * 1024),
+                            'usage': {'input_tokens': 13, 'output_tokens': 8}})
+        raw = '\n'.join((thread, usage, final, ''))
+        self.write_fake(raw)
+
+        result = self.run_fake()
+        self.assertEqual(result.thread_id, self.THREAD)
+        self.assertEqual(result.usage, dict(prompt_tokens=13, completion_tokens=8,
+                                            total_tokens=21))
+        self.assertEqual(result.final_message, json.dumps(self.final))
+        self.assertEqual(dict(status=result.status, summary=result.summary,
+                              tests=list(result.tests), self_review=result.self_review,
+                              blocked_reason=result.blocked_reason), self.final)
+        self.assertEqual(result.stdout_sha256, hashlib.sha256(raw.encode()).hexdigest())
+
+    def test_large_malformed_stdout_records_full_digest(self):
         self.write_fake_script("sys.stdout.write('x' * (1024 * 1024 + 1));"
-                               "sys.stdout.flush()\n")
+                               "sys.stdout.flush()\n", hold_open=0)
 
         with self.assertRaises(direct.DirectCodexError) as caught:
             self.run_fake()
 
         error = caught.exception
-        self.assertEqual(error.direct_codex_code, 'CODEX_OUTPUT_TOO_LARGE')
-        self.assertEqual(error.process_exit_code, -9)
+        self.assertEqual(error.direct_codex_code, 'CODEX_EVENT_INVALID')
+        self.assertEqual(error.process_exit_code, 0)
         self.assertEqual(error.cleanup_status, 'CONFIRMED')
         self.assertIsInstance(error.elapsed_ms, int)
         self.assertGreaterEqual(error.elapsed_ms, 0)
         self.assertEqual(error.stdout_sha256,
-                         hashlib.sha256(b'x' * direct.MAX_OUTPUT_BYTES).hexdigest())
+                         hashlib.sha256(b'x' * (1024 * 1024 + 1)).hexdigest())
 
     def test_stderr_cap_error_survives_cleanup_signal_with_observed_facts(self):
         self.write_fake_script("sys.stderr.write('e' * (64 * 1024 + 1));"
