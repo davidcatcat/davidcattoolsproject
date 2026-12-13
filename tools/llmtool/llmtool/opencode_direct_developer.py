@@ -25,6 +25,7 @@ import time
 from . import authorization_workflow_grant
 from .errors import LLMToolError
 from . import developer_stderr
+from . import opencode_run_commands
 from . import worker_dispatch
 from .opencode_worker import _observe_exit_without_reap, _path
 from .providers.cli_lifecycle import CLIProcessLifecycle
@@ -100,9 +101,10 @@ class DirectOpenCodeError(LLMToolError):
                  started_at=None, ended_at=None, native_session_id=None,
                  provider_evidence=None, stderr_excerpt=None,
                  launch_state=None, fallback_reason=None, executed_host=None,
-                 executed_on=None):
+                 executed_on=None, commands=None):
         super().__init__('OpenCode Developer execution unavailable; details omitted')
         self.direct_opencode_code = code
+        self.commands = commands
         self.attempted = attempted
         self.cleanup_status = cleanup_status
         self.process_exit_code = process_exit_code
@@ -166,6 +168,7 @@ class DirectResult:
     fallback_reason: str | None = None
     # #4028: the name of the remote host that ran it; None for a run on the Mac.
     executed_host: str | None = None
+    commands: list | None = None
 
 
 def _reject(code):
@@ -535,7 +538,7 @@ def _valid_paths(root, read_paths, write_paths, *, workflow_grant_base_commit=No
             _reject('OPENCODE_SCOPE_INVALID')
 
 
-def _read_scoped_file(root, name):
+def _read_scoped_file(root, name, *, blob=None):
     """Read one regular file through no-follow directory descriptors."""
     parts = name.split('/')
     directory_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | os.O_NOFOLLOW
@@ -549,6 +552,8 @@ def _read_scoped_file(root, name):
             try:
                 next_fd = os.open(part, directory_flags, dir_fd=current_fd)
             except FileNotFoundError:
+                if blob is not None:
+                    _reject('OPENCODE_SOURCE_UNAVAILABLE')
                 return None
             if current_fd != root_fd:
                 os.close(current_fd)
@@ -557,6 +562,8 @@ def _read_scoped_file(root, name):
             fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                          dir_fd=current_fd)
         except FileNotFoundError:
+            if blob is not None:
+                _reject('OPENCODE_SOURCE_UNAVAILABLE')
             return None
         try:
             before = os.fstat(fd)
@@ -575,9 +582,18 @@ def _read_scoped_file(root, name):
                                      info.st_mtime_ns, info.st_ctime_ns)
             if identity(before) != identity(after) or len(raw) != before.st_size:
                 _reject('OPENCODE_SOURCE_CHANGED')
+            if blob is not None:
+                # The host materializes raw Git blobs. Never accept a different
+                # local file (including a locally substituted binary) in its place.
+                digest = hashlib.sha1(b'blob %d\0' % len(raw))
+                digest.update(raw)
+                if digest.hexdigest() != blob:
+                    _reject('OPENCODE_SOURCE_CHANGED')
             try:
                 bytes(raw).decode('utf-8')  # UTF-8 check only; the text is not kept
             except UnicodeError:
+                if blob is not None:
+                    return None  # non-text blob outside the explicit read screen
                 _reject('OPENCODE_SOURCE_INVALID')
             return {
                 'path': name, 'device': before.st_dev, 'inode': before.st_ino,
@@ -591,6 +607,31 @@ def _read_scoped_file(root, name):
         if current_fd != root_fd:
             os.close(current_fd)
         os.close(root_fd)
+
+
+def _command_sources_ok(root, head_sha):
+    """Screen the committed tree without applying the Task path allowlist."""
+    from . import task_completion
+    try:
+        if type(head_sha) is not str or not re.fullmatch('[0-9a-f]{40}', head_sha):
+            return False
+        tree = task_completion._git(root, ('ls-tree', '-r', '-z', '--full-tree', head_sha))
+        if not tree.endswith(b'\0'):
+            return False
+        for record in tree[:-1].split(b'\0'):
+            meta, name = record.split(b'\t', 1)
+            mode, kind, oid = meta.decode('ascii').split()
+            if mode == '160000' and kind == 'commit':
+                continue  # prepared as an empty directory
+            if mode not in ('100644', '100755') or kind != 'blob':
+                return False
+            path = name.decode('utf-8')
+            if any(part in ('', '.', '..') for part in path.split('/')):
+                return False
+            _read_scoped_file(root, path, blob=oid)
+        return True
+    except Exception:
+        return False
 
 
 def _screen_sources(root, read_paths):
@@ -1019,7 +1060,7 @@ def _name_full_host_fallback(exc, fallback_reason):
 
 def _remote_error(remote, *, source_bytes, source_file_count,
                   source_manifest_sha256, task_id, run_id, started_at, ended_at,
-                  elapsed_ms, fallback_reason=None, host=None):
+                  elapsed_ms, fallback_reason=None, host=None, commands=None):
     """Build the caller's error from the remote run's own result."""
     launch_state = _remote_launch_state(remote)
     return DirectOpenCodeError(
@@ -1041,6 +1082,7 @@ def _remote_error(remote, *, source_bytes, source_file_count,
         launch_state=launch_state,
         fallback_reason=fallback_reason,
         executed_host=(host if launch_state != _REMOTE_NOT_LAUNCHED else None),
+        commands=commands if launch_state == _REMOTE_LAUNCHED else None,
     )
 
 
@@ -1050,7 +1092,7 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
                 spawn_authorization, source_bytes, source_file_count,
                 source_manifest_sha256, source_manifest,
                 dir_transport=None, process_transport=None,
-                authorized=False, run_id=None):
+                authorized=False, run_id=None, command_tool=False):
     """Run the same OpenCode Task through the remote run (#3987).
 
     Every pre-start refusal of a run on the Mac has already happened; this adds
@@ -1093,6 +1135,11 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
     remote_executable = (host_entry.get('executable')
                          if isinstance(host_entry, Mapping) else None)
     host_name = host_entry.get('host') if isinstance(host_entry, Mapping) else None
+    commands = None
+    if command_tool and host_name:
+        # Both agent and global permissions share this run's fresh rule list.
+        config['permissions'].append({'action': 'bash', 'resource': '*', 'effect': 'allow'})
+        commands = []
     cli_arguments = _cli_arguments(model)
     started = time.monotonic()
     started_at = _utc_now()
@@ -1110,6 +1157,8 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
         if (type(code) is not int or type(stdout) is not bytes or
                 type(stderr) is not bytes):
             raise RouteError('OPENCODE_REMOTE_RESULT_INVALID')
+        if commands is not None:
+            commands.extend(opencode_run_commands.collect_commands(_json_event_prefix(stdout)[0]))
         if code != 0:
             failure_code = (_classify_provider_error(stdout, stderr=stderr) or
                             'OPENCODE_PROVIDER_FAILED')
@@ -1161,7 +1210,7 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
             source_manifest_sha256=source_manifest_sha256,
             task_id=dispatch_task_id, run_id=run_id, started_at=started_at,
             ended_at=ended_at, elapsed_ms=elapsed,
-            fallback_reason=_remote_fallback_reason(remote), host=host_name)
+            fallback_reason=_remote_fallback_reason(remote), host=host_name, commands=commands)
     raw = result.get('stdout') if type(result.get('stdout')) is bytes else b''
     stderr = result.get('stderr') if type(result.get('stderr')) is bytes else b''
     return DirectResult(
@@ -1186,6 +1235,7 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
         launch_state=launch_state,
         executed_on='HOST',
         executed_host=host_name,
+        commands=commands,
     )
 
 
@@ -1197,7 +1247,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
         workflow_grant_base_commit=None, workflow_grant_issue=None,
         host_entry=None, head_sha=None, ref=None, account_name=None,
         dir_transport=None, process_transport=None, more_host_entries=(),
-        full_to_mac=False):
+        full_to_mac=False, remote_commands=False):
     """Invoke one bounded OpenCode run in the existing D6 task worktree.
 
     timeout_seconds None uses the opencode route default_timeout; a given value
@@ -1234,6 +1284,10 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
     raising that refusal. The proof is unchanged: any attempt that launched or
     may have launched ends the call.
 
+    remote_commands is the per-user OpenCode opt-in. Only a named host
+    receives Bash, and only after checking the tree of head_sha. Mac runs
+    always build a fresh file-only configuration, including on fallback.
+
     delivered_callback (optional, no arguments) is called once at the delivery
     boundary (#1502 WP-F design section 2.2 step 5): after os.write has
     accepted every prompt byte and the stdin pipe has closed without error.
@@ -1266,6 +1320,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
     fallback_run_id = None
     no_free_place = None
     hosts = () if host_entry is None else (host_entry, *more_host_entries)
+    command_tool = bool(hosts) and remote_commands is True and _command_sources_ok(root, head_sha)
     for position, entry in enumerate(hosts):
         try:
             return _run_remote(
@@ -1284,7 +1339,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                 source_manifest_sha256=source_manifest_sha256,
                 source_manifest=source_manifest,
                 dir_transport=dir_transport, process_transport=process_transport,
-                authorized=position > 0, run_id=fallback_run_id)
+                authorized=position > 0, run_id=fallback_run_id, command_tool=command_tool)
         except DirectOpenCodeError as exc:
             # #3987: only a connection failure or a timeout that proved nothing
             # started on the host is remade on the Mac, in this same call. The

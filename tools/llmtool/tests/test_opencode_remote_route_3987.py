@@ -161,6 +161,7 @@ class MacSelectionTests(unittest.TestCase):
         self.assertEqual(run.dispatch(), 0)
         self.assertEqual(run.runs[0]['host_entry'], None)
         developer = run.store.task['developer']
+        self.assertNotIn('commands', developer)
         self.assertEqual(developer['state'], 'DEVELOPER_RESPONDED')
         self.assertEqual(developer['execution']['native_session_id'], _SESSION)
 
@@ -170,8 +171,10 @@ class MacSelectionTests(unittest.TestCase):
         self._assert_local(run)
 
     def test_a_mac_setting_runs_on_the_mac_as_before(self):
-        run = _Dispatch(self.tmp, setting=_setting({'route': 'mac'}))
-        self._assert_local(run)
+        for name, setting in (('absent', {}), ('on', {'remote_commands': 'on'})):
+            run = _Dispatch(self.tmp, name=name, setting=_setting({'route': 'mac', **setting}))
+            self._assert_local(run)
+            self.assertNotIn('remote_commands', run.runs[0])
 
 
 class RemoteSelectionTests(unittest.TestCase):

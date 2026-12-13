@@ -951,13 +951,12 @@ def _attach_outside_reads(developer, outside_reads):
 def _attach_run_commands(developer, route):
     """#4139: set developer.commands from the route's own event-stream record.
 
-    Only a Claude run offered the command tool whose stream was parsed has
-    one (ClaudeRoute.run_commands); every other run records nothing. A value
+    Claude exposes a hook and OpenCode carries the list on its outcome. A value
     the store would refuse is never stored, and this never raises.
     """
     try:
         hook = getattr(route, 'run_commands', None)
-        value = hook() if callable(hook) else None
+        value = hook() if callable(hook) else getattr(route, 'commands', None)
         if type(value) is list and claude_run_commands.valid_commands(value):
             developer[claude_run_commands.FIELD] = value
     except Exception:
@@ -6683,10 +6682,12 @@ def _opencode_developer_prompt(task, *, source_sha, read_paths, write_paths,
     instructions = (
         'You are the OpenCode Developer for this bounded llmtool Task. Make the '
         'smallest code change that satisfies the goal and acceptance criteria. '
-        'Read only the listed paths and edit only write_paths. Do not use shell, '
-        'Git, network, MCP, integrations, subagents, or other tools. Do not include '
-        'secrets or private data. Run no tests unless a permitted tool is explicitly '
-        'available. Use symbol or line hints and targeted reads instead of reading '
+        'Read only the listed paths and edit only write_paths. Only if the host '
+        'provides Bash, run relevant commands and tests inside the run directory. '
+        'Report each test and its outcome, or state that no tests ran and why '
+        '(including when no command tool was available). Do not use Git, network, '
+        'MCP, integrations, subagents, or other tools. Do not include secrets or '
+        'private data. Use symbol or line hints and targeted reads instead of reading '
         'whole large files. Plan so read rounds + edit rounds + inspection rounds + '
         '1 final round fit the step budget, and keep at least 3 rounds after reading '
         'for a one-edit task. At the end, briefly summarize the change and any uncertainty; '
@@ -8390,33 +8391,34 @@ def select_opencode_route(path):
 
 
 def _opencode_route_selection(path):
-    """select_opencode_route's answer and, last, whether full_to_mac is on.
+    return _opencode_run_settings(path)[:4]
 
-    #3987: one read of the setting gives both, so they always agree.
-    """
+
+def _opencode_run_settings(path):
+    """One read decides the hosts, Mac fallback and remote command permission."""
     from . import remote_route_setting
     try:
         setting = remote_route_setting.read_route_setting(
-            path, several_hosts=True, full_to_mac=True)
+            path, several_hosts=True, full_to_mac=True, remote_commands=True)
     except Exception:
-        return OPENCODE_ROUTE_REFUSED, None, OPENCODE_ROUTE_SETTING_UNREADABLE, False
+        setting = None
     if type(setting) is not dict:
-        return OPENCODE_ROUTE_REFUSED, None, OPENCODE_ROUTE_SETTING_UNREADABLE, False
+        return OPENCODE_ROUTE_REFUSED, None, OPENCODE_ROUTE_SETTING_UNREADABLE, False, False
     code = setting.get('code')
     if setting.get('ok') is not True:
         if type(code) is not str or re.fullmatch(r'[A-Z0-9_]{1,64}', code) is None:
             code = OPENCODE_ROUTE_SETTING_UNREADABLE
-        return OPENCODE_ROUTE_REFUSED, None, code, False
+        return OPENCODE_ROUTE_REFUSED, None, code, False, False
     if (setting.get('route') == remote_route_setting.ROUTE_REMOTE and
             code == remote_route_setting.ROUTE_SETTING_REMOTE and
             type(setting.get('host_entry')) is dict):
         return (OPENCODE_ROUTE_REMOTE,
                 setting.get('host_entries', setting['host_entry']), None,
-                setting.get('full_to_mac') is True)
+                setting.get('full_to_mac') is True, setting.get('remote_commands') is True)
     if (setting.get('route') == remote_route_setting.ROUTE_MAC and
             code == remote_route_setting.ROUTE_SETTING_MAC):
-        return OPENCODE_ROUTE_MAC, None, None, False
-    return OPENCODE_ROUTE_REFUSED, None, OPENCODE_ROUTE_SETTING_UNREADABLE, False
+        return OPENCODE_ROUTE_MAC, None, None, False, False
+    return OPENCODE_ROUTE_REFUSED, None, OPENCODE_ROUTE_SETTING_UNREADABLE, False, False
 
 
 # #3987: why a run with named hosts ran on the Mac, by its fallback_reason.
@@ -8558,7 +8560,8 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
     proven unreachable or, with the setting's full_to_mac on, full.
     """
     timeout = _delegate_timeout(args, 'opencode')
-    opencode_route, remote_entry, setting_refusal, full_to_mac = _opencode_route_selection(
+    (opencode_route, remote_entry, setting_refusal,
+     full_to_mac, remote_commands) = _opencode_run_settings(
         opencode_route_setting_path() if route_setting_path is None else route_setting_path)
     more_entries = []
     if type(remote_entry) is list:
@@ -8839,8 +8842,10 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
             dir_transport=remote_dir_transport,
             process_transport=remote_process_transport,
             **({'more_host_entries': tuple(more_entries)} if more_entries else {}),
+            **({'remote_commands': True} if remote_commands else {}),
             **({'full_to_mac': True} if full_to_mac else {}))
         run_place.returned(result)
+        _attach_run_commands(developer, result)
         _record_run_place(developer, run_place.place())
         _record_skill_delivery(task, registration, snapshot, 'opencode', model,
                                card_prefix_sha256, result)
@@ -8851,6 +8856,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
                 task, registration, snapshot, 'opencode', model, card_prefix_sha256,
                 SimpleNamespace(session_id=exc.native_session_id))
         if exc.attempted:
+            _attach_run_commands(developer, exc)
             developer.update(state='DEVELOPER_OUTCOME_UNKNOWN',
                 provider_type='opencode-cli', model=model,
                 max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
