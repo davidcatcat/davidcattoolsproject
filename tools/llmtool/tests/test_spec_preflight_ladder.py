@@ -83,6 +83,29 @@ class SpecPreflightLadderTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(output, "SPEC_PREFLIGHT_OK:tier=2,current=2\n")
 
+    def test_tier_seven_spec_is_refused_at_current_six_and_admitted_at_seven(self):
+        rows = [
+            json.dumps({"tier": tier, "outcome": "SOLVED", "attempts": 1})
+            for tier in range(1, 6)
+            for _ in range(3)
+        ]
+        log_path = self.write_log(rows)
+        context = self.dir / "context.txt"
+        context.write_bytes(b"a" * 30000)
+        spec_path = self.write_spec(
+            {"write": ["notes.txt"], "context_file": str(context)}
+        )
+        status, output = self.run_main(spec_path, ("--ladder", str(log_path)))
+        self.assertEqual(status, 2)
+        self.assertEqual(output, "SPEC_LADDER_TIER_EXCEEDED:required=7,current=6\n")
+
+        rows.extend(json.dumps({"tier": 6, "outcome": "SOLVED", "attempts": 1})
+                    for _ in range(3))
+        log_path = self.write_log(rows)
+        status, output = self.run_main(spec_path, ("--ladder", str(log_path)))
+        self.assertEqual(status, 0)
+        self.assertEqual(output, "SPEC_PREFLIGHT_OK:tier=7,current=7\n")
+
     def test_missing_log_file_is_invalid(self):
         spec_path = self.write_spec({"write": ["notes.txt"]})
         missing = self.dir / "nope.log"

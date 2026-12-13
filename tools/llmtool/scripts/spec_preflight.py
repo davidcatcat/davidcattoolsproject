@@ -186,8 +186,8 @@ def large_file_lines() -> int:
     return load_policy().get(LARGE_FILE_LINES_KEY, DEFAULT_LARGE_FILE_LINES)
 
 
-# WP-120L (#120): the home LLM ladder runs from T1 to T6 (T6: Owner decision A, #763).
-LADDER_MAX_TIER = 6
+# WP-120L (#120): the home LLM ladder runs from T1 to T7 (T7: #289 comment c7675500905).
+LADDER_MAX_TIER = 7
 
 
 def _row_tier(value, route):
@@ -239,7 +239,7 @@ def ladder_tier(entries, max_tier=LADDER_MAX_TIER, route=None):
 
 # limits per tier as (files written, context bytes, gw-agent turns)
 LADDER_SIZES = {1: (1, 1536, 6), 2: (1, 3072, 10), 3: (2, 6144, 12), 4: (3, 10240, 16),
-                5: (4, 16384, 16), 6: (5, 24576, 16)}
+                5: (4, 16384, 16), 6: (5, 24576, 16), 7: (6, 32768, 20)}
 
 REPO_PATH_PATTERN = re.compile(
     r"(?<![a-zA-Z0-9_./-])"
@@ -987,7 +987,7 @@ def main(argv: list[str] | None = None) -> int:
         context_bytes = read_bytes + packet_bytes
         required = _match_tier(spec, context_bytes, repo=repo_dir)
         if required is None and ladder_log is None:
-            print(f"SPEC_LADDER_TIER_EXCEEDED:required=beyond_t6,max={LADDER_MAX_TIER}")
+            print(f"SPEC_LADDER_TIER_EXCEEDED:required=beyond_t7,max={LADDER_MAX_TIER}")
             return 2
 
     if ladder_log is None:
@@ -1032,7 +1032,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if required is None:
-        print(f"SPEC_LADDER_TIER_EXCEEDED:required=beyond_t6,max={LADDER_MAX_TIER},current={current}")
+        print(f"SPEC_LADDER_TIER_EXCEEDED:required=beyond_t7,max={LADDER_MAX_TIER},current={current}")
         return 2
     if required > current:
         print(f"SPEC_LADDER_TIER_EXCEEDED:required={required},current={current}")
