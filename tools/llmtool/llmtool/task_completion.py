@@ -1067,11 +1067,9 @@ def _github_get(path, *, _slug=None):
     if gh is None:
         _stop('GITHUB_EVIDENCE_UNAVAILABLE')
     if _slug is None:
-        slug = _trusted_slug()
-    else:
-        if type(_slug) is not str or not trust._SLUG.fullmatch(_slug):
-            _stop('GITHUB_EVIDENCE_UNAVAILABLE')
-        slug = _slug
+        _slug = _trusted_slug()
+    elif type(_slug) is not str or not trust._SLUG.fullmatch(_slug):
+        _stop('GITHUB_EVIDENCE_UNAVAILABLE')
     home = os.environ.get('HOME') or os.path.expanduser('~')
     env = {'PATH': _GH_PATH, 'HOME': home, 'LC_ALL': 'C',
            'GH_PROMPT_DISABLED': '1', 'GH_NO_UPDATE_NOTIFIER': '1', 'NO_COLOR': '1',
@@ -1079,7 +1077,7 @@ def _github_get(path, *, _slug=None):
     argv = [gh, 'api', '--method', 'GET',
             '-H', 'Accept: application/vnd.github+json',
             '-H', 'X-GitHub-Api-Version: 2022-11-28',
-            'repos/' + slug + '/' + path]
+            'repos/' + _slug + '/' + path]
     try:
         process = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, shell=False,
