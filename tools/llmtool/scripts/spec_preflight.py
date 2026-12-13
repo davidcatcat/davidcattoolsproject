@@ -239,7 +239,7 @@ def ladder_tier(entries, max_tier=LADDER_MAX_TIER, route=None):
 
 # limits per tier as (files written, context bytes, gw-agent turns)
 LADDER_SIZES = {1: (1, 1536, 6), 2: (1, 3072, 10), 3: (2, 6144, 12), 4: (3, 10240, 16),
-                5: (4, 16384, 16), 6: (5, 24576, 16), 7: (6, 32768, 20)}
+                5: (4, 16384, 16), 6: (5, 24576, 16), 7: (6, 32768, 24)}
 
 REPO_PATH_PATTERN = re.compile(
     r"(?<![a-zA-Z0-9_./-])"

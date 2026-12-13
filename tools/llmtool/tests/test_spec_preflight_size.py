@@ -63,6 +63,18 @@ class SpecTierTests(unittest.TestCase):
         self.assertEqual(spec_tier({"write": list("abcdef")}, context_bytes=32768), 7)
         self.assertEqual(spec_preflight.LADDER_MAX_TIER, 7)
 
+    def test_tier_7_row_figures_and_twenty_four_turns(self):
+        # #289: row 7 is six files, 32768 context bytes, and 24 gw-agent turns.
+        self.assertEqual(spec_preflight.LADDER_SIZES[7], (6, 32768, 24))
+        at_limit = {
+            "read": [str(i) for i in range(11)],
+            "write": list("abcdef"),
+            "provider": "gw-agent",
+        }
+        self.assertEqual(spec_tier(at_limit), 7)
+        beyond_turns = dict(at_limit, read=[str(i) for i in range(12)])
+        self.assertEqual(spec_tier(beyond_turns), spec_preflight.LADDER_MAX_TIER)
+
     def test_beyond_tier_7_never_fits(self):
         self.assertEqual(spec_tier({"write": list("abcdefg")}),
                          spec_preflight.LADDER_MAX_TIER)
