@@ -3114,7 +3114,7 @@ def _validate_review_disputes(record):
     if type(items) is not list or len(items) > MAX_REVIEW_DISPUTES:
         _fail('REVIEW_DISPUTE_INVALID')
     claims = _normalized_review_claims(record)
-    ruled, live, open_keys, repositories = set(), set(), set(), set()
+    ruled, live, open_keys, open_heads, repositories = set(), set(), set(), set(), set()
     for item in items:
         if (type(item) is not dict or
                 not _REVIEW_DISPUTE_FIELDS.issubset(item) or
@@ -3151,17 +3151,28 @@ def _validate_review_disputes(record):
         # All dispute evidence of one Task is in one repository.
         if len(repositories) != 1:
             _fail('REVIEW_DISPUTE_INVALID')
-        key = (item['pr'], item['finding_id'])
+        # #4152: reviewers number findings per verdict, so a finding is one id
+        # of one verdict (PR and review version); F1 of a later verdict is
+        # another finding. A verdict's finding stays settled once ruled,
+        # whatever head a later entry of it names. Records written before
+        # #4152 hold at most one RULED entry per PR and id and one live entry
+        # per head, so they still pass these per-verdict checks.
+        key = (item['pr'], item['finding_id'], item['head_sha'], item['review_version'])
+        finding = (item['pr'], item['finding_id'], item['review_version'])
         if item['state'] == 'RULED':
-            if key in ruled:
+            if finding in ruled:
                 _fail('REVIEW_DISPUTE_INVALID')
-            ruled.add(key)
+            ruled.add(finding)
         if item['state'] == 'OPEN':
-            open_keys.add(key)
-        if item['state'] != 'WITHDRAWN':
-            if key + (item['head_sha'],) in live:
+            # One OPEN dispute per finding id and head, whatever the verdict.
+            if key[:3] in open_heads:
                 _fail('REVIEW_DISPUTE_INVALID')
-            live.add(key + (item['head_sha'],))
+            open_heads.add(key[:3])
+            open_keys.add(finding)
+        if item['state'] != 'WITHDRAWN':
+            if key in live:
+                _fail('REVIEW_DISPUTE_INVALID')
+            live.add(key)
     # A finding with a ruling can never be ruled again, so it is never OPEN again.
     if ruled & open_keys:
         _fail('REVIEW_DISPUTE_INVALID')

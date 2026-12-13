@@ -193,10 +193,19 @@ class DisputeStore(trr.TempTaskStore):
 
     def compare_and_update(self, task_id, *, expected, **changes):
         if 'review_disputes' in changes:
+            # As TaskStore.compare_and_update does: the transition sees the old
+            # and new claims, and the whole updated record is validated, so an
+            # arbitrate ruling is checked against its bound arbiter claim.
             current = self.get(task_id)
-            task_store._check_review_disputes_transition(current.get('review_disputes'),
-                                                         changes['review_disputes'])
-            task_store._validate_review_disputes({'review_disputes': changes['review_disputes']})
+            old_claims = current.get('review_dispatch_claim')
+            new_claims = changes.get('review_dispatch_claim', old_claims)
+            task_store._check_review_disputes_transition(
+                current.get('review_disputes'), changes['review_disputes'],
+                old_claims=([] if old_claims is None else
+                            [old_claims] if type(old_claims) is dict else old_claims),
+                new_claims=([] if new_claims is None else
+                            [new_claims] if type(new_claims) is dict else new_claims))
+            task_store._validate_review_disputes(dict(current, **changes))
         return super().compare_and_update(task_id, expected=expected, **changes)
 
 
@@ -553,14 +562,20 @@ class DisputeOpenTests(_Case):
                      self.store, TASK, pr=PR, finding_id='F1', outcome='WITHDRAWN',
                      reviewer='codex-reviewer', reviewer_task='arbiter-d6',
                      reviewer_session='arbiter-session-2', evidence_ref=RULING_REF)
-        # Not even after a new HEAD whose FAIL names the same finding again.
-        self.refused('DISPUTE_ALREADY_RULED', self.open, head=NEW_HEAD)
         self.refused('DISPUTE_RULE_MANUAL_RETIRED', task_submission_cli.dispute_rule,
                      self.store, TASK, pr=PR, finding_id='F1', outcome='WITHDRAWN',
                      reviewer='codex-reviewer', reviewer_task='arbiter-d6',
                      reviewer_session='arbiter-session-2', evidence_ref=RULING_REF,
                      current_head=_head(NEW_HEAD))
         self.assertEqual([item['state'] for item in self.disputes()], ['RULED'])
+        # #4152: a new HEAD's FAIL numbers its findings afresh; its F1 is another
+        # finding, so the ruling above does not refuse it (pinned in
+        # test_dispute_same_id_later_verdict_4152) and stays as it was.
+        ruled = self.disputes()[0]
+        self.open(head=NEW_HEAD)
+        self.assertEqual(self.disputes()[0], ruled)
+        self.assertEqual([(item['state'], item['head_sha']) for item in self.disputes()],
+                         [('RULED', HEAD), ('OPEN', NEW_HEAD)])
 
     def test_an_abandoned_or_unknown_task_is_refused(self):
         self.use(dict(_task(), abandonment={'reason': 'dropped'}))

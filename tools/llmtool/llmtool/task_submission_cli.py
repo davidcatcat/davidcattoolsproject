@@ -4670,15 +4670,19 @@ def _dispute_append(store, task_id, *, pr, finding_id, evidence_ref, state, curr
         _dispute_refuse('DISPUTE_FINDING_NOT_FOUND')
     if state == 'DEFERRED' and severity not in REVIEW_DISPUTE_DEFERRABLE:
         _dispute_refuse('DEFER_BLOCKING_REFUSED')
+    version = review_classify.recorded_version(claim)
     same = [item for item in disputes
             if item.get('pr') == pr and item.get('finding_id') == finding_id]
-    if any(item.get('state') == 'RULED' for item in same):
+    # #4152: a ruling settles the finding of the verdict it was made on only;
+    # the same id in a later verdict of this PR is another finding.
+    if any(item.get('state') == 'RULED' and item.get('head_sha') == head and
+           item.get('review_version') == version for item in same):
         _dispute_refuse('DISPUTE_ALREADY_RULED')
     for existing in ('OPEN', 'DEFERRED'):
         if any(item.get('state') == existing and item.get('head_sha') == head for item in same):
             _dispute_refuse('DISPUTE_ALREADY_' + existing)
     entry = {'finding_id': finding_id, 'pr': pr, 'head_sha': head,
-             'review_version': review_classify.recorded_version(claim), 'severity': severity, 'state': state,
+             'review_version': version, 'severity': severity, 'state': state,
              'evidence_ref': evidence_ref, 'opened_at': _timestamp()}
     store.compare_and_update(task_id, expected={'record_sha256': record.get('record_sha256')},
                              review_disputes=disputes + [entry])
@@ -4766,6 +4770,29 @@ def dispute_rule(store, task_id, *, pr=None, finding_id=None, outcome=None, revi
     _dispute_refuse('DISPUTE_RULE_MANUAL_RETIRED')
 
 
+def _newest_verdict_entries(disputes, *, pr, finding_id, head):
+    """#4152: indexes of this finding id's entries of the newest disputed verdict of the head.
+
+    Findings are numbered per verdict, so an id names one finding of one
+    verdict (head and review version). Entries are only ever appended, each
+    for the newest verdict of its head, so the last entry of this PR, id and
+    head names the newest disputed verdict; its OPEN entry, if any, is the
+    one OPEN entry of the head (the store holds at most one). Older verdicts'
+    entries, ruled or not, are left alone.
+    """
+    on_head = [index for index, item in enumerate(disputes)
+               if item.get('pr') == pr and item.get('finding_id') == finding_id and
+               item.get('head_sha') == head]
+    opened = [index for index in on_head if disputes[index].get('state') == 'OPEN']
+    if opened:
+        version = disputes[opened[-1]].get('review_version')
+    elif on_head:
+        version = disputes[on_head[-1]].get('review_version')
+    else:
+        return []
+    return [index for index in on_head if disputes[index].get('review_version') == version]
+
+
 def dispute_withdraw(store, task_id, *, pr, finding_id, head):
     """#2088: the disputing PM withdraws its own OPEN dispute of one finding.
 
@@ -4784,9 +4811,9 @@ def dispute_withdraw(store, task_id, *, pr, finding_id, head):
             type(head) is not str or re.fullmatch(r'[0-9a-f]{40}', head) is None):
         _dispute_refuse('DISPUTE_ARGUMENT_INVALID')
     record, disputes = _dispute_task(store, task_id)
-    same = [index for index, item in enumerate(disputes)
-            if item.get('pr') == pr and item.get('finding_id') == finding_id and
-            item.get('head_sha') == head]
+    # #4152: only the entries of the newest disputed verdict of the head; a
+    # ruling on an older verdict's finding with the same id does not refuse.
+    same = _newest_verdict_entries(disputes, pr=pr, finding_id=finding_id, head=head)
     states = [disputes[index].get('state') for index in same]
     result = {'task_id': task_id, 'state': 'WITHDRAWN', 'pr': pr, 'finding_id': finding_id,
               'head_sha': head, 'finding_withdrawn': False}
@@ -4977,12 +5004,9 @@ def _ruling_check(record, *, identity, arbiter_claim, claim_sha256, current_head
             item.get('review_version') == identity['review_version'] and
             item.get('finding_id') == identity['finding_id'])
     ]
-    any_ruled = any(
-        item.get('pr') == identity['pr'] and
-        item.get('finding_id') == identity['finding_id'] and
-        item.get('state') == 'RULED'
-        for item in disputes
-    )
+    # #4152: only a ruling on this verdict's finding settles it; a ruled
+    # finding with this id of an older verdict of the PR does not.
+    any_ruled = any(item.get('state') == 'RULED' for item in matching)
     if len(matching) != 1:
         _dispute_refuse('DISPUTE_ALREADY_RULED' if any_ruled else 'DISPUTE_NOT_OPEN')
 
@@ -5372,6 +5396,12 @@ def dispute_arbitrate(store, task_id, *, pr, finding_id, current_head=None,
     head = _dispute_head(record, pr, current_head)
     same = [(i, item) for i, item in enumerate(disputes)
             if item.get('pr') == pr and item.get('finding_id') == finding_id]
+    # #4152: act on the entries of the newest disputed verdict of the head.
+    # A ruling on an older verdict's finding with this id settles only that
+    # finding; it is read (as on main) only when the head has no entry.
+    newest = _newest_verdict_entries(disputes, pr=pr, finding_id=finding_id, head=head)
+    if newest:
+        same = [(i, disputes[i]) for i in newest]
     ruled_items = [(i, item) for i, item in same if item.get('state') == 'RULED']
     if ruled_items:
         if len(ruled_items) == 1:
