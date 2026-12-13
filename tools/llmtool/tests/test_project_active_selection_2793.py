@@ -60,11 +60,11 @@ class SelectionTests(TrustFixture, unittest.TestCase):
         registry.chmod(0o600)
         return document
 
-    def create(self):
+    def create(self, *, continues=None):
         response = dict(schema_version=1, summary="Ready.", developer_assignment=dict(
             route="opencode", risk="LOW", goal="Do task.", acceptance=["A test passes."]))
         envelope = dict(request="Do task.", response=json.dumps(response))
-        return cli.run_task_record_pm(SimpleNamespace(), store=self.store,
+        return cli.run_task_record_pm(SimpleNamespace(continues=continues), store=self.store,
                                       input_stream=io.StringIO(json.dumps(envelope)),
                                       return_record=True)
 
@@ -130,6 +130,21 @@ class SelectionTests(TrustFixture, unittest.TestCase):
                 self.assertEqual(caught.exception.task_store_error_code,
                                  "PROJECT_CONTEXT_MISMATCH")
         self.assertEqual(self.show(legacy), 0)
+
+    def test_explicit_task_targets_are_checked_before_filtered_scans(self):
+        task_id = self.create()["task_id"]
+        os.environ[trust.PROJECT_ENV] = "alpha"
+        before = set(self.store.root.iterdir())
+        for command in (
+                lambda: self.create(continues=task_id),
+                lambda: cli.run_task_worktree_second_look(
+                    SimpleNamespace(task_id=task_id), store=self.store, stdout=io.StringIO()),
+                lambda: cli.run_task_ack(
+                    SimpleNamespace(task=task_id), store=self.store, stdout=io.StringIO())):
+            with self.subTest(command=command), self.assertRaises(LLMToolError) as caught:
+                command()
+            self.assertEqual(caught.exception.task_store_error_code, "PROJECT_CONTEXT_MISMATCH")
+            self.assertEqual(set(self.store.root.iterdir()), before)
 
     def test_child_inherits_explicit_selection(self):
         os.environ[trust.PROJECT_ENV] = "alpha"

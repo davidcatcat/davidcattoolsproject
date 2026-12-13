@@ -1633,7 +1633,7 @@ def run_task_status(args, *, store=None, stdout=None):
     from .task_status import format_status, task_status
     try:
         result = task_status(pm_session=args.pm_session, limit=args.limit,
-                             store=_command_store(store))
+                             store=None if store is None else _command_store(store))
     except ValueError as exc:
         raise LLMToolError(str(exc)) from None
     stream = sys.stdout if stdout is None else stdout
@@ -1650,7 +1650,9 @@ def run_task_brief(args, *, store=None, stdout=None):
         limit = args.limit
         # Validate the user-facing limit before opening or scanning the store.
         task_brief({}, limit=limit)
-        result = task_status(pm_session=args.pm_session, limit=200, store=_command_store(store))
+        # task_status constructs its own command-scoped default after validation.
+        result = task_status(pm_session=args.pm_session, limit=200,
+                             store=None if store is None else _command_store(store))
         brief = task_brief(result, limit=limit)
     except ValueError as exc:
         raise LLMToolError(str(exc)) from None
@@ -1760,7 +1762,7 @@ def run_task_worktree_second_look(args, *, store=None, stdout=None):
     """#4025: list or re-run the end-of-Task worktree cleanup."""
     from . import task_worktree_second_look
     return task_worktree_second_look.run(
-        args, store=store, stdout=stdout)
+        args, store=_command_store(store, getattr(args, 'task_id', None)), stdout=stdout)
 
 
 def _with_task_worktrees(result, record, store):
@@ -15001,7 +15003,10 @@ def run_task_submit(args, *, store=None, stdout=None):
 def run_task_record_pm(args, *, store=None, input_stream=None, return_record=False,
                        task_id=None):
     """Persist a real active-PM decision; this path never resolves or calls a provider."""
-    store = _command_store(store)
+    # The project-scoped scan inside the lock cannot distinguish a foreign
+    # predecessor from a missing one. Check it before taking the lock.
+    continues = getattr(args, 'continues', None)
+    store = _command_store(store, continues)
     native_session = getattr(args, 'pm_session_id', None)
     runtime = getattr(args, 'pm_runtime', None)
     cwd = getattr(args, 'pm_cwd', None)
@@ -15028,7 +15033,6 @@ def run_task_record_pm(args, *, store=None, input_stream=None, return_record=Fal
     # concurrent record-pm --continues X give X at most one successor. A lock
     # that cannot be taken refuses CONTINUES_LOCK_UNAVAILABLE; a Task without
     # continues takes no lock and records as before.
-    continues = getattr(args, 'continues', None)
     if continues is None:
         return _record_pm_create(store, task_id, run_id, prompt, response, assignment,
                                  session, continues, return_record, issue=issue)
@@ -15100,11 +15104,11 @@ def run_task_github_events(args, *, store=None, stdout=None, github_get=None):
 
 
 def run_task_ack(args, *, store=None, stdout=None):
-    store = _command_store(store, getattr(args, 'task_id', None))
-    key = active_pm_inbox.pm_session_key(args.pm_session)
     task_id = getattr(args, 'task', None)
     if task_id is None:
         task_id = getattr(args, 'task_id', None)
+    store = _command_store(store, task_id)
+    key = active_pm_inbox.pm_session_key(args.pm_session)
     _print(active_pm_inbox.ack(store, args.event_id, key, task_id=task_id), stdout=stdout)
     return 0
 
