@@ -1933,7 +1933,106 @@ def _treeguard_refusal(reply):
     return [reply.code, *reasons]
 
 
-def _treeguard_plan(plan, canonical_root, execute):
+def _discard_changes(root, plan):
+    """Restore only literal tracked paths and unlink only checked leaf files."""
+    if plan["discard_tracked"] or plan["discard_untracked"]:
+        plan["discarded_uncommitted"] = True
+    if plan["discard_tracked"] and _task_git(
+            root, "--literal-pathspecs", "restore", "--source=HEAD", "--staged",
+            "--worktree", "--", *plan["discard_tracked"],
+            check=False, timeout=None).returncode:
+        _stop("D6_RETIRE_DISCARD_FAILED")
+    for relative in plan["discard_untracked"]:
+        path = _uncommitted_file(root, root.lstat().st_dev, relative)
+        if path is None:
+            _stop("D6_RETIRE_DISCARD_PATH_INVALID")
+        os.unlink(path)
+
+
+def _treeguard_leftovers(plan, record, canonical_root, common_dir, workspace_root, facts):
+    """Use the Python API so D6 can recheck its evidence inside TreeGuard's lock."""
+    package = Path(__file__).resolve().parents[2] / "treeguard"
+    sys.path.insert(0, str(package))
+    try:
+        from treeguard import engine
+    except ImportError:
+        _stop(TREEGUARD_RETIRE_UNAVAILABLE)
+    finally:
+        sys.path.pop(0)
+    if Path(engine.__file__).resolve() != package / "treeguard" / "engine.py":
+        _stop(TREEGUARD_RETIRE_UNTRUSTED)
+
+    root = Path(plan["root"])
+    tracked = tuple(sorted(plan["discard_tracked"]))
+    untracked = tuple(sorted(plan["discard_untracked"]))
+    ignored = tuple(sorted(plan["unknown_paths"]))
+    if not all(map(_safe_relative, ignored)):
+        _stop("D6_RETIRE_DISCARD_PATH_INVALID")
+
+    entries = _retention_entries(record["retention_paths"])
+
+    def recheck():
+        reasons = _identity_reasons(root, record, canonical_root, common_dir, workspace_root)
+        if reasons:
+            _stop(reasons[0])
+        if _task_git(root, "rev-parse", "HEAD").stdout.strip() != plan["head"]:
+            _stop("D6_RETIRE_HEAD_CHANGED")
+        live = _live_pids(root)
+        if live is None:
+            _stop("D6_RETIRE_LIVENESS_UNKNOWN")
+        if live:
+            _stop("D6_RETIRE_LIVE_PROCESS")
+        device = root.lstat().st_dev
+        for relative, is_dir in entries:
+            target = _retention_target(root, device, relative, is_dir)
+            if isinstance(target, str):
+                _stop(target)
+        if not plan.get("discarded_uncommitted") and any(
+                _uncommitted_file(root, device, name) is None for name in untracked):
+            _stop("D6_RETIRE_DISCARD_PATH_INVALID")
+        if plan.get("owner_discard"):
+            _, bundle, digest = plan["owner_discard"]
+            reason = _verify_discard_backup(canonical_root, plan["head"], bundle, digest)
+            if reason:
+                _stop(reason)
+
+    def discard():
+        if not (tracked or untracked):
+            return
+        _discard_changes(root, plan)
+        recheck()
+        # Restoring .gitignore can change Git's classification. Compare the
+        # actual paths without exclude rules before letting Git remove them.
+        remaining = sorted(p for p in _untracked(root) if not _covered(p, entries))
+        if remaining != sorted((*ignored, *plan["pycache"])):
+            _stop("D6_RETIRE_UNKNOWN_LOCAL_STATE")
+        if _task_git(root, "status", "--porcelain=v1", "-z", "--untracked-files=no").stdout:
+            _stop("D6_RETIRE_DIRTY_TRACKED")
+
+    approval = engine.ApprovedLeftovers(str(root), tracked, untracked, ignored, recheck, discard)
+    policy = engine.LocalPolicy(facts["integrated_into"])
+    options = dict(name=plan["task_id"], expected_head=plan["head"],
+                   regenerable=facts["regenerable"], approval=approval)
+    try:
+        guard = engine.TreeGuard(canonical_root, policy)
+        policy.guard = guard
+        answer = guard.retire_plan(**options)
+    except engine.REFUSALS as exc:
+        plan["reasons"].extend([exc.reason, *getattr(exc, "reasons", ())])
+        return
+    except OSError:
+        _stop(TREEGUARD_RETIRE_UNAVAILABLE)
+    if answer.reasons:
+        plan["reasons"].extend(["RETIRE_REFUSED", *answer.reasons])
+        plan["treeguard_plan"] = dict(code="RETIRE_REFUSED", digest=answer.digest,
+                                      reasons=answer.reasons)
+        return
+    plan["treeguard_plan"] = dict(code="RETIRE_ALLOWED", digest=answer.digest)
+    plan["treeguard_facts"] = dict(options, digest=answer.digest)
+    plan["treeguard_engine"] = (guard, engine.REFUSALS)
+
+
+def _treeguard_plan(plan, canonical_root, execute, record, common_dir, workspace_root):
     # The setting reader already arranged the script's llmtool import path.
     try:
         from llmtool import treeguard_retire_step as step
@@ -1943,9 +2042,12 @@ def _treeguard_plan(plan, canonical_root, execute):
     head = plan["head"]
     refs = _task_git(canonical_root, "for-each-ref", "--format=%(refname)",
                      "--contains=" + head, "refs/remotes/origin/").stdout.splitlines()
-    if not refs and plan["publication"] in (
-            "squash_evidence", "train_squash_evidence", "reviewed_pr_merged_descendant"):
-        # Squashing breaks ancestry. Preserve the exact approved commit under
+    leftovers = plan["discard_tracked"] or plan["discard_untracked"] or plan["unknown_paths"]
+    if not refs and (plan["publication"] in (
+            "squash_evidence", "train_squash_evidence", "reviewed_pr_merged_descendant")
+            or (leftovers and plan.get("owner_discard"))):
+        # Squashed and unpublished heads may lack a containing remote ref.
+        # Preserve the exact approved commit under
         # a separate local branch that TreeGuard can check independently.
         # Never move an existing ref, even on retry. Dry runs only observe.
         archive = "refs/heads/llmtool-retired/" + head
@@ -1959,6 +2061,8 @@ def _treeguard_plan(plan, canonical_root, execute):
     paths = [path + ("/" if directory else "") for path, directory in plan["targets"]]
     facts = dict(name=plan["task_id"], expected_head=head, integrated_into=refs[:1],
                  regenerable=paths + plan["pycache"])
+    if leftovers:
+        return _treeguard_leftovers(plan, record, canonical_root, common_dir, workspace_root, facts)
     reply = _treeguard_command(canonical_root, "retire-plan", facts)
     decision = step.decide(reply.verdict, reply.code, reply.fields)
     if decision.outcome == step.PROCEED:
@@ -2007,6 +2111,19 @@ def _treeguard_execute(plan, canonical_root):
     plan["treeguard_backup"] = backup
     retired = False
     try:
+        if "treeguard_engine" in plan:
+            guard, refusals = plan["treeguard_engine"]
+            try:
+                guard.retire_execute(**facts, backup_dir=backup,
+                                     remove_seconds=TREEGUARD_REMOVE_SECONDS)
+            except refusals as exc:
+                return [exc.reason, *getattr(exc, "reasons", ())]
+            except LifecycleError as exc:
+                return [exc.code]
+            except OSError:
+                return ["D6_RETIRE_DISCARD_FAILED"]
+            retired = True
+            return []
         reply = _treeguard_command(canonical_root, "retire-execute", dict(
             facts, backup_to=backup, remove_seconds=TREEGUARD_REMOVE_SECONDS))
         retired = reply.verdict == "done" and reply.code == "RETIRED"
@@ -2217,7 +2334,7 @@ def _retire_plan(task_id, record, *, canonical_root, common_dir, workspace_root,
         plan["reasons"].append("D6_RETIRE_UNKNOWN_LOCAL_STATE")
         plan["content_block"] = True
     if not plan["reasons"] and TREEGUARD_CREATED_FIELD in record:
-        _treeguard_plan(plan, canonical_root, execute)
+        _treeguard_plan(plan, canonical_root, execute, record, common_dir, workspace_root)
     return plan
 
 
@@ -2226,6 +2343,9 @@ def _execute_retire(plan, record, record_path, canonical_root, common_dir, works
         if not plan.get("treeguard_facts"):
             return [TREEGUARD_RETIRE_UNAVAILABLE]
         reasons = _treeguard_execute(plan, canonical_root)
+        if reasons and plan.get("discarded_uncommitted"):
+            _record_failed_discard(plan, record, record_path, reasons, relocked=(
+                "locked" in (_worktree_listing(canonical_root, Path(plan["root"])) or {})))
     else:
         reasons = _remove_local(plan, record, record_path, canonical_root, common_dir, workspace_root)
     if reasons:
@@ -2276,21 +2396,9 @@ def _remove_local(plan, record, record_path, canonical_root, common_dir, workspa
                 return [reason]
         return []
 
-    discarded_paths = sorted(plan["discard_tracked"] + plan["discard_untracked"])
     unlocked = False
     try:
-        if discarded_paths:
-            plan["discarded_uncommitted"] = True
-        if plan["discard_tracked"] and _task_git(
-                root, "--literal-pathspecs", "restore", "--source=HEAD", "--staged",
-                "--worktree", "--", *plan["discard_tracked"],
-                check=False, timeout=None).returncode:
-            _stop("D6_RETIRE_DISCARD_FAILED")
-        for relative in plan["discard_untracked"]:
-            path = _uncommitted_file(root, root.lstat().st_dev, relative)
-            if path is None:
-                _stop("D6_RETIRE_DISCARD_PATH_INVALID")
-            os.unlink(path)
+        _discard_changes(root, plan)
         for relative in plan["pycache"]:
             path = _pycache_file(root, root.lstat().st_dev, relative)
             if path is None:
@@ -2327,23 +2435,29 @@ def _remove_local(plan, record, record_path, canonical_root, common_dir, workspa
                 reasons.append("D6_RETIRE_RELOCK_FAILED")
         # The state stays as it was; only facts that changed are recorded.
         if plan.get("discarded_uncommitted") or not relocked:
-            updated = dict(record)
-            now = _now()
-            updated.update(last_verified_at=now, evidence_refs=list(
-                record.get("evidence_refs") or []) + [
-                    "Retire failed " + now + ": " + ",".join(reasons)])
-            if plan.get("discarded_uncommitted"):
-                updated.update(discarded_uncommitted=True,
-                               discarded_uncommitted_paths=discarded_paths)
-            if not relocked:
-                updated["lock_state"] = "UNLOCKED"
-            try:
-                _replace_record(record_path, updated)
-                plan["failure_recorded"] = True
-            except LifecycleError as exc:
-                reasons.append(exc.code)
+            _record_failed_discard(plan, record, record_path, reasons, relocked)
         return reasons
     return []
+
+
+def _record_failed_discard(plan, record, record_path, reasons, relocked):
+    updated = dict(record)
+    now = _now()
+    updated.update(last_verified_at=now, evidence_refs=list(
+        record.get("evidence_refs") or []) + [
+            "Retire failed " + now + ": " + ",".join(reasons)])
+    if plan.get("treeguard_backup"):
+        updated["evidence_refs"].append("TreeGuard backup: " + plan["treeguard_backup"])
+    if plan.get("discarded_uncommitted"):
+        discarded_paths = sorted(plan["discard_tracked"] + plan["discard_untracked"])
+        updated.update(discarded_uncommitted=True, discarded_uncommitted_paths=discarded_paths)
+    if not relocked:
+        updated["lock_state"] = "UNLOCKED"
+    try:
+        _replace_record(record_path, updated)
+        plan["failure_recorded"] = True
+    except LifecycleError as exc:
+        reasons.append(exc.code)
 
 
 def _record_removal(plan, record, record_path, canonical_root):

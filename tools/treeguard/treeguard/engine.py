@@ -98,6 +98,37 @@ class RetirePlan:
     ignored_removed: int = 0
 
 
+@dataclass(frozen=True)
+class ApprovedLeftovers:
+    """Exact exceptions for an embedding caller with its own approval gates.
+
+    The caller checks its registry, liveness and evidence again under our
+    lock, then restores/unlinks only the approved changes. Ignored files
+    stay for Git. The ordinary CLI never supplies these exceptions.
+    """
+
+    path: str
+    tracked: tuple[str, ...]
+    untracked: tuple[str, ...]
+    ignored: tuple[str, ...]
+    recheck: Callable[[], None]
+    discard: Callable[[], None]
+
+
+def _file_state(root: str, paths: Iterable[str]) -> list:
+    """Bind edits and replacements at the same filenames into the plan."""
+    state = []
+    for name in sorted(paths):
+        try:
+            info = os.lstat(os.path.join(root, name))
+        except FileNotFoundError:
+            state.append((name, None))
+        else:
+            state.append((name, info.st_dev, info.st_ino, info.st_mode,
+                          info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    return state
+
+
 def normalize_regenerable(paths: Iterable[object] | None) -> tuple:
     """Check the ignored paths a caller names as rebuildable; return them sorted.
 
@@ -298,14 +329,15 @@ class TreeGuard:
             "locked": entry.locked,
         }
 
-    def _mismatches(self, record: Mapping[str, Any]) -> tuple[dict[str, Any], list]:
+    def _mismatches(self, record: Mapping[str, Any], *,
+                    locked: bool = True) -> tuple[dict[str, Any], list]:
         """Return the observed facts and every identity mismatch reason."""
         seen = self._observe(record)
         recorded = verify.WorktreeIdentityFacts(
             real_path=record["worktree_path"], device_id=record["device"],
             inode=record["inode"], owner_uid=record["owner_uid"],
             mode=record["mode"], branch_name=record["branch"],
-            head_commit=record["head"], lock_present=True,
+            head_commit=record["head"], lock_present=locked,
             record_digest=record["digest"])
         observed = verify.WorktreeIdentityFacts(
             real_path=seen["real_path"], device_id=seen["device"],
@@ -570,7 +602,8 @@ class TreeGuard:
     # -- retire ------------------------------------------------------------
 
     def retire_plan(self, name: str, token: str | None = None, generation: int | None = None,
-                    regenerable: Iterable[str] = (), expected_head: str | None = None) -> RetirePlan:
+                    regenerable: Iterable[str] = (), expected_head: str | None = None,
+                    *, approval: ApprovedLeftovers | None = None) -> RetirePlan:
         """Every reason this worktree may not be retired; changes nothing (R6).
 
         ``regenerable`` names ignored paths that can be rebuilt; ``expected_head``
@@ -578,14 +611,17 @@ class TreeGuard:
         """
         regenerable = normalize_regenerable(regenerable)
         expected_head = check_expected_head(expected_head)
-        return self._plan(self._load(name), token, generation, regenerable, expected_head)
+        return self._plan(self._load(name), token, generation, regenerable, expected_head, approval)
 
     def _plan(self, record: Mapping[str, Any], token: str | None, generation: int | None,
-              regenerable: tuple = (), expected_head: str | None = None) -> RetirePlan:
+              regenerable: tuple = (), expected_head: str | None = None,
+              approval: ApprovedLeftovers | None = None, *, locked: bool = True) -> RetirePlan:
         path, extra = record["worktree_path"], []
+        if approval is not None and (path != approval.path or expected_head is None):
+            raise TreeGuardError("RETIRE_REFUSED", ["STALE_PLAN"])
         if record["state"] != ACTIVE:
             extra.append("STATE_" + record["state"])
-        seen, mismatches = self._mismatches(record)
+        seen, mismatches = self._mismatches(record, locked=locked)
         extra.extend(reason for reason in mismatches if reason != "HEAD_MISMATCH")
         head_matches = "HEAD_MISMATCH" not in mismatches
         if expected_head is not None:
@@ -594,18 +630,24 @@ class TreeGuard:
             elif not head_matches:
                 head_matches = self.is_ancestor(record["head"], seen["HEAD"]) is True
         self._require_supported(path)
-        clean, ignored = self._cleanliness(path)
+        clean, ignored = self._cleanliness(path, approval)
         # Only an ignored file is ever taken out of the list; tracked and
         # unignored files were judged by _cleanliness and are not affected.
         unnamed = [item for item in ignored if not _covered(item, regenerable)]
+        if approval is not None:
+            if tuple(sorted(unnamed)) != approval.ignored:
+                extra.append("STALE_PLAN")
+            else:
+                unnamed = []
         if not ignored_guard.evaluate(unnamed, ignored_guard.OPERATION_RETIRE)["decision"].allowed:
             extra.append("IGNORED_FILES_WOULD_BE_LOST")
         # The execute backs up before removal unless the commits are proved
         # published; refuse here what that backup would refuse, so the plan
         # and the execute decide alike.
         published = self._ask(record, seen["HEAD"], ACTION_PUBLISHED).allowed
-        if (backup_scope.backup_scope({"commit_published": published}).kind != "none"
-                and self._credential_refusals(path, ignored, regenerable)):
+        scope = backup_scope.backup_scope({"commit_published": published})
+        if ((approval is not None or scope.kind != "none") and
+                self._credential_refusals(path, ignored, regenerable)):
             extra.append(backup_scan.REASON_CREDENTIAL_PATH)
         held = self._lease(record["name"])
         is_self = held is not None and held.owner == token and held.generation == generation
@@ -631,25 +673,42 @@ class TreeGuard:
             facts["regenerable"] = list(regenerable)
         if expected_head is not None:
             facts["expected_head"] = expected_head
+        if approval is not None:
+            _, index = run_git(path, ["ls-files", "--stage", "-z"])
+            facts["approved"] = (approval.path, approval.tracked, approval.untracked, approval.ignored)
+            facts["index"] = hashlib.sha256(index.encode("utf-8", "surrogateescape")).hexdigest()
+            if clean:
+                facts["files"] = _file_state(path, (*approval.tracked, *approval.untracked, *ignored))
         plan = retire_plan.evaluate_retire_plan(facts)
         return RetirePlan(list(plan.refusal_reasons) + extra, plan.digest,
                           seen["HEAD"], len(ignored) - len(unnamed))
 
     @staticmethod
-    def _cleanliness(path: str) -> tuple[bool, list]:
+    def _cleanliness(path: str, approval: ApprovedLeftovers | None = None) -> tuple[bool, list]:
         """Whether nothing is uncommitted, and the ignored files."""
-        _, changed = run_git(path, ["diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "HEAD"])
+        if approval is None:
+            _, changed = run_git(path, ["diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "HEAD"])
         _, untracked = run_git(path, ["ls-files", "--others", "--exclude-standard", "-z"])
         _, ignored = run_git(path, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])
         # A file flagged assume-unchanged or skip-worktree hides its changes.
         _, flags = run_git(path, ["ls-files", "-v", "-z"])
         hidden = any(item[0] == "S" or item[0].islower() for item in flags.split("\0") if item)
+        if approval is not None:
+            tracked = set()
+            for options in ([], ["--cached"]):
+                _, names = run_git(path, ["diff", "--name-only", "-z", "--no-renames",
+                                          "--no-ext-diff", "--no-textconv", *options, "HEAD", "--"])
+                tracked.update(_split_z(names))
+            clean = (not hidden and tuple(sorted(tracked)) == approval.tracked and
+                     tuple(sorted(_split_z(untracked))) == approval.untracked)
+            return clean, _split_z(ignored)
         return not (changed or untracked or hidden), [p for p in ignored.split("\0") if p]
 
     def retire_execute(self, name: str, digest: str, backup_dir: str,
                        token: str | None = None, generation: int | None = None,
                        regenerable: Iterable[str] = (), expected_head: str | None = None,
-                       remove_seconds: int | None = None) -> dict[str, Any]:
+                       remove_seconds: int | None = None, *,
+                       approval: ApprovedLeftovers | None = None) -> dict[str, Any]:
         """Back up, then remove the worktree the approved plan describes (R6).
 
         The branch is kept.  A backup is written with the branch's whole
@@ -670,27 +729,54 @@ class TreeGuard:
         remove_seconds = check_remove_seconds(remove_seconds)
         with self._registry_lock():
             record = self._load(name)
-            self._gate(record, digest, token, generation, regenerable, expected_head)
-            if self._retire_backup_scope(record).kind != "none":
+            self._gate(record, digest, token, generation, regenerable, expected_head, approval)
+            if approval is not None or self._retire_backup_scope(record).kind != "none":
                 # What the named paths cover is removed as rebuildable; the
                 # backup neither keeps nor judges it, as the plan did not.
-                self._backup(record, backup_dir, (), regenerable)
+                backup = self._backup(record, backup_dir, (), regenerable)
             # The backup takes time; the facts must still be the approved ones.
-            fresh = self._gate(record, digest, token, generation, regenerable, expected_head)
+            fresh = self._gate(record, digest, token, generation, regenerable, expected_head, approval)
             path = record["worktree_path"]
+            original = record
             # The approved HEAD is saved with RETIRING, so that a later repair
             # does not refuse with the same mismatch.
             record = self._save(record, state=RETIRING, head=fresh.head)
             limit = {} if remove_seconds is None else {"timeout": float(remove_seconds)}
             try:
                 run_git(self._root, ["worktree", "unlock", path])
+                if approval is not None:
+                    approval.recheck()
+                    if (backup.head_sha != fresh.head or backup.branch != record["branch"] or
+                            tuple(sorted(backup.archivable_files)) != approval.untracked or
+                            not stat.S_ISREG(backup.manifest_path.lstat().st_mode) or
+                            backup.manifest_path.read_bytes() !=
+                            backup_manifest.manifest_to_json(backup.manifest).encode("utf-8") or
+                            not backup_manifest.verify_manifest(backup.backup_dir, backup.manifest).verified):
+                        raise TreeGuardError("BACKUP_NOT_VERIFIED")
+                    # Compare with the original ACTIVE record. Only our own
+                    # unlock and RETIRING transition are expected to differ.
+                    if self._load(name) != record:
+                        raise TreeGuardError("RETIRE_REFUSED", ["STALE_PLAN"])
+                    self._gate(original, digest, token, generation, regenerable,
+                               expected_head, approval, locked=False)
+                    approval.discard()
                 run_git(self._root, ["worktree", "remove", path], **limit)
-            except GitError:
+            except Exception as exc:
+                # Only approved leftovers need rollback for non-Git failures
+                # in the final checks. Keep clean interruptions for repair().
+                if approval is None and not isinstance(exc, GitError):
+                    raise
                 # Put it back only if it is still there; otherwise reconcile
                 # reports RETIRE_INCOMPLETE and repair() settles it.
                 entry = self._entry(path)
                 if entry is not None and os.path.isdir(path):
-                    self._finish_create(record)
+                    if approval is None:
+                        self._finish_create(record)
+                    else:
+                        if not entry.locked:
+                            self._lock_worktree(original)
+                        if self._load(name) == record:
+                            self._save(original)
                 raise
             record = self._save(record, state=RETIRED)
             if token is not None and generation is not None and self._lease(name) is not None:
@@ -699,8 +785,9 @@ class TreeGuard:
 
     def _gate(self, record: Mapping[str, Any], digest: str, token: str | None,
               generation: int | None, regenerable: tuple = (),
-              expected_head: str | None = None) -> RetirePlan:
-        fresh = self._plan(record, token, generation, regenerable, expected_head)
+              expected_head: str | None = None, approval: ApprovedLeftovers | None = None,
+              *, locked: bool = True) -> RetirePlan:
+        fresh = self._plan(record, token, generation, regenerable, expected_head, approval, locked=locked)
         gate = retire_execute_gate.decide_execute_gate(digest, fresh.digest, fresh.reasons)
         if not gate.allowed:
             raise TreeGuardError("RETIRE_REFUSED", list(gate.reasons) + fresh.reasons)
