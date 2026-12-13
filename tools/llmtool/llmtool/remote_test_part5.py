@@ -202,6 +202,36 @@ def _pinned_module_names(task, profile):
     return tuple(modules or ())
 
 
+def _removed_module_names(task, profile):
+    """#3989: declared stems whose every declared file the Task's change removed.
+
+    The change is the one between the D6 base and the registered result head,
+    the head remote-test validates and tests.  A file counts as removed only
+    when it is tracked at the base and absent at the head.  No D6, an
+    unreadable registration or an unreadable revision removes nothing, so the
+    module stays required (never dropped on an unknown answer).
+    """
+    pairs = _declared_module_paths(profile, task)
+    if not pairs:
+        return frozenset()
+    try:
+        from . import remote_test_removed_modules as removed_modules
+        completion = task.get('completion')
+        evidence = _task_result_evidence(task)
+        executor = completion.get('executor_task_id') if type(completion) is dict else None
+        common_dir = evidence.get('common_dir') if type(evidence) is dict else None
+        if (type(common_dir) is not str or not common_dir or not os.path.isdir(common_dir) or
+                type(executor) is not str or not executor):
+            return frozenset()
+        registration = read_d6_registration(executor, common_dir)
+        removed = removed_modules.removed_paths(
+            getattr(registration, 'root', None), getattr(registration, 'source_sha', None),
+            getattr(registration, 'result_sha', None), [path for _, path in pairs])
+        return removed_modules.removed_stems(pairs, removed)
+    except Exception:
+        return frozenset()
+
+
 def remote_required_modules(task, extra_modules=(), pinned_modules=None):
     """Task test modules a Linux remote receipt must cover (#2573, #2491, #3662).
 
@@ -209,7 +239,10 @@ def remote_required_modules(task, extra_modules=(), pinned_modules=None):
     pinned_modules are the test modules pinning a production definition this
     Task changed; when omitted they are derived from the Task's D6.  Darwin-only
     modules the profile selects in the default tests directory are left to the
-    exact-head Mac CI merge gate.  None means the set is unknown, never empty.
+    exact-head Mac CI merge gate.  #3989: a declared module whose file the
+    Task's own change removed (tracked at the D6 base, absent at the tested
+    head) is not required unless it is also a PR-changed or pinned module.
+    None means the set is unknown, never empty.
     """
     profile = _remote_test_profile()
     if profile is None:
@@ -222,7 +255,9 @@ def remote_required_modules(task, extra_modules=(), pinned_modules=None):
         return None
     pinned = {module for module in pinned
               if type(module) is str and _MODULE.fullmatch(module)}
-    required = extras.union(pinned).union(_task_path_modules(task, profile))
+    declared = set(_task_path_modules(task, profile))
+    declared -= _removed_module_names(task, profile) - extras - pinned
+    required = extras.union(pinned).union(declared)
     # #3662: a pinned Darwin-only module is left to the Mac gate exactly as a
     # PR-changed Darwin-only module is.
     darwin = _darwin_only_modules(
