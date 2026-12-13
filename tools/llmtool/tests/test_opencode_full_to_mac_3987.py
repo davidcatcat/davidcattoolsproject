@@ -132,12 +132,16 @@ class RunTests(_RunCase):
         self.assertEqual((result.executed_on, result.executed_host), ('HOST', _SECOND))
 
     def test_a_withheld_command_tool_leaves_a_fixed_code_on_the_result(self):
+        # The host still takes the run; only Bash is withheld. Inject its
+        # answer so the test does not reach a transport.
+        self.answers = {_FIRST: _DONE}
         with patch.object(odd, '_command_sources_ok', return_value=False):
             result = self._run(remote_commands=True)
         self.assertEqual(result.command_tool_code, odd.COMMAND_TOOL_WITHHELD)
         self.assertIsNone(result.commands)
 
     def test_the_setting_off_gives_no_tool_and_no_code(self):
+        self.answers = {_FIRST: _DONE}
         result = self._run(remote_commands=False)
         self.assertIsNone(result.command_tool_code)
         self.assertIsNone(result.commands)

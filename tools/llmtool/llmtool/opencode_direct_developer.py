@@ -603,7 +603,8 @@ def _read_scoped_file(root, name, *, blob=None, allow_crlf=False):
                 # #4139: a checkout that differs only by Git's own eol=crlf
                 # conversion is still the same committed content.
                 if _blob_sha1(bytes(raw)) != blob:
-                    if not (allow_crlf and
+                    permit = allow_crlf(name) if callable(allow_crlf) else allow_crlf
+                    if not (permit and
                             _blob_sha1(bytes(raw).replace(b'\r\n', b'\n')) == blob):
                         _reject('OPENCODE_SOURCE_CHANGED')
             try:
@@ -673,9 +674,19 @@ def _command_sources_ok(root, head_sha):
             if any(part in ('', '.', '..') for part in path.split('/')):
                 return False
             records.append((path, oid))
-        crlf_paths = _crlf_checkout_paths(root, [path for path, _ in records])
+        # Ask Git for the checkout attributes only when a file differs from its
+        # blob, so an exact match needs no second Git read.
+        crlf_paths = None
+
+        def allow_crlf(name):
+            nonlocal crlf_paths
+            if crlf_paths is None:
+                crlf_paths = _crlf_checkout_paths(
+                    root, [path for path, _ in records])
+            return name in crlf_paths
+
         for path, oid in records:
-            _read_scoped_file(root, path, blob=oid, allow_crlf=path in crlf_paths)
+            _read_scoped_file(root, path, blob=oid, allow_crlf=allow_crlf)
         return True
     except Exception:
         return False
