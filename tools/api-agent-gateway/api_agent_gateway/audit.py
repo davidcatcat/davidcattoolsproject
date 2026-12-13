@@ -1,9 +1,9 @@
-"""Hash-chained, content-free JSONL audit log.
+"""Hash-chained JSONL audit log.
 
 Each line is canonical JSON with ``seq`` and ``prev_sha256``; the digest of a
 record is the SHA-256 of its line bytes (without the newline). The first
-record is the header. The log never stores raw prompts, tool arguments, file
-contents, model text or secrets: only digests, counts and codes.
+record is the header. Opt-in commands record screened command text and
+termination details. Tool output is never logged.
 
 This detects after-the-fact tampering by another party; it does not protect
 against the same UID rewriting the whole chain.

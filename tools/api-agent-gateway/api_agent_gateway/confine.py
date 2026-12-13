@@ -126,7 +126,7 @@ def _oserror(exc: OSError) -> ConfinementError:
 
 
 class Workspace:
-    """All file access for the model's tools goes through this object."""
+    """Confined file tools use this object. Shell commands only use its root."""
 
     def __init__(self, root: str, scope: Scope,
                  hook: Optional[Callable[[str, str], None]] = None):
@@ -135,6 +135,7 @@ class Workspace:
         except OSError as exc:
             raise ConfinementError('WORKDIR_INVALID', 'workdir cannot be opened as a real directory') from exc
         st = os.fstat(self.root_fd)
+        self.root = os.path.abspath(root)
         self.identity = (st.st_dev, st.st_ino)
         self.scope = scope
         self._hook = hook or (lambda point, rel: None)

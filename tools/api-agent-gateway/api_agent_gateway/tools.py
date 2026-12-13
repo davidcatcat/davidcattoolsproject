@@ -1,7 +1,11 @@
-"""The complete v1 tool set: list_dir, read_file, grep, apply_edit, finish."""
+"""Confined file tools, finish and the optional command tool."""
 from __future__ import annotations
 
 import json
+import os
+import selectors
+import signal
+import subprocess
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -42,14 +46,23 @@ TOOL_SCHEMAS = [
                        'required': ['summary']}}},
 ]
 
+COMMAND_SCHEMA = {'type': 'function', 'function': {
+    'name': 'run_command', 'description': 'Run /bin/sh -c in the workdir. Return exit code and combined output.',
+    'parameters': {'type': 'object', 'additionalProperties': False,
+                   'properties': {'command': {'type': 'string'},
+                                  'timeout_seconds': {'type': 'integer', 'minimum': 1, 'maximum': 86400,
+                                                      'default': 120}},
+                   'required': ['command']}}}
+
 _ARGS = {
+    'run_command': {'command': str, 'timeout_seconds': int},
     'list_dir': {'path': str},
     'read_file': {'path': str, 'start_line': int, 'max_lines': int},
     'grep': {'pattern': str, 'path': str, 'ignore_case': bool, 'max_results': int},
     'apply_edit': {'path': str, 'old': str, 'new': str, 'create': bool},
     'finish': {'summary': str, 'status': str},
 }
-_REQUIRED = {'list_dir': ('path',), 'read_file': ('path',), 'grep': ('pattern',),
+_REQUIRED = {'run_command': ('command',), 'list_dir': ('path',), 'read_file': ('path',), 'grep': ('pattern',),
              'apply_edit': ('path', 'new'), 'finish': ('summary',)}
 MAX_ARGUMENT_BYTES = 2 * 1024 * 1024 + 4096
 
@@ -103,8 +116,8 @@ class ToolExecutor:
                                    f'result exceeds {self.max_result_bytes} bytes; request less')
         return text
 
-    def execute(self, name: str, raw_args: str) -> ToolOutcome:
-        if name not in _ARGS:
+    def execute(self, name: str, raw_args: str, *, run_command=None) -> ToolOutcome:
+        if name not in _ARGS or (name == 'run_command' and run_command is None):
             return _error('unknown', 'UNKNOWN_TOOL', 'no such tool')
         try:
             args = _parse_args(name, raw_args)
@@ -112,6 +125,12 @@ class ToolExecutor:
             return _error(name, 'BAD_ARGUMENTS', str(exc)[:200])
         path = args.get('path')
         try:
+            if name == 'run_command':
+                command = args['command']
+                timeout = args.get('timeout_seconds', 120)
+                if not command.strip() or '\0' in command or not 1 <= timeout <= 86400:
+                    return _error(name, 'BAD_ARGUMENTS', 'invalid command or timeout')
+                return run_command(command, timeout)
             return getattr(self, '_' + name)(args)
         except ConfinementViolation:
             raise
@@ -169,3 +188,34 @@ class ToolExecutor:
             raise ConfinementError('BAD_ARGUMENTS', 'status must be done or blocked')
         return ToolOutcome(json.dumps({'ok': True}), 'finish', True,
                            finish={'summary': args['summary'][:4000], 'status': status})
+
+
+def collect_command(proc: subprocess.Popen, clock, deadline: float, limit: int) -> tuple[bytes, bool]:
+    """Drain past the capture limit so a noisy writer cannot block on a full pipe."""
+    output = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(proc.stdout, selectors.EVENT_READ)
+        while (remaining := deadline - clock()) > 0:
+            if not selector.select(min(remaining, 0.1)):
+                continue
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                # A process may close both streams long before it exits.
+                while (remaining := deadline - clock()) > 0:
+                    try:
+                        proc.wait(timeout=min(remaining, 0.1))
+                        return bytes(output), False
+                    except subprocess.TimeoutExpired:
+                        continue
+                break
+            if len(output) < limit:
+                output.extend(chunk[:limit - len(output)])
+    return bytes(output), True
+
+
+def stop_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()

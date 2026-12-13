@@ -71,8 +71,31 @@ of the record is bound in the audit header (`authorization_sha256`).
 | `data_class` | Must be listed in the profile's `allowed_data_classes`. |
 | `budgets` | All of `max_turns`, `max_input_tokens`, `max_output_tokens`, `max_wall_seconds`, `max_tool_result_bytes`, `max_sent_bytes`, as integers. Budgets apply to each invocation. |
 | `findings[]` | Optional review findings for a repair round |
+| `allow_commands` | Optional boolean. Only `true` enables `run_command`. |
 
 Unknown keys are refused (`TASK_INVALID`).
+
+## Optional shell access
+
+Set `"allow_commands": true` in task.json and authorize the resulting scope
+to offer `run_command` alongside the five standard tools. Omission and
+`false` preserve the original scope digest and tool set. llmtool leaves it off.
+
+**Commands run with the rights of the gateway process.** The caller's
+sandbox is the security boundary. File-tool path checks do not constrain
+the shell, its filesystem access, Git or networking. Isolate the gateway
+from sensitive files and services before enabling this option.
+
+`run_command` takes a `command` string and optional `timeout_seconds`
+(1–86400, default 120). It runs `/bin/sh -c` in the workdir with a minimal
+PATH and closed input. The result contains `exit_code`, `timed_out`,
+`truncated` and screened combined stdout and stderr in `output`, all within
+`max_tool_result_bytes`. Timeout kills the command's process group. If the
+run deadline expires, the run ends with `WALL_TIME_EXCEEDED`.
+
+Enabled invocations list screened command strings in start order in
+`result.json` under `commands`. Keep sensitive data out of commands.
+`changed_paths` tracks only edits made with `apply_edit`.
 
 ## Profiles file
 
@@ -148,7 +171,8 @@ byte and wall-time budgets. No fallback model is ever used.
   - the profile name and the profile digest;
   - the `task_id`;
   - `scope_digest`, the SHA-256 of the canonical JSON of `read_paths`,
-    `write_paths`, `egress_basis`, `data_class` and `budgets`.
+    `write_paths`, `egress_basis`, `data_class` and `budgets`, plus
+    `"allow_commands": true` only when enabled.
 - **Resume checks.** `resume` checks all of the following before any provider
   call:
   - lock, then workdir, profile and task (`SESSION_WORKDIR_MISMATCH`,
@@ -215,7 +239,9 @@ byte and wall-time budgets. No fallback model is ever used.
     the session ID.
   - `model_call`, `tool`, `compaction`, `refusal` and `end` records hold only
     counts, codes and digests: path digests, the SHA-256 of what was sent, and
-    redaction counts.
+    redaction counts. The exception is a `command_end` tool record, which
+    includes the screened command text, exit code and timeout flag. It
+    never includes command output.
 - **`audit_sha256`.** `audit_sha256` in `result.json` is the digest of the final
   record. `api_agent_gateway.audit.verify(path)` re-checks the chain.
 - **Limit.** The chain detects tampering after the fact. It does not protect
@@ -255,5 +281,5 @@ byte and wall-time budgets. No fallback model is ever used.
 - **Concurrent same-UID attacker:** if another local process moves a parent
   directory out of the workdir during an edit, the write can land in the moved
   directory. The re-verification detects this and ends the run with
-  `CONFINEMENT_VIOLATION`, but does not undo it. The model itself cannot cause
-  this; it has no rename tool.
+  `CONFINEMENT_VIOLATION`, but does not undo it. The standard file tools
+  cannot rename directories. An enabled shell can.

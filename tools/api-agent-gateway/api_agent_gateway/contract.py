@@ -38,7 +38,7 @@ TOKEN_BUDGETS = frozenset(('max_input_tokens', 'max_output_tokens'))
 REQUIRED_BUDGETS = frozenset(BUDGET_LIMITS) - TOKEN_BUDGETS
 TASK_KEYS = frozenset((
     'schema_version', 'task_id', 'source_sha', 'goal', 'acceptance', 'read_paths',
-    'write_paths', 'egress_basis', 'data_class', 'budgets', 'findings',
+    'write_paths', 'egress_basis', 'data_class', 'budgets', 'findings', 'allow_commands',
 ))
 SCOPE_KEYS = ('read_paths', 'write_paths', 'egress_basis', 'data_class', 'budgets')
 MAX_SESSION_EXPIRY_HOURS = 72
@@ -106,9 +106,11 @@ class Task:
     findings: list[str]
     sha256: str
     scope: Scope = field(repr=False)
+    allow_commands: bool = False
 
     def scope_fields(self) -> dict[str, Any]:
         return {
+            **({'allow_commands': True} if self.allow_commands else {}),
             'read_paths': sorted(set(self.read_paths)),
             'write_paths': sorted(set(self.write_paths)),
             'egress_basis': self.egress_basis,
@@ -126,7 +128,7 @@ def parse_task(obj: Any, raw: bytes) -> Task:
 
     if not isinstance(obj, dict) or not is_int(obj.get('schema_version'), SCHEMA_VERSION):
         raise bad()
-    if set(obj) - TASK_KEYS:
+    if set(obj) - TASK_KEYS or type(obj.get('allow_commands', False)) is not bool:
         raise bad()
     basis = obj.get('egress_basis')
     if not isinstance(basis, str) or not basis.strip() or len(basis) > 2000:
@@ -167,7 +169,7 @@ def parse_task(obj: Any, raw: bytes) -> Task:
     except ConfinementError as exc:
         raise bad('TASK_PATH_INVALID') from exc
     return Task(task_id, source_sha, goal, acceptance, read_paths, write_paths, basis,
-                data_class, budgets, findings, sha256_hex(raw), scope)
+                data_class, budgets, findings, sha256_hex(raw), scope, obj.get('allow_commands', False))
 
 
 def _loopback(host: str) -> bool:
