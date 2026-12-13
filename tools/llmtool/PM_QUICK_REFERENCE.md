@@ -2,6 +2,11 @@
 
 An index for the Claude Integrator/PM, not a rule source (#1502 WP-H). Each item is one sentence and a link to its current source, and that source wins if this page differs. Caps, sizes and models are never copied here: read them in the linked code or config.
 
+## Project selection
+
+- Use `LLMTOOL_PROJECT=example llmtool task show <task-id>` for a [registered project](llmtool/project_active_selection.py), repeat the selection on each command for that Task, and leave it unset for legacy Tasks.
+- [Project selection](llmtool/trust.py) follows the process into llmtool children, and the separate worktree and environment scripts still require legacy trust.
+
 ## Stops during task advance
 
 - When [advance](llmtool/task_advance.py) offers `REPAIR_RETRY` after remote Claude collection was refused, check the refusal and use [task repair](llmtool/review_repair.py) with revised `--guidance` if needed once cleanup is confirmed and the worktree is clean at the claim head with no result (#4164).

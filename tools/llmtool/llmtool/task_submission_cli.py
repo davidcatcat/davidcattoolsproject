@@ -1618,10 +1618,21 @@ def add_task_submission_parsers(actions):
                                    'CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID'))
 
 
+def _command_store(store, task_id=None):
+    if store is None:
+        store = TaskStore()
+    elif hasattr(type(store), 'for_command'):
+        store = store.for_command()
+    if task_id is not None and hasattr(type(store), 'check_command_project'):
+        store.check_command_project(task_id)
+    return store
+
+
 def run_task_status(args, *, store=None, stdout=None):
     from .task_status import format_status, task_status
     try:
-        result = task_status(pm_session=args.pm_session, limit=args.limit, store=store)
+        result = task_status(pm_session=args.pm_session, limit=args.limit,
+                             store=None if store is None else _command_store(store))
     except ValueError as exc:
         raise LLMToolError(str(exc)) from None
     stream = sys.stdout if stdout is None else stdout
@@ -1638,7 +1649,9 @@ def run_task_brief(args, *, store=None, stdout=None):
         limit = args.limit
         # Validate the user-facing limit before opening or scanning the store.
         task_brief({}, limit=limit)
-        result = task_status(pm_session=args.pm_session, limit=200, store=store)
+        # task_status constructs its own command-scoped default after validation.
+        result = task_status(pm_session=args.pm_session, limit=200,
+                             store=None if store is None else _command_store(store))
         brief = task_brief(result, limit=limit)
     except ValueError as exc:
         raise LLMToolError(str(exc)) from None
@@ -1650,7 +1663,7 @@ def run_task_brief(args, *, store=None, stdout=None):
 
 def run_task_adopt(args, *, store=None, stdout=None):
     """Move open Tasks to a replacement active PM session, with code-only refusals."""
-    store = TaskStore() if store is None else store
+    store = _command_store(store)
     stream = sys.stdout if stdout is None else stdout
     old_value = args.from_pm_session
     try:
@@ -1748,7 +1761,7 @@ def run_task_worktree_second_look(args, *, store=None, stdout=None):
     """#4025: list or re-run the end-of-Task worktree cleanup."""
     from . import task_worktree_second_look
     return task_worktree_second_look.run(
-        args, store=store, stdout=stdout)
+        args, store=_command_store(store, getattr(args, 'task_id', None)), stdout=stdout)
 
 
 def _with_task_worktrees(result, record, store):
@@ -1765,7 +1778,7 @@ def _with_task_worktrees(result, record, store):
 
 def run_task_abandon(args, *, store=None, stdout=None):
     """Abandon a Task only when invoked by its stored PM session."""
-    store = TaskStore() if store is None else store
+    store = _command_store(store, getattr(args, 'task_id', None))
     key = active_pm_inbox.pm_session_key(args.pm_session)
     saved = store.abandon(args.task_id, pm_session_id=key, reason=args.reason)
     from . import gw_agent_sessions
@@ -2439,7 +2452,7 @@ def _lineage_cli(store, stdout, call, *, exit_code=None):
 
     exit_code, when given, maps a printed result to the exit status (default 0).
     """
-    store = TaskStore() if store is None else store
+    store = _command_store(store)
     try:
         result = call(store)
     except LLMToolError as exc:
@@ -2848,7 +2861,7 @@ def run_task_remote_test_checked(args, *, store=None, stdout=None):
     checks its own caller and then calls ``run_task_remote_test`` directly.
     """
     from . import pm_caller
-    store = TaskStore() if store is None else store
+    store = _command_store(store, getattr(args, 'task_id', None))
     try:
         pm_caller.check_caller(store, args.task_id, getattr(args, 'pm_session', None))
     except pm_caller.PMCallerRefused as exc:
@@ -3055,7 +3068,7 @@ def _review_prompt_author_family(developer):
 
 def run_task_review_prompt(args, *, store=None):
     """Print a read-only Reviewer prompt only for one exact, mutually bound HEAD."""
-    store = TaskStore() if store is None else store
+    store = _command_store(store, getattr(args, 'task_id', None))
 
     def refuse(code):
         error = LLMToolError('Reviewer prompt is unavailable; details omitted')
@@ -3567,7 +3580,7 @@ def run_task_review_dispatch(args, *, store=None):
     ``REVIEW_REMOTE_TEST_INPUT_UNREADABLE`` instead.
     """
     from . import pm_caller
-    store = TaskStore() if store is None else store
+    store = _command_store(store, getattr(args, 'task_id', None))
     try:
         pm_caller.check_caller(store, args.task_id, getattr(args, 'pm_session', None))
     except pm_caller.PMCallerRefused as exc:
@@ -3685,7 +3698,7 @@ def run_task_advance(args, *, store=None, **adapters):
                 'next': 'REFUSED', 'codes': ['OWNER_EXCEPTION_REQUIRES_MERGE'],
                 'acked': []})
         return 1
-    store = TaskStore() if store is None else store
+    store = _command_store(store, getattr(args, 'task_id', None))
     try:
         pm_caller.check_caller(store, args.task_id, getattr(args, 'pm_session', None))
     except pm_caller.PMCallerRefused as exc:
@@ -3734,7 +3747,7 @@ def run_task_advance(args, *, store=None, **adapters):
         return _advance_exit_code(result)
     if result.get('step') == 'CLOSED':
         from . import gw_agent_sessions
-        gw_agent_sessions.sweep_quietly(TaskStore() if store is None else store)
+        gw_agent_sessions.sweep_quietly(_command_store(store))
     _attach_advance_no_change_reply(result, store, args.task_id)
     _print(result)
     return _advance_exit_code(result)
@@ -3808,6 +3821,13 @@ def _drive_restart_argv():
     return [sys.executable, *sys.argv]
 
 
+def _drive_restart_environment(history):
+    """Keep the command's explicit project selection across source restarts."""
+    env = dict(os.environ)
+    env[_DRIVE_RESTART_ENV] = json.dumps(history, sort_keys=True, separators=(',', ':'))
+    return env
+
+
 def _launch_drive_process(argv, env):
     """Start the fresh process and wait for its exit code."""
     return subprocess.run(argv, env=env, check=False).returncode
@@ -3825,7 +3845,7 @@ def run_task_drive(args, *, store=None, sleep=None, advance_call=None,
     MAX_DRIVE_SOURCE_RESTARTS times per invocation.
     """
     from . import pm_caller
-    store = TaskStore() if store is None else store
+    store = _command_store(store, getattr(args, 'task_id', None))
     restart_enabled = bool(getattr(args, 'restart_on_source_change', False))
     restart_history = _drive_restart_history() if restart_enabled else []
 
@@ -3886,9 +3906,7 @@ def run_task_drive(args, *, store=None, sleep=None, advance_call=None,
         new_tree = tree_reads[-1] if tree_reads else None
         if len(restart_history) < MAX_DRIVE_SOURCE_RESTARTS:
             next_history = restart_history + [{'old': old_tree, 'new': new_tree}]
-            env = dict(os.environ)
-            env[_DRIVE_RESTART_ENV] = json.dumps(
-                next_history, sort_keys=True, separators=(',', ':'))
+            env = _drive_restart_environment(next_history)
             argv = _drive_restart_argv()
             if argv:
                 launcher = (_launch_drive_process if process_launcher is None
@@ -3992,7 +4010,7 @@ def _run_task_drive_leased(args, store, caller_key, sleep, advance_call, adapter
 
 def run_task_claude_result(args, *, store=None, stdout=None):
     """Persist the one Claude Developer result against its original PM session."""
-    store = TaskStore() if store is None else store
+    store = _command_store(store, getattr(args, 'task_id', None))
     pm_session_id = getattr(args, 'pm_session', None)
     if type(pm_session_id) is not str or not pm_session_id:
         raise LLMToolError('original PM session is required')
@@ -4006,7 +4024,7 @@ def run_task_claude_result(args, *, store=None, stdout=None):
 
 def run_task_claude_bind(args, *, store=None, stdout=None):
     """Bind an existing, registered Claude D6 to an eligible Task without a provider call."""
-    store = TaskStore() if store is None else store
+    store = _command_store(store, getattr(args, 'task_id', None))
     task = store.get(args.task_id)
     if task.get('abandonment') is not None:
         raise LLMToolError('CLAUDE_TASK_ABANDONED')
@@ -4103,7 +4121,7 @@ def run_task_claude_bind_checked(args, *, store=None, stdout=None):
     ``run_task_claude_bind`` are not checked here.
     """
     from . import pm_caller
-    store = TaskStore() if store is None else store
+    store = _command_store(store, getattr(args, 'task_id', None))
     try:
         pm_caller.check_caller(store, args.task_id, getattr(args, 'pm_session', None))
     except pm_caller.PMCallerRefused as exc:
@@ -4119,7 +4137,7 @@ def run_task_review_result(args, *, store=None, github_get=None, gh_runner=None)
         return _repost_truncated_fail(args, store=store, github_get=github_get,
                                       gh_runner=gh_runner)
     result = record_review_result(
-        store=TaskStore() if store is None else store, task_id=args.task_id,
+        store=_command_store(store, getattr(args, 'task_id', None)), task_id=args.task_id,
         executor_task=args.executor_task, pr_number=args.pr,
         version=getattr(args, 'version', 1),
         reviewer_session_done=getattr(args, 'reviewer_session_done', False),
@@ -4136,7 +4154,7 @@ def _repost_truncated_fail(args, *, store=None, github_get=None, gh_runner=None)
     refusal prints its code and posts nothing.
     """
     from . import review_result, review_transcript, task_advance
-    store = TaskStore() if store is None else store
+    store = _command_store(store, getattr(args, 'task_id', None))
     task = store.get(args.task_id)
     claim, head = review_result._claim_for(
         task, executor_task=args.executor_task, pr_number=args.pr,
@@ -4193,7 +4211,7 @@ def run_task_repair(args, *, store=None, github_get=None, dispatch_adapter=None,
     here; advance already checked its caller.
     """
     from . import pm_caller
-    store = TaskStore() if store is None else store
+    store = _command_store(store, getattr(args, 'task_id', None))
     try:
         pm_caller.check_caller(store, args.task_id, getattr(args, 'pm_session', None))
     except pm_caller.PMCallerRefused as exc:
@@ -4274,7 +4292,7 @@ def run_task_high_debug(args, *, store=None, runner=None, create_d6=None):
         err = LLMToolError('HIGH_DEBUG_ARGUMENT_INVALID')
         err.high_debug_code = 'HIGH_DEBUG_ARGUMENT_INVALID'
         raise err
-    return run_high_debug_with_fallback(store=TaskStore() if store is None else store,
+    return run_high_debug_with_fallback(store=_command_store(store, getattr(args, 'task_id', None)),
         task_id=args.task_id, executor_task=args.executor_task, pr_number=pr,
         issue_number=issue,
         family=args.family, failed_corrections=getattr(args, 'failed_corrections', None),
@@ -5483,7 +5501,7 @@ def run_task_dispute(args, *, store=None, stdout=None, current_head=None,
         _print({'code': 'DISPUTE_RULE_MANUAL_RETIRED'}, stdout=stdout)
         return 1
     from . import pm_caller
-    store = TaskStore() if store is None else store
+    store = _command_store(store, getattr(args, 'task_id', None))
     try:
         pm_caller.check_caller(store, args.task_id, getattr(args, 'pm_session', None))
     except pm_caller.PMCallerRefused as exc:
@@ -11066,7 +11084,7 @@ def _gw_agent_probe_call():
 
 def run_task_gw_agent_probe(args, *, store=None, stdout=None, probe_call=None):
     """Run one gw-agent availability probe and report TCP/auth/inference."""
-    store = TaskStore() if store is None else store
+    store = _command_store(store)
     result = worker_availability.probe_gw_agent(
         store, call=(probe_call if probe_call is not None else _gw_agent_probe_call))
     _print(result, stdout=stdout)
@@ -14064,7 +14082,7 @@ def _refuse_other_route_session_for_dispatch(args, route):
 
 
 def run_task_delegate(args, *, store=None):
-    store = TaskStore() if store is None else store
+    store = _command_store(store, getattr(args, 'task_id', None))
     if getattr(args, 'provider', None) == 'company-gw':
         raise _prelaunch_error(
             'COMPANY_GW_DIRECT_RETIRED: direct company-gw delegation is retired; use gw-agent (#120)',
@@ -14413,7 +14431,7 @@ def run_task_delegate_checked(args, *, store=None):
     directly, so that call is not checked here.
     """
     from . import pm_caller
-    store = TaskStore() if store is None else store
+    store = _command_store(store, getattr(args, 'task_id', None))
     try:
         pm_caller.check_caller(store, args.task_id, getattr(args, 'pm_session', None))
     except pm_caller.PMCallerRefused as exc:
@@ -14795,7 +14813,7 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
     scope field, the limit and every refusal stay as above.
     """
     from . import pm_caller
-    store = TaskStore() if store is None else store
+    store = _command_store(store, getattr(args, 'task_id', None))
     task_id = args.task_id
     try:
         pm_caller.check_caller(store, task_id, getattr(args, 'pm_session', None))
@@ -14910,7 +14928,7 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
 
 
 def run_task_submit(args, *, store=None, stdout=None):
-    store = TaskStore() if store is None else store
+    store = _command_store(store)
     profile = args.provider
     if type(profile) is not str or _PROFILE.fullmatch(profile) is None:
         raise LLMToolError('select one valid configured PM provider profile')
@@ -14991,7 +15009,10 @@ def run_task_submit(args, *, store=None, stdout=None):
 def run_task_record_pm(args, *, store=None, input_stream=None, return_record=False,
                        task_id=None):
     """Persist a real active-PM decision; this path never resolves or calls a provider."""
-    store = TaskStore() if store is None else store
+    # The project-scoped scan inside the lock cannot distinguish a foreign
+    # predecessor from a missing one. Check it before taking the lock.
+    continues = getattr(args, 'continues', None)
+    store = _command_store(store, continues)
     native_session = getattr(args, 'pm_session_id', None)
     runtime = getattr(args, 'pm_runtime', None)
     cwd = getattr(args, 'pm_cwd', None)
@@ -15018,7 +15039,6 @@ def run_task_record_pm(args, *, store=None, input_stream=None, return_record=Fal
     # concurrent record-pm --continues X give X at most one successor. A lock
     # that cannot be taken refuses CONTINUES_LOCK_UNAVAILABLE; a Task without
     # continues takes no lock and records as before.
-    continues = getattr(args, 'continues', None)
     if continues is None:
         return _record_pm_create(store, task_id, run_id, prompt, response, assignment,
                                  session, continues, return_record, issue=issue)
@@ -15070,7 +15090,7 @@ def _record_pm_create(store, task_id, run_id, prompt, response, assignment, sess
 
 def run_task_inbox(args, *, store=None, stdout=None, sleep=None):
     """Return this PM session's unacknowledged completion events (JSON)."""
-    store = TaskStore() if store is None else store
+    store = _command_store(store)
     key = active_pm_inbox.pm_session_key(args.pm_session)
     kwargs = {} if sleep is None else {'sleep': sleep}
     _print(active_pm_inbox.wait_inbox(
@@ -15081,7 +15101,7 @@ def run_task_inbox(args, *, store=None, stdout=None, sleep=None):
 
 def run_task_github_events(args, *, store=None, stdout=None, github_get=None):
     from .github_events import poll
-    store = TaskStore() if store is None else store
+    store = _command_store(store)
     key = active_pm_inbox.pm_session_key(args.pm_session)
     result = poll(store, key, args.issue, since=args.since, github_get=github_get)
     result['comment_events'] = 'DISABLED_NO_TRUSTED_OWNER_SOURCE'
@@ -15090,11 +15110,11 @@ def run_task_github_events(args, *, store=None, stdout=None, github_get=None):
 
 
 def run_task_ack(args, *, store=None, stdout=None):
-    store = TaskStore() if store is None else store
-    key = active_pm_inbox.pm_session_key(args.pm_session)
     task_id = getattr(args, 'task', None)
     if task_id is None:
         task_id = getattr(args, 'task_id', None)
+    store = _command_store(store, task_id)
+    key = active_pm_inbox.pm_session_key(args.pm_session)
     _print(active_pm_inbox.ack(store, args.event_id, key, task_id=task_id), stdout=stdout)
     return 0
 
@@ -15111,7 +15131,7 @@ def _assignment_refusal(exc, stdout):
 def run_task_assign(args, *, store=None, stdout=None):
     """#367: write one ASSIGNED event bound to an ACTIVE D6 after the dispatch gate."""
     from . import developer_assignment_inbox
-    store = TaskStore() if store is None else store
+    store = _command_store(store, getattr(args, 'task_id', None))
     try:
         key = active_pm_inbox.pm_session_key(args.pm_session)
         common_dir = (args.common_dir if args.common_dir is not None
@@ -15129,7 +15149,7 @@ def run_task_assign(args, *, store=None, stdout=None):
 def run_task_assignments(args, *, store=None, stdout=None, sleep=None):
     """#367: list this worker's live assignment ids, optionally a bounded wait."""
     from . import developer_assignment_inbox
-    store = TaskStore() if store is None else store
+    store = _command_store(store)
     kwargs = {} if sleep is None else {'sleep': sleep}
     try:
         result = developer_assignment_inbox.wait_assignments(
@@ -15143,7 +15163,7 @@ def run_task_assignments(args, *, store=None, stdout=None, sleep=None):
 def run_task_claim(args, *, store=None, stdout=None):
     """#367: claim an assignment once; a repeat by the same session returns its receipt."""
     from . import developer_assignment_inbox
-    store = TaskStore() if store is None else store
+    store = _command_store(store)
     try:
         result = developer_assignment_inbox.claim(
             store, args.assignment_id, worker=args.worker, d6_task_id=args.d6,
@@ -15163,7 +15183,7 @@ def _record_ready_event(store, task_id):
 
 
 def run_task_show(args, *, store=None, stdout=None):
-    store = TaskStore() if store is None else store
+    store = _command_store(store)
     _print(_task_view(store.get(args.task_id)), stdout=stdout)
     return 0
 
@@ -15808,7 +15828,7 @@ def run_task_complete(args, *, store=None, reviewer_adapter=None):
     D6-bound result and local test evidence and explicitly leaves review/CI pending.
     Supplying both arguments retains the existing post-review/CI path.
     """
-    store = TaskStore() if store is None else store
+    store = _command_store(store, getattr(args, 'task_id', None))
     task = store.get(args.task_id)
     if _split_pending(task):
         # Owner B (#1502, PR #1768): no PM or Reviewer call for a PENDING split child.
@@ -16695,7 +16715,7 @@ def run_task_direct_result_event(task_id, executor_task_id, *, store=None,
     ``review_handoff.task_completion_adapter``. No adapter is installed by
     default, so ordinary CLI completion remains WAITING_REVIEW with zero calls.
     """
-    store = TaskStore() if store is None else store
+    store = _command_store(store)
     task = store.get(task_id)
     developer = task.get('developer')
     if (task['schema_version'] != 2 or task['state'] != 'PM_RESPONDED' or

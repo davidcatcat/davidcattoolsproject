@@ -234,7 +234,7 @@ class PurityTests(unittest.TestCase):
             result = classify(legacy_record())
         self.assertIs(result, binding.BindingCode.BOUND_BY_MIGRATION)
 
-    def test_module_has_no_caller(self):
+    def test_only_task_store_checks_record_bindings(self):
         callers = []
         for path in sorted(PACKAGE.glob("*.py")):
             if path.name == "task_project_binding.py":
@@ -251,7 +251,7 @@ class PurityTests(unittest.TestCase):
                         if alias.name == "llmtool.task_project_binding" \
                                 or alias.name.endswith(".task_project_binding"):
                             callers.append(path.name)
-        self.assertEqual(callers, [])
+        self.assertEqual(callers, ["task_store.py"])
 
 
 if __name__ == "__main__":

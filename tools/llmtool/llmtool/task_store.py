@@ -29,6 +29,8 @@ from .diagnostics import validate_provider_usage
 from .errors import LLMToolError
 from . import file_ops
 from . import project_key
+from . import trust
+from .task_project_binding import BindingCode, resolve_task_project_binding
 from . import repair_policy, review_classify, run_budget
 from . import start_failure
 from . import developer_run_place
@@ -5663,9 +5665,54 @@ class TaskStore:
     """Owner-only, per-task JSON files with stable reads and atomic updates."""
 
     def __init__(self, root=None):
+        # Explicit storage roots also support low-level record maintenance
+        # (#3560). Commands always scope their store, including injected stores.
+        self._command = root is None or trust.PROJECT_ENV in os.environ
+        self._project = self._selected_trust()
         self.root = Path(default_root() if root is None else root).absolute()
         # #2602 item (r): validation reuse is per instance, never persisted.
         self._validated_reads = set()
+
+    @staticmethod
+    def _selected_trust():
+        if trust.PROJECT_ENV not in os.environ:
+            return None
+        try:
+            return trust.load_trust()
+        except trust.TrustError as exc:
+            _fail(exc.code)
+
+    def for_command(self):
+        self._project = self._selected_trust()
+        self._command = True
+        return self
+
+    def check_command_project(self, task_id):
+        """Report mismatches before caller checks translate any read error.
+
+        Leave missing or unreadable records to the command's normal gates.
+        The authoritative check still runs on every actual read and update.
+        """
+        if not _safe_identifier(task_id, TASK_ID):
+            return
+        try:
+            directory = self._dirfd(create=False)
+            if directory is None:
+                return
+            try:
+                record, _ = self._read_raw_at(directory, task_id)
+            finally:
+                os.close(directory)
+        except LLMToolError:
+            return
+        if not self._matches_project(record):
+            _fail(BindingCode.OTHER_PROJECT.code)
+
+    def _matches_project(self, record):
+        if self._project is None:
+            return not self._command or 'project_id' not in record
+        return (resolve_task_project_binding(record, self._project.project_id)
+                is BindingCode.BOUND)
 
     def _open_root(self, create):
         """#1837: open the root one O_NOFOLLOW fd per component, relative to the
@@ -5847,6 +5894,8 @@ class TaskStore:
         scans whose matches the caller then reads again through get().
         """
         value, raw = self._read_raw_at(directory, task_id)
+        if not self._matches_project(value):
+            _fail(BindingCode.OTHER_PROJECT.code)
         if not validate:
             return value
         record = _read_current_worker_ids(value)
@@ -5944,6 +5993,16 @@ class TaskStore:
         if type(record) is dict and not _valid_project_binding(record):
             # #3560: refused before any gate, lock or write, so nothing is written.
             _fail(TASK_PROJECT_BINDING_INVALID)
+        if type(record) is dict and self._command:
+            if self._project is not None:
+                fields = dict(project_id=self._project.project_id,
+                              trust_binding_sha256=self._project.binding_sha256,
+                              trust_sha256=self._project.sha256)
+                if 'project_id' in record and any(record[k] != v for k, v in fields.items()):
+                    _fail(BindingCode.OTHER_PROJECT.code)
+                record = dict(record, **fields)
+            elif 'project_id' in record:
+                _fail(BindingCode.OTHER_PROJECT.code)
         if type(record) is dict and 'lineage' in record:
             # #1502 WP-D D10: a new Task is created first, then labelled by record_lineage.
             _fail('TASK_LINEAGE_TRANSITION_INVALID')
@@ -6026,6 +6085,28 @@ class TaskStore:
         return denial
 
     def task_ids(self):
+        """Scope command scans without hiding unreadable files from their callers."""
+        ids = self._all_task_ids()
+        if not self._command or not ids:
+            return ids
+        directory = self._dirfd(create=False)
+        if directory is None:
+            return []
+        try:
+            visible = []
+            for task_id in ids:
+                try:
+                    record, _ = self._read_raw_at(directory, task_id)
+                except LLMToolError:
+                    visible.append(task_id)
+                    continue
+                if self._matches_project(record):
+                    visible.append(task_id)
+            return visible
+        finally:
+            os.close(directory)
+
+    def _all_task_ids(self):
         """List stored Task IDs (names only; each record is validated on read)."""
         directory = self._dirfd(create=False)
         if directory is None:
@@ -6284,7 +6365,8 @@ class TaskStore:
         """
         holders = set()
         try:
-            task_ids = self.task_ids()
+            # D6 exclusivity remains global across the shared store.
+            task_ids = self._all_task_ids() if self._command else self.task_ids()
             if not task_ids:
                 return holders
             directory = self._dirfd(create=False)

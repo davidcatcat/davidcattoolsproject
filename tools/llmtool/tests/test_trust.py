@@ -48,7 +48,7 @@ def _document(canonical, workspace, tasks):
     }
 
 
-class TrustTest(unittest.TestCase):
+class TrustFixture:
     def setUp(self):
         if os.name != "posix" or not hasattr(os, "getuid"):
             self.skipTest("trust loader requires a POSIX identity")
@@ -91,6 +91,8 @@ class TrustTest(unittest.TestCase):
         self.assertEqual(caught.exception.code, code)
         self.assertEqual(str(caught.exception), code)
 
+
+class TrustTest(TrustFixture, unittest.TestCase):
     def test_valid_file_loads_frozen_config(self):
         self._write()
         result = load_trust(home=str(self.home), _allow_root=self.allow_root)

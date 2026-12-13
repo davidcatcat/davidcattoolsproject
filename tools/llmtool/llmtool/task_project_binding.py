@@ -14,8 +14,7 @@ stamp is audit-only and takes no part in the comparison. Everything else is
 unbound and refused with ``PROJECT_RECORD_UNBOUND``.
 
 The check is a pure function over caller-supplied values. It reads no file,
-starts no process and does not change its inputs. Wiring the store to this
-function is deliberately out of scope; the module has no caller.
+starts no process and does not change its inputs.
 """
 
 from __future__ import annotations

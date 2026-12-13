@@ -167,14 +167,14 @@ class BoundaryTests(CreationBindingCase):
                 self.assertEqual(document, document_before)
                 self.assertEqual(registry, registry_before)
 
-    def test_no_package_module_uses_the_new_module(self):
+    def test_only_active_selection_builds_creation_bindings(self):
         users = []
         for path in sorted(PACKAGE.rglob('*.py')):
             if path.name == MODULE + '.py':
                 continue
             if MODULE in path.read_text(encoding='utf-8'):
                 users.append(path.name)
-        self.assertEqual(users, [])
+        self.assertEqual(users, ['project_active_selection.py'])
 
 
 if __name__ == '__main__':
