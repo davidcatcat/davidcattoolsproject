@@ -27,7 +27,7 @@ class SpecTierTests(unittest.TestCase):
         self.assertEqual(spec_tier({"write": ["a", "b", "c", "d"]}), 5)
 
     def test_one_write_huge_context_never_fits(self):
-        self.assertEqual(spec_tier({"write": ["a"]}, context_bytes=30000),
+        self.assertEqual(spec_tier({"write": ["a"]}, context_bytes=40000),
                          spec_preflight.LADDER_MAX_TIER)
 
     def test_spec_with_no_read_or_write_key_is_tier_1(self):
@@ -55,13 +55,38 @@ class SpecTierTests(unittest.TestCase):
     def test_tier_5_and_tier_6_limits(self):
         self.assertEqual(spec_tier({"write": list("abcd")}, context_bytes=16384), 5)
         self.assertEqual(spec_tier({"write": list("abcde")}, context_bytes=24576), 6)
-        self.assertEqual(spec_tier({"write": list("abcdef")}), 6)
-        self.assertEqual(spec_preflight.LADDER_MAX_TIER, 6)
 
-    def test_ladder_promotes_up_to_tier_6(self):
+    def test_tier_7_limits_and_top(self):
+        # Fits row 7 but not row 6: six writes, 30000 bytes.
+        self.assertEqual(spec_tier({"write": list("abcdef")}, context_bytes=30000), 7)
+        self.assertEqual(spec_tier({"write": list("abcdef")}), 7)
+        self.assertEqual(spec_tier({"write": list("abcdef")}, context_bytes=32768), 7)
+        self.assertEqual(spec_preflight.LADDER_MAX_TIER, 7)
+
+    def test_tier_7_row_figures_and_twenty_four_turns(self):
+        # #289: row 7 is six files, 32768 context bytes, and 24 gw-agent turns.
+        self.assertEqual(spec_preflight.LADDER_SIZES[7], (6, 32768, 24))
+        at_limit = {
+            "read": [str(i) for i in range(11)],
+            "write": list("abcdef"),
+            "provider": "gw-agent",
+        }
+        self.assertEqual(spec_tier(at_limit), 7)
+        beyond_turns = dict(at_limit, read=[str(i) for i in range(12)])
+        self.assertEqual(spec_tier(beyond_turns), spec_preflight.LADDER_MAX_TIER)
+
+    def test_beyond_tier_7_never_fits(self):
+        self.assertEqual(spec_tier({"write": list("abcdefg")}),
+                         spec_preflight.LADDER_MAX_TIER)
+        self.assertEqual(spec_tier({"write": ["a"]}, context_bytes=32769),
+                         spec_preflight.LADDER_MAX_TIER)
+
+    def test_ladder_promotes_up_to_tier_7(self):
         log = [{"tier": tier, "outcome": "SOLVED", "attempts": 1}
-               for tier in range(1, 7) for _ in range(3)]
-        self.assertEqual(spec_preflight.ladder_tier(log), (6, 3, True))
+               for tier in range(1, 8) for _ in range(3)]
+        self.assertEqual(spec_preflight.ladder_tier(log), (7, 3, True))
+        log.extend({"tier": 7, "outcome": "SOLVED", "attempts": 1} for _ in range(3))
+        self.assertEqual(spec_preflight.ladder_tier(log)[0], 7)
 
 
 if __name__ == "__main__":

@@ -46,6 +46,13 @@ class LadderTierRuleTests(unittest.TestCase):
         rows.extend(self.row(MAX_TIER, "SOLVED") for _ in range(3 * MAX_TIER))
         self.assertEqual(ladder_tier(rows)[0], MAX_TIER)
 
+    def test_three_first_try_solved_at_tier_six_promote_to_seven_and_stop(self):
+        rows = self.promotion_rows(end=6)
+        rows.extend(self.row(6, "SOLVED") for _ in range(3))
+        self.assertEqual(ladder_tier(rows), (7, 0, False))
+        rows.extend(self.row(7, "SOLVED") for _ in range(3))
+        self.assertEqual(ladder_tier(rows)[0], 7)
+
     def test_demotion_after_two_failed_never_below_one(self):
         rows = self.promotion_rows(end=2)
         rows.extend(self.row(2, "FAILED") for _ in range(2))
