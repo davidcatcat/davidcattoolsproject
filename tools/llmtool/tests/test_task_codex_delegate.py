@@ -13,9 +13,10 @@ from argparse import Namespace
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from uuid import uuid4
 
-from llmtool import task_completion
+from llmtool import task_advance, task_completion
 from llmtool import task_submission_cli
 from llmtool import trust as _trust_module
 from llmtool.task_store import TaskStore, new_id
@@ -369,10 +370,60 @@ class CodexDelegateTests(unittest.TestCase):
         self.assertEqual(saved['developer']['execution']['status'], 'BLOCKED')
         callback.assert_not_called()
 
+    def test_changed_summary_marker_stops_before_publication(self):
+        task = self._task()
+        reply = 'BLOCKED: Need another file.'
+
+        def done(**_kwargs):
+            (self.root / 'src.py').write_text('VALUE = 2\n')
+            return task_submission_cli.codex_direct_developer.DirectResult(
+                status='DONE', summary=reply, tests=(), self_review='Checked.',
+                blocked_reason=None, exit_code=0, thread_id=str(uuid4()),
+                stdout_sha256='a' * 64, elapsed_ms=1, cleanup_status='CONFIRMED', usage=None)
+
+        with redirect_stdout(io.StringIO()):
+            code, saved, callback = self._dispatch(task, codex_error=done)
+        callback.assert_not_called()
+        self.assertEqual(code, 1)
+        developer = saved['developer']
+        self.assertEqual(developer['state'], 'BLOCKED')
+        self.assertEqual(developer['error_code'], 'CODEX_BLOCKED_RESULT')
+        self.assertIsNone(developer['artifact'])
+        self.assertIsNone(developer['artifact_sha256'])
+        outside = Mock(side_effect=AssertionError('unexpected external action'))
+        d6 = {'root': str(self.root), 'dirty': True, 'result_head': self.source_sha}
+        with patch.object(task_advance, '_d6_snapshot', return_value=d6):
+            result = task_advance.advance(task_id=task['task_id'], store=self.store,
+                publish_git_runner=outside, publish_gh_runner=outside, github_get=outside)
+        outside.assert_not_called()
+        self.assertEqual(result['step'], 'DEVELOPER_ATTENTION')
+        task_submission_cli._attach_advance_no_change_reply(result, self.store, task['task_id'])
+        self.assertEqual(result['developer_reported']['summary'], reply)
+        self.assertEqual(result['developer_error_code'], 'CODEX_BLOCKED_RESULT')
+        self.assertEqual((self.root / 'src.py').read_text(), 'VALUE = 2\n')
+
+    def test_plain_marker_is_not_recovered_as_invalid_json_delivery(self):
+        task = self._task()
+        reply = 'SPEC_MISMATCH: Need another file.'
+
+        def invalid_final(**_kwargs):
+            (self.root / 'src.py').write_text('VALUE = 2\n')
+            raise task_submission_cli.codex_direct_developer.DirectCodexError(
+                'CODEX_FINAL_JSON_INVALID', attempted=True, process_exit_code=0,
+                stdout_sha256='a' * 64, native_session_id=str(uuid4()),
+                cleanup_status='CONFIRMED', final_message=reply)
+
+        with redirect_stdout(io.StringIO()):
+            code, saved, callback = self._dispatch(task, codex_error=invalid_final)
+        callback.assert_not_called()
+        self.assertEqual(code, 1)
+        self.assertEqual(saved['developer']['error_code'], 'CODEX_BLOCKED_RESULT')
+        self.assertEqual(saved['developer']['reported'], {'summary': reply})
+
     def test_done_result_persists_bounded_developer_report_separately(self):
         task = self._task()
         result = task_submission_cli.codex_direct_developer.DirectResult(
-            status='DONE', summary='updated it', tests=('checked one', 'checked two'),
+            status='DONE', summary='Updated it. BLOCKED: later mention.', tests=('checked one', 'checked two'),
             self_review='reviewed the diff', blocked_reason=None, exit_code=0,
             thread_id='12345678-1234-4234-8234-123456789abc', stdout_sha256='a' * 64,
             elapsed_ms=1, cleanup_status='CONFIRMED', usage=None)
@@ -384,7 +435,7 @@ class CodexDelegateTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             _result, saved, callback = self._dispatch(task, codex_error=done)
         self.assertEqual(saved['developer']['reported'], {
-            'summary': 'updated it', 'tests': ['checked one', 'checked two'],
+            'summary': 'Updated it. BLOCKED: later mention.', 'tests': ['checked one', 'checked two'],
             'self_review': 'reviewed the diff'})
         callback.assert_called_once()
 

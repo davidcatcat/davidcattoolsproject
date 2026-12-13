@@ -1143,6 +1143,12 @@ _LEGACY_DEVELOPER_FIELDS = frozenset((
 ))
 _DEVELOPER_FIELDS = _LEGACY_DEVELOPER_FIELDS | frozenset(('execution',))
 _DEVELOPER_REPORTED_FIELDS = frozenset(('tests', 'summary', 'self_review'))
+DEVELOPER_MARKER_CODES = {
+    'opencode': 'OPENCODE_BLOCKED_RESULT',
+    'agy': 'AGY_BLOCKED_RESULT',
+    'gw-agent': 'GW_AGENT_BLOCKED_RESULT',
+    'codex': 'CODEX_BLOCKED_RESULT',
+}
 _DEVELOPER_EXECUTOR_TASK_FIELDS = frozenset(('executor_task_id',))
 _DEVELOPER_INVALID_FINAL_FIELDS = frozenset(('result_status', 'final_answer'))
 _CLAUDE_RESULT_FIELDS = frozenset(('claude_result',))
@@ -4885,7 +4891,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                             # as TIMEOUT too, so an eligible OPENCODE_TIMEOUT can be
                             # stored with its diff evidence (checked below).
                             execution['status'] not in (
-                                ('SUCCEEDED', 'FAILED', 'UNKNOWN', 'RUNNING', 'TIMEOUT')
+                                ('SUCCEEDED', 'FAILED', 'UNKNOWN', 'RUNNING', 'TIMEOUT', 'BLOCKED')
                                 if developer['provider_profile'] == 'opencode' else
                                 ('DONE', 'FAILED', 'UNKNOWN', 'BLOCKED', 'TIMEOUT',
                                  'RUNNING')) or
@@ -4942,7 +4948,8 @@ def _validate(record, *, strict=True, repository_pattern=None):
                             re.fullmatch(r'[0-9a-f]{40}', execution['diff_base_sha']) is None or
                             execution['diff_base_sha'] != developer['source_sha']):
                         _fail()
-                    if execution['status'] in ('SUCCEEDED', 'DONE') and (
+                    if (execution['status'] in ('SUCCEEDED', 'DONE') or
+                            developer.get('error_code') in DEVELOPER_MARKER_CODES.values()) and (
                             execution['native_session_id'] is None or
                             execution['process_exit_code'] != 0 or
                             execution['stdout_sha256'] is None or
@@ -5131,13 +5138,23 @@ def _validate(record, *, strict=True, repository_pattern=None):
                     developer['error_code'] is not None or
                     (token_cap_required and developer['max_tokens'] is None))):
                 _fail()
+            marker_stop = (developer['error_code'] is not None and
+                           developer['error_code'] == DEVELOPER_MARKER_CODES.get(
+                               developer['provider_profile']))
+            if developer['error_code'] in DEVELOPER_MARKER_CODES.values() and (
+                    not marker_stop or dev_state != 'BLOCKED' or
+                    type(developer.get('execution')) is not dict or
+                    developer['execution']['status'] != 'BLOCKED'):
+                _fail()
             if dev_state == 'BLOCKED' and (
-                    developer['provider_profile'] not in ('agy', 'claude') or
+                    (developer['provider_profile'] not in ('agy', 'claude') and not marker_stop) or
                     developer['provider_type'] != expected_provider or
                     developer['error_code'] is None or artifact is not None):
                 _fail()
             if developer['provider_profile'] == 'opencode':
                 execution = developer.get('execution')
+                if type(execution) is dict and execution['status'] == 'BLOCKED' and not marker_stop:
+                    _fail()
                 if dev_state == 'DEVELOPER_RESPONDED' and (
                         type(execution) is not dict or execution['status'] not in ('SUCCEEDED', 'DONE') or
                         execution['usage_source'] != ('CLI_REPORTED' if usage is not None else 'UNKNOWN')):

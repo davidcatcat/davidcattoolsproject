@@ -11,6 +11,7 @@ No test value here looks like a credential (Owner #763 A).
 
 import contextlib
 import copy
+from dataclasses import replace
 import hashlib
 import io
 import json
@@ -267,6 +268,30 @@ class OpenCodeRouteWiringTests(unittest.TestCase):
         developer = run.store.task['developer']
         self.assertEqual(developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
         self.assertEqual(developer['stderr_excerpt'], 'Error: free model limit reached')
+
+    def test_only_the_final_answer_can_stop_a_changed_run(self):
+        for earlier, final, blocked in (
+                ('Checking files.\n', 'BLOCKED: Missing file.', True),
+                ('Checking files.\n', 'SPEC_MISMATCH: Missing file.', True),
+                ('BLOCKED: Checking files.\n', 'Updated src.py.', False),
+                ('', 'Updated src.py. BLOCKED: later mention.', False)):
+            with self.subTest(final=final):
+                transcript = earlier + final
+                run = self._run(outcome=replace(self._text_result(transcript), final_reply=final))
+                developer = run.store.task['developer']
+                if blocked:
+                    run.mocks['event'].assert_not_called()
+                    self.assertEqual(run.status, 1)
+                    self.assertEqual(developer['state'], 'BLOCKED')
+                    self.assertEqual(developer['error_code'], 'OPENCODE_BLOCKED_RESULT')
+                    self.assertIsNone(developer['artifact'])
+                    self.assertIsNone(developer['artifact_sha256'])
+                    self.assertEqual(developer['reported'], {'summary': final})
+                else:
+                    run.mocks['event'].assert_called_once()
+                    self.assertEqual(run.status, 0)
+                    self.assertEqual(developer['state'], 'DEVELOPER_RESPONDED')
+                    self.assertEqual(developer['reported'], {'summary': transcript})
 
     def test_reply_text_is_kept_for_the_pm_on_a_responded_result(self):
         text = 'Updated src.py. BLOCKED on item 2: it needs other.py outside read_paths.'
