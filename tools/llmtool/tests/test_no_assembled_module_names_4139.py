@@ -65,13 +65,22 @@ def assembled_names(source):
     return names
 
 
+def assembles_module_name(source):
+    """True when joining constant pieces yields the module name.
+
+    A relative import builds '.remote_run_process', which still names the
+    module, so the name is looked for inside each assembled value.
+    """
+    return any(_MODULE_NAME in value for value in assembled_names(source))
+
+
 class NoAssembledModuleNamesTest(unittest.TestCase):
     def test_no_module_builds_the_remote_run_process_name_from_pieces(self):
         offenders = []
         scanned = 0
         for path in sorted(_PACKAGE_ROOT.rglob('*.py')):
             scanned += 1
-            if _MODULE_NAME in assembled_names(path.read_text(encoding='utf-8')):
+            if assembles_module_name(path.read_text(encoding='utf-8')):
                 offenders.append(path.relative_to(_PACKAGE_ROOT).as_posix())
         self.assertGreater(scanned, 0)
         self.assertEqual(offenders, [])
@@ -88,7 +97,7 @@ class NoAssembledModuleNamesTest(unittest.TestCase):
             "import_module(''.join(['remote_run_', 'process']))\n",
         ):
             with self.subTest(source=source):
-                self.assertIn(_MODULE_NAME, assembled_names(source))
+                self.assertTrue(assembles_module_name(source))
 
 
 if __name__ == '__main__':
