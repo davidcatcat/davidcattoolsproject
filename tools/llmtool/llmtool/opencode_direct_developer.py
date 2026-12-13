@@ -89,6 +89,9 @@ _REMOTE_NO_FREE_PLACE_CODES = frozenset(('REMOTE_HOST_BUSY', 'REMOTE_HOST_HELD')
 # were full and each other one was proven unreachable.
 _REMOTE_FULL_FALLBACK = 'HOST_FULL'
 _REMOTE_FULL_OR_UNREACHABLE_FALLBACK = 'HOST_FULL_OR_UNREACHABLE'
+# #4139: the fixed code a run's outcome carries when the source screen withholds
+# the command tool from a host run.
+COMMAND_TOOL_WITHHELD = 'OPENCODE_COMMAND_TOOL_WITHHELD'
 
 
 class DirectOpenCodeError(LLMToolError):
@@ -101,7 +104,7 @@ class DirectOpenCodeError(LLMToolError):
                  started_at=None, ended_at=None, native_session_id=None,
                  provider_evidence=None, stderr_excerpt=None,
                  launch_state=None, fallback_reason=None, executed_host=None,
-                 executed_on=None, commands=None):
+                 executed_on=None, commands=None, command_tool_code=None):
         super().__init__('OpenCode Developer execution unavailable; details omitted')
         self.direct_opencode_code = code
         self.commands = commands
@@ -131,6 +134,9 @@ class DirectOpenCodeError(LLMToolError):
         # #4028: the remote host where a launch happened or may have happened.
         self.executed_host = executed_host
         self.executed_on = executed_on
+        # #4139: why a host run went without the command tool, when the screen
+        # answered no; None on a Mac run or when the setting is off.
+        self.command_tool_code = command_tool_code
         # Set only from parsed CLI events (design c6876861575 items 1-2).
         self.provider_evidence = provider_evidence
         # #2503: the screened, bounded stderr tail (developer_stderr) once the
@@ -169,6 +175,8 @@ class DirectResult:
     # #4028: the name of the remote host that ran it; None for a run on the Mac.
     executed_host: str | None = None
     commands: list | None = None
+    # #4139: the fixed code saying why the host's command tool was withheld.
+    command_tool_code: str | None = None
 
 
 def _reject(code):
@@ -538,7 +546,14 @@ def _valid_paths(root, read_paths, write_paths, *, workflow_grant_base_commit=No
             _reject('OPENCODE_SCOPE_INVALID')
 
 
-def _read_scoped_file(root, name, *, blob=None):
+def _blob_sha1(raw):
+    """Return the Git blob object id of these exact bytes."""
+    digest = hashlib.sha1(b'blob %d\0' % len(raw))
+    digest.update(raw)
+    return digest.hexdigest()
+
+
+def _read_scoped_file(root, name, *, blob=None, allow_crlf=False):
     """Read one regular file through no-follow directory descriptors."""
     parts = name.split('/')
     directory_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | os.O_NOFOLLOW
@@ -585,10 +600,12 @@ def _read_scoped_file(root, name, *, blob=None):
             if blob is not None:
                 # The host materializes raw Git blobs. Never accept a different
                 # local file (including a locally substituted binary) in its place.
-                digest = hashlib.sha1(b'blob %d\0' % len(raw))
-                digest.update(raw)
-                if digest.hexdigest() != blob:
-                    _reject('OPENCODE_SOURCE_CHANGED')
+                # #4139: a checkout that differs only by Git's own eol=crlf
+                # conversion is still the same committed content.
+                if _blob_sha1(bytes(raw)) != blob:
+                    if not (allow_crlf and
+                            _blob_sha1(bytes(raw).replace(b'\r\n', b'\n')) == blob):
+                        _reject('OPENCODE_SOURCE_CHANGED')
             try:
                 bytes(raw).decode('utf-8')  # UTF-8 check only; the text is not kept
             except UnicodeError:
@@ -609,6 +626,32 @@ def _read_scoped_file(root, name, *, blob=None):
         os.close(root_fd)
 
 
+def _crlf_checkout_paths(root, names):
+    """Return the paths Git checks out with CRLF because of their eol attribute."""
+    from . import task_completion
+    allowed = set()
+    for start in range(0, len(names), 128):
+        chunk = names[start:start + 128]
+        raw = task_completion._git(
+            root, ('check-attr', '-z', 'eol', '--', *chunk))
+        fields = raw.split(b'\0')
+        if fields and fields[-1] == b'':
+            fields.pop()
+        if len(fields) % 3:
+            _reject('OPENCODE_SOURCE_INVALID')
+        for index in range(0, len(fields), 3):
+            path, attribute, value = fields[index:index + 3]
+            if attribute != b'eol':
+                _reject('OPENCODE_SOURCE_INVALID')
+            try:
+                name = path.decode('utf-8')
+            except UnicodeError:
+                _reject('OPENCODE_SOURCE_INVALID')
+            if value == b'crlf':
+                allowed.add(name)
+    return frozenset(allowed)
+
+
 def _command_sources_ok(root, head_sha):
     """Screen the committed tree without applying the Task path allowlist."""
     from . import task_completion
@@ -618,6 +661,7 @@ def _command_sources_ok(root, head_sha):
         tree = task_completion._git(root, ('ls-tree', '-r', '-z', '--full-tree', head_sha))
         if not tree.endswith(b'\0'):
             return False
+        records = []
         for record in tree[:-1].split(b'\0'):
             meta, name = record.split(b'\t', 1)
             mode, kind, oid = meta.decode('ascii').split()
@@ -628,10 +672,28 @@ def _command_sources_ok(root, head_sha):
             path = name.decode('utf-8')
             if any(part in ('', '.', '..') for part in path.split('/')):
                 return False
-            _read_scoped_file(root, path, blob=oid)
+            records.append((path, oid))
+        crlf_paths = _crlf_checkout_paths(root, [path for path, _ in records])
+        for path, oid in records:
+            _read_scoped_file(root, path, blob=oid, allow_crlf=path in crlf_paths)
         return True
     except Exception:
         return False
+
+
+def _command_tool_status(root, head_sha, *, hosts, remote_commands):
+    """Return (command tool, withheld code) for one run's own source screen.
+
+    Only a named host whose setting is on can receive Bash. The screen judges
+    the committed content, so the only exception it makes is Git's own
+    checkout line-ending conversion; every other content or entry difference
+    still withholds the tool.
+    """
+    if not hosts or remote_commands is not True:
+        return False, None
+    if _command_sources_ok(root, head_sha):
+        return True, None
+    return False, COMMAND_TOOL_WITHHELD
 
 
 def _screen_sources(root, read_paths):
@@ -1092,7 +1154,8 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
                 spawn_authorization, source_bytes, source_file_count,
                 source_manifest_sha256, source_manifest,
                 dir_transport=None, process_transport=None,
-                authorized=False, run_id=None, command_tool=False):
+                authorized=False, run_id=None, command_tool=False,
+                command_tool_code=None):
     """Run the same OpenCode Task through the remote run (#3987).
 
     Every pre-start refusal of a run on the Mac has already happened; this adds
@@ -1236,6 +1299,7 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
         executed_on='HOST',
         executed_host=host_name,
         commands=commands,
+        command_tool_code=command_tool_code,
     )
 
 
@@ -1287,6 +1351,8 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
     remote_commands is the per-user OpenCode opt-in. Only a named host
     receives Bash, and only after checking the tree of head_sha. Mac runs
     always build a fresh file-only configuration, including on fallback.
+    When that check withholds Bash, the result or error carries the fixed
+    COMMAND_TOOL_WITHHELD code (#4139).
 
     delivered_callback (optional, no arguments) is called once at the delivery
     boundary (#1502 WP-F design section 2.2 step 5): after os.write has
@@ -1320,7 +1386,8 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
     fallback_run_id = None
     no_free_place = None
     hosts = () if host_entry is None else (host_entry, *more_host_entries)
-    command_tool = bool(hosts) and remote_commands is True and _command_sources_ok(root, head_sha)
+    command_tool, command_tool_code = _command_tool_status(
+        root, head_sha, hosts=hosts, remote_commands=remote_commands)
     for position, entry in enumerate(hosts):
         try:
             return _run_remote(
@@ -1339,8 +1406,10 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                 source_manifest_sha256=source_manifest_sha256,
                 source_manifest=source_manifest,
                 dir_transport=dir_transport, process_transport=process_transport,
-                authorized=position > 0, run_id=fallback_run_id, command_tool=command_tool)
+                authorized=position > 0, run_id=fallback_run_id, command_tool=command_tool,
+                command_tool_code=command_tool_code)
         except DirectOpenCodeError as exc:
+            exc.command_tool_code = command_tool_code
             # #3987: only a connection failure or a timeout that proved nothing
             # started on the host is remade on the Mac, in this same call. The
             # remote attempt already authorized the Task once and started no
@@ -1522,6 +1591,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
         except DirectOpenCodeError as exc:
             cleanup = 'CONFIRMED' if lifecycle.cleanup_confirmed else 'UNKNOWN'
             _name_full_host_fallback(exc, fallback_reason)
+            exc.command_tool_code = (command_tool_code if fallback_reason is None else None)
             exc.cleanup_status = cleanup
             exc.stderr_excerpt = developer_stderr.safe_excerpt(bytes(stderr))
             exc.attempted = process is not None
@@ -1578,7 +1648,9 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                                   task_id=dispatch_task_id, run_id=run_id,
                                   started_at=started_at, ended_at=ended_at,
                                   native_session_id=_observed_native_session(raw),
-                                  stderr_excerpt=developer_stderr.safe_excerpt(bytes(stderr)))
+                                  stderr_excerpt=developer_stderr.safe_excerpt(bytes(stderr)),
+                                  command_tool_code=(command_tool_code
+                                                     if fallback_reason is None else None))
         raise _name_full_host_fallback(exc, fallback_reason)
     if process is None or process.returncode is None:
         exc = DirectOpenCodeError('OPENCODE_EXIT_UNKNOWN', attempted=process is not None,
@@ -1590,7 +1662,9 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                                   task_id=dispatch_task_id, run_id=run_id,
                                   started_at=started_at, ended_at=ended_at,
                                   native_session_id=_observed_native_session(raw),
-                                  stderr_excerpt=developer_stderr.safe_excerpt(bytes(stderr)))
+                                  stderr_excerpt=developer_stderr.safe_excerpt(bytes(stderr)),
+                                  command_tool_code=(command_tool_code
+                                                     if fallback_reason is None else None))
         raise _name_full_host_fallback(exc, fallback_reason)
     if process.returncode != 0:
         failure_code = (_classify_provider_error(raw, stderr=bytes(stderr)) or
@@ -1607,7 +1681,9 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                                   task_id=dispatch_task_id, run_id=run_id,
                                   started_at=started_at, ended_at=ended_at,
                                   native_session_id=_observed_native_session(raw),
-                                  stderr_excerpt=developer_stderr.safe_excerpt(bytes(stderr)))
+                                  stderr_excerpt=developer_stderr.safe_excerpt(bytes(stderr)),
+                                  command_tool_code=(command_tool_code
+                                                     if fallback_reason is None else None))
         raise _name_full_host_fallback(exc, fallback_reason)
     try:
         session_id, text, usage = parse_json_events(raw, step_limit=steps)
@@ -1628,6 +1704,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
         exc.started_at = started_at
         exc.ended_at = ended_at
         exc.native_session_id = _observed_native_session(raw)
+        exc.command_tool_code = (command_tool_code if fallback_reason is None else None)
         raise
     return DirectResult(process.returncode, session_id, text, usage,
                         'CLI_REPORTED' if usage is not None else 'UNKNOWN',
@@ -1637,4 +1714,6 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                         event_summary=summarize_events(raw, step_limit=steps),
                         provider_evidence=step_usage_evidence(_json_event_prefix(raw)[0]),
                         stderr_excerpt=developer_stderr.safe_excerpt(bytes(stderr)),
-                        fallback_reason=fallback_reason)
+                        fallback_reason=fallback_reason,
+                        command_tool_code=(command_tool_code
+                                           if fallback_reason is None else None))

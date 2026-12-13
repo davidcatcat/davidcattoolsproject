@@ -105,6 +105,7 @@ class RunTests(_RunCase):
                     read_paths=['src.py'], write_paths=['src.py']))
                 self.assertEqual((result.executed_on, result.fallback_reason, result.text),
                                  ('MAC', 'HOST_FULL', 'Done.'))
+                self.assertIsNone(result.command_tool_code)
                 self.assertEqual(self.calls, calls)
                 # The host attempts and the Mac run are one authorized run.
                 self.authorize.assert_called_once()
@@ -129,6 +130,17 @@ class RunTests(_RunCase):
         self.answers = {_SECOND: _DONE}
         result = self._run(full_to_mac=True)
         self.assertEqual((result.executed_on, result.executed_host), ('HOST', _SECOND))
+
+    def test_a_withheld_command_tool_leaves_a_fixed_code_on_the_result(self):
+        with patch.object(odd, '_command_sources_ok', return_value=False):
+            result = self._run(remote_commands=True)
+        self.assertEqual(result.command_tool_code, odd.COMMAND_TOOL_WITHHELD)
+        self.assertIsNone(result.commands)
+
+    def test_the_setting_off_gives_no_tool_and_no_code(self):
+        result = self._run(remote_commands=False)
+        self.assertIsNone(result.command_tool_code)
+        self.assertIsNone(result.commands)
 
     def test_a_launch_that_may_have_happened_never_goes_to_the_mac(self):
         self._fill(_FIRST)
