@@ -272,19 +272,22 @@ class EndpointBindingTest(_TempDirCase):
         self.assertEqual(result['code'], pc.PLACE_CATALOGUE_OK)
 
 
-class NoCallerTest(unittest.TestCase):
-    def test_no_module_of_llmtool_uses_the_new_module(self):
+class ReaderIsolationTest(unittest.TestCase):
+    def test_only_deployment_reads_catalogue_and_no_module_uses_deployment(self):
         package = Path(__file__).resolve().parents[1] / 'llmtool'
         markers = ('import place_catalogue', 'from . import place_catalogue',
                    'from .place_catalogue', 'from llmtool import place_catalogue')
         users = []
+        deployment_users = []
         for path in package.rglob('*.py'):
-            if path.name == 'place_catalogue.py':
-                continue
             text = path.read_text(encoding='utf-8')
-            if any(marker in text for marker in markers):
-                users.append(path.name)
-        self.assertEqual(users, [])
+            if path != package / 'place_catalogue.py' and any(
+                    marker in text for marker in markers):
+                users.append(path.relative_to(package).as_posix())
+            if path != package / 'deployment_setting.py' and 'deployment_setting' in text:
+                deployment_users.append(path.relative_to(package).as_posix())
+        self.assertEqual(users, ['deployment_setting.py'])
+        self.assertEqual(deployment_users, [])
 
 
 if __name__ == '__main__':
