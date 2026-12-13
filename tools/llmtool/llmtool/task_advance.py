@@ -6898,16 +6898,31 @@ def _agy_exit_nonzero_run_ended(developer, d6=_D6_UNSET, record=None):
     return _d6_clean_at_head(head, d6, record)
 
 
+# Only recorded refusals known to precede application to D6 qualify for
+# retry. New remote failure codes need an explicit decision here (#4164).
+_CLAUDE_COLLECTION_REFUSALS = frozenset({
+    'COLLECT_FAILED', 'ENTRY_LIMIT', 'FILE_LIMIT', 'TOTAL_LIMIT',
+    'REMOTE_RESULT_INVALID',
+    'REMOTE_RESULT_PATH_OUTSIDE_WRITE_PATHS',
+    'REMOTE_RESULT_PATH_ABSOLUTE',
+    'REMOTE_RESULT_PATH_PARENT_STEP',
+    'REMOTE_RESULT_PATH_MALFORMED',
+    'REMOTE_RESULT_PATH_GIT_METADATA',
+    'REMOTE_RESULT_KIND_REFUSED',
+    'REMOTE_RESULT_FILE_TOO_LARGE',
+    'REMOTE_RESULT_TOTAL_TOO_LARGE',
+    'REMOTE_RESULT_TOO_MANY_ENTRIES',
+    'REMOTE_RESULT_DUPLICATE_PATH',
+})
+
+
 def _claude_collection_refused(developer, d6, record):
     """A refusal before applying the remote files can leave a retryable clean D6."""
-    from . import remote_run_result
     if (type(developer) is not dict or developer.get('provider_profile') != 'claude' or
             developer.get('state') != 'BLOCKED'):
         return False
     code = developer.get('error_code')
-    if (type(code) is not str or
-            (code not in remote_run_result.REFUSAL_CODES and
-             code not in ('COLLECT_FAILED', 'ENTRY_LIMIT', 'FILE_LIMIT', 'TOTAL_LIMIT'))):
+    if type(code) is not str or code not in _CLAUDE_COLLECTION_REFUSALS:
         return False
     execution = developer.get('execution')
     head = developer.get('source_sha')
