@@ -490,7 +490,10 @@ class LocalCheckResultStoreTest(unittest.TestCase):
                     for name in names
                 ):
                     importers.add(path.name)
-        self.assertEqual(importers, {"project_local_checks_run.py"})
+        self.assertEqual(
+            importers,
+            {"project_head_decision.py", "project_local_checks_run.py"},
+        )
 
 
 _MISSING = object()

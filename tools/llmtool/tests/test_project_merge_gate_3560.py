@@ -317,7 +317,7 @@ class ModuleBoundaryTest(unittest.TestCase):
                 if any(name.split('.')[-1] == 'project_merge_gate'
                        for name in names):
                     importers.add(path.name)
-        self.assertEqual(importers, set())
+        self.assertEqual(importers, {'project_head_decision.py'})
 
 
 if __name__ == '__main__':
