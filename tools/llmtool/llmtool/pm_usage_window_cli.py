@@ -3,9 +3,12 @@
 Run as ``python -m llmtool.pm_usage_window_cli --start T --end T`` with each
 time as ``YYYY-MM-DDTHH:MM:SSZ``. It lists every PM session the TaskStore
 records as having acted on a Task inside the window, finds that session's
-Claude Code transcript in the PM account's Claude configuration directory and
-reports token usage per session and per model, counting only transcript
-entries whose own time lies inside the window (both bounds inclusive).
+Claude Code transcript in the PM account's Claude configuration directory or
+in further configuration directories named with ``--config-dir``, and reports
+token usage per session and per model, counting only transcript entries whose
+own time lies inside the window (both bounds inclusive). A transcript larger
+than ``MAX_TRANSCRIPT_BYTES`` is streamed and counted, never held whole in
+memory or refused for its size.
 
 A session acted on a Task in the window when its holding interval overlaps
 the window. The first PM session holds a Task from ``created_at``; each
@@ -36,6 +39,8 @@ from . import pm_session_usage
 
 # No '/' anywhere in the report, so a path-shaped value is easy to rule out.
 SCHEMA = 'llmtool.pm_usage_window.v1'
+# Retained for callers that referenced the old refusal bound; a larger
+# transcript is streamed and counted.
 MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024
 _WINDOW_FORMAT = '%Y-%m-%dT%H:%M:%SZ'
 _WINDOW_TIME = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z')
@@ -180,18 +185,26 @@ def sessions_in_window(store, start, end):
     return sessions, len(task_ids)
 
 
-def locate_transcript(config_dir, native_id):
-    """Return ``((path, lstat), None)`` for the one transcript, else ``(None, reason)``."""
+def _dir_candidates(value):
+    """Return a list for one directory argument, an iterable or ``None``."""
+    if value is None:
+        return []
+    if isinstance(value, (str, os.PathLike)):
+        return [value]
+    return list(value)
+
+
+def _locate_in_dir(config_dir, name):
+    """Return ``(candidates, None)`` or ``([], reason)`` for one directory."""
     projects = os.path.join(config_dir, 'projects')
-    name = native_id + '.jsonl'
     try:
         info = os.lstat(projects)
     except FileNotFoundError:
-        return None, TRANSCRIPT_NOT_FOUND
+        return [], None
     except OSError:
-        return None, TRANSCRIPT_UNREADABLE
+        return [], TRANSCRIPT_UNREADABLE
     if not stat.S_ISDIR(info.st_mode):
-        return None, TRANSCRIPT_DIRECTORY_INVALID
+        return [], TRANSCRIPT_DIRECTORY_INVALID
     found = []
     try:
         with os.scandir(projects) as entries:
@@ -204,7 +217,28 @@ def locate_transcript(config_dir, native_id):
                 except FileNotFoundError:
                     continue
     except OSError:
-        return None, TRANSCRIPT_UNREADABLE
+        return [], TRANSCRIPT_UNREADABLE
+    return found, None
+
+
+def locate_transcript(config_dirs, native_id):
+    """Return ``((path, lstat), None)`` for the one transcript in any directory.
+
+    ``config_dirs`` is one directory or an iterable of them. A transcript found
+    in more than one searched directory is ambiguous, never guessed. A
+    directory that cannot be checked makes the result unknown rather than
+    hiding a possible second transcript.
+    """
+    name = native_id + '.jsonl'
+    found = []
+    reason = None
+    for config_dir in _dir_candidates(config_dirs):
+        candidates, why = _locate_in_dir(config_dir, name)
+        if why is not None and reason is None:
+            reason = why
+        found.extend(candidates)
+    if reason is not None:
+        return None, reason
     if not found:
         return None, TRANSCRIPT_NOT_FOUND
     if len(found) > 1:
@@ -216,13 +250,23 @@ def locate_transcript(config_dir, native_id):
         return None, TRANSCRIPT_NOT_REGULAR
     if info.st_nlink != 1:
         return None, TRANSCRIPT_LINK
-    if info.st_size > MAX_TRANSCRIPT_BYTES:
-        return None, TRANSCRIPT_TOO_LARGE
     return (path, info), None
 
 
+class _TranscriptReadError(Exception):
+    """A transcript read failed; ``reason`` is the report code."""
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
+
+
 def read_transcript(path, info):
-    """Return ``(raw_lines, None)`` or ``(None, reason)``; never follows a link."""
+    """Return ``(line_iterator, None)`` or ``(None, reason)``; never follows a link.
+
+    Lines are read lazily, one at a time, so a large transcript is never held
+    whole in memory. The caller must close the iterator.
+    """
     flags = (os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) |
              getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0))
     try:
@@ -231,31 +275,47 @@ def read_transcript(path, info):
         return None, TRANSCRIPT_LINK if exc.errno == errno.ELOOP else TRANSCRIPT_UNREADABLE
     try:
         opened = os.fstat(fd)
-        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
-            return None, TRANSCRIPT_CHANGED
-        if not stat.S_ISREG(opened.st_mode):
-            return None, TRANSCRIPT_NOT_REGULAR
-        if opened.st_nlink != 1:
-            return None, TRANSCRIPT_LINK
-        if opened.st_size > MAX_TRANSCRIPT_BYTES:
-            return None, TRANSCRIPT_TOO_LARGE
-        with os.fdopen(fd, 'rb') as stream:
-            fd = None
-            data = stream.read(MAX_TRANSCRIPT_BYTES + 1)
     except OSError:
+        os.close(fd)
         return None, TRANSCRIPT_UNREADABLE
-    finally:
-        if fd is not None:
-            os.close(fd)
-    if len(data) > MAX_TRANSCRIPT_BYTES:
-        return None, TRANSCRIPT_TOO_LARGE
-    lines = data.split(b'\n')
-    if lines and lines[-1] == b'':
-        lines.pop()
-    return lines, None
+    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+        os.close(fd)
+        return None, TRANSCRIPT_CHANGED
+    if not stat.S_ISREG(opened.st_mode):
+        os.close(fd)
+        return None, TRANSCRIPT_NOT_REGULAR
+    if opened.st_nlink != 1:
+        os.close(fd)
+        return None, TRANSCRIPT_LINK
+    try:
+        stream = os.fdopen(fd, 'rb')
+    except OSError:
+        os.close(fd)
+        return None, TRANSCRIPT_UNREADABLE
+    return _transcript_lines(stream, opened), None
 
 
-def session_usage(session_id, runtimes, config_dir, start, end):
+def _transcript_lines(stream, opened):
+    """Yield one raw line at a time and refuse a file that changes while read."""
+    try:
+        with stream:
+            for raw_line in stream:
+                yield raw_line
+            try:
+                current = os.fstat(stream.fileno())
+            except OSError:
+                raise _TranscriptReadError(TRANSCRIPT_UNREADABLE) from None
+            if ((current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino) or
+                    current.st_size != opened.st_size or
+                    current.st_mtime_ns != opened.st_mtime_ns):
+                raise _TranscriptReadError(TRANSCRIPT_CHANGED)
+    except _TranscriptReadError:
+        raise
+    except OSError:
+        raise _TranscriptReadError(TRANSCRIPT_UNREADABLE) from None
+
+
+def session_usage(session_id, runtimes, config_dirs, start, end):
     """Return one report row: COUNTED with totals, or UNKNOWN with a reason."""
     row = {'pm_session_id': session_id}
 
@@ -268,16 +328,22 @@ def session_usage(session_id, runtimes, config_dir, start, end):
     match = _NATIVE_SESSION_ID.fullmatch(session_id)
     if match is None:
         return unknown(SESSION_ID_NOT_NATIVE)
-    if config_dir is None:
+    if not config_dirs:
         return unknown(PM_CONFIG_DIR_UNAVAILABLE)
-    located, reason = locate_transcript(config_dir, match.group(1))
+    located, reason = locate_transcript(config_dirs, match.group(1))
     if located is None:
         return unknown(reason)
     lines, reason = read_transcript(*located)
     if lines is None:
         return unknown(reason)
+    try:
+        usage = pm_session_usage.summarize_window_usage(lines, start, end)
+    except _TranscriptReadError as exc:
+        return unknown(exc.reason)
+    finally:
+        lines.close()
     row['status'] = 'COUNTED'
-    row.update(pm_session_usage.summarize_window_usage(lines, start, end))
+    row.update(usage)
     return row
 
 
@@ -305,19 +371,46 @@ def resolve_pm_config_dir(environ=None):
         return None, 'unavailable'
 
 
+def _search_dirs(config_dir, config_dirs):
+    """Return the deduplicated directories to search, the resolved one first."""
+    candidates = _dir_candidates(config_dir) + _dir_candidates(config_dirs)
+    directories = []
+    seen = set()
+    for candidate in candidates:
+        try:
+            candidate = os.fspath(candidate)
+        except TypeError:
+            continue
+        if type(candidate) is not str or not candidate:
+            continue
+        try:
+            key = os.path.realpath(os.path.abspath(candidate))
+        except OSError:
+            key = candidate
+        if key in seen:
+            continue
+        seen.add(key)
+        directories.append(candidate)
+    return directories
+
+
 def build_report(start_text, end_text, *, store=None, config_dir=None,
-                 config_source=None, environ=None):
+                 config_dirs=None, config_source=None, environ=None):
     """Return the window report, or raise ``Refusal``. Reads only."""
     start, end = parse_window(start_text, end_text)
     if store is None:
         from .task_store import TaskStore
         store = TaskStore()
     if config_dir is None:
-        config_dir, config_source = resolve_pm_config_dir(environ)
-    elif config_source is None:
-        config_source = 'argument'
+        primary, source = resolve_pm_config_dir(environ)
+    else:
+        primary = config_dir
+        source = 'argument' if config_source is None else config_source
+    if config_source is None:
+        config_source = 'argument' if config_dirs else source
+    search_dirs = _search_dirs(primary, config_dirs)
     sessions, task_count = sessions_in_window(store, start, end)
-    rows = [session_usage(key, sessions[key], config_dir, start, end)
+    rows = [session_usage(key, sessions[key], search_dirs, start, end)
             for key in sorted(sessions)]
     totals = {}
     for row in rows:
@@ -350,8 +443,8 @@ class _SilentArgumentParser(argparse.ArgumentParser):
         raise _SilentArgumentError()
 
 
-def main(argv=None, *, store=None, config_dir=None, environ=None,
-         stdout=None, stderr=None):
+def main(argv=None, *, store=None, config_dir=None, config_dirs=None,
+         environ=None, stdout=None, stderr=None):
     """Print one JSON report and return 0, or print a refusal code on stderr and return 2."""
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
@@ -361,14 +454,20 @@ def main(argv=None, *, store=None, config_dir=None, environ=None,
         add_help=False, allow_abbrev=False)
     parser.add_argument('--start', required=True)
     parser.add_argument('--end', required=True)
+    parser.add_argument('--config-dir', '--claude-config-dir',
+                        dest='config_dirs', action='append', default=None,
+                        metavar='DIR')
     try:
         args = parser.parse_args(argv)
     except _SilentArgumentError:
         print(ARGS_INVALID, file=err)
         return 2
+    named_dirs = list(args.config_dirs or ())
+    named_dirs.extend(_dir_candidates(config_dirs))
     try:
         report = build_report(args.start, args.end, store=store,
-                              config_dir=config_dir, environ=environ)
+                              config_dir=config_dir, config_dirs=named_dirs,
+                              environ=environ)
     except Refusal as refusal:
         print(refusal.code, file=err)
         return 2

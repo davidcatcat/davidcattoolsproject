@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 import unittest
@@ -230,6 +231,52 @@ class WindowCliTest(unittest.TestCase):
         self.assertEqual((row['entries_counted'], row['entries_outside_window']),
                          (0, 1))
 
+    # -- Named extra configuration directories ---------------------------
+
+    def test_named_extra_directory_is_searched(self):
+        extra = self.tmp / 'second-config'
+        self.transcript(S1, [
+            _entry('model-a', '2026-12-09T10:10:00Z', input_tokens=4),
+        ], project=extra / 'projects' / '-extra-project')
+        report, out, _store = self.report(
+            [_task('task-one', S1, START, END)],
+            argv=['--start', START, '--end', END, '--config-dir', str(extra)])
+        self.assertEqual(report['config_source'], 'argument')
+        self.assertEqual(self.rows(report)[S1]['models'],
+                         {'model-a': dict(ZERO, input_tokens=4)})
+        self.assertNotIn(str(extra), out)
+
+    def test_transcript_found_in_two_named_directories_is_ambiguous(self):
+        line = _entry('model-a', '2026-12-09T10:10:00Z', input_tokens=1)
+        self.transcript(S1, [line])
+        extra = self.tmp / 'second-config'
+        self.transcript(S1, [line], project=extra / 'projects' / '-extra-project')
+        report, _out, _store = self.report(
+            [_task('task-one', S1, START, END)],
+            argv=['--start', START, '--end', END, '--config-dir', str(extra)])
+        self.assertEqual(report['session_count'], 1)
+        self.assertUnknown(report, S1, cli.TRANSCRIPT_AMBIGUOUS)
+
+    def test_named_directory_is_found_when_the_role_lookup_fails(self):
+        extra = self.tmp / 'second-config'
+        self.transcript(S1, [
+            _entry('model-a', '2026-12-09T10:10:00Z', input_tokens=6),
+        ], project=extra / 'projects' / '-extra-project')
+        store = ReadOnlyFakeStore([_task('task-one', S1, START, END)])
+        stdout, stderr = io.StringIO(), io.StringIO()
+        failure = LLMToolError('synthetic role configuration failure')
+        with mock.patch('llmtool.role_config.resolve_role', side_effect=failure):
+            code = cli.main(['--start', START, '--end', END,
+                             '--config-dir', str(extra)],
+                            store=store, environ={},
+                            stdout=stdout, stderr=stderr)
+        self.assertEqual((code, stderr.getvalue()), (0, ''))
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(report['config_source'], 'argument')
+        row = self.rows(report)[S1]
+        self.assertEqual(row['status'], 'COUNTED')
+        self.assertEqual(row['models'], {'model-a': dict(ZERO, input_tokens=6)})
+
     # -- A2: each UNKNOWN reason has its own fixed code and no totals -----
 
     def assertUnknown(self, report, session, reason):
@@ -274,13 +321,45 @@ class WindowCliTest(unittest.TestCase):
         report, _out, _store = self.report([_task('task-one', S1, START, END)])
         self.assertUnknown(report, S1, cli.TRANSCRIPT_LINK)
 
-    def test_oversized_transcript_is_unknown(self):
+    def test_transcript_over_the_old_bound_is_counted(self):
         line = _entry('model-a', '2026-12-09T10:10:00Z', input_tokens=1)
         self.transcript(S1, [line, line])
-        # A smaller ceiling only makes the real size check stricter here.
-        with mock.patch.object(cli, 'MAX_TRANSCRIPT_BYTES', len(line) + 1):
+        # The old bound no longer refuses; it only shows the file is larger.
+        with mock.patch.object(cli, 'MAX_TRANSCRIPT_BYTES', 1):
             report, _out, _store = self.report([_task('task-one', S1, START, END)])
-        self.assertUnknown(report, S1, cli.TRANSCRIPT_TOO_LARGE)
+        row = self.rows(report)[S1]
+        self.assertEqual(row['status'], 'COUNTED')
+        self.assertEqual(row['models'], {'model-a': dict(ZERO, input_tokens=2)})
+        self.assertEqual(row['entries_counted'], 2)
+
+    def test_read_transcript_yields_lines_one_at_a_time(self):
+        self.transcript(S1, [
+            _entry('model-a', '2026-12-09T10:10:00Z', input_tokens=1),
+            _entry('model-a', '2026-12-09T10:11:00Z', input_tokens=2),
+        ])
+        located, reason = cli.locate_transcript(str(self.config_dir), S1[3:])
+        self.assertIsNone(reason)
+        lines, reason = cli.read_transcript(*located)
+        self.assertIsNone(reason)
+        self.assertNotIsInstance(lines, (bytes, list, tuple))
+        try:
+            self.assertEqual(len(list(lines)), 2)
+        finally:
+            lines.close()
+
+    def test_transcript_changed_since_locate_is_unknown(self):
+        path = self.transcript(S1, [
+            _entry('model-a', '2026-12-09T10:10:00Z', input_tokens=1),
+        ])
+        info = os.lstat(path)
+        replacement = os.stat_result((
+            stat.S_IFREG | 0o600, info.st_ino + 1, info.st_dev, 1,
+            info.st_uid, info.st_gid, info.st_size, info.st_atime,
+            info.st_mtime, info.st_ctime))
+        with mock.patch.object(cli.os, 'fstat', return_value=replacement):
+            lines, reason = cli.read_transcript(str(path), info)
+        self.assertIsNone(lines)
+        self.assertEqual(reason, cli.TRANSCRIPT_CHANGED)
 
     def test_directory_in_place_of_transcript_is_unknown(self):
         (self.project / (S1[3:] + '.jsonl')).mkdir()
@@ -363,25 +442,34 @@ class WindowCliTest(unittest.TestCase):
             _user('2026-12-09T10:12:00Z'),
             '{not json',
         ])
+        extra = self.tmp / 'second-config'
+        self.transcript(S5, [
+            _entry('model-a', '2026-12-09T10:05:00Z', input_tokens=7),
+        ], project=extra / 'projects' / '-extra-project')
         records = [
             _task('task-one', S1, '2026-12-09T08:00:00Z', '2026-12-09T12:00:00Z',
                   adoptions=[_adoption(S5, S1, '2026-12-09T10:30:00Z')]),
         ]
         before = self.snapshot()
-        report, out, store = self.report(records)
+        report, out, store = self.report(
+            records,
+            argv=['--start', START, '--end', END, '--config-dir', str(extra)])
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(store._records, store.original)
         self.assertEqual(set(store.calls), {'task_ids', 'get'})
         for forbidden in (CONTENT, ACCOUNT, str(self.tmp), str(self.config_dir),
-                          'projects', 'synthetic-project', '.jsonl', 'content'):
+                          str(extra), 'projects', 'synthetic-project',
+                          'extra-project', '.jsonl', 'content'):
             self.assertNotIn(forbidden, out)
         self.assertNotIn('/', out)
-        row = self.rows(report)[S1]
+        rows = self.rows(report)
+        row = rows[S1]
         self.assertEqual(row['skipped_lines'], 1)
         self.assertEqual(row['models'], {
             'model-a': dict(ZERO, input_tokens=5),
             'MODEL_NAME_INVALID': dict(ZERO, input_tokens=1),
         })
+        self.assertEqual(rows[S5]['models'], {'model-a': dict(ZERO, input_tokens=7)})
 
     def test_unreadable_task_record_refuses_without_output(self):
         broken = _task('task-one', S1, 'not a time', END)
