@@ -2,7 +2,7 @@
 
 Role: Developer on every route (Claude Developer, OpenCode, AGY, `gw-agent`). Source: [#1502](https://github.com/davidcatcat/davidcattoolsproject/issues/1502) WP-F design §3.3.
 
-Read this card, including [Output format](#output-format), before starting; format failures are fixed there to match llmtool (#2423).
+Read this card, including [Output format](#output-format), before starting; format failures are fixed there to match llmtool, and the PM records them (#2423).
 
 Developer-only rules; common core (authority, D6, privacy, test data rule, sensitive-screen refusal, evidence honesty, Owner channel, Git limit) stays in [AGENTS.md](../../../AGENTS.md) and [CLAUDE.md](../../../CLAUDE.md) and also binds. Delivered from `main` manifest commit by digest (#1822 Claude Developer, AGY; #1878 OpenCode); `gw-agent` records `NOT_DELIVERED` (dispatch spec states rules).
 
