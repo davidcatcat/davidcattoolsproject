@@ -1,0 +1,190 @@
+"""Developer command admission with temporary settings and injected providers."""
+
+import hashlib
+import json
+from unittest.mock import patch
+
+from llmtool import deployment_setting, developer_place_selection as selection
+from llmtool import settings_migration, task_store, task_completion
+
+import test_opencode_remote_route_3987 as opencode
+import test_opencode_several_hosts_4028 as hosts
+import test_remote_claude_route_wiring_3718 as claude
+from test_opencode_host_commands_4139 import BASH, _tree
+from test_claude_host_commands_4139 import (
+    COMMAND_TOOL_ARGS, FILE_TOOLS_ARGS, _CommandTransport, _tools, _with_config)
+from test_claude_several_hosts_3718 import FIRST, _run_with_full
+
+setUpModule = claude.setUpModule
+tearDownModule = claude.tearDownModule
+DIGEST = hashlib.sha256(b'complete boundary for this run').hexdigest()
+
+
+def _complete(route, place, spec):
+    return deployment_setting.BoundaryEvidence(
+        place, route, spec['confinement'], DIGEST, writes_confined=True,
+        reads_confined=True, git_protected=True, network_confined=True, probe_verified=True)
+
+
+def _put(path, data):
+    path.write_text(json.dumps(data), encoding='utf-8')
+    path.chmod(0o600)
+
+
+def _deploy(run, route, *, commands=(), order=('first',), overflow=None):
+    root = run.setting_path.parent
+    entry = claude._host_entry() if route == 'claude' else opencode._host_entry()
+    signin = entry['config_dirs'] if route == 'claude' else entry['opencode_data_dir']
+    common = dict(capacity=1, routes={route: dict(
+        executable=entry['executable'], signin=signin, confinement='place')})
+    places = [dict(common, id='local', kind='local')]
+    for name in ('first', 'second'):
+        places.append(dict(common, id=name, kind='ssh', host=name + '-host.example',
+                           user='runner', repo_path='/srv/repo', python='/usr/bin/python3'))
+    role = dict(places=list(order), commands={name: 'on' for name in commands})
+    if overflow:
+        role['overflow'] = overflow
+    _put(root / 'places.json', {'places': places})
+    _put(root / 'deployment.json', {'roles': {route + '-developer': role}})
+
+
+class AdmissionTests(claude._TmpCase):
+    def _run(self, route, name='a'):
+        if route == 'claude':
+            run = claude._Run(self.tmp, name=name, dir_transport=claude._DirTransport(),
+                              process_transport=_CommandTransport())
+            run.dispatch = run.run
+        else:
+            run = opencode._Dispatch(self.tmp, name=name)
+        # Exercise the real atomic writer alongside the injected Task store.
+        files = task_store.TaskStore(self.tmp / ('records-' + name))
+        run.store._dirfd = files._dirfd
+        run.store._write_sidecar_at = files._write_sidecar_at
+        run.records = files.root
+        return run
+
+    def _record(self, run):
+        assignment = run.store.task['developer']['assignment_id']
+        path = run.records / ('command-ability-' + assignment + '.json')
+        data = json.loads(path.read_text(encoding='utf-8'))
+        self.assertEqual(data['assignment_id'], assignment)
+        self.assertEqual(data['task_id'], run.store.task['task_id'])
+        return data
+
+    def _refused(self, run, route, code):
+        self.assertEqual(run.dispatch(), 1)
+        self.assertEqual(run.store.task['developer']['error_code'], code)
+        if route == 'claude':
+            self.assertEqual(run.dir_transport.ops, [])
+            self.assertEqual(run.process_transport.runs, [])
+            run.for_platform.assert_not_called()
+        else:
+            self.assertEqual(run.runs, [])
+
+    def _tool(self, run, route, enabled):
+        self.assertEqual(run.dispatch(), 0)
+        if route == 'claude':
+            args = run.process_transport.runs[0]['args']
+            self.assertEqual(_tools(args), COMMAND_TOOL_ARGS if enabled else FILE_TOOLS_ARGS)
+        else:
+            self.assertEqual(run.runs[0].get('remote_commands', False), enabled)
+        record = self._record(run)
+        self.assertIs(record['command_tool'], enabled)
+        return record
+
+    def test_legacy_on_has_no_unproved_confinement_claims(self):
+        for route, name in (('claude', 'a'), ('opencode', 'b')):
+            with self.subTest(route=route):
+                run = self._run(route, name)
+                if route == 'claude':
+                    _with_config(run, 'on')
+                    run.setting_path.write_bytes(claude._remote_setting())
+                else:
+                    _put(run.setting_path, dict(route='remote', host_entry=opencode._host_entry(),
+                                                remote_commands='on'))
+                with patch.object(deployment_setting, 'command_ability',
+                                  side_effect=AssertionError('legacy must decide independently')):
+                    record = self._tool(run, route, True)
+                self.assertEqual(record['source'], 'legacy')
+                for key in ('writes_confined', 'reads_confined', 'git_protected',
+                            'network_confined', 'probe_verified'):
+                    self.assertIs(record['evidence'][key], False)
+                self.assertIsNone(record['ability']['boundary'])
+                self.assertIsNone(record['ability']['digest'])
+
+    def test_local_and_first_host_refuse_without_launch_or_fallback(self):
+        for route, name in (('claude', 'a'), ('opencode', 'b')):
+            for local in (True, False):
+                with self.subTest(route=route, local=local):
+                    run = self._run(route, name if local else name + 'c')
+                    order = ('local',) if local else ('first', 'second')
+                    _deploy(run, route, commands=order[:1], order=order,
+                            overflow=None if local else 'local')
+                    self._refused(run, route, 'PLACE_CANNOT_CONFINE_COMMANDS')
+                    self.assertFalse(self._record(run)['command_tool'])
+
+    def test_complete_probe_grants_and_records_boundary(self):
+        for route, name in (('claude', 'a'), ('opencode', 'b')):
+            with self.subTest(route=route), patch.object(selection, 'probe_boundary', _complete):
+                run = self._run(route, name)
+                _deploy(run, route, commands=('first',))
+                record = self._tool(run, route, True)
+                self.assertEqual(record['source'], 'deployment')
+                self.assertEqual(record['ability'], dict(decision='on', boundary='place',
+                                                         digest=DIGEST))
+
+    def test_unlisted_place_is_file_only_even_with_a_capable_boundary(self):
+        for route, name in (('claude', 'a'), ('opencode', 'b')):
+            with self.subTest(route=route), patch.object(selection, 'probe_boundary', _complete):
+                run = self._run(route, name)
+                _deploy(run, route, commands=('second',), order=('first', 'second'))
+                record = self._tool(run, route, False)
+                self.assertEqual(record['evidence']['place'], 'first')
+
+    def test_full_host_does_not_decide_the_next_hosts_permission(self):
+        run = self._run('claude')
+        _deploy(run, 'claude', commands=('second',), order=('first', 'second'))
+        self.assertEqual(_run_with_full(run, FIRST), 1)
+        self.assertEqual(run.developer['error_code'], 'PLACE_CANNOT_CONFINE_COMMANDS')
+        self.assertEqual(run.process_transport.runs, [])
+        self.assertEqual(self._record(run)['evidence']['place'], 'second')
+
+    def test_conflicting_sources_stop_both_routes(self):
+        for route, name in (('claude', 'a'), ('opencode', 'b')):
+            with self.subTest(route=route):
+                run = self._run(route, name)
+                _put(run.setting_path, dict(route='mac'))
+                _deploy(run, route)
+                self._refused(run, route, settings_migration.CONFLICT)
+
+
+class OpenCodeHostTests(hosts._RunCase):
+    def _remote(self, **kwargs):
+        self.calls.append(kwargs['host_entry']['host'])
+        self.rules = kwargs['opencode_settings']['permissions']
+        if len(self.calls) == 1:
+            return dict(ok=False, code='REMOTE_HOST_BUSY', launch_state='NOT_LAUNCHED')
+        return hosts._DONE
+
+    def _attempt(self):
+        run = opencode._Dispatch(self.tmp)
+        _deploy(run, 'opencode', commands=('second',), order=('first', 'second'))
+        plan = selection.select('opencode', run.setting_path)
+        return self._run(selection=plan, host_entry=plan.entries[0],
+                         more_host_entries=plan.entries[1:],
+                         record_decision=lambda decision, withheld=None: None)
+
+    def test_refusal_after_full_host_stops_before_second_call(self):
+        with self.assertRaises(hosts.odd.DirectOpenCodeError) as caught:
+            self._attempt()
+        self.assertEqual(caught.exception.direct_opencode_code, 'PLACE_CANNOT_CONFINE_COMMANDS')
+        self.assertEqual(self.calls, [FIRST])
+        self.assertNotIn(BASH, self.rules)
+
+    def test_only_second_host_gets_command_permission_after_complete_probe(self):
+        with patch.object(selection, 'probe_boundary', _complete), patch.object(
+                task_completion, '_git', return_value=_tree(self.root, 'src.py')):
+            result = self._attempt()
+        self.assertEqual(self.calls, [FIRST, 'second-host.example'])
+        self.assertIn(BASH, self.rules)
+        self.assertEqual(result.commands, [])

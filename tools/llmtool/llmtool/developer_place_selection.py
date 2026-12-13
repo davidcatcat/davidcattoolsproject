@@ -1,0 +1,187 @@
+"""One settings snapshot per Developer run, one command decision per attempted place."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import json
+import os
+import re
+
+from . import deployment_setting as deployment
+from . import place_catalogue, remote_route_setting as legacy, settings_migration as migration
+
+
+def probe_boundary(route, place, spec):
+    """Evidence available at admission, before any host or local process.
+
+    Neither CLI declares a command boundary. The host's later bwrap /true
+    checks startup only. It does not test write_paths, protected reads, Git
+    or egress. A catalogue declaration is not a probe or a policy digest.
+    """
+    return deployment.BoundaryEvidence(
+        place, route, spec.get('confinement') or 'none', '',
+        writes_confined=False, reads_confined=False, git_protected=False,
+        network_confined=False, probe_verified=False)
+
+
+@dataclass(frozen=True)
+class Decision:
+    source: str
+    evidence: deployment.BoundaryEvidence
+    ability: deployment.Ability
+
+    @property
+    def refusal(self):
+        return None if self.ability.decision in ('on', 'off') else self.ability.decision
+
+    @property
+    def enabled(self):
+        return self.ability.decision == 'on'
+
+
+@dataclass
+class Selection:
+    route: str
+    entries: tuple = ()
+    full_to_mac: bool = False
+    error: str | None = None
+    view: migration.View | None = None
+    names: tuple = ()
+    stated: bool | None = None
+    legacy_enabled: bool = False
+    several: bool = False
+    first: Decision | None = None
+
+    def decide(self, position):
+        if position == 0 and self.first is not None:
+            return self.first
+        remote = position < len(self.entries)
+        if self.view is None:
+            name = f'run-{position + 1}' if remote else 'local'
+            spec = {'confinement': 'place'} if remote or self.route == 'claude' else {}
+            evidence = probe_boundary(self.route, name, spec)
+            enabled = remote and self.legacy_enabled
+            return Decision('legacy', evidence, deployment.Ability('on' if enabled else 'off'))
+        name = self.names[position]
+        spec = self.view.places[name]['routes'][self.route]
+        evidence = probe_boundary(self.route, name, spec)
+        ability = deployment.command_ability(
+            self.view.setting, self.route + '-developer', self.route, name, evidence=evidence)
+        return Decision('deployment', evidence, ability)
+
+    def result(self):
+        """Compatibility with the delegates' public five-part selectors."""
+        code = self.error or self.first.refusal
+        claude = self.route == 'claude'
+        if code:
+            return 'REFUSED', None, code, False, None if claude else False
+        commands = self.stated if claude and self.view is None else self.first.enabled
+        if not self.entries:
+            return 'MAC', None, None, False, commands
+        entries = self.entries
+        if not claude:
+            entries = list(entries) if self.several else entries[0]
+        return 'REMOTE', entries, None, self.full_to_mac, commands
+
+
+def _legacy_selection(route, setting, config):
+    if type(setting) is not dict:
+        raise migration.MigrationError(legacy.ROUTE_SETTING_UNREADABLE)
+    if setting.get('ok') is not True:
+        raise migration.MigrationError(setting.get('code'))
+    entries = ()
+    if (setting.get('route'), setting.get('code')) == ('remote', legacy.ROUTE_SETTING_REMOTE):
+        entries = setting.get('host_entries', [setting['host_entry']])
+        if (type(setting['host_entry']) is not dict or type(entries) is not list or not entries or
+                any(type(entry) is not dict for entry in entries)):
+            raise migration.MigrationError(legacy.ROUTE_SETTING_UNREADABLE)
+    elif (setting.get('route'), setting.get('code')) != ('mac', legacy.ROUTE_SETTING_MAC):
+        raise migration.MigrationError(legacy.ROUTE_SETTING_UNREADABLE)
+    stated = setting.get('remote_commands')
+    return Selection(route, tuple(entries), bool(entries) and setting.get('full_to_mac') is True,
+                     stated=stated if type(stated) is bool else None,
+                     legacy_enabled=migration.legacy_commands(route, setting, config),
+                     several='host_entries' in setting)
+
+
+def _host(place, route, account):
+    spec = place['routes'][route]
+    signin = spec['signin']
+    if isinstance(signin, dict):
+        entry = migration._entry(place, route)
+        if route == 'opencode' and 'opencode_data_dir' not in entry:
+            dirs = entry['config_dirs']
+            if len(dirs) == 1:
+                entry['opencode_data_dir'] = next(iter(dirs.values()))
+    else:
+        entry = {key: place[key] for key in ('host', 'user', 'repo_path', 'ssh_config')}
+        entry.update(executable=spec['executable'], places=place['capacity'],
+                     config_dirs={account or route: signin})
+        if route == 'opencode':
+            entry['opencode_data_dir'] = signin
+    return entry
+
+
+def _deployment_selection(route, view, account):
+    assignment = view.setting.assignment(route + '-developer')
+    names = assignment.places
+    if assignment.overflow:
+        names += (assignment.overflow,)
+    entries = []
+    for name in names:
+        place = view.places[name]
+        if route not in place.get('routes', {}):
+            raise migration.MigrationError('DEPLOYMENT_ROUTE_UNAVAILABLE')
+        if place['kind'] == 'local':
+            # The local executor has no "full, nothing started" outcome.
+            # Nothing following it can be reached by either route.
+            break
+        entries.append(_host(place, route, account))
+    if entries:
+        entries = legacy._checked_entries(entries)
+    return Selection(route, tuple(entries), bool(entries) and len(entries) < len(names),
+                     view=view, names=names, several=len(entries) > 1)
+
+
+def select(route, path, *, config=None, account=None):
+    try:
+        view = migration.developer_view(path)
+        if isinstance(view, migration.View):
+            selection = _deployment_selection(route, view, account)
+        else:
+            selection = _legacy_selection(route, view, config)
+        selection.first = selection.decide(0)
+        return selection
+    except (legacy._Refused, place_catalogue._Refused) as exc:
+        code = exc.code
+    except (migration.MigrationError, deployment._Invalid) as exc:
+        code = str(exc)
+    except ValueError as exc:
+        code = str(exc) if str(exc) == 'DEPLOYMENT_LOCAL_UNRESOLVED' else migration.INVALID
+    except Exception:
+        code = legacy.ROUTE_SETTING_UNREADABLE
+    if not isinstance(code, str) or not re.fullmatch('[A-Z0-9_]{1,64}', code):
+        code = legacy.ROUTE_SETTING_UNREADABLE
+    return Selection(route, error=code)
+
+
+def record(store, task, developer, decision, *, withheld=None):
+    """Atomic admission record beside the strict Task, keyed by assignment.
+
+    Only structural evidence. Never copy a host, account or path into it.
+    """
+    if decision is None or not hasattr(store, '_write_sidecar_at'):
+        return
+    assignment = developer['assignment_id']
+    if not re.fullmatch('[a-zA-Z0-9_-]{1,128}', assignment):
+        raise ValueError('COMMAND_RECORD_INVALID')
+    data = dict(task_id=task['task_id'], run_id=task['run_id'], assignment_id=assignment,
+                source_sha=developer['source_sha'], **asdict(decision),
+                command_tool=decision.enabled and withheld is None, withheld=withheld)
+    directory = store._dirfd()
+    try:
+        store._write_sidecar_at(directory, 'command-ability-' + assignment + '.json',
+                                json.dumps(data, sort_keys=True).encode() + b'\n',
+                                code='COMMAND_RECORD')
+    finally:
+        os.close(directory)
