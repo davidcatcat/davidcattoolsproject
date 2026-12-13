@@ -1,4 +1,5 @@
-"""Recover a proved pre-launch refusal without discarding its arbitration claim."""
+"""Recover a proved pre-launch refusal, or set aside a started run proved ended (#4146),
+without discarding its arbitration claim."""
 import hashlib
 import json
 import re
@@ -81,6 +82,12 @@ def recover(store, task, disputes, index, *, reviewer_task, evidence_ref,
                     pointer == {'reviewer_task': reviewer_task,
                                 'version': claim_version}):
                 found.append(c)
+    if (len(found) == 1 and found[0].get('state') == 'UNKNOWN' and
+            found[0].get('native_session_id') is not None):
+        # #4146: the run started; it is set aside only once it is proved ended.
+        return set_aside(store, task, disputes, index, found[0],
+                         reviewer_task=reviewer_task, evidence_ref=evidence_ref,
+                         source_sha=source_sha, repository=repository, now=now)
     if (len(found) != 1 or found[0].get('state') != 'UNKNOWN' or
             found[0].get('native_session_id') is not None):
         dispute_refuse('ARBITER_RECOVERY_CLAIM_INVALID')
@@ -115,3 +122,97 @@ def recover(store, task, disputes, index, *, reviewer_task, evidence_ref,
     return {'task_id': task['task_id'], 'code': 'ARBITER_RECOVERED',
             'reviewer_task': reviewer_task, 'pr': entry['pr'],
             'finding_id': entry['finding_id'], 'head_sha': entry['head_sha']}
+
+
+# #4146: the one fixed refusal of a set-aside whose run is not proved ended:
+# a live process or session, or no proof either way.
+RUN_NOT_PROVEN_ENDED = 'ARBITER_RUN_NOT_PROVEN_ENDED'
+_CLAUDE_ENDED = 'CLAUDE_SESSION_ENDED'
+_CODEX_RETURNED = 'CODEX_RUN_RETURNED'
+
+
+def _codex_output_reasons():
+    """Fixed names of the checks that refused a returned Codex run's output.
+
+    The arbiter step stores one only after its Codex process returned and its
+    whole output was read, so the process had ended. A Reviewer D6 create,
+    prompt or Claude bridge name is not one: it says nothing of a returned run.
+    """
+    from .review_dispatch import REVIEW_FAILURE_REASONS, _D6_CREATE_FAILURE_REASONS
+    return REVIEW_FAILURE_REASONS - _D6_CREATE_FAILURE_REASONS - {
+        'REVIEW_PROMPT_REFUSED', 'SESSION_NOT_STARTED', 'PROMPT_NOT_DELIVERED'}
+
+
+def run_ended_proof(claim):
+    """Return the fixed name of the proof that claim's started run has ended, or refuse."""
+    session_id = claim.get('native_session_id')
+    reviewer = claim.get('reviewer')
+    if type(session_id) is not str or not session_id:
+        dispute_refuse(RUN_NOT_PROVEN_ENDED)
+    if reviewer == 'codex-reviewer':
+        if claim.get('failure_reason') in _codex_output_reasons():
+            return _CODEX_RETURNED
+        dispute_refuse(RUN_NOT_PROVEN_ENDED)
+    if reviewer != 'claude-reviewer':
+        dispute_refuse(RUN_NOT_PROVEN_ENDED)
+    from . import review_transcript, role_config
+    from .errors import LLMToolError
+    try:
+        role = role_config.resolve_role('reviewer')
+    except LLMToolError:
+        role = None
+    config_dir = role.get('config_dir') if type(role) is dict else None
+    if (type(role) is not dict or role.get('provider') not in (None, 'claude') or
+            role.get('source') == 'builtin' or
+            type(config_dir) is not str or not config_dir or
+            claim.get('account') != role.get('account')):
+        dispute_refuse(RUN_NOT_PROVEN_ENDED)
+    # Only the account's own session list saying done or stopped proves the end;
+    # a running or waiting session, or no answer, is not proof.
+    if review_transcript.session_state(session_id, config_dir) != 'ENDED':
+        dispute_refuse(RUN_NOT_PROVEN_ENDED)
+    return _CLAUDE_ENDED
+
+
+def set_aside(store, task, disputes, index, claim, *, reviewer_task, evidence_ref,
+              source_sha, repository, now):
+    """#4146: set aside an UNKNOWN arbiter claim whose started run is proved ended.
+
+    The claim stays in the record as it is; only the dispute's pointer to it
+    goes, so the dispute stays OPEN and the next arbitrate starts a new run.
+    The old run is never replayed and nothing it wrote becomes a ruling.
+    """
+    entry = disputes[index]
+    if source_sha is not None:
+        dispute_refuse('DISPUTE_ARGUMENT_INVALID')
+    # #4150: a run whose answer was the provider's limit message is a quota
+    # stop, not an unknown outcome; this step does not take it.
+    if claim.get('unknown_reason') == 'QUOTA_OR_USAGE_LIMIT':
+        dispute_refuse('ARBITER_RECOVERY_CLAIM_INVALID')
+    parts = review_dispute_ref_parts(evidence_ref, repository)
+    if parts is None:
+        dispute_refuse('ARBITER_RECOVERY_EVIDENCE_REQUIRED')
+    proof = run_ended_proof(claim)
+    proof_sha256 = hashlib.sha256(json.dumps(
+        {'proof': proof, 'reviewer': claim.get('reviewer'),
+         'session': claim['native_session_id']},
+        sort_keys=True).encode()).hexdigest()
+    updated = dict(entry)
+    del updated['arbiter_claim']
+    updated['history'] = list(entry.get('history', [])) + [{
+        'event': 'ARBITER_SET_ASIDE', 'at': now,
+        'actor': 'pm:' + task['pm_session_id'], 'head_sha': entry['head_sha'],
+        'refs': {'reviewer_task': reviewer_task,
+                 'version': review_classify.classify_item_version(claim),
+                 'comment_id': parts[1], 'output_sha256': proof_sha256,
+                 'claim_sha256': _canonical_claim_sha256(claim)},
+    }]
+    updated_disputes = list(disputes)
+    updated_disputes[index] = updated
+    store._update(task['task_id'], trusted_arbiter_recovery=True,
+                  expected={'record_sha256': task['record_sha256']},
+                  changes={"review_disputes": updated_disputes})
+    return {'task_id': task['task_id'], 'code': 'ARBITER_SET_ASIDE',
+            'reviewer_task': reviewer_task, 'pr': entry['pr'],
+            'finding_id': entry['finding_id'], 'head_sha': entry['head_sha'],
+            'proof': proof}

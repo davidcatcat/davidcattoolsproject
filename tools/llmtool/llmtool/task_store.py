@@ -2903,7 +2903,8 @@ _REVIEW_DISPUTE_CLAIM_DISPUTE_FIELDS = frozenset((
 _REVIEW_DISPUTE_HISTORY_FIELDS = frozenset(('event', 'at', 'actor', 'head_sha', 'refs'))
 _REVIEW_DISPUTE_HISTORY_EVENTS = frozenset((
     'OPENED', 'DEFERRED', 'WITHDRAWN', 'ARBITER_CLAIMED', 'ARBITER_DISPATCHED',
-    'ARBITER_COMPLETED', 'ARBITER_UNKNOWN', 'ARBITER_WITHHELD', 'ARBITER_RECOVERED', 'RULED',
+    'ARBITER_COMPLETED', 'ARBITER_UNKNOWN', 'ARBITER_WITHHELD', 'ARBITER_RECOVERED',
+    'ARBITER_SET_ASIDE', 'RULED',
 ))
 _REVIEW_DISPUTE_HISTORY_REF_FIELDS = frozenset((
     'reviewer_task', 'version', 'comment_id', 'claim_sha256',
@@ -3240,20 +3241,32 @@ def _check_review_disputes_transition(old, new, *, old_claims=None, new_claims=N
             any(before.get(key) != after.get(key)
                 for key in _REVIEW_DISPUTE_FIELDS - {'state'})):
         _fail('REVIEW_DISPUTE_TRANSITION_INVALID')
-    recovery = (after.get('history') or [{}])[-1].get('event') == 'ARBITER_RECOVERED'
+    last_event = (after.get('history') or [{}])[-1].get('event')
+    # #4146: a set-aside takes an UNKNOWN claim whose started run was proved
+    # ended; a no-start recovery takes one that never had a session.
+    set_aside = last_event == 'ARBITER_SET_ASIDE'
+    recovery = last_event == 'ARBITER_RECOVERED' or set_aside
     if recovery:
         matching = _matching_arbiter_claims(old_claims, before)
         event = after['history'][-1]
+        refs = event.get('refs') if type(event.get('refs')) is dict else {}
+        session = matching[0].get('native_session_id') if len(matching) == 1 else None
         if (not trusted_arbiter_recovery or
                 len(matching) != 1 or matching[0].get('state') != 'UNKNOWN' or
-                matching[0].get('native_session_id') is not None or
+                (set_aside and (type(session) is not str or not session or
+                                matching[0].get('unknown_reason') == 'QUOTA_OR_USAGE_LIMIT' or
+                                refs.get('reviewer_task') != before['arbiter_claim'].get('reviewer_task') or
+                                review_classify.recorded_version(refs) !=
+                                review_classify.recorded_version(before['arbiter_claim']))) or
+                (not set_aside and session is not None) or
                 old_claims != new_claims or 'arbiter_claim' in after or
                 after.get('state') != 'OPEN' or
                 event.get('refs', {}).get('claim_sha256') != _canonical_claim_sha256(matching[0]) or
                 type(event.get('refs', {}).get('comment_id')) is not int or
                 not _hex64(event.get('refs', {}).get('output_sha256'))):
             _fail('REVIEW_DISPUTE_TRANSITION_INVALID')
-    # A proved no-start recovery preserves the original claim and removes only its pointer.
+    # A proved no-start recovery or a set-aside of a proved-ended run preserves
+    # the original claim and removes only its pointer.
     if 'arbiter_claim' in before:
         if not recovery and after.get('arbiter_claim') != before['arbiter_claim']:
             _fail('REVIEW_DISPUTE_TRANSITION_INVALID')

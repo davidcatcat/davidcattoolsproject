@@ -343,7 +343,9 @@ class _ArbitrateLaunchCase(unittest.TestCase):
                 TASK, expected={'record_sha256': rec['record_sha256']},
                 review_disputes=initial_disputes)
         for arbiter in ruling_claims:
-            claimed = {k: v for k, v in arbiter.items() if k not in ('review_result', 'launch_refusal')}
+            claimed = {k: v for k, v in arbiter.items()
+                       if k not in ('review_result', 'launch_refusal',
+                                    'unknown_reason', 'failure_reason')}
             claimed['state'] = 'CLAIMED'
             claimed['native_session_id'] = None
             current_claims = list(rec.get('review_dispatch_claim') or [])
