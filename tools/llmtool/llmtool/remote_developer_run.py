@@ -1233,6 +1233,7 @@ def run_remote_developer(
 
     remote_dir: str | None = None
     call_launch_states: list[str] = []
+    stop_extra = {}
     launch_record_path: str | None = None
     removed_by_step = False
     removal_state: Any = None
@@ -1379,6 +1380,28 @@ def run_remote_developer(
                 failure_code = exc.code
             except Exception:
                 failure_code = REMOTE_CALLER_FAILED
+
+            # Only a host timeout frame proves a stop. A late normal exit can
+            # also raise TimeoutError but has no stop report.
+            stop = getattr(raw_runner, 'last_stop', None)
+            if (type(stop) is tuple and not cleanup_uncertain
+                    and (cli, failure_code) in (('claude', 'CLAUDE_TIMEOUT'),
+                                                ('opencode', REMOTE_RUN_TIMEOUT))
+                    and _combined_launch_state(call_launch_states) == LAUNCH_STATE_LAUNCHED):
+                activity, commands = stop
+                try:
+                    counts = remote_run_dir.changed_counts(
+                        user=entry['user'], host=entry['host'], repo_path=entry['repo_path'],
+                        directory=remote_dir, sha=head_sha, timeout=timeout,
+                        base=effective_base, transport=dir_transport)
+                except Exception:
+                    # A diagnostic transport failure must never replace the
+                    # route failure or prevent the normal removal below.
+                    counts = None
+                if counts is not None:
+                    stop_extra['stopped_run'] = {**activity, **counts}
+                if commands is not None:
+                    stop_extra['stop_commands'] = commands
 
             if failure_code is None and not cleanup_uncertain:
                 collected = remote_run_dir.collect(
@@ -1561,6 +1584,7 @@ def run_remote_developer(
             'removal_confirmed': True,
             'process_cleanup_confirmed': True,
             'launch_state': launch_state,
+            **stop_extra,
             **log_extra,
         }
     return {

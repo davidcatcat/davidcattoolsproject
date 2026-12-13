@@ -60,6 +60,8 @@ import os
 import re
 import subprocess
 
+from . import developer_stopped_run
+
 _SHA = re.compile(r'[0-9a-f]{40}\Z')
 _REF = re.compile(r'(?:refs/pull/[0-9]+/head|[A-Za-z0-9][A-Za-z0-9._/-]{0,99})\Z')
 _ABS = re.compile(r'/[A-Za-z0-9._/-]{1,512}\Z')
@@ -509,7 +511,7 @@ def read(full,info,limit):
         os.close(fd)
 
 
-def collect(directory,repo,sha,max_file,max_total,max_entries):
+def collect(directory,repo,sha,max_file,max_total,max_entries,counts_only=False):
     if not absolute(repo) or not SHA.fullmatch(sha):
         raise Fail("ARGUMENT_INVALID")
     top=os.path.dirname(directory)
@@ -558,8 +560,15 @@ def collect(directory,repo,sha,max_file,max_total,max_entries):
     report=[]
     seen=set()
     used=[0]
+    counts={"changed_files":0,"changed_bytes":0}
 
     def add(path,status,kind,data=None,executable=None,size=None):
+        if counts_only:
+            if kind=="file":
+                counts["changed_files"]+=1
+                if status!="removed":
+                    counts["changed_bytes"]+=size
+            return
         if len(report)>=max_entries:
             raise Fail("ENTRY_LIMIT")
         entry={"path":path,"status":status,"kind":kind}
@@ -605,6 +614,9 @@ def collect(directory,repo,sha,max_file,max_total,max_entries):
                     oid,data=read(full,info,max_file)
                     if oid==expected[1] and executable==expected[3]:
                         continue
+                if counts_only:
+                    add(path,status,"file",size=info.st_size)
+                    continue
                 if info.st_size>max_file:
                     raise Fail("FILE_LIMIT")
                 if data is None:
@@ -625,6 +637,8 @@ def collect(directory,repo,sha,max_file,max_total,max_entries):
         if path not in seen:
             kind=items[path][0]
             add(path,"removed",kind,size=items[path][2] if kind=="file" else None)
+    if counts_only:
+        return {"ok":True,**counts}
     return {"ok":True,"entries":report}
 
 
@@ -657,6 +671,9 @@ def main(args):
         raise Fail("DIRECTORY_REFUSED")
     if op=="prepare" and len(rest)==4:
         return prepare(base,directory,*rest)
+    if op=="counts" and len(rest)==2:
+        # Hash equal-sized files without retaining their bytes.
+        return collect(directory,*rest,0,0,0,counts_only=True)
     if op=="collect" and len(rest)==5 and all(COUNT.fullmatch(word) for word in rest[2:]):
         return collect(directory,rest[0],rest[1],*(int(word) for word in rest[2:]))
     if op=="remove" and len(rest)<=1 and all(NONCE.fullmatch(word) for word in rest):
@@ -899,6 +916,22 @@ def collect(*, user, host, repo_path, directory, sha, max_file_bytes, max_total_
         return {'ok': False, 'code': exc.code,
                 'removal': _removal(target, base, directory, timeout, transport)}
     return {'ok': True, 'entries': entries}
+
+
+def changed_counts(*, user, host, repo_path, directory, sha, timeout, base, transport):
+    """Only totals cross the host boundary. The caller still owns removal."""
+    target = _target(user, host)
+    if (target is None or not _absolute(base) or not _directory_ok(base, directory)
+            or not _absolute(repo_path) or type(sha) is not str or not _SHA.fullmatch(sha)
+            or not _count(timeout, 1)):
+        return None
+    try:
+        reply = _call(target, ['counts', str(timeout), base, directory, repo_path, sha],
+                      timeout, _SMALL_ANSWER_LIMIT, transport)
+    except _Refused:
+        return None
+    reply.pop('ok')
+    return reply if developer_stopped_run.valid_files(reply) else None
 
 
 def remove(*, user, host, directory, timeout, base=_DEFAULT_BASE, transport=None):
