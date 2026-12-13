@@ -253,8 +253,8 @@ class NoCheckTest(unittest.TestCase):
         run = _Run(error=AssertionError('run called'))
         load = _Load(error=AssertionError('store called'))
         fetch = _Fetch(error=AssertionError('fetch called'))
-        decision = _decide(_trust([]), merge_kind='automatic', run=run,
-                           load=load, fetch=fetch)
+        decision = _decide(_trust([]), merge_kind='automatic', scope=SCOPE,
+                           reason=REASON, run=run, load=load, fetch=fetch)
         self.assertEqual(decision,
                          _refused('NOT_TESTED_AUTO_MERGE_FORBIDDEN'))
         self.assertEqual((run.calls, load.calls, fetch.calls), ([], [], []))
