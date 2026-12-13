@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 from llmtool import deployment_setting as ds
+from llmtool import place_catalogue
 
 
 class DeploymentTests(unittest.TestCase):
@@ -44,14 +45,17 @@ class DeploymentTests(unittest.TestCase):
         self.path.write_text(json.dumps(self.data), encoding='utf-8')
         self.path.chmod(0o600)
 
+    def read(self):
+        return ds.read_deployment_setting(self.path, catalogue=place_catalogue)
+
     def checked(self):
         self.write()
-        result = ds.read_deployment_setting(self.path)
+        result = self.read()
         self.assertEqual(result['code'], 'DEPLOYMENT_OK')
         return result['setting']
 
     def refused(self, code):
-        self.assertEqual(ds.read_deployment_setting(self.path),
+        self.assertEqual(self.read(),
                          {'ok': False, 'code': code, 'setting': None})
 
     def test_checked_assignments_and_tests(self):
@@ -66,7 +70,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(setting.tests, ds.TestPlaces(('suite', 'pool'), ('pool',)))
 
     def test_absence_owner_and_mode(self):
-        self.assertEqual(ds.read_deployment_setting(self.path),
+        self.assertEqual(self.read(),
                          {'ok': True, 'code': 'DEPLOYMENT_ABSENT', 'setting': None})
         self.write()
         with mock.patch.object(os, 'getuid', return_value=os.getuid() + 1):

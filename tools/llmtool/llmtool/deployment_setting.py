@@ -5,10 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import re
-from types import MappingProxyType
+from types import MappingProxyType, ModuleType
 from typing import Any, Mapping
 
-from . import place_catalogue as catalogue
 from .worker_dispatch import DEBUG_WORKERS, WORKERS, worker_key_for
 
 _ROLES = WORKERS | DEBUG_WORKERS | {'pm'}
@@ -179,9 +178,12 @@ def default_path() -> Path:
 
 
 def read_deployment_setting(path: str | Path | None = None, *,
+                            catalogue: ModuleType,
                             catalogue_path: str | Path | None = None) -> dict[str, Any]:
     """Read deployment.json and the adjacent places.json unless overridden.
 
+    The caller supplies the llmtool.place_catalogue module so the two readers
+    remain independently importable until deployment integration (§4 step 1).
     Only DEPLOYMENT_OK carries a setting. Absence is distinct from refusal.
     The catalogue reader maintains its own endpoint history as usual.
     """
