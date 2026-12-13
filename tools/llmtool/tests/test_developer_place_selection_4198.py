@@ -1,5 +1,6 @@
 """Developer command admission with temporary settings and injected providers."""
 
+from dataclasses import asdict, replace
 import hashlib
 import json
 from unittest.mock import patch
@@ -132,6 +133,20 @@ class AdmissionTests(claude._TmpCase):
                 self.assertEqual(record['source'], 'deployment')
                 self.assertEqual(record['ability'], dict(decision='on', boundary='place',
                                                          digest=DIGEST))
+
+    def test_one_missing_point_refuses_and_preserves_partial_evidence(self):
+        for route, name in (('claude', 'a'), ('opencode', 'b')):
+            with self.subTest(route=route):
+                run = self._run(route, name)
+                _deploy(run, route, commands=('first',), order=('first', 'second'))
+                evidence = replace(_complete(route, 'first', {'confinement': 'place'}),
+                                   network_confined=False)
+                with patch.object(selection, 'probe_boundary', return_value=evidence) as probe:
+                    self._refused(run, route, 'PLACE_CANNOT_CONFINE_COMMANDS')
+                probe.assert_called_once()
+                record = self._record(run)
+                self.assertEqual(record['evidence'], asdict(evidence))
+                self.assertFalse(record['command_tool'])
 
     def test_unlisted_place_is_file_only_even_with_a_capable_boundary(self):
         for route, name in (('claude', 'a'), ('opencode', 'b')):
