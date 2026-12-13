@@ -19,7 +19,7 @@ class TreeGuardRetireTests(TreeGuardFixture, unittest.TestCase):
 
     def prepare(self, squash=False, marked=True):
         self._write_setting('{"schema_version":1,"operations":["create","retire"]}')
-        self.root = self._create(self.task, self.setting if marked else self.absent_setting)[0]
+        self.root = self._create(self.task, self.setting if marked else self.local_setting)[0]
         (self.root / ".gitignore").write_text("build/\n__pycache__/\n*.log\n")
         _git(self.root, "add", ".gitignore")
         _git(self.root, "commit", "-m", "task changes")
@@ -75,6 +75,11 @@ class TreeGuardRetireTests(TreeGuardFixture, unittest.TestCase):
         self.assertEqual(result["result"], "RETIRE_READY", result)
         self.assertEqual(result["treeguard_plan"]["code"], "RETIRE_ALLOWED")
         self.assert_kept()
+        self.assertIn("treeguard_backup", self.assert_removed())
+
+    def test_default_retires_marked_worktree_through_treeguard(self):
+        self.prepare()
+        self.setting = self.absent_setting
         self.assertIn("treeguard_backup", self.assert_removed())
 
     def test_real_squash_without_remote_task_ref(self):

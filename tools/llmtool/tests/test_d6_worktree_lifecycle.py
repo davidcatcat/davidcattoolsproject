@@ -120,9 +120,11 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
             side_effect=lambda: self._original_env_load_trust(home=str(self.trust_home)))
         self._env_trust_patch.start()
         self.addCleanup(self._env_trust_patch.stop)
-        # #3989: the real user setting must never decide a lifecycle test.
+        # Exercise llmtool's own path unless the test supplies another setting.
+        local_setting = self.root / "local-worktrees.json"
+        local_setting.write_text('{"schema_version":1,"operations":[]}', encoding="utf-8")
         self._setting_path_patch = patch.object(
-            lifecycle, "TREEGUARD_SETTING_PATH", self.root / "no-treeguard-setting.json")
+            lifecycle, "TREEGUARD_SETTING_PATH", local_setting)
         self._setting_path_patch.start()
         self.addCleanup(self._setting_path_patch.stop)
         self._setting_alternate_patch = patch.object(

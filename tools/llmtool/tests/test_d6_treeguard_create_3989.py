@@ -52,6 +52,9 @@ class TreeGuardFixture:
         self.registry.chmod(0o700)
         self.setting = self.top / "treeguard-setting.json"
         self.absent_setting = self.top / "absent-treeguard-setting.json"
+        # Explicitly select llmtool creation for unmarked worktrees.
+        self.local_setting = self.top / "local-worktrees.json"
+        self.local_setting.write_text('{"schema_version":1,"operations":[]}', encoding="utf-8")
         self.trust = {
             "canonical_root": str(self.source),
             "workspace_root": str(self.top),
@@ -104,9 +107,9 @@ class TreeGuardFixture:
 
 
 class D6TreeGuardCreateTests(TreeGuardFixture, unittest.TestCase):
-    def test_absent_or_non_create_setting_keeps_llmtool_creation(self):
+    def test_empty_or_non_create_setting_keeps_llmtool_creation(self):
         self._write_setting('{"schema_version":1,"operations":["retire"]}')
-        cases = (("absent", self.absent_setting),
+        cases = (("none", self.local_setting),
                  ("retire-only", self.setting))
         for label, setting_path in cases:
             with self.subTest(setting=label):
@@ -158,10 +161,13 @@ class D6TreeGuardCreateTests(TreeGuardFixture, unittest.TestCase):
                 self.assertFalse((self.registry / (task_id + ".json")).exists())
 
     def test_invalid_setting_refuses_before_anything_is_made(self):
-        for text in ('{not json',
+        for text in (None, '{not json',
                      '{"schema_version":1,"operations":["create","delete"]}'):
             with self.subTest(setting=text):
-                self._write_setting(text)
+                # A directory is unreadable as a setting regardless of permissions.
+                setting_path = self.top if text is None else self.setting
+                if text is not None:
+                    self._write_setting(text)
                 task_id = "treeguard-invalid"
                 root = self.tasks / task_id
                 with patch.object(lifecycle, "_treeguard_create") as treeguard_create, \
@@ -174,7 +180,7 @@ class D6TreeGuardCreateTests(TreeGuardFixture, unittest.TestCase):
                             session_ref="live test session",
                             lease_ref="live test lease",
                             branch="test/" + task_id, base_sha=self.base,
-                            treeguard_setting_path=self.setting)
+                            treeguard_setting_path=setting_path)
                 self.assertEqual(raised.exception.code, "TREEGUARD_SETTING_INVALID")
                 treeguard_create.assert_not_called()
                 bootstrap.assert_not_called()

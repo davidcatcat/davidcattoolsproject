@@ -2,8 +2,7 @@
 
 Pins the module contract of ``llmtool/treeguard_setting.py``:
 
-* without a setting every operation stays with llmtool (TreeGuard does
-  none);
+* without a setting all four operations are enabled for TreeGuard;
 * a valid setting hands over exactly the operations it names, one at a
   time;
 * a malformed setting, or one naming anything unknown, is refused with
@@ -43,11 +42,11 @@ def setting_json(operations):
 
 
 class NoSettingTests(unittest.TestCase):
-    def test_without_a_setting_every_operation_stays_with_llmtool(self):
+    def test_without_a_setting_every_operation_is_enabled(self):
         for call in (lambda: treeguard_setting.operations(),
                      lambda: treeguard_setting.operations(None)):
             with self.subTest(call=call):
-                self.assertEqual(call(), ALL_FALSE)
+                self.assertEqual(call(), dict.fromkeys(treeguard_setting.OPERATIONS, True))
 
     def test_the_four_operations_are_the_worktree_operations(self):
         self.assertEqual(treeguard_setting.OPERATIONS,
@@ -57,6 +56,9 @@ class NoSettingTests(unittest.TestCase):
 
 
 class ValidSettingTests(unittest.TestCase):
+    def test_empty_list_disables_all_four(self):
+        self.assertEqual(treeguard_setting.operations(setting_json([])), ALL_FALSE)
+
     def test_the_setting_hands_over_exactly_create(self):
         self.assertEqual(
             treeguard_setting.operations(setting_json(['create'])),
@@ -125,7 +127,6 @@ class RefusalTests(unittest.TestCase):
             '{"schema_version": 1, "operations": ["create"], '
             '"extra": true}',                      # unknown top-level key
             '{"schema_version": 2, "operations": ["create"]}',
-            '{"schema_version": 1, "operations": []}',         # names nothing
             '{"schema_version": 1, "operations": ["create", "create"]}',
             '{"schema_version": 1, "operations": [42]}',
             '{"schema_version": 1, "operations": [null]}',
