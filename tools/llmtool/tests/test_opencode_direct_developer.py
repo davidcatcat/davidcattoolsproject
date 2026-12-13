@@ -793,6 +793,9 @@ class DirectOpenCodeDeveloperTests(unittest.TestCase):
 
         body = '\n'.join((
             self.event('step_start'),
+            self.event('text', part={'text': 'BLOCKED: checking files.\n'}),
+            self.event('step_finish', part={'tokens': {'input': 1, 'output': 1}}),
+            self.event('step_start'),
             self.event('text', part={'text': 'fixture result'}),
             self.event('step_finish', part={'tokens': {'input': 5, 'output': 8}}),
         )) + '\n'
@@ -801,8 +804,9 @@ class DirectOpenCodeDeveloperTests(unittest.TestCase):
                      executable=self.fake_cli(body), dispatch_store=Store())
         self.assertEqual(result.exit_code, 0)
         self.assertEqual(result.session_id, 'ses_Abc123')
-        self.assertEqual(result.text, 'fixture result')
-        self.assertEqual(result.usage['total_tokens'], 13)
+        self.assertEqual(result.text, 'BLOCKED: checking files.\nfixture result')
+        self.assertEqual(result.final_reply, 'fixture result')
+        self.assertEqual(result.usage['total_tokens'], 15)
         self.assertEqual(result.usage_source, 'CLI_REPORTED')
         self.assertEqual(result.cleanup_status, 'CONFIRMED')
         self.assertEqual(result.cli_version, 'opencode v2.0.32')

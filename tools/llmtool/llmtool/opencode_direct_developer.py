@@ -169,6 +169,9 @@ class DirectResult:
     # #4028: the name of the remote host that ran it; None for a run on the Mac.
     executed_host: str | None = None
     commands: list | None = None
+    # None for callers supplying only a single reply in text. An empty final
+    # step must never fall back to the earlier transcript.
+    final_reply: str | None = None
 
 
 def _reject(code):
@@ -774,6 +777,18 @@ _STEP_LIMIT_PRECEDENCE = frozenset((
 ))
 
 
+def _final_reply(events):
+    """OpenCode emits completed text parts. Ignore earlier work and tool steps."""
+    for event in reversed(events):
+        if event.get('type') in ('step_start', 'tool_use', 'retry'):
+            break
+        if event.get('type') == 'text':
+            part = event.get('part')
+            value = part.get('text') if type(part) is dict else event.get('text')
+            return value if type(value) is str else ''
+    return ''
+
+
 def parse_json_events(raw, *, step_limit=DEFAULT_AGENT_STEPS):
     """Validate OpenCode's newline-delimited JSON output; never infer success from prose."""
     step_limit = _validate_steps(step_limit)
@@ -1213,6 +1228,7 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
             fallback_reason=_remote_fallback_reason(remote), host=host_name, commands=commands)
     raw = result.get('stdout') if type(result.get('stdout')) is bytes else b''
     stderr = result.get('stderr') if type(result.get('stderr')) is bytes else b''
+    events = _json_event_prefix(raw)[0]
     return DirectResult(
         result.get('exit_code') if type(result.get('exit_code')) is int else 0,
         result.get('session_id') if type(result.get('session_id')) is str else None,
@@ -1236,6 +1252,7 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
         executed_on='HOST',
         executed_host=host_name,
         commands=commands,
+        final_reply=_final_reply(events),
     )
 
 
@@ -1629,12 +1646,14 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
         exc.ended_at = ended_at
         exc.native_session_id = _observed_native_session(raw)
         raise
+    events = _json_event_prefix(raw)[0]
     return DirectResult(process.returncode, session_id, text, usage,
                         'CLI_REPORTED' if usage is not None else 'UNKNOWN',
                         hashlib.sha256(raw).hexdigest(), elapsed, cleanup, version,
                         source_bytes, source_file_count, source_manifest_sha256,
                         dispatch_task_id, run_id, started_at, ended_at,
                         event_summary=summarize_events(raw, step_limit=steps),
-                        provider_evidence=step_usage_evidence(_json_event_prefix(raw)[0]),
+                        provider_evidence=step_usage_evidence(events),
+                        final_reply=_final_reply(events),
                         stderr_excerpt=developer_stderr.safe_excerpt(bytes(stderr)),
                         fallback_reason=fallback_reason)

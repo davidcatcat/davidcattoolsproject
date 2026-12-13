@@ -2015,10 +2015,25 @@ class GwAgentRealStoreTests(unittest.TestCase):
         gw_agent_sessions.sweep_quietly(self.store)
         self.assertFalse(home.exists())
 
+    def test_finish_marker_keeps_the_edit_without_sending_a_result(self):
+        target = 'gw-agent-stop.md'
+        reply = 'SPEC_MISMATCH: Need another file.'
+        with patch.object(task_submission_cli, 'run_task_direct_result_event') as event:
+            code, task = self._delegate(target, finish_summary=reply)
+        event.assert_not_called()
+        self.assertEqual(code, 1)
+        developer = task['developer']
+        self.assertEqual(developer['state'], 'BLOCKED')
+        self.assertEqual(developer['error_code'], 'GW_AGENT_BLOCKED_RESULT')
+        self.assertEqual(developer['reported'], {'summary': reply})
+        self.assertIsNone(developer['artifact'])
+        self.assertIsNone(developer['artifact_sha256'])
+        self.assertEqual((self.root / target).read_text(), 'hello synthetic\n')
+
     def test_final_reply_is_kept_for_the_pm(self):
         # #2503: the home LLM's own finish summary is stored as developer.reported.
         target = 'gw-agent-reply.md'
-        reply = 'Created the file. BLOCKED on the second item: it needs other.py.'
+        reply = 'Created the file. BLOCKED: the second item needs other.py.'
         code, task = self._delegate(target, finish_summary=reply)
         self.assertEqual(code, 0)
         persisted = task_store.TaskStore(Path(self.base / 'tasks').resolve()).get(

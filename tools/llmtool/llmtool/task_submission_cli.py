@@ -32,6 +32,7 @@ from .errors import LLMToolError
 from .providers import create_client
 from .providers.cli_lifecycle import CLIHostTermination
 from .task_store import (TaskStore, TaskStoreConflict, new_id, _json_bytes,
+                         DEVELOPER_MARKER_CODES,
                          _DIRECT_EXECUTION_FIELDS, _NO_CHANGES_MAX_TURNS,
                          _NO_CHANGES_REASON_MAX_CHARS, valid_provider_evidence,
                          CLAUDE_FAILURE_EXIT_CODE_RANGE, valid_claude_failure_evidence,
@@ -9010,6 +9011,10 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
                 artifact=artifact,
                 artifact_sha256=hashlib.sha256(artifact.encode('utf-8')).hexdigest(),
                 usage=result.usage, error_code=None, execution=execution)
+            if changed_paths and artifact:
+                final = getattr(result, 'final_reply', None)
+                _stop_on_developer_marker(
+                    developer, getattr(result, 'text', None) if final is None else final)
     except BaseException as exc:
         if isinstance(exc, (KeyboardInterrupt, CLIHostTermination)):
             saved = _persist_opencode_interruption(
@@ -9675,7 +9680,8 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
                              artifact=None, artifact_sha256=None)
         # #2503: the PM sees AGY's own reply (for example BLOCKED with the
         # missing read paths), whether or not the worktree changed.
-        _attach_developer_reply(developer, summary)
+        if not (changed_paths and raw and _stop_on_developer_marker(developer, summary)):
+            _attach_developer_reply(developer, summary)
         _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
         if (type(result.session_id) is str and
                 AGY_CONVERSATION.fullmatch(result.session_id)):
@@ -10036,16 +10042,28 @@ def _stored_developer_reply_summary(record):
     return summary
 
 
+def _stop_on_developer_marker(developer, reply):
+    """Only call for a checked, nonempty diff, before recording its result."""
+    if type(reply) is not str or not reply.lstrip().startswith(('BLOCKED:', 'SPEC_MISMATCH:')):
+        return False
+    developer.update(state='BLOCKED', artifact=None, artifact_sha256=None,
+                     error_code=DEVELOPER_MARKER_CODES[developer['provider_profile']])
+    developer['execution']['status'] = 'BLOCKED'
+    _attach_developer_reply(developer, reply)
+    return True
+
+
 def _advance_no_change_reply(record):
     """Return the screened reply for a no-change or marker stop, else None.
 
-    Only a Task whose own Developer is BLOCKED with either code and keeps
+    Only a Task whose own Developer is BLOCKED with a recognized code and keeps
     developer.reported.summary gives a reply. The stored text is screened and
     bounded again before output; text that fails gives the fixed
     CLAUDE_REPLY_WITHHELD text, never a reworded reply."""
     developer = record.get('developer') if type(record) is dict else None
     if (type(developer) is not dict or developer.get('state') != 'BLOCKED' or
-            developer.get('error_code') not in ('CLAUDE_NO_CHANGES', CLAUDE_BLOCKED_RESULT)):
+            developer.get('error_code') not in ('CLAUDE_NO_CHANGES', CLAUDE_BLOCKED_RESULT,
+                                                *DEVELOPER_MARKER_CODES.values())):
         return None
     summary = _stored_developer_reply_summary(record)
     if summary is None:
@@ -10083,7 +10101,12 @@ def _attach_advance_no_change_reply(result, store, task_id):
     try:
         if type(result) is not dict or result.get('step') != 'DEVELOPER_ATTENTION':
             return
-        packet = _advance_no_change_reply(store.get(task_id))
+        record = store.get(task_id)
+        packet = _advance_no_change_reply(record)
+        developer = record.get('developer') or {}
+        if (developer.get('state') == 'BLOCKED' and
+                developer.get('error_code') in DEVELOPER_MARKER_CODES.values()):
+            result['developer_error_code'] = developer['error_code']
         if packet is not None:
             result['developer_reported'] = packet
     except Exception:
@@ -11984,7 +12007,15 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                 'source_manifest_sha256': None},
                 getattr(result, 'provider_evidence', None), 'gw-agent'))
         # #2503: keep the home LLM's own final reply for the PM.
-        _attach_developer_reply(developer, getattr(result, 'summary', None))
+        reply = getattr(result, 'summary', None)
+        if changed_paths and raw and _stop_on_developer_marker(developer, reply):
+            # Only a delivery may replace the dispatch alias. The served
+            # model remains in model_provenance on a stop.
+            developer['model'] = model
+            if usage is not None and served_model != model:
+                usage.pop('served_model', None)
+        else:
+            _attach_developer_reply(developer, reply)
         _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
         site.after_result(result.session_id, task_input)
         # #1535: a D6 keeps the first gw-agent session it took. A later PM Task
@@ -12049,6 +12080,9 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
         raise
     # The result is recorded; nothing after this undoes it.
     partial_hook = None
+    if developer['state'] == 'BLOCKED':
+        _print(_task_view(store.get(task['task_id'])))
+        return 1
     return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
 
 
@@ -12585,6 +12619,13 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
                     # ordinary outcome-unknown record, which carries only the
                     # observed execution fields.
                     raise LLMToolError('Codex completion evidence is incomplete')
+                # A plain card marker is not JSON. Do not recover its edits
+                # as an unverified delivery.
+                stopped = dict(developer, execution=execution, usage=exc.usage)
+                if artifact and _stop_on_developer_marker(stopped, exc.final_message):
+                    saved = store.update(task['task_id'], developer=stopped)
+                    _print(_task_view(saved))
+                    return 1
                 capture = _capture_rejected_output(
                     store, task['task_id'], exc.final_message)
                 recovery_developer = dict(developer)
@@ -12709,13 +12750,15 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
                       rejection == 'DEVELOPER_OUTPUT_INVALID_ENVELOPE')
         rejection = (ignored_rejection if ignored_rejection is not None else
                      rejection)
+        developer.update(execution=execution)
         if rejection is not None:
             output_rejection = rejection
-            developer.update(execution=execution)
             saved = _persist_developer_output_rejection(
                 store, task['task_id'], developer, rejection, result.usage,
                 result.final_message if empty_diff else artifact)
             rejection_persisted = True
+        elif artifact and _stop_on_developer_marker(developer, getattr(result, 'summary', None)):
+            developer.update(usage=result.usage)
         elif result.status != 'DONE':
             developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', error_code='CODEX_BLOCKED',
                              execution=execution, usage=result.usage)

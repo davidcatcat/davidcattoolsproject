@@ -686,8 +686,24 @@ class AgyRouteWiringTests(unittest.TestCase):
                 self.assertEqual(task['developer']['reported'], {'summary': reply})
                 self.assertEqual(len(events), 1)
 
+    def test_agy_changed_marker_is_not_a_no_change_retry(self):
+        for marker in ('BLOCKED:', 'SPEC_MISMATCH:'):
+            with self.subTest(marker=marker):
+                reply = marker + ' Need another file.'
+                status, task, events = self._run_agy_real_store(summary=reply)
+                developer = task['developer']
+                self.assertEqual(status, 1)
+                self.assertEqual(events, [])
+                self.assertEqual(developer['state'], 'BLOCKED')
+                self.assertEqual(developer['error_code'], 'AGY_BLOCKED_RESULT')
+                self.assertEqual(developer['reported'], {'summary': reply})
+                self.assertIsNone(developer['artifact'])
+                self.assertIsNone(developer['artifact_sha256'])
+                self.assertEqual(task_advance.decide(task, {'dirty': True}, None, {}),
+                                 'DEVELOPER_ATTENTION')
+
     def test_agy_partial_change_with_blocked_reply_reaches_the_pm_packet(self):
-        reply = 'Fixed F1. BLOCKED on F2: needs review_result.py outside read_paths.'
+        reply = 'Fixed F1. BLOCKED: F2 needs review_result.py outside read_paths.'
         _status, task, _events = self._run_agy_real_store(summary=reply)
         developer = task['developer']
         self.assertEqual(developer['state'], 'DEVELOPER_RESPONDED')
