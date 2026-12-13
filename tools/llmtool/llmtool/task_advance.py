@@ -994,6 +994,15 @@ def _merge_main_gate(head, github_get, pr, main_out=None):
     return 'MERGE_CHECKS_UNAVAILABLE', None
 
 
+def _check_workflow_runs(paths):
+    """PR path filters precede job selection, which treats unknown paths as code."""
+    return _mac_ci_runs(paths) or any(
+        path.endswith('.md') or path.startswith((
+            'tools/llmtool/', 'tools/api-agent-gateway/', 'tools/ai-loop/',
+            'scripts/', '.github/workflows/', '.claude/skills/', 'docs/', 'reports/'))
+        for path in paths)
+
+
 def _review_ci_gate(number, head, github_get, latest_out=None, read_out=None, *,
                     profile=_UNSET):
     """Require every required exact-head Linux workflow check to pass before review.
@@ -1077,6 +1086,16 @@ def _review_ci_gate(number, head, github_get, latest_out=None, read_out=None, *,
             latest_out.update(failed)
         return 'CI_FAILED', 'LINUX_CI_FAILED'
     if pending:
+        # An exact-head job from either workflow is stronger evidence than
+        # the path filters, even when the required job has not appeared yet.
+        if (paths and all(paths + old_paths) and _DEFAULT_PROFILE is not None and
+                (profile is _UNSET or profile == _DEFAULT_PROFILE) and
+                checks['total_count'] == len(runs) and
+                not any(item.get('head_sha') == head and
+                        item.get('name') in (*_LINUX_FLAG_CHECKS, _MAC_CHECK)
+                        for item in runs) and
+                not _check_workflow_runs(paths + old_paths)):
+            return 'STOPPED', 'NO_REQUIRED_CHECK_CAN_RUN'
         return 'WAITING_CI', 'LINUX_CI_PENDING'
     return None, None
 
@@ -1277,6 +1296,7 @@ def _test_family_used_up(record, number, head, store=None):
 
 _MAC_DETAILS_URL_RE = re.compile(r'/actions/runs/([0-9]+)/job/([0-9]+)\Z')
 _CANCEL_CONCLUSIONS = frozenset({'cancelled', 'startup_failure'})
+_LIVE_MAC_STATUSES = ('queued', 'in_progress', 'waiting', 'pending', 'requested')
 _ALLOWED_JOB_CONCLUSIONS = frozenset({
     'success', 'failure', 'cancelled', 'skipped',
     'timed_out', 'startup_failure', 'neutral', 'action_required'
@@ -1284,12 +1304,13 @@ _ALLOWED_JOB_CONCLUSIONS = frozenset({
 
 
 def _mac_capacity_cancel(run, head, github_get, number=None, *, profile=_UNSET):
-    """Classify a Mac CI failure as infrastructure capacity cancellation (#1786).
+    """Identify a live rerun (#4155) or Mac capacity cancellation (#1786).
 
     Accepted cancellation is interrupted CI evidence, not verified capacity
     causation. Return ('WAITING_ENV', ['CI_ENV_MAC_CAPACITY_CANCELLED'],
     evidence) when positive sibling-job evidence shows select or shards were
-    cancelled with no failed test job; otherwise return None (fail closed to
+    cancelled with no failed test job. A live rerun returns WAITING_CI.
+    Otherwise return None (fail closed to
     today's routing). An explicit ``profile`` names the Mac check and workflow
     file; one that does not validate returns None (#2793 A13.0 slice 6).
     """
@@ -1367,18 +1388,30 @@ def _mac_capacity_cancel(run, head, github_get, number=None, *, profile=_UNSET):
     total_count = payload.get('total_count')
     if type(total_count) is not int or total_count != len(jobs) or total_count > 100 or total_count < 0:
         return None
+    unfinished = False
     for job in jobs:
         if type(job) is not dict:
             return None
         name = job.get('name')
         conclusion = job.get('conclusion')
         head_sha = job.get('head_sha')
-        if type(name) is not str or type(conclusion) is not str:
+        if type(name) is not str or not name or head_sha != head:
             return None
-        if head_sha != head:
+        if 'conclusion' in job and conclusion is None and job.get('status') in _LIVE_MAC_STATUSES:
+            unfinished = True
+        elif type(conclusion) is not str or conclusion not in _ALLOWED_JOB_CONCLUSIONS:
             return None
-        if conclusion not in _ALLOWED_JOB_CONCLUSIONS:
-            return None
+
+    # A rerun replaces the old job IDs and may not have created the final
+    # check yet. Validate the whole response before acting on any live job.
+    if unfinished:
+        if (run.get('head_sha') == head and
+                ('status' not in workflow_run or workflow_run['status'] in _LIVE_MAC_STATUSES) and
+                all(type(job.get('id')) is int and job['id'] > 0 and
+                    (job['conclusion'] is None or job.get('status', 'completed') == 'completed')
+                    for job in jobs)):
+            return 'WAITING_CI', ['MAC_CI_RERUN_PENDING'], None
+        return None
 
     select_jobs = [j for j in jobs if j.get('name') == 'select']
     if len(select_jobs) != 1:
@@ -4092,7 +4125,7 @@ def _verdict_marker_status(line):
     return None
 
 
-def _security_comment_code(comments, head):
+def _security_comment_code(comments, head, withdrawn_texts=()):
     """Refuse when any security verdict comment (v91+) at head is not PASS, failing closed.
 
     A successfully read EMPTY list means this head has no security verdict, so
@@ -4152,7 +4185,12 @@ def _security_comment_code(comments, head):
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
         if raw_head != head:
             continue
-        if len(raw_lines) < 2 or status_line is None or marker is None or marker != status:
+        # A posted copy of the resolved claim may use marker FIX and
+        # verdict FAIL. Still check its comment identity and edit history.
+        resolved = (body in withdrawn_texts and word in _SECURITY_FIX_WORDS and
+                    review_classify.classify_verdict_word(
+                        marker, review_classify.PLACE_MARKER_STATUS) in _SECURITY_FIX_WORDS)
+        if status_line is None or marker is None or (marker != status and not resolved):
             if word in (review_classify.WORD_FIX, review_classify.WORD_FAIL, review_classify.WORD_BLOCKED):
                 return 'MERGE_SECURITY_REVIEW_NOT_PASS'
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
@@ -4166,7 +4204,7 @@ def _security_comment_code(comments, head):
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
         if updated_at != created_at:
             return 'MERGE_SECURITY_REVIEW_NOT_PASS'
-        if review_classify.eligible_to_pass(word):
+        if resolved or review_classify.eligible_to_pass(word):
             continue
         if word in (review_classify.WORD_FIX, review_classify.WORD_FAIL, review_classify.WORD_BLOCKED):
             return 'MERGE_SECURITY_REVIEW_NOT_PASS'
@@ -4176,6 +4214,13 @@ def _security_comment_code(comments, head):
 
 # #3795: TaskStore inbox states of a persisted completion event (task_store).
 _INBOX_EVENT_STATES = frozenset(('PENDING', 'PM_CONSUMED', 'ACKED'))
+
+
+def _security_findings_withdrawn(record, number, head, version, text):
+    """Only stable, unambiguous blocking IDs can be resolved by a ruling."""
+    blocking = review_result.blocking_findings(text)
+    return bool(blocking) and set(blocking) <= review_repair.withdrawn_findings(
+        record, number, head, version)
 
 
 def _merge_security_claim(record, number, head, events, github_get=None):
@@ -4192,6 +4237,7 @@ def _merge_security_claim(record, number, head, events, github_get=None):
     """
     security_pass_claim = False
     security_withheld_claim = False
+    withdrawn_texts = set()
     try:
         if type(record) is not dict:
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
@@ -4244,6 +4290,14 @@ def _merge_security_claim(record, number, head, events, github_get=None):
             if review_classify.eligible_to_pass(verdict):
                 security_pass_claim = True
                 continue
+            if verdict in _SECURITY_FIX_WORDS:
+                version = review_classify.classify_item_version(claim)
+                text = result.get('review_text')
+                if _security_findings_withdrawn(record, number, head, version, text):
+                    # Only the exact, bound verdict can resolve a posted copy.
+                    review_result._completed_claim_result(record, claim, version=version)
+                    withdrawn_texts.add(text)
+                    continue
             if verdict != review_classify.UNKNOWN:
                 return 'MERGE_SECURITY_REVIEW_NOT_PASS'
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
@@ -4260,7 +4314,7 @@ def _merge_security_claim(record, number, head, events, github_get=None):
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'
             if kind != review_classify.KIND_SECURITY:
                 continue
-            if ((security_pass_claim or security_withheld_claim) and
+            if ((security_pass_claim or security_withheld_claim or withdrawn_texts) and
                     'outcome' not in event and
                     event.get('state') in _INBOX_EVENT_STATES):
                 # #3795: a persisted security REVIEWER event is the inbox
@@ -4275,6 +4329,11 @@ def _merge_security_claim(record, number, head, events, github_get=None):
             if review_classify.classify_event_outcome(outcome) != review_classify.UNKNOWN:
                 return 'MERGE_SECURITY_REVIEW_NOT_PASS'
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
+        # A ruling removes the finding, never the requirement for a fresh,
+        # bound PASS. The dispatch gate validates the latest claim at this head.
+        if withdrawn_texts and not review_dispatch._head_has_security_pass(
+                record, claims, number, head):
+            return 'MERGE_SECURITY_REVIEW_NOT_PASS'
         if security_withheld_claim and not security_pass_claim:
             # #3891: withheld claims alone never pass. A real security PASS at
             # this exact head is still required.
@@ -4286,7 +4345,7 @@ def _merge_security_claim(record, number, head, events, github_get=None):
         comments, _code = _issue_comments(number, github_get)
         if comments is None:
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
-        return _security_comment_code(comments, head)
+        return _security_comment_code(comments, head, withdrawn_texts)
     except Exception:
         return 'MERGE_SECURITY_REVIEW_UNKNOWN'
 
@@ -6008,8 +6067,8 @@ def _unrecorded_security_fix_claim(record, number, head, events, store, executor
         return None
 
 
-def _security_fail_repair_command(record, number, head, store, task_id, executor_task):
-    """#4045: the repair command for a recorded security FAIL at this head, else None.
+def _security_fail_action(record, number, head, store, task_id, executor_task):
+    """The next command and refusal detail for a recorded security FAIL, else None.
 
     The FAIL is the one `task repair` itself would take (the same
     review_repair._failed_security_event lookup), bound to this PR and head.
@@ -6021,14 +6080,35 @@ def _security_fail_repair_command(record, number, head, store, task_id, executor
                 type(head) is not str or type(task_id) is not str or
                 type(executor_task) is not str):
             return None
+        body = []
         packet, _event = review_repair._failed_security_event(
-            record, executor_task=executor_task, pr_number=number, store=store)
+            record, executor_task=executor_task, pr_number=number, store=store,
+            body_holder=body)
         if type(packet) is not dict or packet.get('failed_head') != head:
             return None
+        if body and _security_findings_withdrawn(
+                record, number, head, review_classify.classify_repair_packet_version(packet), body[0]):
+            detail = _security_merge_refusal(
+                'MERGE_SECURITY_REVIEW_NOT_PASS', number=number, head=head,
+                task_id=task_id)['result']
+            if any(type(item) is dict and item.get('pr') == number and
+                   item.get('head_sha') == head and
+                   review_classify.classify_item_kind(item) == review_classify.KIND_FORMAL
+                   for item in _claims(record)):
+                # dispatch_review refuses SECURITY_REVIEW_AFTER_FORMAL here.
+                action = 'Publish a new head for security review before formal review.'
+                return action, dict(detail, next_step=action, message=(
+                    f'All blocking findings were withdrawn. Formal review already '
+                    f'started at {head}. {action}'))
+            command = (f'llmtool task review {task_id} --executor-task {executor_task} '
+                       f'--pr {number} --version {_security_dispatch_version(record)}')
+            return command, dict(detail, next_step=command, message=(
+                f'All blocking findings were withdrawn. A new security PASS is '
+                f'required at {head}. Run {command}'))
     except Exception:
         return None
-    return (f'llmtool task repair {task_id} --executor-task {executor_task} '
-            f'--pr {number}')
+    command = f'llmtool task repair {task_id} --executor-task {executor_task} --pr {number}'
+    return command, _security_fail_repair_refusal(number, head, task_id, command)
 
 
 def _security_fail_repair_refusal(number, head, task_id, repair_command):
@@ -6818,6 +6898,43 @@ def _agy_exit_nonzero_run_ended(developer, d6=_D6_UNSET, record=None):
     return _d6_clean_at_head(head, d6, record)
 
 
+# Only recorded refusals known to precede application to D6 qualify for
+# retry. New remote failure codes need an explicit decision here (#4164).
+_CLAUDE_COLLECTION_REFUSALS = frozenset({
+    'COLLECT_FAILED', 'ENTRY_LIMIT', 'FILE_LIMIT', 'TOTAL_LIMIT',
+    'REMOTE_RESULT_INVALID',
+    'REMOTE_RESULT_PATH_OUTSIDE_WRITE_PATHS',
+    'REMOTE_RESULT_PATH_ABSOLUTE',
+    'REMOTE_RESULT_PATH_PARENT_STEP',
+    'REMOTE_RESULT_PATH_MALFORMED',
+    'REMOTE_RESULT_PATH_GIT_METADATA',
+    'REMOTE_RESULT_KIND_REFUSED',
+    'REMOTE_RESULT_FILE_TOO_LARGE',
+    'REMOTE_RESULT_TOTAL_TOO_LARGE',
+    'REMOTE_RESULT_TOO_MANY_ENTRIES',
+    'REMOTE_RESULT_DUPLICATE_PATH',
+})
+
+
+def _claude_collection_refused(developer, d6, record):
+    """A refusal before applying the remote files can leave a retryable clean D6."""
+    if (type(developer) is not dict or developer.get('provider_profile') != 'claude' or
+            developer.get('state') != 'BLOCKED'):
+        return False
+    code = developer.get('error_code')
+    if type(code) is not str or code not in _CLAUDE_COLLECTION_REFUSALS:
+        return False
+    execution = developer.get('execution')
+    head = developer.get('source_sha')
+    return (type(execution) is dict and execution.get('status') == 'BLOCKED' and
+            execution.get('cleanup_status') == 'CONFIRMED' and
+            developer.get('artifact') is None and developer.get('artifact_sha256') is None and
+            developer.get('changed_files') in (None, []) and
+            developer.get('progress') is None and developer.get('partial_work') is None and
+            type(head) is str and re.fullmatch(r'[0-9a-f]{40}', head) is not None and
+            _d6_clean_at_head(head, d6, record))
+
+
 def _claude_quota_partial_run_ended(developer, d6=_D6_UNSET, record=None):
     """#3828: True only for a Claude quota stop after partial work with a clean D6.
 
@@ -7002,6 +7119,8 @@ def derive_repair_state(repair_record, *, d6=_D6_UNSET):
     # This failure updates only the developer field, so check it before the
     # top-level state, which may still read PM_PENDING.
     if state == 'BLOCKED' and developer.get('error_code') == 'CLAUDE_NO_CHANGES':
+        return 'BLOCKED'
+    if _claude_collection_refused(developer, d6, repair_record):
         return 'BLOCKED'
     if _agy_blocked_run_ended(developer):
         return 'BLOCKED'
@@ -11417,6 +11536,11 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             step = gate_step
             if ci_code is not None:
                 codes.append(ci_code)
+            if ci_code == 'NO_REQUIRED_CHECK_CAN_RUN':
+                review_unknown_next = 'Resolve workflow path coverage before advancing this PR.'
+                result = {'message': 'No required check can run for this pull request. '
+                          'Its changed paths trigger no check workflow.',
+                          'next_step': review_unknown_next}
         failed_name = gate_latest.get('name')
         # CI_FAILED here implies a valid profile (#2793 A13.0 slice 6).
         if (step == 'CI_FAILED' and
@@ -11502,16 +11626,12 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             result = _security_merge_refusal(
                 security_code, number=number, head=d6['result_head'],
                 task_id=task_id)['result']
-            repair_command = (
-                _security_fail_repair_command(
+            security_action = (
+                _security_fail_action(
                     record, number, d6['result_head'], store, task_id, executor_task)
                 if security_code == 'MERGE_SECURITY_REVIEW_NOT_PASS' else None)
-            if repair_command is not None:
-                # #4045: a recorded security FAIL waits for the PM's repair
-                # command (with or without --guidance); the code is unchanged.
-                result = _security_fail_repair_refusal(
-                    number, d6['result_head'], task_id, repair_command)
-                review_unknown_next = repair_command
+            if security_action is not None:
+                review_unknown_next, result = security_action
         elif (rerun_version is None and blocked_reviewer is None and
                 redispatch_reason is None and
                 _security_dispatch_needed(record, number, d6['result_head'], get)):
@@ -11566,18 +11686,16 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             # decides first (no read when it returns None), and the same
             # merge-gate check must agree the head is NOT_PASS. The plain
             # advance then refuses with the unchanged code and names the PM's
-            # repair command; it starts no repair and no completion step.
-            late_repair_command = _security_fail_repair_command(
+            # next action. It starts no repair and no completion step.
+            late_action = _security_fail_action(
                 record, number, d6['result_head'], store, task_id, executor_task)
-            if (late_repair_command is not None and
+            if (late_action is not None and
                     _merge_security_claim(record, number, d6['result_head'],
                                           related['events'], github_get=get) ==
                     'MERGE_SECURITY_REVIEW_NOT_PASS'):
                 step = REVIEW_SECURITY_NOT_PASS
                 codes = [step]
-                result = _security_fail_repair_refusal(
-                    number, d6['result_head'], task_id, late_repair_command)
-                review_unknown_next = late_repair_command
+                review_unknown_next, result = late_action
     if (plan and step == 'RECORD_REVIEW_RESULT' and number is not None and
             security_record_claim is None):
         # #3270: the stored result of a COMPLETED claim is read from the Task

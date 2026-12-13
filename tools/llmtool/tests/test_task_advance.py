@@ -1726,7 +1726,7 @@ class TaskAdvanceCiGateTests(unittest.TestCase):
 
     def test_missing_run_waits_without_dispatch(self):
         result, dispatched, _ = self.advance_with_ci(
-            ({'total_count': 0, 'check_runs': []}, [{'filename': 'src/app.py'}]))
+            ({'total_count': 0, 'check_runs': []}, [{'filename': 'scripts/app.py'}]))
         self.assertEqual((result['step'], result['codes']),
                          ('WAITING_CI', ['LINUX_CI_PENDING']))
         self.assertEqual(dispatched, [])
@@ -1774,7 +1774,7 @@ class TaskAdvanceCiGateTests(unittest.TestCase):
     def test_stale_head_run_is_ignored(self):
         result, dispatched, _ = self.advance_with_ci(
             ({'total_count': 1, 'check_runs': [check_run(head='b' * 40)]},
-             [{'filename': 'src/app.py'}]))
+             [{'filename': 'scripts/app.py'}]))
         self.assertEqual((result['step'], result['codes']),
                          ('WAITING_CI', ['LINUX_CI_PENDING']))
         self.assertEqual(dispatched, [])
