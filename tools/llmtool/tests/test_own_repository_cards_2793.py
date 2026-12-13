@@ -33,8 +33,10 @@ PROJECT_PIN = '2' * 40
 PREFIX = 'fixed own-repo role-card prefix\n'
 PREFIX_DIGEST = hashlib.sha256(PREFIX.encode('utf-8')).hexdigest()
 CARDS = (
-    {'path': '.claude/skills/role-cards/common-core.md', 'sha256': 'a' * 64},
-    {'path': '.claude/skills/role-cards/developer.md', 'sha256': 'b' * 64},
+    {'path': '.claude/skills/role-cards/common-core.md', 'sha256': 'a' * 64,
+     'size': len('fixed common-core card\n'), 'text': 'fixed common-core card\n'},
+    {'path': '.claude/skills/role-cards/developer.md', 'sha256': 'b' * 64,
+     'size': len('fixed developer card\n'), 'text': 'fixed developer card\n'},
 )
 TASK_ID = 'task-own-cards'
 RUN_ID = 'run-own-cards'
