@@ -67,8 +67,13 @@ def findings_text(task: Task, round_no: int) -> str:
     return '\n'.join(lines)
 
 
+def _commands_enabled(task: Task) -> bool:
+    # In-process callers such as the llmtool probe can omit optional task fields.
+    return getattr(task, 'allow_commands', False) is True
+
+
 def new_history(task: Task) -> dict:
-    hist = {'schema_version': HISTORY_SCHEMA, 'system': COMMAND_PROMPT if task.allow_commands else SYSTEM_PROMPT,
+    hist = {'schema_version': HISTORY_SCHEMA, 'system': COMMAND_PROMPT if _commands_enabled(task) else SYSTEM_PROMPT,
             'contract': contract_text(task),
             'summary': None, 'groups': [], 'pinned': None, 'rounds': 0}
     if task.findings:
@@ -192,7 +197,8 @@ class AgentLoop:
                  screener: Screener, history: dict, clock: Callable[[], float],
                  persist: Callable[[dict], None], commands: Optional[list[str]] = None):
         self.commands = commands if commands is not None else []
-        self.schemas = TOOL_SCHEMAS + [COMMAND_SCHEMA] if task.allow_commands else TOOL_SCHEMAS
+        self.allow_commands = _commands_enabled(task)
+        self.schemas = TOOL_SCHEMAS + [COMMAND_SCHEMA] if self.allow_commands else TOOL_SCHEMAS
         self.task = task
         self.profile = profile
         self.executor = executor
@@ -455,7 +461,7 @@ class AgentLoop:
                 elif finished is not None:
                     outcome_content, outcome = json.dumps({'error': 'AFTER_FINISH'}), None
                 else:
-                    if name == 'run_command' and self.task.allow_commands:
+                    if name == 'run_command' and self.allow_commands:
                         outcome = self.executor.execute(name, call['function']['arguments'],
                                                         run_command=self._run_command)
                     else:
