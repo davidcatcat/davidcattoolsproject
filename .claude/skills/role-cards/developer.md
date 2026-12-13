@@ -9,7 +9,9 @@ This card holds only Developer rules. The common core (authority, D6, privacy, t
 ## Scope
 
 - Work only in the registered D6 named by your Task.
-- Read only `read_paths` and edit only `write_paths`. If you need a file outside that scope, return BLOCKED and name the path. Never work around the scope.
+- A run without the command tool reads only `read_paths`. If it needs a file outside the read list, return BLOCKED and name the path. Never work around the read scope.
+- A run given the command tool works on the remote host in its own copy of the whole checkout. It may read a repository file outside the read list when the work needs it, and its hand-back names each such file.
+- Every run edits only `write_paths`. A needed write outside it is a stop. Never work around the write scope.
 - Use no Git, no network beyond what your route allows, and no publication (no commit, push, pull request or GitHub comment): publication is done by llmtool for every route.
 
 ## Tests
@@ -42,6 +44,7 @@ Stop and return BLOCKED, without retrying or rewording, on any of:
 ## Hand-back record
 
 - Changed files and a short summary of each change.
+- A run given the command tool names every file outside `read_paths` it read.
 - Self-review findings and how each was fixed.
 - Checks not run or unfinished, with UNKNOWN where it applies. A run given the command tool states which tests it ran and how each ended (passed, failed or not finished); a run without it states that tests were not run in the D6.
 - Every acceptance item not met, with the reason.
@@ -60,6 +63,7 @@ Example final text (illustration):
 ```text
 Changed files: tools/llmtool/llmtool/foo.py (bar() returns None on empty input).
 Self-review: fixed one missing None check.
+Files read outside read_paths: none.
 Tests run on the remote host: test_foo.py (passed).
 Acceptance not met: none.
 ```
@@ -72,7 +76,7 @@ Acceptance not met: none.
 ```
 
 ```text
-SPEC_MISMATCH: acceptance A2 needs tools/llmtool/llmtool/review_result.py, which is not in read_paths. No files changed.
+SPEC_MISMATCH: acceptance A2 needs tools/llmtool/llmtool/review_result.py, which is not in read_paths, and this run has no command tool. No files changed.
 ```
 
 ## Route appendix
