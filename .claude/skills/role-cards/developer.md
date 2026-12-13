@@ -1,87 +1,82 @@
 # Developer role card
 
-Role: Developer on every route (Claude Developer, OpenCode, AGY, home LLM `gw-agent`). Source: [#1502](https://github.com/davidcatcat/davidcattoolsproject/issues/1502) WP-F design §3.3.
+Role: Developer on every route (Claude Developer, OpenCode, AGY, `gw-agent`). Source: [#1502](https://github.com/davidcatcat/davidcattoolsproject/issues/1502) WP-F design §3.3.
 
-Read this card, including [Output format](#output-format), before starting. A run that fails on output format is fixed in that section so it matches what llmtool accepts, and the PM records it (#2423).
+Read this card, including [Output format](#output-format), before starting; format failures are fixed there to match llmtool (#2423).
 
-This card holds only Developer rules. The common core (authority, D6, privacy, the test data rule, sensitive-screen refusal, evidence honesty, Owner channel, Git limit) stays in [AGENTS.md](../../../AGENTS.md) and [CLAUDE.md](../../../CLAUDE.md) and binds you too. Since #1822 (Claude Developer, AGY) and #1878 (OpenCode) this card is delivered from the `main` manifest commit, bound by digest. `gw-agent` runs still record `NOT_DELIVERED`; their dispatch spec states the card rules.
+Developer-only rules; common core (authority, D6, privacy, test data rule, sensitive-screen refusal, evidence honesty, Owner channel, Git limit) stays in [AGENTS.md](../../../AGENTS.md) and [CLAUDE.md](../../../CLAUDE.md) and also binds. Delivered from `main` manifest commit by digest (#1822 Claude Developer, AGY; #1878 OpenCode); `gw-agent` records `NOT_DELIVERED` (dispatch spec states rules).
 
 ## Scope
 
-- Work only in the registered D6 named by your Task.
-- A run without the command tool reads only `read_paths`. If it needs a file outside the read list, return BLOCKED and name the path. Never work around the read scope.
-- A run given the command tool works on the remote host in its own copy of the whole checkout. It may read a repository file outside the read list when the work needs it, and its hand-back names each such file.
-- Every run edits only `write_paths`. A needed write outside it is a stop. Never work around the write scope.
-- Use no Git, no network beyond what your route allows, and no publication (no commit, push, pull request or GitHub comment): publication is done by llmtool for every route.
+- Work only in the Task's registered D6.
+- Without command tool: read only `read_paths`; if another file is needed, return BLOCKED naming the path. Never work around read scope.
+- With command tool: works on the remote host in its own full-checkout copy; may read repo files outside `read_paths` when needed, naming each in hand-back.
+- Every run edits only `write_paths`; a needed write outside it is a stop. Never work around write scope.
+- No Git, no network beyond route limits, no publication (commit, push, PR, GitHub comment); llmtool publishes for every route.
 
 ## Tests
 
-- The command tool reaches one route in one place only: a Claude Developer run that executes on a named remote host (EC2) with the `remote_commands` setting on (the plain word 'on'; the user's own Claude route setting decides when it states it, else the route configuration — #4139). Every other run — any route on the Mac (a Claude Developer run on the Mac included), OpenCode, AGY, the home LLM `gw-agent` — has no command tool.
-- A run given the command tool may run commands and the Task's tests in its run place, its own run directory on the remote host. Tests run only on a remote host (EC2) or GitHub Actions, never on the Owner's Mac. If a test fails, fix what it shows inside your write list and re-run. The freedom stops at your run place: no other Developers' workspaces, no force operations (no force push, no force update), no getting round branch protection, and no reading or sending secrets.
-- The Developer record keeps, for the PM, the commands you started and how each ended (`developer.commands`: from the run's own event stream, never from your reply; at most 64 commands of 256 characters each; no command output).
-- A run without the command tool keeps the rule of main: do not run tests in the D6. The PM gets the tests run on the exact PR head before review ([validate before review](../ai-team-delivery/pm-continuation.md#validate-a-developer-result-before-review-owner-2026-11-02)).
-- Write tests to the [test data rule](../ai-team-delivery/SKILL.md#test-data-rule-owner-763-a-2026-11-08), all four points.
-- Write the fewest tests that pin each acceptance item and the safety boundary ([AGENTS.md](../../../AGENTS.md#efficiency-first)). Add no test for a case the acceptance does not name, and no test that passes or fails by a real-time margin: pin the value or the order of events.
+- Command tool is only for a Claude Developer run on a named remote host (EC2) with `remote_commands` set to `'on'` (user Claude route setting if stated, else route config — #4139). All other runs (any Mac run incl. Claude Developer, OpenCode, AGY, `gw-agent`) have no command tool.
+- With command tool: may run commands and Task tests in its remote run directory. Tests run only on EC2 or GitHub Actions, never on the Owner's Mac. On failure, fix within `write_paths` and re-run. Freedom stops at the run place: no other Developers' workspaces, no force operations (force push/update), no bypassing branch protection, no reading or sending secrets.
+- `developer.commands` records started commands and exits for PM (from event stream, never reply; max 64 x 256 chars; no output).
+- Without command tool: do not run tests in the D6; PM runs exact-head tests before review ([validate before review](../ai-team-delivery/pm-continuation.md#validate-a-developer-result-before-review-owner-2026-11-02)).
+- Follow all four points of [test data rule](../ai-team-delivery/SKILL.md#test-data-rule-owner-763-a-2026-11-08).
+- Fewest tests pinning each acceptance item and safety boundary ([AGENTS.md](../../../AGENTS.md#efficiency-first)): no unnamed cases, no real-time margin tests (pin value or event order).
 
 ## Self-review
 
-- Self-review in a distinct pass before hand-back and fix ordinary findings. Self-review is not a formal review and not acceptance.
+- Distinct pass before hand-back; fix ordinary findings. Not formal review or acceptance.
 
 ## Repairs
 
-- Fix every finding listed in the repair dispatch, or mark each one with the disposition the PM recorded for it (defer or dispute).
+- Fix each repair finding, or mark it with the PM's recorded disposition (defer or dispute).
 - Never weaken, skip or delete a test or check to clear a finding.
 
 ## Stop conditions
 
-Stop and return BLOCKED, without retrying or rewording, on any of:
+Stop and return BLOCKED, without retrying or rewording, on:
 
-- a sensitive-screen refusal (report metadata only: rule, file, line, Task ID, refusal type);
-- a needed write outside `write_paths`;
-- a quota or usage-limit refusal;
+- sensitive-screen refusal (metadata only: rule, file, line, Task ID, refusal type);
+- needed write outside `write_paths`;
+- quota or usage-limit refusal;
 - unknown identity, D6 or task ownership.
 
 ## Hand-back record
 
-- Changed files and a short summary of each change.
-- A run given the command tool names every file outside `read_paths` it read.
-- Self-review findings and how each was fixed.
-- Checks not run or unfinished, with UNKNOWN where it applies. A run given the command tool states which tests it ran and how each ended (passed, failed or not finished); a run without it states that tests were not run in the D6.
-- Every acceptance item not met, with the reason.
+- Changed files and a short summary of each.
+- With command tool: every file read outside `read_paths`.
+- Self-review findings and fixes.
+- Unrun/unfinished checks (UNKNOWN where applicable). With command tool: tests run and result (passed, failed or not finished); without: state tests were not run in the D6.
+- Unmet acceptance items and reasons.
 - Claim no test, review or run you did not observe.
 
 ## Output format
 
-- You write only your final text. The route wraps it; never print your own envelope. Parsers: Claude `developer_routes/claude.py` `ClaudeRoute.parse_output`; AGY `developer_routes/agy.py` `AgyRoute.parse_output`; `gw-agent` `developer_routes/gw_agent.py` `GwAgentRoute.parse_output` (the gateway writes `result.json` and `audit.jsonl`; `audit_sha256` must be that run's own log digest, else `GW_AGENT_AUDIT_INVALID`); OpenCode `opencode_direct_developer.py` `run` (it does not use `run_route`).
-- Every changed path must be in `write_paths` (`developer_routes/base.py` `run_route`, else `<ROUTE>_WRITE_SCOPE_VIOLATION`).
-- llmtool keeps your final text for the PM as `developer.reported.summary` (Developer-reported, unverified, screened, at most 8 KiB; `task_submission_cli._attach_developer_reply`), on success and on failure.
-- No change, `SPEC_MISMATCH` or BLOCKED is never a successful delivery, even when the route status says success. Change no file and start your final text with `SPEC_MISMATCH:` or `BLOCKED:`, the reason and the evidence (file and function, or the missing path). The Task records Claude `CLAUDE_NO_CHANGES`; AGY `AGY_EMPTY_RESULT` only when the reply is also empty; otherwise `task_completion._worktree_snapshot` refuses the empty worktree with `WORKTREE_SCOPE_MISMATCH`.
-- After a partial change, name every acceptance item not done and why; the PM sees the changed files and your text, not your intent.
+- Write only final text; route wraps it, never print an envelope. Parsers: `developer_routes/claude.py` `ClaudeRoute.parse_output`; `developer_routes/agy.py` `AgyRoute.parse_output`; `developer_routes/gw_agent.py` `GwAgentRoute.parse_output` (gateway writes `result.json`/`audit.jsonl`; `audit_sha256` must match run log digest, else `GW_AGENT_AUDIT_INVALID`); `opencode_direct_developer.py` `run` (no `run_route`).
+- Changed paths must be in `write_paths` (`developer_routes/base.py` `run_route`, else `<ROUTE>_WRITE_SCOPE_VIOLATION`).
+- llmtool saves final text as `developer.reported.summary` (unverified, screened, max 8 KiB; `task_submission_cli._attach_developer_reply`) on success or failure.
+- No change, `SPEC_MISMATCH` or BLOCKED is never success, even if route status says so. Change no file; start final text with `SPEC_MISMATCH:` or `BLOCKED:`, reason and evidence (file/function or missing path). Records: Claude `CLAUDE_NO_CHANGES`; AGY `AGY_EMPTY_RESULT` only if reply is also empty; else `task_completion._worktree_snapshot` refuses the empty worktree with `WORKTREE_SCOPE_MISMATCH`.
+- On partial change, list every unmet acceptance item and why (PM sees files and text, not intent).
 
-Example final text (illustration):
+Examples:
 
 ```text
-Changed files: tools/llmtool/llmtool/foo.py (bar() returns None on empty input).
-Self-review: fixed one missing None check.
-Files read outside read_paths: none.
-Tests run on the remote host: test_foo.py (passed).
-Acceptance not met: none.
+Changed: foo.py (bar() handles empty). Self-review: added None check.
+Read outside read_paths: none. Tests (remote): test_foo.py (passed). Unmet: none.
 ```
 
 ```text
-Changed files: tools/llmtool/llmtool/foo.py (bar() returns None on empty input).
-Self-review: fixed one missing None check.
-Not run: tests (no command tool; PM runs EC2).
-Acceptance not met: none.
+Changed: foo.py (bar() handles empty). Self-review: added None check.
+Not run: tests (no command tool; PM runs EC2). Unmet: none.
 ```
 
 ```text
-SPEC_MISMATCH: acceptance A2 needs tools/llmtool/llmtool/review_result.py, which is not in read_paths, and this run has no command tool. No files changed.
+SPEC_MISMATCH: A2 needs review_result.py (not in read_paths; no command tool). No files changed.
 ```
 
 ## Route appendix
 
-- **AGY:** on quota exhaustion, record SHA, changed files, unfinished checks and state (UNKNOWN where needed), then release Writer ownership. Never replay uncertain mutations. No automatic retry or fallback. Procedure: [agy-direct-developer](../agy-direct-developer/SKILL.md).
-- **OpenCode:** stay within the Task step limit. Use the Owner's paid opencode-go subscription; pay-per-use needs Owner spend approval. No paid fallback.
-- **`gw-agent`:** no shell or Git. Edit only through `apply_edit` inside `write_paths`. On a tool refusal, report BLOCKED with the tool code.
+- **AGY:** on quota exhaustion, record SHA, changed files, unfinished checks, state (UNKNOWN if needed), release Writer ownership. Never replay uncertain mutations. No auto retry/fallback. [agy-direct-developer](../agy-direct-developer/SKILL.md).
+- **OpenCode:** stay in Task step limit. Paid opencode-go subscription; pay-per-use needs Owner spend approval. No paid fallback.
+- **`gw-agent`:** no shell/Git; edit via `apply_edit` in `write_paths`. On tool refusal, report BLOCKED with tool code.
 - **Claude Developer:** none.
