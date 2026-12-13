@@ -12,6 +12,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tarfile
+import tempfile
 import unittest
 from unittest.mock import patch
 import venv
@@ -45,10 +46,14 @@ class RealEnvironmentRetireTests(TreeGuardFixture, unittest.TestCase):
         self.before = dict(self._record(self.task), state="INTEGRATED", head_sha=self.head)
         (self.registry / (self.task + ".json")).write_text(json.dumps(self.before))
         self.guard_record = self.source / ".git" / "treeguard" / (self.task + ".json")
+        backups = tempfile.TemporaryDirectory()
+        self.addCleanup(backups.cleanup)
+        self.backup_root = Path(backups.name)
 
     def retire(self, execute=True):
         output = io.StringIO()
         with patch.object(lifecycle, "_live_pids", return_value=[]), \
+                patch.object(lifecycle, "BACKUP_ROOT", self.backup_root), \
                 contextlib.redirect_stdout(output):
             lifecycle.retire_worktrees(canonical_root=self.source, task_ids=[self.task],
                                        execute=execute, treeguard_setting_path=self.setting)
@@ -108,6 +113,33 @@ class RealEnvironmentRetireTests(TreeGuardFixture, unittest.TestCase):
                 self.assertIn(reason, result["reasons"])
                 self.assertNotIn("treeguard_backup", result)
                 self.assert_kept(directories)
+                self.assertEqual(list(self.backup_root.iterdir()), [])
+
+    def test_stop_after_backup_keeps_it_outside_the_registry(self):
+        self.prepare()
+        entries = sorted(path.name for path in self.registry.iterdir())
+        real = subprocess.run
+        # TreeGuard wrote the backup, then its post-backup gate refused.
+        refused = subprocess.CompletedProcess([], 1, b'{"kind":"refused","code":"RETIRE_REFUSED",'
+                                                     b'"reasons":["STALE_PLAN"]}')
+
+        def runner(argv, **kwargs):
+            if "retire-execute" not in argv:
+                return real(argv, **kwargs)
+            backup = Path(argv[argv.index("--backup-to") + 1])
+            backup.mkdir()
+            (backup / "manifest.json").write_text('{"synthetic": true}')
+            return refused
+
+        with patch.object(subprocess, "run", side_effect=runner):
+            result = self.retire()
+        self.assertEqual(result["result"], "BLOCKED", result)
+        self.assertIn("STALE_PLAN", result["reasons"])
+        self.assertEqual(sorted(path.name for path in self.registry.iterdir()), entries)
+        backup = Path(result["treeguard_backup"])
+        self.assertIn(self.backup_root, backup.parents)
+        self.assertEqual((backup / "manifest.json").read_text(), '{"synthetic": true}')
+        self.assert_kept(self.directories())
 
 
 if __name__ == "__main__":

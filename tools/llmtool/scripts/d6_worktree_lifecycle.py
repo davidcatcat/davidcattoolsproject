@@ -1981,9 +1981,11 @@ def _treeguard_plan(plan, canonical_root, execute):
 def _drop_unused_backup_dir(private, plan):
     """Remove the private backup directory of a blocked execute if it is empty.
 
-    A refused or blocked execute must leave nothing new in the registry
-    directory. Only an empty directory is removed (``rmdir``); a backup that
-    TreeGuard did write is never deleted and stays reported.
+    The directory lies under ``BACKUP_ROOT``, never in the registry directory.
+    Only an empty directory is removed (``rmdir``): a stop before TreeGuard
+    wrote a backup leaves nothing anywhere. A backup TreeGuard did write (the
+    execute stopped afterwards) is never deleted; it stays as recovery data
+    and the answer names it.
     """
     try:
         os.rmdir(private)
@@ -1992,10 +1994,17 @@ def _drop_unused_backup_dir(private, plan):
     plan.pop("treeguard_backup", None)
 
 
-def _treeguard_execute(plan, record_path, canonical_root):
+def _treeguard_backup_dir(task_id):
+    """A new private directory for one TreeGuard backup under ``BACKUP_ROOT``."""
+    root = Path(os.path.expanduser(BACKUP_ROOT))
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix="treeguard-" + task_id + "-", dir=root))
+
+
+def _treeguard_execute(plan, canonical_root):
     facts = plan["treeguard_facts"]
     try:
-        private = Path(tempfile.mkdtemp(prefix="treeguard-", dir=record_path.parent))
+        private = _treeguard_backup_dir(plan["task_id"])
     except OSError:
         return ["D6_RETIRE_BACKUP_UNAVAILABLE"]
     backup = str(private / "backup")
@@ -2220,7 +2229,7 @@ def _execute_retire(plan, record, record_path, canonical_root, common_dir, works
     if TREEGUARD_CREATED_FIELD in record:
         if not plan.get("treeguard_facts"):
             return [TREEGUARD_RETIRE_UNAVAILABLE]
-        reasons = _treeguard_execute(plan, record_path, canonical_root)
+        reasons = _treeguard_execute(plan, canonical_root)
     else:
         reasons = _remove_local(plan, record, record_path, canonical_root, common_dir, workspace_root)
     if reasons:

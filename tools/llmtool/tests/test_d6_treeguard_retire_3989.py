@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -38,10 +39,14 @@ class TreeGuardRetireTests(TreeGuardFixture, unittest.TestCase):
             path.write_text("generated")
         self.before = dict(self._record(self.task), state="INTEGRATED", head_sha=self.head)
         (self.registry / (self.task + ".json")).write_text(json.dumps(self.before))
+        backups = tempfile.TemporaryDirectory()
+        self.addCleanup(backups.cleanup)
+        self.backup_root = Path(backups.name)
 
     def retire(self, execute=True, **kwargs):
         output = io.StringIO()
         with patch.object(lifecycle, "_live_pids", return_value=[]), \
+                patch.object(lifecycle, "BACKUP_ROOT", self.backup_root), \
                 contextlib.redirect_stdout(output):
             ok = lifecycle.retire_worktrees(
                 canonical_root=self.source, task_ids=[self.task], execute=execute,
