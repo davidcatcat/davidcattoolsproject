@@ -2,6 +2,13 @@
 
 An index for the Claude Integrator/PM, not a rule source (#1502 WP-H). Each item is one sentence and a link to its current source, and that source wins if this page differs. Caps, sizes and models are never copied here: read them in the linked code or config.
 
+## Stops during task advance
+
+- When [advance](llmtool/task_advance.py) offers `REPAIR_RETRY` after remote Claude collection was refused, check the refusal and use [task repair](llmtool/review_repair.py) with revised `--guidance` if needed once cleanup is confirmed and the worktree is clean at the claim head with no result (#4164).
+- For [MAC_CI_RERUN_PENDING](llmtool/task_advance.py), wait for the Mac rerun to finish and run advance again without starting a test repair (#4155).
+- For [NO_REQUIRED_CHECK_CAN_RUN](llmtool/task_advance.py), resolve the gap in workflow path coverage and obtain the required checks before completion or merge (#4173).
+- When rulings withdraw every blocking security finding, follow [advance](llmtool/task_advance.py) to obtain a fresh security PASS on the same head if formal review has yet to start, or on a new head if it has already started (#4148).
+
 ## Dispatch
 
 - **Authority:** reread [worker-dispatch.json](worker-dispatch.json) through the dispatch gate before every dispatch, retry, repair, recovery and Reviewer hand-off; `PAUSED` refuses whatever the live health and `OWNER_ASSIGNMENT_ONLY` needs an explicit Owner assignment ([AGENTS.md Current authority](../../AGENTS.md#current-authority-restructured-per-owner-decision-010-step-2)).
