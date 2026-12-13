@@ -1,4 +1,9 @@
-"""Real local-Git tests for the gated D6 retire command (temp repos only)."""
+"""Real local-Git tests for the gated D6 retire command (temp repos only).
+
+#3989: every fixture tree is created by the real TreeGuard and its record
+carries the TreeGuard mark, so each D6 gate is pinned on the only retire path
+there is. A tree that passes every D6 gate is removed by TreeGuard.
+"""
 
 from __future__ import annotations
 
@@ -20,6 +25,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import d6_worktree_lifecycle as lifecycle  # noqa: E402
 
+TREEGUARD_SOURCE = Path(__file__).resolve().parents[2] / "treeguard"
 OWNER_APPROVED_RETAIN_URL = (
     "https://github.com/davidcatcat/davidcattoolsproject/issues/529"
     "#issuecomment-1234567890")
@@ -36,12 +42,6 @@ class D6RetireTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.top = Path(self.temp.name).resolve()
-        # Select llmtool's own retire path for these unmarked fixtures.
-        setting = self.top / "treeguard.json"
-        setting.write_text('{"schema_version":1,"operations":[]}', encoding="utf-8")
-        setting_patch = patch.object(lifecycle, "TREEGUARD_SETTING_PATH", setting)
-        setting_patch.start()
-        self.addCleanup(setting_patch.stop)
         self.source = self.top / "repo"
         self.source.mkdir(mode=0o700)
         self.tasks = self.top / "tasks"
@@ -55,6 +55,9 @@ class D6RetireTests(unittest.TestCase):
         _git(self.source, "add", ".")
         _git(self.source, "commit", "-m", "base")
         self.base = _git(self.source, "rev-parse", "HEAD")
+        # TreeGuard runs from the canonical checkout (lifecycle._treeguard_environment).
+        shutil.copytree(TREEGUARD_SOURCE, self.source / "tools" / "treeguard",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         self.registry = self.source / ".git" / "llmtool-worktrees"
         self.registry.mkdir(mode=0o700)
         self.outside_file = self.top / "outside-keep.txt"
@@ -93,8 +96,8 @@ class D6RetireTests(unittest.TestCase):
     def _task(self, task_id, *, parent=None, publish=True, reviewer=False):
         root = (parent or self.tasks) / task_id
         branch = ("review/" if reviewer else "task/") + task_id
-        _git(self.source, "worktree", "add", "-b", branch, str(root), self.base)
-        os.chmod(root, 0o700)
+        # TreeGuard creates the tree with the D6 mode and locks it.
+        lifecycle._treeguard_create(self.source, task_id, root, branch, self.base)
         (root / "tools" / "llmtool" / "app.py").write_text("x = 2\n", encoding="utf-8")
         _git(root, "commit", "-am", "task work")
         head = _git(root, "rev-parse", "HEAD")
@@ -119,9 +122,9 @@ class D6RetireTests(unittest.TestCase):
             "last_verified_at": "2026-10-26T00:00:00Z", "evidence_refs": [],
             "retention_paths": ["tools/llmtool/.venv/", "tools/llmtool/.worktree-env.lock"],
             "lock_state": "LOCKED", "disposition": "ACTIVE_TASK",
+            lifecycle.TREEGUARD_CREATED_FIELD: True,
         }
         lifecycle._atomic_record(self.registry / (task_id + ".json"), record)
-        _git(self.source, "worktree", "lock", str(root))
         return root, head
 
     def _cwds(self):
@@ -401,7 +404,7 @@ class D6RetireTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(root))
         record = self._record("review-superseded-squash")
         self.assertEqual(record["state"], "REMOVED")
-        self.assertIn("publication=reviewed_pr_merged_descendant", record["evidence_refs"][-1])
+        self.assertIn("publication=reviewed_pr_merged_descendant", str(record["evidence_refs"]))
 
     def test_superseded_reviewer_head_with_train_proof_accepted(self):
         root, head = self._task("review-superseded-train", publish=False, reviewer=True)
@@ -711,9 +714,14 @@ class D6RetireTests(unittest.TestCase):
         _git(self.source, "update-ref", "refs/remotes/origin/main", squash)
         ok, (line,) = self._retire(["squash-task"], squash={"squash-task": (self.base, squash)})
         self.assertIn("D6_RETIRE_UNPUBLISHED", line["reasons"])
-        ok, (line,) = self._retire(["squash-task"], squash={"squash-task": (head, squash)})
+        # Only execute keeps the squashed HEAD under a local ref TreeGuard can
+        # check, so the accepted evidence is pinned by the removal itself.
+        ok, (line,) = self._retire(["squash-task"], execute=True,
+                                   squash={"squash-task": (head, squash)})
         self.assertTrue(ok, line)
-        self.assertEqual(line["publication"], "squash_evidence")
+        self.assertEqual((line["result"], line["publication"]), ("REMOVED", "squash_evidence"))
+        self.assertEqual(_git(self.source, "rev-parse", "refs/heads/llmtool-retired/" + head),
+                         head)
 
     def test_unpublished_active_task_with_unknown_content_is_not_rewritten(self):
         root, _head = self._task("unpublished-task", publish=False)
@@ -756,7 +764,8 @@ class D6RetireTests(unittest.TestCase):
         self.assertEqual((line["result"], line["pycache_discard_count"]), ("REMOVED", 2))
         self.assertFalse(os.path.lexists(root))
         self.assertEqual(self.outside_file.read_text(), "keep\n")
-        self.assertIn("pycache files=2", self._record("pycache-task")["evidence_refs"][-1])
+        # The files are named to TreeGuard as rebuildable; Git removes them.
+        self.assertIn("pycache files=2", str(self._record("pycache-task")["evidence_refs"]))
 
     def _retain_blocked_task(self, task_id):
         root, _head = self._task(task_id)
@@ -778,7 +787,7 @@ class D6RetireTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(root))
         record = self._record("blocked-task")
         self.assertEqual(record["state"], "REMOVED")
-        self.assertIn("accepted unknown digest=" + digest, record["evidence_refs"][-1])
+        self.assertIn("accepted unknown digest=" + digest, str(record["evidence_refs"]))
 
     def test_retain_blocked_evidence_refuses_changed_content(self):
         root, digest = self._retain_blocked_task("changed-task")
@@ -815,9 +824,10 @@ class D6RetireTests(unittest.TestCase):
 
     def test_failed_registry_write_reports_registry_not_updated(self):
         root = self._dirty_task("write-fail-task")
-        # Plan sees no process; the post-discard recheck sees one, so the
-        # discard is recorded on the failure path, whose write then fails.
-        self.cwds = [[("1", "/")], [("4242", str(root))]]
+        # The plan and TreeGuard's recheck before the discard see no process;
+        # the recheck after the discard sees one, so the discard is recorded
+        # on the failure path, whose write then fails.
+        self.cwds = [[("1", "/")], [("1", "/")], [("4242", str(root))]]
         with patch.object(lifecycle, "_replace_record",
                           side_effect=lifecycle.LifecycleError("D6_REGISTRY_UPDATE_FAILED")):
             ok, (line,) = self._retire(["write-fail-task"], execute=True,
@@ -971,22 +981,6 @@ class D6RetireTests(unittest.TestCase):
         self.assertEqual([line["task_id"] for line in lines], task_ids)
         return ok, lines
 
-    def test_owner_approved_discard_helpers(self):
-        root, head = self._task("discard-helper-task", publish=False)
-        bundle_path, digest = self._make_discard_bundle("discard-helper-task")
-        self.assertTrue(Path(bundle_path).is_file())
-        self.assertEqual(stat.S_IMODE(Path(bundle_path).stat().st_mode), 0o600)
-        self.assertEqual(len(digest), 64)
-        approval_url = OWNER_APPROVED_RETAIN_URL.replace("/issues/529", "/issues/1256")
-        ok, lines = self._retire_discard(
-            ["discard-helper-task"],
-            owner_discard={"discard-helper-task": (approval_url, bundle_path, digest)})
-        self.assertTrue(ok)
-        self.assertEqual(len(lines), 1)
-        self.assertEqual(lines[0]["publication"], "owner_approved_discard")
-        self.assertTrue(root.is_dir())
-        self.assertEqual(self._record("discard-helper-task")["head_sha"], head)
-
     def test_owner_approved_discard_unpublished_task(self):
         root, head = self._task("discard-task", publish=False)
         # Without approval: reports D6_RETIRE_UNPUBLISHED
@@ -996,37 +990,30 @@ class D6RetireTests(unittest.TestCase):
         self.assertEqual(line["reasons"], ["D6_RETIRE_UNPUBLISHED"])
         self.assertTrue(root.is_dir())
 
-        # With a valid approval (URL on Issue 1256): dry run is RETIRE_READY
-        # with publication owner_approved_discard and the tree stays
+        # With a valid approval (URL on Issue 1256) the D6 gate accepts the
+        # verified bundle as owner_approved_discard. A clean tree with only
+        # that proof has no published or kept ref for TreeGuard, so TreeGuard
+        # keeps it in a dry run and on execute alike; nothing changes. The
+        # removal with an approved discard and its audit line are pinned in
+        # test_d6_treeguard_leftover_retire_3989.
         approval_url = OWNER_APPROVED_RETAIN_URL.replace("/issues/529", "/issues/1256")
         bundle_path, digest = self._make_discard_bundle("discard-task")
+        self.assertEqual(stat.S_IMODE(Path(bundle_path).stat().st_mode), 0o600)
         owner_discard = {"discard-task": (approval_url, bundle_path, digest)}
-
-        ok, (line,) = self._retire_discard(["discard-task"], owner_discard=owner_discard)
-        self.assertTrue(ok, line)
-        self.assertEqual(line["mode"], "dry-run")
-        self.assertEqual(line["result"], "RETIRE_READY")
-        self.assertEqual(line["publication"], "owner_approved_discard")
-        self.assertTrue(root.is_dir())
-
-        # Execute gives REMOVED, the tree is gone, the bundle and branch task/<id> stay,
-        # and the last evidence_refs entry contains task=, head=, approval=, backup= and sha256= with the right values
-        ok, (line,) = self._retire_discard(
-            ["discard-task"], owner_discard=owner_discard, execute=True)
-        self.assertTrue(ok, line)
-        self.assertEqual(line["mode"], "execute")
-        self.assertEqual(line["result"], "REMOVED")
-        self.assertFalse(os.path.lexists(root))
-        self.assertTrue(Path(bundle_path).is_file())
-        self.assertEqual(
-            _git(self.source, "rev-parse", "refs/heads/task/discard-task"), head)
-        record = self._record("discard-task")
-        last_ref = record["evidence_refs"][-1]
-        self.assertIn("task=discard-task", last_ref)
-        self.assertIn("head=" + head, last_ref)
-        self.assertIn("approval=" + approval_url, last_ref)
-        self.assertIn("backup=" + bundle_path, last_ref)
-        self.assertIn("sha256=" + digest, last_ref)
+        before = self._record("discard-task")
+        for execute in (False, True):
+            with self.subTest(execute=execute):
+                ok, (line,) = self._retire_discard(
+                    ["discard-task"], owner_discard=owner_discard, execute=execute)
+                self.assertFalse(ok)
+                self.assertEqual((line["result"], line["publication"]),
+                                 ("BLOCKED", "owner_approved_discard"))
+                self.assertIn("COMMITS_NOT_PUBLISHED", line["reasons"])
+                self.assertTrue(root.is_dir())
+                self.assertEqual(self._record("discard-task"), before)
+                self.assertTrue(Path(bundle_path).is_file())
+                self.assertEqual(
+                    _git(self.source, "rev-parse", "refs/heads/task/discard-task"), head)
 
     def test_owner_approved_discard_refusals(self):
         # 1. Wrong digest (64 zeros) on execute refuses D6_DISCARD_BACKUP_DIGEST_MISMATCH and keeps the tree

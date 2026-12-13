@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -26,6 +27,7 @@ import worktree_env as worktreeenv  # noqa: E402
 
 
 REPO = Path(__file__).resolve().parents[3]
+TREEGUARD_SOURCE = Path(__file__).resolve().parents[2] / "treeguard"
 
 
 def _actual_cache_fingerprint():
@@ -93,6 +95,9 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
             (Path(__file__).resolve().parents[1] / ".gitignore").read_bytes())
         (tools / "worktree-env.lock").write_text("# test lock\n", encoding="utf-8")
         (tools / "pyproject.toml").write_text("[build-system]\n", encoding="utf-8")
+        # #3989: TreeGuard creates every worktree, from the canonical checkout.
+        shutil.copytree(TREEGUARD_SOURCE, self.source / "tools" / "treeguard",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         subprocess.run(["/usr/bin/git", "add", "tools"], cwd=self.source, check=True)
         subprocess.run(["/usr/bin/git", "commit", "-m", "D6 fixture base"],
                        cwd=self.source, check=True, capture_output=True)
@@ -120,18 +125,6 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
             side_effect=lambda: self._original_env_load_trust(home=str(self.trust_home)))
         self._env_trust_patch.start()
         self.addCleanup(self._env_trust_patch.stop)
-        # Exercise llmtool's own path unless the test supplies another setting.
-        local_setting = self.root / "local-worktrees.json"
-        local_setting.write_text('{"schema_version":1,"operations":[]}', encoding="utf-8")
-        self._setting_path_patch = patch.object(
-            lifecycle, "TREEGUARD_SETTING_PATH", local_setting)
-        self._setting_path_patch.start()
-        self.addCleanup(self._setting_path_patch.stop)
-        self._setting_alternate_patch = patch.object(
-            lifecycle, "TREEGUARD_SETTING_ALTERNATE_PATH",
-            self.root / "no-worktrees-setting.json")
-        self._setting_alternate_patch.start()
-        self.addCleanup(self._setting_alternate_patch.stop)
         # Bootstrapped children run the exact approved blob with ``-I -c``; they
         # read trust only from pwd.getpwuid(...).pw_dir.  The fixture points
         # that lookup at the temp trust home inside the child, so the real
@@ -337,7 +330,7 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
             self.assertEqual(lifecycle._read_registry_record(record_path), before)
 
     def test_device_rebind_refuses_rotated_binding(self):
-        _root, record_path = self._registered_result_fixture("stamp-rebind")
+        _root, record_path = self._registered_result_fixture("stamp-rebind", marked=True)
         record = self._stamp(record_path)
         record["physical_identity"]["device"] += 1
         lifecycle._replace_record(record_path, record)
@@ -501,13 +494,21 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
             self.assertIn("trust.json approval_refs.retain_release_issues",
                           lifecycle._release_retain_help())
 
-    def _registered_result_fixture(self, task_id="record-result-test"):
+    def _registered_result_fixture(self, task_id="record-result-test", *, marked=False):
+        """A registered ACTIVE tree; ``marked`` makes it by TreeGuard and marks it.
+
+        Without ``marked`` the tree is made by plain Git and the record has no
+        TreeGuard mark, like one written before TreeGuard (#3989).
+        """
         root = self.tasks / task_id
         branch = "test/" + task_id
-        subprocess.run(["/usr/bin/git", "worktree", "add", "--lock", "-b", branch,
-                        str(root), self.base], cwd=self.source, check=True,
-                       capture_output=True)
-        root.chmod(0o700)
+        if marked:
+            lifecycle._treeguard_create(self.source, task_id, root, branch, self.base)
+        else:
+            subprocess.run(["/usr/bin/git", "worktree", "add", "--lock", "-b", branch,
+                            str(root), self.base], cwd=self.source, check=True,
+                           capture_output=True)
+            root.chmod(0o700)
         root_stat = root.lstat()
         fingerprint = _actual_cache_fingerprint()
         report = {"schema_version": 1, "result": "PASS", "task_id": task_id,
@@ -533,6 +534,8 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
                       "submitted_head_sha": self.base, "current_head_sha": self.base,
                       "tooling_sha": self.base, "environment_fingerprint": fingerprint,
                       "report_sha256": __import__("hashlib").sha256(report_bytes).hexdigest()}}
+        if marked:
+            record[lifecycle.TREEGUARD_CREATED_FIELD] = True
         record_path = self.source / ".git" / "llmtool-worktrees" / (task_id + ".json")
         record_path.write_text(json.dumps(record), encoding="utf-8")
         record_path.chmod(0o600)
@@ -552,6 +555,22 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
         return subprocess.check_output(["/usr/bin/git", *args], cwd=cwd,
                                        text=True).strip()
 
+    def _shift_recorded_device(self, task_id):
+        """Model a reboot: both records hold an old device number for the tree."""
+        record_path = self.source / ".git" / "llmtool-worktrees" / (task_id + ".json")
+        record = lifecycle._read_registry_record(record_path)
+        old = record["physical_identity"]["device"] + 1
+        record["physical_identity"]["device"] = old
+        lifecycle._replace_record(record_path, record)
+        guard_path = self.source / ".git" / "treeguard" / (task_id + ".json")
+        guard = json.loads(guard_path.read_text())
+        guard["device"] = old
+        del guard["digest"]
+        guard["digest"] = hashlib.sha256(
+            json.dumps(guard, sort_keys=True).encode()).hexdigest()
+        guard_path.write_text(json.dumps(guard))
+        return old - 1
+
     def _rebind(self, task_id, *, execute=False):
         output = io.StringIO()
         argv = ["--rebind-device-task-id", task_id, "--repo-root", str(self.source)]
@@ -565,15 +584,12 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
         return result, lines[0]
 
     def test_device_rebind_dry_run_and_execute(self):
-        root, record_path = self._registered_result_fixture("device-rebind")
+        root, record_path = self._registered_result_fixture("device-rebind", marked=True)
         worktree_head = self._commit_file(
             root, "descendant commit\n", "commit after registration")
-        record = lifecycle._read_registry_record(record_path)
-        recorded_head = record["head_sha"]
+        recorded_head = lifecycle._read_registry_record(record_path)["head_sha"]
         self.assertNotEqual(worktree_head, recorded_head)
-        original_device = record["physical_identity"]["device"]
-        record["physical_identity"]["device"] = original_device + 1
-        lifecycle._replace_record(record_path, record)
+        original_device = self._shift_recorded_device("device-rebind")
         before = lifecycle._read_registry_record(record_path)
 
         result, line = self._rebind("device-rebind")
@@ -632,11 +648,8 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
     def test_device_rebind_cli_succeeds_outside_test_mode(self):
         # The CLI never passes a workspace root; the trusted tasks_root (a str)
         # must still compare equal to itself as a Path outside test mode.
-        root, record_path = self._registered_result_fixture("rebind-real-mode")
-        record = lifecycle._read_registry_record(record_path)
-        original_device = record["physical_identity"]["device"]
-        record["physical_identity"]["device"] = original_device + 1
-        lifecycle._replace_record(record_path, record)
+        root, record_path = self._registered_result_fixture("rebind-real-mode", marked=True)
+        self._shift_recorded_device("rebind-real-mode")
 
         result, stdout, stderr = self._rebind_outside_test_mode("rebind-real-mode")
         self.assertEqual((result, stderr), (0, ""))
@@ -650,7 +663,7 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
                          ["physical_identity"]["device"], root.lstat().st_dev)
 
     def test_device_rebind_refuses_mismatching_workspace_root_outside_test_mode(self):
-        _, record_path = self._registered_result_fixture("rebind-root-mismatch")
+        _, record_path = self._registered_result_fixture("rebind-root-mismatch", marked=True)
         record = lifecycle._read_registry_record(record_path)
         record["physical_identity"]["device"] += 1
         lifecycle._replace_record(record_path, record)
@@ -685,7 +698,7 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
                 _root = None
                 try:
                     task_id = "rebind-" + suffix
-                    _root, record_path = self._registered_result_fixture(task_id)
+                    _root, record_path = self._registered_result_fixture(task_id, marked=True)
                     record = lifecycle._read_registry_record(record_path)
                     record["physical_identity"]["device"] += 1
                     identity = record["physical_identity"]
@@ -749,7 +762,7 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
             root, "test/train-evidence", head, None, evidence))
 
     def test_detached_reviewer_worktree_is_retire_ready_when_head_is_published(self):
-        root, record_path = self._registered_result_fixture("reviewer-published")
+        root, record_path = self._registered_result_fixture("reviewer-published", marked=True)
         head = self._commit_file(root, "reviewed\n", "reviewed head")
         self._git(root, "branch", "review/reviewer-published", head)
         self._git(root, "checkout", "--detach", head)
@@ -757,16 +770,19 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
         record = lifecycle._read_registry_record(record_path)
         record.update(branch="review/reviewer-published", head_sha=head)
         lifecycle._replace_record(record_path, record)
-        with patch.object(lifecycle, "_live_pids", return_value=[]):
+        # The D6 gate alone is pinned here; it hands a passing plan to TreeGuard.
+        with patch.object(lifecycle, "_live_pids", return_value=[]), \
+                patch.object(lifecycle, "_treeguard_plan") as treeguard_plan:
             plan = lifecycle._retire_plan(
                 "reviewer-published", record, canonical_root=self.source,
                 common_dir=self.source / ".git", workspace_root=self.tasks,
                 squash=None)
         self.assertEqual(plan["publication"], "origin_main")
         self.assertEqual(plan["reasons"], [])
+        treeguard_plan.assert_called_once()
 
     def test_detached_reviewer_head_published_on_another_origin_branch(self):
-        root, record_path = self._registered_result_fixture("reviewer-pr-ref")
+        root, record_path = self._registered_result_fixture("reviewer-pr-ref", marked=True)
         head = self._commit_file(root, "reviewed\n", "reviewed head")
         self._git(root, "branch", "review/reviewer-pr-ref", head)
         self._git(root, "checkout", "--detach", head)
@@ -775,13 +791,15 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
         record.update(branch="review/reviewer-pr-ref", head_sha=head)
         lifecycle._replace_record(record_path, record)
 
-        with patch.object(lifecycle, "_live_pids", return_value=[]):
+        with patch.object(lifecycle, "_live_pids", return_value=[]), \
+                patch.object(lifecycle, "_treeguard_plan") as treeguard_plan:
             plan = lifecycle._retire_plan(
                 "reviewer-pr-ref", record, canonical_root=self.source,
                 common_dir=self.source / ".git", workspace_root=self.tasks,
                 squash=None)
         self.assertEqual(plan["publication"], "origin_pr_head")
         self.assertEqual(plan["reasons"], [])
+        treeguard_plan.assert_called_once()
 
         self._git(root, "update-ref", "-d", "refs/remotes/origin/feature/529")
         self._git(root, "update-ref", "refs/remotes/origin/other-pr/head", self.base)
@@ -1524,23 +1542,9 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
 
     def test_treeguard_create_bootstraps_and_both_records_agree(self):
         # #3989: a real TreeGuard run creates the tree; ENV-2 then accepts the
-        # same record shape as an llmtool-created one, and TreeGuard's own
-        # verify still agrees with the worktree.
-        shutil.copytree(
-            Path(__file__).resolve().parents[2] / "treeguard",
-            self.source / "tools" / "treeguard",
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        subprocess.run(["/usr/bin/git", "add", "tools/treeguard"],
-                       cwd=self.source, check=True, capture_output=True)
-        subprocess.run(["/usr/bin/git", "commit", "-m", "TreeGuard fixture"],
-                       cwd=self.source, check=True, capture_output=True)
-        self.base = subprocess.check_output(
-            ["/usr/bin/git", "rev-parse", "HEAD"], cwd=self.source,
-            text=True).strip()
+        # marked record, and TreeGuard's own verify still agrees with the
+        # worktree.
         task_id = "d6-treeguard-create"
-        setting = self.root / "treeguard-setting.json"
-        setting.write_text('{"schema_version":1,"operations":["create"]}',
-                           encoding="utf-8")
         output = io.StringIO()
         trusted_lifecycle = (self.source / "tools" / "llmtool" / "scripts" /
                              "d6_worktree_lifecycle.py")
@@ -1551,8 +1555,7 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
                 canonical_root=self.source, workspace_root=self.tasks,
                 task_id=task_id, agent_id="codex-developer-test",
                 session_ref="live test session", lease_ref="live test lease",
-                branch="test/" + task_id, base_sha=self.base,
-                treeguard_setting_path=setting)
+                branch="test/" + task_id, base_sha=self.base)
 
         self.assertIn("D6_WORKTREE_READY task_id=" + task_id, output.getvalue())
         record_path = (self.source / ".git" / "llmtool-worktrees" /
@@ -1897,16 +1900,18 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
             os.chdir(previous)
 
     def test_lock_failure_records_repair_and_skips_bootstrap(self):
-        original_run_git = lifecycle._run_git
+        # TreeGuard locks the tree; a lock Git does not list stops as unlocked.
+        original_listing = lifecycle._worktree_listing
 
-        def fail_lock(cwd, *args, **kwargs):
-            if args[:2] == ("worktree", "lock"):
-                return subprocess.CompletedProcess(args, 1, "", "")
-            return original_run_git(cwd, *args, **kwargs)
+        def unlocked(canonical_root, root):
+            listing = original_listing(canonical_root, root)
+            return {key: value for key, value in (listing or {}).items()
+                    if key != "locked"}
 
         output = io.StringIO()
         with patch.dict(os.environ, {"LLMTOOL_D6_TESTING": "1"}), \
-                patch.object(lifecycle, "_run_git", side_effect=fail_lock), \
+                patch.object(lifecycle, "_worktree_listing", side_effect=unlocked), \
+                patch.object(lifecycle, "_bootstrap") as bootstrap, \
                 contextlib.redirect_stdout(output):
             with self.assertRaises(lifecycle.LifecycleError) as raised:
                 lifecycle.create_worktree(
@@ -1927,13 +1932,13 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
         record = __import__("json").loads(record_path.read_text())
         self.assertEqual(record["state"], "REPAIR")
         self.assertEqual(record["lock_state"], "UNLOCKED")
+        bootstrap.assert_not_called()
         self.assertFalse((root / "tools" / "llmtool" / ".worktree-env.lock").exists())
         self.assertNotIn("D6_WORKTREE_READY", output.getvalue())
         worktrees = subprocess.check_output(
             ["/usr/bin/git", "worktree", "list", "--porcelain"],
             cwd=self.source, text=True)
         self.assertIn("worktree " + str(root), worktrees)
-        self.assertNotIn("\nlocked\n", worktrees)
 
     def test_bootstrap_failure_relocks_registry_and_records_repair_without_marker(self):
         output = io.StringIO()
@@ -2060,7 +2065,9 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
         hook.chmod(0o755)
 
         def create():
+            # The ENV-2 bootstrap is pinned elsewhere; this pins creation only.
             with patch.dict(os.environ, {"LLMTOOL_D6_TESTING": "1"}), \
+                    patch.object(lifecycle, "_bootstrap"), \
                     contextlib.redirect_stdout(io.StringIO()):
                 lifecycle.create_worktree(
                     canonical_root=self.source, workspace_root=self.tasks,
@@ -2069,10 +2076,14 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
                     branch="test/d6-git-protections", base_sha=self.base)
 
         calls = self._git_calls(create)
-        additions = [call for call in calls
-                     if "worktree" in call[0] and "add" in call[0]]
-        self.assertEqual(len(additions), 1)
-        self._assert_git_protections(*additions[0])
+        # TreeGuard adds the worktree; the script itself never runs
+        # "git worktree add", and every Git call it does run is protected.
+        self.assertTrue(calls)
+        self.assertFalse([call for call in calls
+                          if "worktree" in call[0] and "add" in call[0]])
+        for call in calls:
+            self._assert_git_protections(*call)
+        self.assertTrue((self.tasks / "d6-git-protections").is_dir())
         # A repository post-checkout hook runs on worktree add; it must not.
         self.assertFalse(marker.exists())
 

@@ -17,9 +17,8 @@ from test_d6_treeguard_create_3989 import TreeGuardFixture, _git, lifecycle  # n
 class TreeGuardRetireTests(TreeGuardFixture, unittest.TestCase):
     task = "retire-test"
 
-    def prepare(self, squash=False, marked=True):
-        self._write_setting('{"schema_version":1,"operations":["create","retire"]}')
-        self.root = self._create(self.task, self.setting if marked else self.local_setting)[0]
+    def prepare(self, squash=False):
+        self.root = self._create(self.task)[0]
         (self.root / ".gitignore").write_text("build/\n__pycache__/\n*.log\n")
         _git(self.root, "add", ".gitignore")
         _git(self.root, "commit", "-m", "task changes")
@@ -50,7 +49,7 @@ class TreeGuardRetireTests(TreeGuardFixture, unittest.TestCase):
                 contextlib.redirect_stdout(output):
             ok = lifecycle.retire_worktrees(
                 canonical_root=self.source, task_ids=[self.task], execute=execute,
-                treeguard_setting_path=self.setting, squash_evidence=self.evidence, **kwargs)
+                squash_evidence=self.evidence, **kwargs)
         result = json.loads(output.getvalue())
         self.assertEqual(ok, result["result"] in ("RETIRE_READY", "REMOVED"))
         return result
@@ -77,10 +76,12 @@ class TreeGuardRetireTests(TreeGuardFixture, unittest.TestCase):
         self.assert_kept()
         self.assertIn("treeguard_backup", self.assert_removed())
 
-    def test_default_retires_marked_worktree_through_treeguard(self):
+    def test_leftover_empty_setting_still_retires_through_treeguard(self):
         self.prepare()
-        self.setting = self.absent_setting
-        self.assertIn("treeguard_backup", self.assert_removed())
+        with self.leftover_setting('{"schema_version":1,"operations":[]}'):
+            self.assertIn("treeguard_backup", self.assert_removed())
+        self.assertEqual(json.loads((self.source / ".git" / "treeguard" /
+                                     (self.task + ".json")).read_text())["state"], "RETIRED")
 
     def test_real_squash_without_remote_task_ref(self):
         self.prepare(squash=True)
@@ -149,9 +150,3 @@ class TreeGuardRetireTests(TreeGuardFixture, unittest.TestCase):
         self.assertTrue(result["unknown_accepted"])
         self.assertNotIn("keep.log", result["git_removes_retention_paths"])
         self.assertIn(dry["unknown_digest"], str(self._record(self.task)["evidence_refs"]))
-
-    def test_unmarked_stays_local_with_retire_enabled(self):
-        self.prepare(marked=False)
-        with patch.object(lifecycle, "_treeguard_run") as run:
-            self.assert_removed()
-            run.assert_not_called()

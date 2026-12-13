@@ -90,12 +90,33 @@ class LeftoverRetireTests(fixture.TreeGuardFixture, unittest.TestCase):
         reasons = self.after_unlock(lambda backup: (backup / "tracked.patch").write_bytes(b""))
         self.assertIn("BACKUP_NOT_VERIFIED", reasons)
 
-    def test_unpublished_head_requires_unchanged_owner_bundle(self):
+    def owner_bundle(self):
+        """An unpublished HEAD and the Owner-approved bundle that backs it up."""
         fixture._git(self.root, "commit", "--allow-empty", "-m", "unpublished")
         bundle = self.backup_root.resolve() / "saved.bundle"
         fixture._git(self.root, "bundle", "create", str(bundle), "HEAD")
         bundle.chmod(0o600)
         digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
         self.options["owner_discard"] = {self.task: ("approval", str(bundle), digest)}
+        return bundle, digest
+
+    def test_unpublished_head_requires_unchanged_owner_bundle(self):
+        bundle, _digest = self.owner_bundle()
         reasons = self.after_unlock(lambda _: bundle.write_bytes(b"changed"))
         self.assertIn("D6_DISCARD_BACKUP_DIGEST_MISMATCH", reasons)
+
+    def test_owner_approved_discard_removes_and_records_its_audit_line(self):
+        # Moved from test_d6_worktree_retire: the removal of an unpublished
+        # HEAD under an Owner approval, with the #1331 audit line.
+        bundle, digest = self.owner_bundle()
+        head = fixture._git(self.root, "rev-parse", "HEAD")
+        result = self.retire(**self.options)
+        self.assertEqual((result["result"], result["publication"]),
+                         ("REMOVED", "owner_approved_discard"), result)
+        self.assertFalse(self.root.exists())
+        self.assertTrue(bundle.is_file())
+        self.assertEqual(fixture._git(self.source, "rev-parse", "test/" + self.task), head)
+        last = self._record(self.task)["evidence_refs"][-1]
+        for part in ("task=" + self.task, "head=" + head, "approval=approval",
+                     "backup=" + str(bundle), "sha256=" + digest):
+            self.assertIn(part, last)

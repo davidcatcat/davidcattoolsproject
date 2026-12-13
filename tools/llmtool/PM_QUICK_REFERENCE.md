@@ -47,9 +47,9 @@ An index for the Claude Integrator/PM, not a rule source (#1502 WP-H). Each item
 
 ## Worktree ownership
 
-With no setting file, TreeGuard handles create, retire, rebind and reconcile for new worktrees. To hand all four back to llmtool for new worktrees, put `{"schema_version":1,"operations":[]}` in `~/.config/llmtool/treeguard.json`. To enable only some operations, list their names in `operations`. If `treeguard.json` is absent, llmtool also checks `worktrees.json` in the same directory.
+TreeGuard creates every worktree, and its D6 record carries the mark `treeguard_created`. Only a marked worktree is retired or rebound, by TreeGuard, after every D6 gate has passed. There is no setting that chooses another way: a `~/.config/llmtool/treeguard.json` or `worktrees.json` left from before is never read and changes nothing.
 
-Existing worktrees keep their owner. Unmarked worktrees stay with llmtool. A worktree marked `treeguard_created` stays with TreeGuard. If a required operation is disabled, re-enable it to proceed. A TreeGuard refusal stops the operation without a local retry.
+A record without the mark was made before TreeGuard. Retire and rebind refuse it with `D6_RECORD_PREDATES_TREEGUARD` and change nothing. Reconcile still closes it when its directory is gone and Git no longer lists it; `--release-retain` and the lease commands work as before. A TreeGuard refusal stops the operation without a local retry.
 
 ## Failure recovery
 

@@ -29,8 +29,7 @@ class RealEnvironmentRetireTests(TreeGuardFixture, unittest.TestCase):
 
     def prepare(self, tracked=()):
         """A merged task tree with a real ignored venv; ``tracked`` files are committed."""
-        self._write_setting('{"schema_version":1,"operations":["create","retire"]}')
-        self.root = self._create(self.task, self.setting)[0]
+        self.root = self._create(self.task)[0]
         (self.root / ".gitignore").write_text(VENV + "/\n")
         for name in tracked:
             (self.root / name).write_text("synthetic placeholder\n")
@@ -56,7 +55,7 @@ class RealEnvironmentRetireTests(TreeGuardFixture, unittest.TestCase):
                 patch.object(lifecycle, "BACKUP_ROOT", self.backup_root), \
                 contextlib.redirect_stdout(output):
             lifecycle.retire_worktrees(canonical_root=self.source, task_ids=[self.task],
-                                       execute=execute, treeguard_setting_path=self.setting)
+                                       execute=execute)
         return json.loads(output.getvalue())
 
     def directories(self):

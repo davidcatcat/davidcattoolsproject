@@ -4,8 +4,11 @@
 This is the repository's deterministic D6 create/start handoff. Callers must
 have made the task/Worker assignment and obtained a live Worker session first;
 this command records those facts but does not grant task or provider authority.
-It creates and locks the task worktree, writes the host-owned D6 record, then
-requires ENV-2 bootstrap to pass before returning the usable root.
+TreeGuard creates and locks the task worktree; this command writes the
+host-owned D6 record with the TreeGuard mark, then requires ENV-2 bootstrap to
+pass before returning the usable root. Only a marked worktree is retired or
+rebound, by TreeGuard; a record without the mark predates TreeGuard and is
+refused (#3989).
 """
 
 from __future__ import annotations
@@ -74,12 +77,9 @@ ENV2_PASS_MARKER_SCHEMA2_KEYS = ENV2_PASS_MARKER_SCHEMA1_KEYS | frozenset({
     "carried_from_head_sha",
     "allowed_bootstrap_paths",
 })
-# #3989: TreeGuard defaults to all four operations. The first existing
-# setting file selects the enabled operations, including an empty list.
-TREEGUARD_SETTING_PATH = Path.home() / ".config" / "llmtool" / "treeguard.json"
-TREEGUARD_SETTING_ALTERNATE_PATH = (Path.home() / ".config" / "llmtool" /
-                                    "worktrees.json")
-TREEGUARD_SETTING_LIMIT = 4096
+# #3989: TreeGuard creates every worktree and retires and rebinds every marked
+# one. No user setting chooses another way; a setting file left on a machine
+# is never read.
 TREEGUARD_ANSWER_LIMIT = 64 * 1024
 TREEGUARD_TIMEOUT_SECONDS = 600
 TREEGUARD_CREATED_FIELD = "treeguard_created"
@@ -91,6 +91,10 @@ TREEGUARD_RETIRE_UNAVAILABLE = "D6_TREEGUARD_RETIRE_UNAVAILABLE"
 TREEGUARD_RETIRE_UNTRUSTED = "D6_TREEGUARD_RETIRE_UNTRUSTED"
 TREEGUARD_RETIRE_TIMEOUT = "D6_TREEGUARD_RETIRE_TIMEOUT"
 TREEGUARD_REMOVE_SECONDS = 300
+# A record without the TreeGuard mark was made before TreeGuard created every
+# worktree. Retire and rebind refuse it with this one code and change nothing;
+# reconcile still closes it when its directory is gone.
+TREEGUARD_PREDATES = "D6_RECORD_PREDATES_TREEGUARD"
 
 
 class LifecycleError(Exception):
@@ -430,62 +434,33 @@ def _valid_branch(canonical_root, branch):
     return result.returncode == 0
 
 
-def _treeguard_modules():
-    """The merged TreeGuard setting, command and answer modules."""
+def _llmtool_modules(names, code):
+    """The merged llmtool modules ``names``, or stop with ``code``.
+
+    An installed llmtool is used first. Otherwise the package beside this
+    script (``tools/llmtool``) is appended to the end of ``sys.path``, so it
+    never shadows an installed module.
+    """
+    import importlib
+
+    def load():
+        return tuple(importlib.import_module("llmtool." + name) for name in names)
+
     try:
-        from llmtool import treeguard_answer, treeguard_command, treeguard_setting
+        return load()
     except ImportError:
         package_root = str(Path(__file__).resolve().parents[1])
         if package_root not in sys.path:
             sys.path.append(package_root)
         try:
-            from llmtool import treeguard_answer, treeguard_command, treeguard_setting
+            return load()
         except ImportError:
-            _stop(TREEGUARD_CREATE_UNAVAILABLE)
-    return treeguard_setting, treeguard_command, treeguard_answer
+            _stop(code)
 
 
-def _treeguard_operations(setting_path=None):
-    """Read the user's TreeGuard setting, defaulting to all four operations.
-
-    An unreadable or invalid file refuses before any worktree is made. The
-    setting module alone decides what text is valid; this function never
-    guesses a different answer.
-    """
-    if setting_path is None:
-        targets = (TREEGUARD_SETTING_PATH, TREEGUARD_SETTING_ALTERNATE_PATH)
-    else:
-        targets = (Path(setting_path),)
-    raw = None
-    for target in targets:
-        try:
-            fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK |
-                         getattr(os, "O_CLOEXEC", 0))
-        except FileNotFoundError:
-            continue
-        except OSError:
-            setting, _command, _answer = _treeguard_modules()
-            _stop(setting.SETTING_INVALID)
-        try:
-            with os.fdopen(fd, "rb") as stream:
-                raw = stream.read(TREEGUARD_SETTING_LIMIT + 1)
-        except OSError:
-            setting, _command, _answer = _treeguard_modules()
-            _stop(setting.SETTING_INVALID)
-        break
-    setting, _command, _answer = _treeguard_modules()
-    if raw is None:
-        return setting.operations()
-    if len(raw) > TREEGUARD_SETTING_LIMIT:
-        _stop(setting.SETTING_INVALID)
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeError:
-        _stop(setting.SETTING_INVALID)
-    try:
-        return setting.operations(text)
-    except setting.TreeGuardSettingRefused:
-        _stop(setting.SETTING_INVALID)
+def _treeguard_modules(code=TREEGUARD_CREATE_UNAVAILABLE):
+    """The merged TreeGuard command and answer modules."""
+    return _llmtool_modules(("treeguard_command", "treeguard_answer"), code)
 
 
 def _treeguard_environment(canonical_root):
@@ -515,7 +490,7 @@ def _treeguard_create(canonical_root, task_id, root, branch, base_sha):
     answer that cannot be trusted and a run that does not finish are three
     distinct stable refusals.
     """
-    _setting, command, answer = _treeguard_modules()
+    command, answer = _treeguard_modules()
     arguments = command.build_arguments("create", {
         "name": task_id,
         "path": str(root),
@@ -887,14 +862,13 @@ def _bootstrap(root, task_id):
 
 def create_worktree(*, canonical_root, task_id, agent_id, session_ref,
                     lease_ref, branch, base_sha, workspace_root=None,
-                    github_login=None, native_session_id=None,
-                    treeguard_setting_path=None):
+                    github_login=None, native_session_id=None):
     """Create, register, lock and bootstrap one task-assigned D6 worktree.
 
     ``github_login`` and ``native_session_id`` are optional bindings that
     ``task complete`` needs for a Reviewer (and a natively pinned Executor).
-    When the user's ``treeguard_setting_path`` file is absent, TreeGuard
-    creates the worktree.
+    TreeGuard creates and locks every worktree; the D6 record carries the
+    TreeGuard mark (#3989).
     """
     trust = _load_trust()
     workspace_root = Path(trust["tasks_root"] if workspace_root is None else workspace_root)
@@ -917,8 +891,6 @@ def create_worktree(*, canonical_root, task_id, agent_id, session_ref,
     # #2281 L7: read the lease length before any Git or registry change, so a
     # bad policy refuses without leaving a worktree behind.
     lease_seconds = _lease_seconds()
-    # #3989: an invalid setting refuses before any worktree or branch is made.
-    treeguard_creates = _treeguard_operations(treeguard_setting_path)["create"]
     canonical_root = Path(canonical_root).resolve(strict=True)
     if workspace_root != Path(trust["tasks_root"]) and not os.environ.get("LLMTOOL_D6_TESTING"):
         _stop("D6_WORKSPACE_ROOT_INVALID")
@@ -959,22 +931,12 @@ def create_worktree(*, canonical_root, task_id, agent_id, session_ref,
         _safe_dir(workspace_root, mode=0o700, uid=uid)
         if root.exists() or root.is_symlink() or record_path.exists() or record_path.is_symlink():
             _stop("D6_TASK_ALREADY_EXISTS")
-        if treeguard_creates:
-            _treeguard_create(canonical_root, task_id, root, branch, base_sha)
-        else:
-            subprocess_result = _run_git(canonical_root, "worktree", "add", "-b", branch,
-                                         str(root), base_sha, check=False, timeout=None)
-            if subprocess_result.returncode:
-                _stop("D6_WORKTREE_CREATE_FAILED")
+        _treeguard_create(canonical_root, task_id, root, branch, base_sha)
         try:
-            # A TreeGuard-created tree is already created with the D6 root
-            # mode and locked by TreeGuard; changing either here would make
-            # TreeGuard's own record disagree with the worktree.
-            if treeguard_creates:
-                root_info = root.lstat()
-            else:
-                os.chmod(root, 0o700)
-                root_info = root.lstat()
+            # TreeGuard creates the tree with the D6 root mode and locks it;
+            # changing either here would make TreeGuard's own record disagree
+            # with the worktree.
+            root_info = root.lstat()
             if (not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != uid or
                     stat.S_IMODE(root_info.st_mode) != 0o700):
                 _stop("D6_ROOT_INVALID")
@@ -1008,23 +970,16 @@ def create_worktree(*, canonical_root, task_id, agent_id, session_ref,
                 # audit-only; the binding digest is enforced by later steps.
                 "trust_sha256": trust["sha256"],
                 "trust_binding_sha256": trust["binding_sha256"],
+                TREEGUARD_CREATED_FIELD: True,
             }
-            if treeguard_creates:
-                record[TREEGUARD_CREATED_FIELD] = True
             if github_login is not None:
                 record["github_login"] = github_login
             if native_session_id is not None:
                 record["native_session_id"] = native_session_id
             _atomic_record(record_path, record)
-            if treeguard_creates:
-                listing = _worktree_listing(canonical_root, root)
-                if listing is None or "locked" not in listing:
-                    _stop("D6_WORKTREE_LOCK_FAILED")
-            else:
-                lock_result = _run_git(canonical_root, "worktree", "lock", str(root),
-                                       check=False, timeout=None)
-                if lock_result.returncode:
-                    _stop("D6_WORKTREE_LOCK_FAILED")
+            listing = _worktree_listing(canonical_root, root)
+            if listing is None or "locked" not in listing:
+                _stop("D6_WORKTREE_LOCK_FAILED")
             record["state"] = "ACTIVE"
             record["lock_state"] = "LOCKED"
             record["last_verified_at"] = time.strftime(
@@ -1917,10 +1872,11 @@ def _is_reviewer_record(record):
 
 
 def _treeguard_command(canonical_root, operation, facts):
-    _setting, command, answer = _treeguard_modules()
+    prefix = "D6_TREEGUARD_" + operation.split("-")[0].upper() + "_"
+    command, answer = _treeguard_modules(prefix + "UNAVAILABLE")
     arguments = command.build_arguments(operation, facts)
     if isinstance(arguments, command.Refusal):
-        _stop("D6_TREEGUARD_" + operation.split("-")[0].upper() + "_UNTRUSTED")
+        _stop(prefix + "UNTRUSTED")
     return _treeguard_run(canonical_root, arguments, answer)
 
 
@@ -2033,11 +1989,7 @@ def _treeguard_leftovers(plan, record, canonical_root, common_dir, workspace_roo
 
 
 def _treeguard_plan(plan, canonical_root, execute, record, common_dir, workspace_root):
-    # The setting reader already arranged the script's llmtool import path.
-    try:
-        from llmtool import treeguard_retire_step as step
-    except ImportError:
-        _stop(TREEGUARD_RETIRE_UNAVAILABLE)
+    step, = _llmtool_modules(("treeguard_retire_step",), TREEGUARD_RETIRE_UNAVAILABLE)
 
     head = plan["head"]
     refs = _task_git(canonical_root, "for-each-ref", "--format=%(refname)",
@@ -2142,11 +2094,14 @@ def _treeguard_execute(plan, canonical_root):
 
 
 def _retire_plan(task_id, record, *, canonical_root, common_dir, workspace_root, squash,
-                 treeguard_setting_path=None, execute=False,
-                 train_squash=None,
+                 execute=False, train_squash=None,
                  discard_uncommitted=False, unknown_evidence=None,
                  reviewed_pr_evidence=None, trust=None, owner_discard=None):
     """Evaluate every retire gate for one task. Dry runs change nothing.
+
+    Only a record with the TreeGuard mark is planned; one without it
+    predates TreeGuard and is refused with ``TREEGUARD_PREDATES`` before any
+    other gate. Every D6 gate runs before TreeGuard's own plan.
 
     Only execution may preserve a squash-merged HEAD in a separate local ref
     after all D6 gates pass and before requesting TreeGuard's plan.
@@ -2165,17 +2120,16 @@ def _retire_plan(task_id, record, *, canonical_root, common_dir, workspace_root,
     if (record.get("schema_version") != 1 or record.get("task_id") != task_id):
         plan["reasons"].append("D6_RETIRE_RECORD_INVALID")
         return plan
+    if TREEGUARD_CREATED_FIELD not in record:
+        plan["reasons"].append(TREEGUARD_PREDATES)
+        return plan
     state = record.get("state")
     if state not in RETIRE_STATES and state != "RETAIN_BLOCKED":
         plan["reasons"].append("D6_RETIRE_STATE_NOT_RETIRABLE")
         return plan
-    if TREEGUARD_CREATED_FIELD in record:
-        if record.get(TREEGUARD_CREATED_FIELD) is not True:
-            plan["reasons"].append("D6_RETIRE_RECORD_INVALID")
-            return plan
-        if not _treeguard_operations(treeguard_setting_path)["retire"]:
-            plan["reasons"].append(TREEGUARD_RETIRE_UNAVAILABLE)
-            return plan
+    if record.get(TREEGUARD_CREATED_FIELD) is not True:
+        plan["reasons"].append("D6_RETIRE_RECORD_INVALID")
+        return plan
     trust_status = _trust_binding_status(record, _load_trust() if trust is None else trust)
     identity_workspace = workspace_root
     if trust_status == "rotated":
@@ -2333,111 +2287,29 @@ def _retire_plan(task_id, record, *, canonical_root, common_dir, workspace_root,
     if unknown and not plan["accepted_unknown"]:
         plan["reasons"].append("D6_RETIRE_UNKNOWN_LOCAL_STATE")
         plan["content_block"] = True
-    if not plan["reasons"] and TREEGUARD_CREATED_FIELD in record:
+    if not plan["reasons"]:
         _treeguard_plan(plan, canonical_root, execute, record, common_dir, workspace_root)
     return plan
 
 
-def _execute_retire(plan, record, record_path, canonical_root, common_dir, workspace_root):
-    if TREEGUARD_CREATED_FIELD in record:
-        if not plan.get("treeguard_facts"):
-            return [TREEGUARD_RETIRE_UNAVAILABLE]
-        reasons = _treeguard_execute(plan, canonical_root)
-        if reasons and plan.get("discarded_uncommitted"):
-            _record_failed_discard(plan, record, record_path, reasons, relocked=(
-                "locked" in (_worktree_listing(canonical_root, Path(plan["root"])) or {})))
-    else:
-        reasons = _remove_local(plan, record, record_path, canonical_root, common_dir, workspace_root)
+def _execute_retire(plan, record, record_path, canonical_root):
+    """Hand one gated, marked tree to TreeGuard's removal and record the result.
+
+    This script never removes a worktree itself. A record without the
+    TreeGuard mark never reaches this point (``_retire_plan`` refuses it); it
+    is refused again here so no caller can bypass that gate.
+    """
+    if record.get(TREEGUARD_CREATED_FIELD) is not True:
+        return [TREEGUARD_PREDATES]
+    if not plan.get("treeguard_facts"):
+        return [TREEGUARD_RETIRE_UNAVAILABLE]
+    reasons = _treeguard_execute(plan, canonical_root)
+    if reasons and plan.get("discarded_uncommitted"):
+        _record_failed_discard(plan, record, record_path, reasons, relocked=(
+            "locked" in (_worktree_listing(canonical_root, Path(plan["root"])) or {})))
     if reasons:
         return reasons
     return _record_removal(plan, record, record_path, canonical_root)
-
-
-def _remove_local(plan, record, record_path, canonical_root, common_dir, workspace_root):
-    """Discard approved/regenerable files, unlock and remove one gated tree.
-
-    This code deletes only exact files (Owner-approved uncommitted changes and
-    regular ``__pycache__/*.pyc``) and rmdirs emptied ``__pycache__``
-    directories. Registered retention paths stay for ``git worktree remove``
-    (without --force), which deletes ignored content itself.
-    """
-    root = Path(plan["root"])
-    entries = _retention_entries(record.get("retention_paths"))
-
-    def recheck():
-        reasons = _identity_reasons(root, record, canonical_root, common_dir,
-                                    workspace_root)
-        if reasons:
-            return reasons
-        if _task_git(root, "rev-parse", "HEAD").stdout.strip() != plan["head"]:
-            return ["D6_RETIRE_HEAD_CHANGED"]
-        live = _live_pids(root)
-        if live is None:
-            return ["D6_RETIRE_LIVENESS_UNKNOWN"]
-        if live:
-            return ["D6_RETIRE_LIVE_PROCESS"]
-        if _task_git(root, "status", "--porcelain=v1", "-z",
-                     "--untracked-files=no").stdout:
-            return ["D6_RETIRE_DIRTY_TRACKED"]
-        root_dev = root.lstat().st_dev
-        for relative, is_dir in entries:
-            target = _retention_target(root, root_dev, relative, is_dir)
-            if isinstance(target, str):
-                return [target]
-        unknown = [path for path in _untracked(root) if not _covered(path, entries)]
-        if unknown and not (plan["accepted_unknown"] and
-                            _unknown_digest(unknown) == plan["unknown_digest"]):
-            return ["D6_RETIRE_UNKNOWN_LOCAL_STATE"]
-        if plan.get("owner_discard"):
-            reason = _verify_discard_backup(canonical_root, plan["head"],
-                                            plan["owner_discard"][1],
-                                            plan["owner_discard"][2])
-            if reason is not None:
-                return [reason]
-        return []
-
-    unlocked = False
-    try:
-        _discard_changes(root, plan)
-        for relative in plan["pycache"]:
-            path = _pycache_file(root, root.lstat().st_dev, relative)
-            if path is None:
-                _stop("D6_RETIRE_DISCARD_PATH_INVALID")
-            os.unlink(path)
-        for directory in sorted({relative.rsplit("/", 1)[0] for relative in plan["pycache"]}):
-            try:
-                # Plain rmdir: succeeds only for an emptied real directory.
-                os.rmdir(root / directory)
-            except OSError:
-                pass
-        reasons = recheck()
-        if not reasons and plan["locked"]:
-            if _task_git(canonical_root, "worktree", "unlock", str(root),
-                         check=False, timeout=None).returncode:
-                reasons = ["D6_RETIRE_UNLOCK_FAILED"]
-            else:
-                unlocked = True
-                reasons = recheck()
-        if not reasons and _task_git(canonical_root, "worktree", "remove", str(root),
-                                     check=False, timeout=None).returncode:
-            reasons = ["D6_RETIRE_REMOVE_FAILED"]
-    except LifecycleError as exc:
-        reasons = [exc.code]
-    except OSError:
-        reasons = ["D6_RETIRE_DISCARD_FAILED"]
-    if reasons:
-        relocked = True
-        if unlocked and os.path.lexists(root):
-            relocked = _task_git(canonical_root, "worktree", "lock", "--reason",
-                                 "D6 retire refused", str(root),
-                                 check=False, timeout=None).returncode == 0
-            if not relocked:
-                reasons.append("D6_RETIRE_RELOCK_FAILED")
-        # The state stays as it was; only facts that changed are recorded.
-        if plan.get("discarded_uncommitted") or not relocked:
-            _record_failed_discard(plan, record, record_path, reasons, relocked)
-        return reasons
-    return []
 
 
 def _record_failed_discard(plan, record, record_path, reasons, relocked):
@@ -2533,10 +2405,7 @@ REBIND_STATES = frozenset(("ACTIVE", "REPAIR", "RETIRE_READY", "INTEGRATED"))
 
 
 def _treeguard_rebind(canonical_root, task_id, result):
-    try:
-        from llmtool import treeguard_rebound as step
-    except ImportError:
-        _stop("D6_TREEGUARD_REBIND_UNAVAILABLE")
+    step, = _llmtool_modules(("treeguard_rebound",), "D6_TREEGUARD_REBIND_UNAVAILABLE")
     reply = _treeguard_command(canonical_root, "rebind", {"name": task_id})
     decision = step.decide(reply.verdict, reply.code, reply.fields)
     if decision.outcome == step.REBOUNDED:
@@ -2550,8 +2419,14 @@ def _treeguard_rebind(canonical_root, task_id, result):
 
 
 def rebind_device_tasks(*, canonical_root, task_ids, execute=False,
-                        workspace_root=None, treeguard_setting_path=None):
-    """Audit and optionally repair only a D6 record's changed device number."""
+                        workspace_root=None):
+    """Audit and optionally repair only a D6 record's changed device number.
+
+    Only a record with the TreeGuard mark is rebound, and TreeGuard rebinds
+    its own record before the D6 record is replaced. A record without the
+    mark predates TreeGuard and is refused with ``TREEGUARD_PREDATES``
+    before any other check; nothing is changed.
+    """
     trust = _load_trust()
     if (not task_ids or len(task_ids) != len(set(task_ids)) or
             any(not TASK_ID_RE.fullmatch(task_id or "") for task_id in task_ids)):
@@ -2670,15 +2545,13 @@ def rebind_device_tasks(*, canonical_root, task_ids, execute=False,
                     if exc.code == "D6_REGISTRY_INVALID":
                         _stop("D6_REBIND_RECORD_SCHEMA_INVALID")
                     raise
+                if TREEGUARD_CREATED_FIELD not in record:
+                    _stop(TREEGUARD_PREDATES)
                 reason, current = assess(task_id, record)
                 if reason:
                     raise LifecycleError(reason)
-                marked = TREEGUARD_CREATED_FIELD in record
-                if marked:
-                    if record[TREEGUARD_CREATED_FIELD] is not True:
-                        _stop("D6_REBIND_RECORD_SCHEMA_INVALID")
-                    if not _treeguard_operations(treeguard_setting_path)["rebind"]:
-                        _stop("D6_TREEGUARD_REBIND_UNAVAILABLE")
+                if record[TREEGUARD_CREATED_FIELD] is not True:
+                    _stop("D6_REBIND_RECORD_SCHEMA_INVALID")
                 old_device = record["physical_identity"]["device"]
                 new_device = current[1].st_dev
                 result.update(root=str(current[0]), old_device=old_device,
@@ -2694,11 +2567,8 @@ def rebind_device_tasks(*, canonical_root, task_ids, execute=False,
                         evidence += " (worktree HEAD %s ahead of record)" % current[2]
                     updated["evidence_refs"] = list(record["evidence_refs"]) + [
                         evidence]
-                    if marked:
-                        _replace_record(record_path, updated, before_replace=lambda:
-                                        _treeguard_rebind(canonical_root, task_id, result))
-                    else:
-                        _replace_record(record_path, updated)
+                    _replace_record(record_path, updated, before_replace=lambda:
+                                    _treeguard_rebind(canonical_root, task_id, result))
                     confirmed = _read_registry_record(record_path)
                     verify_reason, _ = assess(task_id, confirmed,
                                               require_device_mismatch=False)
@@ -2723,7 +2593,7 @@ def rebind_device_tasks(*, canonical_root, task_ids, execute=False,
 
 
 def retire_worktrees(*, canonical_root, task_ids, execute=False, squash_evidence=None,
-                     train_evidence=None, treeguard_setting_path=None,
+                     train_evidence=None,
                      discard_uncommitted=(), unknown_evidence=None,
                      reviewed_pr_evidence=None,
                      workspace_root=None, owner_discard=None):
@@ -2783,7 +2653,7 @@ def retire_worktrees(*, canonical_root, task_ids, execute=False, squash_evidence
             try:
                 record = _read_registry_record(record_path)
                 plan = _retire_plan(task_id, record, canonical_root=canonical_root,
-                                    execute=execute, treeguard_setting_path=treeguard_setting_path,
+                                    execute=execute,
                                     common_dir=common_dir, workspace_root=workspace_root,
                                     squash=squash_evidence.get(task_id),
                                     train_squash=train_evidence.get(task_id),
@@ -2825,8 +2695,7 @@ def retire_worktrees(*, canonical_root, task_ids, execute=False, squash_evidence
                                set(reasons) <= CONTENT_REASONS) or trust_rotated)
             if not reasons and execute:
                 try:
-                    reasons = _execute_retire(plan, record, record_path, canonical_root,
-                                              common_dir, workspace_root)
+                    reasons = _execute_retire(plan, record, record_path, canonical_root)
                 except LifecycleError as exc:
                     reasons = [exc.code]
                 if plan.get("treeguard_backup"):
@@ -2886,14 +2755,10 @@ def _parse_train_evidence(values):
     return evidence
 
 
-def _treeguard_reconcile(canonical_root, setting_path):
+def _treeguard_reconcile(canonical_root):
     """Read one repository-wide snapshot. No reconcile answer authorizes retirement."""
-    if not _treeguard_operations(setting_path)["reconcile"]:
-        _stop("D6_TREEGUARD_RECONCILE_UNAVAILABLE")
-    try:
-        from llmtool import treeguard_findings
-    except ImportError:
-        _stop("D6_TREEGUARD_RECONCILE_UNAVAILABLE")
+    treeguard_findings, = _llmtool_modules(("treeguard_findings",),
+                                           "D6_TREEGUARD_RECONCILE_UNAVAILABLE")
     reply = _treeguard_command(canonical_root, "reconcile", {})
     if reply.verdict == "refused" and isinstance(reply.code, str) and reply.code:
         _stop(reply.code)
@@ -2911,8 +2776,7 @@ def _treeguard_reconcile(canonical_root, setting_path):
     return treeguard_findings.code_for_item, by_item
 
 
-def reconcile_registry(*, canonical_root, execute=False, workspace_root=None,
-                       treeguard_setting_path=None):
+def reconcile_registry(*, canonical_root, execute=False, workspace_root=None):
     """Report missing-worktree registry entries, optionally retire their records."""
     trust = _load_trust()
     workspace_root = Path(trust["tasks_root"] if workspace_root is None else workspace_root)
@@ -2992,7 +2856,7 @@ def reconcile_registry(*, canonical_root, execute=False, workspace_root=None,
                 else:
                     if snapshot is None and failure is None:
                         try:
-                            snapshot = _treeguard_reconcile(canonical_root, treeguard_setting_path)
+                            snapshot = _treeguard_reconcile(canonical_root)
                         except LifecycleError as exc:
                             failure = exc.code
                     if failure:
