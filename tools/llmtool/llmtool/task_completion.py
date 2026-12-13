@@ -1057,7 +1057,7 @@ def _ci_trust():
     return _trust_config().ci_trust
 
 
-def _github_get(path):
+def _github_get(path, *, _slug=None):
     # The repository is private, so an anonymous request always gets 404. Read
     # through the signed-in GitHub CLI: llmtool never sees its credential, and
     # ambient token/proxy variables from this process are not forwarded.
@@ -1066,7 +1066,12 @@ def _github_get(path):
     gh = shutil.which('gh', path=_GH_PATH)
     if gh is None:
         _stop('GITHUB_EVIDENCE_UNAVAILABLE')
-    slug = _trusted_slug()
+    if _slug is None:
+        slug = _trusted_slug()
+    else:
+        if type(_slug) is not str or not trust._SLUG.fullmatch(_slug):
+            _stop('GITHUB_EVIDENCE_UNAVAILABLE')
+        slug = _slug
     home = os.environ.get('HOME') or os.path.expanduser('~')
     env = {'PATH': _GH_PATH, 'HOME': home, 'LC_ALL': 'C',
            'GH_PROMPT_DISABLED': '1', 'GH_NO_UPDATE_NOTIFIER': '1', 'NO_COLOR': '1',

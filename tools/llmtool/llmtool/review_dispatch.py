@@ -18,7 +18,7 @@ import tempfile
 import time
 
 from .errors import LLMToolError
-from . import developer_routes, github_identity, repair_policy, review_classify, reviewer_setting, role_config, skill_manifest, task_completion, worker_availability, worker_dispatch
+from . import developer_routes, github_identity, own_repository_rules, repair_policy, review_classify, reviewer_setting, role_config, skill_manifest, task_completion, worker_availability, worker_dispatch
 from .resource_locator import (AMBIGUOUS_RESOURCE_CODE, ResourceLocatorError,
                                locate_resource, script_candidate_dirs)
 
@@ -240,15 +240,16 @@ def _review_rules(repo_root):
     refuses with a REVIEW_RULES_* code; there is no review prompt without rules.
     """
     main_sha = None
+    rules_root = repo_root
     try:
-        main_sha = task_completion.read_authenticated_main_sha()
-        present = task_completion.ensure_main_commit(repo_root, main_sha)
+        rules_root, main_sha = own_repository_rules.resolve_rules_main(repo_root)
+        present = rules_root is not None and main_sha is not None
     except Exception:
         present = False
     if present is not True:
         _refuse(_REVIEW_RULES_MAIN_UNREADABLE)
     try:
-        built = skill_manifest.build_review_cards(repo_root, main_sha)
+        built = skill_manifest.build_review_cards(rules_root, main_sha)
         cards = skill_manifest.role_card_prefix(built)
     except skill_manifest.SkillManifestError as error:
         _refuse(_REVIEW_RULES_CODES.get(error.code, _REVIEW_RULES_MAIN_UNREADABLE))
