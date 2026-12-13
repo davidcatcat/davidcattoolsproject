@@ -35,6 +35,7 @@ from . import repair_policy, review_classify, run_budget
 from . import start_failure
 from . import developer_run_place
 from . import claude_run_commands
+from . import developer_stopped_run
 from .opencode_direct_developer import is_free_model, is_valid_model
 from .remote_log_path import is_valid_remote_log_path
 from .developer_stderr import DEVELOPER_STDERR_EXCERPT_MAX_BYTES
@@ -1272,7 +1273,7 @@ _DEVELOPER_OPTIONAL_FIELDS = (frozenset((_DIRECT_DISPATCH_BOUNDARY, _DIRECT_HAND
                               _DEVELOPER_OUTSIDE_READS_FIELDS |
                               _DEVELOPER_PARTIAL_WORK_FIELDS |
                               _DEVELOPER_RUN_PLACE_FIELDS |
-                              _DEVELOPER_COMMANDS_FIELDS)
+                              _DEVELOPER_COMMANDS_FIELDS | {developer_stopped_run.FIELD})
 
 
 def valid_outside_reads(value):
@@ -4693,6 +4694,8 @@ def _validate(record, *, strict=True, repository_pattern=None):
                 _fail('TASK_OUTSIDE_READS_INVALID')
             _check_developer_run_place(developer)
             _check_developer_commands(developer)
+            if developer_stopped_run.FIELD in developer and not developer_stopped_run.valid(developer):
+                _fail('DEVELOPER_STOPPED_RUN_INVALID')
             if 'd6_partial_work' in developer:
                 partial = developer['d6_partial_work']
                 if (developer.get('provider_profile') not in ('claude', 'agy') or

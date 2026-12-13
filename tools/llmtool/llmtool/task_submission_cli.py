@@ -8906,6 +8906,8 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
                 SimpleNamespace(session_id=exc.native_session_id))
         if exc.attempted:
             _attach_run_commands(developer, exc)
+            if exc.stopped_run is not None:
+                developer['stopped_run'] = exc.stopped_run
             developer.update(state='DEVELOPER_OUTCOME_UNKNOWN',
                 provider_type='opencode-cli', model=model,
                 max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
@@ -10849,6 +10851,10 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             if remote_run['kind'] == REMOTE_OUTCOME_FAILED:
                 # Launched, ended with a known failure and confirmed cleanup:
                 # the existing Claude refusal record, under the remote run's code.
+                if remote_run['code'] == 'CLAUDE_TIMEOUT':
+                    stopped = remote_run.get('remote', {}).get('stopped_run')
+                    if stopped is not None:
+                        developer['stopped_run'] = stopped
                 result = remote_run['result']
                 error = remote_run['error']
                 if error is None or error.code != remote_run['code']:

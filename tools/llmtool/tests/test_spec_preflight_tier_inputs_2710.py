@@ -178,10 +178,10 @@ class SpecPreflightTierInputs2710Tests(unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertEqual(output, "SPEC_LADDER_TIER_EXCEEDED:required=2,current=1\n")
 
-    def test_spec_beyond_t6_is_explicitly_refused(self):
+    def test_spec_beyond_t7_is_explicitly_refused(self):
         repo = self.dir / "repo"
         repo.mkdir()
-        (repo / "huge.py").write_bytes(b"h" * 25000)
+        (repo / "huge.py").write_bytes(b"h" * 40000)
         spec = dict(
             self.base_spec,
             read=["huge.py"],
@@ -189,8 +189,10 @@ class SpecPreflightTierInputs2710Tests(unittest.TestCase):
         )
         status, output = self._run_main(spec, tier=6, extra_args=("--repo", str(repo)))
         self.assertEqual(status, 2)
-        self.assertIn("SPEC_LADDER_TIER_EXCEEDED", output)
-        self.assertNotIn("SPEC_PREFLIGHT_OK", output)
+        self.assertEqual(
+            output,
+            "SPEC_LADDER_TIER_EXCEEDED:required=beyond_t7,max=7,current=6\n",
+        )
 
     def test_unmeasurable_read_file_fails_preflight(self):
         repo = self.dir / "repo"
@@ -296,7 +298,7 @@ class SpecPreflightTierInputs2710Tests(unittest.TestCase):
         repo.mkdir()
         (repo / "small.py").write_bytes(b"s")
         (repo / "subdir").mkdir()
-        (repo / "huge.py").write_bytes(b"h" * 25000)
+        (repo / "huge.py").write_bytes(b"h" * 40000)
         spec_missing_read = dict(self.base_spec, read=["subdir"], write=["small.py"])
         spec_path.write_text(json.dumps(spec_missing_read), encoding="utf-8")
         out = io.StringIO()
@@ -305,13 +307,16 @@ class SpecPreflightTierInputs2710Tests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(out.getvalue(), "SPEC_PREFLIGHT_FAIL:read_path_unmeasurable\n")
 
-        spec_beyond_t6 = dict(self.base_spec, read=["huge.py"], write=["huge.py"])
-        spec_path.write_text(json.dumps(spec_beyond_t6), encoding="utf-8")
+        spec_beyond_t7 = dict(self.base_spec, read=["huge.py"], write=["huge.py"])
+        spec_path.write_text(json.dumps(spec_beyond_t7), encoding="utf-8")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             status = spec_preflight.main([str(spec_path), "--repo", str(repo)])
         self.assertEqual(status, 2)
-        self.assertIn("SPEC_LADDER_TIER_EXCEEDED:required=beyond_t6", out.getvalue())
+        self.assertEqual(
+            out.getvalue(),
+            "SPEC_LADDER_TIER_EXCEEDED:required=beyond_t7,max=7\n",
+        )
 
     def test_gw_agent_absent_packet_file_is_refused(self):
         repo = self.dir / "repo_pkt"

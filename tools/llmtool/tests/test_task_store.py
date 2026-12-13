@@ -2212,6 +2212,28 @@ class TaskStoreTests(unittest.TestCase):
                 task['task_id'], expected={'developer': None}, developer=developer)
         return task
 
+    def test_stopped_host_record_accepts_only_bounded_facts(self):
+        task = self._claude_cli_task()
+        current = self.store.get(task['task_id'])['developer']
+        facts = {'launch_state': 'LAUNCHED', 'stop_confirmed': True,
+                 'event_count': 1, 'last_event_age_ms': 0,
+                 'changed_files': 2, 'changed_bytes': 17}
+        developer = dict(current, state='BLOCKED', error_code='CLAUDE_TIMEOUT',
+                         provider_type='claude-cli', model='claude-test-1',
+                         run_place={'where': 'HOST', 'position': 1}, stopped_run=facts)
+        with patch.object(worker_dispatch, 'authorize_task_store_change', return_value=None):
+            saved = self.store.compare_and_update(
+                task['task_id'], expected={'developer': current}, developer=developer)
+            self.assertEqual(saved['developer']['stopped_run'], facts)
+            for bad in (None, {}, dict(facts, path='outside.txt'), dict(facts, stop_confirmed=1),
+                        dict(facts, launch_state='UNCERTAIN'), dict(facts, event_count=False),
+                        dict(facts, last_event_age_ms=None), dict(facts, changed_bytes=-1),
+                        dict(facts, changed_files=2**64)):
+                with self.subTest(value=bad), self.assertRaises(LLMToolError) as caught:
+                    self.store.update(task['task_id'], developer=dict(developer, stopped_run=bad))
+                self.assertEqual(caught.exception.task_store_error_code,
+                                 'DEVELOPER_STOPPED_RUN_INVALID')
+
     def test_claude_cli_record_lifecycle_and_record_only_result_refusal(self):
         task = self._claude_cli_task()
         developer = self.store.get(task['task_id'])['developer']

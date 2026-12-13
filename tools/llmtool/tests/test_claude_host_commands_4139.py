@@ -166,6 +166,7 @@ class HostRunToolTests(_TmpCase):
         self.assertEqual(run.run(), 0)
         developer = run.developer
         self.assertEqual(developer[commands.FIELD], EXPECTED_COMMANDS)
+        self.assertNotIn('stopped_run', developer)
         stored = json.dumps(developer)
         self.assertNotIn(TEST_OUTPUT, stored)
         self.assertNotIn(BUILD_OUTPUT, stored)
@@ -249,6 +250,7 @@ class MacRunToolTests(_TmpCase):
                 self.assertEqual(run.run(), 0)
                 self._assert_file_tools(requests)
                 self.assertNotIn(commands.FIELD, run.developer)
+                self.assertNotIn('stopped_run', run.developer)
 
     def test_a_run_sent_to_the_mac_by_full_hosts_has_the_file_tools(self):
         for name, value in (('a', 'on'), ('b', 'off')):
