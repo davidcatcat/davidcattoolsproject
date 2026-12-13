@@ -1213,7 +1213,7 @@ class SandboxCommandTests(unittest.TestCase):
         code, out, _err = runner(['/local/claude'], '/local/d6', {}, 20)
         self.assertEqual((code, out), (0, b'ok\n'))
         self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_LAUNCHED)
-        self.assertIn(b'\nS\n', seen[0])
+        self.assertIn(b'}S\n', seen[0])
         self.assertTrue(self.marker.exists())
 
     def test_launch_step_stopping_without_exec_outcome_is_never_launched_or_not_launched(self):
