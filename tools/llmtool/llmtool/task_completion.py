@@ -1057,7 +1057,7 @@ def _ci_trust():
     return _trust_config().ci_trust
 
 
-def _github_get(path):
+def _github_get(path, *, _slug=None):
     # The repository is private, so an anonymous request always gets 404. Read
     # through the signed-in GitHub CLI: llmtool never sees its credential, and
     # ambient token/proxy variables from this process are not forwarded.
@@ -1066,7 +1066,10 @@ def _github_get(path):
     gh = shutil.which('gh', path=_GH_PATH)
     if gh is None:
         _stop('GITHUB_EVIDENCE_UNAVAILABLE')
-    slug = _trusted_slug()
+    if _slug is None:
+        _slug = _trusted_slug()
+    elif type(_slug) is not str or not trust._SLUG.fullmatch(_slug):
+        _stop('GITHUB_EVIDENCE_UNAVAILABLE')
     home = os.environ.get('HOME') or os.path.expanduser('~')
     env = {'PATH': _GH_PATH, 'HOME': home, 'LC_ALL': 'C',
            'GH_PROMPT_DISABLED': '1', 'GH_NO_UPDATE_NOTIFIER': '1', 'NO_COLOR': '1',
@@ -1074,7 +1077,7 @@ def _github_get(path):
     argv = [gh, 'api', '--method', 'GET',
             '-H', 'Accept: application/vnd.github+json',
             '-H', 'X-GitHub-Api-Version: 2022-11-28',
-            'repos/' + slug + '/' + path]
+            'repos/' + _slug + '/' + path]
     try:
         process = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, shell=False,
