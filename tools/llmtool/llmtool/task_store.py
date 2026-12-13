@@ -3150,21 +3150,23 @@ def _validate_review_disputes(record):
         if len(repositories) != 1:
             _fail('REVIEW_DISPUTE_INVALID')
         # #4152: reviewers number findings per verdict, so a finding is one id
-        # of one verdict (PR head and review version); F1 of a later verdict
-        # is another finding. Records written before #4152 hold at most one
-        # RULED entry per PR and id and one live entry per head, so they
-        # still pass these per-verdict checks.
+        # of one verdict (PR and review version); F1 of a later verdict is
+        # another finding. A verdict's finding stays settled once ruled,
+        # whatever head a later entry of it names. Records written before
+        # #4152 hold at most one RULED entry per PR and id and one live entry
+        # per head, so they still pass these per-verdict checks.
         key = (item['pr'], item['finding_id'], item['head_sha'], item['review_version'])
+        finding = (item['pr'], item['finding_id'], item['review_version'])
         if item['state'] == 'RULED':
-            if key in ruled:
+            if finding in ruled:
                 _fail('REVIEW_DISPUTE_INVALID')
-            ruled.add(key)
+            ruled.add(finding)
         if item['state'] == 'OPEN':
             # One OPEN dispute per finding id and head, whatever the verdict.
             if key[:3] in open_heads:
                 _fail('REVIEW_DISPUTE_INVALID')
             open_heads.add(key[:3])
-            open_keys.add(key)
+            open_keys.add(finding)
         if item['state'] != 'WITHDRAWN':
             if key in live:
                 _fail('REVIEW_DISPUTE_INVALID')

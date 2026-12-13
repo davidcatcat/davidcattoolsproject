@@ -152,6 +152,9 @@ class PerVerdictStoreTests(unittest.TestCase):
         # Within one verdict, as before: a ruled finding is never open or ruled again.
         self.refused([ruled, _entry()])
         self.refused([ruled, dict(ruled)])
+        # ... whatever head the later entry of that verdict's finding names.
+        self.refused([ruled, dict(_entry(), head_sha=NEW_HEAD)])
+        self.refused([ruled, dict(ruled, head_sha=NEW_HEAD)])
         # Two OPEN disputes of one id on one head are refused, whatever the verdict.
         self.refused([_entry(), later])
 
