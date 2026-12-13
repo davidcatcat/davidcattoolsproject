@@ -163,6 +163,7 @@ class Invocation:
         self._header_written = False
         self.session_id: Optional[str] = None
         self.task: Optional[Task] = None
+        self.commands: list[str] = []
 
     def _record(self, record_type: str, **fields) -> None:
         if self.audit is None:
@@ -181,6 +182,8 @@ class Invocation:
                       'input_tokens': None, 'output_tokens': None},
             'turns': 0, 'budget_used': None, 'audit_sha256': None,
         }
+        if self.task and self.task.allow_commands:
+            result['commands'] = self.commands
         result.update(extra)
         if self.audit is not None:
             self._record('end', status=status, code=code, session_id=self.session_id,
@@ -310,7 +313,7 @@ class Invocation:
         persist(history)
         loop = AgentLoop(task=task, profile=profile, executor=ToolExecutor(ws, task.budgets['max_tool_result_bytes']),
                          adapter=adapter, audit=_Recorder(self), screener=screener, history=history,
-                         clock=self.clock, persist=persist)
+                         clock=self.clock, persist=persist, commands=self.commands)
         outcome = loop.run()
         meta.update(last_turn_at=self.clock(), source_sha=task.source_sha, runs=int(meta.get('runs', 0)) + 1,
                     turns=int(meta.get('turns', 0)) + outcome.turns, last_status=outcome.status,
