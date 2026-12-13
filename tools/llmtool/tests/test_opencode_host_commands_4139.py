@@ -19,7 +19,9 @@ import test_remote_opencode_sandbox_3987 as sandbox
 import test_remote_run_dir_3718 as directory
 
 
-BASH = {'action': 'bash', 'resource': '*', 'effect': 'allow'}
+# #4139: the permission action the installed CLI's version 2 settings know for
+# running a command. The stream events below still use the earlier tool name.
+BASH = {'action': 'shell', 'resource': '*', 'effect': 'allow'}
 
 
 def _event(command, status='completed', code=0, call='first'):
@@ -113,6 +115,9 @@ class HostTests(remote._RemoteCase):
 
 class StreamTests(sandbox._OpenCodeCase):
     def test_host_drops_command_output_before_transport(self):
+        # The host now recognises the command tool by the rule after deny-all.
+        self.settings['permissions'].insert(
+            0, {'action': '*', 'resource': '*', 'effect': 'deny'})
         self.settings['permissions'].append(BASH)
         self.cli = sandbox._make_cli(self.cli.parent, self.marker,
                                      output=_line(_event('make test', code=1)))

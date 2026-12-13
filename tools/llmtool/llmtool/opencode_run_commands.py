@@ -2,6 +2,27 @@
 
 from . import claude_run_commands as commands
 
+# The shared command evidence shape lives in claude_run_commands; re-export its
+# ends so a reader of this module's items can name what collect_commands returns.
+END_SUCCEEDED = commands.END_SUCCEEDED
+END_FAILED = commands.END_FAILED
+END_ENDED = commands.END_ENDED
+END_NO_RESULT = commands.END_NO_RESULT
+ENDS = commands.ENDS
+
+# #4139: the permission action and tool name the installed CLI's version 2
+# settings document for running a command, and the name the event stream used
+# before it. The documentation does not say which name the stream carries, so
+# both are recognised; only a real run shows it.
+COMMAND_ACTION = 'shell'
+COMMAND_TOOL = 'shell'
+EARLIER_COMMAND_TOOL = 'bash'
+COMMAND_TOOLS = (COMMAND_TOOL, EARLIER_COMMAND_TOOL)
+
+# The one command evidence shape kept from either tool name, the same as on
+# main: the earlier name, so a stream under either name is kept identically.
+KEPT_COMMAND_TOOL = EARLIER_COMMAND_TOOL
+
 
 def _end(state):
     status = state.get('status')
@@ -24,7 +45,7 @@ def collect_commands(events):
         if event.get('type') != 'tool_use':
             continue
         part = event.get('part')
-        if type(part) is not dict or part.get('tool') != 'bash':
+        if type(part) is not dict or part.get('tool') not in COMMAND_TOOLS:
             continue
         state = part.get('state')
         if type(state) is not dict or state.get('status') not in (
