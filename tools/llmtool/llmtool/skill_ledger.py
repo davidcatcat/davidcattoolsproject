@@ -563,9 +563,9 @@ def pin_dispatch(task_id, run_id, route):
     if existing is not None:
         return existing['base_commit']
     # Imported here so the skill hook does not load the completion module.
-    from . import task_completion
+    from . import own_repository_cards
     try:
-        main_sha = task_completion.read_authenticated_main_sha()
+        main_sha = own_repository_cards.read_card_main_sha()
     except Exception:
         _fail('MAIN_REF_PIN_INVALID')
     if type(main_sha) is not str or _COMMIT_RE.fullmatch(main_sha) is None:
@@ -634,9 +634,12 @@ def record_card_delivery(entry, *, repo_root, ttl_seconds=86400):
     if pin is None:
         _fail('DISPATCH_PIN_MISSING')
     base_commit = pin['base_commit']
+    # Imported here so the skill hook does not load the completion module.
+    from . import own_repository_cards
+    cards_root = own_repository_cards.resolve_card_root(repo_root)
     try:
         built = skill_manifest.build_role_cards(
-            repo_root, base_commit, route, main_ref=skill_manifest.DEFAULT_MAIN_REF)
+            cards_root, base_commit, route, main_ref=skill_manifest.DEFAULT_MAIN_REF)
     except skill_manifest.SkillManifestError as exc:
         _fail(exc.code)
     if type(built) is not dict or built.get('route') != route:
@@ -933,9 +936,12 @@ def _derive_pinned_cards(pin, route, repo_root):
     injectable and the pinned commit must still be on origin/main.
     """
     base_commit = pin['base_commit']
+    # Imported here so the skill hook does not load the completion module.
+    from . import own_repository_cards
+    cards_root = own_repository_cards.resolve_card_root(repo_root)
     try:
         built = skill_manifest.build_role_cards(
-            repo_root, base_commit, route, main_ref=skill_manifest.DEFAULT_MAIN_REF)
+            cards_root, base_commit, route, main_ref=skill_manifest.DEFAULT_MAIN_REF)
     except skill_manifest.SkillManifestError as exc:
         _fail(exc.code)
     if type(built) is not dict or built.get('route') != route:
