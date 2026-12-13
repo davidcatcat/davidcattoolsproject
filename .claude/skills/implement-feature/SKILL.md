@@ -22,11 +22,17 @@ Deliver a working change, not just code generation.
 5. Add or update tests through public interfaces. For runtime/execution features, derive
    failure-path acceptance cases from the provider/runtime checklist in
    [review-change](../review-change/SKILL.md); keep the safety review rules there.
-6. Do not run tests in the D6. The PM runs the Task's test modules on EC2
-   (`llmtool task remote-test`) before the PR; exact-head CI is the formal check.
+6. Do not run tests in the D6, except a Claude Developer run on a remote host given the
+   command tool (the `remote_commands` setting on), which may run the Task's tests in its
+   run place and report them in its hand-back: see
+   [Developer role card, Tests](../role-cards/developer.md#tests). Otherwise the PM runs the
+   Task's test modules on EC2 (`llmtool task remote-test`) before the PR; exact-head CI is the
+   formal check.
 7. Name the required checks for the changed artifacts: documentation-only work needs
-   `check (docs)`; production behavior or package-resource changes need the Task's test modules
-   on EC2 and exact-head CI.
+   `check (docs)`; production behavior or package-resource changes need the Task's test
+   modules on EC2 and exact-head CI (or, only for the Claude Developer run on a remote
+   host given the command tool, the Developer's own test runs in its run place plus
+   exact-head CI, reported in its hand-back).
 8. Name any user-facing flow to exercise by hand; the PM runs it outside the D6.
 9. Use `review-change` on the final diff.
 10. Run any additional gate explicitly required by the Task Contract/milestone: `bug-hunt`, `security-review`, `qa-validation`, or `validate-runtime`. Do not assume ordinary review satisfies those gates.
