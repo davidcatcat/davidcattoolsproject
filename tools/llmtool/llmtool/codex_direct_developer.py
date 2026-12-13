@@ -22,6 +22,7 @@ from .providers.cli_lifecycle import CLIHostTermination, CLIProcessLifecycle
 # #2281 (Owner 2026-11-19): the run ceiling is the configured Codex direct
 # maximum (5 hours), the same bound config.py enforces on timeout_seconds.
 MAX_WALL_CLOCK_SECONDS = CODEX_DIRECT_MAX_TIMEOUT_SECONDS
+# Per JSONL line, also advertised as stdout_bytes in the action budget.
 MAX_OUTPUT_BYTES = 1024 * 1024
 MAX_STDERR_BYTES = 64 * 1024
 MAX_PROMPT_BYTES = 64 * 1024
@@ -111,90 +112,171 @@ def _command_path(root):
     return ':'.join(entries)
 
 
-def _thread_from_events(raw):
-    """Accept the actual Codex JSONL thread.started event only."""
-    found = None
-    first = True
-    try:
-        # #1893: JSONL lines end only at '\n'; splitlines() also cuts at a raw U+2028.
-        for line in raw.decode('utf-8').split('\n'):
-            if not line:
+class _EventStream:
+    """Fold stdout into bounded observations. Defer parse errors until exit."""
+
+    def __init__(self):
+        self.digest = hashlib.sha256()
+        self.seen = False
+        self.pending = bytearray()
+        self.thread_id = None
+        self.thread_invalid = False
+        self.error = None
+        self.final = None
+        self.usage = None
+        self.tool_calls = 0
+        self.usage_stopped = False
+        self.quota_line = b''
+
+    def feed(self, chunk):
+        # Only LF frames JSONL (#1893). Hash the original bytes, including
+        # delimiters, up to the accepted prefix if a line exceeds the cap.
+        start = 0
+        while start < len(chunk):
+            nl = chunk.find(b'\n', start)
+            end = len(chunk) if nl < 0 else nl
+            room = MAX_OUTPUT_BYTES - len(self.pending)
+            if end - start > room:
+                self.pending.extend(chunk[start:start + room])
+                self.digest.update(chunk[:start + room])
+                _fail('CODEX_OUTPUT_TOO_LARGE')
+            self.pending.extend(chunk[start:end])
+            if nl < 0:
+                break
+            self.finish()
+            start = nl + 1
+        self.digest.update(chunk)
+        self.seen = True
+
+    def finish(self):
+        """Consume an unterminated last line too, including on early exit."""
+        if self.pending:
+            line = bytes(self.pending)
+            self.pending.clear()
+            self._observe(line)
+        return self
+
+    def _observe(self, line):
+        try:
+            event = json.loads(line.decode('utf-8'), object_pairs_hook=_unique_keys,
+                               parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+        except (UnicodeError, ValueError, RecursionError) as exc:
+            # The original parser decoded the entire stream before parsing.
+            if isinstance(exc, UnicodeError):
+                self.usage = None
+                self.error = 'CODEX_EVENT_INVALID'
+            self.error = self.error or 'CODEX_EVENT_INVALID'
+            self.thread_invalid = self.usage_stopped = True
+            self._quota_parts(line)
+            return
+
+        if b'\r' in line.rstrip(b'\r'):
+            self._quota_parts(line)
+        else:
+            self._remember_quota(event, line)
+        if type(event) is not dict:
+            self.error = self.error or 'CODEX_EVENT_INVALID'
+            self.thread_invalid = True
+            return
+        kind = event.get('type')
+        if self.thread_id is None and kind != 'thread.started':
+            self.error = self.error or 'CODEX_THREAD_ID_MISSING'
+            self.thread_invalid = True
+        if kind == 'thread.started':
+            current = event.get('thread_id')
+            if (type(current) is not str or not _THREAD_ID.fullmatch(current)
+                    or (self.thread_id and current != self.thread_id)):
+                self.error = self.error or 'CODEX_THREAD_ID_INVALID'
+                self.thread_invalid = True
+            else:
+                self.thread_id = current
+        elif kind == 'item.completed':
+            item = event.get('item')
+            if type(item) is dict and item.get('type') == 'agent_message':
+                if type(item.get('text')) is not str:
+                    self.error = self.error or 'CODEX_FINAL_MESSAGE_INVALID'
+                else:
+                    self.final = item['text']
+        elif not self.usage_stopped and kind == 'item.started':
+            item = event.get('item')
+            if type(item) is dict:
+                item_type = item.get('type')
+                if isinstance(item_type, (dict, list)):
+                    self.error = self.error or 'CODEX_ADAPTER_TYPE_ERROR'
+                    self.usage_stopped = True
+                    self.usage = None
+                elif item_type in _TOOL_CALL_ITEM_TYPES:
+                    self.tool_calls += 1
+        elif not self.usage_stopped and kind == 'turn.completed':
+            self._observe_usage(event.get('usage'))
+
+    def _observe_usage(self, candidate):
+        if type(candidate) is not dict:
+            return
+        prompt = candidate.get('input_tokens')
+        completion = candidate.get('output_tokens')
+        if type(prompt) is int and prompt >= 0 and type(completion) is int and completion >= 0:
+            self.usage = {'prompt_tokens': prompt, 'completion_tokens': completion,
+                          'total_tokens': prompt + completion}
+            for source, target in (('cached_input_tokens', 'cached_prompt_tokens'),
+                                   ('reasoning_output_tokens', 'reasoning_tokens')):
+                value = candidate.get(source)
+                if type(value) is int and value >= 0:
+                    self.usage[target] = value
+
+    def _quota_parts(self, line):
+        # Reviewer quota parsing tolerates malformed neighbours, CR boundaries
+        # and nonstandard JSON constants independently of strict result parsing.
+        for part in line.splitlines():
+            try:
+                event = json.loads(part.strip().decode('utf-8'), object_pairs_hook=_unique_keys)
+            except (ValueError, RecursionError):
                 continue
-            event = json.loads(line, object_pairs_hook=_unique_keys,
-                                parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
-            if type(event) is not dict:
-                return None
-            if first and event.get('type') != 'thread.started':
-                return None
-            first = False
-            if event.get('type') == 'thread.started':
-                current = event.get('thread_id')
-                if type(current) is not str or not _THREAD_ID.fullmatch(current):
-                    return None
-                if found is not None and current != found:
-                    return None
-                found = current
-    except (UnicodeError, ValueError, RecursionError):
-        return None
-    return found
+            self._remember_quota(event, part)
+
+    def _remember_quota(self, event, line):
+        # Match _extract_codex_quota precedence. Even an invalid non-null
+        # report supersedes an older one. Leave sanitization to that parser.
+        if type(event) is not dict:
+            return
+        for obj in (event, event.get('item')):
+            if type(obj) is dict:
+                if 'rate_limits' in obj:
+                    if obj['rate_limits'] is not None:
+                        self.quota_line = line
+                    return
+                if obj.get('type') == 'rate_limits':
+                    self.quota_line = line
+                    return
+
+
+def _events(raw):
+    if isinstance(raw, _EventStream):
+        return raw.finish()
+    stream = _EventStream()
+    stream.feed(raw)
+    return stream.finish()
+
+
+def _thread_from_events(raw):
+    stream = _events(raw)
+    return None if stream.thread_invalid else stream.thread_id
+
+
+def _usage_from_events(raw):
+    stream = _events(raw)
+    if stream.usage is not None and stream.tool_calls and not stream.usage_stopped:
+        return dict(stream.usage, tool_calls=stream.tool_calls)
+    return stream.usage
 
 
 def _result_from_events(raw):
-    thread_id = None
-    final = None
-    usage = None
-    tool_calls = 0
-    tool_calls_recognized = False
-    first = True
-    try:
-        for line in raw.decode('utf-8').split('\n'):
-            if not line:
-                continue
-            event = json.loads(line, object_pairs_hook=_unique_keys,
-                                parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
-            if type(event) is not dict:
-                _fail('CODEX_EVENT_INVALID')
-            if first and event.get('type') != 'thread.started':
-                _fail('CODEX_THREAD_ID_MISSING')
-            first = False
-            if event.get('type') == 'thread.started':
-                current = event.get('thread_id')
-                if type(current) is not str or not _THREAD_ID.fullmatch(current) or (thread_id and current != thread_id):
-                    _fail('CODEX_THREAD_ID_INVALID')
-                thread_id = current
-            elif event.get('type') == 'item.started':
-                item = event.get('item')
-                if type(item) is dict and item.get('type') in _TOOL_CALL_ITEM_TYPES:
-                    tool_calls += 1
-                    tool_calls_recognized = True
-            elif event.get('type') == 'item.completed':
-                item = event.get('item')
-                if type(item) is dict and item.get('type') == 'agent_message':
-                    if type(item.get('text')) is not str:
-                        _invalid_final('CODEX_FINAL_MESSAGE_INVALID')
-                    final = item['text']
-            elif event.get('type') == 'turn.completed':
-                candidate = event.get('usage')
-                if type(candidate) is dict:
-                    prompt_tokens = candidate.get('input_tokens')
-                    completion_tokens = candidate.get('output_tokens')
-                    if (type(prompt_tokens) is int and prompt_tokens >= 0 and
-                            type(completion_tokens) is int and completion_tokens >= 0):
-                        usage = {'prompt_tokens': prompt_tokens,
-                                 'completion_tokens': completion_tokens,
-                                 'total_tokens': prompt_tokens + completion_tokens}
-                        cached_tokens = candidate.get('cached_input_tokens')
-                        if type(cached_tokens) is int and cached_tokens >= 0:
-                            usage['cached_prompt_tokens'] = cached_tokens
-                        reasoning_tokens = candidate.get('reasoning_output_tokens')
-                        if type(reasoning_tokens) is int and reasoning_tokens >= 0:
-                            usage['reasoning_tokens'] = reasoning_tokens
-    except DirectCodexError:
-        raise
-    except (UnicodeError, ValueError, RecursionError):
-        _fail('CODEX_EVENT_INVALID')
-    if usage is not None and tool_calls_recognized:
-        usage['tool_calls'] = tool_calls
+    stream = _events(raw)
+    if stream.error:
+        _fail(stream.error)
+    thread_id = stream.thread_id
+    final = stream.final
+    usage = _usage_from_events(stream)
     if thread_id is None:
         _fail('CODEX_THREAD_ID_MISSING')
     if final is None:
@@ -253,47 +335,6 @@ def _d6_has_changes(root):
     except (OSError, subprocess.SubprocessError):
         return False
     return result.returncode == 0 and bool(result.stdout)
-
-
-def _usage_from_events(raw):
-    """Retain valid usage observations even when the CLI turn times out."""
-    usage = None
-    tool_calls = 0
-    tool_calls_recognized = False
-    try:
-        for line in raw.decode('utf-8').split('\n'):
-            if not line:
-                continue
-            event = json.loads(line, object_pairs_hook=_unique_keys,
-                               parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
-            if type(event) is not dict or event.get('type') != 'turn.completed':
-                item = event.get('item') if type(event) is dict else None
-                if (type(event) is dict and event.get('type') == 'item.started' and
-                        type(item) is dict and item.get('type') in _TOOL_CALL_ITEM_TYPES):
-                    tool_calls += 1
-                    tool_calls_recognized = True
-                continue
-            candidate = event.get('usage')
-            if type(candidate) is not dict:
-                continue
-            prompt_tokens = candidate.get('input_tokens')
-            completion_tokens = candidate.get('output_tokens')
-            if (type(prompt_tokens) is int and prompt_tokens >= 0 and
-                    type(completion_tokens) is int and completion_tokens >= 0):
-                usage = {'prompt_tokens': prompt_tokens,
-                         'completion_tokens': completion_tokens,
-                         'total_tokens': prompt_tokens + completion_tokens}
-                cached_tokens = candidate.get('cached_input_tokens')
-                if type(cached_tokens) is int and cached_tokens >= 0:
-                    usage['cached_prompt_tokens'] = cached_tokens
-                reasoning_tokens = candidate.get('reasoning_output_tokens')
-                if type(reasoning_tokens) is int and reasoning_tokens >= 0:
-                    usage['reasoning_tokens'] = reasoning_tokens
-    except (UnicodeError, ValueError, RecursionError):
-        return usage
-    if usage is not None and tool_calls_recognized:
-        usage['tool_calls'] = tool_calls
-    return usage
 
 
 def _quota_exhausted_from_events(raw):
@@ -405,7 +446,7 @@ def run(*, root, prompt, model, reasoning_effort, dispatch_store, dispatch_task_
         _fail('CODEX_RUNTIME_UNAVAILABLE')
     started = time.monotonic()
     deadline = started + timeout
-    output, errors = bytearray(), bytearray()
+    output, errors = _EventStream(), bytearray()
     process = None
     collection_error = None
     lifecycle = CLIProcessLifecycle('codex-direct-developer', deadline=deadline + 5)
@@ -468,9 +509,7 @@ def run(*, root, prompt, model, reasoning_effort, dispatch_store, dispatch_task_
                         lifecycle.check()
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
-                            timeout_error = DirectCodexError('CODEX_TIMEOUT')
-                            timeout_error.usage = _usage_from_events(bytes(output))
-                            raise timeout_error
+                            raise DirectCodexError('CODEX_TIMEOUT')
                         for key, _ in selector.select(min(remaining, 0.1)):
                             if key.data == 'stdin':
                                 try:
@@ -487,22 +526,18 @@ def run(*, root, prompt, model, reasoning_effort, dispatch_store, dispatch_task_
                                 if not chunk:
                                     selector.unregister(key.fileobj)
                                     continue
-                                target, cap = ((output, MAX_OUTPUT_BYTES) if key.data == 'stdout'
-                                               else (errors, MAX_STDERR_BYTES))
-                                if len(target) + len(chunk) > cap:
-                                    _fail('CODEX_OUTPUT_TOO_LARGE' if key.data == 'stdout'
-                                          else 'CODEX_STDERR_TOO_LARGE')
-                                target.extend(chunk)
+                                if key.data == 'stdout':
+                                    output.feed(chunk)
+                                else:
+                                    if len(errors) + len(chunk) > MAX_STDERR_BYTES:
+                                        _fail('CODEX_STDERR_TOO_LARGE')
+                                    errors.extend(chunk)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        timeout_error = DirectCodexError('CODEX_TIMEOUT')
-                        timeout_error.usage = _usage_from_events(bytes(output))
-                        raise timeout_error
+                        raise DirectCodexError('CODEX_TIMEOUT')
                     process.wait(timeout=remaining)
                 except subprocess.TimeoutExpired:
-                    timeout_error = DirectCodexError('CODEX_TIMEOUT')
-                    timeout_error.usage = _usage_from_events(bytes(output))
-                    raise timeout_error from None
+                    raise DirectCodexError('CODEX_TIMEOUT') from None
                 finally:
                     selector.close()
                     for stream in (process.stdin, process.stdout, process.stderr):
@@ -527,15 +562,15 @@ def run(*, root, prompt, model, reasoning_effort, dispatch_store, dispatch_task_
         if process.returncode != 0:
             # #289 / v91: the route's quota code comes only from the run's own
             # rate-limit report; otherwise a non-zero exit stays as on main.
-            _fail('CODEX_QUOTA_EXHAUSTED' if _quota_exhausted_from_events(output)
+            _fail('CODEX_QUOTA_EXHAUSTED' if _quota_exhausted_from_events(output.finish().quota_line)
                   else 'CODEX_EXIT_NONZERO')
-        parsed = _result_from_events(bytes(output))
+        parsed = _result_from_events(output)
         thread_id, result, usage = parsed
         close_lifecycle()
         cleanup_status = 'CONFIRMED' if lifecycle.cleanup_confirmed else 'UNKNOWN'
         return DirectResult(result['status'], result['summary'], tuple(result['tests']),
                             result['self_review'], result['blocked_reason'], process.returncode,
-                            thread_id, hashlib.sha256(output).hexdigest(),
+                            thread_id, output.digest.hexdigest(),
                             max(0, int((time.monotonic() - started) * 1000)),
                             cleanup_status, usage, parsed.final_message)
     except Exception as exc:
@@ -561,16 +596,16 @@ def run(*, root, prompt, model, reasoning_effort, dispatch_store, dispatch_task_
             error.direct_codex_code = 'CODEX_FINAL_INVALID_WITH_CHANGES'
         error.attempted = process is not None
         error.process_exit_code = process.returncode if process is not None else None
-        error.stdout_sha256 = (hashlib.sha256(output).hexdigest()
+        error.stdout_sha256 = (output.digest.hexdigest()
                                if process is not None else None)
         error.elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
         error.cleanup_status = 'CONFIRMED' if lifecycle.cleanup_confirmed else 'UNKNOWN'
-        error.native_session_id = _thread_from_events(bytes(output))
+        error.native_session_id = _thread_from_events(output)
         if error.usage is None:
             # Usage is optional evidence. A malformed or truncated JSONL
             # record must never replace the error that caused cleanup.
             try:
-                error.usage = _usage_from_events(bytes(output))
+                error.usage = _usage_from_events(output)
             except Exception:
                 error.usage = None
         if error is exc:
@@ -585,9 +620,10 @@ def run(*, root, prompt, model, reasoning_effort, dispatch_store, dispatch_task_
 def _attach_observed(exc, process, output, started, lifecycle):
     try:
         exc._llmtool_direct_codex_execution = {
-            'native_session_id': _thread_from_events(bytes(output)),
+            'native_session_id': _thread_from_events(output),
+            'usage': _usage_from_events(output),
             'process_exit_code': process.returncode if process is not None else None,
-            'stdout_sha256': hashlib.sha256(output).hexdigest() if output else None,
+            'stdout_sha256': output.digest.hexdigest() if output.seen else None,
             'elapsed_ms': max(0, int((time.monotonic() - started) * 1000)),
             'cleanup_status': 'CONFIRMED' if lifecycle.cleanup_confirmed else 'UNKNOWN',
         }
