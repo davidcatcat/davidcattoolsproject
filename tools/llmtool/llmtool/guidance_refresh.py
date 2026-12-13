@@ -168,6 +168,20 @@ def _load_config_bytes(raw_bytes):
     return config
 
 
+def _render(config):
+    return (json.dumps(config, indent=2) + '\n').encode('utf-8')
+
+
+def refreshed_bytes(config_bytes, guidance_blobs):
+    """Render the full publish refresh from committed blobs."""
+    config = _load_config_bytes(config_bytes)
+    if set(guidance_blobs) != GUIDANCE_FILES:
+        raise GuidanceRefreshError('GUIDANCE_REFRESH_FILE_UNAVAILABLE')
+    for path, blob in guidance_blobs.items():
+        config['hashes'][path] = hashlib.sha256(blob).hexdigest()
+    return _render(config)
+
+
 def refresh_guidance_hashes(
     *,
     root,
@@ -261,7 +275,7 @@ def refresh_guidance_hashes(
 
     config_file = Path(root) / CONFIG_REL_PATH
     try:
-        config_file.write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8')
+        config_file.write_bytes(_render(config))
     except OSError:
         raise GuidanceRefreshError('GUIDANCE_REFRESH_COMMAND_FAILED') from None
 
@@ -311,4 +325,4 @@ def is_refresh_content(parent_config_bytes, child_config_bytes, guidance_blobs):
         if config['hashes'][path] != digest:
             config['hashes'][path] = digest
             changed = True
-    return changed and child_config_bytes == (json.dumps(config, indent=2) + '\n').encode('utf-8')
+    return changed and child_config_bytes == _render(config)
