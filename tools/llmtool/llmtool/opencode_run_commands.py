@@ -2,6 +2,14 @@
 
 from . import claude_run_commands as commands
 
+# The shared command evidence shape lives in claude_run_commands; re-export its
+# ends so a reader of this module's items can name what collect_commands returns.
+END_SUCCEEDED = commands.END_SUCCEEDED
+END_FAILED = commands.END_FAILED
+END_ENDED = commands.END_ENDED
+END_NO_RESULT = commands.END_NO_RESULT
+ENDS = commands.ENDS
+
 # #4139: the permission action and tool name the installed CLI's version 2
 # settings document for running a command, and the name the event stream used
 # before it. The documentation does not say which name the stream carries, so
