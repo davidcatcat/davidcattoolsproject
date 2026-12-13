@@ -33,17 +33,9 @@ _TUI_KEYS = frozenset({'updated_at', 'stage', 'name', 'executor', 'prs', 'owner'
 
 
 def validator_fingerprint():
-    """Hash the names and contents of the Python validators in this package."""
-    package = Path(__file__).resolve().parent
-    digest = hashlib.sha256()
-    for source in sorted(package.glob('*.py'), key=lambda item: item.name):
-        name = source.name.encode('utf-8')
-        contents = source.read_bytes()
-        digest.update(len(name).to_bytes(4, 'big'))
-        digest.update(name)
-        digest.update(len(contents).to_bytes(8, 'big'))
-        digest.update(contents)
-    return digest.hexdigest()
+    """Hash the names and contents of the Python modules used by this index."""
+    from .task_index_fingerprint import validator_fingerprint as _compute_fingerprint
+    return _compute_fingerprint()
 
 
 def _stat_key(path):
