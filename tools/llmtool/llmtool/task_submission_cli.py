@@ -63,6 +63,7 @@ from . import skill_ledger
 from . import skill_manifest
 from . import source_freshness
 from . import start_failure
+from . import task_show_test_summary
 from .task_update_branch import run_task_update_branch  # noqa: F401  (#3215 CLI handler)
 from .supersede_closure import SUPERSEDE_CLOSURE_MAX, SUPERSEDE_CLOSURE_ARGS_INVALID
 from . import trust
@@ -15263,7 +15264,12 @@ def _record_ready_event(store, task_id):
 
 def run_task_show(args, *, store=None, stdout=None):
     store = _command_store(store)
-    _print(_task_view(store.get(args.task_id)), stdout=stdout)
+    record = store.get(args.task_id)
+    view = _task_view(record)
+    summary = task_show_test_summary.summarize(record)
+    if summary is not None:
+        view['test_summary'] = summary
+    _print(view, stdout=stdout)
     return 0
 
 
