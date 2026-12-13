@@ -1552,10 +1552,12 @@ def _claude_usage(raw_usage):
     input_tokens = raw_usage.get('input_tokens')
     output_tokens = raw_usage.get('output_tokens')
     cached_tokens = raw_usage.get('cache_read_input_tokens', 0)
+    cache_creation_tokens = raw_usage.get('cache_creation_input_tokens', 0)
     if (type(input_tokens) is int and input_tokens >= 0 and
             type(output_tokens) is int and output_tokens >= 0 and
-            type(cached_tokens) is int and cached_tokens >= 0):
-        return {'input': input_tokens, 'cached': cached_tokens,
+            type(cached_tokens) is int and cached_tokens >= 0 and
+            type(cache_creation_tokens) is int and cache_creation_tokens >= 0):
+        return {'input': input_tokens + cache_creation_tokens, 'cached': cached_tokens,
                 'output': output_tokens, 'reasoning': 0}
     return 'UNKNOWN'
 

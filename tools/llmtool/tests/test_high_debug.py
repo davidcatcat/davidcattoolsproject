@@ -1856,6 +1856,36 @@ class HighDebugTests(unittest.TestCase):
         self.assertIn('actor=Claude', body.splitlines()[0])
         self.assertIn('Account: reviewer-account', body)
 
+    def test_claude_usage_includes_cache_creation_tokens_and_rejects_malformed(self):
+        report = ''.join('## ' + heading + '\nDetails.\n' for heading in high_debug.REPORT_SECTIONS)
+        report += 'RCA_CONFIRMED'
+        with_creation = {
+            'input_tokens': 100,
+            'cache_read_input_tokens': 20,
+            'cache_creation_input_tokens': 300,
+            'output_tokens': 50,
+        }
+        runner = lambda *, prompt, cwd, output_path: self._claude_completed(
+            report, usage=with_creation)
+        _result, store, _eval, _resolve = self._run_claude_case(report, runner=runner)
+        self.assertEqual(
+            store.entries[0]['usage'],
+            {'input': 400, 'cached': 20, 'output': 50, 'reasoning': 0})
+
+        without_creation = {
+            'input_tokens': 100,
+            'cache_read_input_tokens': 20,
+            'output_tokens': 50,
+        }
+        self.assertEqual(
+            high_debug._claude_usage(without_creation),
+            {'input': 100, 'cached': 20, 'output': 50, 'reasoning': 0})
+
+        for bad in (-1, True, 1.5, '300', None):
+            with self.subTest(cache_creation_input_tokens=bad):
+                malformed = dict(without_creation, cache_creation_input_tokens=bad)
+                self.assertEqual(high_debug._claude_usage(malformed), 'UNKNOWN')
+
     def test_claude_another_observed_model_fails_model_unverified(self):
         report = ''.join('## ' + heading + '\nDetails.\n' for heading in high_debug.REPORT_SECTIONS)
         report += 'RCA_CONFIRMED'
