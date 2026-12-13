@@ -1044,6 +1044,28 @@ class _ClaudeStreamFilter:
                 self._line_buf.extend(tail)
                 return bytes(out)
             if self._line_buf:
+                room = self.max_bytes + 1 - len(self._line_buf)
+                if nl - pos >= room:
+                    # #4151: the line passes the bound in the same chunk that
+                    # carries its newline. Decide from the bounded prefix
+                    # before joining anything, as the path without a newline
+                    # does, so the line is never held whole.
+                    self._line_buf.extend(chunk[pos:pos + room])
+                    if (self._command_ids is not None and
+                            _CLAUDE_USER_PREFIX.match(self._line_buf)):
+                        self._scan = _CommandResultLineScan(self._command_ids)
+                        self._scan.feed(self._line_buf)
+                        self._line_buf.clear()
+                        self._scan.feed(memoryview(chunk)[pos + room:nl])
+                        self._keep(self._scan_line(), out)
+                        pos = nl + 1
+                        continue
+                    if _CLAUDE_DISCARD_PREFIX.match(self._line_buf):
+                        self._line_buf.clear()
+                        pos = nl + 1
+                        continue
+                    self._line_buf.clear()
+                    raise _ClaudeStreamTooLarge()
                 self._line_buf.extend(chunk[pos:nl])
                 line = bytes(self._line_buf)
                 self._line_buf.clear()
@@ -2453,6 +2475,28 @@ class _ClaudeStreamFilter:
                 self._line_buf.extend(tail)
                 return bytes(out)
             if self._line_buf:
+                room = self.max_bytes + 1 - len(self._line_buf)
+                if nl - pos >= room:
+                    # #4151: the line passes the bound in the same chunk that
+                    # carries its newline. Decide from the bounded prefix
+                    # before joining anything, as the path without a newline
+                    # does, so the line is never held whole.
+                    self._line_buf.extend(chunk[pos:pos + room])
+                    if (self._command_ids is not None and
+                            _CLAUDE_USER_PREFIX.match(self._line_buf)):
+                        self._scan = _CommandResultLineScan(self._command_ids)
+                        self._scan.feed(self._line_buf)
+                        self._line_buf.clear()
+                        self._scan.feed(memoryview(chunk)[pos + room:nl])
+                        self._keep(self._scan_line(), out)
+                        pos = nl + 1
+                        continue
+                    if _CLAUDE_DISCARD_PREFIX.match(self._line_buf):
+                        self._line_buf.clear()
+                        pos = nl + 1
+                        continue
+                    self._line_buf.clear()
+                    raise _ClaudeStreamTooLarge()
                 self._line_buf.extend(chunk[pos:nl])
                 line = bytes(self._line_buf)
                 self._line_buf.clear()

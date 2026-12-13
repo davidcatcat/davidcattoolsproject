@@ -96,6 +96,19 @@ class OversizedResultEndTests(unittest.TestCase):
                     {'command': LIST_COMMAND, 'end': commands.END_ENDED}])
 
 
+class _RecordingLineBuf(bytearray):
+    """A line buffer that records the most bytes it ever held."""
+
+    def __init__(self):
+        super().__init__()
+        self.max_len = 0
+
+    def extend(self, data):
+        super().extend(data)
+        if len(self) > self.max_len:
+            self.max_len = len(self)
+
+
 class BoundedMemoryTests(unittest.TestCase):
     def test_the_filter_never_holds_the_oversized_line_whole(self):
         raw = _stream(
@@ -119,6 +132,32 @@ class BoundedMemoryTests(unittest.TestCase):
                             self.assertLessEqual(len(scan._buf), scan.MAX_ID_CHARS)
                 filter_.finish()
                 self.assertLessEqual(held, BOUND + 1)
+
+    def test_a_result_that_passes_the_bound_with_its_newline_is_not_held_whole(self):
+        # The part of the line that completes it arrives together with its
+        # newline, so the filter must choose the scan before joining anything.
+        for failed in (False, True):
+            tool_id = 'toolu_big_failed' if failed else 'toolu_big_ok'
+            line = (json.dumps(_bash_result(tool_id, failed, OVERSIZED)).encode('utf-8')
+                    + b'\n')
+            split = BOUND - 1
+            first, rest = line[:split], line[split:]
+            self.assertGreater(len(rest), BOUND)
+            for name, filter_ in (('host', _host_filter()), ('mac', _mac_filter())):
+                with self.subTest(filter=name, failed=failed):
+                    filter_._line_buf = _RecordingLineBuf()
+                    kept = bytearray()
+                    kept.extend(filter_.feed(_stream(_bash(tool_id, LIST_COMMAND))))
+                    kept.extend(filter_.feed(first))
+                    kept.extend(filter_.feed(rest))
+                    kept.extend(filter_.finish())
+                    # The buffer never held more than the bound plus the byte
+                    # that names the line, though the whole line arrived.
+                    self.assertLessEqual(filter_._line_buf.max_len, BOUND + 1)
+                    end = commands.END_FAILED if failed else commands.END_SUCCEEDED
+                    self.assertEqual(_found(bytes(kept)),
+                                     [{'command': LIST_COMMAND, 'end': end}])
+                    self.assertNotIn(MARKER.encode('utf-8'), kept)
 
 
 class UnchangedLineTests(unittest.TestCase):
