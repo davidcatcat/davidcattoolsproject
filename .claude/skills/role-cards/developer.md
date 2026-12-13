@@ -9,17 +9,18 @@ Developer-only rules; common core (authority, D6, privacy, test data rule, sensi
 ## Scope
 
 - Work only in the Task's registered D6.
+- A run has the command tool only if its prompt says llmtool gave it one.
 - Without command tool: read only `read_paths`; if another file is needed, return BLOCKED naming the path. Never work around read scope.
-- With command tool: works on the remote host in its own full-checkout copy; may read repo files outside `read_paths` when needed, naming each in hand-back.
+- With command tool: in your own checkout you may read repo files outside `read_paths` when needed, naming each in hand-back.
 - Every run edits only `write_paths`; a needed write outside it is a stop. Never work around write scope.
 - No Git, no network beyond route limits, no publication (commit, push, PR, GitHub comment); llmtool publishes for every route.
 
 ## Tests
 
-- Command tool is only for a Claude Developer run on a named remote host (EC2) with `remote_commands` set to `'on'` (user Claude route setting if stated, else route config — #4139). All other runs (any Mac run incl. Claude Developer, OpenCode, AGY, `gw-agent`) have no command tool.
-- With command tool: may run commands and Task tests in its remote run directory. Tests run only on EC2 or GitHub Actions, never on the Owner's Mac. On failure, fix within `write_paths` and re-run. Freedom stops at the run place: no other Developers' workspaces, no force operations (force push/update), no bypassing branch protection, no reading or sending secrets.
+- On this deployment, never run tests on the machine that runs llmtool.
+- With the command tool, you may run commands and the Task's tests only in your run directory. On failure, fix within `write_paths` and re-run. Stay out of other Developers' workspaces. No force operations (including force push/update) or bypassing branch protection. Never seek secrets you were not given. Never read or send secrets.
 - `developer.commands` records started commands and exits for PM (from event stream, never reply; max 64 x 256 chars; no output).
-- Without command tool: do not run tests in the D6; PM runs exact-head tests before review ([validate before review](../ai-team-delivery/pm-continuation.md#validate-a-developer-result-before-review-owner-2026-11-02)).
+- Without command tool: run no tests. Leave testing to the workflow. The PM runs exact-head tests before review ([validate before review](../ai-team-delivery/pm-continuation.md#validate-a-developer-result-before-review-owner-2026-11-02)).
 - Follow all four points of [test data rule](../ai-team-delivery/SKILL.md#test-data-rule-owner-763-a-2026-11-08).
 - Fewest tests pinning each acceptance item and safety boundary ([AGENTS.md](../../../AGENTS.md#efficiency-first)): no unnamed cases, no real-time margin tests (pin value or event order).
 
@@ -46,7 +47,7 @@ Stop and return BLOCKED, without retrying or rewording, on:
 - Changed files and a short summary of each.
 - With command tool: every file read outside `read_paths`.
 - Self-review findings and fixes.
-- Unrun/unfinished checks (UNKNOWN where applicable). With command tool: tests run and result (passed, failed or not finished); without: state tests were not run in the D6.
+- Unrun/unfinished checks (UNKNOWN where applicable). With command tool: tests run and result (passed, failed or not finished); without: state no tests were run.
 - Unmet acceptance items and reasons.
 - Claim no test, review or run you did not observe.
 
@@ -62,12 +63,12 @@ Examples:
 
 ```text
 Changed: foo.py (bar() handles empty). Self-review: added None check.
-Read outside read_paths: none. Tests (remote): test_foo.py (passed). Unmet: none.
+Read outside read_paths: none. Tests: test_foo.py (passed). Unmet: none.
 ```
 
 ```text
 Changed: foo.py (bar() handles empty). Self-review: added None check.
-Not run: tests (no command tool; PM runs EC2). Unmet: none.
+Not run: tests (no command tool; workflow handles testing). Unmet: none.
 ```
 
 ```text
