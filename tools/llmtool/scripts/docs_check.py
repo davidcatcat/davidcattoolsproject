@@ -19,6 +19,16 @@ _GUIDANCE_SPEC.loader.exec_module(guidance_drift_check)
 
 
 REPO = Path(__file__).resolve().parents[3]
+# The common-core and Developer cards are prepended to every Developer prompt;
+# the route tests hold each to CARD_LIMIT bytes so both always fit the prompt
+# prefix. Documentation-only PRs run docs_check instead of the route tests, so
+# a changed card that is over the limit at the PR head must fail here too.
+# The other role cards (PM, Reviewer, Debug) are not gated by this check.
+CARD_LIMIT = 6144
+GATED_CARDS = (
+    "tools/llmtool/cards/common-core.md",
+    "tools/llmtool/cards/developer.md",
+)
 LINK = re.compile(r"(?<!!)\[[^\]]*\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+[^)]*)?\)")
 HEADING = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$")
 HTML_ID = re.compile(r"<a\b[^>]*\bid\s*=\s*['\"]([^'\"]+)['\"]", re.I)
@@ -174,6 +184,15 @@ def check(base: str, head: str) -> list[str]:
                     findings.append(f"{name}: broken relative link {target}")
                 elif parsed.fragment and parsed.fragment not in anchors(destination):
                     findings.append(f"{name}: missing anchor {parsed.fragment} in {link_path or name}")
+    for name in GATED_CARDS:
+        if name not in files:
+            continue
+        path = REPO / name
+        if not path.is_file():
+            continue
+        size = len(path.read_bytes())
+        if size > CARD_LIMIT:
+            findings.append(f"{name}: {size} bytes exceeds the {CARD_LIMIT} byte prompt-prefix limit")
     return findings
 
 
