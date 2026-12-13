@@ -121,6 +121,7 @@ Home LLM work grows by a ladder (Owner 2026-11-10, #120). The PM logs every call
 | T4 | A new file, or up to 3 files; at most 10 KB of context; at most 16 gw-agent turns |
 | T5 | A small feature: up to 4 files; at most 16 KB of context; at most 16 gw-agent turns |
 | T6 | Up to 5 files; at most 24 KB of context; at most 16 gw-agent turns |
+| T7 | Up to 6 files; at most 32 KB of context; at most 24 gw-agent turns |
 
 - gw-agent Developer specs state goals only, with no line numbers or answers (Owner 2026-11-18, [issue #1817](https://github.com/davidcatcat/davidcattoolsproject/issues/1817#issuecomment-6958001740)).
 - The gw-agent turn cap is per Task, not per tier: the optional policy key `gw_agent_max_turns` ([PR #2568](https://github.com/davidcatcat/davidcattoolsproject/pull/2568); default stated in [issue #2603](https://github.com/davidcatcat/davidcattoolsproject/issues/2603)). The per-tier turn values in the table are sizing inputs, not the enforced cap.
