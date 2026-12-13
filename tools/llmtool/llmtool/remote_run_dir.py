@@ -24,7 +24,10 @@ standard input:
   made by llmtool (the log and the diff from the Task's base) into
   ``HISTORY_DIR`` of a prepared directory. The extract is outside every
   Task write path; ``collect`` reports it like any added entry, and the
-  caller removes it from the returned set only when it is unchanged.
+  caller removes it from the returned set only when it is unchanged. The
+  extract never travels in a command line: it reaches the host inside the
+  program text on SSH's standard input (see ``_history_program``), so no
+  argument list on either machine shows it.
 
 Layout. ``prepare`` creates ``<base>/llmtool-run-dir.<32 hex>`` (mode 0700)
 with exactly two entries: ``marker``, a file naming this module and one
@@ -125,8 +128,9 @@ HOST_CODES = frozenset((
     'REMOVE_FAILED', 'HISTORY_EXISTS', 'HISTORY_FAILED'))
 
 # #4200: the history extract. One directory in the run directory holding one
-# file per name, in this order. The whole extract travels in the SSH command
-# line, so it is bounded well below the kernel's single-argument limit.
+# file per name, in this order. The extract travels on SSH's standard input,
+# inside the program text, never in an argument list; the bound keeps the
+# program small.
 HISTORY_DIR = '.llmtool-history'
 HISTORY_FILES = ('log', 'diff')
 HISTORY_MAX_BYTES = 64 * 1024
@@ -149,6 +153,9 @@ HISTORY=".llmtool-history"
 HISTORY_NAMES=("log","diff")
 HISTORY_LIMIT=65536
 HISTWORD=re.compile(r"d[A-Za-z0-9+/=]{0,87384}\Z")
+# #4200: the history extract, set only by the line the Mac puts before this
+# program for the history operation (never from an argument).
+HISTORY_INPUT=globals().get("HISTORY_INPUT")
 CLOEXEC=getattr(os,"O_CLOEXEC",0)
 GIT=["git","-c","gc.auto=0","-c","maintenance.auto=false","-c","fetch.writeCommitGraph=false","-c","core.fsmonitor=false","-C"]
 DEADLINE=None
@@ -733,8 +740,10 @@ def main(args):
         return collect(directory,rest[0],rest[1],*(int(word) for word in rest[2:]))
     if op=="remove" and len(rest)<=1 and all(NONCE.fullmatch(word) for word in rest):
         return remove(directory,rest[0] if rest else None)
-    if op=="history" and len(rest)==len(HISTORY_NAMES) and all(HISTWORD.fullmatch(word) for word in rest):
-        return history(directory,rest)
+    if (op=="history" and not rest and type(HISTORY_INPUT) is tuple and
+            len(HISTORY_INPUT)==len(HISTORY_NAMES) and
+            all(type(word) is str and HISTWORD.fullmatch(word) for word in HISTORY_INPUT)):
+        return history(directory,HISTORY_INPUT)
     raise Fail("ARGUMENT_INVALID")
 
 
@@ -810,10 +819,10 @@ def _relative_ok(path):
             all(part not in ('', '.', '..') for part in path.split('/')))
 
 
-def _call(target, words, timeout, limit, transport):
+def _call(target, words, timeout, limit, transport, script=_HOST_SCRIPT):
     argv = ['ssh', *_SSH_OPTIONS, '--', target, 'python3', *_HOST_PYTHON_FLAGS, *words]
     try:
-        result = (transport or _ssh_transport)(argv, _HOST_SCRIPT, timeout)
+        result = (transport or _ssh_transport)(argv, script, timeout)
     except subprocess.TimeoutExpired:
         raise _Refused(SSH_TIMEOUT) from None
     except OSError:
@@ -992,6 +1001,27 @@ def changed_counts(*, user, host, repo_path, directory, sha, timeout, base, tran
     return reply if developer_stopped_run.valid_files(reply) else None
 
 
+_HISTORY_WORD = re.compile(r'd[A-Za-z0-9+/=]{0,87384}\Z')
+
+
+def _history_program(files):
+    """The host program for the history operation, carrying ``files``.
+
+    One line before the fixed program binds ``HISTORY_INPUT`` to the
+    extract's base64 words; the program is read by the host's Python from
+    SSH's standard input, so the extract is in no argument list on the Mac
+    (the ssh process) or on the host (the Python process), and travels only
+    through the pipe to ssh and the encrypted SSH channel. Each word is
+    checked to hold only base64 characters, so it cannot end its string.
+    """
+    words = tuple('d' + base64.b64encode(files[name]).decode('ascii')
+                  for name in HISTORY_FILES)
+    if not all(_HISTORY_WORD.fullmatch(word) for word in words):
+        raise _Refused(ARGUMENT_INVALID)
+    line = 'HISTORY_INPUT=(' + ''.join('"' + word + '",' for word in words) + ')\n'
+    return line + _HOST_SCRIPT
+
+
 def write_history(*, user, host, directory, files, timeout, base=_DEFAULT_BASE,
                   transport=None):
     """Write the history extract ``files`` into ``HISTORY_DIR`` of ``directory`` (#4200).
@@ -1001,6 +1031,9 @@ def write_history(*, user, host, directory, files, timeout, base=_DEFAULT_BASE,
     file once (mode 0444) in a new directory (mode 0555) and refuses an
     existing entry of that name with ``HISTORY_EXISTS``. The caller owns the
     removal of ``directory``. Success: ``{'ok': True, 'history': HISTORY_DIR}``.
+    The extract is sent inside the program on standard input
+    (``_history_program``); the command line holds only the operation, the
+    time limit, ``base`` and ``directory``.
     """
     target = _target(user, host)
     if target is None or not _absolute(base) or not _count(timeout, 1):
@@ -1012,10 +1045,9 @@ def write_history(*, user, host, directory, files, timeout, base=_DEFAULT_BASE,
             sum(len(files[name]) for name in HISTORY_FILES) > HISTORY_MAX_BYTES):
         return {'ok': False, 'code': ARGUMENT_INVALID}
     words = ['history', str(timeout), base, directory]
-    words.extend('d' + base64.b64encode(files[name]).decode('ascii')
-                 for name in HISTORY_FILES)
     try:
-        value = _call(target, words, timeout, _SMALL_ANSWER_LIMIT, transport)
+        value = _call(target, words, timeout, _SMALL_ANSWER_LIMIT, transport,
+                      _history_program(files))
     except _Refused as exc:
         return {'ok': False, 'code': exc.code}
     if set(value) != {'ok', 'history'} or value['history'] != HISTORY_DIR:

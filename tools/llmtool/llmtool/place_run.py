@@ -64,8 +64,8 @@ PLACE_RUN_ACCEPTED = 'PLACE_RUN_ACCEPTED'
 PLACE_RUN_REQUEST_INVALID = 'PLACE_RUN_REQUEST_INVALID'
 PLACE_RUN_BOUND_MISSING = 'PLACE_RUN_BOUND_MISSING'
 PLACE_RUN_BOUND_INVALID = 'PLACE_RUN_BOUND_INVALID'
-# The executor cannot hold the run to the value given (the local run entry's
-# stream bounds are fixed on main).
+# The executor cannot hold the run to the value given (a stream bound above
+# the local run entry's own maximum).
 PLACE_RUN_BOUND_UNSUPPORTED = 'PLACE_RUN_BOUND_UNSUPPORTED'
 PLACE_RUN_PROMPT_TOO_LARGE = 'PLACE_RUN_PROMPT_TOO_LARGE'
 PLACE_RUN_HISTORY_INVALID = 'PLACE_RUN_HISTORY_INVALID'
@@ -317,10 +317,11 @@ class LocalExecutor:
         route_request = self.route_request
         if not isinstance(route_request, Mapping):
             raise _Refused(PLACE_RUN_REQUEST_INVALID)
-        # The local entry's own stream bounds are fixed; another value cannot
-        # be held and is refused rather than silently replaced.
-        if (limits['stdout_bytes'] != route_base.MAX_STDOUT_BYTES or
-                limits['stderr_bytes'] != route_base.MAX_STDERR_BYTES):
+        # The local entry holds a run to any stream bound up to its own
+        # maximum; a larger value cannot be held and is refused rather than
+        # silently lowered.
+        if (limits['stdout_bytes'] > route_base.MAX_STDOUT_BYTES or
+                limits['stderr_bytes'] > route_base.MAX_STDERR_BYTES):
             raise _Refused(PLACE_RUN_BOUND_UNSUPPORTED)
         if ('timeout' in route_request and
                 route_request['timeout'] != limits['wall_seconds']):
@@ -360,6 +361,8 @@ class LocalExecutor:
             'boundary': self.boundary,
             'snapshot': snapshot,
             'on_launch': on_launch,
+            'max_stdout_bytes': run.bounds['stdout_bytes'],
+            'max_stderr_bytes': run.bounds['stderr_bytes'],
         }
         if self.runner is not None:
             kwargs['runner'] = self.runner

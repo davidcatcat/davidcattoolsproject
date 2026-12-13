@@ -576,7 +576,8 @@ def resolve_route_max_prompt_bytes(route: Any, *,
     return val
 
 
-def _default_runner(argv, cwd, env, timeout, *, on_child=None, stdout_collector=None):
+def _default_runner(argv, cwd, env, timeout, *, on_child=None, stdout_collector=None,
+                    max_stdout_bytes=MAX_STDOUT_BYTES, max_stderr_bytes=MAX_STDERR_BYTES):
     started = time.monotonic()
     deadline = started + timeout
     lifecycle = CLIProcessLifecycle('direct-developer-route', deadline=deadline + 5)
@@ -607,8 +608,8 @@ def _default_runner(argv, cwd, env, timeout, *, on_child=None, stdout_collector=
                     elif key.data == 'stdout' and stdout_collector is not None:
                         stdout_collector.feed(chunk)
                     else:
-                        target, cap = ((out, MAX_STDOUT_BYTES) if key.data == 'stdout'
-                                       else (err, MAX_STDERR_BYTES))
+                        target, cap = ((out, max_stdout_bytes) if key.data == 'stdout'
+                                       else (err, max_stderr_bytes))
                         if len(target) + len(chunk) > cap:
                             raise RouteError('ROUTE_OUTPUT_TOO_LARGE')
                         target.extend(chunk)
@@ -1229,8 +1230,14 @@ def _partial_work_facts(root, snapshot, before, before_status_paths):
 
 def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
               runner=None, boundary, snapshot, on_launch=None, on_delivered=None,
-              on_child=None):
+              on_child=None, max_stdout_bytes=None, max_stderr_bytes=None):
     """Run one route only after dispatch, D6, and OS write-boundary checks.
+
+    ``max_stdout_bytes`` and ``max_stderr_bytes`` (optional, #4200) are the
+    run's own stream bounds: a whole number from 1 up to ``MAX_STDOUT_BYTES``
+    or ``MAX_STDERR_BYTES``. Any other value is refused with
+    <ROUTE>_REQUEST_INVALID before anything is started. None (the default)
+    keeps exactly those maxima.
 
     ``on_launch`` (optional, no arguments) is called once at the launch
     boundary: after request validation, the dispatch/D6 gate, write-boundary
@@ -1252,6 +1259,16 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
     started = time.monotonic()
     if on_launch is not None and not callable(on_launch):
         raise RouteError(_route_code(route, 'REQUEST_INVALID'))
+    stream_caps = {}
+    for key, given, ceiling in (('max_stdout_bytes', max_stdout_bytes, MAX_STDOUT_BYTES),
+                                ('max_stderr_bytes', max_stderr_bytes, MAX_STDERR_BYTES)):
+        if given is None:
+            continue
+        if type(given) is not int or not 1 <= given <= ceiling:
+            raise RouteError(_route_code(route, 'REQUEST_INVALID'))
+        stream_caps[key] = given
+    stdout_cap = stream_caps.get('max_stdout_bytes', MAX_STDOUT_BYTES)
+    stderr_cap = stream_caps.get('max_stderr_bytes', MAX_STDERR_BYTES)
     if on_child is not None and (not callable(on_child) or runner is not None):
         raise RouteError(_route_code(route, 'REQUEST_INVALID'))
     if on_delivered is not None and not callable(on_delivered):
@@ -1393,6 +1410,10 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
         raise RouteError(_route_code(route, 'REQUEST_INVALID')) from None
     execute = runner or _default_runner
     stdout_collector = route.stdout_collector()
+    if ('max_stdout_bytes' in stream_caps and stdout_collector is not None and
+            type(getattr(stdout_collector, 'max_bytes', None)) is int):
+        # A smaller stream bound holds the route's own collector too.
+        stdout_collector.max_bytes = min(stdout_collector.max_bytes, stdout_cap)
     try:
         runner_args = (argv, value['root'], env, value['timeout'])
         runner_kwargs = {}
@@ -1400,6 +1421,8 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
             runner_kwargs['on_child'] = on_child
         if stdout_collector is not None and execute is _default_runner:
             runner_kwargs['stdout_collector'] = stdout_collector
+        if execute is _default_runner:
+            runner_kwargs.update(stream_caps)
         code, stdout, stderr = execute(*runner_args, **runner_kwargs)
     except TimeoutError:
         shutil.rmtree(private_tmp, ignore_errors=True)
@@ -1450,7 +1473,7 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
             stdout_collector.feed(stdout)
             stdout = stdout_collector.finish()
         if (type(code) is not int or type(stdout) is not bytes or type(stderr) is not bytes or
-                len(stdout) > MAX_STDOUT_BYTES or len(stderr) > MAX_STDERR_BYTES):
+                len(stdout) > stdout_cap or len(stderr) > stderr_cap):
             raise RouteError(_route_code(route, 'RUNNER_RESULT_INVALID'))
         try:
             after = snapshot(value['root'])

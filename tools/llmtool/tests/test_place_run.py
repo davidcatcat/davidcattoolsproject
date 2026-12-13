@@ -19,6 +19,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -404,8 +405,10 @@ class LocalBoundTests(_LocalCase):
                                 None),
             'changed_bytes': ({'changed_bytes': 5}, place_run.PLACE_RUN_CHANGED_BYTES_EXCEEDED, None),
             'prompt_bytes': ({'prompt_bytes': 4}, place_run.PLACE_RUN_PROMPT_TOO_LARGE, []),
-            'stdout_bytes': ({'stdout_bytes': 4444}, place_run.PLACE_RUN_BOUND_UNSUPPORTED, []),
-            'stderr_bytes': ({'stderr_bytes': 555}, place_run.PLACE_RUN_BOUND_UNSUPPORTED, []),
+            # A smaller valid stream bound is held (A10); the runner's answer
+            # is well under these values.
+            'stdout_bytes': ({'stdout_bytes': 4444}, None, [MAIN_BOUNDS['wall_seconds']]),
+            'stderr_bytes': ({'stderr_bytes': 555}, None, [MAIN_BOUNDS['wall_seconds']]),
         }
         for name, (change, code, calls) in cases.items():
             with self.subTest(limit=name):
@@ -419,6 +422,86 @@ class LocalBoundTests(_LocalCase):
                 self.assertEqual(record['code'], code or place_run.PLACE_RUN_ACCEPTED, record)
                 if calls is not None:
                     self.assertEqual(runner.calls, calls)
+
+
+def _fake_default_runner(stdout, seen):
+    """Stands in for the local entry's own runner and records the stream bounds it gets."""
+
+    def runner(argv, cwd, env, timeout, **kwargs):
+        seen.append({key: kwargs[key] for key in ('max_stdout_bytes', 'max_stderr_bytes')
+                     if key in kwargs})
+        return 0, stdout, b''
+
+    runner.last_cleanup_status = 'CONFIRMED'
+    return runner
+
+
+class LocalStreamBoundTests(_LocalCase):
+    """A10: the local executor holds a run to the stream bounds given."""
+
+    LINE = _claude_runner()(None, None, None, 1)[1]
+
+    def _placed(self, **change):
+        seen = []
+        runner = _fake_default_runner(self.LINE, seen)
+        with mock.patch.object(routes_base, '_default_runner', runner):
+            executor, request = self.local(None, bounds={**MAIN_BOUNDS, **change})
+            record = place_run.run(request, executor)
+        return record, seen
+
+    def test_a_smaller_stream_bound_is_the_bound_the_run_is_held_to(self):
+        record, seen = self._placed(stdout_bytes=4444, stderr_bytes=555)
+        self.assertTrue(record['ok'], record)
+        self.assertEqual(seen, [{'max_stdout_bytes': 4444, 'max_stderr_bytes': 555}])
+        # An answer longer than the bound refuses the run.
+        small = len(self.LINE) - 1
+        record, seen = self._placed(stdout_bytes=small)
+        self.assertFalse(record['ok'])
+        self.assertEqual(record['code'], 'CLAUDE_RUNNER_RESULT_INVALID')
+        self.assertEqual(seen, [{'max_stdout_bytes': small,
+                                 'max_stderr_bytes': routes_base.MAX_STDERR_BYTES}])
+
+    def test_the_local_runner_ends_a_stream_over_the_given_bound(self):
+        argv = [sys.executable, '-I', '-c', 'import sys; sys.stdout.write("x" * 64)']
+        code, out, err = routes_base._default_runner(argv, str(self.d6), {}, 60,
+                                                     max_stdout_bytes=64)
+        self.assertEqual((code, out), (0, b'x' * 64))
+        with self.assertRaises(routes_base.RouteError) as ctx:
+            routes_base._default_runner(argv, str(self.d6), {}, 60, max_stdout_bytes=63)
+        self.assertEqual(ctx.exception.code, 'ROUTE_OUTPUT_TOO_LARGE')
+
+    def test_a_larger_stream_bound_is_refused_before_launch(self):
+        for change in ({'stdout_bytes': routes_base.MAX_STDOUT_BYTES + 1},
+                       {'stderr_bytes': routes_base.MAX_STDERR_BYTES + 1}):
+            with self.subTest(change=change):
+                record, seen = self._placed(**change)
+                self.assertEqual(record['code'], place_run.PLACE_RUN_BOUND_UNSUPPORTED)
+                self.assertEqual(record['launch_state'], place_run.NOT_LAUNCHED)
+                self.assertEqual(seen, [])
+
+    def test_the_local_entry_without_a_value_keeps_mains_bounds(self):
+        seen = []
+        runner = _fake_default_runner(self.LINE, seen)
+        with mock.patch.object(routes_base, '_default_runner', runner):
+            result = routes_base.run_route(
+                ClaudeRoute({'executable': '/local/bin/claude'}), self.route_request(),
+                gate=lambda: True, boundary=_FakeBoundary(), snapshot=_tree_snapshot)
+        self.assertEqual(result.summary, 'local ok')
+        # No bound is passed, so the runner keeps its own defaults: main's maxima.
+        self.assertEqual(seen, [{}])
+        defaults = inspect.signature(routes_base._default_runner).parameters
+        self.assertEqual((defaults['max_stdout_bytes'].default, defaults['max_stderr_bytes'].default),
+                         (routes_base.MAX_STDOUT_BYTES, routes_base.MAX_STDERR_BYTES))
+
+    def test_the_local_entry_refuses_a_bound_over_its_maximum_before_the_gate(self):
+        gate = mock.Mock(return_value=True)
+        with self.assertRaises(routes_base.RouteError) as ctx:
+            routes_base.run_route(
+                ClaudeRoute({'executable': '/local/bin/claude'}), self.route_request(),
+                gate=gate, boundary=_FakeBoundary(), snapshot=_tree_snapshot,
+                max_stdout_bytes=routes_base.MAX_STDOUT_BYTES + 1)
+        self.assertEqual(ctx.exception.code, 'CLAUDE_REQUEST_INVALID')
+        gate.assert_not_called()
 
 
 class HistoryTests(_PreparedCase):
@@ -460,7 +543,14 @@ class HistoryTests(_PreparedCase):
         record = place_run.run(request, executor)
         self.assertTrue(record['ok'], record)
         self.assertEqual(transport.ops, ['prepare', 'history', 'collect', 'remove'])
+        # A9: the arguments built for the place hold no part of the extract.
+        self.assertEqual(transport.history_words,
+                         ['history', str(MAIN_BOUNDS['wall_seconds']), '/tmp',
+                          transport.directory])
         written = transport.history
+        argv_text = ' '.join(transport.history_argv)
+        for data in written.values():
+            self.assertNotIn(base64.b64encode(data).decode('ascii'), argv_text)
         self.assertLessEqual(sum(map(len, written.values())), 200)
         self.assertIn(b'add a line', written['log'])
         self.assertIn(b'+new line', written['diff'])
@@ -527,8 +617,14 @@ class _HistoryDirTransport(launch._DirTransport):
             payload = {'ok': True, 'directory': words[3], 'commit': words[5]}
         elif words[0] == 'history':
             self.ops.append('history')
+            self.history_argv = list(argv)
+            self.history_words = words
+            # The extract comes inside the program text on standard input.
+            line = script.split('\n', 1)[0]
+            found = re.fullmatch(r'HISTORY_INPUT=\("(d[A-Za-z0-9+/=]*)","(d[A-Za-z0-9+/=]*)",\)',
+                                 line)
             self.history = {name: base64.b64decode(word[1:])
-                            for name, word in zip(rdr.HISTORY_FILES, words[4:])}
+                            for name, word in zip(rdr.HISTORY_FILES, found.groups())}
             payload = {'ok': True, 'history': rdr.HISTORY_DIR}
         elif words[0] == 'collect' and self.history is not None:
             self.ops.append('collect')

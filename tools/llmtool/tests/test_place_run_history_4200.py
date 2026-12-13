@@ -126,6 +126,26 @@ class HostHistoryTests(unittest.TestCase):
             {f'{rrd.HISTORY_DIR}/{name}': ('added', data) for name, data in files.items()})
         self.assertEqual(self.remove(str(run_dir)), {'ok': True, 'state': 'REMOVED'})
 
+    def test_the_extract_travels_in_no_argument_list(self):
+        """A9: only the operation, time, base and directory are arguments."""
+        run_dir = self.prepared()
+        files = {'log': b'commit synthetic-log-marker\n', 'diff': b'+synthetic-diff-marker\n'}
+        self.assertTrue(self.write(run_dir, files)['ok'])
+        argv, _timeout = self.host.calls[-1]
+        self.assertEqual(directory._words(argv), ['history', '120', str(self.base), str(run_dir)])
+        text = ' '.join(argv)
+        for data in files.values():
+            self.assertNotIn(base64.b64encode(data).decode('ascii'), text)
+            self.assertNotIn(data.decode('ascii').strip(), text)
+
+    def test_a_program_without_the_extract_is_refused(self):
+        run_dir = self.prepared()
+        argv = ['ssh', '--', 'x', 'python3', '-I', '-X', 'utf8', '-', 'history', '120',
+                str(self.base), str(run_dir)]
+        done = self.host(argv, rrd._HOST_SCRIPT, 120)
+        self.assertEqual(json.loads(done.stdout), {'ok': False, 'code': rrd.ARGUMENT_INVALID})
+        self.assertFalse((run_dir / rrd.HISTORY_DIR).exists())
+
     def test_a_second_write_is_refused(self):
         run_dir = self.prepared()
         files = {'log': b'', 'diff': b''}
