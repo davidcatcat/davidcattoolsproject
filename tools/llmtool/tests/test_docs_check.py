@@ -131,7 +131,7 @@ class DocsCheckTests(unittest.TestCase):
 
     def _card(self, name, size):
         card = self.repo / name
-        card.parent.mkdir(parents=True)
+        card.parent.mkdir(parents=True, exist_ok=True)
         header = "# Role card\n"
         card.write_text(header + "x" * (size - len(header)), encoding="utf-8")
         return card
