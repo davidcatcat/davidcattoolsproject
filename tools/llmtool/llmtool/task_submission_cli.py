@@ -32,6 +32,7 @@ from .errors import LLMToolError
 from .providers import create_client
 from .providers.cli_lifecycle import CLIHostTermination
 from .task_store import (TaskStore, TaskStoreConflict, new_id, _json_bytes,
+                         BLOCKED_RESULT_CODES,
                          _DIRECT_EXECUTION_FIELDS, _NO_CHANGES_MAX_TURNS,
                          _NO_CHANGES_REASON_MAX_CHARS, valid_provider_evidence,
                          CLAUDE_FAILURE_EXIT_CODE_RANGE, valid_claude_failure_evidence,
@@ -8949,6 +8950,16 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
                 max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
                 execution=execution, expected_developer=expected_developer)
             expected_developer = copy.deepcopy(saved['developer'])
+        elif (rejection is None and changed_paths and
+              _starts_with_stop_marker(getattr(result, 'final_text', None))):
+            # #4144: the run's final answer (its last text event, never the
+            # whole text kept above) declares a stop. The edits stay in D6 for
+            # the PM and nothing is delivered.
+            developer.update(state='BLOCKED',
+                provider_type='opencode-cli', model=model,
+                max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
+                artifact=None, artifact_sha256=None,
+                usage=result.usage, error_code=OPENCODE_BLOCKED_RESULT, execution=execution)
         elif rejection is None:
             developer.update(state='DEVELOPER_RESPONDED',
                 provider_type='opencode-cli', model=model,
@@ -9619,6 +9630,11 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         elif not changed_paths and not raw and _is_agy_blocked_reply(summary):
             developer.update(state='BLOCKED', error_code='AGY_BLOCKED',
                              artifact=None, artifact_sha256=None)
+        elif changed_paths and raw and _starts_with_stop_marker(summary):
+            # #4144: a changed worktree whose final answer declares a stop is
+            # not delivered; the edits stay in D6 for the PM.
+            developer.update(state='BLOCKED', error_code=AGY_BLOCKED_RESULT,
+                             artifact=None, artifact_sha256=None)
         # #2503: the PM sees AGY's own reply (for example BLOCKED with the
         # missing read paths), whether or not the worktree changed.
         _attach_developer_reply(developer, summary)
@@ -9838,7 +9854,24 @@ def _claude_no_changes_diagnosis(raw, sent_texts):
 # developer.reported.summary (Developer-reported, unverified). The bound is the
 # TaskStore limit for the reported object as ASCII JSON.
 CLAUDE_REPLY_MAX_REPORTED_BYTES = 8 * 1024
-CLAUDE_BLOCKED_RESULT = 'CLAUDE_BLOCKED_RESULT'
+# #4144: each route's stop code for a run that changed files but whose final
+# answer starts with a Developer card stop marker (see _starts_with_stop_marker).
+CLAUDE_BLOCKED_RESULT = BLOCKED_RESULT_CODES['claude']
+OPENCODE_BLOCKED_RESULT = BLOCKED_RESULT_CODES['opencode']
+AGY_BLOCKED_RESULT = BLOCKED_RESULT_CODES['agy']
+GW_AGENT_BLOCKED_RESULT = BLOCKED_RESULT_CODES['gw-agent']
+CODEX_BLOCKED_RESULT = BLOCKED_RESULT_CODES['codex']
+_BLOCKED_RESULT_CODES = tuple(BLOCKED_RESULT_CODES.values())
+# The Developer card's markers (role-cards/developer.md, Output format).
+DEVELOPER_STOP_MARKERS = ('BLOCKED:', 'SPEC_MISMATCH:')
+
+
+def _starts_with_stop_marker(final_answer):
+    """#4144: True only when a run's final answer starts with a card stop marker.
+
+    Only a leading marker counts; one later in the text does not."""
+    return (type(final_answer) is str and
+            final_answer.lstrip().startswith(DEVELOPER_STOP_MARKERS))
 # The whole reply is screened before any cut (#2281: 5 MiB screen bound).
 _CLAUDE_REPLY_SCREEN_LIMIT = 5 * 1024 * 1024
 CLAUDE_REPLY_TRUNCATED = ' [truncated]'
@@ -9991,7 +10024,7 @@ def _advance_no_change_reply(record):
     CLAUDE_REPLY_WITHHELD text, never a reworded reply."""
     developer = record.get('developer') if type(record) is dict else None
     if (type(developer) is not dict or developer.get('state') != 'BLOCKED' or
-            developer.get('error_code') not in ('CLAUDE_NO_CHANGES', CLAUDE_BLOCKED_RESULT)):
+            developer.get('error_code') not in ('CLAUDE_NO_CHANGES', *_BLOCKED_RESULT_CODES)):
         return None
     summary = _stored_developer_reply_summary(record)
     if summary is None:
@@ -10828,7 +10861,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         # deliverable diff. Leave the edits in D6 for the PM.
         parsed_reply = getattr(route, 'parsed_cli_result', None)
         reply = parsed_reply.get('result') if type(parsed_reply) is dict else None
-        if type(reply) is str and reply.lstrip().startswith(('BLOCKED:', 'SPEC_MISMATCH:')):
+        if _starts_with_stop_marker(reply):
             raise RouteError(CLAUDE_BLOCKED_RESULT)
         artifact = raw.decode('utf-8', 'strict')
         usage = _normalize_agy_usage(result.usage)
@@ -11931,6 +11964,19 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                 getattr(result, 'provider_evidence', None), 'gw-agent'))
         # #2503: keep the home LLM's own final reply for the PM.
         _attach_developer_reply(developer, getattr(result, 'summary', None))
+        if changed_paths and raw and _starts_with_stop_marker(getattr(result, 'summary', None)):
+            # #4144: the final answer declares a stop: not delivered, and the
+            # edits stay in D6 for the PM (the result write below is recorded,
+            # so the partial-write restore never undoes them). Only a responded
+            # result may replace the dispatched model alias (worker_dispatch),
+            # and usage may name only the record's model (TaskStore); the
+            # served model stays in model_provenance.
+            developer.update(state='BLOCKED', error_code=GW_AGENT_BLOCKED_RESULT,
+                             artifact=None, artifact_sha256=None,
+                             model=expected_developer.get('model'),
+                             usage=(None if usage is None else
+                                    {key: value for key, value in usage.items()
+                                     if key != 'served_model'}))
         _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
         site.after_result(result.session_id, task_input)
         # #1535: a D6 keeps the first gw-agent session it took. A later PM Task
@@ -11995,6 +12041,10 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
         raise
     # The result is recorded; nothing after this undoes it.
     partial_hook = None
+    if developer['state'] != 'DEVELOPER_RESPONDED':
+        # #4144: a declared stop starts no result event.
+        _print(_task_view(store.get(task['task_id'])))
+        return 1
     return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
 
 
@@ -12669,6 +12719,13 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
                 developer['blocked_reason'] = _screen_text(result.blocked_reason, 2048)
             except LLMToolError:
                 developer.pop('blocked_reason', None)
+        elif artifact and _starts_with_stop_marker(getattr(result, 'summary', None)):
+            # #4144: a DONE answer whose summary (the Developer's own text in
+            # the final JSON answer) starts with a card stop marker is not
+            # delivered; the edits stay in D6 for the PM.
+            developer.update(state='BLOCKED', error_code=CODEX_BLOCKED_RESULT,
+                             artifact=None, artifact_sha256=None,
+                             execution=execution, usage=result.usage)
         else:
             developer.update(state='DEVELOPER_RESPONDED', artifact=artifact,
                 artifact_sha256=hashlib.sha256(artifact.encode('utf-8')).hexdigest(),

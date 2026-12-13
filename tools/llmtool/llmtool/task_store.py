@@ -1145,6 +1145,14 @@ _DEVELOPER_EXECUTOR_TASK_FIELDS = frozenset(('executor_task_id',))
 _DEVELOPER_INVALID_FINAL_FIELDS = frozenset(('result_status', 'final_answer'))
 _CLAUDE_RESULT_FIELDS = frozenset(('claude_result',))
 _DEVELOPER_CALLBACK_FIELDS = _DEVELOPER_FIELDS | frozenset(('direct_result_callback',))
+# #4144: a route's stop for a run that changed files but whose final answer
+# starts with a Developer card stop marker. Routes whose records are otherwise
+# never BLOCKED may be BLOCKED under exactly this code.
+BLOCKED_RESULT_CODES = {
+    'claude': 'CLAUDE_BLOCKED_RESULT', 'agy': 'AGY_BLOCKED_RESULT',
+    'opencode': 'OPENCODE_BLOCKED_RESULT', 'gw-agent': 'GW_AGENT_BLOCKED_RESULT',
+    'codex': 'CODEX_BLOCKED_RESULT',
+}
 _DEVELOPER_GW_AUDIT_FIELDS = frozenset((
     'audit_sha256', 'audit_copy_path_sha256', 'changed_files'))
 # #1815: resolved Developer run timeout, optional on every developer shape.
@@ -5130,7 +5138,9 @@ def _validate(record, *, strict=True, repository_pattern=None):
                     (token_cap_required and developer['max_tokens'] is None))):
                 _fail()
             if dev_state == 'BLOCKED' and (
-                    developer['provider_profile'] not in ('agy', 'claude') or
+                    (developer['provider_profile'] not in ('agy', 'claude') and
+                     developer['error_code'] !=
+                     BLOCKED_RESULT_CODES.get(developer['provider_profile'])) or
                     developer['provider_type'] != expected_provider or
                     developer['error_code'] is None or artifact is not None):
                 _fail()

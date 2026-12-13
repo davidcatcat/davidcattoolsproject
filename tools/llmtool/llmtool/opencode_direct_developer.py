@@ -166,6 +166,9 @@ class DirectResult:
     fallback_reason: str | None = None
     # #4028: the name of the remote host that ran it; None for a run on the Mac.
     executed_host: str | None = None
+    # #4144: the run's final answer (its last text event), unlike ``text``,
+    # which is the whole run's text stream. None when the run wrote no text.
+    final_text: str | None = None
 
 
 def _reject(code):
@@ -809,6 +812,26 @@ def parse_json_events(raw, *, step_limit=DEFAULT_AGENT_STEPS):
     return sid, output_text or None, usage
 
 
+def final_answer(raw):
+    """#4144: the text of the last text event in raw's valid JSON prefix, else None.
+
+    ``parse_json_events`` joins every text event of the run; the Developer's
+    final answer is only the last one, so earlier text never decides a stop.
+    Never raises."""
+    try:
+        events, _ = _json_event_prefix(raw) if type(raw) is bytes else ([], False)
+    except Exception:
+        return None
+    final = None
+    for event in events:
+        if type(event) is dict and event.get('type') == 'text':
+            part = event.get('part')
+            value = part.get('text') if type(part) is dict else event.get('text')
+            if type(value) is str:
+                final = value
+    return final
+
+
 def summarize_events(raw, *, step_limit=DEFAULT_AGENT_STEPS):
     """Return a bounded integer summary of the valid JSON event prefix."""
     try:
@@ -1186,6 +1209,7 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
         launch_state=launch_state,
         executed_on='HOST',
         executed_host=host_name,
+        final_text=final_answer(raw),
     )
 
 
@@ -1582,4 +1606,5 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                         event_summary=summarize_events(raw, step_limit=steps),
                         provider_evidence=step_usage_evidence(_json_event_prefix(raw)[0]),
                         stderr_excerpt=developer_stderr.safe_excerpt(bytes(stderr)),
-                        fallback_reason=fallback_reason)
+                        fallback_reason=fallback_reason,
+                        final_text=final_answer(raw))
