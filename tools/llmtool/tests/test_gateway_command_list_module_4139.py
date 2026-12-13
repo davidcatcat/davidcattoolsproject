@@ -40,7 +40,7 @@ class CommandEvidenceItemsTest(unittest.TestCase):
     """Pins behaviour with a rule and values supplied by the test."""
 
     def test_one_item_per_string_in_order_with_given_rule_and_end(self):
-        commands = ('alpha', 'beta', 'gamma')
+        commands = ['alpha', 'beta', 'gamma']
         items = command_evidence_items(commands, 10, _kept_text,
                                        'no-result-known')
         self.assertEqual(
@@ -71,14 +71,14 @@ class CommandEvidenceItemsTest(unittest.TestCase):
                                                 end='e'), [])
 
     def test_limit_below_the_count_keeps_all(self):
-        commands = ('only',)
+        commands = ['only']
         items = command_evidence_items(commands, 1, _kept_text, end='e')
         self.assertEqual(items, [{'command': 'kept:only', 'end': 'e'}])
 
 
 class LimitTest(unittest.TestCase):
     def test_only_the_first_up_to_the_bound_are_kept(self):
-        commands = ('a', 'b', 'c', 'd', 'e')
+        commands = ['a', 'b', 'c', 'd', 'e']
         items = command_evidence_items(commands, 2, _kept_text, end='e')
         self.assertEqual(
             items,
@@ -86,7 +86,7 @@ class LimitTest(unittest.TestCase):
              {'command': 'kept:b', 'end': 'e'}])
 
     def test_bound_equal_to_the_count_keeps_them_all(self):
-        commands = ('a', 'b')
+        commands = ['a', 'b']
         items = command_evidence_items(commands, 2, _kept_text, end='e')
         self.assertEqual(
             items,
@@ -154,7 +154,7 @@ class RefusalTest(unittest.TestCase):
         # Nothing of it is kept: the call raises; no item, partial item
         # or kept text can be observed from it.
         with self.assertRaises(CommandListError):
-            command_evidence_items(['alpha', 'beta'], 1, _kept_text,
+            command_evidence_items(['alpha', 'beta'], 0, _kept_text,
                                    end='e')
         with self.assertRaises(CommandListError):
             command_evidence_items(['alpha', 7], 3, _kept_text, end='e')
