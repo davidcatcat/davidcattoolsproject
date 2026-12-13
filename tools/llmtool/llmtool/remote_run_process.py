@@ -14,7 +14,7 @@ import time
 from collections.abc import Mapping
 from typing import Any, Callable, Sequence
 
-from . import claude_run_commands
+from . import claude_run_commands, opencode_run_commands
 from .developer_routes.base import MAX_STDERR_BYTES, MAX_STDOUT_BYTES, RouteError
 
 # #4139: the command limits the host script and the receipt filter keep a
@@ -944,6 +944,22 @@ def _claude_kept_result_line(item, command_ids):
     return json.dumps(compact, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
 
 
+class _Activity:
+    """Count complete events before the output filters discard any of them."""
+
+    def __init__(self):
+        self.count = 0
+        self.last = None
+
+    def event(self):
+        self.count += 1
+        self.last = time.monotonic()
+
+    def timeout_frame(self, stopped):
+        age = '-' if self.last is None else max(0, round((stopped - self.last) * 1000))
+        return f'T 1 {self.count} {age}\n'.encode('ascii')
+
+
 class _ClaudeStreamFilter:
     def __init__(self, max_bytes, commands=False, withheld=None):
         # #4139: withheld is the command decision (_claude_command_withheld,
@@ -951,6 +967,7 @@ class _ClaudeStreamFilter:
         self.max_bytes = max_bytes
         self._command_ids = set() if commands is True else None
         self._withheld = _claude_command_withheld if withheld is None else withheld
+        self.activity = _Activity()
         self._kept_count = 0
         self._line_buf = bytearray()
         self._discard_until_newline = False
@@ -970,6 +987,7 @@ class _ClaudeStreamFilter:
         event_type = item.get('type')
         if type(event_type) is not str:
             return stripped + b'\n'
+        self.activity.event()
         if event_type == 'result':
             return stripped + b'\n'
         if event_type == 'assistant':
@@ -995,6 +1013,8 @@ class _ClaudeStreamFilter:
             nl = chunk.find(b'\n')
             if nl == -1:
                 return bytes(out)
+            # The bounded prefix identified a user or system event.
+            self.activity.event()
             self._discard_until_newline = False
             pos = nl + 1
         while pos < len(chunk):
@@ -1032,14 +1052,20 @@ class _ClaudeStreamFilter:
 class _OpenCodeStreamFilter(_ClaudeStreamFilter):
     """Keep OpenCode events, projecting Bash calls down to command evidence."""
 
+    observe_only = False
+
     def _process_line(self, raw_line):
         try:
             item = json.loads(raw_line.decode('utf-8'), object_pairs_hook=_claude_unique_pairs,
                               parse_constant=_claude_reject_constant)
         except (UnicodeError, ValueError, TypeError, RecursionError):
-            return b'invalid\n'
+            return None if self.observe_only else b'invalid\n'
         if type(item) is not dict:
-            return b'invalid\n'
+            return None if self.observe_only else b'invalid\n'
+        if type(item.get('type')) is str:
+            self.activity.event()
+        if self.observe_only:
+            return None
         part = item.get('part')
         if (item.get('type') != 'tool_use' or type(part) is not dict or
                 part.get('tool') != 'bash'):
@@ -1680,7 +1706,8 @@ def _main():
             # The CLI exec succeeded after all: it was launched.
             _write_frame(b'S\n')
             if deadline_hit:
-                _write_frame(b'T 1\n')
+                _write_frame(b'T 1 0 -\n' if claude_stream or opencode_settings is not None
+                             else b'T 1\n')
                 return 0
             return 1
         if final == 'exec_failed':
@@ -1709,8 +1736,21 @@ def _main():
     err_total = 0
     stream_filter = (_ClaudeStreamFilter(max_stdout, commands=claude_commands)
                      if claude_stream else None)
-    if opencode_settings is not None and payload.get('opencode_commands') is True:
-        stream_filter = _OpenCodeStreamFilter(max_stdout)
+    observer = None
+    if opencode_settings is not None:
+        if payload.get('opencode_commands') is True:
+            stream_filter = _OpenCodeStreamFilter(max_stdout)
+        else:
+            # Preserve the unfiltered byte stream and its original size bound.
+            observer = _OpenCodeStreamFilter(max_stdout)
+            observer.observe_only = True
+    activity_filter = stream_filter or observer
+
+    def timeout_frame(cleaned, stopped):
+        if cleaned and activity_filter is not None:
+            return activity_filter.activity.timeout_frame(stopped)
+        return b'T 1\n' if cleaned else b'T 0\n'
+
     selector = None
     cleanup_done = False
     # Everything from here to the end of the run, including the spawn frame
@@ -1735,16 +1775,22 @@ def _main():
         while selector.get_map():
             if _stdout_closed(poller):
                 return 1
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
                 cleaned = _kill_process_tree(proc, timeout)
                 cleanup_done = True
                 if cleaned:
                     _write_terminated_record(launch_record_path, boot_id)
-                _write_frame(b'T 1\n' if cleaned else b'T 0\n')
+                _write_frame(timeout_frame(cleaned, now))
                 return 0
             for key, _ in selector.select(min(remaining, 0.1)):
                 chunk = os.read(key.fileobj.fileno(), 8192)
+                if key.data == b'O' and observer is not None and out_total + len(chunk) <= max_stdout:
+                    if chunk:
+                        observer.feed(chunk)
+                    else:
+                        observer.finish()
                 if not chunk:
                     if key.data == b'O' and stream_filter is not None:
                         try:
@@ -1795,13 +1841,14 @@ def _main():
         while True:
             if _stdout_closed(poller):
                 return 1
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
                 cleaned = _kill_process_tree(proc, timeout)
                 cleanup_done = True
                 if cleaned:
                     _write_terminated_record(launch_record_path, boot_id)
-                _write_frame(b'T 1\n' if cleaned else b'T 0\n')
+                _write_frame(timeout_frame(cleaned, now))
                 return 0
             try:
                 code = proc.wait(timeout=min(remaining, 0.1))
@@ -2210,6 +2257,9 @@ def _start_anchored_transport(
 
 
 class _RemoteTimeout(TimeoutError):
+    stopped_run = None
+    commands = None
+
     def __init__(self, cleanup_confirmed: bool) -> None:
         super().__init__('remote process timed out')
         self.cleanup_confirmed = cleanup_confirmed
@@ -2430,6 +2480,17 @@ class _ClaudeStreamFilter:
         return bytes(out)
 
 
+def _command_events(stdout):
+    for line in stdout.split(b'\n'):
+        try:
+            event = json.loads(line.decode('utf-8'), object_pairs_hook=_claude_unique_pairs,
+                               parse_constant=_claude_reject_constant)
+        except (UnicodeError, ValueError, TypeError, RecursionError):
+            continue
+        if type(event) is dict:
+            yield event
+
+
 def _parse_framed_output(
     raw: bytes,
     *,
@@ -2441,6 +2502,7 @@ def _parse_framed_output(
     progress: dict[str, bool] | None = None,
     claude_stream: bool = False,
     claude_commands: bool = False,
+    opencode_commands: bool = False,
 ) -> tuple[int, bytes, bytes]:
     if not raw.startswith(_STARTED_HEADER):
         raise RouteError(REMOTE_CONNECTION_FAILED, facts={'result_known': False})
@@ -2500,6 +2562,20 @@ def _parse_framed_output(
             progress['not_spawned'] = True
             raise _RemoteHostRefusal(_HOST_REFUSAL_CODES[header])
 
+        if header.startswith(b'T 1 ') and seen['spawned'] and pos == total_len:
+            match = re.fullmatch(rb'T 1 (0 -|[1-9][0-9]{0,17} [0-9]{1,18})', header)
+            if match is None:
+                raise _contradiction()
+            count, age = match[1].split()
+            stop = _RemoteTimeout(True)
+            stop.stopped_run = {'launch_state': LAUNCH_STATE_LAUNCHED, 'stop_confirmed': True,
+                                'event_count': int(count),
+                                'last_event_age_ms': None if age == b'-' else int(age)}
+            if claude_commands:
+                stop.commands = claude_run_commands.collect_commands(_command_events(out_buf))
+            elif opencode_commands:
+                stop.commands = opencode_run_commands.collect_commands(_command_events(out_buf))
+            raise stop
         if header in (b'T', b'T 1'):
             if seen['not_spawned']:
                 if pos != total_len:
@@ -2769,6 +2845,7 @@ def build_remote_runner(
         timeout: int | float,
     ) -> tuple[int, bytes, bytes]:
         del cwd, env
+        runner.last_stop = None
         runner.last_cleanup_status = 'UNKNOWN'
         runner.last_boot_id = None
         runner.last_launch_state = LAUNCH_STATE_NOT_LAUNCHED
@@ -2879,6 +2956,13 @@ def build_remote_runner(
         # From here on the command may reach the host: only the host's own
         # frames can prove a launch or a non-launch.
         runner.last_launch_state = LAUNCH_STATE_UNCERTAIN
+
+        def record_timeout(rto):
+            runner.last_boot_id = boot_id_holder[0]
+            runner.last_cleanup_status = 'CONFIRMED' if rto.cleanup_confirmed else 'UNKNOWN'
+            if rto.stopped_run is not None:
+                runner.last_stop = (rto.stopped_run, rto.commands)
+
         try:
             result = execute_transport(tuple(ssh_argv), script, report_wait)
         except (subprocess.TimeoutExpired, TimeoutError) as exc:
@@ -2897,10 +2981,10 @@ def build_remote_runner(
                         progress=progress,
                         claude_stream=is_claude_stream,
                         claude_commands=is_claude_commands,
+                        opencode_commands=payload.get('opencode_commands') is True,
                     )
                 except _RemoteTimeout as rto:
-                    runner.last_boot_id = boot_id_holder[0]
-                    runner.last_cleanup_status = 'CONFIRMED' if rto.cleanup_confirmed else 'UNKNOWN'
+                    record_timeout(rto)
                     raise TimeoutError('remote runner timed out') from None
                 except _RemoteOutputTooLarge as rotl:
                     runner.last_boot_id = boot_id_holder[0]
@@ -2944,10 +3028,10 @@ def build_remote_runner(
                 progress=progress,
                 claude_stream=is_claude_stream,
                 claude_commands=is_claude_commands,
+                opencode_commands=payload.get('opencode_commands') is True,
             )
         except _RemoteTimeout as rto:
-            runner.last_boot_id = boot_id_holder[0]
-            runner.last_cleanup_status = 'CONFIRMED' if rto.cleanup_confirmed else 'UNKNOWN'
+            record_timeout(rto)
             raise TimeoutError('remote runner timed out') from None
         except _RemoteOutputTooLarge as rotl:
             runner.last_boot_id = boot_id_holder[0]

@@ -942,6 +942,8 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
         account_name=account_name, run_fn=run_fn, timeout=request['timeout'],
         dir_transport=dir_transport, process_transport=process_transport)
     kind, code = remote_outcome(remote)
+    if kind == REMOTE_OUTCOME_FAILED and code == 'CLAUDE_TIMEOUT' and command_tool:
+        route._run_commands = remote.get('stop_commands')
     launch_state = remote.get('launch_state') if type(remote) is dict else None
     return {'remote': remote, 'kind': kind, 'code': code, 'result': observed['result'],
             'error': observed['error'], 'launch_state': launch_state}

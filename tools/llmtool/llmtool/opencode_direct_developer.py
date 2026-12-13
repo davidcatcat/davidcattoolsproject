@@ -103,9 +103,10 @@ class DirectOpenCodeError(LLMToolError):
                  started_at=None, ended_at=None, native_session_id=None,
                  provider_evidence=None, stderr_excerpt=None,
                  launch_state=None, fallback_reason=None, executed_host=None,
-                 executed_on=None, commands=None, commands_code=None):
+                 executed_on=None, commands=None, commands_code=None, stopped_run=None):
         super().__init__('OpenCode Developer execution unavailable; details omitted')
         self.direct_opencode_code = code
+        self.stopped_run = stopped_run
         self.commands = commands
         # Set only when the named-host command screen refused, so a caller can
         # see that the tool was withheld and why.
@@ -1105,6 +1106,11 @@ def _remote_error(remote, *, source_bytes, source_file_count,
                   commands_code=None):
     """Build the caller's error from the remote run's own result."""
     launch_state = _remote_launch_state(remote)
+    stopped_run = None
+    if launch_state == _REMOTE_LAUNCHED and _remote_code(remote) == 'REMOTE_RUN_TIMEOUT':
+        stopped_run = remote.get('stopped_run')
+        if commands is not None:
+            commands = remote.get('stop_commands', commands)
     return DirectOpenCodeError(
         _remote_code(remote),
         # An uncertain launch was not proved not to start: never report it as
@@ -1125,6 +1131,7 @@ def _remote_error(remote, *, source_bytes, source_file_count,
         fallback_reason=fallback_reason,
         executed_host=(host if launch_state != _REMOTE_NOT_LAUNCHED else None),
         commands=commands if launch_state == _REMOTE_LAUNCHED else None,
+        stopped_run=stopped_run,
         commands_code=commands_code,
     )
 
