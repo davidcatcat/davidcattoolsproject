@@ -41,13 +41,16 @@ def _record(common_dir, declared=(REMOVED, KEPT)):
     return {
         'task_id': '1' * 32, 'run_id': '2' * 32,
         'pm_session_id': 'pm-' + '3' * 32, 'successive_failures': 0,
+        # The live PM runtime the receipt event is delivered to.
+        'backend_session_semantics': 'ACTIVE_PM_RUNTIME_NO_PROVIDER_CALL',
+        'pm_provenance': {'source': 'ACTIVE_PM_RUNTIME', 'provider_invoked': False},
         'developer': {'state': 'DEVELOPER_RESPONDED', 'read_paths': [],
                       'write_paths': [_path(name) for name in declared]},
         'completion': {'executor_task_id': 'executor-3989',
                        'evidence': {'common_dir': common_dir,
                                     'result': {'result_head': HEAD}}},
         'remote_test_receipts': [], 'remote_test_outcomes': [],
-        'completion_events': [],
+        'completion_events': [], 'completion_event_tombstones': [],
     }
 
 
@@ -75,6 +78,13 @@ class _Store:
     def append_remote_test_receipt(self, task_id, saved):
         self.receipts.append(saved)
         return saved
+
+    def append_remote_test_outcome(self, task_id, outcome):
+        # A refused or failed attempt is recorded, so the test fails on it.
+        self.task['remote_test_outcomes'].append(outcome)
+        return {'outcome': outcome,
+                'counter': len(self.task['remote_test_outcomes']) - 1,
+                'created': True}
 
     def record_completion_event(self, task_id, **event):
         return {'event': dict(event, task_id=task_id), 'created': True}
