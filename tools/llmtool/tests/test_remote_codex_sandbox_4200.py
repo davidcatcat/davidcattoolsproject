@@ -134,7 +134,7 @@ class CodexRunTests(_CodexCase):
         # Codex home are writable, the home only at the fixed sandbox path.
         calls = sbx._read_log(self.log)
         self.assertEqual(len(calls), 2)
-        self.assertIn(calls[0]['argv'][-1], ('/usr/bin/true', '/bin/true'))
+        self.assertIn(rrp.SANDBOX_PROBE_STEP, calls[0]['argv'])
         options, binds, command = sbx._split_sandbox_argv(calls[-1]['argv'])
         run_real = os.path.realpath(self.run_dir)
         codex_real = os.path.realpath(self.codex_home)

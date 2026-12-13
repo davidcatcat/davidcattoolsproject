@@ -95,15 +95,15 @@ def _make_sandbox_tool(directory: Path, *, log_path: Path | None = None,
     if exit_code is not None:
         lines.append(f'sys.exit({exit_code})')
     if fail_run:
-        lines.append(f'if sys.argv[-1] not in {_PROBE_COMMANDS!r}:\n    sys.exit(1)')
+        lines.append(f'if {rrp.SANDBOX_PROBE_STEP!r} not in sys.argv:\n    sys.exit(1)')
     if drop_status_fd:
         lines.append(
-            f'if sys.argv[-1] not in {_PROBE_COMMANDS!r}:\n'
+            f'if {rrp.SANDBOX_PROBE_STEP!r} not in sys.argv:\n'
             '    os.closerange(3, 256)'
         )
     if status_bytes is not None:
         lines.append(
-            f'if sys.argv[-1] not in {_PROBE_COMMANDS!r}:\n'
+            f'if {rrp.SANDBOX_PROBE_STEP!r} not in sys.argv:\n'
             '    _cmd = sys.argv[sys.argv.index("--") + 1:]\n'
             f'    os.write(int(_cmd[5]), {status_bytes!r})\n'
             '    sys.exit(0)'
@@ -915,10 +915,13 @@ class SandboxCommandTests(unittest.TestCase):
         probe, run = calls
         expected = self._expected_options(run_real, cfg_real, cli_real)
 
-        # The probe runs the same confinement with a no-op command, before the
-        # launch record exists; the CLI runs only after the record is made.
-        self.assertEqual(probe['argv'][1:-1], expected + ['--'])
-        self.assertIn(probe['argv'][-1], ('/usr/bin/true', '/bin/true'))
+        # The probe runs the same confinement with the confinement probe, before
+        # the launch record exists; the CLI runs only after the record is made.
+        probe_sep = probe['argv'].index('--')
+        self.assertEqual(probe['argv'][1:probe_sep], expected)
+        probe_cmd = probe['argv'][probe_sep + 1:]
+        self.assertIn(probe_cmd[0], _LAUNCH_INTERPRETERS)
+        self.assertEqual(probe_cmd[1:5], ['-I', '-S', '-c', rrp.SANDBOX_PROBE_STEP])
         self.assertFalse(probe['watch_exists'])
         self.assertEqual(run['argv'][:len(expected) + 2], [str(self.tool), *expected, '--'])
         # #3915 F1: the CLI gets the resolved (protected) config path.
@@ -1056,7 +1059,7 @@ class SandboxCommandTests(unittest.TestCase):
         self._assert_refused_before_launch(runner, rrp.REMOTE_SANDBOX_UNAVAILABLE)
         calls = _read_log(self.log)
         self.assertEqual(len(calls), 1)
-        self.assertIn(calls[0]['argv'][-1], ('/usr/bin/true', '/bin/true'))
+        self.assertIn(rrp.SANDBOX_PROBE_STEP, calls[0]['argv'])
         self.assertFalse(calls[0]['watch_exists'])
 
     def _home_transport(self, **home):
@@ -1147,7 +1150,7 @@ class SandboxCommandTests(unittest.TestCase):
         self.assertIs(terminated['terminated'], True)
         calls = _read_log(self.log)
         self.assertEqual(len(calls), 2)
-        self.assertIn(calls[0]['argv'][-1], _PROBE_COMMANDS)
+        self.assertIn(rrp.SANDBOX_PROBE_STEP, calls[0]['argv'])
         self.assertTrue(calls[1]['watch_exists'])
 
     def test_sandbox_failing_after_a_passing_probe_is_unavailable(self):

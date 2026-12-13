@@ -14,7 +14,7 @@ import time
 from collections.abc import Mapping
 from typing import Any, Callable, Sequence
 
-from . import claude_run_commands, opencode_run_commands, remote_run_codex_kind
+from . import claude_run_commands, opencode_run_commands, remote_run_codex_kind, remote_sandbox_evidence
 from .developer_routes.base import MAX_STDERR_BYTES, MAX_STDOUT_BYTES, RouteError
 
 # #4139: the command limits the host script and the receipt filter keep a
@@ -275,7 +275,9 @@ SANDBOX_LAUNCH_STEP = (
     "os._exit(127)\n"
 )
 
-_REMOTE_SCRIPT_TEMPLATE = r'''import base64, ctypes, json, os, re, select, selectors, shutil, signal, stat, subprocess, sys, tempfile, time
+SANDBOX_PROBE_STEP = remote_sandbox_evidence.SANDBOX_PROBE_STEP
+
+_REMOTE_SCRIPT_TEMPLATE = r'''import base64, ctypes, hashlib, json, os, re, select, selectors, shutil, signal, stat, subprocess, sys, tempfile, time
 
 FIXED_ENV_NAMES = (
     'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE',
@@ -289,7 +291,6 @@ SANDBOX_FLAGS = (
 SANDBOX_SYSTEM_PATHS = (
     '/usr', '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/etc', '/run/systemd/resolve',
 )
-SANDBOX_PROBE_COMMANDS = ('/usr/bin/true', '/bin/true')
 SANDBOX_PROBE_LIMIT = 10.0
 SANDBOX_LAUNCH_INTERPRETERS = ('/usr/bin/python3', '/bin/python3')
 # Inside the sandbox, the Task's OpenCode settings are one read-only directory
@@ -308,6 +309,7 @@ SANDBOX_CODEX_HOME = __SANDBOX_CODEX_HOME_LITERAL__
 # The launch step text is defined at module level (SANDBOX_LAUNCH_STEP) and
 # inserted here as a Python literal when the module loads.
 SANDBOX_LAUNCH_STEP = __SANDBOX_LAUNCH_STEP_LITERAL__
+SANDBOX_PROBE_STEP = __SANDBOX_PROBE_STEP_LITERAL__
 # Behaviour paths of the config directory that the plan makes read-only
 # (inserted from the module-level SANDBOX_CONFIG_BEHAVIOUR_PATHS).
 SANDBOX_CONFIG_BEHAVIOUR_PATHS = __SANDBOX_CONFIG_BEHAVIOUR_PATHS_LITERAL__
@@ -788,19 +790,33 @@ def _sandbox_plan(remote_dir, config_dir, executable, opencode_data_dir=None,
     return args, cli_real, cfg_real
 
 
-def _sandbox_probe(sandbox_executable, sandbox_args, env, remaining):
-    probe = None
-    for candidate in SANDBOX_PROBE_COMMANDS:
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            probe = candidate
-            break
-    if probe is None or remaining <= 0:
-        return False
+def _sandbox_bound_paths(sandbox_args):
+    bound = []
+    i = 0
+    while i < len(sandbox_args):
+        opt = sandbox_args[i]
+        if opt in ('--ro-bind', '--ro-bind-try', '--bind', '--bind-try') and i + 2 < len(sandbox_args):
+            bound.append(sandbox_args[i + 2])
+            i += 3
+        elif opt in ('--proc', '--dev', '--tmpfs', '--chdir', '--dir') and i + 1 < len(sandbox_args):
+            i += 2
+        else:
+            i += 1
+    return bound
+
+
+def _sandbox_probe(sandbox_executable, sandbox_args, env, remaining, launch_interpreter, probe_spec):
+    if remaining <= 0 or not launch_interpreter:
+        return None
     try:
         completed = subprocess.run(
-            [sandbox_executable, *sandbox_args, '--', probe],
+            [
+                sandbox_executable, *sandbox_args, '--',
+                launch_interpreter, '-I', '-S', '-c', SANDBOX_PROBE_STEP,
+                json.dumps(probe_spec, ensure_ascii=True, separators=(',', ':'), sort_keys=True),
+            ],
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             env=env,
             timeout=min(remaining, SANDBOX_PROBE_LIMIT),
@@ -808,8 +824,35 @@ def _sandbox_probe(sandbox_executable, sandbox_args, env, remaining):
             close_fds=True,
         )
     except (OSError, subprocess.SubprocessError):
-        return False
-    return completed.returncode == 0
+        return None
+    if completed.returncode != 0:
+        return None
+    try:
+        observed = json.loads(completed.stdout.decode('utf-8', errors='strict'))
+    except (UnicodeError, ValueError):
+        return None
+    if type(observed) is not dict or set(observed) != {'writes', 'reads', 'git', 'network'}:
+        return None
+    for key in ('writes', 'reads', 'git', 'network'):
+        if type(observed.get(key)) is not bool:
+            return None
+    digest_payload = {
+        'git': observed['git'],
+        'network': observed['network'],
+        'reads': observed['reads'],
+        'sandbox_args': list(sandbox_args),
+        'writes': observed['writes'],
+    }
+    digest = hashlib.sha256(
+        json.dumps(digest_payload, ensure_ascii=True, separators=(',', ':'), sort_keys=True).encode('utf-8')
+    ).hexdigest()
+    return {
+        'writes': observed['writes'],
+        'reads': observed['reads'],
+        'git': observed['git'],
+        'network': observed['network'],
+        'digest': digest,
+    }
 
 
 def _status_outcome(data):
@@ -1686,9 +1729,23 @@ def _main():
         # Codex keeps its sign-in and state under CODEX_HOME, which names the
         # fixed sandbox path the plan binds the caller's Codex home to.
         host_env['CODEX_HOME'] = SANDBOX_CODEX_HOME
-    if not _sandbox_probe(sandbox_executable, sandbox_args, host_env, deadline - time.monotonic()):
+    run_real = os.path.realpath(remote_dir)
+    probe_spec = {
+        'run_dir': run_real,
+        'outside_dir': os.path.dirname(run_real),
+        'home': _login_home(),
+        'bound_paths': _sandbox_bound_paths(sandbox_args),
+    }
+    evidence = _sandbox_probe(
+        sandbox_executable, sandbox_args, host_env, deadline - time.monotonic(),
+        launch_interpreter, probe_spec)
+    if evidence is None:
         _write_frame(b'R SANDBOX_UNAVAILABLE\n')
         return 0
+    evidence_bytes = json.dumps(
+        evidence, ensure_ascii=True, separators=(',', ':'), sort_keys=True,
+    ).encode('ascii')
+    _write_frame(f'P {len(evidence_bytes)}\n'.encode('ascii') + evidence_bytes)
     if time.monotonic() >= deadline:
         _write_frame(b'N\nT 1\n')
         return 0
@@ -1997,6 +2054,8 @@ if __name__ == '__main__':
 '''
 _REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
     '__SANDBOX_LAUNCH_STEP_LITERAL__', repr(SANDBOX_LAUNCH_STEP), 1)
+_REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
+    '__SANDBOX_PROBE_STEP_LITERAL__', repr(SANDBOX_PROBE_STEP), 1)
 _REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
     '__SANDBOX_CONFIG_BEHAVIOUR_PATHS_LITERAL__', repr(SANDBOX_CONFIG_BEHAVIOUR_PATHS), 1)
 _REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
@@ -2612,6 +2671,7 @@ def _parse_framed_output(
     max_stderr_bytes: int,
     boot_id_holder: list[str | None] | None = None,
     log_holder: list[bytes | None] | None = None,
+    evidence_holder: list[dict[str, Any] | None] | None = None,
     max_log_bytes: int = MAX_AGY_LOG_BYTES,
     progress: dict[str, bool] | None = None,
     claude_stream: bool = False,
@@ -2727,6 +2787,22 @@ def _parse_framed_output(
                 raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
             if boot_id_holder is not None:
                 boot_id_holder[0] = candidate
+            continue
+
+        if header.startswith(b'P '):
+            try:
+                chunk_len = int(header[2:].decode('ascii'))
+            except (UnicodeError, ValueError):
+                raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False}) from None
+            if chunk_len < 0 or chunk_len > remote_sandbox_evidence.MAX_EVIDENCE_BYTES or pos + chunk_len > total_len:
+                raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
+            chunk = raw[pos:pos + chunk_len]
+            pos += chunk_len
+            parsed = remote_sandbox_evidence.parse_evidence(chunk)
+            if parsed is None:
+                raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
+            if evidence_holder is not None:
+                evidence_holder[0] = parsed
             continue
 
         if header.startswith(b'G '):
@@ -2996,6 +3072,7 @@ def build_remote_runner(
         runner.last_log = None
         runner.last_log_path = None
         runner.last_log_relative = None
+        runner.last_sandbox_evidence = None
         if (type(argv) not in (list, tuple) or not argv or
                 any(type(item) is not str for item in argv) or
                 argv[0] != valid_expected_executable):
@@ -3119,6 +3196,7 @@ def build_remote_runner(
             if type(partial_stdout) is bytes and partial_stdout.startswith(_STARTED_HEADER):
                 boot_id_holder: list[str | None] = [None]
                 log_holder: list[bytes | None] = [None]
+                evidence_holder: list[dict[str, Any] | None] = [None]
                 try:
                     _parse_framed_output(
                         partial_stdout,
@@ -3126,6 +3204,7 @@ def build_remote_runner(
                         max_stderr_bytes=valid_max_stderr,
                         boot_id_holder=boot_id_holder,
                         log_holder=log_holder,
+                        evidence_holder=evidence_holder,
                         max_log_bytes=MAX_AGY_LOG_BYTES,
                         progress=progress,
                         claude_stream=is_claude_stream,
@@ -3148,6 +3227,7 @@ def build_remote_runner(
                 finally:
                     runner.last_launch_state = _launch_state_from_progress(progress)
                     runner.last_log = log_holder[0]
+                    runner.last_sandbox_evidence = evidence_holder[0]
                     if runner.last_log is not None and agy_prompt_bytes:
                         runner.last_log = runner.last_log.replace(
                             agy_prompt_bytes, b'')[:MAX_AGY_LOG_BYTES]
@@ -3166,6 +3246,7 @@ def build_remote_runner(
 
         boot_id_holder = [None]
         log_holder = [None]
+        evidence_holder = [None]
         try:
             exit_code, stdout_bytes, stderr_bytes = _parse_framed_output(
                 raw_stdout,
@@ -3173,6 +3254,7 @@ def build_remote_runner(
                 max_stderr_bytes=valid_max_stderr,
                 boot_id_holder=boot_id_holder,
                 log_holder=log_holder,
+                evidence_holder=evidence_holder,
                 max_log_bytes=MAX_AGY_LOG_BYTES,
                 progress=progress,
                 claude_stream=is_claude_stream,
@@ -3196,6 +3278,7 @@ def build_remote_runner(
         finally:
             runner.last_launch_state = _launch_state_from_progress(progress)
             runner.last_log = log_holder[0]
+            runner.last_sandbox_evidence = evidence_holder[0]
             if runner.last_log is not None and agy_prompt_bytes:
                 runner.last_log = runner.last_log.replace(
                     agy_prompt_bytes, b'')[:MAX_AGY_LOG_BYTES]
@@ -3221,4 +3304,5 @@ def build_remote_runner(
     runner.last_log = None
     runner.last_log_path = None
     runner.last_log_relative = None
+    runner.last_sandbox_evidence = None
     return runner
