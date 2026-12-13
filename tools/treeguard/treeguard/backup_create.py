@@ -236,6 +236,79 @@ def _parse_line_paths(raw: bytes) -> Tuple[str, ...]:
     return tuple(os.fsdecode(line) for line in raw.splitlines() if line)
 
 
+def covered_by_regenerable(rel_path: str, regenerable: Iterable[str]) -> bool:
+    """Whether a named rebuildable path covers ``rel_path``.
+
+    A name ending in ``/`` covers what is below it; any other name is one
+    exact file.  Paths are Git's ``/``-separated worktree paths.
+    """
+    return any(
+        rel_path == named or (named.endswith('/') and rel_path.startswith(named))
+        for named in regenerable
+    )
+
+
+def _check_regenerable(regenerable: Optional[Iterable[str]]) -> Tuple[str, ...]:
+    names = tuple(regenerable or ())
+    if any(type(name) is not str or not name or '\x00' in name for name in names):
+        raise BackupError(backup_scan.REASON_INVALID_PATH, 'regenerable')
+    return names
+
+
+def _ignored_credentials(
+    ignored_paths: Iterable[str],
+    exclusion_set: set,
+    regenerable: Tuple[str, ...],
+) -> Tuple[list, list]:
+    """Refused and excluded credential-looking ignored paths.
+
+    An ignored path under a named rebuildable path is neither backed up nor
+    judged: it is removed as rebuildable anyway.
+    """
+    refused: list[backup_scan.PathRefusal] = []
+    excluded: list[str] = []
+    for ignored_path in ignored_paths:
+        if covered_by_regenerable(ignored_path, regenerable):
+            continue
+        if backup_scan.is_credential_path(ignored_path):
+            if _normalize_rel_str(ignored_path) in exclusion_set:
+                excluded.append(ignored_path)
+            else:
+                refused.append(
+                    backup_scan.PathRefusal(
+                        path=ignored_path,
+                        reason=backup_scan.REASON_CREDENTIAL_PATH,
+                    )
+                )
+    return refused, excluded
+
+
+def credential_path_refusals(
+    untracked_paths: Iterable[str],
+    ignored_paths: Iterable[str],
+    tracked_paths: Iterable[str],
+    regenerable: Optional[Iterable[str]] = None,
+) -> Tuple[backup_scan.PathRefusal, ...]:
+    """The credential-name refusals :func:`create_backup` makes without exclusions.
+
+    Judged by name only, as the backup judges them: an untracked or tracked
+    credential-looking path is refused, and so is an ignored one unless a
+    named rebuildable path covers it.  A retirement plan uses this to refuse
+    what the backup of its execute would refuse.
+    """
+    names = _check_regenerable(regenerable)
+    refused = [
+        backup_scan.PathRefusal(path=path, reason=backup_scan.REASON_CREDENTIAL_PATH)
+        for path in untracked_paths if backup_scan.is_credential_path(path)
+    ]
+    refused += _ignored_credentials(ignored_paths, set(), names)[0]
+    refused += [
+        backup_scan.PathRefusal(path=path, reason=backup_scan.REASON_CREDENTIAL_PATH)
+        for path in dict.fromkeys(tracked_paths) if backup_scan.is_credential_path(path)
+    ]
+    return tuple(refused)
+
+
 def _find_special_entries(worktree_real: str) -> Tuple[str, ...]:
     """Return relative POSIX paths of non-regular, non-symlink, non-dir entries."""
     special: list[str] = []
@@ -436,6 +509,7 @@ def create_backup(
     exclusions: Optional[Iterable[PathLikeStr]] = None,
     *,
     runner: Optional[GitRunner] = None,
+    regenerable: Optional[Iterable[str]] = None,
 ) -> BackupResult:
     """Create an owner-only backup of ``worktree`` at ``backup_dir``.
 
@@ -443,7 +517,13 @@ def create_backup(
     if ``backup_scan`` refuses any untracked path (symlink, device, FIFO,
     credential-looking path without an explicit exclusion), or if any Git
     step fails. Leaves no partial ``backup_dir`` on refusal.
+
+    ``regenerable`` names ignored paths that can be rebuilt (see
+    :func:`covered_by_regenerable`).  An ignored file they cover is not
+    judged by the credential-name rule; ignored files are never archived.
+    Untracked and tracked files are judged the same with or without names.
     """
+    regenerable_names = _check_regenerable(regenerable)
     worktree_raw = os.fspath(worktree)
     if not os.path.isdir(worktree_raw):
         raise BackupError(REASON_INVALID_WORKTREE, worktree_raw)
@@ -554,19 +634,9 @@ def create_backup(
         exclusions_tuple = tuple(exclusions) if exclusions is not None else ()
         exclusion_set = {_normalize_rel_str(item) for item in exclusions_tuple}
 
-        ignored_refused: list[backup_scan.PathRefusal] = []
-        ignored_excluded_creds: list[str] = []
-        for ignored_path in ignored_paths:
-            if backup_scan.is_credential_path(ignored_path):
-                if _normalize_rel_str(ignored_path) in exclusion_set:
-                    ignored_excluded_creds.append(ignored_path)
-                else:
-                    ignored_refused.append(
-                        backup_scan.PathRefusal(
-                            path=ignored_path,
-                            reason=backup_scan.REASON_CREDENTIAL_PATH,
-                        )
-                    )
+        ignored_refused, ignored_excluded_creds = _ignored_credentials(
+            ignored_paths, exclusion_set, regenerable_names,
+        )
 
         tracked_index_raw = _require_git_ok(
             _run_git(
