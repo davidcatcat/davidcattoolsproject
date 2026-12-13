@@ -16,7 +16,7 @@ is refused with :data:`PROJECT_BINDING_DOCUMENT_INVALID`. A refusal never
 carries a path, a key, a digest or file content.
 
 The module reads no file, starts no process, never chooses or defaults a
-project and does not change its inputs. It has no caller in this work.
+project and does not change its inputs.
 """
 
 from __future__ import annotations

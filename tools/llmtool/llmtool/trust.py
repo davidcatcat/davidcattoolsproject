@@ -1,6 +1,6 @@
 """Owner-only trust.json loader and repository identity check.
 
-The loader is deliberately stdlib-only and does not invoke Git. Call
+The legacy loader is stdlib-only and does not invoke Git. Call
 ``verify_repository`` separately at a repository-sensitive entry point.
 """
 
@@ -21,6 +21,7 @@ from types import MappingProxyType
 MAX_TRUST_BYTES = 16 * 1024
 MAX_JSON_NESTING = 32
 _TRUST_CACHE = None
+PROJECT_ENV = "LLMTOOL_PROJECT"
 _HAS_DIR_FD_SUPPORT = (
     os.name == "posix" and hasattr(os, "O_DIRECTORY") and
     hasattr(os, "O_NOFOLLOW")
@@ -436,12 +437,27 @@ def _binding(value):
     return hashlib.sha256(payload).hexdigest()
 
 
+def _parse_document(raw):
+    if len(raw) > MAX_TRUST_BYTES:
+        _fail("TRUST_TOO_LARGE")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        _fail("TRUST_MALFORMED")
+    try:
+        text = raw.decode("utf-8")
+        _check_json_nesting(text)
+        return json.loads(text, object_pairs_hook=_pairs, parse_constant=_constant)
+    except (UnicodeError, ValueError, RecursionError):
+        _fail("TRUST_MALFORMED")
+
+
 def load_trust(home=None, *, _allow_root=False):
     """Load and validate the current owner's trust.json, failing closed."""
     global _TRUST_CACHE
     use_process_cache = home is None
     # Explicit homes are an internal test seam and never affect the process cache.
-    if use_process_cache and _TRUST_CACHE is not None:
+    selected = os.environ.get(PROJECT_ENV)
+    if (use_process_cache and _TRUST_CACHE is not None and
+            getattr(_TRUST_CACHE, "project_id", None) == selected):
         return _TRUST_CACHE
     if os.name != "posix" or sys.platform.startswith("win"):
         _fail("TRUST_UNSUPPORTED_PLATFORM")
@@ -456,20 +472,14 @@ def load_trust(home=None, *, _allow_root=False):
             _fail("TRUST_HOME_INVALID")
     if (not _absolute_normalized(home) or os.path.realpath(home) != home):
         _fail("TRUST_HOME_INVALID")
-    try:
-        raw = _read_trust_bytes(home, uid)
-    except TrustError:
-        raise
-    if len(raw) > MAX_TRUST_BYTES:
-        _fail("TRUST_TOO_LARGE")
-    if raw.startswith(b"\xef\xbb\xbf"):
-        _fail("TRUST_MALFORMED")
-    try:
-        text = raw.decode("utf-8")
-        _check_json_nesting(text)
-        value = json.loads(text, object_pairs_hook=_pairs, parse_constant=_constant)
-    except (UnicodeError, ValueError, RecursionError):
-        _fail("TRUST_MALFORMED")
+    if selected is not None:
+        from .project_active_selection import load_selected
+        result = load_selected(selected, home, uid)
+        if use_process_cache:
+            _TRUST_CACHE = result
+        return result
+    raw = _read_trust_bytes(home, uid)
+    value = _parse_document(raw)
     _validate_schema(value)
     _validate_roots(value, uid, home)
     _validate_tools(value["tools"], uid)
