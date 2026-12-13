@@ -22,7 +22,8 @@ from .providers.cli_lifecycle import CLIHostTermination, CLIProcessLifecycle
 # #2281 (Owner 2026-11-19): the run ceiling is the configured Codex direct
 # maximum (5 hours), the same bound config.py enforces on timeout_seconds.
 MAX_WALL_CLOCK_SECONDS = CODEX_DIRECT_MAX_TIMEOUT_SECONDS
-# Per JSONL line, also advertised as stdout_bytes in the action budget.
+# Positive stdout_bytes value for the action record only. Neither stream
+# size nor individual JSONL line size terminates a Developer run.
 MAX_OUTPUT_BYTES = 1024 * 1024
 MAX_STDERR_BYTES = 64 * 1024
 MAX_PROMPT_BYTES = 64 * 1024
@@ -129,17 +130,11 @@ class _EventStream:
         self.quota_line = b''
 
     def feed(self, chunk):
-        # Only LF frames JSONL (#1893). Hash the original bytes, including
-        # delimiters, up to the accepted prefix if a line exceeds the cap.
+        # Hash every byte including delimiters. Only LF frames JSONL (#1893).
         start = 0
         while start < len(chunk):
             nl = chunk.find(b'\n', start)
             end = len(chunk) if nl < 0 else nl
-            room = MAX_OUTPUT_BYTES - len(self.pending)
-            if end - start > room:
-                self.pending.extend(chunk[start:start + room])
-                self.digest.update(chunk[:start + room])
-                _fail('CODEX_OUTPUT_TOO_LARGE')
             self.pending.extend(chunk[start:end])
             if nl < 0:
                 break
