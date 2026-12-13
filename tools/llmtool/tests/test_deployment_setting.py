@@ -10,7 +10,6 @@ import unittest
 from unittest import mock
 
 from llmtool import deployment_setting as ds
-from llmtool import place_catalogue
 
 
 class DeploymentTests(unittest.TestCase):
@@ -46,7 +45,7 @@ class DeploymentTests(unittest.TestCase):
         self.path.chmod(0o600)
 
     def read(self):
-        return ds.read_deployment_setting(self.path, catalogue=place_catalogue)
+        return ds.read_deployment_setting(self.path)
 
     def checked(self):
         self.write()
@@ -78,12 +77,26 @@ class DeploymentTests(unittest.TestCase):
         self.path.chmod(0o644)
         self.refused('DEPLOYMENT_MODE_INVALID')
 
+    def test_catalogue_refusal_never_defaults(self):
+        self.write()
+        path = self.path.with_name('places.json')
+        data = json.loads(path.read_text(encoding='utf-8'))
+        data['places'][0]['routes']['claude']['confinement'] = []
+        path.write_text(json.dumps(data), encoding='utf-8')
+        self.refused('PLACE_CATALOGUE_SHAPE_INVALID')
+        path.unlink()
+        self.refused('PLACE_CATALOGUE_ABSENT')
+
     def test_invalid_settings(self):
         for data, code in [
             ({'roles': []}, 'DEPLOYMENT_SHAPE_INVALID'),
             ({'roles': {'unknown': self.entry}}, 'DEPLOYMENT_UNKNOWN_ROLE'),
             ({'roles': {'pm': {'places': ['missing']}}}, 'DEPLOYMENT_UNKNOWN_PLACE'),
             ({'roles': {'pm': {'places': ['desk', 'desk']}}}, 'DEPLOYMENT_DUPLICATE_PLACE'),
+            ({'roles': {'pm': dict(self.entry, overflow='pool')}},
+             'DEPLOYMENT_DUPLICATE_PLACE'),
+            ({'roles': {}, 'tests': {'exact_head': ['missing']}},
+             'DEPLOYMENT_UNKNOWN_PLACE'),
             ({'roles': {'pm': dict(self.entry, commands={'pool': True})}},
              'DEPLOYMENT_SHAPE_INVALID'),
             ({'roles': {'agy-reviewer': self.entry}}, 'DEPLOYMENT_READ_ONLY_COMMANDS'),
@@ -129,7 +142,8 @@ class DeploymentTests(unittest.TestCase):
                                  ds.Ability('on', 'place', digest))
 
     def test_route_declaration_and_missing_boundary(self):
-        self.data['roles'] = {'codex-developer': self.entry, 'agy': self.entry}
+        self.data['roles'] = {'codex-developer': self.entry, 'agy': self.entry,
+                              'claude-developer': self.entry}
         setting = self.checked()
         digest = hashlib.sha256(b'declaration').hexdigest()
         declaration = ds.BoundaryEvidence('pool', 'codex', 'route', digest,
@@ -138,6 +152,9 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(ds.command_ability(setting, 'codex-developer', 'codex', 'pool',
                                             evidence=declaration),
                          ds.Ability('on', 'route', digest))
+        self.assertEqual(ds.command_ability(setting, 'claude-developer', 'codex', 'pool',
+                                            evidence=declaration),
+                         ds.Ability('PLACE_CANNOT_CONFINE_COMMANDS'))
         self.assertEqual(ds.command_ability(setting, 'agy', 'agy', 'pool',
                                             evidence=replace(declaration, route='agy')),
                          ds.Ability('PLACE_CANNOT_CONFINE_COMMANDS'))
