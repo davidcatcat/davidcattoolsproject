@@ -224,6 +224,165 @@ def kept_result_line(item, command_ids):
     return json.dumps(compact, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
 
 
+class _OversizedResultLine:
+    """Read a command result's call id and failed flag from one over-bound line.
+
+    #4151: the line is fed in arrival order, so it is never held whole. Only a
+    tool_result's ``tool_use_id`` (at most MAX_ID_CHARS characters) and its
+    ``is_error`` flag are kept; every other part of the line, its content
+    above all, is read past and dropped. Key-like text inside a JSON string
+    is never taken for a key. ``result`` gives the compact user event of the
+    entries whose call id is one of the run's command calls, else None.
+    """
+
+    MAX_ID_CHARS = 128
+    MAX_KEY_CHARS = 64
+    MAX_TOKEN_CHARS = 16
+
+    def __init__(self):
+        # Each frame is ['o', 'k'|'v'] for an object expecting a key or a
+        # value, or ['a', 'v'] for an array.
+        self._stack = []
+        self._in_string = False
+        self._escaped = False
+        self._is_key = False
+        self._text = bytearray()
+        self._pending = None
+        self._entries = []
+        self._last_flag = None
+        self._last_flag_seen = False
+
+    def _add(self, byte):
+        if self._in_string:
+            if self._is_key:
+                limit = self.MAX_KEY_CHARS
+            elif self._pending == 'tool_use_id':
+                limit = self.MAX_ID_CHARS
+            else:
+                limit = self.MAX_TOKEN_CHARS
+        else:
+            limit = self.MAX_TOKEN_CHARS
+        if len(self._text) < limit:
+            self._text.append(byte)
+
+    def _start_string(self):
+        self._in_string = True
+        self._escaped = False
+        top = self._stack[-1] if self._stack else None
+        self._is_key = top is not None and top[0] == 'o' and top[1] == 'k'
+        self._text = bytearray()
+
+    def _string_done(self):
+        self._in_string = False
+        text = self._text.decode('utf-8', 'replace')
+        self._text = bytearray()
+        if self._is_key:
+            self._pending = text
+            return
+        if self._pending == 'tool_use_id':
+            self._entries.append([text, None])
+            if self._last_flag_seen:
+                self._entries[-1][1] = self._last_flag
+                self._last_flag_seen = False
+        self._pending = None
+
+    def _finish_token(self):
+        if not self._text:
+            return
+        text = self._text.decode('ascii', 'replace')
+        self._text = bytearray()
+        if self._pending == 'is_error' and text in ('true', 'false'):
+            flag = text == 'true'
+            if self._entries:
+                self._entries[-1][1] = flag
+            else:
+                self._last_flag = flag
+                self._last_flag_seen = True
+        self._pending = None
+
+    def feed(self, data):
+        for byte in data:
+            if self._in_string:
+                if self._escaped:
+                    self._escaped = False
+                    self._add(byte)
+                elif byte == 0x5c:
+                    self._escaped = True
+                elif byte == 0x22:
+                    self._string_done()
+                else:
+                    self._add(byte)
+                continue
+            if byte in (0x20, 0x09, 0x0a, 0x0d):
+                self._finish_token()
+            elif byte == 0x22:
+                self._finish_token()
+                self._start_string()
+            elif byte == 0x7b:
+                self._finish_token()
+                self._pending = None
+                self._stack.append(['o', 'k'])
+            elif byte == 0x5b:
+                self._finish_token()
+                self._pending = None
+                self._stack.append(['a', 'v'])
+            elif byte in (0x7d, 0x5d):
+                self._finish_token()
+                self._pending = None
+                if self._stack:
+                    self._stack.pop()
+            elif byte == 0x2c:
+                self._finish_token()
+                self._pending = None
+                if self._stack and self._stack[-1][0] == 'o':
+                    self._stack[-1][1] = 'k'
+            elif byte == 0x3a:
+                if self._stack and self._stack[-1][0] == 'o':
+                    self._stack[-1][1] = 'v'
+            else:
+                self._add(byte)
+
+    def result(self, command_ids):
+        self._finish_token()
+        if not command_ids:
+            return None
+        kept = []
+        for tool_id, flag in self._entries:
+            if tool_id not in command_ids:
+                continue
+            entry = {'type': 'tool_result', 'tool_use_id': tool_id}
+            if type(flag) is bool:
+                entry['is_error'] = flag
+            kept.append(entry)
+        if not kept:
+            return None
+        compact = {'type': 'user', 'message': {'content': kept}}
+        return json.dumps(compact, ensure_ascii=False,
+                          separators=(',', ':')).encode('utf-8') + b'\n'
+
+
+def host_oversized_scan_source():
+    """Python source of _OversizedResultLine, for the host script.
+
+    #4151: the host keeps an over-bound command result's call id and failed
+    flag exactly as the Mac does. When the source cannot be read, a reader
+    that keeps nothing (the behaviour of main). Never raises.
+    """
+    try:
+        import inspect
+        source = inspect.getsource(_OversizedResultLine)
+        compile(source, '<host-oversized-result>', 'exec')
+        return source
+    except Exception:
+        return ('class _OversizedResultLine:\n'
+                '    def __init__(self):\n'
+                '        pass\n'
+                '    def feed(self, data):\n'
+                '        pass\n'
+                '    def result(self, command_ids):\n'
+                '        return None\n')
+
+
 def _screened(command):
     # A command that crossed from the host as WITHHELD stays WITHHELD.
     return WITHHELD if command_withheld(command) else command
