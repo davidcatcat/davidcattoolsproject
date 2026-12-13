@@ -1,4 +1,4 @@
-"""Read the Claude Developer route setting from the user configuration (#3718 R-4).
+"""Read a Developer route setting from the user configuration (#3718 R-4).
 
 The setting is one small JSON file whose path the caller passes in. Its
 callers are the Claude Developer route selection
@@ -24,12 +24,12 @@ which choose between the Mac and the named remote hosts.
   setting. Any other value refuses the whole setting, and an absent one means
   off.
 * ``"remote_commands": "on"`` or ``"off"`` beside any form (#4159) is the
-  user's own word on the Claude route's command tool. Only a caller that asks
-  for it (``remote_commands=True``: the Claude Developer route) may use it;
-  for every other caller (the OpenCode route among them) it is a malformed
+  user's own word on the command tool. Only a caller that asks
+  for it (``remote_commands=True``: Claude and OpenCode) may use it;
+  for every other caller it is a malformed
   setting, as any unknown key is. Any other value refuses the whole setting.
   A result carries ``remote_commands`` (True or False) only when the setting
-  states it; absent, the route configuration decides.
+  states it. Otherwise Claude uses its route configuration and OpenCode defaults off.
 
 Anything else is refused with a fixed code and never falls back to the Mac:
 a malformed setting (including the Mac together with an extra key), an

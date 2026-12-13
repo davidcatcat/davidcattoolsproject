@@ -1029,6 +1029,42 @@ class _ClaudeStreamFilter:
         return bytes(out)
 
 
+class _OpenCodeStreamFilter(_ClaudeStreamFilter):
+    """Keep OpenCode events, projecting Bash calls down to command evidence."""
+
+    def _process_line(self, raw_line):
+        try:
+            item = json.loads(raw_line.decode('utf-8'), object_pairs_hook=_claude_unique_pairs,
+                              parse_constant=_claude_reject_constant)
+        except (UnicodeError, ValueError, TypeError, RecursionError):
+            return b'invalid\n'
+        if type(item) is not dict:
+            return b'invalid\n'
+        part = item.get('part')
+        if (item.get('type') != 'tool_use' or type(part) is not dict or
+                part.get('tool') != 'bash'):
+            return raw_line + b'\n'
+        state = part.get('state')
+        if type(state) is not dict:
+            return b'invalid\n'
+        inputs = state.get('input')
+        text = _claude_bounded_command(inputs.get('command') if type(inputs) is dict else None)
+        kept = {'input': {'command': _CLAUDE_COMMAND_LIMITS[4] if self._withheld(text) else text},
+                'status': state.get('status')}
+        metadata = state.get('metadata')
+        if type(metadata) is dict and type(metadata.get('exit')) is int:
+            kept['metadata'] = {'exit': metadata['exit']}
+        error = state.get('error')
+        if type(error) is dict:
+            kept['error'] = {k: error[k] for k in ('code', 'name') if type(error.get(k)) is str}
+        tool = {'tool': 'bash', 'state': kept}
+        call = part.get('callID')
+        if type(call) is str and 0 < len(call) <= _CLAUDE_COMMAND_LIMITS[2]:
+            tool['callID'] = call
+        event = {'type': 'tool_use', 'sessionID': item.get('sessionID'), 'part': tool}
+        return json.dumps(event, separators=(',', ':')).encode('ascii') + b'\n'
+
+
 def _stdout_closed(poller):
     if poller is None:
         return False
@@ -1671,8 +1707,10 @@ def _main():
 
     out_total = 0
     err_total = 0
-    claude_filter = (_ClaudeStreamFilter(max_stdout, commands=claude_commands)
+    stream_filter = (_ClaudeStreamFilter(max_stdout, commands=claude_commands)
                      if claude_stream else None)
+    if opencode_settings is not None and payload.get('opencode_commands') is True:
+        stream_filter = _OpenCodeStreamFilter(max_stdout)
     selector = None
     cleanup_done = False
     # Everything from here to the end of the run, including the spawn frame
@@ -1708,9 +1746,9 @@ def _main():
             for key, _ in selector.select(min(remaining, 0.1)):
                 chunk = os.read(key.fileobj.fileno(), 8192)
                 if not chunk:
-                    if key.data == b'O' and claude_filter is not None:
+                    if key.data == b'O' and stream_filter is not None:
                         try:
-                            kept = claude_filter.finish()
+                            kept = stream_filter.finish()
                         except _ClaudeStreamTooLarge:
                             cleaned = _kill_process_tree(proc, timeout)
                             cleanup_done = True
@@ -1723,9 +1761,9 @@ def _main():
                     selector.unregister(key.fileobj)
                     continue
                 if key.data == b'O':
-                    if claude_filter is not None:
+                    if stream_filter is not None:
                         try:
-                            kept = claude_filter.feed(chunk)
+                            kept = stream_filter.feed(chunk)
                         except _ClaudeStreamTooLarge:
                             cleaned = _kill_process_tree(proc, timeout)
                             cleanup_done = True
@@ -2798,6 +2836,9 @@ def build_remote_runner(
             payload['config_dir'] = valid_config_dir
         if valid_opencode_data_dir is not None:
             payload['opencode_data_dir'] = valid_opencode_data_dir
+            rules = json.loads(opencode_settings_bytes).get('permissions')
+            if type(rules) is list and {'action': 'bash', 'resource': '*', 'effect': 'allow'} in rules:
+                payload['opencode_commands'] = True
             payload['opencode_settings_b64'] = base64.b64encode(
                 opencode_settings_bytes).decode('ascii')
             payload['stdin_b64'] = base64.b64encode(prompt_bytes).decode('ascii')

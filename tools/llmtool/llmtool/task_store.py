@@ -1239,7 +1239,7 @@ _DEVELOPER_PARTIAL_WORK_FIELDS = frozenset(('d6_partial_work',))
 # #3963: where a Claude or OpenCode Developer run went, the Mac or a named host
 # (developer_run_place). Optional; a record written before it omits it.
 _DEVELOPER_RUN_PLACE_FIELDS = frozenset((developer_run_place.FIELD,))
-# #4139: the commands a Claude run on a remote host started and how each ended
+# #4139: the commands a Claude or OpenCode host run started and how each ended
 # (claude_run_commands). Optional; a record written before it omits it.
 _DEVELOPER_COMMANDS_FIELDS = frozenset((claude_run_commands.FIELD,))
 MAX_OUTSIDE_READ_TARGETS = 64
@@ -1308,14 +1308,14 @@ def _check_developer_commands(developer):
     """#4139: refuse developer.commands in any but its stated bounded shape.
 
     A record without the field (any record written before it) passes. The
-    field is accepted only on a Claude record and only as a list that
+    field is accepted only on a Claude or OpenCode record and only as a list that
     claude_run_commands.valid_commands accepts (an empty list included);
     anything else refuses with the fixed claude_run_commands.COMMANDS_INVALID.
     """
     if claude_run_commands.FIELD not in developer:
         return
     try:
-        valid = (developer.get('provider_profile') == 'claude' and
+        valid = (developer.get('provider_profile') in ('claude', 'opencode') and
                  claude_run_commands.valid_commands(developer[claude_run_commands.FIELD]))
     except Exception:
         valid = False

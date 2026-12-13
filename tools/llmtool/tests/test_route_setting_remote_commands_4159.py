@@ -130,9 +130,16 @@ class MacRunTests(_TmpCase):
 
 
 class OpenCodeSettingTests(_TmpCase):
-    def test_the_opencode_route_setting_refuses_the_value_as_an_unknown_key(self):
+    def test_opencode_uses_the_same_two_words_and_only_on_a_host(self):
         path = self.tmp / 'opencode-route.json'
-        for setting in (_one_host('on'), _one_host('off'), _mac('on')):
+        for setting, route, enabled in (
+                (_one_host('on'), cli.OPENCODE_ROUTE_REMOTE, True),
+                (_one_host('off'), cli.OPENCODE_ROUTE_REMOTE, False),
+                (_mac('on'), cli.OPENCODE_ROUTE_MAC, False)):
+            path.write_bytes(setting)
+            selected, _, refusal, _, tool = cli._opencode_run_settings(path)
+            self.assertEqual((selected, refusal, tool), (route, None, enabled))
+        for setting in (_one_host('yes'), _one_host(True), _mac('ON'), _mac(None)):
             with self.subTest(setting=setting):
                 path.write_bytes(setting)
                 self.assertEqual(cli.select_opencode_route(path),

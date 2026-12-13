@@ -85,12 +85,24 @@ class RunTests(_RunCase):
     def test_every_host_full_runs_on_the_mac_and_says_why(self):
         self._fill(_FIRST)
         self._fill(_SECOND)
+        environment = odd._safe_environment
+        configs = []
+
+        def capture_config(path, directory):
+            configs.append(json.loads(path.read_bytes()))
+            return environment(path, directory)
+
         for more, calls in (({}, [_FIRST, _SECOND]), ({'more_host_entries': ()}, [_FIRST])):
             with self.subTest(calls=calls):
                 self.calls.clear()
                 self.authorize.reset_mock()
                 self.spawn.reset_mock()
-                result = self._run_on_mac(**more)
+                with patch.object(odd, '_command_sources_ok', return_value=True), \
+                        patch.object(odd, '_safe_environment', side_effect=capture_config):
+                    result = self._run_on_mac(remote_commands=True, **more)
+                self.assertIsNone(result.commands)
+                self.assertEqual(configs.pop(), odd.configuration(
+                    read_paths=['src.py'], write_paths=['src.py']))
                 self.assertEqual((result.executed_on, result.fallback_reason, result.text),
                                  ('MAC', 'HOST_FULL', 'Done.'))
                 self.assertEqual(self.calls, calls)
