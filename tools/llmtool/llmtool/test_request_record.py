@@ -4,6 +4,7 @@ This module deliberately uses no other ``llmtool`` module. Nothing imports it
 yet; the run record is wired to it in a later item.
 """
 
+import hashlib
 import re
 from collections.abc import Mapping
 
@@ -11,6 +12,7 @@ __all__ = [
     "RECORD_ERROR_CODE",
     "TestRequestRecordError",
     "build_test_request_record",
+    "summarize_test_request",
     "validate_test_request_record",
 ]
 
@@ -82,3 +84,28 @@ def validate_test_request_record(value):
         if not _is_digest(entry["output_sha256"]):
             raise TestRequestRecordError()
     return True
+
+
+def summarize_test_request(exit_code, output, limit, screen):
+    """Return the run response and the record result for one test request.
+
+    The response holds the exit code and the excerpt: the output read as
+    UTF-8 with undecodable bytes replaced, its last ``limit`` characters
+    taken, and ``screen`` applied to that text; what ``screen`` returns is
+    the excerpt. The result is the ``(exit_code, output_sha256)`` pair
+    :func:`build_test_request_record` accepts, its digest being the SHA-256
+    of the whole output as 64 lowercase hexadecimal characters, never of
+    the excerpt. A value outside this shape raises
+    :class:`TestRequestRecordError` with the fixed code.
+    """
+    if not _is_integer(exit_code):
+        raise TestRequestRecordError()
+    if not isinstance(output, bytes):
+        raise TestRequestRecordError()
+    if not _is_integer(limit) or limit <= 0:
+        raise TestRequestRecordError()
+    if not callable(screen):
+        raise TestRequestRecordError()
+    tail = output.decode("utf-8", "replace")[-limit:]
+    return ({"exit_code": exit_code, "excerpt": screen(tail)},
+            (exit_code, hashlib.sha256(output).hexdigest()))

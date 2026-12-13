@@ -2,6 +2,7 @@
 
 import ast
 from pathlib import Path
+import hashlib
 import unittest
 
 from llmtool import test_request_record as record
@@ -93,6 +94,93 @@ class RefusalTests(unittest.TestCase):
             with self.subTest(missing_entry=sorted(entry)):
                 self.assertRefused({"count": 1, "results": [entry]})
         self.assertRefused({"count": 1, "results": ["not a mapping"]})
+
+
+def _screen(text):
+    return f"[screened:{len(text)}]"
+
+
+class SummarizeTests(unittest.TestCase):
+    def test_short_output_is_wholly_excerpted_and_digest_covers_it(self):
+        output = b"hello test run"
+        response, result = record.summarize_test_request(
+            0, output, 1000, _screen)
+        self.assertEqual(response,
+                         {"exit_code": 0, "excerpt": "[screened:14]"})
+        self.assertEqual(result,
+                         (0, hashlib.sha256(output).hexdigest()))
+
+    def test_long_output_is_excerpted_from_its_end(self):
+        output = b"filler " * 9 + b"the outcome"
+        response, result = record.summarize_test_request(2, output, 10,
+                                                         _screen)
+        self.assertEqual(response["exit_code"], 2)
+        self.assertEqual(response["excerpt"], "[screened:10]")
+        self.assertEqual(result,
+                         (2, hashlib.sha256(output).hexdigest()))
+
+    def test_empty_output_yields_an_empty_excerpt(self):
+        response, result = record.summarize_test_request(0, b"", 5, _screen)
+        self.assertEqual(response, {"exit_code": 0, "excerpt": "[screened:0]"})
+        self.assertEqual(result[0], 0)
+        self.assertEqual(result[1], "e3b0c44298fc1c149afbf4c8996fb924"
+                                     "27ae41e4649b934ca495991b7852b855")
+
+    def test_undecodable_bytes_are_replaced_before_the_excerpt(self):
+        response, result = record.summarize_test_request(0, b"ab\xff", 20,
+                                                         _screen)
+        self.assertEqual(response["excerpt"], "[screened:3]")
+        self.assertEqual(result,
+                         (0, hashlib.sha256(b"ab\xff").hexdigest()))
+
+    def test_the_screen_result_is_the_excerpt(self):
+        response, _ = record.summarize_test_request(0, b"data", 5,
+                                                    lambda tail: tail[::-1])
+        self.assertEqual(response["excerpt"], "atad")
+
+    def test_the_result_pair_is_accepted_by_the_record_builder(self):
+        for output in (b"hello test run", b"filler " * 9 + b"the outcome"):
+            with self.subTest(size=len(output)):
+                response, result = record.summarize_test_request(
+                    1, output, 10, _screen)
+                record.validate_test_request_record(
+                    record.build_test_request_record([result]))
+                self.assertEqual(response["exit_code"], result[0])
+
+    def test_refuses_an_exit_code_that_is_not_a_whole_number(self):
+        for exit_code in (1.5, "0", None, True):
+            with self.subTest(exit_code=exit_code):
+                message = self.assertSummarizeRefused(exit_code=exit_code)
+                self.assertNotIn(str(exit_code), message)
+
+    def test_refuses_an_output_that_is_not_bytes(self):
+        for output in ("bytes", b"one".hex(), None, 7):
+            with self.subTest(kind=type(output).__name__):
+                message = self.assertSummarizeRefused(output=output)
+                self.assertNotIn(str(output), message)
+
+    def test_refuses_a_limit_that_is_not_a_positive_whole_number(self):
+        for limit in (-1, 0, 1.5, "5", None, True):
+            with self.subTest(limit=limit):
+                message = self.assertSummarizeRefused(limit=limit)
+                self.assertNotIn(str(limit), message)
+
+    def test_refuses_a_rule_that_cannot_be_called(self):
+        for screen in (None, "screen", 5, b"screen", 7.0):
+            with self.subTest(kind=type(screen).__name__):
+                message = self.assertSummarizeRefused(screen=screen)
+                self.assertNotIn(str(screen), message)
+
+    def assertSummarizeRefused(self, **arguments):
+        kwargs = {"exit_code": 0, "output": b"one", "limit": 5,
+                  "screen": _screen}
+        kwargs.update(arguments)
+        with self.assertRaises(record.TestRequestRecordError) as raised:
+            record.summarize_test_request(**kwargs)
+        error = raised.exception
+        self.assertEqual(error.code, record.RECORD_ERROR_CODE)
+        self.assertEqual(str(error), record.RECORD_ERROR_CODE)
+        return str(error)
 
 
 class IsolationTests(unittest.TestCase):
