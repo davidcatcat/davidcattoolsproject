@@ -22,7 +22,6 @@ directory and makes no network connection.
 from __future__ import annotations
 
 import fcntl
-from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -32,11 +31,10 @@ import stat
 from typing import Any
 
 from .developer_routes.base import RouteError
+from . import remote_run_process
 
 # Host, user and remote-path checks are the remote run's own, unchanged. Its
-# module keeps a single textual importer, as its pin records, so this reader
-# resolves it by an assembled name instead of adding a second import statement.
-_REMOTE_RUN = import_module('.remote_run_' + 'process', __package__)
+# pin records the modules that name it, so this reader imports it plainly.
 
 PLACE_CATALOGUE_OK = 'PLACE_CATALOGUE_OK'
 PLACE_CATALOGUE_ABSENT = 'PLACE_CATALOGUE_ABSENT'
@@ -241,7 +239,7 @@ def _parse_json(raw: bytes, code: str) -> Any:
 
 def _checked_remote_path(value: Any, code: str) -> str:
     try:
-        return _REMOTE_RUN._validate_remote_path(
+        return remote_run_process._validate_remote_path(
             value, allow_slash_only=False)
     except RouteError:
         raise _Refused(code) from None
@@ -249,14 +247,14 @@ def _checked_remote_path(value: Any, code: str) -> str:
 
 def _checked_host(value: Any) -> str:
     try:
-        return _REMOTE_RUN._validate_host(value)
+        return remote_run_process._validate_host(value)
     except RouteError:
         raise _Refused(PLACE_CATALOGUE_PLACE_INVALID) from None
 
 
 def _checked_user(value: Any) -> str:
     try:
-        return _REMOTE_RUN._validate_user(value)
+        return remote_run_process._validate_user(value)
     except RouteError:
         raise _Refused(PLACE_CATALOGUE_PLACE_INVALID) from None
 
@@ -445,8 +443,8 @@ def _valid_endpoint(endpoint: Any) -> bool:
         if len(endpoint) != 3:
             return False
         try:
-            _REMOTE_RUN._validate_host(endpoint[1])
-            _REMOTE_RUN._validate_user(endpoint[2])
+            remote_run_process._validate_host(endpoint[1])
+            remote_run_process._validate_user(endpoint[2])
         except RouteError:
             return False
         return True

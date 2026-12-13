@@ -211,6 +211,17 @@ class _FakeBoundary:
         return {'verified': True, 'policy_sha256': '0' * 64}
 
 
+REMOTE_RUN_PROCESS_USERS = ['place_catalogue.py', 'remote_developer_run.py']
+
+
+def _modules_naming_remote_run_process(files):
+    """Return the sorted names of modules whose text names remote_run_process."""
+    return sorted(
+        name for name, text in files
+        if name != 'remote_run_process.py' and 'remote_run_process' in text
+    )
+
+
 class RemoteRunProcessTests(unittest.TestCase):
     def _assert_isolated_host_env(
         self,
@@ -908,14 +919,24 @@ class RemoteRunProcessTests(unittest.TestCase):
         for forbidden in ('sudo', 'su ', 'root'):
             self.assertNotIn(forbidden, rrp._REMOTE_SCRIPT_TEMPLATE.lower())
 
-        importers = []
-        for py_file in sorted(pkg_dir.rglob('*.py')):
-            if py_file.name == 'remote_run_process.py':
-                continue
-            text = py_file.read_text(encoding='utf-8')
-            if 'remote_run_process' in text:
-                importers.append(py_file.relative_to(pkg_dir).as_posix())
-        self.assertEqual(importers, ['remote_developer_run.py'])
+        files = [
+            (py_file.relative_to(pkg_dir).as_posix(),
+             py_file.read_text(encoding='utf-8'))
+            for py_file in sorted(pkg_dir.rglob('*.py'))
+        ]
+        self.assertEqual(
+            _modules_naming_remote_run_process(files),
+            REMOTE_RUN_PROCESS_USERS)
+
+    def test_importer_pin_still_fails_when_a_third_module_names_it(self):
+        files = [
+            ('place_catalogue.py', 'from . import remote_run_process\n'),
+            ('remote_developer_run.py', 'from . import remote_run_process\n'),
+            ('third_module.py', 'from . import remote_run_process\n'),
+        ]
+        self.assertNotEqual(
+            _modules_naming_remote_run_process(files),
+            REMOTE_RUN_PROCESS_USERS)
 
     def test_refuses_wrapped_boundary_probe_and_unrelated_executable_with_zero_transport_calls(self):
         transport_calls = 0
