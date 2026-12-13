@@ -1978,6 +1978,20 @@ def _treeguard_plan(plan, canonical_root, execute):
     plan["treeguard_plan"] = {"code": reply.code, **reply.fields}
 
 
+def _drop_unused_backup_dir(private, plan):
+    """Remove the private backup directory of a blocked execute if it is empty.
+
+    A refused or blocked execute must leave nothing new in the registry
+    directory. Only an empty directory is removed (``rmdir``); a backup that
+    TreeGuard did write is never deleted and stays reported.
+    """
+    try:
+        os.rmdir(private)
+    except OSError:
+        return
+    plan.pop("treeguard_backup", None)
+
+
 def _treeguard_execute(plan, record_path, canonical_root):
     facts = plan["treeguard_facts"]
     try:
@@ -1986,9 +2000,15 @@ def _treeguard_execute(plan, record_path, canonical_root):
         return ["D6_RETIRE_BACKUP_UNAVAILABLE"]
     backup = str(private / "backup")
     plan["treeguard_backup"] = backup
-    reply = _treeguard_command(canonical_root, "retire-execute", dict(
-        facts, backup_to=backup, remove_seconds=TREEGUARD_REMOVE_SECONDS))
-    if reply.verdict != "done" or reply.code != "RETIRED":
+    retired = False
+    try:
+        reply = _treeguard_command(canonical_root, "retire-execute", dict(
+            facts, backup_to=backup, remove_seconds=TREEGUARD_REMOVE_SECONDS))
+        retired = reply.verdict == "done" and reply.code == "RETIRED"
+    finally:
+        if not retired:
+            _drop_unused_backup_dir(private, plan)
+    if not retired:
         return _treeguard_refusal(reply)
     expected = {"branch": plan["branch"], "head": plan["head"]}
     if facts["regenerable"]:
@@ -2769,7 +2789,7 @@ def _treeguard_reconcile(canonical_root, setting_path):
     by_item = {}
     for finding in findings:
         by_item.setdefault(finding["item"], []).append(finding)
-    return reply.code, by_item
+    return treeguard_findings.code_for_item, by_item
 
 
 def reconcile_registry(*, canonical_root, execute=False, workspace_root=None,
@@ -2859,10 +2879,11 @@ def reconcile_registry(*, canonical_root, execute=False, workspace_root=None,
                     if failure:
                         result.update(result="BLOCKED", reason=failure)
                     else:
-                        code, by_item = snapshot
+                        code_for_item, by_item = snapshot
                         findings = (by_item.get(record["root_realpath"], []) +
                                     by_item.get(task_id, []))
-                        result.update(result="REPORTED", treeguard_code=code,
+                        # The repository-wide code is not this tree's answer.
+                        result.update(result="REPORTED", treeguard_code=code_for_item(findings),
                                       treeguard_findings=findings)
                         if trust_status == "rotated":
                             result.update(result="BLOCKED", reason="D6_TRUST_ROTATED")

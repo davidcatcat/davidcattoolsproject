@@ -6,7 +6,9 @@ import io
 import json
 import os
 import sys
+import tarfile
 import unittest
+import venv
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
@@ -171,6 +173,77 @@ class PlanMatchTests(OptionsCase):
                 self.assertIn("STALE_PLAN", self.refuses(
                     "RETIRE_REFUSED", guard.retire_execute, "one", plan.digest, backup, **other))
                 self.assertTrue(self.wt.exists())
+
+
+class CredentialNameTests(OptionsCase):
+    """A retirement that needs a backup judges credential names as its backup does."""
+
+    # The name pip's bundled public certificate list has; the content is a
+    # synthetic placeholder, never a certificate or key.
+    BUNDLE = "lib/site-packages/pip/_vendor/certifi/cacert.pem"
+
+    def venv_worktree(self):
+        """A worktree with a real ignored virtual environment, merged into main."""
+        self.create()
+        (self.wt / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+        self.git(self.wt, "add", ".gitignore")
+        self.git(self.wt, "commit", "-q", "-m", "ignore")
+        venv.create(self.wt / ".venv", with_pip=False)
+        bundle = self.wt / ".venv" / self.BUNDLE
+        bundle.parent.mkdir(parents=True, exist_ok=True)
+        bundle.write_text("synthetic placeholder\n", encoding="utf-8")
+        self.git(self.main, "merge", "-q", "--ff-only", "feature")
+        return self.git(self.wt, "rev-parse", "HEAD")
+
+    def test_a_named_virtual_environment_is_retired_and_not_backed_up(self):
+        head = self.venv_worktree()
+        guard = self.integrated_guard()  # publication is not proved: a backup is needed
+        plan = guard.retire_plan("one", regenerable=[".venv/"], expected_head=head)
+        self.assertEqual(plan.reasons, [])
+        done = guard.retire_execute("one", plan.digest, str(self.tmp / "bk"),
+                                    regenerable=[".venv/"], expected_head=head)
+        self.assertFalse(self.wt.exists())
+        self.assertEqual((done["state"], guard.status("one")["state"]), (engine.RETIRED,) * 2)
+        with tarfile.open(self.tmp / "bk" / "untracked.tar") as archive:
+            self.assertEqual([m for m in archive.getnames() if m.startswith(".venv/")], [])
+        self.assertTrue((self.tmp / "bk" / "repo.bundle").is_file())
+
+    def assert_refused_alike(self, guard, regenerable, head):
+        """The plan and the execute both refuse for the credential name; nothing goes."""
+        plan = guard.retire_plan("one", regenerable=regenerable, expected_head=head)
+        self.assertIn("CREDENTIAL_PATH", plan.reasons)
+        reasons = self.refuses("RETIRE_REFUSED", guard.retire_execute, "one", plan.digest,
+                               str(self.tmp / "bk"), regenerable=regenerable, expected_head=head)
+        self.assertIn("CREDENTIAL_PATH", reasons)
+        self.assertTrue(self.wt.exists())
+        self.assertFalse((self.tmp / "bk").exists())
+        self.assertEqual(guard.status("one")["state"], engine.ACTIVE)
+        return plan
+
+    def test_a_tracked_credential_name_is_refused_by_the_plan_as_by_the_execute(self):
+        self.create()
+        self.commit(self.wt, "server.pem")
+        head = self.git(self.wt, "rev-parse", "HEAD")
+        self.git(self.main, "merge", "-q", "--ff-only", "feature")
+        # Before the change this plan was allowed and the execute's backup refused.
+        plan = self.assert_refused_alike(self.integrated_guard(), [], head)
+        self.assertEqual(plan.reasons, ["CREDENTIAL_PATH"])
+        # Proved published: no backup is made, so the name does not refuse.
+        self.assertEqual(self.published().retire_plan("one", expected_head=head).reasons, [])
+
+    def test_an_ignored_or_untracked_credential_name_outside_the_named_paths_refuses(self):
+        self.venv_worktree()
+        guard = self.integrated_guard()
+        (self.wt / ".gitignore").write_text(".venv/\n*.key\n", encoding="utf-8")
+        self.git(self.wt, "commit", "-q", "-am", "ignore keys")
+        head = self.git(self.wt, "rev-parse", "HEAD")
+        self.git(self.main, "merge", "-q", "--ff-only", "feature")
+        (self.wt / "server.key").write_text("synthetic placeholder\n", encoding="utf-8")
+        self.assert_refused_alike(guard, [".venv/"], head)
+        (self.wt / "server.key").unlink()
+        (self.wt / "server.pem").write_text("synthetic placeholder\n", encoding="utf-8")
+        # Naming an untracked file does not hide it from the rule.
+        self.assert_refused_alike(guard, [".venv/", "server.pem"], head)
 
 
 class CommandLineOptionTests(OptionsCase):

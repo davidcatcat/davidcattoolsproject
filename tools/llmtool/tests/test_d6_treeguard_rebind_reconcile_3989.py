@@ -112,6 +112,23 @@ class TreeGuardMaintenanceTests(TreeGuardFixture, unittest.TestCase):
         self.assertIn("WORKTREE_GONE", finding["reasons"])
         self.assertEqual((self.local.read_bytes(), self.guard.read_bytes()), before)
 
+    def test_each_tree_reads_only_its_own_findings(self):
+        self.prepare()
+        other = "other-test"
+        self._create(other, self.setting)
+        shutil.rmtree(self.root)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            lifecycle.reconcile_registry(canonical_root=self.source, execute=False,
+                                         treeguard_setting_path=self.setting)
+        results = {result["task_id"]: result for result in json.loads(output.getvalue())["records"]}
+        self.assertEqual((results[other]["treeguard_code"], results[other]["treeguard_findings"]),
+                         ("CONSISTENT", []))
+        self.assertEqual(results[self.task]["treeguard_code"], "DISAGREEMENTS_FOUND")
+        finding, = results[self.task]["treeguard_findings"]
+        self.assertEqual(finding["item"], str(self.root))
+        self.assertIn("WORKTREE_GONE", finding["reasons"])
+
     def test_execute_reports_without_locally_retiring_missing_tree(self):
         self.prepare()
         self.remove_worktree()

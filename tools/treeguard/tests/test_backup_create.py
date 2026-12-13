@@ -404,6 +404,31 @@ class BackupCreateTests(unittest.TestCase):
         self.assertEqual(caught.exception.reason, backup_scan.REASON_CREDENTIAL_PATH)
         self.assertFalse(self.backup_dir.exists())
 
+    def test_named_rebuildable_path_is_not_judged_and_nothing_else_changes(self) -> None:
+        (self.repo / '.gitignore').write_text('.venv/\n', encoding='utf-8')
+        self._git(self.repo, 'add', '.gitignore')
+        self._git(self.repo, 'commit', '-m', 'Ignore venv')
+        bundle = self.repo / '.venv' / 'certifi' / 'cacert.pem'
+        bundle.parent.mkdir(parents=True)
+        bundle.write_text('synthetic placeholder\n', encoding='utf-8')
+        (self.repo / 'keep.txt').write_text('keep\n', encoding='utf-8')
+
+        result = backup_create.create_backup(
+            self.repo, self.backup_dir, regenerable=['.venv/'],
+        )
+        self.assertEqual(result.archivable_files, ('keep.txt',))
+        self.assertEqual(result.excluded_files, ())
+        shutil.rmtree(self.backup_dir)
+
+        # An untracked credential name is judged even when a name covers it.
+        (self.repo / 'server.pem').write_text('synthetic placeholder\n', encoding='utf-8')
+        with self.assertRaises(backup_create.BackupError) as caught:
+            backup_create.create_backup(
+                self.repo, self.backup_dir, regenerable=['.venv/', 'server.pem'],
+            )
+        self.assertEqual(caught.exception.reason, backup_scan.REASON_CREDENTIAL_PATH)
+        self.assertFalse(self.backup_dir.exists())
+
     def test_ignored_credential_with_explicit_exclusion_succeeds_and_omits_file(self) -> None:
         (self.repo / '.gitignore').write_text('.env\n', encoding='utf-8')
         self._git(self.repo, 'add', '.gitignore')

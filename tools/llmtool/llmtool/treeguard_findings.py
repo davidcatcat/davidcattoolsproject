@@ -66,3 +66,13 @@ def parse_findings(code, fields):
     if code == CONSISTENT:
         return [] if not findings else None
     return findings or None
+
+
+def code_for_item(own_findings):
+    """The answer for one worktree, from its own findings only.
+
+    The reconcile code covers the whole repository; a worktree whose own
+    findings are empty reads ``CONSISTENT`` even when other worktrees
+    disagree, and one with findings reads ``DISAGREEMENTS_FOUND``.
+    """
+    return DISAGREEMENTS_FOUND if own_findings else CONSISTENT

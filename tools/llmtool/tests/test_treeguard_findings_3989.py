@@ -107,5 +107,12 @@ class ParseFindingsTests(unittest.TestCase):
                 self.assertEqual(untrusted, before)
 
 
+class CodeForItemTests(unittest.TestCase):
+    def test_a_worktree_reads_only_its_own_findings(self):
+        self.assertEqual(f.code_for_item([]), f.CONSISTENT)
+        self.assertEqual(f.code_for_item([{'item': 'thing', 'reasons': ['why']}]),
+                         f.DISAGREEMENTS_FOUND)
+
+
 if __name__ == '__main__':
     unittest.main()

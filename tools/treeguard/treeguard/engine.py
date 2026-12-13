@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from treeguard import (
-    backup_create, backup_manifest, backup_scope, config_list, create_plan,
+    backup_create, backup_manifest, backup_scan, backup_scope, config_list, create_plan,
     filesystem, holders, ignored_guard, lease, platform_support, rebind,
     reconcile, record_result, registry_io, repo_support, retire_execute_gate,
     retire_plan, status_view, verify, worktree_list,
@@ -136,8 +136,12 @@ def check_remove_seconds(seconds: object) -> int | None:
 
 
 def _covered(path: str, regenerable: Iterable[str]) -> bool:
-    return any(path == named or (named.endswith("/") and path.startswith(named))
-               for named in regenerable)
+    # The backup uses the same rule, so plan and backup treat a name alike.
+    return backup_create.covered_by_regenerable(path, regenerable)
+
+
+def _split_z(text: str) -> list:
+    return [item for item in text.split("\0") if item]
 
 
 def _record_digest(record: Mapping[str, Any]) -> str:
@@ -528,11 +532,12 @@ class TreeGuard:
             return self._backup(record, backup_dir, exclusions)
 
     def _backup(self, record: Mapping[str, Any], backup_dir: str,
-                exclusions: Iterable[str]) -> backup_create.BackupResult:
+                exclusions: Iterable[str], regenerable: tuple = ()) -> backup_create.BackupResult:
         path = record["worktree_path"]
         self._require_supported(path)
         result = backup_create.create_backup(
-            path, backup_dir, list(exclusions), runner=_backup_git)
+            path, backup_dir, list(exclusions), runner=_backup_git,
+            regenerable=regenerable)
         if not backup_manifest.verify_manifest(result.backup_dir, result.manifest).verified:
             raise TreeGuardError("BACKUP_NOT_VERIFIED")
         return result
@@ -547,8 +552,20 @@ class TreeGuard:
         as uncertain.
         """
         seen, _ = self._mismatches(record)
-        published = self._ask(record, seen["HEAD"], ACTION_PUBLISHED).allowed
+        return self._scope_for(record, seen["HEAD"])
+
+    def _scope_for(self, record: Mapping[str, Any], head: str) -> backup_scope.BackupScope:
+        published = self._ask(record, head, ACTION_PUBLISHED).allowed
         return backup_scope.backup_scope({"commit_published": published})
+
+    @staticmethod
+    def _credential_refusals(path: str, ignored: list, regenerable: tuple) -> list:
+        """The credential-name refusals the retirement backup would make."""
+        _, untracked = run_git(path, ["ls-files", "--others", "--exclude-standard", "-z"])
+        _, index = run_git(path, ["ls-files", "-z"])
+        _, tree = run_git(path, ["ls-tree", "-r", "--name-only", "-z", "HEAD"])
+        return list(backup_create.credential_path_refusals(
+            _split_z(untracked), ignored, _split_z(index) + _split_z(tree), regenerable))
 
     # -- retire ------------------------------------------------------------
 
@@ -583,6 +600,13 @@ class TreeGuard:
         unnamed = [item for item in ignored if not _covered(item, regenerable)]
         if not ignored_guard.evaluate(unnamed, ignored_guard.OPERATION_RETIRE)["decision"].allowed:
             extra.append("IGNORED_FILES_WOULD_BE_LOST")
+        # The execute backs up before removal unless the commits are proved
+        # published; refuse here what that backup would refuse, so the plan
+        # and the execute decide alike.
+        published = self._ask(record, seen["HEAD"], ACTION_PUBLISHED).allowed
+        if (backup_scope.backup_scope({"commit_published": published}).kind != "none"
+                and self._credential_refusals(path, ignored, regenerable)):
+            extra.append(backup_scan.REASON_CREDENTIAL_PATH)
         held = self._lease(record["name"])
         is_self = held is not None and held.owner == token and held.generation == generation
         answer = self._find_holders(path)
@@ -595,7 +619,7 @@ class TreeGuard:
             "lease_state": "none" if held is None else "held",
             "lease_holder_is_self": is_self,
             "worktree_clean": clean,
-            "commits_published": self._ask(record, seen["HEAD"], ACTION_PUBLISHED).allowed,
+            "commits_published": published,
             "commits_integrated": self._ask(record, seen["HEAD"], ACTION_INTEGRATED).allowed,
             "process_holder_result": pids,
             # Further facts are bound into the digest the caller approves.
@@ -648,7 +672,9 @@ class TreeGuard:
             record = self._load(name)
             self._gate(record, digest, token, generation, regenerable, expected_head)
             if self._retire_backup_scope(record).kind != "none":
-                self._backup(record, backup_dir, ())
+                # What the named paths cover is removed as rebuildable; the
+                # backup neither keeps nor judges it, as the plan did not.
+                self._backup(record, backup_dir, (), regenerable)
             # The backup takes time; the facts must still be the approved ones.
             fresh = self._gate(record, digest, token, generation, regenerable, expected_head)
             path = record["worktree_path"]
