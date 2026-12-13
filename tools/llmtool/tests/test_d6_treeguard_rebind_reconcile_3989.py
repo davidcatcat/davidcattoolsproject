@@ -20,7 +20,7 @@ class TreeGuardMaintenanceTests(TreeGuardFixture, unittest.TestCase):
 
     def prepare(self, marked=True):
         self._write_setting('{"schema_version":1,"operations":["create","rebind","reconcile"]}')
-        self.root = self._create(self.task, self.setting if marked else self.absent_setting)[0]
+        self.root = self._create(self.task, self.setting if marked else self.local_setting)[0]
         self.local = self.registry / (self.task + ".json")
         self.guard = self.source / ".git" / "treeguard" / self.local.name
 
@@ -149,11 +149,20 @@ class TreeGuardMaintenanceTests(TreeGuardFixture, unittest.TestCase):
                 self.assertEqual((result["result"], result["reason"]), ("BLOCKED", reason))
                 self.assertEqual(self.local.read_bytes(), before)
 
-    def test_absent_setting_keeps_marked_record(self):
+    def test_default_rebinds_and_reconciles_marked_worktree(self):
+        self.prepare()
+        self.setting = self.absent_setting
+        self.change_device()
+        self.assertEqual(self.rebind()["result"], "REBOUND")
+        self.assertEqual(json.loads(self.guard.read_text())["device"], self.root.stat().st_dev)
+        self.remove_worktree()
+        self.assertEqual(self.reconcile()["treeguard_code"], "DISAGREEMENTS_FOUND")
+
+    def test_empty_setting_keeps_marked_record(self):
         self.prepare()
         self.change_device()
         before = self.local.read_bytes()
-        self.setting = self.absent_setting
+        self.setting = self.local_setting
         with patch.object(lifecycle, "_treeguard_run") as run:
             self.assertEqual(self.rebind()["reasons"], ["D6_TREEGUARD_REBIND_UNAVAILABLE"])
             self.remove_worktree()

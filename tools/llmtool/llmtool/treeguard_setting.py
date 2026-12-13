@@ -7,9 +7,9 @@ text rather than read from a file::
      "operations": ["create", "retire"]}
 
 It names, of the four worktree operations -- create, retire, rebind and
-reconcile -- the ones TreeGuard does; the ones it does not name stay with
-llmtool. With no setting TreeGuard does none. The module is pure: it
-takes the setting text and reads nothing else; nothing calls it yet.
+reconcile -- the ones enabled for TreeGuard. With no setting all four
+are enabled. An empty list disables all four. The lifecycle script also
+checks the creation mark before maintaining an existing worktree.
 
 A setting that is malformed, or that names anything that is not one of
 the four operations, is refused with the stable reason
@@ -39,17 +39,16 @@ def operations(setting_text=None):
     """For each worktree operation, whether TreeGuard does it.
 
     ``setting_text`` is the user's setting as JSON text, or ``None``
-    when the user gave no setting. With no setting TreeGuard does none
-    of the four operations, so every answer is False. A valid setting is
-    ``{"schema_version": 1, "operations": [...]}`` naming at least one of
-    OPERATIONS, and exactly those are True.
+    when the user gave no setting. With no setting every answer is True.
+    A valid setting is ``{"schema_version": 1, "operations": [...]}``
+    naming zero or more of OPERATIONS, and exactly those are True.
 
     A text that is malformed, too long, or names anything that is not one
     of the four operations is refused: TreeGuardSettingRefused with the
     stable reason SETTING_INVALID is raised and nothing is handed over.
     """
     if setting_text is None:
-        return dict.fromkeys(OPERATIONS, False)
+        return dict.fromkeys(OPERATIONS, True)
     if type(setting_text) is not str or len(setting_text) > MAX_CHARS:
         _refuse()
     try:
@@ -62,7 +61,7 @@ def operations(setting_text=None):
             or set(value) != {'schema_version', 'operations'}):
         _refuse()
     named = value['operations']
-    if (type(named) is not list or not named
+    if (type(named) is not list
             or any(type(name) is not str or name not in OPERATIONS
                    for name in named)
             or len(set(named)) != len(named)):

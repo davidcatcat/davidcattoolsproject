@@ -40,6 +40,12 @@ An index for the Claude Integrator/PM, not a rule source (#1502 WP-H). Each item
 - **Delivered outside llmtool:** when the Owner has the independent line merge a Task's published PR, `llmtool task delivered-outside TASK --owner-ref URL --pm-session SESSION` ends the OPEN Task as CLOSED and records the PR, merge commit and Owner reference, after refusing an unmerged PR, a moved head or a missing or invalid relayed-decision link ([delivered_outside.py](llmtool/delivered_outside.py)).
 - **Task end-of-life:** llmtool deletes a Task's worktrees when the Task ends. Each sweep runs `llmtool task merge-closure --backfill --dry-run` (and without `--dry-run` to execute) and `llmtool task supersede-closure`; [d6_inventory.py](scripts/d6_inventory.py) is for inspection ([Scheduled sweep](../../.claude/skills/ai-team-delivery/pm-continuation.md#scheduled-sweep)).
 
+## Worktree ownership
+
+With no setting file, TreeGuard handles create, retire, rebind and reconcile for new worktrees. To hand all four back to llmtool for new worktrees, put `{"schema_version":1,"operations":[]}` in `~/.config/llmtool/treeguard.json`. To enable only some operations, list their names in `operations`. If `treeguard.json` is absent, llmtool also checks `worktrees.json` in the same directory.
+
+Existing worktrees keep their owner. Unmarked worktrees stay with llmtool. A worktree marked `treeguard_created` stays with TreeGuard. If a required operation is disabled, re-enable it to proceed. A TreeGuard refusal stops the operation without a local retry.
+
 ## Failure recovery
 
 - **Guidance digest conflict (#4147)** When `MERGE_PR_CONFLICT` names `llmtool task advance <task> --pr <N>`, run that command on the clean, published D6 to merge authenticated main and regenerate `tools/llmtool/guidance-drift.json`, then resume ordinary advance for fresh tests and reviews on the new head ([advance](llmtool/task_advance.py), [digest-only check](llmtool/guidance_conflict.py)).

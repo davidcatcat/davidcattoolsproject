@@ -36,6 +36,12 @@ class D6RetireTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.top = Path(self.temp.name).resolve()
+        # Select llmtool's own retire path for these unmarked fixtures.
+        setting = self.top / "treeguard.json"
+        setting.write_text('{"schema_version":1,"operations":[]}', encoding="utf-8")
+        setting_patch = patch.object(lifecycle, "TREEGUARD_SETTING_PATH", setting)
+        setting_patch.start()
+        self.addCleanup(setting_patch.stop)
         self.source = self.top / "repo"
         self.source.mkdir(mode=0o700)
         self.tasks = self.top / "tasks"

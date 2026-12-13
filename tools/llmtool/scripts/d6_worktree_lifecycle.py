@@ -74,10 +74,8 @@ ENV2_PASS_MARKER_SCHEMA2_KEYS = ENV2_PASS_MARKER_SCHEMA1_KEYS | frozenset({
     "carried_from_head_sha",
     "allowed_bootstrap_paths",
 })
-# #3989: TreeGuard creates a new task worktree only when the user's setting
-# names the create operation. An absent setting keeps llmtool's own creation
-# path, exactly as before TreeGuard support existed. The second name is the
-# worktree-operation spelling of the same small setting.
+# #3989: TreeGuard defaults to all four operations. The first existing
+# setting file selects the enabled operations, including an empty list.
 TREEGUARD_SETTING_PATH = Path.home() / ".config" / "llmtool" / "treeguard.json"
 TREEGUARD_SETTING_ALTERNATE_PATH = (Path.home() / ".config" / "llmtool" /
                                     "worktrees.json")
@@ -448,7 +446,7 @@ def _treeguard_modules():
 
 
 def _treeguard_operations(setting_path=None):
-    """Read the user's TreeGuard setting, or all-False when no file is present.
+    """Read the user's TreeGuard setting, defaulting to all four operations.
 
     An unreadable or invalid file refuses before any worktree is made. The
     setting module alone decides what text is valid; this function never
@@ -475,11 +473,9 @@ def _treeguard_operations(setting_path=None):
             setting, _command, _answer = _treeguard_modules()
             _stop(setting.SETTING_INVALID)
         break
-    if raw is None:
-        # No setting file: TreeGuard does none of the operations, and the
-        # merged modules are not needed for llmtool's own creation path.
-        return dict.fromkeys(("create", "retire", "rebind", "reconcile"), False)
     setting, _command, _answer = _treeguard_modules()
+    if raw is None:
+        return setting.operations()
     if len(raw) > TREEGUARD_SETTING_LIMIT:
         _stop(setting.SETTING_INVALID)
     try:
@@ -897,8 +893,8 @@ def create_worktree(*, canonical_root, task_id, agent_id, session_ref,
 
     ``github_login`` and ``native_session_id`` are optional bindings that
     ``task complete`` needs for a Reviewer (and a natively pinned Executor).
-    ``treeguard_setting_path`` is the user's setting file; its absence keeps
-    llmtool's own ``git worktree add`` path.
+    When the user's ``treeguard_setting_path`` file is absent, TreeGuard
+    creates the worktree.
     """
     trust = _load_trust()
     workspace_root = Path(trust["tasks_root"] if workspace_root is None else workspace_root)
