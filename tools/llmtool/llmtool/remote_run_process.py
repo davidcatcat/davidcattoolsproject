@@ -34,6 +34,27 @@ _CLAUDE_COMMAND_TOOL_ARGS = (
     '--allowedTools', claude_run_commands.COMMAND_TOOL,
 )
 
+# #4139: the deny-all rule and the one command allow rule llmtool adds after it.
+_OPENCODE_DENY_ALL = {'action': '*', 'resource': '*', 'effect': 'deny'}
+_OPENCODE_COMMAND_ALLOW = {
+    'action': opencode_run_commands.COMMAND_ACTION,
+    'resource': '*', 'effect': 'allow'}
+
+
+def _opencode_commands_allowed(settings: Any) -> bool:
+    """True when the settings carry the command allow rule after the deny-all."""
+    if not isinstance(settings, Mapping):
+        return False
+    rules = settings.get('permissions')
+    if type(rules) is not list:
+        return False
+    positions = [index for index, rule in enumerate(rules)
+                 if rule == _OPENCODE_DENY_ALL]
+    if not positions:
+        return False
+    return any(rule == _OPENCODE_COMMAND_ALLOW
+               for rule in rules[positions[-1] + 1:])
+
 
 def _claude_command_tool_requested(args: Sequence[str]) -> bool:
     """True only when the CLI arguments give the run the command tool."""
@@ -827,6 +848,37 @@ _CLAUDE_OBSERVED_READ_TOOLS = frozenset(('Read', 'Glob', 'Grep'))
 # characters, empty-command word, withheld marker), inserted from
 # claude_run_commands.
 _CLAUDE_COMMAND_LIMITS = __CLAUDE_COMMAND_LIMITS_LITERAL__
+# #4139: the deny-all rule, the command allow rule the settings carry after it,
+# both event-stream command tool names and the one kept shape, inserted from
+# this module and opencode_run_commands.
+_OPENCODE_DENY_ALL = __OPENCODE_DENY_ALL_LITERAL__
+_OPENCODE_COMMAND_ALLOW = __OPENCODE_COMMAND_ALLOW_LITERAL__
+_OPENCODE_COMMAND_TOOLS = __OPENCODE_COMMAND_TOOLS_LITERAL__
+_OPENCODE_KEPT_COMMAND_TOOL = __OPENCODE_KEPT_COMMAND_TOOL_LITERAL__
+
+
+def _opencode_commands_allowed(settings):
+    # The host recognises a run given the command tool only by the Task's own
+    # settings: the allow rule must follow the last deny-all rule. The host
+    # script holds the settings as their canonical bytes.
+    if type(settings) is bytes:
+        try:
+            settings = json.loads(settings)
+        except (UnicodeError, ValueError):
+            return False
+    if type(settings) is not dict:
+        return False
+    rules = settings.get('permissions')
+    if type(rules) is not list:
+        return False
+    positions = [index for index, rule in enumerate(rules)
+                 if rule == _OPENCODE_DENY_ALL]
+    if not positions:
+        return False
+    return any(rule == _OPENCODE_COMMAND_ALLOW
+               for rule in rules[positions[-1] + 1:])
+
+
 # #4139: the Mac's command screen (claude_run_commands.host_screen_source),
 # inserted so a command whose text the Mac would withhold never leaves the
 # host as text.
@@ -1068,7 +1120,7 @@ class _OpenCodeStreamFilter(_ClaudeStreamFilter):
             return None
         part = item.get('part')
         if (item.get('type') != 'tool_use' or type(part) is not dict or
-                part.get('tool') != 'bash'):
+                part.get('tool') not in _OPENCODE_COMMAND_TOOLS):
             return raw_line + b'\n'
         state = part.get('state')
         if type(state) is not dict:
@@ -1083,7 +1135,7 @@ class _OpenCodeStreamFilter(_ClaudeStreamFilter):
         error = state.get('error')
         if type(error) is dict:
             kept['error'] = {k: error[k] for k in ('code', 'name') if type(error.get(k)) is str}
-        tool = {'tool': 'bash', 'state': kept}
+        tool = {'tool': _OPENCODE_KEPT_COMMAND_TOOL, 'state': kept}
         call = part.get('callID')
         if type(call) is str and 0 < len(call) <= _CLAUDE_COMMAND_LIMITS[2]:
             tool['callID'] = call
@@ -1738,7 +1790,7 @@ def _main():
                      if claude_stream else None)
     observer = None
     if opencode_settings is not None:
-        if payload.get('opencode_commands') is True:
+        if _opencode_commands_allowed(opencode_settings):
             stream_filter = _OpenCodeStreamFilter(max_stdout)
         else:
             # Preserve the unfiltered byte stream and its original size bound.
@@ -1901,6 +1953,16 @@ _REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
     '__SANDBOX_OPENCODE_CONFIG_DIR_LITERAL__', repr(SANDBOX_OPENCODE_CONFIG_DIR), 1)
 _REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
     '__CLAUDE_COMMAND_LIMITS_LITERAL__', repr(_CLAUDE_COMMAND_LIMITS), 1)
+_REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
+    '__OPENCODE_DENY_ALL_LITERAL__', repr(_OPENCODE_DENY_ALL), 1)
+_REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
+    '__OPENCODE_COMMAND_ALLOW_LITERAL__', repr(_OPENCODE_COMMAND_ALLOW), 1)
+_REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
+    '__OPENCODE_COMMAND_TOOLS_LITERAL__',
+    repr(opencode_run_commands.COMMAND_TOOLS), 1)
+_REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
+    '__OPENCODE_KEPT_COMMAND_TOOL_LITERAL__',
+    repr(opencode_run_commands.KEPT_COMMAND_TOOL), 1)
 _REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
     '__CLAUDE_COMMAND_SCREEN_SOURCE__', claude_run_commands.host_screen_source(), 1)
 
@@ -2913,8 +2975,9 @@ def build_remote_runner(
             payload['config_dir'] = valid_config_dir
         if valid_opencode_data_dir is not None:
             payload['opencode_data_dir'] = valid_opencode_data_dir
-            rules = json.loads(opencode_settings_bytes).get('permissions')
-            if type(rules) is list and {'action': 'bash', 'resource': '*', 'effect': 'allow'} in rules:
+            if _opencode_commands_allowed(json.loads(opencode_settings_bytes)):
+                # Only the Task's own command allow rule, after the deny-all
+                # rule, makes the host keep command evidence.
                 payload['opencode_commands'] = True
             payload['opencode_settings_b64'] = base64.b64encode(
                 opencode_settings_bytes).decode('ascii')

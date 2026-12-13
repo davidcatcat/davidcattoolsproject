@@ -1189,7 +1189,11 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
     commands = None
     if command_tool and host_name:
         # Both agent and global permissions share this run's fresh rule list.
-        config['permissions'].append({'action': 'bash', 'resource': '*', 'effect': 'allow'})
+        # The action is the one the installed CLI's version 2 settings know for
+        # running a command; the earlier name never appears.
+        config['permissions'].append({
+            'action': opencode_run_commands.COMMAND_ACTION,
+            'resource': '*', 'effect': 'allow'})
         commands = []
     cli_arguments = _cli_arguments(model)
     started = time.monotonic()
