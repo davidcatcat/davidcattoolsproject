@@ -133,16 +133,22 @@ class TreeGuardRetireTests(TreeGuardFixture, unittest.TestCase):
             run.assert_not_called()
         self.assert_kept()
 
-    def test_even_accepted_unknown_file_is_never_regenerable(self):
+    def test_only_exact_evidence_accepts_unknown_ignored_file(self):
         self.prepare()
         extra = self.root / "keep.log"
         extra.write_text("keep")
         dry = self.retire(execute=False)
         self.assertIn("D6_RETIRE_UNKNOWN_LOCAL_STATE", dry["reasons"])
-        result = self.retire(unknown_evidence={self.task: dry["unknown_digest"]})
-        self.assertIn("IGNORED_FILES_WOULD_BE_LOST", result["reasons"])
+        wrong = self.retire(unknown_evidence={self.task: lifecycle._unknown_digest(["other.log"])})
+        self.assertIn("D6_RETIRE_EVIDENCE_MISMATCH", wrong["reasons"])
         self.assertEqual(extra.read_text(), "keep")
         self.assert_kept()
+        result = self.retire(unknown_evidence={self.task: dry["unknown_digest"]})
+        self.assertEqual(result["result"], "REMOVED", result)
+        self.assertFalse(self.root.exists())
+        self.assertTrue(result["unknown_accepted"])
+        self.assertNotIn("keep.log", result["git_removes_retention_paths"])
+        self.assertIn(dry["unknown_digest"], str(self._record(self.task)["evidence_refs"]))
 
     def test_unmarked_stays_local_with_retire_enabled(self):
         self.prepare(marked=False)

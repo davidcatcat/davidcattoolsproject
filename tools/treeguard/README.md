@@ -54,10 +54,16 @@ object; the exit status is 0 ok, 1 refused, 2 unknown, 3 bad input, 4 error.
 From Python, use `treeguard.engine.TreeGuard(repository, policy)`. The policy
 supplies the publication evidence and approvals; without one everything is denied.
 
+For D6 retirement, llmtool can pass `ApprovedLeftovers` through the Python API.
+TreeGuard compares the exact tracked, untracked and ignored paths with the
+approval and verifies a private backup before llmtool discards changes.
+Accepted ignored files remain excluded from the backup. They disappear with
+the worktree when Git removes it.
+
 ## What it does not do
 
 - The lease is cooperative: it cannot stop a writer that does not use TreeGuard.
-- It never forces, cleans, resets or discards. A worktree with uncommitted or
+- The standalone CLI never forces, cleans, resets or discards. A worktree with uncommitted or
   unnamed ignored files is not removed; remove them yourself first, or name
   the ones that can be rebuilt with `--regenerable`.
 - A squash-merged branch is not contained in `main`, so `--integrated-into`
