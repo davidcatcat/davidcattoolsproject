@@ -57,6 +57,7 @@ from . import gateway_profiles
 from . import repair_policy
 from . import formal_review_setting
 from .developer_output_normalize import _HUNK
+from . import own_repository_cards
 from . import role_config
 from . import skill_gate
 from . import skill_ledger
@@ -8108,6 +8109,7 @@ def _developer_card_prefix(task, registration, provider):
     """
     route = _SKILL_CARD_ROUTES[provider]
     label = provider.upper()
+    cards_root = own_repository_cards.resolve_card_root(registration.root)
     try:
         pinned = skill_ledger.pin_dispatch(task['task_id'], task['run_id'], route)
     except Exception as exc:
@@ -8123,21 +8125,21 @@ def _developer_card_prefix(task, registration, provider):
     # fresh fetch. Both refusals therefore fetch once more; when that fetch
     # fails and the commit still cannot be confirmed on origin/main, the
     # refusal names the fetch.
-    task_completion.ensure_main_commit(registration.root, pinned)
+    task_completion.ensure_main_commit(cards_root, pinned)
     try:
         try:
             built = skill_manifest.build_role_cards(
-                registration.root, pinned, route, main_ref=skill_manifest.DEFAULT_MAIN_REF)
+                cards_root, pinned, route, main_ref=skill_manifest.DEFAULT_MAIN_REF)
         except skill_manifest.SkillManifestError as exc:
             if exc.code in (skill_manifest.SKILL_MANIFEST_COMMIT_NOT_LOCAL,
                             skill_manifest.SKILL_MANIFEST_COMMIT_NOT_ON_MAIN):
                 # #3715: name a failed fetch as its own cause. A successful
                 # fetch that still cannot place the commit keeps the existing
                 # not-on-main refusal.
-                fetched = source_freshness._fetch_origin_main(registration.root)
+                fetched = source_freshness._fetch_origin_main(cards_root)
                 try:
                     built = skill_manifest.build_role_cards(
-                        registration.root, pinned, route,
+                        cards_root, pinned, route,
                         main_ref=skill_manifest.DEFAULT_MAIN_REF)
                 except skill_manifest.SkillManifestError as retry_exc:
                     if retry_exc.code not in (
@@ -8195,6 +8197,7 @@ def _record_skill_delivery(task, registration, snapshot, provider, model,
     finished run. The append can fail after its line persists: outcome unknown.
     """
     try:
+        cards_root = own_repository_cards.resolve_card_root(registration.root)
         skill_ledger.record_card_delivery({
             'task_id': task['task_id'], 'run_id': task['run_id'],
             'session_id': result.session_id,
@@ -8202,7 +8205,7 @@ def _record_skill_delivery(task, registration, snapshot, provider, model,
             'provider': provider, 'model': model, 'repo': registration.common_dir,
             'head': snapshot.head, 'manifest_sha256': prefix_sha256,
             'route': _SKILL_CARD_ROUTES[provider],
-        }, repo_root=registration.root)
+        }, repo_root=cards_root)
     except Exception as exc:
         code = getattr(exc, 'skill_ledger_code', 'LEDGER_UNREADABLE')
         print(provider.upper() + '_SKILL_LEDGER_OUTCOME_UNKNOWN: ' + code, file=sys.stderr)
