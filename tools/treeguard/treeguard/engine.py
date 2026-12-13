@@ -761,7 +761,11 @@ class TreeGuard:
                                expected_head, approval, locked=False)
                     approval.discard()
                 run_git(self._root, ["worktree", "remove", path], **limit)
-            except Exception:
+            except Exception as exc:
+                # Only approved leftovers need rollback for non-Git failures
+                # in the final checks. Keep clean interruptions for repair().
+                if approval is None and not isinstance(exc, GitError):
+                    raise
                 # Put it back only if it is still there; otherwise reconcile
                 # reports RETIRE_INCOMPLETE and repair() settles it.
                 entry = self._entry(path)
