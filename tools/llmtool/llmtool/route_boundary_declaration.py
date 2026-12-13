@@ -1,7 +1,7 @@
 """Checked route boundary declarations (#4139).
 
 This module only records what a route declares. Whether a declaration is
-enough to grant command ability stays with ``deployment_setting``.
+enough to grant command ability stays with the caller that judges routes.
 """
 
 from __future__ import annotations

@@ -92,6 +92,7 @@ class BoundaryDeclarationTests(unittest.TestCase):
     def test_module_is_standalone_and_not_used_by_another_module(self):
         module = Path(rbd.__file__).resolve()
         source = module.read_text(encoding='utf-8')
+        self.assertNotIn('deployment_setting', source)
         for node in ast.walk(ast.parse(source)):
             if isinstance(node, ast.Import):
                 for alias in node.names:
