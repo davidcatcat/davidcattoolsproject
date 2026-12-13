@@ -19,7 +19,7 @@ from typing import Any, Callable, Sequence
 from . import remote_run_dir
 from . import remote_run_process
 from . import remote_run_result
-from .developer_routes.base import RouteError
+from .developer_routes.base import MAX_STDERR_BYTES, MAX_STDOUT_BYTES, RouteError
 
 REMOTE_RUN_ACCEPTED = 'REMOTE_RUN_ACCEPTED'
 REMOTE_HOST_ENTRY_INVALID = 'REMOTE_HOST_ENTRY_INVALID'
@@ -32,6 +32,13 @@ REMOTE_APPLY_FAILED = 'REMOTE_APPLY_FAILED'
 REMOTE_REMOVAL_UNCONFIRMED = 'REMOTE_REMOVAL_UNCONFIRMED'
 REMOTE_PROCESS_CLEANUP_UNCONFIRMED = 'REMOTE_PROCESS_CLEANUP_UNCONFIRMED'
 REMOTE_HOST_HELD = 'REMOTE_HOST_HELD'
+# #4200: the history extract written into the run directory was changed,
+# removed or added to by the run.
+REMOTE_HISTORY_CHANGED = 'REMOTE_HISTORY_CHANGED'
+
+HISTORY_DIR = remote_run_dir.HISTORY_DIR
+HISTORY_FILES = remote_run_dir.HISTORY_FILES
+HISTORY_MAX_BYTES = remote_run_dir.HISTORY_MAX_BYTES
 
 LAUNCH_STATE_LAUNCHED = remote_run_process.LAUNCH_STATE_LAUNCHED
 LAUNCH_STATE_NOT_LAUNCHED = remote_run_process.LAUNCH_STATE_NOT_LAUNCHED
@@ -249,6 +256,9 @@ _DEFAULT_TIMEOUT_SECONDS = 600
 _DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024
 _DEFAULT_MAX_TOTAL_BYTES = 5 * 1024 * 1024
 _DEFAULT_MAX_ENTRIES = 1024
+_DEFAULT_MAX_PROMPT_BYTES = remote_run_process.MAX_PROMPT_BYTES
+_DEFAULT_MAX_STDOUT_BYTES = MAX_STDOUT_BYTES
+_DEFAULT_MAX_STDERR_BYTES = MAX_STDERR_BYTES
 
 _ACTIVE_PLACES_LOCK = threading.Lock()
 _ACTIVE_PLACES: set[tuple[str, int]] = set()
@@ -607,6 +617,46 @@ def _to_screen_entries(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, A
                 'kind': kind,
             })
     return screen_entries
+
+
+def _valid_history_files(history_files: Any) -> bool:
+    return (type(history_files) is dict and set(history_files) == set(HISTORY_FILES) and
+            all(type(history_files[name]) is bytes for name in HISTORY_FILES) and
+            sum(len(history_files[name]) for name in HISTORY_FILES) <= HISTORY_MAX_BYTES)
+
+
+def _split_history(
+    entries: Sequence[Mapping[str, Any]],
+    history_files: Mapping[str, bytes],
+) -> tuple[list[Mapping[str, Any]], bool]:
+    """Take the history extract out of a collected set (#4200).
+
+    Returns the other entries and whether the extract came back exactly as
+    written: each file added, regular, not executable and with the same
+    bytes, and nothing else under ``HISTORY_DIR``.
+    """
+    prefix = HISTORY_DIR + '/'
+    expected = {prefix + name: history_files[name] for name in HISTORY_FILES}
+    seen: dict[str, Mapping[str, Any]] = {}
+    other: list[Mapping[str, Any]] = []
+    unchanged = True
+    for entry in entries:
+        path = entry.get('path') if isinstance(entry, Mapping) else None
+        if path == HISTORY_DIR or (type(path) is str and path.startswith(prefix)):
+            if path in expected and path not in seen:
+                seen[path] = entry
+            else:
+                unchanged = False
+            continue
+        other.append(entry)
+    if set(seen) != set(expected):
+        return other, False
+    for path, entry in seen.items():
+        if (entry.get('status') != 'added' or entry.get('kind') != 'file' or
+                entry.get('executable') is not False or
+                entry.get('content') != expected[path]):
+            unchanged = False
+    return other, unchanged
 
 
 def _lock_dir() -> Path:
@@ -1075,6 +1125,10 @@ def run_remote_developer(
     max_entries: int = _DEFAULT_MAX_ENTRIES,
     dir_transport: Callable[..., Any] | None = None,
     process_transport: Callable[..., Any] | None = None,
+    max_prompt_bytes: int = _DEFAULT_MAX_PROMPT_BYTES,
+    max_stdout_bytes: int = _DEFAULT_MAX_STDOUT_BYTES,
+    max_stderr_bytes: int = _DEFAULT_MAX_STDERR_BYTES,
+    history_files: Mapping[str, bytes] | None = None,
 ) -> dict[str, Any]:
     """Run one complete remote Developer execution for ``account_name`` on ``host_entry``.
 
@@ -1111,6 +1165,16 @@ def run_remote_developer(
     is never applied to the D6 as Developer work. The prompt is validated here
     and is never written to a hold record, refusal or result. Every other run
     is the unchanged Claude run.
+
+    #4200: ``max_prompt_bytes`` bounds a prompt given here (OpenCode, AGY);
+    ``max_stdout_bytes`` and ``max_stderr_bytes`` reach the host runner; each
+    defaults to the value main uses. ``history_files`` (default None: nothing
+    is written) is a history extract, ``HISTORY_FILES`` mapped to bytes, at
+    most ``HISTORY_MAX_BYTES`` together. It is written into ``HISTORY_DIR`` of
+    the run directory after prepare and before any launch; a write failure
+    ends the run not launched. At collect it is taken out of the returned set
+    only when it came back exactly as written; any change to it refuses the
+    run with ``REMOTE_HISTORY_CHANGED`` and nothing is applied.
     """
     not_launched = LAUNCH_STATE_NOT_LAUNCHED
     agy_prompt_bytes: bytes | None = None
@@ -1166,10 +1230,20 @@ def run_remote_developer(
             raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
         if cli not in ('claude', 'opencode', 'agy'):
             raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
+        if (not remote_run_dir._count(max_prompt_bytes, 1) or
+                max_prompt_bytes > _DEFAULT_MAX_PROMPT_BYTES or
+                not remote_run_dir._count(max_stdout_bytes, 1) or
+                max_stdout_bytes > MAX_STDOUT_BYTES or
+                not remote_run_dir._count(max_stderr_bytes, 1) or
+                max_stderr_bytes > MAX_STDERR_BYTES):
+            raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
+        if history_files is not None and not _valid_history_files(history_files):
+            raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
         if cli == 'opencode':
             try:
                 remote_run_process._encode_opencode_settings(opencode_settings)
-                remote_run_process._validate_prompt(prompt)
+                if len(remote_run_process._validate_prompt(prompt)) > max_prompt_bytes:
+                    raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
             except RouteError:
                 raise _InvalidInput(REMOTE_ARGUMENT_INVALID) from None
         elif cli == 'agy':
@@ -1182,6 +1256,8 @@ def run_remote_developer(
                 agy_prompt_bytes = remote_run_process._validate_prompt(prompt)
             except RouteError:
                 raise _InvalidInput(REMOTE_ARGUMENT_INVALID) from None
+            if len(agy_prompt_bytes) > max_prompt_bytes:
+                raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
         elif opencode_settings is not None or prompt is not None:
             raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
         if (not remote_run_dir._absolute(effective_base) or
@@ -1263,6 +1339,19 @@ def run_remote_developer(
             removal_state = prep.get('removal')
             removal_confirmed = removal_state in (None, 'REMOVED', 'ALREADY_GONE')
             failure_code = prep.get('code', remote_run_dir.HOST_FAILED)
+        elif history_files is not None and not (
+                written := remote_run_dir.write_history(
+                    user=entry['user'],
+                    host=entry['host'],
+                    directory=prep['directory'],
+                    files=dict(history_files),
+                    timeout=timeout,
+                    base=effective_base,
+                    transport=dir_transport,
+                )).get('ok'):
+            # Nothing was launched; the directory is removed below.
+            remote_dir = prep['directory']
+            failure_code = written.get('code', remote_run_dir.HOST_FAILED)
         else:
             remote_dir = prep['directory']
             launch_record_path = _launch_record_path_for(effective_base, remote_dir)
@@ -1305,6 +1394,8 @@ def run_remote_developer(
                 agy_data_dir=remote_agy_data_dir,
                 prompt=(prompt if cli == 'opencode' else None),
                 port=effective_port,
+                max_stdout_bytes=max_stdout_bytes,
+                max_stderr_bytes=max_stderr_bytes,
                 launch_record_path=launch_record_path,
                 transport=tracked_process_transport,
                 use_user_ssh_config=entry.get('ssh_config', False),
@@ -1398,21 +1489,35 @@ def run_remote_developer(
                     # A diagnostic transport failure must never replace the
                     # route failure or prevent the normal removal below.
                     counts = None
+                if counts is not None and history_files is not None:
+                    # The extract is not the run's work (#4200).
+                    counts = {
+                        'changed_files': max(0, counts['changed_files'] - len(HISTORY_FILES)),
+                        'changed_bytes': max(0, counts['changed_bytes'] - sum(
+                            len(history_files[name]) for name in HISTORY_FILES)),
+                    }
+                    if counts['changed_files'] == 0:
+                        counts['changed_bytes'] = 0
                 if counts is not None:
                     stop_extra['stopped_run'] = {**activity, **counts}
                 if commands is not None:
                     stop_extra['stop_commands'] = commands
 
             if failure_code is None and not cleanup_uncertain:
+                # The extract comes back with the run's own entries, so the
+                # host bounds make room for it; the run's entries are still
+                # screened below with the caller's own bounds.
+                history_sizes = ([len(history_files[name]) for name in HISTORY_FILES]
+                                 if history_files is not None else [])
                 collected = remote_run_dir.collect(
                     user=entry['user'],
                     host=entry['host'],
                     repo_path=entry['repo_path'],
                     directory=remote_dir,
                     sha=head_sha,
-                    max_file_bytes=max_file_bytes,
-                    max_total_bytes=max_total_bytes,
-                    max_entries=max_entries,
+                    max_file_bytes=max([max_file_bytes, *history_sizes]),
+                    max_total_bytes=max_total_bytes + sum(history_sizes),
+                    max_entries=max_entries + len(history_sizes),
                     timeout=timeout,
                     base=effective_base,
                     transport=dir_transport,
@@ -1424,6 +1529,9 @@ def run_remote_developer(
                     failure_code = collected.get('code', remote_run_dir.HOST_FAILED)
                 else:
                     entries = collected['entries']
+                    history_unchanged = True
+                    if history_files is not None:
+                        entries, history_unchanged = _split_history(entries, history_files)
                     if cli == 'agy' and last_log_relative is not None:
                         # The AGY log is the run's own diagnostic record, not
                         # Developer work. The host normally removes it before
@@ -1453,7 +1561,10 @@ def run_remote_developer(
                         max_total_bytes,
                         max_entries,
                     )
-                    if screen_code != remote_run_result.REMOTE_RESULT_ACCEPTED:
+                    if not history_unchanged:
+                        accepted_paths = ()
+                        failure_code = REMOTE_HISTORY_CHANGED
+                    elif screen_code != remote_run_result.REMOTE_RESULT_ACCEPTED:
                         failure_code = screen_code
                     else:
                         try:

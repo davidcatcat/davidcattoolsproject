@@ -2595,5 +2595,58 @@ class MapperTests(unittest.TestCase):
                 self.assertIsNone(mapper(bad))
 
 
+
+class ExplicitBoundTests(unittest.TestCase):
+    """#4200: the run's stream and prompt bounds are explicit inputs; main's values are the defaults."""
+
+    def _run(self, host, **kwargs):
+        hold_path = rdr._host_hold_path(host.casefold())
+        hold_path.unlink(missing_ok=True)
+        self.addCleanup(lambda: hold_path.unlink(missing_ok=True))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        params = {
+            'host_entry': _host_entry(host=host), 'd6_root': tmp.name, 'head_sha': SHA,
+            'ref': REF, 'write_paths': (), 'account_name': 'acct-alpha',
+            'run_fn': lambda runner, _m: runner(['/usr/local/bin/claude'], tmp.name, {}, 10),
+            'dir_transport': _ScriptedDirTransport(),
+        }
+        params.update(kwargs)
+        return rdr.run_remote_developer(**params)
+
+    def test_stream_bounds_reach_the_host_runner(self):
+        built = []
+        real = rrp.build_remote_runner
+
+        def build(**kwargs):
+            built.append({key: kwargs[key] for key in ('max_stdout_bytes', 'max_stderr_bytes')})
+            return real(**kwargs)
+
+        with mock.patch.object(rrp, 'build_remote_runner', build):
+            main_values = self._run('bounds-main.example',
+                                    process_transport=_framed_process_transport())
+            given = self._run('bounds-given.example', max_stdout_bytes=4444,
+                              max_stderr_bytes=555,
+                              process_transport=_framed_process_transport())
+        self.assertTrue(main_values['ok'], main_values)
+        self.assertTrue(given['ok'], given)
+        self.assertEqual(built, [
+            {'max_stdout_bytes': rrp.MAX_STDOUT_BYTES, 'max_stderr_bytes': rrp.MAX_STDERR_BYTES},
+            {'max_stdout_bytes': 4444, 'max_stderr_bytes': 555},
+        ])
+
+    def test_a_prompt_over_its_bound_is_refused_before_any_host_call(self):
+        dir_transport = _ScriptedDirTransport()
+        process_transport = _framed_process_transport()
+        res = self._run('bounds-prompt.example', cli='agy', prompt='hello',
+                        max_prompt_bytes=4,
+                        host_entry=_host_entry(host='bounds-prompt.example',
+                                               agy_data_dir='/srv/agy'),
+                        dir_transport=dir_transport, process_transport=process_transport)
+        self.assertEqual(res['code'], rdr.REMOTE_ARGUMENT_INVALID)
+        self.assertEqual(res['launch_state'], rdr.LAUNCH_STATE_NOT_LAUNCHED)
+        self.assertEqual((dir_transport.calls, process_transport.calls), ([], []))
+
+
 if __name__ == '__main__':
     unittest.main()
