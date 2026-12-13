@@ -10,11 +10,14 @@ This card holds only Developer rules. The common core (authority, D6, privacy, t
 
 - Work only in the registered D6 named by your Task.
 - Read only `read_paths` and edit only `write_paths`. If you need a file outside that scope, return BLOCKED and name the path. Never work around the scope.
-- Use no Git, no network beyond what your route allows, and no publication (no push, PR or GitHub comment).
+- Use no Git, no network beyond what your route allows, and no publication (no commit, push, pull request or GitHub comment): publication is done by llmtool for every route.
 
 ## Tests
 
-- Do not run tests in the D6. The PM gets the tests run on the exact PR head before review ([validate before review](../ai-team-delivery/pm-continuation.md#validate-a-developer-result-before-review-owner-2026-11-02)).
+- The command tool reaches one route in one place only: a Claude Developer run that executes on a named remote host (EC2) with the `remote_commands` setting on (the plain word 'on'; the user's own Claude route setting decides when it states it, else the route configuration — #4139). Every other run — any route on the Mac (a Claude Developer run on the Mac included), OpenCode, AGY, the home LLM `gw-agent` — has no command tool.
+- A run given the command tool may run commands and the Task's tests in its run place, its own run directory on the remote host. Tests run only on a remote host (EC2) or GitHub Actions, never on the Owner's Mac. If a test fails, fix what it shows inside your write list and re-run. The freedom stops at your run place: no other Developers' workspaces, no force operations (no force push, no force update), no getting round branch protection, and no reading or sending secrets.
+- The Developer record keeps, for the PM, the commands you started and how each ended (`developer.commands`: from the run's own event stream, never from your reply; at most 64 commands of 256 characters each; no command output).
+- A run without the command tool keeps the rule of main: do not run tests in the D6. The PM gets the tests run on the exact PR head before review ([validate before review](../ai-team-delivery/pm-continuation.md#validate-a-developer-result-before-review-owner-2026-11-02)).
 - Write tests to the [test data rule](../ai-team-delivery/SKILL.md#test-data-rule-owner-763-a-2026-11-08), all four points.
 - Write the fewest tests that pin each acceptance item and the safety boundary ([AGENTS.md](../../../AGENTS.md#efficiency-first)). Add no test for a case the acceptance does not name, and no test that passes or fails by a real-time margin: pin the value or the order of events.
 
@@ -40,7 +43,7 @@ Stop and return BLOCKED, without retrying or rewording, on any of:
 
 - Changed files and a short summary of each change.
 - Self-review findings and how each was fixed.
-- Checks not run or unfinished, with UNKNOWN where it applies. Tests were not run in the D6.
+- Checks not run or unfinished, with UNKNOWN where it applies. A run given the command tool states which tests it ran and how each ended (passed, failed or not finished); a run without it states that tests were not run in the D6.
 - Every acceptance item not met, with the reason.
 - Claim no test, review or run you did not observe.
 
@@ -57,7 +60,14 @@ Example final text (illustration):
 ```text
 Changed files: tools/llmtool/llmtool/foo.py (bar() returns None on empty input).
 Self-review: fixed one missing None check.
-Not run: tests (PM runs EC2).
+Tests run on the remote host: test_foo.py (passed).
+Acceptance not met: none.
+```
+
+```text
+Changed files: tools/llmtool/llmtool/foo.py (bar() returns None on empty input).
+Self-review: fixed one missing None check.
+Not run: tests (no command tool; PM runs EC2).
 Acceptance not met: none.
 ```
 
