@@ -14,7 +14,9 @@ import sysconfig
 import uuid
 
 from .errors import LLMToolError
-from .config import repository_config
+from .config import RepositoryConfigError, _read_yaml, repository_config, user_config_path
+from . import trust
+from .own_repository_trust import load_own_repository_trust
 from . import role_timeout
 from . import start_failure
 from .user_config_paths import UserConfigDirError, user_config_dir
@@ -170,10 +172,54 @@ def _selected_policy_paths(environ=None, home=None):
     return selected, selected
 
 
+def _own_repository_config(home=None):
+    """Return llmtool's own repository identity, ignoring any project selection.
+
+    Same result shape and refusals as config.repository_config with no project
+    selected, but the trust is read through load_own_repository_trust, so a
+    selected project's repository is never consulted. An unreadable own trust
+    raises RepositoryConfigError; there is no fallback to the selected project.
+    """
+    path = user_config_path(home)
+    try:
+        user = _read_yaml(path, "user config") if os.path.lexists(path) else {}
+    except LLMToolError:
+        raise RepositoryConfigError("TRUST_REPOSITORY_CONFIG_INVALID") from None
+    if "repository" in user:
+        raise RepositoryConfigError("TRUST_LEGACY_REPOSITORY_CONFIG")
+    try:
+        repository = load_own_repository_trust(home).repository
+        approval_refs = repository["approval_refs"]
+        return {
+            "slug": repository["slug"],
+            "dispatch_issue": approval_refs["worker_dispatch_issue"],
+            "dispatch_evidence_pr": approval_refs["worker_dispatch_evidence_pr"],
+        }
+    except trust.TrustError as error:
+        raise RepositoryConfigError(error.code) from None
+    except LLMToolError:
+        raise RepositoryConfigError("TRUST_REPOSITORY_CONFIG_INVALID") from None
+    except (KeyError, TypeError, AttributeError):
+        raise RepositoryConfigError("TRUST_REPOSITORY_CONFIG_INVALID") from None
+
+
+def _dispatch_repository(home=None):
+    """Return the repository whose Owner references the dispatch gate accepts.
+
+    With no project selected this is exactly repository_config, as on main
+    (same call, so a stand-in for it keeps working). With a project selected it
+    is llmtool's own repository (#2793): Owner dispatch authority never moves
+    to the selected project's repository. ``home`` None means the process's own.
+    """
+    if os.environ.get(trust.PROJECT_ENV) is None:
+        return repository_config() if home is None else repository_config(home)
+    return _own_repository_config(home)
+
+
 def _build_reference_patterns(repository=None):
     """Build exact evidence references from validated trusted user config."""
     if repository is None:
-        repository = repository_config()
+        repository = _dispatch_repository()
     slug = re.escape(repository['slug'])
     dispatch_issue = repository['dispatch_issue']
     evidence_pr = repository['dispatch_evidence_pr']
@@ -353,7 +399,7 @@ def evaluate_for(worker_key, owner_assignment_ref=None, task_id=None, *, home, e
         home = os.fspath(home)
     try:
         patterns = _build_reference_patterns(
-            repository_config() if own_process else repository_config(home))
+            _dispatch_repository() if own_process else _dispatch_repository(home))
     except LLMToolError:
         key = worker_key if type(worker_key) is str else 'unknown'
         return PolicyDecision(key, False, 'WORKER_REPOSITORY_CONFIG_INVALID', None)
