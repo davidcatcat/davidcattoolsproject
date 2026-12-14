@@ -36,6 +36,7 @@ from . import start_failure
 from . import developer_run_place
 from . import claude_run_commands
 from . import developer_stopped_run
+from . import test_request_record
 from .opencode_direct_developer import is_free_model, is_valid_model
 from .remote_log_path import is_valid_remote_log_path
 from .developer_stderr import DEVELOPER_STDERR_EXCERPT_MAX_BYTES
@@ -1278,6 +1279,10 @@ _DEVELOPER_RUN_PLACE_FIELDS = frozenset((developer_run_place.FIELD,))
 # #4139: the commands a Claude or OpenCode host run started and how each ended
 # (claude_run_commands). Optional; a record written before it omits it.
 _DEVELOPER_COMMANDS_FIELDS = frozenset((claude_run_commands.FIELD,))
+# #4199: the test-request record of a Claude or OpenCode Developer run
+# (test_request_record). Optional; a record written before it omits it, and
+# nothing writes it yet.
+_DEVELOPER_TEST_REQUESTS_FIELDS = frozenset(('test_requests',))
 MAX_OUTSIDE_READ_TARGETS = 64
 MAX_OUTSIDE_READ_TARGET_CHARS = 256
 MAX_OUTSIDE_READ_COUNT = 1_000_000
@@ -1300,7 +1305,9 @@ _DEVELOPER_OPTIONAL_FIELDS = (frozenset((_DIRECT_DISPATCH_BOUNDARY, _DIRECT_HAND
                               _DEVELOPER_OUTSIDE_READS_FIELDS |
                               _DEVELOPER_PARTIAL_WORK_FIELDS |
                               _DEVELOPER_RUN_PLACE_FIELDS |
-                              _DEVELOPER_COMMANDS_FIELDS | {developer_stopped_run.FIELD})
+                              _DEVELOPER_COMMANDS_FIELDS |
+                              _DEVELOPER_TEST_REQUESTS_FIELDS |
+                              {developer_stopped_run.FIELD})
 
 
 def valid_outside_reads(value):
@@ -1357,6 +1364,27 @@ def _check_developer_commands(developer):
         valid = False
     if not valid:
         _fail(claude_run_commands.COMMANDS_INVALID)
+
+
+def _check_developer_test_requests(developer):
+    """#4199: refuse developer.test_requests in any but its exact record.
+
+    A record without the field (any record written before it) passes. The
+    field is accepted only on a Claude or OpenCode record and only as the
+    record test_request_record.validate_test_request_record accepts (an empty
+    record included); anything else refuses with the fixed
+    test_request_record.RECORD_ERROR_CODE.
+    """
+    if 'test_requests' not in developer:
+        return
+    try:
+        valid = (developer.get('provider_profile') in ('claude', 'opencode') and
+                 test_request_record.validate_test_request_record(
+                     developer['test_requests']))
+    except Exception:
+        valid = False
+    if not valid:
+        _fail(test_request_record.RECORD_ERROR_CODE)
 
 
 def valid_quota_basis(basis, provider_profile):
@@ -4721,6 +4749,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                 _fail('TASK_OUTSIDE_READS_INVALID')
             _check_developer_run_place(developer)
             _check_developer_commands(developer)
+            _check_developer_test_requests(developer)
             if developer_stopped_run.FIELD in developer and not developer_stopped_run.valid(developer):
                 _fail('DEVELOPER_STOPPED_RUN_INVALID')
             if 'd6_partial_work' in developer:
