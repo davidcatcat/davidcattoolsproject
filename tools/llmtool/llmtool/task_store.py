@@ -10,6 +10,7 @@ import copy
 import errno
 import fcntl
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -36,7 +37,6 @@ from . import start_failure
 from . import developer_run_place
 from . import claude_run_commands
 from . import developer_stopped_run
-from . import test_request_record
 from .opencode_direct_developer import is_free_model, is_valid_model
 from .remote_log_path import is_valid_remote_log_path
 from .developer_stderr import DEVELOPER_STDERR_EXCERPT_MAX_BYTES
@@ -1377,14 +1377,17 @@ def _check_developer_test_requests(developer):
     """
     if 'test_requests' not in developer:
         return
+    # The field is optional, so the record module is loaded only when it is
+    # present; this also keeps the store's import graph unchanged for records
+    # written before #4199.
+    record = importlib.import_module('.test_request_record', __package__)
     try:
         valid = (developer.get('provider_profile') in ('claude', 'opencode') and
-                 test_request_record.validate_test_request_record(
-                     developer['test_requests']))
+                 record.validate_test_request_record(developer['test_requests']))
     except Exception:
         valid = False
     if not valid:
-        _fail(test_request_record.RECORD_ERROR_CODE)
+        _fail(record.RECORD_ERROR_CODE)
 
 
 def valid_quota_basis(basis, provider_profile):
