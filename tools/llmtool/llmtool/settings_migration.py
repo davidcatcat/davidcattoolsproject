@@ -200,10 +200,10 @@ def _legacy(root, *, preview):
         if not result['ok']:
             raise MigrationError(result['code'])
         selections[route] = result
-    test_setting = backend.read_setting(root / BACKEND)
+    test_setting = backend.read_legacy_setting(root / BACKEND)
     default, hosts = None, {}
     if _present(root / REMOTE):
-        reader = _preview_hosts if preview else task_store.read_remote_test_hosts
+        reader = _preview_hosts if preview else task_store.read_legacy_remote_test_hosts
         default, hosts = reader(root / REMOTE)
     config_path = Path(__file__).resolve().parents[1] / 'developer-routes.json'
     config = json.loads(config_path.read_text(encoding='utf-8'))
@@ -243,6 +243,12 @@ def read_new_settings(root):
     _check_history(root, view)
     catalogue._bind_place_ids(str(root / NEW[0]), view.places)
     return view
+
+
+def recorded_place_kind(root, name):
+    """Look up only the kind, including places removed since the recorded run."""
+    entry = catalogue._read_history(root / catalogue.PLACE_HISTORY_NAME).get(name)
+    return entry[0] if entry else None
 
 
 def developer_view(path):

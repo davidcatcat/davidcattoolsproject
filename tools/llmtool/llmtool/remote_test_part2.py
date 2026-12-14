@@ -244,8 +244,10 @@ def _record_outcome(store, task_id, task, *, result, code, executor_task, sha, m
     outcome = {'result': result, 'code': code, 'executor_task': safe_executor,
                'sha': safe_sha, 'modules': safe_modules,
                'at': _attempt_stamp()}
-    if valid_host_name(host):
-        outcome['host'] = host   # #3920: an EC2 attempt names its host
+    if isinstance(store, _places.NamedStore):
+        outcome['host'] = store.name
+    elif valid_host_name(host):
+        outcome['host'] = host
 
     def reply(value, persisted, delivery=None, event_id=None):
         out = dict(result=result, code=code, outcome=value, persisted=persisted)
@@ -318,6 +320,7 @@ def _command_digest(argv):
                           _REMOTE_SCRIPT.encode()).hexdigest()
 
 
+@_places.with_directory
 def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
                     store=None, config_path=None, transport=None,
                     hosted=False, get=None, post=None, get_bytes=None, now=None,
@@ -345,6 +348,14 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
     if (type(executor_task) is not str or not _TASK.fullmatch(executor_task) or
             type(sha) is not str or not _SHA.fullmatch(sha) or
             type(ref) is not str or not _REF.fullmatch(ref)):
+        return denied('ARGUMENT_INVALID')
+    try:
+        choice = _places.read(config_path)
+    except _backend.SelfdevTestBackendError as exc:
+        return denied(exc.code)
+    try:
+        hosted, local = _execution_kind(choice, hosted, local)
+    except ValueError:
         return denied('ARGUMENT_INVALID')
     if host is not None and not valid_host_name(host):
         return denied(REMOTE_HOST_UNKNOWN)
@@ -417,6 +428,8 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
     selected = tuple(sorted(set(modules or admitted)))
     if not selected or not set(selected).issubset(admitted):
         return denied('MODULE_NOT_ADMITTED')
+    if choice and (local or hosted):
+        store = _places.NamedStore(store, choice.names[0])
     if local:  # #3560 S2: remote_test_local.py
         return _run_local(store, task_id, task, executor_task, sha, selected,
                           registration, local_check, hosted)
@@ -425,8 +438,12 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
                            sha=sha, ref=ref, modules=selected,
                            get=get, post=post, get_bytes=get_bytes, now=now)
     try:
-        host_name, config = _select_host(config_path, host)
-    except RemoteHostUnknown:
+        if choice:
+            host_name, config = choice.host(host if host is not None else
+                                            choice.next_host(task, executor_task, sha))
+        else:
+            host_name, config = _select_host(config_path, host)
+    except (KeyError, RemoteHostUnknown):
         return denied(REMOTE_HOST_UNKNOWN)
     except LLMToolError:
         return denied('CONFIG_INVALID')

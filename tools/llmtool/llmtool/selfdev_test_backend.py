@@ -100,8 +100,16 @@ def is_local_backend(backend):
     return type(backend) is str and backend == BACKEND_LOCAL
 
 
+def _paired(config_path):
+    from . import test_place_selection
+    return test_place_selection.read(config_path)
+
+
 def switch_to_hosted_instruction(config_path=None):
     """Return the user instruction for explicitly selecting the hosted backend."""
+    if _paired(config_path):
+        return ('Select the GitHub-hosted workflow first in deployment.json '
+                'tests.exact_head and run task advance again.')
     path = default_config_path() if config_path is None else Path(config_path)
     return (
         f'To switch exact-head tests to the GitHub-hosted backend, set '
@@ -111,6 +119,9 @@ def switch_to_hosted_instruction(config_path=None):
 
 def switch_to_ec2_instruction(config_path=None):
     """Return the user instruction for explicitly selecting the EC2 backend."""
+    if _paired(config_path):
+        return ('Select an SSH place first in deployment.json tests.exact_head '
+                'and run task advance again.')
     path = default_config_path() if config_path is None else Path(config_path)
     return (
         f'To switch exact-head tests to the EC2 backend, set '
@@ -216,6 +227,16 @@ def _read_bounded_regular_file(path):
 
 
 def read_setting(config_path=None):
+    """Use the checked exact-head choice, including the deployment's local consent."""
+    choice = _paired(config_path)
+    if choice is None:
+        return read_legacy_setting(config_path)
+    if is_local_backend(choice.kind):
+        return {'backend': choice.kind, LOCAL_RISK_KEY: True}
+    return {'backend': choice.kind}
+
+
+def read_legacy_setting(config_path=None):
     """Return the validated setting dict or raise SelfdevTestBackendError.
 
     Single entry validation step for ``selfdev-test-backend.json``. Returns

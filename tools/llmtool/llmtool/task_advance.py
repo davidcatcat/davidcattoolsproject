@@ -28,7 +28,7 @@ from . import review_classify
 from . import guidance_refresh
 from . import main_incident_graph
 from . import merge_import_gate
-from . import test_profile
+from . import test_profile, test_place_selection
 from .test_profile import TestProfile
 from . import dispute_arbiter
 from . import formal_review_setting
@@ -2065,6 +2065,9 @@ def _remote_test_failure_details(receipt, executor_task, d6_root):
     digest = receipt.get('receipt_digest')
     short_digest = digest[:8] if type(digest) is str and len(digest) >= 8 else 'unknown'
     run_parts = [f'receipt={short_digest}']
+    place = _attempt_host(receipt)
+    if place and test_place_selection.recorded_kind(place):
+        run_parts.append(f'place={place}')
     if hosted_run_id is not None:
         run_parts.append(f'run={hosted_run_id}')
     elif local:
@@ -3488,6 +3491,8 @@ def _remote_test_receipt_summary(record, head):
         }
         # #3560 slice S2 (R5): a local receipt's summary names its backend; EC2
         # and hosted summaries keep their keys.
+        if test_place_selection.recorded_kind(receipt.get('host')) in ('ci', 'local'):
+            summary['host'] = receipt['host']
         if (hosted_run_id is None and
                 selfdev_test_backend.is_local_backend(
                     selfdev_test_backend.attempt_backend(receipt))):
@@ -3505,19 +3510,21 @@ def _attempt_host(remote_result):
     if type(remote_result) is not dict:
         return None
     host = remote_result.get('host')
-    if remote_test.valid_host_name(host):
-        return host
+    if remote_test.valid_host_name(host) or test_place_selection.recorded_kind(host):
+        return test_place_selection.display(host)
     outcome = remote_result.get('outcome')
     host = outcome.get('host') if type(outcome) is dict else None
-    return host if remote_test.valid_host_name(host) else None
+    if remote_test.valid_host_name(host) or test_place_selection.recorded_kind(host):
+        return test_place_selection.display(host)
+    return None
 
 
 def remote_test_host_name(attempt):
     """#3920: the EC2 host name of one receipt or outcome; ec2-1 when it names none."""
     host = attempt.get('host') if type(attempt) is dict else None
-    if remote_test.valid_host_name(host):
-        return host
-    return remote_test.DEFAULT_HOST_NAME
+    if remote_test.valid_host_name(host) or test_place_selection.recorded_kind(host):
+        return test_place_selection.display(host)
+    return test_place_selection.display(remote_test.DEFAULT_HOST_NAME)
 
 
 def _post_remote_test_comment(gh_runner, root, number, task_id, d6, head, summary):
@@ -3529,6 +3536,8 @@ def _post_remote_test_comment(gh_runner, root, number, task_id, d6, head, summar
     if hosted_run_id is None and summary.get('backend') == selfdev_test_backend.BACKEND_LOCAL:
         # #3560 slice S2 (R5): a local attempt ran on the user's own machine.
         prefix = "local exact-head test (own machine), result="
+    if (hosted_run_id is not None or summary.get('backend') == 'local') and 'host' in summary:
+        prefix = f"Place {summary['host']}, " + prefix
     body = ('<!-- activity: type=task actor=PM target=PR status=TRACKING -->\n'
             f"{prefix}{summary['result']}, modules={modules}, "
             f"tests run={summary['ran_total']}, seconds={summary['elapsed_s']}, "
@@ -6465,6 +6474,10 @@ HOSTED_WORKFLOW_DISABLED = remote_test.HOSTED_WORKFLOW_DISABLED
 
 def _hosted_workflow_disabled_message():
     """Return the fixed Owner-facing message for a disabled hosted workflow."""
+    choice = test_place_selection.read()
+    if choice and selfdev_test_backend.is_hosted_backend(choice.kind):
+        return (f'The GitHub-hosted test workflow for {choice.names[0]} is disabled '
+                'on GitHub and must be enabled by the Owner before hosted remote tests can run.')
     return (
         f'The GitHub-hosted test workflow ({remote_test._HOSTED_WORKFLOW_PATH}) is '
         f'disabled on GitHub and must be enabled by the Owner before hosted '
@@ -11749,7 +11762,9 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     if step == 'RUN_REMOTE_TEST':
         guard()  # #1781: an EC2 run is an external action
         try:
-            setting = selfdev_test_backend.read_setting()
+            choice = test_place_selection.read()
+            setting = ({'backend': choice.kind} if choice else
+                       selfdev_test_backend.read_legacy_setting())
         except selfdev_test_backend.SelfdevTestBackendError as exc:
             ack_context['failed'] = True
             step = 'REFUSED'
@@ -11764,11 +11779,14 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 # #3920: the PM's explicit host; run_remote_test refuses an
                 # unknown name, or a name with a non-EC2 backend, before SSH.
                 run_backend['host'] = remote_test_host
+            elif choice and not (hosted or local):
+                run_backend['host'] = choice.next_host(record, executor_task, d6['result_head'])
             try:
-                remote_result = _run_remote_test(
-                    store, task_id, executor_task, d6['result_head'],
-                    f'refs/pull/{number}/head', number,
-                    **run_backend)
+                with test_place_selection.pinned(choice):
+                    remote_result = _run_remote_test(
+                        store, task_id, executor_task, d6['result_head'],
+                        f'refs/pull/{number}/head', number,
+                        **run_backend)
                 code = remote_result.get('code') if type(remote_result) is dict else None
                 if type(code) is str and re.fullmatch(r'[A-Z0-9_]{1,64}', code):
                     codes.append(code)

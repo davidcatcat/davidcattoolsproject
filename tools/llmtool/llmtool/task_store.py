@@ -685,13 +685,16 @@ _REMOTE_TEST_RECEIPT_BASE_SHAPES = (
     _REMOTE_TEST_RECEIPT_FIELDS_WITH_EXCERPT_AND_ACTIONS)
 # #3920: an EC2 receipt recorded since #3920 names its host and carries the
 # local (this machine's clock) stamp it was recorded at, always together.
-# Hosted receipts (``actions``) never carry them; older receipts stay valid.
+# Hosted and local place ids do not carry the SSH clock stamp.
 _REMOTE_TEST_HOST_FIELDS = frozenset(('host', 'recorded_at'))
 REMOTE_TEST_HOST_NAME = re.compile(r'ec2-[1-9][0-9]{0,2}\Z')
 _REMOTE_TEST_RECORDED_AT = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z\Z')
 _REMOTE_TEST_RECEIPT_BASE_SHAPES += (
     _REMOTE_TEST_RECEIPT_FIELDS | _REMOTE_TEST_HOST_FIELDS,
     _REMOTE_TEST_RECEIPT_FIELDS_WITH_EXCERPT | _REMOTE_TEST_HOST_FIELDS)
+# Local and hosted attempts keep their original clock and add only the place id.
+_REMOTE_TEST_RECEIPT_BASE_SHAPES += tuple(
+    shape | {'host'} for shape in _REMOTE_TEST_RECEIPT_BASE_SHAPES if 'host' not in shape)
 # #2119 design section 3: each shape may also carry the optional per-module
 # evidence. A receipt without it is checked exactly as before.
 _REMOTE_TEST_RECEIPT_SHAPES = (
@@ -722,7 +725,7 @@ def _remote_test_receipt_stamp(receipt):
     local receipt is ordered by its own ``ended_at``: that clock is GitHub's or
     this machine's, never an EC2 host's. Any other receipt has no usable stamp.
     """
-    if 'recorded_at' in receipt or 'host' in receipt:
+    if 'recorded_at' in receipt:
         return _remote_test_local_stamp(receipt.get('recorded_at'))
     # Loaded on use only: it lazily loads remote_test, which imports this module.
     from . import selfdev_test_backend
@@ -782,7 +785,7 @@ def later_remote_test_host_outcome(record, receipt, *, executor_task, sha):
     recorded = _remote_test_receipt_stamp(receipt)
     for outcome in reversed(outcomes):
         host = outcome.get('host') if type(outcome) is dict else None
-        if (type(host) is not str or REMOTE_TEST_HOST_NAME.fullmatch(host) is None or
+        if (not valid_remote_test_host(host) or
                 outcome.get('executor_task') != executor_task or outcome.get('sha') != sha or
                 outcome.get('result') not in _REMOTE_TEST_ATTEMPT_RESULTS):
             continue
@@ -793,12 +796,23 @@ def later_remote_test_host_outcome(record, receipt, *, executor_task, sha):
     return None
 
 
+def valid_remote_test_host(name):
+    if _valid_host_name(name):
+        return True
+    from . import test_place_selection
+    return test_place_selection.recorded_kind(name) == 'ssh'
+
+
 def _valid_remote_test_host_fields(receipt):
     """#3920: a receipt's optional host name and local stamp are well formed."""
     if 'host' not in receipt:
         return 'recorded_at' not in receipt
-    return (type(receipt['host']) is str and
-            REMOTE_TEST_HOST_NAME.fullmatch(receipt['host']) is not None and
+    if 'recorded_at' not in receipt:
+        from . import selfdev_test_backend as backend, test_place_selection
+        kind = test_place_selection.recorded_kind(receipt['host'])
+        return ((kind == 'ci' and 'actions' in receipt) or
+                (kind == 'local' and backend.attempt_backend(receipt) == backend.BACKEND_LOCAL))
+    return (valid_remote_test_host(receipt['host']) and
             type(receipt.get('recorded_at')) is str and
             _REMOTE_TEST_RECORDED_AT.fullmatch(receipt['recorded_at']) is not None)
 
@@ -835,6 +849,17 @@ def check_remote_test_host(value, keys):
 
 
 def read_remote_test_hosts(path=None):
+    """Return the ordered exact-head SSH hosts, or the original unpaired answer."""
+    from . import test_place_selection
+    choice = test_place_selection.read(path)
+    if choice is None:
+        return read_legacy_remote_test_hosts(path)
+    if choice.names[0] not in choice.hosts:
+        raise LLMToolError('REMOTE_HOST_NOT_EC2')
+    return choice.names[0], choice.hosts
+
+
+def read_legacy_remote_test_hosts(path=None):
     """#3920: ``(default name, {name: entry})`` from the remote-test config file.
 
     Hosts are named ec2-<n>, numbers rising in list order and never reused
@@ -1108,10 +1133,12 @@ _REMOTE_TEST_OUTCOME_SHAPES = (_REMOTE_TEST_OUTCOME_FIELDS,
 
 
 def _valid_remote_test_outcome_shape(outcome):
-    return (type(outcome) is dict and set(outcome) in _REMOTE_TEST_OUTCOME_SHAPES and
-            ('host' not in outcome or
-             (type(outcome['host']) is str and
-              REMOTE_TEST_HOST_NAME.fullmatch(outcome['host']) is not None)))
+    if type(outcome) is not dict or set(outcome) not in _REMOTE_TEST_OUTCOME_SHAPES:
+        return False
+    if 'host' not in outcome or _valid_host_name(outcome['host']):
+        return True
+    from . import test_place_selection
+    return test_place_selection.recorded_kind(outcome['host']) in ('ssh', 'ci', 'local')
 MAX_REMOTE_TEST_DISPATCHES = 32
 _REMOTE_TEST_DISPATCH_FIELDS = frozenset((
     'nonce', 'sha', 'executor_task', 'modules', 'dispatched_at', 'run_id', 'state'))
