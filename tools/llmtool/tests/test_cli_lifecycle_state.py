@@ -318,24 +318,36 @@ class BoundedWorkerLifecycleTests(unittest.TestCase):
 
     def test_reaped_group_persistent_absence_stays_unknown_and_stays_bounded(self):
         from llmtool.providers.cli_lifecycle import bounded_terminate
-        import time
+
+        class Clock:
+            def __init__(self):
+                self.now = 1000.0
+
+            def monotonic(self):
+                return self.now
+
+            def sleep(self, seconds):
+                self.now += seconds
+
         for persistent in (None, PermissionError(), OSError()):
             with self.subTest(persistent=persistent):
+                clock = Clock()
                 process = Mock(returncode=0, pid=12345)
                 process._llmtool_owned_pgid = 12345
                 process._llmtool_owner_pid = os.getpid()
                 process._llmtool_group_unconfirmed = False
-                deadline = time.monotonic() + 0.2
+                deadline = clock.now + 0.2
                 probes = []
                 def observe(pgid, sig):
                     probes.append((pgid, sig))
                     if persistent is not None:
                         raise persistent
-                with patch('llmtool.providers.cli_lifecycle.os.killpg', side_effect=observe):
+                with patch('llmtool.providers.cli_lifecycle.os.killpg', side_effect=observe), \
+                        patch('llmtool.providers.cli_lifecycle.time', clock):
                     self.assertFalse(bounded_terminate(process, deadline))
                 self.assertGreaterEqual(len(probes), 2, 'must re-observe, not decide on one probe')
                 self.assertTrue(all(sig == 0 for _, sig in probes))
-                self.assertLessEqual(time.monotonic(), deadline + 0.5,
+                self.assertLessEqual(clock.now, deadline,
                                      're-observation must not extend the cleanup bound')
                 self.assertTrue(process._llmtool_cleanup_pending)
                 process.kill.assert_not_called()
@@ -361,17 +373,28 @@ class BoundedWorkerLifecycleTests(unittest.TestCase):
         # re-observation waited the whole deadline, sibling owned processes (for
         # example a private server) would never be terminated and leak.
         from llmtool.providers.cli_lifecycle import bounded_terminate, _REOBSERVE_GRACE
-        import time
+
+        class Clock:
+            def __init__(self):
+                self.now = 1000.0
+
+            def monotonic(self):
+                return self.now
+
+            def sleep(self, seconds):
+                self.now += seconds
+
+        clock = Clock()
         process = Mock(returncode=0, pid=12345)
         process._llmtool_owned_pgid = 12345
         process._llmtool_owner_pid = os.getpid()
         process._llmtool_group_unconfirmed = False
-        start = time.monotonic()
-        with patch('llmtool.providers.cli_lifecycle.os.killpg') as probe:
+        start = clock.now
+        with patch('llmtool.providers.cli_lifecycle.os.killpg') as probe, \
+                patch('llmtool.providers.cli_lifecycle.time', clock):
             # A persistently-present group observed against a ~10-minute deadline.
             self.assertFalse(bounded_terminate(process, start + 600))
-        elapsed = time.monotonic() - start
-        self.assertLessEqual(elapsed, _REOBSERVE_GRACE + 1.0,
+        self.assertLessEqual(clock.now - start, _REOBSERVE_GRACE + 0.1,
                              're-observation must not consume the whole job deadline')
         self.assertGreaterEqual(probe.call_count, 2,
                                 'must re-observe with signal 0, not decide on one probe')
