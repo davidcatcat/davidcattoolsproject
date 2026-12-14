@@ -1730,9 +1730,16 @@ def _main():
         # fixed sandbox path the plan binds the caller's Codex home to.
         host_env['CODEX_HOME'] = SANDBOX_CODEX_HOME
     run_real = os.path.realpath(remote_dir)
+    outside_dir = os.path.dirname(run_real)
+    try:
+        outside_info = os.lstat(outside_dir)
+        outside_stat = [outside_info.st_dev, outside_info.st_ino]
+    except OSError:
+        outside_stat = None
     probe_spec = {
         'run_dir': run_real,
-        'outside_dir': os.path.dirname(run_real),
+        'outside_dir': outside_dir,
+        'outside_stat': outside_stat,
         'home': _login_home(),
         'bound_paths': _sandbox_bound_paths(sandbox_args),
     }

@@ -354,6 +354,8 @@ class RealSandboxEvidenceTests(unittest.TestCase):
     def test_real_bwrap_reports_expected_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            home = root / 'login-home'
+            (home / '.ssh').mkdir(parents=True)
             remote_dir = root / 'run' / 'files'
             remote_dir.mkdir(parents=True)
             install = root / 'install'
@@ -373,7 +375,11 @@ class RealSandboxEvidenceTests(unittest.TestCase):
                 remote_dir=str(remote_dir),
                 expected_executable='/local/claude',
                 sandbox_executable='/usr/bin/bwrap',
-                transport=sbx._run_host_script_locally,
+                transport=functools.partial(
+                    sbx._run_host_script_locally,
+                    pw_dir=str(home),
+                    env_home=str(home),
+                ),
             )
             try:
                 code, _out, _err = runner(['/local/claude'], '/local/d6', {}, 30)
