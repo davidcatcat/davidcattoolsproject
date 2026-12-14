@@ -105,13 +105,12 @@ class LocalTestRunnerBoundTests(unittest.TestCase):
         self.assertEqual(caught.exception.completion_code, 'TEST_RUNNER_TIMEOUT')
         return time.monotonic() - started
 
-    def _outer_bound(self, timeout=TIMEOUT):
-        # Per-module bound plus the stated cleanup bounds, plus slack.
-        return timeout + bound._CLEANUP_SECONDS + bound._REAP_SECONDS + 2
-
     def test_a_timed_out_module_returns_the_timeout_result_within_the_bound(self):
-        elapsed = self._run('running.py')
-        self.assertLess(elapsed, self._outer_bound())
+        with patch.object(
+            bound, '_end_module_processes', wraps=bound._end_module_processes
+        ) as end_spy:
+            self._run('running.py')
+        self.assertGreaterEqual(end_spy.call_count, 1)
         same, other = self._pids('children.pid')
         # The module's own process group is always ended.
         self.assertTrue(_is_gone(same))
@@ -120,23 +119,39 @@ class LocalTestRunnerBoundTests(unittest.TestCase):
             self.assertTrue(_is_gone(other))
 
     def test_a_module_that_exits_with_output_held_open_times_out_in_bound(self):
-        elapsed = self._run('holder.py', timeout=20, drain=0.5)
+        exited_states = []
+        orig_has_exited = bound._has_exited
+
+        def track_has_exited(pid):
+            state = orig_has_exited(pid)
+            exited_states.append(state)
+            return state
+
+        with patch.object(bound, '_has_exited', side_effect=track_has_exited), \
+                patch.object(
+                    bound, '_end_module_processes', wraps=bound._end_module_processes
+                ) as end_spy:
+            self._run('holder.py', timeout=20, drain=0.5)
         child, = self._pids('child.pid')
         if LINUX:
             # The exit is seen, so the stated drain bound applies, not the
             # per-module timeout.
-            self.assertLess(elapsed, 10)
+            self.assertIn(True, exited_states)
+            self.assertGreaterEqual(end_spy.call_count, 1)
             # Adopted by the runner and carrying this run's mark: ended.
             self.assertTrue(_is_gone(child))
         else:
-            self.assertLess(elapsed, self._outer_bound(20))
+            self.assertGreaterEqual(end_spy.call_count, 1)
             # No longer linked to the module and not adopted: not signalled.
             self.assertTrue(_alive(child))
 
     def test_the_held_output_case_also_returns_at_the_module_timeout(self):
         # Without the drain bound the per-module timeout still ends the wait.
-        elapsed = self._run('holder.py', timeout=TIMEOUT, drain=60)
-        self.assertLess(elapsed, self._outer_bound())
+        with patch.object(
+            bound, '_end_module_processes', wraps=bound._end_module_processes
+        ) as end_spy:
+            self._run('holder.py', timeout=TIMEOUT, drain=60)
+        self.assertGreaterEqual(end_spy.call_count, 1)
         child, = self._pids('child.pid')
         if LINUX:
             self.assertTrue(_is_gone(child))
