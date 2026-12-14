@@ -130,6 +130,10 @@ if cmd[1:5] == ["-I", "-S", "-c", _PROBE_CODE]:
             return False
 
     def _sbx_connect(self_sock, address):
+        if os.environ.get("LLMTOOL_TEST_NET_MODE") == "ipv4_closed_ipv6_open":
+            if self_sock.family == socket.AF_INET:
+                raise OSError(errno.ENETUNREACH, "network unreachable")
+            return None
         if unshare_net:
             raise OSError(errno.ENETUNREACH, "network unreachable")
         return _orig_connect(self_sock, address)
@@ -139,6 +143,10 @@ if cmd[1:5] == ["-I", "-S", "-c", _PROBE_CODE]:
     os.lstat = _sbx_lstat
     os.path.lexists = _sbx_lexists
     socket.socket.connect = _sbx_connect
+    if os.environ.get("LLMTOOL_TEST_SOCKET_FAIL") == "1":
+        def _fail_socket(*_a, **_kw):
+            raise OSError(errno.EPERM, "socket creation blocked")
+        socket.socket = _fail_socket
     if os.environ.get("LLMTOOL_TEST_NO_SOCKET") == "1":
         _orig_import = builtins.__import__
         def _block_socket(name, *a, **kw):
@@ -159,6 +167,8 @@ def _make_confining_tool(
     *,
     extra_probe_args: list[str] | None = None,
     no_socket: bool = False,
+    socket_fail: bool = False,
+    net_mode: str | None = None,
     probe_sleep: float = 0.0,
 ) -> Path:
     """Build a stand-in sandbox tool that enforces bwrap mount/net flags on the probe."""
@@ -177,6 +187,10 @@ def _make_confining_tool(
         lines.append(f'os.environ["LLMTOOL_TEST_SBX_EXTRA"] = {json.dumps(extra_probe_args)!r}')
     if no_socket:
         lines.append('os.environ["LLMTOOL_TEST_NO_SOCKET"] = "1"')
+    if socket_fail:
+        lines.append('os.environ["LLMTOOL_TEST_SOCKET_FAIL"] = "1"')
+    if net_mode is not None:
+        lines.append(f'os.environ["LLMTOOL_TEST_NET_MODE"] = {net_mode!r}')
     tool = directory / 'bwrap'
     tool.write_text(
         f'#!{sys.executable} -IS\n'
@@ -328,6 +342,33 @@ class SandboxEvidenceProbeTests(unittest.TestCase):
         code, _out, _err = runner(['/local/claude'], '/local/d6', {}, 20)
         self.assertEqual(code, 0)
         self.assertTrue(runner.last_sandbox_evidence['network'])
+
+    def test_ipv4_closed_and_ipv6_open_gives_network_false(self):
+        tool = _make_confining_tool(
+            self.tools, self.log, net_mode='ipv4_closed_ipv6_open',
+        )
+        runner = self._runner(tool)
+        code, _out, _err = runner(['/local/claude'], '/local/d6', {}, 20)
+        self.assertEqual(code, 0)
+        self.assertFalse(runner.last_sandbox_evidence['network'])
+
+    def test_socket_creation_failure_gives_network_false(self):
+        tool = _make_confining_tool(
+            self.tools, self.log, extra_probe_args=['--unshare-net'], socket_fail=True,
+        )
+        runner = self._runner(tool)
+        code, _out, _err = runner(['/local/claude'], '/local/d6', {}, 20)
+        self.assertEqual(code, 0)
+        self.assertFalse(runner.last_sandbox_evidence['network'])
+
+    def test_nested_git_metadata_in_run_dir_gives_git_false(self):
+        nested = self.run_dir / 'subrepo'
+        (nested / '.git').mkdir(parents=True)
+        tool = _make_confining_tool(self.tools, self.log)
+        runner = self._runner(tool)
+        code, _out, _err = runner(['/local/claude'], '/local/d6', {}, 20)
+        self.assertEqual(code, 0)
+        self.assertFalse(runner.last_sandbox_evidence['git'])
 
     def test_untestable_points_are_reported_false(self):
         tool_home = _make_confining_tool(self.tools, self.log)
