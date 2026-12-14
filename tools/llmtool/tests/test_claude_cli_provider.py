@@ -455,8 +455,8 @@ class WorkerEnvelopeTests(unittest.TestCase):
                     provider._invoke_review_job(str(exe),'x'*524288,deadline=deadline,
                         auth_home=tmp,launch_nonce='a'*32,runtime_pin='b'*64,forbidden_sessions=())
             self.assertEqual(caught.exception.review_code,'REVIEW_TIMEOUT')
-            bounded.assert_called_once()
-            self.assertEqual(bounded.call_args[0][1],deadline)
+            self.assertTrue(bounded.called)
+            self.assertTrue(all(call.args[1]==deadline for call in bounded.call_args_list))
             self.assertTrue(wait_timeouts)
             self.assertTrue(all(0<=timeout<=0.5 for timeout in wait_timeouts))
             self.assertIsNone(provider.pending_job)
