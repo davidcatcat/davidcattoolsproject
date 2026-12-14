@@ -912,15 +912,33 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
         observed['result'] = result
         return result
 
-    from .. import test_request_offer
+    from .. import place_run, test_request_offer
     offer = test_request_offer.options(
         selection, position, host_entry, request['expected_head'],
         request.get('read_paths', ()), request['write_paths'], dir_transport)
-    remote = remote_run.run_remote_developer(
-        host_entry=host_entry, d6_root=request['root'], head_sha=request['expected_head'],
-        ref=request['expected_branch'], write_paths=tuple(request['write_paths']),
-        account_name=account_name, run_fn=run_fn, timeout=request['timeout'],
+    prepared = place_run.PreparedExecutor(
+        host_entry=host_entry, account_name=account_name, run_fn=run_fn,
         dir_transport=dir_transport, process_transport=process_transport, **offer)
+    record = place_run.run(place_run.RunRequest(
+        role='claude-developer', route='claude',
+        d6_root=request['root'], head_sha=request['expected_head'],
+        ref=request['expected_branch'], write_paths=tuple(request['write_paths']),
+        prompt=request.get('prompt'), bounds={
+            'wall_seconds': request.get('timeout'),
+            'prompt_bytes': remote_run.DEFAULT_MAX_PROMPT_BYTES,
+            'stdout_bytes': remote_run.MAX_STDOUT_BYTES,
+            'stderr_bytes': remote_run.MAX_STDERR_BYTES,
+            'changed_entries': remote_run.DEFAULT_MAX_ENTRIES,
+            'changed_bytes': remote_run.DEFAULT_MAX_TOTAL_BYTES,
+        }), prepared)
+    if 'remote' not in record:
+        before_start = record['launch_state'] == place_run.NOT_LAUNCHED
+        return {'remote': {}, 'kind': (REMOTE_OUTCOME_UNAVAILABLE if before_start
+                                       else REMOTE_OUTCOME_UNKNOWN),
+                'code': record['code'], 'launch_state': record['launch_state'],
+                'result': None, 'error': observed['error'], 'sandbox_evidence': None,
+                'refused_before_host': before_start}
+    remote = record['remote']
     kind, code = remote_outcome(remote)
     if kind == REMOTE_OUTCOME_FAILED and code == 'CLAUDE_TIMEOUT' and command_tool:
         route._run_commands = remote.get('stop_commands')

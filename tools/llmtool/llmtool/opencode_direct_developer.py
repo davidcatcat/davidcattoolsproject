@@ -104,9 +104,10 @@ class DirectOpenCodeError(LLMToolError):
                  provider_evidence=None, stderr_excerpt=None,
                  launch_state=None, fallback_reason=None, executed_host=None,
                  executed_on=None, commands=None, commands_code=None, stopped_run=None,
-                 sandbox_evidence=None, test_requests=None):
+                 sandbox_evidence=None, test_requests=None, refused_before_host=False):
         super().__init__('OpenCode Developer execution unavailable; details omitted')
         self.direct_opencode_code = code
+        self.refused_before_host = refused_before_host
         # #4139: the evidence a host run's supervisor received; None on the
         # Mac, before a launch, or when none arrived.
         self.sandbox_evidence = sandbox_evidence
@@ -1258,25 +1259,34 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
             'provider_evidence': step_usage_evidence(_json_event_prefix(stdout)[0]),
         }
 
-    from . import test_request_offer
+    from . import place_run, test_request_offer
     offer = test_request_offer.options(
         selection, position, host_entry, head_sha, read_paths, write_paths, dir_transport)
-    remote = remote_run.run_remote_developer(
+    prepared = place_run.PreparedExecutor(
         host_entry=host_entry,
-        d6_root=root,
-        head_sha=head_sha,
-        ref=ref,
-        write_paths=tuple(write_paths),
         account_name=_remote_account_name(host_entry, account_name),
         run_fn=run_fn,
         cli='opencode',
         opencode_settings=config,
-        prompt=payload,
-        timeout=timeout_seconds,
         dir_transport=dir_transport,
         process_transport=process_transport,
         **offer,
     )
+    record = place_run.run(place_run.RunRequest(
+        role='opencode-developer', route='opencode', d6_root=root,
+        head_sha=head_sha, ref=ref, write_paths=tuple(write_paths),
+        prompt=payload, bounds={
+            'wall_seconds': timeout_seconds,
+            'prompt_bytes': remote_run.DEFAULT_MAX_PROMPT_BYTES,
+            'stdout_bytes': remote_run.MAX_STDOUT_BYTES,
+            'stderr_bytes': remote_run.MAX_STDERR_BYTES,
+            'changed_entries': remote_run.DEFAULT_MAX_ENTRIES,
+            'changed_bytes': remote_run.DEFAULT_MAX_TOTAL_BYTES,
+        }), prepared)
+    if 'remote' not in record and record['launch_state'] == place_run.NOT_LAUNCHED:
+        raise DirectOpenCodeError(record['code'], launch_state=record['launch_state'],
+                                  refused_before_host=True)
+    remote = record.get('remote', record)
     test_requests = test_request_offer.reported(remote, offer)
     elapsed = max(0, int((time.monotonic() - started) * 1000))
     ended_at = _utc_now()

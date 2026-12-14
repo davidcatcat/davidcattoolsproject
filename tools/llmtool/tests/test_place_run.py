@@ -3,8 +3,8 @@
 No network and no real SSH. The prepared executor reaches the real remote
 Developer run with scripted host transports (as its own tests do); the local
 executor reaches the real local run entry with a stand-in runner, boundary
-and snapshot (as the remote runner's own run_route test does). Nothing in
-llmtool calls place_run yet, which the last test pins.
+and snapshot (as the remote runner's own run_route test does). The last test
+pins the two host callers.
 """
 
 from __future__ import annotations
@@ -638,14 +638,13 @@ class _HistoryDirTransport(launch._DirTransport):
         return subprocess.CompletedProcess(list(argv), 0, json.dumps(payload).encode(), b'')
 
 
-class NoCallerTests(unittest.TestCase):
-    def test_no_module_of_llmtool_uses_place_run(self):
-        """A7: only place_run itself (and its history part) name it."""
+class CallerTests(unittest.TestCase):
+    def test_exact_place_run_users(self):
         users = sorted(
             path.relative_to(_PACKAGE).as_posix() for path in _PACKAGE.rglob('*.py')
             if path.name not in ('place_run.py', 'place_run_history.py') and
             re.search(r'\bplace_run\b', path.read_text(encoding='utf-8')))
-        self.assertEqual(users, [])
+        self.assertEqual(users, ['developer_routes/claude.py', 'opencode_direct_developer.py'])
 
 
 if __name__ == '__main__':

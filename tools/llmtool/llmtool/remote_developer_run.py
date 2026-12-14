@@ -279,9 +279,9 @@ _ALLOWED_HOST_KEYS = _REQUIRED_HOST_KEYS | frozenset(
 _DEFAULT_HOST_PLACES = 1
 _DEFAULT_TIMEOUT_SECONDS = 600
 _DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024
-_DEFAULT_MAX_TOTAL_BYTES = 5 * 1024 * 1024
-_DEFAULT_MAX_ENTRIES = 1024
-_DEFAULT_MAX_PROMPT_BYTES = remote_run_process.MAX_PROMPT_BYTES
+DEFAULT_MAX_TOTAL_BYTES = 5 * 1024 * 1024
+DEFAULT_MAX_ENTRIES = 1024
+DEFAULT_MAX_PROMPT_BYTES = remote_run_process.MAX_PROMPT_BYTES
 _DEFAULT_MAX_STDOUT_BYTES = MAX_STDOUT_BYTES
 _DEFAULT_MAX_STDERR_BYTES = MAX_STDERR_BYTES
 
@@ -1146,11 +1146,11 @@ def run_remote_developer(
     port: int | None = None,
     timeout: int = _DEFAULT_TIMEOUT_SECONDS,
     max_file_bytes: int = _DEFAULT_MAX_FILE_BYTES,
-    max_total_bytes: int = _DEFAULT_MAX_TOTAL_BYTES,
-    max_entries: int = _DEFAULT_MAX_ENTRIES,
+    max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
+    max_entries: int = DEFAULT_MAX_ENTRIES,
     dir_transport: Callable[..., Any] | None = None,
     process_transport: Callable[..., Any] | None = None,
-    max_prompt_bytes: int = _DEFAULT_MAX_PROMPT_BYTES,
+    max_prompt_bytes: int = DEFAULT_MAX_PROMPT_BYTES,
     max_stdout_bytes: int = _DEFAULT_MAX_STDOUT_BYTES,
     max_stderr_bytes: int = _DEFAULT_MAX_STDERR_BYTES,
     history_files: Mapping[str, bytes] | None = None,
@@ -1270,7 +1270,7 @@ def run_remote_developer(
         if cli not in ('claude', 'opencode', 'agy'):
             raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
         if (not remote_run_dir._count(max_prompt_bytes, 1) or
-                max_prompt_bytes > _DEFAULT_MAX_PROMPT_BYTES or
+                max_prompt_bytes > DEFAULT_MAX_PROMPT_BYTES or
                 not remote_run_dir._count(max_stdout_bytes, 1) or
                 max_stdout_bytes > MAX_STDOUT_BYTES or
                 not remote_run_dir._count(max_stderr_bytes, 1) or
