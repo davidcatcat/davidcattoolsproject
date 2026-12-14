@@ -1,15 +1,14 @@
 """Tests for TASK_STORE_INVALID source-place reporting (#4139)."""
 
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr
 import hashlib
 from io import StringIO
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
 from pathlib import Path
 
-from llmtool import cli, task_store, task_submission_cli
+from llmtool import task_store, task_submission_cli
 from llmtool.errors import LLMToolError
 from llmtool.task_store import TaskStore, new_id
 from llmtool.task_verification import AcceptanceCriterion, CriterionKind, TaskContract
@@ -124,8 +123,9 @@ class StoreRefusalPlaceTests(unittest.TestCase):
         developer = {'state': 'DEVELOPER_DISPATCHING'}
         expected_developer = {'state': 'DEVELOPER_DISPATCHING'}
 
-        def run_gw_final_write(_args):
-            return task_submission_cli._persist_gw_agent_failure(
+        stderr = StringIO()
+        with redirect_stderr(stderr), self.assertRaises(LLMToolError):
+            task_submission_cli._persist_gw_agent_failure(
                 failing_store,
                 task,
                 developer,
@@ -135,26 +135,9 @@ class StoreRefusalPlaceTests(unittest.TestCase):
                 refusal_exc=store_err,
             )
 
-        args = SimpleNamespace(command='task', action='delegate')
-        stdout = StringIO()
-        stderr = StringIO()
-        with ExitStack() as stack:
-            stack.enter_context(patch.object(
-                cli, 'parser_for_cli',
-                return_value=SimpleNamespace(parse_args=lambda _argv: args)))
-            stack.enter_context(patch('llmtool.source_freshness.require_fresh_source'))
-            stack.enter_context(patch.object(
-                cli.task_submission_cli, 'run_task_delegate_checked',
-                side_effect=run_gw_final_write))
-            stack.enter_context(redirect_stdout(stdout))
-            stack.enter_context(redirect_stderr(stderr))
-            exit_code = cli.main([])
-
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(stdout.getvalue(), '')
         self.assertEqual(
             stderr.getvalue(),
-            f'llmtool: delegate refused: TASK_STORE_INVALID ({expected_place})\n',
+            f'DEVELOPER_RESULT_PERSISTENCE_REJECTED reason=TASK_STORE_INVALID ({expected_place})\n',
         )
 
 

@@ -9093,6 +9093,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
         except Exception as exc:
             if not (getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE' and
                     type(developer.get('artifact')) is str):
+                _log_store_invalid_refusal('OPENCODE_RESULT_PERSISTENCE_REJECTED', exc)
                 raise
             # #3839: mirror #3450 (Claude route). When the store refuses the
             # diff's added lines as sensitive, record DEVELOPER_OUTPUT_SENSITIVE
@@ -11057,6 +11058,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 _strip_sensitive_provider_text(developer)
             refused = observed = None
         if saved is None:
+            _log_store_invalid_refusal('CLAUDE_RESULT_PERSISTENCE_REJECTED', exc)
             if sensitive_refused:
                 _strip_sensitive_provider_text(developer)
             developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
@@ -11396,6 +11398,17 @@ def _gw_agent_partial_hook(store, task, developer, root, start_head, write_paths
     return settle
 
 
+def _log_store_invalid_refusal(label, exc):
+    """Write one safe stderr line naming TASK_STORE_INVALID and its store place."""
+    if getattr(exc, 'task_store_error_code', None) != 'TASK_STORE_INVALID':
+        return
+    reason = 'TASK_STORE_INVALID'
+    place = getattr(exc, 'task_store_place', None)
+    if type(place) is str and place:
+        reason = f'{reason} ({place})'
+    print(f'{label} reason={reason}', file=sys.stderr)
+
+
 def _raise_persistence_refusal(message, *errors):
     """Raise LLMToolError carrying TASK_STORE_INVALID and its place when present."""
     error = LLMToolError(message)
@@ -11438,6 +11451,7 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
     The dirty-after-failure cause wins over any other cause, a rejected result
     write's store code included (security review v92 F2).
     """
+    _log_store_invalid_refusal('DEVELOPER_RESULT_PERSISTENCE_REJECTED', refusal_exc)
     # #2367: file the failure class in the existing availability record
     # before the Developer failure write, so a later admission sees the
     # hold even when that write is what fails (S2). This never raises.
@@ -12836,6 +12850,7 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
             saved = store.update(task['task_id'], developer=developer,
                                  completion=completion)
     except Exception as exc:
+        _log_store_invalid_refusal('CODEX_RESULT_PERSISTENCE_REJECTED', exc)
         developer.pop('blocked_reason', None)
         developer.pop('progress', None)
         if getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE':
@@ -14539,6 +14554,7 @@ def run_task_delegate(args, *, store=None):
     try:
         saved = store.update(task['task_id'], developer=developer)
     except Exception as exc:
+        _log_store_invalid_refusal('DEVELOPER_RESULT_PERSISTENCE_REJECTED', exc)
         _raise_persistence_refusal('developer outcome could not be persisted; details omitted', exc)
     _print(_task_view(saved))
     return 0
