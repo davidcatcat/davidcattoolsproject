@@ -3842,6 +3842,55 @@ class TaskStoreTests(unittest.TestCase):
                     self.store.update(task['task_id'], developer=invalid_dispatch)
                 self.assertEqual(caught.exception.task_store_error_code, 'TASK_STORE_INVALID')
 
+    def test_opencode_responded_source_bytes_has_no_upper_bound(self):
+        # A finished run is recorded whatever the total size of the files it
+        # was given (5,309,975 bytes: the two lost runs); a source size that is
+        # not a whole number, or is below zero, is still refused.
+        artifact = ('diff --git a/src.py b/src.py\n'
+                    '--- a/src.py\n+++ b/src.py\n@@ -1 +1 @@\n-x=1\n+x=2\n')
+        execution = {
+            'status': 'SUCCEEDED', 'native_session_id': 'ses_abcdefgh12345678',
+            'process_exit_code': 0, 'stdout_sha256': 'c' * 64,
+            'elapsed_ms': 12, 'cleanup_status': 'CONFIRMED',
+            'usage_source': 'UNKNOWN', 'source_bytes': 10,
+            'source_file_count': 1, 'source_manifest_sha256': 'd' * 64,
+        }
+        for name, source_bytes, accepted in (
+                ('over-5-mib', 5_309_975, True),
+                ('negative', -1, False),
+                ('float', 10.5, False),
+                ('str', '10', False)):
+            with self.subTest(source_bytes=name):
+                task = self._codex_dispatch_task()
+                task['pm_assignment']['route'] = 'opencode'
+                self.store.create(task)
+                pending = self._developer_assignment(provider='opencode', max_tokens=128)
+                pending['backend_session_semantics'] = 'CLI_REPORTED_SESSION_ID'
+                pending['execution'] = None
+                self.store.compare_and_update(
+                    task['task_id'], expected={'developer': None}, developer=pending)
+                dispatching = {**pending, 'state': 'DEVELOPER_DISPATCHING',
+                               'provider_type': 'opencode-cli',
+                               'model': 'opencode/test-free'}
+                self.store.update(task['task_id'], developer=dispatching)
+                responded = {
+                    **dispatching, 'state': 'DEVELOPER_RESPONDED', 'artifact': artifact,
+                    'artifact_sha256': hashlib.sha256(artifact.encode()).hexdigest(),
+                    'execution': {**execution, 'source_bytes': source_bytes},
+                }
+                if accepted:
+                    self.store.update(task['task_id'], developer=responded)
+                    saved = self.store.get(task['task_id'])['developer']
+                    self.assertEqual(saved['state'], 'DEVELOPER_RESPONDED')
+                    self.assertEqual(saved['execution']['source_bytes'], source_bytes)
+                else:
+                    with self.assertRaises(LLMToolError) as caught:
+                        self.store.update(task['task_id'], developer=responded)
+                    self.assertEqual(caught.exception.task_store_error_code,
+                                     'TASK_STORE_INVALID')
+                    self.assertEqual(self.store.get(task['task_id'])['developer']['state'],
+                                     'DEVELOPER_DISPATCHING')
+
     def test_codex_direct_success_persists_native_thread_and_usage(self):
         task = self._codex_dispatch_task()
         self.store.create(task)

@@ -2447,7 +2447,9 @@ class TaskSubmissionCLITests(unittest.TestCase):
                 ('elapsed-str', set_(elapsed_ms='32')),
                 ('elapsed-float', set_(elapsed_ms=32.0)),
                 ('source-bytes-negative', set_(source_bytes=-1)),
-                ('source-bytes-too-large', set_(source_bytes=5 * 1024 * 1024 + 1)),
+                # A source size that is not a whole number is still refused.
+                ('source-bytes-float', set_(source_bytes=10.5)),
+                ('source-bytes-str', set_(source_bytes='10')),
                 ('source-bytes-bool', set_(source_bytes=True)),
                 ('source-files-zero', set_(source_file_count=0)),
                 # #2281: one source entry per read path, at most 1024 paths.

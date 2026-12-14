@@ -4957,8 +4957,10 @@ def _validate(record, *, strict=True, repository_pattern=None):
                              (type(execution['elapsed_ms']) is not int or
                               not 0 <= execution['elapsed_ms'] <= 86_400_000)) or
                             (execution['source_bytes'] is not None and
+                             # A finished run is recorded whatever the total
+                             # size of the files it was given (no upper bound).
                              (type(execution['source_bytes']) is not int or
-                              not 0 <= execution['source_bytes'] <= 5 * 1024 * 1024)) or
+                              execution['source_bytes'] < 0)) or
                             (execution['source_file_count'] is not None and
                              (type(execution['source_file_count']) is not int or
                               not 1 <= execution['source_file_count'] <=
