@@ -6899,6 +6899,17 @@ def _error_cause(exc):
     return 'UNCLASSIFIED'
 
 
+def _write_store_invalid_refusal(exc):
+    """Write one stderr line naming TASK_STORE_INVALID and its store refusal place."""
+    if getattr(exc, 'task_store_error_code', None) != 'TASK_STORE_INVALID':
+        return
+    place = getattr(exc, 'task_store_refusal_place', None)
+    if type(place) is str and place:
+        print(f'llmtool: store refused: TASK_STORE_INVALID place={place}', file=sys.stderr)
+    else:
+        print('llmtool: store refused: TASK_STORE_INVALID', file=sys.stderr)
+
+
 # #3347: the TaskStore error_cause bound (task_store._ERROR_CAUSE, 64 chars).
 _SNAPSHOT_CAUSE_MAX = 64
 # Room for the leading step and inner-code parts when both do not fit:
@@ -9114,6 +9125,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
         except Exception as exc:
             if not (getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE' and
                     type(developer.get('artifact')) is str):
+                _write_store_invalid_refusal(exc)
                 raise
             # #3839: mirror #3450 (Claude route). When the store refuses the
             # diff's added lines as sensitive, record DEVELOPER_OUTPUT_SENSITIVE
@@ -9768,6 +9780,7 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
                 return 1
             except Exception:
                 _strip_sensitive_provider_text(developer)
+        _write_store_invalid_refusal(exc)
         print(f'AGY_RESULT_PERSISTENCE_REJECTED reason={getattr(exc, "task_store_error_code", None) or type(exc).__name__}', file=sys.stderr)
         developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
             artifact_sha256=None, error_code='AGY_RESULT_PERSISTENCE_REJECTED',
@@ -11067,6 +11080,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     try:
         saved = store.update(task['task_id'], developer=developer, completion=completion)
     except Exception as exc:
+        _write_store_invalid_refusal(exc)
         saved = None
         sensitive_refused = False
         if (getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE' and
@@ -12134,6 +12148,7 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
             task['task_id'], expected={'developer': expected_developer},
             developer=developer, completion=completion)
     except Exception as exc:
+        _write_store_invalid_refusal(exc)
         recorded = _gw_agent_result_recorded(store, task, developer)
         if recorded is not True:
             return persist_failure(_GW_AGENT_RESULT_WRITE_REJECTED,
@@ -12703,7 +12718,8 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
                     execution=execution, usage=exc.usage)
                 store.update(task['task_id'], developer=recovery_developer)
                 recovered = True
-            except Exception:
+            except Exception as recovery_exc:
+                _write_store_invalid_refusal(recovery_exc)
                 # Failure to revalidate or persist this exceptional recovery
                 # remains an ambiguous outcome and follows the normal path below.
                 pass
@@ -12856,6 +12872,7 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
             saved = store.update(task['task_id'], developer=developer,
                                  completion=completion)
     except Exception as exc:
+        _write_store_invalid_refusal(exc)
         developer.pop('blocked_reason', None)
         developer.pop('progress', None)
         if getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE':
@@ -14557,7 +14574,8 @@ def run_task_delegate(args, *, store=None):
                       usage=None if usage is None else dict(usage), error_code=None)
     try:
         saved = store.update(task['task_id'], developer=developer)
-    except Exception:
+    except Exception as exc:
+        _write_store_invalid_refusal(exc)
         raise LLMToolError('developer outcome could not be persisted; details omitted') from None
     _print(_task_view(saved))
     return 0
