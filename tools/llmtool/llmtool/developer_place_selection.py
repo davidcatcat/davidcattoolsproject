@@ -92,6 +92,35 @@ class Selection:
         except Exception:
             return False
 
+    def test_place(self, position):
+        """#4199: the test place for a test request of a run at this position.
+
+        None with the old settings, a position this selection does not hold,
+        commands off at the place, a place listed in ``tests.in_run``, no
+        usable first ``tests.exact_head`` place, or any refusal or failure.
+        The answer comes only from this selection's settings snapshot.
+        """
+        if self.view is None:
+            return None
+        try:
+            if type(position) is not int or not 0 <= position < len(self.names):
+                return None
+            name = self.names[position]
+            setting = self.view.setting
+            commands = setting.assignment(self.route + '-developer').commands
+            if name not in commands:
+                return None
+            if (test_request.resolve_test_route(True, name, setting.tests.in_run) !=
+                    test_request.TEST_REQUEST):
+                return None
+            return test_request.test_place_for_request(
+                setting.tests.exact_head, self.view.places)
+        except Exception:
+            return None
+
+    # The name that mirrors test_request.test_place_for_request.
+    test_place_for_request = test_place
+
     def result(self):
         """Compatibility with the delegates' public five-part selectors."""
         code = self.error or self.first.refusal
