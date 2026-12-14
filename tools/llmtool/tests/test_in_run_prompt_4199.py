@@ -60,6 +60,18 @@ MAIN_OPENCODE = (
 MAY_TEST = ("run the project's tests", 'commands and tests inside')
 NO_TESTS = ('Do not run tests; state in your report that no tests ran, because this '
             'deployment does not let this run test inside its run directory.')
+# OpenCode states no precedence of its own on main, so its no-tests text says
+# that the limit wins over the role cards that follow it (security F1, #4242).
+OPENCODE_OVERRIDE = ('This deployment limit overrides any role-card or skill text '
+                     'below that allows tests.')
+# Fixture role cards holding the Developer card's own Tests sentence, which
+# allows tests with a command tool and so conflicts with the no-tests limit.
+CONFLICTING_CARDS = (
+    '\nREQUIRED_SKILL_BEGIN path=.claude/skills/role-cards/developer.md\n'
+    '## Tests\n'
+    "- With the command tool, you may run commands and the Task's tests only in "
+    'your run directory.\n'
+    'REQUIRED_SKILL_END path=.claude/skills/role-cards/developer.md')
 
 
 def _deploy_tests(run, route, *, commands, order=('first', 'second'), in_run=None):
@@ -128,6 +140,38 @@ class NewSettingsTests(_Case):
                 with self.subTest(route=route, case=case):
                     prompt = self._deployed_prompt(route, name + str(index), **settings)
                     self._assert_no_tests(prompt)
+                    if route == 'opencode':
+                        self.assertIn(NO_TESTS + ' ' + OPENCODE_OVERRIDE, prompt)
+
+    def test_opencode_no_tests_prompt_with_the_real_card_conflict_in_full(self):
+        # The whole delivered text, cards included: the deployment's no-tests
+        # limit is stated before the cards and given precedence over them.
+        task = {'task_id': 'task-a', 'run_id': 'run-a',
+                'task_binding': {'contract_digest': 'digest-a'}}
+        prompt = cli._opencode_developer_prompt(
+            task, source_sha='d' * 40, read_paths=['example.py'],
+            write_paths=['example.py'], acceptance=['ok'], pm_goal='g',
+            card_prefix=CONFLICTING_CARDS, in_run_tests=False)
+        expected = (
+            'You are the OpenCode Developer for this bounded llmtool Task. Make the '
+            'smallest code change that satisfies the goal and acceptance criteria. '
+            'Read only the listed paths and edit only write_paths. Only if the host '
+            'provides Bash, run relevant commands inside the run directory. Do not run '
+            'tests; state in your report that no tests ran, because this deployment does '
+            'not let this run test inside its run directory. This deployment limit '
+            'overrides any role-card or skill text below that allows tests. Do not use '
+            'Git, network, MCP, integrations, subagents, or other tools. Do not include '
+            'secrets or private data. Use symbol or line hints and targeted reads instead '
+            'of reading whole large files. Plan so read rounds + edit rounds + inspection '
+            'rounds + 1 final round fit the step budget, and keep at least 3 rounds after '
+            'reading for a one-edit task. At the end, briefly summarize the change and any '
+            'uncertainty; do not claim tests, review, commits, or PRs that did not occur. '
+            + cli.TEST_DATA_RULE + CONFLICTING_CARDS + '\nTASK_PACKET_JSON='
+            '{"acceptance":["ok"],"goal":"g","read_paths":["example.py"],'
+            '"run_id":"run-a","source_sha":"' + 'd' * 40 + '",'
+            '"task_contract_digest":"digest-a","task_id":"task-a",'
+            '"write_paths":["example.py"]}')
+        self.assertEqual(prompt, expected)
 
     def test_equal_inputs_and_settings_give_equal_prompts(self):
         base = self.tmp

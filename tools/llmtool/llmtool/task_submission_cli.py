@@ -6717,11 +6717,14 @@ def _refresh_d6_binding_after_bootstrap(registration, snapshot, *, error_type,
 
 # #4199: the test sentences of an OpenCode Developer prompt under the new
 # settings pair when in-run tests are not allowed at every place with commands
-# on (Selection.in_run_tests() is False).
+# on (Selection.in_run_tests() is False). The last sentence gives this limit
+# precedence over the role cards placed after the instructions, whose Tests
+# section allows tests with a command tool (security review F1, PR #4242).
 _OPENCODE_NO_TESTS = (
     'Only if the host provides Bash, run relevant commands inside the run directory. '
     'Do not run tests; state in your report that no tests ran, because this deployment '
-    'does not let this run test inside its run directory. ')
+    'does not let this run test inside its run directory. This deployment limit '
+    'overrides any role-card or skill text below that allows tests. ')
 
 
 def _opencode_developer_prompt(task, *, source_sha, read_paths, write_paths,
