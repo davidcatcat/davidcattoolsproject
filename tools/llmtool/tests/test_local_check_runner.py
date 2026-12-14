@@ -115,18 +115,22 @@ class LocalCheckRunnerTests(unittest.TestCase):
             "sys.stdout.write('parent-out'); "
             "sys.stdout.flush()"
         )
-        result = lcr.run_local_check(
-            [sys.executable, '-c', script],
-            cwd=str(self.workdir),
-            timeout_seconds=0.5,
-            max_output_bytes=1024,
-            env={},
-        )
+        with mock.patch.object(
+            lcr, '_join_threads', wraps=lcr._join_threads
+        ) as join_spy:
+            result = lcr.run_local_check(
+                [sys.executable, '-c', script],
+                cwd=str(self.workdir),
+                timeout_seconds=0.5,
+                max_output_bytes=1024,
+                env={},
+            )
         self.assertEqual(result.status, lcr.STATUS_TIMEOUT)
         self.assertIsNone(result.exit_code)
         self.assertTrue(result.timed_out)
         self.assertGreaterEqual(result.duration_seconds, 0.4)
-        self.assertLess(result.duration_seconds, 5.0)
+        self.assertGreaterEqual(join_spy.call_count, 1)
+        self.assertLessEqual(join_spy.call_args_list[0].args[1], 0.5)
         self.assertEqual(result.stdout.sha256, hashlib.sha256(b'parent-out').hexdigest())
         self.assertEqual(result.stdout.bytes_seen, 10)
         self.assertEqual(result.stdout.bytes_read, 10)
