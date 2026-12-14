@@ -324,6 +324,9 @@ class ClaudeRoute(DeveloperRoute):
     # commands its stream shows (parse_output), else None.
     _command_tool = False
     _run_commands = None
+    # #4139: the sandbox evidence the last remote run's supervisor received
+    # (run_remote_claude), else None. A run on the Mac never sets it.
+    sandbox_evidence = None
 
     @property
     def family(self):
@@ -873,9 +876,15 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
     step carries claude_run_commands.REQUEST_KEY, so only the CLI started in
     the remote run's confined directory gets the command tool. The request
     the caller holds is never changed, so a later Mac run never carries it.
+
+    #4139: ``sandbox_evidence`` is the remote result's own evidence
+    (remote_developer_run.SANDBOX_EVIDENCE_KEY), else None; it is also set on
+    ``route.sandbox_evidence`` (None first, so a host run without evidence
+    carries none from an earlier one). Nothing decides anything from it.
     """
     from .. import remote_developer_run as remote_run
     execute = run_route if run_route_fn is None else run_route_fn
+    _set_sandbox_evidence(route, None)
     observed = {'result': None, 'error': None}
     boundary = RemoteRunBoundary(gate)
     run_request = dict(request)
@@ -911,5 +920,17 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
     if kind == REMOTE_OUTCOME_FAILED and code == 'CLAUDE_TIMEOUT' and command_tool:
         route._run_commands = remote.get('stop_commands')
     launch_state = remote.get('launch_state') if type(remote) is dict else None
+    evidence = (remote_run.received_sandbox_evidence(
+        remote.get(remote_run.SANDBOX_EVIDENCE_KEY)) if type(remote) is dict else None)
+    _set_sandbox_evidence(route, evidence)
     return {'remote': remote, 'kind': kind, 'code': code, 'result': observed['result'],
-            'error': observed['error'], 'launch_state': launch_state}
+            'error': observed['error'], 'launch_state': launch_state,
+            'sandbox_evidence': evidence}
+
+
+def _set_sandbox_evidence(route, evidence):
+    """#4139: keep the remote run's evidence on the route for the record."""
+    try:
+        route.sandbox_evidence = evidence
+    except Exception:
+        pass

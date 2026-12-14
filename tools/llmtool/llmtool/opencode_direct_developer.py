@@ -103,9 +103,13 @@ class DirectOpenCodeError(LLMToolError):
                  started_at=None, ended_at=None, native_session_id=None,
                  provider_evidence=None, stderr_excerpt=None,
                  launch_state=None, fallback_reason=None, executed_host=None,
-                 executed_on=None, commands=None, commands_code=None, stopped_run=None):
+                 executed_on=None, commands=None, commands_code=None, stopped_run=None,
+                 sandbox_evidence=None):
         super().__init__('OpenCode Developer execution unavailable; details omitted')
         self.direct_opencode_code = code
+        # #4139: the evidence a host run's supervisor received; None on the
+        # Mac, before a launch, or when none arrived.
+        self.sandbox_evidence = sandbox_evidence
         self.stopped_run = stopped_run
         self.commands = commands
         # Set only when the named-host command screen refused, so a caller can
@@ -181,6 +185,9 @@ class DirectResult:
     # The run's own fixed code when the named-host command screen said no;
     # None when no host run wanted the tool or the screen passed.
     commands_code: str | None = None
+    # #4139: the sandbox evidence the host run's supervisor received (the four
+    # points and the digest); None on the Mac or when none arrived.
+    sandbox_evidence: dict | None = None
 
 
 def _reject(code):
@@ -1133,7 +1140,17 @@ def _remote_error(remote, *, source_bytes, source_file_count,
         commands=commands if launch_state == _REMOTE_LAUNCHED else None,
         stopped_run=stopped_run,
         commands_code=commands_code,
+        sandbox_evidence=_remote_sandbox_evidence(remote),
     )
+
+
+def _remote_sandbox_evidence(remote):
+    """#4139: the remote result's own sandbox evidence, else None."""
+    from . import remote_developer_run as remote_run
+    if type(remote) is not dict:
+        return None
+    return remote_run.received_sandbox_evidence(
+        remote.get(remote_run.SANDBOX_EVIDENCE_KEY))
 
 
 def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
@@ -1295,6 +1312,7 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
         commands=commands,
         final_reply=_final_reply(events),
         commands_code=commands_code,
+        sandbox_evidence=_remote_sandbox_evidence(remote),
     )
 
 
