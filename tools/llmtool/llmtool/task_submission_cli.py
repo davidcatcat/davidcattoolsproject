@@ -9114,6 +9114,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
         except Exception as exc:
             if not (getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE' and
                     type(developer.get('artifact')) is str):
+                _log_store_invalid_refusal('OPENCODE_RESULT_PERSISTENCE_REJECTED', exc)
                 raise
             # #3839: mirror #3450 (Claude route). When the store refuses the
             # diff's added lines as sensitive, record DEVELOPER_OUTPUT_SENSITIVE
@@ -9768,7 +9769,11 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
                 return 1
             except Exception:
                 _strip_sensitive_provider_text(developer)
-        print(f'AGY_RESULT_PERSISTENCE_REJECTED reason={getattr(exc, "task_store_error_code", None) or type(exc).__name__}', file=sys.stderr)
+        reason = getattr(exc, 'task_store_error_code', None) or type(exc).__name__
+        place = getattr(exc, 'task_store_place', None)
+        if reason == 'TASK_STORE_INVALID' and type(place) is str and place:
+            reason = f'{reason} ({place})'
+        print(f'AGY_RESULT_PERSISTENCE_REJECTED reason={reason}', file=sys.stderr)
         developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
             artifact_sha256=None, error_code='AGY_RESULT_PERSISTENCE_REJECTED',
             execution={**developer['execution'], 'status': 'UNKNOWN',
@@ -11094,6 +11099,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 _strip_sensitive_provider_text(developer)
             refused = observed = None
         if saved is None:
+            _log_store_invalid_refusal('CLAUDE_RESULT_PERSISTENCE_REJECTED', exc)
             if sensitive_refused:
                 _strip_sensitive_provider_text(developer)
             developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
@@ -11432,12 +11438,23 @@ def _gw_agent_partial_hook(store, task, developer, root, start_head, write_paths
     return settle
 
 
+def _log_store_invalid_refusal(label, exc):
+    """Write one safe stderr line naming TASK_STORE_INVALID and its store place."""
+    if getattr(exc, 'task_store_error_code', None) != 'TASK_STORE_INVALID':
+        return
+    reason = 'TASK_STORE_INVALID'
+    place = getattr(exc, 'task_store_place', None)
+    if type(place) is str and place:
+        reason = f'{reason} ({place})'
+    print(f'{label} reason={reason}', file=sys.stderr)
+
+
 def _persist_gw_agent_failure(store, task, developer, expected_developer, error_code, *,
                               state='DEVELOPER_UNAVAILABLE', provider_evidence=None,
                               interrupted=False, stderr=None, error_cause=None,
                               retry_after=None, usage=None, budget=False,
                               partial_restore=None, cleanup_status=None,
-                              result_recorded=None):
+                              result_recorded=None, refusal_exc=None):
     """The gw-agent delegate's failure writer (its ``persist_failure``).
 
     #3347: moved unchanged out of run_task_gw_agent_delegate, whose local
@@ -11461,6 +11478,7 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
     The dirty-after-failure cause wins over any other cause, a rejected result
     write's store code included (security review v92 F2).
     """
+    _log_store_invalid_refusal('DEVELOPER_RESULT_PERSISTENCE_REJECTED', refusal_exc)
     # #2367: file the failure class in the existing availability record
     # before the Developer failure write, so a later admission sees the
     # hold even when that write is what fails (S2). This never raises.
@@ -11567,7 +11585,7 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
                 continue
         _print(_task_view(store.get(task['task_id'])))
         return 1
-    raise LLMToolError('gw-agent outcome could not be persisted')
+    raise LLMToolError('gw-agent outcome could not be persisted') from None
 
 
 def _persist_gw_agent_route_refusal(store, task, developer, expected_developer, exc, *,
@@ -12139,7 +12157,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
             return persist_failure(_GW_AGENT_RESULT_WRITE_REJECTED,
                                    state='DEVELOPER_OUTCOME_UNKNOWN',
                                    error_cause=_error_cause(exc),
-                                   result_recorded=recorded)
+                                   result_recorded=recorded,
+                                   refusal_exc=exc)
     except BaseException:
         # An interrupted result write is in doubt: nothing is settled.
         partial_hook = None
@@ -12856,6 +12875,7 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
             saved = store.update(task['task_id'], developer=developer,
                                  completion=completion)
     except Exception as exc:
+        _log_store_invalid_refusal('CODEX_RESULT_PERSISTENCE_REJECTED', exc)
         developer.pop('blocked_reason', None)
         developer.pop('progress', None)
         if getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE':
@@ -14557,7 +14577,8 @@ def run_task_delegate(args, *, store=None):
                       usage=None if usage is None else dict(usage), error_code=None)
     try:
         saved = store.update(task['task_id'], developer=developer)
-    except Exception:
+    except Exception as exc:
+        _log_store_invalid_refusal('DEVELOPER_RESULT_PERSISTENCE_REJECTED', exc)
         raise LLMToolError('developer outcome could not be persisted; details omitted') from None
     _print(_task_view(saved))
     return 0
