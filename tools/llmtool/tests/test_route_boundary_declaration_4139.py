@@ -89,6 +89,73 @@ class BoundaryDeclarationTests(unittest.TestCase):
             with self.subTest(name):
                 self.refused(value, absent)
 
+    def refused_evidence(self, place, route):
+        with self.assertRaises(rbd.BoundaryDeclarationError) as caught:
+            rbd.evidence_for_place_and_route(DECLARATION, place, route)
+        self.assertEqual(caught.exception.code, rbd.INVALID)
+        self.assertEqual(str(caught.exception), rbd.INVALID)
+        text = str(caught.exception)
+        for name in (place, route):
+            rendered = str(name)
+            if rendered:
+                self.assertNotIn(rendered, text)
+
+    def _assert_evidence(self, evidence, declaration, place, route):
+        self.assertEqual(
+            evidence,
+            {
+                'place': place,
+                'route': route,
+                'kind': 'route',
+                'digest': _canonical(declaration),
+                'writes_confined': declaration['writes_confined'],
+                'reads_confined': declaration['reads_confined'],
+                'git_protected': declaration['git_protected'],
+                'network_confined': declaration['network_confined'],
+                'probe_verified': False,
+            })
+        self.assertIs(evidence['probe_verified'], False)
+
+    def test_evidence_for_a_valid_declaration_and_names(self):
+        evidence = rbd.evidence_for_place_and_route(
+            DECLARATION, 'place-one', 'route-one')
+        self.assertEqual(len(evidence), 9)
+        self._assert_evidence(evidence, DECLARATION, 'place-one', 'route-one')
+
+    def test_evidence_keeps_a_point_stated_false_false(self):
+        declaration = dict(DECLARATION, network_confined=False)
+        evidence = rbd.evidence_for_place_and_route(
+            declaration, 'place-one', 'route-one')
+        self.assertIs(evidence['network_confined'], False)
+        self.assertIs(evidence['writes_confined'], True)
+        self._assert_evidence(evidence, declaration, 'place-one', 'route-one')
+
+    def test_bad_place_and_route_are_refused_without_leaking_them(self):
+        good_place = 'place-one'
+        good_route = 'route-one'
+        long_text = 'p' * 33
+        cases = [
+            ('empty place', '', good_route),
+            ('upper-case place', 'Place-one', good_route),
+            ('33-character place', long_text, good_route),
+            ('place that is not a text', 12345, good_route),
+            ('empty route', good_place, ''),
+            ('upper-case route', good_place, 'Route-one'),
+            ('33-character route', good_place, long_text),
+            ('route that is not a text', good_place, 12345),
+        ]
+        for name, place, route in cases:
+            with self.subTest(name):
+                self.refused_evidence(place, route)
+
+    def test_bad_declaration_is_refused_as_the_check_refuses_it(self):
+        missing = dict(DECLARATION)
+        del missing['git_protected']
+        with self.assertRaises(rbd.BoundaryDeclarationError) as caught:
+            rbd.evidence_for_place_and_route(missing, 'place-one', 'route-one')
+        self.assertEqual(caught.exception.code, rbd.INVALID)
+        self.assertEqual(str(caught.exception), rbd.INVALID)
+
     def test_module_is_standalone_and_not_used_by_another_module(self):
         module = Path(rbd.__file__).resolve()
         source = module.read_text(encoding='utf-8')
