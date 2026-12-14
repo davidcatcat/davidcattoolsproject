@@ -632,7 +632,7 @@ class UnprotectableBehaviourPathTests(_PlanTestBase):
                              launch_record_path=str(launch_record))
         calls = sbx._read_log(self.log)
         self.assertEqual(len(calls), 1)
-        self.assertIn(calls[0]['argv'][-1], ('/usr/bin/true', '/bin/true'))
+        self.assertIn(rrp.SANDBOX_PROBE_STEP, calls[0]['argv'])
         self.assertFalse(launch_record.exists())
 
 

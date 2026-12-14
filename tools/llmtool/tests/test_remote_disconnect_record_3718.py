@@ -192,6 +192,14 @@ def _read_until_spawn(stream) -> bytes:
         if not line:
             return bytes(head)
         head.extend(line)
+        if line.startswith((b'P ', b'O ', b'E ', b'G ')):
+            try:
+                chunk_len = int(line[2:].decode('ascii'))
+            except (UnicodeError, ValueError):
+                return bytes(head)
+            if chunk_len > 0:
+                head.extend(stream.read(chunk_len))
+            continue
         if line == b'S\n':
             return bytes(head)
 
@@ -433,7 +441,7 @@ class ConfirmedCleanupRecordTests(unittest.TestCase):
                 runner, error = run.run()
                 self.assertTrue(run.head.startswith(STARTED))
                 self.assertIn(f'B {BOOT_ID}\n'.encode('ascii'), run.head)
-                self.assertTrue(run.head.endswith(b'\nS\n'))
+                self.assertTrue(run.head.endswith(b'S\n'))
                 self._assert_caller_result_unchanged(runner, error)
 
                 # The host noticed its lost caller long before its own limit
@@ -476,7 +484,7 @@ class ConfirmedCleanupRecordTests(unittest.TestCase):
                     self.assertTrue(run.head.startswith(STARTED))
                     if point == 'selector_setup':
                         # The spawn frame was sent; nothing followed it.
-                        self.assertTrue(run.head.endswith(b'\nS\n'))
+                        self.assertTrue(run.head.endswith(b'S\n'))
                         self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_LAUNCHED)
                     else:
                         self.assertNotIn(b'\nS\n', run.head)
