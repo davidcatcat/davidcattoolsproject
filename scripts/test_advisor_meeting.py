@@ -55,48 +55,63 @@ class RoomCase(unittest.TestCase):
 
 
 class MeetingRulesTest(RoomCase):
-    def test_agreement_ends_with_a_confirmed_conclusion(self):
-        room = self.room(["claude first" + D, "claude accepts" + A, "the conclusion" + A],
-                         ["codex first" + D, "codex accepts" + A, "confirmed" + A])
+    def test_agreement_stops_for_the_owner_without_a_conclusion(self):
+        room = self.room(["claude first" + D, "claude accepts" + A], ["codex first" + D, "codex accepts" + A])
         meeting = self.held(room)
-        self.assertEqual((meeting["state"], meeting["outcome"]), ("DONE", "AGREED"))
-        self.assertEqual(meeting["conclusion"],
-                         {"text": "the conclusion" + A, "confirmation": "confirmed" + A})
+        self.assertEqual((meeting["state"], meeting["outcome"]), ("REVIEW", "AGREED"))
+        self.assertEqual(meeting["positions"],
+                         {"claude": "claude accepts" + A, "codex": "codex accepts" + A})
+        self.assertIsNone(meeting["report"])
         # First answers are independent: neither is shown the other's.
         self.assertNotIn("codex first", self.claude.sent[0])
         self.assertNotIn("claude first", self.codex.sent[0])
         self.assertIn("Split the module?", self.codex.sent[0])
-        # Then each sees the other's reply, and Codex sees the drafted conclusion.
+        # Then each sees the other's reply; nobody is asked for a conclusion.
         self.assertIn("codex first", self.claude.sent[1])
         self.assertIn("claude first", self.codex.sent[1])
-        self.assertIn("the conclusion", self.codex.sent[2])
-        self.assertEqual([(e["speaker"], e["kind"]) for e in meeting["entries"]], [
-            ("owner", "topic"), ("claude", "independent"), ("codex", "independent"),
-            ("claude", "exchange"), ("codex", "exchange"),
-            ("claude", "conclusion"), ("codex", "confirmation")])
+        self.assertEqual((len(self.claude.sent), len(self.codex.sent)), (2, 2))
 
-    def test_agreement_in_the_first_answers_is_not_a_conclusion(self):
-        room = self.room(["a" + A, "b" + A, "c" + A], ["x" + A, "y" + A, "z" + A])
+    def test_owner_names_the_report_writer_and_adds_remarks(self):
+        room = self.room(["a" + D, "b" + A], ["x" + D, "y" + A, "the report"])
+        meeting = self.held(room)
+        room.report(meeting["id"], "codex", "Use the smaller design.")
+        room.wait(meeting["id"], 10)
+        meeting = room.get(meeting["id"])
+        self.assertEqual((meeting["state"], meeting["outcome"]), ("DONE", "AGREED"))
+        self.assertEqual(meeting["report"], {"writer": "codex", "text": "the report",
+                                             "remarks": "Use the smaller design."})
+        self.assertIn("Use the smaller design.", self.codex.sent[2])
+        self.assertIn("b", self.codex.sent[2])          # the other side's final position
+        self.assertEqual(len(self.claude.sent), 2)      # only the named advisor writes
+        self.assertEqual([(e["speaker"], e["kind"]) for e in meeting["entries"]][-2:],
+                         [("owner", "remarks"), ("codex", "report")])
+        with self.assertRaises(am.AdvisorError) as caught:
+            room.report(meeting["id"], "claude")
+        self.assertEqual(caught.exception.code, "MEETING_NOT_IN_REVIEW")
+
+    def test_report_needs_a_known_writer_and_a_meeting_in_review(self):
+        room = self.room(["a" + Q], ["x" + D])
+        meeting = self.held(room)
+        for writer, code in (("owner", "MEETING_WRITER_INVALID"), ("claude", "MEETING_NOT_IN_REVIEW")):
+            with self.assertRaises(am.AdvisorError) as caught:
+                room.report(meeting["id"], writer)
+            self.assertEqual(caught.exception.code, code)
+
+    def test_agreement_in_the_first_answers_does_not_end_the_discussion(self):
+        room = self.room(["a" + A, "b" + A], ["x" + A, "y" + A])
         meeting = self.held(room)
         self.assertEqual(meeting["outcome"], "AGREED")
-        self.assertEqual(len(self.claude.sent), 3)   # answer, one exchange, conclusion
+        self.assertEqual(len(self.claude.sent), 2)   # answer, then one exchange
 
     def test_three_rounds_without_agreement_reports_both_positions(self):
         room = self.room(["c%d" % n + D for n in range(4)], ["x%d" % n + D for n in range(4)])
         meeting = self.held(room)
-        self.assertEqual((meeting["state"], meeting["outcome"]), ("DONE", "DISAGREED"))
+        self.assertEqual((meeting["state"], meeting["outcome"]), ("REVIEW", "DISAGREED"))
         self.assertEqual(meeting["positions"], {"claude": "c3" + D, "codex": "x3" + D})
         self.assertEqual((len(self.claude.sent), len(self.codex.sent), meeting["rounds"]), (4, 4, 3))
-        self.assertIsNone(meeting["conclusion"])
-
-    def test_rejected_conclusion_is_reported_as_disputed(self):
-        room = self.room(["a" + D, "b" + A, "draft" + A], ["x" + D, "y" + A, "not what I said" + D])
-        meeting = self.held(room)
-        self.assertEqual(meeting["outcome"], "CONCLUSION_DISPUTED")
-        self.assertEqual(meeting["conclusion"]["confirmation"], "not what I said" + D)
 
     def test_question_waits_for_the_owner_then_both_get_the_answer(self):
-        room = self.room(["a" + D, "b" + A, "draft" + A], ["which budget?" + Q, "y" + A, "ok" + A])
+        room = self.room(["a" + D, "b" + A], ["which budget?" + Q, "y" + A])
         meeting = self.held(room)
         self.assertEqual(meeting["state"], "WAITING_OWNER")
         self.assertEqual(meeting["questions"], [{"speaker": "codex", "text": "which budget?" + Q}])
@@ -104,18 +119,18 @@ class MeetingRulesTest(RoomCase):
         room.answer(meeting["id"], "The small one.")
         room.wait(meeting["id"], 10)
         meeting = room.get(meeting["id"])
-        self.assertEqual(meeting["outcome"], "AGREED")
+        self.assertEqual((meeting["state"], meeting["outcome"]), ("REVIEW", "AGREED"))
         for seat in (self.claude, self.codex):
             self.assertIn("The small one.", seat.sent[1])
         self.assertEqual(meeting["rounds"], 0)       # the answer step is not an exchange round
 
-    def test_second_question_ends_the_meeting_for_the_owner(self):
+    def test_second_question_ends_the_discussion_for_the_owner(self):
         room = self.room(["a" + Q, "still unclear" + Q], ["x" + D, "y" + D])
         meeting = self.held(room)
         room.answer(meeting["id"], "An answer.")
         room.wait(meeting["id"], 10)
         meeting = room.get(meeting["id"])
-        self.assertEqual((meeting["state"], meeting["outcome"]), ("DONE", "NEEDS_OWNER"))
+        self.assertEqual((meeting["state"], meeting["outcome"]), ("REVIEW", "NEEDS_OWNER"))
         self.assertEqual(meeting["questions"][0]["text"], "still unclear" + Q)
 
     def test_failed_advisor_call_fails_the_meeting_with_its_code(self):
@@ -135,6 +150,17 @@ class MeetingRulesTest(RoomCase):
         self.assertEqual(room.get(meeting["id"])["state"], "STOPPED")
         with self.assertRaises(am.AdvisorError):
             room.answer(meeting["id"], "too late")
+
+    def test_restart_keeps_a_meeting_in_review_and_it_can_still_get_its_report(self):
+        room = self.room(["a" + D, "b" + A], ["x" + D, "y" + A])
+        meeting = self.held(room)
+        writer = Scripted(["late report"])
+        again = am.MeetingRoom(self.tmp, sensitive=lambda text: False,
+                               seats=lambda d: {"claude": writer, "codex": Scripted([])})
+        self.assertEqual(again.get(meeting["id"])["state"], "REVIEW")
+        again.report(meeting["id"], "claude")
+        again.wait(meeting["id"], 10)
+        self.assertEqual(again.get(meeting["id"])["report"]["text"], "late report")
 
     def test_restart_marks_an_open_meeting_interrupted(self):
         room = self.room(["a" + Q], ["x" + D])
@@ -235,7 +261,7 @@ class RoutesTest(RoomCase):
         return reply.status, data
 
     def test_page_start_answer_and_read(self):
-        room = self.room(["a" + D, "b" + A, "draft" + A], ["budget?" + Q, "y" + A, "ok" + A])
+        room = self.room(["a" + D, "b" + A, "the report"], ["budget?" + Q, "y" + A])
         self.serve(room)
         status, page = self.call("GET", "meeting")
         self.assertEqual(status, 200)
@@ -252,7 +278,13 @@ class RoutesTest(RoomCase):
                                    {"id": meeting_id, "answer": "The small one."})[0], 200)
         room.wait(meeting_id, 10)
         state = json.loads(self.call("GET", "meeting.json?id=" + meeting_id)[1])
-        self.assertEqual(state["meeting"]["outcome"], "AGREED")
+        self.assertEqual((state["meeting"]["state"], state["meeting"]["outcome"]), ("REVIEW", "AGREED"))
+        self.assertEqual(self.call("POST", "meeting-report", {"id": meeting_id, "writer": "nobody"})[0], 400)
+        self.assertEqual(self.call("POST", "meeting-report",
+                                   {"id": meeting_id, "writer": "claude", "remarks": ""})[0], 200)
+        room.wait(meeting_id, 10)
+        state = json.loads(self.call("GET", "meeting.json?id=" + meeting_id)[1])
+        self.assertEqual(state["meeting"]["report"]["text"], "the report")
         self.assertEqual(state["meetings"][0]["id"], meeting_id)
         self.assertEqual(self.call("POST", "meeting-stop", {"id": meeting_id})[0], 409)
 

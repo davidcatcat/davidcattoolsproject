@@ -48,3 +48,7 @@
   .meeting-page .side { position: static; flex-basis: auto; width: 100%; }
   .meeting-page .sides { grid-template-columns: 1fr; }
 }
+.meeting-page #report-form { display: flex; flex-direction: column; gap: 8px; margin-top: 14px;
+  border-top: 1px solid var(--line); padding-top: 12px; }
+.meeting-page .pick { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.meeting-page [hidden] { display: none !important; }

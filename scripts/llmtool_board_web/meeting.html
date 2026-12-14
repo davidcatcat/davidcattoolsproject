@@ -11,7 +11,7 @@
 <header class="bar">
   <div class="brand"><span class="logo"></span><h1>llmtool 顧問會議室</h1><span class="ro">兩位顧問唯讀</span></div>
   <nav class="pages"><a href="./">主頁</a><a href="office">辦公室</a><a href="board">任務白板</a><a href="meeting" class="on" aria-current="page">顧問會議室</a><a href="terminal" title="在終端機自己的分頁開啟">終端機 ↗</a></nav>
-  <div class="legend"><span>Claude 與 Codex 自行討論；你只需要看提問和結論</span></div>
+  <div class="legend"><span>Claude 與 Codex 自行討論；提問時停下來等你，最後由你指定誰寫結論報告</span></div>
   <div class="status"><span id="pulse" class="beat"></span><span id="stamp">載入中…</span></div>
 </header>
 <div id="problems" class="problems" hidden></div>
@@ -52,6 +52,16 @@
         <h2 id="result-title"></h2>
         <p id="result-note" class="hint"></p>
         <div id="result-body"></div>
+        <form id="report-form" hidden>
+          <label for="remarks">你的意見或補充（可不填）</label>
+          <textarea id="remarks" rows="4" maxlength="8000" placeholder="例如：採用哪一方的做法、要特別寫進報告的重點。"></textarea>
+          <div class="pick">
+            <span>指定誰來寫會議結論報告：</span>
+            <button type="submit" class="primary" value="claude">Claude 顧問</button>
+            <button type="submit" class="primary" value="codex">Codex 顧問</button>
+          </div>
+          <p id="report-note" class="hint"></p>
+        </form>
       </section>
       <details id="log">
         <summary>完整討論過程（<span id="log-count">0</span> 則，原文）</summary>

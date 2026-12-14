@@ -5,11 +5,12 @@ no model deciding the order:
 
 1. Both advisors answer on their own, without seeing the other's answer.
 2. They exchange replies, at most ``MAX_ROUNDS`` times.
-3. The meeting stops at the first of: both agree; one asks the Owner something
-   (once per meeting; the Owner's answer goes to both and the meeting goes on);
-   the rounds are used up.
-4. On agreement the Claude advisor writes the conclusion and the Codex advisor
-   confirms it or objects; both texts are kept as written.
+3. The discussion pauses when one asks the Owner something (once per meeting;
+   the Owner's answer goes to both and the discussion goes on). It ends when
+   both agree, when the rounds are used up, or at a second question.
+4. The Owner then reads both final positions, may add remarks, and names the
+   advisor who writes the meeting report (Owner 2026-12-14). No conclusion is
+   written before that.
 
 Both advisors run read-only: Codex in its read-only sandbox (codex_advisor),
 Claude with only the Read, Glob and Grep tools. Their replies are opinions: not
@@ -226,8 +227,9 @@ class MeetingRoom:
         return [meeting for meeting in map(self.get, names[:MAX_LISTED]) if meeting]
 
     def listing(self):
-        return [{key: meeting.get(key) for key in
-                 ("id", "topic", "state", "outcome", "created_at", "updated_at")}
+        return [dict({key: meeting.get(key) for key in
+                      ("id", "topic", "state", "outcome", "created_at", "updated_at")},
+                     reported=bool(meeting.get("report")))
                 for meeting in self._all()]
 
     # ---- Owner actions -------------------------------------------------
@@ -254,7 +256,7 @@ class MeetingRoom:
             os.makedirs(os.path.join(self.root, meeting_id), mode=0o700)
             meeting = {"id": meeting_id, "topic": topic, "created_at": _now(),
                        "state": "RUNNING", "outcome": None, "phase": "independent",
-                       "rounds": 0, "answers_used": 0, "questions": [], "conclusion": None,
+                       "rounds": 0, "answers_used": 0, "questions": [], "report": None,
                        "positions": None, "error": None, "entries": []}
             self._add(meeting, "owner", "topic", topic)
             self._wake[meeting_id] = threading.Event()
@@ -374,9 +376,8 @@ class MeetingRoom:
             if asking:
                 positions = {who: last[who][0] for who in last}
                 if meeting["answers_used"] >= MAX_OWNER_ANSWERS:
-                    meeting["positions"] = positions
                     meeting["questions"] = [{"speaker": who, "text": last[who][0]} for who in asking]
-                    return self._finish(meeting, "DONE", "NEEDS_OWNER")
+                    return self._review(meeting, "NEEDS_OWNER", positions)
                 # Reload-safe: the answer() call rewrites the stored meeting.
                 meeting.update(state="WAITING_OWNER", phase="",
                                questions=[{"speaker": who, "text": last[who][0]} for who in asking])
@@ -392,10 +393,9 @@ class MeetingRoom:
                 lead = ("The Owner answered the question:\n%s\n\n"
                         % meeting["entries"][-1]["text"])
             elif not first and all(status == "AGREE" for status in statuses.values()):
-                return self._conclude(meeting, seats)
+                return self._review(meeting, "AGREED", {who: last[who][0] for who in last})
             elif meeting["rounds"] >= MAX_ROUNDS:
-                meeting["positions"] = {who: last[who][0] for who in last}
-                return self._finish(meeting, "DONE", "DISAGREED")
+                return self._review(meeting, "DISAGREED", {who: last[who][0] for who in last})
             if not lead:
                 meeting["rounds"] += 1
                 meeting["phase"] = "round %d" % meeting["rounds"]
@@ -407,16 +407,48 @@ class MeetingRoom:
                 for who in ("claude", "codex")})
             first = False
 
-    def _conclude(self, meeting, seats):
-        meeting["phase"] = "conclusion"
-        self._save(meeting)
-        draft = self._both(meeting, seats, "conclusion", {"claude": (
-            "Both advisors report agreement. Write the conclusion for the Owner: what you both "
-            "recommend, the reasons, and the known risks. State only what was agreed. Keep the "
-            "final STATUS: AGREE line.\n")})["claude"][0]
-        confirm = self._both(meeting, seats, "confirmation", {"codex": (
-            "The Claude advisor wrote this conclusion for the Owner.\n%s\nIf it states what you "
-            "agreed to, reply STATUS: AGREE. Otherwise say what is wrong and reply STATUS: "
-            "DISAGREE.\n" % _quote("claude", draft))})["codex"]
-        meeting["conclusion"] = {"text": draft, "confirmation": confirm[0]}
-        self._finish(meeting, "DONE", "AGREED" if confirm[1] == "AGREE" else "CONCLUSION_DISPUTED")
+    def _review(self, meeting, outcome, positions):
+        """The discussion is over: keep both final positions for the Owner to read."""
+        meeting["positions"] = positions
+        self._finish(meeting, "REVIEW", outcome)
+
+    def report(self, meeting_id, writer, remarks=""):
+        """The Owner has read the positions and names who writes the meeting report."""
+        if writer not in NAMES:
+            raise AdvisorError("MEETING_WRITER_INVALID", "the writer is claude or codex")
+        remarks = self._check_text(remarks) if type(remarks) is str and remarks.strip() else ""
+        with self._lock:
+            meeting = self.get(meeting_id)
+            if meeting is None or meeting["state"] != "REVIEW":
+                raise AdvisorError("MEETING_NOT_IN_REVIEW", "this meeting is not waiting for a report")
+            if any(other["state"] in ACTIVE for other in self._all()):
+                raise AdvisorError("MEETING_BUSY", "another meeting is still open")
+            meeting.update(state="RUNNING", phase="report")
+            if remarks:
+                self._add(meeting, "owner", "remarks", remarks)
+            self._save(meeting)
+            self._idle[meeting_id] = threading.Event()
+        threading.Thread(target=self._write_report, args=(meeting, writer, remarks),
+                         daemon=True).start()
+
+    def _write_report(self, meeting, writer, remarks):
+        other = "codex" if writer == "claude" else "claude"
+        try:
+            seats = self._make_seats(os.path.join(self.root, meeting["id"]))
+            request = (
+                "The discussion is over and the Owner has read both final positions. The Owner "
+                "asks you to write the meeting report.\n%s%s\nWrite the report for the Owner: "
+                "the conclusion, the reasons, every point where the two advisors still differ "
+                "(state both sides fairly), the known risks and the suggested next steps. Follow "
+                "the Owner's remarks. Do not present anything as agreed that was not.\n"
+                % (("The Owner's remarks:\n%s\n\n" % remarks) if remarks else "",
+                   _quote(other, meeting["positions"][other])))
+            text = self._both(meeting, seats, "report", {writer: request})[writer][0]
+            meeting["report"] = {"writer": writer, "text": text, "remarks": remarks}
+            self._finish(meeting, "DONE", meeting["outcome"])
+        except AdvisorError as error:
+            self._finish(meeting, "FAILED", meeting["outcome"], "%s: %s" % (error.code, error))
+        except Exception:
+            self._finish(meeting, "FAILED", meeting["outcome"], "MEETING_INTERNAL_ERROR")
+        finally:
+            self._idle[meeting["id"]].set()

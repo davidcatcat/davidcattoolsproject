@@ -1,7 +1,8 @@
 """Advisor meeting room routes of the GUI board server.
 
 The page (``meeting``) lets the Owner give a topic and then shows only what
-needs the Owner: the advisors' questions and their conclusion. The meeting
+needs the Owner: the advisors' questions and, at the end, both positions, so
+the Owner can name who writes the meeting report. The meeting
 itself is run by ``advisor_meeting.MeetingRoom``.
 
 A POST here starts Claude and Codex runs on this machine and uses their quota,
@@ -18,7 +19,7 @@ import llmtool_board_term as board_term
 from advisor_meeting import AdvisorError, MAX_CALLS, MAX_OWNER_ANSWERS, MAX_ROUNDS
 
 BODY_MAX = 64 * 1024
-POST_OPS = ("meeting-new", "meeting-answer", "meeting-stop")
+POST_OPS = ("meeting-new", "meeting-answer", "meeting-report", "meeting-stop")
 STATIC = ("meeting.js", "meeting.css")
 
 
@@ -59,12 +60,15 @@ def post(handler, name, room):
         elif name == "meeting-answer":
             room.answer(body.get("id"), body.get("answer"))
             answer = {"ok": True}
+        elif name == "meeting-report":
+            room.report(body.get("id"), body.get("writer"), body.get("remarks") or "")
+            answer = {"ok": True}
         else:
             room.stop(body.get("id"))
             answer = {"ok": True}
     except AdvisorError as error:
         _json(handler, 409 if error.code in ("MEETING_BUSY", "MEETING_NOT_WAITING",
-                                             "MEETING_NOT_OPEN") else 400,
+                                             "MEETING_NOT_OPEN", "MEETING_NOT_IN_REVIEW") else 400,
               {"ok": False, "error": error.code})
         return
     _json(handler, 200, answer)
