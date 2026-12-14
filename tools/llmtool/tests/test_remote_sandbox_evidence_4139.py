@@ -59,8 +59,7 @@ def _within(path, top):
         return True
     return path == top or path.startswith(top + "/")
 
-def _mount_kind(path):
-    real = os.path.realpath(path)
+def _mount_kind(real):
     kind = None
     for opt, _src, dest in mounts:
         if _within(real, dest):
@@ -72,10 +71,18 @@ if cmd[1:5] == ["-I", "-S", "-c", _PROBE_CODE]:
     _orig_listdir = os.listdir
     _orig_lstat = os.lstat
     _orig_lexists = os.path.lexists
+    _orig_realpath = os.path.realpath
     _orig_connect = socket.socket.connect
 
+    def _host_realpath(path):
+        os.lstat = _orig_lstat
+        try:
+            return _orig_realpath(path)
+        finally:
+            os.lstat = _sbx_lstat
+
     def _sbx_open(path, flags, mode=0o777, *a, **kw):
-        kind = _mount_kind(path)
+        kind = _mount_kind(_host_realpath(path))
         if kind is None:
             raise FileNotFoundError(errno.ENOENT, "not mounted in sandbox", path)
         if kind == "ro" and (flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT)):
@@ -83,7 +90,7 @@ if cmd[1:5] == ["-I", "-S", "-c", _PROBE_CODE]:
         return _orig_open(path, flags, mode, *a, **kw)
 
     def _sbx_listdir(path="."):
-        real = os.path.realpath(path)
+        real = _host_realpath(path)
         if _mount_kind(real) is not None:
             return _orig_listdir(path)
         children = set()
@@ -98,7 +105,7 @@ if cmd[1:5] == ["-I", "-S", "-c", _PROBE_CODE]:
         raise FileNotFoundError(errno.ENOENT, "not mounted in sandbox", path)
 
     def _sbx_lstat(path, *a, **kw):
-        real = os.path.realpath(path)
+        real = _host_realpath(path)
         if _mount_kind(real) is not None:
             return _orig_lstat(path, *a, **kw)
         prefix = "/" if real == "/" else real + "/"

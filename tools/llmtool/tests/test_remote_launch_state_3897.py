@@ -1196,7 +1196,7 @@ class SandboxCommandTests(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         frames = seen[0]
         self.assertNotIn(b'\nS\n', frames)
-        self.assertIn(b'\nN\n', frames)
+        self.assertIn(b'}N\n', frames)
         self.assertTrue(frames.endswith(b'X 127\n'))
         # The launch step was reached and then closed with a confirmed end.
         self.assertTrue(self.launch_record.exists())
