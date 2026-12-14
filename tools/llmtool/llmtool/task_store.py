@@ -36,6 +36,7 @@ from . import start_failure
 from . import developer_run_place
 from . import claude_run_commands
 from . import developer_stopped_run
+from . import remote_sandbox_evidence
 from .opencode_direct_developer import is_free_model, is_valid_model
 from .remote_log_path import is_valid_remote_log_path
 from .developer_stderr import DEVELOPER_STDERR_EXCERPT_MAX_BYTES
@@ -1278,6 +1279,12 @@ _DEVELOPER_RUN_PLACE_FIELDS = frozenset((developer_run_place.FIELD,))
 # #4139: the commands a Claude or OpenCode host run started and how each ended
 # (claude_run_commands). Optional; a record written before it omits it.
 _DEVELOPER_COMMANDS_FIELDS = frozenset((claude_run_commands.FIELD,))
+# #4139: the host sandbox probe's evidence the supervisor received for the
+# last launch of a Claude or OpenCode host run (four points and the digest,
+# as remote_sandbox_evidence parses them). Optional; nothing decides from it.
+SANDBOX_EVIDENCE_FIELD = 'sandbox_evidence'
+SANDBOX_EVIDENCE_INVALID = 'DEVELOPER_SANDBOX_EVIDENCE_INVALID'
+_SANDBOX_EVIDENCE_PROFILES = frozenset(('claude', 'opencode'))
 MAX_OUTSIDE_READ_TARGETS = 64
 MAX_OUTSIDE_READ_TARGET_CHARS = 256
 MAX_OUTSIDE_READ_COUNT = 1_000_000
@@ -1300,7 +1307,8 @@ _DEVELOPER_OPTIONAL_FIELDS = (frozenset((_DIRECT_DISPATCH_BOUNDARY, _DIRECT_HAND
                               _DEVELOPER_OUTSIDE_READS_FIELDS |
                               _DEVELOPER_PARTIAL_WORK_FIELDS |
                               _DEVELOPER_RUN_PLACE_FIELDS |
-                              _DEVELOPER_COMMANDS_FIELDS | {developer_stopped_run.FIELD})
+                              _DEVELOPER_COMMANDS_FIELDS | {developer_stopped_run.FIELD} |
+                              {SANDBOX_EVIDENCE_FIELD})
 
 
 def valid_outside_reads(value):
@@ -1357,6 +1365,38 @@ def _check_developer_commands(developer):
         valid = False
     if not valid:
         _fail(claude_run_commands.COMMANDS_INVALID)
+
+
+def valid_sandbox_evidence(value):
+    """#4139: strict value of developer.sandbox_evidence.
+
+    Exactly the mapping remote_sandbox_evidence.parse_evidence accepts: the
+    four points as true or false and a 64-character lowercase hex digest, and
+    no other key. Never raises.
+    """
+    if type(value) is not dict:
+        return False
+    try:
+        encoded = json.dumps(value, ensure_ascii=True, allow_nan=False,
+                             separators=(',', ':')).encode('ascii')
+    except (TypeError, ValueError):
+        return False
+    return remote_sandbox_evidence.parse_evidence(encoded) == value
+
+
+def _check_developer_sandbox_evidence(developer):
+    """#4139: refuse developer.sandbox_evidence in any but its one shape.
+
+    A record without the field (any record written before it) passes. The
+    field is accepted only on a Claude or OpenCode record and only as
+    valid_sandbox_evidence accepts it; anything else refuses with the fixed
+    SANDBOX_EVIDENCE_INVALID.
+    """
+    if SANDBOX_EVIDENCE_FIELD not in developer:
+        return
+    if (developer.get('provider_profile') not in _SANDBOX_EVIDENCE_PROFILES or
+            not valid_sandbox_evidence(developer[SANDBOX_EVIDENCE_FIELD])):
+        _fail(SANDBOX_EVIDENCE_INVALID)
 
 
 def valid_quota_basis(basis, provider_profile):
@@ -4721,6 +4761,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                 _fail('TASK_OUTSIDE_READS_INVALID')
             _check_developer_run_place(developer)
             _check_developer_commands(developer)
+            _check_developer_sandbox_evidence(developer)
             if developer_stopped_run.FIELD in developer and not developer_stopped_run.valid(developer):
                 _fail('DEVELOPER_STOPPED_RUN_INVALID')
             if 'd6_partial_work' in developer:

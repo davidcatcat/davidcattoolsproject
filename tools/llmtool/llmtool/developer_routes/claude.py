@@ -867,6 +867,9 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
     run_route raised, else None) and ``launch_state`` (the remote result's
     own launch state, else None). No local launch observation is made: only
     the remote result says whether the host started the CLI.
+    ``sandbox_evidence`` (#4139) is the remote result's own
+    ``sandbox_evidence`` (the host sandbox probe's evidence the supervisor
+    received for the last launch), else None; nothing decides from it.
 
     #4139: with ``command_tool`` True (the route's remote_commands setting is
     on) the request handed to run_route from inside the remote run's own run
@@ -911,5 +914,7 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
     if kind == REMOTE_OUTCOME_FAILED and code == 'CLAUDE_TIMEOUT' and command_tool:
         route._run_commands = remote.get('stop_commands')
     launch_state = remote.get('launch_state') if type(remote) is dict else None
+    sandbox_evidence = remote.get('sandbox_evidence') if type(remote) is dict else None
     return {'remote': remote, 'kind': kind, 'code': code, 'result': observed['result'],
-            'error': observed['error'], 'launch_state': launch_state}
+            'error': observed['error'], 'launch_state': launch_state,
+            'sandbox_evidence': sandbox_evidence if type(sandbox_evidence) is dict else None}

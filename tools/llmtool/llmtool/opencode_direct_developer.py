@@ -103,10 +103,14 @@ class DirectOpenCodeError(LLMToolError):
                  started_at=None, ended_at=None, native_session_id=None,
                  provider_evidence=None, stderr_excerpt=None,
                  launch_state=None, fallback_reason=None, executed_host=None,
-                 executed_on=None, commands=None, commands_code=None, stopped_run=None):
+                 executed_on=None, commands=None, commands_code=None, stopped_run=None,
+                 sandbox_evidence=None):
         super().__init__('OpenCode Developer execution unavailable; details omitted')
         self.direct_opencode_code = code
         self.stopped_run = stopped_run
+        # #4139: the host sandbox evidence the remote result carried (the
+        # four points and the digest of the last launch); None otherwise.
+        self.sandbox_evidence = sandbox_evidence
         self.commands = commands
         # Set only when the named-host command screen refused, so a caller can
         # see that the tool was withheld and why.
@@ -181,6 +185,10 @@ class DirectResult:
     # The run's own fixed code when the named-host command screen said no;
     # None when no host run wanted the tool or the screen passed.
     commands_code: str | None = None
+    # #4139: the host sandbox evidence the remote result carried (the four
+    # points and the digest of the last launch); None for a run on the Mac
+    # and for a host run whose evidence did not arrive.
+    sandbox_evidence: dict | None = None
 
 
 def _reject(code):
@@ -1052,6 +1060,12 @@ def _remote_launch_state(remote):
     return state if state in _REMOTE_LAUNCH_STATES else _REMOTE_UNCERTAIN
 
 
+def _remote_sandbox_evidence(remote):
+    """#4139: the remote result's own sandbox evidence mapping, else None."""
+    evidence = remote.get('sandbox_evidence') if type(remote) is dict else None
+    return dict(evidence) if type(evidence) is dict else None
+
+
 def _remote_code(remote):
     """The remote result's own fixed code, else a fixed invalid-result code."""
     code = remote.get('code') if type(remote) is dict else None
@@ -1133,6 +1147,7 @@ def _remote_error(remote, *, source_bytes, source_file_count,
         commands=commands if launch_state == _REMOTE_LAUNCHED else None,
         stopped_run=stopped_run,
         commands_code=commands_code,
+        sandbox_evidence=_remote_sandbox_evidence(remote),
     )
 
 
@@ -1295,6 +1310,7 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
         commands=commands,
         final_reply=_final_reply(events),
         commands_code=commands_code,
+        sandbox_evidence=_remote_sandbox_evidence(remote),
     )
 
 

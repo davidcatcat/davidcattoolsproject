@@ -39,7 +39,8 @@ from .task_store import (TaskStore, TaskStoreConflict, new_id, _json_bytes,
                          valid_claude_failure_evidence_record, _valid_reported_text,
                          DEVELOPER_STDERR_EXCERPT_MAX_BYTES, valid_quota_basis,
                          QUOTA_BASIS_OBSERVATION_KEYS, QUOTA_BASIS_UNKNOWN_REASON,
-                         valid_outside_reads)
+                         valid_outside_reads, SANDBOX_EVIDENCE_FIELD,
+                         valid_sandbox_evidence)
 from . import active_pm_inbox
 from . import ci_profile
 from . import remote_test
@@ -7753,6 +7754,8 @@ def _persist_opencode_interruption(store, task_id, developer, exc, *, model,
     """
     if run_place is not _RUN_PLACE_KEPT:
         _record_run_place(developer, run_place)
+        # #4139: only a returned host result carries evidence to this writer.
+        _record_sandbox_evidence(developer, _result_sandbox_evidence(result))
     developer.update(
         state='DEVELOPER_OUTCOME_UNKNOWN',
         provider_type='opencode-cli', model=model,
@@ -8431,6 +8434,8 @@ def _persist_opencode_adapter_failure(store, task_id, developer, exc, *, model,
     """
     if run_place is not _RUN_PLACE_KEPT:
         _record_run_place(developer, run_place)
+        # #4139: the run call raised before any result, so no evidence arrived.
+        _record_sandbox_evidence(developer, None)
     developer.update(state='DEVELOPER_OUTCOME_UNKNOWN',
         provider_type='opencode-cli', model=model,
         max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
@@ -8551,6 +8556,31 @@ def _record_run_place(developer, place):
             developer.pop(developer_run_place.FIELD, None)
     except Exception:
         pass
+
+
+def _record_sandbox_evidence(developer, evidence):
+    """#4139: keep the host sandbox evidence of a Claude or OpenCode run.
+
+    ``evidence`` is the remote result's ``sandbox_evidence`` (the four points
+    and the digest the supervisor received for the run's last launch). None
+    (a Mac run, a run not launched, or a host run whose evidence did not
+    arrive) leaves no field, so a field from an earlier record is never kept
+    for this run. Only the store's one shape is written. Nothing decides from
+    it. Never raises.
+    """
+    try:
+        if evidence is not None and valid_sandbox_evidence(evidence):
+            developer[SANDBOX_EVIDENCE_FIELD] = dict(evidence)
+        else:
+            developer.pop(SANDBOX_EVIDENCE_FIELD, None)
+    except Exception:
+        pass
+
+
+def _result_sandbox_evidence(outcome):
+    """#4139: the sandbox evidence an OpenCode run result or error carries, else None."""
+    evidence = getattr(outcome, 'sandbox_evidence', None)
+    return evidence if type(evidence) is dict else None
 
 
 class _OpenCodeRunPlace:
@@ -8925,6 +8955,8 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
         run_place.returned(result)
         _attach_run_commands(developer, result)
         _record_run_place(developer, run_place.place())
+        # #4139: the host run's evidence travels on the returned result.
+        _record_sandbox_evidence(developer, _result_sandbox_evidence(result))
         _record_skill_delivery(task, registration, snapshot, 'opencode', model,
                                card_prefix_sha256, result)
     except opencode_direct_developer.DirectOpenCodeError as exc:
@@ -8963,6 +8995,8 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
         # named host attempt that raised the error decides when known (the
         # first full host after every host was tried).
         _record_run_place(developer, run_place.place(exc))
+        # #4139: the host run's evidence travels on the error.
+        _record_sandbox_evidence(developer, _result_sandbox_evidence(exc))
         # #3347: same rule as the run_route routes; a no-op unless the
         # refusal carries fixed snapshot facts.
         _attach_snapshot_failure_cause(developer, exc)
@@ -10382,7 +10416,7 @@ def _claude_remote_d6_cause(registration, snapshot, write_paths, config):
 
 
 def _record_claude_remote_outcome(store, task_id, developer, model, state, code,
-                                  error_cause=None, run_place=None):
+                                  error_cause=None, run_place=None, sandbox_evidence=None):
     """#3718 R-4: store a Claude run that ended unavailable or with an unknown outcome.
 
     ``state`` is DEVELOPER_UNAVAILABLE or DEVELOPER_OUTCOME_UNKNOWN and
@@ -10390,14 +10424,16 @@ def _record_claude_remote_outcome(store, task_id, developer, model, state, code,
     result. ``error_cause`` is the fixed code of the post-apply D6 check of a
     remote run (_claude_remote_d6_cause), else absent. ``run_place`` (#3963)
     is the developer_run_place value of the host the run was sent to, else
-    None (a refused setting sent it nowhere). No artifact, usage or execution
-    facts are invented.
+    None (a refused setting sent it nowhere). ``sandbox_evidence`` (#4139) is
+    the remote result's host sandbox evidence, else None (no field). No
+    artifact, usage or execution facts are invented.
     """
     developer.update(state=state, provider_type='claude-cli', model=model,
                      error_code=code, artifact=None, artifact_sha256=None)
     if error_cause is not None:
         developer['error_cause'] = error_cause
     _record_run_place(developer, run_place)
+    _record_sandbox_evidence(developer, sandbox_evidence)
     store.update(task_id, developer=developer)
     _print(_task_view(store.get(task_id)))
     return 1
@@ -10632,6 +10668,9 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     # Written only with the outcome, never earlier: the dispatch gate compares
     # the stored record.
     place_record = None
+    # #4139: the host sandbox evidence the remote result carries
+    # (run_remote_claude's ``sandbox_evidence``); None for every other run.
+    sandbox_evidence = None
     if claude_route == CLAUDE_ROUTE_MAC:
         executable = shutil.which('claude')
         if executable is None:
@@ -10862,6 +10901,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 place_record = first_full_place
                 if full_to_mac:
                     remote_run = None
+        if type(remote_run) is dict:
+            sandbox_evidence = remote_run.get('sandbox_evidence')
         if remote_run is None:
             local = selection.decide(len(selection.entries))
             if claude_route == CLAUDE_ROUTE_REMOTE:
@@ -10933,7 +10974,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     else 'DEVELOPER_UNAVAILABLE', remote_run['code'],
                     error_cause=_claude_remote_d6_cause(
                         registration, snapshot, write_paths, config),
-                    run_place=place_record)
+                    run_place=place_record, sandbox_evidence=sandbox_evidence)
             result = remote_run['result']
         _record_skill_delivery(task, registration, snapshot, 'claude', model,
                                card_prefix_sha256, result)
@@ -10959,6 +11000,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             _attach_stderr_excerpt(carry[0], getattr(result, 'stderr_excerpt', None))
             _attach_claude_run_place(carry[0], run_place)
             _record_run_place(carry[0], place_record)
+            _record_sandbox_evidence(carry[0], sandbox_evidence)
             try:
                 store.compare_and_update(task['task_id'], expected={'developer': developer},
                                          developer=carry[0], completion=carry[1])
@@ -10995,6 +11037,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
         _attach_claude_run_place(developer, run_place)
         _record_run_place(developer, place_record)
+        _record_sandbox_evidence(developer, sandbox_evidence)
     except _ClaudeCommittedCarry:
         return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
     except RouteError as exc:
@@ -11029,6 +11072,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             _attach_developer_reply(developer, parsed_cli_result.get('result'))
         _attach_claude_run_place(developer, run_place)
         _record_run_place(developer, place_record)
+        _record_sandbox_evidence(developer, sandbox_evidence)
         _persist_claude_route_refusal(store, task['task_id'], developer, exc, error_code,
                                       route=route, result=result,
                                       owner_gate_denied=owner_gate_denied)
@@ -11061,6 +11105,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             _attach_developer_reply(developer, parsed_cli_result.get('result'))
         _attach_claude_run_place(developer, run_place)
         _record_run_place(developer, place_record)
+        _record_sandbox_evidence(developer, sandbox_evidence)
         store.update(task['task_id'], developer=developer)
         _print(_task_view(store.get(task['task_id'])))
         return 1

@@ -20,6 +20,7 @@ from . import remote_run_dir
 from . import remote_run_process
 from . import remote_run_result
 from . import remote_run_test_request
+from . import remote_sandbox_evidence
 from .developer_routes.base import MAX_STDERR_BYTES, MAX_STDOUT_BYTES, RouteError
 
 REMOTE_RUN_ACCEPTED = 'REMOTE_RUN_ACCEPTED'
@@ -998,6 +999,25 @@ def _combined_launch_state(call_states: Sequence[str]) -> str:
     return LAUNCH_STATE_NOT_LAUNCHED
 
 
+# #4139: the routes whose result carries the host sandbox probe's evidence.
+_SANDBOX_EVIDENCE_CLIS = ('claude', 'opencode')
+
+
+def _received_sandbox_evidence(value: Any) -> dict[str, Any] | None:
+    """A copy of the evidence exactly as remote_sandbox_evidence parses it, else None."""
+    if type(value) is not dict:
+        return None
+    try:
+        encoded = json.dumps(value, ensure_ascii=True, allow_nan=False,
+                             separators=(',', ':')).encode('ascii')
+    except (TypeError, ValueError):
+        return None
+    parsed = remote_sandbox_evidence.parse_evidence(encoded)
+    if parsed is None or parsed != value:
+        return None
+    return {key: parsed[key] for key in (*remote_sandbox_evidence.EVIDENCE_POINTS, 'digest')}
+
+
 def _write_new_inode(path: Path, data: bytes, mode: int) -> None:
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix='.llmtool-apply-')
     tmp_path = Path(tmp_name)
@@ -1175,6 +1195,13 @@ def run_remote_developer(
     and is never written to a hold record, refusal or result. Every other run
     is the unchanged Claude run.
 
+    #4139: a Claude or OpenCode result carries ``sandbox_evidence`` only when
+    the supervisor received the host sandbox probe's evidence: the four points
+    and the digest of the last runner call that reached the host's process
+    transport (a retry on the same host replaces an earlier call's evidence,
+    and a last call without evidence leaves none). Nothing here decides
+    anything from it.
+
     #4200: ``max_prompt_bytes`` bounds a prompt given here (OpenCode, AGY);
     ``max_stdout_bytes`` and ``max_stderr_bytes`` reach the host runner; each
     defaults to the value main uses. ``history_files`` (default None: nothing
@@ -1332,6 +1359,7 @@ def run_remote_developer(
     last_runner_error_code: str | None = None
     last_log_bytes: bytes | None = None
     last_log_relative: str | None = None
+    last_sandbox_evidence: dict[str, Any] | None = None
 
     try:
         prep = remote_run_dir.prepare(
@@ -1419,7 +1447,7 @@ def run_remote_developer(
                 call_timeout: int | float,
             ) -> tuple[int, bytes, bytes]:
                 nonlocal cleanup_uncertain, last_runner_error_code
-                nonlocal last_log_bytes, last_log_relative
+                nonlocal last_log_bytes, last_log_relative, last_sandbox_evidence
                 if cleanup_uncertain:
                     runner.last_cleanup_status = 'UNKNOWN'
                     raise RouteError(REMOTE_PROCESS_CLEANUP_UNCONFIRMED, facts={'result_known': False})
@@ -1448,6 +1476,9 @@ def run_remote_developer(
                             runner.last_log_relative = getattr(raw_runner, 'last_log_relative', None)
                             last_log_bytes = runner.last_log
                             last_log_relative = runner.last_log_relative
+                            # #4139: this launch's evidence replaces any earlier one.
+                            last_sandbox_evidence = _received_sandbox_evidence(
+                                getattr(raw_runner, 'last_sandbox_evidence', None))
                 except BaseException as exc:
                     if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
                         last_runner_error_code = REMOTE_RUN_TIMEOUT
@@ -1677,6 +1708,8 @@ def run_remote_developer(
                 last_log_bytes = last_log_bytes[:remote_run_process.MAX_AGY_LOG_BYTES]
         log_text = last_log_bytes.decode('utf-8', 'replace')
     log_extra = {'log': log_text} if cli == 'agy' else {}
+    if cli in _SANDBOX_EVIDENCE_CLIS and last_sandbox_evidence is not None:
+        log_extra['sandbox_evidence'] = last_sandbox_evidence
     if requests is not None:
         log_extra['test_requests'] = {'count': requests.count, 'results': list(requests.results)}
     if cleanup_uncertain:
