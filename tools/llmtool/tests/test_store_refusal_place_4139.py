@@ -74,9 +74,11 @@ class StoreRefusalPlaceTests(unittest.TestCase):
             self.store.create(dict(rec, state='NOT_A_STATE'))
         with self.assertRaises(LLMToolError) as second:
             self.store.create(dict(rec, created_at='not-a-timestamp'))
+        self.store.create(rec)
         with self.assertRaises(LLMToolError) as third:
             self.store.get('not-a-task-id')
 
+        self.assertEqual(third.exception.task_store_error_code, 'TASK_STORE_INVALID')
         place1 = getattr(first.exception, 'task_store_refusal_place', None)
         place2 = getattr(second.exception, 'task_store_refusal_place', None)
         place3 = getattr(third.exception, 'task_store_refusal_place', None)
@@ -174,6 +176,11 @@ class StoreRefusalPlaceTests(unittest.TestCase):
         stderr = io.StringIO()
         stdout = io.StringIO()
         with ExitStack() as stack:
+            stack.enter_context(patch.object(
+                submission_cli.worker_dispatch, 'evaluate',
+                side_effect=lambda worker, *_args, **_kwargs: (
+                    submission_cli.worker_dispatch.PolicyDecision(
+                        worker, True, 'OWNER_POLICY_ALLOWED', 'd' * 64))))
             stack.enter_context(patch.object(submission_cli.developer_place_selection, 'select',
                                              return_value=selection))
             stack.enter_context(patch.object(submission_cli.developer_place_selection, 'record'))

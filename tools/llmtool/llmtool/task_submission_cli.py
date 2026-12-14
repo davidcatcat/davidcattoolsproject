@@ -12718,8 +12718,8 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
                     execution=execution, usage=exc.usage)
                 store.update(task['task_id'], developer=recovery_developer)
                 recovered = True
-            except Exception as exc:
-                _write_store_invalid_refusal(exc)
+            except Exception as recovery_exc:
+                _write_store_invalid_refusal(recovery_exc)
                 # Failure to revalidate or persist this exceptional recovery
                 # remains an ambiguous outcome and follows the normal path below.
                 pass
