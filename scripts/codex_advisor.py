@@ -39,7 +39,7 @@ import sys
 from datetime import datetime, timezone
 
 MAX_CALLS = 6
-MAX_MESSAGE_BYTES = 64 * 1024
+MAX_MESSAGE_BYTES = 256 * 1024
 MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 DEFAULT_TIMEOUT = 900
 STATUSES = ("AGREE", "DISAGREE", "QUESTION_FOR_OWNER")
@@ -208,25 +208,32 @@ def reply_status(reply):
     return match.group(1) if match and match.group(1) in STATUSES else "UNKNOWN"
 
 
-def _ask(args, environ, stdin, stdout):
-    sensitive = _screen()
-    message = stdin.read()
+def check_message(message, sensitive):
+    """Refuse a message that is empty, too large, not plain text or credential-like."""
     if (type(message) is not str or not message.strip() or
             len(message.encode("utf-8", "replace")) > MAX_MESSAGE_BYTES or
             any(ord(char) < 32 and char not in "\t\n" for char in message)):
         raise AdvisorError("ADVISOR_MESSAGE_INVALID",
-                           "message must be non-empty text of at most 64 KiB")
+                           "message must be non-empty text of at most %d KiB"
+                           % (MAX_MESSAGE_BYTES // 1024))
     if sensitive(message):
         raise AdvisorError("ADVISOR_MESSAGE_SENSITIVE",
                            "message contains credential-like text; nothing was sent")
-    cwd = os.path.realpath(args.cwd or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def ask_codex(message, path, *, cwd, env, timeout=DEFAULT_TIMEOUT, sensitive=None,
+              preamble=PREAMBLE):
+    """One read-only Codex call of the meeting kept in directory ``path``.
+
+    Returns {"reply", "status", "number"}; raises AdvisorError. ``preamble`` is
+    sent before the first message of the meeting only."""
+    sensitive = sensitive or _screen()
+    check_message(message, sensitive)
     if not os.path.isdir(cwd):
         raise AdvisorError("ADVISOR_CONFIG_INVALID", "working directory does not exist")
-    env = _environment(args, environ)
-    executable = shutil.which("codex", path=env["PATH"])
+    executable = shutil.which("codex", path=env.get("PATH", "/usr/bin:/bin"))
     if executable is None or not os.path.isabs(executable):
         raise AdvisorError("ADVISOR_CODEX_MISSING", "the codex command was not found")
-    path = _meeting_dir(args, environ)
     lock = open(os.path.join(path, "lock"), "w")
     try:
         try:
@@ -240,9 +247,9 @@ def _ask(args, environ, stdin, stdout):
         number = state["calls"] + 1
         # Counted before Codex runs: a call that fails still used the allowance.
         _write_state(path, {"calls": number, "thread_id": state["thread_id"]})
-        text = (PREAMBLE if state["thread_id"] is None else "") + message
+        text = (preamble if state["thread_id"] is None else "") + message
         code, output = _run_codex(_command(executable, cwd, state["thread_id"]), cwd, env,
-                                  text, args.timeout)
+                                  text, timeout)
         if code != 0:
             raise AdvisorError("ADVISOR_CODEX_FAILED", "Codex exited with status %d" % code)
         thread_id, reply = _parse(output, state["thread_id"])
@@ -256,10 +263,24 @@ def _ask(args, environ, stdin, stdout):
             record.write("## Call %d of %d (%s)\n\n### To the Codex advisor\n\n%s\n\n"
                          "### Codex advisor (status %s)\n\n%s\n\n"
                          % (number, MAX_CALLS, stamp, message.strip(), status, reply))
-        stdout.write(reply + "\n\n[codex-advisor] call %d of %d, status %s, record %s\n"
-                     % (number, MAX_CALLS, status, os.path.join(path, "transcript.md")))
     finally:
         lock.close()
+    return {"reply": reply, "status": status, "number": number}
+
+
+def _ask(args, environ, stdin, stdout):
+    sensitive = _screen()
+    message = stdin.read()
+    check_message(message, sensitive)
+    cwd = os.path.realpath(args.cwd or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    env = _environment(args, environ)
+    if shutil.which("codex", path=env["PATH"]) is None:
+        raise AdvisorError("ADVISOR_CODEX_MISSING", "the codex command was not found")
+    path = _meeting_dir(args, environ)
+    answer = ask_codex(message, path, cwd=cwd, env=env, timeout=args.timeout, sensitive=sensitive)
+    stdout.write(answer["reply"] + "\n\n[codex-advisor] call %d of %d, status %s, record %s\n"
+                 % (answer["number"], MAX_CALLS, answer["status"],
+                    os.path.join(path, "transcript.md")))
     return 0
 
 
