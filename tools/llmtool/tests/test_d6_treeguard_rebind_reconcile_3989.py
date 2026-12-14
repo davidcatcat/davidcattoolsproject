@@ -18,9 +18,8 @@ from test_d6_treeguard_create_3989 import TreeGuardFixture, _git, lifecycle  # n
 class TreeGuardMaintenanceTests(TreeGuardFixture, unittest.TestCase):
     task = "device-test"
 
-    def prepare(self, marked=True):
-        self._write_setting('{"schema_version":1,"operations":["create","rebind","reconcile"]}')
-        self.root = self._create(self.task, self.setting if marked else self.local_setting)[0]
+    def prepare(self):
+        self.root = self._create(self.task)[0]
         self.local = self.registry / (self.task + ".json")
         self.guard = self.source / ".git" / "treeguard" / self.local.name
 
@@ -41,8 +40,7 @@ class TreeGuardMaintenanceTests(TreeGuardFixture, unittest.TestCase):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             ok = lifecycle.rebind_device_tasks(
-                canonical_root=self.source, task_ids=[self.task], execute=execute,
-                treeguard_setting_path=self.setting)
+                canonical_root=self.source, task_ids=[self.task], execute=execute)
         result = json.loads(output.getvalue())
         self.assertEqual(ok, result["result"] in ("READY", "REBOUND"))
         return result
@@ -50,8 +48,7 @@ class TreeGuardMaintenanceTests(TreeGuardFixture, unittest.TestCase):
     def reconcile(self, execute=True):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            lifecycle.reconcile_registry(canonical_root=self.source, execute=execute,
-                                         treeguard_setting_path=self.setting)
+            lifecycle.reconcile_registry(canonical_root=self.source, execute=execute)
         result, = json.loads(output.getvalue())["records"]
         self.assertEqual(result["task_id"], self.task)
         return result
@@ -115,12 +112,11 @@ class TreeGuardMaintenanceTests(TreeGuardFixture, unittest.TestCase):
     def test_each_tree_reads_only_its_own_findings(self):
         self.prepare()
         other = "other-test"
-        self._create(other, self.setting)
+        self._create(other)
         shutil.rmtree(self.root)
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            lifecycle.reconcile_registry(canonical_root=self.source, execute=False,
-                                         treeguard_setting_path=self.setting)
+            lifecycle.reconcile_registry(canonical_root=self.source, execute=False)
         results = {result["task_id"]: result for result in json.loads(output.getvalue())["records"]}
         self.assertEqual((results[other]["treeguard_code"], results[other]["treeguard_findings"]),
                          ("CONSISTENT", []))
@@ -149,33 +145,12 @@ class TreeGuardMaintenanceTests(TreeGuardFixture, unittest.TestCase):
                 self.assertEqual((result["result"], result["reason"]), ("BLOCKED", reason))
                 self.assertEqual(self.local.read_bytes(), before)
 
-    def test_default_rebinds_and_reconciles_marked_worktree(self):
-        self.prepare()
-        self.setting = self.absent_setting
-        self.change_device()
-        self.assertEqual(self.rebind()["result"], "REBOUND")
-        self.assertEqual(json.loads(self.guard.read_text())["device"], self.root.stat().st_dev)
-        self.remove_worktree()
-        self.assertEqual(self.reconcile()["treeguard_code"], "DISAGREEMENTS_FOUND")
-
-    def test_empty_setting_keeps_marked_record(self):
+    def test_leftover_empty_setting_still_rebinds_and_reconciles_by_treeguard(self):
         self.prepare()
         self.change_device()
-        before = self.local.read_bytes()
-        self.setting = self.local_setting
-        with patch.object(lifecycle, "_treeguard_run") as run:
-            self.assertEqual(self.rebind()["reasons"], ["D6_TREEGUARD_REBIND_UNAVAILABLE"])
-            self.remove_worktree()
-            self.assertEqual(self.reconcile()["reason"], "D6_TREEGUARD_RECONCILE_UNAVAILABLE")
-            run.assert_not_called()
-        self.assertEqual(self.local.read_bytes(), before)
-
-    def test_unmarked_stays_local_with_both_operations_enabled(self):
-        self.prepare(marked=False)
-        self.change_device()
-        with patch.object(lifecycle, "_treeguard_run") as run:
+        with self.leftover_setting('{"schema_version":1,"operations":[]}'):
             self.assertEqual(self.rebind()["result"], "REBOUND")
+            self.assertEqual(json.loads(self.guard.read_text())["device"],
+                             self.root.stat().st_dev)
             self.remove_worktree()
-            self.assertEqual(self.reconcile()["result"], "RETIRED_EXTERNALLY")
-            run.assert_not_called()
-        self.assertEqual(self._record(self.task)["state"], "RETIRED_EXTERNALLY")
+            self.assertEqual(self.reconcile()["treeguard_code"], "DISAGREEMENTS_FOUND")

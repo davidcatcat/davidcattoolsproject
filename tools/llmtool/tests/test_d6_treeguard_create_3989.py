@@ -1,4 +1,4 @@
-"""#3989: the D6 lifecycle script creates a worktree through TreeGuard."""
+"""#3989: the D6 lifecycle script creates every worktree through TreeGuard."""
 
 from __future__ import annotations
 
@@ -21,7 +21,9 @@ import d6_worktree_lifecycle as lifecycle  # noqa: E402
 
 ORIGIN = "git@github.com:davidcatcat/davidcattoolsproject.git"
 TREEGUARD_SOURCE = Path(__file__).resolve().parents[2] / "treeguard"
-CREATE_SETTING = ('{"schema_version":1,"operations":["create"]}')
+# The two setting files the removed setting reader used to read (#3989).
+LEFTOVER_SETTINGS = (".config/llmtool/treeguard.json",
+                     ".config/llmtool/worktrees.json")
 
 
 def _git(cwd, *args, check=True):
@@ -50,11 +52,6 @@ class TreeGuardFixture:
         self.registry = self.source / ".git" / "llmtool-worktrees"
         self.registry.mkdir(mode=0o700)
         self.registry.chmod(0o700)
-        self.setting = self.top / "treeguard-setting.json"
-        self.absent_setting = self.top / "absent-treeguard-setting.json"
-        # Explicitly select llmtool creation for unmarked worktrees.
-        self.local_setting = self.top / "local-worktrees.json"
-        self.local_setting.write_text('{"schema_version":1,"operations":[]}', encoding="utf-8")
         self.trust = {
             "canonical_root": str(self.source),
             "workspace_root": str(self.top),
@@ -68,11 +65,24 @@ class TreeGuardFixture:
         trust_patch.start()
         self.addCleanup(trust_patch.stop)
 
-    def _write_setting(self, text):
-        self.setting.write_text(text, encoding="utf-8")
+    @contextlib.contextmanager
+    def leftover_setting(self, text):
+        """A home holding both old setting files with ``text``; None is unreadable."""
+        home = self.top / "leftover-home"
+        for relative in LEFTOVER_SETTINGS:
+            path = home / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text or '{"schema_version":1,"operations":[]}',
+                            encoding="utf-8")
+            path.chmod(0o000 if text is None else 0o600)
+        try:
+            with patch.dict(os.environ, {"HOME": str(home)}):
+                yield
+        finally:
+            for relative in LEFTOVER_SETTINGS:
+                (home / relative).chmod(0o600)
 
-    def _create(self, task_id, setting_path, *, branch=None,
-                patch_treeguard=False):
+    def _create(self, task_id, *, branch=None, patch_treeguard=False):
         output = io.StringIO()
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch.dict(os.environ, {"LLMTOOL_D6_TESTING": "1"}))
@@ -85,8 +95,7 @@ class TreeGuardFixture:
                 canonical_root=self.source, workspace_root=self.tasks,
                 task_id=task_id, agent_id="codex-developer-test",
                 session_ref="live test session", lease_ref="live test lease",
-                branch=branch or ("test/" + task_id), base_sha=self.base,
-                treeguard_setting_path=setting_path)
+                branch=branch or ("test/" + task_id), base_sha=self.base)
         return root, bootstrap, treeguard_create, output.getvalue()
 
     def _record(self, task_id):
@@ -107,28 +116,31 @@ class TreeGuardFixture:
 
 
 class D6TreeGuardCreateTests(TreeGuardFixture, unittest.TestCase):
-    def test_empty_or_non_create_setting_keeps_llmtool_creation(self):
-        self._write_setting('{"schema_version":1,"operations":["retire"]}')
-        cases = (("none", self.local_setting),
-                 ("retire-only", self.setting))
-        for label, setting_path in cases:
-            with self.subTest(setting=label):
-                task_id = "llmtool-" + label
-                root, bootstrap, treeguard_create, output = self._create(
-                    task_id, setting_path, patch_treeguard=True)
-                treeguard_create.assert_not_called()
+    def test_every_creation_is_by_treeguard_whatever_setting_file_is_left(self):
+        # Valid-but-empty, malformed and unreadable leftovers have no effect.
+        cases = (("empty-list", '{"schema_version":1,"operations":[]}'),
+                 ("malformed", "{not json"),
+                 ("unreadable", None))
+        for label, text in cases:
+            with self.subTest(setting=label), self.leftover_setting(text):
+                task_id = "leftover-" + label
+                real_create = lifecycle._treeguard_create
+                with patch.object(lifecycle, "_treeguard_create",
+                                  side_effect=real_create) as treeguard_create:
+                    root, bootstrap, _none, output = self._create(task_id)
+                treeguard_create.assert_called_once_with(
+                    self.source, task_id, root, "test/" + task_id, self.base)
                 bootstrap.assert_called_once_with(root, task_id)
                 self.assertIn("D6_WORKTREE_READY task_id=" + task_id, output)
                 record = self._record(task_id)
-                self.assertNotIn(lifecycle.TREEGUARD_CREATED_FIELD, record)
-                self.assertEqual((record["state"], record["lock_state"]),
-                                 ("ACTIVE", "LOCKED"))
-                self.assertEqual(record["head_sha"], self.base)
-                self.assertEqual(_git(root, "branch", "--show-current"),
-                                 "test/" + task_id)
+                self.assertIs(record[lifecycle.TREEGUARD_CREATED_FIELD], True)
+                self.assertEqual((record["state"], record["lock_state"], record["head_sha"]),
+                                 ("ACTIVE", "LOCKED", self.base))
+                self.assertTrue((self.source / ".git" / "treeguard" /
+                                 (task_id + ".json")).is_file())
+                self.assertEqual(_git(root, "branch", "--show-current"), "test/" + task_id)
 
     def test_treeguard_refusal_untrusted_and_timeout_stop_creation(self):
-        self._write_setting(CREATE_SETTING)
         cases = (
             ("refused", subprocess.CompletedProcess(
                 [], 1, b'{"kind":"refused","code":"CREATE_REFUSED"}\n', b""),
@@ -153,73 +165,17 @@ class D6TreeGuardCreateTests(TreeGuardFixture, unittest.TestCase):
                             task_id=task_id, agent_id="codex-developer-test",
                             session_ref="live test session",
                             lease_ref="live test lease",
-                            branch="test/" + task_id, base_sha=self.base,
-                            treeguard_setting_path=self.setting)
+                            branch="test/" + task_id, base_sha=self.base)
                 self.assertEqual(raised.exception.code, code)
                 bootstrap.assert_not_called()
                 self.assertFalse(root.exists())
                 self.assertFalse((self.registry / (task_id + ".json")).exists())
-
-    def test_invalid_setting_refuses_before_anything_is_made(self):
-        for text in (None, '{not json',
-                     '{"schema_version":1,"operations":["create","delete"]}'):
-            with self.subTest(setting=text):
-                # A directory is unreadable as a setting regardless of permissions.
-                setting_path = self.top if text is None else self.setting
-                if text is not None:
-                    self._write_setting(text)
-                task_id = "treeguard-invalid"
-                root = self.tasks / task_id
-                with patch.object(lifecycle, "_treeguard_create") as treeguard_create, \
-                        patch.object(lifecycle, "_bootstrap") as bootstrap, \
-                        contextlib.redirect_stdout(io.StringIO()):
-                    with self.assertRaises(lifecycle.LifecycleError) as raised:
-                        lifecycle.create_worktree(
-                            canonical_root=self.source, workspace_root=self.tasks,
-                            task_id=task_id, agent_id="codex-developer-test",
-                            session_ref="live test session",
-                            lease_ref="live test lease",
-                            branch="test/" + task_id, base_sha=self.base,
-                            treeguard_setting_path=setting_path)
-                self.assertEqual(raised.exception.code, "TREEGUARD_SETTING_INVALID")
-                treeguard_create.assert_not_called()
-                bootstrap.assert_not_called()
-                self.assertFalse(root.exists())
-                self.assertFalse((self.registry / (task_id + ".json")).exists())
+                # Nothing falls back to a Git worktree or branch of its own.
+                self.assertNotIn(str(root), _git(self.source, "worktree", "list"))
                 self.assertNotEqual(subprocess.run(
                     ["/usr/bin/git", "show-ref", "--verify", "--quiet",
                      "refs/heads/test/" + task_id],
                     cwd=self.source, check=False, capture_output=True).returncode, 0)
-
-    def test_treeguard_created_record_is_kept_from_retire(self):
-        self._write_setting(CREATE_SETTING)
-        task_id = "treeguard-retire"
-        root, _bootstrap, _none, _output = self._create(task_id, self.setting)
-        before = self._record(task_id)
-
-        output = io.StringIO()
-        with patch.object(lifecycle, "_live_pids", return_value=[]), \
-                contextlib.redirect_stdout(output):
-            self.assertFalse(lifecycle.retire_worktrees(
-                canonical_root=self.source, task_ids=[task_id],
-                workspace_root=self.tasks, treeguard_setting_path=self.setting))
-        line = json.loads(output.getvalue())
-        self.assertEqual((line["result"], line["reasons"]),
-                         ("BLOCKED", [lifecycle.TREEGUARD_RETIRE_UNAVAILABLE]))
-        self.assertEqual(self._record(task_id), before)
-        self.assertTrue(root.is_dir())
-
-        output = io.StringIO()
-        with patch.object(lifecycle, "_live_pids", return_value=[]), \
-                contextlib.redirect_stdout(output):
-            self.assertFalse(lifecycle.retire_worktrees(
-                canonical_root=self.source, task_ids=[task_id], execute=True,
-                workspace_root=self.tasks, treeguard_setting_path=self.setting))
-        self.assertIn(lifecycle.TREEGUARD_RETIRE_UNAVAILABLE, output.getvalue())
-        self.assertEqual(self._record(task_id), before)
-        self.assertTrue(root.is_dir())
-        self.assertIn("worktree " + str(root), _git(
-            self.source, "worktree", "list", "--porcelain"))
 
 
 if __name__ == "__main__":
