@@ -855,9 +855,6 @@ def main(argv=None):
         if (getattr(args, 'command', None) == 'task' and
                 getattr(args, 'action', None) in TASK_REFUSAL_ATTRIBUTES):
             refusal_code = getattr(exc, TASK_REFUSAL_ATTRIBUTES[args.action], None)
-            if (args.action == 'delegate' and refusal_code is None and
-                    getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_INVALID'):
-                refusal_code = 'TASK_STORE_INVALID'
             refusal_label = args.action
         else:
             refusal_label = 'review-prompt'
@@ -894,12 +891,6 @@ def main(argv=None):
                                   re.fullmatch(r'[A-Za-z0-9_./-]{1,256}', path)
                                   for path in paths)):
                 line += ' (read_missing=' + ','.join(paths) + ')'
-            store_place = getattr(exc, 'task_store_place', None)
-            if (getattr(args, 'action', None) == 'delegate' and
-                    refusal_code == 'TASK_STORE_INVALID' and
-                    type(store_place) is str and
-                    re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}:[0-9]{1,6}', store_place)):
-                line += ' (' + store_place + ')'
             print(line, file=sys.stderr)
         elif (getattr(args, 'command', None) == 'task' and
                 getattr(args, 'action', None) == 'record-pm' and
