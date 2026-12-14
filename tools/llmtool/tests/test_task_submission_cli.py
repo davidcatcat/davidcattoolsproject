@@ -2480,7 +2480,10 @@ class TaskSubmissionCLITests(unittest.TestCase):
                 ('elapsed-max', set_(elapsed_ms=86_400_000)),
                 ('elapsed-none', set_(elapsed_ms=None)),
                 ('source-bytes-zero', set_(source_bytes=0)),
-                ('source-bytes-max', set_(source_bytes=5 * 1024 * 1024)),
+                ('source-bytes-5-mib', set_(source_bytes=5 * 1024 * 1024)),
+                # A finished run is recorded whatever the files' total size:
+                # 5,309,975 bytes is above 5 MiB and the store accepts it.
+                ('source-bytes-over-5-mib', set_(source_bytes=5_309_975)),
                 ('source-files-33', set_(source_file_count=33)),
                 ('source-files-max', set_(source_file_count=1024))):
             with self.subTest(field=name):
