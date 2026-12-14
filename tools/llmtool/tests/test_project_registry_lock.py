@@ -80,9 +80,19 @@ class RegistryLockTest(unittest.TestCase):
 
     def test_writer_lock_excludes_another_writer(self):
         self.acquire(timeout=0.1)
-        started = time.monotonic()
-        self.assert_locked(timeout=0.05)
-        self.assertLess(time.monotonic() - started, 2.0)
+        # Controlled clock: it jumps 1.0 s forward per call, so the first
+        # call fixes the deadline (deadline = monotonic() + timeout) and the
+        # second call puts remaining <= 0, forcing the timed-out refusal
+        # without relying on the machine being fast.
+        deadline = time.monotonic()
+
+        def fake_monotonic():
+            nonlocal deadline
+            deadline += 1.0
+            return deadline
+
+        with mock.patch.object(lock.time, "monotonic", side_effect=fake_monotonic):
+            self.assert_locked(timeout=0.05)
 
     def test_writer_lock_excludes_legacy_reader(self):
         self.acquire(timeout=0.1)

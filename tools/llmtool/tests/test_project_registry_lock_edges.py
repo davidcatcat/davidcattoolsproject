@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from llmtool import project_registry_lock as lock
 from llmtool.project_registry_lock import (
@@ -37,11 +38,20 @@ class RegistryLockEdgesTest(unittest.TestCase):
         return handle
 
     def assert_timeout_refused(self, timeout):
-        started = time.monotonic()
-        with self.assertRaises(RegistryLockError) as caught:
-            acquire_registry_lock(self.directory, timeout=timeout)
+        # A valid timeout must be validated before any directory or lock file
+        # is touched; a refusal that opens either leaves observable state.
+        real_open = os.open
+        opened = []
+
+        def tracking_open(*args, **kwargs):
+            opened.append(args)
+            return real_open(*args, **kwargs)
+
+        with mock.patch.object(lock.os, "open", side_effect=tracking_open):
+            with self.assertRaises(RegistryLockError) as caught:
+                acquire_registry_lock(self.directory, timeout=timeout)
         self.assertEqual(caught.exception.code, PROJECT_REGISTRY_LOCKED)
-        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(opened, [])
 
     def test_bool_timeout_is_refused(self):
         for value in (True, False):
@@ -92,11 +102,21 @@ class RegistryLockEdgesTest(unittest.TestCase):
 
     def test_held_exclusive_lock_fails_second_exclusive_request(self):
         self.acquire(timeout=0.01)
-        started = time.monotonic()
-        with self.assertRaises(RegistryLockError) as caught:
-            acquire_registry_lock(self.directory, timeout=0.02)
-        self.assertEqual(caught.exception.code, PROJECT_REGISTRY_LOCKED)
-        self.assertLess(time.monotonic() - started, 0.5)
+        # Controlled clock: it jumps 1.0 s forward per call, so the first
+        # call fixes the deadline (deadline = monotonic() + timeout) and the
+        # second call puts remaining <= 0, forcing the timed-out refusal
+        # without relying on the machine being fast.
+        deadline = time.monotonic()
+
+        def fake_monotonic():
+            nonlocal deadline
+            deadline += 1.0
+            return deadline
+
+        with mock.patch.object(lock.time, "monotonic", side_effect=fake_monotonic):
+            with self.assertRaises(RegistryLockError) as caught:
+                acquire_registry_lock(self.directory, timeout=0.02)
+            self.assertEqual(caught.exception.code, PROJECT_REGISTRY_LOCKED)
 
 
 if __name__ == "__main__":
