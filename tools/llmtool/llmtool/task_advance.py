@@ -2863,7 +2863,7 @@ def _previous_receipt_failure(record, number, executor_task, d6, previous_head):
     The identity is the packet_sha256 the repair claim for that receipt stores,
     built by the same review_repair packet builder and details as the repair.
     """
-    status, _, previous_receipt = _remote_test_status(
+    status, _, previous_receipt = _remote_repair_status(
         record, dict(d6, result_head=previous_head))
     if status != 'FAIL':
         return None
@@ -6688,14 +6688,13 @@ def _remote_test_unreachable_count(record, d6):
                outcome.get('code') in _UNREACHABLE_OUTCOME_CODES)
 
 
-def _remote_test_timeout_count(record, d6):
-    """Count exact-head EC2 TIMEOUT results for this Task's executor."""
+def _remote_test_timeout_receipts(record, d6):
+    """Yield digest-checked exact-head TIMEOUT receipts in recording order."""
     head = d6.get('result_head') if type(d6) is dict else None
     completion = record.get('completion') if type(record) is dict else None
     executor_task = completion.get('executor_task_id') if type(completion) is dict else None
     if type(head) is not str or type(executor_task) is not str:
-        return 0
-    count = 0
+        return
     receipts = record.get('remote_test_receipts', [])
     if type(receipts) is list:
         for receipt in receipts:
@@ -6715,7 +6714,17 @@ def _remote_test_timeout_count(record, d6):
                 continue
             if type(claimed) is not str or claimed != digest:
                 continue
-            count += 1
+            yield receipt
+
+
+def _remote_test_timeout_count(record, d6):
+    """Count both receipts and outcome-only timeouts for the rerun rule."""
+    head = d6.get('result_head') if type(d6) is dict else None
+    completion = record.get('completion') if type(record) is dict else None
+    executor_task = completion.get('executor_task_id') if type(completion) is dict else None
+    if type(head) is not str or type(executor_task) is not str:
+        return 0
+    count = sum(1 for _ in _remote_test_timeout_receipts(record, d6))
     outcomes = record.get('remote_test_outcomes', [])
     if type(outcomes) is list:
         for outcome in outcomes:
@@ -6726,6 +6735,56 @@ def _remote_test_timeout_count(record, d6):
                 continue
             count += 1
     return count
+
+
+def _unfinished_timeout_modules(receipt):
+    """Only NO_FINAL identifies a started module that did not end.
+
+    The EC2 runner stops at timeout. Later scheduled modules have no result
+    and may never have started. Require a completed peer in this same run.
+    """
+    modules, finals = receipt['modules'], receipt.get('final')
+    if (selfdev_test_backend.attempt_backend(receipt) != selfdev_test_backend.BACKEND_EC2 or
+            type(finals) is not list or len(finals) > len(modules) or
+            any(type(name) is not str or not remote_test._MODULE.fullmatch(name)
+                for name in modules) or len(set(modules)) != len(modules) or
+            any(type(line) is not str or not line for line in finals) or
+            not remote_test.valid_module_results(receipt)):
+        return ()
+    unfinished = tuple(sorted(name for name, line in zip(modules, finals)
+                              if line == 'NO_FINAL'))
+    return unfinished if len(unfinished) < len(finals) else ()
+
+
+def _timeout_repair_receipt(record, d6, latest):
+    """Build an in-memory FAIL input for repair only. Keep both TIMEOUTs intact."""
+    if latest is None:
+        return None
+    receipts = list(_remote_test_timeout_receipts(record, d6))
+    if len(receipts) < 2 or receipts[-1] is not latest:
+        return None
+    previous = receipts[-2]
+    modules = _unfinished_timeout_modules(latest)
+    if not modules or modules != _unfinished_timeout_modules(previous):
+        return None
+    sources = [previous['receipt_digest'], latest['receipt_digest']]
+    excerpt = (f"TIMEOUT twice. These modules did not end: {', '.join(modules)}. "
+               f"Source receipts: {sources[0][:8]}, {sources[1][:8]}.")
+    failure = dict(latest, result='FAIL', failures=list(modules),
+                   failure_excerpt=excerpt, timeout_receipt_digests=sources)
+    del failure['receipt_digest']
+    failure['receipt_digest'] = hashlib.sha256(_json_bytes(failure)).hexdigest()
+    return failure
+
+
+def _remote_repair_status(record, d6):
+    """Use the same repair input for dispatch and prior-claim comparison."""
+    status, excerpt, receipt = _remote_test_status(record, d6)
+    if status == 'TIMEOUT':
+        failure = _timeout_repair_receipt(record, d6, receipt)
+        if failure is not None:
+            return 'FAIL', failure['failure_excerpt'], failure
+    return status, excerpt, receipt
 
 
 def _run_remote_test(store, task_id, executor_task, head, ref, pr, *, hosted=False,
@@ -7737,11 +7796,12 @@ def _pre_review_action(record, d6, pr, related, result_head, docs_only=False,
                                      selfdev_test_backend.read_setting()['backend'],
                                      remote_status, status_receipt)):
         return 'WAITING_OWNER'
-    # #2602 item k: the first repeat reruns on this commit; the second waits
-    # for the Owner. Neither a timeout nor an unreachable runner is a repair.
+    # #4139: keep hosted waits ahead of the repeated EC2 module timeout rule.
     if remote_status == 'TIMEOUT':
         if _remote_test_timeout_count(record, d6) == 1:
             return 'RUN_REMOTE_TEST'
+        if _timeout_repair_receipt(record, d6, status_receipt) is not None:
+            return _remote_fail_action(related, result_head)
         return 'WAITING_OWNER'
     if remote_status == 'UNREACHABLE':
         if _remote_test_unreachable_count(record, d6) == 1:
@@ -11447,7 +11507,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             _head_review_claim(record, number, d6['result_head']) is None):
         # #2602 item (p): a stale base sends the PM to update the branch, never
         # to a repair. The helper fails closed when presence is not established.
-        remote_status, _, stale_receipt = _remote_test_status(record, d6)
+        remote_status, _, stale_receipt = _remote_repair_status(record, d6)
         if remote_status in ('FAIL', 'NOT_EXECUTED'):
             stale_base = _stale_base_remote_fail(
                 stale_receipt, d6['result_head'], get)
@@ -12143,7 +12203,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                                          item.get('state') == 'DISPATCHED'), None)
                     if repair_claim is None:
                         step, codes = 'REFUSED', ['REPAIR_CLAIM_UNAVAILABLE']
-                remote_status, _, failure_receipt = _remote_test_status(record, d6)
+                remote_status, _, failure_receipt = _remote_repair_status(record, d6)
                 if step == 'REPAIR_REVIEW' and remote_status == 'FAIL':
                     # #3775 security v93 F1: a failing test module in neither
                     # read nor write stops first, before the same-failure and
