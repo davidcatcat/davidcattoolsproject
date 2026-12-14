@@ -865,6 +865,13 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
             step = step_of(lead["id"])
             if step == STEP_PENDING:
                 continue    # shown once a later rebuild works its next step out
+            if (step == "DEVELOPER_RUNNING" and not running
+                    and lead.get("lineage_state") in LINEAGE_END_STATES):
+                # Owner 2026-12-14: work the PM ended while its record still
+                # said the Developer was being started stayed in 開發中 with no
+                # process behind it. Ended work is counted, not drawn.
+                ended += 1
+                continue
             if step == "QUEUED" and live_of(lead["id"]) == "developer":
                 # The Developer process is running before its record is written.
                 column, step = "developing", "DEVELOPER_RUNNING"

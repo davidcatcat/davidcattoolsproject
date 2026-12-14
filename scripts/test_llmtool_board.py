@@ -237,6 +237,20 @@ class PmPackTests(unittest.TestCase):
                 cards, _ = cards_for(summaries(rec), {ROOT: "DISPATCH_REVIEW"}, merged_prs=merged)
                 self.assertEqual(cards[0]["column"], expected, (state, merged))
 
+    def test_ended_work_with_no_process_is_not_drawn_as_developing(self):
+        """Owner 2026-12-14: two ended OpenCode Tasks stayed in the development area."""
+        for state in ("STOPPED", "FAILED_FINAL"):
+            rec = record(ROOT, lineage={"kind": "root", "state": state, "lineage_id": ROOT})
+            cards, counts = cards_for(summaries(rec), {ROOT: "DEVELOPER_RUNNING"})
+            self.assertEqual(cards, [], state)
+            # A process still running it keeps the card where it is.
+            cards, _ = cards_for(summaries(rec), {ROOT: "DEVELOPER_RUNNING"},
+                                 live={ROOT: "developer"})
+            self.assertEqual(cards[0]["column"], "developing", state)
+        # Work that was not ended keeps its card.
+        cards, _ = cards_for(summaries(record(ROOT)), {ROOT: "DEVELOPER_RUNNING"})
+        self.assertEqual(cards[0]["column"], "developing")
+
     def test_repair_stopped_by_quota_waits(self):
         root = record(ROOT, ago=7200, published_pr={"pr": 77, "head_sha": "d" * 40})
         child = record(CHILD, ago=100, request=f"REPAIR 1/5 of {ROOT}", developer={
