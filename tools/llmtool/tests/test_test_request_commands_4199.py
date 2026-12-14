@@ -131,12 +131,16 @@ class TestRequestCommandsTests(unittest.TestCase):
             },
         )
 
-    def test_no_llmtool_module_imports_it_yet(self):
+    def test_only_offer_names_the_command_builder(self):
+        users = []
         for path in sorted(PACKAGE.rglob('*.py')):
             if path == MODULE:
                 continue
             text = path.read_text(encoding='utf-8')
-            self.assertNotIn('test_request_commands', text, path.name)
+            if 'test_request_commands' in text:
+                users.append(path.relative_to(PACKAGE).as_posix())
+            if path == PACKAGE / 'test_request_offer.py':
+                continue
             tree = ast.parse(text)
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
@@ -155,6 +159,7 @@ class TestRequestCommandsTests(unittest.TestCase):
                                 for alias in node.names),
                             path.name,
                         )
+        self.assertEqual(users, ['test_request_offer.py'])
 
 
 if __name__ == '__main__':

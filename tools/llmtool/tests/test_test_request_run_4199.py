@@ -169,7 +169,8 @@ print(Path('base').read_text(), Path('old').read_text(), Path('gone').exists())
                 self.assertEqual(self.request(), (code, None))
                 self.check_calls(*steps, 'remove')
 
-    def test_no_other_module_names_this_runner(self):
+    def test_only_offer_names_this_runner(self):
         own = Path(runner.__file__).resolve()
         self.assertEqual([p for p in own.parent.rglob('*.py')
-                          if p != own and own.stem in p.read_text(encoding='utf-8')], [])
+                          if p != own and own.stem in p.read_text(encoding='utf-8')],
+                         [own.with_name('test_request_offer.py')])

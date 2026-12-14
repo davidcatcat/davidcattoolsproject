@@ -194,16 +194,23 @@ class IsolationTests(unittest.TestCase):
                 self.assertEqual(node.level, 0)
                 self.assertNotEqual((node.module or "").split(".")[0], "llmtool")
 
-    def test_no_llmtool_module_imports_it_yet(self):
+    def test_exact_record_importers(self):
+        users = []
         for path in sorted(PACKAGE.rglob("*.py")):
             if path == MODULE:
                 continue
             tree = ast.parse(path.read_text(encoding="utf-8"))
-            self.assertFalse(_imports_record(tree), path.name)
+            if _imports_record(tree):
+                users.append(path.relative_to(PACKAGE).as_posix())
+        self.assertEqual(users, ["task_store.py", "test_request_offer.py"])
 
 
 def _imports_record(tree):
     for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and node.args and
+                isinstance(node.args[0], ast.Constant) and
+                node.args[0].value in (".test_request_record", "llmtool.test_request_record")):
+            return True
         if isinstance(node, ast.Import):
             if any(alias.name.split(".")[-1] == "test_request_record"
                    for alias in node.names):
