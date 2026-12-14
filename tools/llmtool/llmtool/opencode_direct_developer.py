@@ -104,12 +104,13 @@ class DirectOpenCodeError(LLMToolError):
                  provider_evidence=None, stderr_excerpt=None,
                  launch_state=None, fallback_reason=None, executed_host=None,
                  executed_on=None, commands=None, commands_code=None, stopped_run=None,
-                 sandbox_evidence=None):
+                 sandbox_evidence=None, test_requests=None):
         super().__init__('OpenCode Developer execution unavailable; details omitted')
         self.direct_opencode_code = code
         # #4139: the evidence a host run's supervisor received; None on the
         # Mac, before a launch, or when none arrived.
         self.sandbox_evidence = sandbox_evidence
+        self.test_requests = test_requests
         self.stopped_run = stopped_run
         self.commands = commands
         # Set only when the named-host command screen refused, so a caller can
@@ -188,6 +189,7 @@ class DirectResult:
     # #4139: the sandbox evidence the host run's supervisor received (the four
     # points and the digest); None on the Mac or when none arrived.
     sandbox_evidence: dict | None = None
+    test_requests: dict | None = None
 
 
 def _reject(code):
@@ -1110,7 +1112,7 @@ def _name_full_host_fallback(exc, fallback_reason):
 def _remote_error(remote, *, source_bytes, source_file_count,
                   source_manifest_sha256, task_id, run_id, started_at, ended_at,
                   elapsed_ms, fallback_reason=None, host=None, commands=None,
-                  commands_code=None):
+                  commands_code=None, test_requests=None):
     """Build the caller's error from the remote run's own result."""
     launch_state = _remote_launch_state(remote)
     stopped_run = None
@@ -1141,6 +1143,7 @@ def _remote_error(remote, *, source_bytes, source_file_count,
         stopped_run=stopped_run,
         commands_code=commands_code,
         sandbox_evidence=_remote_sandbox_evidence(remote),
+        test_requests=test_requests,
     )
 
 
@@ -1160,7 +1163,7 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
                 source_manifest_sha256, source_manifest,
                 dir_transport=None, process_transport=None,
                 authorized=False, run_id=None, command_tool=False,
-                commands_code=None):
+                commands_code=None, selection=None, position=0):
     """Run the same OpenCode Task through the remote run (#3987).
 
     Every pre-start refusal of a run on the Mac has already happened; this adds
@@ -1255,6 +1258,9 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
             'provider_evidence': step_usage_evidence(_json_event_prefix(stdout)[0]),
         }
 
+    from . import test_request_offer
+    offer = test_request_offer.options(
+        selection, position, host_entry, head_sha, read_paths, write_paths, dir_transport)
     remote = remote_run.run_remote_developer(
         host_entry=host_entry,
         d6_root=root,
@@ -1269,7 +1275,9 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
         timeout=timeout_seconds,
         dir_transport=dir_transport,
         process_transport=process_transport,
+        **offer,
     )
+    test_requests = test_request_offer.reported(remote, offer)
     elapsed = max(0, int((time.monotonic() - started) * 1000))
     ended_at = _utc_now()
     launch_state = _remote_launch_state(remote)
@@ -1283,6 +1291,7 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
             task_id=dispatch_task_id, run_id=run_id, started_at=started_at,
             ended_at=ended_at, elapsed_ms=elapsed,
             fallback_reason=_remote_fallback_reason(remote), host=host_name,
+            test_requests=test_requests,
             commands=commands, commands_code=commands_code)
     raw = result.get('stdout') if type(result.get('stdout')) is bytes else b''
     stderr = result.get('stderr') if type(result.get('stderr')) is bytes else b''
@@ -1312,6 +1321,7 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
         commands=commands,
         final_reply=_final_reply(events),
         commands_code=commands_code,
+        test_requests=test_requests,
         sandbox_evidence=_remote_sandbox_evidence(remote),
     )
 
@@ -1437,6 +1447,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                 source_manifest=source_manifest,
                 dir_transport=dir_transport, process_transport=process_transport,
                 authorized=position > 0, run_id=fallback_run_id,
+                selection=selection, position=position,
                 command_tool=command_tool, commands_code=commands_code)
         except DirectOpenCodeError as exc:
             # #3987: only a connection failure or a timeout that proved nothing

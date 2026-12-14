@@ -327,6 +327,7 @@ class ClaudeRoute(DeveloperRoute):
     # #4139: the sandbox evidence the last remote run's supervisor received
     # (run_remote_claude), else None. A run on the Mac never sets it.
     sandbox_evidence = None
+    test_requests = None
 
     @property
     def family(self):
@@ -854,7 +855,7 @@ def remote_outcome(remote):
 
 def run_remote_claude(route, request, *, host_entry, account_name, gate, snapshot,
                       run_route_fn=None, dir_transport=None, process_transport=None,
-                      command_tool=False):
+                      command_tool=False, selection=None, position=0):
     """Run one Claude Developer request on the remote host (#3718 R-4).
 
     The same request (so the same CLI arguments and prompt) goes through
@@ -911,26 +912,31 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
         observed['result'] = result
         return result
 
+    from .. import test_request_offer
+    offer = test_request_offer.options(
+        selection, position, host_entry, request['expected_head'],
+        request.get('read_paths', ()), request['write_paths'], dir_transport)
     remote = remote_run.run_remote_developer(
         host_entry=host_entry, d6_root=request['root'], head_sha=request['expected_head'],
         ref=request['expected_branch'], write_paths=tuple(request['write_paths']),
         account_name=account_name, run_fn=run_fn, timeout=request['timeout'],
-        dir_transport=dir_transport, process_transport=process_transport)
+        dir_transport=dir_transport, process_transport=process_transport, **offer)
     kind, code = remote_outcome(remote)
     if kind == REMOTE_OUTCOME_FAILED and code == 'CLAUDE_TIMEOUT' and command_tool:
         route._run_commands = remote.get('stop_commands')
     launch_state = remote.get('launch_state') if type(remote) is dict else None
     evidence = (remote_run.received_sandbox_evidence(
         remote.get(remote_run.SANDBOX_EVIDENCE_KEY)) if type(remote) is dict else None)
-    _set_sandbox_evidence(route, evidence)
+    _set_sandbox_evidence(route, evidence, test_request_offer.reported(remote, offer))
     return {'remote': remote, 'kind': kind, 'code': code, 'result': observed['result'],
             'error': observed['error'], 'launch_state': launch_state,
             'sandbox_evidence': evidence}
 
 
-def _set_sandbox_evidence(route, evidence):
-    """#4139: keep the remote run's evidence on the route for the record."""
+def _set_sandbox_evidence(route, evidence, test_requests=None):
+    """Keep this attempt's supervisor evidence on the route for the record."""
     try:
         route.sandbox_evidence = evidence
+        route.test_requests = test_requests
     except Exception:
         pass

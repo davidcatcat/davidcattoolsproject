@@ -944,14 +944,14 @@ class MacSideTests(unittest.TestCase):
 class StaticTests(unittest.TestCase):
     source = Path(rrd.__file__).read_text(encoding='utf-8')
 
-    def test_no_other_module_imports_the_new_one(self):
+    def test_exact_directory_module_users(self):
         importers = []
         for path in sorted(_PACKAGE.rglob('*.py')):
             if path.name == 'remote_run_dir.py':
                 continue
             if 'remote_run_dir' in path.read_text(encoding='utf-8'):
                 importers.append(path.relative_to(_PACKAGE).as_posix())
-        self.assertEqual(importers, ['remote_developer_run.py'])
+        self.assertEqual(importers, ['remote_developer_run.py', 'test_request_offer.py'])
 
     def test_no_sudo_su_root_or_shell(self):
         self.assertIsNone(re.search(r'\b(?:sudo|su)\b', rrd._HOST_SCRIPT))

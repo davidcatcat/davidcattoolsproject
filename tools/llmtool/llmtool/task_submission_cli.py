@@ -51,6 +51,7 @@ from . import opencode_direct_developer
 from . import developer_stderr
 from . import developer_run_place
 from . import developer_place_selection
+from . import test_request_offer
 from . import claude_run_commands
 from . import codex_direct_developer
 from . import worker_dispatch
@@ -969,7 +970,7 @@ def _attach_run_commands(developer, route):
 
 
 def _attach_sandbox_evidence(developer, source):
-    """#4139: set developer.sandbox_evidence from a host run's own outcome.
+    """Attach sandbox evidence and advisory test results from a host outcome.
 
     ``source`` is the Claude route (run_remote_claude sets its
     ``sandbox_evidence``) or the OpenCode result or error (its
@@ -979,6 +980,7 @@ def _attach_sandbox_evidence(developer, source):
     None, and the field is then left out. A value the store would refuse is
     never stored. Nothing decides anything from it, and this never raises.
     """
+    test_request_offer.attach(developer, source)
     try:
         value = getattr(source, 'sandbox_evidence', None)
         if type(value) is dict and valid_sandbox_evidence(value):
@@ -6749,15 +6751,23 @@ _OPENCODE_NO_TESTS = (
     'overrides any role-card or skill text below that allows tests. ')
 
 
+_REQUEST_TESTS = (
+    'Do not run tests inside the run directory. If a command tool is available, '
+    "you may request this Task's listed tests with /tmp/llmtool-tests/request-tests "
+    '(no arguments). It returns the exit status and a short excerpt. '
+    'Report what you requested and what came back. ')
+
+
 def _opencode_developer_prompt(task, *, source_sha, read_paths, write_paths,
                                acceptance, pm_goal, repair_packet=None, card_prefix='',
-                               in_run_tests=None):
+                               in_run_tests=None, request_available=False):
     """Return instructions + card_prefix + TASK_PACKET_JSON.
 
     ``card_prefix`` is the pinned role-card prefix from _developer_card_prefix()
     (#1502 WP-F); it is placed whole between the instructions and the packet.
     ``in_run_tests`` is Selection.in_run_tests() (#4199): None (old settings)
-    or True keeps main's test sentences; False says not to run tests.
+    or True keeps main's test sentences. False forbids in-directory tests
+    and advertises a request only when every command-enabled host offers it.
     """
     packet = {
         'task_id': task['task_id'], 'run_id': task['run_id'],
@@ -6772,6 +6782,10 @@ def _opencode_developer_prompt(task, *, source_sha, read_paths, write_paths,
              'Only if the host provides Bash, run relevant commands and tests inside the '
              'run directory. Report each test and its outcome, or state that no tests ran '
              'and why (including when no command tool was available). ')
+    if in_run_tests is False and request_available:
+        tests = ('Only if the host provides Bash, run relevant commands inside the run '
+                 'directory. ' + _REQUEST_TESTS + 'This deployment limit overrides any '
+                 'role-card or skill text below that allows tests. ')
     instructions = (
         'You are the OpenCode Developer for this bounded llmtool Task. Make the '
         'smallest code change that satisfies the goal and acceptance criteria. '
@@ -8728,7 +8742,8 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
     prompt_fields = dict(
         source_sha=snapshot.head, read_paths=read_paths,
         write_paths=write_paths, acceptance=acceptance, pm_goal=pm_goal,
-        repair_packet=repair_packet, in_run_tests=selection.in_run_tests())
+        repair_packet=repair_packet, in_run_tests=selection.in_run_tests(),
+        request_available=test_request_offer.advertise(selection, read_paths, write_paths))
     prompt = _opencode_developer_prompt(task, **prompt_fields)
     prompt_size = len(prompt.encode('utf-8'))
     if prompt_size > REQUEST_LIMIT:
@@ -10485,15 +10500,20 @@ _CLAUDE_FILE_TOOL_LIMITS = (
     'network services. ')
 
 
-def _claude_tool_limits(command_tool, in_run_tests):
+def _claude_tool_limits(command_tool, in_run_tests, request_available=False):
     """The tool-limit sentences of a Claude Developer prompt.
 
     ``in_run_tests`` is Selection.in_run_tests(): None (old settings) keeps
-    main's text; False with a command tool says not to run tests.
+    main's text. False with a command tool forbids in-directory tests and
+    may offer a supervisor request.
     """
     if not command_tool:
         return _CLAUDE_FILE_TOOL_LIMITS
     if in_run_tests is False:
+        if request_available:
+            return ('Use your file tools. If a command tool is offered (only on a remote '
+                    'host), you may use it to build what you need. ' + _REQUEST_TESTS +
+                    'Do not use Git, publish, or use network services. ')
         return _CLAUDE_COMMAND_TOOL_NO_TESTS
     return _CLAUDE_COMMAND_TOOL_LIMITS
 
@@ -10703,7 +10723,9 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     if retry and packet_text != task.get('repair_packet'):
         # A retry re-sends exactly the persisted packet, and none without one.
         raise LLMToolError('START_RETRY_REPAIR_PACKET_MISMATCH')
-    tool_limits = _claude_tool_limits(command_tool, selection.in_run_tests())
+    tool_limits = _claude_tool_limits(
+        command_tool, selection.in_run_tests(),
+        test_request_offer.advertise(selection, read_paths, write_paths))
     instructions = ('You are the Claude Developer for this bounded llmtool Task. Work only in the '
                     'registered D6 worktree. Read only read_paths and edit only write_paths. ' +
                     tool_limits +
@@ -10882,7 +10904,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     snapshot=capture_snapshot, run_route_fn=route_runner,
                     dir_transport=remote_dir_transport,
                     process_transport=remote_process_transport,
-                    command_tool=decision.enabled)
+                    command_tool=decision.enabled, selection=selection, position=position)
                 if not remote_no_free_place(remote_run):
                     # Launched, uncertain or refused for another reason: the
                     # run ends with this host; no other host and no Mac run.
