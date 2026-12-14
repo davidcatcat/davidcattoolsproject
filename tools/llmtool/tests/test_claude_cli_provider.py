@@ -440,17 +440,25 @@ class WorkerEnvelopeTests(unittest.TestCase):
             exe=Path(tmp)/'fake-blocked';exe.write_text('#!'+sys.executable+' -IB\nimport time\ntime.sleep(10)\n');exe.chmod(0o700)
             provider=ClaudeCLIProvider({'model':REVIEW_MODEL},None)
             real_wait=subprocess.Popen.wait
+            wait_timeouts=[]
             def bounded_wait(process,*args,**kwargs):
-                self.assertIsNotNone(kwargs.get('timeout'))
+                timeout=kwargs.get('timeout')
+                self.assertIsNotNone(timeout)
+                wait_timeouts.append(timeout)
                 return real_wait(process,*args,**kwargs)
             started=time.monotonic()
+            deadline=started+0.5
             with patch.object(lifecycle,'terminate',side_effect=AssertionError('unbounded')), \
+                    patch.object(lifecycle,'bounded_terminate',wraps=lifecycle.bounded_terminate) as bounded, \
                     patch.object(subprocess.Popen,'wait',bounded_wait):
                 with self.assertRaises(LLMToolError) as caught:
-                    provider._invoke_review_job(str(exe),'x'*524288,deadline=started+0.5,
+                    provider._invoke_review_job(str(exe),'x'*524288,deadline=deadline,
                         auth_home=tmp,launch_nonce='a'*32,runtime_pin='b'*64,forbidden_sessions=())
             self.assertEqual(caught.exception.review_code,'REVIEW_TIMEOUT')
-            self.assertLess(time.monotonic()-started,1.5)
+            bounded.assert_called_once()
+            self.assertEqual(bounded.call_args[0][1],deadline)
+            self.assertTrue(wait_timeouts)
+            self.assertTrue(all(0<=timeout<=0.5 for timeout in wait_timeouts))
             self.assertIsNone(provider.pending_job)
 
     def test_review_job_refuses_other_family_and_malformed_model_before_spawn(self):
