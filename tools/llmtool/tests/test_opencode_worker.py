@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import selectors
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -324,6 +325,26 @@ def _still_waitable(process):
     return info is None or info.si_pid==process.pid
 
 
+class _DeadlineSocket:
+    """Hand response headers to the parser before the controlled clock expires."""
+    def __init__(self, inner, clock, deadline):
+        self.inner=inner;self.clock=clock;self.deadline=deadline;self.headers=False
+    def fileno(self): return self.inner.fileno()
+    def setblocking(self, flag): return self.inner.setblocking(flag)
+    def send(self, data): return self.inner.send(data)
+    def close(self): return self.inner.close()
+    def recv(self, size):
+        if self.headers:
+            self.clock.now=self.deadline
+            return self.inner.recv(size)
+        data=self.inner.recv(65536,socket.MSG_PEEK)
+        cut=data.find(b'\r\n\r\n')
+        if cut<0 or cut+4>size:
+            return self.inner.recv(size)
+        self.headers=True
+        return self.inner.recv(cut+4)
+
+
 class Host:
     """Fixture capability, not a production issuer or identity attestation."""
     test_only = True
@@ -515,32 +536,40 @@ class OpenCodeWorkerTests(unittest.TestCase):
     def test_server_json_enforces_absolute_deadline_during_slow_drip(self):
         from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
         body=json.dumps({'data':{'value':'x'*1000}}).encode()
+        clock=SimpleNamespace(now=0.0);deadline=10.0
         class DripHandler(BaseHTTPRequestHandler):
             protocol_version='HTTP/1.1'
+            release=threading.Event();sent_chunks=0;released=False
             def log_message(self,*args): pass
             def do_GET(self):
                 self.send_response(200)
                 self.send_header('Content-Length',str(len(body)))
                 self.end_headers()
                 try:
-                    for offset in range(0,len(body),27):
-                        self.wfile.write(body[offset:offset+27]);self.wfile.flush()
-                        time.sleep(.02)
+                    type(self).sent_chunks=1
+                    self.wfile.write(body[:27]);self.wfile.flush()
+                    type(self).release.wait(timeout=5)
+                    type(self).released=True
                 except (BrokenPipeError,ConnectionResetError):
                     pass
         server=ThreadingHTTPServer(('127.0.0.1',0),DripHandler)
         server.daemon_threads=True
         thread=threading.Thread(target=server.serve_forever,kwargs={'poll_interval':.005},daemon=True)
         thread.start()
-        started=time.monotonic()
+        create_connection=w.socket.create_connection
         try:
-            with self.assertRaises(w.WorkerError) as caught:
-                w._server_json('http://127.0.0.1:%d'%server.server_port,
-                    '/api/session/ses_syntheticWorker','SYNTHETIC',started+.1)
-            elapsed=time.monotonic()-started
+            with patch.object(w,'time',SimpleNamespace(monotonic=lambda:clock.now,
+                                                       sleep=time.sleep,time=time.time)), \
+                 patch.object(w.socket,'create_connection',side_effect=lambda *a,**kw:
+                              _DeadlineSocket(create_connection(*a,**kw),clock,deadline)):
+                with self.assertRaises(w.WorkerError) as caught:
+                    w._server_json('http://127.0.0.1:%d'%server.server_port,
+                        '/api/session/ses_syntheticWorker','SYNTHETIC',deadline)
             self.assertEqual(caught.exception.worker_code,'OPENCODE_TIMEOUT')
-            self.assertLess(elapsed,.4,'slow-drip response exceeded the absolute deadline')
+            self.assertEqual(DripHandler.sent_chunks,1)
+            self.assertFalse(DripHandler.released)
         finally:
+            DripHandler.release.set()
             server.shutdown();server.server_close();thread.join(timeout=.2)
 
     def test_server_json_checks_deadline_after_response_close(self):
@@ -627,47 +656,70 @@ class OpenCodeWorkerTests(unittest.TestCase):
     def test_server_json_enforces_deadline_on_persistent_unframed_response(self):
         from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
         body=json.dumps({'data':{'ok':True}}).encode()
+        clock=SimpleNamespace(now=0.0);deadline=10.0
         class PersistentHandler(BaseHTTPRequestHandler):
             protocol_version='HTTP/1.1'
+            release=threading.Event();body_written=False;released=False
             def log_message(self,*args): pass
             def do_GET(self):
                 self.send_response(200);self.end_headers()
+                type(self).body_written=True
                 self.wfile.write(body);self.wfile.flush()
-                time.sleep(.3)
+                type(self).release.wait(timeout=5)
+                type(self).released=True
         server=ThreadingHTTPServer(('127.0.0.1',0),PersistentHandler)
         server.daemon_threads=True
         thread=threading.Thread(target=server.serve_forever,kwargs={'poll_interval':.005},daemon=True)
-        thread.start();started=time.monotonic()
+        thread.start()
+        create_connection=w.socket.create_connection
         try:
-            with self.assertRaises(w.WorkerError) as caught:
-                w._server_json('http://127.0.0.1:%d'%server.server_port,
-                    '/persistent','SYNTHETIC',started+.1)
+            with patch.object(w,'time',SimpleNamespace(monotonic=lambda:clock.now,
+                                                       sleep=time.sleep,time=time.time)), \
+                 patch.object(w.socket,'create_connection',side_effect=lambda *a,**kw:
+                              _DeadlineSocket(create_connection(*a,**kw),clock,deadline)):
+                with self.assertRaises(w.WorkerError) as caught:
+                    w._server_json('http://127.0.0.1:%d'%server.server_port,
+                        '/persistent','SYNTHETIC',deadline)
             self.assertEqual(caught.exception.worker_code,'OPENCODE_TIMEOUT')
-            self.assertLess(time.monotonic()-started,.4)
+            self.assertTrue(PersistentHandler.body_written)
+            self.assertFalse(PersistentHandler.released)
         finally:
+            PersistentHandler.release.set()
             server.shutdown();server.server_close();thread.join(timeout=.2)
 
     def test_server_json_deadline_interrupts_slow_chunk_size_line(self):
         from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        slow_line=b'0000000000000000000000000000001\r\n'
+        clock=SimpleNamespace(now=0.0);deadline=10.0
         class SlowChunkHandler(BaseHTTPRequestHandler):
             protocol_version='HTTP/1.1'
+            release=threading.Event();chars_written=0;released=False
             def log_message(self,*args): pass
             def do_GET(self):
                 self.send_response(200);self.send_header('Transfer-Encoding','chunked');self.end_headers()
                 try:
-                    for char in b'0000000000000000000000000000001\r\n':
-                        self.wfile.write(bytes([char]));self.wfile.flush();time.sleep(.02)
+                    type(self).chars_written=1
+                    self.wfile.write(slow_line[:1]);self.wfile.flush()
+                    type(self).release.wait(timeout=5)
+                    type(self).released=True
                 except (BrokenPipeError,ConnectionResetError): pass
         server=ThreadingHTTPServer(('127.0.0.1',0),SlowChunkHandler);server.daemon_threads=True
         thread=threading.Thread(target=server.serve_forever,kwargs={'poll_interval':.005},daemon=True)
-        thread.start();started=time.monotonic()
+        thread.start()
+        create_connection=w.socket.create_connection
         try:
-            with self.assertRaises(w.WorkerError) as caught:
-                w._server_json('http://127.0.0.1:%d'%server.server_port,
-                    '/slow-chunk-line','SYNTHETIC',started+.1)
+            with patch.object(w,'time',SimpleNamespace(monotonic=lambda:clock.now,
+                                                       sleep=time.sleep,time=time.time)), \
+                 patch.object(w.socket,'create_connection',side_effect=lambda *a,**kw:
+                              _DeadlineSocket(create_connection(*a,**kw),clock,deadline)):
+                with self.assertRaises(w.WorkerError) as caught:
+                    w._server_json('http://127.0.0.1:%d'%server.server_port,
+                        '/slow-chunk-line','SYNTHETIC',deadline)
             self.assertEqual(caught.exception.worker_code,'OPENCODE_TIMEOUT')
-            self.assertLess(time.monotonic()-started,.4)
+            self.assertEqual(SlowChunkHandler.chars_written,1)
+            self.assertFalse(SlowChunkHandler.released)
         finally:
+            SlowChunkHandler.release.set()
             server.shutdown();server.server_close();thread.join(timeout=.2)
 
     def test_server_json_rejects_conflicting_duplicate_content_lengths(self):
@@ -821,11 +873,23 @@ class OpenCodeWorkerTests(unittest.TestCase):
         self.assertEqual(w.run_worker(job,Host()).code,'OPENCODE_OUTPUT_RETURNED')
 
     def test_native_retry_is_stopped_at_the_first_extra_request(self):
-        job=self.job('retry',max_steps=1,budget=scaled_budget(RunBudget(1,8,0,6000,100,100)))
-        started=time.monotonic()
+        retry_script=FAKE.replace(
+            " if mode=='retry':\n"
+            "  for n in range(5): emit('step_start',part={'type':'step-start','messageID':'m1'});time.sleep(0.2)\n"
+            "  time.sleep(4)",
+            " if mode=='retry':\n"
+            "  Path('RETRY_REQUESTS.txt').write_text('1')\n"
+            "  emit('step_start',part={'type':'step-start','messageID':'m1'})\n"
+            "  time.sleep(0.2)\n"
+            "  Path('RETRY_REQUESTS.txt').write_text('2')\n"
+            "  emit('step_start',part={'type':'step-start','messageID':'m1'})\n"
+            "  time.sleep(30)")
+        job=self.job('retry',script=retry_script,max_steps=1,
+                     budget=scaled_budget(RunBudget(1,8,0,6000,100,100)))
+        self.assertEqual(w._allowed_requests(job),1)
         result=w.run_worker(job,Host())
         self.assertEqual(result.code,'OPENCODE_PROVIDER_RETRY_BLOCKED',result)
-        self.assertLess(time.monotonic()-started,3)       # well before the fake's 4 s sleep
+        self.assertEqual((Path(job.agent.root)/'RETRY_REQUESTS.txt').read_text(),'2')
         self.assertIsNone(result.content)
         self.assertTrue(result.cleanup_confirmed)
         self.assertEqual(w.run_worker(job,Host()).code,'OPENCODE_ATTEMPT_ALREADY_USED')
@@ -1036,25 +1100,30 @@ class OpenCodeWorkerTests(unittest.TestCase):
     def test_nonreaping_observation_is_bounded_and_does_not_reap(self):
         process=subprocess.Popen([sys.executable,'-c','import time;time.sleep(.5)'])
         try:
-            start=time.monotonic()
-            self.assertFalse(w._observe_exit_without_reap(
-                process,.05,time.monotonic()+2))
-            self.assertLess(time.monotonic()-start,.3)
-            self.assertIsNone(process.returncode)
+            clock=SimpleNamespace(now=0.0);sleeps=[]
+            def fake_sleep(seconds):
+                sleeps.append(seconds);clock.now+=seconds
+                if len(sleeps)>100: self.fail('observation did not stop at its bound')
+            def bounded(timeout,deadline):
+                clock.now=0.0;sleeps.clear()
+                with patch.object(w.os,'waitid',return_value=None,create=True), \
+                     patch.object(w,'time',SimpleNamespace(monotonic=lambda:clock.now,
+                                                           sleep=fake_sleep,time=time.time)):
+                    observed=w._observe_exit_without_reap(process,timeout,deadline)
+                return observed,clock.now,list(sleeps)
+            observed,advanced,waits=bounded(.05,2.0)
+            self.assertFalse(observed);self.assertEqual(round(advanced,6),.05)
+            self.assertTrue(waits and max(waits)<=.01);self.assertIsNone(process.returncode)
             # A deadline sooner than the caller timeout must bound the wait.
-            start=time.monotonic()
-            self.assertFalse(w._observe_exit_without_reap(
-                process,2,time.monotonic()+.05))
-            self.assertLess(time.monotonic()-start,.3)
-            self.assertIsNone(process.returncode)
-            self.assertFalse(w._observe_exit_without_reap(
-                process,0,time.monotonic()))
-            self.assertIsNone(process.returncode)
-            start=time.monotonic()
-            self.assertFalse(w._observe_exit_without_reap(
-                process,.2,time.monotonic()-1))
-            self.assertLess(time.monotonic()-start,.05)
-            self.assertIsNone(process.returncode)
+            observed,advanced,waits=bounded(2.0,.05)
+            self.assertFalse(observed);self.assertEqual(round(advanced,6),.05)
+            self.assertTrue(waits and max(waits)<=.01);self.assertIsNone(process.returncode)
+            observed,advanced,waits=bounded(0,0.0)
+            self.assertFalse(observed);self.assertEqual(advanced,0.0)
+            self.assertEqual(waits,[]);self.assertIsNone(process.returncode)
+            observed,advanced,waits=bounded(.2,-1.0)
+            self.assertFalse(observed);self.assertEqual(advanced,0.0)
+            self.assertEqual(waits,[]);self.assertIsNone(process.returncode)
             self.assertTrue(w._observe_exit_without_reap(
                 process,2,time.monotonic()+2))
             self.assertIsNone(process.returncode)
@@ -1175,9 +1244,17 @@ class OpenCodeWorkerTests(unittest.TestCase):
 
     def test_native_owned_group_descendant_cleanup_is_bounded_and_trusted(self):
         job=self.job(script=NATIVE_FAKE,budget=scaled_budget(RunBudget(1,8,0,8000,100,100)))
-        start=time.monotonic()
-        result=w.run_worker(job,Host())
-        elapsed=time.monotonic()-start
+        frozen=SimpleNamespace(now=time.monotonic());deadlines=[]
+        real_lifecycle=w.CLIProcessLifecycle
+        def record_lifecycle(*args,**kwargs):
+            deadlines.append(kwargs['deadline'])
+            return real_lifecycle(*args,**kwargs)
+        with patch.object(w,'time',SimpleNamespace(monotonic=lambda:frozen.now,
+                                                   sleep=time.sleep,time=time.time)), \
+             patch.object(w,'CLIProcessLifecycle',side_effect=record_lifecycle):
+            result=w.run_worker(job,Host())
+        expected=frozen.now+min(600,max(0,job.budget.wall_clock_ms/1000))
+        self.assertEqual(deadlines,[expected,expected])
         self.assertEqual(result.code,'OPENCODE_OUTPUT_RETURNED',result)
         self.assertTrue(result.cleanup_confirmed)
         self.assertIn('self-review',result.content)
@@ -1186,19 +1263,18 @@ class OpenCodeWorkerTests(unittest.TestCase):
         self.assertTrue(server['reaped']);self.assertEqual(server['exit'],0)
         self.assertTrue(server['group_absent'])
         self.assertTrue(client['reaped']);self.assertEqual(client['exit'],0)
-        self.assertLess(elapsed,8.0)
         descendant=json.loads((Path(job.agent.root)/'SERVER_DESCENDANT.json').read_text())
         self.assertEqual(descendant['pgid'],server['pid'])
         self.assertNotEqual(descendant['pid'],server['pid'])
         # Lifecycle-independent proof the descendant is gone, not merely that it would
         # have self-expired: the owned group cleanup must have killed it, so its PID
-        # must be ESRCH within a short bound.
-        end=time.monotonic()+2
-        while True:
+        # must be ESRCH within a bounded number of observations.
+        for _ in range(100):
             try: os.kill(descendant['pid'],0)
             except ProcessLookupError: break
-            if time.monotonic()>end: self.fail('descendant survived owned group cleanup')
             time.sleep(.02)
+        else:
+            self.fail('descendant survived owned group cleanup')
 
 
 @unittest.skipUnless(os.name == 'posix', 'POSIX hard-link and fd identity required')
