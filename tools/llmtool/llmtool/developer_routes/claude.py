@@ -674,8 +674,8 @@ def select_claude_hosts(path):
     reader's fixed code; a malformed setting, one bad entry or a host named
     twice refuses the whole setting). ``full_to_mac`` is True only for a
     remote selection whose setting carries ``"full_to_mac": "on"``. One read
-    gives every part, so they always agree. The reader writes nothing and
-    starts no process or connection.
+    gives every part. A deployment may also specify the ordered hosts and
+    overflow. The paired reader binds catalogue ids without contacting a host.
 
     The setting may also carry the #4159 ``remote_commands`` value
     (select_claude_hosts_and_commands); this answer leaves it out.
@@ -686,43 +686,9 @@ def select_claude_hosts(path):
 
 
 def select_claude_hosts_and_commands(path):
-    """select_claude_hosts's answer and, last, the setting's remote_commands.
-
-    #4159: the last part is True (``"remote_commands": "on"``), False
-    (``"off"``) or None (the setting does not state it, or there is no
-    setting file, or it is refused; the route configuration then decides).
-    A value that is not one of the two plain words refuses the whole setting
-    with the reader's fixed code. One read gives every part.
-    """
-    from .. import remote_route_setting
-    refused = CLAUDE_ROUTE_REFUSED, None, CLAUDE_ROUTE_SETTING_UNREADABLE, False, None
-    try:
-        setting = remote_route_setting.read_route_setting(
-            path, several_hosts=True, full_to_mac=True, remote_commands=True)
-    except Exception:
-        return refused
-    if type(setting) is not dict:
-        return refused
-    code = setting.get('code')
-    if setting.get('ok') is not True:
-        if type(code) is not str or _FIXED_CODE.fullmatch(code) is None:
-            code = CLAUDE_ROUTE_SETTING_UNREADABLE
-        return CLAUDE_ROUTE_REFUSED, None, code, False, None
-    stated = setting.get('remote_commands')
-    commands = stated if type(stated) is bool else None
-    if (setting.get('route') == remote_route_setting.ROUTE_REMOTE and
-            code == remote_route_setting.ROUTE_SETTING_REMOTE and
-            type(setting.get('host_entry')) is dict):
-        entries = setting.get('host_entries', [setting['host_entry']])
-        if (type(entries) is not list or not entries or
-                any(type(entry) is not dict for entry in entries)):
-            return refused
-        return (CLAUDE_ROUTE_REMOTE, tuple(entries), None,
-                setting.get('full_to_mac') is True, commands)
-    if (setting.get('route') == remote_route_setting.ROUTE_MAC and
-            code == remote_route_setting.ROUTE_SETTING_MAC):
-        return CLAUDE_ROUTE_MAC, None, None, False, commands
-    return refused
+    """Legacy stated value or the deployment decision for the first place."""
+    from .. import developer_place_selection
+    return developer_place_selection.select('claude', path).result()
 
 
 def remote_no_free_place(outcome):

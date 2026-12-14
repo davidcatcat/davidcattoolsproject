@@ -132,6 +132,15 @@ def _route_spec(entry):
     return {'executable': entry['executable'], 'signin': signin, 'confinement': 'place'}
 
 
+def legacy_commands(route, selection, config):
+    if selection['route'] != 'remote':
+        return False
+    stated = selection.get('remote_commands')
+    if route == 'claude':
+        return claude_run_commands.command_tool_wanted(stated, config)
+    return stated is True
+
+
 def _build(selections, default, hosts, test_setting, config):
     local = {'id': 'local', 'kind': 'local', 'capacity': 1,
              'routes': {route: UNAVAILABLE for route in ROUTES}}
@@ -143,10 +152,7 @@ def _build(selections, default, hosts, test_setting, config):
         if selection['route'] == 'mac':
             assignment['places'].append('local')
             continue
-        enabled = selection.get('remote_commands', False)
-        if route == 'claude':
-            enabled = claude_run_commands.command_tool_wanted(
-                selection.get('remote_commands'), config)
+        enabled = legacy_commands(route, selection, config)
         for entry in selection.get('host_entries', [selection['host_entry']]):
             connection = {k: entry[k] for k in ('host', 'user', 'repo_path')}
             connection.update(ssh_config=entry.get('ssh_config', False),
@@ -226,12 +232,30 @@ def read_settings(directory=None):
         view = _legacy(root, preview=False)
         _check_history(root, view)
         return view
+    return read_new_settings(root)
+
+
+def read_new_settings(root):
+    """Once a new file was observed, never fall back to the old settings."""
     view = _new(root)
     if any(_present(root / name) for name in OLD):
         _agree(view, _legacy(root, preview=True))
     _check_history(root, view)
     catalogue._bind_place_ids(str(root / NEW[0]), view.places)
     return view
+
+
+def developer_view(path):
+    """Use the paired view or the lossless legacy selection for just this route.
+
+    The offline converter also reads unrelated routes and test settings and
+    imposes catalogue limits. None may invalidate an old Developer dispatch.
+    """
+    root = Path(remote_route_setting._checked_path(path)).parent
+    if any(_present(root / name) for name in NEW):
+        return read_new_settings(root)
+    return remote_route_setting.read_route_setting(
+        path, several_hosts=True, full_to_mac=True, remote_commands=True)
 
 
 def _entry(place, route):

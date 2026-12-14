@@ -1306,7 +1306,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
         workflow_grant_base_commit=None, workflow_grant_issue=None,
         host_entry=None, head_sha=None, ref=None, account_name=None,
         dir_transport=None, process_transport=None, more_host_entries=(),
-        full_to_mac=False, remote_commands=False):
+        full_to_mac=False, remote_commands=False, selection=None, record_decision=None):
     """Invoke one bounded OpenCode run in the existing D6 task worktree.
 
     timeout_seconds None uses the opencode route default_timeout; a given value
@@ -1343,11 +1343,8 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
     raising that refusal. The proof is unchanged: any attempt that launched or
     may have launched ends the call.
 
-    remote_commands is the per-user OpenCode opt-in. Only a named host
-    receives Bash, and only after checking the tree of head_sha. When that
-    screen says no, the outcome (result or error) carries
-    COMMANDS_WITHHELD_CODE. Mac runs always build a fresh file-only
-    configuration, including on fallback.
+    Legacy remote_commands applies to hosts only. A deployment decides
+    separately before each attempt. Both paths keep the source screen.
 
     delivered_callback (optional, no arguments) is called once at the delivery
     boundary (#1502 WP-F design section 2.2 step 5): after os.write has
@@ -1381,15 +1378,29 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
     fallback_run_id = None
     no_free_place = None
     hosts = () if host_entry is None else (host_entry, *more_host_entries)
-    command_tool = False
+    deployed = selection is not None and selection.view is not None
+    sources_ok = None
     commands_code = None
-    if bool(hosts) and remote_commands is True:
-        if _command_sources_ok(root, head_sha):
-            command_tool = True
-        else:
-            # The tool is withheld; the run's outcome says so by fixed code.
-            commands_code = COMMANDS_WITHHELD_CODE
+
+    def commands_for(position):
+        nonlocal sources_ok
+        decision = selection.decide(position) if selection is not None else None
+        if decision is not None and decision.refusal:
+            record_decision(decision)
+            _reject(decision.refusal)
+        wanted = (decision.enabled if decision is not None else
+                  position < len(hosts) and remote_commands is True)
+        if wanted and sources_ok is None:
+            sources_ok = _command_sources_ok(root, head_sha)
+        withheld = COMMANDS_WITHHELD_CODE if wanted and not sources_ok else None
+        if decision is not None and (position or withheld):
+            record_decision(decision, withheld)
+        if deployed and withheld:
+            _reject(withheld)
+        return wanted and not withheld, withheld
+
     for position, entry in enumerate(hosts):
+        command_tool, commands_code = commands_for(position)
         try:
             return _run_remote(
                 host_entry=entry, root=root, read_paths=read_paths,
@@ -1420,7 +1431,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
             if _no_free_place(exc):
                 if no_free_place is None:
                     no_free_place = exc
-            elif exc.fallback_reason is None:
+            elif deployed or exc.fallback_reason is None:
                 raise
             else:
                 fallback_reason = exc.fallback_reason
@@ -1430,6 +1441,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
             raise no_free_place
         fallback_reason = (_REMOTE_FULL_FALLBACK if fallback_reason is None
                            else _REMOTE_FULL_OR_UNREACHABLE_FALLBACK)
+    local_commands, _ = commands_for(len(hosts))
     executable = executable or shutil.which('opencode')
     if not executable or not os.path.isabs(executable):
         _reject('OPENCODE_RUNTIME_UNAVAILABLE')
@@ -1441,6 +1453,10 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
         _reject('OPENCODE_SOURCE_CHANGED')
     config = configuration(read_paths=read_paths, write_paths=write_paths,
                            model=model, steps=steps)
+    if local_commands:
+        config['permissions'].append({
+            'action': opencode_run_commands.COMMAND_ACTION,
+            'resource': '*', 'effect': 'allow'})
     config_text = json.dumps(config, ensure_ascii=True, sort_keys=True,
                              separators=(',', ':'), allow_nan=False)
     started = time.monotonic()

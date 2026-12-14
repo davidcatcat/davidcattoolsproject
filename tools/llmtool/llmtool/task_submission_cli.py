@@ -49,6 +49,7 @@ from . import direct_reassignment
 from . import opencode_direct_developer
 from . import developer_stderr
 from . import developer_run_place
+from . import developer_place_selection
 from . import claude_run_commands
 from . import codex_direct_developer
 from . import worker_dispatch
@@ -89,7 +90,7 @@ from .developer_routes.claude import (CLAUDE_ROUTE_MAC, CLAUDE_ROUTE_REMOTE,
                                       REMOTE_OUTCOME_ACCEPTED, REMOTE_OUTCOME_FAILED,
                                       REMOTE_OUTCOME_UNKNOWN, claude_route_setting_path,
                                       remote_no_free_place, run_remote_claude,
-                                      select_claude_hosts, select_claude_hosts_and_commands,
+                                      select_claude_hosts,
                                       select_claude_route)
 from . import gw_agent_callsite, gw_agent_wiring
 from . import gw_agent_partial_restore
@@ -8438,7 +8439,7 @@ def select_opencode_route(path):
     OPENCODE_ROUTE_REMOTE (``host_entry`` is the one validated host entry, or
     the list of them in order when the setting names several, #4028) or
     OPENCODE_ROUTE_REFUSED (``refusal_code`` is the reader's fixed code). The
-    reader writes nothing and starts no process or connection.
+    paired reader binds catalogue ids but starts no process or connection.
     """
     return _opencode_route_selection(path)[:3]
 
@@ -8448,30 +8449,8 @@ def _opencode_route_selection(path):
 
 
 def _opencode_run_settings(path):
-    """One read decides the hosts, Mac fallback and remote command permission."""
-    from . import remote_route_setting
-    try:
-        setting = remote_route_setting.read_route_setting(
-            path, several_hosts=True, full_to_mac=True, remote_commands=True)
-    except Exception:
-        setting = None
-    if type(setting) is not dict:
-        return OPENCODE_ROUTE_REFUSED, None, OPENCODE_ROUTE_SETTING_UNREADABLE, False, False
-    code = setting.get('code')
-    if setting.get('ok') is not True:
-        if type(code) is not str or re.fullmatch(r'[A-Z0-9_]{1,64}', code) is None:
-            code = OPENCODE_ROUTE_SETTING_UNREADABLE
-        return OPENCODE_ROUTE_REFUSED, None, code, False, False
-    if (setting.get('route') == remote_route_setting.ROUTE_REMOTE and
-            code == remote_route_setting.ROUTE_SETTING_REMOTE and
-            type(setting.get('host_entry')) is dict):
-        return (OPENCODE_ROUTE_REMOTE,
-                setting.get('host_entries', setting['host_entry']), None,
-                setting.get('full_to_mac') is True, setting.get('remote_commands') is True)
-    if (setting.get('route') == remote_route_setting.ROUTE_MAC and
-            code == remote_route_setting.ROUTE_SETTING_MAC):
-        return OPENCODE_ROUTE_MAC, None, None, False, False
-    return OPENCODE_ROUTE_REFUSED, None, OPENCODE_ROUTE_SETTING_UNREADABLE, False, False
+    """One read decides the hosts, fallback and first command decision."""
+    return developer_place_selection.select('opencode', path).result()
 
 
 # #3987: why a run with named hosts ran on the Mac, by its fallback_reason.
@@ -8610,12 +8589,13 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
     code before any provider run; a remote result is stored under the remote
     run's own code. opencode_direct_developer.run decides the only fallbacks:
     to the next named host (#4028), and to the Mac when every named host is
-    proven unreachable or, with the setting's full_to_mac on, full.
+    proven unreachable or, with the setting's full_to_mac on, full. A
+    deployment allows overflow only on full, never on connection failure.
     """
     timeout = _delegate_timeout(args, 'opencode')
-    (opencode_route, remote_entry, setting_refusal,
-     full_to_mac, remote_commands) = _opencode_run_settings(
-        opencode_route_setting_path() if route_setting_path is None else route_setting_path)
+    selection = developer_place_selection.select(
+        'opencode', opencode_route_setting_path() if route_setting_path is None else route_setting_path)
+    opencode_route, remote_entry, setting_refusal, full_to_mac, remote_commands = selection.result()
     more_entries = []
     if type(remote_entry) is list:
         remote_entry, *more_entries = remote_entry
@@ -8805,6 +8785,14 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
     except TaskStoreConflict:
         raise LLMToolError(
             'developer assignment already exists; duplicate dispatch refused') from None
+
+    def record_decision(decision, withheld=None):
+        developer_place_selection.record(store, task, developer, decision, withheld=withheld)
+
+    try:
+        record_decision(selection.first)
+    except (LLMToolError, OSError, ValueError):
+        setting_refusal = setting_refusal or 'COMMAND_RECORD_UNAVAILABLE'
     if setting_refusal is not None:
         # #3987: a refused route setting ends the dispatch before any provider
         # run, as an unavailable outcome under its own code.
@@ -8895,6 +8883,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
             dir_transport=remote_dir_transport,
             process_transport=remote_process_transport,
             **({'more_host_entries': tuple(more_entries)} if more_entries else {}),
+            selection=selection, record_decision=record_decision,
             **({'remote_commands': True} if remote_commands else {}),
             **({'full_to_mac': True} if full_to_mac else {}))
         run_place.returned(result)
@@ -10567,22 +10556,14 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     route_config = dict(route_value)
     claude_profile = _claude_developer_profile(route_config)
     model, effort, config_dir = claude_profile
-    # #3718 R-4: the explicit route setting; no file means the Mac. #4028 and
-    # #3987: it may name several hosts in order, and let a run that finds no
-    # free place on any of them go to the Mac.
-    # #4159: the same one read also gives the setting's own remote_commands
-    # value (None when it does not state one).
-    (claude_route, remote_entries, setting_refusal, full_to_mac,
-     stated_commands) = select_claude_hosts_and_commands(
-        claude_route_setting_path() if route_setting_path is None else route_setting_path)
-    # #4139 (Owner 2026-12-12, #4139 relay c7648178479 decision 2): only a run
-    # sent to a named host may get the command tool, and only with the
-    # remote_commands value on: the user route setting's when it states one
-    # (#4159), else the route configuration's. run_remote_claude marks only
-    # the request it hands to run_route inside the remote run; a Mac run,
-    # also one a full host sends to the Mac, never carries it.
-    command_tool = (claude_route == CLAUDE_ROUTE_REMOTE and
-                    claude_run_commands.command_tool_wanted(stated_commands, config))
+    selection = developer_place_selection.select(
+        'claude', claude_route_setting_path() if route_setting_path is None else route_setting_path,
+        config=config, account=getattr(claude_profile, 'account', None))
+    claude_route, remote_entries, setting_refusal, full_to_mac, _ = selection.result()
+    # One conditional prompt covers later hosts with a different permission.
+    command_tool = (selection.first is not None and selection.first.enabled)
+    if selection.view is not None:
+        command_tool = bool(selection.view.setting.assignment('claude-developer').commands)
     # Set only when a run goes to the Mac because no named host had a free place.
     run_place = None
     # #3963: where the run was sent (developer.run_place): set once a named
@@ -10708,6 +10689,10 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             raise LLMToolError('START_RETRY_CONFLICT: the Task changed before the retry '
                                'write; nothing was written') from None
         raise LLMToolError('developer assignment already exists; duplicate dispatch refused') from None
+    try:
+        developer_place_selection.record(store, task, developer, selection.first)
+    except (LLMToolError, OSError, ValueError):
+        setting_refusal = setting_refusal or 'COMMAND_RECORD_UNAVAILABLE'
     if setting_refusal is not None:
         # #3718 R-4: a refused route setting ends the run before any provider
         # call, with no local run, as an unavailable outcome under its own code.
@@ -10768,6 +10753,13 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             for position, entry in enumerate(remote_entries):
                 # #3963: a gate refusal before this host's call belongs to no host.
                 place_record = None
+                decision = selection.decide(position)
+                if position:
+                    developer_place_selection.record(store, task, developer, decision)
+                if decision.refusal:
+                    return _record_claude_remote_outcome(
+                        store, task['task_id'], developer, model,
+                        'DEVELOPER_UNAVAILABLE', decision.refusal)
                 # #3718 R-4: a fresh dispatch gate before the remote run starts
                 # admission, a host hold check or the directory preparation: a
                 # revoked dispatch or a changed binding reaches no host at all.
@@ -10796,7 +10788,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     snapshot=capture_snapshot, run_route_fn=route_runner,
                     dir_transport=remote_dir_transport,
                     process_transport=remote_process_transport,
-                    command_tool=command_tool)
+                    command_tool=decision.enabled)
                 if not remote_no_free_place(remote_run):
                     # Launched, uncertain or refused for another reason: the
                     # run ends with this host; no other host and no Mac run.
@@ -10814,7 +10806,13 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 if full_to_mac:
                     remote_run = None
         if remote_run is None:
+            local = selection.decide(len(selection.entries))
             if claude_route == CLAUDE_ROUTE_REMOTE:
+                developer_place_selection.record(store, task, developer, local)
+                if local.refusal:
+                    return _record_claude_remote_outcome(
+                        store, task['task_id'], developer, model,
+                        'DEVELOPER_UNAVAILABLE', local.refusal)
                 # #3987: full_to_mac is on and every named host answered with no
                 # free place (busy or held) and NOT_LAUNCHED: this run started
                 # nothing on any host, so the same request runs on the Mac.
@@ -10832,6 +10830,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     raise RouteError('BLOCKED_WRITE_ISOLATION') from None
                 route.config['executable'] = executable
                 route_request = dict(route_request, executable=executable)
+            if local.enabled:
+                route_request[claude_run_commands.REQUEST_KEY] = True
             execute = run_route if route_runner is None else route_runner
 
             def mark_mac_started(_pid):
