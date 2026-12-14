@@ -19,6 +19,7 @@ from typing import Any, Callable, Sequence
 from . import remote_run_dir
 from . import remote_run_process
 from . import remote_run_result
+from . import remote_run_test_request
 from .developer_routes.base import MAX_STDERR_BYTES, MAX_STDOUT_BYTES, RouteError
 
 REMOTE_RUN_ACCEPTED = 'REMOTE_RUN_ACCEPTED'
@@ -1129,8 +1130,16 @@ def run_remote_developer(
     max_stdout_bytes: int = _DEFAULT_MAX_STDOUT_BYTES,
     max_stderr_bytes: int = _DEFAULT_MAX_STDERR_BYTES,
     history_files: Mapping[str, bytes] | None = None,
+    request_tests: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run one complete remote Developer execution for ``account_name`` on ``host_entry``.
+
+    With request_tests, /tmp/llmtool-tests/request-tests asks the supervisor
+    to call request_tests(directory=..., timeout=...) with the prepared path
+    and remaining seconds. It returns (response, record pair) or (code, None).
+    The callback must respect that budget and supply already screened text.
+    test_requests counts requests received, including one interrupted by a
+    stop. Its results list holds (exit status, output digest) per answer.
 
     Every returned result names ``launch_state``: ``LAUNCHED``, ``NOT_LAUNCHED``
     or ``UNCERTAIN`` (#3897). ``NOT_LAUNCHED`` is named only when no command
@@ -1224,7 +1233,7 @@ def run_remote_developer(
             raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
         if (type(head_sha) is not str or remote_run_dir._SHA.fullmatch(head_sha) is None or
                 type(ref) is not str or remote_run_dir._REF.fullmatch(ref) is None or
-                not callable(run_fn)):
+                not callable(run_fn) or (request_tests is not None and not callable(request_tests))):
             raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
         if port is not None:
             raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
@@ -1310,6 +1319,7 @@ def run_remote_developer(
     remote_dir: str | None = None
     call_launch_states: list[str] = []
     stop_extra = {}
+    requests = remote_run_test_request.Requests(request_tests) if request_tests is not None else None
     launch_record_path: str | None = None
     removed_by_step = False
     removal_state: Any = None
@@ -1398,6 +1408,7 @@ def run_remote_developer(
                 max_stderr_bytes=max_stderr_bytes,
                 launch_record_path=launch_record_path,
                 transport=tracked_process_transport,
+                requests=requests,
                 use_user_ssh_config=entry.get('ssh_config', False),
             )
 
@@ -1666,6 +1677,8 @@ def run_remote_developer(
                 last_log_bytes = last_log_bytes[:remote_run_process.MAX_AGY_LOG_BYTES]
         log_text = last_log_bytes.decode('utf-8', 'replace')
     log_extra = {'log': log_text} if cli == 'agy' else {}
+    if requests is not None:
+        log_extra['test_requests'] = {'count': requests.count, 'results': list(requests.results)}
     if cleanup_uncertain:
         return {
             'ok': False,

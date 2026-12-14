@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from typing import Any, Callable, Sequence
 
 from . import claude_run_commands, opencode_run_commands, remote_run_codex_kind, remote_sandbox_evidence
+from . import remote_run_test_request
 from .developer_routes.base import MAX_STDERR_BYTES, MAX_STDOUT_BYTES, RouteError
 
 # #4139: the command limits the host script and the receipt filter keep a
@@ -923,7 +924,13 @@ def _drain_status(status_r, data):
             return 'invalid'
 
 
+# Optional request channel
+_write_packet = None
+
+
 def _write_frame(data):
+    if _write_packet is not None:
+        return _write_packet(data)
     sys.stdout.buffer.write(data)
     sys.stdout.buffer.flush()
 
@@ -1702,6 +1709,13 @@ def _main():
         _write_frame(b'R SANDBOX_REFUSED\n')
         return 0
     sandbox_args, cli_real, cfg_real = plan
+    listener = None
+    if _write_packet is not None:
+        try:
+            listener = _request_listener(sandbox_args, launch_interpreter)
+        except OSError:
+            _write_frame(b'R SANDBOX_REFUSED\n')
+            return 0
     if cfg_real is not None:
         # The CLI gets the resolved config path, the one the plan binds and
         # protects, never the name as given (#3915 F1).
@@ -1939,6 +1953,9 @@ def _main():
         except Exception:
             # The caller is gone (the spawn frame could not be sent).
             return 1
+        if listener is not None:
+            # Blocked clients and replies must never hold up process cleanup.
+            threading.Thread(target=_serve_requests, args=(listener,), daemon=True).start()
         selector = selectors.DefaultSelector()
         poller = None
         if hasattr(select, 'poll'):
@@ -2358,15 +2375,19 @@ def _start_anchored_transport(
     """
     argv_list = list(argv)
     script_bytes = script.encode('utf-8')
+    channel = getattr(wait, 'request_channel', None)
     read_fd, write_fd = os.pipe()
     state: dict[str, Any] = {}
     done = threading.Event()
 
     def _work() -> None:
+        source = None
         try:
+            if channel is not None:
+                source = channel.start(script_bytes)
             state['result'] = subprocess.run(
                 argv_list,
-                input=script_bytes,
+                **({'input': script_bytes} if source is None else {'stdin': source}),
                 stdout=write_fd,
                 stderr=subprocess.PIPE,
                 timeout=max(wait.final_deadline - time.monotonic(), 0.001),
@@ -2376,6 +2397,8 @@ def _start_anchored_transport(
         except BaseException as exc:  # handed to the waiting thread
             state['error'] = exc
         finally:
+            if source is not None:
+                source.close()
             try:
                 os.close(write_fd)
             except OSError:
@@ -2410,7 +2433,7 @@ def _start_anchored_transport(
                 if not chunk:
                     eof = True
                     break
-                received.extend(chunk)
+                received.extend(channel.feed(chunk) if channel is not None else chunk)
                 if (not started and len(received) >= len(_STARTED_HEADER) and
                         received.startswith(_STARTED_HEADER)):
                     # The host's clock started when it wrote this header.
@@ -2425,6 +2448,8 @@ def _start_anchored_transport(
         if not done.is_set():
             raise subprocess.TimeoutExpired(argv_list, float(wait), output=bytes(received))
     finally:
+        if channel is not None:
+            channel.close()
         os.close(read_fd)
 
     error = state.get('error')
@@ -2892,6 +2917,7 @@ def build_remote_runner(
     transport: Callable[[Sequence[str], str, int | float], Any] | None = None,
     sandbox_executable: str | None = None,
     use_user_ssh_config: bool = False,
+    requests: remote_run_test_request.Requests | None = None,
 ) -> Callable[[Sequence[str], Any, Mapping[str, str] | None, int | float], tuple[int, bytes, bytes]]:
     """Return a runner for ``run_route`` that executes the command on a remote host via SSH.
 
@@ -3072,6 +3098,8 @@ def build_remote_runner(
     if valid_port is not None:
         ssh_argv.extend(['-p', str(valid_port)])
     ssh_argv.extend([f'{valid_user}@{valid_host}', 'python3', '-'])
+    if requests is not None:
+        ssh_argv[-1:] = ['-I', '-S', '-c', remote_run_test_request.LOADER]
 
     def runner(
         argv: Sequence[str],
@@ -3176,6 +3204,8 @@ def build_remote_runner(
             json.dumps(payload, ensure_ascii=True, separators=(',', ':')).encode('ascii')
         ).decode('ascii')
         script = _REMOTE_SCRIPT_TEMPLATE.replace('__PAYLOAD_B64__', encoded_payload, 1)
+        if requests is not None:
+            script = script.replace('_write_packet = None', remote_run_test_request.HOST, 1)
 
         now = time.monotonic()
         if caller_deadline - now <= 0:
@@ -3194,6 +3224,9 @@ def build_remote_runner(
             report_after_start=report_after_start,
             final_deadline=final_deadline,
         )
+        if requests is not None:
+            report_wait.request_channel = remote_run_test_request.Channel(
+                requests, valid_dir, valid_timeout, completion_deadline)
         progress = _new_launch_progress()
         # From here on the command may reach the host: only the host's own
         # frames can prove a launch or a non-launch.
