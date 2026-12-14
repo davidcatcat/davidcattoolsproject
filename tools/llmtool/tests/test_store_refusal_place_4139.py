@@ -151,7 +151,7 @@ class StoreRefusalPlaceTests(unittest.TestCase):
         )
         args = SimpleNamespace(
             task_id=rec['task_id'], executor_task='executor-1',
-            provider='opencode', mode='direct', selection_source='SPEC',
+            provider='opencode', mode='direct', selection_source='USER',
             read_path=['a.py'], write_path=['a.py'],
             acceptance=['Do the change.'], egress_basis='test basis',
             timeout=None, reassign_from=None, context_stdin=False,
@@ -187,13 +187,16 @@ class StoreRefusalPlaceTests(unittest.TestCase):
             stack.enter_context(patch.object(submission_cli, '_reject_claude_reserved_d6'))
             stack.enter_context(patch.object(submission_cli, '_validate_delegate_workflow_grants'))
             stack.enter_context(patch.object(submission_cli, '_opencode_developer_profile',
-                                             return_value=('test-model', 10)))
+                                             return_value=('opencode/test-model', 10)))
             stack.enter_context(patch.object(submission_cli, '_developer_card_prefix',
                                              return_value=('', 'c' * 64)))
             stack.enter_context(patch.object(submission_cli, '_remote_receipt_test_policy',
                                              return_value='LOCAL'))
-            stack.enter_context(patch.object(submission_cli, '_dispatch_quota_basis',
-                                             return_value=None))
+            stack.enter_context(patch.object(
+                submission_cli, '_dispatch_quota_basis',
+                return_value={'worker_key': 'opencode-developer', 'status': 'UNKNOWN',
+                              'observation': None,
+                              'unknown_reason': submission_cli.QUOTA_BASIS_UNKNOWN_REASON}))
             stack.enter_context(patch.object(submission_cli, '_delegate_chain_gate',
                                              side_effect=lambda _a, _s, _b, fn: fn()))
             stack.enter_context(patch.object(store, 'd6_bind_compare_and_update',
