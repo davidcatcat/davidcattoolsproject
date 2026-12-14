@@ -7599,7 +7599,11 @@ def _store_accepts_direct_execution(developer):
             execution['cleanup_status'] != 'CONFIRMED' or
             type(digest) is not str or re.fullmatch(r'[0-9a-f]{64}', digest) is None or
             not _bounded_int(execution['elapsed_ms'], 0, 86_400_000) or
-            not _bounded_int(execution['source_bytes'], 0, 5 * 1024 * 1024) or
+            # A finished run records any whole source size of zero or more,
+            # exactly as TaskStore does (no upper bound).
+            (execution['source_bytes'] is not None and
+             (type(execution['source_bytes']) is not int or
+              execution['source_bytes'] < 0)) or
             not _bounded_int(execution['source_file_count'], 1, DEVELOPER_TASK_MAX_PATHS) or
             (manifest is not None and
              (type(manifest) is not str or

@@ -3242,6 +3242,11 @@ class GwAgentRealStoreTests(unittest.TestCase):
                   'source_manifest_sha256': 'b' * 64}
         for name, mutate in (('elapsed-zero', set_(elapsed_ms=0)),
                              ('elapsed-max', set_(elapsed_ms=86_400_000)),
+                             # A finished run is recorded whatever the files'
+                             # total size: 5,309,975 bytes is above 5 MiB and
+                             # the store accepts it.
+                             ('source-bytes-over-5-mib',
+                              set_(**{**source, 'source_bytes': 5_309_975})),
                              # #2281: the old 32 bound and the new 1024 bound
                              # are both accepted; 1025 is refused above.
                              ('source-files-33', set_(**{**source, 'source_file_count': 33})),
