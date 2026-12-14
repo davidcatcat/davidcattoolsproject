@@ -241,7 +241,10 @@ byte and wall-time budgets. No fallback model is ever used.
     counts, codes and digests: path digests, the SHA-256 of what was sent, and
     redaction counts. The exception is a `command_end` tool record, which
     includes the screened command text, exit code and timeout flag. It
-    never includes command output.
+    never includes command output. A `model_call` record whose `finish_reason`
+    is `length` also records `text_bytes`, `reasoning_bytes` (0 when the
+    provider reply has no reasoning field) and `tool_argument_bytes` for the
+    cut reply, alongside `tool_calls`; no part of its content is kept.
 - **`audit_sha256`.** `audit_sha256` in `result.json` is the digest of the final
   record. `api_agent_gateway.audit.verify(path)` re-checks the chain.
 - **Limit.** The chain detects tampering after the fact. It does not protect

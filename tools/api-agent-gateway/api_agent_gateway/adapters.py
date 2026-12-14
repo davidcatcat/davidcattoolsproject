@@ -32,6 +32,19 @@ class ModelReply:
     served_model: str
     usage: Optional[dict]
     finish_reason: Optional[str]
+    reasoning_bytes: int = 0
+
+
+def _reasoning_bytes(msg: Any) -> int:
+    """Size of the provider's reasoning field, if any; its text is never kept."""
+    if not isinstance(msg, dict):
+        return 0
+    total = 0
+    for key in ('reasoning_content', 'reasoning'):
+        value = msg.get(key)
+        if isinstance(value, str):
+            total += len(value.encode('utf-8'))
+    return total
 
 
 def _clean_message(msg: Any) -> dict:
@@ -141,8 +154,9 @@ class OpenAIChatTools:
         served = obj.get('model')
         served = served[:200] if isinstance(served, str) and served else 'UNKNOWN'
         reason = choices[0].get('finish_reason')
-        return ModelReply(_clean_message(choices[0].get('message')), served, _usage(obj.get('usage')),
-                          reason if isinstance(reason, str) else None)
+        raw_message = choices[0].get('message')
+        return ModelReply(_clean_message(raw_message), served, _usage(obj.get('usage')),
+                          reason if isinstance(reason, str) else None, _reasoning_bytes(raw_message))
 
 
 def make_adapter(profile: Profile, api_key: Optional[str]):
