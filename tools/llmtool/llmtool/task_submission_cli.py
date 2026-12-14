@@ -12115,8 +12115,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
             return persist_failure(_GW_AGENT_RESULT_WRITE_REJECTED,
                                    state='DEVELOPER_OUTCOME_UNKNOWN',
                                    error_cause=_error_cause(exc),
-                                   result_recorded=recorded,
-                                   refusal_exc=exc)
+                                   refusal_exc=exc,
+                                   result_recorded=recorded)
     except BaseException:
         # An interrupted result write is in doubt: nothing is settled.
         partial_hook = None
