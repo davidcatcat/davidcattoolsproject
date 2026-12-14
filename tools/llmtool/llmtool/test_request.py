@@ -1,8 +1,10 @@
 """Answer how one run may test its own work (#4139).
 
 This module only answers the question. It runs no test, changes no prompt and
-no setting. It deliberately uses no other ``llmtool`` module, and nothing
-imports it yet; the run is wired to it in a later item.
+no setting. It deliberately uses no other ``llmtool`` module. Its only user is
+``developer_place_selection`` (#4199), whose answer chooses the test line of
+the Claude and OpenCode Developer prompts; the test request itself is not
+built yet.
 """
 
 from __future__ import annotations
