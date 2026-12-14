@@ -19,6 +19,7 @@ __all__ = [
     "TEST_REQUEST",
     "TestRequestError",
     "resolve_test_route",
+    "test_place_for_request",
 ]
 
 #: The one fixed code carried by every refusal.
@@ -80,3 +81,35 @@ def resolve_test_route(
     if place_id in in_run_place_ids:
         return TESTS_IN_RUN_DIRECTORY
     return TEST_REQUEST
+
+
+def test_place_for_request(exact_head: Any, places: Any) -> dict | None:
+    """Return the test place a test request may use, or ``None``.
+
+    ``exact_head`` must be a list or tuple of place ids, ``places`` a
+    mapping of place id to place. Only the first id counts: when its place
+    is of kind ``'ssh'``, a new mapping of exactly that place's ``user``,
+    ``host`` and ``repo_path`` comes back, and no later place is ever
+    chosen. An empty list, a first place of another kind, an id the mapping
+    does not hold, a place that lacks one of the three values, or
+    arguments of the wrong kind give ``None``. Neither argument is changed.
+    """
+    if not isinstance(exact_head, (list, tuple)):
+        return None
+    if not exact_head:
+        return None
+    if not isinstance(places, dict):
+        return None
+    try:
+        place = places.get(exact_head[0])
+    except TypeError:
+        return None
+    if not isinstance(place, dict):
+        return None
+    if place.get('kind') != 'ssh':
+        return None
+    for key in ('user', 'host', 'repo_path'):
+        if key not in place:
+            return None
+    return {'user': place['user'], 'host': place['host'],
+            'repo_path': place['repo_path']}

@@ -137,5 +137,89 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(users, ['developer_place_selection.py'])
 
 
+class TestPlaceForRequestTests(unittest.TestCase):
+    def test_a_first_ssh_place_gives_just_its_three_values(self):
+        places = {'dev-1': {'kind': 'ssh', 'user': 'tester',
+                            'host': 'box.example.test',
+                            'repo_path': '/srv/git/project'}}
+        self.assertEqual(
+            tr.test_place_for_request(['dev-1'], places),
+            {'user': 'tester', 'host': 'box.example.test',
+             'repo_path': '/srv/git/project'})
+        # The same answer when the ids come as a tuple.
+        self.assertEqual(
+            tr.test_place_for_request(('dev-1',), places),
+            {'user': 'tester', 'host': 'box.example.test',
+             'repo_path': '/srv/git/project'})
+
+    def test_only_the_first_place_counts(self):
+        places = {
+            'web-1': {'kind': 'web', 'url': 'https://box.example.test'},
+            'dev-1': {'kind': 'ssh', 'user': 'tester',
+                      'host': 'box.example.test',
+                      'repo_path': '/srv/git/project'},
+        }
+        self.assertIsNone(
+            tr.test_place_for_request(['web-1', 'dev-1'], places))
+
+    def test_every_other_case_gives_none(self):
+        places = {'dev-1': {'kind': 'ssh', 'user': 'tester',
+                            'host': 'box.example.test',
+                            'repo_path': '/srv/git/project'}}
+        missing_repo = {'dev-1': {'kind': 'ssh', 'user': 'tester',
+                                  'host': 'box.example.test'}}
+        cases = [
+            ('an empty list', [], places),
+            ('a first place of another kind', ['web-1'], places),
+            ('an id the places do not hold', ['gone-1'], places),
+            ('a place without repo_path', ['dev-1'], missing_repo),
+            ('an id that is not text', [7], places),
+        ]
+        for name, head, mapping in cases:
+            with self.subTest(name=name):
+                self.assertIsNone(tr.test_place_for_request(head, mapping))
+
+    def test_arguments_of_the_wrong_kind_give_none(self):
+        places = {'dev-1': {'kind': 'ssh', 'user': 'tester',
+                            'host': 'box.example.test',
+                            'repo_path': '/srv/git/project'}}
+        for head in ('dev-1', {'dev-1'}, {'dev-1': True}, None,
+                     iter(['dev-1']), 7):
+            with self.subTest(kind=type(head).__name__):
+                self.assertIsNone(tr.test_place_for_request(head, places))
+        for mapping in ({'dev-1'}, ('dev-1',), None):
+            with self.subTest(kind=type(mapping).__name__):
+                self.assertIsNone(tr.test_place_for_request(['dev-1'], mapping))
+
+    def test_the_arguments_are_equal_before_and_after(self):
+        head = ['dev-1', 'web-1']
+        places = {
+            'dev-1': {'kind': 'ssh', 'user': 'tester',
+                      'host': 'box.example.test',
+                      'repo_path': '/srv/git/project',
+                      'note': 'kept out of the answer'},
+            'web-1': {'kind': 'web', 'url': 'https://box.example.test'},
+        }
+        self.assertEqual(
+            tr.test_place_for_request(head, places),
+            {'user': 'tester', 'host': 'box.example.test',
+             'repo_path': '/srv/git/project'})
+        self.assertEqual(head, ['dev-1', 'web-1'])
+        self.assertEqual(places, {
+            'dev-1': {'kind': 'ssh', 'user': 'tester',
+                      'host': 'box.example.test',
+                      'repo_path': '/srv/git/project',
+                      'note': 'kept out of the answer'},
+            'web-1': {'kind': 'web', 'url': 'https://box.example.test'},
+        })
+        # The None answers leave their arguments unchanged too.
+        self.assertIsNone(tr.test_place_for_request([], {}))
+        self.assertEqual([], [])
+        self.assertEqual({}, {})
+        refused_head = 'dev-1'
+        self.assertIsNone(tr.test_place_for_request(refused_head, places))
+        self.assertEqual(refused_head, 'dev-1')
+
+
 if __name__ == '__main__':
     unittest.main()
