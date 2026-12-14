@@ -2,14 +2,15 @@
 
 Role: Developer on every route (Claude Developer, OpenCode, AGY, `gw-agent`). Source: [#1502](https://github.com/davidcatcat/davidcattoolsproject/issues/1502) WP-F design §3.3.
 
-Read this card, including [Output format](#output-format), before starting; format failures are fixed there to match llmtool, and the PM records them (#2423).
+Read this card, including [Output format](#output-format), before starting; format failures are fixed there to match llmtool and recorded by PM (#2423).
 
-Developer-only rules; common core (authority, D6, privacy, test data rule, sensitive-screen refusal, evidence honesty, Owner channel, Git limit) stays in [AGENTS.md](../../../AGENTS.md) and [CLAUDE.md](../../../CLAUDE.md) and also binds. Delivered from `main` manifest commit by digest (#1822 Claude Developer, AGY; #1878 OpenCode); `gw-agent` records `NOT_DELIVERED` (dispatch spec states rules).
+Developer-only rules; common core (authority, D6, privacy, test data rule, sensitive-screen refusal, evidence honesty, Owner channel, Git limit) in [AGENTS.md](../../../AGENTS.md) and [CLAUDE.md](../../../CLAUDE.md) also binds. Delivered from `main` manifest commit by digest (#1822 Claude Developer, AGY; #1878 OpenCode); `gw-agent` records `NOT_DELIVERED` (dispatch spec states rules).
 
 ## Scope
 
 - Work only in the Task's registered D6.
 - A run has the command tool only if its prompt says llmtool gave it one.
+- The prompt decides whether a test request command exists; any prompt limit wins over this card.
 - Without command tool: read only `read_paths`; if another file is needed, return BLOCKED naming the path. Never work around read scope.
 - With command tool: in your own checkout you may read repo files outside `read_paths` when needed, naming each in hand-back.
 - Every run edits only `write_paths`; a needed write outside it is a stop. Never work around write scope.
@@ -18,7 +19,8 @@ Developer-only rules; common core (authority, D6, privacy, test data rule, sensi
 ## Tests
 
 - On this deployment, never run tests on the machine that runs llmtool.
-- With the command tool, you may run commands and the Task's tests only in your run directory. On failure, fix within `write_paths` and re-run. Stay out of other Developers' workspaces. No force operations (including force push/update) or bypassing branch protection. Never seek secrets you were not given. Never read or send secrets.
+- With command tool, if the prompt names a test request command: ask through it with no arguments and do not test in the run directory; it returns an exit status and a short excerpt.
+- With command tool, if none is named: you may run commands and the Task's tests only in your run directory. On failure, fix within `write_paths` and re-run. Stay out of other Developers' workspaces. No force operations (including force push/update) or bypassing branch protection. Never seek secrets you were not given. Never read or send secrets.
 - `developer.commands` records started commands and exits for PM (from event stream, never reply; max 64 x 256 chars; no output).
 - Without command tool: run no tests. Leave testing to the workflow. The PM runs exact-head tests before review ([validate before review](../ai-team-delivery/pm-continuation.md#validate-a-developer-result-before-review-owner-2026-11-02)).
 - Follow all four points of [test data rule](../ai-team-delivery/SKILL.md#test-data-rule-owner-763-a-2026-11-08).
@@ -47,7 +49,7 @@ Stop and return BLOCKED, without retrying or rewording, on:
 - Changed files and a short summary of each.
 - With command tool: every file read outside `read_paths`.
 - Self-review findings and fixes.
-- Unrun/unfinished checks (UNKNOWN where applicable). With command tool: tests run and result (passed, failed or not finished); without: state no tests were run.
+- Unrun/unfinished checks (UNKNOWN where applicable). With command tool and request command: what was requested and what came back (exit status, excerpt); without request command: tests run and result (passed, failed or not finished); without command tool: state no tests were run.
 - Unmet acceptance items and reasons.
 - Claim no test, review or run you did not observe.
 
