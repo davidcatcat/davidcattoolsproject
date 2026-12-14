@@ -9,6 +9,7 @@ import re
 
 from . import deployment_setting as deployment
 from . import place_catalogue, remote_route_setting as legacy, settings_migration as migration
+from . import test_request
 
 
 def probe_boundary(route, place, spec):
@@ -68,6 +69,28 @@ class Selection:
         ability = deployment.command_ability(
             self.view.setting, self.route + '-developer', self.route, name, evidence=evidence)
         return Decision('deployment', evidence, ability)
+
+    def in_run_tests(self):
+        """#4199: may the prompt tell this run to test inside its run directory?
+
+        None with the old settings (or a refused read): the prompts keep the
+        text of main. With the new pair, True only when the role's commands
+        are on at one place or more and test_request.resolve_test_route
+        answers TESTS_IN_RUN_DIRECTORY for every such place, from this
+        selection's own settings snapshot (no file is read again). Otherwise
+        False, also when an input is refused. Never raises.
+        """
+        if self.view is None:
+            return None
+        try:
+            setting = self.view.setting
+            places = sorted(setting.assignment(self.route + '-developer').commands)
+            in_run = setting.tests.in_run
+            return bool(places) and all(
+                test_request.resolve_test_route(True, name, in_run) ==
+                test_request.TESTS_IN_RUN_DIRECTORY for name in places)
+        except Exception:
+            return False
 
     def result(self):
         """Compatibility with the delegates' public five-part selectors."""

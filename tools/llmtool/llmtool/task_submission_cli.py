@@ -6715,12 +6715,24 @@ def _refresh_d6_binding_after_bootstrap(registration, snapshot, *, error_type,
     return refreshed
 
 
+# #4199: the test sentences of an OpenCode Developer prompt under the new
+# settings pair when in-run tests are not allowed at every place with commands
+# on (Selection.in_run_tests() is False).
+_OPENCODE_NO_TESTS = (
+    'Only if the host provides Bash, run relevant commands inside the run directory. '
+    'Do not run tests; state in your report that no tests ran, because this deployment '
+    'does not let this run test inside its run directory. ')
+
+
 def _opencode_developer_prompt(task, *, source_sha, read_paths, write_paths,
-                               acceptance, pm_goal, repair_packet=None, card_prefix=''):
+                               acceptance, pm_goal, repair_packet=None, card_prefix='',
+                               in_run_tests=None):
     """Return instructions + card_prefix + TASK_PACKET_JSON.
 
     ``card_prefix`` is the pinned role-card prefix from _developer_card_prefix()
     (#1502 WP-F); it is placed whole between the instructions and the packet.
+    ``in_run_tests`` is Selection.in_run_tests() (#4199): None (old settings)
+    or True keeps main's test sentences; False says not to run tests.
     """
     packet = {
         'task_id': task['task_id'], 'run_id': task['run_id'],
@@ -6731,13 +6743,15 @@ def _opencode_developer_prompt(task, *, source_sha, read_paths, write_paths,
     }
     if repair_packet is not None:
         packet['untrusted_repair_reference'] = _validate_repair_packet(repair_packet)
+    tests = (_OPENCODE_NO_TESTS if in_run_tests is False else
+             'Only if the host provides Bash, run relevant commands and tests inside the '
+             'run directory. Report each test and its outcome, or state that no tests ran '
+             'and why (including when no command tool was available). ')
     instructions = (
         'You are the OpenCode Developer for this bounded llmtool Task. Make the '
         'smallest code change that satisfies the goal and acceptance criteria. '
-        'Read only the listed paths and edit only write_paths. Only if the host '
-        'provides Bash, run relevant commands and tests inside the run directory. '
-        'Report each test and its outcome, or state that no tests ran and why '
-        '(including when no command tool was available). Do not use Git, network, '
+        'Read only the listed paths and edit only write_paths. ' + tests +
+        'Do not use Git, network, '
         'MCP, integrations, subagents, or other tools. Do not include secrets or '
         'private data. Use symbol or line hints and targeted reads instead of reading '
         'whole large files. Plan so read rounds + edit rounds + inspection rounds + '
@@ -8674,7 +8688,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
     prompt_fields = dict(
         source_sha=snapshot.head, read_paths=read_paths,
         write_paths=write_paths, acceptance=acceptance, pm_goal=pm_goal,
-        repair_packet=repair_packet)
+        repair_packet=repair_packet, in_run_tests=selection.in_run_tests())
     prompt = _opencode_developer_prompt(task, **prompt_fields)
     prompt_size = len(prompt.encode('utf-8'))
     if prompt_size > REQUEST_LIMIT:
@@ -10415,6 +10429,29 @@ _CLAUDE_COMMAND_TOOL_LIMITS = (
     'use it to build what you need and run the project\'s tests inside your run '
     'directory; otherwise do not run tests. Do not use Git, publish, or use network '
     'services. ')
+# #4199: the same, for a run under the new settings pair where in-run tests
+# are not allowed at every place with commands on (Selection.in_run_tests).
+_CLAUDE_COMMAND_TOOL_NO_TESTS = (
+    'Use your file tools. If a command tool is offered (only on a remote host), you may '
+    'use it to build what you need. Do not run tests; state in your report that no '
+    'tests ran, because this deployment does not let this run test inside its run '
+    'directory. Do not use Git, publish, or use network services. ')
+_CLAUDE_FILE_TOOL_LIMITS = (
+    'Use only your file tools. Do not run tests, use Git, publish, or use '
+    'network services. ')
+
+
+def _claude_tool_limits(command_tool, in_run_tests):
+    """The tool-limit sentences of a Claude Developer prompt.
+
+    ``in_run_tests`` is Selection.in_run_tests(): None (old settings) keeps
+    main's text; False with a command tool says not to run tests.
+    """
+    if not command_tool:
+        return _CLAUDE_FILE_TOOL_LIMITS
+    if in_run_tests is False:
+        return _CLAUDE_COMMAND_TOOL_NO_TESTS
+    return _CLAUDE_COMMAND_TOOL_LIMITS
 
 
 def _attach_claude_run_place(developer, place):
@@ -10622,9 +10659,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     if retry and packet_text != task.get('repair_packet'):
         # A retry re-sends exactly the persisted packet, and none without one.
         raise LLMToolError('START_RETRY_REPAIR_PACKET_MISMATCH')
-    tool_limits = (_CLAUDE_COMMAND_TOOL_LIMITS if command_tool else
-                   'Use only your file tools. Do not run tests, use Git, publish, or use '
-                   'network services. ')
+    tool_limits = _claude_tool_limits(command_tool, selection.in_run_tests())
     instructions = ('You are the Claude Developer for this bounded llmtool Task. Work only in the '
                     'registered D6 worktree. Read only read_paths and edit only write_paths. ' +
                     tool_limits +

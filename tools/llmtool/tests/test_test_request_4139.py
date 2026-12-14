@@ -1,7 +1,7 @@
 """#4139: answer how one run may test its own work.
 
-The module is standalone: it uses no other ``llmtool`` module and no module of
-``llmtool`` uses it yet.
+The module is standalone: it uses no other ``llmtool`` module, and only
+``developer_place_selection`` uses it (#4199).
 """
 
 from __future__ import annotations
@@ -125,14 +125,16 @@ class StandaloneTests(unittest.TestCase):
                 self.assertEqual(node.level, 0)
                 self.assertNotEqual((node.module or '').split('.')[0], 'llmtool')
 
-    def test_no_module_of_llmtool_uses_it_yet(self):
-        users = [
+    def test_only_the_place_selection_uses_it(self):
+        # #4199: the Developer place selection answers the prompts' test line
+        # with it; no other module of llmtool names it.
+        users = sorted(
             path.relative_to(PACKAGE).as_posix()
             for path in PACKAGE.rglob('*.py')
             if path != MODULE and
             re.search(r'\btest_request\b', path.read_text(encoding='utf-8'))
-        ]
-        self.assertEqual(users, [])
+        )
+        self.assertEqual(users, ['developer_place_selection.py'])
 
 
 if __name__ == '__main__':
