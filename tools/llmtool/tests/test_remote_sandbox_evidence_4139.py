@@ -445,7 +445,9 @@ class SandboxEvidenceProbeTests(unittest.TestCase):
         self.assertEqual(runner.last_launch_state, rrp.LAUNCH_STATE_NOT_LAUNCHED)
         self.assertIsNone(runner.last_sandbox_evidence)
         self.assertFalse(self.marker.exists())
-        self.assertEqual(len(sbx._read_log(self.log)), 1)
+        # The stand-in is killed at the lowered limit, so whether it managed to
+        # log its call before the timeout is machine-dependent and is not
+        # asserted; the launch state and the CLI marker pin that nothing ran.
 
 
 @unittest.skipUnless(sbx._real_sandbox_usable(), 'needs Linux, /usr/bin/bwrap and a system Python')

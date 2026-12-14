@@ -17,6 +17,7 @@ as complete.
 
 import ast
 import re
+import sys
 import time
 
 from .read_scope_advice import PRECISE_SEARCH_MAX_SECONDS
@@ -103,28 +104,55 @@ def _definitions(source):
     return found
 
 
-def _references(source):
+def _references(source, *, exclude_stdlib=True):
     """Identifier-like names one test source references, or raise _Incomplete."""
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError, TypeError):
         raise _Incomplete() from None
+    # Keep the actual alias node so even a second identical import counts
+    # as a competing binding. Only direct, unaliased imports qualify.
+    plain = {alias.name: alias for stmt in tree.body if isinstance(stmt, ast.Import)
+             for alias in stmt.names
+             if not alias.asname and alias.name in sys.stdlib_module_names
+             } if exclude_stdlib else {}
     names = set()
+    pending = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Name):
             names.add(node.id)
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                plain.pop(node.id, None)
         elif isinstance(node, ast.Attribute):
-            names.add(node.attr)
-        elif isinstance(node, ast.Import):
+            if isinstance(node.value, ast.Name) and node.value.id in plain:
+                pending.setdefault(node.value.id, set()).add(node.attr)
+            else:
+                names.add(node.attr)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 names.add(alias.name.rsplit('.', 1)[-1])
                 if alias.asname:
                     names.add(alias.asname)
-        elif isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                names.add(alias.name.rsplit('.', 1)[-1])
-                if alias.asname:
-                    names.add(alias.asname)
+                bound = alias.asname or alias.name.split('.', 1)[0]
+                if bound == '*':
+                    plain.clear()
+                elif plain.get(bound) is not alias:
+                    plain.pop(bound, None)
+        elif plain:
+            # Bindings represented as strings, including pattern captures
+            # and type parameters. Import aliases were handled above.
+            if isinstance(node, ast.arg):
+                plain.pop(node.arg, None)
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                for name in node.names:
+                    plain.pop(name, None)
+            elif not isinstance(node, ast.alias):
+                plain.pop(getattr(node, 'name', None), None)
+                plain.pop(getattr(node, 'rest', None), None)
+    # A competing binding anywhere, even after the access, keeps the pin.
+    for receiver, attributes in pending.items():
+        if receiver not in plain:
+            names.update(attributes)
     return names
 
 
@@ -439,7 +467,8 @@ def pinned_test_modules(*, base, head, list_files, read, test_module,
                 if carried_by is not None and words.isdisjoint(carried_by):
                     continue
                 if references is None:
-                    references = _references(source)
+                    # Preserve the name-only fallback for uncertain carriers.
+                    references = _references(source, exclude_stdlib=carriers is not None)
                 if name in references:
                     found.add(module)
                     break
