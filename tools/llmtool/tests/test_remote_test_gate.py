@@ -233,5 +233,58 @@ class RemoteTestGateTests(unittest.TestCase):
         self.assertEqual(code, 'REMOTE_TEST_RECEIPT_MISSING')
 
 
+class RemovedTestPathsTests(unittest.TestCase):
+    """#3989: a test file the Task's own change removed is not asked of the receipt."""
+
+    BASE = 'b' * 40
+    REMOVED = 'tools/llmtool/tests/test_gate_removed.py'
+    NEVER = 'tools/llmtool/tests/test_gate_never.py'
+
+    def _trees(self, trees):
+        def tracked(root, revision):
+            if revision not in trees:
+                raise OSError('unreadable revision')
+            return trees[revision]
+        return patch('llmtool.read_scope_advice.git_tracked_files', side_effect=tracked)
+
+    def _filtered(self, paths, **kwargs):
+        values = {'root': '/repo', 'base': self.BASE, 'head': SHA}
+        values.update(kwargs)
+        return task_submission_cli._without_removed_test_paths(paths, **values)
+
+    def test_removed_path_is_left_out_and_the_pass_receipt_then_matches(self):
+        paths = [PATH, self.REMOVED]
+        task = task_with_tests()
+        task['remote_test_receipts'] = [sealed_receipt()]
+        receipt, code = task_submission_cli._matching_remote_test_receipt(
+            task, executor_task='d6-task', source_sha=SHA, paths=paths)
+        self.assertIsNone(receipt)
+        self.assertEqual(code, 'REMOTE_TEST_RECEIPT_MISSING')
+        with self._trees({self.BASE: [PATH, self.REMOVED], SHA: [PATH]}):
+            kept = self._filtered(paths)
+        self.assertEqual(kept, (PATH,))
+        receipt, code = task_submission_cli._matching_remote_test_receipt(
+            task, executor_task='d6-task', source_sha=SHA, paths=kept)
+        self.assertIsNotNone(receipt)
+        self.assertIsNone(code)
+
+    def test_path_absent_at_base_and_head_stays_required(self):
+        with self._trees({self.BASE: [PATH], SHA: [PATH]}):
+            self.assertEqual(self._filtered([PATH, self.NEVER]), (PATH, self.NEVER))
+
+    def test_path_present_at_head_stays_required(self):
+        with self._trees({self.BASE: [PATH], SHA: [PATH]}):
+            self.assertEqual(self._filtered([PATH]), (PATH,))
+
+    def test_unknown_answer_keeps_every_path(self):
+        paths = [PATH, self.REMOVED]
+        with self._trees({SHA: [PATH]}):
+            self.assertEqual(self._filtered(paths), tuple(paths))
+        with self._trees({self.BASE: [PATH, self.REMOVED], SHA: [PATH]}):
+            self.assertEqual(self._filtered(paths, root=None), tuple(paths))
+            self.assertEqual(self._filtered(paths, base=SHA), tuple(paths))
+            self.assertEqual(self._filtered(paths, base='not-a-sha'), tuple(paths))
+
+
 if __name__ == '__main__':
     unittest.main()

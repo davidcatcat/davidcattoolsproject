@@ -7197,6 +7197,21 @@ def _docs_only_completion_tests(pr_number, git_evidence, github_get=None):
         return None
 
 
+def _without_removed_test_paths(paths, *, root, base, head):
+    """#3989: the Task's test paths minus those its own change removed.
+
+    A test file tracked at the Task's base and absent at its result head
+    cannot be run at that head, and the exact-head test leaves it out of its
+    required modules (remote_test_removed_modules), so no PASS receipt can
+    cover it.  Any unknown answer removes nothing: the path stays required.
+    """
+    from . import remote_test_removed_modules
+    paths = tuple(paths)
+    removed = remote_test_removed_modules.removed_paths(
+        str(root) if root is not None else None, base, head, paths)
+    return tuple(path for path in paths if path not in removed)
+
+
 def _matching_remote_test_receipt(task, *, executor_task, source_sha, paths):
     modules = tuple(sorted({Path(path).stem for path in paths}))
     if not modules:
@@ -16084,7 +16099,10 @@ def run_task_complete(args, *, store=None, reviewer_adapter=None):
             # formal Reviewer PASS.
             tests = docs_only_tests
         elif remote_receipt_route:
-            paths = _remote_task_test_paths(task, read_paths=developer['read_paths'])
+            paths = _without_removed_test_paths(
+                _remote_task_test_paths(task, read_paths=developer['read_paths']),
+                root=git_evidence['root'], base=developer['source_sha'],
+                head=git_evidence['result_head'])
             receipt, receipt_gate = _matching_remote_test_receipt(
                 task, executor_task=args.executor_task,
                 source_sha=git_evidence['result_head'], paths=paths)
