@@ -39,7 +39,8 @@ from .task_store import (TaskStore, TaskStoreConflict, new_id, _json_bytes,
                          valid_claude_failure_evidence_record, _valid_reported_text,
                          DEVELOPER_STDERR_EXCERPT_MAX_BYTES, valid_quota_basis,
                          QUOTA_BASIS_OBSERVATION_KEYS, QUOTA_BASIS_UNKNOWN_REASON,
-                         valid_outside_reads)
+                         valid_outside_reads, valid_sandbox_evidence,
+                         SANDBOX_EVIDENCE_FIELD)
 from . import active_pm_inbox
 from . import ci_profile
 from . import remote_test
@@ -963,6 +964,27 @@ def _attach_run_commands(developer, route):
         value = hook() if callable(hook) else getattr(route, 'commands', None)
         if type(value) is list and claude_run_commands.valid_commands(value):
             developer[claude_run_commands.FIELD] = value
+    except Exception:
+        pass
+
+
+def _attach_sandbox_evidence(developer, source):
+    """#4139: set developer.sandbox_evidence from a host run's own outcome.
+
+    ``source`` is the Claude route (run_remote_claude sets its
+    ``sandbox_evidence``) or the OpenCode result or error (its
+    ``sandbox_evidence``, from the remote run's result). The value is the
+    evidence the supervisor received for the last call that reached the host;
+    a run on the Mac, a run not launched and a host run without evidence have
+    None, and the field is then left out. A value the store would refuse is
+    never stored. Nothing decides anything from it, and this never raises.
+    """
+    try:
+        value = getattr(source, 'sandbox_evidence', None)
+        if type(value) is dict and valid_sandbox_evidence(value):
+            developer[SANDBOX_EVIDENCE_FIELD] = dict(value)
+        else:
+            developer.pop(SANDBOX_EVIDENCE_FIELD, None)
     except Exception:
         pass
 
@@ -8924,6 +8946,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
             **({'full_to_mac': True} if full_to_mac else {}))
         run_place.returned(result)
         _attach_run_commands(developer, result)
+        _attach_sandbox_evidence(developer, result)
         _record_run_place(developer, run_place.place())
         _record_skill_delivery(task, registration, snapshot, 'opencode', model,
                                card_prefix_sha256, result)
@@ -8935,6 +8958,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
                 SimpleNamespace(session_id=exc.native_session_id))
         if exc.attempted:
             _attach_run_commands(developer, exc)
+            _attach_sandbox_evidence(developer, exc)
             if exc.stopped_run is not None:
                 developer['stopped_run'] = exc.stopped_run
             developer.update(state='DEVELOPER_OUTCOME_UNKNOWN',
@@ -10926,6 +10950,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 # removal or cleanup: the post-apply D6 checks still judge the
                 # D6, and their result is kept beside the remote state and code.
                 _attach_run_commands(developer, route)
+                _attach_sandbox_evidence(developer, route)
                 return _record_claude_remote_outcome(
                     store, task['task_id'], developer, model,
                     'DEVELOPER_OUTCOME_UNKNOWN'
@@ -10956,6 +10981,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 carry[0], carried_reply.get('result') if type(carried_reply) is dict else None)
             _attach_outside_reads(carry[0], getattr(result, 'outside_reads', None))
             _attach_run_commands(carry[0], route)
+            _attach_sandbox_evidence(carry[0], route)
             _attach_stderr_excerpt(carry[0], getattr(result, 'stderr_excerpt', None))
             _attach_claude_run_place(carry[0], run_place)
             _record_run_place(carry[0], place_record)
@@ -10992,6 +11018,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         _attach_developer_reply(developer, reply)
         _attach_outside_reads(developer, getattr(result, 'outside_reads', None))
         _attach_run_commands(developer, route)
+        _attach_sandbox_evidence(developer, route)
         _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
         _attach_claude_run_place(developer, run_place)
         _record_run_place(developer, place_record)
@@ -11005,6 +11032,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             # #4139: what the run started is kept on a refusal too (a write
             # scope or size refusal included), from the run's own stream.
             _attach_run_commands(developer, route)
+        _attach_sandbox_evidence(developer, route)
         parsed_cli_result = getattr(route, 'parsed_cli_result', None)
         if error_code == start_failure.AUTH_REFUSAL_CODE:
             # #3840: an auth refusal keeps only fixed codes and structured
@@ -11042,6 +11070,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         _attach_outside_reads(developer, getattr(result, 'outside_reads', None))
         if not owner_gate_denied:
             _attach_run_commands(developer, route)
+        _attach_sandbox_evidence(developer, route)
         if result is not None:
             # #2275: a failure after run_route returned a result (registry read,
             # Git snapshot, worktree diff, UTF-8 decoding, ...) keeps the

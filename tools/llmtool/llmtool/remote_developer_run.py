@@ -20,6 +20,7 @@ from . import remote_run_dir
 from . import remote_run_process
 from . import remote_run_result
 from . import remote_run_test_request
+from . import remote_sandbox_evidence
 from .developer_routes.base import MAX_STDERR_BYTES, MAX_STDOUT_BYTES, RouteError
 
 REMOTE_RUN_ACCEPTED = 'REMOTE_RUN_ACCEPTED'
@@ -44,6 +45,29 @@ HISTORY_MAX_BYTES = remote_run_dir.HISTORY_MAX_BYTES
 LAUNCH_STATE_LAUNCHED = remote_run_process.LAUNCH_STATE_LAUNCHED
 LAUNCH_STATE_NOT_LAUNCHED = remote_run_process.LAUNCH_STATE_NOT_LAUNCHED
 LAUNCH_STATE_UNCERTAIN = remote_run_process.LAUNCH_STATE_UNCERTAIN
+
+# #4139: the result key that carries the sandbox evidence the supervisor
+# received from the host's probe, for a Claude or OpenCode run only.
+SANDBOX_EVIDENCE_KEY = 'sandbox_evidence'
+_SANDBOX_EVIDENCE_CLIS = ('claude', 'opencode')
+
+
+def received_sandbox_evidence(value: Any) -> dict[str, Any] | None:
+    """A fresh copy of ``value`` when it is evidence exactly as parsed, else None.
+
+    The value is re-read through remote_sandbox_evidence.parse_evidence, so
+    only the four points as True or False and the digest pass; nothing else is
+    kept. Never raises.
+    """
+    if type(value) is not dict:
+        return None
+    try:
+        raw = json.dumps(value, ensure_ascii=True, sort_keys=True,
+                         separators=(',', ':')).encode('ascii')
+        parsed = remote_sandbox_evidence.parse_evidence(raw)
+    except Exception:
+        return None
+    return parsed if parsed == value else None
 
 _HOST_CHECK_TIMEOUT_SECONDS = 30
 _HOST_CHECK_ANSWER_LIMIT = 4096
@@ -1184,6 +1208,12 @@ def run_remote_developer(
     ends the run not launched. At collect it is taken out of the returned set
     only when it came back exactly as written; any change to it refuses the
     run with ``REMOTE_HISTORY_CHANGED`` and nothing is applied.
+
+    #4139: a Claude or OpenCode result whose launch state is not
+    ``NOT_LAUNCHED`` carries ``sandbox_evidence`` when the supervisor received
+    the probe's evidence on the last call that reached the host: the four
+    points and the digest exactly as remote_sandbox_evidence parses them. Any
+    other result has no such key. Nothing here decides anything from it.
     """
     not_launched = LAUNCH_STATE_NOT_LAUNCHED
     agy_prompt_bytes: bytes | None = None
@@ -1332,6 +1362,9 @@ def run_remote_developer(
     last_runner_error_code: str | None = None
     last_log_bytes: bytes | None = None
     last_log_relative: str | None = None
+    # #4139: the evidence the supervisor received for the last call that
+    # reached the host (None when that call brought none).
+    last_sandbox_evidence: dict[str, Any] | None = None
 
     try:
         prep = remote_run_dir.prepare(
@@ -1419,7 +1452,7 @@ def run_remote_developer(
                 call_timeout: int | float,
             ) -> tuple[int, bytes, bytes]:
                 nonlocal cleanup_uncertain, last_runner_error_code
-                nonlocal last_log_bytes, last_log_relative
+                nonlocal last_log_bytes, last_log_relative, last_sandbox_evidence
                 if cleanup_uncertain:
                     runner.last_cleanup_status = 'UNKNOWN'
                     raise RouteError(REMOTE_PROCESS_CLEANUP_UNCONFIRMED, facts={'result_known': False})
@@ -1448,6 +1481,10 @@ def run_remote_developer(
                             runner.last_log_relative = getattr(raw_runner, 'last_log_relative', None)
                             last_log_bytes = runner.last_log
                             last_log_relative = runner.last_log_relative
+                            # #4139: each call that reached the host replaces
+                            # the evidence, so a retry keeps only its own.
+                            last_sandbox_evidence = received_sandbox_evidence(
+                                getattr(raw_runner, 'last_sandbox_evidence', None))
                 except BaseException as exc:
                     if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
                         last_runner_error_code = REMOTE_RUN_TIMEOUT
@@ -1679,6 +1716,10 @@ def run_remote_developer(
     log_extra = {'log': log_text} if cli == 'agy' else {}
     if requests is not None:
         log_extra['test_requests'] = {'count': requests.count, 'results': list(requests.results)}
+    if (cli in _SANDBOX_EVIDENCE_CLIS and last_sandbox_evidence is not None and
+            launch_state != LAUNCH_STATE_NOT_LAUNCHED):
+        # #4139: carried only; nothing decides anything from it.
+        log_extra[SANDBOX_EVIDENCE_KEY] = last_sandbox_evidence
     if cleanup_uncertain:
         return {
             'ok': False,
