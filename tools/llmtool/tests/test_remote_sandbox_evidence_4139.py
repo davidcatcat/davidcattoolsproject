@@ -358,7 +358,14 @@ class RealSandboxEvidenceTests(unittest.TestCase):
             remote_dir.mkdir(parents=True)
             install = root / 'install'
             install.mkdir()
-            cli = sbx._make_cli(install, 'claude', root / 'cli_ran.json')
+            cli = install / 'claude'
+            cli.write_text(
+                f'#!{os.path.realpath(sys.executable)} -IS\n'
+                'import sys\n'
+                'sys.stdout.buffer.write(b"ok\\n")\n',
+                encoding='utf-8',
+            )
+            cli.chmod(0o755)
             runner = rrp.build_remote_runner(
                 host='host.example',
                 user='runner',
