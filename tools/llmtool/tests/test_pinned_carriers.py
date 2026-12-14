@@ -39,6 +39,39 @@ def search(extra, *, changed=(MODULE,), base_extra=None):
         changed_paths=list(changed))
 
 
+class MainReferenceTests(unittest.TestCase):
+    def search_main(self, body):
+        return search({
+            MODULE: 'def main(): return 2\n',
+            TESTS + 'test_entry.py': 'from llmtool import alpha_carrier\n' + body,
+        }, base_extra={MODULE: 'def main(): return 1\n'})
+
+    def test_unittest_entry_point_alone_does_not_pin(self):
+        self.assertEqual(self.search_main('import unittest\nunittest.main()\n'),
+                         ((), None))
+
+    def test_project_main_still_pins(self):
+        for call in ('from llmtool.alpha_carrier import main\nmain()',
+                     'alpha_carrier.main()',
+                     'def run(main): main()\nrun(getattr(alpha_carrier, "main"))'):
+            with self.subTest(call=call):
+                result = self.search_main('import unittest\nunittest.main()\n' + call)
+                self.assertEqual(result, (('test_entry',), None))
+
+    def test_competing_bindings_keep_the_pin(self):
+        for binding in ('unittest = alpha_carrier',
+                        'def run(unittest): pass',
+                        'from llmtool import alpha_carrier as unittest',
+                        'import unittest'):
+            with self.subTest(binding=binding):
+                result = self.search_main('import unittest\n' + binding + '\nunittest.main()')
+                self.assertEqual(result, (('test_entry',), None))
+
+    def test_unparsable_test_keeps_search_incomplete(self):
+        result = self.search_main('import unittest\nunittest.main(\n')
+        self.assertEqual(result, (None, pinned_tests.INCOMPLETE))
+
+
 class CarrierTests(unittest.TestCase):
     def test_same_name_without_the_module_does_not_pin(self):
         modules, code = search({
