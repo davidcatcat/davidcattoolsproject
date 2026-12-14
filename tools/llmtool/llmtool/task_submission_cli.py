@@ -9747,7 +9747,11 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
                 return 1
             except Exception:
                 _strip_sensitive_provider_text(developer)
-        print(f'AGY_RESULT_PERSISTENCE_REJECTED reason={getattr(exc, "task_store_error_code", None) or type(exc).__name__}', file=sys.stderr)
+        reason = getattr(exc, 'task_store_error_code', None) or type(exc).__name__
+        place = getattr(exc, 'task_store_place', None)
+        if reason == 'TASK_STORE_INVALID' and type(place) is str and place:
+            reason = f'{reason} ({place})'
+        print(f'AGY_RESULT_PERSISTENCE_REJECTED reason={reason}', file=sys.stderr)
         developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
             artifact_sha256=None, error_code='AGY_RESULT_PERSISTENCE_REJECTED',
             execution={**developer['execution'], 'status': 'UNKNOWN',
@@ -9755,8 +9759,9 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         try:
             saved = store.compare_and_update(task['task_id'], expected={'developer': expected_developer},
                                  developer=developer, completion=completion)
-        except Exception:
-            raise LLMToolError('AGY result was observed but could not be persisted') from None
+        except Exception as fallback_exc:
+            _raise_persistence_refusal(
+                'AGY result was observed but could not be persisted', fallback_exc, exc)
     if developer['state'] == 'DEVELOPER_RESPONDED':
         return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
     _print(_task_view(saved))
@@ -11060,8 +11065,9 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                            'usage_source': 'UNKNOWN'}, usage=None)
             try:
                 saved = store.update(task['task_id'], developer=developer, completion=completion)
-            except Exception:
-                raise LLMToolError('Claude result was observed but could not be persisted') from None
+            except Exception as fallback_exc:
+                _raise_persistence_refusal(
+                    'Claude result was observed but could not be persisted', fallback_exc, exc)
     if developer['state'] == 'DEVELOPER_RESPONDED':
         return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
     _print(_task_view(saved))
@@ -11390,12 +11396,25 @@ def _gw_agent_partial_hook(store, task, developer, root, start_head, write_paths
     return settle
 
 
+def _raise_persistence_refusal(message, *errors):
+    """Raise LLMToolError carrying TASK_STORE_INVALID and its place when present."""
+    error = LLMToolError(message)
+    for exc in errors:
+        if getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_INVALID':
+            error.completion_code = 'TASK_STORE_INVALID'
+            place = getattr(exc, 'task_store_place', None)
+            if type(place) is str:
+                error.task_store_place = place
+            break
+    raise error from None
+
+
 def _persist_gw_agent_failure(store, task, developer, expected_developer, error_code, *,
                               state='DEVELOPER_UNAVAILABLE', provider_evidence=None,
                               interrupted=False, stderr=None, error_cause=None,
                               retry_after=None, usage=None, budget=False,
                               partial_restore=None, cleanup_status=None,
-                              result_recorded=None):
+                              result_recorded=None, refusal_exc=None):
     """The gw-agent delegate's failure writer (its ``persist_failure``).
 
     #3347: moved unchanged out of run_task_gw_agent_delegate, whose local
@@ -11515,17 +11534,19 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
             without_usage['execution'] = {
                 **failed['execution'], 'usage_source': 'UNKNOWN'}
         records.append(without_usage)
+    last_exc = None
     for record in records:
         try:
             store.compare_and_update(
                 task['task_id'], expected={'developer': expected_developer},
                 developer=record)
-        except Exception:
+        except Exception as exc:
+            last_exc = exc
             if not _gw_agent_write_landed(store, task, record):
                 continue
         _print(_task_view(store.get(task['task_id'])))
         return 1
-    raise LLMToolError('gw-agent outcome could not be persisted')
+    _raise_persistence_refusal('gw-agent outcome could not be persisted', last_exc, refusal_exc)
 
 
 def _persist_gw_agent_route_refusal(store, task, developer, expected_developer, exc, *,
@@ -12097,7 +12118,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
             return persist_failure(_GW_AGENT_RESULT_WRITE_REJECTED,
                                    state='DEVELOPER_OUTCOME_UNKNOWN',
                                    error_cause=_error_cause(exc),
-                                   result_recorded=recorded)
+                                   result_recorded=recorded,
+                                   refusal_exc=exc)
     except BaseException:
         # An interrupted result write is in doubt: nothing is settled.
         partial_hook = None
@@ -12824,8 +12846,9 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
             usage=None)
         try:
             saved = store.update(task['task_id'], developer=developer, completion=completion)
-        except Exception:
-            raise LLMToolError('Codex result was observed but could not be persisted') from None
+        except Exception as fallback_exc:
+            _raise_persistence_refusal(
+                'Codex result was observed but could not be persisted', fallback_exc, exc)
     if developer['state'] == 'DEVELOPER_RESPONDED':
         return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
     _print(_task_view(saved))
@@ -14515,8 +14538,8 @@ def run_task_delegate(args, *, store=None):
                       usage=None if usage is None else dict(usage), error_code=None)
     try:
         saved = store.update(task['task_id'], developer=developer)
-    except Exception:
-        raise LLMToolError('developer outcome could not be persisted; details omitted') from None
+    except Exception as exc:
+        _raise_persistence_refusal('developer outcome could not be persisted; details omitted', exc)
     _print(_task_view(saved))
     return 0
 

@@ -10,6 +10,7 @@ import copy
 import errno
 import fcntl
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -2074,6 +2075,29 @@ def _validate_assignments(record):
     return record
 
 
+def _store_place():
+    """Return 'func:line' in this module for the check that called _fail()."""
+    frame = inspect.currentframe()
+    try:
+        caller = frame.f_back if frame is not None else None
+        if caller is not None and caller.f_code.co_name == '_fail':
+            caller = caller.f_back
+        if caller is None:
+            return None
+        name = caller.f_code.co_name
+        lineno = caller.f_lineno
+        if name == '<lambda>':
+            outer = caller.f_back
+            while outer is not None:
+                if outer.f_code.co_filename == __file__ and outer.f_code.co_name != '_fail':
+                    name = outer.f_code.co_name
+                    break
+                outer = outer.f_back
+        return f'{name}:{lineno}'
+    finally:
+        del frame
+
+
 def _fail(code='TASK_STORE_INVALID', *, holder_task_id=None):
     safe_code = code if (type(code) is str and
                          re.fullmatch(r'[A-Z][A-Z0-9_]{0,63}', code)) else 'TASK_STORE_INVALID'
@@ -2093,6 +2117,10 @@ def _fail(code='TASK_STORE_INVALID', *, holder_task_id=None):
     error = LLMToolError(message)
     error.task_store_code = category
     error.task_store_error_code = safe_code
+    if safe_code == 'TASK_STORE_INVALID':
+        place = _store_place()
+        if place is not None:
+            error.task_store_place = place
     raise error from None
 
 
