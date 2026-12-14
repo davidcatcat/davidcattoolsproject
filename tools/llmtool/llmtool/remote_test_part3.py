@@ -40,6 +40,7 @@ def _incident_denied(code, incident_id):
             'persisted': False}
 
 
+@_places.with_directory
 def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
                              config_path=None, transport=None, now=None, host=None):
     """Run a main incident's failing modules at one of its SHAs over EC2 SSH.

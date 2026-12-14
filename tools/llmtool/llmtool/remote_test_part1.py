@@ -20,7 +20,8 @@ from .errors import LLMToolError
 from . import ai_github_exec, github_identity
 from .task_completion import _github_get, _trusted_slug, read_d6_registration
 from .task_store import TaskStore, _emitted_sensitive, _json_bytes
-from .task_store import REMOTE_TEST_HOST_NAME as _HOST_NAME
+from . import test_place_selection as _places, selfdev_test_backend as _backend
+from .task_store import valid_remote_test_host as valid_host_name
 from .task_store import _remote_test_receipt_stamp as _store_receipt_stamp
 from .task_store import later_remote_test_host_outcome as later_host_outcome
 from .task_store import REMOTE_TEST_RECEIPT_STALE as _STORE_RECEIPT_STALE
@@ -29,6 +30,7 @@ from .task_store import REMOTE_TEST_HOST_KEYS as _HOST_KEYS
 from .task_store import REMOTE_TEST_HOST_OPTIONS as _HOST_OPTIONS
 from .task_store import check_remote_test_host as _check_host
 from .task_store import read_remote_test_hosts as _hosts_config
+from .task_store import read_legacy_remote_test_hosts as _legacy_hosts
 from .task_store import REMOTE_TEST_HOST_HISTORY_NAME as HOST_HISTORY_NAME
 from .task_store import remote_test_host_history_path as host_history_path
 from .task_store import bind_remote_test_host_names as _bind_host_names
@@ -360,13 +362,27 @@ class RemoteHostUnknown(LLMToolError):
     pass
 
 
-def valid_host_name(value):
-    return type(value) is str and _HOST_NAME.fullmatch(value) is not None
+def _execution_kind(choice, hosted, local):
+    if choice is None:
+        return hosted, local
+    use_hosted = _backend.is_hosted_backend(choice.kind)
+    use_local = _backend.is_local_backend(choice.kind)
+    if (hosted and not use_hosted) or (local and not use_local):
+        raise ValueError
+    return use_hosted, use_local
 
 
 def _select_host(path=None, name=None):
     """#3920: ``(name, entry)`` for name (None: the default) before any SSH call."""
-    default, hosts = _hosts_config(path)
+    choice = _places.read(path)
+    if choice is not None:
+        if choice.kind != _backend.BACKEND_EC2:
+            raise RemoteHostUnknown(REMOTE_HOST_NOT_EC2)
+        try:
+            return choice.host(name)
+        except KeyError:
+            raise RemoteHostUnknown(REMOTE_HOST_UNKNOWN) from None
+    default, hosts = _legacy_hosts(path)
     name = default if name is None else name
     if type(name) is not str or name not in hosts:
         raise RemoteHostUnknown(REMOTE_HOST_UNKNOWN)

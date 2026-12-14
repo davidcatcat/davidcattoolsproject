@@ -139,7 +139,6 @@ REMOTE_RECEIPT_OPTIONAL = frozenset(('failure_excerpt',))
 # ran the test (``ec2-<n>``, never an address). Both are optional, so entries
 # recorded before stay valid; when both are present they name the same host.
 REMOTE_TEST_HOST = 'host'
-REMOTE_TEST_HOST_NAME = re.compile(r'ec2-[1-9][0-9]{0,2}\Z')
 # The host every run recorded before #3920 ran on; ``pm_view`` names it.
 LEGACY_REMOTE_TEST_HOST = 'ec2-1'
 _REMOTE_TEST_ENTRY_SHAPES = (REMOTE_TEST_FIELDS, REMOTE_TEST_FIELDS | {REMOTE_TEST_HOST})
@@ -425,7 +424,8 @@ def receipt_fields_allowed(receipt):
 
 
 def _host_name(value):
-    return type(value) is str and REMOTE_TEST_HOST_NAME.fullmatch(value) is not None
+    from .task_store import valid_remote_test_host
+    return valid_remote_test_host(value)
 
 
 def _sha256(value):
@@ -868,14 +868,16 @@ def pm_view(record):
     ``receipt_digest`` in the view are the stored values and cover the stored
     record (``get_stored``), not the added display name.
     """
+    from . import test_place_selection
     view = copy.deepcopy(record)
     entries = view.get(REMOTE_TESTS) if type(view) is dict else None
     for entry in entries if type(entries) is list else ():
-        if type(entry) is not dict or REMOTE_TEST_HOST in entry:
+        if type(entry) is not dict:
             continue
-        entry[REMOTE_TEST_HOST] = LEGACY_REMOTE_TEST_HOST
+        name = test_place_selection.display(entry.get(REMOTE_TEST_HOST, LEGACY_REMOTE_TEST_HOST))
+        entry[REMOTE_TEST_HOST] = name
         if type(entry.get('receipt')) is dict:
-            entry['receipt'][REMOTE_TEST_HOST] = LEGACY_REMOTE_TEST_HOST
+            entry['receipt'][REMOTE_TEST_HOST] = name
     return view
 
 

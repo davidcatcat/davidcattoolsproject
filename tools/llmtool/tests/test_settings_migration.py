@@ -142,13 +142,13 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(migration.main(['--write', '--overwrite']), 0)
         with self.assertRaisesRegex(migration.MigrationError, 'SETTINGS_FILE_EXISTS'):
             migration.convert(to_legacy=True)
-        old = self.route('claude'), self.route('opencode'), task_store.read_remote_test_hosts()
+        old = self.route('claude'), self.route('opencode'), task_store.read_legacy_remote_test_hosts()
         for path in before:
             path.unlink()
         self.assertEqual(migration.read_settings().resolve('ec2-4')['id'], 'test-4')
         self.assertEqual(migration.main(['--to-legacy']), 0)
         self.assertEqual(old, (self.route('claude'), self.route('opencode'),
-                               task_store.read_remote_test_hosts()))
+                               task_store.read_legacy_remote_test_hosts()))
         self.assertEqual(selfdev_test_backend.read_backend(), 'ec2')
         for path in before:
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
