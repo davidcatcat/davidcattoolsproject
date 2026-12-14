@@ -6,7 +6,7 @@ import json
 from unittest.mock import patch
 
 from llmtool import deployment_setting, developer_place_selection as selection
-from llmtool import settings_migration, task_store, task_completion
+from llmtool import settings_migration, task_store, task_completion, test_request
 
 import test_opencode_remote_route_3987 as opencode
 import test_opencode_several_hosts_4028 as hosts
@@ -47,6 +47,20 @@ def _deploy(run, route, *, commands=(), order=('first',), overflow=None):
         role['overflow'] = overflow
     _put(root / 'places.json', {'places': places})
     _put(root / 'deployment.json', {'roles': {route + '-developer': role}})
+
+
+def _deploy_tests(run, route, *, commands=('first',), order=('first', 'second'),
+                  in_run=(), exact_head=('first',), local_ack=False):
+    _deploy(run, route, commands=commands, order=order)
+    path = run.setting_path.parent / 'deployment.json'
+    data = json.loads(path.read_text(encoding='utf-8'))
+    tests = {'in_run': list(in_run)}
+    if exact_head is not None:
+        tests['exact_head'] = list(exact_head)
+    if local_ack:
+        tests['local_risk_acknowledged'] = True
+    data['tests'] = tests
+    _put(path, data)
 
 
 class AdmissionTests(claude._TmpCase):
@@ -171,6 +185,75 @@ class AdmissionTests(claude._TmpCase):
                 _put(run.setting_path, dict(route='mac'))
                 _deploy(run, route)
                 self._refused(run, route, settings_migration.CONFLICT)
+
+
+class TestPlaceTests(claude._TmpCase):
+    def _plan(self, route, name, **settings):
+        if route == 'claude':
+            run = claude._Run(self.tmp, name=name, dir_transport=claude._DirTransport(),
+                              process_transport=_CommandTransport())
+        else:
+            run = opencode._Dispatch(self.tmp, name=name)
+        _deploy_tests(run, route, **settings)
+        return run, selection.select(route, run.setting_path)
+
+    def test_commands_on_at_an_unlisted_place_answers_the_ssh_exact_head(self):
+        for route, name in (('claude', 'a'), ('opencode', 'b')):
+            with self.subTest(route=route):
+                run, plan = self._plan(route, name)
+                self.assertEqual(plan.test_place(0), {
+                    'user': 'runner', 'host': 'first-host.example',
+                    'repo_path': '/srv/repo'})
+
+    def test_every_refused_or_absent_case_gives_none(self):
+        cases = [
+            ('commands off at the place', dict(commands=())),
+            ('place in the in-run list', dict(in_run=('first',))),
+            ('no exact-head place', dict(exact_head=None)),
+            ('first exact-head place of another kind',
+             dict(exact_head=('local',), local_ack=True)),
+        ]
+        for index, (case, settings) in enumerate(cases):
+            for route, name in (('claude', 'c'), ('opencode', 'd')):
+                with self.subTest(case=case, route=route):
+                    run, plan = self._plan(route, name + str(index), **settings)
+                    self.assertIsNone(plan.test_place(0))
+        for route, name in (('claude', 'e'), ('opencode', 'f')):
+            with self.subTest(case='position not held', route=route):
+                run, plan = self._plan(route, name)
+                for position in (-1, 2, '0', None):
+                    self.assertIsNone(plan.test_place(position))
+
+    def test_old_settings_give_none(self):
+        for route, name in (('claude', 'g'), ('opencode', 'h')):
+            with self.subTest(route=route):
+                if route == 'claude':
+                    run = claude._Run(self.tmp, name=name,
+                                      dir_transport=claude._DirTransport(),
+                                      process_transport=_CommandTransport())
+                else:
+                    run = opencode._Dispatch(self.tmp, name=name)
+                _put(run.setting_path, dict(route='mac'))
+                plan = selection.select(route, run.setting_path)
+                self.assertIsNone(plan.test_place(0))
+
+    def test_a_refused_or_failing_answer_gives_none(self):
+        run, plan = self._plan('opencode', 'i')
+        with patch.object(test_request, 'resolve_test_route',
+                          side_effect=test_request.TestRequestError()):
+            self.assertIsNone(plan.test_place(0))
+        with patch.object(test_request, 'test_place_for_request',
+                          side_effect=RuntimeError('boom')):
+            self.assertIsNone(plan.test_place(0))
+
+    def test_the_answer_uses_the_snapshot_after_the_files_are_removed(self):
+        run, plan = self._plan('opencode', 'j')
+        root = run.setting_path.parent
+        (root / 'places.json').unlink()
+        (root / 'deployment.json').unlink()
+        self.assertEqual(plan.test_place(0), {
+            'user': 'runner', 'host': 'first-host.example',
+            'repo_path': '/srv/repo'})
 
 
 class OpenCodeHostTests(hosts._RunCase):
