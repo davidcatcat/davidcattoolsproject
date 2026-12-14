@@ -1,10 +1,11 @@
 """Behavior regressions for the Post-A9 QA findings; all providers are offline."""
 
 import copy
+import fcntl
 import io
 import os
 import tempfile
-import time
+import termios
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -84,9 +85,10 @@ class InputProbeTests(unittest.TestCase):
     def test_empty_live_pipe_and_eof_do_not_block_or_consume(self):
         for eof in (False, True):
             stream = self.pipe(eof=eof)
-            start = time.monotonic()
-            self.assertEqual(read_input('task', None, stream), 'task')
-            self.assertLess(time.monotonic() - start, 1)
+            with patch('fcntl.ioctl', wraps=fcntl.ioctl) as ioctl:
+                self.assertEqual(read_input('task', None, stream), 'task')
+            ioctl.assert_called_once()
+            self.assertEqual(ioctl.call_args[0][1], termios.FIONREAD)
         stream = self.pipe()
         self.assertEqual(read_input('task', None, stream), 'task')
         os.write(self.pipe_writer, b'later data')

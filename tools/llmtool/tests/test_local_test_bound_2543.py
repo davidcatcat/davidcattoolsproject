@@ -2,7 +2,6 @@
 
 import os
 import tempfile
-import time
 import unittest
 from unittest.mock import patch
 
@@ -28,15 +27,17 @@ class LocalTestRunTotalBoundTests(unittest.TestCase):
 
     def test_the_whole_sequence_stops_at_the_total_bound(self):
         # Each module fits the per-module cap; together they pass the total bound.
-        started = time.monotonic()
+        marker = os.path.join(self.home, 'fourth_ran')
+        with open(os.path.join(self.root, 'fourth.py'), 'w', encoding='utf-8') as handle:
+            handle.write(f'open({marker!r}, "w").close()\n')
         with patch.object(task_completion, '_TEST_TIMEOUT', 5), \
                 patch.object(task_completion, '_TEST_TOTAL_TIMEOUT', 1.0):
             with self.assertRaises(LLMToolError) as caught:
                 self._run([('nap.py', 'direct'), ('nap.py', 'direct'),
-                           ('nap.py', 'direct'), ('quiet.py', 'direct')])
+                           ('nap.py', 'direct'), ('fourth.py', 'direct')])
         self.assertEqual(caught.exception.completion_code, 'TEST_RUNNER_TIMEOUT')
-        # Stopped near the total bound, not after every module ran.
-        self.assertLess(time.monotonic() - started, 2.0)
+        # Stopped at the total bound before the fourth module ran.
+        self.assertFalse(os.path.exists(marker))
 
     def test_a_run_inside_the_total_bound_still_passes(self):
         with patch.object(task_completion, '_TEST_TIMEOUT', 5), \
