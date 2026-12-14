@@ -94,8 +94,11 @@ class BoundaryDeclarationTests(unittest.TestCase):
             rbd.evidence_for_place_and_route(DECLARATION, place, route)
         self.assertEqual(caught.exception.code, rbd.INVALID)
         self.assertEqual(str(caught.exception), rbd.INVALID)
-        self.assertNotIn(str(place), str(caught.exception))
-        self.assertNotIn(str(route), str(caught.exception))
+        text = str(caught.exception)
+        for name in (place, route):
+            rendered = str(name)
+            if rendered:
+                self.assertNotIn(rendered, text)
 
     def _assert_evidence(self, evidence, declaration, place, route):
         self.assertEqual(
@@ -116,7 +119,7 @@ class BoundaryDeclarationTests(unittest.TestCase):
     def test_evidence_for_a_valid_declaration_and_names(self):
         evidence = rbd.evidence_for_place_and_route(
             DECLARATION, 'place-one', 'route-one')
-        self.assertEqual(len(evidence), 8)
+        self.assertEqual(len(evidence), 9)
         self._assert_evidence(evidence, DECLARATION, 'place-one', 'route-one')
 
     def test_evidence_keeps_a_point_stated_false_false(self):
