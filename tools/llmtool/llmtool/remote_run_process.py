@@ -1736,11 +1736,20 @@ def _main():
         outside_stat = [outside_info.st_dev, outside_info.st_ino]
     except OSError:
         outside_stat = None
+    home = _login_home()
+    home_stat = None
+    if type(home) is str and home.startswith('/') and home != '/':
+        try:
+            home_info = os.lstat(home)
+            home_stat = [home_info.st_dev, home_info.st_ino]
+        except OSError:
+            home_stat = None
     probe_spec = {
         'run_dir': run_real,
         'outside_dir': outside_dir,
         'outside_stat': outside_stat,
-        'home': _login_home(),
+        'home': home,
+        'home_stat': home_stat,
         'bound_paths': _sandbox_bound_paths(sandbox_args),
     }
     evidence = _sandbox_probe(
