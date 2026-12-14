@@ -1,0 +1,139 @@
+"""#4139: answer how one run may test its own work.
+
+The module is standalone: it uses no other ``llmtool`` module and no module of
+``llmtool`` uses it yet.
+"""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+import re
+import unittest
+
+from llmtool import test_request as tr
+
+PACKAGE = Path(__file__).resolve().parents[1] / 'llmtool'
+MODULE = PACKAGE / 'test_request.py'
+
+
+class AnswerTests(unittest.TestCase):
+    def test_commands_on_and_place_listed_tests_in_the_run_directory(self):
+        for allowed in (['run-1'], ('run-1', 'build-2')):
+            with self.subTest(kind=type(allowed).__name__):
+                self.assertEqual(
+                    tr.resolve_test_route(True, 'run-1', allowed),
+                    tr.TESTS_IN_RUN_DIRECTORY)
+
+    def test_commands_on_and_place_not_listed_asks_for_a_test_request(self):
+        cases = [
+            ('another place listed', ['build-2']),
+            ('empty list', []),
+            ('empty tuple', ()),
+        ]
+        for name, allowed in cases:
+            with self.subTest(name):
+                self.assertEqual(
+                    tr.resolve_test_route(True, 'run-1', allowed),
+                    tr.TEST_REQUEST)
+
+    def test_the_empty_list_is_the_default(self):
+        self.assertEqual(tr.resolve_test_route(True, 'run-1'), tr.TEST_REQUEST)
+        self.assertEqual(tr.DEFAULT_IN_RUN_PLACE_IDS, ())
+
+    def test_commands_off_answers_no_tests_whatever_the_list(self):
+        for allowed in (['run-1'], ['build-2'], [], ()):
+            with self.subTest(allowed=allowed):
+                self.assertEqual(
+                    tr.resolve_test_route(False, 'run-1', allowed),
+                    tr.NO_TESTS)
+
+    def test_each_answer_is_a_named_value_of_the_module(self):
+        answers = {
+            tr.TESTS_IN_RUN_DIRECTORY, tr.TEST_REQUEST, tr.NO_TESTS,
+        }
+        self.assertEqual(len(answers), 3)
+        self.assertNotIn(tr.INVALID, answers)
+
+
+class RefusalTests(unittest.TestCase):
+    def refused(self, commands_on, place_id, allowed):
+        with self.assertRaises(tr.TestRequestError) as caught:
+            tr.resolve_test_route(commands_on, place_id, allowed)
+        error = caught.exception
+        self.assertEqual(error.code, tr.INVALID)
+        self.assertEqual(str(error), tr.INVALID)
+        return str(error)
+
+    def test_commands_value_that_is_not_exactly_true_or_false_is_refused(self):
+        for value in (1, 0, 'true', 'false', None, [], 1.0):
+            with self.subTest(value=repr(value)):
+                message = self.refused(value, 'run-1', [])
+                self.assertNotIn(repr(value), message)
+
+    def test_place_id_outside_the_catalogue_form_is_refused(self):
+        cases = [
+            ('not text', 7),
+            ('not text none', None),
+            ('empty', ''),
+            ('uppercase', 'Run-1'),
+            ('underscore', 'run_1'),
+            ('space', 'run 1'),
+            ('leading digit', '1run'),
+            ('leading hyphen', '-run'),
+            ('dot', 'run.1'),
+            ('too long', 'a' * 33),
+        ]
+        for name, value in cases:
+            with self.subTest(name):
+                message = self.refused(True, value, [])
+                if isinstance(value, str) and value:
+                    self.assertNotIn(value, message)
+
+    def test_place_id_at_the_form_boundaries_is_accepted(self):
+        for value in ('a', 'a1', 'run-1', 'a' + 'b' * 31):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    tr.resolve_test_route(True, value, [value]),
+                    tr.TESTS_IN_RUN_DIRECTORY)
+
+    def test_places_that_are_not_a_list_or_tuple_are_refused(self):
+        for value in ('run-1', {'run-1'}, {'run-1': True}, None,
+                      iter(['run-1'])):
+            with self.subTest(kind=type(value).__name__):
+                self.refused(True, 'run-1', value)
+
+    def test_an_entry_that_is_not_a_catalogue_id_is_refused(self):
+        for value in (['run-1', 'Bad'], [7], [None], [''], ['run_1'],
+                      [['run-1']], [True]):
+            with self.subTest(value=repr(value)):
+                message = self.refused(True, 'run-1', value)
+                if value == ['Bad']:
+                    self.assertNotIn('Bad', message)
+
+
+class StandaloneTests(unittest.TestCase):
+    def test_module_uses_no_other_llmtool_module(self):
+        source = MODULE.read_text(encoding='utf-8')
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertFalse(
+                        alias.name == 'llmtool' or
+                        alias.name.startswith('llmtool.'))
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0)
+                self.assertNotEqual((node.module or '').split('.')[0], 'llmtool')
+
+    def test_no_module_of_llmtool_uses_it_yet(self):
+        users = [
+            path.relative_to(PACKAGE).as_posix()
+            for path in PACKAGE.rglob('*.py')
+            if path != MODULE and
+            re.search(r'\btest_request\b', path.read_text(encoding='utf-8'))
+        ]
+        self.assertEqual(users, [])
+
+
+if __name__ == '__main__':
+    unittest.main()
