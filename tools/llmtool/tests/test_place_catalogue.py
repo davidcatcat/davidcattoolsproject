@@ -273,25 +273,25 @@ class EndpointBindingTest(_TempDirCase):
 
 
 class ReaderIsolationTest(unittest.TestCase):
-    def test_only_deployment_and_offline_migration_use_readers_no_run_path(self):
+    def test_exact_reader_users_including_developer_selection(self):
         package = Path(__file__).resolve().parents[1] / 'llmtool'
-        markers = ('import place_catalogue', 'from . import place_catalogue',
-                   'from .place_catalogue', 'from llmtool import place_catalogue')
-        users = []
-        deployment_users = []
-        migration_users = []
+        expected = {
+            'place_catalogue': {'deployment_setting.py', 'settings_migration.py',
+                                'developer_place_selection.py'},
+            'deployment_setting': {'settings_migration.py', 'developer_place_selection.py'},
+            'settings_migration': {'developer_place_selection.py'},
+        }
+        users = {reader: set() for reader in expected}
         for path in package.rglob('*.py'):
             text = path.read_text(encoding='utf-8')
-            if path != package / 'place_catalogue.py' and any(
-                    marker in text for marker in markers):
-                users.append(path.relative_to(package).as_posix())
-            if path != package / 'deployment_setting.py' and 'deployment_setting' in text:
-                deployment_users.append(path.relative_to(package).as_posix())
-            if path != package / 'settings_migration.py' and 'settings_migration' in text:
-                migration_users.append(path.relative_to(package).as_posix())
-        self.assertEqual(sorted(users), ['deployment_setting.py', 'settings_migration.py'])
-        self.assertEqual(deployment_users, ['settings_migration.py'])
-        self.assertEqual(migration_users, [])
+            relative = path.relative_to(package).as_posix()
+            # Match the name even in grouped, aliased or qualified imports.
+            for reader in users:
+                if relative != reader + '.py' and reader in text:
+                    users[reader].add(relative)
+        for reader in expected:
+            with self.subTest(reader=reader):
+                self.assertEqual(users[reader], expected[reader])
 
 
 if __name__ == '__main__':
