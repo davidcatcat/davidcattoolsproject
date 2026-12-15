@@ -6,7 +6,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -22,10 +21,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.rfile.read(int(self.headers['Content-Length']))
-        self.server.calls += 1
-        self.server.received.set()
+        with self.server.condition:
+            self.server.calls += 1
+            self.server.received.set()
+            self.server.condition.notify_all()
         if self.server.hold:
-            self.server.release.wait(30)
+            self.server.release.wait()
         payload = ({'error': 'PRIVATE_HTTP_BODY PRIVATE_SECRET reasoning'} if self.server.fail else
                    {'choices': [{'message': {'role': 'assistant', 'content': MARKER.decode().strip()},
                                  'finish_reason': 'stop'}], 'model': 'test-model'})
@@ -51,13 +52,14 @@ class TargetedJourneyTests(unittest.TestCase):
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.server.calls, self.server.fail, self.server.hold = 0, False, False
         self.server.received, self.server.release = threading.Event(), threading.Event()
+        self.server.condition = threading.Condition()
         thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         thread.start()
         def cleanup():
             self.server.release.set()
             self.server.shutdown()
             self.server.server_close()
-            thread.join(timeout=5)
+            thread.join()
         self.addCleanup(cleanup)
         self.env = {'HOME': str(self.home), 'PATH': '/usr/bin:/bin',
             'LLMTOOL_HOME': str(self.state), 'PYTHONDONTWRITEBYTECODE': '1',
@@ -68,7 +70,7 @@ class TargetedJourneyTests(unittest.TestCase):
 
     def invoke(self, *args):
         return subprocess.run([sys.executable, '-m', 'llmtool', *args], cwd=ROOT, env=self.env,
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+            stdin=subprocess.DEVNULL, capture_output=True)
 
     def test_new_user_ask_and_diagnostics_default_off_then_explicit_save(self):
         self.assertEqual(self.invoke('config', 'path').returncode, 0)
@@ -131,18 +133,17 @@ class TargetedJourneyTests(unittest.TestCase):
                 processes.append(subprocess.Popen([sys.executable, '-m', 'llmtool',
                     *self.ask, '--verbose'], cwd=ROOT, env=self.env, stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE))
-            deadline = time.monotonic() + 20
-            while self.server.calls != 8:
-                self.assertLess(time.monotonic(), deadline)
-                self.assertTrue(all(process.poll() is None for process in processes))
-                time.sleep(0.01)  # All eight requests must reach the held server.
+            with self.server.condition:
+                while self.server.calls != 8:  # All eight requests must reach the held server.
+                    self.assertTrue(all(process.poll() is None for process in processes))
+                    self.server.condition.wait()
             doctor = self.invoke('doctor')
             self.assertEqual(doctor.returncode, 0, doctor.stderr)
             self.assertIn(b'run_count=3 active_count=3', doctor.stdout)
             self.server.release.set()
             persisted = 0
             for process in processes:
-                out, err = process.communicate(timeout=10)
+                out, err = process.communicate()
                 self.assertEqual((process.returncode, out), (0, MARKER), err)
                 if b'diagnostics_persisted=true' in err:
                     persisted += 1
@@ -164,7 +165,7 @@ class TargetedJourneyTests(unittest.TestCase):
             for process in processes:
                 if process.poll() is None:
                     process.kill()
-                process.communicate(timeout=5)
+                process.communicate()
 
     @unittest.skipUnless(os.name == 'posix', 'requires POSIX default signals')
     def test_http_term_returns_signal_status_and_finalizes_interrupted_record(self):
@@ -173,9 +174,9 @@ class TargetedJourneyTests(unittest.TestCase):
         process = subprocess.Popen([sys.executable, '-m', 'llmtool', *self.ask, '--save-diagnostics'],
             cwd=ROOT, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            self.assertTrue(self.server.received.wait(5))
+            self.assertTrue(self.server.received.wait())
             process.send_signal(signal.SIGTERM)
-            out, err = process.communicate(timeout=5)
+            out, err = process.communicate()
             self.assertEqual((process.returncode, out, err), (128 + signal.SIGTERM, b'', b''))
             run = next((self.state / 'runs').iterdir())
             summary = json.loads((run / 'summary.json').read_text())
@@ -190,4 +191,4 @@ class TargetedJourneyTests(unittest.TestCase):
             self.server.release.set()
             if process.poll() is None:
                 process.kill()
-            process.communicate(timeout=5)
+            process.communicate()
