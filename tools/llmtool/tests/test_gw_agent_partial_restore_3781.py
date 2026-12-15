@@ -832,8 +832,8 @@ class DelegateWiringTests(unittest.TestCase):
         source = inspect.getsource(submission_cli.run_task_gw_agent_delegate)
         hook = source.index('partial_hook = _gw_agent_partial_hook(')
         self.assertLess(source.index('partial_hook = None'), hook)
-        self.assertLess(hook, source.index('result = execute('))
-        self.assertLess(source.index('result = execute('),
+        self.assertLess(hook, source.index('result = _run_local_developer_route('))
+        self.assertLess(source.index('result = _run_local_developer_route('),
                         source.index('partial_restore=partial_hook)'))
         self.assertLess(source.index('partial_restore=partial_hook)'),
                         source.rindex('partial_hook = None'))
@@ -860,16 +860,16 @@ class DelegateWiringTests(unittest.TestCase):
         # Security review v91 F1: the returned result's cleanup proof is read
         # only after the route returned, and reaches the route refusal writer.
         source = inspect.getsource(submission_cli.run_task_gw_agent_delegate)
-        self.assertLess(source.index('run_cleanup = None'), source.index('result = execute('))
+        self.assertLess(source.index('run_cleanup = None'), source.index('result = _run_local_developer_route('))
         assigned = source.index("run_cleanup = getattr(result, 'cleanup_status', None)")
-        self.assertLess(source.index('result = execute('), assigned)
+        self.assertLess(source.index('result = _run_local_developer_route('), assigned)
         self.assertLess(assigned, source.index('cleanup_status=run_cleanup,'))
         self.assertLess(source.index('cleanup_status=run_cleanup,'),
                         source.index('partial_restore=partial_hook)'))
         # #3781 finding 1/2: a launched run that raised is judged by its
         # runner's own cleanup proof, and every failure branch gets that proof.
         raised = source.index('run_cleanup = _gw_agent_runner_cleanup(process_runner)')
-        self.assertLess(source.index('result = execute('), raised)
+        self.assertLess(source.index('result = _run_local_developer_route('), raised)
         self.assertLess(raised, assigned)
         self.assertIn("kwargs.setdefault('cleanup_status', run_cleanup)", source)
         self.assertLess(source.index('run_cleanup = None'),
@@ -881,7 +881,7 @@ class DelegateWiringTests(unittest.TestCase):
         self.assertLess(made, source.index('def on_launch():'))
         self.assertIn("{'runner': process_runner} if route_runner is None else {}", source)
         self.assertLess(source.index("{'runner': process_runner}"),
-                        source.index('result = execute('))
+                        source.index('result = _run_local_developer_route('))
         self.assertNotIn('_route_base._default_runner', source)
 
     def test_every_failure_before_the_result_write_passes_an_unrecorded_result(self):

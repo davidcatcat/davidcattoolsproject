@@ -134,7 +134,8 @@ class HomeRunner:
         self.launched_error = launched_error
         self.calls = []
 
-    def __call__(self, route, request, *, gate, boundary, snapshot, on_launch):
+    def __call__(self, route, request, *, gate, boundary, snapshot, on_launch,
+                 max_stdout_bytes, max_stderr_bytes):
         self.calls.append((route, copy.deepcopy(request)))
         if self.error is not None:
             raise RouteError(self.error)
