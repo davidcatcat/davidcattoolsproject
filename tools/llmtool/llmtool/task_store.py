@@ -1240,8 +1240,9 @@ _DIRECT_HANDOFF_HISTORY = 'direct_handoffs'
 _DEVELOPER_STDERR_FIELDS = frozenset(('stderr_excerpt',))
 # #2532: optional fixed code of the failure behind a coarse error_code (for
 # example the TaskStore code behind OPENCODE_RESULT_EVIDENCE_UNKNOWN). A code
-# only, never free text.
-_DEVELOPER_ERROR_CAUSE_FIELDS = frozenset(('error_cause',))
+# only, never free text. #4016: error_cause_detail keeps the store/refusal
+# code when error_cause is overwritten by GW_AGENT_D6_DIRTY_AFTER_FAILURE.
+_DEVELOPER_ERROR_CAUSE_FIELDS = frozenset(('error_cause', 'error_cause_detail'))
 _ERROR_CAUSE = re.compile(r'[A-Z][A-Z0-9_]{0,63}')
 # #2302 part 1: the model a Claude, AGY or gw-agent Developer run used: requested
 # model, resolved model, where the request came from, the model family read from
@@ -4774,6 +4775,11 @@ def _validate(record, *, strict=True, repository_pattern=None):
             if ('error_cause' in developer and
                     (type(developer['error_cause']) is not str or
                      _ERROR_CAUSE.fullmatch(developer['error_cause']) is None)):
+                _fail()
+            if ('error_cause_detail' in developer and
+                    (type(developer['error_cause_detail']) is not str or
+                     _ERROR_CAUSE.fullmatch(developer['error_cause_detail']) is None or
+                     'error_cause' not in developer)):
                 _fail()
             if 'model_provenance' in developer and not valid_model_provenance(developer):
                 _fail()
