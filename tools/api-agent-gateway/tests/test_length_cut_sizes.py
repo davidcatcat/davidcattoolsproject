@@ -11,8 +11,10 @@ class LengthCutSizeTests(GatewayCase):
         text = 'CUT_TEXT_SENTINEL'
         reasoning = 'CUT_REASONING_SENTINEL'
         arguments = 'CUT_ARGUMENT_SENTINEL'
-        cut = reply(tool_call('apply_edit', path='src/app.py', old='hello', new=arguments),
+        cut = reply(tool_call('apply_edit', path='src/app.py', old='hello'),
                     content=text, finish_reason='length', reasoning_content=reasoning)
+        cut['choices'][0]['message']['tool_calls'][0]['function']['arguments'] = (
+            '{"path": "src/app.py", "old": "hello", "new": "' + arguments)
         raw_call = cut['choices'][0]['message']['tool_calls'][0]['function']['arguments']
         self.server.script = [cut, reply(tool_call('finish', summary='completed'))]
 
