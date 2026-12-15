@@ -54,7 +54,7 @@ When every gate passes, unlock only the exact D6-owned locked tree, recheck iden
 
 ## Registered project worktrees
 
-Pass `--project <project-key>` to `tools/llmtool/scripts/d6_worktree_lifecycle.py` only for create or retire; every other mode (including `--record-result-task-id`) refuses with `D6_TASK_INPUT_INVALID` when `--project` is set.
+Pass `--project <project-key>` to `tools/llmtool/scripts/d6_worktree_lifecycle.py` for the create, retire, and record-result modes (`--record-result-task-id`, which records the result head of a project worktree); every other mode refuses with `D6_TASK_INPUT_INVALID` when `--project` is set.
 
 Before anything is created (no worktree directory, `.git/llmtool-worktrees` registry, or branch is created on refusal), the script checks that:
 
@@ -64,7 +64,7 @@ Before anything is created (no worktree directory, `.git/llmtool-worktrees` regi
 
 TreeGuard and all lifecycle/trust modules run only from llmtool's own checkout (`OWN_TREEGUARD_ROOT`), never from the project's repository. No environment step runs (`D6_PROJECT_WORKTREE_READY` is returned without calling ENV-2 bootstrap), and requesting one with `--resume-task-id`/`--resume-root` or `--execute-approved-lifecycle` refuses (`ENV_BOOTSTRAP_EXTERNAL_UNSUPPORTED` or tooling-override refusal) with no fallback. The host-owned D6 record is written under the project repository's `.git/llmtool-worktrees/<task-id>.json` with `project_id`, `llmtool_environment` set to `NONE_PROJECT_WORKTREE` (never an ENV-2 pass value), and `retention_paths` set to `[]`; nothing of llmtool is written into the project's worktree. An unused project worktree is retired through the existing `--retire-task-id` (and `--execute-approved-retire`) step with `--project <project-key>`, which re-verifies project trust, origin, and absence of configured Git programs before TreeGuard removes the worktree and marks the record `REMOVED`.
 
-Not live yet: accepting a project worktree at task completion and at `--record-result-task-id`, the dispatcher check, and review and Debug worktrees of a project. Until those pieces are merged, do not run any command with `--project` selected outside tests.
+Not live yet: starting Developer runs in a project worktree and binding provider sessions on project records, the call from task advance that records the result head of a project worktree, review and Debug worktrees of a project, and test selection for a project. Until those pieces are merged, do not run any command with `--project` selected outside tests.
 
 ## Hard Git safety limits
 
