@@ -9,6 +9,7 @@ import select
 import shutil
 import stat
 import subprocess
+from subprocess import TimeoutExpired
 import sys
 import tempfile
 import threading
@@ -296,6 +297,8 @@ def _usage_from_events(events_raw):
 _CODEX_EVENT_LINE_LIMIT = 1024 * 1024
 _CODEX_EVENT_READ_CHUNK = 65536
 _CODEX_EVENT_STREAM_LIMIT = 1024 * 1024
+_DEBUG_STDERR_LIMIT = 65536
+_CLAUDE_STDOUT_LIMIT = 1024 * 1024
 # #3870 F1: bound the post-exit drain so a descendant that inherited the
 # event pipe cannot hold a High Debug attempt open past its subprocess timeout.
 _CODEX_EVENT_DRAIN_SECONDS = 60
@@ -1372,6 +1375,49 @@ def _launch_settings(role, model):
         raise refused from None
 
 
+def run_readonly_process(process, role, argv, *, cwd, timeout, argv_prompt=None,
+                         prompt_bytes=None, stdout_bytes=None, stderr_bytes=None, **kwargs):
+    """Share one synchronous local process step between Debug and Reviewer.
+
+    Stream limits describe the caller's existing post-run checks. A parser's
+    limit on a single event or final message is not a whole-stream limit.
+    """
+    from . import place_run
+
+    bounds = {'wall_seconds': timeout}
+    for key, value in (('prompt_bytes', prompt_bytes), ('stdout_bytes', stdout_bytes),
+                       ('stderr_bytes', stderr_bytes)):
+        if value is not None:
+            bounds[key] = value
+    # Like direct Codex, fill the required positive slots for admission and
+    # remove unused ones before launch. The empty write list states read-only.
+    # Debug's own status check still runs after it has collected usage.
+    request = place_run.RunRequest(
+        role=role, route=role.split('-', 1)[0], d6_root=cwd, head_sha=None,
+        ref=None, write_paths=(), prompt=kwargs.get('input', argv_prompt),
+        bounds={key: bounds.get(key, sys.maxsize) for key in place_run.BOUND_KEYS})
+
+    def start(_payload, limits, launched):
+        for key in limits.keys() - bounds.keys():
+            del limits[key]
+        try:
+            result = process(argv, cwd=cwd, timeout=limits['wall_seconds'], **kwargs)
+        except TimeoutExpired:
+            launched()
+            raise
+        launched()
+        return result
+
+    record = place_run.run(request, place_run.DirectLocalExecutor(
+        start, error_code=lambda exc: place_run.PLACE_RUN_EXECUTOR_FAILED))
+    record['role'] = request.role
+    if 'error' in record:
+        raise record['error']
+    if not record['ok']:
+        raise RuntimeError(record['code'])
+    return record['output']
+
+
 def _run_codex(*, prompt, cwd, output_path, model=None, codex_home=None):
     from . import codex_direct_developer
     model, timeout = _launch_settings('codex-debug', model)
@@ -1402,7 +1448,9 @@ def _run_codex(*, prompt, cwd, output_path, model=None, codex_home=None):
                                   daemon=True)
         reader.start()
         try:
-            completed = subprocess.run(argv, input=prompt.encode('utf-8'), cwd=cwd,
+            completed = run_readonly_process(
+                subprocess.run, 'codex-debug', argv, input=prompt.encode('utf-8'), cwd=cwd,
+                stderr_bytes=_DEBUG_STDERR_LIMIT,
                 env=env, stdout=write_fd,
                 stderr=subprocess.PIPE, check=False, timeout=timeout)
         finally:
@@ -1434,8 +1482,10 @@ def _run_claude(*, prompt, cwd, output_path, config_dir, model=None):
         '--permission-prompts', 'none', '--strict-mcp-config', '--', prompt,
     ]
     with tempfile.TemporaryDirectory(prefix='llmtool-high-debug-tmp-') as tmpdir:
-        return subprocess.run(
-            argv, stdin=subprocess.DEVNULL, cwd=cwd,
+        return run_readonly_process(
+            subprocess.run, 'claude-debug', argv, argv_prompt=prompt,
+            stdout_bytes=_CLAUDE_STDOUT_LIMIT, stderr_bytes=_DEBUG_STDERR_LIMIT,
+            stdin=subprocess.DEVNULL, cwd=cwd,
             env=route.build_env(tmpdir), stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, check=False, timeout=timeout)
 
@@ -2436,7 +2486,7 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
             # that is over the old read limit is not a readable event stream;
             # keep that historical refusal. A real event stream is read line by
             # line, so its size never refuses it.
-            if (len(getattr(result, 'stderr', b'') or b'') > 65536 or
+            if (len(getattr(result, 'stderr', b'') or b'') > _DEBUG_STDERR_LIMIT or
                     (facts.total_bytes > _CODEX_EVENT_STREAM_LIMIT and
                      not facts.saw_newline and not facts.saw_object_start)):
                 raise _AttemptFailed(_RUN_FAILED_CODE, CAUSE_OUTPUT_TOO_LARGE)
@@ -2453,7 +2503,7 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
             claude_route = ClaudeRoute({'executable': 'claude', 'config_dir': config_dir})
             # #3900: read the usage first, so a run refused below for its output
             # size still records the usage its output carries when readable.
-            stdout_oversized = len(result.stdout) > 1024 * 1024
+            stdout_oversized = len(result.stdout) > _CLAUDE_STDOUT_LIMIT
             if stdout_oversized:
                 # F1: never hand an oversized stream to the full parser; only
                 # its bounded final line is validated and its usage is kept.
@@ -2467,7 +2517,7 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
                     parsed = None
                 if type(parsed) is dict and type(parsed.get('raw')) is dict:
                     usage = _claude_usage(parsed['raw'].get('usage'))
-            if stdout_oversized or len(result.stderr) > 65536:
+            if stdout_oversized or len(result.stderr) > _DEBUG_STDERR_LIMIT:
                 # An oversized output of a failing process stays a failure-status
                 # end; only a normal end whose output is too large is uncounted.
                 raise _AttemptFailed(_RUN_FAILED_CODE,
