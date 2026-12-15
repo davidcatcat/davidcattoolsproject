@@ -204,8 +204,9 @@ class CiRerunBeforeRepair4045Tests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.store = TaskStore(Path(self.temp.name) / 'tasks')
-        self.repo_root = Path(self.temp.name) / 'repo'
+        root = Path(self.temp.name).resolve()
+        self.store = TaskStore(root / 'tasks')
+        self.repo_root = root / 'repo'
         (self.repo_root / 'tools' / 'llmtool' / 'tests').mkdir(parents=True)
         (self.repo_root / 'tools' / 'llmtool' / 'tests' / 'test_alpha.py').write_text(
             'import unittest\n', encoding='utf-8')
