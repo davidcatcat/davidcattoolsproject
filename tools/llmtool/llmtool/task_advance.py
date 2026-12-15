@@ -3460,7 +3460,6 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
     excerpt, failing_tests, failing_modules, workflow_run_id, job_id, details_unavailable = (
         _ci_failure_details(run, d6.get('root'), job_log_fetch=cached_job_log_fetch,
                             shard_job_ids=shard_job_ids))
-    _screen_ci_failing_tests(failing_tests)
     ci_failure = {
         'head': head,
         'check_name': run['name'],
@@ -3475,6 +3474,7 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
         ci_failure['workflow_run_id'] = workflow_run_id
         ci_failure['job_id'] = job_id
     if already_rerun and check_name == linux_check and conclusion == 'failure':
+        _screen_ci_failing_tests(failing_tests)
         if not _has_ci_rerun_marker(record, task_id, head, check_name, CI_RERUN_FAILED):
             try:
                 _record_ci_rerun_marker(
