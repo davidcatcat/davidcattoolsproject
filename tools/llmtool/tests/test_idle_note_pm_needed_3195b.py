@@ -17,7 +17,7 @@ from datetime import timedelta
 from io import StringIO
 from unittest.mock import patch
 
-from llmtool import idle_route_notes, idle_route_reminder, task_advance
+from llmtool import active_pm_inbox, idle_route_notes, idle_route_reminder, task_advance
 from llmtool.errors import LLMToolError
 import test_idle_route_notes as notes_fixture
 import test_idle_route_reminder as fixture
@@ -302,6 +302,33 @@ class ExistingRulesTests(_Case):
 
 
 class CommandTests(_Case):
+    def test_gone_tasks_are_named_and_still_need_the_pm(self):
+        tasks = sorted([self._needs_pm(), self._needs_pm()])
+        env = {'CLAUDE_CODE_SESSION_ID': self.session, 'CODEX_THREAD_ID': '', 'CODEX_HOME': ''}
+        with patch.dict(os.environ, env), \
+                patch('llmtool.pm_session_liveness._list_processes', return_value='1 init'):
+            self.assertEqual(self._run()[1]['code'], PM_NEEDED)
+            active_pm_inbox.claude_session_file(self.other_session, str(self.pm_cwd)).unlink()
+            code, result = self._run()
+        self.assertEqual(code, 0)
+        self.assertEqual(result['ignored_task_ids'], tasks)
+        self.assertIn(CODEX, self._stored()['notes'])
+        self.assertEqual(idle_route_reminder.pm_needed(self.store, rescan=True)[CODEX], tasks)
+
+    def test_own_task_still_blocks_alongside_gone_tasks(self):
+        gone = self._needs_pm()
+        mine, developer = self._pending_task('codex', session=self.session)
+        self._end(mine, self._dispatch(mine, developer))
+        for native in (self.session, self.other_session):
+            active_pm_inbox.claude_session_file(native, str(self.pm_cwd)).unlink()
+        env = {'CLAUDE_CODE_SESSION_ID': self.session, 'CODEX_THREAD_ID': '', 'CODEX_HOME': ''}
+        with patch.dict(os.environ, env), \
+                patch('llmtool.pm_session_liveness._list_processes', return_value='1 init'):
+            self.assertEqual(self._run(), (1, {
+                'code': PM_NEEDED, 'ignored_task_ids': [gone],
+                'tasks': [{'task_id': mine, 'step': ATTENTION}]}))
+        self.assertFalse(self._path().exists())
+
     def _run(self, route=CODEX):
         out = StringIO()
         args = Namespace(route=route, kind='NO_ELIGIBLE_WORK', reason='Synthetic reason.',
