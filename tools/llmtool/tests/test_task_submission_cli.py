@@ -11,7 +11,7 @@ import threading
 import unittest
 import uuid
 from argparse import Namespace
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -65,7 +65,17 @@ def dispatcher_trust(root, origins=FIXTURE_ORIGINS):
         fixture.schema_version, str(root), str(Path(root).parent / 'workspace'),
         str(Path(root).parent / 'workspace' / 'tasks'), repository,
         MappingProxyType({}), MappingProxyType({}), 'a' * 64, 'b' * 64)
-    return patch.object(submission_cli.trust, 'load_trust', return_value=loaded)
+    # #2793: the dispatcher anchor reads llmtool's own trust; with no project
+    # selected that is the same trust.json, so both readers get the fixture.
+    return _patch_both_trust_readers(loaded)
+
+
+@contextmanager
+def _patch_both_trust_readers(loaded):
+    with patch.object(submission_cli.trust, 'load_trust', return_value=loaded), \
+            patch.object(submission_cli, 'load_own_repository_trust',
+                         return_value=loaded):
+        yield
 
 
 def config(provider_type='codex-cli', model='gpt-6-luna'):
@@ -5639,6 +5649,8 @@ class DispatcherPreflightRefusalTests(unittest.TestCase):
         for code in ('TRUST_MISSING', 'TRUST_MALFORMED'):
             with patch.object(submission_cli.trust, 'load_trust',
                               side_effect=trust_module.TrustError(code)), \
+                    patch.object(submission_cli, 'load_own_repository_trust',
+                                 side_effect=trust_module.TrustError(code)), \
                     patch.object(submission_cli, '__file__', str(self.dispatcher)), \
                     patch.object(submission_cli.subprocess, 'run') as run:
                 with self.assertRaises(DirectOpenCodeError) as raised:

@@ -61,6 +61,7 @@ from . import repair_policy
 from . import formal_review_setting
 from .developer_output_normalize import _HUNK
 from . import own_repository_cards
+from .own_repository_trust import load_own_repository_trust
 from . import role_config
 from . import skill_gate
 from . import skill_ledger
@@ -7360,11 +7361,14 @@ class _DispatcherPreflightError(ValueError):
 def _dispatcher_trust_anchor():
     """Return the trust.json dispatcher root and origin allowlist (#369 PR-5).
 
+    The anchor is llmtool's own repository whatever project is selected
+    (#2793): it is read through load_own_repository_trust, never through the
+    selected project's trust, so no project root or origin is used here.
     A TrustError keeps its sanitized code (for example TRUST_MISSING) and is
     raised before any dispatcher Git command runs.
     """
     try:
-        trusted = trust.load_trust()
+        trusted = load_own_repository_trust()
     except trust.TrustError as exc:
         raise _DispatcherPreflightError(exc.code) from None
     return (Path(trusted.canonical_root),
