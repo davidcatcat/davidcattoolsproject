@@ -1,11 +1,11 @@
 """#2281 rows 9, 19 and 20: optional integer policy keys and their accessors.
 
-A1: each of the five keys is accepted by the loader (a temporary policy file)
+A1: each of the four keys is accepted by the loader (a temporary policy file)
     and by the drift check's policy.json schema (an in-memory document) when it
     is an integer of at least 1; zero, a negative value, a bool or a string is
     refused (loader POLICY_INVALID, drift integer-range finding).
 A2: each accessor returns the key value when present and its default when
-    absent; the defaults are 180, 540, 2000, 40 and 1800.
+    absent; the defaults are 540, 2000, 40 and 1800.
 A3: every existing key, accessor and check behaves exactly as before; an
     unknown key is still refused by both.
 """
@@ -35,7 +35,6 @@ BASE = {"schema_version": 1, "repair_max": 5, "parent_debug_max": 1,
 # #2281 rows 9, 19, 20: key -> (accessor, default). The defaults equal the
 # current hard-coded values.
 NEW_KEYS = {
-    "remote_test_module_timeout_seconds": (rp.remote_test_module_timeout_seconds, 180),
     "remote_test_total_timeout_seconds": (rp.remote_test_total_timeout_seconds, 540),
     "reviewer_excerpt_max_chars": (rp.reviewer_excerpt_max_chars, 2000),
     "ci_excerpt_max_lines": (rp.ci_excerpt_max_lines, 40),

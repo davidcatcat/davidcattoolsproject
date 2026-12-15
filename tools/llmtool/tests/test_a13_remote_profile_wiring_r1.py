@@ -405,7 +405,7 @@ class RunRemoteTestProfileTests(unittest.TestCase):
         self.skipped = 0
 
     def transport(self, argv, _script, _timeout):
-        modules = argv[14:]
+        modules = argv[13:]
         self.executed.append(modules)
         return SimpleNamespace(stdout=receipt_bytes(modules, skipped=self.skipped),
                                stderr=b'', returncode=0)

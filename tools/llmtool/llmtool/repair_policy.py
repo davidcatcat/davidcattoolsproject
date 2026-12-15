@@ -75,7 +75,6 @@ OPTIONAL_POSITIVE_POLICY_KEYS = ('spec_preflight_large_file_lines', 'merge_train
                                  # reviewer/CI excerpt bounds and the EC2 busy
                                  # window; the same optional positive-integer
                                  # rule as every key above.
-                                 'remote_test_module_timeout_seconds',
                                  'remote_test_total_timeout_seconds',
                                  'reviewer_excerpt_max_chars', 'ci_excerpt_max_lines',
                                  'monitor_ec2_busy_window_seconds')
@@ -153,9 +152,6 @@ ROUTE_FAILURE_PAUSE_AFTER = 3
 # it keeps the caller default, the hard-coded limit at its point of use
 # (llmtool.task_completion, _TEST_TIMEOUT).
 LOCAL_TEST_TIMEOUT_SECONDS = 600
-# #2281 row 9: the per-module EC2 remote test timeout, in seconds. The key above
-# is optional; a policy that omits it keeps this value.
-REMOTE_TEST_MODULE_TIMEOUT_SECONDS = 180
 # #2281 row 9: the whole EC2 remote test run timeout, in seconds. The key above
 # is optional; a policy that omits it keeps this value.
 REMOTE_TEST_TOTAL_TIMEOUT_SECONDS = 540
@@ -186,7 +182,7 @@ from .repair_policy_limits import (  # noqa: E402
     committed_result_carries_max,
     formal_reviewer_by_author_route, formal_reviewer_order, gw_agent_max_turns,
     load_policy, local_test_timeout_seconds, mac_ci_label_no_run_wait_seconds,
-    monitor_ec2_busy_window_seconds, policy_path, remote_test_module_timeout_seconds,
+    monitor_ec2_busy_window_seconds, policy_path,
     remote_test_total_timeout_seconds, repair_attempts_max,
     review_packet_limit_bytes, review_source_limit_bytes, reviewer_excerpt_max_chars,
     route_failure_pause_after, start_failures_max, start_retries_max)

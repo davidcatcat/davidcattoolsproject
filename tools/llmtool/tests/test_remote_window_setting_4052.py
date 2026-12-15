@@ -29,15 +29,15 @@ class ShippedRemoteTestWindowTests(unittest.TestCase):
         with mock.patch.object(remote_test, '_ssh_timeout', return_value=window):
             module_limit, total = remote_test._remote_test_timeouts(
                 module_count=920)
-        self.assertEqual((module_limit, total), (180, 3539))
+        self.assertEqual((module_limit, total), (None, 3539))
         self.assertGreater(total, MEASURED_SECONDS)
         self.assertLess(total + MARGIN, window)
 
-    def test_a_small_selection_keeps_the_policy_value(self):
+    def test_a_small_selection_has_the_same_session_budget(self):
         window = remote_test_timeout(ROUTES_FILE)
         with mock.patch.object(remote_test, '_ssh_timeout', return_value=window):
             self.assertEqual(remote_test._remote_test_timeouts(module_count=1),
-                             (180, 540))
+                             (None, 3539))
 
 
 if __name__ == '__main__':

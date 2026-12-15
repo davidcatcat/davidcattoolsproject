@@ -312,10 +312,10 @@ class RemoteRunHostTests(line_fixtures.LineCase):
         return transport
 
     def first_argv(self):
-        module_timeout, total_timeout = timeouts()
+        _, total_timeout = timeouts()
         return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
                 'runner@' + FIRST_ADDRESS, 'python3', '-', SHA, REF, '/srv/project',
-                '/usr/bin/python3', str(module_timeout), str(total_timeout),
+                '/usr/bin/python3', str(total_timeout),
                 'test_remote_test']
 
     def test_single_host_file_runs_unchanged_on_ec2_1(self):
@@ -344,12 +344,12 @@ class RemoteRunHostTests(line_fixtures.LineCase):
         transport = self.counting()
         result = self.run_task(store, transport, host='ec2-2')
         [(argv, script, timeout)] = transport.sent
-        module_timeout, total_timeout = timeouts()
+        _, total_timeout = timeouts()
         self.assertEqual(argv, [
             'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=60',
             '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3',
             'ubuntu@' + SECOND_ADDRESS, 'python3', '-', SHA, REF, '/home/ubuntu/project',
-            '/usr/bin/python3', str(module_timeout), str(total_timeout), 'test_remote_test'])
+            '/usr/bin/python3', str(total_timeout), 'test_remote_test'])
         self.assertNotIn('sudo', argv)
         self.assertIs(script, remote_test._REMOTE_SCRIPT)
         # The transport waits the cold start (connect timeout) on top of the run.

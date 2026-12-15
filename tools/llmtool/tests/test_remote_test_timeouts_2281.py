@@ -1,4 +1,4 @@
-"""#2281 row 9 guards: remote test module and total timeouts."""
+"""#2281 row 9 guards: remote test session budget."""
 
 import contextlib
 import json
@@ -49,55 +49,48 @@ class RemoteTestTimeoutTests(unittest.TestCase):
             [sys.executable, '-c', self._remote_parse_source(), *args],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
 
-    def test_no_keys_keep_180_480_and_540(self):
-        self.assertEqual(
-            (180, 540),
-            (repair_policy.REMOTE_TEST_MODULE_TIMEOUT_SECONDS,
-             repair_policy.REMOTE_TEST_TOTAL_TIMEOUT_SECONDS))
+    def test_default_session_budget(self):
+        self.assertEqual(540, repair_policy.REMOTE_TEST_TOTAL_TIMEOUT_SECONDS)
         with self._policy_file(), mock.patch.object(
                 remote_test, '_ssh_timeout', return_value=1800):
-            self.assertEqual((180, 540), remote_test._remote_test_timeouts())
+            self.assertEqual((None, 1739), remote_test._remote_test_timeouts())
         script = remote_test._REMOTE_SCRIPT
         self.assertIn(
             'work_deadline=begin+int(tl)-60; '
             'deadline=begin+int(tl)', script)
         self.assertEqual(2, script.count('limit=180'))
-        self.assertIn('"-p",mod+".py"],limit=int(ml),env=', script)
+        self.assertIn('"-p",mod+".py","-v"],env=', script)
 
-    def test_ssh_argv_adds_only_two_numeric_words(self):
+    def test_ssh_argv_adds_one_numeric_word(self):
         argv = remote_test._ssh_argv(
-            _CONFIG, _SHA, 'refs/heads/main', ('test_example',), 180, 540)
+            _CONFIG, _SHA, 'refs/heads/main', ('test_example',), None, 540)
         self.assertEqual([
             'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
             'runner@ec2.example', 'python3', '-', _SHA, 'refs/heads/main',
-            '/srv/repo', '/usr/bin/python3', '180', '540', 'test_example',
+            '/srv/repo', '/usr/bin/python3', '540', 'test_example',
         ], argv)
 
-    def test_configured_values_reach_the_remote_argv(self):
-        with self._policy_file(remote_test_module_timeout_seconds=300,
-                               remote_test_total_timeout_seconds=900), \
+    def test_session_seconds_reach_the_remote_argv(self):
+        with self._policy_file(remote_test_total_timeout_seconds=900), \
                 mock.patch.object(remote_test, '_ssh_timeout',
                                   return_value=1800):
-            self.assertEqual((300, 900), remote_test._remote_test_timeouts())
+            self.assertEqual((None, 1739), remote_test._remote_test_timeouts())
         argv = remote_test._ssh_argv(
-            _CONFIG, _SHA, 'refs/heads/main', ('test_example',), 300, 900)
-        self.assertEqual(['300', '900', 'test_example'], argv[-3:])
+            _CONFIG, _SHA, 'refs/heads/main', ('test_example',), None, 1739)
+        self.assertEqual(['1739', 'test_example'], argv[-2:])
 
     def test_remote_script_accepts_valid_timeout_words(self):
         result = self._run_remote_parse(
             _SHA, 'refs/heads/main', '/srv/repo', '/usr/bin/python3',
-            '180', '540', 'test_example')
+            '540', 'test_example')
         self.assertEqual(0, result.returncode,
                          result.stderr.decode('utf8', 'replace'))
 
     def test_remote_script_refuses_bad_timeout_words(self):
         base = [_SHA, 'refs/heads/main', '/srv/repo', '/usr/bin/python3']
-        for module_limit, total_limit in (
-                ('abc', '540'), ('180', '54x'), ('0', '540'),
-                ('180', '60'), ('481', '540'), ('+180', '540')):
-            with self.subTest(module=module_limit, total=total_limit):
-                result = self._run_remote_parse(
-                    *base, module_limit, total_limit, 'test_example')
+        for total in ('abc', '54x', '0', '60', '+180'):
+            with self.subTest(total=total):
+                result = self._run_remote_parse(*base, total, 'test_example')
                 self.assertEqual(40, result.returncode,
                                  result.stderr.decode('utf8', 'replace'))
 
@@ -107,19 +100,8 @@ class RemoteTestTimeoutTests(unittest.TestCase):
         self.assertEqual(40, result.returncode,
                          result.stderr.decode('utf8', 'replace'))
 
-    def test_local_refuses_module_above_total_minus_reserve(self):
-        with self._policy_file(remote_test_module_timeout_seconds=481,
-                               remote_test_total_timeout_seconds=540), \
-                mock.patch.object(remote_test, '_ssh_timeout',
-                                  return_value=1800):
-            with self.assertRaises(LLMToolError) as caught:
-                remote_test._remote_test_timeouts()
-        self.assertTrue(str(caught.exception).startswith(
-            'REMOTE_TEST_TIMEOUT_INVALID'))
-
     def test_local_refuses_total_too_short_for_the_reserve(self):
-        with self._policy_file(remote_test_module_timeout_seconds=1,
-                               remote_test_total_timeout_seconds=60), \
+        with self._policy_file(remote_test_total_timeout_seconds=60), \
                 mock.patch.object(remote_test, '_ssh_timeout',
                                   return_value=1800):
             with self.assertRaises(LLMToolError) as caught:
@@ -131,7 +113,6 @@ class RemoteTestTimeoutTests(unittest.TestCase):
         margin = remote_test._REMOTE_SSH_TIMEOUT_MARGIN_SECONDS
         for ssh_timeout in (540 + margin, 540 + margin - 1):
             with self.subTest(ssh_timeout=ssh_timeout), self._policy_file(
-                    remote_test_module_timeout_seconds=180,
                     remote_test_total_timeout_seconds=540), \
                     mock.patch.object(remote_test, '_ssh_timeout',
                                       return_value=ssh_timeout):
@@ -139,11 +120,10 @@ class RemoteTestTimeoutTests(unittest.TestCase):
                     remote_test._remote_test_timeouts()
                 self.assertTrue(str(caught.exception).startswith(
                     'REMOTE_TEST_TIMEOUT_INVALID'))
-        with self._policy_file(remote_test_module_timeout_seconds=180,
-                               remote_test_total_timeout_seconds=540), \
+        with self._policy_file(remote_test_total_timeout_seconds=540), \
                 mock.patch.object(remote_test, '_ssh_timeout',
                                   return_value=541 + margin):
-            self.assertEqual((180, 540), remote_test._remote_test_timeouts())
+            self.assertEqual((None, 540), remote_test._remote_test_timeouts())
 
     @contextlib.contextmanager
     def _incident_admission(self):
@@ -160,15 +140,14 @@ class RemoteTestTimeoutTests(unittest.TestCase):
                                   return_value=('ec2-1', _CONFIG)):
             yield
 
-    def test_incident_route_uses_the_configured_timeouts(self):
+    def test_incident_route_uses_the_session_budget(self):
         sent = []
 
         def transport(argv, script, timeout):
             sent.append((argv, script, timeout))
             raise OSError('offline')
 
-        with self._policy_file(remote_test_module_timeout_seconds=300,
-                               remote_test_total_timeout_seconds=900), \
+        with self._policy_file(remote_test_total_timeout_seconds=900), \
                 mock.patch.object(remote_test, '_ssh_timeout',
                                   return_value=1800), \
                 self._incident_admission():
@@ -179,8 +158,8 @@ class RemoteTestTimeoutTests(unittest.TestCase):
                          ('UNAVAILABLE', 'SSH_UNAVAILABLE'))
         [argv, script, timeout] = sent[0]
         self.assertEqual(argv, remote_test._ssh_argv(
-            _CONFIG, _SHA, _SHA, ('test_example',), 300, 900))
-        self.assertEqual(['300', '900', 'test_example'], argv[-3:])
+            _CONFIG, _SHA, _SHA, ('test_example',), None, 1739))
+        self.assertEqual(['1739', 'test_example'], argv[-2:])
         self.assertEqual(timeout, 1800)
         self.assertIs(script, remote_test._REMOTE_SCRIPT)
 
@@ -188,8 +167,7 @@ class RemoteTestTimeoutTests(unittest.TestCase):
         def transport(*args):
             self.fail('transport called')
 
-        with self._policy_file(remote_test_module_timeout_seconds=481,
-                               remote_test_total_timeout_seconds=540), \
+        with self._policy_file(remote_test_total_timeout_seconds=60), \
                 mock.patch.object(remote_test, '_ssh_timeout',
                                   return_value=1800), \
                 self._incident_admission():
@@ -255,16 +233,12 @@ class RemoteTestTimeoutTests(unittest.TestCase):
 
     def test_command_digest_covers_the_timeout_words(self):
         base = remote_test._ssh_argv(
-            _CONFIG, _SHA, 'refs/heads/main', ('test_example',), 180, 540)
+            _CONFIG, _SHA, 'refs/heads/main', ('test_example',), None, 540)
         same = list(base)
-        module_changed = remote_test._ssh_argv(
-            _CONFIG, _SHA, 'refs/heads/main', ('test_example',), 181, 540)
         total_changed = remote_test._ssh_argv(
-            _CONFIG, _SHA, 'refs/heads/main', ('test_example',), 180, 541)
+            _CONFIG, _SHA, 'refs/heads/main', ('test_example',), None, 541)
         self.assertEqual(remote_test._command_digest(base),
                          remote_test._command_digest(same))
-        self.assertNotEqual(remote_test._command_digest(base),
-                            remote_test._command_digest(module_changed))
         self.assertNotEqual(remote_test._command_digest(base),
                             remote_test._command_digest(total_changed))
 

@@ -58,7 +58,7 @@ _LOCAL_EXIT_CODES = {'PASS': 0, 'FAIL': 1, 'TIMEOUT': 124}
 _LOCAL_OUTPUT_BYTES = 65536
 _LOCAL_DIGEST_DOMAIN = b'llmtool selfdev local exact-head test v1\0'
 
-# A fixed program. Its only inputs are the module timeout and the admitted
+# A fixed program. Its only inputs are the session budget and the admitted
 # module names, each checked again here; no Task value becomes code.
 #
 # Review F1 (#3560 repair 1): each module's combined output is streamed, never
@@ -67,8 +67,8 @@ _LOCAL_DIGEST_DOMAIN = b'llmtool selfdev local exact-head test v1\0'
 # most LINE bytes), the last "Ran N tests" count and the last final-line
 # candidate. A line longer than LINE bytes is dropped whole and is never a
 # final line or a Ran line; LINE is the receipt's 512-character limit for a
-# final line, so a kept final line always fits the receipt. The module timeout
-# still bounds the run: at the deadline the module's process group is killed
+# final line, so a kept final line always fits the receipt. At the shared
+# deadline the module's process group is killed
 # and the module is a TIMEOUT. The whole run's output is also bounded by OUT bytes,
 # below the receipt's 20 MB log_bytes limit: a module whose output passes it
 # is killed and is a failure, so the run still ends in a valid FAIL receipt.
@@ -88,7 +88,7 @@ _LOCAL_DRIVER = r'''import hashlib,json,os,re,selectors,signal,subprocess,sys,ti
 M=re.compile(r"test_[a-z0-9_]{1,80}\Z")
 CHUNK=65536; LINE=512; OUT=16000000
 if len(sys.argv)<3 or not re.fullmatch(r"[1-9][0-9]{0,8}",sys.argv[1]) or any(not M.fullmatch(x) for x in sys.argv[2:]): sys.exit(40)
-ml=int(sys.argv[1]); mods=sys.argv[2:]
+deadline=time.monotonic()+int(sys.argv[1]); mods=sys.argv[2:]
 root=os.path.join(os.getcwd(),"tools","llmtool")
 scratch=os.environ.get("TMPDIR","")
 if not os.path.isabs(scratch) or not os.path.isdir(root): sys.exit(40)
@@ -97,7 +97,7 @@ INNER=("import os,sys,unittest\n"
        "sys.path.insert(0,root)\n"
        "import llmtool\n"
        "if os.path.dirname(os.path.realpath(llmtool.__file__))!=os.path.realpath(os.path.join(root,'llmtool')): sys.exit(77)\n"
-       "unittest.main(module=None,argv=['unittest','discover','-s','tests','-p',sys.argv[2]+'.py'])\n")
+       "unittest.main(module=None,argv=['unittest','discover','-s','tests','-p',sys.argv[2]+'.py','-v'])\n")
 ANCHOR=("import os\n"
         "try: os.read(0,1)\n"
         "except OSError: pass\n"
@@ -109,6 +109,11 @@ def is_final(line):
 def passing_final(line):
     return line.endswith("OK") or re.fullmatch(r"OK \(skipped=[1-9][0-9]{0,5}\)", line) is not None
 def scan(facts,piece):
+    match=re.match(rb"(test\w{0,255}) \(([\w.]+)\)",piece)
+    if match:
+        method,path=match.groups()
+        name=path.removesuffix(b"."+method).split(b".")[-1]
+        facts["test"]=name[:255].decode()+" "+method.decode()
     if len(piece)>LINE or not (b"Ran " in piece or b"OK" in piece or b"FAILED" in piece or b"ERROR" in piece): return
     line=piece.decode("utf8","replace").strip()
     found=re.match(r"Ran (\d+) tests? in ",line)
@@ -129,7 +134,7 @@ def kill_group(pgid):
     except OSError: pass
 def run_module(mod,budget):
     facts={"buf":b"","long":False,"ran":0,"final":"NO_FINAL","bytes":0,"over":False}
-    deadline=time.monotonic()+ml; timed_out=False; proc=None
+    timed_out=False; proc=None
     anchor=subprocess.Popen([sys.executable,"-I","-c",ANCHOR],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,**group(0))
     try:
         try: proc=subprocess.Popen([sys.executable,"-I","-c",INNER,root,mod],cwd=root,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,**group(anchor.pid))
@@ -170,11 +175,12 @@ for mod in mods:
     if facts["over"]:
         failures.append(mod); break
     if timed_out:
-        result="TIMEOUT"; failures.append(mod); break
+        result="TIMEOUT"; failures=failures[:9]+[mod]; break
     if status or not passing_final(final):
         failures.append(mod)
 if result!="TIMEOUT" and not failures and ran>sum(x["skipped"] for x in results): result="PASS"
 summary={"result":result,"ran_total":ran,"final":finals,"failures":failures[:10],"module_results":results,"log_bytes":size,"log_sha256":log.hexdigest()}
+if result=="TIMEOUT": summary["failure_excerpt"]=("TIMEOUT "+mod+" "+facts.get("test","")).rstrip()
 fd=os.open(os.path.join(scratch,"llmtool-local-receipt.json"),os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,"O_NOFOLLOW",0),0o600)
 with os.fdopen(fd,"wb") as handle: handle.write(json.dumps(summary,separators=(",",":"),sort_keys=True).encode())
 sys.exit(0 if result=="PASS" else 124 if result=="TIMEOUT" else 1)
@@ -199,23 +205,10 @@ def local_command_digest(sha, modules):
     return hashlib.sha256(_LOCAL_DIGEST_DOMAIN + payload.encode('ascii')).hexdigest()
 
 
-def _local_test_timeouts(module_count=1):
-    """(module, total) seconds from the #2281 remote test limits, capped for part A.
-
-    #3745: the whole-run value follows the number of modules by the same rule
-    as the EC2 call (_whole_run_limit); here the largest value it can take is
-    part A's own timeout ceiling, which also still caps the policy value.
-    """
-    from . import repair_policy
-    module_limit = repair_policy.remote_test_module_timeout_seconds()
-    total_limit = repair_policy.remote_test_total_timeout_seconds()
-    if (type(module_limit) is not int or type(total_limit) is not int or
-            module_limit < 1 or total_limit < 1):
-        raise ValueError('local test timeouts are invalid')
+def _local_test_timeouts():
+    """Reserve time for group cleanup and the receipt before the outer check ends."""
     ceiling = int(local_check_runner.MAX_TIMEOUT_SECONDS)
-    total = min(_whole_run_limit(total_limit, module_limit, module_count, ceiling),
-                ceiling)
-    return min(module_limit, total), total
+    return ceiling - _REMOTE_WORK_RESERVE_SECONDS, ceiling
 
 
 def _read_local_summary(directory):
@@ -248,7 +241,12 @@ def _read_local_summary(directory):
         value = json.loads(b''.join(chunks).decode('utf-8'))
     except Exception:
         return None
-    if type(value) is not dict or set(value) != _LOCAL_SUMMARY_FIELDS:
+    if type(value) is not dict:
+        return None
+    fields = _LOCAL_SUMMARY_FIELDS
+    if value.get('result') == 'TIMEOUT' and 'failure_excerpt' in value:
+        fields = fields | {'failure_excerpt'}
+    if set(value) != fields:
         return None
     return value
 
@@ -308,13 +306,13 @@ def _run_local(store, task_id, task, executor_task, sha, modules, registration,
         return outcome('ADMISSION_DENIED',
                        selfdev_local_check.SELFDEV_LOCAL_REPOSITORY_INVALID)
     try:
-        module_limit, total_limit = _local_test_timeouts(len(modules_list))
+        work_seconds, total_limit = _local_test_timeouts()
     except Exception:
         return outcome('UNKNOWN', SELFDEV_LOCAL_CONFIG_INVALID)
     check = (selfdev_local_check.run_selfdev_local_check
              if local_check is None else local_check)
     capture = {}
-    argv = [sys.executable, '-I', '-c', _LOCAL_DRIVER, str(module_limit), *modules_list]
+    argv = [sys.executable, '-I', '-c', _LOCAL_DRIVER, str(work_seconds), *modules_list]
     started = _now()
     try:
         checked = check(root, sha, argv, timeout_seconds=total_limit,
@@ -354,6 +352,8 @@ def _run_local(store, task_id, task, executor_task, sha, modules, registration,
         'log_sha256': summary['log_sha256'], 'remote_log_path': None,
         'module_results': summary['module_results'],
     }
+    if 'failure_excerpt' in summary:
+        body['failure_excerpt'] = summary['failure_excerpt']
     try:
         raw = json.dumps(body, separators=(',', ':'), sort_keys=True).encode('utf-8')
     except (TypeError, ValueError):
