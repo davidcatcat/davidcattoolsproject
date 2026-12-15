@@ -2009,15 +2009,35 @@ def _dispatch_agy(*, reviewer_root, prompt, task, head, version=1,
 
 
 def _security_diff_section(root, base_sha, head):
-    """The reviewed diff as prompt data: this Claude run has no shell to read it with."""
+    """The reviewed diff as prompt data: this Claude run has no shell to read it with.
+
+    #2793 (security v91 F1): the read uses the hardening of the preflight's
+    Git reads (task_completion._git) and the worktree script's: replacement
+    objects off (option, config and environment), no hooks, no fsmonitor, no
+    system/global config or attributes, no lazy fetch and no remote protocol.
+    A replacement held in the repository for a reviewed commit is never what
+    the diff shows; the diff is that of the real commits. A legacy graft file,
+    which can rewrite the ancestry the merge base is found on, is refused as
+    the preflight's snapshot refuses it.
+    """
+    try:
+        task_completion._reject_legacy_grafts(str(root))
+    except Exception:
+        _refuse('REVIEW_PROMPT_DIFF_UNAVAILABLE', reason='REVIEW_PROMPT_REFUSED')
     try:
         done = subprocess.run(
-            ['/usr/bin/git', '--no-pager', '-c', 'core.fsmonitor=false', '-C', str(root),
+            ['/usr/bin/git', '--no-pager', '--no-optional-locks', '--no-replace-objects',
+             '-c', 'core.useReplaceRefs=false', '-c', 'core.fsmonitor=false',
+             '-c', 'core.hooksPath=/dev/null', '-c', 'core.attributesFile=/dev/null',
+             '-c', 'core.pager=cat', '-c', 'color.ui=false', '-c', 'protocol.allow=never',
+             '-C', str(root),
              'diff', '--no-ext-diff', '--no-textconv', '--no-color',
              f'{base_sha}...{head}', '--'],
             env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'GIT_CONFIG_NOSYSTEM': '1',
-                 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_OPTIONAL_LOCKS': '0',
-                 'GIT_TERMINAL_PROMPT': '0'},
+                 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_ATTR_NOSYSTEM': '1',
+                 'GIT_OPTIONAL_LOCKS': '0', 'GIT_NO_LAZY_FETCH': '1',
+                 'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_TERMINAL_PROMPT': '0',
+                 'GIT_PAGER': 'cat', 'PAGER': 'cat'},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, check=False, timeout=_SECURITY_DIFF_TIMEOUT)
     except (OSError, subprocess.SubprocessError):
@@ -3489,6 +3509,12 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
     _, executor, head, base_sha, reviewer_key = _preflight(
         store, task_id, executor_task, pr_number, version, task=task,
         reviewer=reviewer, kind=kind)
+    # #2793 (security v91 F2): a record and selected project that disagree
+    # refuse here, before the existing-claim handling (UNKNOWN marking of a
+    # CLAIMED entry, replay of a COMPLETED one), before any new claim and
+    # before any Reviewer worktree. With no project selected and a record
+    # naming none this reads nothing and returns None, as on main.
+    project = _review_project(executor)
     # Authorization must be checked before a durable claim is created. The
     # policy is re-read again immediately before each external side effect.
     gate = _policy(task, reviewer_key)
@@ -3639,8 +3665,6 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
     # #1502 WP-F: the rule prefix is built from authenticated main before the
     # claim, so a refusal records no claim, creates no D6 and starts no session.
     rules_prefix, rules_sha256 = _review_rules(repo_root)
-    # #2793: a record and selected project that disagree refuse before the claim.
-    project = _review_project(executor)
     reviewer_task = 'reviewer-' + os.urandom(10).hex()
     claim = {'executor_task': executor_task, 'pr': pr_number, 'head_sha': head,
              'version': version, 'state': 'CLAIMED', 'reviewer_task': reviewer_task,
@@ -4027,6 +4051,9 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
                     'REVIEWER_FAMILY_UNSUPPORTED', 'REVIEWER_INVALID'):
             dispute_refuse('DISPUTE_ARBITER_UNAVAILABLE')
         raise
+    # #2793 (security v91 F2): a record and selected project that disagree
+    # refuse here, before every later check, the claim and the worktree.
+    project = _review_project(executor)
     if head != disputed_head:
         dispute_refuse('DISPUTE_STALE')
     gate = _policy(task, selected)
@@ -4064,8 +4091,6 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
 
     repo_root = str(Path(executor.common_dir).parent)
     rules_prefix, rules_sha256 = _review_rules(repo_root)
-    # #2793: a record and selected project that disagree refuse before the claim.
-    project = _review_project(executor)
 
     stored_claims = task.get('review_dispatch_claim')
     claims = ([stored_claims] if type(stored_claims) is dict else
