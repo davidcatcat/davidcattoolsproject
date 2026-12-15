@@ -595,6 +595,10 @@ def check_continues(store, task_id, predecessor):
     the store, read the predecessor, scan for a successor, walk the chain, then
     the create that follows); the metadata is best effort and never changes a
     check, its order or what is read.
+    A TaskStore reading its own files lists who continues whom from its links
+    summary (TaskStore.continues_index), so the scan reads only the Tasks
+    linked to the predecessor and any record the summary cannot vouch for,
+    not every stored Task; each Task it reads is read through get() as before.
     """
     if _hex32(task_id):
         name_holder = getattr(store, 'set_continues_lock_holder', None)
@@ -608,11 +612,23 @@ def check_continues(store, task_id, predecessor):
     if predecessor == task_id:
         _refuse('CONTINUES_SELF')
     _mark_part(store, 'list_store')
+    indexed = _indexed_store(store)
     try:
-        task_ids = list(store.task_ids())
+        if indexed:
+            # Who continues whom comes from the store's links summary, which
+            # reads only records it does not cover; the predecessor and each
+            # Task linked to it are still read below as before.
+            links, doubt = store.continues_index()
+            listed = ((predecessor in links or predecessor in doubt) and
+                      store.continues_visible(predecessor))
+            task_ids = sorted(doubt | {other_id for other_id, link in links.items()
+                                       if link == predecessor})
+        else:
+            task_ids = list(store.task_ids())
+            listed = predecessor in task_ids
     except Exception:
         _refuse('CONTINUES_STORE_UNAVAILABLE')
-    if predecessor not in task_ids:
+    if not listed:
         _refuse('CONTINUES_TASK_UNKNOWN')
     _mark_part(store, 'read_predecessor')
     try:
@@ -630,6 +646,15 @@ def check_continues(store, task_id, predecessor):
     for other_id in task_ids:
         if other_id == predecessor:
             continue
+        if indexed:
+            # Only Tasks linked to the predecessor, or in doubt, are listed
+            # here; one task_ids() would not list is skipped as before.
+            try:
+                visible = store.continues_visible(other_id)
+            except Exception:
+                _refuse('CONTINUES_STORE_UNAVAILABLE')
+            if not visible:
+                continue
         try:
             other = store.get(other_id)
         except Exception:
@@ -641,6 +666,9 @@ def check_continues(store, task_id, predecessor):
             # re-delegate it; any other successor is not named.
             _refuse('CONTINUES_PREDECESSOR_HAS_SUCCESSOR',
                     successor=_empty_successor(other, other_id))
+        if indexed:
+            # The summary named a successor its record does not bind.
+            _refuse('CONTINUES_STORE_UNAVAILABLE')
     # The new Task plus the predecessor's chain: no cycle, at most MAX_CHAIN Tasks.
     _mark_part(store, 'walk_chain')
     seen, current = {task_id, predecessor}, record
@@ -809,7 +837,8 @@ def continues_lock(store, holder=None):
 
 
 # #4116 follow-up: the continuation check of `task advance`. It reads only the
-# continues link and the abandonment mark of every stored Task, holding the
+# continues link and the abandonment mark of the Task and the Tasks continuing
+# it (of every stored Task for a store that is not a TaskStore), holding the
 # continues lock shared: checks of any number of advances run side by side,
 # and record-pm --continues, which holds the lock exclusive across its check
 # and create, can record no continuation while a check reads. A continuation
@@ -842,7 +871,25 @@ def continues_read_lock(store):
         yield
 
 
-def continuation_links(store):
+def _indexed_store(store):
+    """True for a TaskStore whose records are its own files.
+
+    Only then do the links summary and the record files describe the same
+    Tasks. A store whose get or task_ids is replaced (a subclass or an
+    instance attribute) keeps the full read through those methods.
+    """
+    from .task_store import TaskStore
+    if not isinstance(store, TaskStore):
+        return False
+    kind = type(store)
+    own = vars(store)
+    return (kind.get is TaskStore.get and kind.task_ids is TaskStore.task_ids and
+            kind.continues_index is TaskStore.continues_index and
+            'get' not in own and 'task_ids' not in own and
+            'continues_index' not in own and 'continues_tree_links' not in own)
+
+
+def continuation_links(store, task_id=None):
     """{task_id: (continues or None, abandoned)} for every stored Task.
 
     A store with continues_links (TaskStore) reads each record's file once,
@@ -851,11 +898,24 @@ def continuation_links(store):
     when the store cannot be listed, a record cannot be read, an ID or link is
     malformed or the store lists more than STORE_SCAN_MAX Tasks. Nothing is
     written.
+
+    With task_id, a TaskStore reading its own files gives only task_id and
+    every Task that continues it (TaskStore.continues_tree_links): the
+    record reads do not grow with unrelated Tasks, and the answer of the
+    continuation check is the same, since it looks only at those Tasks. Any
+    doubt the full read would raise for them raises here too. The links
+    summary that tree read keeps is written to the store root.
     """
     if store is None:
         raise ContinuationCheckUnmade('CONTINUATION_CHECK_RECORD_UNREADABLE')
     read_links = getattr(store, 'continues_links', None)
-    if callable(read_links):
+    if task_id is not None and _indexed_store(store):
+        try:
+            links = store.continues_tree_links(task_id)
+        except Exception:
+            raise ContinuationCheckUnmade(
+                'CONTINUATION_CHECK_RECORD_UNREADABLE') from None
+    elif callable(read_links):
         try:
             links = read_links()
         except Exception:

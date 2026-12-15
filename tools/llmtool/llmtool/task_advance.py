@@ -10483,14 +10483,16 @@ def _newest_live_continuation(store, task_id):
     than guessing.
 
     #4116 follow-up: only each Task's continues link and abandonment mark are read
-    (lineage_counts.continuation_links). When they cannot be read (the store,
+    (lineage_counts.continuation_links); a TaskStore reads only task_id and the
+    Tasks that continue it, so the cost does not grow with unrelated Tasks.
+    When they cannot be read (the store,
     a record, a malformed link) the check is not made: this raises
     lineage_counts.ContinuationCheckUnmade, never a continued answer.
     """
     unmade = lineage_counts.ContinuationCheckUnmade
     if type(task_id) is not str or not task_id:
         raise unmade('CONTINUATION_CHECK_RECORD_UNREADABLE')
-    links = lineage_counts.continuation_links(store)
+    links = lineage_counts.continuation_links(store, task_id)
     if task_id not in links:
         raise unmade('CONTINUATION_CHECK_RECORD_UNREADABLE')
     children = {}
