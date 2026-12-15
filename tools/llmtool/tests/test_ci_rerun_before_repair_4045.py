@@ -621,10 +621,10 @@ class CiRerunBeforeRepair4045Tests(unittest.TestCase):
         repairs = []
         real_replace = os.replace
 
-        def fail_sidecar_replace(src, dst):
+        def fail_sidecar_replace(src, dst, **kwargs):
             if '.ci-rerun.' in str(src) or str(dst).endswith('.ci-rerun.json'):
                 raise OSError('disk full')
-            return real_replace(src, dst)
+            return real_replace(src, dst, **kwargs)
 
         with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
                 patch.object(task_advance, '_review_outcomes', return_value=[]), \
