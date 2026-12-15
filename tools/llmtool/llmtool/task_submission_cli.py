@@ -11674,6 +11674,7 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
             task_id=task.get('task_id'))
     except Exception:
         pass
+    error_cause_detail = None
     if partial_restore is not None:
         try:
             dirty_cause = partial_restore(state, error_code, cleanup_status,
@@ -11682,9 +11683,13 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
             dirty_cause = gw_agent_partial_restore.DIRTY_AFTER_FAILURE
         # Security review v92 F2: a D6 left dirty always says so, a rejected
         # result write included. Its error_code still names the store refusal
-        # (DEVELOPER_RESULT_PERSISTENCE_REJECTED); the store's own fixed code
-        # stays in error_cause only when the D6 is clean.
+        # (DEVELOPER_RESULT_PERSISTENCE_REJECTED); when the D6 is dirty and a
+        # fixed refusal code was also given, keep that code in
+        # error_cause_detail so both facts are recorded.
         if dirty_cause is not None:
+            if (type(error_cause) is str and _ERROR_CAUSE_CODE.fullmatch(error_cause) and
+                    error_cause != gw_agent_partial_restore.DIRTY_AFTER_FAILURE):
+                error_cause_detail = error_cause
             error_cause = gw_agent_partial_restore.DIRTY_AFTER_FAILURE
             if type(usage) is dict and usage.get('partial'):
                 usage = None
@@ -11697,6 +11702,9 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
         # #2532 follow-up: the fixed code behind a refused result write
         # (e.g. TASK_STORE_ARTIFACT_SENSITIVE); never the refused content.
         failed['error_cause'] = error_cause
+        if (type(error_cause_detail) is str and
+                _ERROR_CAUSE_CODE.fullmatch(error_cause_detail)):
+            failed['error_cause_detail'] = error_cause_detail
     partial = False
     if usage is not None:
         # #2812: only a token pair the gateway reported is kept.
@@ -11744,12 +11752,15 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
     _attach_stderr_excerpt(excerpt, stderr)
     if excerpt:
         records.insert(0, {**records[0], **excerpt})
+    if 'error_cause_detail' in failed and not partial:
+        records.append({key: value for key, value in failed.items()
+                        if key != 'error_cause_detail'})
     if 'error_cause' in failed and not partial:
         # The cause is diagnostic only: a store that refuses it must never
         # block the failure record itself. The partial-usage mark is not:
         # partial counts are never saved without it (#1019).
         records.append({key: value for key, value in failed.items()
-                        if key != 'error_cause'})
+                        if key not in ('error_cause', 'error_cause_detail')})
     if usage is not None:
         # #2812 R6: a store that refuses the usage-carrying record must
         # still keep the failure, without usage and with an UNKNOWN source.
