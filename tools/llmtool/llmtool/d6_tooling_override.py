@@ -8,8 +8,10 @@ the proposed restriction on ``_approved_task_source`` and
 The gate is a pure decision over caller-supplied inputs. It performs no file,
 Git, ``gh`` or network access.
 
-Not yet wired: ``d6_worktree_lifecycle.py`` does not call this module. Wiring
-it into the lifecycle script is left to a separate change.
+Partly wired (#2793): ``d6_worktree_lifecycle.py`` calls this gate when the
+approved lifecycle is requested with ``--project``, so a project worktree
+never runs a script from the task object store. ``_bootstrap`` and
+``_run_approved_lifecycle`` themselves do not call it.
 
 Still open: the legacy project identity (design section 3 and open question 1
 in section 4) is not decided, so no ``ProjectContext`` is ever treated as the

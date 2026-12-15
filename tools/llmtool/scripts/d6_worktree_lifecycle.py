@@ -9,6 +9,13 @@ host-owned D6 record with the TreeGuard mark, then requires ENV-2 bootstrap to
 pass before returning the usable root. Only a marked worktree is retired or
 rebound, by TreeGuard; a record without the mark predates TreeGuard and is
 refused (#3989).
+
+With ``--project KEY`` (#2793) the worktree is one of that registered
+project's repository. The root and origin are checked against that project's
+registered trust, TreeGuard and all other code run from llmtool's own checkout,
+no environment step runs and no llmtool file is expected in the worktree. The
+record names the project and says it has no llmtool environment. Only create
+and retire take ``--project``; a request for the environment step refuses.
 """
 
 from __future__ import annotations
@@ -95,6 +102,16 @@ TREEGUARD_REMOVE_SECONDS = 300
 # worktree. Retire and rebind refuse it with this one code and change nothing;
 # reconcile still closes it when its directory is gone.
 TREEGUARD_PREDATES = "D6_RECORD_PREDATES_TREEGUARD"
+# #2793: a worktree of a registered project. TreeGuard always comes from
+# llmtool's own checkout (the one holding this script), never from the
+# project's repository. The record says the worktree has no llmtool
+# environment in words that are never the ENV-2 pass value.
+OWN_TREEGUARD_ROOT = Path(__file__).resolve().parents[2] / "treeguard"
+OWN_CHECKOUT_ROOT = Path(__file__).resolve().parents[3]
+D6_PROJECT_CONTEXT_INVALID = "D6_PROJECT_CONTEXT_INVALID"
+D6_PROJECT_IS_OWN_REPOSITORY = "D6_PROJECT_IS_OWN_REPOSITORY"
+PROJECT_ENVIRONMENT_FIELD = "llmtool_environment"
+PROJECT_NO_ENVIRONMENT = "NONE_PROJECT_WORKTREE"
 
 
 class LifecycleError(Exception):
@@ -463,8 +480,28 @@ def _treeguard_modules(code=TREEGUARD_CREATE_UNAVAILABLE):
     return _llmtool_modules(("treeguard_command", "treeguard_answer"), code)
 
 
-def _treeguard_environment(canonical_root):
-    """A fixed subprocess environment with the repository's TreeGuard importable."""
+def _treeguard_source(treeguard_root):
+    """Keyword arguments naming an explicit TreeGuard source, if any."""
+    return {} if treeguard_root is None else {"treeguard_root": treeguard_root}
+
+
+def _own_treeguard_root(code):
+    """llmtool's own TreeGuard package root, or stop with ``code``."""
+    try:
+        info = (OWN_TREEGUARD_ROOT / "treeguard" / "__main__.py").lstat()
+    except OSError:
+        _stop(code)
+    if not stat.S_ISREG(info.st_mode):
+        _stop(code)
+    return OWN_TREEGUARD_ROOT
+
+
+def _treeguard_environment(canonical_root, treeguard_root=None):
+    """A fixed subprocess environment with the repository's TreeGuard importable.
+
+    With ``treeguard_root`` (a project worktree), only that TreeGuard is
+    importable and the repository's own tree is never consulted.
+    """
     env = {
         "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
         "HOME": os.path.expanduser("~"),
@@ -476,19 +513,23 @@ def _treeguard_environment(canonical_root):
         "GIT_NO_LAZY_FETCH": "1",
         "GIT_TERMINAL_PROMPT": "0",
     }
+    if treeguard_root is not None:
+        env["PYTHONPATH"] = str(treeguard_root)
+        return env
     package_root = Path(canonical_root) / "tools" / "treeguard"
     if package_root.is_dir():
         env["PYTHONPATH"] = str(package_root)
     return env
 
 
-def _treeguard_create(canonical_root, task_id, root, branch, base_sha):
+def _treeguard_create(canonical_root, task_id, root, branch, base_sha, treeguard_root=None):
     """Create one worktree through TreeGuard, or stop with a stable code.
 
     The command is worded by TreeGuard's merged command module and its single
     answer line is classified by its merged answer module. A refusal, an
     answer that cannot be trusted and a run that does not finish are three
-    distinct stable refusals.
+    distinct stable refusals. ``treeguard_root`` names the TreeGuard to run
+    for a project worktree.
     """
     command, answer = _treeguard_modules()
     arguments = command.build_arguments("create", {
@@ -499,7 +540,8 @@ def _treeguard_create(canonical_root, task_id, root, branch, base_sha):
     })
     if isinstance(arguments, command.Refusal):
         _stop(TREEGUARD_CREATE_REFUSED)
-    classified = _treeguard_run(canonical_root, arguments, answer)
+    classified = _treeguard_run(canonical_root, arguments, answer,
+                                **_treeguard_source(treeguard_root))
     if classified.verdict == answer.DONE:
         return
     if classified.verdict == answer.REFUSED:
@@ -507,18 +549,29 @@ def _treeguard_create(canonical_root, task_id, root, branch, base_sha):
     _stop(TREEGUARD_CREATE_UNTRUSTED)
 
 
-def _treeguard_run(canonical_root, arguments, answer):
+def _treeguard_run(canonical_root, arguments, answer, treeguard_root=None):
+    """Run one TreeGuard command and classify its single answer line.
+
+    Without ``treeguard_root`` TreeGuard runs from the canonical checkout as
+    before. With it (a project worktree) both the working directory and the
+    import path are llmtool's own TreeGuard, so nothing in the project's
+    repository is ever imported.
+    """
     operation = arguments[0].split("-")[0]
     error_prefix = "D6_TREEGUARD_" + operation.upper() + "_"
     # Execute can spend a full Git timeout bundling history before removal.
     timeout = TREEGUARD_TIMEOUT_SECONDS
     if arguments[0] == "retire-execute":
         timeout += TREEGUARD_REMOVE_SECONDS + TREEGUARD_TIMEOUT_SECONDS
+    if treeguard_root is None:
+        cwd, env = canonical_root, _treeguard_environment(canonical_root)
+    else:
+        cwd, env = treeguard_root, _treeguard_environment(canonical_root, treeguard_root)
     try:
         result = subprocess.run(
             [sys.executable, "-B", "-m", "treeguard", "--repo",
              str(canonical_root), *arguments],
-            cwd=str(canonical_root), env=_treeguard_environment(canonical_root),
+            cwd=str(cwd), env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, check=False,
             timeout=timeout, umask=0o077)
@@ -543,8 +596,129 @@ def _treeguard_run(canonical_root, arguments, answer):
         _stop(error_prefix + "UNTRUSTED")
 
 
+def _project_identity():
+    """The current user's id and home, checked as the trust readers check them."""
+    if os.name != "posix" or sys.platform.startswith("win"):
+        _fail("TRUST_UNSUPPORTED_PLATFORM")
+    if os.getuid() != os.geteuid() or os.geteuid() == 0:
+        _fail("TRUST_IDENTITY_INVALID")
+    uid = os.getuid()
+    try:
+        home = pwd.getpwuid(uid).pw_dir
+    except (KeyError, OSError):
+        _fail("TRUST_HOME_INVALID")
+    if (type(home) is not str or not os.path.isabs(home) or
+            os.path.normpath(home) != home or os.path.realpath(home) != home):
+        _fail("TRUST_HOME_INVALID")
+    return uid, home
+
+
+def _load_project_trust(project_key):
+    """The registered trust of the explicitly named project (#2793).
+
+    The project registry and the project's trust file are read and checked by
+    llmtool's own merged modules; an unregistered project, a stale trust file
+    or an invalid one refuses with the loader's code. Nothing is created.
+    """
+    selection, llmtool_trust, context = _llmtool_modules(
+        ("project_active_selection", "trust", "project_context"),
+        D6_PROJECT_CONTEXT_INVALID)
+    if type(project_key) is not str or not project_key:
+        _stop(D6_PROJECT_CONTEXT_INVALID)
+    uid, home = _project_identity()
+    try:
+        config = selection.load_selected(project_key, home, uid)
+        repository = config.repository
+        project = context.ProjectContext(
+            config.project_id, repository["slug"], list(repository["allowed_origins"]),
+            config.canonical_root, config.workspace_root, config.tasks_root)
+    except llmtool_trust.TrustError as exc:
+        _fail(exc.code if type(exc.code) is str else "TRUST_SCHEMA_INVALID")
+    except (context.ProjectContextError, KeyError, TypeError):
+        _stop(D6_PROJECT_CONTEXT_INVALID)
+    if project.project_id != project_key:
+        _stop(D6_PROJECT_CONTEXT_INVALID)
+    return {"project_id": project_key, "context": project,
+            "canonical_root": project.canonical_root,
+            "workspace_root": project.workspace_root,
+            "tasks_root": project.tasks_root,
+            "origins": frozenset(project.allowed_origins), "slug": project.slug,
+            "sha256": config.sha256, "binding_sha256": config.binding_sha256}
+
+
+def _paths_overlap(left, right):
+    left, right = str(left), str(right)
+    return left == right or left.startswith(right + "/") or right.startswith(left + "/")
+
+
+def _refuse_own_repository(project, own):
+    """Refuse a project that names llmtool's own repository or checkout."""
+    own_origins = {origin.casefold() for origin in own.get("origins", ())}
+    own_slug = own.get("slug")
+    if ((type(own_slug) is str and project["slug"].casefold() == own_slug.casefold()) or
+            any(origin.casefold() in own_origins for origin in project["origins"]) or
+            any(_paths_overlap(project[key], root)
+                for key in ("canonical_root", "workspace_root")
+                for root in (own["canonical_root"], OWN_CHECKOUT_ROOT))):
+        _stop(D6_PROJECT_IS_OWN_REPOSITORY)
+
+
+def _selected_project(project_key):
+    """Load the named project and refuse it if it is llmtool's own repository."""
+    project = _load_project_trust(project_key)
+    _refuse_own_repository(project, _load_trust())
+    return project
+
+
+def _recheck_project_after_lock(project):
+    """Re-read the project trust under the lifecycle lock (7.1)."""
+    current = _load_project_trust(project["project_id"])
+    if current["sha256"] != project["sha256"]:
+        _fail("TRUST_CHANGED_DURING_RUN")
+    return current
+
+
+def _verify_project_origin(canonical_root, project, site):
+    """Refuse unless every origin fetch and push URL is allowed for the project."""
+    binding, = _llmtool_modules(("d6_origin_binding",), "D6_ORIGIN_INVALID")
+
+    def urls(*args):
+        result = _run_git(canonical_root, "remote", "get-url", *args, "--all", "origin",
+                          check=False)
+        return result.stdout.splitlines() if result.returncode == 0 else []
+
+    try:
+        binding.verify_origin_binding(site, project["context"], urls(), urls("--push"))
+    except binding.D6OriginBindingError as exc:
+        _stop(exc.code)
+
+
+def _refuse_project_environment(project_key, tooling_override):
+    """A project worktree has no environment step; refuse without fallback.
+
+    ``tooling_override`` is the approved-lifecycle request, which would take
+    a script from the task's object store.
+    """
+    project = _selected_project(project_key)
+    if tooling_override:
+        override, = _llmtool_modules(("d6_tooling_override",), "ENV_BOOTSTRAP_SOURCE_UNTRUSTED")
+        try:
+            override.d6_tooling_override_allowed(
+                legacy_entry=False, project_context=project["context"],
+                approved_tooling_override=False, task_object_store_script=True)
+        except override.D6ToolingOverrideError as exc:
+            _stop(exc.code)
+    gate, = _llmtool_modules(("project_bootstrap_gate",), "ENV_BOOTSTRAP_EXTERNAL_UNSUPPORTED")
+    try:
+        gate.project_bootstrap_allowed(legacy_entry=False, project_context=project["context"])
+    except gate.ProjectBootstrapGateError as exc:
+        _stop(exc.code)
+    # The gate refuses every project; reaching here is itself a refusal.
+    _stop("ENV_BOOTSTRAP_EXTERNAL_UNSUPPORTED")
+
+
 def _atomic_record(path, record):
-    payload = (json.dumps(record, ensure_ascii=True, sort_keys=True,
+    payload =(json.dumps(record, ensure_ascii=True, sort_keys=True,
                           separators=(",", ":")) + "\n").encode("ascii")
     temporary = None
     try:
@@ -862,15 +1036,39 @@ def _bootstrap(root, task_id):
 
 def create_worktree(*, canonical_root, task_id, agent_id, session_ref,
                     lease_ref, branch, base_sha, workspace_root=None,
-                    github_login=None, native_session_id=None):
+                    github_login=None, native_session_id=None, project=None):
     """Create, register, lock and bootstrap one task-assigned D6 worktree.
 
     ``github_login`` and ``native_session_id`` are optional bindings that
     ``task complete`` needs for a Reviewer (and a natively pinned Executor).
     TreeGuard creates and locks every worktree; the D6 record carries the
     TreeGuard mark (#3989).
+
+    ``project`` names a registered project (#2793). Its repository root and
+    origin must match the project's registered trust, the worktree goes under
+    the project's ``tasks_root``, TreeGuard runs from llmtool's own checkout,
+    and no environment step runs. Every refusal comes before anything is made.
     """
-    trust = _load_trust()
+    if project is not None:
+        selected = _selected_project(project)
+        if workspace_root is not None and Path(workspace_root) != Path(selected["tasks_root"]):
+            _stop("D6_WORKSPACE_ROOT_INVALID")
+        if canonical_root is None:
+            canonical_root = selected["canonical_root"]
+        return _create(canonical_root=canonical_root, task_id=task_id, agent_id=agent_id,
+                       session_ref=session_ref, lease_ref=lease_ref, branch=branch,
+                       base_sha=base_sha, workspace_root=None, github_login=github_login,
+                       native_session_id=native_session_id, project=selected)
+    return _create(canonical_root=canonical_root, task_id=task_id, agent_id=agent_id,
+                   session_ref=session_ref, lease_ref=lease_ref, branch=branch,
+                   base_sha=base_sha, workspace_root=workspace_root,
+                   github_login=github_login, native_session_id=native_session_id,
+                   project=None)
+
+
+def _create(*, canonical_root, task_id, agent_id, session_ref, lease_ref, branch,
+            base_sha, workspace_root, github_login, native_session_id, project):
+    trust = _load_trust() if project is None else project
     workspace_root = Path(trust["tasks_root"] if workspace_root is None else workspace_root)
     uid = os.getuid()
     # Pure input checks run before any filesystem access, so a bad value is
@@ -901,11 +1099,28 @@ def create_worktree(*, canonical_root, task_id, agent_id, session_ref,
     if (not common_dir.is_absolute() or common_dir.name != ".git" or
             Path(os.path.realpath(common_dir)) != common_dir):
         _stop("D6_COMMON_DIR_INVALID")
-    origin = _run_git(canonical_root, "remote", "get-url", "origin").stdout.strip()
-    if origin not in trust["origins"]:
-        _stop("D6_ORIGIN_INVALID")
-    if not os.environ.get("LLMTOOL_D6_TESTING") and str(canonical_root) != trust["canonical_root"]:
-        _stop("D6_REPOSITORY_INVALID")
+    if project is None:
+        origin = _run_git(canonical_root, "remote", "get-url", "origin").stdout.strip()
+        if origin not in trust["origins"]:
+            _stop("D6_ORIGIN_INVALID")
+        if (not os.environ.get("LLMTOOL_D6_TESTING") and
+                str(canonical_root) != trust["canonical_root"]):
+            _stop("D6_REPOSITORY_INVALID")
+    else:
+        # A project root is checked against its registered trust with no
+        # testing exception, and every fetch and push origin URL must match.
+        if (str(canonical_root) != project["canonical_root"] or
+                common_dir != Path(project["canonical_root"]) / ".git"):
+            _stop("D6_REPOSITORY_INVALID")
+        _verify_project_origin(canonical_root, project, "create")
+        d6_context, = _llmtool_modules(("d6_project_context",), D6_PROJECT_CONTEXT_INVALID)
+        try:
+            d6_context.require_d6_project_context(
+                project["project_id"], str(workspace_root / task_id),
+                {project["project_id"]: project["context"]})
+        except d6_context.D6ProjectContextError as exc:
+            _stop(exc.code)
+        treeguard_root = _own_treeguard_root(TREEGUARD_CREATE_UNAVAILABLE)
     if not _valid_branch(canonical_root, branch):
         _stop("D6_TASK_INPUT_INVALID")
     if _run_git(canonical_root, "cat-file", "-e", base_sha + "^{commit}", check=False).returncode:
@@ -915,6 +1130,15 @@ def create_worktree(*, canonical_root, task_id, agent_id, session_ref,
         _stop("D6_BRANCH_EXISTS")
 
     registry = common_dir / "llmtool-worktrees"
+    if project is not None:
+        # A registered project's repository has no D6 registry until its
+        # first worktree; it lives in the Git directory, never in a worktree.
+        try:
+            os.mkdir(registry, 0o700)
+        except FileExistsError:
+            pass
+        except OSError:
+            _stop("D6_PATH_UNAVAILABLE")
     _safe_dir(registry, mode=0o700, uid=uid)
     lock_path = registry / ".lifecycle.lock"
     try:
@@ -927,11 +1151,18 @@ def create_worktree(*, canonical_root, task_id, agent_id, session_ref,
     root = workspace_root / task_id
     record_path = registry / (task_id + ".json")
     try:
-        trust = _recheck_trust_after_lock(trust)
+        if project is None:
+            trust = _recheck_trust_after_lock(trust)
+        else:
+            trust = project = _recheck_project_after_lock(project)
         _safe_dir(workspace_root, mode=0o700, uid=uid)
         if root.exists() or root.is_symlink() or record_path.exists() or record_path.is_symlink():
             _stop("D6_TASK_ALREADY_EXISTS")
-        _treeguard_create(canonical_root, task_id, root, branch, base_sha)
+        if project is None:
+            _treeguard_create(canonical_root, task_id, root, branch, base_sha)
+        else:
+            _treeguard_create(canonical_root, task_id, root, branch, base_sha,
+                              treeguard_root=treeguard_root)
         try:
             # TreeGuard creates the tree with the D6 root mode and locks it;
             # changing either here would make TreeGuard's own record disagree
@@ -972,6 +1203,18 @@ def create_worktree(*, canonical_root, task_id, agent_id, session_ref,
                 "trust_binding_sha256": trust["binding_sha256"],
                 TREEGUARD_CREATED_FIELD: True,
             }
+            if project is not None:
+                # #2793: no environment step runs and nothing of llmtool's is
+                # expected in the tree, so no retention path names anything
+                # under the project's tree.
+                record.update({
+                    "project_id": project["project_id"],
+                    PROJECT_ENVIRONMENT_FIELD: PROJECT_NO_ENVIRONMENT,
+                    "evidence_refs": [
+                        "Created by d6_worktree_lifecycle.py for project " +
+                        project["project_id"] + "; no llmtool environment step"],
+                    "retention_paths": [],
+                })
             if github_login is not None:
                 record["github_login"] = github_login
             if native_session_id is not None:
@@ -986,6 +1229,11 @@ def create_worktree(*, canonical_root, task_id, agent_id, session_ref,
                 "%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             record["lease_expires_at"] = _lease_expiry(seconds=lease_seconds)
             _replace_record(record_path, record)
+            if project is not None:
+                # A project worktree never gets an environment step.
+                print("D6_PROJECT_WORKTREE_READY task_id=" + task_id + " project=" +
+                      project["project_id"] + " head=" + head + " root=" + str(root))
+                return root
             active_record = dict(record)
             # Bootstrap updates the D6 record with its ENV-2 pass marker under
             # this same registry lock. Release the global lock while the
@@ -1871,13 +2119,14 @@ def _is_reviewer_record(record):
     return marked and type(branch) is str and branch.startswith("review/")
 
 
-def _treeguard_command(canonical_root, operation, facts):
+def _treeguard_command(canonical_root, operation, facts, treeguard_root=None):
     prefix = "D6_TREEGUARD_" + operation.split("-")[0].upper() + "_"
     command, answer = _treeguard_modules(prefix + "UNAVAILABLE")
     arguments = command.build_arguments(operation, facts)
     if isinstance(arguments, command.Refusal):
         _stop(prefix + "UNTRUSTED")
-    return _treeguard_run(canonical_root, arguments, answer)
+    return _treeguard_run(canonical_root, arguments, answer,
+                          **_treeguard_source(treeguard_root))
 
 
 def _treeguard_refusal(reply):
@@ -2015,7 +2264,8 @@ def _treeguard_plan(plan, canonical_root, execute, record, common_dir, workspace
                  regenerable=paths + plan["pycache"])
     if leftovers:
         return _treeguard_leftovers(plan, record, canonical_root, common_dir, workspace_root, facts)
-    reply = _treeguard_command(canonical_root, "retire-plan", facts)
+    reply = _treeguard_command(canonical_root, "retire-plan", facts,
+                               **_treeguard_source(plan.get("treeguard_root")))
     decision = step.decide(reply.verdict, reply.code, reply.fields)
     if decision.outcome == step.PROCEED:
         plan["treeguard_facts"] = dict(facts, digest=decision.digest)
@@ -2077,7 +2327,8 @@ def _treeguard_execute(plan, canonical_root):
             retired = True
             return []
         reply = _treeguard_command(canonical_root, "retire-execute", dict(
-            facts, backup_to=backup, remove_seconds=TREEGUARD_REMOVE_SECONDS))
+            facts, backup_to=backup, remove_seconds=TREEGUARD_REMOVE_SECONDS),
+            **_treeguard_source(plan.get("treeguard_root")))
         retired = reply.verdict == "done" and reply.code == "RETIRED"
     finally:
         if not retired:
@@ -2096,8 +2347,12 @@ def _treeguard_execute(plan, canonical_root):
 def _retire_plan(task_id, record, *, canonical_root, common_dir, workspace_root, squash,
                  execute=False, train_squash=None,
                  discard_uncommitted=False, unknown_evidence=None,
-                 reviewed_pr_evidence=None, trust=None, owner_discard=None):
+                 reviewed_pr_evidence=None, trust=None, owner_discard=None,
+                 project=None):
     """Evaluate every retire gate for one task. Dry runs change nothing.
+
+    With ``project`` (#2793) the record must name that project and TreeGuard
+    runs from llmtool's own checkout.
 
     Only a record with the TreeGuard mark is planned; one without it
     predates TreeGuard and is refused with ``TREEGUARD_PREDATES`` before any
@@ -2120,6 +2375,12 @@ def _retire_plan(task_id, record, *, canonical_root, common_dir, workspace_root,
     if (record.get("schema_version") != 1 or record.get("task_id") != task_id):
         plan["reasons"].append("D6_RETIRE_RECORD_INVALID")
         return plan
+    if project is not None:
+        if (record.get("project_id") != project["project_id"] or
+                record.get(PROJECT_ENVIRONMENT_FIELD) != PROJECT_NO_ENVIRONMENT):
+            plan["reasons"].append("D6_RETIRE_RECORD_INVALID")
+            return plan
+        plan["treeguard_root"] = _own_treeguard_root(TREEGUARD_RETIRE_UNAVAILABLE)
     if TREEGUARD_CREATED_FIELD not in record:
         plan["reasons"].append(TREEGUARD_PREDATES)
         return plan
@@ -2596,12 +2857,23 @@ def retire_worktrees(*, canonical_root, task_ids, execute=False, squash_evidence
                      train_evidence=None,
                      discard_uncommitted=(), unknown_evidence=None,
                      reviewed_pr_evidence=None,
-                     workspace_root=None, owner_discard=None):
+                     workspace_root=None, owner_discard=None, project=None):
     """Plan (default) or execute gated retirement; print one JSON line per task.
 
-    Returns True only when every task is ready (dry run) or removed.
+    Returns True only when every task is ready (dry run) or removed. With
+    ``project`` (#2793) the tasks are worktrees of that registered project:
+    its root and origin are checked against its registered trust and
+    TreeGuard runs from llmtool's own checkout.
     """
-    trust = _load_trust()
+    if project is None:
+        trust = _load_trust()
+    else:
+        trust = project = _selected_project(project)
+        if workspace_root is not None and Path(workspace_root) != Path(project["tasks_root"]):
+            _stop("D6_WORKSPACE_ROOT_INVALID")
+        workspace_root = None
+        if canonical_root is None:
+            canonical_root = project["canonical_root"]
     workspace_root = Path(trust["tasks_root"] if workspace_root is None else workspace_root)
     squash_evidence = squash_evidence or {}
     train_evidence = train_evidence or {}
@@ -2629,8 +2901,15 @@ def retire_worktrees(*, canonical_root, task_ids, execute=False, squash_evidence
     if (not common_dir.is_absolute() or common_dir.name != ".git" or
             Path(os.path.realpath(common_dir)) != common_dir):
         _stop("D6_COMMON_DIR_INVALID")
-    if _task_git(canonical_root, "remote", "get-url", "origin").stdout.strip() not in trust["origins"]:
-        _stop("D6_ORIGIN_INVALID")
+    if project is None:
+        if (_task_git(canonical_root, "remote", "get-url", "origin").stdout.strip()
+                not in trust["origins"]):
+            _stop("D6_ORIGIN_INVALID")
+    else:
+        if (str(canonical_root) != project["canonical_root"] or
+                common_dir != Path(project["canonical_root"]) / ".git"):
+            _stop("D6_REPOSITORY_INVALID")
+        _verify_project_origin(canonical_root, project, "retire")
     registry = common_dir / "llmtool-worktrees"
     _safe_dir(registry, mode=0o700, uid=os.getuid())
 
@@ -2645,8 +2924,10 @@ def retire_worktrees(*, canonical_root, task_ids, execute=False, squash_evidence
             _stop("D6_REGISTRY_LOCK_UNAVAILABLE")
     all_ok = True
     try:
-        if execute:
+        if execute and project is None:
             trust = _recheck_trust_after_lock(trust)
+        elif execute:
+            trust = project = _recheck_project_after_lock(project)
         for task_id in task_ids:
             record_path = registry / (task_id + ".json")
             result = {"task_id": task_id, "mode": "execute" if execute else "dry-run"}
@@ -2661,7 +2942,8 @@ def retire_worktrees(*, canonical_root, task_ids, execute=False, squash_evidence
                                     unknown_evidence=unknown_evidence.get(task_id),
                                     reviewed_pr_evidence=reviewed_pr_evidence.get(task_id),
                                     trust=trust,
-                                    owner_discard=owner_discard.get(task_id))
+                                    owner_discard=owner_discard.get(task_id),
+                                    **({} if project is None else {"project": project}))
             except LifecycleError as exc:
                 record, plan = None, {"root": str(workspace_root / task_id),
                                       "reasons": [exc.code], "content_block": False,
@@ -3423,6 +3705,55 @@ def _release_retain_help():
     return text + " (repeatable)"
 
 
+def _project_main(args):
+    """#2793: create or retire a worktree of a registered project.
+
+    A request for the environment step (resume or the approved lifecycle)
+    always refuses and never falls back. Every other mode refuses its
+    combination with ``--project``.
+    """
+    if (args.resume_task_id is not None or args.resume_root is not None or
+            args.execute_approved_lifecycle):
+        _refuse_project_environment(args.project, args.execute_approved_lifecycle)
+    create_values = (args.task_id, args.agent_id, args.session_ref,
+                     args.lease_ref, args.branch, args.base_sha)
+    create_options = (args.github_login, args.native_session_id)
+    if (args.record_result_task_id is not None or
+            args.bind_native_session_task_id is not None or
+            args.rebind_device_task_id is not None or args.execute_approved_rebind or
+            args.reconcile_registry or args.execute_approved_reconcile or
+            args.release_retain is not None or
+            args.owner_approved_retain_release is not None or
+            args.lease_status_task_id is not None or
+            args.release_expired_lease is not None or args.pm_session is not None):
+        _stop("D6_TASK_INPUT_INVALID")
+    if args.retire_task_id is not None:
+        if any(value is not None for value in create_values + create_options):
+            _stop("D6_TASK_INPUT_INVALID")
+        return 0 if retire_worktrees(
+            canonical_root=args.repo_root, task_ids=args.retire_task_id,
+            execute=args.execute_approved_retire,
+            discard_uncommitted=args.discard_uncommitted or (),
+            unknown_evidence=_parse_unknown_evidence(args.retain_blocked_evidence),
+            squash_evidence=_parse_squash_evidence(args.squash_evidence),
+            train_evidence=_parse_train_evidence(args.train_evidence),
+            reviewed_pr_evidence=_parse_reviewed_pr_evidence(args.reviewed_pr_evidence),
+            owner_discard=_parse_owner_approved_discard(args.owner_approved_discard),
+            project=args.project) else 1
+    if (args.execute_approved_retire or args.squash_evidence or args.train_evidence or
+            args.reviewed_pr_evidence or args.discard_uncommitted or
+            args.retain_blocked_evidence or
+            any(value is None for value in create_values)):
+        _stop("D6_TASK_INPUT_INVALID")
+    create_worktree(
+        canonical_root=args.repo_root, task_id=args.task_id,
+        agent_id=args.agent_id, session_ref=args.session_ref,
+        lease_ref=args.lease_ref, branch=args.branch, base_sha=args.base_sha,
+        github_login=args.github_login, native_session_id=args.native_session_id,
+        project=args.project)
+    return 0
+
+
 def _main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task-id")
@@ -3490,6 +3821,9 @@ def _main(argv=None):
                         help="the PM session releasing an expired lease (recorded)")
     parser.add_argument("--repo-root", default=None)
     parser.add_argument("--trust-sha256")
+    parser.add_argument("--project", metavar="PROJECT_KEY",
+                        help="#2793: create or retire a worktree of this registered "
+                             "project's repository; it gets no llmtool environment")
     args = parser.parse_args(argv)
     if args.owner_approved_discard and args.retire_task_id is None:
         _stop("D6_TASK_INPUT_INVALID")
@@ -3497,6 +3831,8 @@ def _main(argv=None):
         trust = _load_trust()
         if args.trust_sha256 is not None and args.trust_sha256 != trust["sha256"]:
             _stop("TRUST_CHANGED_DURING_RUN")
+        if args.project is not None:
+            return _project_main(args)
         if args.repo_root is None:
             args.repo_root = trust["canonical_root"]
         create_values = (args.task_id, args.agent_id, args.session_ref,
