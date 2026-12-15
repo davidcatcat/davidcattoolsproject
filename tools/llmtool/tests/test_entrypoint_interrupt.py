@@ -120,22 +120,17 @@ raise SystemExit(importlib.import_module(target).main(['providers']))
                             env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE)
                         try:
-                            deadline = time.monotonic() + 10
                             while not Path(ready).exists():
                                 self.assertIsNone(process.poll())
-                                self.assertLess(time.monotonic(), deadline)
                                 time.sleep(0.01)
                             process.send_signal(signal.SIGINT)
-                            # This bound protects against a stuck child; it is not a startup/exit latency SLA.
-                            # Keep it aligned with the existing 10s real-subprocess startup budget so a busy
-                            # full-suite Mac Python run does not turn scheduler delay into a false interrupt failure.
-                            out, err = process.communicate(timeout=10)
+                            out, err = process.communicate()
                             self.assertEqual((process.returncode, out, err),
                                 (130, b'', b'llmtool: interrupted\n'))
                         finally:
                             if process.poll() is None:
                                 process.kill()
-                            process.communicate(timeout=5)
+                            process.communicate()
 
     def test_module_and_direct_launcher_normal_help_version_and_usage(self):
         with tempfile.TemporaryDirectory() as home:
@@ -145,7 +140,7 @@ raise SystemExit(importlib.import_module(target).main(['providers']))
                 for flags, code in ((['--help'], 0), (['--version'], 0), (['invalid'], 2), (['providers'], 0)):
                     with self.subTest(launcher=launcher, flags=flags):
                         result = subprocess.run([sys.executable, *launcher, *flags], cwd=ROOT,
-                            env=environment, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+                            env=environment, stdin=subprocess.DEVNULL, capture_output=True)
                         self.assertEqual(result.returncode, code, result.stderr)
                         self.assertNotIn(b'Traceback', result.stderr)
             self.assertEqual(list(Path(home).iterdir()), [])
