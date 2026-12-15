@@ -52,6 +52,20 @@ For a squash merge, authoritative PR metadata must show merged/accepted and its 
 
 When every gate passes, unlock only the exact D6-owned locked tree, recheck identity and liveness, then run ordinary `git worktree remove <exact-path>` without `--force`. Verify it is absent and record `REMOVED`, final SHA, task/PR, disposition, evidence and time. Mark `RETAIN_BLOCKED` only when every other gate passed and unknown or unsafe content is the sole problem; any other failed gate, including a failed unlock/removal, is reported `BLOCKED` with the tree re-locked and the record state unchanged. Never force-retry.
 
+## Registered project worktrees
+
+Pass `--project <project-key>` to `tools/llmtool/scripts/d6_worktree_lifecycle.py` only for create or retire; every other mode (including `--record-result-task-id`) refuses with `D6_TASK_INPUT_INVALID` when `--project` is set.
+
+Before anything is created (no worktree directory, `.git/llmtool-worktrees` registry, or branch is created on refusal), the script checks that:
+
+1. The project is registered and its trust is valid (`_load_project_trust`).
+2. The project is not llmtool's own repository or inside llmtool's own checkout (`D6_PROJECT_IS_OWN_REPOSITORY`).
+3. The repository root and `.git` common-dir match the project's registered trust (`D6_REPOSITORY_INVALID`), every fetch and push `origin` URL matches that trust (`D6_ORIGIN_INVALID`), and no Git setting in the repository names a program such as a filter, include, submodule, or external diff (`D6_PROJECT_GIT_PROGRAM_CONFIGURED`).
+
+TreeGuard and all lifecycle/trust modules run only from llmtool's own checkout (`OWN_TREEGUARD_ROOT`), never from the project's repository. No environment step runs (`D6_PROJECT_WORKTREE_READY` is returned without calling ENV-2 bootstrap), and requesting one with `--resume-task-id`/`--resume-root` or `--execute-approved-lifecycle` refuses (`ENV_BOOTSTRAP_EXTERNAL_UNSUPPORTED` or tooling-override refusal) with no fallback. The host-owned D6 record is written under the project repository's `.git/llmtool-worktrees/<task-id>.json` with `project_id`, `llmtool_environment` set to `NONE_PROJECT_WORKTREE` (never an ENV-2 pass value), and `retention_paths` set to `[]`; nothing of llmtool is written into the project's worktree. An unused project worktree is retired through the existing `--retire-task-id` (and `--execute-approved-retire`) step with `--project <project-key>`, which re-verifies project trust, origin, and absence of configured Git programs before TreeGuard removes the worktree and marks the record `REMOVED`.
+
+Not live yet: accepting a project worktree at task completion and at `--record-result-task-id`, the dispatcher check, and review and Debug worktrees of a project. Until those pieces are merged, do not run any command with `--project` selected outside tests.
+
 ## Hard Git safety limits
 
 Do not use `git reset --hard`, `git clean`/`clean -fd`, forced checkout/switch, `git switch -B`, force push, history rewrite, `git worktree prune`, `git gc`/`prune`, shared Git config mutation, unregistered `git worktree move`/`repair`, or `rm -rf` to bypass preservation. Do not stash unrelated work or delete branches/tags outside the exact D6 squash rule above. Developers must not check out `main`; do not fetch unclaimed refs in the canonical Integrator checkout.
