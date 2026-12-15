@@ -464,9 +464,8 @@ class RealStoreArchiveMaxTests(unittest.TestCase):
 
         # Retry 3 via run_task_retry_start must be admitted AND persist without exceeding MAX_START_FAILURES.
         class _RealStoreRoute(wired.Route):
-            def __call__(self, route_obj, request, *, gate, boundary, snapshot):
-                result = super().__call__(route_obj, request, gate=gate,
-                                          boundary=boundary, snapshot=snapshot)
+            def __call__(self, route_obj, request, **kwargs):
+                result = super().__call__(route_obj, request, **kwargs)
                 result.session_id = '00000000-0000-4000-8000-000000000001'
                 return result
 
