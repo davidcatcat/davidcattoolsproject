@@ -9,6 +9,7 @@ top-level ``*.py`` file so doubt can only trigger a rebuild.
 
 import ast
 import hashlib
+import os
 from pathlib import Path
 
 # Root entry points for reading/validating a Task record and building an index
@@ -313,11 +314,47 @@ def covered_modules(package=None):
     return frozenset(covered)
 
 
+# Per-process cache: resolved package path -> (covered modules, stat signature,
+# fingerprint). Keyed by the covered files' stat signatures so an unchanged set
+# is never parsed again, while any covered-file change recomputes it. Nothing
+# is written to disk and nothing survives the process.
+_FINGERPRINT_CACHE = {}
+
+
+def _stat_signature(package, covered):
+    """Deterministic stat signature of ``covered`` without parsing any file."""
+    signature = []
+    for rel in sorted(covered):
+        info = os.stat(package / rel, follow_symlinks=False)
+        signature.append((rel, info.st_dev, info.st_ino, info.st_size,
+                          info.st_mtime_ns, info.st_ctime_ns))
+    return tuple(signature)
+
+
 def validator_fingerprint(package=None):
-    """Hash the derived covered modules, or fall back to whole-package hash."""
+    """Hash the derived covered modules, or fall back to whole-package hash.
+
+    Within one process the fingerprint is reused for an unchanged covered set:
+    later calls compare only the stat signature and do not parse the sources.
+    """
     pkg = _package_dir(package)
+    cache_key = str(pkg)
+    cached = _FINGERPRINT_CACHE.get(cache_key)
+    if cached is not None:
+        try:
+            if _stat_signature(pkg, cached[0]) == cached[1]:
+                return cached[2]
+        except Exception:
+            pass
     try:
         modules = covered_modules(pkg)
-        return _hash_sources(pkg, (pkg / rel for rel in modules))
+        before = _stat_signature(pkg, modules)
+        fingerprint = _hash_sources(pkg, (pkg / rel for rel in modules))
+        if before == _stat_signature(pkg, modules):
+            _FINGERPRINT_CACHE[cache_key] = (modules, before, fingerprint)
+        else:
+            _FINGERPRINT_CACHE.pop(cache_key, None)
+        return fingerprint
     except Exception:
+        _FINGERPRINT_CACHE.pop(cache_key, None)
         return whole_package_fingerprint(pkg)
