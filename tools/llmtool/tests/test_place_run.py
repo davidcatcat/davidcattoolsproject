@@ -644,7 +644,8 @@ class CallerTests(unittest.TestCase):
             path.relative_to(_PACKAGE).as_posix() for path in _PACKAGE.rglob('*.py')
             if path.name not in ('place_run.py', 'place_run_history.py') and
             re.search(r'\bplace_run\b', path.read_text(encoding='utf-8')))
-        self.assertEqual(users, ['developer_routes/claude.py', 'opencode_direct_developer.py',
+        self.assertEqual(users, ['developer_routes/claude.py', 'high_debug.py',
+                                 'opencode_direct_developer.py', 'review_dispatch.py',
                                  'task_submission_cli.py'])
 
 

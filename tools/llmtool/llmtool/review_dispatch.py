@@ -1619,6 +1619,12 @@ def _codex_stream_usage(raw):
     return usage, None
 
 
+def _review_process(role, argv, **kwargs):
+    """Use the shared place_run adapter only for foreground reviewers."""
+    from .high_debug import run_readonly_process
+    return run_readonly_process(subprocess.run, role, argv, **kwargs)
+
+
 def _dispatch_codex(*, reviewer_root, prompt, task, head, version=1,
                     model=None, effort=_CODEX_REVIEW_EFFORT,
                     config_dir=None, parser=_parse_codex_review,
@@ -1639,8 +1645,10 @@ def _dispatch_codex(*, reviewer_root, prompt, task, head, version=1,
         home = env.get('HOME') or os.path.expanduser('~')
         env = github_identity.ai_github_env(env, home)
         started = time.monotonic()
-        result = subprocess.run(
+        result = _review_process(
+            'codex-reviewer',
             _codex_argv(executable, reviewer_root, model=model, effort=effort),
+            stdout_bytes=_CODEX_REVIEW_STREAM_CEILING,
             cwd=str(reviewer_root),
             input=prompt.encode('utf-8'), stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1903,10 +1911,13 @@ def _dispatch_agy(*, reviewer_root, prompt, task, head, version=1,
             # The AGY Reviewer never posts or fetches: no gh credential helper
             # and no GitHub/SSH credential variables reach this provider.
             started = time.monotonic()
-            result = subprocess.run(
+            result = _review_process(
+                'agy-reviewer',
                 _agy_review_argv(executable, prompt=prompt, model=model,
                                  effort=effort or _AGY_REVIEW_EFFORT,
                                  log_path=log_path),
+                argv_prompt=prompt, prompt_bytes=_AGY_REVIEW_MAX_PROMPT,
+                stdout_bytes=_AGY_REVIEW_MAX_OUTPUT,
                 cwd=str(reviewer_root), stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
                 check=False, timeout=timeout)
@@ -2007,7 +2018,8 @@ def _dispatch_claude_security(*, reviewer_root, prompt, task, head, version, mod
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix='llmtool-claude-security-') as tmpdir:
         try:
-            result = subprocess.run(
+            result = _review_process(
+                'claude-reviewer',
                 _claude_security_argv(model, effort), cwd=str(reviewer_root),
                 input=prompt.encode('utf-8'), stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, env=route.build_env(tmpdir),
