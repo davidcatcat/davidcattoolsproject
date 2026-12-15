@@ -7,6 +7,7 @@ worktree or credential is touched.
 import copy
 import io
 import json
+import os
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -90,8 +91,11 @@ def _args(execute=False, tasks=None):
 
 def _run(store, execute=False, tasks=None):
     out = io.StringIO()
-    code = cmd.run_task_dead_run_closure(
-        _args(execute, tasks), store=store, stdout=out)
+    if execute and tasks is None:
+        tasks = store.task_ids()
+    with mock.patch.dict(os.environ, {'CLAUDE_CODE_SESSION_ID': PM, 'CODEX_THREAD_ID': ''}):
+        code = cmd.run_task_dead_run_closure(
+            _args(execute, tasks), store=store, stdout=out)
     return code, json.loads(out.getvalue())
 
 

@@ -219,13 +219,21 @@ def _lock_evidence(native_id, root):
         raise
 
 
-def _claude_config_dirs(binding, env, home):
-    """Every Claude config directory this session could have run under."""
+def _account_config(home):
     from .config import _read_yaml, user_config_path
 
     path = user_config_path(home)
     user = _read_yaml(path, 'user config') if _exists(path) else {}
     accounts, _ = role_config.validate_role_config(user)
+    return user, accounts
+
+
+def _claude_config_dirs(binding, env, home):
+    """Every Claude config directory this session could have run under."""
+    return _claude_dirs(binding, env, home, *_account_config(home))
+
+
+def _claude_dirs(binding, env, home, user, accounts):
     account = None if binding is None else binding.get('account')
     if account is not None and accounts.get(account, {}).get('kind') != 'claude':
         raise ValueError('binding account is not a configured Claude account')
@@ -243,6 +251,70 @@ def _claude_config_dirs(binding, env, home):
                 any(ord(char) < 0x20 or ord(char) == 0x7f for char in candidate)):
             raise ValueError('Claude config directory is invalid')
     return list(dict.fromkeys(os.path.normpath(candidate) for candidate in candidates))
+
+
+def _transcript_found(directory, session_id, *, codex=False):
+    """Check all project directories or dated Codex rollouts without reading content."""
+    if not _plain_user_directory(directory):
+        return False
+    name = session_id + '.jsonl'
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.name == name or (codex and entry.name.endswith('-' + name)):
+                return True
+            if entry.is_symlink():
+                raise ValueError('unsafe transcript path')
+            if entry.is_dir(follow_symlinks=False):
+                if codex and _transcript_found(entry.path, session_id, codex=True):
+                    return True
+                if not codex and _plain_user_directory(entry.path) and _exists(
+                        Path(entry.path) / name):
+                    return True
+    return False
+
+
+def session_shown_gone(key, records):
+    """#4290 cleanup only. Absence cannot authorize adoption via check_session."""
+    try:
+        if (not records or active_pm_inbox.pm_session_key(key) != key or
+                any(record.get('pm_session_id') != key for record in records)):
+            return False
+        native = key[3:]
+        if active_pm_inbox.PM_NATIVE_SESSION_ID.fullmatch(native):
+            for record in records:
+                provenance = record.get('pm_provenance') or {}
+                if (provenance.get('native_session_id_status') != 'LOCAL_SESSION_FILE_OBSERVED'
+                        or provenance.get('pm_native_session_id') != native):
+                    return False
+        else:
+            # Legacy Tasks have only the stored key.
+            native = key
+        home = str(Path.home())
+        if not os.path.isabs(home):
+            return False
+        root = Path(home) / '.local/state/llmtool/pm-runtime'
+        if _plain_user_directory(root) and _exists(pm_runtime._binding_path(root, native)):
+            return False
+        user, accounts = _account_config(home)
+        for directory in _claude_dirs(None, os.environ, home, user, accounts):
+            if (_registry_evidence(native, directory) not in ([], [REGISTRY_CLEAN]) or
+                    _transcript_found(Path(directory) / 'projects', native)):
+                return False
+        codex_dirs = [item['config_dir'] for item in accounts.values()
+                      if item['kind'] == 'codex']
+        codex_dirs.append(os.path.join(home, '.codex'))
+        if os.environ.get('CODEX_HOME'):
+            codex_dirs.append(os.environ['CODEX_HOME'])
+        for directory in dict.fromkeys(codex_dirs):
+            if (not os.path.isabs(directory) or
+                    _registry_evidence(native, directory) not in ([], [REGISTRY_CLEAN])):
+                return False
+            if any(_transcript_found(Path(directory) / subdir, native, codex=True)
+                   for subdir in ('sessions', 'archived_sessions')):
+                return False
+        return _process_evidence({native, key}, None) == [PROCESS_CLEAN]
+    except Exception:
+        return False
 
 
 def _claude_evidence(native_id, cwd, binding, env, home, clock):

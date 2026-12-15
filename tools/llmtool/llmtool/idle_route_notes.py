@@ -46,7 +46,8 @@ the inbox read is unchanged and still treats an unreadable record as doubt. A
 record whose route is the named one but whose Developer state cannot be read
 (for example a finished Task) is not unattributed: its run identity is missing,
 so the note is refused as ``IDLE_NOTE_RUN_UNREADABLE``, as before. A route with
-no PM-needed Task keeps every rule above.
+no PM-needed Task keeps every rule above. For this note alone, Tasks of
+foreign sessions shown gone are reported separately as ignored_task_ids.
 """
 
 import json
@@ -232,8 +233,32 @@ def _step_entries(store, task_ids):
     return [{'task_id': task_id, 'step': steps[task_id]} for task_id in task_ids]
 
 
-def _refuse_pm_needed(store, route):
-    """Raise unless ``route`` holds no Task that needs the PM; reads only.
+def _gone_tasks(store, held, pm_session):
+    """Without a known caller or readable ownership, keep the original blockers."""
+    from . import pm_caller, pm_session_liveness
+
+    try:
+        caller = pm_caller.resolve_caller_session(pm_session)
+        if pm_caller.fence_refusal_code(caller):
+            return []
+    except pm_caller.PMCallerRefused:
+        return []
+    groups = {}
+    for task_id in held:
+        try:
+            record = store.get(task_id)
+            owner = record.get('pm_session_id')
+            if type(owner) is str and owner != caller and record.get('task_id') == task_id:
+                groups.setdefault(owner, []).append(record)
+        except Exception:
+            continue
+    return sorted(record['task_id'] for owner, records in groups.items()
+                  if pm_session_liveness.session_shown_gone(owner, records)
+                  for record in records)
+
+
+def _refuse_pm_needed(store, route, pm_session):
+    """Return IDs of gone sessions' Tasks, refusing if other blockers remain.
 
     The scan is taken afresh here, and ``observe_runs`` then reuses it, so the
     check and the run identities come from one read of the store.
@@ -245,12 +270,18 @@ def _refuse_pm_needed(store, route):
     if needed is None:
         raise IdleNoteRefused(PM_NEEDED_UNREADABLE)
     held = needed.get(route, [])
+    ignored = _gone_tasks(store, held, pm_session) if held else []
+    if ignored:
+        held = sorted(set(held).difference(ignored))
     if held:
         # An unattributed Task is shown, but it belongs to no route and blocks nothing.
         loose = needed.get(idle_route_reminder.UNATTRIBUTED, [])
         entries = _step_entries(store, list(held) + list(loose))
-        raise IdleNoteRefused(PM_NEEDED_REFUSED, tasks=entries[:len(held)],
-                              unattributed=entries[len(held):])
+        refusal = IdleNoteRefused(PM_NEEDED_REFUSED, tasks=entries[:len(held)],
+                                  unattributed=entries[len(held):])
+        refusal.ignored_task_ids = ignored
+        raise refusal
+    return ignored
 
 
 def _holds_unreadable_run(store, route, task_ids):
@@ -305,12 +336,12 @@ def _route_state(store, route):
     return idle_route_reminder._route_view(store, scan[:5]), dict(scan[2])
 
 
-def record(store, *, route, kind, reason, reference=None):
+def record(store, *, route, kind, reason, reference=None, pm_session=None):
     """Replace an idle route's note, bound to the route's current finished runs.
 
     A route that is busy, excused, not allowed or unknown is refused: no run
     need end before it becomes idle, so its note would still be valid then. A
-    route that holds a PM-needed Task is refused before anything is read for the
+    route that holds a blocking PM-needed Task is refused before anything is read for the
     note, and a store that cannot be scanned is refused as its own code.
     """
     if route not in idle_route_reminder.DEVELOPER_ROUTES:
@@ -325,7 +356,7 @@ def record(store, *, route, kind, reason, reference=None):
         raise IdleNoteRefused('IDLE_NOTE_REFERENCE_INVALID')
     # Before the runs are read: a store that cannot be scanned must give its own
     # code, not IDLE_NOTE_RUN_UNREADABLE, and a PM-needed route gets no note.
-    _refuse_pm_needed(store, route)
+    ignored = _refuse_pm_needed(store, route, pm_session)
     # Read before the note is written: a run that ends later invalidates it. The
     # scan of the check above is reused, so both come from the same read.
     view, runs = _route_state(store, route)
@@ -344,8 +375,11 @@ def record(store, *, route, kind, reason, reference=None):
         _update(store, change)
     except (TypeError, ValueError):
         raise IdleNoteRefused(NOTES_UNREADABLE) from None
-    return {'worker': route, 'kind': kind, 'reason': reason, 'reference': reference,
-            'noted_at': note['noted_at']}
+    result = {'worker': route, 'kind': kind, 'reason': reason, 'reference': reference,
+              'noted_at': note['noted_at']}
+    if ignored:
+        result['ignored_task_ids'] = ignored
+    return result
 
 
 def _evaluate(view, runs, data, now):
@@ -445,6 +479,7 @@ def add_idle_note_parser(task_actions):
     parser.add_argument('--reason', required=True,
                         help='printable text, at most %d characters' % MAX_REASON_CHARS)
     parser.add_argument('--ref', dest='reference', help="optional '#N' or 'PR #N'")
+    parser.add_argument('--pm-session', help='caller session (defaults to runtime)')
     return parser
 
 
@@ -453,12 +488,15 @@ def run_idle_note(args, store=None, stdout=None):
     stdout = sys.stdout if stdout is None else stdout
     try:
         result = record(TaskStore() if store is None else store, route=args.route,
-                        kind=args.kind, reason=args.reason, reference=args.reference)
+                        kind=args.kind, reason=args.reason, reference=args.reference,
+                        pm_session=getattr(args, 'pm_session', None))
         code = 0
     except LLMToolError as exc:
         result = {'code': (getattr(exc, 'idle_note_code', None) or
                            getattr(exc, 'task_store_error_code', None) or
                            'IDLE_NOTE_UNAVAILABLE')}
+        if getattr(exc, 'ignored_task_ids', None):
+            result['ignored_task_ids'] = exc.ignored_task_ids
         if getattr(exc, 'tasks', None):
             result['tasks'] = exc.tasks
             if exc.unattributed:

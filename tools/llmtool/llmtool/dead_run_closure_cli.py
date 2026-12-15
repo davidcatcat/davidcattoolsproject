@@ -17,10 +17,12 @@ from types import SimpleNamespace
 from .errors import LLMToolError
 from . import active_pm_inbox
 from . import dead_run_closure
+from . import pm_caller, pm_session_liveness
 from . import task_submission_cli
 from .task_store import TaskStore
 
 COMMAND = 'dead-run-closure'
+SESSION_NOT_GONE = 'DEAD_RUN_CLOSURE_SESSION_NOT_GONE'
 ABANDON_REASON = ('task dead-run-closure: Developer run ended without a '
                   'stored result')
 _FALLBACK_CODE = 'DEAD_RUN_CLOSURE_WRITE_FAILED'
@@ -33,10 +35,12 @@ def add_dead_run_closure_parser(subparsers):
         help=('Report the Tasks whose Developer run ended without a stored '
               'result, or end them as a group with --execute'))
     parser.add_argument('--pm-session', required=True,
-                        help='native PM session UUID (or stored pm- session ID)')
+                        help='target session UUID or stored pm- ID. Foreign sessions '
+                             'refuse with ' + SESSION_NOT_GONE + ' unless shown gone')
+    parser.add_argument('--caller-pm-session', help='caller session (defaults to runtime)')
     parser.add_argument('--execute', '--end', dest='execute', action='store_true',
                         default=False,
-                        help=('end the named Tasks; without it nothing is written'))
+                        help='end only explicitly listed Tasks (requires --task or --tasks)')
     parser.add_argument('--task', '--task-id', '--task-ids', dest='task_ids',
                         action='append', default=None, metavar='TASK_ID',
                         help=('end only these Task IDs (repeatable); the others '
@@ -207,11 +211,28 @@ def run_task_dead_run_closure(args, *, store=None, stdout=None):
     store = TaskStore() if store is None else store
     pm_session = active_pm_inbox.pm_session_key(args.pm_session)
     execute = getattr(args, 'execute', False) is True
+    try:
+        caller = pm_caller.resolve_caller_session(getattr(args, 'caller_pm_session', None))
+        refusal = pm_caller.fence_refusal_code(caller)
+    except pm_caller.PMCallerRefused as exc:
+        refusal = exc.code
+    if refusal:
+        task_submission_cli._print({'code': refusal}, stdout=stdout)
+        return 1
     records, unreadable = _read_records(store)
+    if caller != pm_session:
+        targets = [record for record in records.values()
+                   if record.get('pm_session_id') == pm_session]
+        if not pm_session_liveness.session_shown_gone(pm_session, targets):
+            task_submission_cli._print({'code': SESSION_NOT_GONE}, stdout=stdout)
+            return 1
+    requested = _requested_tasks(args)
+    if execute and not requested:
+        task_submission_cli._print({'code': 'DEAD_RUN_CLOSURE_TASKS_REQUIRED'}, stdout=stdout)
+        return 1
     decision = dead_run_closure.dead_run_closure(
         list(records.values()), pm_session)
     report = _session_report(decision, records, pm_session, unreadable)
-    requested = _requested_tasks(args)
     result = _report(report, pm_session, execute, requested,
                      decision_left_out=decision['left_out'])
     if execute:
