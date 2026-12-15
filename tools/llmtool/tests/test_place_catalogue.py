@@ -278,7 +278,8 @@ class ReaderIsolationTest(unittest.TestCase):
         expected = {
             'place_catalogue': {'deployment_setting.py', 'settings_migration.py',
                                 'developer_place_selection.py'},
-            'deployment_setting': {'settings_migration.py', 'developer_place_selection.py'},
+            'deployment_setting': {'settings_migration.py', 'developer_place_selection.py',
+                                   'pm_runtime.py'},
             'settings_migration': {'developer_place_selection.py', 'test_place_selection.py'},
         }
         users = {reader: set() for reader in expected}

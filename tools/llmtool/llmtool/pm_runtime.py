@@ -19,7 +19,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import active_pm_inbox, github_identity, role_config
+from . import active_pm_inbox, deployment_setting, github_identity, role_config
 from .errors import LLMToolError
 from .test_output_excerpts import _CLOUD_KEY, _emitted_sensitive
 
@@ -115,6 +115,33 @@ _active_runtimes = set()
 _signal_handlers_installed = False
 _previous_signal_handlers = {}
 _atexit_registered = False
+
+
+PM_PLACE_NOT_ALLOWED = 'PM_PLACE_NOT_ALLOWED'
+
+
+def _deployment_setting_path(environ):
+    if environ is not None:
+        home = environ.get('HOME')
+        if home:
+            return Path(home) / '.config' / 'llmtool' / 'deployment.json'
+    return deployment_setting.default_path()
+
+
+def _admit_pm_place(environ):
+    result = deployment_setting.read_deployment_setting(_deployment_setting_path(environ))
+    if not result.get('ok'):
+        raise _error(result['code'], 'PM deployment setting could not be read')
+    setting = result.get('setting')
+    if setting is None:
+        return
+    try:
+        assignment = setting.assignment('pm')
+    except ValueError as exc:
+        raise _error(str(exc), 'PM deployment setting is invalid') from None
+    assigned = assignment.places + ((assignment.overflow,) if assignment.overflow else ())
+    if not assigned or any(place not in setting.local_ids for place in assigned):
+        raise _error(PM_PLACE_NOT_ALLOWED, 'PM runtime may only open on a local place')
 
 
 def _error(code, message):
@@ -1065,6 +1092,7 @@ class PMRuntime:
     def open(self):
         if self._child is not None:
             return self
+        _admit_pm_place(self.environ)
         base_env = os.environ if self.environ is None else self.environ
         root_arg = self.state_root or Path.home() / '.local/state/llmtool/pm-runtime'
         root = _ensure_state_dir(Path(root_arg))
