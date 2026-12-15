@@ -217,13 +217,6 @@ def local_test_timeout_seconds(path=None, default=_m.LOCAL_TEST_TIMEOUT_SECONDS)
     return policy.get('local_test_timeout_seconds', default)
 
 
-def remote_test_module_timeout_seconds(
-        path=None, default=_m.REMOTE_TEST_MODULE_TIMEOUT_SECONDS):
-    """#2281 row 9: the per-module EC2 remote test timeout, in seconds."""
-    policy = _m.load_policy(path)
-    return policy.get('remote_test_module_timeout_seconds', default)
-
-
 def remote_test_total_timeout_seconds(
         path=None, default=_m.REMOTE_TEST_TOTAL_TIMEOUT_SECONDS):
     """#2281 row 9: the whole EC2 remote test run timeout, in seconds."""

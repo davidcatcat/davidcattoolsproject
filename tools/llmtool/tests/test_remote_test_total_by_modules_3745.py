@@ -1,11 +1,4 @@
-"""#3745: the whole-run remote test limit follows the number of modules.
-
-For N modules the whole-run limit handed to the host program is
-max(policy value, min(N * per-module limit + reserve, largest fitting value)),
-where the largest fitting value keeps total + margin strictly below the SSH
-timeout (EC2) or is part A's timeout ceiling (local backend). The SSH timeout
-and the EC2 line budget do not change with N.
-"""
+"""#4275 supersedes #3745. Every module shares the session deadline."""
 
 import contextlib
 import hashlib
@@ -63,75 +56,20 @@ class WholeRunLimitRuleTests(_PolicyMixin, unittest.TestCase):
                 remote_test, '_ssh_timeout', return_value=ssh_timeout):
             return remote_test._remote_test_timeouts(module_count=count)
 
-    def test_the_defaults_are_the_ones_this_rule_is_built_on(self):
+    def test_small_and_large_runs_use_all_available_room(self):
         self.assertEqual((_RESERVE, _MARGIN), (60, 60))
-        self.assertEqual((180, 540), (
-            repair_policy.REMOTE_TEST_MODULE_TIMEOUT_SECONDS,
-            repair_policy.REMOTE_TEST_TOTAL_TIMEOUT_SECONDS))
-
-    def test_a_small_run_gets_the_policy_value(self):
-        # 1 * 180 + 60 = 240 and 2 * 180 + 60 = 420 are below the policy 540.
-        for count in (1, 2):
+        for count in (1, 5, 30, 1024):
             with self.subTest(count=count):
-                self.assertEqual((180, 540), self._timeouts(count))
-
-    def test_a_larger_run_gets_every_module_plus_the_reserve(self):
-        for count, expected in ((3, 600), (5, 960), (9, 1680)):
-            with self.subTest(count=count):
-                self.assertEqual((180, expected), self._timeouts(count))
-                self.assertEqual(expected, count * 180 + _RESERVE)
-
-    def test_the_edge_n_fits_exactly_and_the_next_n_is_capped(self):
-        # SSH 1741: the largest total with total + 60 < 1741 is 1680 = 9 * 180 + 60.
-        self.assertEqual((180, 1680), self._timeouts(9, ssh_timeout=1741))
-        self.assertEqual((180, 1680), self._timeouts(10, ssh_timeout=1741))
-
-    def test_a_run_beyond_what_fits_gets_the_largest_fitting_value(self):
-        # SSH 1800: 10 * 180 + 60 = 1860 does not fit; 1739 + 60 < 1800 does.
-        for count in (10, 30, 1024):
-            with self.subTest(count=count):
-                module, total = self._timeouts(count)
-                self.assertEqual((180, 1739), (module, total))
-                self.assertLess(total + _MARGIN, 1800)
-                self.assertGreaterEqual(total + _MARGIN + 1, 1800)
-
-    def test_a_fractional_ssh_timeout_still_gives_a_whole_fitting_value(self):
-        self.assertEqual((180, 1740), self._timeouts(30, ssh_timeout=1800.5))
-
-    def test_the_value_is_never_below_the_policy_value(self):
-        for count in (1, 2, 3, 10, 30):
-            with self.subTest(count=count):
-                self.assertGreaterEqual(self._timeouts(count)[1], 540)
-
-    def test_a_larger_policy_value_is_kept(self):
-        policy = dict(remote_test_module_timeout_seconds=180,
-                      remote_test_total_timeout_seconds=900)
-        # 3 * 180 + 60 = 600 is below the policy 900.
-        self.assertEqual((180, 900), self._timeouts(3, **policy))
-        # 5 * 180 + 60 = 960 is above it.
-        self.assertEqual((180, 960), self._timeouts(5, **policy))
-
-    def test_a_configured_module_limit_drives_the_value(self):
-        policy = dict(remote_test_module_timeout_seconds=300,
-                      remote_test_total_timeout_seconds=900)
-        self.assertEqual((300, 900), self._timeouts(2, **policy))
-        self.assertEqual((300, 1260), self._timeouts(4, **policy))
-        self.assertEqual((300, 1739), self._timeouts(6, **policy))
-
-    def test_the_default_count_is_one_module(self):
-        with self._policy_file(), mock.patch.object(
-                remote_test, '_ssh_timeout', return_value=1800):
-            self.assertEqual((180, 540), remote_test._remote_test_timeouts())
-            self.assertEqual((180, 540), remote_test._remote_test_timeouts(1800))
+                self.assertEqual((None, 1739), self._timeouts(count))
+                self.assertEqual((None, 1680), self._timeouts(count, ssh_timeout=1741))
+                self.assertEqual((None, 1740), self._timeouts(count, ssh_timeout=1800.5))
+                self.assertEqual((None, 1739), self._timeouts(
+                    count, remote_test_total_timeout_seconds=900))
 
     def test_invalid_policy_combinations_are_still_refused_for_any_n(self):
         cases = (
-            (dict(remote_test_module_timeout_seconds=481,
-                  remote_test_total_timeout_seconds=540), 1800),
-            (dict(remote_test_module_timeout_seconds=1,
-                  remote_test_total_timeout_seconds=60), 1800),
-            (dict(remote_test_module_timeout_seconds=180,
-                  remote_test_total_timeout_seconds=540), 540 + _MARGIN),
+            (dict(remote_test_total_timeout_seconds=60), 1800),
+            (dict(remote_test_total_timeout_seconds=540), 540 + _MARGIN),
         )
         for policy, ssh_timeout in cases:
             for count in (1, 30):
@@ -143,7 +81,7 @@ class WholeRunLimitRuleTests(_PolicyMixin, unittest.TestCase):
 
 
 class TaskRouteTests(_PolicyMixin, unittest.TestCase):
-    """run_remote_test hands the N-based value to the host program."""
+    """run_remote_test hands the session budget to the host program."""
 
     def _task(self, modules):
         return {
@@ -189,8 +127,8 @@ class TaskRouteTests(_PolicyMixin, unittest.TestCase):
                 transport=transport)
         return result, recorded, budgets
 
-    def test_the_host_program_gets_the_n_based_value_in_the_same_argv(self):
-        for count, expected in ((1, 540), (5, 960), (30, 1739)):
+    def test_the_host_program_gets_the_session_budget_in_the_same_argv(self):
+        for count in (1, 5, 8, 30):
             sent = []
 
             def transport(argv, script, timeout):
@@ -204,9 +142,9 @@ class TaskRouteTests(_PolicyMixin, unittest.TestCase):
                                  ('UNAVAILABLE', 'SSH_UNAVAILABLE'))
                 [(argv, script, timeout)] = sent
                 self.assertEqual(argv, remote_test._ssh_argv(
-                    _CONFIG, _SHA, 'refs/pull/1/head', modules, 180, expected))
-                self.assertEqual(['180', str(expected), *modules],
-                                 argv[-(count + 2):])
+                    _CONFIG, _SHA, 'refs/pull/1/head', modules, None, 1739))
+                self.assertEqual(['1739', *modules],
+                                 argv[-(count + 1):])
                 self.assertIs(script, remote_test._REMOTE_SCRIPT)
                 # The SSH timeout and the EC2 line budget do not change with N.
                 self.assertEqual(timeout, 1800)
@@ -218,8 +156,7 @@ class TaskRouteTests(_PolicyMixin, unittest.TestCase):
 
         with self.assertRaises(LLMToolError) as caught:
             self._run(_modules(5), transport,
-                      remote_test_module_timeout_seconds=481,
-                      remote_test_total_timeout_seconds=540)
+                      remote_test_total_timeout_seconds=60)
         self.assertTrue(str(caught.exception).startswith('REMOTE_TEST_TIMEOUT_INVALID'))
 
     @staticmethod
@@ -232,20 +169,18 @@ class TaskRouteTests(_PolicyMixin, unittest.TestCase):
     def _host_module_loop(self, argv, over_limit):
         """Run the host program's own module loop with the argv words it is given.
 
-        Only the per-module command is replaced: the module named ``over_limit``
-        gives exit code 124, which is what the host program's
-        ``/usr/bin/timeout`` wrapper returns when a module exceeds its own limit.
+        Simulate a session timeout while the named module is running.
         """
         source = '\n'.join((
             self._script_part('def final_line(lines):', '"final":final}\n'),
             self._script_part('def mark(name):', '{total}\\n")\n    sys.stderr.flush()\n'),
             self._script_part('            stage="tests"; mark("tests")\n',
                               'result="PASS"; code=0\n')))
-        sha, ref, repo, python, ml, tl, *mods = argv[8:]
+        sha, ref, repo, python, tl, *mods = argv[8:]
         limits = []
 
         def nobody_run(work, command, limit=None, env=None, cleanup=False, **kw):
-            module = command[-1][:-len('.py')]
+            module = command[command.index('-p') + 1][:-len('.py')]
             limits.append((module, limit))
             if module == over_limit:
                 return subprocess.CompletedProcess(command, 124, stdout=b'', stderr=b'')
@@ -254,7 +189,7 @@ class TaskRouteTests(_PolicyMixin, unittest.TestCase):
                 stderr=b'.\n' + b'-' * 70 + b'\nRan 1 test in 0.001s\n\nOK\n')
 
         state = {'re': re, 'sys': sys, 'subprocess': subprocess, 'mods': mods,
-                 'ml': ml, 'work': '/srv/work', 'nobody_run': nobody_run,
+                 'work': '/srv/work', 'nobody_run': nobody_run,
                  'stage': 'package', 'log': b'', 'finals': [], 'failures': [],
                  'module_results': [], 'failed_outputs': [], 'ran': 0,
                  'result': 'FAIL', 'code': 1}
@@ -263,7 +198,7 @@ class TaskRouteTests(_PolicyMixin, unittest.TestCase):
             exec(compile(source, '<host module loop>', 'exec'), state)
         return state, limits, markers.getvalue()
 
-    def test_a_module_over_its_own_limit_still_ends_as_timeout_with_its_diagnostic(self):
+    def test_session_timeout_records_the_active_module(self):
         modules = _modules(3)
         seen = {}
 
@@ -290,14 +225,12 @@ class TaskRouteTests(_PolicyMixin, unittest.TestCase):
         with mock.patch.object(remote_test, 'record_remote_test_event') as event:
             result, recorded, _ = self._run(modules, transport)
 
-        # The whole-run limit for 3 modules is 3 * 180 + 60; it did not end the run.
-        self.assertEqual(['180', '600', *modules], seen['argv'][-5:])
+        self.assertEqual(['1739', *modules], seen['argv'][-4:])
         self.assertEqual(seen['timeout'], 1800)
-        # Module 1 passed inside its limit, module 2 exceeded it and the loop stopped.
-        self.assertEqual(seen['limits'], [('test_m01', 180), ('test_m02', 180)])
+        self.assertEqual(seen['limits'], [('test_m01', None), ('test_m02', None)])
         self.assertEqual(seen['markers'], 'LLMTOOL_REMOTE_PHASE:tests\n'
                          'LLMTOOL_REMOTE_MODULE:1/3\nLLMTOOL_REMOTE_MODULE:2/3\n')
-        # The saved receipt is TIMEOUT and names the module that exceeded its limit.
+        # The saved receipt is TIMEOUT and names the active module.
         self.assertEqual(recorded, [])
         event.assert_called_once()
         self.assertEqual((result['result'], result['exit_code']), ('TIMEOUT', 124))
@@ -362,8 +295,8 @@ class IncidentRouteTests(_PolicyMixin, unittest.TestCase):
                 'mi-' + 'a' * 40, sha=_SHA, modules=modules, transport=transport)
         return result, budgets
 
-    def test_the_incident_call_gets_the_n_based_value(self):
-        for count, expected in ((1, 540), (2, 540), (5, 960), (8, 1500)):
+    def test_the_incident_call_gets_the_session_budget(self):
+        for count in (1, 5, 8, 30):
             sent = []
 
             def transport(argv, script, timeout):
@@ -377,7 +310,7 @@ class IncidentRouteTests(_PolicyMixin, unittest.TestCase):
                                  ('UNAVAILABLE', 'SSH_UNAVAILABLE'))
                 [(argv, timeout)] = sent
                 self.assertEqual(argv, remote_test._ssh_argv(
-                    _CONFIG, _SHA, _SHA, modules, 180, expected))
+                    _CONFIG, _SHA, _SHA, modules, None, 1739))
                 self.assertEqual(timeout, 1800)
                 self.assertEqual(budgets, [1800])
 
@@ -389,18 +322,16 @@ class IncidentRouteTests(_PolicyMixin, unittest.TestCase):
             raise OSError('offline')
 
         modules = _modules(8)
-        self._run(modules, transport, remote_test_module_timeout_seconds=300,
-                  remote_test_total_timeout_seconds=900)
+        self._run(modules, transport, remote_test_total_timeout_seconds=900)
         self.assertEqual(sent, [remote_test._ssh_argv(
-            _CONFIG, _SHA, _SHA, modules, 300, 1739)])
+            _CONFIG, _SHA, _SHA, modules, None, 1739)])
 
     def test_the_incident_call_refuses_an_invalid_policy_before_any_connection(self):
         def transport(*args):
             self.fail('transport called')
 
         result, budgets = self._run(_modules(5), transport,
-                                    remote_test_module_timeout_seconds=481,
-                                    remote_test_total_timeout_seconds=540)
+                                    remote_test_total_timeout_seconds=60)
         self.assertEqual(result['result'], 'ADMISSION_DENIED')
         self.assertEqual(result['code'], remote_test.INCIDENT_CONFIG_INVALID)
         self.assertEqual(budgets, [])
@@ -409,32 +340,11 @@ class IncidentRouteTests(_PolicyMixin, unittest.TestCase):
 class LocalBackendTests(_PolicyMixin, unittest.TestCase):
     """The local backend takes the whole-run value by the same rule."""
 
-    def test_local_timeouts_follow_the_number_of_modules(self):
+    def test_local_uses_the_runner_ceiling_with_cleanup_room(self):
         ceiling = int(local_check_runner.MAX_TIMEOUT_SECONDS)
-        self.assertEqual(3600, ceiling)
-        with self._policy_file():
-            for count, expected in ((1, 540), (2, 540), (3, 600), (5, 960),
-                                    (19, 3480), (20, 3600), (30, 3600)):
-                with self.subTest(count=count):
-                    self.assertEqual((180, expected),
-                                     remote_test._local_test_timeouts(count))
-            self.assertEqual((180, 540), remote_test._local_test_timeouts())
+        self.assertEqual((ceiling - _RESERVE, ceiling), remote_test._local_test_timeouts())
 
-    def test_local_keeps_a_larger_policy_value(self):
-        with self._policy_file(remote_test_module_timeout_seconds=180,
-                               remote_test_total_timeout_seconds=900):
-            self.assertEqual((180, 900), remote_test._local_test_timeouts(3))
-            self.assertEqual((180, 960), remote_test._local_test_timeouts(5))
-
-    def test_local_and_ec2_agree_while_both_fit(self):
-        with self._policy_file(), mock.patch.object(
-                remote_test, '_ssh_timeout', return_value=1800):
-            for count in (1, 2, 3, 5, 9):
-                with self.subTest(count=count):
-                    self.assertEqual(remote_test._remote_test_timeouts(module_count=count),
-                                     remote_test._local_test_timeouts(count))
-
-    def test_run_local_hands_the_n_based_value_to_the_check(self):
+    def test_run_local_hands_the_session_budget_to_the_check(self):
         calls = []
 
         def check(root, sha, argv, *, timeout_seconds, max_output_bytes, runner):
@@ -451,11 +361,11 @@ class LocalBackendTests(_PolicyMixin, unittest.TestCase):
                 modules, registration, check)
         self.assertEqual(result['result'], 'UNKNOWN')
         [(argv, timeout_seconds)] = calls
-        self.assertEqual(timeout_seconds, 960)
+        self.assertEqual(timeout_seconds, 3600)
         # The host program and its argument order are unchanged.
         self.assertEqual(argv[1:3], ['-I', '-c'])
         self.assertIs(argv[3], remote_test._LOCAL_DRIVER)
-        self.assertEqual(argv[4:], ['180', *modules])
+        self.assertEqual(argv[4:], ['3540', *modules])
 
 
 if __name__ == '__main__':

@@ -88,10 +88,10 @@ def _valid_failure_excerpt(value):
 _REMOTE_SCRIPT = r'''import base64,fcntl,hashlib,json,math,os,re,shutil,stat,subprocess,sys,tempfile,time,zlib
 from datetime import datetime,timezone
 if len(sys.argv)<7: sys.exit(40)
-sha,ref,repo,python,ml,tl,*mods=sys.argv[1:]
+sha,ref,repo,python,tl,*mods=sys.argv[1:]
 R=re.compile(r"[0-9a-f]{40}\Z"); F=re.compile(r"(?:refs/pull/[0-9]+/head|[A-Za-z0-9][A-Za-z0-9._/-]{0,99})\Z"); M=re.compile(r"test_[a-z0-9_]{1,80}\Z"); D=re.compile(r"[0-9]{1,9}\Z")
 SENSITIVE=re.compile(r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|(?:(?<![A-Za-z0-9_])(?:AKIA|ASIA)[A-Z0-9]{16}\b|(?<!(?-i:[A-Za-z0-9_]))(?:AKIA|ASIA)[A-Z0-9]{16}(?=(?-i:[^\W\x00-\x7f])))|\bsk-[A-Za-z0-9_-]{12,}|\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}|\bxox[abprs]-[A-Za-z0-9-]{20,}|\b(?:bearer|basic)\s+\S+|\b[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@|\b[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b|[\"']?\b(?:api[_-]?key|password|passwd|token|secret|access[_-]?token|client[_-]?secret|aws_secret_access_key)[\"']?\s*[:=]",re.I)
-if not R.fullmatch(sha) or not F.fullmatch(ref) or not mods or any(not M.fullmatch(x) for x in mods) or not D.fullmatch(ml) or not D.fullmatch(tl) or int(ml)<1 or int(tl)<61 or int(ml)>int(tl)-60: sys.exit(40)
+if not R.fullmatch(sha) or not F.fullmatch(ref) or not mods or any(not M.fullmatch(x) for x in mods) or not D.fullmatch(tl) or int(tl)<61: sys.exit(40)
 started=datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00","Z"); begin=time.monotonic(); work_deadline=begin+int(tl)-60; deadline=begin+int(tl); log=b""; result="FAIL"; code=1; tree=None; fetch=None; finals=[]; failures=[]; ran=0; uid=None; log_path=None; work=None
 module_results=[]
 def failure_excerpt(outputs,work,home):
@@ -208,7 +208,13 @@ def nobody_run(work,argv,limit=None,env=None,cleanup=False,**kw):
     seconds=min(left-1,limit) if limit is not None else left-1
     command_seconds=max(1,math.floor(seconds)-2)
     wrapped=nobody(work,["/usr/bin/timeout","--signal=TERM","--kill-after=2s",str(command_seconds),*argv],env)
-    return run(wrapped,limit=command_seconds+4,cleanup=cleanup,**kw)
+    expires=time.monotonic()+command_seconds
+    completed=run(wrapped,limit=command_seconds+4,cleanup=cleanup,**kw)
+    # GNU timeout can exit 137 after KILL, or sudo can relay SIGKILL.
+    # A kill before the timer fired is still a failure.
+    if limit is None and completed.returncode in (137,-9) and time.monotonic()>=expires:
+        completed.returncode=124
+    return completed
 def nobody_cli(argv,limit=10,cleanup=False):
     end=deadline if cleanup else work_deadline
     left=end-time.monotonic()
@@ -305,14 +311,25 @@ try:
             stage="tests"; mark("tests")
             for idx,mod in enumerate(mods,1):
                 mark_module(idx,len(mods))
-                test=nobody_run(work+"/tools/llmtool",[work+"/venv/bin/python","-m","unittest","discover","-s","tests","-p",mod+".py"],limit=int(ml),env={"HOME":work+"/.home","TMPDIR":work+"/.tmp"},capture_stderr=True)
+                try:
+                    test=nobody_run(work+"/tools/llmtool",[work+"/venv/bin/python","-m","unittest","discover","-s","tests","-p",mod+".py","-v"],env={"HOME":work+"/.home","TMPDIR":work+"/.tmp"},capture_stderr=True)
+                except subprocess.TimeoutExpired as exc:
+                    test=subprocess.CompletedProcess(exc.cmd,124,exc.stdout or b"",exc.stderr or b"")
                 test_output=test.stdout+(test.stderr or b""); log+=test_output
                 lines=[x.decode("utf8","replace").strip() for x in test_output.splitlines() if b"Ran " in x or b"OK" in x or b"FAILED" in x or b"ERROR" in x]
                 final=final_line(lines)
                 finals.append(final)
                 entry=module_result(mod,test_output,final); module_results.append(entry); ran+=entry["ran"]
                 if test.returncode==124:
-                    result="TIMEOUT"; code=124; failures.append(mod); break
+                    result="TIMEOUT"; code=124; failures=failures[:9]+[mod]
+                    progress=re.findall(rb"(?m)^(test\w{0,255}) \(([\w.]+)\)",test.stderr or b"")
+                    detail="TIMEOUT "+mod
+                    if progress:
+                        method,path=progress[-1]
+                        name=path.removesuffix(b"."+method).split(b".")[-1]
+                        detail+=" "+name[:255].decode()+" "+method.decode()
+                    failed_outputs=[detail.encode(),b""]
+                    break
                 if test.returncode or not passing_final(final):
                     result="FAIL"; code=test.returncode or 1
                     failures.append(mod); failed_outputs.extend((test.stdout,test.stderr or b""))

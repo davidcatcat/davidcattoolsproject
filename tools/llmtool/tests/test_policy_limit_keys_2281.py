@@ -111,7 +111,6 @@ class PolicyLimitKeysTests(unittest.TestCase):
                           ROW13_KEY, ROW13_RETRY_KEY, ROW14_KEY, ROW19_KEY,
                           TURN_CAP_KEY, ROUTE_FAILURE_KEY, ROW10_KEY,
                           # #2281 rows 9, 19 and 20.
-                          'remote_test_module_timeout_seconds',
                           'remote_test_total_timeout_seconds',
                           'reviewer_excerpt_max_chars', 'ci_excerpt_max_lines',
                           'monitor_ec2_busy_window_seconds'})

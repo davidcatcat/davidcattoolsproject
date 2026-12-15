@@ -270,31 +270,24 @@ def _record_outcome(store, task_id, task, *, result, code, executor_task, sha, m
         return reply(outcome, True, 'NOT_DELIVERED_INBOX_UNAVAILABLE')
 
 
-def _whole_run_limit(policy_total, module_limit, module_count, ceiling):
-    count = module_count if type(module_count) is int and module_count > 0 else 1
-    needed = count * module_limit + _REMOTE_WORK_RESERVE_SECONDS
-    return max(policy_total, min(needed, ceiling))
-
-
 def _remote_test_timeouts(ssh_timeout=None, module_count=1):
     from . import repair_policy
     if ssh_timeout is None:
         ssh_timeout = _ssh_timeout()
-    module_limit = repair_policy.remote_test_module_timeout_seconds()
     total_limit = repair_policy.remote_test_total_timeout_seconds()
-    if (module_limit < 1 or total_limit < _REMOTE_WORK_RESERVE_SECONDS + 1 or
-            module_limit > total_limit - _REMOTE_WORK_RESERVE_SECONDS):
-        raise LLMToolError(
-            'REMOTE_TEST_TIMEOUT_INVALID: module exceeds total minus reserve')
+    if total_limit <= _REMOTE_WORK_RESERVE_SECONDS:
+        raise LLMToolError('REMOTE_TEST_TIMEOUT_INVALID: total must exceed reserve')
     if total_limit + _REMOTE_SSH_TIMEOUT_MARGIN_SECONDS >= ssh_timeout:
         raise LLMToolError(
             'REMOTE_TEST_TIMEOUT_INVALID: total plus margin reaches the SSH timeout')
     room = ssh_timeout - _REMOTE_SSH_TIMEOUT_MARGIN_SECONDS
     ceiling = int(room) - 1 if int(room) == room else int(room)
-    return module_limit, _whole_run_limit(total_limit, module_limit, module_count, ceiling)
+    # Keep the incident caller's two-value interface. Only the session
+    # budget travels over SSH, independent of the number of modules.
+    return None, ceiling
 
 
-def _ssh_argv(config, sha, ref, modules, module_timeout, total_timeout):
+def _ssh_argv(config, sha, ref, modules, _unused, total_timeout):
     _check_host(config, _HOST_KEYS)
     keep = config.get('keepalive_interval')
     alive = () if keep is None else (
@@ -302,7 +295,7 @@ def _ssh_argv(config, sha, ref, modules, module_timeout, total_timeout):
     return ['ssh', '-o', 'BatchMode=yes', '-o',
             'ConnectTimeout=%d' % config.get('connect_timeout', 10), *alive,
             config['user'] + '@' + config['host'], 'python3', '-', sha, ref,
-            config['repo_path'], config['python'], str(module_timeout),
+            config['repo_path'], config['python'],
             str(total_timeout), *modules]
 
 
@@ -448,9 +441,8 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
     except LLMToolError:
         return denied('CONFIG_INVALID')
     timeout = _ssh_timeout()
-    module_timeout, total_timeout = _remote_test_timeouts(
-        timeout, module_count=len(selected))
-    argv = _ssh_argv(config, sha, ref, selected, module_timeout, total_timeout)
+    budgets = _remote_test_timeouts(timeout)
+    argv = _ssh_argv(config, sha, ref, selected, *budgets)
     send_timeout = timeout + config.get('connect_timeout', 0)   # #3920 cold start
     try:
         line_dir = _host_line_dir(host_name)

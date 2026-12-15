@@ -371,7 +371,6 @@ RULE_SCHEMAS: dict[str, Any] = {
         # #2281 rows 9, 19 and 20: remote test timeouts, reviewer/CI excerpt
         # bounds and the EC2 busy window; the same optional positive-integer
         # rule as the keys above.
-        "remote_test_module_timeout_seconds": Int(1),
         "remote_test_total_timeout_seconds": Int(1),
         "reviewer_excerpt_max_chars": Int(1),
         "ci_excerpt_max_lines": Int(1),

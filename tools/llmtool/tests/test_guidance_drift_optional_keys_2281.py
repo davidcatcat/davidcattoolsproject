@@ -49,7 +49,6 @@ OPTIONAL_DEFAULTS = {
     "gw_agent_max_turns": rp.GW_AGENT_MAX_TURNS,
     "local_test_timeout_seconds": rp.LOCAL_TEST_TIMEOUT_SECONDS,
     # #2281 rows 9, 19 and 20.
-    "remote_test_module_timeout_seconds": rp.REMOTE_TEST_MODULE_TIMEOUT_SECONDS,
     "remote_test_total_timeout_seconds": rp.REMOTE_TEST_TOTAL_TIMEOUT_SECONDS,
     "reviewer_excerpt_max_chars": rp.REVIEWER_EXCERPT_MAX_CHARS,
     "ci_excerpt_max_lines": rp.CI_EXCERPT_MAX_LINES,
