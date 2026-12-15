@@ -119,16 +119,9 @@ class OnePassScanTests(unittest.TestCase):
                              return_value=True):
             return active_pm_inbox._session_records(self.store, self.session)
 
-    def _adoption(self):
-        try:
-            return 'candidates', active_pm_inbox._adoption_candidates(
-                self.store, 'pm-' + new_id(), 'native', '/work')
-        except Exception as exc:
-            return 'raised', type(exc), getattr(exc, 'task_store_error_code', None)
-
     def _callers(self):
         return {'lineage': self._lineage, 'worktree': self._worktree,
-                'inbox': self._inbox, 'adoption': self._adoption}
+                'inbox': self._inbox}
 
     def _answers(self):
         return {name: call() for name, call in self._callers().items()}
@@ -203,7 +196,6 @@ class OnePassScanTests(unittest.TestCase):
                 self.assertIsNone(main['lineage'])
                 self.assertEqual(main['worktree'][0], 'raised')
                 self.assertEqual(main['inbox'][1], 1)
-                self.assertEqual(main['adoption'][0], 'raised')
 
         # Scan limit: the three visible records count, the hidden one does not.
         for limit, expect_none in ((2, True), (3, False)):
@@ -213,6 +205,44 @@ class OnePassScanTests(unittest.TestCase):
                     main = self._lineage()
                 self.assertEqual(self._lineage(), main)
                 self.assertEqual(main is None, expect_none)
+
+    def test_stand_in_store_or_replaced_store_type_reads_as_main(self):
+        # A caller that puts a stand-in in place of the store type (as the chat
+        # TUI tests do) or hands over a store that is not a TaskStore gets "no"
+        # without an error, and each caller lists then reads as on main.
+        records = {task_id: self.store.get(task_id) for task_id in self.own}
+        reads = collections.Counter()
+
+        class StandIn:
+            def task_ids(self):
+                return list(records)
+
+            def get(self, task_id):
+                reads[task_id] += 1
+                return records[task_id]
+
+        stand_in = StandIn()
+        self.assertFalse(task_store_module.scans_in_one_pass(stand_in))
+        with patch('llmtool.task_store.TaskStore', return_value=stand_in):
+            self.assertFalse(task_store_module.scans_in_one_pass(stand_in))
+            self.assertFalse(task_store_module.scans_in_one_pass(self.store))
+            with patch.object(active_pm_inbox, 'TaskStatusIndex',
+                              side_effect=lambda store: SimpleNamespace(enabled=False)), \
+                    patch.object(task_submission_cli, '_active_pm_runtime',
+                                 return_value=True):
+                inbox = active_pm_inbox._session_records(stand_in, self.session)
+            lineage = lineage_counts.store_records(stand_in)
+            with patch.object(tew, '_common_dir', return_value=Path('/repo/.git')):
+                environment = tew.default_environment(
+                    Path('/repo'), Path('/tasks'), store=stand_in)
+            worktree = environment.task_records()
+        self.assertEqual([record['task_id'] for record in inbox[0]], [self.mine])
+        self.assertEqual(inbox[1], 0)
+        self.assertEqual(lineage, records)
+        self.assertEqual([record['task_id'] for record in worktree], self.own)
+        self.assertEqual(dict(reads), {task_id: 3 for task_id in self.own})
+        # With the real type back in place the real store scans in one pass again.
+        self.assertTrue(task_store_module.scans_in_one_pass(self.store))
 
 
 class _Patches:

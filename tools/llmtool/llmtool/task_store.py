@@ -9613,6 +9613,7 @@ class TaskStore:
                     os.close(directory)
 
 
+_REAL_TASK_STORE = TaskStore
 _TASK_IDS = TaskStore.task_ids
 _GET = TaskStore.get
 _SCAN_RECORDS = TaskStore.scan_records
@@ -9621,15 +9622,23 @@ _SCAN_RECORDS = TaskStore.scan_records
 def scans_in_one_pass(store):
     """#3353: True when ``store.scan_records()`` answers as task_ids() then get().
 
-    Only a TaskStore whose task_ids, get and scan_records are the store's own,
-    unreplaced on the instance or its class, qualifies. Any other store, or a
-    store whose reads a caller replaced, keeps the listing and per-ID reads.
+    Only a real TaskStore whose task_ids, get and scan_records are the store's
+    own, unreplaced on the instance or its class, qualifies, and only while
+    this module's TaskStore name is still the real class. Any other store, a
+    store whose reads a caller replaced, or a TaskStore name a caller replaced
+    (for example with a stand-in) answers False without raising, so the caller
+    keeps the listing and per-ID reads.
     """
-    if not isinstance(store, TaskStore):
-        return False
-    own = vars(store)
-    if 'task_ids' in own or 'get' in own or 'scan_records' in own:
+    if globals().get('TaskStore') is not _REAL_TASK_STORE:
         return False
     kind = type(store)
-    return (kind.task_ids is _TASK_IDS and kind.get is _GET and
-            kind.scan_records is _SCAN_RECORDS)
+    if kind is not _REAL_TASK_STORE and not issubclass(kind, _REAL_TASK_STORE):
+        return False
+    own = getattr(store, '__dict__', None)
+    if type(own) is not dict:
+        return False
+    if 'task_ids' in own or 'get' in own or 'scan_records' in own:
+        return False
+    return (getattr(kind, 'task_ids', None) is _TASK_IDS and
+            getattr(kind, 'get', None) is _GET and
+            getattr(kind, 'scan_records', None) is _SCAN_RECORDS)
