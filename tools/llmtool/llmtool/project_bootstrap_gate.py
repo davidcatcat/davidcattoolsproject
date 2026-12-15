@@ -9,6 +9,10 @@ The gate is a pure decision over caller-supplied inputs. It performs no file,
 Git, ``gh`` or network access and does not run the legacy entry gate; the
 caller passes that gate's result.
 
+Wired (#2793): ``d6_worktree_lifecycle.py`` calls this gate when an
+environment step is requested with ``--project``, so the request refuses
+before any bootstrap source is read.
+
 Not yet wired: ``d6_worktree_env.py`` does not call this module. That script
 is itself a bootstrap source, verified against committed content before
 bootstrap runs (design sections 2.1 and 2.3), and this module is not in the
