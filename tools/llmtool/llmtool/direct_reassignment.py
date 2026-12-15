@@ -41,6 +41,26 @@ def test_policy(plan):
     return policy
 
 
+def same_route_allowed(profile, task_id):
+    """#3830 T5: may a direct reassignment keep the Task on its own route.
+
+    True only when single-AI mode is on (read now), no other route in
+    ``AGENTS`` is ALLOWED by its own dispatch entry for this Task, and the
+    same route's entry is ALLOWED. Every decision is read here from the
+    dispatch policy; nothing is taken from the caller. A quota-blocked other
+    route is still ALLOWED by its entry, so it keeps the refusal of mode off.
+    """
+    from . import single_ai_mode, worker_dispatch
+    if profile not in AGENTS or not single_ai_mode.enabled():
+        return False
+    for other in AGENTS:
+        if other != profile and worker_dispatch.evaluate(
+                worker_dispatch.worker_key_for(other), None, task_id).allowed:
+            return False
+    return worker_dispatch.evaluate(
+        worker_dispatch.worker_key_for(profile), None, task_id).allowed is True
+
+
 def replacement_candidate(developer):
     """A hint for the continuation. The lease and CAS decide admission."""
     if type(developer) is not dict or developer.get('provider_profile') not in AGENTS:
@@ -194,7 +214,7 @@ def inspect(args, store, task, registration, snapshot, profile, read_paths, writ
 
     source_profile = previous.get('provider_profile')
     if (old_assignment != previous.get('assignment_id') or source_profile not in SOURCE_AGENTS or
-            source_profile == profile):
+            (source_profile == profile and not same_route_allowed(profile, task.get('task_id')))):
         _refuse('DIRECT_REASSIGN_ASSIGNMENT_MISMATCH')
     state = previous.get('state')
     if state == 'DEVELOPER_DISPATCHING':
