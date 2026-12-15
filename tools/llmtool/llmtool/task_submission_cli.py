@@ -6159,11 +6159,14 @@ def _developer_output_rejection(value, write_paths, *, normalize=False,
                                        persistence=persistence)[2]
 
 
+_CODEX_DIFF_LIMIT = 64 * 1024
+
+
 def _codex_timeout_diff(root, source_sha):
     """Capture a bounded cumulative D6 diff for a timed-out Codex attempt."""
     try:
         changed_paths, raw = task_completion._worktree_diff(root, source_sha)
-        if not raw or len(raw) > 64 * 1024:
+        if not raw or len(raw) > _CODEX_DIFF_LIMIT:
             return None
         raw.decode('utf-8', 'strict')
         return {'changed_paths': changed_paths,
@@ -6214,7 +6217,7 @@ def _codex_cumulative_diff_rejection(root, source_sha, write_paths,
     """Validate the complete Task-base diff, including prior timeout work."""
     try:
         changed_paths, raw = task_completion._worktree_diff(root, source_sha)
-        if len(raw) > 64 * 1024:
+        if len(raw) > _CODEX_DIFF_LIMIT:
             return 'DEVELOPER_OUTPUT_TOO_LARGE', ''
         artifact = raw.decode('utf-8', 'strict')
     except Exception:
@@ -9412,6 +9415,35 @@ def _persist_agy_route_refusal(store, task_id, developer, exc, *, model, result,
                              developer=developer)
 
 
+def _local_route_result(record, error_type=RouteError):
+    # Keep the original exception, including execution and cleanup evidence.
+    if record.get('error') is not None:
+        raise record['error']
+    if not record['ok']:
+        raise error_type(record['code'])
+    return record['output']
+
+
+def _run_local_developer_route(name, route, request, *, prompt_limit, diff_limit,
+                               config, **callbacks):
+    from . import place_run
+    executor = place_run.LocalExecutor(
+        route=route, route_request=request, snapshot=capture_snapshot,
+        delegate_checks_diff=True, **callbacks)
+    record = place_run.run(place_run.RunRequest(
+        role=name + '-developer', route=name, d6_root=request['root'],
+        head_sha=request['expected_head'], ref=request['expected_branch'],
+        write_paths=request['write_paths'], prompt=request['prompt'], bounds={
+            'wall_seconds': request['timeout'],
+            'prompt_bytes': prompt_limit,
+            'stdout_bytes': _route_base.MAX_STDOUT_BYTES,
+            'stderr_bytes': _route_base.MAX_STDERR_BYTES,
+            'changed_entries': resolve_route_max_task_paths(name, config=config),
+            'changed_bytes': diff_limit,
+        }), executor)
+    return _local_route_result(record)
+
+
 @_serialize_direct_dispatch
 def run_task_agy_delegate(args, *, store, route_runner=None,
                           expected_failed_developer=None, d6_unchanged=None):
@@ -9703,14 +9735,16 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
                             if hasattr(proof, 'get') else None}
                 return proof
         execute = run_route if route_runner is None else route_runner
-        result = execute(route, {
+        diff_limit = resolve_route_max_diff_bytes('agy', config=config)
+        result = _run_local_developer_route('agy', route, {
             'root': registration.root, 'model': model, 'effort': effort,
             'expected_branch': registration.branch, 'expected_head': snapshot.head,
             'read_paths': read_paths, 'write_paths': write_paths, 'executable': executable,
             'prompt': prompt, 'log_path': 'agy.log', 'timeout': timeout,
             'state_dirs': (),
-        }, gate=route_gate, boundary=GatedBoundary(),
-           snapshot=capture_snapshot, on_launch=authorize_agy_spawn, on_child=record_agy_child)
+        }, prompt_limit=agy_max_prompt_bytes, diff_limit=diff_limit, config=config,
+           run_route=execute, gate=route_gate, boundary=GatedBoundary(),
+           on_launch=authorize_agy_spawn, on_child=record_agy_child)
         _record_skill_delivery(task, registration, snapshot, 'agy', result.model,
                                card_prefix_sha256, result)
         _record_provider_model(developer, getattr(result, 'model', None))
@@ -9724,7 +9758,7 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         changed_paths, raw = task_completion._worktree_diff(registration.root, snapshot.head)
         # #1815: the route cap from developer-routes.json (max_diff_bytes).
         # #2049: use the config bound at dispatch; a merge during the run must not change it.
-        if len(raw) > resolve_route_max_diff_bytes("agy", config=config):
+        if len(raw) > diff_limit:
             raise RouteError('AGY_OUTPUT_TOO_LARGE')
         if any(path not in write_paths for path in changed_paths):
             raise RouteError('AGY_WRITE_SCOPE_VIOLATION')
@@ -11771,7 +11805,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     acceptance = [_screen_text(item, RESPONSE_LIMIT) for item in args.acceptance]
     request = _screen_text(task['request'], REQUEST_LIMIT)
     _screen_text(task['response'], RESPONSE_LIMIT)
-    route_config = load_route_config()['routes'].get('gw-agent')
+    config = load_route_config()
+    route_config = config['routes'].get('gw-agent')
     route_profile = (route_config.get('profile')
                      if type(route_config) is dict else None)
     data_class_map = (route_profile.get('data_class_map')
@@ -11900,7 +11935,9 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
               '\nTASK_JSON=' +
               json.dumps(prompt_packet, ensure_ascii=True, sort_keys=True,
                          separators=(',', ':')))
-    if len(prompt.encode('utf-8')) > 48 * 1024:
+    prompt_limit = 48 * 1024
+    diff_limit = 64 * 1024
+    if len(prompt.encode('utf-8')) > prompt_limit:
         raise LLMToolError('gw-agent request exceeds the supported size')
     task_input = {
         'schema_version': 1,
@@ -12110,13 +12147,14 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
         # runner (tests) keeps its own signature.
         route_kwargs = {'runner': process_runner} if route_runner is None else {}
         try:
-            result = execute(route, {'root': registration.root, 'model': model, 'effort': effort,
+            result = _run_local_developer_route('gw-agent', route, {
+                'root': registration.root, 'model': model, 'effort': effort,
                 'expected_branch': registration.branch, 'expected_head': snapshot.head,
                 'read_paths': read_paths, 'write_paths': write_paths, 'executable': sys.executable,
                 'prompt': prompt, 'task': task_input, 'timeout': timeout,
                 'state_dirs': (), **site.route_fields()},
-                gate=route_gate, boundary=for_platform(),
-                snapshot=capture_snapshot, **route_kwargs,
+                prompt_limit=prompt_limit, diff_limit=diff_limit, config=config,
+                run_route=execute, gate=route_gate, boundary=for_platform(), **route_kwargs,
                 on_launch=on_launch)
         except BaseException:
             # #3781: a refusal raised after the launch without execution facts
@@ -12137,7 +12175,7 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                 after.head != snapshot.head):
             raise RouteError('GW_AGENT_D6_BINDING_CHANGED')
         changed_paths, raw = task_completion._worktree_diff(registration.root, snapshot.head)
-        if len(raw) > 64 * 1024:
+        if len(raw) > diff_limit:
             raise RouteError('GW_AGENT_OUTPUT_TOO_LARGE')
         if any(path not in write_paths for path in changed_paths):
             raise RouteError('GW_AGENT_WRITE_SCOPE_VIOLATION')
@@ -12717,14 +12755,46 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
                 start_time=started_at, pgid=pgid)
             if _background_launch_notifier is not None:
                 _background_launch_notifier(pid)
-        result = codex_direct_developer.run(root=registration.root, prompt=prompt,
-            model=provider['model'], reasoning_effort=reasoning_effort,
-            codex_home=provider.get('config_dir'),
-            dispatch_store=store, dispatch_task_id=task['task_id'],
-            prelaunch_validate=validate_binding,
-            launch_callback=record_launch,
-            timeout=effective_timeout,
-            dispatch_action=('TIMEOUT_CONTINUATION' if recovering_timeout else 'DISPATCH'))
+        from . import place_run
+
+        def run_codex(payload, limits, launched):
+            # The required stdout slot is the action packet value only.
+            # DirectLocalExecutor records this same dict. Codex streams to
+            # EOF, so omit the slot from the run's actual limits.
+            limits.pop('stdout_bytes')
+
+            def on_launch(pid, started_at, pgid):
+                launched()
+                record_launch(pid, started_at, pgid)
+
+            return codex_direct_developer.run(
+                root=registration.root, prompt=payload,
+                model=provider['model'], reasoning_effort=reasoning_effort,
+                codex_home=provider.get('config_dir'),
+                dispatch_store=store, dispatch_task_id=task['task_id'],
+                prelaunch_validate=validate_binding, launch_callback=on_launch,
+                timeout=limits['wall_seconds'],
+                dispatch_action=('TIMEOUT_CONTINUATION' if recovering_timeout else 'DISPATCH'))
+
+        def codex_error_code(exc):
+            if isinstance(exc, worker_dispatch.WorkerDispatchDenied):
+                return exc.dispatch_code
+            if isinstance(exc, codex_direct_developer.DirectCodexError):
+                return exc.direct_codex_code
+            return codex_direct_developer.adapter_error_code(exc)
+
+        record = place_run.run(place_run.RunRequest(
+            role='codex-developer', route='codex', d6_root=registration.root,
+            head_sha=snapshot.head, ref=registration.branch, write_paths=write_paths,
+            prompt=prompt, bounds={
+                'wall_seconds': effective_timeout,
+                'prompt_bytes': codex_direct_developer.MAX_PROMPT_BYTES,
+                'stdout_bytes': codex_direct_developer.MAX_OUTPUT_BYTES,
+                'stderr_bytes': codex_direct_developer.MAX_STDERR_BYTES,
+                'changed_entries': DEVELOPER_TASK_MAX_PATHS,
+                'changed_bytes': _CODEX_DIFF_LIMIT,
+            }), place_run.DirectLocalExecutor(run_codex, error_code=codex_error_code))
+        result = _local_route_result(record, codex_direct_developer.DirectCodexError)
     except worker_dispatch.WorkerDispatchDenied as exc:
         developer.update(state='DEVELOPER_UNAVAILABLE', provider_type='codex-cli',
                          model=provider['model'], error_code=exc.dispatch_code)

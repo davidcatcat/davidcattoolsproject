@@ -184,7 +184,8 @@ class AgyRunner:
         self.error = error
         self.calls = []
 
-    def __call__(self, route, request, *, gate, boundary, snapshot, on_launch, on_child):
+    def __call__(self, route, request, *, gate, boundary, snapshot, on_launch, on_child,
+                 max_stdout_bytes, max_stderr_bytes):
         self.calls.append((route, dict(request)))
         if self.error is not None:
             raise RouteError(self.error)
