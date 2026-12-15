@@ -657,8 +657,10 @@ class DispatchCallerWorkflowGrantTests(unittest.TestCase):
         for route in ('agy', 'opencode', 'gw-agent', 'claude'):
             with self.subTest(route=route):
                 store = _DispatchStore(self._task(route, 'a' * 32, project='alpha'))
+                # Paths outside .github/workflows: no workflow grant is in play.
                 status, store, requests, launched = self._run(
-                    route, store=store, record=PROJECT_RECORD)
+                    route, store=store, record=PROJECT_RECORD,
+                    read_paths=['src.py'], write_paths=['src.py'])
                 self.assertEqual(status, 0)
                 self.assertEqual(len(requests), 1)
                 self.assertEqual(launched, [True])
