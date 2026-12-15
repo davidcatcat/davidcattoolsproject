@@ -80,6 +80,15 @@ class D6Registration:
     github_login: str | None
     env2_pass_marker: object
     env2_approved_tooling_sha: str | None
+    # #2793: set only in a project worktree record (see _check_worktree_env).
+    project_id: object = None
+    llmtool_environment: object = None
+
+
+# #2793: the value d6_worktree_lifecycle.py --project writes in a project
+# worktree record, and the code for a record that is only partly one.
+PROJECT_NO_ENVIRONMENT = 'NONE_PROJECT_WORKTREE'
+D6_PROJECT_RECORD_INVALID = 'D6_PROJECT_RECORD_INVALID'
 
 
 def read_d6_registration(task_id, common_dir, *, allowed_states=('ACTIVE',)):
@@ -169,7 +178,32 @@ def read_d6_registration(task_id, common_dir, *, allowed_states=('ACTIVE',)):
                           value['base_sha'], value['head_sha'], value['state'],
                           value['lock_state'], identity['device'], identity['inode'],
                           identity['uid'], native_session, github_login,
-                          value.get('env2_pass_marker'), approved_tooling_sha)
+                          value.get('env2_pass_marker'), approved_tooling_sha,
+                          value.get('project_id'), value.get('llmtool_environment'))
+
+
+def _check_worktree_env(registration, *, expected_root, current_head, write_paths):
+    """The environment check of the result collectors (#2793).
+
+    A record naming no project and no environment value is llmtool's own and
+    needs the ENV-2 pass marker exactly as before. A project worktree record
+    names its project, states PROJECT_NO_ENVIRONMENT and holds no pass marker
+    and no approved tooling value; no environment proof is asked for it and
+    nothing in its tree is looked for. Any other mix refuses.
+    """
+    project = getattr(registration, 'project_id', None)
+    environment = getattr(registration, 'llmtool_environment', None)
+    if project is None and environment is None:
+        return _m.validate_env2_pass_marker(registration, expected_root=expected_root,
+                                            current_head=current_head,
+                                            write_paths=write_paths)
+    if (type(project) is not str or not project or
+            any(ord(c) <= 0x20 or ord(c) == 0x7f for c in project) or
+            type(environment) is not str or environment != PROJECT_NO_ENVIRONMENT or
+            registration.env2_pass_marker is not None or
+            registration.env2_approved_tooling_sha is not None):
+        _stop(D6_PROJECT_RECORD_INVALID)
+    return None
 
 
 def validate_env2_pass_marker(registration, *, expected_root, current_head, write_paths=None):

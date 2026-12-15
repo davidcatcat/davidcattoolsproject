@@ -902,8 +902,8 @@ def collect_executor_worktree_result(*, task_id, expected_common_dir, expected_r
     if (live['common_dir'] != registration.common_dir or
             live['branch'] != registration.branch or live['source_sha'] != result_head):
         _stop('D6_TASK_BINDING_MISMATCH')
-    validate_env2_pass_marker(registration, expected_root=expected_root,
-                              current_head=live['source_sha'], write_paths=write_paths)
+    _check_worktree_env(registration, expected_root=expected_root,
+                        current_head=live['source_sha'], write_paths=write_paths)
     try:
         _git(registration.root, ('merge-base', '--is-ancestor',
                                  registration.source_sha, source_sha), limit=4096)
@@ -1687,6 +1687,7 @@ from .task_completion_part1 import (  # noqa: E402
 )
 from .task_completion_part2 import (  # noqa: E402
     D6Registration,
+    _check_worktree_env,
     _proposal_blob_size,
     _test_excerpt,
     _tree_blob,
