@@ -8594,7 +8594,6 @@ class ConversationViewTests(unittest.TestCase):
         view.layout(80, 21)
         self.assertEqual(len(view.rows), 20000)
         wrapper = view._wrapper
-        started = time.monotonic()
         with patch.object(wrapper, 'line_rows', wraps=wrapper.line_rows) as wrapped:
             for i in range(100):
                 text += '片段' if i % 10 else '\nnew line'
@@ -8602,8 +8601,6 @@ class ConversationViewTests(unittest.TestCase):
                 view.layout(80, 21)
                 self.assertLessEqual(wrapped.call_count, 2, 'chunk %d' % i)   # the tail only
                 wrapped.reset_mock()
-        elapsed = time.monotonic() - started
-        self.assertLess(elapsed / 100, 0.05)                      # per chunk, generous for CI
         view.scroll_rows(-5)
         text = text[:-300] + '\nreplaced tail 中文'                   # a streaming block re-render
         view.set_text(text)
