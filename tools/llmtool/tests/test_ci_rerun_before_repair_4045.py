@@ -744,6 +744,70 @@ class CiRerunBeforeRepair4045Tests(unittest.TestCase):
         self.assertEqual(sidecar_end['outcome'], task_advance.CI_RERUN_REFUSED)
         self.assertNotIn('attempt_2', sidecar_end)
 
+    def test_sidecar_and_temp_symlinks_leave_targets_unchanged(self):
+        run_1 = _check_run(AGGREGATE_JOB_ID_1, 'failure')
+        logs = {
+            SHARD_1_JOB_ID: 'FAIL: test_one (test_alpha.AlphaTests.test_one)\nAssertionError: 1\n',
+        }
+        outside_dir = Path(self.temp.name).resolve() / 'outside'
+        outside_dir.mkdir()
+
+        # 1. Symlink planted at the sidecar name: read returns {}, write refuses, target untouched.
+        task_id_sidecar = _create_task(self.store)
+        sidecar_target = outside_dir / 'sidecar_target.json'
+        sidecar_sentinel = '{"preserved": "sidecar"}\n'
+        sidecar_target.write_text(sidecar_sentinel, encoding='utf-8')
+        os.symlink(sidecar_target, self.store.root / f'.{task_id_sidecar}.ci-rerun.json')
+
+        self.assertEqual(task_advance._read_ci_rerun_sidecar(self.store, task_id_sidecar), {})
+        rerun_calls_1 = []
+        repairs_1 = []
+        with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
+                patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                patch.object(task_advance.formal_review_setting, 'required', return_value=True):
+            res_1 = task_advance.advance(
+                task_id=task_id_sidecar, store=self.store, pr_number=PR_NUMBER,
+                github_get=_github_standin([[run_1]]),
+                job_log_fetch=lambda jid: logs.get(jid),
+                ci_rerun_call=lambda wf_id: rerun_calls_1.append(wf_id),
+                repair_review_call=lambda **kw: repairs_1.append(kw) or {'state': 'DISPATCHED'},
+            )
+        self.assertEqual(res_1['step'], 'CI_FAILED')
+        self.assertEqual(rerun_calls_1, [])
+        self.assertEqual(len(repairs_1), 1)
+        self.assertEqual(sidecar_target.read_text(encoding='utf-8'), sidecar_sentinel)
+        self.assertEqual(task_advance._read_ci_rerun_sidecar(self.store, task_id_sidecar), {})
+
+        # 2. Symlink planted at the temporary name: write refuses, target untouched.
+        task_id_tmp = _create_task(self.store)
+        tmp_target = outside_dir / 'tmp_target.txt'
+        tmp_sentinel = 'preserved temporary target\n'
+        tmp_target.write_text(tmp_sentinel, encoding='utf-8')
+        fixed_uuid = type('FixedUUID', (), {'hex': '0' * 32})()
+        os.symlink(
+            tmp_target,
+            self.store.root / f'.{task_id_tmp}.ci-rerun.json.{fixed_uuid.hex}.tmp',
+        )
+
+        rerun_calls_2 = []
+        repairs_2 = []
+        with patch('llmtool.task_store.uuid.uuid4', return_value=fixed_uuid), \
+                patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
+                patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                patch.object(task_advance.formal_review_setting, 'required', return_value=True):
+            res_2 = task_advance.advance(
+                task_id=task_id_tmp, store=self.store, pr_number=PR_NUMBER,
+                github_get=_github_standin([[run_1]]),
+                job_log_fetch=lambda jid: logs.get(jid),
+                ci_rerun_call=lambda wf_id: rerun_calls_2.append(wf_id),
+                repair_review_call=lambda **kw: repairs_2.append(kw) or {'state': 'DISPATCHED'},
+            )
+        self.assertEqual(res_2['step'], 'CI_FAILED')
+        self.assertEqual(rerun_calls_2, [])
+        self.assertEqual(len(repairs_2), 1)
+        self.assertEqual(tmp_target.read_text(encoding='utf-8'), tmp_sentinel)
+        self.assertEqual(task_advance._read_ci_rerun_sidecar(self.store, task_id_tmp), {})
+
 
 if __name__ == '__main__':
     unittest.main()

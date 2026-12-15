@@ -34,7 +34,7 @@ from . import dispute_arbiter
 from . import formal_review_setting
 from .ai_github_exec import AiIdentityError, verified_ai_env
 from .errors import LLMToolError
-from .task_store import TaskStore, _json_bytes, external_action_refusal, valid_merged_into
+from .task_store import TASK_ID, TaskStore, _json_bytes, external_action_refusal, valid_merged_into
 
 # PR #1794 v91 F1 (I4 allowlist): the merge refusal for each lineage refusal.
 _MERGE_LINEAGE_CODES = {'TASK_LINEAGE_PENDING': 'TASK_LINEAGE_PENDING',
@@ -2979,31 +2979,42 @@ def _has_ci_rerun_marker(record, task_id, head, check_name, status=CI_RERUN_REQU
     return any(type(item) is dict and item.get('event_id') == target for item in known)
 
 
-def _ci_rerun_sidecar_path(store, task_id):
-    """Path to the Task's CI rerun metadata sidecar in store.root, or None."""
-    root = getattr(store, 'root', None) if store is not None else None
-    if root is None or type(task_id) is not str or re.fullmatch(r'[A-Za-z0-9_-]{1,64}', task_id) is None:
+_CI_RERUN_SIDECAR_MAX_BYTES = 1024 * 1024
+
+
+def _ci_rerun_sidecar_name(store, task_id):
+    """Filename for the Task's CI rerun metadata sidecar in store, or None."""
+    if (store is None or
+            not callable(getattr(store, '_dirfd', None)) or
+            not callable(getattr(store, '_read_sidecar_at', None)) or
+            not callable(getattr(store, '_write_sidecar_at', None))):
         return None
-    try:
-        root_path = Path(root)
-        if not root_path.is_dir():
-            return None
-        return root_path / f'.{task_id}.ci-rerun.json'
-    except Exception:
+    if type(task_id) is not str or TASK_ID.fullmatch(task_id) is None:
         return None
+    return f'.{task_id}.ci-rerun.json'
 
 
 def _read_ci_rerun_sidecar(store, task_id):
     """Read the Task's CI rerun sidecar dict, or {} when absent/unreadable."""
-    path = _ci_rerun_sidecar_path(store, task_id)
-    if path is None:
+    name = _ci_rerun_sidecar_name(store, task_id)
+    if name is None:
         return {}
+    directory = None
     try:
-        raw = path.read_text(encoding='utf-8')
-        data = json.loads(raw)
+        directory = store._dirfd(create=False)
+        if directory is None:
+            return {}
+        data = store._read_sidecar_at(
+            directory, name,
+            max_bytes=_CI_RERUN_SIDECAR_MAX_BYTES,
+            code='CI_RERUN_RECORD',
+        )
         return data if type(data) is dict else {}
     except Exception:
         return {}
+    finally:
+        if directory is not None:
+            os.close(directory)
 
 
 def _ci_rerun_attempt_1_entry(store, task_id, head, check_name):
@@ -3017,25 +3028,28 @@ def _ci_rerun_attempt_1_entry(store, task_id, head, check_name):
 
 def _write_ci_rerun_sidecar(store, task_id, head, check_name, entry):
     """Persist CI rerun attempt metadata beside the Task record; raise if persistence fails."""
-    path = _ci_rerun_sidecar_path(store, task_id)
-    if path is None:
+    name = _ci_rerun_sidecar_name(store, task_id)
+    if name is None:
         raise LLMToolError('CI_RERUN_RECORD_UNAVAILABLE')
-    data = _read_ci_rerun_sidecar(store, task_id)
-    by_head = data.get(head)
-    if type(by_head) is not dict:
-        by_head = {}
-    by_head[check_name] = entry
-    data[head] = by_head
-    tmp = path.with_name(f'.{task_id}.ci-rerun.{os.getpid()}.tmp')
+    directory = store._dirfd(create=True)
     try:
-        tmp.write_text(json.dumps(data, ensure_ascii=True, sort_keys=True), encoding='utf-8')
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except Exception:
-            pass
-        raise
+        existing = store._read_sidecar_at(
+            directory, name,
+            max_bytes=_CI_RERUN_SIDECAR_MAX_BYTES,
+            code='CI_RERUN_RECORD',
+        )
+        data = existing if type(existing) is dict else {}
+        by_head = data.get(head)
+        if type(by_head) is not dict:
+            by_head = {}
+        by_head[check_name] = entry
+        data[head] = by_head
+        raw = _json_bytes(data)
+        if len(raw) > _CI_RERUN_SIDECAR_MAX_BYTES:
+            raise LLMToolError('CI_RERUN_RECORD_UNAVAILABLE')
+        store._write_sidecar_at(directory, name, raw, code='CI_RERUN_RECORD')
+    finally:
+        os.close(directory)
 
 
 def _update_ci_rerun_sidecar(store, task_id, head, check_name, **fields):
