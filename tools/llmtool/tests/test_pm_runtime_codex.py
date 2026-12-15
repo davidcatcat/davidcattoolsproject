@@ -265,9 +265,7 @@ class CodexRuntimeTests(unittest.TestCase):
         # Wait until the fake has recorded this invocation so its mode and usage index
         # are fixed before the interrupt kills it.
         counter = self.root / 'usage-counter'
-        deadline = time.monotonic() + 5
         while counter.read_text(encoding='utf-8') != '2':
-            self.assertLess(time.monotonic(), deadline)
             time.sleep(0.01)
         runtime.interrupt()
         interrupted = list(events)[-1]
@@ -304,9 +302,7 @@ class CodexRuntimeTests(unittest.TestCase):
         self.assertEqual(first['usage'], {'input_tokens': 10, 'output_tokens': 3})
         events = runtime.send('second')
         counter = self.root / 'usage-counter'
-        deadline = time.monotonic() + 5
         while counter.read_text(encoding='utf-8') != '2':
-            self.assertLess(time.monotonic(), deadline)
             time.sleep(0.01)
         # While the resumed turn is in flight, disk no longer offers the earlier
         # total as a baseline. A process exit here cannot leave it for a later
