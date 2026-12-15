@@ -39,6 +39,14 @@
 - **決策：** 保留原有安全 verifier `12/12`、完整 Python 測試、其他平台與適用 Mac gate；不以節費名義繞過。
 - **教訓：** 明確記錄每個平台的 `PASS / PENDING / NOT-TESTED`；沒有跑過的測試不能補寫成 PASS。
 
+## L06 — 模組在時間上限結束且沒有最終行，先找原因
+
+- **症狀：** exact-head 的遠端測試在每模組 180 秒的上限結束了一個測試模組；模組沒有最終行、計數為零個測試，有些 head 的 run 第二次重試通過（[Issue #4286](https://github.com/davidcatcat/davidcattoolsproject/issues/4286)、[Issue #4275](https://github.com/davidcatcat/davidcattoolsproject/issues/4275)）。
+- **證據：** 一開始被讀成測試 hang 住，但讀碼在模組裡找不到沒有終點的等待。原因是前一個晚上合併的改動（[Issue #4120](https://github.com/davidcatcat/davidcattoolsproject/issues/4120)）：每次建立 status index 都會透過解析套件原始碼重算 status index 的 fingerprint，而該模組要建立約五十個；模組從數秒變成約到上限。
+- **處理：** 2026-12-15 合併兩個修復：[PR #4287](https://github.com/davidcatcat/davidcattoolsproject/pull/4287) 讓 fingerprint 每個程序只算一次（[Issue #4286](https://github.com/davidcatcat/davidcattoolsproject/issues/4286)）；[PR #4281](https://github.com/davidcatcat/davidcattoolsproject/pull/4281) 移除每模組上限，讓 run 只受其 session 限制，且被停下的 run 會指出進行中的模組與測試（[Issue #4275](https://github.com/davidcatcat/davidcattoolsproject/issues/4275)）；遵循 Owner 的指示：時間上限不是 hang 的答案，要找原因。
+- **驗收：** 一個 head 不含第一個修復的 pull request，在該修復上 main 後仍然慢，因為測試執行的是受測 head 的程式碼，而上限屬於 main 上的 runner 程式碼；上限移除後才通過（[PR #4284](https://github.com/davidcatcat/davidcattoolsproject/pull/4284)）。
+- **教訓：** 模組在時間上限結束、沒有最終行時，不要先讀成測試 hang 住；要查模組程式碼裡有沒有沒有終點的等待，並找出原因在 runner 程式碼還是受測程式碼。時間上限不是 hang 的答案，原因要找到。
+
 ## 已完成與待追蹤
 
 - **DONE：** Claude 修復、Codex 對新 HEAD 獨立 Review `APPROVE`、PR #100 合併 main `2cd337e...`，新 [main CI](https://github.com/davidcatcat/davidcattoolsproject/actions/runs/38082328745) `SUCCESS`。
