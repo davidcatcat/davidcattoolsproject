@@ -32,7 +32,7 @@ The four steps:
    exactly as main does.
 
 Retries stay outside: ``run`` never repeats anything, and a run that is
-UNCERTAIN is never repeated by it. No module of llmtool calls this one yet.
+UNCERTAIN is never repeated by it. Claude and OpenCode use it for host runs.
 """
 
 from __future__ import annotations
@@ -196,6 +196,7 @@ class PreparedExecutor:
                  expected_executable: str | None = None, base: str | None = None,
                  dir_transport: Callable[..., Any] | None = None,
                  process_transport: Callable[..., Any] | None = None,
+                 request_tests: Callable[..., Any] | None = None,
                  run_remote: Callable[..., dict[str, Any]] | None = None) -> None:
         self.host_entry = host_entry
         self.account_name = account_name
@@ -206,6 +207,7 @@ class PreparedExecutor:
         self.base = base
         self.dir_transport = dir_transport
         self.process_transport = process_transport
+        self.request_tests = request_tests
         self.run_remote = (remote_developer_run.run_remote_developer
                            if run_remote is None else run_remote)
 
@@ -251,6 +253,8 @@ class PreparedExecutor:
             kwargs['base'] = self.base
         if run.extract is not None:
             kwargs['history_files'] = dict(run.extract.files)
+        if self.request_tests is not None:
+            kwargs['request_tests'] = self.request_tests
         run.launch_state = UNCERTAIN
         remote = self.run_remote(**kwargs)
         run.details['remote'] = remote

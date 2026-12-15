@@ -8642,6 +8642,8 @@ class _OpenCodeRunPlace:
         """The field for this call's end: its result, else ``error``."""
         try:
             outcome = self._result if self._returned else error
+            if getattr(outcome, 'refused_before_host', False) is True:
+                return None
             return developer_run_place.opencode(
                 outcome, self._hosts, self._attempts.count,
                 self._attempts.raised_in(outcome, len(self._hosts)),
@@ -10905,6 +10907,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     dir_transport=remote_dir_transport,
                     process_transport=remote_process_transport,
                     command_tool=decision.enabled, selection=selection, position=position)
+                if remote_run.get('refused_before_host'):
+                    place_record = None
                 if not remote_no_free_place(remote_run):
                     # Launched, uncertain or refused for another reason: the
                     # run ends with this host; no other host and no Mac run.
