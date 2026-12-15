@@ -871,6 +871,32 @@ def continues_read_lock(store):
         yield
 
 
+@contextlib.contextmanager
+def continues_summary_hold(store):
+    """Try a TaskStore's shared continues lock without waiting; never refuses.
+
+    Security review v93 F1: only a thread holding the continues lock may
+    replace the links summary. The first continuation check of a real `task
+    advance` holds it this way, so an unchanged store is not read in full on
+    each check. A lock that is busy (record-pm is recording) or cannot be
+    taken leaves the check to run as before, unlocked, and then it writes
+    nothing. Any other store is left as it is. Yields True when held.
+    """
+    from .task_store import TaskStore
+    stack = contextlib.ExitStack()
+    held = False
+    if (isinstance(store, TaskStore) and
+            type(store).continues_read_lock is TaskStore.continues_read_lock and
+            'continues_read_lock' not in vars(store)):
+        try:
+            stack.enter_context(store.continues_read_lock(timeout=0))
+            held = True
+        except Exception:
+            held = False
+    with stack:
+        yield held
+
+
 def _indexed_store(store):
     """True for a TaskStore whose records are its own files.
 
@@ -904,7 +930,8 @@ def continuation_links(store, task_id=None):
     record reads do not grow with unrelated Tasks, and the answer of the
     continuation check is the same, since it looks only at those Tasks. Any
     doubt the full read would raise for them raises here too. The links
-    summary that tree read keeps is written to the store root.
+    summary that tree read keeps is written to the store root only when this
+    thread holds the store's continues lock; otherwise nothing is written.
     """
     if store is None:
         raise ContinuationCheckUnmade('CONTINUATION_CHECK_RECORD_UNREADABLE')

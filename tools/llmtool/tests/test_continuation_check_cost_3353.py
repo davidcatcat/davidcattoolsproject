@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import tempfile
+import threading
 import unittest
 from argparse import Namespace
 from pathlib import Path
@@ -199,6 +200,83 @@ class SummaryTrustTests(CostCase):
         with self.counted_reads() as reads:
             self.assertEqual(self.check(first), (second, True))
         self.assertEqual(reads.count(second), 2)   # once for the summary, once as chain
+
+
+class SummaryWriterTests(CostCase):
+    """Security review v93 F1: only a continues lock holder writes the summary."""
+
+    def store_state(self):
+        """Every entry of the store directory with its bytes and file identity."""
+        state = {}
+        for path in sorted(self.store.root.iterdir()):
+            info = path.stat()
+            state[path.name] = (path.read_bytes(), info.st_ino, info.st_mtime_ns,
+                                info.st_ctime_ns)
+        return state
+
+    def test_a_plan_run_on_a_store_with_no_summary_leaves_the_store_as_it_was(self):
+        first = self.task()
+        second = self.task(continues=first)
+        self.unrelated(4)
+        before = self.store_state()
+        self.assertNotIn(SUMMARY, before)
+        planned = task_advance.plan_advance(task_id=first, store=self.store)
+        self.assertEqual((planned['codes'], planned['result']),
+                         ([task_advance.TASK_ADVANCE_CONTINUED],
+                          {'continued_task_id': second}))
+        self.assertEqual(self.store_state(), before)
+
+    def test_an_unlocked_check_answers_and_never_replaces_a_stale_summary(self):
+        first = self.task()
+        self.assertEqual(self.check(first), (None, False))
+        second = self.task(continues=first)   # the summary does not cover it
+        before = self.store_state()
+        with self.counted_reads() as reads:
+            self.assertEqual(task_advance._newest_live_continuation(self.store, first),
+                             (second, True))
+        # Only the uncovered record, then the chain, is read; nothing is written.
+        self.assertEqual(sorted(reads), sorted([first, second, second]))
+        self.assertEqual(self.store_state(), before)
+
+    def test_the_advance_check_keeps_the_summary_only_when_the_lock_is_free(self):
+        first = self.task()
+        self.unrelated(4)
+        with self.held_elsewhere():
+            with lineage_counts.continues_summary_hold(self.store) as held:
+                self.assertFalse(held)
+                self.assertEqual(task_advance._newest_live_continuation(
+                    self.store, first), (None, False))
+            self.assertFalse(self.summary_exists())
+        with lineage_counts.continues_summary_hold(self.store) as held:
+            self.assertTrue(held)
+            self.assertEqual(task_advance._newest_live_continuation(self.store, first),
+                             (None, False))
+        self.assertTrue(self.summary_exists())
+        with self.counted_reads() as reads, \
+                lineage_counts.continues_summary_hold(self.store):
+            task_advance._newest_live_continuation(self.store, first)
+        self.assertEqual(reads, [first])
+
+    def summary_exists(self):
+        return (self.store.root / SUMMARY).exists()
+
+    @contextlib.contextmanager
+    def held_elsewhere(self):
+        """record-pm's exclusive continues lock, held by another thread."""
+        taken, release = threading.Event(), threading.Event()
+
+        def hold():
+            with TaskStore(self.store.root).continues_lock():
+                taken.set()
+                release.wait(timeout=60)
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        self.assertTrue(taken.wait(timeout=60))
+        try:
+            yield
+        finally:
+            release.set()
+            holder.join(timeout=60)
 
 
 class RecordPmCheckCostTests(CostCase):

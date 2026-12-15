@@ -11208,9 +11208,15 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     # The check runs under the caller's advance lease (plan mode reads only).
     # #4116 follow-up: a check that cannot read a record is not made; it refuses with
     # its own code and takes no step.
+    # Security review v93 F1: a real advance tries the continues lock shared,
+    # without waiting, so its check may keep the links summary current; busy,
+    # it checks unlocked as before and writes nothing. A plan takes no lock
+    # and writes nothing in the Task store.
     if callable(getattr(store, 'task_ids', None)):
         try:
-            newest, continued = _newest_live_continuation(store, task_id)
+            with (contextlib.nullcontext() if plan
+                  else lineage_counts.continues_summary_hold(store)):
+                newest, continued = _newest_live_continuation(store, task_id)
         except Exception:
             return _continuation_unchecked_refusal(task_id, merge=merge)
         if continued:

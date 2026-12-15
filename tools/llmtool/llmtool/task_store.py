@@ -2015,6 +2015,10 @@ def _continues_lock_parts(value):
 _CONTINUES_LOCK_STATE = threading.local()
 _CONTINUES_STATE_FIELDS = ('store', 'fd', 'started_at', 'holder', 'part',
                            'part_since', 'parts')
+# Security review v93 F1: the stores whose continues lock this thread holds
+# shared (continues_read_lock). Only a thread holding that lock, shared or
+# exclusive, may create or replace the links summary.
+_CONTINUES_READ_STATE = threading.local()
 CHAIN_LOCK_SUFFIX = '.chain.lock'
 LINEAGE_LOCK_TIMEOUT_SECONDS = 10.0
 ASSIGNMENTS_MAX_BYTES = 256 * 1024
@@ -7893,26 +7897,44 @@ class TaskStore:
             os.close(directory)
 
     @contextlib.contextmanager
-    def continues_read_lock(self):
+    def continues_read_lock(self, timeout=None):
         """#4116 follow-up: hold the store-wide continues lock shared.
 
         The continuation check of `task advance` (#4116) holds it while it
         reads the continues links, so checks of many advances run side by side
         while record-pm's exclusive continues_lock excludes them all. It writes
-        no holder metadata. A writer past the bounded wait is
-        TASK_CONTINUES_LOCK_BUSY.
+        no holder metadata. A writer past the bounded wait (timeout seconds,
+        LINEAGE_LOCK_TIMEOUT_SECONDS by default) is TASK_CONTINUES_LOCK_BUSY.
+        While it is held, this thread may replace the links summary.
         """
         directory = self._dirfd()
         try:
             lock_fd = self._lock_sidecar(
                 directory, CONTINUES_LOCK_NAME, exclusive=False,
-                code='TASK_CONTINUES_LOCK', timeout=LINEAGE_LOCK_TIMEOUT_SECONDS)
+                code='TASK_CONTINUES_LOCK',
+                timeout=LINEAGE_LOCK_TIMEOUT_SECONDS if timeout is None else timeout)
         finally:
             os.close(directory)
+        held = getattr(_CONTINUES_READ_STATE, 'stores', None)
+        if held is None:
+            held = _CONTINUES_READ_STATE.stores = []
+        held.append(self)
         try:
             yield
         finally:
-            self._unlock_sidecar(lock_fd)
+            try:
+                held.remove(self)
+            finally:
+                self._unlock_sidecar(lock_fd)
+
+    def _holds_continues_lock(self):
+        """True when this thread holds this store's continues lock, shared or exclusive."""
+        state = _CONTINUES_LOCK_STATE
+        if (getattr(state, 'store', None) is self and
+                getattr(state, 'fd', None) is not None):
+            return True
+        return any(store is self
+                   for store in getattr(_CONTINUES_READ_STATE, 'stores', None) or ())
 
     def continues_links(self):
         """#4116 follow-up: {task_id: (continues or None, abandoned)} for every stored Task.
@@ -8011,8 +8033,10 @@ class TaskStore:
 
         A busy lock, an over-large summary or a failed write leaves the old
         summary (or none); the next check then reads what it does not cover.
+        A thread that does not hold this store's continues lock writes
+        nothing and creates no file (security review v93 F1).
         """
-        if len(entries) > CONTINUES_SUMMARY_MAX_TASKS:
+        if not self._holds_continues_lock() or len(entries) > CONTINUES_SUMMARY_MAX_TASKS:
             return
         value = {'schema_version': CONTINUES_SUMMARY_SCHEMA_VERSION, 'tasks': entries,
                  'summary_sha256': self._continues_summary_digest(entries)}
@@ -8061,9 +8085,14 @@ class TaskStore:
 
         Read-only for records. Every stored name is listed and stat()ed; a
         record is read only when the summary has no entry for its current
-        file identity, so an unchanged store reads no record here. The
-        summary is then replaced with the trusted entries when anything
-        changed. A record that cannot be read or trusted is in doubt (its
+        file identity, so an unchanged store reads no record here. When
+        anything changed, the summary is replaced with the trusted entries,
+        but only by a thread holding this store's continues lock (shared or
+        exclusive; security review v93 F1). Any other call, such as the
+        check of a `task advance --plan`, writes nothing and creates no file
+        in the store: it answers from the summary entries that still match
+        and reads the records they do not cover. A record that cannot be read
+        or trusted is in doubt (its
         link is unknown), except a record of another project, which
         task_ids() would not list either. Links of every project are given;
         a caller checks the project of each Task it uses.
@@ -8094,7 +8123,7 @@ class TaskStore:
                     entries[task_id] = [link, *identity]
                 elif kind == 'DOUBT':
                     doubt.add(task_id)
-            if entries != known:
+            if entries != known and self._holds_continues_lock():
                 self._write_continues_summary_at(directory, entries)
         finally:
             os.close(directory)
