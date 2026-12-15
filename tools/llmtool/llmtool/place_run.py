@@ -4,7 +4,8 @@ Two executors carry a run:
 
 * ``LocalExecutor`` runs in the registered worktree through the existing local
   run entry (``developer_routes.base.run_route``) under the caller's own gate,
-  write boundary and snapshot.
+  write boundary and snapshot. Its direct variant keeps the route's own
+  process supervisor and the delegate's post-run diff checks.
 * ``PreparedExecutor`` runs in a fresh run directory on a remote place
   through the existing remote Developer run
   (``remote_developer_run.run_remote_developer``).
@@ -32,7 +33,7 @@ The four steps:
    exactly as main does.
 
 Retries stay outside: ``run`` never repeats anything, and a run that is
-UNCERTAIN is never repeated by it. Claude and OpenCode use it for host runs.
+UNCERTAIN is never repeated by it. Claude and OpenCode use it locally and on hosts.
 """
 
 from __future__ import annotations
@@ -133,8 +134,8 @@ class RunRequest:
     role: str
     route: str
     d6_root: str | Path
-    head_sha: str
-    ref: str
+    head_sha: str | None
+    ref: str | None
     write_paths: Sequence[str]
     bounds: Mapping[str, Any] | None
     prompt: str | bytes | None = None
@@ -158,14 +159,20 @@ class _Run:
     details: dict[str, Any] = field(default_factory=dict)
 
 
-def _check_request(request: Any) -> None:
+def _check_request(request: Any, executor: Any) -> None:
     if not isinstance(request, RunRequest):
+        raise _Refused(PLACE_RUN_REQUEST_INVALID)
+    # Direct local runs bind the worktree via prelaunch_validate. Their host
+    # preparation arguments are optional and are never used to select a tree.
+    callback_binding = (isinstance(executor, DirectLocalExecutor) and
+                        request.history == place_run_history.HISTORY_NONE)
+    if not callback_binding and (
+            type(request.head_sha) is not str or _SHA.fullmatch(request.head_sha) is None or
+            type(request.ref) is not str or not request.ref):
         raise _Refused(PLACE_RUN_REQUEST_INVALID)
     if (type(request.role) is not str or _NAME.fullmatch(request.role) is None or
             type(request.route) is not str or _NAME.fullmatch(request.route) is None or
             not isinstance(request.d6_root, (str, Path)) or not str(request.d6_root) or
-            type(request.head_sha) is not str or _SHA.fullmatch(request.head_sha) is None or
-            type(request.ref) is not str or not request.ref or
             type(request.write_paths) not in (list, tuple) or
             any(type(path) is not str or not path for path in request.write_paths)):
         raise _Refused(PLACE_RUN_REQUEST_INVALID)
@@ -303,7 +310,9 @@ class LocalExecutor:
                  on_launch: Callable[[], Any] | None = None,
                  on_delivered: Callable[[], Any] | None = None,
                  on_child: Callable[[int], Any] | None = None,
+                 delegate_checks_diff: bool = False,
                  run_route: Callable[..., Any] | None = None) -> None:
+        self.delegate_checks_diff = delegate_checks_diff
         self.route = route
         self.route_request = route_request
         self.gate = gate
@@ -389,8 +398,8 @@ class LocalExecutor:
             else:
                 run.launch_state = UNCERTAIN
             return
-        except Exception:
-            run.details['error'] = None
+        except Exception as exc:
+            run.details['error'] = exc
             run.details['result'] = None
             run.launch_state = UNCERTAIN if reached['launch'] else NOT_LAUNCHED
             raise
@@ -433,7 +442,10 @@ class LocalExecutor:
         if len(changed) > run.bounds['changed_entries']:
             run.ok, run.code = False, PLACE_RUN_CHANGED_ENTRIES_EXCEEDED
             return
-        if self._changed_bytes(changed) > run.bounds['changed_bytes']:
+        # A small patch to a large file can fit the delegate's diff budget.
+        # In that mode the delegate measures the actual patch after delivery.
+        if (not self.delegate_checks_diff and
+                self._changed_bytes(changed) > run.bounds['changed_bytes']):
             run.ok, run.code = False, PLACE_RUN_CHANGED_BYTES_EXCEEDED
             return
         run.ok, run.code, run.changed = True, PLACE_RUN_ACCEPTED, changed
@@ -445,7 +457,7 @@ class LocalExecutor:
         error = run.details.get('error')
         if result is not None:
             status = getattr(result, 'cleanup_status', None)
-        elif error is not None and isinstance(error.execution_facts, Mapping):
+        elif isinstance(error, RouteError) and isinstance(error.execution_facts, Mapping):
             status = error.execution_facts.get('cleanup_status')
         else:
             status = None
@@ -455,6 +467,42 @@ class LocalExecutor:
             run.details['history_removed'] = place_run_history.remove_private(self.private_dir)
             if not run.details['history_removed']:
                 run.cleanup_confirmed = False
+
+
+class DirectLocalExecutor(LocalExecutor):
+    """A local supervisor that owns stdin, stream limits, parsing and cleanup.
+
+    The Task delegate checks the D6 diff after delivery. Taking a run_route
+    snapshot here would impose a different launch and write boundary.
+    """
+
+    def __init__(self, run_fn: Callable[..., Any], *, error_code: Callable[[Exception], str]) -> None:
+        self.run_fn = run_fn
+        self.error_code = error_code
+        self.private_dir = None
+
+    def check(self, run: _Run) -> None:
+        if run.request.history != place_run_history.HISTORY_NONE:
+            raise _Refused(PLACE_RUN_HISTORY_INVALID)
+
+    def start(self, run: _Run) -> None:
+        def launched() -> None:
+            run.launch_state = LAUNCHED
+
+        try:
+            run.output = self.run_fn(run.request.prompt, run.bounds, launched)
+        except Exception as exc:
+            run.details['error'] = exc
+            run.code = self.error_code(exc)
+
+    def collect(self, run: _Run) -> None:
+        if 'error' not in run.details:
+            run.ok, run.code = True, PLACE_RUN_ACCEPTED
+
+    def clean(self, run: _Run) -> None:
+        outcome = run.details.get('error', run.output)
+        run.cleanup_confirmed = (run.launch_state == NOT_LAUNCHED or
+                                 getattr(outcome, 'cleanup_status', None) == 'CONFIRMED')
 
 
 def _record(run: _Run | None, executor: Any, request: Any, code: str, *,
@@ -498,7 +546,7 @@ def run(request: RunRequest, executor: PreparedExecutor | LocalExecutor) -> dict
     if not isinstance(executor, (PreparedExecutor, LocalExecutor)):
         return _record(None, executor, request, PLACE_RUN_REQUEST_INVALID)
     try:
-        _check_request(request)
+        _check_request(request, executor)
     except _Refused as exc:
         return _record(None, executor, request, exc.code)
     try:

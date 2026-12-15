@@ -114,10 +114,12 @@ class ClaudeRunPlaceTests(_TmpCase):
         # there. Security v94 F1: neither did a failed process creation, which
         # run_route reports as CLAUDE_RUNNER_FAILED without calling on_child.
         # A run whose process started (on_child) names the Mac.
-        def refused_before_launch(route, request, *, gate, boundary, snapshot, on_child):
+        def refused_before_launch(route, request, *, gate, boundary, snapshot, on_child,
+                                 on_launch, max_stdout_bytes, max_stderr_bytes):
             raise RouteError('CLAUDE_DISPATCH_DENIED', blocked_reason='OWNER_DISPATCH_DENIED')
 
-        def process_not_created(route, request, *, gate, boundary, snapshot, on_child):
+        def process_not_created(route, request, *, gate, boundary, snapshot, on_child,
+                                 on_launch, max_stdout_bytes, max_stderr_bytes):
             raise RouteError('CLAUDE_RUNNER_FAILED', facts={'exception_type': 'OSError'})
 
         requests = []

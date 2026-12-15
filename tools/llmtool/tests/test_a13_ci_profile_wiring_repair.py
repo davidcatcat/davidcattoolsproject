@@ -117,7 +117,8 @@ class _Route:
         self.error = error
         self.requests = []
 
-    def __call__(self, route, request, *, gate, boundary, snapshot):
+    def __call__(self, route, request, *, gate, boundary, snapshot, on_launch,
+                 max_stdout_bytes, max_stderr_bytes):
         self.requests.append(dict(request))
         if self.error is not None:
             raise RouteError(self.error)
