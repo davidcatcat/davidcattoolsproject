@@ -46,6 +46,7 @@ class CodexRuntime:
     def open(self):
         from . import pm_runtime
         owner = self.owner
+        pm_runtime._admit_pm_place(owner.environ)
         root_arg = owner.state_root or Path.home() / '.local/state/llmtool/pm-runtime'
         root = pm_runtime._ensure_state_dir(Path(root_arg))
         binding = pm_runtime.current_binding(owner.pm_session_id, state_root=root,
