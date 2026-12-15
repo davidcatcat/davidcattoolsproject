@@ -1115,11 +1115,20 @@ class PMRuntimeTests(unittest.TestCase):
 
     def test_stream_url_screening_checks_long_tail_quickly(self):
         adversarial = (_runtime_parts('https://') + _runtime_parts('a', ':', 'b@')) * 2048
-        started = time.perf_counter()
-        safe_end = pm_runtime._stream_safe_end(adversarial)
-        elapsed = time.perf_counter() - started
+        scheme_pattern = pm_runtime._STREAM_URL_SCHEME
+        consumed = 0
+
+        class _CountingScheme:
+            def finditer(self, text):
+                nonlocal consumed
+                for match in scheme_pattern.finditer(text):
+                    consumed += 1
+                    yield match
+
+        with patch.object(pm_runtime, '_STREAM_URL_SCHEME', _CountingScheme()):
+            safe_end = pm_runtime._stream_safe_end(adversarial)
         self.assertEqual(safe_end, 0)
-        self.assertLess(elapsed, 0.5)
+        self.assertEqual(consumed, 1)
 
     def test_message_start_resets_stream_block_offsets(self):
         message_start = {
@@ -1467,12 +1476,26 @@ class PMRuntimeTests(unittest.TestCase):
         process = LiveProcess(auto_accept=False)
         runtime = self.runtime(process)
         runtime.open()
-        with patch.object(pm_runtime, 'PM_STARTED_GRACE', 0.3):
+        clock = [100.0]
+        waits = []
+        orig_wait = runtime._lines_cond.wait
+
+        def controlled_wait(timeout=None):
+            if runtime._attempt is not None and runtime._attempt['phase'] == 'Q':
+                waits.append(timeout)
+                if timeout is not None:
+                    clock[0] += timeout
+                return False
+            return orig_wait(timeout)
+
+        with patch.object(pm_runtime, '_now', side_effect=lambda: clock[0]), \
+                patch.object(pm_runtime, 'PM_STARTED_GRACE', 0.3), \
+                patch.object(runtime._lines_cond, 'wait', side_effect=controlled_wait):
             owner = runtime.send('回報進度')
             process.lifecycle(process.users()[0]['uuid'], 'queued')
-            began = time.monotonic()
             events = list(owner)
-        self.assertLess(time.monotonic() - began, 3)
+        self.assertEqual(len(waits), 1)
+        self.assertAlmostEqual(waits[0], 0.3)
         self.assertEqual([(e['type'], e['status']) for e in events], [('TURN_END', 'UNKNOWN')])
         self.assertEqual(self._statuses(), {'回報進度': ('UNKNOWN', '')})
         self.assertEqual(len(process.users()), 1)
@@ -1860,24 +1883,26 @@ class PMRuntimeTests(unittest.TestCase):
                 self.assertEqual(self._finish(run)['delivery'], delivery)
 
     def test_deadlines_expire_under_continuous_output(self):
-        run = self._attempt({'PM_QUEUED_TIMEOUT': 0.4})
-        stop = threading.Event()
-
-        def noise():
-            while not stop.is_set():
-                self._token(run, 'notice')
-                run['process'].lifecycle(self.OTHER, 'queued')
-                self._token(run, 'output')   # a background turn streaming meanwhile
-                time.sleep(0.02)
-
-        began = time.monotonic()
-        threading.Thread(target=noise, daemon=True).start()
-        self._phase(run, 'X')
-        took = time.monotonic() - began
-        stop.set()
-        self._token(run, 'result')
-        self._assert_unknown(self._finish(run))
-        self.assertLess(took, 1.5)
+        clock = [100.0]
+        with patch.object(pm_runtime, '_now', side_effect=lambda: clock[0]):
+            run = self._attempt({'PM_QUEUED_TIMEOUT': 0.4})
+            written_at = run['attempt']['written_at']
+            for step in (0.1, 0.2, 0.3):
+                clock[0] = written_at + step
+                self._stamped(run, {'type': 'system', 'subtype': 'status'}, clock[0])
+                self._stamped(run, {'type': 'command_lifecycle',
+                                    'command_uuid': self.OTHER, 'state': 'queued'}, clock[0])
+                self._stamped(run, _runtime_delta(0, 'TEXT'), clock[0])
+            deadline = time.monotonic() + 3
+            while (sum(e['type'] == 'TEXT_DELTA' for e in run['events']) < 3
+                   and time.monotonic() < deadline):
+                time.sleep(0.005)
+            self.assertEqual(run['attempt']['phase'], 'W')
+            clock[0] = written_at + 0.4
+            self._stamped(run, _runtime_delta(0, 'TEXT'), clock[0])
+            self._phase(run, 'X')
+            self._token(run, 'result')
+            self._assert_unknown(self._finish(run))
 
     def test_queued_owner_waits_through_background_turn(self):
         run = self._trace(['queued', ('phase', 'Q'), 'output'], self.SHORT)
