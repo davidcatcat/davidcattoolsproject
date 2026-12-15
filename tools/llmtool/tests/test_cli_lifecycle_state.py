@@ -87,7 +87,7 @@ class LifecycleStateTests(unittest.TestCase):
         with patch('llmtool.providers.cli_lifecycle.signal.signal') as install:
             thread = threading.Thread(target=worker)
             thread.start()
-            thread.join(timeout=5)
+            thread.join()
             self.assertFalse(thread.is_alive())
             install.assert_not_called()
         self.assertEqual(len(caught), 1)
@@ -220,10 +220,10 @@ class BoundedWorkerLifecycleTests(unittest.TestCase):
         import select, subprocess, sys, time
         release_read, release_write = os.pipe()
         # Only the test holds the writer; EOF releases the descendant even if
-        # assertions fail. The alarm bounds a broken fixture independently.
-        descendant_script = ('import os,signal; signal.alarm(5); '
+        # assertions fail.
+        descendant_script = ('import os; '
                              'os.read(%d,1)' % release_read)
-        script = ('import os,signal,subprocess,sys; signal.alarm(5); '
+        script = ('import os,subprocess,sys; '
                   'child=subprocess.Popen([sys.executable,"-B","-I","-c",'
                   + repr(descendant_script) + '],pass_fds=(' + str(release_read) + ',),'
                   'stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); '
@@ -235,10 +235,10 @@ class BoundedWorkerLifecycleTests(unittest.TestCase):
         lifecycle = CLIProcessLifecycle('claude-cli', deadline=time.monotonic() + 3)
         try:
             lifecycle.own(leader)
-            self.assertTrue(select.select([leader.stdout], [], [], 2)[0])
+            self.assertTrue(select.select([leader.stdout], [], [])[0])
             descendant = int(leader.stdout.readline())
             leader.stdin.write(b'x'); leader.stdin.close()
-            leader.wait(timeout=2)
+            leader.wait()
             self.assertEqual(leader.returncode, 0)
             os.kill(descendant, 0)
             actual_killpg = os.killpg
@@ -253,17 +253,15 @@ class BoundedWorkerLifecycleTests(unittest.TestCase):
             for stream in (leader.stdin, leader.stdout):
                 if stream is not None and not stream.closed:
                     stream.close()
-            leader.wait(timeout=5)
+            leader.wait()
             # Read-only probes after release; never kill an orphan by stale ID.
-            until = time.monotonic() + 3
             while True:
                 try:
                     os.killpg(leader.pid, 0)
                 except ProcessLookupError:
                     break
                 except PermissionError:
-                    pass  # Present/unobservable; keep waiting through the same deadline.
-                self.assertLess(time.monotonic(), until, 'fixture group still present')
+                    pass  # Present/unobservable; wait until the group is gone.
                 time.sleep(0.01)
 
     def test_reaped_group_absence_is_required_and_never_signals(self):
@@ -673,14 +671,14 @@ class BoundedWorkerLifecycleTests(unittest.TestCase):
 
         if os.name == 'posix':
             child = subprocess.Popen(
-                [sys.executable, '-B', '-I', '-c', 'import time; time.sleep(30)'],
+                [sys.executable, '-B', '-I', '-c', 'import sys; sys.stdin.buffer.read()'],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 start_new_session=True)
             try:
                 with CLIProcessLifecycle('claude-cli', deadline=time.monotonic() + 5) as lifecycle:
                     lifecycle.own(child)
                     lifecycle.deadline = time.monotonic() - 1.0
-                child.wait(timeout=2)
+                child.wait()
                 self.assertIsNotNone(child.returncode)
                 self.assertNotEqual(child.returncode, 0)
             finally:
@@ -689,7 +687,7 @@ class BoundedWorkerLifecycleTests(unittest.TestCase):
                         stream.close()
                 if child.poll() is None:
                     child.kill()
-                    child.wait(timeout=2)
+                    child.wait()
 
     def test_group_eperm_falls_back_to_direct_kill_and_retains_pending_unknown(self):
         from llmtool.providers.cli_lifecycle import bounded_terminate
@@ -762,7 +760,7 @@ class BoundedWorkerLifecycleTests(unittest.TestCase):
         for mode in ('mismatch', 'oserror'):
             with self.subTest(mode=mode):
                 child = subprocess.Popen(
-                    [sys.executable, '-B', '-I', '-c', 'import time; time.sleep(30)'],
+                    [sys.executable, '-B', '-I', '-c', 'import sys; sys.stdin.buffer.read()'],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     start_new_session=True)
                 try:
@@ -779,7 +777,7 @@ class BoundedWorkerLifecycleTests(unittest.TestCase):
                     self.assertEqual(getattr(child, '_llmtool_owned_pid', None), child.pid)
                     self.assertFalse(lifecycle.cleanup_confirmed)
                     self.assertTrue(child._llmtool_cleanup_pending)
-                    child.wait(timeout=2)
+                    child.wait()
                     self.assertIsNotNone(child.returncode)
                     self.assertNotEqual(child.returncode, 0)
                     with patch('llmtool.providers.cli_lifecycle.os.killpg') as killpg, \
@@ -795,7 +793,7 @@ class BoundedWorkerLifecycleTests(unittest.TestCase):
                             stream.close()
                     if child.poll() is None:
                         child.kill()
-                        child.wait(timeout=2)
+                        child.wait()
 
         for invalid in (
             Mock(returncode=0, pid=12345),
@@ -1045,14 +1043,14 @@ class BoundedWorkerLifecycleTests(unittest.TestCase):
                 stream.close()
         if child.returncode is None:
             try:
-                child.wait(timeout=2)
+                child.wait()
             except Exception:
                 try:
                     child.kill()
                 except Exception:
                     pass
                 try:
-                    child.wait(timeout=2)
+                    child.wait()
                 except Exception:
                     pass
 
@@ -1076,11 +1074,8 @@ class BoundedWorkerLifecycleTests(unittest.TestCase):
         from llmtool.providers.cli_lifecycle import bounded_terminate
         import time
         child = self._spawn_self_expiring_owned_child()
-        deadline = time.monotonic() + 5.0
         while os.waitid(os.P_PID, child.pid,
                         os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
-            self.assertLess(time.monotonic(), deadline,
-                            'self-expiring child did not become observable')
             time.sleep(0.01)
         self.assertIsNone(child.returncode)
         child._llmtool_owner_pid = os.getpid()

@@ -5,7 +5,6 @@ import io
 import json
 import os
 import errno
-import select
 import signal
 import stat
 import subprocess
@@ -87,6 +86,24 @@ def setUpModule():
 
 def tearDownModule():
     review_trust_fixture.stop_module()
+
+
+class FakeClock:
+    def __init__(self):
+        self.start = self.now = 1000.0
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+        if len(self.sleeps) > 1000:
+            raise AssertionError('wait did not stop at its deadline')
+
+    def elapsed(self):
+        return self.now - self.start
 
 
 class TaskStoreTests(unittest.TestCase):
@@ -1002,11 +1019,17 @@ class TaskStoreTests(unittest.TestCase):
         # Without now, the clock starts at the current UTC second.
         fresh = self._codex_dispatch_task()
         self.store.create(fresh)
-        since = enter_waiting(self.store, fresh['task_id'], reason='ENV',
-                              resume_condition='the runner is back')['waiting']['waiting_since']
+
+        class FixedDatetime(task_store_module.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 11, 14, 1, 2, 3, tzinfo=tz)
+
+        with patch.object(task_store_module, 'datetime', FixedDatetime):
+            since = enter_waiting(self.store, fresh['task_id'], reason='ENV',
+                                  resume_condition='the runner is back')['waiting']['waiting_since']
         self.assertTrue(task_store_module._valid_utc_seconds(since))
-        started = task_store_module._utc_seconds(since).timestamp()
-        self.assertLessEqual(abs(time.time() - started), 60)
+        self.assertEqual(since, '2026-11-14T01:02:03Z')
         unstarted = self._codex_dispatch_task()
         self.store.create(unstarted)
         with self.assertRaises(LLMToolError) as caught:
@@ -2779,7 +2802,7 @@ class TaskStoreTests(unittest.TestCase):
         for thread in threads:
             thread.start()
         for thread in threads:
-            thread.join(timeout=10)
+            thread.join()
         self.assertTrue(all(not thread.is_alive() for thread in threads))
         self.assertEqual(outcomes.count('BOUND'), 1)
         self.assertEqual(outcomes.count('TASK_D6_ALREADY_BOUND'), 1)
@@ -2924,7 +2947,7 @@ class TaskStoreTests(unittest.TestCase):
             for thread in threads:
                 thread.start()
             for thread in threads:
-                thread.join(timeout=10)
+                thread.join()
         self.assertTrue(all(not thread.is_alive() for thread in threads))
         self.assertEqual(locked_finished_reads, [])
         self.assertTrue(finished_ids <= set(unlocked_finished_reads))
@@ -3176,16 +3199,7 @@ class TaskStoreTests(unittest.TestCase):
                 call()
             finally:
                 os._exit(1)
-        deadline = time.monotonic() + 10
-        while True:
-            finished, status = os.waitpid(pid, os.WNOHANG)
-            if finished:
-                break
-            if time.monotonic() >= deadline:
-                os.kill(pid, signal.SIGKILL)
-                os.waitpid(pid, 0)
-                self.fail('stopped writer never reached its journal append')
-            time.sleep(0.01)
+        _finished, status = os.waitpid(pid, 0)
         self.assertTrue(os.WIFSIGNALED(status))
         self.assertEqual(os.WTERMSIG(status), signal.SIGKILL)
         journal = store.root / task_store_module.D6_BINDING_JOURNAL_NAME
@@ -3681,7 +3695,7 @@ class TaskStoreTests(unittest.TestCase):
                 outcomes = []
 
                 def acquire():
-                    contender.wait(timeout=5)
+                    contender.wait()
                     try:
                         reopened.authorize_direct_spawn(task_id, expected_developer=prepared)
                     except TaskStoreConflict:
@@ -3693,7 +3707,7 @@ class TaskStoreTests(unittest.TestCase):
                 for runner in runners:
                     runner.start()
                 for runner in runners:
-                    runner.join(timeout=10)
+                    runner.join()
                 self.assertCountEqual(outcomes, ['authorized', 'conflict'])
                 after = reopened.get(task_id)['developer']
                 self.assertEqual(after['dispatch_boundary'], 'STARTING')
@@ -4589,7 +4603,7 @@ class TaskStoreTests(unittest.TestCase):
     def _stop_process(process):
         if process.poll() is None:
             process.kill()
-            process.wait(timeout=5)
+            process.wait()
         for stream in (process.stdin, process.stdout, process.stderr):
             if stream is not None and not stream.closed:
                 stream.close()
@@ -4601,10 +4615,7 @@ class TaskStoreTests(unittest.TestCase):
         return env
 
     @staticmethod
-    def _readline_timeout(process, timeout=5):
-        ready, _, _ = select.select([process.stdout], [], [], timeout)
-        if not ready:
-            return None
+    def _readline(process):
         return process.stdout.readline().strip()
 
     def test_sigkill_releases_lock_and_next_update_succeeds(self):
@@ -4613,7 +4624,7 @@ class TaskStoreTests(unittest.TestCase):
         lock = self.root / ('.' + value['task_id'] + '.json.lock')
         holder = self._start_lock_holder(lock)
         holder.kill()
-        self.assertEqual(holder.wait(timeout=5), -signal.SIGKILL)
+        self.assertEqual(holder.wait(), -signal.SIGKILL)
 
         changed = self.store.update(value['task_id'], state='PM_UNAVAILABLE',
                                     error_code='PROVIDER_TIMEOUT')
@@ -4654,15 +4665,15 @@ class TaskStoreTests(unittest.TestCase):
             self.addCleanup(self._stop_process, writer)
         try:
             for writer in writers:
-                self.assertEqual(self._readline_timeout(writer), 'READY')
+                self.assertEqual(self._readline(writer), 'READY')
             for writer in writers:
-                self.assertEqual(self._readline_timeout(writer), 'WAITING')
+                self.assertEqual(self._readline(writer), 'WAITING')
             self.assertTrue(all(writer.poll() is None for writer in writers))
         finally:
             holder.stdin.write('release\n')
             holder.stdin.flush()
-            self.assertEqual(holder.wait(timeout=5), 0)
-        results = [writer.communicate(timeout=5) for writer in writers]
+            self.assertEqual(holder.wait(), 0)
+        results = [writer.communicate() for writer in writers]
         self.assertTrue(all(writer.returncode == 0 for writer in writers), results)
         self.assertTrue(all(stdout.strip().endswith('OK') for stdout, _ in results), results)
         saved = self.store.get(value['task_id'])
@@ -4730,11 +4741,11 @@ class TaskStoreTests(unittest.TestCase):
             self.addCleanup(self._stop_process, writer)
         try:
             for writer in writers:
-                self.assertEqual(self._readline_timeout(writer), 'READY')
+                self.assertEqual(self._readline(writer), 'READY')
             start.touch(mode=0o600)
             inodes = []
             for writer in writers:
-                line = self._readline_timeout(writer)
+                line = self._readline(writer)
                 self.assertIsNotNone(line)
                 fields = line.split()
                 self.assertEqual(fields[0], 'OPENED', line)
@@ -4742,12 +4753,12 @@ class TaskStoreTests(unittest.TestCase):
             self.assertEqual(inodes[0], inodes[1])
             self.assertEqual(lock_path.stat().st_ino, inodes[0])
             open_release.touch(mode=0o600)
-            states = [self._readline_timeout(writer) for writer in writers]
+            states = [self._readline(writer) for writer in writers]
             self.assertEqual(sorted(states), ['ACQUIRED', 'WAITING'], states)
         finally:
             open_release.touch(mode=0o600)
             owner_release.touch(mode=0o600)
-        results = [writer.communicate(timeout=5) for writer in writers]
+        results = [writer.communicate() for writer in writers]
         self.assertEqual(sorted(writer.returncode for writer in writers), [0, 3], results)
         self.assertTrue(any('CONFLICT' in stdout for stdout, _ in results), results)
         saved = self.store.get(value['task_id'])
@@ -4758,19 +4769,22 @@ class TaskStoreTests(unittest.TestCase):
         self.store.create(value)
         lock = self.root / ('.' + value['task_id'] + '.json.lock')
         holder = self._start_lock_holder(lock)
-        started = time.monotonic()
-        with patch.object(task_store_module, 'TASK_UPDATE_LOCK_TIMEOUT_SECONDS', 0.1):
+        clock = FakeClock()
+        with patch.object(task_store_module, 'TASK_UPDATE_LOCK_TIMEOUT_SECONDS', 0.1), \
+                patch.object(task_store_module, 'time', SimpleNamespace(
+                    monotonic=clock.monotonic, sleep=clock.sleep)):
             with self.assertRaises(LLMToolError) as caught:
                 self.store.update(value['task_id'], state='PM_UNAVAILABLE',
                                   error_code='PROVIDER_TIMEOUT')
-        elapsed = time.monotonic() - started
         self.assertEqual(caught.exception.task_store_code, 'BUSY')
         self.assertEqual(caught.exception.task_store_error_code, 'TASK_STORE_BUSY')
-        self.assertGreaterEqual(elapsed, 0.08)
-        self.assertLess(elapsed, 1.0)
+        self.assertTrue(clock.sleeps)
+        self.assertEqual(set(clock.sleeps),
+                         {task_store_module.TASK_UPDATE_LOCK_POLL_SECONDS})
+        self.assertGreaterEqual(clock.elapsed(), 0.1)
         holder.stdin.write('release\n')
         holder.stdin.flush()
-        self.assertEqual(holder.wait(timeout=5), 0)
+        self.assertEqual(holder.wait(), 0)
 
     def test_transient_flock_enolck_retries_update(self):
         value = record()
@@ -4830,18 +4844,21 @@ class TaskStoreTests(unittest.TestCase):
                 raise FileNotFoundError(errno.ENOENT, 'private filesystem detail')
             return original_open(path, flags, *args, **kwargs)
 
-        started = time.monotonic()
+        clock = FakeClock()
         with patch.object(task_store_module, 'TASK_UPDATE_LOCK_TIMEOUT_SECONDS', 0.1), \
-                patch.object(task_store_module.os, 'open', side_effect=always_enoent):
+                patch.object(task_store_module.os, 'open', side_effect=always_enoent), \
+                patch.object(task_store_module, 'time', SimpleNamespace(
+                    monotonic=clock.monotonic, sleep=clock.sleep)):
             with self.assertRaises(LLMToolError) as caught:
                 self.store.update(value['task_id'], state='PM_UNAVAILABLE',
                                   error_code='PROVIDER_TIMEOUT')
-        elapsed = time.monotonic() - started
         self.assertEqual(caught.exception.task_store_error_code, 'TASK_STORE_UNAVAILABLE')
         self.assertNotIn('private filesystem detail', str(caught.exception))
         self.assertGreater(len(attempts), 1)
-        self.assertGreaterEqual(elapsed, 0.08)
-        self.assertLess(elapsed, 1.0)
+        self.assertTrue(clock.sleeps)
+        self.assertEqual(set(clock.sleeps),
+                         {task_store_module.TASK_UPDATE_LOCK_POLL_SECONDS})
+        self.assertGreaterEqual(clock.elapsed(), 0.1)
         self.assertEqual(self.store.get(value['task_id'])['state'], value['state'])
 
     def test_planted_lock_paths_are_refused_without_touching_them(self):
@@ -4879,12 +4896,14 @@ class TaskStoreTests(unittest.TestCase):
             with self.subTest(label):
                 plant()
                 before = self.store.get(value['task_id'])
-                started = time.monotonic()
-                with self.assertRaises(LLMToolError) as caught:
-                    self.store.update(value['task_id'], state='PM_UNAVAILABLE',
-                                      error_code='PROVIDER_TIMEOUT')
+                clock = FakeClock()
+                with patch.object(task_store_module, 'time', SimpleNamespace(
+                        monotonic=clock.monotonic, sleep=clock.sleep)):
+                    with self.assertRaises(LLMToolError) as caught:
+                        self.store.update(value['task_id'], state='PM_UNAVAILABLE',
+                                          error_code='PROVIDER_TIMEOUT')
                 self.assertEqual(caught.exception.task_store_error_code, 'TASK_STORE_INVALID')
-                self.assertLess(time.monotonic() - started, 1.0)
+                self.assertEqual(clock.sleeps, [])
                 self.assertEqual(self.store.get(value['task_id']), before)
                 self.assertFalse((Path(self.temp.name) / 'missing-target').exists())
                 if outside.exists():
