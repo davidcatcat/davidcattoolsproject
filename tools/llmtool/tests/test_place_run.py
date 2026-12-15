@@ -4,7 +4,7 @@ No network and no real SSH. The prepared executor reaches the real remote
 Developer run with scripted host transports (as its own tests do); the local
 executor reaches the real local run entry with a stand-in runner, boundary
 and snapshot (as the remote runner's own run_route test does). The last test
-pins the two host callers.
+pins the host and local callers.
 """
 
 from __future__ import annotations
@@ -644,7 +644,8 @@ class CallerTests(unittest.TestCase):
             path.relative_to(_PACKAGE).as_posix() for path in _PACKAGE.rglob('*.py')
             if path.name not in ('place_run.py', 'place_run_history.py') and
             re.search(r'\bplace_run\b', path.read_text(encoding='utf-8')))
-        self.assertEqual(users, ['developer_routes/claude.py', 'opencode_direct_developer.py'])
+        self.assertEqual(users, ['developer_routes/claude.py', 'opencode_direct_developer.py',
+                                 'task_submission_cli.py'])
 
 
 if __name__ == '__main__':

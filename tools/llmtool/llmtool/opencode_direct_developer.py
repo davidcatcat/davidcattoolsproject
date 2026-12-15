@@ -50,6 +50,7 @@ MAX_AGENT_STEPS = 1000
 MAX_VERSION_OUTPUT_BYTES = 4096
 # #2281 (Owner 2026-11-19): read and write path counts of a Developer Task scope.
 MAX_TASK_PATHS = 1024
+MAX_DIFF_BYTES = 5 * 1024 * 1024  # Task delegate's post-run artifact limit.
 VERSION_TIMEOUT_SECONDS = 5
 _SESSION = re.compile(r'ses_[A-Za-z0-9]{1,100}\Z')
 # Any well-formed release is accepted; event compatibility is enforced by the
@@ -1498,10 +1499,52 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
             'resource': '*', 'effect': 'allow'})
     config_text = json.dumps(config, ensure_ascii=True, sort_keys=True,
                              separators=(',', ':'), allow_nan=False)
+    from . import place_run
+
+    def run_local(prompt_bytes, limits, launched):
+        return _run_local(
+            root=root, executable=executable, config_text=config_text, model=model,
+            steps=steps, version=version, payload=prompt_bytes, limits=limits,
+            launched=launched, prelaunch_validate=prelaunch_validate,
+            dispatch_store=dispatch_store, dispatch_task_id=dispatch_task_id,
+            spawn_authorization=spawn_authorization, launch_callback=launch_callback,
+            delivered_callback=delivered_callback, fallback_reason=fallback_reason,
+            fallback_run_id=fallback_run_id, commands_code=commands_code,
+            source_bytes=source_bytes, source_file_count=source_file_count,
+            source_manifest_sha256=source_manifest_sha256)
+
+    def local_error_code(exc):
+        return (exc.direct_opencode_code if isinstance(exc, DirectOpenCodeError)
+                else place_run.PLACE_RUN_EXECUTOR_FAILED)
+
+    executor = place_run.DirectLocalExecutor(run_local, error_code=local_error_code)
+    record = place_run.run(place_run.RunRequest(
+        role='opencode-developer', route='opencode', d6_root=root,
+        head_sha=head_sha, ref=ref, write_paths=write_paths, prompt=payload,
+        bounds={
+            'wall_seconds': timeout_seconds,
+            'prompt_bytes': max_prompt_bytes,
+            'stdout_bytes': MAX_OUTPUT_BYTES,
+            'stderr_bytes': MAX_STDERR_BYTES,
+            'changed_entries': MAX_TASK_PATHS,
+            'changed_bytes': MAX_DIFF_BYTES,
+        }), executor)
+    if record.get('error') is not None:
+        raise record['error']
+    if not record['ok']:
+        _reject(record['code'])
+    return record['output']
+
+
+def _run_local(*, root, executable, config_text, model, steps, version, payload,
+               limits, launched, prelaunch_validate, dispatch_store, dispatch_task_id,
+               spawn_authorization, launch_callback, delivered_callback, fallback_reason,
+               fallback_run_id, commands_code, source_bytes, source_file_count,
+               source_manifest_sha256):
     started = time.monotonic()
     started_at = None
     run_id = fallback_run_id
-    work_deadline = started + timeout_seconds
+    work_deadline = started + limits['wall_seconds']
     cleanup_deadline = work_deadline + 3
     stdout, stderr = bytearray(), bytearray()
     offset = 0
@@ -1552,6 +1595,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, bufsize=0, shell=False,
                             close_fds=True, start_new_session=True)
+                        launched()
                         started_at = _utc_now()
                         lifecycle.own(process)
                     except Exception:
@@ -1611,7 +1655,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                                 selector.unregister(key.fileobj)
                                 continue
                             destination = stdout if key.data == 'stdout' else stderr
-                            cap = MAX_OUTPUT_BYTES if key.data == 'stdout' else MAX_STDERR_BYTES
+                            cap = limits['stdout_bytes' if key.data == 'stdout' else 'stderr_bytes']
                             chunk_start = len(stdout) if key.data == 'stdout' else 0
                             if len(destination) + len(chunk) > cap:
                                 _reject('OPENCODE_OUTPUT_TOO_LARGE' if key.data == 'stdout'

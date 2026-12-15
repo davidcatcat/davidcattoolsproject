@@ -9052,7 +9052,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
             raise LLMToolError('OpenCode changed the registered Git identity')
         changed_paths, artifact_raw = task_completion._worktree_diff(
             registration.root, snapshot.head)
-        if len(artifact_raw) > 5 * 1024 * 1024:
+        if len(artifact_raw) > opencode_direct_developer.MAX_DIFF_BYTES:
             raise LLMToolError('OpenCode diff exceeds the supported size')
         artifact = artifact_raw.decode('utf-8', 'strict')
         execution = _direct_execution(result, evidence=True)
@@ -10379,7 +10379,7 @@ def _persist_claude_route_refusal(store, task_id, developer, exc, error_code, *,
     store.update(task_id, developer=developer)
 
 
-def _claude_d6_post_apply_check(registration, snapshot, write_paths, config):
+def _claude_d6_post_apply_check(registration, snapshot, write_paths, config, *, diff_limit=None):
     """The Claude delegate's post-run D6 checks: binding, diff, size and write scope.
 
     Returns ``(failure_code, changed_paths, raw)``. ``failure_code`` is
@@ -10400,7 +10400,9 @@ def _claude_d6_post_apply_check(registration, snapshot, write_paths, config):
         return None, changed_paths, raw
     # #1815: the route cap from developer-routes.json (max_diff_bytes).
     # #2049: use the config bound at dispatch; a merge during the run must not change it.
-    if len(raw) > resolve_route_max_diff_bytes("claude", config=config):
+    if diff_limit is None:
+        diff_limit = resolve_route_max_diff_bytes('claude', config=config)
+    if len(raw) > diff_limit:
         return 'CLAUDE_OUTPUT_TOO_LARGE', changed_paths, raw
     if any(path not in write_paths for path in changed_paths):
         return 'CLAUDE_WRITE_SCOPE_VIOLATION', changed_paths, raw
@@ -10865,6 +10867,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             'prompt': prompt, 'timeout': timeout, 'state_dirs': (),
         }
         remote_run = None
+        local_diff_limit = None
         if claude_route == CLAUDE_ROUTE_REMOTE:
             first_full = None
             first_full_place = None
@@ -10969,8 +10972,28 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 # keeps its own signature; the place is set as it is called.
                 mark_mac_started(None)
                 launch_kwargs = {}
-            result = execute(route, route_request, gate=route_gate, boundary=GatedBoundary(),
-                             snapshot=capture_snapshot, **launch_kwargs)
+            from . import place_run
+            local_diff_limit = resolve_route_max_diff_bytes('claude', config=config)
+            executor = place_run.LocalExecutor(
+                route=route, route_request=route_request, gate=route_gate,
+                boundary=GatedBoundary(), snapshot=capture_snapshot, run_route=execute,
+                delegate_checks_diff=True, **launch_kwargs)
+            record = place_run.run(place_run.RunRequest(
+                role='claude-developer', route='claude', d6_root=registration.root,
+                head_sha=snapshot.head, ref=registration.branch, write_paths=write_paths,
+                prompt=prompt, bounds={
+                    'wall_seconds': timeout,
+                    'prompt_bytes': claude_max_prompt_bytes,
+                    'stdout_bytes': _route_base.MAX_STDOUT_BYTES,
+                    'stderr_bytes': _route_base.MAX_STDERR_BYTES,
+                    'changed_entries': resolve_route_max_task_paths('claude', config=config),
+                    'changed_bytes': local_diff_limit,
+                }), executor)
+            if record.get('error') is not None:
+                raise record['error']
+            if not record['ok']:
+                raise RouteError(record['code'])
+            result = record['output']
         else:
             if remote_run['kind'] == REMOTE_OUTCOME_FAILED:
                 # Launched, ended with a known failure and confirmed cleanup:
@@ -11002,7 +11025,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         _record_skill_delivery(task, registration, snapshot, 'claude', model,
                                card_prefix_sha256, result)
         check_code, changed_paths, raw = _claude_d6_post_apply_check(
-            registration, snapshot, write_paths, config)
+            registration, snapshot, write_paths, config, diff_limit=local_diff_limit)
         if check_code == 'CLAUDE_D6_BINDING_CHANGED':
             raise RouteError(check_code)
         if not changed_paths or not raw:
