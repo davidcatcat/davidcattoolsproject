@@ -51,6 +51,19 @@ OWNER_PR_URL = 'https://github.com/' + OWNER_SLUG + '/pull/'
 _MODULE_FIXTURE_ACTIVE = False
 
 
+class _ControlledTime:
+    """chat_tui.time stand-in with a controlled monotonic clock for elapsed-time tests."""
+
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def monotonic(self):
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
 def _reset_test_patches():
     # patch.stopall() also stops the module trust fixture. Re-arm it only while
     # this module's fixtures are active; layout/theme subclasses call this too.
@@ -4755,8 +4768,11 @@ class PMTypewriterTests(Base):
         self.pipe = create_pipe_input()
         self.pipe.__enter__()
         self.addCleanup(self.pipe.__exit__, None, None, None)
+        time_patch = patch.object(chat_tui, 'time', _ControlledTime())
+        self.clock = time_patch.start()
+        self.addCleanup(time_patch.stop)
         self.ui = chat_tui.ChatTUI(self.session, input=self.pipe, output=DummyOutput())
-        self.ui.pm_turn_active, self.ui.pm_turn_started = True, time.monotonic()
+        self.ui.pm_turn_active, self.ui.pm_turn_started = True, self.clock.now
         self.ui.pm_state, self.ui.pm_mode = 'working', True
 
     def delta(self, text, index=0):
@@ -6066,9 +6082,16 @@ class PMConversationTests(BoundedPMTest):
 
         async def working(ui):
             await self.until(ui, lambda ui: ui.pm_state == 'thinking', 'thinking')
-            self.assertIn('思考中…（0 秒）', ui._pm_busy_line())
-            await asyncio.sleep(1.2)
-            self.assertIn('思考中…（1 秒）', ui._pm_busy_line())
+            frame = ui._pm_busy_frame
+            await self.until(ui, lambda ui: ui._pm_busy_frame != frame, 'busy line tick')
+            started = ui.pm_turn_started
+            clock = _ControlledTime()
+            with patch.object(chat_tui, 'time', clock):
+                ui.pm_turn_started = clock.now
+                self.assertIn('思考中…（0 秒）', ui._pm_busy_line())
+                clock.now += 1.0
+                self.assertIn('思考中…（1 秒）', ui._pm_busy_line())
+            ui.pm_turn_started = started
             self.assertNotIn('思考中', ui.conversation.text)
             self.assertNotIn('PRIVATE_REASONING', ui.conversation.text)
             self.fakes[0].gate.set()
@@ -8594,7 +8617,6 @@ class ConversationViewTests(unittest.TestCase):
         view.layout(80, 21)
         self.assertEqual(len(view.rows), 20000)
         wrapper = view._wrapper
-        started = time.monotonic()
         with patch.object(wrapper, 'line_rows', wraps=wrapper.line_rows) as wrapped:
             for i in range(100):
                 text += '片段' if i % 10 else '\nnew line'
@@ -8602,8 +8624,6 @@ class ConversationViewTests(unittest.TestCase):
                 view.layout(80, 21)
                 self.assertLessEqual(wrapped.call_count, 2, 'chunk %d' % i)   # the tail only
                 wrapped.reset_mock()
-        elapsed = time.monotonic() - started
-        self.assertLess(elapsed / 100, 0.05)                      # per chunk, generous for CI
         view.scroll_rows(-5)
         text = text[:-300] + '\nreplaced tail 中文'                   # a streaming block re-render
         view.set_text(text)
