@@ -151,21 +151,31 @@ class SourceFreshnessTests(unittest.TestCase):
         # #3715: the fetch has no limit by default; this test sets one.
         self._stale()
         original_popen = subprocess.Popen
+        original_killpg = freshness.os.killpg
+        processes = []
+        kills = []
 
         def popen_with_fake_git(argv, *args, **kwargs):
             if _is_fetch(argv):
                 # The child inherits the captured stdout pipe and outlives fake git.
                 code = ('import subprocess, time; '
                         'subprocess.Popen(["/bin/sleep", "30"]); time.sleep(30)')
-                return original_popen([sys.executable, '-c', code], *args, **kwargs)
+                process = original_popen([sys.executable, '-c', code], *args, **kwargs)
+                processes.append(process)
+                return process
             return original_popen(argv, *args, **kwargs)
 
+        def recording_killpg(pid, sig):
+            kills.append((pid, sig))
+            return original_killpg(pid, sig)
+
         limit = freshness._TIMEOUT_SECONDS
-        started = time.monotonic()
         with patch.object(freshness, '_FETCH_TIMEOUT_SECONDS', limit), \
-                patch.object(freshness.subprocess, 'Popen', side_effect=popen_with_fake_git):
+                patch.object(freshness.subprocess, 'Popen', side_effect=popen_with_fake_git), \
+                patch.object(freshness.os, 'killpg', side_effect=recording_killpg):
             self.assertEqual(freshness.source_freshness(), 'STALE')
-        self.assertLess(time.monotonic() - started, limit + 2)
+        self.assertEqual(kills, [(processes[0].pid, freshness.signal.SIGKILL)])
+        self.assertEqual(processes[0].returncode, -freshness.signal.SIGKILL)
 
     def test_fetch_has_no_wall_clock_limit_by_default(self):
         self.assertIsNone(freshness._FETCH_TIMEOUT_SECONDS)
