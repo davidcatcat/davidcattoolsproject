@@ -8,7 +8,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from unittest import mock
 
@@ -122,13 +121,8 @@ class GwLadderTests(unittest.TestCase):
             "class T(unittest.TestCase):\n"
             "    def test_ok(self): pass\n")
         scorer = load_scorer()
-        finished = []
-        worker = threading.Thread(
-            target=lambda: finished.append(scorer.score("L1", root)), daemon=True)
-        worker.start()
-        worker.join(30)
-        self.assertFalse(worker.is_alive(), "scorer hung on a descendant's pipe")
-        self.assertEqual(finished, [{"level": "L1", "result": "PASS", "ran": 1, "failures": 0}])
+        result = scorer.score("L1", root)
+        self.assertEqual(result, {"level": "L1", "result": "PASS", "ran": 1, "failures": 0})
 
     def test_timeout_kills_the_whole_group(self):
         root = self._level(
@@ -138,13 +132,29 @@ class GwLadderTests(unittest.TestCase):
             "    def test_slow(self): time.sleep(300)\n")
         scorer = load_scorer()
         level_dir = root / "tools" / "llmtool" / "eval" / "gw_ladder" / "L1"
+        wait_timeouts = []
+        real_popen = scorer.subprocess.Popen
+
+        def record_popen(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            real_wait = process.wait
+
+            def record_wait(timeout=None):
+                wait_timeouts.append(timeout)
+                return real_wait(timeout=timeout)
+
+            process.wait = record_wait
+            return process
+
         with tempfile.TemporaryDirectory() as directory:
             result_path = str(pathlib.Path(directory) / "result.json")
             command = [sys.executable, "-I", "-B", "-c", scorer._HARNESS,
                        str(level_dir), result_path]
-            started = time.monotonic()
-            result = scorer._run_tests(command, root, result_path, timeout=2)
-        self.assertLess(time.monotonic() - started, 20)
+            with mock.patch.object(scorer.subprocess, "Popen", side_effect=record_popen), \
+                    mock.patch.object(scorer.os, "killpg", wraps=scorer.os.killpg) as killpg:
+                result = scorer._run_tests(command, root, result_path, timeout=2)
+        self.assertEqual(wait_timeouts[0], 2)
+        killpg.assert_any_call(mock.ANY, scorer.signal.SIGKILL)
         self.assertEqual(result[0], "ERROR")
         self.assertEqual(result[3], "test process exceeded 60 seconds")
 
@@ -171,7 +181,17 @@ class GwLadderTests(unittest.TestCase):
         result_path = str(pathlib.Path(directory.name) / "result.json")
         command = [sys.executable, "-I", "-B", "-c", scorer._HARNESS,
                    str(level_dir), result_path]
-        started = time.monotonic()
-        result = scorer._run_tests(command, root, result_path)
-        self.assertLess(time.monotonic() - started, scorer.DRAIN_SECONDS + 3)
+        fake_time = mock.Mock(
+            monotonic=mock.Mock(side_effect=[100.0, 100.0, 100.0 + scorer.DRAIN_SECONDS]))
+        join_timeouts = []
+        real_join = threading.Thread.join
+
+        def record_join(thread_self, timeout=None):
+            join_timeouts.append(timeout)
+            return real_join(thread_self, timeout=timeout)
+
+        with mock.patch.object(scorer, "time", fake_time), \
+                mock.patch.object(scorer.threading.Thread, "join", record_join):
+            result = scorer._run_tests(command, root, result_path)
+        self.assertEqual(join_timeouts, [float(scorer.DRAIN_SECONDS), 0.0])
         self.assertEqual(result, ("ERROR", 0, 0, "test output did not close"))
