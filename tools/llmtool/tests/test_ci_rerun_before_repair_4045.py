@@ -479,6 +479,138 @@ class CiRerunBeforeRepair4045Tests(unittest.TestCase):
         self.assertFalse(task_advance._has_ci_rerun_marker(
             self.store.get(task_id), task_id, HEAD, LINUX_CHECK))
 
+    def test_sensitive_failing_test_outside_excerpt_refuses_and_persists_nothing(self):
+        # F1: failing test identifier outside the 40-line tail excerpt, with an
+        # otherwise clean excerpt, must fail screening before any persistence or rerun.
+        clean_tail = '\n'.join(f'clean diagnostic line {i}' for i in range(45))
+        sensitive_log = (
+            'FAIL: test_sensitive_marker (test_alpha.AlphaTests.test_sensitive_marker)\n'
+            + clean_tail + '\n'
+        )
+        run_1 = _check_run(AGGREGATE_JOB_ID_1, 'failure')
+        run_2 = _check_run(AGGREGATE_JOB_ID_2, 'failure')
+
+        def fake_sensitive(text):
+            return 'test_sensitive_marker' in text
+
+        # Attempt 1 refusal: no marker, no sidecar, no rerun request.
+        task_id_1 = _create_task(self.store)
+        rerun_calls_1 = []
+        with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
+                patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                patch.object(task_submission_cli, '_emitted_sensitive', side_effect=fake_sensitive):
+            with self.assertRaises(LLMToolError) as ctx1:
+                task_advance.advance(
+                    task_id=task_id_1, store=self.store, pr_number=PR_NUMBER,
+                    github_get=_github_standin([[run_1]]),
+                    job_log_fetch=lambda jid: sensitive_log if jid == SHARD_1_JOB_ID else None,
+                    ci_rerun_call=lambda wf_id: rerun_calls_1.append(wf_id),
+                )
+        self.assertEqual(getattr(ctx1.exception, 'code', None), 'DELEGATE_TEXT_SENSITIVE')
+        self.assertEqual(rerun_calls_1, [])
+        self.assertFalse(task_advance._has_ci_rerun_marker(
+            self.store.get(task_id_1), task_id_1, HEAD, LINUX_CHECK))
+        self.assertEqual(task_advance._read_ci_rerun_sidecar(self.store, task_id_1), {})
+
+        # Attempt 2 refusal: clean attempt 1 succeeds, then sensitive attempt 2
+        # refuses before recording CI_RERUN_FAILED, attempt_2, or calling repair.
+        task_id_2 = _create_task(self.store)
+        check_runs_state = [[run_1]]
+        clean_log = 'FAIL: test_one (test_alpha.AlphaTests.test_one)\nAssertionError: 1\n'
+        repairs = []
+
+        def rerun_call(_wf_id):
+            check_runs_state.append([run_1, run_2])
+
+        with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
+                patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                patch.object(task_submission_cli, '_emitted_sensitive', side_effect=fake_sensitive):
+            first = task_advance.advance(
+                task_id=task_id_2, store=self.store, pr_number=PR_NUMBER,
+                github_get=_github_standin(check_runs_state),
+                job_log_fetch=lambda jid: clean_log if jid == SHARD_1_JOB_ID else None,
+                ci_rerun_call=rerun_call,
+            )
+            self.assertEqual(first['step'], 'WAITING_CI')
+            with self.assertRaises(LLMToolError) as ctx2:
+                task_advance.advance(
+                    task_id=task_id_2, store=self.store, pr_number=PR_NUMBER,
+                    github_get=_github_standin(check_runs_state),
+                    job_log_fetch=lambda jid: sensitive_log if jid == SHARD_1_JOB_ID else None,
+                    ci_rerun_call=rerun_call,
+                    repair_review_call=lambda **kw: repairs.append(kw) or {},
+                )
+        self.assertEqual(getattr(ctx2.exception, 'code', None), 'DELEGATE_TEXT_SENSITIVE')
+        self.assertEqual(repairs, [])
+        rec_2 = self.store.get(task_id_2)
+        self.assertFalse(task_advance._has_ci_rerun_marker(
+            rec_2, task_id_2, HEAD, LINUX_CHECK, task_advance.CI_RERUN_FAILED))
+        sidecar = task_advance._read_ci_rerun_sidecar(self.store, task_id_2)
+        entry = sidecar[HEAD][LINUX_CHECK]
+        self.assertIsNone(entry['outcome'])
+        self.assertNotIn('attempt_2', entry)
+
+    def test_same_failed_check_after_accepted_rerun_waits_until_later_attempt_completes(self):
+        # F2: if GitHub still returns the original completed failure after
+        # accepting the rerun request, advance keeps WAITING_CI and does not
+        # record CI_RERUN_FAILED or start a repair until a later attempt completes.
+        task_id = _create_task(self.store)
+        run_1 = _check_run(AGGREGATE_JOB_ID_1, 'failure')
+        run_2 = _check_run(AGGREGATE_JOB_ID_2, 'failure')
+        check_runs_state = [[run_1]]
+        rerun_calls = []
+        repairs = []
+        logs = {
+            SHARD_1_JOB_ID: 'FAIL: test_one (test_alpha.AlphaTests.test_one)\nAssertionError: 1\n',
+        }
+
+        def rerun_call(wf_id):
+            rerun_calls.append(wf_id)
+            # Note: check_runs_state still only has [run_1] right after rerun is accepted.
+
+        with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
+                patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                patch.object(task_advance.formal_review_setting, 'required', return_value=True):
+            first = task_advance.advance(
+                task_id=task_id, store=self.store, pr_number=PR_NUMBER,
+                github_get=_github_standin(check_runs_state),
+                job_log_fetch=lambda jid: logs.get(jid),
+                ci_rerun_call=rerun_call,
+                repair_review_call=lambda **kw: repairs.append(kw) or {'state': 'DISPATCHED'},
+            )
+            second = task_advance.advance(
+                task_id=task_id, store=self.store, pr_number=PR_NUMBER,
+                github_get=_github_standin(check_runs_state),
+                job_log_fetch=lambda jid: logs.get(jid),
+                ci_rerun_call=rerun_call,
+                repair_review_call=lambda **kw: repairs.append(kw) or {'state': 'DISPATCHED'},
+            )
+            self.assertEqual(first['step'], 'WAITING_CI')
+            self.assertEqual(first['codes'], [task_advance.CI_RERUN_REQUESTED])
+            self.assertEqual(second['step'], 'WAITING_CI')
+            self.assertEqual(second['codes'], [task_advance.CI_RERUN_REQUESTED])
+            self.assertEqual(rerun_calls, [WORKFLOW_RUN_ID])
+            self.assertEqual(repairs, [])
+            rec_mid = self.store.get(task_id)
+            self.assertFalse(task_advance._has_ci_rerun_marker(
+                rec_mid, task_id, HEAD, LINUX_CHECK, task_advance.CI_RERUN_FAILED))
+
+            # Once the later attempt completes and fails, repair starts.
+            check_runs_state.append([run_1, run_2])
+            third = task_advance.advance(
+                task_id=task_id, store=self.store, pr_number=PR_NUMBER,
+                github_get=_github_standin(check_runs_state),
+                job_log_fetch=lambda jid: logs.get(jid),
+                ci_rerun_call=rerun_call,
+                repair_review_call=lambda **kw: repairs.append(kw) or {'state': 'DISPATCHED'},
+            )
+        self.assertEqual(third['step'], 'CI_FAILED')
+        self.assertEqual(third['codes'], [])
+        self.assertEqual(len(repairs), 1)
+        self.assertEqual(rerun_calls, [WORKFLOW_RUN_ID])
+        self.assertTrue(task_advance._has_ci_rerun_marker(
+            self.store.get(task_id), task_id, HEAD, LINUX_CHECK, task_advance.CI_RERUN_FAILED))
+
 
 if __name__ == '__main__':
     unittest.main()

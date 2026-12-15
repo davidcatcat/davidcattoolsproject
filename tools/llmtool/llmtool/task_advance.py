@@ -3103,6 +3103,55 @@ def _rerun_ci_failed_jobs(workflow_run_id, *, gh_runner=None, root=None):
         raise LLMToolError('CI_RERUN_REFUSED')
 
 
+def _screen_ci_failing_tests(failing_tests):
+    """Screen CI failing test identifiers with the same screen CI repair applies."""
+    if failing_tests:
+        task_submission_cli._screen_text(
+            ', '.join(failing_tests), review_repair.CI_EXCERPT_MAX_BYTES + 1024)
+
+
+def _is_later_ci_rerun_attempt(store, task_id, head, check_name, run, github_get):
+    """True when run is completed and shown to be a later attempt than attempt_1."""
+    if type(run) is not dict or run.get('status') != 'completed':
+        return False
+    data = _read_ci_rerun_sidecar(store, task_id)
+    by_head = data.get(head) if type(data) is dict else None
+    entry = by_head.get(check_name) if type(by_head) is dict else None
+    attempt_1 = entry.get('attempt_1') if type(entry) is dict else None
+    if type(attempt_1) is not dict:
+        return False
+    prev_check_id = attempt_1.get('check_run_id')
+    curr_check_id = run.get('id')
+    if (type(prev_check_id) is not int or isinstance(prev_check_id, bool) or prev_check_id < 1 or
+            type(curr_check_id) is not int or isinstance(curr_check_id, bool) or curr_check_id < 1):
+        return False
+    if curr_check_id > prev_check_id:
+        return True
+    if curr_check_id < prev_check_id or not callable(github_get):
+        return False
+    wf_id, job_id = _ci_run_identity(run)
+    if wf_id is None or job_id is None:
+        return False
+    prev_attempt = attempt_1.get('workflow_attempt', 1)
+    if type(prev_attempt) is not int or isinstance(prev_attempt, bool) or prev_attempt < 1:
+        prev_attempt = 1
+    try:
+        listing = github_get(f'actions/runs/{wf_id}/jobs?per_page=100')
+    except Exception:
+        return False
+    jobs = listing.get('jobs') if type(listing) is dict else None
+    if type(jobs) is not list:
+        return False
+    for job in jobs:
+        if (type(job) is dict and job.get('id') == job_id and
+                job.get('run_id') == wf_id and job.get('head_sha') == head and
+                job.get('status') == 'completed'):
+            run_attempt = job.get('run_attempt')
+            if type(run_attempt) is int and not isinstance(run_attempt, bool) and run_attempt > prev_attempt:
+                return True
+    return False
+
+
 def _ci_rerun_attempt_1_details(store, task_id, head, check_name, current_run,
                                 d6_root, github_get, job_log_fetch):
     """Return attempt-1 evidence dict for rerun_attempt, reading sidecar then GitHub."""
@@ -3138,6 +3187,7 @@ def _ci_rerun_attempt_1_details(store, task_id, head, check_name, current_run,
                 prev_run = _read_check_run(head, check_name, prev['id'], github_get) or prev
                 _ex, prev_tests, prev_mods, prev_wf, prev_job, _unavail = _ci_failure_details(
                     prev_run, d6_root, job_log_fetch=job_log_fetch, shard_job_ids=())
+                _screen_ci_failing_tests(prev_tests)
                 out = {'attempt': 1, 'check_run_id': prev['id'],
                        'failing_tests': prev_tests}
                 if prev_mods:
@@ -3348,6 +3398,7 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
                      _wf_id, attempt1_job_id, _unavail) = _ci_failure_details(
                         run, d6.get('root'), job_log_fetch=cached_job_log_fetch,
                         shard_job_ids=shard_job_ids)
+                    _screen_ci_failing_tests(attempt1_tests)
                     recorded = False
                     try:
                         _record_ci_rerun_marker(
@@ -3386,6 +3437,14 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
                             return ('WAITING_CI', [CI_RERUN_REQUESTED],
                                     {'check': check_name, 'check_run_id': run['id'],
                                      'head': head, 'workflow_run_id': workflow_run_id})
+    if (already_rerun and check_name == linux_check and conclusion == 'failure' and
+            not _has_ci_rerun_marker(record, task_id, head, check_name, CI_RERUN_FAILED) and
+            not _has_ci_rerun_marker(record, task_id, head, check_name, CI_RERUN_PASSED) and
+            not _is_later_ci_rerun_attempt(store, task_id, head, check_name, run, github_get)):
+        workflow_run_id, _job_id = _ci_run_identity(run)
+        return ('WAITING_CI', [CI_RERUN_REQUESTED],
+                {'check': check_name, 'check_run_id': run['id'],
+                 'head': head, 'workflow_run_id': workflow_run_id})
     profile = (record.get('developer') or {}).get('provider_profile')
     if profile in ('codex', 'claude') and shutil.which(profile) is None:
         return 'RUNTIME_NOT_ON_PATH', ['RUNTIME_NOT_ON_PATH'], None
@@ -3401,6 +3460,7 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
     excerpt, failing_tests, failing_modules, workflow_run_id, job_id, details_unavailable = (
         _ci_failure_details(run, d6.get('root'), job_log_fetch=cached_job_log_fetch,
                             shard_job_ids=shard_job_ids))
+    _screen_ci_failing_tests(failing_tests)
     ci_failure = {
         'head': head,
         'check_name': run['name'],
