@@ -263,6 +263,8 @@ class GwAgentRoute(DeveloperRoute):
     name = 'gw_agent'
     worker_key = 'gw'
     family = 'api-agent-gateway'
+    # #4202: fail closed for a route object built without __init__ (main's behaviour).
+    _allow_commands = False
 
     def __init__(self, config):
         super().__init__(config)
