@@ -15,8 +15,9 @@ project's repository. The root and origin are checked against that project's
 registered trust, TreeGuard and all other code run from llmtool's own checkout,
 no environment step runs and no llmtool file is expected in the worktree. The
 record names the project and says it has no llmtool environment. Create,
-retire and record-result take ``--project``; a request for the environment
-step refuses.
+retire, record-result and bind-native-session take ``--project``; a request
+for the environment step refuses. A project record is bound to a session
+only with its project named; without ``--project`` the bind refuses it.
 """
 
 from __future__ import annotations
@@ -1745,6 +1746,11 @@ def bind_native_session(*, task_id, native_session_id, canonical_root,
         record = _read_registry_record(record_path)
         if record.get("task_id") != task_id:
             _stop("D6_BIND_NATIVE_SESSION_UNKNOWN_TASK")
+        if (record.get("project_id") is not None or
+                record.get(PROJECT_ENVIRONMENT_FIELD) is not None):
+            # #2793: a project worktree record is bound only with its project
+            # selected (--project), by _bind_project_native_session.
+            _stop(D6_PROJECT_RECORD_INVALID)
         if record.get("state") in ("RETAIN_BLOCKED", "REMOVED"):
             _stop("D6_BIND_NATIVE_SESSION_STATE_REFUSED")
         if record.get("state") not in ("ACTIVE", "REPAIR") or record.get("lock_state") != "LOCKED":
@@ -1785,6 +1791,132 @@ def bind_native_session(*, task_id, native_session_id, canonical_root,
             updated["session_ref"] = native_session_id
         _replace_record(record_path, updated)
         print("D6_NATIVE_SESSION_BOUND task_id=" + task_id)
+        return native_session_id
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def _bind_project_native_session(*, task_id, native_session_id, canonical_root,
+                                 project_key):
+    """Bind a native session to a registered project's worktree record (#2793).
+
+    The project is checked exactly as record-result checks it: the named
+    project must be registered and not llmtool's own repository, its root,
+    origin and task folder must match its registered trust, and every Git
+    call on its repository or worktree comes after the configured-program
+    refusal. Only the project's own registry is read or written; llmtool's
+    own record directory is never opened. The record must be a whole project
+    record of this project, exactly as the result collectors require.
+    """
+    project = _selected_project(project_key)
+    if (not TASK_ID_RE.fullmatch(task_id or "") or
+            not isinstance(native_session_id, str) or not native_session_id or
+            len(native_session_id) > 256 or
+            any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in native_session_id)):
+        _stop("D6_BIND_NATIVE_SESSION_INPUT_INVALID")
+    if canonical_root is None:
+        canonical_root = project["canonical_root"]
+    try:
+        canonical_root = Path(canonical_root).resolve(strict=True)
+        workspace_root = Path(os.path.realpath(project["tasks_root"]))
+    except (OSError, TypeError):
+        _stop("D6_REPOSITORY_INVALID")
+    if str(canonical_root) != project["canonical_root"]:
+        _stop("D6_REPOSITORY_INVALID")
+    _refuse_project_git_programs(canonical_root)
+    if (_task_git(canonical_root, "rev-parse", "--show-toplevel").stdout.strip() !=
+            str(canonical_root)):
+        _stop("D6_REPOSITORY_INVALID")
+    common_dir = Path(_task_git(canonical_root, "rev-parse", "--path-format=absolute",
+                                "--git-common-dir").stdout.strip())
+    if (not common_dir.is_absolute() or common_dir.name != ".git" or
+            Path(os.path.realpath(common_dir)) != common_dir or
+            common_dir != Path(project["canonical_root"]) / ".git"):
+        _stop("D6_REPOSITORY_INVALID")
+    _verify_project_origin(canonical_root, project, "create")
+    d6_context, = _llmtool_modules(("d6_project_context",), D6_PROJECT_CONTEXT_INVALID)
+    try:
+        d6_context.require_d6_project_context(
+            project["project_id"], str(workspace_root / task_id),
+            {project["project_id"]: project["context"]})
+    except d6_context.D6ProjectContextError as exc:
+        _stop(exc.code)
+    registry = common_dir / "llmtool-worktrees"
+    _safe_dir(registry, mode=0o700, uid=os.getuid())
+    try:
+        lock_fd = os.open(registry / ".lifecycle.lock",
+                          os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        lock_info = os.fstat(lock_fd)
+        if (not stat.S_ISREG(lock_info.st_mode) or lock_info.st_uid != os.getuid() or
+                stat.S_IMODE(lock_info.st_mode) != 0o600 or lock_info.st_nlink != 1):
+            os.close(lock_fd)
+            _stop("D6_REGISTRY_LOCK_INVALID")
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    except LifecycleError:
+        raise
+    except OSError:
+        _stop("D6_REGISTRY_LOCK_UNAVAILABLE")
+    try:
+        project = _recheck_project_after_lock(project)
+        record_path = registry / (task_id + ".json")
+        if not os.path.lexists(record_path):
+            _stop("D6_BIND_NATIVE_SESSION_UNKNOWN_TASK")
+        record = _read_registry_record(record_path)
+        if record.get("task_id") != task_id:
+            _stop("D6_BIND_NATIVE_SESSION_UNKNOWN_TASK")
+        project_id = record.get("project_id")
+        environment = record.get(PROJECT_ENVIRONMENT_FIELD)
+        if (type(project_id) is not str or not project_id or
+                any(ord(c) <= 0x20 or ord(c) == 0x7f for c in project_id) or
+                project_id != project["project_id"] or
+                type(environment) is not str or environment != PROJECT_NO_ENVIRONMENT or
+                record.get("env2_pass_marker") is not None or
+                record.get("env2_approved_tooling_sha") is not None):
+            _stop(D6_PROJECT_RECORD_INVALID)
+        if record.get("state") in ("RETAIN_BLOCKED", "REMOVED"):
+            _stop("D6_BIND_NATIVE_SESSION_STATE_REFUSED")
+        if record.get("state") not in ("ACTIVE", "REPAIR") or record.get("lock_state") != "LOCKED":
+            _stop("D6_BIND_NATIVE_SESSION_STATE_REFUSED")
+        try:
+            root = Path(record.get("root_realpath")).resolve(strict=True)
+            root_info = root.lstat()
+        except (OSError, TypeError):
+            _stop("D6_BIND_NATIVE_SESSION_ROOT_MISMATCH")
+        registered_identity = record.get("physical_identity")
+        if (str(root) != record.get("root_realpath") or root.parent != workspace_root or
+                root != workspace_root / task_id or str(root) == str(canonical_root) or
+                type(registered_identity) is not dict or
+                (root_info.st_dev, root_info.st_ino, root_info.st_uid) !=
+                (registered_identity.get("device"), registered_identity.get("inode"),
+                 registered_identity.get("uid")) or
+                root_info.st_uid != os.getuid() or not stat.S_ISDIR(root_info.st_mode) or
+                stat.S_IMODE(root_info.st_mode) != 0o700 or
+                registered_identity.get("mode") != "0o700"):
+            _stop("D6_BIND_NATIVE_SESSION_ROOT_MISMATCH")
+        if record.get("git_common_dir") != str(common_dir):
+            _stop("D6_BIND_NATIVE_SESSION_COMMON_DIR_MISMATCH")
+        _refuse_project_git_programs(root, worktree=True)
+        if (_task_git(root, "rev-parse", "--show-toplevel").stdout.strip() != str(root) or
+                _task_git(root, "rev-parse", "--path-format=absolute",
+                          "--git-common-dir").stdout.strip() != str(common_dir)):
+            _stop("D6_BIND_NATIVE_SESSION_ROOT_MISMATCH")
+        _require_trust_binding(record, project)
+        branch = record.get("branch")
+        if (type(branch) is not str or not _valid_branch(canonical_root, branch) or
+                _task_git(root, "branch", "--show-current").stdout.strip() != branch):
+            _stop("D6_BIND_NATIVE_SESSION_BRANCH_MISMATCH")
+        current = record.get("native_session_id")
+        if current not in (None, "UNKNOWN"):
+            _stop("D6_BIND_NATIVE_SESSION_ALREADY_SET")
+        updated = dict(record)
+        updated["native_session_id"] = native_session_id
+        if (type(updated.get("session_ref")) is str and
+                updated["session_ref"].startswith("pending-")):
+            updated["session_ref"] = native_session_id
+        _replace_record(record_path, updated)
+        print("D6_NATIVE_SESSION_BOUND task_id=" + task_id + " project=" +
+              project["project_id"])
         return native_session_id
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -3916,7 +4048,8 @@ def _release_retain_help():
 
 
 def _project_main(args):
-    """#2793: create or retire a worktree of a registered project.
+    """#2793: create, retire, record a result for or bind a session to a
+    worktree of a registered project.
 
     A request for the environment step (resume or the approved lifecycle)
     always refuses and never falls back. Every other mode refuses its
@@ -3928,14 +4061,27 @@ def _project_main(args):
     create_values = (args.task_id, args.agent_id, args.session_ref,
                      args.lease_ref, args.branch, args.base_sha)
     create_options = (args.github_login, args.native_session_id)
-    if (args.bind_native_session_task_id is not None or
-            args.rebind_device_task_id is not None or args.execute_approved_rebind or
+    if (args.rebind_device_task_id is not None or args.execute_approved_rebind or
             args.reconcile_registry or args.execute_approved_reconcile or
             args.release_retain is not None or
             args.owner_approved_retain_release is not None or
             args.lease_status_task_id is not None or
             args.release_expired_lease is not None or args.pm_session is not None):
         _stop("D6_TASK_INPUT_INVALID")
+    if args.bind_native_session_task_id is not None:
+        if (any(value is not None for value in create_values) or
+                args.github_login is not None or args.native_session_id is None or
+                args.record_result_task_id is not None or
+                args.retire_task_id is not None or args.execute_approved_retire or
+                args.squash_evidence or args.train_evidence or
+                args.reviewed_pr_evidence or args.discard_uncommitted or
+                args.retain_blocked_evidence or args.owner_approved_discard):
+            _stop("D6_TASK_INPUT_INVALID")
+        _bind_project_native_session(
+            task_id=args.bind_native_session_task_id,
+            native_session_id=args.native_session_id,
+            canonical_root=args.repo_root, project_key=args.project)
+        return 0
     if args.record_result_task_id is not None:
         if (any(value is not None for value in create_values + create_options) or
                 args.retire_task_id is not None or args.execute_approved_retire or
@@ -4041,9 +4187,9 @@ def _main(argv=None):
     parser.add_argument("--repo-root", default=None)
     parser.add_argument("--trust-sha256")
     parser.add_argument("--project", metavar="PROJECT_KEY",
-                        help="#2793: create, retire or record a result for a worktree "
-                             "of this registered project's repository; it gets no "
-                             "llmtool environment")
+                        help="#2793: create, retire, record a result for or bind a "
+                             "session to a worktree of this registered project's "
+                             "repository; it gets no llmtool environment")
     args = parser.parse_args(argv)
     if args.owner_approved_discard and args.retire_task_id is None:
         _stop("D6_TASK_INPUT_INVALID")
