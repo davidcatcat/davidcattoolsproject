@@ -1,0 +1,475 @@
+"""#4045: one bounded CI failed-job rerun before a counted CI repair."""
+
+import hashlib
+import importlib.util
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from llmtool import repair_policy as rp
+from llmtool import review_repair, task_advance, task_drive, task_submission_cli
+from llmtool.errors import LLMToolError
+from llmtool.task_store import TaskStore, _json_bytes, new_id
+
+
+HEAD = 'a' * 40
+PR_NUMBER = 4045
+LINUX_CHECK = 'check (Linux 3.14)'
+WORKFLOW_RUN_ID = 9001
+SHARD_1_JOB_ID = 9101
+AGGREGATE_JOB_ID_1 = 9201
+AGGREGATE_JOB_ID_2 = 9202
+
+_DRIFT_SCRIPT = Path(__file__).resolve().parents[1] / 'scripts' / 'guidance_drift_check.py'
+_DRIFT_SPEC = importlib.util.spec_from_file_location('guidance_drift_check_4045', _DRIFT_SCRIPT)
+_DRIFT = importlib.util.module_from_spec(_DRIFT_SPEC)
+_DRIFT_SPEC.loader.exec_module(_DRIFT)
+
+
+def _create_task(store, *, pr_changed_files=()):
+    task_id = new_id()
+    run_id = new_id()
+    request = 'Fix production logic.'
+    record = task_submission_cli._record(
+        task_id, run_id, 'pm-' + new_id(), 'pm-profile', request,
+        state='PM_RESPONDED', provider_type='openai-compatible',
+        model='pm-model', backend='NO_NATIVE_SESSION_ID_EXPOSED',
+        request_sha=hashlib.sha256(request.encode()).hexdigest(),
+    )
+    record.update(
+        pm_route_binding={'type': 'openai-compatible', 'model': 'pm-model', 'base_url': None},
+        response='PM reply.',
+        error_code=None,
+        pm_assignment={
+            'schema_version': 1,
+            'route': 'agy',
+            'risk': 'LOW',
+            'goal': 'Fix production logic.',
+            'acceptance': ['tests pass'],
+        },
+        developer={
+            'assignment_id': new_id(),
+            'selection_source': 'PM',
+            'state': 'DEVELOPER_RESPONDED',
+            'provider_profile': 'agy',
+            'provider_type': 'agy-cli',
+            'model': 'gemini-3.8-flash-medium',
+            'backend_session_semantics': 'CLI_REPORTED_SESSION_ID',
+            'session_id': 'dev-' + new_id(),
+            'source_sha': HEAD,
+            'source_sha_binding': 'D6_REGISTRY_OBSERVED',
+            'read_paths': sorted(set([
+                'tools/llmtool/llmtool/task_advance.py',
+                'tools/llmtool/tests/test_alpha.py',
+                *pr_changed_files,
+            ])),
+            'write_paths': sorted(set(['tools/llmtool/llmtool/task_advance.py', *pr_changed_files])),
+            'acceptance': ['tests pass'],
+            'context_sha256': 'c' * 64,
+            'egress_basis': 'PUBLIC_REPO',
+            'input_bytes': 128,
+            'max_tokens': None,
+            'artifact_format': 'unified_diff',
+            'artifact': 'diff --git a/x b/x\n',
+            'artifact_sha256': hashlib.sha256(b'diff --git a/x b/x\n').hexdigest(),
+            'usage': None,
+            'error_code': None,
+            'created_at': '2026-12-15T00:00:00Z',
+            'owner_assignment_ref': None,
+            'executor_task_id': 'executor-1',
+        },
+        completion={
+            'state': 'WAITING_REVIEW',
+            'executor_task_id': 'executor-1',
+            'reviewer_task_id': None,
+            'evidence': {'result': {'result_head': HEAD}},
+            'missing_gates': [],
+            'pm_dispatch': 'NOT_STARTED',
+            'pm_response': None,
+            'pm_recommendation': None,
+            'pm_usage': None,
+            'pm_error_code': None,
+        },
+    )
+    receipt = {
+        'task_id': task_id,
+        'run_id': run_id,
+        'executor_task': 'executor-1',
+        'source_sha': HEAD,
+        'result': 'PASS',
+        'modules': ['test_alpha'],
+        'ran_total': 1,
+        'elapsed_s': 0.01,
+        'final': ['OK'],
+        'failures': [],
+        'log_bytes': 0,
+        'log_sha256': 'd' * 64,
+        'remote_log_path': None,
+        'identity': {'uid': 65534},
+        'started_at': '2026-12-15T00:00:00Z',
+        'ended_at': '2026-12-15T00:00:01Z',
+        'pm_session': record['pm_session_id'],
+        'command_digest': 'e' * 64,
+    }
+    receipt['receipt_digest'] = hashlib.sha256(_json_bytes(receipt)).hexdigest()
+    record['remote_test_receipts'] = [receipt]
+    store.create(record)
+    return task_id
+
+
+def _check_run(check_id, conclusion='failure', *, status='completed', name=LINUX_CHECK):
+    return {
+        'id': check_id,
+        'name': name,
+        'head_sha': HEAD,
+        'status': status,
+        'conclusion': conclusion,
+        'details_url': f'https://example.test/actions/runs/{WORKFLOW_RUN_ID}/job/{check_id}',
+        'output': {},
+    }
+
+
+def _jobs_listing(aggregate_id, conclusion='failure', attempt=1):
+    return {
+        'total_count': 2,
+        'jobs': [
+            {
+                'id': aggregate_id,
+                'run_id': WORKFLOW_RUN_ID,
+                'run_attempt': attempt,
+                'head_sha': HEAD,
+                'name': LINUX_CHECK,
+                'status': 'completed',
+                'conclusion': conclusion,
+            },
+            {
+                'id': SHARD_1_JOB_ID,
+                'run_id': WORKFLOW_RUN_ID,
+                'run_attempt': attempt,
+                'head_sha': HEAD,
+                'name': 'linux shard 1/3 (3.14)',
+                'status': 'completed',
+                'conclusion': conclusion,
+            },
+        ],
+    }
+
+
+def _github_standin(check_runs_sequence, *, pr_files=None):
+    files = pr_files if pr_files is not None else [
+        {'filename': 'tools/llmtool/llmtool/task_advance.py', 'status': 'modified'}
+    ]
+    pr_doc = {
+        'number': PR_NUMBER,
+        'head': {'sha': HEAD},
+        'state': 'open',
+        'merged': False,
+        'changed_files': len(files),
+    }
+
+    def get(path):
+        if path == f'pulls/{PR_NUMBER}':
+            return pr_doc
+        if path.startswith(f'pulls/{PR_NUMBER}/files?per_page='):
+            return files
+        if path == f'commits/{HEAD}/check-runs?per_page=100':
+            runs = check_runs_sequence[-1] if isinstance(check_runs_sequence[0], list) else check_runs_sequence
+            return {'total_count': len(runs), 'check_runs': runs}
+        if path.startswith('check-runs/'):
+            cid = int(path.split('/')[-1])
+            runs = check_runs_sequence[-1] if isinstance(check_runs_sequence[0], list) else check_runs_sequence
+            for r in runs:
+                if r['id'] == cid:
+                    return r
+            raise RuntimeError(f'missing check run {cid}')
+        if path == f'actions/runs/{WORKFLOW_RUN_ID}/jobs?per_page=100':
+            runs = check_runs_sequence[-1] if isinstance(check_runs_sequence[0], list) else check_runs_sequence
+            latest = max(runs, key=lambda item: item['id'])
+            return _jobs_listing(latest['id'], conclusion=latest['conclusion'])
+        if path == f'issues/{PR_NUMBER}/comments?per_page=100':
+            return []
+        return []
+
+    return get
+
+
+class CiRerunBeforeRepair4045Tests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = TaskStore(Path(self.temp.name) / 'tasks')
+        self.repo_root = Path(self.temp.name) / 'repo'
+        (self.repo_root / 'tools' / 'llmtool' / 'tests').mkdir(parents=True)
+        (self.repo_root / 'tools' / 'llmtool' / 'tests' / 'test_alpha.py').write_text(
+            'import unittest\n', encoding='utf-8')
+        self.d6 = {
+            'root': str(self.repo_root),
+            'task_id': 'executor-1',
+            'result_head': HEAD,
+            'recorded_result_head': HEAD,
+            'registered_result_head': HEAD,
+            'dirty': False,
+            'state': 'CLEAN',
+        }
+
+    def test_one_rerun_recorded_before_request_and_pass_continues_with_no_repair(self):
+        task_id = _create_task(self.store)
+        run_1 = _check_run(AGGREGATE_JOB_ID_1, 'failure')
+        run_2 = _check_run(AGGREGATE_JOB_ID_2, 'success')
+        check_runs_state = [[run_1]]
+        events = []
+
+        def rerun_call(wf_id):
+            # Marker must already be recorded on the Task before GitHub is asked.
+            rec = self.store.get(task_id)
+            self.assertTrue(task_advance._has_ci_rerun_marker(
+                rec, task_id, HEAD, LINUX_CHECK, task_advance.CI_RERUN_REQUESTED))
+            events.append(('rerun', wf_id))
+            check_runs_state.append([run_1, run_2])
+
+        logs = {
+            SHARD_1_JOB_ID: 'FAIL: test_one (test_alpha.AlphaTests.test_one)\nAssertionError: 1 != 2\n',
+        }
+        repairs = []
+        dispatches = []
+        with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
+                patch.object(task_advance, '_review_outcomes', return_value=[]):
+            first = task_advance.advance(
+                task_id=task_id, store=self.store, pr_number=PR_NUMBER,
+                github_get=_github_standin(check_runs_state),
+                job_log_fetch=lambda jid: logs.get(jid),
+                ci_rerun_call=rerun_call,
+                repair_review_call=lambda **kw: repairs.append(kw) or {},
+                dispatch_review_call=lambda **kw: dispatches.append(kw) or {'state': 'DISPATCHED'},
+            )
+            second = task_advance.advance(
+                task_id=task_id, store=self.store, pr_number=PR_NUMBER,
+                github_get=_github_standin(check_runs_state),
+                job_log_fetch=lambda jid: logs.get(jid),
+                ci_rerun_call=rerun_call,
+                repair_review_call=lambda **kw: repairs.append(kw) or {},
+                dispatch_review_call=lambda **kw: dispatches.append(kw) or {'state': 'DISPATCHED'},
+            )
+
+        self.assertEqual(first['step'], 'WAITING_CI')
+        self.assertEqual(first['codes'], [task_advance.CI_RERUN_REQUESTED])
+        self.assertEqual(events, [('rerun', WORKFLOW_RUN_ID)])
+        self.assertEqual(repairs, [])
+        self.assertEqual(second['step'], 'DISPATCH_REVIEW')
+        self.assertEqual(len(dispatches), 1)
+        rec = self.store.get(task_id)
+        self.assertTrue(task_advance._has_ci_rerun_marker(
+            rec, task_id, HEAD, LINUX_CHECK, task_advance.CI_RERUN_PASSED))
+
+    def test_second_failure_repairs_with_both_attempts_failing_tests_and_no_second_rerun(self):
+        task_id = _create_task(self.store)
+        run_1 = _check_run(AGGREGATE_JOB_ID_1, 'failure')
+        run_2 = _check_run(AGGREGATE_JOB_ID_2, 'failure')
+        check_runs_state = [[run_1]]
+        rerun_calls = []
+        logs_by_attempt = [
+            'FAIL: test_attempt_one (test_alpha.AlphaTests.test_attempt_one)\nAssertionError: a\n',
+            'FAIL: test_attempt_two (test_alpha.AlphaTests.test_attempt_two)\nAssertionError: b\n',
+        ]
+
+        def rerun_call(wf_id):
+            rerun_calls.append(wf_id)
+            check_runs_state.append([run_1, run_2])
+
+        def job_log_fetch(jid):
+            if jid == SHARD_1_JOB_ID:
+                return logs_by_attempt[len(check_runs_state) - 1]
+            return None
+
+        repairs = []
+
+        def repair_call(**kw):
+            repairs.append(kw)
+            packet, _ = review_repair._ci_failure(
+                self.store.get(task_id), executor_task='executor-1',
+                pr_number=PR_NUMBER, ci_failure=kw['ci_failure'],
+            )
+            return {'packet': packet}
+
+        with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
+                patch.object(task_advance, '_review_outcomes', return_value=[]):
+            first = task_advance.advance(
+                task_id=task_id, store=self.store, pr_number=PR_NUMBER,
+                github_get=_github_standin(check_runs_state),
+                job_log_fetch=job_log_fetch,
+                ci_rerun_call=rerun_call,
+                repair_review_call=repair_call,
+            )
+            second = task_advance.advance(
+                task_id=task_id, store=self.store, pr_number=PR_NUMBER,
+                github_get=_github_standin(check_runs_state),
+                job_log_fetch=job_log_fetch,
+                ci_rerun_call=rerun_call,
+                repair_review_call=repair_call,
+            )
+
+        self.assertEqual(first['step'], 'WAITING_CI')
+        self.assertEqual(rerun_calls, [WORKFLOW_RUN_ID])
+        self.assertEqual(second['step'], 'CI_FAILED')
+        self.assertEqual(second['codes'], [])
+        self.assertEqual(len(repairs), 1)
+        packet_text = second['result']['packet']['reviewer_text_excerpt_untrusted_data']
+        self.assertIn('test_attempt_one (test_alpha.AlphaTests.test_attempt_one)', packet_text)
+        self.assertIn('test_attempt_two (test_alpha.AlphaTests.test_attempt_two)', packet_text)
+        rec = self.store.get(task_id)
+        self.assertTrue(task_advance._has_ci_rerun_marker(
+            rec, task_id, HEAD, LINUX_CHECK, task_advance.CI_RERUN_FAILED))
+
+    def test_no_rerun_when_failing_module_is_pr_changed_test_module(self):
+        changed_test = 'tools/llmtool/tests/test_alpha.py'
+        task_id = _create_task(self.store, pr_changed_files=(changed_test,))
+        run_1 = _check_run(AGGREGATE_JOB_ID_1, 'failure')
+        rerun_calls = []
+        repairs = []
+        logs = {
+            SHARD_1_JOB_ID: 'FAIL: test_one (test_alpha.AlphaTests.test_one)\nAssertionError: 1\n',
+        }
+        pr_files = [
+            {'filename': 'tools/llmtool/llmtool/task_advance.py', 'status': 'modified'},
+            {'filename': changed_test, 'status': 'modified'},
+        ]
+        with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
+                patch.object(task_advance, '_review_outcomes', return_value=[]):
+            res = task_advance.advance(
+                task_id=task_id, store=self.store, pr_number=PR_NUMBER,
+                github_get=_github_standin([[run_1]], pr_files=pr_files),
+                job_log_fetch=lambda jid: logs.get(jid),
+                ci_rerun_call=lambda wf_id: rerun_calls.append(wf_id),
+                repair_review_call=lambda **kw: repairs.append(kw) or {'state': 'DISPATCHED'},
+            )
+        self.assertEqual(res['step'], 'CI_FAILED')
+        self.assertEqual(rerun_calls, [])
+        self.assertEqual(len(repairs), 1)
+
+    def test_no_rerun_when_policy_is_zero_and_policy_accepts_zero_and_one(self):
+        task_id = _create_task(self.store)
+        run_1 = _check_run(AGGREGATE_JOB_ID_1, 'failure')
+        rerun_calls = []
+        repairs = []
+        logs = {
+            SHARD_1_JOB_ID: 'FAIL: test_one (test_alpha.AlphaTests.test_one)\nAssertionError: 1\n',
+        }
+        with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
+                patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                patch.object(rp, 'ci_rerun_before_repair_max', return_value=0):
+            res = task_advance.advance(
+                task_id=task_id, store=self.store, pr_number=PR_NUMBER,
+                github_get=_github_standin([[run_1]]),
+                job_log_fetch=lambda jid: logs.get(jid),
+                ci_rerun_call=lambda wf_id: rerun_calls.append(wf_id),
+                repair_review_call=lambda **kw: repairs.append(kw) or {'state': 'DISPATCHED'},
+            )
+        self.assertEqual(res['step'], 'CI_FAILED')
+        self.assertEqual(rerun_calls, [])
+        self.assertEqual(len(repairs), 1)
+
+        base = {
+            'schema_version': 1, 'repair_max': 5, 'parent_debug_max': 3,
+            'group_debug_max': 3, 'child_max': 3, 'replan_max': 1,
+            'test_fail_max': 5, 'review_fail_max': 6,
+            'waiting_notify_after_hours': 24,
+        }
+        for valid in (0, 1):
+            p = Path(self.temp.name) / f'policy_{valid}.json'
+            p.write_text(json.dumps(dict(base, ci_rerun_before_repair_max=valid)), encoding='utf-8')
+            self.assertEqual(rp.ci_rerun_before_repair_max(p), valid)
+            self.assertEqual(_DRIFT.RULE_SCHEMAS['policy.json'].errors(
+                dict(base, ci_rerun_before_repair_max=valid), '$'), [])
+        for bad in (-1, 2, True, '1'):
+            p = Path(self.temp.name) / f'policy_bad_{bad}.json'
+            p.write_text(json.dumps(dict(base, ci_rerun_before_repair_max=bad)), encoding='utf-8')
+            with self.assertRaises(LLMToolError):
+                rp.load_policy(p)
+            self.assertTrue(_DRIFT.RULE_SCHEMAS['policy.json'].errors(
+                dict(base, ci_rerun_before_repair_max=bad), '$'))
+
+    def test_refused_request_or_unwritable_record_falls_through_to_repair(self):
+        task_id = _create_task(self.store)
+        run_1 = _check_run(AGGREGATE_JOB_ID_1, 'failure')
+        logs = {
+            SHARD_1_JOB_ID: 'FAIL: test_one (test_alpha.AlphaTests.test_one)\nAssertionError: 1\n',
+        }
+        repairs = []
+
+        def refused_rerun(_wf_id):
+            raise LLMToolError('CI_RERUN_REFUSED')
+
+        with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
+                patch.object(task_advance, '_review_outcomes', return_value=[]):
+            res_refused = task_advance.advance(
+                task_id=task_id, store=self.store, pr_number=PR_NUMBER,
+                github_get=_github_standin([[run_1]]),
+                job_log_fetch=lambda jid: logs.get(jid),
+                ci_rerun_call=refused_rerun,
+                repair_review_call=lambda **kw: repairs.append(kw) or {'state': 'DISPATCHED'},
+            )
+        self.assertEqual(res_refused['step'], 'CI_FAILED')
+        self.assertEqual(len(repairs), 1)
+
+        # Unwritable store must not invoke GitHub rerun at all and must fall through.
+        task_id_2 = _create_task(self.store)
+        rec_2 = self.store.get(task_id_2)
+        unwritable_store = type('ReadOnlyStore', (), {
+            'get': lambda _self, _tid: rec_2,
+            'task_ids': lambda _self: [task_id_2],
+        })()
+        rerun_calls = []
+        repairs_2 = []
+        with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
+                patch.object(task_advance, '_review_outcomes', return_value=[]):
+            res_unwritable = task_advance.advance(
+                task_id=task_id_2, store=unwritable_store, pr_number=PR_NUMBER,
+                github_get=_github_standin([[run_1]]),
+                job_log_fetch=lambda jid: logs.get(jid),
+                ci_rerun_call=lambda wf_id: rerun_calls.append(wf_id),
+                repair_review_call=lambda **kw: repairs_2.append(kw) or {'state': 'DISPATCHED'},
+            )
+        self.assertEqual(res_unwritable['step'], 'CI_FAILED')
+        self.assertEqual(rerun_calls, [])
+        self.assertEqual(len(repairs_2), 1)
+
+    def test_plan_mode_names_step_and_makes_no_request_and_skips_2491_remote_test(self):
+        # PR also changes an unrelated test_beta.py (not the failing test_alpha.py):
+        # #2491 would normally turn WAITING_CI into RUN_REMOTE_TEST, but ci_routed
+        # WAITING_CI must stay WAITING_CI with CI_RERUN_REQUESTED.
+        beta = 'tools/llmtool/tests/test_beta.py'
+        (self.repo_root / beta).write_text('import unittest\n', encoding='utf-8')
+        task_id = _create_task(self.store, pr_changed_files=(beta,))
+        run_1 = _check_run(AGGREGATE_JOB_ID_1, 'failure')
+        logs = {
+            SHARD_1_JOB_ID: 'FAIL: test_one (test_alpha.AlphaTests.test_one)\nAssertionError: 1\n',
+        }
+        pr_files = [
+            {'filename': 'tools/llmtool/llmtool/task_advance.py', 'status': 'modified'},
+            {'filename': beta, 'status': 'modified'},
+        ]
+        rerun_calls = []
+        remote_calls = []
+        with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
+                patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                patch.object(task_advance, '_run_remote_test',
+                             side_effect=lambda *a, **kw: remote_calls.append(a) or {}):
+            planned = task_advance.plan_advance(
+                task_id=task_id, store=self.store, pr_number=PR_NUMBER,
+                github_get=_github_standin([[run_1]], pr_files=pr_files),
+                job_log_fetch=lambda jid: logs.get(jid),
+                ci_rerun_call=lambda wf_id: rerun_calls.append(wf_id),
+            )
+        self.assertEqual(planned['step'], 'WAITING_CI')
+        self.assertEqual(planned['codes'], [task_advance.CI_RERUN_REQUESTED])
+        self.assertEqual(rerun_calls, [])
+        self.assertEqual(remote_calls, [])
+        self.assertFalse(task_advance._has_ci_rerun_marker(
+            self.store.get(task_id), task_id, HEAD, LINUX_CHECK))
+
+
+if __name__ == '__main__':
+    unittest.main()

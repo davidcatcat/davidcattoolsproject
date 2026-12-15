@@ -122,7 +122,10 @@ class PolicyNewKeysTests(unittest.TestCase):
             "repair_max", "parent_debug_max", "group_debug_max", "child_max",
             "replan_max", "test_fail_max", "review_fail_max",
             "waiting_notify_after_hours"))
-        self.assertEqual(rp.OPTIONAL_POLICY_LIMITS, {"timeout_continuation_max": (0, 3)})
+        self.assertEqual(rp.OPTIONAL_POLICY_LIMITS, {
+            "timeout_continuation_max": (0, 3),
+            "ci_rerun_before_repair_max": (0, 1),
+        })
         self.assertEqual(
             rp.load_policy(self._write(dict(BASE, timeout_continuation_max=3))),
             dict(BASE, timeout_continuation_max=3))

@@ -49,7 +49,11 @@ SAME_FAMILY_ROUTE_REVIEWERS = frozenset((
     ('claude', 'claude-reviewer'), ('claude', 'agy-reviewer'),
     ('codex', 'codex-reviewer')))
 # #1815 T3: optional limits as key -> (min, max); an absent key keeps its caller default.
-OPTIONAL_POLICY_LIMITS = {'timeout_continuation_max': (0, 3)}
+# #4045: ci_rerun_before_repair_max (0..1) caps failed-job reruns per head before CI repair;
+# absent defaults to CI_RERUN_BEFORE_REPAIR_MAX (0, off); shipped policy.json sets 1.
+OPTIONAL_POLICY_LIMITS = {'timeout_continuation_max': (0, 3),
+                          'ci_rerun_before_repair_max': (0, 1)}
+CI_RERUN_BEFORE_REPAIR_MAX = 0
 # #2281 L0b: optional AI-set limits, each a positive integer (>= 1) with no
 # upper validation bound. An absent key keeps its caller default; a present key
 # of the wrong type, zero or negative refuses POLICY_INVALID. Rows: 2 large-file
@@ -178,7 +182,8 @@ _MAX_BYTES = 16 * 1024
 from .repair_policy_limits import (  # noqa: E402
     _author_route_map_ok, _refuse, ai_debug_excerpt_max_chars,
     assignment_expiry_seconds, assignment_wait_seconds,
-    ci_excerpt_max_lines, claude_review_envelope_limit_bytes,
+    ci_excerpt_max_lines, ci_rerun_before_repair_max,
+    claude_review_envelope_limit_bytes,
     committed_result_carries_max,
     formal_reviewer_by_author_route, formal_reviewer_order, gw_agent_max_turns,
     load_policy, local_test_timeout_seconds, mac_ci_label_no_run_wait_seconds,

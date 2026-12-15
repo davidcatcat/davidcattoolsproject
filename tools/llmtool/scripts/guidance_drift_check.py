@@ -348,6 +348,8 @@ RULE_SCHEMAS: dict[str, Any] = {
         "waiting_notify_after_hours": Int(1),
     }, {
         "timeout_continuation_max": Int(0, 3),
+        # #4045: max failed-job reruns per head before a CI repair (0 = off, 1 = once).
+        "ci_rerun_before_repair_max": Int(0, 1),
         # #2281 L0b: same rule as repair_policy's optional positive keys
         # (>= 1, no upper bound); limit table rows 2, 9, 10, 12, 13, 14, 15,
         # 16, 17, 18, 19 and 20, plus the #2537 turn cap. Every key that
