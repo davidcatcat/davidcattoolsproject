@@ -142,6 +142,17 @@ class OwnRepositoryRulesTests(unittest.TestCase):
 
     def _dispatch_review(self, repo_root, reviewer_key, store):
         executor = SimpleNamespace(root=str(repo_root), common_dir=str(repo_root / '.git'))
+        selected = os.environ.get(trust.PROJECT_ENV)
+        selected_trust = mock.Mock(side_effect=AssertionError('no project selected'))
+        if selected is not None:
+            # #2793: with a project selected, the review runs only from that
+            # project's own worktree record, which is checked before the rules;
+            # the record here agrees so the rules check is what is exercised.
+            from llmtool.task_completion_part2 import PROJECT_NO_ENVIRONMENT
+            executor.project_id = selected
+            executor.llmtool_environment = PROJECT_NO_ENVIRONMENT
+            selected_trust = mock.Mock(return_value=SimpleNamespace(
+                project_id=selected, canonical_root=str(repo_root)))
         preflight = (review_cards_fixtures.TASK, executor,
                      review_cards_fixtures.HEAD, 'f' * 40, reviewer_key)
         roles = {
@@ -152,6 +163,7 @@ class OwnRepositoryRulesTests(unittest.TestCase):
         }
         create, send, bind, runner, renderer = (mock.Mock() for _ in range(5))
         with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
+                patch.object(review_dispatch.trust, 'load_trust', selected_trust), \
                 patch.object(review_dispatch.worker_dispatch, 'evaluate',
                              return_value=SimpleNamespace(allowed=True, reason_code='')), \
                 patch.object(review_dispatch, '_resolve_github_login',
