@@ -296,7 +296,8 @@ class IncidentRouteTests(_PolicyMixin, unittest.TestCase):
         return result, budgets
 
     def test_the_incident_call_gets_the_session_budget(self):
-        for count in (1, 5, 8, 30):
+        # Incident admission allows up to eight modules. TaskRouteTests covers 30.
+        for count in (1, 2, 5, 8):
             sent = []
 
             def transport(argv, script, timeout):
