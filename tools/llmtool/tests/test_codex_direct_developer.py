@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 import dataclasses
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -36,7 +37,17 @@ def _dispatcher_trust(root):
         fixture.schema_version, str(root), str(Path(root).parent / 'workspace'),
         str(Path(root).parent / 'workspace' / 'tasks'), repository,
         MappingProxyType({}), MappingProxyType({}), 'a' * 64, 'b' * 64)
-    return patch.object(task_submission_cli.trust, 'load_trust', return_value=loaded)
+    # #2793: the dispatcher anchor reads llmtool's own trust; with no project
+    # selected that is the same trust.json, so both readers get the fixture.
+    return _patch_both_trust_readers(loaded)
+
+
+@contextmanager
+def _patch_both_trust_readers(loaded):
+    with patch.object(task_submission_cli.trust, 'load_trust', return_value=loaded), \
+            patch.object(task_submission_cli, 'load_own_repository_trust',
+                         return_value=loaded):
+        yield
 
 
 import review_trust_fixture
