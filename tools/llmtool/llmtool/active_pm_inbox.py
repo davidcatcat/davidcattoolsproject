@@ -61,7 +61,7 @@ from .errors import LLMToolError
 from .store_fingerprint import fingerprint_directory
 from .task_index import TaskStatusIndex, record_key
 from .task_store import (PM_NATIVE_SESSION_ID, PM_SESSION_ADOPTIONS_MAX, SESSION_ID, TASK_ID,
-                         TaskStoreConflict)
+                         TaskStoreConflict, scans_in_one_pass)
 
 DEFAULT_WAIT_SECONDS = 540
 MAX_WAIT_SECONDS = 3600
@@ -695,8 +695,21 @@ def _session_records(store, session_key, *, include_idle=False):
 
     unreadable = 0
     records = []
-    task_ids = store.task_ids()
-    index = TaskStatusIndex(store)
+    if scans_in_one_pass(store):
+        # #3353: without the index, the full scan reads each record once.
+        index = TaskStatusIndex(store)
+        if not index.enabled:
+            for _task_id, record, error in store.scan_records():
+                if error is not None:
+                    unreadable += 1
+                    continue
+                if record.get('pm_session_id') == session_key and _active_pm_runtime(record):
+                    records.append(record)
+            return records, unreadable
+        task_ids = store.task_ids()
+    else:
+        task_ids = store.task_ids()
+        index = TaskStatusIndex(store)
     if not index.enabled:
         for task_id in task_ids:
             try:

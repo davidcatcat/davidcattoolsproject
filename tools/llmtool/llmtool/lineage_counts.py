@@ -1027,9 +1027,25 @@ def store_records(store):
     store.task_ids() is read once, then store.get() once per ID. None when the
     store is None, a read raises, a record is not a dict, an ID is not a
     non-empty str or repeats, or the store lists more than STORE_SCAN_MAX IDs.
+    #3353: a TaskStore gives the same answer from one read of each record.
     """
     if store is None:
         return None
+    from .task_store import scans_in_one_pass
+    if scans_in_one_pass(store):
+        try:
+            entries = store.scan_records(limit=STORE_SCAN_MAX)
+        except Exception:
+            return None
+        if entries is None:
+            return None
+        records = {}
+        for task_id, record, error in entries:
+            if (error is not None or type(record) is not dict or
+                    type(task_id) is not str or not task_id or task_id in records):
+                return None
+            records[task_id] = record
+        return records
     try:
         task_ids = list(store.task_ids())
     except Exception:
