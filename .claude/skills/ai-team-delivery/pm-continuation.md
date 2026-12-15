@@ -19,9 +19,9 @@ After recording the next decision, close out completed sessions and retire eligi
 
 ### Validate a Developer result before review (Owner 2026-11-02)
 
-`task advance` is the only normal flow: push -> PR -> exact-head tests on the PR head (EC2 by default) -> Linux CI -> review -> PASS -> mac-ci -> Mac CI -> merge with no main sync (M1, #1317); manual commands move to a recovery section.
+`task advance` is the only normal flow: push -> PR -> exact-head tests on the PR head (at the test place named in the deployment setting's `tests.exact_head`, or, on a machine with no deployment setting, by the earlier backend setting) -> Linux CI -> review -> PASS -> mac-ci -> Mac CI -> merge with no main sync (M1, #1317); manual commands move to a recovery section.
 
-Codex direct, AGY, OpenCode and home LLM `gw-agent` Developers do not run the Task's tests themselves. "Remote testing is handled by PM" in their reply means validating on the exact PR head before review (EC2 by default); it does not mean the PM runs the tests locally. A Developer result is not ready for review until the PM has validated it on the exact PR head before review.
+Codex direct, AGY, OpenCode and home LLM `gw-agent` Developers do not run the Task's tests themselves. "Remote testing is handled by PM" in their reply means validating on the exact PR head before review (at the test place named in the deployment setting's `tests.exact_head`, or, on a machine with no deployment setting, by the earlier backend setting); it does not mean the PM runs the tests locally. A Developer result is not ready for review until the PM has validated it on the exact PR head before review.
 
 An EC2 remote-test failure is environment-specific only when exact-head CI passed the same module at the same SHA. Do not start a repair from test evidence alone while review of that head is running: wait for its verdict and carry every finding into the repair.
 
@@ -33,7 +33,7 @@ When `task advance` cannot run, manual commands are recovery only:
 
 1. **Commit the result in its D6** without running tests inside it first. Local runs leave `__pycache__`, and ENV-2 then refuses the D6 (`D6_UNREGISTERED_LOCAL_STATE`, shown as `ENV_BOOTSTRAP_REJECTED`, #725). #775 fixed the env-probe `__pycache__` issue, but running tests in a D6 still creates `__pycache__`, so the no-tests-in-D6 rule remains. If anything stray appears, move it out; never delete Developer work.
 2. **Record the result head:** `d6_worktree_lifecycle.py --record-result-task-id <d6>`. Without this, remote-test refuses with `RECEIPT_HEAD_UNRECORDED` (or `RECEIPT_HEAD_MISMATCH` when the recorded head differs from `--sha`).
-3. **Run the Task's tests on EC2:** `llmtool task remote-test <task> --executor-task <d6> --sha <head> --ref refs/heads/<branch> --pr <N>`. Omit `--module` to use the admitted modules. Post the receipt on the PR: result, module, test count, head and receipt digest.
+3. **Run the Task's remote tests (for example on EC2):** `llmtool task remote-test <task> --executor-task <d6> --sha <head> --ref refs/heads/<branch> --pr <N>`. Omit `--module` to use the admitted modules. Post the receipt on the PR: result, module, test count, head and receipt digest.
 4. **Then request the formal review** of that exact head.
 
 ### Dispatch hygiene
