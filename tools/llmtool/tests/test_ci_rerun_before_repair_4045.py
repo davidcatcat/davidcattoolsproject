@@ -119,7 +119,8 @@ def _create_task(store, *, pr_changed_files=()):
     }
     receipt['receipt_digest'] = hashlib.sha256(_json_bytes(receipt)).hexdigest()
     record['remote_test_receipts'] = [receipt]
-    store.create(record)
+    with patch.object(TaskStore, '_gate_created_developer', return_value=None):
+        store.create(record)
     return task_id
 
 
@@ -239,7 +240,8 @@ class CiRerunBeforeRepair4045Tests(unittest.TestCase):
         repairs = []
         dispatches = []
         with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
-                patch.object(task_advance, '_review_outcomes', return_value=[]):
+                patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                patch.object(task_advance.formal_review_setting, 'required', return_value=True):
             first = task_advance.advance(
                 task_id=task_id, store=self.store, pr_number=PR_NUMBER,
                 github_get=_github_standin(check_runs_state),
@@ -298,7 +300,8 @@ class CiRerunBeforeRepair4045Tests(unittest.TestCase):
             return {'packet': packet}
 
         with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
-                patch.object(task_advance, '_review_outcomes', return_value=[]):
+                patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                patch.object(task_advance.formal_review_setting, 'required', return_value=True):
             first = task_advance.advance(
                 task_id=task_id, store=self.store, pr_number=PR_NUMBER,
                 github_get=_github_standin(check_runs_state),
@@ -340,7 +343,8 @@ class CiRerunBeforeRepair4045Tests(unittest.TestCase):
             {'filename': changed_test, 'status': 'modified'},
         ]
         with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
-                patch.object(task_advance, '_review_outcomes', return_value=[]):
+                patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                patch.object(task_advance.formal_review_setting, 'required', return_value=True):
             res = task_advance.advance(
                 task_id=task_id, store=self.store, pr_number=PR_NUMBER,
                 github_get=_github_standin([[run_1]], pr_files=pr_files),
@@ -406,7 +410,8 @@ class CiRerunBeforeRepair4045Tests(unittest.TestCase):
             raise LLMToolError('CI_RERUN_REFUSED')
 
         with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
-                patch.object(task_advance, '_review_outcomes', return_value=[]):
+                patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                patch.object(task_advance.formal_review_setting, 'required', return_value=True):
             res_refused = task_advance.advance(
                 task_id=task_id, store=self.store, pr_number=PR_NUMBER,
                 github_get=_github_standin([[run_1]]),
@@ -427,7 +432,8 @@ class CiRerunBeforeRepair4045Tests(unittest.TestCase):
         rerun_calls = []
         repairs_2 = []
         with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
-                patch.object(task_advance, '_review_outcomes', return_value=[]):
+                patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                patch.object(task_advance.formal_review_setting, 'required', return_value=True):
             res_unwritable = task_advance.advance(
                 task_id=task_id_2, store=unwritable_store, pr_number=PR_NUMBER,
                 github_get=_github_standin([[run_1]]),
