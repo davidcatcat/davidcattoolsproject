@@ -51,6 +51,13 @@ _SESSION_FILE_MAX_BYTES = 16 * 1024 * 1024
 # provider answers with the model it really served, which is what gets recorded.
 _ROUTING_ALIASES = frozenset({'gw'})
 _AUDIT_TOOLS = frozenset({'list_dir', 'read_file', 'grep', 'apply_edit', 'finish'})
+# #4202: the gateway's command tool. A run admits it in audit records only when
+# its task asked for it; _AUDIT_TOOLS itself never names it (read-scope advice).
+_COMMAND_TOOL = 'run_command'
+_COMMANDS_FIELD = 'allow_commands'
+# Bounds of the reported command records (count, characters per command).
+_MAX_COMMAND_RECORDS = 64
+_MAX_COMMAND_CHARS = 256
 # The Task error code is at most 64 characters and starts with
 # DEVELOPER_GW_AGENT_BLOCKED_, so a longer reason would be cut off.
 _TOOL_FAILURE = re.compile(r'[A-Z0-9_]{1,37}\Z')
@@ -92,13 +99,40 @@ def _normalize_gw_agent_partial_usage(value):
     return _normalize_gw_agent_usage(dict(value, status='REPORTED'))
 
 
-def _last_tool_failure(audit_lines):
+def _audit_tools(allow_commands=False):
+    """Tool names accepted in a run's audit records; the command tool only on opt-in."""
+    return _AUDIT_TOOLS | {_COMMAND_TOOL} if allow_commands is True else _AUDIT_TOOLS
+
+
+def _commands_requested(task):
+    """True only when a task request asks for the command tool with a plain True."""
+    return type(task) is dict and task.get(_COMMANDS_FIELD) is True
+
+
+def _command_records(value):
+    """Return the gateway's command list as bounded fixed-shape records, or None.
+
+    Each record is {'command': str, 'truncated': bool}; at most
+    _MAX_COMMAND_RECORDS records of at most _MAX_COMMAND_CHARS characters are
+    kept, and the number left out is returned beside them.
+    """
+    if type(value) is not list or any(type(item) is not str for item in value):
+        return None
+    records = [{'command': item[:_MAX_COMMAND_CHARS],
+                'truncated': len(item) > _MAX_COMMAND_CHARS}
+               for item in value[:_MAX_COMMAND_RECORDS]]
+    return records, len(value) - len(records)
+
+
+def _last_tool_failure(audit_lines, allow_commands=False):
     """Return a bounded TOOL_CODE from verified audit metadata, or None.
 
     A failed write outranks later reads: a model that cannot write usually
     probes around afterwards, and those reads are symptoms. Audit records hold
-    fixed tool names and codes, never model or provider text.
+    fixed tool names and codes, never model or provider text. The command tool
+    counts only for a run whose task asked for it (#4202).
     """
+    tools = _audit_tools(allow_commands)
     last = last_write = None
     for line in audit_lines:
         try:
@@ -106,7 +140,7 @@ def _last_tool_failure(audit_lines):
         except (UnicodeError, ValueError, RecursionError):
             continue
         if (type(record) is not dict or record.get('type') != 'tool' or
-                record.get('ok') is not False or record.get('tool') not in _AUDIT_TOOLS or
+                record.get('ok') is not False or record.get('tool') not in tools or
                 type(record.get('code')) is not str):
             continue
         reason = record['tool'].upper() + '_' + record['code']
@@ -163,7 +197,8 @@ def _canonical(value):
 
 
 def _scope_digest(task):
-    # Mirrors Task.scope_fields() and the README's canonical JSON golden vector.
+    # Mirrors Task.scope_fields() and the README's canonical JSON golden vector;
+    # the gateway adds allow_commands only when it is true (#4202).
     scope = {
         'read_paths': sorted(set(task['read_paths'])),
         'write_paths': sorted(set(task['write_paths'])),
@@ -171,6 +206,8 @@ def _scope_digest(task):
         'data_class': task['data_class'],
         'budgets': dict(sorted(task['budgets'].items())),
     }
+    if _commands_requested(task):
+        scope[_COMMANDS_FIELD] = True
     return hashlib.sha256(_canonical(scope)).hexdigest()
 
 
@@ -308,6 +345,7 @@ class GwAgentRoute(DeveloperRoute):
             raise RouteError('GW_AGENT_CONFIG_INVALID')
         self.allowed_data_classes = frozenset(classes)
         self._result = None
+        self._allow_commands = False
         self._tool_failure = None
         self._resolved_session_id = None
         self.audit_copy_path = None
@@ -353,14 +391,17 @@ class GwAgentRoute(DeveloperRoute):
         if session_home is not None:
             value['session_home'] = session_home
         self._validated_request = value
+        self._allow_commands = False
         task = value.get('task')
         if type(task) is not dict:
             raise RouteError('GW_AGENT_TASK_INVALID')
         required = {'schema_version', 'task_id', 'source_sha', 'goal', 'acceptance',
                     'read_paths', 'write_paths', 'egress_basis', 'data_class',
                     'budgets', 'findings'}
-        if set(task) - required:
+        if set(task) - required - {_COMMANDS_FIELD}:
             raise RouteError('GW_AGENT_TASK_UNKNOWN_FIELDS')
+        if _COMMANDS_FIELD in task and type(task[_COMMANDS_FIELD]) is not bool:
+            raise RouteError('GW_AGENT_REQUEST_INVALID')
         for field in sorted(required - {'findings'} - set(task)):
             raise RouteError('GW_AGENT_TASK_' + field.upper() + '_MISSING')
         task.setdefault('findings', [])
@@ -406,6 +447,7 @@ class GwAgentRoute(DeveloperRoute):
                 raise RouteError('GW_AGENT_TASK_BUDGET_' + field.upper() + '_INVALID')
         if set(budgets) != set(_GATEWAY_BUDGETS):
             raise RouteError('GW_AGENT_TASK_BUDGETS_INVALID')
+        self._allow_commands = _commands_requested(task)
         return value
 
     def prepare_files(self, tmpdir, request):
@@ -481,6 +523,10 @@ class GwAgentRoute(DeveloperRoute):
             except Exception:
                 raise RouteError('GW_AGENT_SESSION_UNAVAILABLE') from None
         task = dict(request['task'])
+        # #4202: the gateway field is written only when true, so an absent or
+        # false value leaves the task file and scope digest as before.
+        if not _commands_requested(task):
+            task.pop(_COMMANDS_FIELD, None)
         gateway_data_class = self.data_class_map.get(
             task.get('data_class'), task.get('data_class'))
         if gateway_data_class not in self.allowed_data_classes:
@@ -620,6 +666,11 @@ class GwAgentRoute(DeveloperRoute):
                 (result['status'] != 'DONE' and
                  (type(result['code']) is not str or not result['code']))):
             raise RouteError('GW_AGENT_OUTPUT_INVALID')
+        commands = None
+        if self._allow_commands:
+            commands = _command_records(result.get('commands'))
+            if commands is None:
+                raise RouteError('GW_AGENT_OUTPUT_INVALID')
         self._status = result['status']
         self._gateway_code = result['code']
         if ((self.expected_served_model is None or
@@ -627,10 +678,13 @@ class GwAgentRoute(DeveloperRoute):
                 self._validated_request is not None):
             self._validated_request['model'] = result['served_model']
         # #2503: the reply is kept for the PM and bounded to 8 KiB when stored.
-        return {'status': result['status'], 'summary': result['summary'][:64 * 1024],
-                'session_id': result.get('session_id'),
-                'usage': _normalize_gw_agent_usage(result.get('usage')),
-                'changed_paths': result['changed_paths']}
+        parsed = {'status': result['status'], 'summary': result['summary'][:64 * 1024],
+                  'session_id': result.get('session_id'),
+                  'usage': _normalize_gw_agent_usage(result.get('usage')),
+                  'changed_paths': result['changed_paths']}
+        if commands is not None:
+            parsed['commands'], parsed['commands_omitted'] = commands
+        return parsed
 
     def reported_usage(self):
         """Return the normalized cumulative usage of this result, or None.
@@ -766,7 +820,7 @@ class GwAgentRoute(DeveloperRoute):
             if (type(expected) is not str or not re.fullmatch(r'[0-9a-f]{64}', expected) or
                     expected != actual):
                 raise RouteError('GW_AGENT_AUDIT_INVALID')
-            self._tool_failure = _last_tool_failure(lines)
+            self._tool_failure = _last_tool_failure(lines, self._allow_commands)
             # Audit copies are retained outside the D6 and pruned after 30 days.
             audit_dir = tempfile.mkdtemp(prefix='llmtool-gw-agent-audit-')
             os.chmod(audit_dir, 0o700)
