@@ -1241,9 +1241,27 @@ class CrossAccountDeliveryReceiptTests(unittest.TestCase):
         self.fx.transcript(SESSION_B, self.fx.account_b)  # a transcript alone is no claim
         for extra in ((), ('--wait', '--timeout', '0.2')):
             with self.subTest(extra=extra):
-                started = time.monotonic()
-                code, result = self.receipt(aid, None, *extra)
-                self.assertLess(time.monotonic() - started, 5)
+                now = [1000.0]
+                sleeps = []
+
+                def monotonic():
+                    return now[0]
+
+                def sleep(seconds):
+                    sleeps.append(seconds)
+                    now[0] += seconds
+                    if len(sleeps) > 1000:
+                        raise AssertionError('receipt wait did not stop at its timeout')
+
+                with patch.object(dispatch_tool, 'time', SimpleNamespace(
+                        monotonic=monotonic, sleep=sleep)):
+                    code, result = self.receipt(aid, None, *extra)
+                if extra:
+                    self.assertTrue(sleeps)
+                    self.assertTrue(all(0 < seconds <= 0.01 for seconds in sleeps))
+                    self.assertGreaterEqual(now[0], 1000.2)
+                else:
+                    self.assertEqual(sleeps, [])
                 self.assertEqual((code, result['result'], result['reason']),
                                  (1, 'NOT_DELIVERED', 'ASSIGNMENT_NOT_CLAIMED'))
                 self.assertIsNone(result['claim'])
