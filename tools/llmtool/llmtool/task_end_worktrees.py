@@ -53,6 +53,7 @@ import sys
 import tempfile
 
 from .resource_locator import ResourceLocatorError, locate_resource, script_candidate_dirs
+from .trust import PROJECT_ENV
 from .task_status import derive_state
 from .task_worktree_names import worktree_names
 from .worktree_end_decision import FACTS, KEEP, SAVE_THEN_DELETE, decide
@@ -68,6 +69,7 @@ WOULD_DELETE = 'WOULD_DELETE'
 
 REASON_TASK_NOT_ENDED = 'TASK_NOT_ENDED'
 REASON_NOT_REGISTERED = 'NOT_REGISTERED'
+REASON_PROJECT_MISMATCH = 'PROJECT_MISMATCH'
 REASON_FACT_UNKNOWN = 'FACT_UNKNOWN'
 REASON_TASK_UNFINISHED = 'TASK_UNFINISHED'
 REASON_PROCESS_IN_USE = 'PROCESS_IN_USE'
@@ -175,7 +177,8 @@ class EndEnvironment:
     True when the saved file is intact.  ``remove(names, discard)`` sends the
     names to the lifecycle script and returns a mapping name -> result.  When
     the ended Task's record proves a squash merge it is called as
-    ``remove(names, discard, squash)`` with the ``SquashEvidence``.
+    ``remove(names, discard, squash)`` with the ``SquashEvidence``. A matched
+    project record also supplies the keyword argument ``project``.
     """
 
     registry_record: object
@@ -526,6 +529,29 @@ def _run_git(cwd, *args, text=True):
     return result.stdout
 
 
+def project_git_reads_safe(root):
+    """Check local settings and gitlinks before status or a private diff.
+
+    Like the lifecycle check, repeat this in the actual worktree. Creation
+    cannot vouch for per-worktree config or changes made since checkout.
+    _run_git disables hooks, fsmonitor, global config and lazy fetching.
+    """
+    keys = _run_git(root, 'config', '--name-only', '--list', '-z', text=False)
+    if not keys or not keys.endswith(b'\0'):
+        return False
+    for key in keys[:-1].lower().split(b'\0'):
+        if (not key or key.startswith((b'filter.', b'include.', b'includeif.', b'submodule.')) or
+                key in (b'diff.external', b'core.alternaterefscommand', b'extensions.partialclone') or
+                (key.startswith(b'diff.') and key.endswith((b'.command', b'.textconv'))) or
+                (key.startswith(b'remote.') and key.endswith((b'.promisor', b'.partialclonefilter')))):
+            return False
+    if os.path.lexists(Path(root) / '.gitmodules'):
+        return False
+    staged = _run_git(root, 'ls-files', '--stage', '-z', text=False)
+    return staged is not None and not any(
+        item.startswith(b'160000 ') for item in staged.split(b'\0'))
+
+
 def _process_uses(root):
     """True when a running process uses the worktree; None when unknown."""
     lsof = None
@@ -722,6 +748,11 @@ def _handle(entry, environment, ended, ended_task_id, ended_record=None,
         return _keep(entry, REASON_NOT_REGISTERED)
     if not _valid_registration(registry_record, entry.name):
         return _keep(entry, REASON_NOT_REGISTERED)
+    project = registry_record.get('project_id')
+    if (project != os.environ.get(PROJECT_ENV) or
+            (project is not None and (type(project) is not str or not project)) or
+            (project is None and registry_record.get('llmtool_environment') is not None)):
+        return _keep(entry, REASON_PROJECT_MISMATCH)
     root = registry_record['root_realpath']
     if _already_gone(registry_record):
         # The folder is gone, so no fact can be read; the record already says
@@ -763,11 +794,9 @@ def _handle(entry, environment, ended, ended_task_id, ended_record=None,
             return _keep(entry, REASON_SAVE_UNVERIFIED)
 
     try:
-        if squash is None:
-            results = environment.remove([entry.name], discard)
-        else:
-            # The script compares the evidence with HEAD and still decides.
-            results = environment.remove([entry.name], discard, squash)
+        options = {} if project is None else {'project': project}
+        evidence = () if squash is None else (squash,)
+        results = environment.remove([entry.name], discard, *evidence, **options)
     except Exception:
         results = None
     result = results.get(entry.name) if isinstance(results, Mapping) else None
@@ -985,7 +1014,7 @@ def _lifecycle_results(completed, name):
     return found
 
 
-def _lifecycle_remove(canonical_root, names, discard, squash=None):
+def _lifecycle_remove(canonical_root, names, discard, squash=None, *, project=None):
     """Send names to the lifecycle script; return name -> lifecycle result."""
     try:
         script = locate_resource(
@@ -997,6 +1026,8 @@ def _lifecycle_remove(canonical_root, names, discard, squash=None):
     for name in names:
         command = [sys.executable, '-B', str(script), '--repo-root',
                    str(canonical_root), '--retire-task-id', name]
+        if project is not None:
+            command.extend(('--project', project))
         if discard:
             command.extend(('--discard-uncommitted', name))
         if squash is not None:
@@ -1054,6 +1085,8 @@ def default_environment(canonical_root, tasks_root, *, store=None):
         return records
 
     def facts(name, root, ended_task_id, records):
+        if os.environ.get(PROJECT_ENV) is not None and not project_git_reads_safe(root):
+            return None
         return _worktree_facts(name, root, ended_task_id, records)
 
     def save_changes(name, root):
@@ -1062,8 +1095,9 @@ def default_environment(canonical_root, tasks_root, *, store=None):
     def verify_saved(name, saved):
         return _verify_private(saved)
 
-    def remove(names, discard, squash=None):
-        return _lifecycle_remove(canonical_root, names, discard, squash)
+    def remove(names, discard, squash=None, *, project=None):
+        options = {} if project is None else {'project': project}
+        return _lifecycle_remove(canonical_root, names, discard, squash, **options)
 
     return EndEnvironment(registry_record, task_records, facts, save_changes,
                           verify_saved, remove)
