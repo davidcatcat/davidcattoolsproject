@@ -103,7 +103,8 @@ class LocalDelegateTests(unittest.TestCase):
         self.check(records, 'codex', runners[0].call_args_list, saved['developer'],
                    refuse, error.direct_codex_code,
                    prompt_bytes=codex.MAX_PROMPT_BYTES, stderr_bytes=codex.MAX_STDERR_BYTES,
-                   changed_entries=cli.DEVELOPER_TASK_MAX_PATHS, changed_bytes=64 * 1024)
+                   changed_entries=cli.DEVELOPER_TASK_MAX_PATHS,
+                   changed_bytes=base.HARD_MAX_DIFF_BYTES)
 
     def test_codex_bounds_without_stdout_cap_and_error(self):
         self.codex_run(False)
