@@ -427,11 +427,19 @@ class AgentLoop:
                 self.out_tokens += reply.usage['output_tokens']
                 self.unreported_calls -= 1
             calls = msg.get('tool_calls') or []
-            self.audit.append('model_call', turn=self.turns, request_bytes=len(data),
-                              request_sha256=sha256_hex(data), redactions=redactions,
-                              served_model=reply.served_model, usage=reply.usage or 'UNKNOWN',
-                              finish_reason=_reason(reply.finish_reason), tool_calls=len(calls),
-                              response_sha256=sha256_hex(canonical(msg)))
+            record = dict(turn=self.turns, request_bytes=len(data),
+                          request_sha256=sha256_hex(data), redactions=redactions,
+                          served_model=reply.served_model, usage=reply.usage or 'UNKNOWN',
+                          finish_reason=_reason(reply.finish_reason), tool_calls=len(calls),
+                          response_sha256=sha256_hex(canonical(msg)))
+            if reply.finish_reason == 'length':
+                content = msg.get('content')
+                record.update(
+                    text_bytes=len(content.encode('utf-8')) if isinstance(content, str) else 0,
+                    reasoning_bytes=getattr(reply, 'reasoning_bytes', 0),
+                    tool_argument_bytes=sum(
+                        len(call['function']['arguments'].encode('utf-8')) for call in calls))
+            self.audit.append('model_call', **record)
             if reply.finish_reason == 'length':
                 consecutive_lengths += 1
                 if consecutive_lengths > self.profile.max_length_retries:
