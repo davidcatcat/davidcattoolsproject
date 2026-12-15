@@ -1,4 +1,4 @@
-"""Tests for the Codex route's common post-run cumulative diff limit."""
+"""Tests for the Codex route's cumulative diff limit aligned with task_completion._GIT_LIMIT."""
 
 import hashlib
 import io
@@ -12,9 +12,8 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from llmtool import codex_direct_developer, opencode_direct_developer, place_run
+from llmtool import codex_direct_developer, place_run
 from llmtool import task_completion, task_submission_cli
-from llmtool.developer_routes import base as route_base
 from llmtool.task_store import TaskStore
 from review_trust_fixture import start_module as _start_trust_fixture
 from review_trust_fixture import stop_module as _stop_trust_fixture
@@ -52,46 +51,6 @@ class CodexDiffLimitCommonTests(unittest.TestCase):
             capture_output=True,
             text=True,
         ).stdout.strip()
-
-    @staticmethod
-    def _completion_git(root, args, *, limit=1024 * 1024, allow_exit_1=False,
-                        return_exit_code=False):
-        env = {
-            'PATH': '/usr/bin:/bin',
-            'LC_ALL': 'C',
-            'HOME': os.environ['HOME'],
-            'TMPDIR': os.environ.get('TMPDIR') or tempfile.gettempdir(),
-            'GIT_CONFIG_NOSYSTEM': '1',
-            'GIT_CONFIG_GLOBAL': '/dev/null',
-            'GIT_ATTR_NOSYSTEM': '1',
-            'GIT_OPTIONAL_LOCKS': '0',
-            'GIT_NO_LAZY_FETCH': '1',
-            'GIT_TERMINAL_PROMPT': '0',
-            'GIT_PAGER': 'cat',
-            'PAGER': 'cat',
-            'GIT_LITERAL_PATHSPECS': '1',
-        }
-        safe = (
-            '-c', 'core.fsmonitor=false',
-            '-c', 'core.hooksPath=/dev/null',
-            '-c', 'core.untrackedCache=false',
-            '-c', 'core.attributesFile=/dev/null',
-            '-c', 'core.pager=cat',
-            '-c', 'color.ui=false',
-            '-c', 'protocol.allow=never',
-        )
-        process = subprocess.run(
-            ['/usr/bin/git', '--no-pager', *safe, *args],
-            cwd=root,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=False,
-        )
-        allowed_codes = (0, 1) if allow_exit_1 else (0,)
-        if process.returncode not in allowed_codes or process.stderr or len(process.stdout) > limit:
-            raise AssertionError('fixture Git read failed')
-        return (process.stdout, process.returncode) if return_exit_code else process.stdout
 
     def _registered_worktree(self):
         self.repo.mkdir()
@@ -221,11 +180,9 @@ class CodexDiffLimitCommonTests(unittest.TestCase):
         script.write_text(script_body, encoding='utf-8')
         script.chmod(0o700)
 
-    def test_codex_diff_limit_matches_common_limit_and_place_run_accepts_it(self):
+    def test_codex_diff_limit_matches_reader_limit_and_place_run_accepts_it(self):
         limit = task_submission_cli._CODEX_DIFF_LIMIT
-        self.assertEqual(limit, route_base.HARD_MAX_DIFF_BYTES)
-        self.assertEqual(limit, opencode_direct_developer.MAX_DIFF_BYTES)
-        self.assertEqual(limit, task_submission_cli.RESPONSE_LIMIT)
+        self.assertEqual(limit, task_completion._GIT_LIMIT)
 
         seen_limits = []
 
@@ -259,9 +216,8 @@ class CodexDiffLimitCommonTests(unittest.TestCase):
         self.assertEqual(record['bounds']['changed_bytes'], limit)
         self.assertEqual(seen_limits[0]['changed_bytes'], limit)
 
-    def test_cumulative_diff_over_64kb_and_under_common_limit_passes_and_runs_checks(self):
+    def _run_delegate(self):
         task = self._task()
-        self._fake_codex(payload_size=70000)
         args = Namespace(
             task_id=task['task_id'],
             selection_source='PM',
@@ -290,7 +246,6 @@ class CodexDiffLimitCommonTests(unittest.TestCase):
                     patch('llmtool.task_submission_cli.codex_direct_timeout', return_value=600), \
                     patch('llmtool.task_submission_cli._bootstrap_registered_d6'), \
                     patch('llmtool.codex_direct_developer.worker_dispatch.authorize_dispatch'), \
-                    patch.object(task_completion, '_git', side_effect=self._completion_git), \
                     patch('llmtool.place_run.run', side_effect=spy_place_run), \
                     patch('llmtool.task_submission_cli.run_task_direct_result_event',
                           return_value=0) as callback, \
@@ -298,82 +253,81 @@ class CodexDiffLimitCommonTests(unittest.TestCase):
                 result = task_submission_cli.run_task_codex_delegate(args, store=self.store)
         finally:
             os.chdir(original_cwd)
+        return result, self.store.get(task['task_id']), observed_bounds, callback
 
-        saved = self.store.get(task['task_id'])
+    def test_cumulative_diff_over_64kb_and_under_reader_limit_passes_and_runs_checks(self):
+        self._fake_codex(payload_size=70000)
+        result, saved, observed_bounds, callback = self._run_delegate()
+
         developer = saved['developer']
         self.assertEqual(result, 0)
         self.assertEqual(developer['state'], 'DEVELOPER_RESPONDED')
         self.assertIsNone(developer['error_code'])
         self.assertGreater(len(developer['artifact'].encode('utf-8')), 64 * 1024)
         self.assertLessEqual(len(developer['artifact'].encode('utf-8')),
-                             task_submission_cli._CODEX_DIFF_LIMIT)
+                             task_completion._GIT_LIMIT)
         self.assertEqual(observed_bounds[0]['changed_bytes'],
-                         task_submission_cli._CODEX_DIFF_LIMIT)
+                         task_completion._GIT_LIMIT)
         callback.assert_called_once()
 
     def test_diff_over_64kb_still_runs_scope_envelope_and_content_checks(self):
-        valid_large = (
-            'diff --git a/src.py b/src.py\n'
-            '--- a/src.py\n+++ b/src.py\n'
-            '@@ -1 +1 @@\n-VALUE = 1\n+' + ('x' * 70000) + '\n'
-        ).encode('utf-8')
-        self.assertGreater(len(valid_large), 64 * 1024)
-        self.assertLess(len(valid_large), task_submission_cli._CODEX_DIFF_LIMIT)
+        (self.root / 'src.py').write_text('VALUE = 2\n' + ('x' * 70000) + '\n',
+                                           encoding='utf-8')
+        rejection, artifact = task_submission_cli._codex_cumulative_diff_rejection(
+            self.root, self.source_sha, ['src.py'])
+        self.assertIsNone(rejection)
+        self.assertGreater(len(artifact.encode('utf-8')), 64 * 1024)
 
-        with patch.object(task_completion, '_worktree_diff',
-                          return_value=(('src.py',), valid_large)):
-            rejection, artifact = task_submission_cli._codex_cumulative_diff_rejection(
-                self.root, self.source_sha, ['src.py'])
-            self.assertIsNone(rejection)
-            self.assertEqual(artifact, valid_large.decode('utf-8'))
+        rejection, _artifact = task_submission_cli._codex_cumulative_diff_rejection(
+            self.root, self.source_sha, ['other.py'])
+        self.assertEqual(rejection, 'DEVELOPER_OUTPUT_OUT_OF_SCOPE')
 
-        with patch.object(task_completion, '_worktree_diff',
-                          return_value=(('outside.py',), valid_large)):
-            rejection, _artifact = task_submission_cli._codex_cumulative_diff_rejection(
-                self.root, self.source_sha, ['src.py'])
-            self.assertEqual(rejection, 'DEVELOPER_OUTPUT_OUT_OF_SCOPE')
-
-        malformed_large = ('not a diff\n' + ('x' * 70000)).encode('utf-8')
-        with patch.object(task_completion, '_worktree_diff',
-                          return_value=(('src.py',), malformed_large)):
-            rejection, _artifact = task_submission_cli._codex_cumulative_diff_rejection(
-                self.root, self.source_sha, ['src.py'])
-            self.assertEqual(rejection, 'DEVELOPER_OUTPUT_INVALID_ENVELOPE')
-
-        with patch.object(task_completion, '_worktree_diff',
-                          return_value=(('src.py',), valid_large)), \
-                patch.object(task_submission_cli, 'developer_diff_sensitive', return_value=True):
+        with patch.object(task_submission_cli, 'developer_diff_sensitive', return_value=True):
             rejection, _artifact = task_submission_cli._codex_cumulative_diff_rejection(
                 self.root, self.source_sha, ['src.py'])
             self.assertEqual(rejection, 'DEVELOPER_OUTPUT_SENSITIVE')
 
-    def test_cumulative_diff_over_common_limit_is_refused_with_too_large_code(self):
-        oversized = b'diff --git a/src.py b/src.py\n' + (b'x' * task_submission_cli._CODEX_DIFF_LIMIT)
-        self.assertGreater(len(oversized), task_submission_cli._CODEX_DIFF_LIMIT)
-        with patch.object(task_completion, '_worktree_diff',
-                          return_value=(('src.py',), oversized)):
-            rejection, artifact = task_submission_cli._codex_cumulative_diff_rejection(
-                self.root, self.source_sha, ['src.py'])
-            self.assertEqual(rejection, 'DEVELOPER_OUTPUT_TOO_LARGE')
-            self.assertEqual(artifact, '')
+        (self.root / 'src.py').write_text('VALUE = 2\n\x01' + ('x' * 70000) + '\n',
+                                           encoding='utf-8')
+        rejection, _artifact = task_submission_cli._codex_cumulative_diff_rejection(
+            self.root, self.source_sha, ['src.py'])
+        self.assertEqual(rejection, 'DEVELOPER_OUTPUT_INVALID_TEXT')
 
-    def test_timeout_diff_capture_uses_common_limit(self):
-        between = (
-            'diff --git a/src.py b/src.py\n'
-            '--- a/src.py\n+++ b/src.py\n'
-            '@@ -1 +1 @@\n-VALUE = 1\n+' + ('x' * 70000) + '\n'
-        ).encode('utf-8')
-        with patch.object(task_completion, '_worktree_diff',
-                          return_value=(('src.py',), between)):
-            evidence = task_submission_cli._codex_timeout_diff(self.root, self.source_sha)
+    def test_cumulative_diff_over_reader_limit_is_refused_with_main_code(self):
+        (self.root / 'src.py').write_text(
+            'VALUE = 2\n' + ('x' * (task_completion._GIT_LIMIT + 1)) + '\n',
+            encoding='utf-8')
+        with self.assertRaises(task_completion.LLMToolError) as caught:
+            task_completion._worktree_diff(self.root, self.source_sha)
+        self.assertEqual(caught.exception.completion_code, 'GIT_EVIDENCE_TOO_LARGE')
+
+        rejection, artifact = task_submission_cli._codex_cumulative_diff_rejection(
+            self.root, self.source_sha, ['src.py'])
+        self.assertEqual(rejection, 'DEVELOPER_OUTPUT_INVALID_DIFF')
+        self.assertEqual(artifact, '')
+
+        (self.root / 'src.py').write_text('VALUE = 1\n', encoding='utf-8')
+        self._fake_codex(payload_size=task_completion._GIT_LIMIT + 1)
+        result, saved, _observed_bounds, callback = self._run_delegate()
+        self.assertEqual(result, 1)
+        self.assertEqual(saved['developer']['state'], 'DEVELOPER_OUTPUT_REJECTED')
+        self.assertEqual(saved['developer']['error_code'], 'DEVELOPER_OUTPUT_INVALID_DIFF')
+        callback.assert_not_called()
+
+    def test_timeout_diff_capture_uses_reader_limit(self):
+        (self.root / 'src.py').write_text('VALUE = 2\n' + ('x' * 70000) + '\n',
+                                           encoding='utf-8')
+        _changed, expected_raw = task_completion._worktree_diff(self.root, self.source_sha)
+        evidence = task_submission_cli._codex_timeout_diff(self.root, self.source_sha)
         self.assertIsNotNone(evidence)
-        self.assertEqual(evidence['diff_sha256'], hashlib.sha256(between).hexdigest())
+        self.assertEqual(evidence['changed_paths'], ('src.py',))
+        self.assertEqual(evidence['diff_sha256'], hashlib.sha256(expected_raw).hexdigest())
         self.assertEqual(evidence['base_sha'], self.source_sha)
 
-        oversized = b'diff --git a/src.py b/src.py\n' + (b'x' * task_submission_cli._CODEX_DIFF_LIMIT)
-        with patch.object(task_completion, '_worktree_diff',
-                          return_value=(('src.py',), oversized)):
-            self.assertIsNone(task_submission_cli._codex_timeout_diff(self.root, self.source_sha))
+        (self.root / 'src.py').write_text(
+            'VALUE = 2\n' + ('x' * (task_completion._GIT_LIMIT + 1)) + '\n',
+            encoding='utf-8')
+        self.assertIsNone(task_submission_cli._codex_timeout_diff(self.root, self.source_sha))
 
 
 if __name__ == '__main__':
