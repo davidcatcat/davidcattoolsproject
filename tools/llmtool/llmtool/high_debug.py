@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 import functools
 
 from .errors import LLMToolError
+from .trust import PROJECT_ENV
 from .codex_event_lines import iter_event_lines
 from .developer_diff_screen import BASE_STATES, BASE_UNKNOWN, FILE_UNKNOWN
 from . import (ai_github_exec, own_repository_rules, role_config, skill_manifest, task_completion,
@@ -1506,7 +1507,7 @@ def _d6_taken(repo_root, common_dir, d6):
     """
     try:
         args = ('show-ref', '--verify', '--quiet', 'refs/heads/llmtool/high-debug-' + d6)
-        if os.environ.get(trust.PROJECT_ENV) is not None:
+        if os.environ.get(PROJECT_ENV) is not None:
             _, code = task_completion._git(repo_root, args, allow_exit_1=True, return_exit_code=True)
         else:
             code = subprocess.run(['git', '-C', str(repo_root), *args],
@@ -2336,8 +2337,12 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
             allowed_states=task_completion._D6_EVIDENCE_STATES)
     except Exception:
         _refuse('HIGH_DEBUG_D6_UNAVAILABLE')
+    selected_project = os.environ.get(PROJECT_ENV)
+    # Selected projects always use llmtool's own rules, independent of the
+    # registration. Preserve rules-read refusals before inspecting project Git.
+    project_rules = _debug_rules(repo_root) if selected_project is not None else None
     project = getattr(registration, 'project_id', None)
-    if (project != os.environ.get(trust.PROJECT_ENV) or
+    if (project != selected_project or
             (project is not None and (type(project) is not str or not project)) or
             (project is None and getattr(registration, 'llmtool_environment', None) is not None)):
         _refuse('HIGH_DEBUG_D6_PROJECT_MISMATCH')
@@ -2373,7 +2378,7 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
     repo_root = repo_root or str(Path(registration.common_dir).parent)
     # #1502 WP-F: rules from main before any D6 or provider call; a refusal
     # records no entry, so it uses no Debug.
-    rules_prefix, rules_sha256 = _debug_rules(repo_root)
+    rules_prefix, rules_sha256 = project_rules if project_rules is not None else _debug_rules(repo_root)
     # Attempts are numbered by recorded entries; ids left behind by an earlier
     # failed create are skipped, so a broken create costs no entry.
     for attempt in range(len(entries) + 1, len(entries) + 1 + _D6_NAME_PROBES):
