@@ -173,8 +173,10 @@ There are two producers. Both write the same 16-field receipt, plus
 
 1. **EC2: `remote_test.py` `_REMOTE_SCRIPT`** (`:75-261`).
    - It is a fixed program sent over SSH by `run_remote_test` (`:452-581`).
-   - Each module runs under `unittest discover` with a 180 s cap inside a
-     540 s session (`:221-235`).
+   - Each module runs under `unittest discover`; since 2026-12-15 (PR 4281,
+     #4275) the exact-head remote test has no time limit per test module. A
+     run is bounded only by its session, and a stopped run is recorded as a
+     timeout that names the module and the test in progress.
    - `ran += first "Ran N tests" match` (`:229`); there is one `final` line per
      module, with no module name (`:227-228`, `:256`).
    - PASS requires no failures and aggregate `ran > 0` (`:235`).
