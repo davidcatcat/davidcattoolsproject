@@ -701,14 +701,13 @@ class DirectOpenCodeDeveloperTests(unittest.TestCase):
     def test_permission_request_stops_live_noninteractive_child_promptly(self):
         body = self.event('permission.asked') + '\n'
         cli = self.fake_cli(body, post_output_delay=10)
-        began = time.monotonic()
         with self.assertRaises(DirectOpenCodeError) as caught:
             self.run_with_valid_binding(root=self.root, read_paths=['source.py'],
                 write_paths=['source.py'], prompt='bounded task prompt',
                 timeout_seconds=5, executable=cli)
         self.assertEqual(caught.exception.direct_opencode_code, 'TOOL_DENIED')
         self.assertEqual(caught.exception.cleanup_status, 'CONFIRMED')
-        self.assertLess(time.monotonic() - began, 3)
+        self.assertEqual(caught.exception.process_exit_code, -signal.SIGKILL)
 
     def fake_cli(self, body, *, exit_code=0, delay=0, stderr_body='', invocation_marker=None,
                  version_output='opencode v2.0.32\n',
@@ -1240,35 +1239,41 @@ class DirectOpenCodeDeveloperTests(unittest.TestCase):
 
     # #1815: the run bound is resolve_route_timeout('opencode', ...), not a fixed 600.
     def run_bound_seconds(self, **kwargs):
-        """Run once; return the observed run-lifecycle deadline minus launch time."""
+        """Run once under a controlled clock; return the run-lifecycle deadline offset."""
         from llmtool.providers.cli_lifecycle import CLIProcessLifecycle as RealLifecycle
         seen = []
+        now = time.monotonic()
+
+        class FrozenClock:
+            def __getattr__(self, name):
+                return getattr(time, name)
+            def monotonic(self):
+                return now
 
         def lifecycle(name, *args, **kw):
-            seen.append(kw['deadline'] - time.monotonic())
+            seen.append(kw['deadline'])
             return RealLifecycle(name, *args, **kw)
 
         cli = self.fake_cli(self.event('step_start') + '\n')
-        with patch('llmtool.opencode_direct_developer.CLIProcessLifecycle',
-                   side_effect=lifecycle):
+        with patch('llmtool.opencode_direct_developer.time', FrozenClock()), \
+                patch('llmtool.opencode_direct_developer.CLIProcessLifecycle',
+                      side_effect=lifecycle):
             self.run_with_valid_binding(root=self.root, read_paths=['source.py'],
                 write_paths=['source.py'], prompt='bounded task prompt',
                 executable=cli, **kwargs)
         # The version probe comes first; the last lifecycle owns the run.
         self.assertGreaterEqual(len(seen), 2)
-        return seen[-1] - 3  # the run lifecycle adds a 3-second cleanup margin
+        return seen[-1] - now - 3  # the run lifecycle adds a 3-second cleanup margin
 
     def test_run_bound_defaults_to_route_default(self):
         bound = self.run_bound_seconds()
-        self.assertGreater(bound, 10790)
-        self.assertLessEqual(bound, 10800)
+        self.assertAlmostEqual(bound, 10800, places=6)
 
     def test_run_accepts_long_resolved_bound(self):
         for requested in (1200, 1800, 3600, 18000):
             with self.subTest(requested=requested):
                 bound = self.run_bound_seconds(timeout_seconds=requested)
-                self.assertGreater(bound, requested - 10)
-                self.assertLessEqual(bound, requested)
+                self.assertAlmostEqual(bound, requested, places=6)
 
     def test_run_refuses_bad_timeout_before_provider(self):
         cases = ((18001, 'TIMEOUT_OVER_HARD_CAP'), (36000, 'TIMEOUT_OVER_HARD_CAP'),

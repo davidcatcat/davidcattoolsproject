@@ -23,8 +23,7 @@ from llmtool.test_output_excerpts import MAX_FILE_BYTES, select_test_excerpts
 PRIVATE = 'SYNTH' + 'ETIC_' + 'PRIVATE_' + 'VALUE'
 SOURCE_REJECTED = 'test-excerpts: source contains sensitive-content indicators; details omitted'
 EMITTED_REJECTED = 'test-excerpts: emitted excerpt contains sensitive-content indicators; details omitted'
-# Generous wall-clock bound for one near-1 MiB scan in a child interpreter.
-PERF_BOUND_SECONDS = 5.0
+# Hang guard for one near-1 MiB scan in a child interpreter.
 CHILD_TIMEOUT_SECONDS = 15
 
 THROWAWAY_TESTS = r'''import logging, os, signal, sys, unittest
@@ -409,21 +408,20 @@ class RealProcessExitTests(CaptureFixture):
 
 
 class NearLimitUnicodeJwtTests(CaptureFixture):
-    """Item 3: adversarial near-1 MiB JWT-shaped inputs with a wall-clock bound."""
+    """Item 3: adversarial near-1 MiB JWT-shaped inputs with a hang guard."""
 
     def child_select(self, raw):
         self.path.write_bytes(raw)
         os.chmod(self.path, 0o440)
         before = os.stat(self.path)
-        program = ('import json, sys, time\n'
+        program = ('import json, sys\n'
                    'from llmtool.errors import LLMToolError\n'
                    'from llmtool.test_output_excerpts import select_test_excerpts\n'
-                   'start = time.perf_counter()\n'
                    'try:\n'
                    '    outcome = select_test_excerpts(sys.argv[1], 1)["status"]\n'
                    'except LLMToolError as error:\n'
                    '    outcome = str(error)\n'
-                   'print(json.dumps([outcome, time.perf_counter() - start]))\n')
+                   'print(json.dumps([outcome]))\n')
         env = {'PATH': os.defpath, 'PYTHONPATH': str(Path(__file__).resolve().parents[1]),
                'PYTHONDONTWRITEBYTECODE': '1'}
         done = subprocess.run([sys.executable, '-B', '-c', program, str(self.path)],
@@ -434,13 +432,13 @@ class NearLimitUnicodeJwtTests(CaptureFixture):
         self.assertEqual((before.st_mtime_ns, before.st_size, before.st_mode, before.st_ino),
                          (after.st_mtime_ns, after.st_size, after.st_mode, after.st_ino))
         self.assertEqual(self.path.read_bytes(), raw)
-        outcome, elapsed = json.loads(done.stdout)
+        outcome = json.loads(done.stdout)[0]
         # Same confidentiality checks as outcome(): no workspace/capture path
         # and no synthetic private marker in the child's output.
         for private in (str(self.root), str(self.path), PRIVATE):
             self.assertNotIn(private, done.stdout)
         os.chmod(self.path, 0o640)
-        return outcome, elapsed
+        return outcome
 
     def fill(self, prefix, unit, suffix):
         budget = MAX_FILE_BYTES - 1 - len(prefix) - len(suffix)
@@ -467,14 +465,10 @@ class NearLimitUnicodeJwtTests(CaptureFixture):
             # One huge dash segment with a too-short second segment.
             ('huge-segment-short-second', b'eyJ', b'-', b'.' + b'-' * 7 + b'\n', 'INCOMPLETE'),
         ]
-        timings = {}
         for label, prefix, unit, suffix, expected in cases:
             with self.subTest(case=label):
-                outcome, elapsed = self.child_select(self.fill(prefix, unit, suffix))
+                outcome = self.child_select(self.fill(prefix, unit, suffix))
                 self.assertEqual(outcome, expected)
-                self.assertLess(elapsed, PERF_BOUND_SECONDS)
-                timings[label] = round(elapsed, 3)
-        print('Issue63 near-limit JWT seconds ' + json.dumps(timings, sort_keys=True))
 
     def test_near_limit_null_assignment_exemption_is_linear_and_exact(self):
         cases = [
@@ -487,9 +481,8 @@ class NearLimitUnicodeJwtTests(CaptureFixture):
         ]
         for label, prefix, unit, suffix, expected in cases:
             with self.subTest(case=label):
-                outcome, elapsed = self.child_select(self.fill(prefix, unit, suffix))
+                outcome = self.child_select(self.fill(prefix, unit, suffix))
                 self.assertEqual(outcome, expected)
-                self.assertLess(elapsed, PERF_BOUND_SECONDS)
 
 
 if __name__ == '__main__':

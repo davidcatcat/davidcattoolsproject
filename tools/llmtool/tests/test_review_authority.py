@@ -645,22 +645,31 @@ class WorkerJobIntegrationTests(unittest.TestCase):
                 self.assertIsNone(h.launcher.pending_job)
 
     def test_real_fake_child_timeout_and_inherited_pipe_drain_no_unbounded_wait(self):
-        import time
+        import subprocess
         from llmtool.providers import cli_lifecycle
         for mode in ('timeout','descendant'):
             with self.subTest(mode=mode):
-                # Keep the real deadline assertion, with enough wall-clock
-                # margin for a loaded runner to schedule the fixture process.
+                # Pin the finite limit handed to every wait, not wall-clock time.
                 h=self.harness(mode=mode,timeout=5)
-                started=time.monotonic()
                 observations=[]
+                wait_timeouts=[]
+                wait=subprocess.Popen.wait
+                def bounded_wait(process,*args,**kwargs):
+                    limit=kwargs.get('timeout')
+                    self.assertIsNotNone(limit,'worker reached unbounded wait')
+                    wait_timeouts.append(limit)
+                    return wait(process,*args,**kwargs)
                 actual_absent=cli_lifecycle._group_absent
                 def observe(pgid):
                     absent=actual_absent(pgid);observations.append(absent);return absent
-                with patch('llmtool.providers.cli_lifecycle._group_absent',side_effect=observe), \
+                with patch.object(subprocess.Popen,'wait',bounded_wait), \
+                        patch('llmtool.providers.cli_lifecycle._group_absent',side_effect=observe), \
                         patch('llmtool.providers.cli_lifecycle.terminate',side_effect=AssertionError('unbounded')):
                     result=h.run()
-                self.assertLess(time.monotonic()-started,10)
+                self.assertTrue(wait_timeouts)
+                for limit in wait_timeouts:
+                    self.assertGreaterEqual(limit,0)
+                    self.assertLessEqual(limit,5)
                 self.assertEqual(result['code'],'REVIEW_TIMEOUT',result)
                 self.assertEqual(result['provider_calls'],1)
                 receipt=next(iter(h.authority.receipts.values()))
@@ -1117,23 +1126,34 @@ class ForegroundEntryTests(unittest.TestCase):
                 self.assertIsNotNone(h.issuer.foreground_services)
 
     def test_real_fake_timeout_pipe_and_invalid_reply_fail_closed(self):
-        import time
+        import subprocess
         from llmtool.providers import cli_lifecycle
         for mode in ('timeout','descendant','stderr','invalid-inner','private','spoof','exit'):
             with self.subTest(mode=mode):
                 timeout=1 if mode in ('timeout','descendant') else LOAD_TOLERANT_TIMEOUT_SECONDS
-                h=self.harness(mode=mode,timeout=timeout);started=time.monotonic()
+                h=self.harness(mode=mode,timeout=timeout)
                 observations=[]
+                wait_timeouts=[]
+                wait=subprocess.Popen.wait
+                def bounded_wait(process,*args,**kwargs):
+                    limit=kwargs.get('timeout')
+                    self.assertIsNotNone(limit,'worker reached unbounded wait')
+                    wait_timeouts.append(limit)
+                    return wait(process,*args,**kwargs)
                 actual_absent=cli_lifecycle._group_absent
                 def observe(pgid):
                     absent=actual_absent(pgid);observations.append(absent);return absent
-                with patch('llmtool.providers.cli_lifecycle._group_absent',side_effect=observe):
+                with patch.object(subprocess.Popen,'wait',bounded_wait), \
+                        patch('llmtool.providers.cli_lifecycle._group_absent',side_effect=observe):
                     result=self.invoke(h)
+                self.assertTrue(wait_timeouts)
+                for limit in wait_timeouts:
+                    self.assertGreaterEqual(limit,0)
+                    self.assertLessEqual(limit,timeout)
                 self.assertEqual(result['status'],'BLOCKED',result)
                 self.assertEqual(result['provider_calls'],1)
                 self.assertFalse(result['authorized'])
                 self.assertNotIn('SECRET_FAKE',json.dumps(result))
-                self.assertLess(time.monotonic()-started,LOAD_TOLERANT_TIMEOUT_SECONDS+10)
                 pending=h.issuer.pending_job
                 if pending is None:
                     self.assertTrue(observations[-1])

@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -222,13 +223,12 @@ class OpenCodeDeliveryBoundaryTests(unittest.TestCase):
             self._record_delivery()
             raise odd.DirectOpenCodeError('SKILL_DELIVERY_RECEIPT_MISSING')
 
-        started = time.monotonic()
         exc = self._refusal('hang', None, delivered_callback=refuse)
         self.assertEqual(exc.direct_opencode_code, 'SKILL_DELIVERY_RECEIPT_MISSING')
         self.assertIs(exc.attempted, True)
         self.assertEqual(exc.cleanup_status, 'CONFIRMED')
+        self.assertEqual(exc.process_exit_code, -signal.SIGKILL)
         self.assertEqual(self.deliveries, [len(PAYLOAD)])
-        self.assertLess(time.monotonic() - started, 20)
         beats = self.scripts / 'beats.txt'
         before = beats.stat().st_size if beats.exists() else 0
         time.sleep(0.5)
