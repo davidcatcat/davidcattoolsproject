@@ -7545,9 +7545,21 @@ def _bootstrap_registered_d6(registration):
 
 
 def _bind_codex_native_session(registration, native_session_id):
-    """Ask the pinned D6 lifecycle entry to bind Codex's reported thread id."""
+    """Ask the pinned D6 lifecycle entry to bind Codex's reported thread id.
+
+    #2793: on a project worktree record the entry is asked with that project
+    named (--project), so it checks the project as record-result does and
+    binds on the project's own record. The entry itself is always llmtool's
+    own; an llmtool record is asked with exactly the arguments it was before.
+    """
     if type(native_session_id) is not str or not native_session_id:
         return 'D6_BIND_NATIVE_SESSION_INPUT_INVALID'
+    project = _record_project_value(registration, 'project_id')
+    if project is not None and (type(project) is not str or not project or
+                                project.startswith('-') or
+                                any(ord(c) <= 0x20 or ord(c) == 0x7f for c in project)):
+        return D6_PROJECT_RECORD_INVALID
+    project_args = () if project is None else ('--project', project)
     lifecycle_rel = 'tools/llmtool/scripts/d6_worktree_lifecycle.py'
     try:
         dispatcher_root, lifecycle_source = _trusted_d6_helper_source(
@@ -7561,7 +7573,7 @@ def _bind_codex_native_session(registration, native_session_id):
         }
         lifecycle_path = dispatcher_root / lifecycle_rel
         result = subprocess.run(
-            [sys.executable, '-B', '-I', str(lifecycle_path),
+            [sys.executable, '-B', '-I', str(lifecycle_path), *project_args,
              '--bind-native-session-task-id', registration.task_id,
              '--native-session-id', native_session_id],
             cwd=dispatcher_root, env=env, stdin=subprocess.DEVNULL,
@@ -7618,6 +7630,60 @@ def _refuse_other_route_d6_session(registration, route):
         f'{D6_SESSION_OTHER_ROUTE_REFUSED}: this D6 holds a session this '
         'route would refuse; dispatch this route in a new D6',
         D6_SESSION_OTHER_ROUTE_REFUSED)
+
+
+# #2793: a Developer run starts in a worktree of the Task's own project, or,
+# for a Task of no project, in one of llmtool's own worktrees.
+D6_PROJECT_TASK_MISMATCH = 'D6_PROJECT_TASK_MISMATCH'
+D6_PROJECT_RECORD_INVALID = 'D6_PROJECT_RECORD_INVALID'
+
+
+def _record_project_value(registration, name):
+    """A project value the worktree record itself holds, else None (#2793).
+
+    Read from the record's own fields, so a record object that has no such
+    field (every llmtool worktree record) reads None.
+    """
+    try:
+        values = vars(registration)
+    except TypeError:
+        return getattr(registration, name, None)
+    return values.get(name)
+
+
+def _project_worktree(task, registration):
+    """Whether this Developer run starts in a registered project's worktree (#2793).
+
+    A record with neither project value is llmtool's own: False, and the run
+    goes on exactly as on main (environment step and pass marker included).
+    Any other record must pass the project record rule the result collectors
+    use (task_completion._check_worktree_env): it names its project, says it
+    has no llmtool environment and holds no pass marker or approved tooling
+    value; a record that mixes project and environment values is refused
+    D6_PROJECT_RECORD_INVALID. The Task's project must then be the record's,
+    either way round and against none, or D6_PROJECT_TASK_MISMATCH. Read-only:
+    every refusal comes before any Task write, run or run count.
+    """
+    project = _record_project_value(registration, 'project_id')
+    environment = _record_project_value(registration, 'llmtool_environment')
+    if project is not None or environment is not None:
+        try:
+            task_completion._check_worktree_env(
+                registration, expected_root=getattr(registration, 'root', None),
+                current_head=getattr(registration, 'result_sha', None), write_paths=None)
+        except LLMToolError:
+            raise _prelaunch_error(
+                f'{D6_PROJECT_RECORD_INVALID}: the worktree record mixes project and '
+                'llmtool environment values; no Task write was made',
+                D6_PROJECT_RECORD_INVALID) from None
+    task_project = task.get('project_id') if type(task) is dict else None
+    if task_project != project:
+        raise _prelaunch_error(
+            f'{D6_PROJECT_TASK_MISMATCH}: the Task and the worktree record belong to '
+            'different projects (or one to none); dispatch in a worktree of the '
+            "Task's own project; no Task write was made",
+            D6_PROJECT_TASK_MISMATCH)
+    return project is not None
 
 
 class _D6SessionRefused(Exception):
@@ -8726,6 +8792,9 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
             raise LLMToolError('acceptance differs from the selected PM assignment')
     registration, snapshot = (d6_binding if d6_binding is not None else
                               _delegate_d6_binding(args))
+    # #2793: refused before any Task write; a project worktree has no
+    # llmtool environment step below.
+    project_worktree = _project_worktree(task, registration)
     if previous_developer is None:
         _reject_claude_reserved_d6(registration)
         if ((getattr(registration, 'session_ref', None) or '').startswith('handoff-') and
@@ -8924,12 +8993,13 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
         except Exception:
             raise opencode_direct_developer.DirectOpenCodeError(
                 'OPENCODE_D6_BINDING_CHANGED') from None
-        _bootstrap_registered_d6(registration)
-        registration = _refresh_d6_binding_after_bootstrap(
-            registration, snapshot, error_type=opencode_direct_developer.DirectOpenCodeError,
-            binding_error_code='OPENCODE_D6_BINDING_CHANGED',
-            marker_error_code='OPENCODE_ENV2_MARKER_INVALID',
-            write_paths=write_paths)
+        if not project_worktree:
+            _bootstrap_registered_d6(registration)
+            registration = _refresh_d6_binding_after_bootstrap(
+                registration, snapshot, error_type=opencode_direct_developer.DirectOpenCodeError,
+                binding_error_code='OPENCODE_D6_BINDING_CHANGED',
+                marker_error_code='OPENCODE_ENV2_MARKER_INVALID',
+                write_paths=write_paths)
 
         def authorize_opencode_spawn():
             nonlocal expected_developer
@@ -9511,6 +9581,8 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
             raise _prelaunch_error('no matching low-risk AGY recommendation from the selected PM route',
                                    'AGY_PM_ASSIGNMENT_INVALID')
     registration, snapshot = _delegate_d6_binding(args)
+    # #2793: AGY sets up no environment; only the project match is checked.
+    _project_worktree(task, registration)
     if previous_developer is None or retry:
         # A retry is a first dispatch again: the same D6 refusals apply.
         _reject_claude_reserved_d6(registration)
@@ -10683,6 +10755,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             getattr(args, 'acceptance', None) != assignment.get('acceptance')):
         raise LLMToolError('no matching low-risk Claude recommendation from the selected PM route')
     registration, snapshot = _delegate_d6_binding(args)
+    # #2793: Claude sets up no environment; only the project match is checked.
+    _project_worktree(task, registration)
     if registration.trusted_agent_id != 'claude-developer':
         raise LLMToolError('D6_CLAUDE_AGENT_REQUIRED')
     decision = worker_dispatch.evaluate('claude-developer', owner_ref, registration.task_id)
@@ -11801,6 +11875,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
             assignment.get('risk') != 'LOW' or args.acceptance != assignment.get('acceptance')):
         raise LLMToolError('no matching low-risk gw-agent recommendation from the selected PM route')
     registration, snapshot = _delegate_d6_binding(args)
+    # #2793: gw-agent sets up no environment; only the project match is checked.
+    _project_worktree(task, registration)
     _reject_claude_reserved_d6(registration)
     read_paths, write_paths = _assignment_paths(args.read_path, args.write_path, route='gw-agent')
     _validate_delegate_workflow_grants(task, registration, snapshot, read_paths, write_paths)
@@ -12329,6 +12405,9 @@ def _direct_recovery_binding(args, record, developer, identity):
     if (executor != registration.task_id or registration.trusted_agent_id != identity or
             snapshot.head != developer.get('source_sha')):
         raise LLMToolError('DIRECT_CHILD_LIVENESS_UNKNOWN') from None
+    # #2793 F1: the project check comes before the recovery can change the
+    # Task; a record of no project for a Task of none passes as on main.
+    _project_worktree(record, registration)
     return registration, snapshot
 
 
@@ -12552,6 +12631,9 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
         if (previous_developer.get('executor_task_id') != current_registration.task_id or
                 current_registration.trusted_agent_id != 'codex-developer'):
             raise LLMToolError('CODEX_LIVENESS_UNKNOWN') from None
+        # #2793 F1: the project check comes before the recovery can change the
+        # Task; a record of no project for a Task of none passes as on main.
+        _project_worktree(task, current_registration)
         liveness = _codex_child_liveness(previous_developer.get('execution'))
         if liveness == 'ALIVE':
             raise LLMToolError('CODEX_CHILD_STILL_RUNNING')
@@ -12601,6 +12683,9 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
                 exc, prefix='') + '): run it with the current directory at the registered '
             'D6 root of --executor-task, on its registered branch and HEAD, with a clean '
             'tree') from None
+    # #2793: refused before any Task write; a project worktree has no
+    # llmtool environment step below.
+    project_worktree = _project_worktree(task, registration)
     if previous_developer is None:
         _reject_claude_reserved_d6(registration)
     read_paths, write_paths = _assignment_paths(args.read_path, args.write_path)
@@ -12723,19 +12808,20 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
             validate_binding()
         except Exception:
             raise codex_direct_developer.DirectCodexError('CODEX_D6_BINDING_CHANGED') from None
-        try:
-            _bootstrap_registered_d6(registration)
-        except opencode_direct_developer.DirectOpenCodeError as exc:
-            raise codex_direct_developer.DirectCodexError(
-                exc.direct_opencode_code) from None
-        # ENV-2 rewrites the registry PASS marker on every bootstrap, so the
-        # binding read before it is stale. Re-read it once: only the marker may
-        # change, and it must be a PASS for this exact root and HEAD. Every
-        # later check compares against this refreshed binding.
-        registration = _refresh_d6_binding_after_bootstrap(
-            registration, snapshot, error_type=codex_direct_developer.DirectCodexError,
-            binding_error_code='CODEX_D6_BINDING_CHANGED',
-            marker_error_code='CODEX_ENV2_MARKER_INVALID')
+        if not project_worktree:
+            try:
+                _bootstrap_registered_d6(registration)
+            except opencode_direct_developer.DirectOpenCodeError as exc:
+                raise codex_direct_developer.DirectCodexError(
+                    exc.direct_opencode_code) from None
+            # ENV-2 rewrites the registry PASS marker on every bootstrap, so the
+            # binding read before it is stale. Re-read it once: only the marker may
+            # change, and it must be a PASS for this exact root and HEAD. Every
+            # later check compares against this refreshed binding.
+            registration = _refresh_d6_binding_after_bootstrap(
+                registration, snapshot, error_type=codex_direct_developer.DirectCodexError,
+                binding_error_code='CODEX_D6_BINDING_CHANGED',
+                marker_error_code='CODEX_ENV2_MARKER_INVALID')
         try:
             ignored_before = _ignored_file_fingerprints(registration.root)
         except Exception:
@@ -14479,6 +14565,8 @@ def run_task_delegate(args, *, store=None):
             raise LLMToolError('D6_SOURCE_BINDING_MISMATCH') from None
         if registration.task_id != getattr(args, 'executor_task', None):
             raise LLMToolError('D6_SOURCE_BINDING_MISMATCH')
+        # #2793: a project mismatch is a synchronous refusal before the fork.
+        _project_worktree(existing, registration)
         if previous is None:
             _reject_claude_reserved_d6(registration)
         if provider == 'opencode':
@@ -14555,6 +14643,7 @@ def run_task_delegate(args, *, store=None):
         if args.acceptance != pm_assignment['acceptance']:
             raise LLMToolError('acceptance differs from the selected PM assignment')
     registration, snapshot = _delegate_d6_binding(args)
+    _project_worktree(task, registration)
     if task.get('developer') is None:
         _reject_claude_reserved_d6(registration)
     _check_delegate_repair_cap(args, store, (registration, snapshot))

@@ -31,6 +31,10 @@ ISSUE = 2281
 OWNER = ('https://github.com/davidcatcat/davidcattoolsproject/'
          'issues/2281#issuecomment-1')
 ROUTE_NAMES = ('agy', 'claude', 'gw-agent')
+# #2793: a project worktree record as d6_worktree_lifecycle.py --project
+# writes it (no pass marker, no approved tooling value).
+PROJECT_RECORD = {'project_id': 'alpha', 'llmtool_environment': 'NONE_PROJECT_WORKTREE',
+                  'env2_pass_marker': None, 'env2_approved_tooling_sha': None}
 
 
 def _grant_entry(paths=None, issue=None, mode='write', owner=OWNER):
@@ -376,7 +380,7 @@ class DispatchCallerWorkflowGrantTests(unittest.TestCase):
         return self._head()
 
     @staticmethod
-    def _task(route, task_id, *, issue=None):
+    def _task(route, task_id, *, issue=None, project=None):
         acceptance = ['record the bounded result']
         record = {
             'schema_version': 2, 'task_id': task_id, 'run_id': 'b' * 32,
@@ -391,10 +395,12 @@ class DispatchCallerWorkflowGrantTests(unittest.TestCase):
         }
         if issue is not None:
             record['issue'] = issue
+        if project is not None:
+            record['project_id'] = project
         return record
 
     def _run(self, route, *, store=None, read_paths=None, write_paths=None,
-             issue=None, head=None):
+             issue=None, head=None, record=None):
         task_id = 'a' * 32
         if store is None:
             store = _DispatchStore(self._task(route, task_id, issue=issue))
@@ -416,7 +422,7 @@ class DispatchCallerWorkflowGrantTests(unittest.TestCase):
             common_dir=snapshot.common_dir, branch=snapshot.branch,
             source_sha=snapshot.head, result_sha=snapshot.head,
             trusted_agent_id=agent_by_route[route],
-            session_ref='session-ref', native_session_id=None)
+            session_ref='session-ref', native_session_id=None, **(record or {}))
         args = Namespace(
             task_id=task_id, provider=route,
             mode='proposal' if route == 'opencode' else 'direct',
@@ -537,7 +543,7 @@ class DispatchCallerWorkflowGrantTests(unittest.TestCase):
                 task_submission_cli, '_direct_result_callback',
                 return_value={'state': 'WAITING_EXECUTOR',
                               'executor_task_id': 'executor-d6'}))
-            stack.enter_context(patch.object(
+            self.direct_bind = stack.enter_context(patch.object(
                 task_submission_cli, '_bind_direct_native_session',
                 return_value=False))
             stack.enter_context(patch.object(
@@ -590,9 +596,9 @@ class DispatchCallerWorkflowGrantTests(unittest.TestCase):
                 task_submission_cli, 'cleanup_audit_copies'))
             stack.enter_context(patch.object(
                 task_submission_cli.skill_ledger, 'record_not_delivered'))
-            stack.enter_context(patch.object(
+            self.bootstrap = stack.enter_context(patch.object(
                 task_submission_cli, '_bootstrap_registered_d6'))
-            stack.enter_context(patch.object(
+            self.refresh = stack.enter_context(patch.object(
                 task_submission_cli, '_refresh_d6_binding_after_bootstrap',
                 return_value=registration))
             stack.enter_context(patch.object(
@@ -644,6 +650,52 @@ class DispatchCallerWorkflowGrantTests(unittest.TestCase):
                     self.assertEqual(launched, [True])
                     self.assertEqual(store.task['developer']['state'],
                                      'DEVELOPER_RESPONDED')
+
+    def test_project_worktree_run_starts_on_every_route_without_environment_step(self):
+        # #2793: a project Task in its project's worktree record starts with a
+        # stand-in provider; no llmtool environment is set up or asked for.
+        for route in ('agy', 'opencode', 'gw-agent', 'claude'):
+            with self.subTest(route=route):
+                store = _DispatchStore(self._task(route, 'a' * 32, project='alpha'))
+                # Paths outside .github/workflows: no workflow grant is in play.
+                status, store, requests, launched = self._run(
+                    route, store=store, record=PROJECT_RECORD,
+                    read_paths=['src.py'], write_paths=['src.py'])
+                self.assertEqual(status, 0)
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(launched, [True])
+                self.assertEqual(store.task['developer']['state'], 'DEVELOPER_RESPONDED')
+                self.bootstrap.assert_not_called()
+                self.refresh.assert_not_called()
+                if route in ('opencode', 'gw-agent'):
+                    # The session bind is asked on the project's own record.
+                    self.direct_bind.assert_called_once()
+                    bound_on = self.direct_bind.call_args.args[0]
+                    self.assertEqual((bound_on.task_id, bound_on.project_id),
+                                     ('executor-d6', 'alpha'))
+
+    def test_project_mismatch_or_mixed_record_refuses_every_route_before_any_write(self):
+        mismatch, invalid = 'D6_PROJECT_TASK_MISMATCH', 'D6_PROJECT_RECORD_INVALID'
+        cases = (
+            ('record of another project', dict(PROJECT_RECORD, project_id='beta'),
+             'alpha', mismatch),
+            ('project record, Task of none', PROJECT_RECORD, None, mismatch),
+            ('llmtool record, project Task', None, 'alpha', mismatch),
+            ('record mixes project and environment values',
+             dict(PROJECT_RECORD, llmtool_environment=None), 'alpha', invalid),
+        )
+        for route in ('agy', 'opencode', 'gw-agent', 'claude'):
+            for label, record, project, code in cases:
+                with self.subTest(route=route, case=label):
+                    store = _DispatchStore(self._task(route, 'a' * 32, project=project))
+                    before = copy.deepcopy(store.task)
+                    with self.assertRaises(LLMToolError) as caught:
+                        self._run(route, store=store, record=record)
+                    self.assertEqual(getattr(caught.exception, 'code', None), code)
+                    self.assertTrue(caught.exception.prelaunch_refusal)
+                    self.assertEqual(store.writes, 0)
+                    self.assertEqual(store.task, before)
+                    self.bootstrap.assert_not_called()
 
     def test_granted_workflow_paths_admitted_on_opencode_only(self):
         head = self._commit_grants([

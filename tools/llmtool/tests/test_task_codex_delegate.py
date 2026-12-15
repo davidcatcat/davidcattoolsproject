@@ -208,7 +208,7 @@ class CodexDelegateTests(unittest.TestCase):
                   registration=None, bound_registration=None, codex_error=None,
                   codex_result=None, codex_timeout=600, run_observer=None,
                   empty_diff=False, large_diff=False, background=False,
-                  dispatch_observer=None):
+                  dispatch_observer=None, bind=None):
         self._fake_codex(ignored=ignored, bytecode=bytecode,
                          overwrite_ignored=overwrite_ignored,
                          empty_diff=empty_diff, large_diff=large_diff)
@@ -270,8 +270,11 @@ class CodexDelegateTests(unittest.TestCase):
                     (patch('llmtool.task_submission_cli._refresh_d6_binding_after_bootstrap',
                           return_value=registration) if registration else
                      patch('llmtool.task_submission_cli._refresh_d6_binding_after_bootstrap',
-                          wraps=task_submission_cli._refresh_d6_binding_after_bootstrap)), \
+                          wraps=task_submission_cli._refresh_d6_binding_after_bootstrap)
+                     ) as self.refresh_mock, \
                     (patch('llmtool.task_submission_cli._bind_codex_native_session',
+                          side_effect=bind) if bind is not None else
+                     patch('llmtool.task_submission_cli._bind_codex_native_session',
                           return_value='BOUND') if registration else
                      patch('llmtool.task_submission_cli._bind_codex_native_session',
                           wraps=task_submission_cli._bind_codex_native_session)), \
@@ -300,6 +303,75 @@ class CodexDelegateTests(unittest.TestCase):
                                     'D6_CLAUDE_RESERVED'):
             self._dispatch(task)
         self.assertIsNone(self.store.get(task['task_id'])['developer'])
+
+    def _project_task(self):
+        """A Codex PM Task of project alpha (#2793).
+
+        It is created on a store no command has scoped, which keeps the
+        project binding the Task was created with.
+        """
+        self.store = TaskStore(self.base / 'project-tasks')
+        task_id, run_id = new_id(), new_id()
+        request = 'Codex direct project fixture task'
+        assignment = {'route': 'codex', 'risk': 'LOW', 'goal': 'Edit src.py.',
+                      'acceptance': ['src.py is changed']}
+        record = task_submission_cli._record(
+            task_id, run_id, 'pm-' + new_id(), 'active-pm-runtime', request,
+            state='PM_RESPONDED', provider_type='active-pm-runtime', model=None,
+            backend='ACTIVE_PM_RUNTIME_NO_PROVIDER_CALL',
+            request_sha=hashlib.sha256(request.encode('utf-8')).hexdigest())
+        record.update(
+            pm_route_binding={'type': 'active-pm-runtime', 'model': None, 'base_url': None},
+            response=json.dumps({'schema_version': 1, 'summary': 'PM bounded task.',
+                                 'developer_assignment': assignment}),
+            usage=None, error_code=None,
+            pm_assignment={'schema_version': 1, **assignment},
+            pm_provenance={'source': 'ACTIVE_PM_RUNTIME', 'provider_invoked': False,
+                           'native_session_id_status': 'UNAVAILABLE',
+                           'usage_status': 'UNKNOWN', 'session_restored': False,
+                           'automatic_callback': False},
+            project_id='alpha', trust_binding_sha256='c' * 64, trust_sha256='e' * 64)
+        self.store.create(record)
+        return self.store.get(task_id)
+
+    def test_project_worktree_run_starts_and_binds_its_session_on_the_project_record(self):
+        task = self._project_task()
+        self.assertEqual(task['project_id'], 'alpha')
+        # The record d6_worktree_lifecycle.py --project writes: no pass marker.
+        registration = task_completion.D6Registration(
+            task_id='executor-task-1', trusted_agent_id='executor-agent',
+            session_ref='executor-session', root=str(self.root),
+            common_dir=self.common_dir, branch='feat/codex-delegate',
+            source_sha=self.source_sha, result_sha=self.source_sha, state='ACTIVE',
+            lock_state='LOCKED', device=0, inode=0, uid=os.getuid(),
+            native_session_id=None, github_login=None, env2_pass_marker=None,
+            env2_approved_tooling_sha=None, project_id='alpha',
+            llmtool_environment='NONE_PROJECT_WORKTREE')
+        thread = '12345678-1234-4234-8234-123456789abc'
+        bound_on, observed = [], []
+
+        def bind(record, session):
+            bound_on.append((record, session))
+            return 'BOUND'
+
+        with redirect_stdout(io.StringIO()):
+            result, saved, callback = self._dispatch(
+                task, registration=registration,
+                bound_registration=dataclasses.replace(registration, native_session_id=thread),
+                bind=bind, dispatch_observer=lambda bootstrap, run, _callback:
+                    observed.append((bootstrap, run)))
+        (bootstrap, codex_run), = observed
+        codex_run.assert_called_once()
+        bootstrap.assert_not_called()
+        self.refresh_mock.assert_not_called()
+        self.assertEqual(result, 0)
+        self.assertEqual(bound_on, [(registration, thread)])
+        self.assertEqual(saved['developer']['state'], 'DEVELOPER_RESPONDED')
+        for evidence in (saved['completion']['evidence'],
+                         saved['developer']['direct_result_callback']['evidence']):
+            self.assertEqual(evidence['executor_native_session_id'], thread)
+            self.assertEqual(evidence['executor_native_session'], 'VERIFIED')
+        callback.assert_called_once()
 
     def test_background_returns_at_child_launch_then_persists_foreground_result(self):
         task = self._task()

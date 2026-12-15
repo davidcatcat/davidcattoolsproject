@@ -280,6 +280,92 @@ class CodexDelegateTimeoutTest(unittest.TestCase):
                 self.assertTrue(str(raised.exception).startswith(code + ':'))
 
 
+class CodexProjectWorktreeStartTest(unittest.TestCase):
+    """#2793: Codex starts in a project worktree with no llmtool environment step."""
+
+    PROJECT_RECORD = {'project_id': 'alpha', 'llmtool_environment': 'NONE_PROJECT_WORKTREE',
+                      'env2_pass_marker': None, 'env2_approved_tooling_sha': None}
+
+    def _start(self, updates, *, record, task_project):
+        """Run the Codex delegate up to its provider run; return the run's arguments."""
+        acceptance = ['the outcome is recorded']
+        task = _codex_task(acceptance)
+        if task_project is not None:
+            task['project_id'] = task_project
+        store = SimpleNamespace(get=lambda _task_id: task,
+                                update=lambda _task_id, **changes: updates.append(changes))
+        registration = SimpleNamespace(
+            task_id=EXECUTOR, trusted_agent_id='codex-developer', session_ref=None,
+            native_session_id=None, root='/registered/d6', common_dir='/project/.git',
+            branch='task-branch', source_sha=HEAD, result_sha=HEAD, **(record or {}))
+        snapshot = SimpleNamespace(head=HEAD)
+        args = Namespace(task_id=TASK, executor_task=EXECUTOR, selection_source='PM',
+                         context_stdin=False, acceptance=list(acceptance),
+                         read_path=['src.py'], write_path=['src.py'],
+                         egress_basis='synthetic text', timeout=600)
+        runs = []
+
+        def run(**kwargs):
+            runs.append(kwargs)
+            raise _Stop()
+
+        target = cli.task_completion
+        with mock.patch.object(target, 'validate_task_binding'), \
+                mock.patch.object(target, 'bind_executor_task',
+                                  return_value=(registration, snapshot)), \
+                mock.patch.object(cli, '_reject_claude_reserved_d6'), \
+                mock.patch.object(cli, '_assignment_paths',
+                                  return_value=(['src.py'], ['src.py'])), \
+                mock.patch.object(cli, '_codex_developer_profile',
+                                  return_value=({'model': 'codex-test-model'}, 'high')), \
+                mock.patch.object(cli, '_codex_direct_prompt', return_value='Bounded prompt.'), \
+                mock.patch.object(cli, '_remote_receipt_test_policy', return_value=None), \
+                mock.patch.object(cli, '_direct_result_callback', return_value=None), \
+                mock.patch.object(cli, '_delegate_chain_gate'), \
+                mock.patch.object(cli, '_bootstrap_registered_d6',
+                                  side_effect=AssertionError('no environment step')) as bootstrap, \
+                mock.patch.object(cli, '_refresh_d6_binding_after_bootstrap',
+                                  side_effect=AssertionError('no pass marker')) as refresh, \
+                mock.patch.object(cli, '_ignored_file_fingerprints', return_value={}), \
+                mock.patch.object(cli.codex_direct_developer, 'run', side_effect=run):
+            try:
+                cli.run_task_codex_delegate(args, store=store,
+                                            d6_binding=(registration, snapshot))
+            except _Stop:
+                pass
+            finally:
+                bootstrap.assert_not_called()
+                refresh.assert_not_called()
+        return runs
+
+    def test_project_task_starts_in_its_project_worktree(self):
+        updates = []
+        runs = self._start(updates, record=self.PROJECT_RECORD, task_project='alpha')
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(updates[-1]['developer']['state'], 'DEVELOPER_DISPATCHING')
+        self.assertEqual(updates[-1]['developer']['executor_task_id'], EXECUTOR)
+
+    def test_project_mismatch_or_mixed_record_is_refused_before_any_task_write(self):
+        cases = (
+            ('record of another project', dict(self.PROJECT_RECORD, project_id='beta'),
+             'alpha', 'D6_PROJECT_TASK_MISMATCH'),
+            ('project record, Task of none', self.PROJECT_RECORD, None,
+             'D6_PROJECT_TASK_MISMATCH'),
+            ('llmtool record, project Task', None, 'alpha', 'D6_PROJECT_TASK_MISMATCH'),
+            ('record mixes project and environment values',
+             dict(self.PROJECT_RECORD, llmtool_environment=None), 'alpha',
+             'D6_PROJECT_RECORD_INVALID'),
+        )
+        for label, record, project, code in cases:
+            updates = []
+            with self.subTest(label):
+                with self.assertRaises(LLMToolError) as raised:
+                    self._start(updates, record=record, task_project=project)
+                self.assertEqual(raised.exception.code, code)
+                self.assertTrue(raised.exception.prelaunch_refusal)
+                self.assertEqual(updates, [])
+
+
 class CodexRepairDelegateTest(unittest.TestCase):
     def test_repair_delegates_codex_direct_with_the_recorded_timeout(self):
         captured = []

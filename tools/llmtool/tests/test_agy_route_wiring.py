@@ -120,7 +120,7 @@ class AgyRouteWiringTests(unittest.TestCase):
                           bound_registration_mutation=False, audit=None,
                           store=None, verified_model='gemini-test', card_git=None,
                           ledger_record=None, pin_dispatch=None, summary='', stderr=None,
-                          fetch_result=True,
+                          fetch_result=True, record_fields=None, task_project=None,
                           owner_ref=('https://github.com/davidcatcat/davidcattoolsproject/'
                                      'issues/289#issuecomment-1')):
         # #1502 WP-F: role cards go through the real build_role_cards(); only
@@ -148,6 +148,9 @@ class AgyRouteWiringTests(unittest.TestCase):
                                  'base_url': None},
             'developer': None, 'completion': None,
         }
+        if task_project is not None:
+            # #2793: a Task of a registered project.
+            task['project_id'] = task_project
 
         class Store:
             def __init__(self):
@@ -208,6 +211,8 @@ class AgyRouteWiringTests(unittest.TestCase):
             lock_state='HELD', device=1, inode=2, uid=3,
             native_session_id=initial_native_session_id, github_login=None,
             env2_pass_marker=None, env2_approved_tooling_sha=snapshot.head)
+        if record_fields is not None:
+            registration = dataclasses.replace(registration, **record_fields)
         callback = task_submission_cli._direct_result_callback(
             task, registration, snapshot.head, test_policy='LOCAL')
         usage = ({'prompt_tokens': 3, 'completion_tokens': 2, 'total_tokens': 5}
@@ -240,9 +245,14 @@ class AgyRouteWiringTests(unittest.TestCase):
                 return native
             return registration
 
+        bound_registrations = []
+        if audit is not None:
+            audit['bound_registrations'] = bound_registrations
+
         def bind_native_session(*_args, **_kwargs):
             nonlocal bind_called
             bind_called = True
+            bound_registrations.append(_args[0] if _args else None)
             return bind_result
 
         def route_runner(_route, _request, *, gate, on_launch, **_kwargs):
@@ -616,6 +626,31 @@ class AgyRouteWiringTests(unittest.TestCase):
         self.assertNotIn('native_session_binding', task['developer']['execution'])
         self.assertEqual(inbox_events, [{'task_id': 'a' * 32,
                                          'executor_task_id': 'executor-d6'}])
+
+    def test_agy_project_worktree_run_binds_its_session_on_the_project_record(self):
+        # #2793: a project Task in its project's worktree record (as
+        # d6_worktree_lifecycle.py --project writes it) starts with no
+        # environment step, and its session is bound on that record.
+        audit = {}
+        project = {'project_id': 'alpha', 'llmtool_environment': 'NONE_PROJECT_WORKTREE',
+                   'env2_approved_tooling_sha': None}
+        with patch.object(task_submission_cli, '_bootstrap_registered_d6',
+                          side_effect=AssertionError('no environment step')) as bootstrap:
+            status, task, events, _prompts = self._run_agy_delegate(
+                audit=audit, record_fields=project, task_project='alpha')
+        bootstrap.assert_not_called()
+        self.assertEqual(status, 0)
+        self.assertEqual(audit['provider_results'], 1)
+        self.assertEqual(task['developer']['state'], 'DEVELOPER_RESPONDED')
+        bound_on, = audit['bound_registrations']
+        self.assertEqual((bound_on.task_id, bound_on.common_dir, bound_on.project_id,
+                          bound_on.llmtool_environment),
+                         ('executor-d6', '/repo/.git', 'alpha', 'NONE_PROJECT_WORKTREE'))
+        for evidence in (task['completion']['evidence'],
+                         task['developer']['direct_result_callback']['evidence']):
+            self.assertEqual(evidence['executor_native_session_id'], 'conversation_12345678')
+            self.assertEqual(evidence['executor_native_session'], 'VERIFIED')
+        self.assertEqual(events, [{'task_id': 'a' * 32, 'executor_task_id': 'executor-d6'}])
 
     def test_agy_empty_response_and_empty_diff_are_blocked(self):
         decision = worker_dispatch.PolicyDecision(

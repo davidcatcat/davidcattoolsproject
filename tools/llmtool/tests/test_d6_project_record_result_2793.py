@@ -1,4 +1,5 @@
-"""#2793: the D6 lifecycle script records a result for a project worktree.
+"""#2793: the D6 lifecycle script records a result for, and binds a session
+to, a project worktree.
 
 The project is registered in a temporary home and its repository is a
 made-up local Git repository. TreeGuard runs for real, from llmtool's own
@@ -270,6 +271,73 @@ class ProjectRecordResultTests(TrustFixture, unittest.TestCase):
                                   "STOP: D6 lifecycle rejected "
                                   "(D6_RECORD_RESULT_NON_DESCENDANT)\n"))
         self.assertEqual(self.record_path(diverge_id).read_bytes(), before)
+
+    def own_registry_state(self):
+        """llmtool's own record directory, as names and change times (None if absent)."""
+        registry = Path(self.canonical) / ".git" / "llmtool-worktrees"
+        if not registry.exists():
+            return None
+        return sorted((path.name, path.stat().st_mtime_ns) for path in registry.iterdir())
+
+    def bind_argv(self, task_id, *, project="alpha", session="ses_ProjectRun1"):
+        selected = () if project is None else ("--project", project)
+        return (*selected, "--bind-native-session-task-id", task_id,
+                "--native-session-id", session)
+
+    def test_bind_native_session_on_project_record_with_its_project_selected(self):
+        task_id = "project-bind"
+        self.create(task_id)
+        own_before = self.own_registry_state()
+        with patch.object(lifecycle, "_bootstrap",
+                          side_effect=AssertionError("no environment step")), \
+                patch.object(lifecycle, "bind_native_session",
+                             side_effect=AssertionError("no llmtool record bind")):
+            code, out, err = self.main(*self.bind_argv(task_id))
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("D6_NATIVE_SESSION_BOUND task_id=" + task_id + " project=alpha", out)
+        record = self.record(task_id)
+        self.assertEqual(record["native_session_id"], "ses_ProjectRun1")
+        self.assertEqual(record["project_id"], "alpha")
+        self.assertEqual(record[lifecycle.PROJECT_ENVIRONMENT_FIELD],
+                         lifecycle.PROJECT_NO_ENVIRONMENT)
+        self.assertEqual(self.own_registry_state(), own_before)
+
+    def test_bind_native_session_refusals_change_no_record(self):
+        task_id = "project-bind-refused"
+        self.create(task_id)
+        record_path = self.record_path(task_id)
+        original = record_path.read_bytes()
+        base_record = json.loads(original.decode("utf-8"))
+        own_before = self.own_registry_state()
+        cases = (
+            ("unregistered project", None, self.bind_argv(task_id, project="missing"),
+             "PROJECT_NOT_REGISTERED"),
+            ("no project selected", None,
+             ("--repo-root", str(self.repo), *self.bind_argv(task_id, project=None)),
+             lifecycle.D6_PROJECT_RECORD_INVALID),
+            ("record names another project", dict(base_record, project_id="beta"),
+             self.bind_argv(task_id), lifecycle.D6_PROJECT_RECORD_INVALID),
+            ("record mixes project and environment values",
+             {key: value for key, value in base_record.items()
+              if key != lifecycle.PROJECT_ENVIRONMENT_FIELD},
+             self.bind_argv(task_id), lifecycle.D6_PROJECT_RECORD_INVALID),
+            ("session already bound", dict(base_record, native_session_id="ses_Earlier1"),
+             self.bind_argv(task_id), "D6_BIND_NATIVE_SESSION_ALREADY_SET"),
+        )
+        for label, changed, argv, code in cases:
+            with self.subTest(refusal=label):
+                if changed is not None:
+                    self.write_record(task_id, changed)
+                written = record_path.read_bytes()
+                with patch.object(lifecycle, "_bootstrap",
+                                  side_effect=AssertionError("no environment step")):
+                    result = self.main(*argv)
+                self.assertEqual(result, (1, "",
+                                          "STOP: D6 lifecycle rejected (" + code + ")\n"))
+                self.assertEqual(record_path.read_bytes(), written)
+                self.assertEqual(self.own_registry_state(), own_before)
+                record_path.write_bytes(original)
+                record_path.chmod(0o600)
 
     def test_record_result_refuses_configured_git_program_without_running_it(self):
         task_id = "project-program"
