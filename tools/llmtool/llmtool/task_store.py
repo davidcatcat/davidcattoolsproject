@@ -6065,6 +6065,10 @@ class TaskStore:
             _fail(BindingCode.OTHER_PROJECT.code)
         if not validate:
             return value
+        return self._validated_read(value, raw)
+
+    def _validated_read(self, value, raw):
+        """The final _validate step of _read_at for one parsed record and its bytes."""
         record = _read_current_worker_ids(value)
         token, pattern = _repository_read_input(record)
         memo_key = (hashlib.sha256(raw).hexdigest(), token)
@@ -6286,6 +6290,55 @@ class TaskStore:
             os.close(directory)
         return sorted(name[:-5] for name in names
                       if name.endswith('.json') and _safe_identifier(name[:-5], TASK_ID))
+
+    def scan_records(self, *, limit=None):
+        """#3353: task_ids() then get() of each listed ID, reading each file once.
+
+        Returns ``[(task_id, record, error), ...]`` in task_ids() order, one
+        entry per ID task_ids() would list: ``record`` is what get() returns
+        and ``error`` is None, or ``record`` is None and ``error`` is the
+        LLMToolError get() would raise. A record of another project is left
+        out exactly as task_ids() leaves it out; an unreadable record stays in
+        with its error, as task_ids() keeps it. Returns None, possibly before
+        every file is read, once more than ``limit`` IDs would be listed.
+        Errors task_ids() itself raises still raise.
+        """
+        ids = self._all_task_ids()
+        if not self._command:
+            # task_ids() lists every name here; each get() then reads.
+            if limit is not None and len(ids) > limit:
+                return None
+            try:
+                directory = self._dirfd(create=False) if ids else None
+            except LLMToolError as exc:
+                return [(task_id, None, exc) for task_id in ids]
+            if directory is None:
+                return [(task_id, None, _TaskNotFound('task not found')) for task_id in ids]
+        else:
+            if not ids:
+                return []
+            directory = self._dirfd(create=False)
+            if directory is None:
+                return []
+        try:
+            entries = []
+            for task_id in ids:
+                try:
+                    value, raw = self._read_raw_at(directory, task_id)
+                except LLMToolError as exc:
+                    entries.append((task_id, None, exc))
+                else:
+                    if not self._matches_project(value):
+                        continue
+                    try:
+                        entries.append((task_id, dict(self._validated_read(value, raw)), None))
+                    except LLMToolError as exc:
+                        entries.append((task_id, None, exc))
+                if limit is not None and len(entries) > limit:
+                    return None
+            return entries
+        finally:
+            os.close(directory)
 
     def completion_d6_task_ids(self, executor_task_id):
         """Return sorted IDs of Tasks whose stored completion names this D6.
@@ -9558,3 +9611,25 @@ class TaskStore:
                         os.close(lock_fd)
                 finally:
                     os.close(directory)
+
+
+_TASK_IDS = TaskStore.task_ids
+_GET = TaskStore.get
+_SCAN_RECORDS = TaskStore.scan_records
+
+
+def scans_in_one_pass(store):
+    """#3353: True when ``store.scan_records()`` answers as task_ids() then get().
+
+    Only a TaskStore whose task_ids, get and scan_records are the store's own,
+    unreplaced on the instance or its class, qualifies. Any other store, or a
+    store whose reads a caller replaced, keeps the listing and per-ID reads.
+    """
+    if not isinstance(store, TaskStore):
+        return False
+    own = vars(store)
+    if 'task_ids' in own or 'get' in own or 'scan_records' in own:
+        return False
+    kind = type(store)
+    return (kind.task_ids is _TASK_IDS and kind.get is _GET and
+            kind.scan_records is _SCAN_RECORDS)

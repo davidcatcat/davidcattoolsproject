@@ -61,7 +61,7 @@ from .errors import LLMToolError
 from .store_fingerprint import fingerprint_directory
 from .task_index import TaskStatusIndex, record_key
 from .task_store import (PM_NATIVE_SESSION_ID, PM_SESSION_ADOPTIONS_MAX, SESSION_ID, TASK_ID,
-                         TaskStoreConflict)
+                         TaskStoreConflict, scans_in_one_pass)
 
 DEFAULT_WAIT_SECONDS = 540
 MAX_WAIT_SECONDS = 3600
@@ -695,8 +695,21 @@ def _session_records(store, session_key, *, include_idle=False):
 
     unreadable = 0
     records = []
-    task_ids = store.task_ids()
-    index = TaskStatusIndex(store)
+    if scans_in_one_pass(store):
+        # #3353: without the index, the full scan reads each record once.
+        index = TaskStatusIndex(store)
+        if not index.enabled:
+            for _task_id, record, error in store.scan_records():
+                if error is not None:
+                    unreadable += 1
+                    continue
+                if record.get('pm_session_id') == session_key and _active_pm_runtime(record):
+                    records.append(record)
+            return records, unreadable
+        task_ids = store.task_ids()
+    else:
+        task_ids = store.task_ids()
+        index = TaskStatusIndex(store)
     if not index.enabled:
         for task_id in task_ids:
             try:
@@ -970,11 +983,23 @@ def _resolve_new_session(native_id, task_runtime, cwd, root, environ, home):
     return (binding['runtime'], binding.get('account')) if bound else (task_runtime, None)
 
 
+def _store_records_in_order(store, one_pass):
+    """Yield (task_id, record) as task_ids() then get() would; a read error raises
+    at its own place. #3353: ``one_pass`` reads each record file once."""
+    if not one_pass:
+        for task_id in store.task_ids():
+            yield task_id, store.get(task_id)
+        return
+    for task_id, record, error in store.scan_records():
+        if error is not None:
+            raise error
+        yield task_id, record
+
+
 def _adoption_candidates(store, old_session_key, old_native_id, cwd):
     """Every open Task of the old session and its runtime; refuse if any cannot move."""
     candidates, runtimes = [], set()
-    for task_id in store.task_ids():
-        record = store.get(task_id)
+    for task_id, record in _store_records_in_order(store, scans_in_one_pass(store)):
         if (record.get('pm_session_id') != old_session_key or
                 record.get('abandonment') is not None):
             continue

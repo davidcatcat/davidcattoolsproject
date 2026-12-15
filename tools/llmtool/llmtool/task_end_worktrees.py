@@ -1021,7 +1021,7 @@ def _lifecycle_remove(canonical_root, names, discard, squash=None):
 
 def default_environment(canonical_root, tasks_root, *, store=None):
     """Build the production collaborators for one canonical repo and workspace."""
-    from .task_store import TaskStore
+    from .task_store import TaskStore, scans_in_one_pass
     store = TaskStore() if store is None else store
     canonical_root = Path(canonical_root)
     tasks_root = Path(tasks_root)
@@ -1035,8 +1035,17 @@ def default_environment(canonical_root, tasks_root, *, store=None):
     def task_records():
         # An unreadable Task record makes every worktree answer unknown; the
         # caller then keeps the worktree instead of deleting it on a partial
-        # view.
+        # view. #3353: each call is still a fresh look at the store, reading
+        # each record once.
         records = []
+        if scans_in_one_pass(store):
+            for _task_id, record, error in store.scan_records():
+                if error is not None:
+                    raise error
+                if type(record) is not dict:
+                    raise ValueError('unreadable task record')
+                records.append(record)
+            return records
         for task_id in store.task_ids():
             record = store.get(task_id)
             if type(record) is not dict:
