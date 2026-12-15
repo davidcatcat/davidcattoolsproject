@@ -13,7 +13,11 @@ from pathlib import Path
 
 from llmtool import remote_run_dir as rrd
 from llmtool import remote_run_process as rrp
-from test_remote_run_process_3718 import _local_script_transport, _make_standin_executable
+from test_remote_run_process_3718 import (
+    _STANDIN_SANDBOX_BODY,
+    _local_script_transport,
+    _make_standin_executable,
+)
 from test_remote_run_dir_3718 import FLAGS, _words
 
 USER = 'runner'
@@ -30,6 +34,13 @@ class _LocalDirs:
             [sys.executable, *FLAGS, *_words(argv)],
             input=script.encode('utf-8'), stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, timeout=timeout, check=False)
+
+
+def _standin_sandbox(root: Path) -> Path:
+    tool = root / 'bwrap'
+    tool.write_text(f'#!{sys.executable} -IS\n{_STANDIN_SANDBOX_BODY}', encoding='utf-8')
+    tool.chmod(0o755)
+    return tool
 
 
 def _valid_run_dir(root: Path) -> tuple[Path, Path]:
@@ -66,7 +77,7 @@ class UnconfinedScratchTests(unittest.TestCase):
             runner = rrp.build_remote_runner(
                 host=HOST, user=USER, remote_executable=str(cli),
                 remote_dir=str(files), expected_executable='/local/claude',
-                config_dir=str(cfg), sandbox_executable='/nonexistent/bwrap',
+                config_dir=str(cfg), sandbox_executable=str(_standin_sandbox(root)),
                 transport=_local_script_transport(env_override={
                     'PATH': os.environ.get('PATH', ''), 'TMPDIR': str(outside)}))
             args = ['--tools', 'Read,Edit,Write,Glob,Grep,Bash',
@@ -111,7 +122,8 @@ class UnconfinedScratchTests(unittest.TestCase):
             runner = rrp.build_remote_runner(
                 host=HOST, user=USER, remote_executable=str(cli),
                 remote_dir=str(files), expected_executable='/local/claude',
-                config_dir=str(cfg), transport=_local_script_transport(env_override={
+                config_dir=str(cfg), sandbox_executable=str(_standin_sandbox(root)),
+                transport=_local_script_transport(env_override={
                     'PATH': os.environ.get('PATH', ''), 'TMPDIR': str(root / 'host-tmp'),
                     'HOME': str(root)}))
             code, _out, err = runner(['/local/claude'], str(root), {}, 30)
