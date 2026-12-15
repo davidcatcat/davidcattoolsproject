@@ -144,12 +144,12 @@ class ScriptModuleResultTests(unittest.TestCase):
         outputs = {module: (output, returncode) for module, output, returncode in runs}
 
         def nobody_run(path, argv, limit=None, env=None, capture_stderr=False, **kw):
-            return SimpleNamespace(
-                stdout=outputs[argv[-1].split('.py')[0]][0],
-                stderr=b'', returncode=outputs[argv[-1].split('.py')[0]][1])
+            module = argv[argv.index('-p') + 1].removesuffix('.py')
+            stdout, returncode = outputs[module]
+            return SimpleNamespace(stdout=stdout, stderr=b'', returncode=returncode)
 
         namespace = dict(
-            re=re, mods=[run[0] for run in runs], ml='180', work='/tmp/work',
+            re=re, mods=[run[0] for run in runs], work='/tmp/work',
             log=b'', finals=[], failures=[], module_results=[], ran=0,
             result='FAIL', code=1, failed_outputs=[],
             mark_module=lambda *args: None, nobody_run=nobody_run)

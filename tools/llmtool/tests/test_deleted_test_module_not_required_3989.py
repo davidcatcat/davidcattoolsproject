@@ -126,8 +126,8 @@ class RemovedTestModuleTests(unittest.TestCase):
         sent = []
 
         def transport(argv, _script, _timeout):
-            # sha, ref, repo path, python and two timeouts precede the modules.
-            sent.extend(argv[argv.index(HEAD) + 6:])
+            # sha, ref, repo path, python and the session budget precede the modules.
+            sent.extend(argv[argv.index(HEAD) + 5:])
             payload = {
                 'result': 'PASS', 'exit_code': 0, 'source_sha': HEAD,
                 'tree': 'c' * 40, 'fetch_head': HEAD, 'modules': [KEPT],
