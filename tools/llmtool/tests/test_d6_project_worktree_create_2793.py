@@ -61,7 +61,14 @@ class ProjectWorktreeTests(TrustFixture, unittest.TestCase):
                "tasks_root": str(self.tasks), "slug": "example/project",
                "origins": frozenset(self.data["repository"]["allowed_origins"]),
                "sha256": "a" * 64, "binding_sha256": "b" * 64}
+        # The temporary directory may lie inside llmtool's own checkout (as on
+        # the remote test host), where the project would rightly be refused as
+        # llmtool's own repository; stand in a separate checkout root. The
+        # refusal for a project inside the checkout is pinned below.
+        self.checkout = self.base / "llmtool-checkout"
+        self.checkout.mkdir(mode=0o700)
         for patcher in (
+                patch.object(lifecycle, "OWN_CHECKOUT_ROOT", self.checkout),
                 patch.object(lifecycle, "_load_trust", side_effect=lambda: own),
                 patch.object(lifecycle.pwd, "getpwuid",
                              return_value=SimpleNamespace(pw_dir=str(self.home))),
@@ -179,22 +186,26 @@ class ProjectWorktreeTests(TrustFixture, unittest.TestCase):
                       list(self.data["repository"]["allowed_origins"][:1]))
         cases = (
             ("unregistered", self.create_argv("refused", "missing"), None,
-             "PROJECT_NOT_REGISTERED"),
+             "PROJECT_NOT_REGISTERED", self.checkout),
             ("root differs", self.create_argv("refused") + ("--repo-root", str(other)),
-             None, "D6_REPOSITORY_INVALID"),
+             None, "D6_REPOSITORY_INVALID", self.checkout),
             ("origin differs", self.create_argv("refused"),
-             ("set-url", "--push", "origin", OTHER_ORIGIN), "D6_ORIGIN_INVALID"),
+             ("set-url", "--push", "origin", OTHER_ORIGIN), "D6_ORIGIN_INVALID",
+             self.checkout),
             ("own repository", self.create_argv("refused", "own"), None,
-             lifecycle.D6_PROJECT_IS_OWN_REPOSITORY),
+             lifecycle.D6_PROJECT_IS_OWN_REPOSITORY, self.checkout),
+            ("inside own checkout", self.create_argv("refused"), None,
+             lifecycle.D6_PROJECT_IS_OWN_REPOSITORY, self.base),
             ("environment step", ("--project", "alpha", "--resume-task-id", "refused",
                                   "--resume-root", str(self.project_tasks / "refused")),
-             None, "ENV_BOOTSTRAP_EXTERNAL_UNSUPPORTED"),
+             None, "ENV_BOOTSTRAP_EXTERNAL_UNSUPPORTED", self.checkout),
         )
-        for label, argv, remote_change, code in cases:
+        for label, argv, remote_change, code, checkout in cases:
             with self.subTest(refusal=label):
                 if remote_change:
                     _git(self.repo, "remote", *remote_change)
-                with patch.object(lifecycle, "_treeguard_run") as treeguard, \
+                with patch.object(lifecycle, "OWN_CHECKOUT_ROOT", checkout), \
+                        patch.object(lifecycle, "_treeguard_run") as treeguard, \
                         patch.object(lifecycle, "_bootstrap") as bootstrap, \
                         patch.object(lifecycle, "_trusted_dispatcher_git") as dispatcher:
                     result = self.main(*argv)
