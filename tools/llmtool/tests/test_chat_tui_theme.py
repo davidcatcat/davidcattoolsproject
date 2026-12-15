@@ -640,20 +640,22 @@ class DisplayCommandTests(Base):
 
     def test_hung_git_never_delays_a_draw_and_links_come_after(self):
         release = threading.Event()
+        order = []
 
         def hung(cwd=None):
+            order.append("lookup_started")
             release.wait(10)                     # a git that hangs until the test lets it go
+            order.append("lookup_finished")
             return "/r", "o/r"
-        drawn = []
 
         def first_draws(ui):
             self.assertIsNone(ui.linker)
             ui.append("見 llmtool/a.py:12 與 #7")
             for _ in range(3):
-                started = time.monotonic()
                 content = ui.conversation.control.create_content(80, 10)
                 rows = [content.get_line(i) for i in range(content.line_count)]
-                drawn.append(time.monotonic() - started)
+                self.assertNotIn("lookup_finished", order)
+                order.append("drawn")
                 self.assertFalse(any("[ZeroWidthEscape]" in style
                                      for row in rows for style, _text in row))
             release.set()
@@ -666,13 +668,13 @@ class DisplayCommandTests(Base):
                               if "[ZeroWidthEscape]" in style)
             self.assertIn("\x1b]8;id=llmtool-", escapes)
             self.assertIn("https://github.com/o/r/issues/7", escapes)
-        started = time.monotonic()
         with patch.object(chat_tui_theme, "repo_info", side_effect=hung):
             ui, result = self.drive([first_draws, self.until_linked, linked],
                                     {"TERM_PROGRAM": "iTerm.app", "TERM": "xterm-256color"})
         self.assertEqual(result, 0)
-        self.assertLess(max(drawn), 0.5)
-        self.assertLess(time.monotonic() - started, 8)
+        self.assertEqual(order.count("drawn"), 3)
+        last_draw = max(index for index, event in enumerate(order) if event == "drawn")
+        self.assertLess(last_draw, order.index("lookup_finished"))
 
     @staticmethod
     async def until_closed(ui):
