@@ -14305,6 +14305,7 @@ def _auto_direct_replacement(args, store):
     if provider == 'agy':
         _optional_agy_owner_ref(args)
     history = previous.get('direct_handoffs', [])
+    fresh = False
     if (history and previous.get('state') == 'DEVELOPER_PENDING' and
             history[-1]['old_profile'] == provider):
         selected = history[-1]['new_profile']
@@ -14312,10 +14313,18 @@ def _auto_direct_replacement(args, store):
     elif previous.get('provider_profile') == provider:
         selected = next(profile for profile in direct_reassignment.AGENTS if profile != provider)
         assignment = previous['assignment_id']
+        fresh = True
     else:
         return args
     target_worker = worker_dispatch.worker_key_for(selected)
     auth = worker_dispatch.evaluate(target_worker, None, args.task_id)
+    if (fresh and not auth.allowed and
+            direct_reassignment.same_route_allowed(provider, args.task_id)):
+        # #3830 T5: single-AI mode, no other direct route allowed and this
+        # route's own entry allowed: a fresh session on the same route.
+        selected = provider
+        target_worker = worker_dispatch.worker_key_for(selected)
+        auth = worker_dispatch.evaluate(target_worker, None, args.task_id)
     if not auth.allowed:
         raise _prelaunch_error(
             'DIRECT_REASSIGN_NO_AUTHORIZED_ALTERNATE: ' + auth.reason_code,

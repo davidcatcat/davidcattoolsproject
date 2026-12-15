@@ -1528,7 +1528,10 @@ def _new_assignment_card_delivery_allowed(developer):
 
 
 def _valid_direct_handoffs(entries):
-    fields = {'old_assignment', 'new_assignment', 'old_profile', 'new_profile',
+    # #3830 T5: old_profile may equal new_profile. A same-route handoff is
+    # written only while single-AI mode allows it (checked at the write in
+    # _update_record); at rest it stays valid in both modes.
+    fields ={'old_assignment', 'new_assignment', 'old_profile', 'new_profile',
               'old_session_ref', 'executor_task', 'source_sha', 'old_record_sha256',
               'reason', 'recorded_at'}
     optional_fields = fields | {'pm_reason'}
@@ -1539,7 +1542,6 @@ def _valid_direct_handoffs(entries):
                 entry['old_assignment'] != entry['new_assignment'] and
                 entry['old_profile'] in _DIRECT_DISPATCH_SOURCE_PROFILES and
                 entry['new_profile'] in _DIRECT_DISPATCH_PROFILES and
-                entry['old_profile'] != entry['new_profile'] and
                 type(entry['old_session_ref']) is str and
                 0 < len(entry['old_session_ref']) <= 256 and
                 not any(ord(c) < 32 or ord(c) == 127 for c in entry['old_session_ref']) and
@@ -9125,6 +9127,7 @@ class TaskStore:
                     # one such refused downgrade.
                     _fail('CARD_DELIVERY_TRANSITION_INVALID')
                 if direct_reassign_verify is not None:
+                    from . import direct_reassignment
                     old_completion = current.get('completion') or {}
                     new_completion = changes.get('completion') or {}
                     if (not callable(direct_reassign_verify) or
@@ -9133,7 +9136,11 @@ class TaskStore:
                             new_history[:-1] != old_history or
                             old.get('provider_profile') not in _DIRECT_DISPATCH_SOURCE_PROFILES or
                             new.get('provider_profile') not in _DIRECT_DISPATCH_PROFILES or
-                            old.get('provider_profile') == new.get('provider_profile') or
+                            # #3830 T5: the same route only while single-AI
+                            # mode allows it, read again here from the policy.
+                            (old.get('provider_profile') == new.get('provider_profile') and
+                             not direct_reassignment.same_route_allowed(
+                                 new.get('provider_profile'), current.get('task_id'))) or
                             new.get('state') != 'DEVELOPER_PENDING' or
                             (old.get('execution') is not None and before != 'STOPPED' and
                              (old.get('state') not in _DIRECT_REASSIGN_FAILED_STATES or
