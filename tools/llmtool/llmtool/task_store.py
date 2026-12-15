@@ -1964,6 +1964,19 @@ DRIVER_LOCK_SUFFIX = '.driver.lock'
 # store-wide lock; a review repair reads chain counts and writes its claim
 # under the chain lock '.<oldest_task_id>.json.chain.lock'.
 CONTINUES_LOCK_NAME = '.task-continues.lock'
+# Continuation check cost: a summary of the write-once continues links of the
+# stored Tasks, kept beside them in the store root. Each entry binds one
+# record file's identity (device, inode, size, mtime and ctime in ns) to the
+# link read from that file when its record_sha256 matched. A file whose
+# identity differs (a new, replaced or changed record) is read again; a
+# missing, unreadable, malformed or digest-stale summary is rebuilt from a
+# read of every record. It is replaced only while its own lock is held, and
+# only by a caller that holds the continues lock (shared or exclusive).
+CONTINUES_SUMMARY_NAME = '.task-continues-summary.json'
+CONTINUES_SUMMARY_LOCK_NAME = '.task-continues-summary.lock'
+CONTINUES_SUMMARY_SCHEMA_VERSION = 1
+CONTINUES_SUMMARY_MAX_TASKS = 20000
+CONTINUES_SUMMARY_MAX_BYTES = 8 * 1024 * 1024
 # #3353: the lock file also holds the holder's Task ID (or pending) and start
 # time while the lock is held; the metadata is cleared before the lock release.
 CONTINUES_LOCK_HOLDER_PENDING = 'pending'
@@ -2002,6 +2015,10 @@ def _continues_lock_parts(value):
 _CONTINUES_LOCK_STATE = threading.local()
 _CONTINUES_STATE_FIELDS = ('store', 'fd', 'started_at', 'holder', 'part',
                            'part_since', 'parts')
+# Security review v93 F1: the stores whose continues lock this thread holds
+# shared (continues_read_lock). Only a thread holding that lock, shared or
+# exclusive, may create or replace the links summary.
+_CONTINUES_READ_STATE = threading.local()
 CHAIN_LOCK_SUFFIX = '.chain.lock'
 LINEAGE_LOCK_TIMEOUT_SECONDS = 10.0
 ASSIGNMENTS_MAX_BYTES = 256 * 1024
@@ -7880,26 +7897,44 @@ class TaskStore:
             os.close(directory)
 
     @contextlib.contextmanager
-    def continues_read_lock(self):
+    def continues_read_lock(self, timeout=None):
         """#4116 follow-up: hold the store-wide continues lock shared.
 
         The continuation check of `task advance` (#4116) holds it while it
         reads the continues links, so checks of many advances run side by side
         while record-pm's exclusive continues_lock excludes them all. It writes
-        no holder metadata. A writer past the bounded wait is
-        TASK_CONTINUES_LOCK_BUSY.
+        no holder metadata. A writer past the bounded wait (timeout seconds,
+        LINEAGE_LOCK_TIMEOUT_SECONDS by default) is TASK_CONTINUES_LOCK_BUSY.
+        While it is held, this thread may replace the links summary.
         """
         directory = self._dirfd()
         try:
             lock_fd = self._lock_sidecar(
                 directory, CONTINUES_LOCK_NAME, exclusive=False,
-                code='TASK_CONTINUES_LOCK', timeout=LINEAGE_LOCK_TIMEOUT_SECONDS)
+                code='TASK_CONTINUES_LOCK',
+                timeout=LINEAGE_LOCK_TIMEOUT_SECONDS if timeout is None else timeout)
         finally:
             os.close(directory)
+        held = getattr(_CONTINUES_READ_STATE, 'stores', None)
+        if held is None:
+            held = _CONTINUES_READ_STATE.stores = []
+        held.append(self)
         try:
             yield
         finally:
-            self._unlock_sidecar(lock_fd)
+            try:
+                held.remove(self)
+            finally:
+                self._unlock_sidecar(lock_fd)
+
+    def _holds_continues_lock(self):
+        """True when this thread holds this store's continues lock, shared or exclusive."""
+        state = _CONTINUES_LOCK_STATE
+        if (getattr(state, 'store', None) is self and
+                getattr(state, 'fd', None) is not None):
+            return True
+        return any(store is self
+                   for store in getattr(_CONTINUES_READ_STATE, 'stores', None) or ())
 
     def continues_links(self):
         """#4116 follow-up: {task_id: (continues or None, abandoned)} for every stored Task.
@@ -7943,6 +7978,242 @@ class TaskStore:
         finally:
             os.close(directory)
         return links
+
+    # Continuation check cost: the checks below read the records of one Task's
+    # own chain, plus only the records the links summary does not cover.
+
+    @staticmethod
+    def _continues_file_identity(info):
+        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+    @staticmethod
+    def _continues_summary_digest(tasks):
+        return hashlib.sha256(_json_bytes({
+            'schema_version': CONTINUES_SUMMARY_SCHEMA_VERSION, 'tasks': tasks})).hexdigest()
+
+    def _read_continues_summary_at(self, directory):
+        """{task_id: [continues or None, *file identity]}, or None to rebuild.
+
+        Anything missing, unreadable, malformed or whose summary_sha256 does
+        not bind its entries is None: the caller reads every record instead,
+        never guessing from it. A summary replaced during the read is read
+        again, at most TASK_READ_ATTEMPTS times.
+        """
+        for _ in range(TASK_READ_ATTEMPTS):
+            try:
+                value = self._read_sidecar_at(directory, CONTINUES_SUMMARY_NAME,
+                                              max_bytes=CONTINUES_SUMMARY_MAX_BYTES,
+                                              code='TASK_CONTINUES_SUMMARY')
+                break
+            except LLMToolError as error:
+                if getattr(error, 'task_store_error_code', None) != \
+                        'TASK_CONTINUES_SUMMARY_CHANGED':
+                    return None
+        else:
+            return None
+        if (type(value) is not dict or
+                set(value) != {'schema_version', 'tasks', 'summary_sha256'} or
+                type(value['schema_version']) is not int or
+                value['schema_version'] != CONTINUES_SUMMARY_SCHEMA_VERSION or
+                type(value['tasks']) is not dict or
+                len(value['tasks']) > CONTINUES_SUMMARY_MAX_TASKS or
+                value['summary_sha256'] != self._continues_summary_digest(value['tasks'])):
+            return None
+        for task_id, entry in value['tasks'].items():
+            if (not _safe_identifier(task_id, TASK_ID) or type(entry) is not list or
+                    len(entry) != 6 or
+                    (entry[0] is not None and
+                     (not _hex32(entry[0]) or entry[0] == task_id)) or
+                    any(type(number) is not int or number < 0 for number in entry[1:])):
+                return None
+        return value['tasks']
+
+    def _write_continues_summary_at(self, directory, entries):
+        """Replace the summary under its own lock; best effort, never waits.
+
+        A busy lock, an over-large summary or a failed write leaves the old
+        summary (or none); the next check then reads what it does not cover.
+        A thread that does not hold this store's continues lock writes
+        nothing and creates no file (security review v93 F1).
+        """
+        if not self._holds_continues_lock() or len(entries) > CONTINUES_SUMMARY_MAX_TASKS:
+            return
+        value = {'schema_version': CONTINUES_SUMMARY_SCHEMA_VERSION, 'tasks': entries,
+                 'summary_sha256': self._continues_summary_digest(entries)}
+        raw = _json_bytes(value)
+        if len(raw) > CONTINUES_SUMMARY_MAX_BYTES:
+            return
+        try:
+            lock_fd = self._lock_sidecar(directory, CONTINUES_SUMMARY_LOCK_NAME,
+                                         exclusive=True, code='TASK_CONTINUES_SUMMARY',
+                                         timeout=0)
+        except LLMToolError:
+            return
+        try:
+            self._write_sidecar_at(directory, CONTINUES_SUMMARY_NAME, raw,
+                                   code='TASK_CONTINUES_SUMMARY')
+        except LLMToolError:
+            pass
+        finally:
+            self._unlock_sidecar(lock_fd)
+
+    def _continues_link_at(self, directory, task_id):
+        """('LINK', continues or None), ('HIDDEN', None) or ('DOUBT', None) for one record.
+
+        LINK: the record reads and its record_sha256 binds a well-formed link
+        (or none). HIDDEN: it reads but cannot be trusted and belongs to
+        another project, so task_ids() would not list it here. DOUBT: anything
+        else; the link is unknown.
+        """
+        try:
+            record, _ = self._read_raw_at(directory, task_id)
+        except LLMToolError:
+            return 'DOUBT', None
+        link = record.get('continues')
+        if (type(record.get('record_sha256')) is str and
+                record['record_sha256'] == _digest(record) and
+                ('continues' not in record or (_hex32(link) and link != task_id))):
+            return 'LINK', link
+        try:
+            visible = self._matches_project(record)
+        except Exception:
+            visible = True
+        return ('DOUBT' if visible else 'HIDDEN'), None
+
+    def continues_index(self):
+        """({task_id: continues or None}, {task_ids in doubt}) for every stored Task.
+
+        Read-only for records. Every stored name is listed and stat()ed; a
+        record is read only when the summary has no entry for its current
+        file identity, so an unchanged store reads no record here. When
+        anything changed, the summary is replaced with the trusted entries,
+        but only by a thread holding this store's continues lock (shared or
+        exclusive; security review v93 F1). Any other call, such as the
+        check of a `task advance --plan`, writes nothing and creates no file
+        in the store: it answers from the summary entries that still match
+        and reads the records they do not cover. A record that cannot be read
+        or trusted is in doubt (its
+        link is unknown), except a record of another project, which
+        task_ids() would not list either. Links of every project are given;
+        a caller checks the project of each Task it uses.
+        """
+        task_ids = self._all_task_ids()
+        directory = self._dirfd(create=False)
+        if directory is None:
+            return {}, set()
+        try:
+            known = self._read_continues_summary_at(directory)
+            links, doubt, entries = {}, set(), {}
+            for task_id in task_ids:
+                try:
+                    info = os.stat(self._name(task_id), dir_fd=directory,
+                                   follow_symlinks=False)
+                except OSError:
+                    doubt.add(task_id)
+                    continue
+                identity = self._continues_file_identity(info)
+                entry = None if known is None else known.get(task_id)
+                if entry is not None and entry[1:] == identity:
+                    links[task_id] = entry[0]
+                    entries[task_id] = entry
+                    continue
+                kind, link = self._continues_link_at(directory, task_id)
+                if kind == 'LINK':
+                    links[task_id] = link
+                    entries[task_id] = [link, *identity]
+                elif kind == 'DOUBT':
+                    doubt.add(task_id)
+            if entries != known and self._holds_continues_lock():
+                self._write_continues_summary_at(directory, entries)
+        finally:
+            os.close(directory)
+        return links, doubt
+
+    def continues_visible(self, task_id):
+        """task_ids()'s project rule for one stored Task: True when it lists it.
+
+        Outside a command every stored Task is listed. In a command a record
+        that cannot be read is listed (its reader then fails), and a readable
+        one only when it belongs to the selected project.
+        """
+        if not self._command:
+            return True
+        directory = self._dirfd(create=False)
+        if directory is None:
+            return False
+        try:
+            try:
+                record, _ = self._read_raw_at(directory, task_id)
+            except LLMToolError:
+                return True
+            return self._matches_project(record)
+        finally:
+            os.close(directory)
+
+    def _continues_fact_at(self, directory, task_id):
+        """(continues or None, abandoned) as continues_links trusts them, or None.
+
+        None for a readable record of another project. Any other record that
+        cannot be read, whose digest is stale or whose link or abandonment
+        mark is malformed raises.
+        """
+        record, _ = self._read_raw_at(directory, task_id)
+        if not self._matches_project(record):
+            return None
+        if (type(record.get('record_sha256')) is not str or
+                record['record_sha256'] != _digest(record)):
+            _fail()
+        if 'continues' in record and (
+                not _hex32(record['continues']) or record['continues'] == task_id):
+            _fail('TASK_CONTINUES_INVALID')
+        if 'abandonment' in record:
+            _validate_abandonment(record['abandonment'], record.get('pm_session_id'))
+        return record.get('continues'), 'abandonment' in record
+
+    def continues_tree_links(self, task_id):
+        """{task_id: (continues or None, abandoned)} for one Task and its continuations.
+
+        The continuation check of `task advance` needs only the Task and every
+        Task that continues it, directly or through others. Who continues whom
+        comes from continues_index; each of those Tasks is then read afresh, so
+        its link and abandonment mark are trusted only as continues_links
+        trusts them. Raises (the check is not made) when the index has a Task
+        in doubt, the Task is not stored or is another project's, a chain
+        record cannot be read or trusted, or a record's link differs from the
+        summary's. A continuation of another project is left out, as
+        task_ids() leaves it out of continues_links.
+        """
+        if not _safe_identifier(task_id, TASK_ID):
+            _fail()
+        links, doubt = self.continues_index()
+        if doubt or task_id not in links:
+            _fail()
+        children = {}
+        for other_id, link in links.items():
+            if link is not None:
+                children.setdefault(link, []).append(other_id)
+        directory = self._dirfd(create=False)
+        if directory is None:
+            _fail()
+        try:
+            tree, hidden, pending = {}, set(), [task_id]
+            while pending:
+                current = pending.pop()
+                if current in tree or current in hidden:
+                    continue
+                fact = self._continues_fact_at(directory, current)
+                if fact is None:
+                    if current == task_id:
+                        _fail(BindingCode.OTHER_PROJECT.code)
+                    hidden.add(current)
+                    continue
+                if fact[0] != links.get(current):
+                    _fail('TASK_CONTINUES_SUMMARY_STALE')
+                tree[current] = fact
+                pending.extend(sorted(children.get(current, ()), reverse=True))
+        finally:
+            os.close(directory)
+        return tree
 
     def chain_lock(self, chain_key):
         """#1502 WP-D L1: hold one continuation chain's lock exclusively.
