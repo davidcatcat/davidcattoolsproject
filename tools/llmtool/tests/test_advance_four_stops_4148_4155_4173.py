@@ -76,7 +76,7 @@ class SecurityTests(unittest.TestCase):
             withdrawn = self._advance()
             self.assertEqual(withdrawn['step'], security.NOT_PASS)
             self.assertNotIn('repair_command', withdrawn['result'])
-            self.assertIn('task review', withdrawn['next'])
+            self.assertIn('task review-dispatch', withdrawn['next'])
             self.assertIn('--version 92', withdrawn['next'])
             text = security._verdict_text(task_id=security.TASK, digest=result['contract_digest'],
                                           verdict='PASS', version=92, kind='security')

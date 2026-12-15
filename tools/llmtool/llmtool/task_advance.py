@@ -6109,7 +6109,7 @@ def _security_fail_action(record, number, head, store, task_id, executor_task):
                 return action, dict(detail, next_step=action, message=(
                     f'All blocking findings were withdrawn. Formal review already '
                     f'started at {head}. {action}'))
-            command = (f'llmtool task review {task_id} --executor-task {executor_task} '
+            command = (f'llmtool task review-dispatch {task_id} --executor-task {executor_task} '
                        f'--pr {number} --version {_security_dispatch_version(record)}')
             return command, dict(detail, next_step=command, message=(
                 f'All blocking findings were withdrawn. A new security PASS is '
