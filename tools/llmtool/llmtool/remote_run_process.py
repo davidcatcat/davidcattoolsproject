@@ -130,6 +130,11 @@ _SSH_LIVENESS_OPTIONS = (
 # Host-side user-namespace sandbox tool (bubblewrap). Read when a runner is built.
 SANDBOX_EXECUTABLE = '/usr/bin/bwrap'
 
+# #4166: the temporary directory an unconfined run is given inside its run
+# directory (same name as the directory module's scratch directory); it is
+# never collected.
+SCRATCH_DIR = '.llmtool-scratch'
+
 # OpenCode keeps its sign-in in the `opencode` child of its data home
 # ($XDG_DATA_HOME/opencode). A host entry names that child directory.
 OPENCODE_SIGNIN_DIR_NAME = 'opencode'
@@ -285,6 +290,7 @@ FIXED_ENV_NAMES = (
     'TMPDIR', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
 )
 
+SCRATCH = ".llmtool-scratch"
 SANDBOX_FLAGS = (
     '--unshare-user', '--unshare-ipc', '--unshare-pid', '--unshare-uts',
     '--unshare-cgroup-try', '--die-with-parent', '--new-session',
@@ -1694,28 +1700,39 @@ def _main():
         return 0
 
     host_env = {name: os.environ[name] for name in FIXED_ENV_NAMES if name in os.environ}
-
-    if not _sandbox_tool_present(sandbox_executable):
-        _write_frame(b'R SANDBOX_UNAVAILABLE\n')
-        return 0
-    launch_interpreter = _launch_interpreter()
-    if launch_interpreter is None:
-        _write_frame(b'R SANDBOX_UNAVAILABLE\n')
-        return 0
-    plan = _sandbox_plan(
-        remote_dir, config_dir, executable, opencode_data_dir, opencode_settings,
-        agy_data_dir, codex_home)
-    if plan is None:
-        _write_frame(b'R SANDBOX_REFUSED\n')
-        return 0
-    sandbox_args, cli_real, cfg_real = plan
-    listener = None
-    if _write_packet is not None:
-        try:
-            listener = _request_listener(sandbox_args, launch_interpreter)
-        except OSError:
+    unconfined = payload['unconfined'] if 'unconfined' in payload else claude_commands
+    if unconfined:
+        plan = _sandbox_plan(
+            remote_dir, config_dir, executable, opencode_data_dir, opencode_settings,
+            agy_data_dir, codex_home)
+        if plan is None:
             _write_frame(b'R SANDBOX_REFUSED\n')
             return 0
+        sandbox_args, cli_real, cfg_real = plan
+        launch_interpreter = _launch_interpreter() or sys.executable
+        listener = None
+    else:
+        if not _sandbox_tool_present(sandbox_executable):
+            _write_frame(b'R SANDBOX_UNAVAILABLE\n')
+            return 0
+        launch_interpreter = _launch_interpreter()
+        if launch_interpreter is None:
+            _write_frame(b'R SANDBOX_UNAVAILABLE\n')
+            return 0
+        plan = _sandbox_plan(
+            remote_dir, config_dir, executable, opencode_data_dir, opencode_settings,
+            agy_data_dir, codex_home)
+        if plan is None:
+            _write_frame(b'R SANDBOX_REFUSED\n')
+            return 0
+        sandbox_args, cli_real, cfg_real = plan
+        listener = None
+        if _write_packet is not None:
+            try:
+                listener = _request_listener(sandbox_args, launch_interpreter)
+            except OSError:
+                _write_frame(b'R SANDBOX_REFUSED\n')
+                return 0
     if cfg_real is not None:
         # The CLI gets the resolved config path, the one the plan binds and
         # protects, never the name as given (#3915 F1).
@@ -1743,39 +1760,67 @@ def _main():
         # Codex keeps its sign-in and state under CODEX_HOME, which names the
         # fixed sandbox path the plan binds the caller's Codex home to.
         host_env['CODEX_HOME'] = SANDBOX_CODEX_HOME
-    run_real = os.path.realpath(remote_dir)
-    outside_dir = os.path.dirname(run_real)
-    try:
-        outside_info = os.lstat(outside_dir)
-        outside_stat = [outside_info.st_dev, outside_info.st_ino]
-    except OSError:
-        outside_stat = None
-    home = _login_home()
-    home_stat = None
-    if type(home) is str and home.startswith('/') and home != '/':
+    if unconfined:
+        run_real = os.path.realpath(remote_dir)
+        scratch = run_real + '/' + SCRATCH
         try:
-            home_info = os.lstat(home)
-            home_stat = [home_info.st_dev, home_info.st_ino]
+            os.mkdir(scratch, 0o700)
+        except FileExistsError:
+            pass
         except OSError:
-            home_stat = None
-    probe_spec = {
-        'run_dir': run_real,
-        'outside_dir': outside_dir,
-        'outside_stat': outside_stat,
-        'home': home,
-        'home_stat': home_stat,
-        'bound_paths': _sandbox_bound_paths(sandbox_args),
-    }
-    evidence = _sandbox_probe(
-        sandbox_executable, sandbox_args, host_env, deadline - time.monotonic(),
-        launch_interpreter, probe_spec)
-    if evidence is None:
-        _write_frame(b'R SANDBOX_UNAVAILABLE\n')
-        return 0
-    evidence_bytes = json.dumps(
-        evidence, ensure_ascii=True, separators=(',', ':'), sort_keys=True,
-    ).encode('ascii')
-    _write_frame(f'P {len(evidence_bytes)}\n'.encode('ascii') + evidence_bytes)
+            _write_frame(b'R SANDBOX_REFUSED\n')
+            return 0
+        try:
+            scratch_fd = os.open(
+                scratch, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) |
+                getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0))
+        except OSError:
+            _write_frame(b'R SANDBOX_REFUSED\n')
+            return 0
+        try:
+            scratch_info = os.fstat(scratch_fd)
+            if (not stat.S_ISDIR(scratch_info.st_mode) or
+                    scratch_info.st_uid != os.getuid()):
+                _write_frame(b'R SANDBOX_REFUSED\n')
+                return 0
+            os.fchmod(scratch_fd, 0o700)
+        finally:
+            os.close(scratch_fd)
+        host_env['TMPDIR'] = scratch
+    else:
+        run_real = os.path.realpath(remote_dir)
+        outside_dir = os.path.dirname(run_real)
+        try:
+            outside_info = os.lstat(outside_dir)
+            outside_stat = [outside_info.st_dev, outside_info.st_ino]
+        except OSError:
+            outside_stat = None
+        home = _login_home()
+        home_stat = None
+        if type(home) is str and home.startswith('/') and home != '/':
+            try:
+                home_info = os.lstat(home)
+                home_stat = [home_info.st_dev, home_info.st_ino]
+            except OSError:
+                home_stat = None
+        probe_spec = {
+            'run_dir': run_real,
+            'outside_dir': outside_dir,
+            'outside_stat': outside_stat,
+            'home': home,
+            'home_stat': home_stat,
+            'bound_paths': _sandbox_bound_paths(sandbox_args),
+        }
+        evidence = _sandbox_probe(
+            sandbox_executable, sandbox_args, host_env, deadline - time.monotonic(),
+            launch_interpreter, probe_spec)
+        if evidence is None:
+            _write_frame(b'R SANDBOX_UNAVAILABLE\n')
+            return 0
+        evidence_bytes = json.dumps(
+            evidence, ensure_ascii=True, separators=(',', ':'), sort_keys=True,
+        ).encode('ascii')
+        _write_frame(f'P {len(evidence_bytes)}\n'.encode('ascii') + evidence_bytes)
     if time.monotonic() >= deadline:
         _write_frame(b'N\nT 1\n')
         return 0
@@ -1805,12 +1850,17 @@ def _main():
         _write_terminated_record(launch_record_path, boot_id)
         _write_frame(b'R SANDBOX_UNAVAILABLE\n')
         return 0
-    command = [
-        sandbox_executable, *sandbox_args, '--',
+    launch_command = [
         launch_interpreter, '-I', '-S', '-c', SANDBOX_LAUNCH_STEP,
         str(status_w), json.dumps(host_env, separators=(',', ':'), sort_keys=True),
         cli_real, *args,
     ]
+    if unconfined:
+        command = launch_command
+    else:
+        command = [
+            sandbox_executable, *sandbox_args, '--', *launch_command,
+        ]
     if _STOP_STATE['pending'] is not None:
         # Told to stop before anything was spawned: nothing runs, so the
         # launch is recorded as terminated before the stop takes effect.
@@ -2918,6 +2968,7 @@ def build_remote_runner(
     sandbox_executable: str | None = None,
     use_user_ssh_config: bool = False,
     requests: remote_run_test_request.Requests | None = None,
+    unconfined: bool | None = None,
 ) -> Callable[[Sequence[str], Any, Mapping[str, str] | None, int | float], tuple[int, bytes, bytes]]:
     """Return a runner for ``run_route`` that executes the command on a remote host via SSH.
 
@@ -3137,6 +3188,9 @@ def build_remote_runner(
         # command tool keeps command calls; every other call is as on main.
         is_claude_commands = (is_claude_stream and
                               _claude_command_tool_requested(argv[1:]))
+        if unconfined is not None and type(unconfined) is not bool:
+            raise RouteError(REMOTE_RUN_INVALID)
+        is_unconfined = is_claude_commands if unconfined is None else unconfined
         valid_timeout = _validate_timeout(timeout)
         call_started = time.monotonic()
         caller_deadline = call_started + valid_timeout
@@ -3173,6 +3227,8 @@ def build_remote_runner(
             # each command call's id and bounded command and its result's id
             # and error flag; never the command output.
             payload['claude_commands'] = True
+        if unconfined is not None or is_unconfined:
+            payload['unconfined'] = is_unconfined
         if valid_config_dir is not None:
             payload['config_dir'] = valid_config_dir
         if valid_opencode_data_dir is not None:

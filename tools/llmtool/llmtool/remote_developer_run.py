@@ -1158,6 +1158,7 @@ def run_remote_developer(
     max_stderr_bytes: int = _DEFAULT_MAX_STDERR_BYTES,
     history_files: Mapping[str, bytes] | None = None,
     request_tests: Callable[..., Any] | None = None,
+    unconfined: bool | None = None,
 ) -> dict[str, Any]:
     """Run one complete remote Developer execution for ``account_name`` on ``host_entry``.
 
@@ -1301,6 +1302,8 @@ def run_remote_developer(
             if len(agy_prompt_bytes) > max_prompt_bytes:
                 raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
         elif opencode_settings is not None or prompt is not None:
+            raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
+        if unconfined is not None and type(unconfined) is not bool:
             raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
         if (not remote_run_dir._absolute(effective_base) or
                 not remote_run_dir._count(timeout, 1) or
@@ -1446,6 +1449,7 @@ def run_remote_developer(
                 transport=tracked_process_transport,
                 requests=requests,
                 use_user_ssh_config=entry.get('ssh_config', False),
+                unconfined=unconfined,
             )
 
             def runner(

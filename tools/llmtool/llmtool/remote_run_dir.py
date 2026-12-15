@@ -134,6 +134,9 @@ HOST_CODES = frozenset((
 HISTORY_DIR = '.llmtool-history'
 HISTORY_FILES = ('log', 'diff')
 HISTORY_MAX_BYTES = 64 * 1024
+# #4166: the per-run temporary directory inside the run's files directory.
+# An unconfined run gets it as TMPDIR; its content is never Developer work.
+SCRATCH_DIR = '.llmtool-scratch'
 
 # The fixed host program. Run as `python3 -I -X utf8 - <op> <seconds> <base>
 # <directory> ...`; it validates every word again, prints one JSON answer
@@ -152,6 +155,7 @@ NAME=re.compile(r"llmtool-run-dir\.[0-9a-f]{32}/"+FILES+r"\Z")
 HISTORY=".llmtool-history"
 HISTORY_NAMES=("log","diff")
 HISTORY_LIMIT=65536
+SCRATCH=".llmtool-scratch"
 HISTWORD=re.compile(r"d[A-Za-z0-9+/=]{0,87384}\Z")
 # #4200: the history extract, set only by the line the Mac puts before this
 # program for the history operation (never from an argument).
@@ -353,18 +357,20 @@ def erase(top):
     files=top+"/"+FILES
     try:
         info=owned(files)
+        scratch_info=owned(top+"/"+SCRATCH)
     except OSError:
         raise Fail("REMOVE_FAILED")
     try:
         os.chmod(top,0o700)
-        if info is not None:
-            os.chmod(files,0o700)
-            for root,dirs,names in os.walk(files):
-                for name in dirs:
-                    child=os.path.join(root,name)
-                    if stat.S_ISDIR(os.lstat(child).st_mode):
-                        os.chmod(child,0o700)
-            shutil.rmtree(files)
+        for entry,entry_info in ((files,info),(top+"/"+SCRATCH,scratch_info)):
+            if entry_info is not None:
+                os.chmod(entry,0o700)
+                for root,dirs,names in os.walk(entry):
+                    for name in dirs:
+                        child=os.path.join(root,name)
+                        if stat.S_ISDIR(os.lstat(child).st_mode):
+                            os.chmod(child,0o700)
+                shutil.rmtree(entry)
         shutil.rmtree(top)
     except OSError:
         raise Fail("REMOVE_FAILED")
@@ -570,6 +576,10 @@ def collect(directory,repo,sha,max_file,max_total,max_entries,counts_only=False)
             path=relative(prefix+name,False)
             full=folder+"/"+name
             info=os.lstat(full)
+            if (not prefix and name==SCRATCH and stat.S_ISDIR(info.st_mode) and
+                    info.st_uid==os.getuid() and items.get(path) is None and
+                    path not in implied):
+                continue
             if (items.get(path) is None and path not in implied and
                     not any(part.casefold()==".git" for part in path.split("/"))):
                 added.add(path)
@@ -614,6 +624,10 @@ def collect(directory,repo,sha,max_file,max_total,max_entries,counts_only=False)
             full=folder+"/"+name
             info=os.lstat(full)
             mode=info.st_mode
+            if (not prefix and name==SCRATCH and stat.S_ISDIR(mode) and
+                    info.st_uid==os.getuid() and path not in items and
+                    path not in implied):
+                continue
             if path in skip:
                 if not stat.S_ISDIR(mode):
                     seen.add(path)
@@ -676,8 +690,16 @@ def remove(directory,nonce):
     top=os.path.dirname(directory)
     if owned(top) is None:
         return {"ok":True,"state":"ALREADY_GONE"}
-    if not set(os.listdir(top))<={MARK,FILES} or not marked(top,nonce):
+    entries=set(os.listdir(top))
+    if not entries<={MARK,FILES,SCRATCH} or not marked(top,nonce):
         raise Fail("DIRECTORY_REFUSED")
+    if SCRATCH in entries:
+        try:
+            info=os.lstat(top+"/"+SCRATCH)
+        except OSError:
+            raise Fail("DIRECTORY_REFUSED")
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid():
+            raise Fail("DIRECTORY_REFUSED")
     owned(directory)
     erase(top)
     return {"ok":True,"state":"REMOVED"}
