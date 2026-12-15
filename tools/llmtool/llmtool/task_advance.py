@@ -3004,23 +3004,36 @@ def _read_ci_rerun_sidecar(store, task_id):
         return {}
 
 
+def _ci_rerun_attempt_1_entry(store, task_id, head, check_name):
+    """Return the stored attempt_1 dict from the CI rerun sidecar, or None."""
+    data = _read_ci_rerun_sidecar(store, task_id)
+    by_head = data.get(head) if type(data) is dict else None
+    entry = by_head.get(check_name) if type(by_head) is dict else None
+    attempt_1 = entry.get('attempt_1') if type(entry) is dict else None
+    return attempt_1 if type(attempt_1) is dict else None
+
+
 def _write_ci_rerun_sidecar(store, task_id, head, check_name, entry):
-    """Persist CI rerun attempt metadata beside the Task record when store.root exists."""
+    """Persist CI rerun attempt metadata beside the Task record; raise if persistence fails."""
     path = _ci_rerun_sidecar_path(store, task_id)
     if path is None:
-        return
+        raise LLMToolError('CI_RERUN_RECORD_UNAVAILABLE')
+    data = _read_ci_rerun_sidecar(store, task_id)
+    by_head = data.get(head)
+    if type(by_head) is not dict:
+        by_head = {}
+    by_head[check_name] = entry
+    data[head] = by_head
+    tmp = path.with_name(f'.{task_id}.ci-rerun.{os.getpid()}.tmp')
     try:
-        data = _read_ci_rerun_sidecar(store, task_id)
-        by_head = data.get(head)
-        if type(by_head) is not dict:
-            by_head = {}
-        by_head[check_name] = entry
-        data[head] = by_head
-        tmp = path.with_name(f'.{task_id}.ci-rerun.{os.getpid()}.tmp')
         tmp.write_text(json.dumps(data, ensure_ascii=True, sort_keys=True), encoding='utf-8')
         os.replace(tmp, path)
     except Exception:
-        pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
 
 
 def _update_ci_rerun_sidecar_outcome(store, task_id, head, check_name, outcome, attempt_2=None):
@@ -3034,7 +3047,10 @@ def _update_ci_rerun_sidecar_outcome(store, task_id, head, check_name, outcome, 
                    outcome_at=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
     if attempt_2 is not None:
         updated['attempt_2'] = attempt_2
-    _write_ci_rerun_sidecar(store, task_id, head, check_name, updated)
+    try:
+        _write_ci_rerun_sidecar(store, task_id, head, check_name, updated)
+    except Exception:
+        pass
 
 
 def _record_ci_rerun_marker(store, record, task_id, number, head, check_name, status,
@@ -3114,11 +3130,8 @@ def _is_later_ci_rerun_attempt(store, task_id, head, check_name, run, github_get
     """True when run is completed and shown to be a later attempt than attempt_1."""
     if type(run) is not dict or run.get('status') != 'completed':
         return False
-    data = _read_ci_rerun_sidecar(store, task_id)
-    by_head = data.get(head) if type(data) is dict else None
-    entry = by_head.get(check_name) if type(by_head) is dict else None
-    attempt_1 = entry.get('attempt_1') if type(entry) is dict else None
-    if type(attempt_1) is not dict:
+    attempt_1 = _ci_rerun_attempt_1_entry(store, task_id, head, check_name)
+    if attempt_1 is None:
         return False
     prev_check_id = attempt_1.get('check_run_id')
     curr_check_id = run.get('id')
@@ -3155,11 +3168,8 @@ def _is_later_ci_rerun_attempt(store, task_id, head, check_name, run, github_get
 def _ci_rerun_attempt_1_details(store, task_id, head, check_name, current_run,
                                 d6_root, github_get, job_log_fetch):
     """Return attempt-1 evidence dict for rerun_attempt, reading sidecar then GitHub."""
-    data = _read_ci_rerun_sidecar(store, task_id)
-    by_head = data.get(head) if type(data) is dict else None
-    entry = by_head.get(check_name) if type(by_head) is dict else None
-    attempt_1 = entry.get('attempt_1') if type(entry) is dict else None
-    if type(attempt_1) is dict:
+    attempt_1 = _ci_rerun_attempt_1_entry(store, task_id, head, check_name)
+    if attempt_1 is not None:
         out = {'attempt': 1, 'failing_tests': list(attempt_1.get('failing_tests') or [])}
         if type(attempt_1.get('failing_modules')) is list:
             out['failing_modules'] = list(attempt_1['failing_modules'])
@@ -3437,7 +3447,11 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
                             return ('WAITING_CI', [CI_RERUN_REQUESTED],
                                     {'check': check_name, 'check_run_id': run['id'],
                                      'head': head, 'workflow_run_id': workflow_run_id})
-    if (already_rerun and check_name == linux_check and conclusion == 'failure' and
+    attempt_1_entry = (
+        _ci_rerun_attempt_1_entry(store, task_id, head, check_name)
+        if already_rerun and check_name == linux_check and conclusion == 'failure'
+        else None)
+    if (attempt_1_entry is not None and
             not _has_ci_rerun_marker(record, task_id, head, check_name, CI_RERUN_FAILED) and
             not _has_ci_rerun_marker(record, task_id, head, check_name, CI_RERUN_PASSED) and
             not _is_later_ci_rerun_attempt(store, task_id, head, check_name, run, github_get)):
@@ -3473,7 +3487,7 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
     if workflow_run_id is not None and job_id is not None:
         ci_failure['workflow_run_id'] = workflow_run_id
         ci_failure['job_id'] = job_id
-    if already_rerun and check_name == linux_check and conclusion == 'failure':
+    if attempt_1_entry is not None:
         _screen_ci_failing_tests(failing_tests)
         if not _has_ci_rerun_marker(record, task_id, head, check_name, CI_RERUN_FAILED):
             try:

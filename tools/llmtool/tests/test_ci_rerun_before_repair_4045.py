@@ -611,6 +611,55 @@ class CiRerunBeforeRepair4045Tests(unittest.TestCase):
         self.assertTrue(task_advance._has_ci_rerun_marker(
             self.store.get(task_id), task_id, HEAD, LINUX_CHECK, task_advance.CI_RERUN_FAILED))
 
+    def test_sidecar_write_failure_after_marker_skips_rerun_and_repairs_on_later_advances(self):
+        task_id = _create_task(self.store)
+        run_1 = _check_run(AGGREGATE_JOB_ID_1, 'failure')
+        logs = {
+            SHARD_1_JOB_ID: 'FAIL: test_one (test_alpha.AlphaTests.test_one)\nAssertionError: 1\n',
+        }
+        rerun_calls = []
+        repairs = []
+        real_replace = os.replace
+
+        def fail_sidecar_replace(src, dst):
+            if '.ci-rerun.' in str(src) or str(dst).endswith('.ci-rerun.json'):
+                raise OSError('disk full')
+            return real_replace(src, dst)
+
+        with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
+                patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                patch.object(task_advance.formal_review_setting, 'required', return_value=True):
+            with patch.object(task_advance.os, 'replace', side_effect=fail_sidecar_replace):
+                first = task_advance.advance(
+                    task_id=task_id, store=self.store, pr_number=PR_NUMBER,
+                    github_get=_github_standin([[run_1]]),
+                    job_log_fetch=lambda jid: logs.get(jid),
+                    ci_rerun_call=lambda wf_id: rerun_calls.append(wf_id),
+                    repair_review_call=lambda **kw: repairs.append(kw) or {'state': 'DISPATCHED'},
+                )
+            self.assertEqual(first['step'], 'CI_FAILED')
+            self.assertEqual(rerun_calls, [])
+            self.assertEqual(len(repairs), 1)
+            rec_mid = self.store.get(task_id)
+            self.assertTrue(task_advance._has_ci_rerun_marker(
+                rec_mid, task_id, HEAD, LINUX_CHECK, task_advance.CI_RERUN_REQUESTED))
+            self.assertEqual(task_advance._read_ci_rerun_sidecar(self.store, task_id), {})
+
+            # A subsequent advance with a completed failure must not wait for a
+            # rerun whose attempt-1 record cannot be read.
+            second = task_advance.advance(
+                task_id=task_id, store=self.store, pr_number=PR_NUMBER,
+                github_get=_github_standin([[run_1]]),
+                job_log_fetch=lambda jid: logs.get(jid),
+                ci_rerun_call=lambda wf_id: rerun_calls.append(wf_id),
+                repair_review_call=lambda **kw: repairs.append(kw) or {'state': 'DISPATCHED'},
+            )
+        self.assertEqual(second['step'], 'CI_FAILED')
+        self.assertEqual(rerun_calls, [])
+        self.assertEqual(len(repairs), 2)
+        self.assertFalse(task_advance._has_ci_rerun_marker(
+            self.store.get(task_id), task_id, HEAD, LINUX_CHECK, task_advance.CI_RERUN_FAILED))
+
 
 if __name__ == '__main__':
     unittest.main()
