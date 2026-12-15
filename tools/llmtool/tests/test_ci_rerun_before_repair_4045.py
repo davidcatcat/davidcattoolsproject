@@ -451,7 +451,7 @@ class CiRerunBeforeRepair4045Tests(unittest.TestCase):
         # WAITING_CI must stay WAITING_CI with CI_RERUN_REQUESTED.
         beta = 'tools/llmtool/tests/test_beta.py'
         (self.repo_root / beta).write_text('import unittest\n', encoding='utf-8')
-        task_id = _create_task(self.store, pr_changed_files=(beta,))
+        task_id = _create_task(self.store)
         run_1 = _check_run(AGGREGATE_JOB_ID_1, 'failure')
         logs = {
             SHARD_1_JOB_ID: 'FAIL: test_one (test_alpha.AlphaTests.test_one)\nAssertionError: 1\n',
