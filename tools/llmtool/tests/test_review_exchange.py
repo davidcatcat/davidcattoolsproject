@@ -223,11 +223,15 @@ class ExchangeTests(unittest.TestCase):
 
     def test_positive_timeout_is_bounded_without_background_worker(self):
         self.prepare(); self.wait_args.timeout = 1
-        start = time.monotonic()
-        result = x.wait_report(self.wait_args,start+1)
+        class FakeTime:
+            now = time.monotonic()+100
+            def monotonic(self): return self.now
+            def sleep(self,seconds): self.now += seconds
+        clock = FakeTime(); start = clock.monotonic()
+        with patch.object(x,'time',clock):
+            result = x.wait_report(self.wait_args,start+1)
         self.assertEqual(result['status'],'WAIT_TIMEOUT')
-        self.assertGreaterEqual(time.monotonic()-start,0.5)
-        self.assertLess(time.monotonic()-start,1.5)
+        self.assertEqual(result['wait_elapsed_seconds'],0.5)
 
     def test_owned_foreground_cli_interrupt_really_exits(self):
         self.prepare(); ready = self.folder/'wait-ready.marker'
@@ -250,10 +254,8 @@ class ExchangeTests(unittest.TestCase):
                 time.sleep(0.05)
             self.assertIsNone(child.poll(),'child exited before it was interrupted')
             self.assertTrue(ready.exists(),'child never reached the wait loop')
-            interrupted_at = time.monotonic()
             child.send_signal(signal.SIGINT)
             stdout,_ = child.communicate(timeout=5)
-            self.assertLess(time.monotonic()-interrupted_at,5)
         finally:
             if child.poll() is None:
                 child.kill(); child.communicate(timeout=5)

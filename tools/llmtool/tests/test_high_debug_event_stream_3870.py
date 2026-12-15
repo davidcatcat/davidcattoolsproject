@@ -184,6 +184,13 @@ class HighDebugEventStreamTests(unittest.TestCase):
 
     def test_stalled_event_reader_is_bounded_and_unreadable(self):
         held = []
+        joins = []
+        original_thread = high_debug.threading.Thread
+
+        class RecordingThread(original_thread):
+            def join(self, timeout=None):
+                joins.append(timeout)
+                return super().join(timeout)
 
         def fake_run(argv, **kwargs):
             # A descendant of Codex still holds the write end of the pipe.
@@ -195,6 +202,7 @@ class HighDebugEventStreamTests(unittest.TestCase):
 
         try:
             with patch.object(high_debug, 'subprocess') as subprocess_module, \
+                 patch.object(high_debug.threading, 'Thread', RecordingThread), \
                  patch.object(high_debug, '_CODEX_EVENT_DRAIN_SECONDS', 0.05), \
                  patch.object(high_debug, '_launch_settings',
                               return_value=('gpt-synthetic', 60)), \
@@ -204,16 +212,15 @@ class HighDebugEventStreamTests(unittest.TestCase):
                        return_value={}):
                 subprocess_module.run.side_effect = fake_run
                 subprocess_module.PIPE = subprocess.PIPE
-                started = time.monotonic()
                 result = high_debug._run_codex(
                     prompt='synthetic', cwd=str(self.root),
                     output_path=str(self.tmp / 'report.md'))
-                elapsed = time.monotonic() - started
         finally:
             for fd in held:
                 os.close(fd)
 
-        self.assertLess(elapsed, 5)
+        self.assertTrue(joins)
+        self.assertEqual(joins[0], 0.05)
         self.assertIsNotNone(result.high_debug_event_facts.error)
 
     def test_stalled_reader_still_records_failure_and_usage(self):
