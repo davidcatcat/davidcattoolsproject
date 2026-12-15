@@ -57,3 +57,11 @@ gh run view <RUN_ID> --log-failed
 ## 6. 排查完成前的 STOP 規則
 
 當缺少必需 CI、SHA 不一致、主分支已變動、存在未分類的產品安全失敗或無權限／預算時，保留原始證據，停止受影響的合併／發布，不更改門檻來取得綠燈。對應程序見 [safe-git](../../.claude/skills/safe-git/SKILL.md)。
+
+## 7. `exact-head` 遠端測試模組慢／疑似掛起、被停後記錄為 timeout
+
+**症狀：** `exact-head` 遠端測試的測試模組跑得很慢、看似掛起，或 run 被停止、記錄為 `timeout`。
+
+**曾經原因：** 2026-12-15 之前，模組會在 180 秒被終止，看不到最後一行、測試計數為零。就 [Issue #4286](https://github.com/davidcatcat/davidcattoolsproject/issues/4286) 而言，讀程式碼找不到不會結束的等待：該模組是慢、不是掛起，原因是前一個傍晚合併的變更所新增的重複工作，已在 [PR #4287](https://github.com/davidcatcat/davidcattoolsproject/pull/4287) 修正。自 2026-12-15 起（[PR #4281](https://github.com/davidcatcat/davidcattoolsproject/pull/4281)、[Issue #4275](https://github.com/davidcatcat/davidcattoolsproject/issues/4275)），`exact-head` 遠端測試不再有每個測試模組的時間上限；run 僅受其 session 限制，被停止的 run 會記錄為 `timeout`，並標出模組與進行中的測試。
+
+**處理：** 慢的模組不是掛起的模組。重跑前先檢查修正是否已包含在被測的 head：遠端測試執行的是 pull request head 的程式碼，只在 main 上的修正不會讓沒有包含它的 head 變快，而 runner 自身的規則取自 main。Owner 對這類案例的方向是找出並移除原因，不新增或延長時間上限；測試不得以 real-time 的餘裕而 PASS 或 FAIL（[Issue #4258](https://github.com/davidcatcat/davidcattoolsproject/issues/4258)）。
