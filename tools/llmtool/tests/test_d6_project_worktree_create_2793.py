@@ -234,6 +234,50 @@ class ProjectWorktreeTests(TrustFixture, unittest.TestCase):
         record = self.record("project-retire")
         self.assertEqual((record["state"], record["lock_state"]), ("REMOVED", "UNLOCKED"))
 
+    def test_no_git_command_starts_a_filter_named_by_the_project(self):
+        """F1: create and retire refuse a filter in the project's settings before
+        any Git command could start it; a control status shows it would run."""
+        mark = self.base / "filter-ran"
+        script = self.repo / "mark.sh"
+        script.write_text("touch '{}'\ncat\n".format(mark), encoding="utf-8")
+        command = "sh '{}'".format(script)
+        stop = "STOP: D6 lifecycle rejected (" + lifecycle.D6_PROJECT_GIT_PROGRAM + ")\n"
+
+        _git(self.repo, "config", "filter.mark.clean", command)
+        with patch.object(lifecycle, "_treeguard_run") as treeguard, \
+                patch.object(lifecycle, "_bootstrap") as bootstrap:
+            self.assertEqual(self.main(*self.create_argv("project-filter")), (1, "", stop))
+        treeguard.assert_not_called()
+        bootstrap.assert_not_called()
+        self.assertEqual(list(self.project_tasks.iterdir()), [])
+        self.assertFalse((self.repo / ".git" / "llmtool-worktrees").exists())
+        _git(self.repo, "config", "--unset", "filter.mark.clean")
+
+        self.create("project-filter")
+        root = self.project_tasks / "project-filter"
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", self.head)
+        (root / ".gitattributes").write_text("README.md filter=mark\n", encoding="utf-8")
+        # Same size, so Git must read the file through the filter to compare it.
+        (root / "README.md").write_text("PROJECT\n", encoding="utf-8")
+        retire = ("--project", "alpha", "--retire-task-id", "project-filter")
+
+        # The repository's own settings: the whole retire step refuses.
+        _git(self.repo, "config", "filter.mark.clean", command)
+        self.assertEqual(self.main(*retire), (1, "", stop))
+        _git(self.repo, "config", "--unset", "filter.mark.clean")
+        # The worktree's own settings: that task is refused in its plan.
+        _git(root, "config", "extensions.worktreeConfig", "true")
+        _git(root, "config", "--worktree", "filter.mark.clean", command)
+        code, out, err = self.main(*retire)
+        self.assertEqual((code, err), (1, ""))
+        self.assertEqual(json.loads(out)["reasons"], [lifecycle.D6_PROJECT_GIT_PROGRAM])
+        self.assertFalse(mark.exists())
+        self.assertTrue(root.is_dir())
+        self.assertEqual(self.record("project-filter")["state"], "ACTIVE")
+        # Control: the status the plan would have run does start the filter.
+        lifecycle._task_git(root, "status", "--porcelain=v1", "-z", "--untracked-files=no")
+        self.assertTrue(mark.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

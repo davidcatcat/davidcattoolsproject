@@ -112,6 +112,22 @@ D6_PROJECT_CONTEXT_INVALID = "D6_PROJECT_CONTEXT_INVALID"
 D6_PROJECT_IS_OWN_REPOSITORY = "D6_PROJECT_IS_OWN_REPOSITORY"
 PROJECT_ENVIRONMENT_FIELD = "llmtool_environment"
 PROJECT_NO_ENVIRONMENT = "NONE_PROJECT_WORKTREE"
+# #2793 F1: a project's own Git settings may name a program (a clean or
+# process filter, a diff text converter, a merge driver, an included file
+# that adds one, a submodule whose settings add one). Every Git command this
+# script runs on a project's repository or worktree comes after a check that
+# none is configured; hooks and fsmonitor are already switched off on every
+# command line. Keys are matched case-insensitively (Git keeps the case of a
+# subsection name).
+D6_PROJECT_GIT_PROGRAM = "D6_PROJECT_GIT_PROGRAM_CONFIGURED"
+PROJECT_PROGRAM_CONFIG_RE = re.compile(
+    r"filter\..*|include\..*|includeif\..*|submodule\..*|alias\..*|pager\..*|"
+    r"credential\..*|gpg\..*|diff\.external|diff\..+\.(?:textconv|command)|"
+    r"merge\..+\.driver|core\.(?:sshcommand|editor|pager|askpass|gitproxy|"
+    r"alternaterefscommand|fsmonitor)|sequence\.editor|uploadpack\.packobjectshook|"
+    r"extensions\.partialclone|trailer\..+\.command|"
+    r"remote\..+\.(?:uploadpack|receivepack|vcs|promisor|partialclonefilter)",
+    re.IGNORECASE | re.DOTALL)
 
 
 class LifecycleError(Exception):
@@ -693,6 +709,39 @@ def _verify_project_origin(canonical_root, project, site):
         _stop(exc.code)
 
 
+def _refuse_project_git_programs(cwd, worktree=False):
+    """Refuse a project repository or worktree whose Git settings name a program.
+
+    ``git config --list`` reads the settings that apply at ``cwd`` (the
+    repository's, its included files' and, with per-worktree settings, the
+    worktree's) and starts no program. Settings that cannot be read refuse.
+    With ``worktree`` the tree's index is also read: a submodule would make
+    ``git status`` run Git inside it under that submodule's own settings.
+    """
+    result = _run_git(cwd, "config", "--list", "-z", "--show-scope", check=False)
+    text = result.stdout
+    if result.returncode or not isinstance(text, str) or (text and not text.endswith("\0")):
+        _stop(D6_PROJECT_GIT_PROGRAM)
+    fields = text.split("\0")[:-1]
+    if len(fields) % 2:
+        _stop(D6_PROJECT_GIT_PROGRAM)
+    for scope, entry in zip(fields[::2], fields[1::2]):
+        key = entry.partition("\n")[0]
+        # ``command`` is only this script's own ``-c`` switches; every other
+        # scope (the project's settings and what they include) is checked.
+        if scope == "command":
+            continue
+        if not key or PROJECT_PROGRAM_CONFIG_RE.fullmatch(key):
+            _stop(D6_PROJECT_GIT_PROGRAM)
+    if worktree:
+        if os.path.lexists(Path(cwd) / ".gitmodules"):
+            _stop(D6_PROJECT_GIT_PROGRAM)
+        staged = _run_git(cwd, "ls-files", "--stage", "-z", check=False)
+        if staged.returncode or any(entry.startswith("160000 ")
+                                    for entry in staged.stdout.split("\0")):
+            _stop(D6_PROJECT_GIT_PROGRAM)
+
+
 def _refuse_project_environment(project_key, tooling_override):
     """A project worktree has no environment step; refuse without fallback.
 
@@ -1112,6 +1161,7 @@ def _create(*, canonical_root, task_id, agent_id, session_ref, lease_ref, branch
         if (str(canonical_root) != project["canonical_root"] or
                 common_dir != Path(project["canonical_root"]) / ".git"):
             _stop("D6_REPOSITORY_INVALID")
+        _refuse_project_git_programs(canonical_root)
         _verify_project_origin(canonical_root, project, "create")
         d6_context, = _llmtool_modules(("d6_project_context",), D6_PROJECT_CONTEXT_INVALID)
         try:
@@ -2351,8 +2401,9 @@ def _retire_plan(task_id, record, *, canonical_root, common_dir, workspace_root,
                  project=None):
     """Evaluate every retire gate for one task. Dry runs change nothing.
 
-    With ``project`` (#2793) the record must name that project and TreeGuard
-    runs from llmtool's own checkout.
+    With ``project`` (#2793) the record must name that project, TreeGuard
+    runs from llmtool's own checkout, and a tree whose Git settings name a
+    program refuses before any status or diff of it.
 
     Only a record with the TreeGuard mark is planned; one without it
     predates TreeGuard and is refused with ``TREEGUARD_PREDATES`` before any
@@ -2414,6 +2465,11 @@ def _retire_plan(task_id, record, *, canonical_root, common_dir, workspace_root,
         return plan
     if trust_status == "legacy":
         plan["legacy_unstamped"] = True
+    if project is not None:
+        # #2793 F1: before any status or diff of the tree, which a filter,
+        # text converter or submodule named by the project could turn into a
+        # project program.
+        _refuse_project_git_programs(root, worktree=True)
     branch = record["branch"]
     head = _task_git(root, "rev-parse", "HEAD").stdout.strip()
     plan.update(branch=branch, head=head)
@@ -2909,6 +2965,7 @@ def retire_worktrees(*, canonical_root, task_ids, execute=False, squash_evidence
         if (str(canonical_root) != project["canonical_root"] or
                 common_dir != Path(project["canonical_root"]) / ".git"):
             _stop("D6_REPOSITORY_INVALID")
+        _refuse_project_git_programs(canonical_root)
         _verify_project_origin(canonical_root, project, "retire")
     registry = common_dir / "llmtool-worktrees"
     _safe_dir(registry, mode=0o700, uid=os.getuid())
