@@ -1105,6 +1105,8 @@ def _review_ci_gate(number, head, github_get, latest_out=None, read_out=None, *,
 # head before repair when ci_rerun_before_repair_max allows (#4045).
 _CI_ENV_CONCLUSIONS = ('cancelled', 'startup_failure')
 CI_RERUN_REQUESTED = 'CI_RERUN_REQUESTED'
+CI_RERUN_ACCEPTED = 'CI_RERUN_ACCEPTED'
+CI_RERUN_REFUSED = 'CI_RERUN_REFUSED'
 CI_RERUN_PASSED = 'CI_RERUN_PASSED'
 CI_RERUN_FAILED = 'CI_RERUN_FAILED'
 
@@ -3036,21 +3038,29 @@ def _write_ci_rerun_sidecar(store, task_id, head, check_name, entry):
         raise
 
 
-def _update_ci_rerun_sidecar_outcome(store, task_id, head, check_name, outcome, attempt_2=None):
-    """Update the outcome (and optional attempt_2 details) in the CI rerun sidecar."""
+def _update_ci_rerun_sidecar(store, task_id, head, check_name, **fields):
+    """Update fields in an existing CI rerun sidecar entry; ignore write errors."""
     data = _read_ci_rerun_sidecar(store, task_id)
     by_head = data.get(head)
     entry = by_head.get(check_name) if type(by_head) is dict else None
     if type(entry) is not dict:
         return
-    updated = dict(entry, outcome=outcome,
-                   outcome_at=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
-    if attempt_2 is not None:
-        updated['attempt_2'] = attempt_2
+    updated = dict(entry, **fields)
     try:
         _write_ci_rerun_sidecar(store, task_id, head, check_name, updated)
     except Exception:
         pass
+
+
+def _update_ci_rerun_sidecar_outcome(store, task_id, head, check_name, outcome, attempt_2=None):
+    """Update the outcome (and optional attempt_2 details) in the CI rerun sidecar."""
+    fields = {
+        'outcome': outcome,
+        'outcome_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+    }
+    if attempt_2 is not None:
+        fields['attempt_2'] = attempt_2
+    _update_ci_rerun_sidecar(store, task_id, head, check_name, **fields)
 
 
 def _record_ci_rerun_marker(store, record, task_id, number, head, check_name, status,
@@ -3419,6 +3429,7 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
                                 'head': head,
                                 'check_name': check_name,
                                 'workflow_run_id': workflow_run_id,
+                                'accepted': False,
                                 'outcome': None,
                                 'attempt_1': {
                                     'attempt': 1,
@@ -3442,8 +3453,26 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
                         try:
                             invoke_rerun(workflow_run_id)
                         except Exception:
-                            pass
+                            try:
+                                _record_ci_rerun_marker(
+                                    store, record, task_id, number, head, check_name,
+                                    CI_RERUN_REFUSED, workflow_run_id=workflow_run_id)
+                            except Exception:
+                                pass
+                            _update_ci_rerun_sidecar_outcome(
+                                store, task_id, head, check_name, CI_RERUN_REFUSED)
                         else:
+                            try:
+                                _record_ci_rerun_marker(
+                                    store, record, task_id, number, head, check_name,
+                                    CI_RERUN_ACCEPTED, workflow_run_id=workflow_run_id)
+                            except Exception:
+                                pass
+                            _update_ci_rerun_sidecar(
+                                store, task_id, head, check_name,
+                                accepted=True,
+                                accepted_at=datetime.now(timezone.utc).strftime(
+                                    '%Y-%m-%dT%H:%M:%SZ'))
                             return ('WAITING_CI', [CI_RERUN_REQUESTED],
                                     {'check': check_name, 'check_run_id': run['id'],
                                      'head': head, 'workflow_run_id': workflow_run_id})
@@ -3451,7 +3480,12 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
         _ci_rerun_attempt_1_entry(store, task_id, head, check_name)
         if already_rerun and check_name == linux_check and conclusion == 'failure'
         else None)
-    if (attempt_1_entry is not None and
+    is_accepted_rerun = (
+        attempt_1_entry is not None and
+        _has_ci_rerun_marker(record, task_id, head, check_name, CI_RERUN_ACCEPTED) and
+        not _has_ci_rerun_marker(record, task_id, head, check_name, CI_RERUN_REFUSED)
+    )
+    if (is_accepted_rerun and
             not _has_ci_rerun_marker(record, task_id, head, check_name, CI_RERUN_FAILED) and
             not _has_ci_rerun_marker(record, task_id, head, check_name, CI_RERUN_PASSED) and
             not _is_later_ci_rerun_attempt(store, task_id, head, check_name, run, github_get)):
@@ -3487,7 +3521,7 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
     if workflow_run_id is not None and job_id is not None:
         ci_failure['workflow_run_id'] = workflow_run_id
         ci_failure['job_id'] = job_id
-    if attempt_1_entry is not None:
+    if is_accepted_rerun:
         _screen_ci_failing_tests(failing_tests)
         if not _has_ci_rerun_marker(record, task_id, head, check_name, CI_RERUN_FAILED):
             try:
@@ -11988,6 +12022,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         elif (not plan and ci is not None and
               _has_ci_rerun_marker(record, task_id, d6['result_head'],
                                    ci.linux_code_check, CI_RERUN_REQUESTED) and
+              _has_ci_rerun_marker(record, task_id, d6['result_head'],
+                                   ci.linux_code_check, CI_RERUN_ACCEPTED) and
+              not _has_ci_rerun_marker(record, task_id, d6['result_head'],
+                                       ci.linux_code_check, CI_RERUN_REFUSED) and
               not _has_ci_rerun_marker(record, task_id, d6['result_head'],
                                        ci.linux_code_check, CI_RERUN_PASSED) and
               not _has_ci_rerun_marker(record, task_id, d6['result_head'],

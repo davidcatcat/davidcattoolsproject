@@ -267,6 +267,8 @@ class CiRerunBeforeRepair4045Tests(unittest.TestCase):
         self.assertEqual(len(dispatches), 1)
         rec = self.store.get(task_id)
         self.assertTrue(task_advance._has_ci_rerun_marker(
+            rec, task_id, HEAD, LINUX_CHECK, task_advance.CI_RERUN_ACCEPTED))
+        self.assertTrue(task_advance._has_ci_rerun_marker(
             rec, task_id, HEAD, LINUX_CHECK, task_advance.CI_RERUN_PASSED))
 
     def test_second_failure_repairs_with_both_attempts_failing_tests_and_no_second_rerun(self):
@@ -421,6 +423,17 @@ class CiRerunBeforeRepair4045Tests(unittest.TestCase):
             )
         self.assertEqual(res_refused['step'], 'CI_FAILED')
         self.assertEqual(len(repairs), 1)
+        rec_refused = self.store.get(task_id)
+        self.assertTrue(task_advance._has_ci_rerun_marker(
+            rec_refused, task_id, HEAD, LINUX_CHECK, task_advance.CI_RERUN_REQUESTED))
+        self.assertTrue(task_advance._has_ci_rerun_marker(
+            rec_refused, task_id, HEAD, LINUX_CHECK, task_advance.CI_RERUN_REFUSED))
+        self.assertFalse(task_advance._has_ci_rerun_marker(
+            rec_refused, task_id, HEAD, LINUX_CHECK, task_advance.CI_RERUN_ACCEPTED))
+        self.assertEqual(
+            task_advance._read_ci_rerun_sidecar(self.store, task_id)[HEAD][LINUX_CHECK]['outcome'],
+            task_advance.CI_RERUN_REFUSED,
+        )
 
         # Unwritable store must not invoke GitHub rerun at all and must fall through.
         task_id_2 = _create_task(self.store)
@@ -659,6 +672,76 @@ class CiRerunBeforeRepair4045Tests(unittest.TestCase):
         self.assertEqual(len(repairs), 2)
         self.assertFalse(task_advance._has_ci_rerun_marker(
             self.store.get(task_id), task_id, HEAD, LINUX_CHECK, task_advance.CI_RERUN_FAILED))
+
+    def test_refused_rerun_then_refused_repair_without_claim_repairs_on_next_advance(self):
+        # F1: when rerun raises, CI_RERUN_REFUSED is recorded while CI_RERUN_REQUESTED
+        # keeps the allowance used. If the first repair is refused without a claim,
+        # the next advance on the same failed check goes straight to repair (no wait).
+        task_id = _create_task(self.store)
+        run_1 = _check_run(AGGREGATE_JOB_ID_1, 'failure')
+        logs = {
+            SHARD_1_JOB_ID: 'FAIL: test_one (test_alpha.AlphaTests.test_one)\nAssertionError: 1\n',
+        }
+        rerun_calls = []
+        repairs = []
+
+        def refused_rerun(wf_id):
+            rerun_calls.append(wf_id)
+            raise LLMToolError('CI_RERUN_REFUSED')
+
+        def repair_call(**kw):
+            repairs.append(kw)
+            if len(repairs) == 1:
+                exc = LLMToolError('WORKER_QUOTA')
+                exc.review_repair_code = 'WORKER_QUOTA'
+                raise exc
+            return {'state': 'DISPATCHED'}
+
+        with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
+                patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                patch.object(task_advance.formal_review_setting, 'required', return_value=True):
+            first = task_advance.advance(
+                task_id=task_id, store=self.store, pr_number=PR_NUMBER,
+                github_get=_github_standin([[run_1]]),
+                job_log_fetch=lambda jid: logs.get(jid),
+                ci_rerun_call=refused_rerun,
+                repair_review_call=repair_call,
+            )
+            self.assertEqual(first['step'], 'CI_FAILED')
+            self.assertEqual(first['codes'], ['LINUX_CI_FAILED', 'WORKER_QUOTA'])
+            self.assertEqual(rerun_calls, [WORKFLOW_RUN_ID])
+            self.assertEqual(len(repairs), 1)
+            rec_mid = self.store.get(task_id)
+            self.assertTrue(task_advance._has_ci_rerun_marker(
+                rec_mid, task_id, HEAD, LINUX_CHECK, task_advance.CI_RERUN_REQUESTED))
+            self.assertTrue(task_advance._has_ci_rerun_marker(
+                rec_mid, task_id, HEAD, LINUX_CHECK, task_advance.CI_RERUN_REFUSED))
+            self.assertFalse(task_advance._has_ci_rerun_marker(
+                rec_mid, task_id, HEAD, LINUX_CHECK, task_advance.CI_RERUN_ACCEPTED))
+            sidecar_mid = task_advance._read_ci_rerun_sidecar(self.store, task_id)[HEAD][LINUX_CHECK]
+            self.assertIs(sidecar_mid['accepted'], False)
+            self.assertEqual(sidecar_mid['outcome'], task_advance.CI_RERUN_REFUSED)
+
+            second = task_advance.advance(
+                task_id=task_id, store=self.store, pr_number=PR_NUMBER,
+                github_get=_github_standin([[run_1]]),
+                job_log_fetch=lambda jid: logs.get(jid),
+                ci_rerun_call=refused_rerun,
+                repair_review_call=repair_call,
+            )
+        self.assertEqual(second['step'], 'CI_FAILED')
+        self.assertEqual(second['codes'], [])
+        self.assertEqual(rerun_calls, [WORKFLOW_RUN_ID])
+        self.assertEqual(len(repairs), 2)
+        self.assertNotIn('rerun_attempt', repairs[1]['ci_failure'])
+        rec_end = self.store.get(task_id)
+        self.assertTrue(task_advance._has_ci_rerun_marker(
+            rec_end, task_id, HEAD, LINUX_CHECK, task_advance.CI_RERUN_REFUSED))
+        self.assertFalse(task_advance._has_ci_rerun_marker(
+            rec_end, task_id, HEAD, LINUX_CHECK, task_advance.CI_RERUN_FAILED))
+        sidecar_end = task_advance._read_ci_rerun_sidecar(self.store, task_id)[HEAD][LINUX_CHECK]
+        self.assertEqual(sidecar_end['outcome'], task_advance.CI_RERUN_REFUSED)
+        self.assertNotIn('attempt_2', sidecar_end)
 
 
 if __name__ == '__main__':
