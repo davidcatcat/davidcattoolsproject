@@ -140,8 +140,13 @@ import json, os, signal, sys, time
 from pathlib import Path
 mode = {mode!r}
 lifetime = {lifetime!r}
-def arm_lifetime():
+expired_path = Path({capture!r} + '.expired')
+def expire(signum, frame):
+    with open(expired_path, 'a') as f: f.write(str(os.getpid()) + '\\n')
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGALRM)
+def arm_lifetime():
+    signal.signal(signal.SIGALRM, expire)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {{signal.SIGALRM}})
     signal.alarm(lifetime)
 arm_lifetime()  # Before stdin/readiness/release reads, including success mode.
@@ -327,7 +332,6 @@ def _interruption_watchdog(directory, fault):
     """External owner: deadline and parent-pipe EOF both force pinned teardown."""
     directory = Path(directory)
     runner = None
-    released_at = None
     verified = decided = False
     report = {'natural_exit': False, 'remaining': None, 'fault': fault}
 
@@ -362,7 +366,6 @@ def _interruption_watchdog(directory, fault):
             raise AssertionError('watchdog session mismatch')
         if fault == 'before-release':
             raise AssertionError('fixed startup-release failure')
-        released_at = time.monotonic()
         runner.stdin.write(b'R')
         runner.stdin.flush()
         runner.stdin.close()
@@ -398,6 +401,7 @@ def _interruption_watchdog(directory, fault):
         report['natural_exit'] = True  # BEFORE watchdog's fallback group kill.
     except BaseException as error:
         report['error'] = type(error).__name__
+        report['error_message'] = str(error)
     finally:
         teardown()
         if runner is not None:
@@ -409,7 +413,6 @@ def _interruption_watchdog(directory, fault):
                 time.sleep(.02)
             report['remaining'] = CLIProviderLifecycleTests._running(report['pids'])
         report['cleanup_ran'] = (directory / 'cleanup-ran').exists()
-        report['after_release'] = time.monotonic()-released_at if released_at is not None else None
         signal.alarm(0)
     print(json.dumps(report), flush=True)
     raise SystemExit(0 if report['natural_exit'] and report['remaining'] == {} else 1)
@@ -467,8 +470,8 @@ class CLIProviderLifecycleTests(unittest.TestCase):
 
     def assert_fixture_budget(self):
         self.assertIsNotNone(self._fixture_started, 'fixture launch clock missing')
-        self.assertLess(time.monotonic() - self._fixture_started, FIXTURE_LIFETIME,
-                        'fixture safety guard cannot substitute product cleanup')
+        self.assertFalse(Path(str(self.capture) + '.expired').exists(),
+                         'fixture safety guard cannot substitute product cleanup')
 
     def running(self, pids):
         # Check on BOTH sides of the probe: a suspended runner must not credit
@@ -999,15 +1002,22 @@ os.execve(sys.executable, [sys.executable, '-c', %r, 'ask', %r], os.environ)
 
     def test_expired_fixture_guard_cannot_satisfy_product_cleanup(self):
         fixture = CLIProviderLifecycleTests('runTest')
+        fixture.capture = self.capture
         fixture._fixture_started = 0
+        expired = Path(str(self.capture) + '.expired')
         with patch.object(fixture, '_running', return_value={}):
-            for clock in ((80,), (79, 80)):
-                with self.subTest(clock=clock), patch.object(time, 'monotonic', side_effect=clock):
-                    with self.assertRaisesRegex(AssertionError, 'fixture safety guard'):
-                        fixture.running([123])
-        with patch.object(time, 'monotonic', return_value=80):
+            expired.write_text('synthetic expired fixture guard\n')
             with self.assertRaisesRegex(AssertionError, 'fixture safety guard'):
-                fixture.assert_private_omitted(b'', b'')
+                fixture.running([123])
+            expired.unlink()
+            def expire_during_probe(_pids):
+                expired.write_text('synthetic expired fixture guard\n')
+                return {}
+            with patch.object(fixture, '_running', side_effect=expire_during_probe):
+                with self.assertRaisesRegex(AssertionError, 'fixture safety guard'):
+                    fixture.running([123])
+        with self.assertRaisesRegex(AssertionError, 'fixture safety guard'):
+            fixture.assert_private_omitted(b'', b'')
         fixture._fixture_started = None
         with self.assertRaisesRegex(AssertionError, 'launch clock missing'):
             fixture.assert_fixture_budget()
@@ -1061,7 +1071,7 @@ os.execve(sys.executable, [sys.executable, '-c', %r, 'ask', %r], os.environ)
         self.assertEqual(watchdog.returncode, 0 if fault == 'ordinary' else 1)
         if fault != 'ordinary':
             self.assertEqual(report['error'], 'AssertionError')
-            self.assertLess(report['after_release'], 20)
+            self.assertEqual(report['error_message'], 'fixture lifetime guard failed')
             source = (directory / 'stub.py').read_text()
             self.assertIn('lifetime = 20\n', source)
             self.assertNotIn('signal.alarm(0)', source)

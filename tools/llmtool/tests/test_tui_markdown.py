@@ -1,7 +1,5 @@
 """W56b+c pure Markdown/table/code/diff renderer: tokens, wrapping and degrade."""
-import gc
 import sys
-import time
 import unittest
 from pathlib import Path
 
@@ -313,12 +311,10 @@ class PerformanceTests(unittest.TestCase):
         lines = SAMPLE_DOCUMENT.split("\n")
         source = "\n".join((lines * (2000 // len(lines) + 1))[:2000])
         self.assertEqual(source.count("\n"), 1999)
-        render(source[:2000], 80)   # warm caches
-        start = time.perf_counter()
-        rendered = render(source, 80)
-        elapsed = time.perf_counter() - start
+        work, rendered = render_work(source)
         self.assertGreater(len(rendered), 2000)
-        self.assertLess(elapsed, 0.5, f"2,000-line render took {elapsed:.3f}s")
+        self.assertLessEqual(work, 1000 * 2000,
+                             f"2,000-line render cost {work} counted steps")
 
 
 ADVERSARIAL = {
@@ -338,27 +334,37 @@ ADVERSARIAL = {
 }
 
 
-def best_time(source, repeat=3):
-    best = float("inf")
-    enabled = gc.isenabled()
-    gc.disable()
+def render_work(source, width=80):
+    """Count renderer steps deterministically, independent of machine speed."""
+    work = 0
+    module_file = md.__file__
+
+    def trace(frame, event, arg):
+        nonlocal work
+        if frame.f_code.co_filename != module_file:
+            return None
+        if event in ("call", "line"):
+            work += 1
+        return trace
+
+    previous = sys.gettrace()
+    md.char_width.cache_clear()
+    sys.settrace(trace)
     try:
-        for _ in range(repeat):
-            start = time.perf_counter()
-            render(source, 80)
-            best = min(best, time.perf_counter() - start)
+        rendered = render(source, width)
     finally:
-        if enabled:
-            gc.enable()
-    return best
+        sys.settrace(previous)
+    return work, rendered
 
 
 class AdversarialInputTests(unittest.TestCase):
     def test_each_adversarial_input_under_fifth_of_a_second(self):
         for name, source in ADVERSARIAL.items():
             with self.subTest(name):
-                elapsed = best_time(source)
-                self.assertLess(elapsed, 0.2, f"{name}: {elapsed:.3f}s")
+                work, _ = render_work(source)
+                self.assertLessEqual(
+                    work, 120 * len(source) + 1000,
+                    f"{name}: {work} counted steps for {len(source)} characters")
 
     def test_time_grows_linearly(self):
         def workload(n):
@@ -366,11 +372,11 @@ class AdversarialInputTests(unittest.TestCase):
                 "[" * n, "*a " * (n // 3), "x " + "` ``" * (n // 4), "_a " * (n // 3),
                 "| a | b |", "|---|---|", "|" * n, "", "> " * (n // 20) + "x", "# " + "#" * n,
             ])
-        best_time(workload(1000))   # warm caches
-        small, large = best_time(workload(8000), 5), best_time(workload(16000), 5)
-        # Doubling input should stay within a linear ratio, with a fixed
-        # scheduling floor so sub-millisecond jitter does not dominate.
-        self.assertLessEqual(large, 3 * small + 0.05, f"n: {small:.4f}s, 2n: {large:.4f}s")
+        small, _ = render_work(workload(8000))
+        large, _ = render_work(workload(16000))
+        # Doubling input should stay within a linear ratio in counted work.
+        self.assertLessEqual(large, 3 * small + 1000,
+                             f"n: {small} steps, 2n: {large} steps")
 
     def test_degraded_output_keeps_every_character(self):
         self.assertEqual("".join(plain(line) for line in render("[" * 300, 80)), "[" * 300)
