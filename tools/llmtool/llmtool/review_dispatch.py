@@ -18,7 +18,7 @@ import tempfile
 import time
 
 from .errors import LLMToolError
-from . import developer_routes, github_identity, own_repository_rules, repair_policy, review_classify, reviewer_setting, role_config, skill_manifest, task_completion, worker_availability, worker_dispatch
+from . import developer_routes, github_identity, own_repository_rules, repair_policy, review_classify, reviewer_setting, role_config, skill_manifest, task_completion, trust, worker_availability, worker_dispatch
 from .resource_locator import (AMBIGUOUS_RESOURCE_CODE, ResourceLocatorError,
                                locate_resource, script_candidate_dirs)
 
@@ -584,8 +584,44 @@ def _preflight(store, task_id, executor_task, pr_number, version, *, task=None,
     return task, executor, head, base['sha'], reviewer_key
 
 
+# #2793: a Developer worktree record and the selected project do not agree
+# (different projects, or one a project and the other none). Refused before
+# any claim is written and before any Reviewer worktree is made.
+REVIEWER_D6_PROJECT_MISMATCH = 'REVIEWER_D6_PROJECT_MISMATCH'
+
+
+def _review_project(executor):
+    """#2793: the registered project a review runs in, or None for llmtool's own.
+
+    With no project selected and no project named by the Developer worktree
+    record, nothing else is read and None is returned, as on main. Otherwise
+    the record must be a whole project record of the selected project, in the
+    selected project's repository; any disagreement refuses with
+    REVIEWER_D6_PROJECT_MISMATCH.
+    """
+    selected = os.environ.get(trust.PROJECT_ENV)
+    project = getattr(executor, 'project_id', None)
+    if project != selected:
+        _refuse(REVIEWER_D6_PROJECT_MISMATCH)
+    if project is None:
+        return None
+    from .task_completion_part2 import PROJECT_NO_ENVIRONMENT
+    if (type(project) is not str or not project or
+            getattr(executor, 'llmtool_environment', None) != PROJECT_NO_ENVIRONMENT):
+        _refuse(REVIEWER_D6_PROJECT_MISMATCH)
+    try:
+        selected_trust = trust.load_trust()
+        agrees = (selected_trust.project_id == project and
+                  executor.common_dir == os.path.join(selected_trust.canonical_root, '.git'))
+    except Exception:
+        agrees = False
+    if agrees is not True:
+        _refuse(REVIEWER_D6_PROJECT_MISMATCH)
+    return project
+
+
 def _create_d6(*, task_id, base_sha, repo_root, executor_task, github_login,
-               reviewer_key='claude-reviewer', lease_ref=None):
+               reviewer_key='claude-reviewer', lease_ref=None, project=None):
     try:
         lifecycle = _helper_script('d6_worktree_lifecycle.py', 'REVIEWER_D6_CREATE_FAILED')
     except ResourceLocatorError as error:
@@ -596,6 +632,10 @@ def _create_d6(*, task_id, base_sha, repo_root, executor_task, github_login,
             '--lease-ref', lease, '--branch', 'llmtool/reviewer-' + task_id,
             '--base-sha', base_sha, '--github-login', github_login,
             '--repo-root', str(repo_root)]
+    if project is not None:
+        # #2793: the script's project create mode: a project record with no
+        # llmtool environment step, in the project's repository.
+        args += ['--project', project]
     # Lifecycle output is never kept or raised; only the fixed name is.
     try:
         result = subprocess.run(args, cwd=str(repo_root), stdin=subprocess.DEVNULL,
@@ -2268,7 +2308,7 @@ def _dispatch(*, task_id, prompt, repo_root, env, model,
     return session_id
 
 
-def _bind_d6(task_id, session_id, repo_root):
+def _bind_d6(task_id, session_id, repo_root, project=None):
     try:
         lifecycle = _helper_script('d6_worktree_lifecycle.py', 'REVIEWER_SESSION_BIND_FAILED')
     except ResourceLocatorError as error:
@@ -2277,6 +2317,9 @@ def _bind_d6(task_id, session_id, repo_root):
         raise RuntimeError('REVIEWER_SESSION_BIND_FAILED') from None
     cmd =[sys.executable, '-B', str(lifecycle), '--bind-native-session-task-id', task_id,
            '--native-session-id', session_id, '--repo-root', str(repo_root)]
+    if project is not None:
+        # #2793: a project record is bound only through the project bind mode.
+        cmd += ['--project', project]
     try:
         result = subprocess.run(
             cmd, cwd=str(repo_root), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -3596,6 +3639,8 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
     # #1502 WP-F: the rule prefix is built from authenticated main before the
     # claim, so a refusal records no claim, creates no D6 and starts no session.
     rules_prefix, rules_sha256 = _review_rules(repo_root)
+    # #2793: a record and selected project that disagree refuse before the claim.
+    project = _review_project(executor)
     reviewer_task = 'reviewer-' + os.urandom(10).hex()
     claim = {'executor_task': executor_task, 'pr': pr_number, 'head_sha': head,
              'version': version, 'state': 'CLAIMED', 'reviewer_task': reviewer_task,
@@ -3622,6 +3667,10 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
         _dispatch, model=claude_model, authorization_task_id=task_id,
         owner_assignment_ref=(task.get("developer") or {}).get("owner_assignment_ref"))
     bind = bind_session or _bind_d6
+    # #2793: as the lease reference, the project is passed only on the default
+    # path and only for a project, so no stand-in sees a new argument.
+    bind_options = ({'project': project}
+                    if bind_session is None and project is not None else {})
     session_id = None
     reviewer_started = False
     codex_usage = {}
@@ -3642,6 +3691,8 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             d6_kwargs['lease_ref'] = (
                 f'read-only security review of executor task {executor_task} at {head}'
             )
+        if create_d6 is None and project is not None:
+            d6_kwargs['project'] = project
         create(**d6_kwargs)
         try:
             if prompt_renderer is None:
@@ -3706,7 +3757,8 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             session_id = codex_result.get('thread_id')
             if type(session_id) is not str or not session_id:
                 _refuse('REVIEW_NOT_POSTED')
-            bind(task_id=reviewer_task, session_id=session_id, repo_root=repo_root)
+            bind(task_id=reviewer_task, session_id=session_id, repo_root=repo_root,
+                 **bind_options)
             structured_result = codex_result
         elif reviewer_key == 'agy-reviewer':
             # #1019: the read-only AGY Reviewer runs in its own D6 and returns
@@ -3731,7 +3783,8 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             session_id = agy_result.get('thread_id')
             if type(session_id) is not str or not session_id:
                 _refuse('REVIEW_NOT_POSTED')
-            bind(task_id=reviewer_task, session_id=session_id, repo_root=repo_root)
+            bind(task_id=reviewer_task, session_id=session_id, repo_root=repo_root,
+                 **bind_options)
             structured_result = agy_result
         elif kind == review_classify.KIND_SECURITY:
             # A security verdict is bound only as a structured result (never read
@@ -3751,12 +3804,14 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             session_id = structured_result.get('thread_id')
             if type(session_id) is not str or not session_id:
                 _refuse('REVIEW_NOT_POSTED')
-            bind(task_id=reviewer_task, session_id=session_id, repo_root=repo_root)
+            bind(task_id=reviewer_task, session_id=session_id, repo_root=repo_root,
+                 **bind_options)
         else:
             reviewer_started = True
             session_id = send(task_id=reviewer_task, prompt=prompt,
                               repo_root=repo_root, env=env)
-            bind(task_id=reviewer_task, session_id=session_id, repo_root=repo_root)
+            bind(task_id=reviewer_task, session_id=session_id, repo_root=repo_root,
+                 **bind_options)
         result_state = 'COMPLETED' if structured_result is not None else 'DISPATCHED'
         dispatched = dict(claim, state=result_state, reviewer_task=reviewer_task,
                           native_session_id=session_id, updated_at=_now())
@@ -4009,6 +4064,8 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
 
     repo_root = str(Path(executor.common_dir).parent)
     rules_prefix, rules_sha256 = _review_rules(repo_root)
+    # #2793: a record and selected project that disagree refuse before the claim.
+    project = _review_project(executor)
 
     stored_claims = task.get('review_dispatch_claim')
     claims = ([stored_claims] if type(stored_claims) is dict else
@@ -4086,6 +4143,8 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
         owner_assignment_ref=(task.get("developer") or {}).get("owner_assignment_ref"),
         session_out=arbiter_session)
     bind = bind_session or _bind_d6
+    bind_options = ({'project': project}
+                    if bind_session is None and project is not None else {})
     session_id = None
     reviewer_started = False
     try:
@@ -4103,6 +4162,8 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
                 f'read-only dispute arbitration of task {task_id} '
                 f'PR #{pr_number} finding {finding_id} at {head}'
             )
+        if create_d6 is None and project is not None:
+            d6_kwargs['project'] = project
         create(**d6_kwargs)
 
         binding = task.get('task_binding')
@@ -4181,12 +4242,14 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
             session_id = codex_result.get('thread_id')
             if type(session_id) is not str or not session_id:
                 _refuse('REVIEW_NOT_POSTED')
-            bind(task_id=reviewer_task, session_id=session_id, repo_root=repo_root)
+            bind(task_id=reviewer_task, session_id=session_id, repo_root=repo_root,
+                 **bind_options)
         else:
             reviewer_started = True
             session_id = send(task_id=reviewer_task, prompt=prompt,
                               repo_root=repo_root, env=env)
-            bind(task_id=reviewer_task, session_id=session_id, repo_root=repo_root)
+            bind(task_id=reviewer_task, session_id=session_id, repo_root=repo_root,
+                 **bind_options)
 
         fresh = store.get(task_id)
         if type(fresh) is not dict or fresh.get('task_id') != task_id:
