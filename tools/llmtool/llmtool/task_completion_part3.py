@@ -55,9 +55,9 @@ def read_d6_registration(*args, **kwargs):
     return _m.read_d6_registration(*args, **kwargs)
 
 
-def validate_env2_pass_marker(*args, **kwargs):
+def _check_worktree_env(*args, **kwargs):
     from . import task_completion as _m
-    return _m.validate_env2_pass_marker(*args, **kwargs)
+    return _m._check_worktree_env(*args, **kwargs)
 
 
 def _developer_changed_paths(*args, **kwargs):
@@ -309,8 +309,8 @@ def _collect_registered_result_diff(*, task_id, expected_common_dir, expected_ro
     if (snapshot.common_dir != registration.common_dir or snapshot.branch != registration.branch or
             snapshot.head != registration.result_sha or not snapshot.clean):
         _stop('RESULT_HEAD_MISMATCH')
-    validate_env2_pass_marker(registration, expected_root=expected_root,
-                              current_head=snapshot.head, write_paths=write_paths)
+    _check_worktree_env(registration, expected_root=expected_root,
+                        current_head=snapshot.head, write_paths=write_paths)
     try:
         _git(registration.root, ('merge-base', '--is-ancestor', registration.source_sha, source_sha),
              limit=4096)
