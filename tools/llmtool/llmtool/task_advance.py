@@ -3329,59 +3329,63 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
             rerun_max = 0
         if type(rerun_max) is int and rerun_max > 0:
             workflow_run_id, _job_id = _ci_run_identity(run)
-            pr_changed_stems = _ci_rerun_pr_changed_test_stems(number, github_get)
-            if (workflow_run_id is not None and
-                    not _failing_module_is_pr_changed_test(
-                        failing_modules, pr_changed_stems)):
-                if plan:
-                    return ('WAITING_CI', [CI_RERUN_REQUESTED],
-                            {'check': check_name, 'check_run_id': run['id'],
-                             'head': head, 'workflow_run_id': workflow_run_id})
-                if shard_job_ids is None:
-                    shard_job_ids = _failed_linux_shard_job_ids(
-                        run, head, github_get)
-                (_excerpt, attempt1_tests, attempt1_modules,
-                 _wf_id, attempt1_job_id, _unavail) = _ci_failure_details(
-                    run, d6.get('root'), job_log_fetch=cached_job_log_fetch,
-                    shard_job_ids=shard_job_ids)
-                recorded = False
-                try:
-                    _record_ci_rerun_marker(
-                        store, record, task_id, number, head, check_name,
-                        CI_RERUN_REQUESTED, workflow_run_id=workflow_run_id)
-                    _write_ci_rerun_sidecar(
-                        store, task_id, head, check_name, {
-                            'head': head,
-                            'check_name': check_name,
-                            'workflow_run_id': workflow_run_id,
-                            'outcome': None,
-                            'attempt_1': {
-                                'attempt': 1,
-                                'check_run_id': run['id'],
-                                'workflow_run_id': workflow_run_id,
-                                'job_id': attempt1_job_id,
-                                'failing_tests': attempt1_tests,
-                                'failing_modules': attempt1_modules,
-                                'recorded_at': datetime.now(timezone.utc).strftime(
-                                    '%Y-%m-%dT%H:%M:%SZ'),
-                            },
-                        })
-                    recorded = True
-                except Exception:
-                    recorded = False
-                if recorded:
-                    invoke_rerun = ci_rerun_call or (
-                        lambda wf_id: _rerun_ci_failed_jobs(
-                            wf_id, gh_runner=publish_gh_runner,
-                            root=d6.get('root')))
-                    try:
-                        invoke_rerun(workflow_run_id)
-                    except Exception:
-                        pass
-                    else:
+            can_record = plan or (
+                store is not None and
+                callable(getattr(store, 'record_completion_event', None)) and
+                type(record) is dict and bool(record))
+            if workflow_run_id is not None and can_record:
+                pr_changed_stems = _ci_rerun_pr_changed_test_stems(number, github_get)
+                if not _failing_module_is_pr_changed_test(
+                        failing_modules, pr_changed_stems):
+                    if plan:
                         return ('WAITING_CI', [CI_RERUN_REQUESTED],
                                 {'check': check_name, 'check_run_id': run['id'],
                                  'head': head, 'workflow_run_id': workflow_run_id})
+                    if shard_job_ids is None:
+                        shard_job_ids = _failed_linux_shard_job_ids(
+                            run, head, github_get)
+                    (_excerpt, attempt1_tests, attempt1_modules,
+                     _wf_id, attempt1_job_id, _unavail) = _ci_failure_details(
+                        run, d6.get('root'), job_log_fetch=cached_job_log_fetch,
+                        shard_job_ids=shard_job_ids)
+                    recorded = False
+                    try:
+                        _record_ci_rerun_marker(
+                            store, record, task_id, number, head, check_name,
+                            CI_RERUN_REQUESTED, workflow_run_id=workflow_run_id)
+                        _write_ci_rerun_sidecar(
+                            store, task_id, head, check_name, {
+                                'head': head,
+                                'check_name': check_name,
+                                'workflow_run_id': workflow_run_id,
+                                'outcome': None,
+                                'attempt_1': {
+                                    'attempt': 1,
+                                    'check_run_id': run['id'],
+                                    'workflow_run_id': workflow_run_id,
+                                    'job_id': attempt1_job_id,
+                                    'failing_tests': attempt1_tests,
+                                    'failing_modules': attempt1_modules,
+                                    'recorded_at': datetime.now(timezone.utc).strftime(
+                                        '%Y-%m-%dT%H:%M:%SZ'),
+                                },
+                            })
+                        recorded = True
+                    except Exception:
+                        recorded = False
+                    if recorded:
+                        invoke_rerun = ci_rerun_call or (
+                            lambda wf_id: _rerun_ci_failed_jobs(
+                                wf_id, gh_runner=publish_gh_runner,
+                                root=d6.get('root')))
+                        try:
+                            invoke_rerun(workflow_run_id)
+                        except Exception:
+                            pass
+                        else:
+                            return ('WAITING_CI', [CI_RERUN_REQUESTED],
+                                    {'check': check_name, 'check_run_id': run['id'],
+                                     'head': head, 'workflow_run_id': workflow_run_id})
     profile = (record.get('developer') or {}).get('provider_profile')
     if profile in ('codex', 'claude') and shutil.which(profile) is None:
         return 'RUNTIME_NOT_ON_PATH', ['RUNTIME_NOT_ON_PATH'], None
