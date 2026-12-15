@@ -12405,6 +12405,9 @@ def _direct_recovery_binding(args, record, developer, identity):
     if (executor != registration.task_id or registration.trusted_agent_id != identity or
             snapshot.head != developer.get('source_sha')):
         raise LLMToolError('DIRECT_CHILD_LIVENESS_UNKNOWN') from None
+    # #2793 F1: the project check comes before the recovery can change the
+    # Task; a record of no project for a Task of none passes as on main.
+    _project_worktree(record, registration)
     return registration, snapshot
 
 
@@ -12628,6 +12631,9 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
         if (previous_developer.get('executor_task_id') != current_registration.task_id or
                 current_registration.trusted_agent_id != 'codex-developer'):
             raise LLMToolError('CODEX_LIVENESS_UNKNOWN') from None
+        # #2793 F1: the project check comes before the recovery can change the
+        # Task; a record of no project for a Task of none passes as on main.
+        _project_worktree(task, current_registration)
         liveness = _codex_child_liveness(previous_developer.get('execution'))
         if liveness == 'ALIVE':
             raise LLMToolError('CODEX_CHILD_STILL_RUNNING')

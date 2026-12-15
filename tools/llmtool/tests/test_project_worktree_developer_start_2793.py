@@ -16,6 +16,8 @@ test_d6_project_record_result_2793 (the worktree script's project bind).
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -116,6 +118,77 @@ class ProjectStartCheckTests(unittest.TestCase):
         tail = ['--bind-native-session-task-id', 'executor-d6',
                 '--native-session-id', SESSION]
         self.assertEqual(calls, [start + tail, start + ['--project', 'alpha'] + tail])
+
+
+class _RecordingStore:
+    """One Task; every write attempt is recorded and the Task never changes."""
+
+    def __init__(self, task):
+        self.task = copy.deepcopy(task)
+        self.writes = []
+
+    def get(self, _task_id):
+        return copy.deepcopy(self.task)
+
+    def compare_and_update(self, task_id, **changes):
+        self.writes.append((task_id, changes))
+        return copy.deepcopy(self.task)
+
+
+class DispatchingRecoveryProjectCheckTests(unittest.TestCase):
+    """F1: a run found in the dispatching state is checked before recovery writes.
+
+    A Task of project alpha, a worktree record of project beta with the same
+    executor id, and a recorded run that is no longer alive (liveness stood
+    in as DEAD): the recovery refuses with the project code and the Task is
+    unchanged. With no project on either side the recovery writes as on main.
+    """
+
+    def task(self, profile, project):
+        developer = {'provider_profile': profile, 'state': 'DEVELOPER_DISPATCHING',
+                     'executor_task_id': 'executor-d6', 'source_sha': HEAD,
+                     'execution': {'status': 'RUNNING'}}
+        task = {'task_id': 'a' * 32, 'record_sha256': 'b' * 64, 'developer': developer}
+        if project is not None:
+            task['project_id'] = project
+        return task
+
+    def recover(self, profile, agent, project, record):
+        store = _RecordingStore(self.task(profile, project))
+        args = SimpleNamespace(task_id='a' * 32, executor_task='executor-d6', cwd=None)
+        binding = (dataclasses.replace(record, trusted_agent_id=agent),
+                   SimpleNamespace(head=HEAD))
+        with patch.object(cli, '_delegate_d6_binding', return_value=binding), \
+                patch.object(cli, '_codex_child_liveness', return_value='DEAD'), \
+                patch.object(cli, '_direct_child_liveness', return_value='DEAD'), \
+                self.assertRaises(LLMToolError) as raised:
+            if profile == 'codex':
+                cli.run_task_codex_delegate(args, store=store)
+            else:
+                task = store.get(args.task_id)
+                cli._recover_direct_child_dispatch(
+                    args, task, task['developer'], store, expected_agent=agent)
+        return raised.exception, store
+
+    def test_project_mismatch_refused_before_recovery_changes_the_task(self):
+        beta = registration(**dict(PROJECT, project_id='beta'))
+        routes = (('codex', 'codex-developer'), ('opencode', 'opencode-developer'),
+                  ('agy', 'agy-developer'))
+        for profile, agent in routes:
+            cases = (('record of another project', 'alpha', beta, MISMATCH),
+                     ('mixed record', 'alpha', registration(project_id='alpha'),
+                      RECORD_INVALID))
+            for label, project, record, code in cases:
+                with self.subTest(profile=profile, case=label):
+                    error, store = self.recover(profile, agent, project, record)
+                    self.assertEqual(error.code, code)
+                    self.assertEqual(store.writes, [])
+                    self.assertEqual(store.task, self.task(profile, project))
+            with self.subTest(profile=profile, case='no project either side, as on main'):
+                error, store = self.recover(profile, agent, None, registration())
+                self.assertEqual(str(error), 'CODEX_CHILD_OUTCOME_UNKNOWN'
+                                 if profile == 'codex' else 'DIRECT_CHILD_OUTCOME_UNKNOWN')
+                self.assertEqual(len(store.writes), 1)
 
 
 if __name__ == '__main__':
