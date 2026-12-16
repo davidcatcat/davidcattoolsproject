@@ -1800,7 +1800,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
                                  agents[original])
                 opencode_launch.assert_not_called()
             expected = {
-                'dirty': 'D6_SOURCE_BINDING_MISMATCH',
+                'dirty': 'D6_TREE_NOT_CLEAN',
                 'scope': 'DIRECT_REASSIGN_SCOPE_MISMATCH',
                 'paused': 'DIRECT_REASSIGN_NO_AUTHORIZED_ALTERNATE',
             }.get(refusal)

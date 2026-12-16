@@ -12674,11 +12674,37 @@ def _delegate_d6_binding(args):
         registration, snapshot = task_completion.bind_executor_task(
             args.executor_task, expected_common_dir=snapshot.common_dir,
             root=snapshot.root)
-    except Exception:
+    except Exception as exc:
         if explicit_root:
-            raise _prelaunch_error('D6_SOURCE_BINDING_MISMATCH', 'D6_SOURCE_BINDING_MISMATCH') from None
+            raise _d6_binding_prelaunch_error(exc) from None
         raise
     return registration, snapshot
+
+
+_D6_TREE_NOT_CLEAN = 'D6_TREE_NOT_CLEAN'
+
+
+def _d6_binding_refusal_code(exc):
+    """#4353: the code a caller shows for a failed D6 binding.
+
+    Only a binding-step refusal for an unclean tree keeps its own code; every
+    other refusal and any other failure keeps D6_SOURCE_BINDING_MISMATCH.
+    """
+    if (isinstance(exc, LLMToolError) and
+            getattr(exc, 'completion_code', None) == _D6_TREE_NOT_CLEAN):
+        return _D6_TREE_NOT_CLEAN
+    return 'D6_SOURCE_BINDING_MISMATCH'
+
+
+def _with_tree_not_clean_code(error, code):
+    if code == _D6_TREE_NOT_CLEAN:
+        error.completion_code = code
+    return error
+
+
+def _d6_binding_prelaunch_error(exc):
+    code = _d6_binding_refusal_code(exc)
+    return _with_tree_not_clean_code(_prelaunch_error(code, code), code)
 
 
 def _reject_claude_reserved_d6(registration):
@@ -14240,9 +14266,8 @@ def _check_repair_rca(args, store, d6_binding, newest_assignment, *, covered=Fal
     if d6_binding is None:
         try:
             d6_binding = _delegate_d6_binding(args)
-        except Exception:
-            raise _prelaunch_error('D6_SOURCE_BINDING_MISMATCH',
-                                   'D6_SOURCE_BINDING_MISMATCH') from None
+        except Exception as exc:
+            raise _d6_binding_prelaunch_error(exc) from None
     _registration, snapshot = d6_binding
     current_head = getattr(snapshot, 'head', None)
     if no_pr:
@@ -14686,7 +14711,8 @@ def run_task_delegate(args, *, store=None):
                     '): run it with the current directory at the registered D6 root '
                     'of --executor-task, on its registered branch and HEAD, with a '
                     'clean tree') from None
-            raise LLMToolError('D6_SOURCE_BINDING_MISMATCH') from None
+            code = _d6_binding_refusal_code(exc)
+            raise _with_tree_not_clean_code(LLMToolError(code), code) from None
         if registration.task_id != getattr(args, 'executor_task', None):
             raise LLMToolError('D6_SOURCE_BINDING_MISMATCH')
         # #2793: a project mismatch is a synchronous refusal before the fork.
