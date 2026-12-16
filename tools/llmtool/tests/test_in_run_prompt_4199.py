@@ -23,7 +23,8 @@ import test_opencode_remote_route_3987 as opencode
 import test_remote_claude_route_wiring_3718 as claude
 from test_claude_host_commands_4139 import (
     COMMAND_TOOL_ARGS, FILE_TOOLS_ARGS, _CommandTransport, _tools, _with_config)
-from test_developer_place_selection_4198 import _complete, _deploy, _put
+from test_developer_place_selection_4198 import (
+    _ProofTransport, _complete, _deploy, _put, _with_records)
 
 setUpModule = claude.setUpModule
 tearDownModule = claude.tearDownModule
@@ -104,6 +105,10 @@ class _Case(claude._TmpCase):
     def _deployed_prompt(self, route, name, **settings):
         run = self._run(route, name)
         _deploy_tests(run, route, **settings)
+        if route == 'claude':
+            run.process_transport = _ProofTransport()
+            _with_records(run, self.tmp / ('records-' + name))
+            return self._prompt(run, route, True)
         with patch.object(selection, 'probe_boundary', _complete):
             return self._prompt(run, route, True)
 

@@ -226,6 +226,7 @@ class PreparedExecutor:
                  dir_transport: Callable[..., Any] | None = None,
                  process_transport: Callable[..., Any] | None = None,
                  request_tests: Callable[..., Any] | None = None,
+                 required_points: frozenset[str] | None = None,
                  run_remote: Callable[..., dict[str, Any]] | None = None) -> None:
         self.host_entry = host_entry
         self.account_name = account_name
@@ -237,6 +238,7 @@ class PreparedExecutor:
         self.dir_transport = dir_transport
         self.process_transport = process_transport
         self.request_tests = request_tests
+        self.required_points = required_points
         self.run_remote = (remote_developer_run.run_remote_developer
                            if run_remote is None else run_remote)
 
@@ -284,6 +286,8 @@ class PreparedExecutor:
             kwargs['history_files'] = dict(run.extract.files)
         if self.request_tests is not None:
             kwargs['request_tests'] = self.request_tests
+        if self.required_points is not None:
+            kwargs['required_points'] = self.required_points
         run.launch_state = UNCERTAIN
         run.details['launch_boundary'] = True
         try:
