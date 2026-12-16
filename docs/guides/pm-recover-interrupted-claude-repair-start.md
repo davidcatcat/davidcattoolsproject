@@ -1,6 +1,6 @@
 # Recovering an interrupted Claude repair start
 
-This page describes the state of main on 2026-12-16. If this page and the code differ, the code wins.
+This page describes main after PR 4390. If this page and the code differ, the code wins.
 
 ## When this guide applies
 
@@ -30,15 +30,17 @@ If the run was placed on a remote host, or the tree is not clean, this guide doe
 
 ## The recovery, in this order
 
+The new path follows from the code of PR 4390: an abandoned repair Task with no outcome of its own is read as a repair that ended without a result, and advance on the original Task takes its ordinary retry step, which opens the next attempt as a new claim and marks the old claim failed. At the time of writing, it has not yet been used on a real stranded repair.
+
 1. Abandon the stranded repair Task with `task abandon`, giving the reason. This comes first because a Task in that state still holds the D6, and a new dispatch into it is refused with `TASK_D6_ALREADY_BOUND` until the Task is abandoned.
-2. Record and delegate a `PM_SPEC_CORRECTION` continuation that continues the original Task, never the repair Task, on the same route and in the same D6, with the same acceptance and a goal that states the failure the repair was for.
-3. Advance the original Task, which answers `TASK_ADVANCE_CONTINUED` and names the new Task; then advance the new Task, which publishes to the same pull request and goes on to the remote test.
+2. Advance the original Task, which is expected to answer with the retry step and to start the next attempt of the repair.
+3. If the advance refuses the retry or still answers that it waits, the PM stops and asks the Advisor. The earlier way, a continuation of the original Task recorded as a `PM_SPEC_CORRECTION` on the same route and in the same worktree, remains the fallback.
 
 ## What it costs
 
-1. The stranded repair's claim stays counted, so one test repair of the allowed number is used without having run.
+1. The stranded claim still counts as one test repair of the allowed number on main at the time of writing, used without having run.
+2. Issue #4377 asks that a repair that provably did no work is not counted.
 
 ## What is still open
 
-1. Issue #4378 asks for a direct recovery command and for an abandoned repair to be seen as ended by advance on the original Task.
-2. Until then, advance on the original Task alone keeps answering that it waits.
+1. Issue #4378 asks for a direct recovery command.
