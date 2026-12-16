@@ -14,7 +14,13 @@ import time
 from collections.abc import Mapping
 from typing import Any, Callable, Sequence
 
-from . import claude_run_commands, opencode_run_commands, remote_run_codex_kind, remote_sandbox_evidence
+from . import (
+    claude_run_commands,
+    opencode_run_commands,
+    oversized_result_scan,
+    remote_run_codex_kind,
+    remote_sandbox_evidence,
+)
 from . import remote_run_test_request
 from .developer_routes.base import MAX_STDERR_BYTES, MAX_STDOUT_BYTES, RouteError
 
@@ -938,6 +944,7 @@ def _write_frame(data):
 # #3484: keep only the bounded part a Mac run keeps (same rule as
 # _ClaudeStreamFilter in the caller). Memory is bounded by the byte bound.
 _CLAUDE_DISCARD_PREFIX = re.compile(rb'^\s*\{\s*"type"\s*:\s*"(?:user|system)"\s*[,}]')
+_CLAUDE_USER_PREFIX = re.compile(rb'^\s*\{\s*"type"\s*:\s*"user"\s*[,}]')
 _CLAUDE_OBSERVED_READ_TOOLS = frozenset(('Read', 'Glob', 'Grep'))
 # #4139: (command tool name, most command characters, most call id
 # characters, empty-command word, withheld marker), inserted from
@@ -978,6 +985,11 @@ def _opencode_commands_allowed(settings):
 # inserted so a command whose text the Mac would withhold never leaves the
 # host as text.
 __CLAUDE_COMMAND_SCREEN_SOURCE__
+
+# #4151: bounded streaming scanner for oversized Claude user lines
+# (oversized_result_scan.host_scanner_source), inserted so the host script
+# keeps command result status without buffering whole oversized lines.
+__OVERSIZED_RESULT_SCANNER_SOURCE__
 
 
 def _claude_command_withheld(text):
@@ -1118,6 +1130,7 @@ class _ClaudeStreamFilter:
         self._kept_count = 0
         self._line_buf = bytearray()
         self._discard_until_newline = False
+        self._oversized_scanner = None
 
     def _process_line(self, raw_line):
         stripped = raw_line.rstrip(b'\r')
@@ -1151,6 +1164,30 @@ class _ClaudeStreamFilter:
             raise _ClaudeStreamTooLarge()
         out.extend(data)
 
+    def _feed_oversized_scanner(self, data):
+        if not data or self._oversized_scanner is None:
+            return
+        try:
+            self._oversized_scanner.feed(data)
+        except OversizedResultTooLarge:
+            self._oversized_scanner = None
+            raise _ClaudeStreamTooLarge() from None
+
+    def _finish_oversized_scanner(self, out):
+        scanner = self._oversized_scanner
+        self._oversized_scanner = None
+        if scanner is None:
+            return
+        try:
+            kept = scanner.finish()
+        except OversizedResultTooLarge:
+            raise _ClaudeStreamTooLarge() from None
+        if not kept:
+            return
+        compact = {'type': 'user', 'message': {'content': kept}}
+        line = json.dumps(compact, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
+        self._keep(line, out)
+
     def feed(self, chunk):
         out = bytearray()
         if not chunk:
@@ -1164,13 +1201,34 @@ class _ClaudeStreamFilter:
             self.activity.event()
             self._discard_until_newline = False
             pos = nl + 1
+        elif self._oversized_scanner is not None:
+            nl = chunk.find(b'\n')
+            if nl == -1:
+                self._feed_oversized_scanner(chunk)
+                return bytes(out)
+            self._feed_oversized_scanner(chunk[:nl])
+            # The bounded prefix identified a user event.
+            self.activity.event()
+            self._finish_oversized_scanner(out)
+            pos = nl + 1
         while pos < len(chunk):
             nl = chunk.find(b'\n', pos)
             if nl == -1:
                 tail = chunk[pos:]
                 if len(self._line_buf) + len(tail) > self.max_bytes:
-                    self._line_buf.extend(tail[:self.max_bytes - len(self._line_buf) + 1])
+                    take = self.max_bytes - len(self._line_buf) + 1
+                    self._line_buf.extend(tail[:take])
                     if _CLAUDE_DISCARD_PREFIX.match(self._line_buf):
+                        if self._command_ids and _CLAUDE_USER_PREFIX.match(self._line_buf):
+                            prefix = bytes(self._line_buf)
+                            self._line_buf.clear()
+                            self._oversized_scanner = OversizedUserResultScanner(
+                                self._command_ids,
+                                max_kept_bytes=self.max_bytes - self._kept_count,
+                            )
+                            self._feed_oversized_scanner(prefix)
+                            self._feed_oversized_scanner(tail[take:])
+                            return bytes(out)
                         self._discard_until_newline = True
                         self._line_buf.clear()
                         return bytes(out)
@@ -1189,6 +1247,8 @@ class _ClaudeStreamFilter:
 
     def finish(self):
         out = bytearray()
+        if self._oversized_scanner is not None:
+            self._finish_oversized_scanner(out)
         if self._line_buf:
             line = bytes(self._line_buf)
             self._line_buf.clear()
@@ -2109,6 +2169,8 @@ _REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
     repr(opencode_run_commands.KEPT_COMMAND_TOOL), 1)
 _REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
     '__CLAUDE_COMMAND_SCREEN_SOURCE__', claude_run_commands.host_screen_source(), 1)
+_REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
+    '__OVERSIZED_RESULT_SCANNER_SOURCE__', oversized_result_scan.host_scanner_source(), 1)
 
 
 def _has_control_or_dot_segment(value: str) -> bool:
@@ -2546,6 +2608,7 @@ def _frame_allowed_after_not_spawned(header: bytes) -> bool:
 # string "type" is not a stream event and is kept, so a runner's own output is
 # never lost. The host script carries the same filter (see the template).
 _CLAUDE_DISCARD_PREFIX = re.compile(rb'^\s*\{\s*"type"\s*:\s*"(?:user|system)"\s*[,}]')
+_CLAUDE_USER_PREFIX = re.compile(rb'^\s*\{\s*"type"\s*:\s*"user"\s*[,}]')
 _CLAUDE_OBSERVED_READ_TOOLS = frozenset(('Read', 'Glob', 'Grep'))
 
 
@@ -2619,6 +2682,7 @@ class _ClaudeStreamFilter:
         self._kept_count = 0
         self._line_buf = bytearray()
         self._discard_until_newline = False
+        self._oversized_scanner = None
 
     def _process_line(self, raw_line):
         stripped = raw_line.rstrip(b'\r')
@@ -2651,6 +2715,30 @@ class _ClaudeStreamFilter:
             raise _ClaudeStreamTooLarge()
         out.extend(data)
 
+    def _feed_oversized_scanner(self, data):
+        if not data or self._oversized_scanner is None:
+            return
+        try:
+            self._oversized_scanner.feed(data)
+        except oversized_result_scan.OversizedResultTooLarge:
+            self._oversized_scanner = None
+            raise _ClaudeStreamTooLarge() from None
+
+    def _finish_oversized_scanner(self, out):
+        scanner = self._oversized_scanner
+        self._oversized_scanner = None
+        if scanner is None:
+            return
+        try:
+            kept = scanner.finish()
+        except oversized_result_scan.OversizedResultTooLarge:
+            raise _ClaudeStreamTooLarge() from None
+        if not kept:
+            return
+        compact = {'type': 'user', 'message': {'content': kept}}
+        line = json.dumps(compact, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
+        self._keep(line, out)
+
     def feed(self, chunk):
         out = bytearray()
         if not chunk:
@@ -2662,13 +2750,32 @@ class _ClaudeStreamFilter:
                 return bytes(out)
             self._discard_until_newline = False
             pos = nl + 1
+        elif self._oversized_scanner is not None:
+            nl = chunk.find(b'\n')
+            if nl == -1:
+                self._feed_oversized_scanner(chunk)
+                return bytes(out)
+            self._feed_oversized_scanner(chunk[:nl])
+            self._finish_oversized_scanner(out)
+            pos = nl + 1
         while pos < len(chunk):
             nl = chunk.find(b'\n', pos)
             if nl == -1:
                 tail = chunk[pos:]
                 if len(self._line_buf) + len(tail) > self.max_bytes:
-                    self._line_buf.extend(tail[:self.max_bytes - len(self._line_buf) + 1])
+                    take = self.max_bytes - len(self._line_buf) + 1
+                    self._line_buf.extend(tail[:take])
                     if _CLAUDE_DISCARD_PREFIX.match(self._line_buf):
+                        if self._command_ids and _CLAUDE_USER_PREFIX.match(self._line_buf):
+                            prefix = bytes(self._line_buf)
+                            self._line_buf.clear()
+                            self._oversized_scanner = oversized_result_scan.OversizedUserResultScanner(
+                                self._command_ids,
+                                max_kept_bytes=self.max_bytes - self._kept_count,
+                            )
+                            self._feed_oversized_scanner(prefix)
+                            self._feed_oversized_scanner(tail[take:])
+                            return bytes(out)
                         self._discard_until_newline = True
                         self._line_buf.clear()
                         return bytes(out)
@@ -2687,6 +2794,8 @@ class _ClaudeStreamFilter:
 
     def finish(self):
         out = bytearray()
+        if self._oversized_scanner is not None:
+            self._finish_oversized_scanner(out)
         if self._line_buf:
             line = bytes(self._line_buf)
             self._line_buf.clear()

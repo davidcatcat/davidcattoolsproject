@@ -9,6 +9,7 @@ module so a host script can carry its source directly.
 
 from __future__ import annotations
 
+# --- HOST_SCANNER_BEGIN ---
 import codecs
 import json
 
@@ -552,3 +553,18 @@ class OversizedUserResultScanner:
                 not self._root_done or not self._root_type_is_user):
             return []
         return list(self._kept)
+# --- HOST_SCANNER_END ---
+
+
+def host_scanner_source():
+    """Python source of OversizedUserResultScanner and its helpers, for the host script."""
+    from pathlib import Path
+
+    text = Path(__file__).read_text(encoding='utf-8')
+    begin = '# --- HOST_SCANNER_BEGIN ---\n'
+    end = '# --- HOST_SCANNER_END ---\n'
+    start = text.index(begin) + len(begin)
+    stop = text.index(end, start)
+    source = text[start:stop]
+    compile(source, '<host-scanner>', 'exec')
+    return source
