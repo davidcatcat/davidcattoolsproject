@@ -180,7 +180,7 @@ class OversizedResultScanTest(unittest.TestCase):
         self.assertEqual(result, [{'type': 'tool_result', 'tool_use_id': 'toolu_1', 'is_error': True}])
         self.assertLessEqual(len(scanner._token_buf), MAX_SCAN_TOKEN_BYTES)
         self.assertLessEqual(len(scanner._stack), MAX_SCAN_DEPTH)
-        self.assertLessEqual(len(scanner._root_seen_keys), 2)
+        self.assertLessEqual(len(scanner._top_seen_keys), 2)
         self.assertLessEqual(len(scanner._message_seen_keys), 1)
         self.assertLessEqual(len(scanner._block_seen_keys), 3)
 
