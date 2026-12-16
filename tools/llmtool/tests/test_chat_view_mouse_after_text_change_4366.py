@@ -50,9 +50,15 @@ GROWN = LINES + "\nline 10 of output\nline 11 of output\nline 12 of output"
 
 
 class MouseAfterTextChangeTests(unittest.TestCase):
-    def drag_before_drawing(self, old_text, new_text, following, press, drag):
+    def drag_before_drawing(self, old_text, new_text, following, press, drag, read_from_top=False):
         view, copies = make_view(old_text, following)
         view.set_text(new_text)                      # no drawing yet: the rows are old
+        if read_from_top:
+            # As the detail pane does after each text change (chat_tui ``_set_read_text``
+            # keep=False, ``_show_detail``): a short loading text fitted the pane and
+            # turned following on; the detail is read from its first line instead.
+            view.top = view.top_offset = 0
+            view.following = view.unseen = False
         self.assertFalse(view.rows_current())
         view.begin_drag(view.pointer_offset(*press))
         view.extend_drag(view.pointer_offset(*drag))
@@ -60,12 +66,13 @@ class MouseAfterTextChangeTests(unittest.TestCase):
         self.assertTrue(view.wait_copy())
         return view, copies, copied
 
-    def check(self, old_text, new_text, following, press, drag):
+    def check(self, old_text, new_text, following, press, drag, read_from_top=False):
         start = drawn_offset(new_text, following, *press)
         end = drawn_offset(new_text, following, *drag)
         # The cells chosen discriminate: the old rows would anchor somewhere else.
         self.assertNotEqual(stale_offset(old_text, new_text, following, *press), start)
-        view, copies, copied = self.drag_before_drawing(old_text, new_text, following, press, drag)
+        view, copies, copied = self.drag_before_drawing(old_text, new_text, following, press,
+                                                        drag, read_from_top)
         self.assertEqual(view.selected_range(), (start, end))
         self.assertEqual(copied, new_text[start:end])
         self.assertEqual(copies, [new_text[start:end]])
@@ -73,7 +80,7 @@ class MouseAfterTextChangeTests(unittest.TestCase):
 
     def test_replaced_text_selects_the_text_under_the_pointer(self):
         # The Task detail going from its loading text to the full detail (read pane, top).
-        self.check(LOADING, DETAIL, False, press=(2, 3), drag=(4, 9))
+        self.check(LOADING, DETAIL, False, press=(2, 3), drag=(4, 9), read_from_top=True)
         self.assertEqual(DETAIL[drawn_offset(DETAIL, False, 2, 3):][:7], "ld 2: v")
 
     def test_growing_text_selects_the_text_under_the_pointer(self):
