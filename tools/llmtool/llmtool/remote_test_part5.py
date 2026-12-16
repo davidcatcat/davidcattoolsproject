@@ -1,5 +1,5 @@
 import os
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 from . import test_profile
 
@@ -238,8 +238,8 @@ HOSTED_RUN_NOT_LISTED = 'HOSTED_RUN_NOT_LISTED'
 
 class _HostedAnswer(NamedTuple):
     kind: str
-    reason: str | None = None
-    run_id: int | None = None
+    reason: Optional[str] = None
+    run_id: Optional[int] = None
 
 
 def _hosted_refusal_reason(message):
@@ -308,6 +308,65 @@ def _hosted_answer(code, stdout, stderr):
     return _HostedAnswer('REFUSED', reason=_hosted_refusal_reason(message))
 
 
+def _hosted_run_matches(run, nonce):
+    """True when a run passes every check the listing lookup applies on main."""
+    if not isinstance(run, dict):
+        return False
+    if run.get('display_title') != _HOSTED_TITLE_PREFIX + nonce:
+        return False
+    if run.get('head_branch') != 'main':
+        return False
+    if run.get('path') != _HOSTED_WORKFLOW_PATH:
+        return False
+    actor = run.get('actor')
+    if not isinstance(actor, dict) or actor.get('login') not in _HOSTED_ACTORS:
+        return False
+    triggering = run.get('triggering_actor')
+    return (isinstance(triggering, dict) and
+            triggering.get('login') in _HOSTED_ACTORS)
+
+
+def _hosted_identity_run(run_id, nonce, *, get=None):
+    """Read the one run named by a dispatch answer and trust it only if it matches."""
+    if type(run_id) is not int or run_id <= 0:
+        return None
+    if type(nonce) is not str or not _NONCE.fullmatch(nonce):
+        return None
+    if get is None:
+        get = _github_get
+    try:
+        run = get(f'actions/runs/{run_id}')
+    except Exception:
+        return None
+    if not _hosted_run_matches(run, nonce):
+        return None
+    if type(run.get('id')) is not int or run.get('id') != run_id:
+        return None
+    if run.get('event') != 'workflow_dispatch':
+        return None
+    return run
+
+
+def _hosted_start_answer(store, task_id, entry, sha, ref, modules, nonce, post, get):
+    """Act on a dispatch answer: a disabled refusal stops, a valid identity is adopted."""
+    status, answer = _hosted_dispatch_answer(sha, ref, modules, nonce, post=post)
+    if answer.kind == 'REFUSED' and answer.reason == 'WORKFLOW_DISABLED':
+        store.update_remote_test_dispatch(task_id, nonce, state='ABANDONED')
+        entry['state'] = 'ABANDONED'
+        return ('OUTCOME', 'UNAVAILABLE', HOSTED_WORKFLOW_DISABLED, None)
+    if status == 'UNCONFIRMED':
+        return ('OUTCOME', 'UNAVAILABLE', 'HOSTED_DISPATCH_UNCONFIRMED', nonce)
+    if answer.kind == 'ACCEPTED' and answer.run_id is not None:
+        run = _hosted_identity_run(answer.run_id, nonce, get=get)
+        if run is not None:
+            run_id = int(run['id'])
+            store.update_remote_test_dispatch(task_id, nonce, state='RUN_FOUND', run_id=run_id)
+            entry['state'] = 'RUN_FOUND'
+            entry['run_id'] = run_id
+            return ('RUN', run, nonce)
+    return None
+
+
 def _hosted_find_run(nonce, *, get=None):
     """Find the single matching workflow run for the given nonce.
 
@@ -320,7 +379,6 @@ def _hosted_find_run(nonce, *, get=None):
         get = _github_get
     workflow_file = _HOSTED_WORKFLOW_PATH.rsplit('/', 1)[-1]
     base = f'actions/workflows/{workflow_file}/runs?event=workflow_dispatch&branch=main'
-    expected_title = _HOSTED_TITLE_PREFIX + nonce
     kept = []
     seen = 0
     total_count = None
@@ -344,17 +402,7 @@ def _hosted_find_run(nonce, *, get=None):
         for run in runs:
             if not isinstance(run, dict):
                 return 'UNREADABLE'
-            if run.get('display_title') != expected_title:
-                continue
-            if run.get('head_branch') != 'main':
-                continue
-            if run.get('path') != _HOSTED_WORKFLOW_PATH:
-                continue
-            actor = run.get('actor')
-            if not isinstance(actor, dict) or actor.get('login') not in _HOSTED_ACTORS:
-                continue
-            triggering = run.get('triggering_actor')
-            if not isinstance(triggering, dict) or triggering.get('login') not in _HOSTED_ACTORS:
+            if not _hosted_run_matches(run, nonce):
                 continue
             kept.append(run)
         seen += len(runs)
