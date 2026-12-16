@@ -114,10 +114,20 @@ class EmptyContinuationResultTests(unittest.TestCase):
         self.assertEqual(store.writes, [])
         self.assertEqual(repr(record), before)
 
-    def test_continuation_that_carried_without_a_run_change_is_refused(self):
-        result, publish = _advance(_record(_carried_developer()))
-        publish.assert_not_called()
-        self.assertEqual(result['codes'], [task_advance.CONTINUATION_RESULT_EMPTY])
+    def test_spec_correction_that_carried_without_a_run_change_is_not_refused(self):
+        record = _record(_carried_developer())
+        record['response'] = json.dumps({
+            'schema_version': 1, 'summary': 'Spec correction.',
+            'developer_assignment': {
+                'route': 'claude', 'risk': 'LOW', 'goal': 'Fix spec.',
+                'acceptance': ['Acceptance item.']}})
+        with patch.object(_Store, 'task_ids', create=True,
+                          return_value=[record['task_id']]):
+            result, publish, store = _advance_with_store(record)
+        publish.assert_called_once()
+        self.assertEqual(store.writes, [(record['task_id'], 17, HEAD)])
+        self.assertEqual(result, {'task_id': record['task_id'], 'codes': [],
+                                  'pr': 17, 'head': HEAD})
 
     def test_empty_check_uses_the_2974_classification(self):
         empty = _developer('')
