@@ -9,7 +9,9 @@ code (and, for a permission refusal, the fixed probe name) and no value.
    collision check against every registered key and every ``projects/``
    entry name, orphans included;
 2. the explicit config file: strict JSON, exact field set, never inside the
-   target repository or its workspace;
+   target repository or its workspace; the declaration fields
+   ``data_class`` and ``allowed_providers`` are optional but come both or
+   neither (with neither the document is undeclared, as before);
 3. the registry and every registered project, read only through
    ``project_files_read``;
 4. the project trust schema validator on the proposed document, built by
@@ -112,7 +114,14 @@ CONFIG_FIELDS = frozenset({
     "ci_trust",
     "checks",
     "tools",
+    "data_class",
+    "allowed_providers",
 })
+
+# The optional project declaration: both fields or neither.  With neither the
+# trust document is the undeclared one; the values themselves are checked by
+# ``validate_project_trust`` like every other value of the document.
+DECLARATION_FIELDS = frozenset({"data_class", "allowed_providers"})
 
 # No permission probe is implemented yet; each required probe is therefore
 # reported as unverifiable unless the caller supplies it.
@@ -211,6 +220,9 @@ def _parse_config(raw):
     if type(value) is not dict or not set(value) <= CONFIG_FIELDS:
         # Unknown fields, including any that would carry a secret value or a
         # consent, are refused here and never read.
+        raise _config_invalid()
+    if len(DECLARATION_FIELDS & set(value)) == 1:
+        # Half a declaration is neither declared nor undeclared.
         raise _config_invalid()
     return value
 
@@ -800,6 +812,7 @@ def build_register_plan(key, config_path, *, home, readers=None,
 
 __all__ = [
     "CONFIG_FIELDS",
+    "DECLARATION_FIELDS",
     "DEFAULT_PERMISSION_PROBES",
     "PLAN_CONFIG_INVALID",
     "REGISTER_PLAN_REFUSAL_CODES",
