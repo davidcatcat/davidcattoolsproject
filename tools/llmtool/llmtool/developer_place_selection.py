@@ -10,8 +10,21 @@ import re
 
 from . import deployment_setting as deployment
 from . import place_catalogue, remote_route_setting as legacy, settings_migration as migration
-from . import test_request
+from . import remote_sandbox_evidence, test_request
 from .worker_dispatch import worker_key_for
+
+# #4202: the structural answer for a position whose command decision can only
+# come from the proof of the run itself.
+NEEDS_PROOF = 'needs_proof'
+# #4202: fixed codes of a decision from the host's returned evidence.
+COMMAND_POSITION_INVALID = 'COMMAND_POSITION_INVALID'
+HOST_PROOF_INVALID = 'COMMAND_HOST_PROOF_INVALID'
+HOST_PROOF_DISAGREES = 'COMMAND_HOST_PROOF_DISAGREES'
+# The points the host must always prove; the network is asked of the rule.
+_ALWAYS_PROVED = frozenset(('writes', 'reads', 'git'))
+# Stands in for a digest only when asking the setting's rule a question.
+# Never recorded, never returned and never part of a decision.
+_RULE_QUESTION_DIGEST = '0' * 64
 
 
 def probe_boundary(route, place, spec, proof=None):
@@ -35,6 +48,19 @@ def probe_boundary(route, place, spec, proof=None):
         digest = hashlib.sha256(payload.encode('utf-8')).hexdigest()
     return deployment.BoundaryEvidence(
         place, route, spec.get('confinement') or 'none', digest, **facts)
+
+
+def _host_evidence(value):
+    """A copy of the host's evidence when it parses exactly as returned, else None."""
+    if type(value) is not dict:
+        return None
+    try:
+        raw = json.dumps(value, ensure_ascii=True, sort_keys=True,
+                         separators=(',', ':')).encode('ascii')
+        parsed = remote_sandbox_evidence.parse_evidence(raw)
+    except Exception:
+        return None
+    return parsed if parsed == value else None
 
 
 @dataclass(frozen=True)
@@ -81,6 +107,132 @@ class Selection:
         ability = deployment.command_ability(
             self.view.setting, worker_key_for(self.route), self.route, name, evidence=evidence)
         return Decision('deployment', evidence, ability)
+
+    # #4202: three answers for the remote delegate. They read only this
+    # selection's settings snapshot and leave decide() and record() unchanged.
+
+    def _place(self, position):
+        """(place, kind) for a position of the new files, else None."""
+        if (self.view is None or type(position) is not int or
+                not 0 <= position < len(self.names)):
+            return None
+        name = self.names[position]
+        spec = self.view.places[name]['routes'][self.route]
+        return name, spec.get('confinement') or 'none'
+
+    def _ability(self, name, evidence):
+        return deployment.command_ability(
+            self.view.setting, worker_key_for(self.route), self.route, name,
+            evidence=evidence)
+
+    def _rule_answer(self, name, kind, *, network):
+        """Ask the setting's rule what it answers if only ``network`` were open.
+
+        Every other fact stands in as proved, so the answer tells whether the
+        rule could ever give on here. Never used as, or kept in, a decision.
+        """
+        question = deployment.BoundaryEvidence(
+            name, self.route, kind, _RULE_QUESTION_DIGEST, writes_confined=True,
+            reads_confined=True, git_protected=True, network_confined=network,
+            probe_verified=True)
+        return self._ability(name, question).decision
+
+    def command_need(self, position):
+        """#4202: the structural answer for a position; looks at no evidence.
+
+        ``'off'`` when the role's commands are not configured for the place
+        (as decide() answers on main); ``NEEDS_PROOF`` when only the proof of
+        the run can decide; else the refusal code of a fault no proof could
+        mend (no usable boundary kind, the route not of the role).
+        None with the old settings, whose decision stays decide()'s.
+        ``COMMAND_POSITION_INVALID`` for a position this selection does not
+        hold. Never raises.
+        """
+        if self.view is None:
+            return None
+        try:
+            place = self._place(position)
+            if place is None:
+                return COMMAND_POSITION_INVALID
+            name, kind = place
+            unproved = self._ability(name, None).decision
+            if unproved == 'off':
+                return 'off'
+            if unproved != deployment._CANNOT_CONFINE:
+                return unproved
+            answer = self._rule_answer(name, kind, network=True)
+            return NEEDS_PROOF if answer == 'on' else answer
+        except Exception:
+            return COMMAND_POSITION_INVALID
+
+    def required_points(self, position):
+        """#4202: the host probe points that must be proved for a remote position.
+
+        A frozenset of names from remote_sandbox_evidence.EVIDENCE_POINTS:
+        writes, reads and Git always, and the network unless the setting's own
+        rule (the ability function, asked here) lets the Owner's recorded
+        acceptance stand in for it for this role and place. None when the
+        position is not remote or command_need() is not ``NEEDS_PROOF``.
+        """
+        if (type(position) is not int or not 0 <= position < len(self.entries) or
+                self.command_need(position) != NEEDS_PROOF):
+            return None
+        name, kind = self._place(position)
+        if self._rule_answer(name, kind, network=False) == 'on':
+            return frozenset(_ALWAYS_PROVED)
+        return frozenset(_ALWAYS_PROVED | {'network'})
+
+    def decide_from_host(self, position, sandbox_evidence, launch_state):
+        """#4202: the decision for a remote position from the host's evidence.
+
+        ``sandbox_evidence`` is the host probe's evidence exactly as
+        remote_sandbox_evidence parses it (four points and a digest) and
+        ``launch_state`` the remote result's own. Each fact is True only
+        when the host's point is literally True; the digest is the host's
+        and the kind the place's. The unchanged ability function is asked.
+        The decision (in the form record() stores) is on only when the host
+        launched the run and the ability function answers on. A launched run
+        it refuses, or an unlaunched one it would allow, carries
+        ``HOST_PROOF_DISAGREES``; missing or malformed evidence, or a
+        position that does not need the proof, carries
+        ``HOST_PROOF_INVALID``. A structural off or refusal is decide()'s.
+        Never raises.
+        """
+        try:
+            need = self.command_need(position)
+            if need not in (None, NEEDS_PROOF, COMMAND_POSITION_INVALID):
+                return self.decide(position)
+            place = self._place(position)
+            remote = type(position) is int and 0 <= position < len(self.entries)
+            if need != NEEDS_PROOF or place is None or not remote:
+                return self._invalid_host_proof(place)
+            name, kind = place
+            evidence = _host_evidence(sandbox_evidence)
+            if evidence is None:
+                return self._invalid_host_proof(place)
+            mapped = deployment.BoundaryEvidence(
+                name, self.route, kind, evidence['digest'],
+                writes_confined=evidence['writes'] is True,
+                reads_confined=evidence['reads'] is True,
+                git_protected=evidence['git'] is True,
+                network_confined=evidence['network'] is True,
+                probe_verified=True)
+            ability = self._ability(name, mapped)
+            from . import remote_developer_run
+            launched = (type(launch_state) is str and
+                        launch_state == remote_developer_run.LAUNCH_STATE_LAUNCHED)
+            if launched != (ability.decision == 'on'):
+                ability = deployment.Ability(HOST_PROOF_DISAGREES)
+            return Decision('deployment', mapped, ability)
+        except Exception:
+            return self._invalid_host_proof(None)
+
+    def _invalid_host_proof(self, place):
+        name, kind = place if place is not None else ('', 'none')
+        evidence = deployment.BoundaryEvidence(
+            name, self.route, kind, '', writes_confined=False, reads_confined=False,
+            git_protected=False, network_confined=False, probe_verified=False)
+        return Decision('deployment', evidence, deployment.Ability(HOST_PROOF_INVALID))
 
     def in_run_tests(self):
         """#4199: may the prompt tell this run to test inside its run directory?
