@@ -44,7 +44,7 @@ _SIMPLE_ESCAPES = {
 _HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
 _WHITESPACE = frozenset(' \t\r\n')
 _DELIMITERS = frozenset(' \t\r\n,}]')
-_ROOT_READ_KEYS = frozenset(('type', 'message'))
+_TOP_READ_KEYS = frozenset(('type', 'message'))
 _BLOCK_READ_KEYS = frozenset(('type', 'tool_use_id', 'is_error'))
 
 
@@ -93,9 +93,9 @@ class OversizedUserResultScanner:
         self._num_state = _NUM_INT
 
         self._aborted = False
-        self._root_done = False
-        self._root_type_is_user = False
-        self._root_seen_keys = set()
+        self._top_done = False
+        self._top_type_is_user = False
+        self._top_seen_keys = set()
         self._message_seen_keys = set()
 
         self._block_seen_keys = set()
@@ -108,7 +108,7 @@ class OversizedUserResultScanner:
         self._kept.clear()
         self._stack.clear()
         self._token_buf.clear()
-        self._root_seen_keys.clear()
+        self._top_seen_keys.clear()
         self._message_seen_keys.clear()
         self._block_seen_keys.clear()
         self._block_tool_id = None
@@ -154,12 +154,12 @@ class OversizedUserResultScanner:
     def _on_key(self, text, overflow):
         top = self._stack[-1]
         role = top.role
-        if role == 'root':
-            if not overflow and text in _ROOT_READ_KEYS:
-                if text in self._root_seen_keys:
+        if role == 'top':
+            if not overflow and text in _TOP_READ_KEYS:
+                if text in self._top_seen_keys:
                     self._abort()
                     return
-                self._root_seen_keys.add(text)
+                self._top_seen_keys.add(text)
                 top.key = text
             else:
                 top.key = None
@@ -189,9 +189,9 @@ class OversizedUserResultScanner:
         top = self._stack[-1]
         role = top.role
         key = top.key
-        if role == 'root' and key == 'type':
+        if role == 'top' and key == 'type':
             if kind == 'str' and not overflow and val == 'user':
-                self._root_type_is_user = True
+                self._top_type_is_user = True
             else:
                 self._abort()
                 return
@@ -212,10 +212,10 @@ class OversizedUserResultScanner:
 
     def _open_container(self, kind):
         if not self._stack:
-            if self._root_done or kind != 'obj':
+            if self._top_done or kind != 'obj':
                 self._abort()
                 return
-            self._stack.append(_Frame('obj', 'key_or_end', 'root'))
+            self._stack.append(_Frame('obj', 'key_or_end', 'top'))
             return
 
         top = self._stack[-1]
@@ -226,7 +226,7 @@ class OversizedUserResultScanner:
             self._abort()
             return
 
-        if top.role == 'root' and top.key == 'type':
+        if top.role == 'top' and top.key == 'type':
             self._abort()
             return
         if top.role == 'block':
@@ -238,7 +238,7 @@ class OversizedUserResultScanner:
                 self._block_is_error = None
 
         child_role = 'skip'
-        if top.role == 'root' and top.key == 'message' and kind == 'obj':
+        if top.role == 'top' and top.key == 'message' and kind == 'obj':
             child_role = 'message'
         elif top.role == 'message' and top.key == 'content' and kind == 'arr':
             child_role = 'content'
@@ -275,7 +275,7 @@ class OversizedUserResultScanner:
             self._stack[-1].expect = 'comma_or_end'
             self._stack[-1].key = None
         else:
-            self._root_done = True
+            self._top_done = True
 
     def _step_string(self, ch):
         if self._str_u_rem > 0:
@@ -432,7 +432,7 @@ class OversizedUserResultScanner:
     def _step_struct(self, ch):
         if ch in _WHITESPACE:
             return
-        if self._root_done:
+        if self._top_done:
             self._abort()
             return
         if ch == '{':
@@ -466,11 +466,11 @@ class OversizedUserResultScanner:
         if ch == '"':
             if top.kind == 'obj' and top.expect in ('key_or_end', 'key'):
                 self._str_is_key = True
-                self._str_capture = top.role in ('root', 'message', 'block')
+                self._str_capture = top.role in ('top', 'message', 'block')
             elif top.expect in ('val', 'val_or_end'):
                 self._str_is_key = False
                 self._str_capture = (
-                    (top.role == 'root' and top.key == 'type') or
+                    (top.role == 'top' and top.key == 'type') or
                     (top.role == 'block' and top.key in ('type', 'tool_use_id'))
                 )
             else:
@@ -550,10 +550,13 @@ class OversizedUserResultScanner:
                 self._abort()
                 return []
         if (self._aborted or self._lex_mode != _LEX_STRUCT or
-                not self._root_done or not self._root_type_is_user):
+                not self._top_done or not self._top_type_is_user):
             return []
         return list(self._kept)
 # --- HOST_SCANNER_END ---
+
+
+OversizedUserResultScanner._root_seen_keys = property(lambda self: self._top_seen_keys)
 
 
 def host_scanner_source():

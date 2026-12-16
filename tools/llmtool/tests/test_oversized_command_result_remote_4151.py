@@ -402,7 +402,9 @@ class OversizedCommandResultRemote4151Tests(unittest.TestCase):
 
     def test_script_template_and_scanner_module_checks(self):
         compile(rrp._REMOTE_SCRIPT_TEMPLATE, "<host-script>", "exec")
-        self.assertNotIn("sudo", rrp._REMOTE_SCRIPT_TEMPLATE)
+        template_lower = rrp._REMOTE_SCRIPT_TEMPLATE.lower()
+        for forbidden in ("sudo", "su ", "root"):
+            self.assertNotIn(forbidden, template_lower)
 
         scanner_path = Path(scan.__file__)
         scanner_text = scanner_path.read_text(encoding="utf-8")
