@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 import hashlib
 import json
@@ -20,6 +21,12 @@ NEEDS_PROOF = 'needs_proof'
 COMMAND_POSITION_INVALID = 'COMMAND_POSITION_INVALID'
 HOST_PROOF_INVALID = 'COMMAND_HOST_PROOF_INVALID'
 HOST_PROOF_DISAGREES = 'COMMAND_HOST_PROOF_DISAGREES'
+# #4202: the fixed code of a local run's proof that is missing, not verified
+# or not of the shape a boundary's verify returns.
+RUN_PROOF_INVALID = 'COMMAND_RUN_PROOF_INVALID'
+# The proof facts a local boundary may report; each must be a literal bool.
+_RUN_PROOF_FACTS = ('writes_confined', 'reads_confined', 'git_protected',
+                    'network_confined')
 # The points the host must always prove; the network is asked of the rule.
 _ALWAYS_PROVED = frozenset(('writes', 'reads', 'git'))
 # Stands in for a digest only when asking the setting's rule a question.
@@ -61,6 +68,25 @@ def _host_evidence(value):
     except Exception:
         return None
     return parsed if parsed == value else None
+
+
+def _run_proof(value):
+    """A plain copy of a local run's checked proof, else None.
+
+    The proof must be a mapping whose ``verified`` is literally True and
+    whose ``policy_sha256`` is 64 lower-case hex; any confinement fact it
+    carries must be a literal bool. A fact it does not carry is not proved.
+    """
+    if not isinstance(value, Mapping):
+        return None
+    proof = dict(value)
+    profile = proof.get('policy_sha256')
+    if (proof.get('verified') is not True or type(profile) is not str or
+            not re.fullmatch('[0-9a-f]{64}', profile) or
+            any(name in proof and type(proof[name]) is not bool
+                for name in _RUN_PROOF_FACTS)):
+        return None
+    return proof
 
 
 @dataclass(frozen=True)
@@ -228,11 +254,80 @@ class Selection:
             return self._invalid_host_proof(None)
 
     def _invalid_host_proof(self, place):
+        return self._unproved(place, HOST_PROOF_INVALID)
+
+    def _unproved(self, place, code):
         name, kind = place if place is not None else ('', 'none')
         evidence = deployment.BoundaryEvidence(
             name, self.route, kind, '', writes_confined=False, reads_confined=False,
             git_protected=False, network_confined=False, probe_verified=False)
-        return Decision('deployment', evidence, deployment.Ability(HOST_PROOF_INVALID))
+        return Decision('deployment', evidence, deployment.Ability(code))
+
+    def _local_place(self, position):
+        """(place, kind) when the position is this selection's local place, else None."""
+        place = self._place(position)
+        if place is None or position != len(self.entries):
+            return None
+        name = place[0]
+        if (self.view.places[name].get('kind') != 'local' or
+                name not in self.view.setting.local_ids):
+            return None
+        return place
+
+    def decide_from_run_proof(self, position, proof):
+        """#4202: the decision for the local position from this run's own proof.
+
+        ``proof`` is the checked proof the shared runner hands its
+        ``command_decision`` callback. It maps to evidence through
+        probe_boundary() and the unchanged ability function decides, so a
+        fact counts only when the proof holds it literally True and the
+        network only by a proved fact or the Owner's acceptance the rule
+        admits for this role and kind of place. A structural off or refusal
+        is decide()'s. A position that is not the local place, the old
+        settings, or a position that does not need the proof carry
+        ``COMMAND_POSITION_INVALID``; a missing, unverified or malformed
+        proof carries ``RUN_PROOF_INVALID``. Never raises.
+        """
+        try:
+            need = self.command_need(position)
+            if need not in (None, NEEDS_PROOF, COMMAND_POSITION_INVALID):
+                return self.decide(position)
+            place = self._local_place(position)
+            if need != NEEDS_PROOF or place is None:
+                return self._unproved(place, COMMAND_POSITION_INVALID)
+            checked = _run_proof(proof)
+            if checked is None:
+                return self._unproved(place, RUN_PROOF_INVALID)
+            name, _kind = place
+            spec = self.view.places[name]['routes'][self.route]
+            evidence = probe_boundary(self.route, name, spec, checked)
+            return Decision('deployment', evidence, self._ability(name, evidence))
+        except Exception:
+            return self._unproved(None, RUN_PROOF_INVALID)
+
+    def run_proof_callback(self, position, *, on_decision=None):
+        """#4202: the shared runner's ``command_decision`` for the local position.
+
+        None (give the runner no callback, so it behaves as on main) unless
+        this is the local position of the new files and command_need() is
+        ``NEEDS_PROOF``. Otherwise a callable that takes the runner's copy of
+        the proof and answers 'on' only when decide_from_run_proof() is on,
+        else that decision's refusal code; it never answers 'off'.
+        ``on_decision`` (optional) receives the Decision before the answer,
+        for example to record it; what it raises reaches the runner, which
+        refuses the run.
+        """
+        if self.command_need(position) != NEEDS_PROOF or self._local_place(position) is None:
+            return None
+
+        def command_decision(proof):
+            decision = self.decide_from_run_proof(position, proof)
+            if on_decision is not None:
+                on_decision(decision)
+            if decision.enabled:
+                return 'on'
+            return decision.refusal or RUN_PROOF_INVALID
+        return command_decision
 
     def in_run_tests(self):
         """#4199: may the prompt tell this run to test inside its run directory?
