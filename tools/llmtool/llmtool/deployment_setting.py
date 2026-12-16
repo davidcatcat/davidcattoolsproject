@@ -16,7 +16,13 @@ _INVALID = 'DEPLOYMENT_SHAPE_INVALID'
 _CANNOT_CONFINE = 'PLACE_CANNOT_CONFINE_COMMANDS'
 # O-11: the home LLM route reaches its model through the network, so the
 # Owner may accept that network use, only for this role at local places.
-_NETWORK_ACCEPT_ROLE = 'gw-agent'
+# #4202: the Claude CLI must reach its model service from a remote host, so
+# the Owner may accept that network use, only for this role at ssh places.
+# No other role may carry the list.
+_NETWORK_ACCEPT_KIND = MappingProxyType({
+    'gw-agent': 'local',
+    'claude-developer': 'ssh',
+})
 _NETWORK_ACCEPTED = 'command_network_accepted'
 
 
@@ -42,6 +48,7 @@ class Deployment:
     tests: TestPlaces
     boundaries: Mapping[tuple[str, str], str]
     local_ids: tuple[str, ...]
+    remote_ids: tuple[str, ...] = ()
 
     def assignment(self, role: str) -> Assignment:
         """Resolve an omitted role only to an unambiguous local place."""
@@ -89,9 +96,12 @@ def command_ability(setting: Deployment, role: str, route: str, place: str,
         return Ability('off')
     kind = setting.boundaries.get((place, route))
     # The setting check admits the acceptance only for gw-agent at local
-    # places; re-check both here so no other path can widen it.
-    network_accepted = (role == _NETWORK_ACCEPT_ROLE and
-                        place in setting.local_ids and
+    # places and claude-developer at remote places; re-check both here so no
+    # other path can widen it.
+    accept_kind = _NETWORK_ACCEPT_KIND.get(role)
+    kind_ids = {'local': setting.local_ids, 'ssh': setting.remote_ids}
+    network_accepted = (accept_kind is not None and
+                        place in kind_ids[accept_kind] and
                         place in assignment.network_accepted)
     if (kind not in ('place', 'route') or
             (role != 'pm' and worker_key_for(route) != role) or
@@ -161,16 +171,18 @@ def _network_accepted(role: str, entry: dict, commands: dict,
     """Read the Owner's O-11 acceptance; absent means none.
 
     Every fault refuses the whole setting as invalid, as an unknown key does:
-    another role, an unknown or non-local place, or a place where this role's
+    another role, an unknown place, a place of the wrong kind for the role
+    (gw-agent: local; claude-developer: ssh), or a place where this role's
     commands are not on.
     """
     if _NETWORK_ACCEPTED not in entry:
         return frozenset()
     names = entry[_NETWORK_ACCEPTED]
-    if (role != _NETWORK_ACCEPT_ROLE or type(names) is not list or not names or
+    accept_kind = _NETWORK_ACCEPT_KIND.get(role)
+    if (accept_kind is None or type(names) is not list or not names or
             any(type(name) is not str for name in names) or
             len(set(names)) != len(names) or
-            any(name not in places or places[name]['kind'] != 'local' or
+            any(name not in places or places[name]['kind'] != accept_kind or
                 name not in commands for name in names)):
         raise _Invalid(_INVALID)
     return frozenset(names)
@@ -203,8 +215,9 @@ def _checked(data: Any, places: dict) -> Deployment:
         if spec['can_confine_commands']
     }
     local = tuple(name for name, place in places.items() if place['kind'] == 'local')
+    remote = tuple(name for name, place in places.items() if place['kind'] == 'ssh')
     return Deployment(MappingProxyType(roles), _tests(data.get('tests', {}), places),
-                      MappingProxyType(boundaries), local)
+                      MappingProxyType(boundaries), local, remote)
 
 
 def default_path() -> Path:
