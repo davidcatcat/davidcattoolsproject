@@ -186,6 +186,28 @@ def _check_request(request: Any, executor: Any) -> None:
         raise _Refused(PLACE_RUN_HISTORY_INVALID)
 
 
+def _mark_launch_boundary(exc: BaseException, launch_state: str,
+                          host_entry: Any) -> None:
+    """Attach the launch-boundary fact to an interruption escaping a remote call.
+
+    A place comes only from facts recorded at the launch boundary: the launch
+    state held or reported at that moment, and the host of the attempt. Never
+    raises.
+    """
+    try:
+        if getattr(exc, 'launch_state', None) is None and type(launch_state) is str:
+            exc.launch_state = launch_state
+    except Exception:
+        pass
+    try:
+        if getattr(exc, 'executed_host', None) is None and isinstance(host_entry, Mapping):
+            host = host_entry.get('host')
+            if type(host) is str:
+                exc.executed_host = host
+    except Exception:
+        pass
+
+
 class PreparedExecutor:
     """A run in a fresh run directory on a remote place, through the existing remote run.
 
@@ -263,10 +285,16 @@ class PreparedExecutor:
         if self.request_tests is not None:
             kwargs['request_tests'] = self.request_tests
         run.launch_state = UNCERTAIN
-        remote = self.run_remote(**kwargs)
-        run.details['remote'] = remote
-        state = remote.get('launch_state') if type(remote) is dict else None
-        run.launch_state = state if state in (LAUNCHED, NOT_LAUNCHED, UNCERTAIN) else UNCERTAIN
+        run.details['launch_boundary'] = True
+        try:
+            remote = self.run_remote(**kwargs)
+            run.details['remote'] = remote
+            state = remote.get('launch_state') if type(remote) is dict else None
+            run.launch_state = state if state in (LAUNCHED, NOT_LAUNCHED, UNCERTAIN) else UNCERTAIN
+        except BaseException as exc:
+            if not isinstance(exc, Exception):
+                _mark_launch_boundary(exc, run.launch_state, self.host_entry)
+            raise
 
     def collect(self, run: _Run) -> None:
         # The remote run already screened the returned set against the write
@@ -580,6 +608,11 @@ def run(request: RunRequest, executor: PreparedExecutor | LocalExecutor) -> dict
             current.ok, current.code = False, PLACE_RUN_EXECUTOR_FAILED
         else:
             executor.collect(current)
+    except BaseException as exc:
+        if (isinstance(executor, PreparedExecutor) and
+                current.details.get('launch_boundary') is True):
+            _mark_launch_boundary(exc, current.launch_state, executor.host_entry)
+        raise
     finally:
         executor.clean(current)
     return _record(current, executor, request, current.code or PLACE_RUN_REQUEST_INVALID,
