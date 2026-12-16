@@ -4149,6 +4149,95 @@ def _validate_abandonment(item, pm_session_id):
         _fail('TASK_ABANDONMENT_INVALID')
 
 
+def _validate_review_repair_claims(record):
+    if 'review_repair_claims' in record:
+        claims = record['review_repair_claims']
+        if type(claims) is not list or not 1 <= len(claims) <= 64:
+            _fail('REVIEW_REPAIR_CLAIM_INVALID')
+        identities = set()
+        families = {}
+        for item in claims:
+            if (type(item) is not dict or
+                    not _REVIEW_REPAIR_CLAIM_FIELDS.issubset(item) or
+                    set(item) - _REVIEW_REPAIR_CLAIM_FIELDS - _REVIEW_REPAIR_OPTIONAL_FIELDS or
+                    type(item.get('executor_task')) is not str or
+                    not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,95}', item['executor_task']) or
+                    type(item.get('pr')) is not int or not 1 <= item['pr'] <= 999999999 or
+                    type(item.get('head_sha')) is not str or
+                    re.fullmatch(r'[0-9a-f]{40}', item['head_sha']) is None or
+                    type(review_classify.recorded_version(item)) is not int or not 1 <= review_classify.recorded_version(item) <= 9999 or
+                    type(item.get('attempt')) is not int or
+                    not 1 <= item['attempt'] <= REPAIR_CLAIMS_PER_FAMILY_MAX or
+                    ('family' in item and
+                     (type(item['family']) is not str or
+                      re.fullmatch(r'[a-z0-9._-]{1,64}', item['family']) is None)) or
+                    ('high_debug_report_sha256' in item and
+                     (type(item['high_debug_report_sha256']) is not str or
+                      re.fullmatch(r'[0-9a-f]{64}', item['high_debug_report_sha256']) is None)) or
+                    ('high_debug_source_task' in item and
+                     ('high_debug_report_sha256' not in item or
+                      type(item['high_debug_source_task']) is not str or
+                      re.fullmatch(r'[0-9a-f]{32}', item['high_debug_source_task']) is None or
+                      item['high_debug_source_task'] == record['task_id'])) or
+                    ('pm_guidance' in item and
+                     (type(item['pm_guidance']) is not dict or
+                      set(item['pm_guidance']) != _REVIEW_REPAIR_GUIDANCE_FIELDS or
+                      not _safe_identifier(item['pm_guidance'].get('pm_session_id'), SESSION_ID) or
+                      not _valid_utc_seconds(item['pm_guidance'].get('recorded_at')) or
+                      not _hex64(item['pm_guidance'].get('sha256')))) or
+                    item.get('state') not in ('CLAIMED', 'DISPATCHED', 'UNKNOWN', 'FAILED') or
+                    (item.get('comment_id') is not None and
+                     (type(item['comment_id']) is not int or item['comment_id'] < 0)) or
+                    type(item.get('packet_sha256')) is not str or
+                    re.fullmatch(r'[0-9a-f]{64}', item['packet_sha256']) is None or
+                    type(item.get('claimed_at')) is not str or
+                    re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ',
+                                 item['claimed_at']) is None or
+                    ('repair_task_id' in item and
+                     (type(item['repair_task_id']) is not str or
+                      not re.fullmatch(r'[0-9a-f]{32}', item['repair_task_id'])))):
+                _fail('REVIEW_REPAIR_CLAIM_INVALID')
+            identity = (item['pr'], item['head_sha'], review_classify.recorded_version(item), item['attempt'])
+            if identity in identities:
+                _fail('REVIEW_REPAIR_CLAIM_INVALID')
+            identities.add(identity)
+            family = item.get('family', f"pr-{item['pr']}")
+            families.setdefault(family, []).append(item)
+        for family_claims in families.values():
+            if len(family_claims) > REPAIR_CLAIMS_PER_FAMILY_MAX:
+                _fail('REVIEW_REPAIR_CLAIM_INVALID')
+            if any(item.get('attempt') != index
+                   for index, item in enumerate(family_claims, 1)):
+                _fail('REVIEW_REPAIR_CLAIM_INVALID')
+            # #1502 WP-D (D1): repair #2 may bind the RCA_CONFIRMED Debug on its
+            # HEAD. #2367: one RCA_CONFIRMED of the family covers the family's
+            # later repairs, so a claim that binds a report digest must name an
+            # RCA_CONFIRMED entry of its family examined at its own HEAD or at
+            # the HEAD of an earlier claim of the family. An old record (the
+            # second claim on its HEAD, a third claim with a Debug on its HEAD)
+            # meets this rule unchanged. A review claim (comment_id set, not an
+            # '-ec2' family) from the fourth on must bind one.
+            seen_heads = set()
+            for position, item in enumerate(family_claims, 1):
+                seen_heads.add(item['head_sha'])
+                if (position > repair_policy.REVIEW_REPAIRS_WITHOUT_DEBUG and
+                        item.get('comment_id') is not None and
+                        not item.get('family', f"pr-{item['pr']}").endswith('-ec2') and
+                        'high_debug_report_sha256' not in item):
+                    _fail('REVIEW_REPAIR_CLAIM_INVALID')
+                if ('high_debug_report_sha256' in item and
+                        'high_debug_source_task' not in item and
+                        not any(type(entry) is dict and entry.get('family') ==
+                                item.get('family', f"pr-{item['pr']}") and
+                                entry.get('no_pr') is not True and
+                                entry.get('status') == 'RCA_CONFIRMED' and
+                                entry.get('examined_sha') in seen_heads and
+                                entry.get('report_sha256') ==
+                                item['high_debug_report_sha256']
+                                for entry in record.get('high_debug', []))):
+                    _fail('REVIEW_REPAIR_CLAIM_INVALID')
+
+
 def _validate(record, *, strict=True, repository_pattern=None):
     keys = set(record) - {'abandonment'} if type(record) is dict else set()
     merge_attempt = record.get('merge_attempt') if type(record) is dict else None
@@ -4524,92 +4613,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
             if identity in identities:
                 _fail('REVIEW_DISPATCH_CLAIM_INVALID')
             identities.add(identity)
-    if 'review_repair_claims' in record:
-        claims = record['review_repair_claims']
-        if type(claims) is not list or not 1 <= len(claims) <= 64:
-            _fail('REVIEW_REPAIR_CLAIM_INVALID')
-        identities = set()
-        families = {}
-        for item in claims:
-            if (type(item) is not dict or
-                    not _REVIEW_REPAIR_CLAIM_FIELDS.issubset(item) or
-                    set(item) - _REVIEW_REPAIR_CLAIM_FIELDS - _REVIEW_REPAIR_OPTIONAL_FIELDS or
-                    type(item.get('executor_task')) is not str or
-                    not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,95}', item['executor_task']) or
-                    type(item.get('pr')) is not int or not 1 <= item['pr'] <= 999999999 or
-                    type(item.get('head_sha')) is not str or
-                    re.fullmatch(r'[0-9a-f]{40}', item['head_sha']) is None or
-                    type(review_classify.recorded_version(item)) is not int or not 1 <= review_classify.recorded_version(item) <= 9999 or
-                    type(item.get('attempt')) is not int or
-                    not 1 <= item['attempt'] <= REPAIR_CLAIMS_PER_FAMILY_MAX or
-                    ('family' in item and
-                     (type(item['family']) is not str or
-                      re.fullmatch(r'[a-z0-9._-]{1,64}', item['family']) is None)) or
-                    ('high_debug_report_sha256' in item and
-                     (type(item['high_debug_report_sha256']) is not str or
-                      re.fullmatch(r'[0-9a-f]{64}', item['high_debug_report_sha256']) is None)) or
-                    ('high_debug_source_task' in item and
-                     ('high_debug_report_sha256' not in item or
-                      type(item['high_debug_source_task']) is not str or
-                      re.fullmatch(r'[0-9a-f]{32}', item['high_debug_source_task']) is None or
-                      item['high_debug_source_task'] == record['task_id'])) or
-                    ('pm_guidance' in item and
-                     (type(item['pm_guidance']) is not dict or
-                      set(item['pm_guidance']) != _REVIEW_REPAIR_GUIDANCE_FIELDS or
-                      not _safe_identifier(item['pm_guidance'].get('pm_session_id'), SESSION_ID) or
-                      not _valid_utc_seconds(item['pm_guidance'].get('recorded_at')) or
-                      not _hex64(item['pm_guidance'].get('sha256')))) or
-                    item.get('state') not in ('CLAIMED', 'DISPATCHED', 'UNKNOWN', 'FAILED') or
-                    (item.get('comment_id') is not None and
-                     (type(item['comment_id']) is not int or item['comment_id'] < 0)) or
-                    type(item.get('packet_sha256')) is not str or
-                    re.fullmatch(r'[0-9a-f]{64}', item['packet_sha256']) is None or
-                    type(item.get('claimed_at')) is not str or
-                    re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ',
-                                 item['claimed_at']) is None or
-                    ('repair_task_id' in item and
-                     (type(item['repair_task_id']) is not str or
-                      not re.fullmatch(r'[0-9a-f]{32}', item['repair_task_id'])))):
-                _fail('REVIEW_REPAIR_CLAIM_INVALID')
-            identity = (item['pr'], item['head_sha'], review_classify.recorded_version(item), item['attempt'])
-            if identity in identities:
-                _fail('REVIEW_REPAIR_CLAIM_INVALID')
-            identities.add(identity)
-            family = item.get('family', f"pr-{item['pr']}")
-            families.setdefault(family, []).append(item)
-        for family_claims in families.values():
-            if len(family_claims) > REPAIR_CLAIMS_PER_FAMILY_MAX:
-                _fail('REVIEW_REPAIR_CLAIM_INVALID')
-            if any(item.get('attempt') != index
-                   for index, item in enumerate(family_claims, 1)):
-                _fail('REVIEW_REPAIR_CLAIM_INVALID')
-            # #1502 WP-D (D1): repair #2 may bind the RCA_CONFIRMED Debug on its
-            # HEAD. #2367: one RCA_CONFIRMED of the family covers the family's
-            # later repairs, so a claim that binds a report digest must name an
-            # RCA_CONFIRMED entry of its family examined at its own HEAD or at
-            # the HEAD of an earlier claim of the family. An old record (the
-            # second claim on its HEAD, a third claim with a Debug on its HEAD)
-            # meets this rule unchanged. A review claim (comment_id set, not an
-            # '-ec2' family) from the fourth on must bind one.
-            seen_heads = set()
-            for position, item in enumerate(family_claims, 1):
-                seen_heads.add(item['head_sha'])
-                if (position > repair_policy.REVIEW_REPAIRS_WITHOUT_DEBUG and
-                        item.get('comment_id') is not None and
-                        not item.get('family', f"pr-{item['pr']}").endswith('-ec2') and
-                        'high_debug_report_sha256' not in item):
-                    _fail('REVIEW_REPAIR_CLAIM_INVALID')
-                if ('high_debug_report_sha256' in item and
-                        'high_debug_source_task' not in item and
-                        not any(type(entry) is dict and entry.get('family') ==
-                                item.get('family', f"pr-{item['pr']}") and
-                                entry.get('no_pr') is not True and
-                                entry.get('status') == 'RCA_CONFIRMED' and
-                                entry.get('examined_sha') in seen_heads and
-                                entry.get('report_sha256') ==
-                                item['high_debug_report_sha256']
-                                for entry in record.get('high_debug', []))):
-                    _fail('REVIEW_REPAIR_CLAIM_INVALID')
+    _validate_review_repair_claims(record)
     if 'remote_test_receipts' in record:
         _validate_remote_test_receipts(record)
     if 'remote_test_outcomes' in record:
@@ -6421,6 +6425,38 @@ class TaskStore:
             os.close(directory)
         return sorted(name[:-5] for name in names
                       if name.endswith('.json') and _safe_identifier(name[:-5], TASK_ID))
+
+    def repair_root_id(self, task_id):
+        """Find the first visible ROOT in task_ids order (#4380).
+
+        Check integrity even on misses so a damaged or dropped claim cannot
+        hide a repair. Only the matching record supplies output, and it goes
+        through the same full validation as get() on the same bytes.
+        """
+        ids = self._all_task_ids()
+        if not ids:
+            return None
+        directory = self._dirfd(create=False)
+        if directory is None:
+            _fail('TASK_STORE_UNAVAILABLE')
+        try:
+            for other_id in ids:
+                if other_id == task_id:
+                    continue
+                record, raw = self._read_raw_at(directory, other_id)
+                if not self._matches_project(record):
+                    if self._command:
+                        continue
+                    _fail(BindingCode.OTHER_PROJECT.code)
+                if record.get('record_sha256') != _digest(record):
+                    _fail()
+                _validate_review_repair_claims(record)
+                if any(item.get('repair_task_id') == task_id
+                       for item in record.get('review_repair_claims', ())):
+                    return self._validated_read(record, raw)['task_id']
+            return None
+        finally:
+            os.close(directory)
 
     def scan_records(self, *, limit=None):
         """#3353: task_ids() then get() of each listed ID, reading each file once.
