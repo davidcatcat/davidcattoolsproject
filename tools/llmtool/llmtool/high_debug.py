@@ -2346,14 +2346,30 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
             (project is not None and (type(project) is not str or not project)) or
             (project is None and getattr(registration, 'llmtool_environment', None) is not None)):
         _refuse('HIGH_DEBUG_D6_PROJECT_MISMATCH')
+    selected = None
     try:
         head = registration.result_sha
         if project is not None:
-            from .task_end_worktrees import project_git_reads_safe
             selected = trust.load_trust()
+            if selected.project_id != project:
+                _refuse('HIGH_DEBUG_D6_UNAVAILABLE')
+    except Exception:
+        _refuse('HIGH_DEBUG_D6_UNAVAILABLE')
+    if project is not None:
+        # #2793: the chosen Debug route's provider must be on the project's
+        # list. The decision's own code is raised here, outside the handler
+        # above, before any reservation, worktree or prompt. It is not a
+        # fallback code, so a Codex refusal never reroutes to Claude Debug.
+        # A Task of llmtool's own repository (project None) is not judged.
+        from .project_provider_allowance import config_provider_allowance
+        decision = config_provider_allowance(selected, route)
+        if decision.allowed is not True:
+            _refuse(decision.code or 'PROJECT_PROVIDER_NOT_ALLOWED')
+    try:
+        if project is not None:
+            from .task_end_worktrees import project_git_reads_safe
             repo_root = selected.canonical_root
-            if (selected.project_id != project or
-                    registration.common_dir != os.path.join(repo_root, '.git') or
+            if (registration.common_dir != os.path.join(repo_root, '.git') or
                     not project_git_reads_safe(registration.root)):
                 _refuse('HIGH_DEBUG_D6_UNAVAILABLE')
         snap = task_completion.collect_git_snapshot(registration.root)

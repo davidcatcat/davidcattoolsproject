@@ -615,12 +615,20 @@ def _review_project(executor):
     selected project's repository; any disagreement refuses with
     REVIEWER_D6_PROJECT_MISMATCH.
     """
+    return _review_project_config(executor)[0]
+
+
+def _review_project_config(executor):
+    """#2793: _review_project's project with the project setting it checked.
+
+    Returns (None, None) for llmtool's own repository, reading nothing.
+    """
     selected = os.environ.get(trust.PROJECT_ENV)
     project = getattr(executor, 'project_id', None)
     if project != selected:
         _refuse(REVIEWER_D6_PROJECT_MISMATCH)
     if project is None:
-        return None
+        return None, None
     from .task_completion_part2 import PROJECT_NO_ENVIRONMENT
     if (type(project) is not str or not project or
             getattr(executor, 'llmtool_environment', None) != PROJECT_NO_ENVIRONMENT):
@@ -633,7 +641,23 @@ def _review_project(executor):
         agrees = False
     if agrees is not True:
         _refuse(REVIEWER_D6_PROJECT_MISMATCH)
-    return project
+    return project, selected_trust
+
+
+def _refuse_unless_project_allows(project, project_config, reviewer_key):
+    """#2793: a project's code goes only to a Reviewer route it allows.
+
+    A Task of llmtool's own repository (project None) is never judged. For a
+    project, the decision's own code (PROJECT_PROVIDER_UNDECLARED or
+    PROJECT_PROVIDER_NOT_ALLOWED) is the refusal code; it is raised outside
+    any handler, before any claim is read, written or touched.
+    """
+    if project is None:
+        return
+    from .project_provider_allowance import config_provider_allowance
+    decision = config_provider_allowance(project_config, reviewer_key)
+    if decision.allowed is not True:
+        _refuse(decision.code or 'PROJECT_PROVIDER_NOT_ALLOWED')
 
 
 def _create_d6(*, task_id, base_sha, repo_root, executor_task, github_login,
@@ -3583,7 +3607,10 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
     # CLAIMED entry, replay of a COMPLETED one), before any new claim and
     # before any Reviewer worktree. With no project selected and a record
     # naming none this reads nothing and returns None, as on main.
-    project = _review_project(executor)
+    project, project_config = _review_project_config(executor)
+    # #2793: a project that did not declare, or does not allow the chosen
+    # Reviewer route's provider, is refused here with the decision's code.
+    _refuse_unless_project_allows(project, project_config, reviewer_key)
     # Authorization must be checked before a durable claim is created. The
     # policy is re-read again immediately before each external side effect.
     gate = _policy(task, reviewer_key)
@@ -4128,7 +4155,9 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
         raise
     # #2793 (security v91 F2): a record and selected project that disagree
     # refuse here, before every later check, the claim and the worktree.
-    project = _review_project(executor)
+    project, project_config = _review_project_config(executor)
+    # #2793: the arbiter route is judged as a Reviewer route, before any claim.
+    _refuse_unless_project_allows(project, project_config, selected)
     if head != disputed_head:
         dispute_refuse('DISPUTE_STALE')
     gate = _policy(task, selected)

@@ -26,7 +26,8 @@ class ProjectDebugTests(unittest.TestCase):
         for item in (
             patch.dict(os.environ, {trust.PROJECT_ENV: 'alpha'}),
             patch.object(trust, 'load_trust', return_value=SimpleNamespace(
-                project_id='alpha', canonical_root='/repo', tasks_root='/tasks')),
+                project_id='alpha', canonical_root='/repo', tasks_root='/tasks',
+                data_class='INTERNAL', allowed_providers=('codex',))),
             patch.object(debug.worker_dispatch, 'evaluate', return_value=SimpleNamespace(allowed=True)),
             patch.object(debug, '_debug_rules', return_value=('rules', 'c' * 64)),
             patch.object(debug, '_post_record', return_value=True),
