@@ -338,6 +338,7 @@ class LocalExecutor:
                  on_launch: Callable[[], Any] | None = None,
                  on_delivered: Callable[[], Any] | None = None,
                  on_child: Callable[[int], Any] | None = None,
+                 command_decision: Callable[[Mapping[str, Any]], str] | None = None,
                  delegate_checks_diff: bool = False,
                  run_route: Callable[..., Any] | None = None) -> None:
         self.delegate_checks_diff = delegate_checks_diff
@@ -350,6 +351,7 @@ class LocalExecutor:
         self.on_launch = on_launch
         self.on_delivered = on_delivered
         self.on_child = on_child
+        self.command_decision = command_decision
         self.run_route = route_base.run_route if run_route is None else run_route
         self.private_dir: str | None = None
 
@@ -411,6 +413,8 @@ class LocalExecutor:
             kwargs['on_delivered'] = self.on_delivered
         if self.on_child is not None:
             kwargs['on_child'] = self.on_child
+        if self.command_decision is not None:
+            kwargs['command_decision'] = self.command_decision
         run.details['snapshots'] = snapshots
         try:
             result = self.run_route(self.route, route_request, **kwargs)

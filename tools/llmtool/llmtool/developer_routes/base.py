@@ -7,6 +7,7 @@ never embeds provider paths, account names, hosts, or output content in errors.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
 import json
@@ -87,6 +88,9 @@ def max_task_paths_ok(value: Any) -> bool:
     return type(value) is int and 1 <= value <= HARD_MAX_TASK_PATHS
 
 
+_ERROR_CODE = re.compile(r'[A-Z0-9_]{1,64}')
+
+
 class RouteError(LLMToolError):
     """Fixed-text route failure with bounded, non-content observations."""
 
@@ -94,7 +98,7 @@ class RouteError(LLMToolError):
                  progress: Mapping[str, Any] | None = None,
                  facts: Mapping[str, Any] | None = None,
                  provider_evidence: Mapping[str, Any] | None = None):
-        if type(code) is not str or re.fullmatch(r'[A-Z0-9_]{1,64}', code) is None:
+        if type(code) is not str or _ERROR_CODE.fullmatch(code) is None:
             code = 'ROUTE_ERROR'
         super().__init__('Developer route execution unavailable; details omitted')
         self.code = code
@@ -1228,10 +1232,34 @@ def _partial_work_facts(root, snapshot, before, before_status_paths):
         }
 
 
+def _apply_command_decision(route, value, proof, command_decision):
+    """Only an explicit 'on' can invoke the route's command hook."""
+    try:
+        answer = command_decision(deepcopy(dict(proof)))
+    except RouteError:
+        raise
+    except Exception:
+        raise RouteError('COMMAND_DECISION_FAILED') from None
+    if type(answer) is not str:
+        raise RouteError('COMMAND_DECISION_FAILED')
+    if answer == 'off':
+        return
+    if answer != 'on':
+        raise RouteError(answer if _ERROR_CODE.fullmatch(answer) else 'COMMAND_DECISION_FAILED')
+    enable = getattr(route, 'enable_commands', None)
+    if not callable(enable):
+        raise RouteError('COMMANDS_UNSUPPORTED')
+    enable(value)
+
+
 def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
               runner=None, boundary, snapshot, on_launch=None, on_delivered=None,
-              on_child=None, max_stdout_bytes=None, max_stderr_bytes=None):
+              on_child=None, max_stdout_bytes=None, max_stderr_bytes=None,
+              command_decision=None):
     """Run one route only after dispatch, D6, and OS write-boundary checks.
+
+    Optional command_decision receives a copy of the checked proof before
+    input preparation and returns 'off', 'on' or a RouteError code.
 
     ``max_stdout_bytes`` and ``max_stderr_bytes`` (optional, #4200) are the
     run's own stream bounds: a whole number from 1 up to ``MAX_STDOUT_BYTES``
@@ -1396,6 +1424,8 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
         shutil.rmtree(private_tmp, ignore_errors=True)
         raise RouteError('BLOCKED_WRITE_ISOLATION', blocked_reason='BOUNDARY_UNVERIFIED')
     try:
+        if command_decision is not None:
+            _apply_command_decision(route, value, proof, command_decision)
         value['_route_tmpdir'] = private_tmp
         route.prepare_files(private_tmp, value)
         env = route.build_env(private_tmp)
