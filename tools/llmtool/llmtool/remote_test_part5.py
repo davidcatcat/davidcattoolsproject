@@ -289,9 +289,10 @@ def _hosted_find_run(nonce, *, get=None):
             return 'AMBIGUOUS'
         if not runs:
             break
-        if total_count is not None and seen >= total_count:
-            break
-        if len(runs) < 100:
+        if total_count is not None:
+            if seen >= total_count:
+                break
+        elif len(runs) < 100:
             break
     if len(kept) == 1:
         return kept[0]
