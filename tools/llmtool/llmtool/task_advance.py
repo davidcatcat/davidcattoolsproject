@@ -1308,106 +1308,114 @@ _ALLOWED_JOB_CONCLUSIONS = frozenset({
     'success', 'failure', 'cancelled', 'skipped',
     'timed_out', 'startup_failure', 'neutral', 'action_required'
 })
+MAC_CI_EVIDENCE_UNAVAILABLE = 'MAC_CI_EVIDENCE_UNAVAILABLE'
 
 
-def _mac_capacity_cancel(run, head, github_get, number=None, *, profile=_UNSET):
-    """Identify a live rerun (#4155) or Mac capacity cancellation (#1786).
+def _mac_capacity_check(run, head, github_get, number=None, *, profile=_UNSET):
+    """Classify a Mac check run for live rerun, capacity cancel, unread evidence, or refusal.
 
-    Accepted cancellation is interrupted CI evidence, not verified capacity
-    causation. Return ('WAITING_ENV', ['CI_ENV_MAC_CAPACITY_CANCELLED'],
-    evidence) when positive sibling-job evidence shows select or shards were
-    cancelled with no failed test job. A live rerun returns WAITING_CI.
-    Otherwise return None (fail closed to
-    today's routing). An explicit ``profile`` names the Mac check and workflow
-    file; one that does not validate returns None (#2793 A13.0 slice 6).
+    Returns (kind, routed) where kind is one of:
+    - 'CAPACITY': ('WAITING_ENV', ['CI_ENV_MAC_CAPACITY_CANCELLED'], evidence)
+    - 'RERUN_PENDING': ('WAITING_CI', ['MAC_CI_RERUN_PENDING'], None)
+    - 'UNREAD': evidence could not be read, was unusable, or listing was unsettled
+    - 'REFUSED': deliberate trust refusal (PR touches .github/, wrong head/workflow, job id mismatch)
+    - 'NOT_CAPACITY': complete settled evidence that is not a capacity cancel
     """
     if profile is _UNSET:
         try:
             resolved = _default_ci_profile()
         except mac_full_due.ProfileError:
-            return None
+            return ('NOT_CAPACITY', None)
         mac_check = _MAC_CHECK if '_MAC_CHECK' in globals() else resolved.macos_check
         mac_workflow = '.github/workflows/' + resolved.macos_workflow_file
     else:
         try:
             resolved = _resolve_ci_profile(profile)
         except mac_full_due.ProfileError:
-            return None
+            return ('NOT_CAPACITY', None)
         mac_check = resolved.macos_check
         mac_workflow = '.github/workflows/' + resolved.macos_workflow_file
     if type(run) is not dict or run.get('name') != mac_check:
-        return None
+        return ('NOT_CAPACITY', None)
     if type(run.get('id')) is not int or run['id'] < 1:
-        return None
+        return ('NOT_CAPACITY', None)
     details_url = run.get('details_url')
     if type(details_url) is not str:
-        return None
+        return ('NOT_CAPACITY', None)
     match = _MAC_DETAILS_URL_RE.search(details_url)
     if not match:
-        return None
+        return ('NOT_CAPACITY', None)
     try:
         run_id = int(match.group(1))
         job_id = int(match.group(2))
     except (ValueError, TypeError):
-        return None
+        return ('NOT_CAPACITY', None)
     if run_id < 1 or job_id < 1:
-        return None
+        return ('NOT_CAPACITY', None)
     if type(number) is not int or number < 1:
-        return None
+        return ('NOT_CAPACITY', None)
 
-    # Trust 1: files, code = _pr_files(number, github_get); code not None -> None.
+    # Trust 1: files, code = _pr_files(number, github_get); code not None -> UNREAD.
     # Every entry must be a dict with a str 'filename'; if any 'filename' or str
-    # 'previous_filename' starts with '.github/' -> None.
+    # 'previous_filename' starts with '.github/' -> REFUSED.
     files, code = _pr_files(number, github_get)
     if code is not None or type(files) is not list:
-        return None
+        return ('UNREAD', None)
     for entry in files:
         if type(entry) is not dict:
-            return None
+            return ('UNREAD', None)
         filename = entry.get('filename')
-        if type(filename) is not str or filename.startswith('.github/'):
-            return None
+        if type(filename) is not str:
+            return ('UNREAD', None)
+        if filename.startswith('.github/'):
+            return ('REFUSED', None)
         previous_filename = entry.get('previous_filename')
         if type(previous_filename) is str and previous_filename.startswith('.github/'):
-            return None
+            return ('REFUSED', None)
 
     # Trust 2: github_get(f'actions/runs/{run_id}') in try/except Exception -> must be
-    # a dict with head_sha == head and path == the profile's Mac workflow file;
-    # anything else -> None.
+    # a dict with head_sha == head and path == the profile's Mac workflow file.
     try:
         workflow_run = github_get(f'actions/runs/{run_id}')
     except Exception:
-        return None
+        return ('UNREAD', None)
     if type(workflow_run) is not dict:
-        return None
-    if workflow_run.get('head_sha') != head or workflow_run.get('path') != mac_workflow:
-        return None
+        return ('UNREAD', None)
+    wf_head = workflow_run.get('head_sha')
+    wf_path = workflow_run.get('path')
+    if type(wf_head) is not str or not wf_head or type(wf_path) is not str or not wf_path:
+        return ('UNREAD', None)
+    if wf_head != head or wf_path != mac_workflow:
+        return ('REFUSED', None)
 
     try:
         payload = github_get(f'actions/runs/{run_id}/jobs?per_page=100')
     except Exception:
-        return None
+        return ('UNREAD', None)
     if type(payload) is not dict:
-        return None
+        return ('UNREAD', None)
     jobs = payload.get('jobs')
     if type(jobs) is not list:
-        return None
+        return ('UNREAD', None)
     total_count = payload.get('total_count')
-    if type(total_count) is not int or total_count != len(jobs) or total_count > 100 or total_count < 0:
-        return None
+    if (type(total_count) is not int or isinstance(total_count, bool) or
+            total_count != len(jobs) or total_count > 100 or total_count < 0):
+        return ('UNREAD', None)
     unfinished = False
     for job in jobs:
         if type(job) is not dict:
-            return None
+            return ('UNREAD', None)
         name = job.get('name')
         conclusion = job.get('conclusion')
         head_sha = job.get('head_sha')
-        if type(name) is not str or not name or head_sha != head:
-            return None
+        if type(name) is not str or not name or type(head_sha) is not str or not head_sha:
+            return ('UNREAD', None)
+        if head_sha != head:
+            return ('REFUSED', None)
         if 'conclusion' in job and conclusion is None and job.get('status') in _LIVE_MAC_STATUSES:
             unfinished = True
         elif type(conclusion) is not str or conclusion not in _ALLOWED_JOB_CONCLUSIONS:
-            return None
+            return ('UNREAD', None)
 
     # A rerun replaces the old job IDs and may not have created the final
     # check yet. Validate the whole response before acting on any live job.
@@ -1417,23 +1425,23 @@ def _mac_capacity_cancel(run, head, github_get, number=None, *, profile=_UNSET):
                 all(type(job.get('id')) is int and job['id'] > 0 and
                     (job['conclusion'] is None or job.get('status', 'completed') == 'completed')
                     for job in jobs)):
-            return 'WAITING_CI', ['MAC_CI_RERUN_PENDING'], None
-        return None
+            return ('RERUN_PENDING', ('WAITING_CI', ['MAC_CI_RERUN_PENDING'], None))
+        return ('UNREAD', None)
 
     select_jobs = [j for j in jobs if j.get('name') == 'select']
     if len(select_jobs) != 1:
-        return None
+        return ('NOT_CAPACITY', None)
     select_job = select_jobs[0]
 
     mac_jobs = [j for j in jobs if j.get('name') == mac_check]
     if len(mac_jobs) != 1:
-        return None
+        return ('NOT_CAPACITY', None)
     mac_job = mac_jobs[0]
     # Trust 3: the job id parsed from details_url must equal the int 'id' of the single
-    # job named mac_check in the jobs list; mismatch or missing -> None.
+    # job named mac_check in the jobs list; mismatch or missing -> REFUSED.
     mac_job_id = mac_job.get('id')
     if type(mac_job_id) is not int or mac_job_id != job_id:
-        return None
+        return ('REFUSED', None)
     # #3782, #4374: the required Mac job completed cancelled with no runner name
     # and no steps, so no runner ever took it (arm64 capacity). select either
     # succeeded (choosing the subset) or was itself cancelled with nothing failed
@@ -1443,7 +1451,7 @@ def _mac_capacity_cancel(run, head, github_get, number=None, *, profile=_UNSET):
             not mac_job.get('runner_name') and not mac_job.get('steps')):
         if (select_job.get('conclusion') not in ('success', 'cancelled') or
                 any(job.get('conclusion') in ('failure', 'timed_out') for job in jobs)):
-            return None
+            return ('NOT_CAPACITY', None)
         jobs_summary = {job['name'][:100]: job['conclusion'] for job in jobs[:100]}
         evidence = {
             'check': run['name'],
@@ -1452,28 +1460,28 @@ def _mac_capacity_cancel(run, head, github_get, number=None, *, profile=_UNSET):
             'workflow_run_id': run_id,
             'jobs': jobs_summary,
         }
-        return ('WAITING_ENV', ['CI_ENV_MAC_CAPACITY_CANCELLED'], evidence)
+        return ('CAPACITY', ('WAITING_ENV', ['CI_ENV_MAC_CAPACITY_CANCELLED'], evidence))
     if mac_job.get('conclusion') != 'failure':
-        return None
+        return ('NOT_CAPACITY', None)
 
     steps = mac_job.get('steps')
     if type(steps) is not list:
-        return None
+        return ('NOT_CAPACITY', None)
     if any(type(s) is not dict for s in steps):
-        return None
+        return ('NOT_CAPACITY', None)
     failed_steps = [s for s in steps if s.get('conclusion') == 'failure']
     if len(failed_steps) != 1 or failed_steps[0].get('name') != 'Shard results':
-        return None
+        return ('NOT_CAPACITY', None)
 
     failed_jobs = [j for j in jobs if j.get('conclusion') == 'failure']
     if len(failed_jobs) != 1 or failed_jobs[0] is not mac_job:
-        return None
+        return ('NOT_CAPACITY', None)
 
     select_conclusion = select_job.get('conclusion')
     shards_jobs = [j for j in jobs if j.get('name', '').startswith('shards')]
 
     if select_conclusion == 'timed_out' or any(j.get('conclusion') == 'timed_out' for j in shards_jobs):
-        return None
+        return ('NOT_CAPACITY', None)
 
     is_capacity = False
     if select_conclusion in _CANCEL_CONCLUSIONS:
@@ -1489,7 +1497,7 @@ def _mac_capacity_cancel(run, head, github_get, number=None, *, profile=_UNSET):
             is_capacity = True
 
     if not is_capacity:
-        return None
+        return ('NOT_CAPACITY', None)
 
     jobs_summary = {job['name'][:100]: job['conclusion'] for job in jobs[:100]}
     evidence = {
@@ -1499,7 +1507,24 @@ def _mac_capacity_cancel(run, head, github_get, number=None, *, profile=_UNSET):
         'workflow_run_id': run_id,
         'jobs': jobs_summary,
     }
-    return ('WAITING_ENV', ['CI_ENV_MAC_CAPACITY_CANCELLED'], evidence)
+    return ('CAPACITY', ('WAITING_ENV', ['CI_ENV_MAC_CAPACITY_CANCELLED'], evidence))
+
+
+def _mac_capacity_cancel(run, head, github_get, number=None, *, profile=_UNSET):
+    """Identify a live rerun (#4155) or Mac capacity cancellation (#1786).
+
+    Accepted cancellation is interrupted CI evidence, not verified capacity
+    causation. Return ('WAITING_ENV', ['CI_ENV_MAC_CAPACITY_CANCELLED'],
+    evidence) when positive sibling-job evidence shows select or shards were
+    cancelled with no failed test job. A live rerun returns WAITING_CI.
+    Otherwise return None (fail closed to
+    today's routing). An explicit ``profile`` names the Mac check and workflow
+    file; one that does not validate returns None (#2793 A13.0 slice 6).
+    """
+    kind, routed = _mac_capacity_check(run, head, github_get, number, profile=profile)
+    if kind in ('CAPACITY', 'RERUN_PENDING'):
+        return routed
+    return None
 
 
 _UNITTEST_FAIL_RE = re.compile(r'(?:^|\n)\s*(?:FAIL|ERROR):\s+([^\s(]+)\s+\(([^()\s]+)\)')
@@ -11911,13 +11936,30 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 ack_context['failed'] = True
                 merge_result = dict(merge_result,
                                     codes=[*merge_result['codes'], chain_code])
-            routed = (None if mac_run is None or chain_code is not None else
-                      _route_ci_failure(
-                          store=store, record=record, task_id=task_id,
-                          executor_task=executor_task, number=number, d6=d6,
-                          related=related, run=mac_run, fail_code='MAC_CI_FAILED',
-                          github_get=get, repair_review_call=repair_review_call,
-                          job_log_fetch=ci_job_log_fetch, profile=ci, **plan_kwargs))
+            routed = None
+            if mac_run is not None and chain_code is None:
+                if mac_run.get('conclusion') == 'failure':
+                    mac_kind, mac_routed = _mac_capacity_check(
+                        mac_run, d6['result_head'], get, number, profile=ci)
+                    if mac_kind in ('CAPACITY', 'RERUN_PENDING'):
+                        routed = mac_routed
+                    elif mac_kind == 'UNREAD':
+                        routed = (
+                            'WAITING_CI',
+                            [MAC_CI_EVIDENCE_UNAVAILABLE],
+                            {
+                                'check': mac_run['name'],
+                                'check_run_id': mac_run['id'],
+                                'head': d6['result_head'],
+                            },
+                        )
+                if routed is None:
+                    routed = _route_ci_failure(
+                        store=store, record=record, task_id=task_id,
+                        executor_task=executor_task, number=number, d6=d6,
+                        related=related, run=mac_run, fail_code='MAC_CI_FAILED',
+                        github_get=get, repair_review_call=repair_review_call,
+                        job_log_fetch=ci_job_log_fetch, profile=ci, **plan_kwargs)
             if routed is not None:
                 if _ci_route_refused(routed):
                     ack_context['failed'] = True
