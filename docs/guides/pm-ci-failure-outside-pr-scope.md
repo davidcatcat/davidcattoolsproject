@@ -15,7 +15,7 @@ What the PM does:
 - Holds nothing and spends no repair on it.
 - Reports it to the Advisor.
 - The fix is a small Task whose own pull request changes the failing file, so that its own check is in scope and can pass.
-- After that fix merges, the PM updates the open branches so their checks run again.
+- After that fix merges, the PM updates the branch of those pull requests whose check actually answered with the outside-scope code `CI_FAILURE_OUTSIDE_PR_SCOPE`; a pull request whose check ran after the fix merged was already tested together with the fixed main and needs nothing. A rerun of the failed check is not enough, because a rerun tests the same merge with the old main again; only a new head on the branch is tested with the fixed main. Updating a branch makes a new head, which needs its tests again and, where the pull request needs one, a new security review, which is why it is done only where the failure is real.
 
 How a red main can arise: two pull requests each pass alone and merge close together, one changing a behaviour that a test of the other pins.
 
