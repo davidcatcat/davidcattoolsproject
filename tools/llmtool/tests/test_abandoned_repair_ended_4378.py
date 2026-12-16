@@ -286,11 +286,10 @@ class AbandonedRepairStateTests(unittest.TestCase):
         for name, base, expected_state in outcome_cases:
             with self.subTest(case=name):
                 self.assertEqual(task_advance.derive_repair_state(base), expected_state)
-                if name != 'start_failed_claude':
-                    # start_failure.record_checks itself rejects abandonment; all other
-                    # outcome-bearing records keep their exact reading when abandoned.
-                    abandoned = dict(base, abandonment=ABANDONMENT)
-                    self.assertEqual(task_advance.derive_repair_state(abandoned), expected_state)
+                abandoned = dict(base, abandonment=ABANDONMENT)
+                # start_failure.record_checks rejects abandonment, so main reads an abandoned failed start as UNKNOWN.
+                abandoned_expected = 'UNKNOWN' if name == 'start_failed_claude' else expected_state
+                self.assertEqual(task_advance.derive_repair_state(abandoned), abandoned_expected)
 
     def test_advance_retries_abandoned_test_and_review_repairs_where_main_waits(self):
         repair_states = (
