@@ -689,7 +689,8 @@ class CodexDelegateTests(unittest.TestCase):
 
     def test_oversized_cumulative_diff_keeps_too_large_rejection(self):
         task = self._task()
-        with redirect_stdout(io.StringIO()):
+        with patch.object(task_submission_cli, '_CODEX_DIFF_LIMIT', 64 * 1024), \
+                redirect_stdout(io.StringIO()):
             _result, saved, callback = self._dispatch(task, large_diff=True)
         self.assertEqual(saved['developer']['state'], 'DEVELOPER_OUTPUT_REJECTED')
         self.assertEqual(saved['developer']['error_code'], 'DEVELOPER_OUTPUT_TOO_LARGE')

@@ -6160,7 +6160,7 @@ def _developer_output_rejection(value, write_paths, *, normalize=False,
                                        persistence=persistence)[2]
 
 
-_CODEX_DIFF_LIMIT = 64 * 1024
+_CODEX_DIFF_LIMIT = task_completion._GIT_LIMIT
 
 
 def _codex_timeout_diff(root, source_sha):
