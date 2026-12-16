@@ -1461,6 +1461,14 @@ def add_task_submission_parsers(actions):
     advance.add_argument('--plan', action='store_true',
                          help=('read-only: print the step the next advance would take, with '
                                'the same other options, and stop; advisory only'))
+    advance.add_argument('--test-repair-guidance', metavar='TEXT',
+                         help=('bounded PM guidance for the test repair (failed remote '
+                               'test, required check or completion test) this advance '
+                               'opens or retries; any other step refuses '
+                               'ADVANCE_GUIDANCE_NOT_TEST_REPAIR and takes no step; a '
+                               'completion step with no repair claim on the head runs, '
+                               'and only a failed completion test it routes to a '
+                               'repair uses the text, else it stops with that code'))
     advance.add_argument('--remote-test-host', metavar='NAME',
                          help=('configured EC2 host name for a remote-test step (e.g. '
                                'ec2-2); default: the configured default host'))
@@ -3774,6 +3782,10 @@ def run_task_advance(args, *, store=None, **adapters):
         adapters = dict(adapters, owner_exception=owner_exception)
     if executor_task is not None:
         adapters = dict(adapters, executor_task=executor_task)
+    test_repair_guidance = getattr(args, 'test_repair_guidance', None)
+    if test_repair_guidance is not None:
+        # #4295: only for the test repair this one advance opens or retries.
+        adapters = dict(adapters, test_repair_guidance=test_repair_guidance)
     plan = getattr(args, 'plan', False)
     step_call = plan_advance if plan else advance
     captured = io.StringIO()
