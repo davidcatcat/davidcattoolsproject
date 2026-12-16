@@ -269,7 +269,7 @@ def _hosted_post(path, body):
         raise LLMToolError(f'GITHUB_AI_IDENTITY_REFUSED {exc.code}') from exc
     gh = shutil.which('gh', path=_GH_PATH)
     if gh is None:
-        raise LLMToolError('gh executable not found')
+        return 'UNCONFIRMED', _HostedAnswer('NO_ANSWER')
     slug = _trusted_slug()
     env.update({
         'PATH': _GH_PATH,
@@ -296,8 +296,8 @@ def _hosted_post(path, body):
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             shell=False, close_fds=True, start_new_session=True,
         )
-    except OSError as exc:
-        raise LLMToolError(f'Failed to execute gh: {exc}') from exc
+    except OSError:
+        return 'UNCONFIRMED', _HostedAnswer('NO_ANSWER')
 
     deadline = time.monotonic() + 10
     raw_out = bytearray()
@@ -320,15 +320,15 @@ def _hosted_post(path, body):
                     selector.unregister(key.fileobj)
                 elif key.data == 'out':
                     if len(raw_out) + len(chunk) > 65536:
-                        raise LLMToolError('POST output exceeded limit')
+                        return 'UNCONFIRMED', _HostedAnswer('NO_ANSWER')
                     raw_out.extend(chunk)
                 else:
                     if len(raw_err) + len(chunk) > 65536:
-                        raise LLMToolError('POST stderr exceeded limit')
+                        return 'UNCONFIRMED', _HostedAnswer('NO_ANSWER')
                     raw_err.extend(chunk)
         code = process.wait(timeout=max(0, deadline - time.monotonic()))
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise LLMToolError(f'gh command failure: {exc}') from exc
+    except (OSError, subprocess.TimeoutExpired):
+        return 'UNCONFIRMED', _HostedAnswer('NO_ANSWER')
     finally:
         selector.close()
         if process.poll() is None:
@@ -341,13 +341,17 @@ def _hosted_post(path, body):
             process.stdout.close()
         if process.stderr:
             process.stderr.close()
-    if code != 0:
-        raise LLMToolError(f'gh POST failed with code {code}')
-    return True
+    status = 'DISPATCHED' if code == 0 else 'UNCONFIRMED'
+    return status, _hosted_answer(code, raw_out, raw_err)
 
 
 def _hosted_dispatch(sha, ref, modules, nonce, *, post=None):
-    """Validate parameters and dispatch the GitHub-hosted remote-test workflow."""
+    """Keep the original exit-based result even for unreadable success output."""
+    return _hosted_dispatch_answer(sha, ref, modules, nonce, post=post)[0]
+
+
+def _hosted_dispatch_answer(sha, ref, modules, nonce, *, post=None):
+    """Return the legacy dispatch result and the closed answer from one POST."""
     if type(sha) is not str or not _SHA.fullmatch(sha):
         raise ValueError('Invalid sha')
     if type(ref) is not str or not _REF.fullmatch(ref):
@@ -376,15 +380,17 @@ def _hosted_dispatch(sha, ref, modules, nonce, *, post=None):
         post = _hosted_post
     try:
         res = post(_HOSTED_DISPATCH_PATH, body)
+        if type(res) is tuple and len(res) == 2 and isinstance(res[1], _HostedAnswer):
+            return res
         if res is False or res == 'UNCONFIRMED':
-            return 'UNCONFIRMED'
-        return 'DISPATCHED'
+            return 'UNCONFIRMED', _HostedAnswer('NO_ANSWER')
+        return 'DISPATCHED', _HostedAnswer('ACCEPTED')
     except LLMToolError as exc:
         if str(exc).startswith('GITHUB_AI_IDENTITY_REFUSED'):
             raise
-        return 'UNCONFIRMED'
+        return 'UNCONFIRMED', _HostedAnswer('NO_ANSWER')
     except Exception:
-        return 'UNCONFIRMED'
+        return 'UNCONFIRMED', _HostedAnswer('NO_ANSWER')
 
 
 def _extract_check_run_id(job):
