@@ -1,5 +1,5 @@
 import os
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 from . import test_profile
 
@@ -238,8 +238,8 @@ HOSTED_RUN_NOT_LISTED = 'HOSTED_RUN_NOT_LISTED'
 
 class _HostedAnswer(NamedTuple):
     kind: str
-    reason: str | None = None
-    run_id: int | None = None
+    reason: Optional[str] = None
+    run_id: Optional[int] = None
 
 
 def _hosted_refusal_reason(message):

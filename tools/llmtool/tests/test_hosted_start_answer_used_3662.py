@@ -114,6 +114,33 @@ class HostedStartAnswerUsedTests(unittest.TestCase):
         self.assertEqual(stored['state'], 'RUN_FOUND')
         self.assertEqual(stored['run_id'], RUN_ID_INT)
 
+    def test_invalid_answer_run_identity_never_reads_a_run(self):
+        for index, bad_id in enumerate((0, -1, True, str(RUN_ID_INT))):
+            with self.subTest(run_id=bad_id):
+                store = self._new_store(f'tasks-bad-id-{index}')
+                paths = []
+
+                def fake_get(path, store=store, paths=paths):
+                    paths.append(path)
+                    if path == rt._HOSTED_WORKFLOW_API_PATH:
+                        return {'state': 'active'}
+                    if path.startswith(RUNS_PREFIX):
+                        nonce = store.get(TASK_ID)['remote_test_dispatches'][0]['nonce']
+                        return {'total_count': 1,
+                                'workflow_runs': [_make_run(LISTING_RUN_ID, nonce)]}
+                    raise AssertionError(f'Unexpected GET path: {path}')
+
+                post = _dispatch_post('DISPATCHED',
+                                      _answer('ACCEPTED', run_id=bad_id))
+                tag, run, _nonce = self._start(store, fake_get, post)
+                self.assertEqual(tag, 'RUN')
+                self.assertEqual(run['id'], LISTING_RUN_ID)
+                self.assertEqual(paths, [
+                    rt._HOSTED_WORKFLOW_API_PATH,
+                    f'{RUNS_PREFIX}?event=workflow_dispatch&branch=main'
+                    '&per_page=100&page=1',
+                ])
+
     def test_untrusted_run_identity_falls_back_to_listing(self):
         def unreadable(nonce):
             raise OSError('run unreadable')
@@ -130,14 +157,17 @@ class HostedStartAnswerUsedTests(unittest.TestCase):
             ('unreadable', unreadable),
             ('not a dict', lambda nonce: None),
             ('wrong id', changed(id=RUN_ID_INT + 1)),
+            ('id not an int', changed(id=str(RUN_ID_INT))),
             ('another request', other_request),
             ('another workflow', changed(path='.github/workflows/other.yml')),
             ('another branch', changed(head_branch='feature/other')),
             ('not manually started', changed(event='push')),
             ('missing event', changed(event=None)),
             ('actor not accepted', changed(actor={'login': 'other-login'})),
+            ('actor missing', changed(actor=None)),
             ('triggering actor not accepted',
              changed(triggering_actor={'login': 'other-login'})),
+            ('triggering actor missing', changed(triggering_actor=None)),
         )
         for index, (label, make_run) in enumerate(cases):
             with self.subTest(label=label):
