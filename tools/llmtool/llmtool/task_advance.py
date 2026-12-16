@@ -150,18 +150,19 @@ def _project_git_safe(root):
         key = entry.partition(b'\n')[0].decode('utf-8', 'surrogateescape')
         if not key or _PROJECT_PROGRAM_CONFIG_RE.fullmatch(key):
             return False
-    hooks_proc = _project_protected_git(root, 'rev-parse', '--git-path', 'hooks')
-    if hooks_proc is None or hooks_proc.returncode != 0:
+    common_proc = _project_protected_git(root, 'rev-parse', '--git-common-dir')
+    if common_proc is None or common_proc.returncode != 0:
         return False
-    hooks_raw = getattr(hooks_proc, 'stdout', None)
-    if type(hooks_raw) is not bytes:
+    common_raw = getattr(common_proc, 'stdout', None)
+    if type(common_raw) is not bytes:
         return False
-    hooks_rel = hooks_raw.decode('utf-8', 'surrogateescape').strip()
-    if not hooks_rel:
+    common_rel = common_raw.decode('utf-8', 'surrogateescape').strip()
+    if not common_rel:
         return False
-    hooks_dir = Path(hooks_rel)
-    if not hooks_dir.is_absolute():
-        hooks_dir = Path(root) / hooks_dir
+    common_dir = Path(common_rel)
+    if not common_dir.is_absolute():
+        common_dir = Path(root) / common_dir
+    hooks_dir = common_dir / 'hooks'
     try:
         if hooks_dir.is_symlink():
             return False
@@ -8924,8 +8925,6 @@ def _guidance_candidate(d6, pr, runner, *, plan):
         snapshot = task_completion.collect_git_snapshot(root)
         if (not snapshot.clean or snapshot.branch != branch or snapshot.head != head or
                 snapshot.common_dir != d6['common_dir']):
-            return None
-        if d6.get('project_id') is not None and not _project_git_safe(root):
             return None
         main = task_completion.read_authenticated_main_sha()
         if not task_completion._commit_present(root, main):
