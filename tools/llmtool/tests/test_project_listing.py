@@ -278,6 +278,56 @@ class ProjectListingTests(unittest.TestCase):
 
         self.assertEqual(rows[0].status, listing.OK)
 
+    def test_declared_record_is_ok_and_row_holds_the_declaration(self):
+        alpha_raw = _raw(_trust(
+            "alpha", "example/alpha", "main",
+            data_class="INTERNAL", allowed_providers=["codex", "claude"]))
+        beta_raw = _raw(_trust("beta", "example/beta", "main"))
+        registry = _registry({
+            "alpha": _entry(alpha_raw),
+            "beta": _entry(beta_raw),
+        })
+
+        rows = listing.list_projects(
+            registry, {"alpha": alpha_raw, "beta": beta_raw})
+
+        self.assertEqual(
+            [(row.key, row.status, row.data_class, row.allowed_providers)
+             for row in rows],
+            [
+                ("alpha", listing.OK, "INTERNAL", ("codex", "claude")),
+                ("beta", listing.OK, None, None),
+            ],
+        )
+
+    def test_declaration_the_schema_refuses_is_schema_invalid(self):
+        refused = {
+            "unknown category": {
+                "data_class": "UNKNOWN", "allowed_providers": ["claude"]},
+            "empty providers": {
+                "data_class": "PUBLIC", "allowed_providers": []},
+            "repeated provider": {
+                "data_class": "PUBLIC",
+                "allowed_providers": ["claude", "claude"]},
+            "unknown provider": {
+                "data_class": "PUBLIC", "allowed_providers": ["unknown"]},
+            "category only": {"data_class": "PUBLIC"},
+            "providers only": {"allowed_providers": ["claude"]},
+        }
+        for name, declaration in refused.items():
+            with self.subTest(name):
+                alpha_raw = _raw(_trust(
+                    "alpha", "example/alpha", "main", **declaration))
+                registry = _registry({"alpha": _entry(alpha_raw)})
+
+                rows = listing.list_projects(registry, {"alpha": alpha_raw})
+
+                self.assertEqual(
+                    (rows[0].status, rows[0].data_class,
+                     rows[0].allowed_providers),
+                    (listing.TRUST_SCHEMA_INVALID, None, None),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
