@@ -179,7 +179,7 @@ class RemoteTestHostedFinishTests(unittest.TestCase):
         )
 
         self.assertEqual(outcome['result'], 'UNAVAILABLE')
-        self.assertEqual(outcome['code'], 'HOSTED_PENDING')
+        self.assertEqual(outcome['code'], 'HOSTED_RUN_IN_PROGRESS')
         stored_entry = self.store.get(TASK_ID)['remote_test_dispatches'][0]
         self.assertEqual(stored_entry['state'], 'RUN_FOUND')
 
@@ -200,7 +200,7 @@ class RemoteTestHostedFinishTests(unittest.TestCase):
         )
 
         self.assertEqual(outcome['result'], 'UNAVAILABLE')
-        self.assertEqual(outcome['code'], 'HOSTED_PENDING')
+        self.assertEqual(outcome['code'], 'HOSTED_RUN_IN_PROGRESS')
         stored_entry = self.store.get(TASK_ID)['remote_test_dispatches'][0]
         self.assertEqual(stored_entry['state'], 'RUN_FOUND')
 

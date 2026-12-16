@@ -107,6 +107,7 @@ HOSTED_WORKFLOW_DISABLED = 'HOSTED_WORKFLOW_DISABLED'
 # A hosted run that ended before an already-recorded receipt for its head is
 # closed as an outcome, so the later receipt stays the head's newest.
 HOSTED_STALE_PENDING = 'HOSTED_STALE_PENDING'
+HOSTED_RUN_IN_PROGRESS = 'HOSTED_RUN_IN_PROGRESS'
 _HOSTED_WORKFLOW_API_PATH = 'actions/workflows/' + _HOSTED_WORKFLOW_PATH.rsplit('/', 1)[-1]
 
 
@@ -232,7 +233,7 @@ def _hosted_outcome(run, job, raw, *, sha, modules):
     job_status = job.get('status')
     if (run_status in _PENDING_STATUSES or job_status in _PENDING_STATUSES or
             run.get('conclusion') in _PENDING_STATUSES or job.get('conclusion') in _PENDING_STATUSES):
-        return ('OUTCOME', 'UNAVAILABLE', 'HOSTED_PENDING')
+        return ('OUTCOME', 'UNAVAILABLE', HOSTED_RUN_IN_PROGRESS)
 
     run_conclusion = run.get('conclusion')
     job_conclusion = job.get('conclusion')
@@ -361,6 +362,31 @@ def _hosted_stale_pending(store, task_id, task, *, executor_task, sha, modules, 
     return out
 
 
+def _hosted_in_progress(store, task_id, task, *, executor_task, sha, modules):
+    """Record a found running run once per dispatch, not once per read."""
+    current = task
+    try:
+        fetched = store.get(task_id)
+        if isinstance(fetched, dict):
+            current = fetched
+    except Exception:
+        pass
+    outcomes = current.get('remote_test_outcomes') if isinstance(current, dict) else None
+    wanted = sorted({item for item in modules
+                     if type(item) is str and _MODULE.fullmatch(item)})[:32]
+    for item in reversed(outcomes if isinstance(outcomes, list) else ()):
+        if (not isinstance(item, dict) or item.get('executor_task') != executor_task or
+                item.get('sha') != sha or item.get('modules') != wanted):
+            continue
+        if item.get('result') == 'UNAVAILABLE' and item.get('code') == HOSTED_RUN_IN_PROGRESS:
+            return {'result': 'UNAVAILABLE', 'code': HOSTED_RUN_IN_PROGRESS,
+                    'outcome': item, 'persisted': True, 'event_id': None}
+        break
+    return _record_outcome(store, task_id, task, result='UNAVAILABLE',
+                           code=HOSTED_RUN_IN_PROGRESS, executor_task=executor_task,
+                           sha=sha, modules=modules)
+
+
 def _hosted_start(store, task_id, task, *, executor_task, sha, ref, modules,
                   get=None, post=None, now=None):
     """Start or advance one admitted hosted remote test dispatch step."""
@@ -433,16 +459,18 @@ def _hosted_finish(store, task_id, task, run, nonce, *, executor_task, sha, ref,
                    get=None, get_bytes=None):
     """Read a found hosted run's job and receipt artifact, fail-closed, and store receipt or outcome."""
     modules_list = list(modules)
-    if not isinstance(run, dict) or run.get('status') != 'completed':
+    if not isinstance(run, dict):
         return _record_outcome(store, task_id, task, result='UNAVAILABLE',
                                code='HOSTED_PENDING', executor_task=executor_task,
                                sha=sha, modules=modules_list)
+    if run.get('status') != 'completed':
+        return _hosted_in_progress(store, task_id, task, executor_task=executor_task,
+                                   sha=sha, modules=modules_list)
 
     job = _hosted_job(run, get=get)
     if isinstance(job, dict) and job.get('status') != 'completed':
-        return _record_outcome(store, task_id, task, result='UNAVAILABLE',
-                               code='HOSTED_PENDING', executor_task=executor_task,
-                               sha=sha, modules=modules_list)
+        return _hosted_in_progress(store, task_id, task, executor_task=executor_task,
+                                   sha=sha, modules=modules_list)
 
     run_id = run.get('id')
     raw = _hosted_artifact(run_id, nonce, get=get, get_bytes=get_bytes) if isinstance(job, dict) else None
@@ -505,9 +533,12 @@ def _hosted_finish(store, task_id, task, run, nonce, *, executor_task, sha, ref,
 
     if outcome[0] == 'OUTCOME':
         _, result, code, *rest = outcome
+        if result == 'UNAVAILABLE' and code == HOSTED_RUN_IN_PROGRESS:
+            return _hosted_in_progress(store, task_id, task, executor_task=executor_task,
+                                       sha=sha, modules=modules_list)
         out = _record_outcome(store, task_id, task, result=result, code=code,
                               executor_task=executor_task, sha=sha, modules=modules_list)
-        if code != 'HOSTED_PENDING':
+        if code not in ('HOSTED_PENDING', HOSTED_RUN_IN_PROGRESS):
             store.update_remote_test_dispatch(task_id, nonce, state='RECORDED')
             dispatches = task.get('remote_test_dispatches')
             if isinstance(dispatches, list):
