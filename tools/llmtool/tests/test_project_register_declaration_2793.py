@@ -31,8 +31,16 @@ DECLARATION = {"data_class": "INTERNAL", "allowed_providers": ["claude", "agy"]}
 
 class DeclarationBase(CommitBase):
     def declared_config(self, **declaration):
+        """The base config with ``DECLARATION`` updated by ``declaration``.
+
+        A value of ``_OMIT`` leaves that item out of the config.
+        """
         values = dict(DECLARATION)
-        values.update(declaration)
+        for name, value in declaration.items():
+            if value is _OMIT:
+                values.pop(name, None)
+            else:
+                values[name] = value
         return self.config(**values)
 
     def assert_refused_before_writing(self, config, code):
