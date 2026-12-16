@@ -3096,6 +3096,19 @@ def _review_prompt_author_family(developer):
     return profile if profile in ('claude', 'codex') else 'UNKNOWN'
 
 
+def _review_prompt_label(task, store, version, reviewer_identity):
+    """The optional line immediately after each formal verdict binding."""
+    from . import reviewer_families, single_ai_mode
+
+    if review_classify.is_security_version(version) or not single_ai_mode.enabled():
+        return ()
+    families = task_completion._head_writer_families(task, store)
+    if not single_ai_mode.same_family_allowed(families, reviewer_identity):
+        return ()
+    family = reviewer_families.REVIEWER_FAMILIES[reviewer_identity]
+    return (f'{review_classify.SAME_FAMILY_LABEL_PREFIX} v1 author={family} reviewer={family}',)
+
+
 def run_task_review_prompt(args, *, store=None):
     """Print a read-only Reviewer prompt only for one exact, mutually bound HEAD."""
     store = _command_store(store, getattr(args, 'task_id', None))
@@ -3254,6 +3267,7 @@ def run_task_review_prompt(args, *, store=None):
     from . import review_dispatch
     author_family = _review_prompt_author_family(task.get('developer'))
     reviewer_family = review_dispatch._reviewer_family(reviewer_identity)
+    label = _review_prompt_label(task, store, version, reviewer_identity)
     lines = [
         f'Review PR #{args.pr} at exact HEAD {expected_head}.',
         f'Scope: git diff {base_sha}...{expected_head}',
@@ -3325,10 +3339,12 @@ def run_task_review_prompt(args, *, store=None):
         f'Verdict: PASS | Version: v{version} | HEAD: {expected_head}',
         task_completion._FORMAL_ACCEPT,
         binding_line,
+        *label,
         'For every non-PASS verdict (FIX, FAIL or BLOCKED), use these exact lines:',
         verdict_line.replace('status=PASS', 'status=FIX'),
         f'Verdict: FAIL | Version: v{version} | HEAD: {expected_head}',
         binding_line,
+        *label,
         'Return one JSON object with exactly these keys: task_id, run_id, '
         'head, verdict, review.',
         'The contract digest is bound only through the LLMTOOL-REVIEW-BINDING line; '
@@ -4981,9 +4997,11 @@ class _AlreadyRuledInFence(Exception):
         self.result = result
 
 
-def _recorded_ruled_result(task_id, entry):
+def _recorded_ruled_result(task_id, entry, writer_families):
+    from . import reviewer_families, same_family_verdict
+
     ruling = entry['ruling']
-    return {
+    report = {
         'task_id': task_id,
         'state': 'RULED',
         'pr': entry['pr'],
@@ -4996,9 +5014,13 @@ def _recorded_ruled_result(task_id, entry):
         'version': ruling['arbiter_claim_version'],
         'formal_pass_required': True,
     }
+    family = reviewer_families.REVIEWER_FAMILIES.get(ruling['reviewer'])
+    if writer_families and family in writer_families:
+        same_family_verdict.add_field(report, {'author': family, 'reviewer': family})
+    return report
 
 
-def _ruling_check(record, *, identity, arbiter_claim, claim_sha256, current_head):
+def _ruling_check(record, *, identity, arbiter_claim, claim_sha256, current_head, store=None):
     """Run step 12b checks 2-5 on a given record without writing anything."""
     from .task_store import _canonical_claim_sha256
 
@@ -5032,7 +5054,8 @@ def _ruling_check(record, *, identity, arbiter_claim, claim_sha256, current_head
                 ruling.get('claim_sha256') == claim_sha256 and
                 ruling.get('arbiter_claim_version') == review_classify.recorded_version(arbiter_claim) and
                 ruling.get('reviewer_task') == arbiter_claim.get('reviewer_task')):
-            return _recorded_ruled_result(record.get('task_id'), entry)
+            return _recorded_ruled_result(
+                record.get('task_id'), entry, task_completion._head_writer_families(record, store))
         _dispute_refuse('DISPUTE_ALREADY_RULED')
     if state == 'SUPERSEDED':
         _dispute_refuse('DISPUTE_SUPERSEDED')
@@ -5084,7 +5107,7 @@ def _ruling_current(store, task_id, *, identity, arbiter_claim, claim_sha256, cu
     if record.get('abandonment') is not None:
         _dispute_refuse('DISPUTE_TASK_ABANDONED')
     recorded = _ruling_check(
-        record, identity=identity, arbiter_claim=arbiter_claim,
+        record, store=store, identity=identity, arbiter_claim=arbiter_claim,
         claim_sha256=claim_sha256, current_head=current_head)
     return record, recorded
 
@@ -5129,6 +5152,7 @@ def _arbitrate_step_12(store, task_id, record, entry, claim, *,
     claim_sha256 = _canonical_claim_sha256(claim)
     review_text = result['review_text']
     reviewer_key = claim['reviewer']
+    actor = 'Codex' if reviewer_key == 'codex-reviewer' else 'Claude'
     repository = _dispute_repository()
 
     # F1: before posting
@@ -5138,6 +5162,13 @@ def _arbitrate_step_12(store, task_id, record, entry, claim, *,
     if recorded is not None:
         return recorded
 
+    def check_label(current):
+        if dispute_arbiter.same_family_ruling_refused(
+                review_text, actor=actor,
+                writer_families=task_completion._head_writer_families(current, store)):
+            _dispute_refuse(dispute_arbiter.DISPUTE_RULING_SAME_FAMILY_LABEL_MISSING)
+
+    check_label(f1_record)
     completion = f1_record.get('completion')
     evidence = completion.get('evidence') if type(completion) is dict else None
     root = evidence.get('root') if type(evidence) is dict else None
@@ -5152,6 +5183,7 @@ def _arbitrate_step_12(store, task_id, record, entry, claim, *,
             claim_sha256=claim_sha256, current_head=current_head)
         if rec_ruled is not None:
             raise _AlreadyRuledInFence(rec_ruled)
+        check_label(_rec)
         return True
 
     try:
@@ -5218,7 +5250,7 @@ def _arbitrate_step_12(store, task_id, record, entry, claim, *,
 
         fresh_res = fresh_claim.get('review_result')
         fresh_text = fresh_res.get('review_text') if type(fresh_res) is dict else None
-        actor = 'Codex' if reviewer_key == 'codex-reviewer' else 'Claude'
+        writer_families = task_completion._head_writer_families(fresh_record, store)
         binding = fresh_record.get('task_binding')
         contract_digest = binding.get('contract_digest') if type(binding) is dict else None
         run_id = fresh_record.get('run_id')
@@ -5229,7 +5261,8 @@ def _arbitrate_step_12(store, task_id, record, entry, claim, *,
         outcome = dispute_arbiter.parse_ruling(
             fresh_text, actor=actor, finding_id=identity['finding_id'],
             pr=identity['pr'], review_version=identity['review_version'],
-            head=identity['head_sha'], binding_line=binding_line)
+            head=identity['head_sha'], binding_line=binding_line,
+            writer_families=writer_families)
         if outcome != fresh_res.get('outcome'):
             _dispute_refuse('DISPUTE_RULING_CLAIM_INVALID')
 
@@ -5293,7 +5326,7 @@ def _arbitrate_step_12(store, task_id, record, entry, claim, *,
                 task_id,
                 expected={'record_sha256': fresh_record.get('record_sha256')},
                 review_disputes=updated_disputes)
-            return _recorded_ruled_result(task_id, next_entry)
+            return _recorded_ruled_result(task_id, next_entry, writer_families)
         except TaskStoreConflict:
             continue
         except LLMToolError:
@@ -5437,7 +5470,8 @@ def dispute_arbitrate(store, task_id, *, pr, finding_id, current_head=None,
                         ruling.get('arbiter_claim_version') == review_classify.recorded_version(ac) and
                         ruling.get('reviewer_task') == ac.get('reviewer_task') and
                         ruling.get('claim_sha256') == _canonical_claim_sha256(matching[0])):
-                    return _recorded_ruled_result(task_id, ruled_entry)
+                    return _recorded_ruled_result(
+                        task_id, ruled_entry, task_completion._head_writer_families(record, store))
         _dispute_refuse('DISPUTE_ALREADY_RULED')
     if any(item.get('state') == 'SUPERSEDED' and item.get('head_sha') == head
            for _, item in same):
