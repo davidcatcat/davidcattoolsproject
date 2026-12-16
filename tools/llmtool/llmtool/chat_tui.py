@@ -2228,6 +2228,9 @@ class ChatTUI:
             return False
         left, top, height = geometry
         inside = top <= y < top + height
+        # #4366: a text replaced or extended since the last drawing is laid out again first,
+        # so this event is mapped (and scrolled) against rows of the pane's current text.
+        view.ensure_layout()
         if kind == MouseEventType.SCROLL_UP:
             view.scroll_rows(-chat_tui_view.WHEEL_ROWS)
             return True
@@ -2256,7 +2259,7 @@ class ChatTUI:
             self._autoscroll_stop()
             self._drag_copy_stop()   # a drag whose release never came is replaced
             self._forget_copy_label(view)   # W60: a drag copy is reported as plain 已複製
-            view.begin_drag(view.offset_at(view.top + y - top, x - left))
+            view.begin_drag(view.pointer_offset(y - top, x - left))
             self._drag_pointer = self._drag_origin = (x, y)
             self._drag_moved = False
             return True
@@ -2271,6 +2274,7 @@ class ChatTUI:
             return
         left, top, height = geometry
         view = self._mouse_view()
+        view.ensure_layout()   # #4366: rows of the current text before reading ``top``
         row = max(view.top, min(view.top + height - 1, view.top + y - top))
         view.extend_drag(view.offset_at(row, max(0, x - left)))
         self.app.invalidate()
@@ -2287,6 +2291,7 @@ class ChatTUI:
             return
         left, top, height = geometry
         self._drag_pointer = (x, y)
+        view.ensure_layout()   # #4366: rows of the current text before reading ``top``
         if y <= top and view.top > 0:
             view.scroll_rows(-1)
             row = view.top
