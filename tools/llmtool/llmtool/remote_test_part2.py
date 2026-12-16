@@ -248,6 +248,8 @@ def _record_outcome(store, task_id, task, *, result, code, executor_task, sha, m
         outcome['host'] = store.name
     elif valid_host_name(host):
         outcome['host'] = host
+    if diagnostic is not None:
+        outcome['diagnostic'] = diagnostic
 
     def reply(value, persisted, delivery=None, event_id=None):
         out = dict(result=result, code=code, outcome=value, persisted=persisted)
