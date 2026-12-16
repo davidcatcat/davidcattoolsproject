@@ -428,9 +428,10 @@ def _hosted_start(store, task_id, task, *, executor_task, sha, ref, modules,
         else:
             task['remote_test_dispatches'] = [entry]
 
-        dispatch_status = _hosted_dispatch(sha, ref, modules_list, nonce, post=post)
-        if dispatch_status == 'UNCONFIRMED':
-            return ('OUTCOME', 'UNAVAILABLE', 'HOSTED_DISPATCH_UNCONFIRMED', nonce)
+        started = _hosted_start_answer(
+            store, task_id, entry, sha, ref, modules_list, nonce, post, get)
+        if started is not None:
+            return started
 
     run = _hosted_find_run(nonce, get=get)
     if run == 'AMBIGUOUS':
