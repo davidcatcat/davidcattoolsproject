@@ -3,7 +3,8 @@
 Builds one row per registered project key from a caller-supplied registry
 document and a mapping from each key to that project's trust-file bytes. A
 row contains only the key, the repository slug, the target branch and a
-status. The status is :data:`OK` or a fixed refusal code: the code the
+status, plus the declared data category and allowed providers of an OK
+project that declared them (``None`` otherwise). The status is :data:`OK` or a fixed refusal code: the code the
 existing trust reader or project-scoped trust schema check raises for that
 entry, or the code raised by
 :func:`llmtool.project_selection.check_project_selection` for the selection
@@ -22,7 +23,7 @@ the registry and trust bytes are caller-supplied inputs.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass
 from typing import Optional
 
 from llmtool import project_key, project_trust_schema, trust
@@ -40,12 +41,41 @@ PROJECT_REGISTRY_INVALID = project_key.PROJECT_REGISTRY_INVALID
 
 @dataclass(frozen=True)
 class ProjectListingRow:
-    """One registry row: key, slug, target branch and status."""
+    """One registry row: key, slug, target branch and status.
+
+    The row also holds the project's declared data category
+    (``data_class``) and allowed providers (``allowed_providers``, a tuple
+    in declared order). Both are ``None`` for a project that declared
+    neither and for every refused row. They are attributes, not dataclass
+    fields, so the row's field set (and so every existing reader of the
+    fields) is unchanged; equality still takes them into account.
+    """
 
     key: object
     slug: Optional[str]
     target_branch: Optional[str]
     status: str
+    data_class: InitVar[Optional[str]] = None
+    allowed_providers: InitVar[Optional[tuple]] = None
+
+    def __post_init__(self, data_class, allowed_providers):
+        if allowed_providers is not None:
+            allowed_providers = tuple(allowed_providers)
+        object.__setattr__(self, "data_class", data_class)
+        object.__setattr__(self, "allowed_providers", allowed_providers)
+
+    def __eq__(self, other):
+        if other.__class__ is not self.__class__:
+            return NotImplemented
+        return (
+            (self.key, self.slug, self.target_branch, self.status,
+             self.data_class, self.allowed_providers)
+            == (other.key, other.slug, other.target_branch, other.status,
+                other.data_class, other.allowed_providers))
+
+    def __hash__(self):
+        return hash((self.key, self.slug, self.target_branch, self.status,
+                     self.data_class, self.allowed_providers))
 
 
 def _reject_constant(value):
@@ -93,10 +123,19 @@ def _trust_document_error(document):
     rules and the repository, CI and tools rules of the existing schema
     validator. Host-environment root resolution is left to the selection
     binding; it needs the filesystem and is not part of a listing.
+
+    A record carrying a ``data_class`` is checked against the declared key
+    set and the schema's own declaration check, exactly as
+    :func:`llmtool.project_trust_schema.validate_project_trust` does; any
+    other record is checked against the undeclared key set.
     """
     schema = project_trust_schema
     try:
-        trust._exact(document, schema._TOP_LEVEL_KEYS)
+        if "data_class" in document:
+            trust._exact(document, schema._DECLARED_KEYS)
+            schema._validate_declaration(document)
+        else:
+            trust._exact(document, schema._TOP_LEVEL_KEYS)
         if (type(document["schema_version"]) is not int
                 or document["schema_version"] != 1):
             trust._fail("TRUST_SCHEMA_VERSION_UNSUPPORTED")
@@ -150,7 +189,8 @@ def _row_for(key, entry, trust_files):
 
     repository = document["repository"]
     return ProjectListingRow(
-        key, repository["slug"], document["target_branch"], OK)
+        key, repository["slug"], document["target_branch"], OK,
+        document.get("data_class"), document.get("allowed_providers"))
 
 
 def list_projects(registry, trust_files):
