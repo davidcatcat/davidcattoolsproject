@@ -1434,13 +1434,14 @@ def _mac_capacity_cancel(run, head, github_get, number=None, *, profile=_UNSET):
     mac_job_id = mac_job.get('id')
     if type(mac_job_id) is not int or mac_job_id != job_id:
         return None
-    # #3782: the required Mac job completed cancelled with no runner name and no
-    # steps, so no runner ever took it (arm64 capacity). select succeeded and
-    # chose the subset; this is the completed-but-never-assigned capacity case.
+    # #3782, #4374: the required Mac job completed cancelled with no runner name
+    # and no steps, so no runner ever took it (arm64 capacity). select either
+    # succeeded (choosing the subset) or was itself cancelled with nothing failed
+    # or timed out in the run.
     if (mac_job.get('status') == 'completed' and
             mac_job.get('conclusion') == 'cancelled' and
             not mac_job.get('runner_name') and not mac_job.get('steps')):
-        if (select_job.get('conclusion') != 'success' or
+        if (select_job.get('conclusion') not in ('success', 'cancelled') or
                 any(job.get('conclusion') in ('failure', 'timed_out') for job in jobs)):
             return None
         jobs_summary = {job['name'][:100]: job['conclusion'] for job in jobs[:100]}
