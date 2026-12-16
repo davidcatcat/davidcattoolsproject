@@ -367,8 +367,8 @@ class ClaudeRoute(DeveloperRoute):
     _read_scope_root = None
     _read_scope = None
     _outside_reads = None
-    # #4139: whether this run was offered the command tool (set by
-    # validate_request from the request the remote run hands it), and the
+    # #4139: whether this run was offered the command tool (by the remote
+    # request or the local decision after verification), and the
     # commands its stream shows (parse_output), else None.
     _command_tool = False
     _run_commands = None
@@ -388,10 +388,12 @@ class ClaudeRoute(DeveloperRoute):
             raise RouteError('CLAUDE_PROFILE_INVALID')
         return model, effort
 
+    def enable_commands(self, value):
+        value[claude_run_commands.REQUEST_KEY] = True
+        self._command_tool = True
+
     def build_argv(self, executable, request):
         # --tools is variadic, so -- ends it before the user prompt.
-        # #4139: only a request the remote run marked gets the command tool;
-        # every other request has exactly the file tools of main.
         if request.get(claude_run_commands.REQUEST_KEY) is True:
             tools = ['--tools', claude_run_commands.FILE_AND_COMMAND_TOOLS,
                      '--allowedTools', claude_run_commands.COMMAND_TOOL]

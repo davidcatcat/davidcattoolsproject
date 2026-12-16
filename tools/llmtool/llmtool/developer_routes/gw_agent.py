@@ -430,6 +430,8 @@ class GwAgentRoute(DeveloperRoute):
             raise RouteError('GW_AGENT_REQUEST_INVALID')
         for field in sorted(required - {'findings'} - set(task)):
             raise RouteError('GW_AGENT_TASK_' + field.upper() + '_MISSING')
+        # Defaults and the post-verification command flag belong to this run.
+        value['task'] = task = task.copy()
         task.setdefault('findings', [])
         if type(task.get('schema_version')) is not int or task['schema_version'] != 1:
             raise RouteError('GW_AGENT_TASK_SCHEMA_VERSION_INVALID')
@@ -475,6 +477,10 @@ class GwAgentRoute(DeveloperRoute):
             raise RouteError('GW_AGENT_TASK_BUDGETS_INVALID')
         self._allow_commands = _commands_requested(task)
         return value
+
+    def enable_commands(self, value):
+        value['task'][_COMMANDS_FIELD] = True
+        self._allow_commands = True
 
     def prepare_files(self, tmpdir, request):
         try:
