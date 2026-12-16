@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 
 from .base import DeveloperRoute, RouteError, usage_reported
 from .write_boundary import SandboxExecBoundary
+from .. import claude_run_commands
 from .. import config as llm_config
 from .. import gateway_profiles
 from .. import github_identity
@@ -265,6 +266,8 @@ class GwAgentRoute(DeveloperRoute):
     family = 'api-agent-gateway'
     # #4202: fail closed for a route object built without __init__ (main's behaviour).
     _allow_commands = False
+    # #4202: the parsed command records of the last parse_output, else None.
+    _commands = None
 
     def __init__(self, config):
         super().__init__(config)
@@ -348,6 +351,7 @@ class GwAgentRoute(DeveloperRoute):
         self.allowed_data_classes = frozenset(classes)
         self._result = None
         self._allow_commands = False
+        self._commands = None
         self._tool_failure = None
         self._resolved_session_id = None
         self.audit_copy_path = None
@@ -394,6 +398,7 @@ class GwAgentRoute(DeveloperRoute):
             value['session_home'] = session_home
         self._validated_request = value
         self._allow_commands = False
+        self._commands = None
         task = value.get('task')
         if type(task) is not dict:
             raise RouteError('GW_AGENT_TASK_INVALID')
@@ -630,6 +635,7 @@ class GwAgentRoute(DeveloperRoute):
         return github_identity.ai_github_env(env, home)
 
     def parse_output(self, stdout, stderr, log_text):
+        self._commands = None
         result = self._result
         self._gateway_code = (result.get('code') if type(result) is dict and
                               type(result.get('code')) is str and
@@ -686,7 +692,26 @@ class GwAgentRoute(DeveloperRoute):
                   'changed_paths': result['changed_paths']}
         if commands is not None:
             parsed['commands'], parsed['commands_omitted'] = commands
+            self._commands = [dict(item) for item in commands[0]]
         return parsed
+
+    def command_records(self):
+        """#4202: this run's command records in the Developer record shape, or None.
+
+        None unless the run had commands on and its result parsed. Each record
+        is {'command': str, 'truncated': bool}: the command as one bounded
+        printable line, or claude_run_commands.WITHHELD when the sensitive
+        screen flags it (a screen that fails withholds), and whether the
+        gateway's text was cut short. Never raises.
+        """
+        try:
+            if not self._allow_commands or type(self._commands) is not list:
+                return None
+            return [{'command': claude_run_commands.kept_command_text(item['command']),
+                     'truncated': item['truncated'] is True}
+                    for item in self._commands]
+        except Exception:
+            return None
 
     def reported_usage(self):
         """Return the normalized cumulative usage of this result, or None.
