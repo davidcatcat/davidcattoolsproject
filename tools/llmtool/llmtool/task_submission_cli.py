@@ -10585,6 +10585,24 @@ def _claude_remote_d6_cause(registration, snapshot, write_paths, config):
     return CLAUDE_REMOTE_D6_CHECK_PASSED
 
 
+def _record_claude_host_proof(store, task, developer, selection, position, outcome):
+    """Return a refusal for a launch without a recorded, affirmative decision."""
+    from . import remote_developer_run
+    launch = outcome.get('launch_state')
+    decision = selection.decide_from_host(position, outcome.get('sandbox_evidence'), launch)
+    try:
+        # record() silently skips stores without a sidecar writer.
+        if not callable(getattr(store, '_write_sidecar_at', None)):
+            return 'COMMAND_RECORD_UNAVAILABLE'
+        developer_place_selection.record(store, task, developer, decision)
+    except (LLMToolError, OSError, ValueError):
+        return 'COMMAND_RECORD_UNAVAILABLE'
+    if (launch == remote_developer_run.LAUNCH_STATE_LAUNCHED or
+            outcome['kind'] == REMOTE_OUTCOME_ACCEPTED) and not decision.enabled:
+        return decision.refusal or developer_place_selection.HOST_PROOF_INVALID
+    return None
+
+
 def _record_claude_remote_outcome(store, task_id, developer, model, state, code,
                                   error_cause=None, run_place=None):
     """#3718 R-4: store a Claude run that ended unavailable or with an unknown outcome.
@@ -10829,7 +10847,15 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     selection = developer_place_selection.select(
         'claude', claude_route_setting_path() if route_setting_path is None else route_setting_path,
         config=config, account=getattr(claude_profile, 'account', None))
-    claude_route, remote_entries, setting_refusal, full_to_mac, _ = selection.result()
+    # The public selector includes the first, evidence-free decision. Only
+    # this delegate can defer it until a remote host returns its proof.
+    defer_first = (not selection.error and bool(selection.entries) and
+                   selection.command_need(0) == developer_place_selection.NEEDS_PROOF)
+    if defer_first:
+        claude_route, remote_entries = CLAUDE_ROUTE_REMOTE, selection.entries
+        setting_refusal, full_to_mac = None, selection.full_to_mac
+    else:
+        claude_route, remote_entries, setting_refusal, full_to_mac, _ = selection.result()
     # One conditional prompt covers later hosts with a different permission.
     command_tool = (selection.first is not None and selection.first.enabled)
     if selection.view is not None:
@@ -10960,7 +10986,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                                'write; nothing was written') from None
         raise LLMToolError('developer assignment already exists; duplicate dispatch refused') from None
     try:
-        developer_place_selection.record(store, task, developer, selection.first)
+        if not defer_first:
+            developer_place_selection.record(store, task, developer, selection.first)
     except (LLMToolError, OSError, ValueError):
         setting_refusal = setting_refusal or 'COMMAND_RECORD_UNAVAILABLE'
     if setting_refusal is not None:
@@ -11017,6 +11044,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             'prompt': prompt, 'timeout': timeout, 'state_dirs': (),
         }
         remote_run = None
+        proof_error = None
         local_diff_limit = None
         if claude_route == CLAUDE_ROUTE_REMOTE:
             first_full = None
@@ -11024,13 +11052,24 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             for position, entry in enumerate(remote_entries):
                 # #3963: a gate refusal before this host's call belongs to no host.
                 place_record = None
-                decision = selection.decide(position)
-                if position:
-                    developer_place_selection.record(store, task, developer, decision)
-                if decision.refusal:
-                    return _record_claude_remote_outcome(
-                        store, task['task_id'], developer, model,
-                        'DEVELOPER_UNAVAILABLE', decision.refusal)
+                needs_proof = (selection.command_need(position) ==
+                               developer_place_selection.NEEDS_PROOF)
+                if needs_proof:
+                    points = selection.required_points(position)
+                    if not points:
+                        return _record_claude_remote_outcome(
+                            store, task['task_id'], developer, model,
+                            'DEVELOPER_UNAVAILABLE', developer_place_selection.HOST_PROOF_INVALID)
+                    command_options = {'command_tool': True, 'required_points': points}
+                else:
+                    decision = selection.decide(position)
+                    if position:
+                        developer_place_selection.record(store, task, developer, decision)
+                    if decision.refusal:
+                        return _record_claude_remote_outcome(
+                            store, task['task_id'], developer, model,
+                            'DEVELOPER_UNAVAILABLE', decision.refusal)
+                    command_options = {'command_tool': decision.enabled}
                 # #3718 R-4: a fresh dispatch gate before the remote run starts
                 # admission, a host hold check or the directory preparation: a
                 # revoked dispatch or a changed binding reaches no host at all.
@@ -11059,10 +11098,13 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     snapshot=capture_snapshot, run_route_fn=route_runner,
                     dir_transport=remote_dir_transport,
                     process_transport=remote_process_transport,
-                    command_tool=decision.enabled, selection=selection, position=position)
+                    selection=selection, position=position, **command_options)
                 if remote_run.get('refused_before_host'):
                     place_record = None
                 if not remote_no_free_place(remote_run):
+                    if needs_proof:
+                        proof_error = _record_claude_host_proof(
+                            store, task, developer, selection, position, remote_run)
                     # Launched, uncertain or refused for another reason: the
                     # run ends with this host; no other host and no Mac run.
                     break
@@ -11145,7 +11187,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 raise RouteError(record['code'])
             result = record['output']
         else:
-            if remote_run['kind'] == REMOTE_OUTCOME_FAILED:
+            if not proof_error and remote_run['kind'] == REMOTE_OUTCOME_FAILED:
                 # Launched, ended with a known failure and confirmed cleanup:
                 # the existing Claude refusal record, under the remote run's code.
                 if remote_run['code'] == 'CLAUDE_TIMEOUT':
@@ -11157,7 +11199,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 if error is None or error.code != remote_run['code']:
                     error = RouteError(remote_run['code'])
                 raise error
-            if remote_run['kind'] != REMOTE_OUTCOME_ACCEPTED:
+            if proof_error or remote_run['kind'] != REMOTE_OUTCOME_ACCEPTED:
                 # The remote run may have applied files before an uncertain
                 # removal or cleanup: the post-apply D6 checks still judge the
                 # D6, and their result is kept beside the remote state and code.
@@ -11167,7 +11209,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     store, task['task_id'], developer, model,
                     'DEVELOPER_OUTCOME_UNKNOWN'
                     if remote_run['kind'] == REMOTE_OUTCOME_UNKNOWN
-                    else 'DEVELOPER_UNAVAILABLE', remote_run['code'],
+                    else 'DEVELOPER_UNAVAILABLE', proof_error or remote_run['code'],
                     error_cause=_claude_remote_d6_cause(
                         registration, snapshot, write_paths, config),
                     run_place=place_record)

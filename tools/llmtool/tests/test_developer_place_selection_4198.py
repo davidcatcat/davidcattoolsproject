@@ -3,6 +3,7 @@
 from dataclasses import asdict, replace
 import hashlib
 import json
+import subprocess
 from unittest.mock import patch
 
 from llmtool import deployment_setting, developer_place_selection as selection
@@ -19,6 +20,31 @@ from test_claude_several_hosts_3718 import FIRST, _run_with_full
 setUpModule = claude.setUpModule
 tearDownModule = claude.tearDownModule
 DIGEST = hashlib.sha256(b'complete boundary for this run').hexdigest()
+
+
+class _ProofTransport(_CommandTransport):
+    """Report the probe before either refusing or starting the scripted CLI."""
+
+    def __init__(self, *, network=True):
+        super().__init__()
+        self.evidence = dict(writes=True, reads=True, git=True, network=network, digest=DIGEST)
+        self.probes = []
+
+    def __call__(self, argv, script, timeout):
+        if argv[-1] == '-':
+            payload = claude._payload(script)
+            if 'required_points' in payload:
+                self.probes.append(payload)
+                raw = json.dumps(self.evidence).encode()
+                frame = b'P %d\n' % len(raw) + raw
+                if not all(self.evidence[key] for key in payload['required_points']):
+                    return subprocess.CompletedProcess(
+                        argv, 0, claude.STARTED + b'B boot-1\n' + frame +
+                        b'R BOUNDARY_UNPROVED\n', b'')
+                result = super().__call__(argv, script, timeout)
+                result.stdout = result.stdout.replace(b'S\n', frame + b'S\n', 1)
+                return result
+        return super().__call__(argv, script, timeout)
 
 
 def _complete(route, place, spec):
@@ -63,7 +89,16 @@ def _deploy_tests(run, route, *, commands=('first',), order=('first', 'second'),
     _put(path, data)
 
 
-class AdmissionTests(claude._TmpCase):
+def _with_records(run, root):
+    """Exercise the real atomic writer alongside the injected Task store."""
+    files = task_store.TaskStore(root)
+    run.store._dirfd = files._dirfd
+    run.store._write_sidecar_at = files._write_sidecar_at
+    run.records = files.root
+    return run
+
+
+class _AdmissionCase(claude._TmpCase):
     def _run(self, route, name='a'):
         if route == 'claude':
             run = claude._Run(self.tmp, name=name, dir_transport=claude._DirTransport(),
@@ -71,12 +106,7 @@ class AdmissionTests(claude._TmpCase):
             run.dispatch = run.run
         else:
             run = opencode._Dispatch(self.tmp, name=name)
-        # Exercise the real atomic writer alongside the injected Task store.
-        files = task_store.TaskStore(self.tmp / ('records-' + name))
-        run.store._dirfd = files._dirfd
-        run.store._write_sidecar_at = files._write_sidecar_at
-        run.records = files.root
-        return run
+        return _with_records(run, self.tmp / ('records-' + name))
 
     def _record(self, run):
         assignment = run.store.task['developer']['assignment_id']
@@ -86,6 +116,8 @@ class AdmissionTests(claude._TmpCase):
         self.assertEqual(data['task_id'], run.store.task['task_id'])
         return data
 
+
+class AdmissionTests(_AdmissionCase):
     def _refused(self, run, route, code):
         self.assertEqual(run.dispatch(), 1)
         self.assertEqual(run.store.task['developer']['error_code'], code)
@@ -135,14 +167,27 @@ class AdmissionTests(claude._TmpCase):
                     order = ('local',) if local else ('first', 'second')
                     _deploy(run, route, commands=order[:1], order=order,
                             overflow=None if local else 'local')
-                    self._refused(run, route, 'PLACE_CANNOT_CONFINE_COMMANDS')
+                    if route == 'claude' and not local:
+                        self._host_refused(run)
+                    else:
+                        self._refused(run, route, 'PLACE_CANNOT_CONFINE_COMMANDS')
                     self.assertFalse(self._record(run)['command_tool'])
+
+    def _host_refused(self, run):
+        run.process_transport = _ProofTransport(network=False)
+        self.assertEqual(run.dispatch(), 1)
+        self.assertEqual(run.developer['error_code'], 'REMOTE_BOUNDARY_UNPROVED')
+        self.assertEqual(len(run.process_transport.probes), 1)
+        self.assertEqual(run.process_transport.runs, [])
+        run.for_platform.assert_not_called()
 
     def test_complete_probe_grants_and_records_boundary(self):
         for route, name in (('claude', 'a'), ('opencode', 'b')):
             with self.subTest(route=route), patch.object(selection, 'probe_boundary', _complete):
                 run = self._run(route, name)
                 _deploy(run, route, commands=('first',))
+                if route == 'claude':
+                    run.process_transport = _ProofTransport()
                 record = self._tool(run, route, True)
                 self.assertEqual(record['source'], 'deployment')
                 self.assertEqual(record['ability'], dict(decision='on', boundary='place',
@@ -156,7 +201,10 @@ class AdmissionTests(claude._TmpCase):
                 evidence = replace(_complete(route, 'first', {'confinement': 'place'}),
                                    network_confined=False)
                 with patch.object(selection, 'probe_boundary', return_value=evidence) as probe:
-                    self._refused(run, route, 'PLACE_CANNOT_CONFINE_COMMANDS')
+                    if route == 'claude':
+                        self._host_refused(run)
+                    else:
+                        self._refused(run, route, 'PLACE_CANNOT_CONFINE_COMMANDS')
                 probe.assert_called_once()
                 record = self._record(run)
                 self.assertEqual(record['evidence'], asdict(evidence))
@@ -173,9 +221,9 @@ class AdmissionTests(claude._TmpCase):
     def test_full_host_does_not_decide_the_next_hosts_permission(self):
         run = self._run('claude')
         _deploy(run, 'claude', commands=('second',), order=('first', 'second'))
-        self.assertEqual(_run_with_full(run, FIRST), 1)
-        self.assertEqual(run.developer['error_code'], 'PLACE_CANNOT_CONFINE_COMMANDS')
-        self.assertEqual(run.process_transport.runs, [])
+        run.process_transport = _ProofTransport()
+        self.assertEqual(_run_with_full(run, FIRST), 0)
+        self.assertEqual(_tools(run.process_transport.runs[0]['args']), COMMAND_TOOL_ARGS)
         self.assertEqual(self._record(run)['evidence']['place'], 'second')
 
     def test_conflicting_sources_stop_both_routes(self):

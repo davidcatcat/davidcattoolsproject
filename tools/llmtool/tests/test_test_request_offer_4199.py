@@ -11,7 +11,8 @@ from llmtool import test_request_commands, test_request_offer, test_request_reco
 
 import test_opencode_remote_route_3987 as opencode
 import test_remote_claude_route_wiring_3718 as claude
-from test_developer_place_selection_4198 import _complete, _deploy_tests, _put
+from test_developer_place_selection_4198 import (
+    _ProofTransport, _complete, _deploy_tests, _put, _with_records)
 from test_in_run_prompt_4199 import (
     MAIN_CLAUDE_COMMANDS, MAIN_OPENCODE, NO_TESTS, OPENCODE_OVERRIDE, _CommandTransport,
     _with_config)
@@ -65,10 +66,12 @@ class OfferTests(claude._TmpCase):
 
         if route == 'claude':
             run = claude._Run(self.tmp, name=name, dir_transport=claude._DirTransport(),
-                              process_transport=_CommandTransport())
+                              process_transport=_CommandTransport() if legacy else _ProofTransport())
             if legacy:
                 _with_config(run, 'on')
                 run.setting_path.write_bytes(claude._remote_setting())
+            else:
+                _with_records(run, self.tmp / ('records-' + name))
             dispatch = run.run
         else:
             run = opencode._Dispatch(self.tmp, name=name)

@@ -905,7 +905,7 @@ def remote_outcome(remote):
 
 def run_remote_claude(route, request, *, host_entry, account_name, gate, snapshot,
                       run_route_fn=None, dir_transport=None, process_transport=None,
-                      command_tool=False, selection=None, position=0):
+                      command_tool=False, selection=None, position=0, required_points=None):
     """Run one Claude Developer request on the remote host (#3718 R-4).
 
     The same request (so the same CLI arguments and prompt) goes through
@@ -968,7 +968,8 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
         request.get('read_paths', ()), request['write_paths'], dir_transport)
     prepared = place_run.PreparedExecutor(
         host_entry=host_entry, account_name=account_name, run_fn=run_fn,
-        dir_transport=dir_transport, process_transport=process_transport, **offer)
+        dir_transport=dir_transport, process_transport=process_transport,
+        required_points=required_points, **offer)
     record = place_run.run(place_run.RunRequest(
         role='claude-developer', route='claude',
         d6_root=request['root'], head_sha=request['expected_head'],
