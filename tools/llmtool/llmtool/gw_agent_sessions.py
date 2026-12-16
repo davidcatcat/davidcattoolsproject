@@ -24,6 +24,17 @@ from .task_status import derive_state
 ORPHAN_TTL_SECONDS = 7 * 24 * 60 * 60
 _MAX_TRAVERSAL_LEVELS = 8
 _MAX_TRAVERSAL_ENTRIES = 10000
+_USE_STORE_LISTING = object()
+
+
+def _list_task_ids(store) -> set[str] | None:
+    """Return the store's Task id set, or None when listing is unsupported or fails."""
+    if not hasattr(store, 'task_ids'):
+        return None
+    try:
+        return set(store.task_ids())
+    except Exception:
+        return None
 
 
 def _orphan_newest_mtime(home: Path, home_mtime: float | None = None) -> float:
@@ -67,6 +78,7 @@ def _classify_single_home(
     *,
     check_lock: bool = True,
     pre_lock_home_mtime: float | None = None,
+    known_task_ids: set[str] | frozenset[str] | None | object = _USE_STORE_LISTING,
 ) -> str:
     """Classify a single session home directory."""
     executor_task_id = entry.name
@@ -107,15 +119,16 @@ def _classify_single_home(
         root_task_id = binding.get('root_task_id')
         task_exists = False
 
-        if hasattr(store, 'task_ids'):
-            try:
-                task_ids = set(store.task_ids())
-                if root_task_id not in task_ids:
-                    is_orphan = True
-                else:
-                    task_exists = True
-            except Exception:
-                pass
+        if known_task_ids is _USE_STORE_LISTING:
+            task_ids = _list_task_ids(store)
+        else:
+            task_ids = known_task_ids
+
+        if task_ids is not None:
+            if root_task_id not in task_ids:
+                is_orphan = True
+            else:
+                task_exists = True
 
         if not is_orphan:
             try:
@@ -152,19 +165,23 @@ def _classify_single_home(
         return 'OPEN'
 
 
-def classify_homes(store, now=None):
-    """List and classify gw-agent-sessions homes without altering disk state."""
+def _classify_homes_with_listing(store, now=None):
+    """Classify gw-agent-sessions homes using one shared store listing."""
     try:
         if store is None or not hasattr(store, 'root') or store.root is None:
-            return []
+            return [], None
         sessions_dir = Path(store.root).parent / _SESSION_HOME_PARENT_DIR
         try:
             if not sessions_dir.is_dir() or sessions_dir.is_symlink():
-                return []
+                return [], None
             entries = sorted(sessions_dir.iterdir(), key=lambda p: p.name)
         except OSError:
-            return []
+            return [], None
 
+        if not entries:
+            return [], None
+
+        shared_task_ids = _list_task_ids(store)
         results = []
         effective_now = (
             datetime.now(timezone.utc).timestamp()
@@ -175,15 +192,27 @@ def classify_homes(store, now=None):
         for entry in entries:
             executor_task_id = entry.name
             try:
-                state = _classify_single_home(entry, store, effective_now, check_lock=True)
+                state = _classify_single_home(
+                    entry,
+                    store,
+                    effective_now,
+                    check_lock=True,
+                    known_task_ids=shared_task_ids,
+                )
                 results.append({'executor_task_id': executor_task_id, 'state': state})
             except Exception:
                 results.append({'executor_task_id': executor_task_id, 'state': 'OPEN'})
 
-        return results
+        return results, shared_task_ids
 
     except Exception:
-        return []
+        return [], None
+
+
+def classify_homes(store, now=None):
+    """List and classify gw-agent-sessions homes without altering disk state."""
+    results, _ = _classify_homes_with_listing(store, now=now)
+    return results
 
 
 def _remove_home(home: Path, sessions_dir: Path, session_id: str | None = None, lock: GwAgentSessionLock | None = None) -> None:
@@ -323,7 +352,7 @@ def sweep(store, now=None, *, runner=None, package_path=None):
             else float(now)
         )
 
-        classified = classify_homes(store, now=effective_now)
+        classified, shared_task_ids = _classify_homes_with_listing(store, now=effective_now)
         results = []
 
         for item in classified:
@@ -369,13 +398,26 @@ def sweep(store, now=None, *, runner=None, package_path=None):
                 continue
 
             try:
-                # Re-check state under lock.
+                # Re-check state under lock. Reuse shared_task_ids when it holds
+                # this home's root Task; otherwise take a fresh listing so a Task
+                # recorded after the sweep began is seen before removal.
+                recheck_task_ids = _USE_STORE_LISTING
+                if shared_task_ids is not None:
+                    try:
+                        pre_binding = read_session_binding(home, executor_task_id=executor_task_id)
+                        if (isinstance(pre_binding, dict) and
+                                pre_binding.get('root_task_id') in shared_task_ids):
+                            recheck_task_ids = shared_task_ids
+                    except Exception:
+                        pass
+
                 rechecked = _classify_single_home(
                     home,
                     store,
                     effective_now,
                     check_lock=False,
                     pre_lock_home_mtime=pre_lock_home_mtime,
+                    known_task_ids=recheck_task_ids,
                 )
                 if rechecked not in ('ENDED', 'ORPHAN_EXPIRED'):
                     lock.release()
