@@ -6,6 +6,7 @@ old run is never replayed and nothing it wrote becomes the ruling.
 """
 
 import hashlib
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -114,6 +115,55 @@ class ArbiterSetAsideTests(_ArbitrateLaunchCase):
                 self.assertEqual(caught.exception.dispute_code,
                                  'ARBITER_RECOVERY_CLAIM_INVALID')
                 self.assertEqual(self._record_bytes(), before)
+
+    def _write_transcript(self, claim, text):
+        folder = (self.repo_root / 'claude-home' / 'projects' /
+                  f"proj-{claim['reviewer_task']}")
+        folder.mkdir(parents=True, exist_ok=True)
+        entry = {'type': 'assistant', 'message': {
+            'role': 'assistant', 'stop_reason': 'end_turn',
+            'content': [{'type': 'text', 'text': text}]}}
+        (folder / f"{claim['native_session_id']}.jsonl").write_text(
+            json.dumps(entry) + '\n', encoding='utf-8')
+
+    def test_dispatched_claude_run_with_unreadable_ruling_is_set_aside(self):
+        # The ended session repeats its ruling line: arbitrate can never collect it.
+        claim = self._seed_arbiter(state='DISPATCHED')
+        self._write_transcript(claim, _ruling_text(
+            actor='Claude', extra='\nRuling: the finding stands as written.'))
+        before = self.store.get(TASK)
+        result, _ = self._recover(claim)
+        self.assertEqual(result['code'], 'ARBITER_SET_ASIDE')
+        self.assertEqual(result['proof'],
+                         'CLAUDE_RULING_UNREADABLE:DISPUTE_RULING_OUTPUT_INVALID')
+        after = self.store.get(TASK)
+        self.assertEqual(after['review_dispatch_claim'], before['review_dispatch_claim'])
+        entry = after['review_disputes'][0]
+        self.assertEqual(entry['state'], 'OPEN')
+        self.assertNotIn('arbiter_claim', entry)
+        self.assertEqual(entry['history'][-1]['event'], 'ARBITER_SET_ASIDE')
+        self.assertEqual(entry['history'][-1]['refs']['claim_sha256'],
+                         task_store._canonical_claim_sha256(claim))
+
+    def test_dispatched_claude_run_with_readable_ruling_is_not_set_aside(self):
+        # A ruling that can be read is collected by arbitrate, never dropped here.
+        claim = self._seed_arbiter(state='DISPATCHED')
+        self._write_transcript(claim, _ruling_text(actor='Claude'))
+        before = self._record_bytes()
+        with self.assertRaises(LLMToolError) as caught:
+            self._recover(claim)
+        self.assertEqual(caught.exception.dispute_code, 'ARBITER_RECOVERY_CLAIM_INVALID')
+        self.assertEqual(self._record_bytes(), before)
+
+    def test_dispatched_claude_run_still_live_is_not_set_aside(self):
+        claim = self._seed_arbiter(state='DISPATCHED')
+        self._write_transcript(claim, _ruling_text(
+            actor='Claude', extra='\nRuling: the finding stands as written.'))
+        before = self._record_bytes()
+        with self.assertRaises(LLMToolError) as caught:
+            self._recover(claim, state='RUNNING')
+        self.assertEqual(caught.exception.dispute_code, NOT_ENDED)
+        self.assertEqual(self._record_bytes(), before)
 
     def test_direct_set_aside_write_is_refused(self):
         claim = self._seed_arbiter()

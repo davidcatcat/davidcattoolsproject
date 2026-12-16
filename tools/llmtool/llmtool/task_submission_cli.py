@@ -1586,8 +1586,9 @@ def add_task_submission_parsers(actions):
     arbitrate.add_argument('--finding', required=True, help='finding ID of the verdict, e.g. F1')
     arbitrate.add_argument('--recover-claim', metavar='REVIEWER_TASK',
                            help=('recover a proved pre-launch refusal, or set aside an '
-                                 'UNKNOWN claim whose started run is proved ended, '
-                                 'without launching'))
+                                 'UNKNOWN claim whose started run is proved ended '
+                                 '(or a dispatched Claude claim whose ended session '
+                                 'holds no readable ruling), without launching'))
     arbitrate.add_argument('--recovery-evidence-ref', help='PM investigation comment URL')
     arbitrate.add_argument('--legacy-source-sha',
                            help='investigated runtime SHA for a receipt-less legacy refusal')

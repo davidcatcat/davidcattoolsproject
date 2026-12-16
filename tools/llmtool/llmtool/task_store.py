@@ -3407,7 +3407,12 @@ def _check_review_disputes_transition(old, new, *, old_claims=None, new_claims=N
         refs = event.get('refs') if type(event.get('refs')) is dict else {}
         session = matching[0].get('native_session_id') if len(matching) == 1 else None
         if (not trusted_arbiter_recovery or
-                len(matching) != 1 or matching[0].get('state') != 'UNKNOWN' or
+                len(matching) != 1 or
+                not (matching[0].get('state') == 'UNKNOWN' or
+                     # A dispatched Claude run whose ended session holds no
+                     # readable ruling is set aside the same way.
+                     (set_aside and matching[0].get('state') == 'DISPATCHED' and
+                      matching[0].get('reviewer') == 'claude-reviewer')) or
                 (set_aside and (type(session) is not str or not session or
                                 matching[0].get('unknown_reason') == 'QUOTA_OR_USAGE_LIMIT' or
                                 refs.get('reviewer_task') != before['arbiter_claim'].get('reviewer_task') or

@@ -82,9 +82,14 @@ def recover(store, task, disputes, index, *, reviewer_task, evidence_ref,
                     pointer == {'reviewer_task': reviewer_task,
                                 'version': claim_version}):
                 found.append(c)
-    if (len(found) == 1 and found[0].get('state') == 'UNKNOWN' and
-            found[0].get('native_session_id') is not None):
+    if (len(found) == 1 and found[0].get('native_session_id') is not None and
+            (found[0].get('state') == 'UNKNOWN' or
+             (found[0].get('state') == 'DISPATCHED' and
+              found[0].get('reviewer') == 'claude-reviewer'))):
         # #4146: the run started; it is set aside only once it is proved ended.
+        # A dispatched Claude run is taken too, but only when its ended session
+        # holds no ruling that can be read (set_aside checks it): a run whose
+        # ruling can be read is collected by arbitrate, never set aside.
         return set_aside(store, task, disputes, index, found[0],
                          reviewer_task=reviewer_task, evidence_ref=evidence_ref,
                          source_sha=source_sha, repository=repository, now=now)
@@ -174,11 +179,34 @@ def run_ended_proof(claim):
     return _CLAUDE_ENDED
 
 
+_CLAUDE_UNREADABLE = 'CLAUDE_RULING_UNREADABLE'
+
+
+def _unreadable_ruling_proof(task, entry, claim):
+    """Fixed proof name for a dispatched Claude run, ended, with no readable ruling.
+
+    Without that fact the claim is refused as before: arbitrate collects a
+    ruling that can be read, and a transcript that cannot be read proves nothing.
+    """
+    from . import dispute_arbiter, role_config
+    from .errors import LLMToolError
+    try:
+        role = role_config.resolve_role('reviewer')
+    except LLMToolError:
+        role = None
+    config_dir = role.get('config_dir') if type(role) is dict else None
+    code = dispute_arbiter.unreadable_ruling_code(task, entry, claim, config_dir)
+    if code is None:
+        dispute_refuse('ARBITER_RECOVERY_CLAIM_INVALID')
+    return _CLAUDE_UNREADABLE + ':' + code
+
+
 def set_aside(store, task, disputes, index, claim, *, reviewer_task, evidence_ref,
               source_sha, repository, now):
-    """#4146: set aside an UNKNOWN arbiter claim whose started run is proved ended.
+    """#4146: set aside an arbiter claim whose started run is proved ended.
 
-    The claim stays in the record as it is; only the dispute's pointer to it
+    The claim is UNKNOWN, or a dispatched Claude claim whose ended session
+    holds no ruling that can be read. The claim stays in the record as it is; only the dispute's pointer to it
     goes, so the dispute stays OPEN and the next arbitrate starts a new run.
     The old run is never replayed and nothing it wrote becomes a ruling.
     """
@@ -193,6 +221,8 @@ def set_aside(store, task, disputes, index, claim, *, reviewer_task, evidence_re
     if parts is None:
         dispute_refuse('ARBITER_RECOVERY_EVIDENCE_REQUIRED')
     proof = run_ended_proof(claim)
+    if claim.get('state') == 'DISPATCHED':
+        proof = _unreadable_ruling_proof(task, entry, claim)
     proof_sha256 = hashlib.sha256(json.dumps(
         {'proof': proof, 'reviewer': claim.get('reviewer'),
          'session': claim['native_session_id']},

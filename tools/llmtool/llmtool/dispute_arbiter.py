@@ -394,6 +394,60 @@ def select_ruling(texts, *, binding_line, actor, finding_id, pr, review_version,
     return None, block, outcome
 
 
+# The fixed refusals that say an ended arbiter session holds no ruling that can
+# be read: none bound to this Task, more than one, or one that fails the checks.
+UNREADABLE_RULING_CODES = frozenset((
+    'ARBITER_RULING_MISSING', 'ARBITER_RULING_AMBIGUOUS', 'DISPUTE_RULING_OUTPUT_INVALID'))
+
+
+def unreadable_ruling_code(task, entry, claim, config_dir):
+    """Name why an ended Claude arbiter session holds no readable ruling, or return None.
+
+    Read only: no store write and no session call. None means the question
+    cannot be answered here (a field is wrong or the transcript cannot be read)
+    or the session holds one valid bound ruling, which the arbitrate step
+    collects. The caller proves that the session has ended.
+    """
+    if type(task) is not dict or type(entry) is not dict or type(claim) is not dict:
+        return None
+    dispute = claim.get('dispute')
+    reviewer_task = claim.get('reviewer_task')
+    session_id = claim.get('native_session_id')
+    if (review_classify.classify_item_kind(claim) != review_classify.KIND_RULING or
+            claim.get('reviewer') != 'claude-reviewer' or
+            type(reviewer_task) is not str or
+            review_transcript._REVIEWER.fullmatch(reviewer_task) is None or
+            type(session_id) is not str or
+            review_transcript._UUID.fullmatch(session_id) is None or
+            type(dispute) is not dict or type(config_dir) is not str or not config_dir):
+        return None
+    pr = dispute.get('pr')
+    finding_id = dispute.get('finding_id')
+    head = dispute.get('head_sha')
+    review_version = dispute.get('review_version')
+    if (type(pr) is not int or isinstance(pr, bool) or
+            type(review_version) is not int or isinstance(review_version, bool) or
+            type(finding_id) is not str or type(head) is not str or
+            pr != entry.get('pr') or finding_id != entry.get('finding_id') or
+            head != entry.get('head_sha') or review_version != entry.get('review_version')):
+        return None
+    task_id = task.get('task_id')
+    run_id = task.get('run_id')
+    binding = task.get('task_binding')
+    contract_digest = binding.get('contract_digest') if type(binding) is dict else None
+    if type(task_id) is not str or type(run_id) is not str or type(contract_digest) is not str:
+        return None
+    transcript = ruling_blocks(session_id, config_dir, reviewer_task)
+    if transcript is None:
+        return None
+    binding_line = task_completion._review_binding_line(
+        task_id, run_id, contract_digest, head).strip()
+    code, _block, _outcome = select_ruling(
+        transcript[1], binding_line=binding_line, actor='Claude', finding_id=finding_id,
+        pr=pr, review_version=review_version, head=head)
+    return code if code in UNREADABLE_RULING_CODES else None
+
+
 def collect_claude_ruling(store, task, entry, claim, *, run=subprocess.run,
                           claude=None, common_dir=None):
     """Collect a DISPATCHED Claude arbiter ruling from its ended session transcript (step 11c).
