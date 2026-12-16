@@ -152,7 +152,8 @@ class OwnRepositoryRulesTests(unittest.TestCase):
             executor.project_id = selected
             executor.llmtool_environment = PROJECT_NO_ENVIRONMENT
             selected_trust = mock.Mock(return_value=SimpleNamespace(
-                project_id=selected, canonical_root=str(repo_root)))
+                project_id=selected, canonical_root=str(repo_root),
+                data_class='INTERNAL', allowed_providers=('claude', 'codex')))
         preflight = (review_cards_fixtures.TASK, executor,
                      review_cards_fixtures.HEAD, 'f' * 40, reviewer_key)
         roles = {

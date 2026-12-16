@@ -67,7 +67,8 @@ class ProjectReviewerWorktreeTests(unittest.TestCase):
         self.runner = Mock(side_effect=self.run_reviewer)
         self.reads = []
         self.load_trust = Mock(return_value=SimpleNamespace(
-            project_id='alpha', canonical_root='/repo'))
+            project_id='alpha', canonical_root='/repo',
+            data_class='INTERNAL', allowed_providers=('codex',)))
         role = {'config_dir': None, 'source': 'builtin', 'model': cards.CODEX_REVIEW_MODEL}
         for item in (
             patch.dict(os.environ, {trust.PROJECT_ENV: 'alpha'}),
