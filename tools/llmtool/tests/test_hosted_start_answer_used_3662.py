@@ -204,6 +204,37 @@ class HostedStartAnswerUsedTests(unittest.TestCase):
                 self.assertEqual(stored['state'], 'RUN_FOUND')
                 self.assertEqual(stored['run_id'], LISTING_RUN_ID)
 
+    def test_untrusted_answer_identity_is_reported_by_the_listing(self):
+        store = self._new_store('tasks-untrusted-answer')
+        paths = []
+
+        def fake_get(path):
+            paths.append(path)
+            if path == rt._HOSTED_WORKFLOW_API_PATH:
+                return {'state': 'active'}
+            nonce = store.get(TASK_ID)['remote_test_dispatches'][0]['nonce']
+            if path == f'actions/runs/{RUN_ID_INT}':
+                return _make_run(RUN_ID_INT, nonce, head_branch='feature/other')
+            if path.startswith(RUNS_PREFIX):
+                return {'total_count': 1, 'workflow_runs': [
+                    _make_run(RUN_ID_INT, nonce, head_branch='feature/other')]}
+            raise AssertionError(f'Unexpected GET path: {path}')
+
+        post = _dispatch_post('DISPATCHED', _answer('ACCEPTED', run_id=RUN_ID_INT))
+        result = self._start(store, fake_get, post)
+        nonce = store.get(TASK_ID)['remote_test_dispatches'][0]['nonce']
+        self.assertEqual(
+            result, ('OUTCOME', 'UNKNOWN', rt.HOSTED_RUN_UNTRUSTED_MATCH, nonce))
+        self.assertEqual(paths, [
+            rt._HOSTED_WORKFLOW_API_PATH,
+            f'actions/runs/{RUN_ID_INT}',
+            f'{RUNS_PREFIX}?event=workflow_dispatch&branch=main'
+            '&per_page=100&page=1',
+        ])
+        stored = store.get(TASK_ID)['remote_test_dispatches'][0]
+        self.assertEqual(stored['state'], 'DISPATCHED')
+        self.assertIsNone(stored['run_id'])
+
     def test_disabled_refusal_stops_like_pre_send_disabled_and_leaves_no_start(self):
         store = self._new_store('tasks-disabled')
 

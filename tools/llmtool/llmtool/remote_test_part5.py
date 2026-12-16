@@ -234,6 +234,8 @@ def _removed_module_names(task, profile):
 
 
 HOSTED_RUN_NOT_LISTED = 'HOSTED_RUN_NOT_LISTED'
+HOSTED_RUN_UNTRUSTED_MATCH = 'HOSTED_RUN_UNTRUSTED_MATCH'
+_HOSTED_UNTRUSTED = HOSTED_RUN_UNTRUSTED_MATCH
 HOSTED_WORKFLOW_NOT_FOUND = 'HOSTED_WORKFLOW_NOT_FOUND'
 HOSTED_INPUT_REFUSED = 'HOSTED_INPUT_REFUSED'
 _HOSTED_REFUSED_OUTCOME_CODES = {
@@ -315,11 +317,17 @@ def _hosted_answer(code, stdout, stderr):
     return _HostedAnswer('REFUSED', reason=_hosted_refusal_reason(message))
 
 
+def _hosted_title_matches(run, nonce):
+    """True when the run's title carries this request's name."""
+    return (isinstance(run, dict) and
+            run.get('display_title') == _HOSTED_TITLE_PREFIX + nonce)
+
+
 def _hosted_run_matches(run, nonce):
     """True when a run passes every check the listing lookup applies on main."""
     if not isinstance(run, dict):
         return False
-    if run.get('display_title') != _HOSTED_TITLE_PREFIX + nonce:
+    if not _hosted_title_matches(run, nonce):
         return False
     if run.get('head_branch') != 'main':
         return False
@@ -388,6 +396,7 @@ def _hosted_find_run(nonce, *, get=None):
     workflow_file = _HOSTED_WORKFLOW_PATH.rsplit('/', 1)[-1]
     base = f'actions/workflows/{workflow_file}/runs?event=workflow_dispatch&branch=main'
     kept = []
+    untrusted = False
     seen = 0
     total_count = None
     for page in range(1, _HOSTED_PAGE_LIMIT + 1):
@@ -410,9 +419,10 @@ def _hosted_find_run(nonce, *, get=None):
         for run in runs:
             if not isinstance(run, dict):
                 return 'UNREADABLE'
-            if not _hosted_run_matches(run, nonce):
-                continue
-            kept.append(run)
+            if _hosted_run_matches(run, nonce):
+                kept.append(run)
+            elif _hosted_title_matches(run, nonce):
+                untrusted = True
         seen += len(runs)
         if len(kept) > 1:
             return 'AMBIGUOUS'
@@ -430,6 +440,8 @@ def _hosted_find_run(nonce, *, get=None):
         # count; a response without total_count is unreadable, not a miss.
         if total_count is None:
             return 'UNREADABLE'
+        if untrusted:
+            return HOSTED_RUN_UNTRUSTED_MATCH
         return None
     return 'AMBIGUOUS'
 
