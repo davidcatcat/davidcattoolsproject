@@ -8,14 +8,15 @@ This page records the state of the command decision work, built on the design no
 - PR 4350 makes every home LLM run prove that reads of sign-in and settings directories are denied, beside writes and Git, and a run whose boundary cannot prove the three is refused before it starts.
 - PR 4357 is the design note, whose local option A and remote option R1 the Advisor ruled in on 2026-12-16.
 - PR 4360 lets a remote run name the boundary points that must be proved, and the host starts nothing when one is not.
+- PR 4362 lets the shared runner ask for the command decision right after it checked the boundary proof, with a hook for the Claude and home LLM routes.
+- PR 4364 makes the setting admit the Owner's acceptance of network use for Claude Developer commands at named remote places.
+- PR 4369 lets the place selection name the points a remote run must prove and decide from the host's returned evidence.
 
 None of these turns commands on for anyone: no caller uses the new steps yet.
 
 ## In flight, not merged
 
-- The shared runner asks for the command decision right after it checked the boundary proof, with a hook for the Claude and home LLM routes.
-- The place selection names the points a remote run must prove and decides from the host's returned evidence.
-- The setting admits the Owner's acceptance of network use for Claude Developer commands at named remote places.
+- The place selection decides a local run's commands from that run's own boundary proof, with nothing calling it yet.
 
 ## Still to cut, in this order
 
