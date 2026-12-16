@@ -261,35 +261,41 @@ class HostedFindRunTests(unittest.TestCase):
         data = {'total_count': 1, 'workflow_runs': [bad_branch_run]}
 
         found = remote_test._hosted_find_run(_NONCE, get=lambda _: data)
-        self.assertIsNone(found)
+        self.assertEqual(found, remote_test.HOSTED_RUN_UNTRUSTED_MATCH)
 
     def test_filter_path(self):
         bad_path_run = self.make_run(path='.github/workflows/other.yml')
         data = {'total_count': 1, 'workflow_runs': [bad_path_run]}
 
         found = remote_test._hosted_find_run(_NONCE, get=lambda _: data)
-        self.assertIsNone(found)
+        self.assertEqual(found, remote_test.HOSTED_RUN_UNTRUSTED_MATCH)
 
     def test_filter_actor(self):
         bad_actor_run = self.make_run(actor='unauthorized_actor')
         data = {'total_count': 1, 'workflow_runs': [bad_actor_run]}
 
         found = remote_test._hosted_find_run(_NONCE, get=lambda _: data)
-        self.assertIsNone(found)
+        self.assertEqual(found, remote_test.HOSTED_RUN_UNTRUSTED_MATCH)
 
     def test_filter_triggering_actor(self):
         bad_triggering_run = self.make_run(triggering_actor='unauthorized_trigger')
         data = {'total_count': 1, 'workflow_runs': [bad_triggering_run]}
 
         found = remote_test._hosted_find_run(_NONCE, get=lambda _: data)
-        self.assertIsNone(found)
+        self.assertEqual(found, remote_test.HOSTED_RUN_UNTRUSTED_MATCH)
 
     def test_none_when_empty_or_no_match(self):
         # Empty runs list
         empty_data = {'total_count': 0, 'workflow_runs': []}
         self.assertIsNone(remote_test._hosted_find_run(_NONCE, get=lambda _: empty_data))
 
-        # Runs present but mismatched
+        # Runs with another name are absent, not untrusted matches.
+        other_name_data = {'total_count': 1, 'workflow_runs': [
+            self.make_run(title='wrong title')]}
+        self.assertIsNone(remote_test._hosted_find_run(
+            _NONCE, get=lambda _: other_name_data))
+
+        # A run carrying the request's name but failing another check is reported.
         mismatched_data = {
             'total_count': 2,
             'workflow_runs': [
@@ -297,7 +303,9 @@ class HostedFindRunTests(unittest.TestCase):
                 self.make_run(title='wrong title'),
             ],
         }
-        self.assertIsNone(remote_test._hosted_find_run(_NONCE, get=lambda _: mismatched_data))
+        self.assertEqual(
+            remote_test._hosted_find_run(_NONCE, get=lambda _: mismatched_data),
+            remote_test.HOSTED_RUN_UNTRUSTED_MATCH)
 
     def test_ambiguous_when_multiple_matches(self):
         run1 = self.make_run(run_id=1001)

@@ -503,7 +503,8 @@ class HostedUnavailableTests(unittest.TestCase):
             self.assert_no_instruction(waited)
 
     def test_no_ec2_instruction_for_unknown_or_untrusted_hosted_run(self):
-        for code in ('HOSTED_RUN_UNKNOWN', 'HOSTED_RUNNER_UNTRUSTED', 'HOSTED_RUN_AMBIGUOUS'):
+        for code in ('HOSTED_RUN_UNKNOWN', 'HOSTED_RUNNER_UNTRUSTED',
+                     'HOSTED_RUN_AMBIGUOUS', 'HOSTED_RUN_UNTRUSTED_MATCH'):
             with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
                 cfg = _write_config(tmp, 'github-hosted')
                 # Two earlier pending attempts are followed by an unknown/untrusted run,

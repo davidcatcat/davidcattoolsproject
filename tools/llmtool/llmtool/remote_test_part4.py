@@ -436,6 +436,8 @@ def _hosted_start(store, task_id, task, *, executor_task, sha, ref, modules,
     run = _hosted_find_run(nonce, get=get)
     if run == 'AMBIGUOUS':
         return ('OUTCOME', 'UNKNOWN', 'HOSTED_RUN_AMBIGUOUS', nonce)
+    if run == _HOSTED_UNTRUSTED:
+        return ('OUTCOME', 'UNKNOWN', run, nonce)
     if run == 'UNREADABLE':
         return ('OUTCOME', 'UNAVAILABLE', 'HOSTED_PENDING', nonce)
     if run is None:

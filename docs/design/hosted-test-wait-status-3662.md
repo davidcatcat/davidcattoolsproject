@@ -20,30 +20,36 @@ time-bound kind are removed and replaced by finding the cause.
 - PR 4372 (P1) keeps, on the side that sends the start request, a small
   closed description of GitHub's answer: accepted with the new run's
   identity, accepted without one, refused with a reason from a short closed
-  list, or no answer. Nothing acts on it yet.
+  list, or no answer.
+- P2a is done: a run identity in the answer is used only after that one run
+  is read and passes the same checks a run found in the listing must pass,
+  and a refusal because the workflow is disabled ends as the disabled
+  workflow already does. GitHub's documentation does not confirm that the
+  answer carries a run identity for the API version llmtool names, so that
+  case may not occur in practice and is harmless when it does not.
+- P2b is done: a refusal for any other reason stops the head with its reason.
+- This piece of P3 is done: a run that matches by name but fails another
+  check (branch, workflow path, actor or triggering actor) is reported as an
+  untrusted match with result not known and its own code, never as absent,
+  never given up by age and never read for a result. A run passing every
+  check still wins.
 
 ## Still counted as unavailable on main, as before
 
 - A listing that cannot be read.
 - A start request that GitHub did not accept, or that was given up.
 
-## In flight, not merged
+## Time bound not built
 
-- Piece P2a, in which a run identity in the answer is used only after that
-  one run is read and passes the same checks a run found in the listing must
-  pass, and a refusal because the workflow is disabled ends as the disabled
-  workflow already does. GitHub's documentation does not confirm that the
-  answer carries a run identity for the API version llmtool names, so that
-  case may not occur in practice and is harmless when it does not.
+The advisor ruled that reading only runs created since the request is not
+built. A run from before the request can never be taken because the request's
+name is new for every start; and a bound by time would compare llmtool's
+clock with GitHub's, so a clock that runs ahead could hide the right run for
+good.
 
-## Still to cut, in this order
+## Still to cut
 
-1. P2b, a refusal for any other reason stops the head with its reason, which
-   needs the advance step and so follows P2a.
-2. P3, the rest of the corrected listing: only runs created since the request,
-   and a run that matches by name but fails another check is reported as such
-   and not as absent.
-3. P4, removing the fixed give-up point.
+1. P4, removing the fixed give-up point.
 
 Advisor's ruling of 2026-12-16 for P4: a start whose answer was lost waits in
 plain view with no clock and no count, and ends when a run appears, the head
