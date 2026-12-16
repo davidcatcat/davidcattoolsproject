@@ -13,6 +13,10 @@ from .task_project_creation_binding import build_task_project_creation_binding
 class ProjectTrustConfig(trust.TrustConfig):
     project_id: str
     checks: tuple
+    # Both None for a project that declared neither; the schema refuses one
+    # without the other.
+    data_class: str | None
+    allowed_providers: tuple | None
 
 
 def load_selected(key, home, uid):
@@ -43,4 +47,6 @@ def load_selected(key, home, uid):
         value["tasks_root"], trust._readonly(value["repository"]),
         trust._readonly(value["ci_trust"]), trust._readonly(value["tools"]),
         binding.trust_sha256, binding.trust_binding_sha256, binding.project_id,
-        trust._readonly(value["checks"]))
+        trust._readonly(value["checks"]),
+        data_class=value.get("data_class"),
+        allowed_providers=trust._readonly(value.get("allowed_providers")))

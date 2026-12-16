@@ -15,7 +15,7 @@ class ProjectProviderAllowanceTest(unittest.TestCase):
             ("agy", "agy", "claude"),
             ("claude-reviewer", "claude", "codex"),
             ("codex-reviewer", "codex", "claude"),
-            ("agy-reviewer", "claude", "agy"),
+            ("agy-reviewer", "agy", "claude"),
             ("gw-agent", "gw-agent", "opencode"),
         ):
             with self.subTest(route=route):
