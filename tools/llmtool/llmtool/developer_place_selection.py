@@ -456,9 +456,19 @@ def _deployment_selection(route, view, account):
                      view=view, names=names, several=len(entries) > 1)
 
 
-def select(route, path, *, config=None, account=None):
+def select(route, path, *, config=None, account=None, commands_only=False):
+    """In commands_only mode return None when no deployment commands are requested.
+
+    The local gateway has no legacy place selector. Even a migrated catalogue
+    can omit its route entirely when it has no command assignment.
+    """
     try:
         view = migration.developer_view(path)
+        if commands_only:
+            assignment = (view.setting.roles.get(worker_key_for(route))
+                          if isinstance(view, migration.View) else None)
+            if not assignment or not assignment.commands:
+                return None
         if isinstance(view, migration.View):
             selection = _deployment_selection(route, view, account)
         else:

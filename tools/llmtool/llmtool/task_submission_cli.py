@@ -11921,6 +11921,37 @@ def _persist_gw_agent_route_refusal(store, task, developer, expected_developer, 
         result_recorded=result_recorded)
 
 
+def _gw_agent_command_decision(store, task, developer):
+    selection = developer_place_selection.select(
+        'gw-agent', Path.home() / '.config/llmtool/gw-agent-route.json', commands_only=True)
+    if selection is None:
+        return None
+    if selection.error:
+        raise RouteError(selection.error)
+
+    def record_decision(decision):
+        # record() otherwise silently skips a store without a writer.
+        if not callable(getattr(store, '_write_sidecar_at', None)):
+            raise RouteError('COMMAND_RECORD_UNAVAILABLE')
+        try:
+            developer_place_selection.record(store, task, developer, decision)
+        except Exception:
+            raise RouteError('COMMAND_RECORD_UNAVAILABLE') from None
+
+    # Only the local position can authorize this executor. Never borrow a
+    # remote place's permission or silently drop a configured refusal.
+    position = len(selection.entries)
+    need = selection.command_need(position)
+    if need == 'off':
+        return None
+    if need != developer_place_selection.NEEDS_PROOF:
+        raise RouteError(need or developer_place_selection.COMMAND_POSITION_INVALID)
+    callback = selection.run_proof_callback(position, on_decision=record_decision)
+    if callback is None:
+        raise RouteError(developer_place_selection.COMMAND_POSITION_INVALID)
+    return callback
+
+
 def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                                expected_failed_developer=None, d6_unchanged=None):
     """Run the company Gw Agent Gateway route against its registered D6 task.
@@ -12304,13 +12335,19 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     site = None
     try:
         execute = run_route if route_runner is None else route_runner
+        command_decision = _gw_agent_command_decision(store, task, developer)
         site = gw_agent_callsite.SessionCallSite(store.root, executor_task_id=registration.task_id, task_id=task['task_id'], repair_excerpt=(None if repair_packet is None else repair_packet['reviewer_text_excerpt_untrusted_data']), data_class=data_class).__enter__()
         if site.is_repair:
             findings = list(site.findings)
             if type(repair_packet) is dict and 'pm_guidance' in repair_packet:
                 findings.append('PM guidance:\n' + repair_packet['pm_guidance'])
             task_input = dict(task_input, task_id=site.gateway_task_id, findings=findings)
-            site.check_scope(task_input)
+        # Session scope includes the command flag. A requested run either
+        # proves it or stops. Only the runner can set it on the actual task.
+        session_scope = (dict(task_input, allow_commands=True)
+                         if command_decision is not None else task_input)
+        if site.is_repair:
+            site.check_scope(session_scope)
         def on_launch():
             # #3781: armed only at the launch boundary (run_route calls this
             # right before the process starts, after every refusal check), so a
@@ -12329,6 +12366,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
         # run_route gets this invocation's own runner; an injected route
         # runner (tests) keeps its own signature.
         route_kwargs = {'runner': process_runner} if route_runner is None else {}
+        if command_decision is not None:
+            route_kwargs['command_decision'] = command_decision
         try:
             result = _run_local_developer_route('gw-agent', route, {
                 'root': registration.root, 'model': model, 'effort': effort,
@@ -12398,7 +12437,7 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
             _attach_developer_reply(developer, reply)
         _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
         _attach_gw_agent_commands(developer, route)
-        site.after_result(result.session_id, task_input)
+        site.after_result(result.session_id, session_scope)
         # #1535: a D6 keeps the first gw-agent session it took. A later PM Task
         # (fresh session, #1509) or repair round there keeps that session; a D6
         # holding another route's session is still refused.
