@@ -29,6 +29,10 @@ In both cases, if a write path is (or may be) left dirty, ``settle`` returns
 carries so the PM can see why the D6 is dirty. Paths outside the write paths
 are never read, saved, restored or removed here; the existing scope checks
 report them.
+
+#4353: the same step settles a Codex Developer run that ended BLOCKED with
+edits in its write paths (``settle_codex_blocked``), saving them to their own
+private directory, so the D6 is clean for the next dispatch.
 """
 
 import hashlib
@@ -57,16 +61,24 @@ _DIFF_HEADER = re.compile(r'diff --git a/(.+) b/(.+)')
 
 
 class _Refused(Exception):
-    """A step that cannot be done safely; the caller keeps every write."""
+    """A step that cannot be done safely; the caller keeps every write.
+
+    ``reason`` is one fixed, content-free code naming the step (#4353), never
+    a path, a message or file content.
+    """
+
+    def __init__(self, reason='SETTLE_REFUSED'):
+        super().__init__(reason)
+        self.reason = reason
 
 
 def _check_path(path):
     if (type(path) is not str or not path or path.startswith('/') or '\\' in path or
             any(ord(char) < 0x20 or ord(char) == 0x7f for char in path)):
-        raise _Refused
+        raise _Refused('PATH_INVALID')
     parts = path.split('/')
     if any(part in ('', '.', '..', '.git') for part in parts):
-        raise _Refused
+        raise _Refused('PATH_INVALID')
     return parts
 
 
@@ -74,7 +86,7 @@ def _git(root, args, **kwargs):
     try:
         return task_completion._git(root, args, **kwargs)
     except Exception:
-        raise _Refused from None
+        raise _Refused('GIT_READ_FAILED') from None
 
 
 def _head_entry(root, head, path):
@@ -85,16 +97,17 @@ def _head_entry(root, head, path):
     if not entries:
         return None
     if len(entries) != 1:
-        raise _Refused
+        raise _Refused('GIT_READ_FAILED')
     try:
         meta, name = entries[0].decode('utf-8', 'strict').split('\t', 1)
         mode, kind, oid = meta.split(' ')
     except ValueError:
-        raise _Refused from None
+        raise _Refused('GIT_READ_FAILED') from None
     except UnicodeError:
-        raise _Refused from None
+        raise _Refused('GIT_READ_FAILED') from None
     if name != path or kind != 'blob' or mode not in _REGULAR_MODES or not oid:
-        raise _Refused   # a symlink, submodule or tree is never restored here
+        # a symlink, submodule or tree is never restored here
+        raise _Refused('PATH_NOT_REGULAR')
     return mode, oid
 
 
@@ -117,13 +130,13 @@ def _open_parent(root_fd, parts, *, create=False):
                 os.mkdir(part, 0o755, dir_fd=fd)
                 child = os.open(part, flags, dir_fd=fd)
             except OSError:
-                raise _Refused from None
+                raise _Refused('PATH_NOT_REGULAR') from None
             os.close(fd)
             fd = child
         opened, fd = fd, None
         return opened
     except OSError:
-        raise _Refused from None
+        raise _Refused('PATH_NOT_REGULAR') from None
     finally:
         if fd is not None:
             os.close(fd)
@@ -140,9 +153,9 @@ def _read_current(root_fd, parts):
         except FileNotFoundError:
             return None
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise _Refused
+            raise _Refused('PATH_NOT_REGULAR')
         if info.st_size > PARTIAL_DIFF_MAX_BYTES * 8:
-            raise _Refused
+            raise _Refused('DIFF_TOO_LARGE')
         fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0),
                      dir_fd=parent)
         try:
@@ -156,7 +169,7 @@ def _read_current(root_fd, parts):
             os.close(fd)
         return b''.join(chunks), bool(info.st_mode & 0o100)
     except OSError:
-        raise _Refused from None
+        raise _Refused('PATH_NOT_REGULAR') from None
     finally:
         os.close(parent)
 
@@ -168,11 +181,11 @@ def _require_text(data):
     sensitive screen cannot read, so it is never saved and never restored.
     """
     if b'\x00' in data:
-        raise _Refused
+        raise _Refused('CONTENT_NOT_TEXT')
     try:
         data.decode('utf-8', 'strict')
     except UnicodeError:
-        raise _Refused from None
+        raise _Refused('CONTENT_NOT_TEXT') from None
 
 
 def _plan(root, root_fd, head, write_paths):
@@ -218,53 +231,55 @@ def _partial_diff(root, head, plan):
         try:
             text = raw.decode('utf-8', 'strict')
         except UnicodeError:
-            raise _Refused from None
+            raise _Refused('CONTENT_NOT_TEXT') from None
         if '\x00' in text or any(line.startswith(('Binary files ', 'GIT binary patch'))
                                  for line in text.splitlines()):
-            raise _Refused
+            raise _Refused('CONTENT_NOT_TEXT')
         standard = f'diff --git a/{path} b/{path}\n'
         null = f'diff --git a/dev/null b/{path}\n'
         if text.startswith(null):
             text = standard + text[len(null):]
         if not text.startswith(standard):
-            raise _Refused
+            raise _Refused('DIFF_INVALID')
         pieces.append(text)
     diff = ''.join(pieces)
     if len(diff.encode('utf-8')) > PARTIAL_DIFF_MAX_BYTES:
-        raise _Refused
+        raise _Refused('DIFF_TOO_LARGE')
     return diff
 
 
 def _screen_diff(diff, root, write_paths):
     """Refuse a diff that carries a credential or names a path outside the D6."""
     if _emitted_sensitive(diff):
-        raise _Refused
+        raise _Refused('DIFF_SENSITIVE')
     for line in diff.splitlines():
         if line.startswith('diff --git '):
             header = _DIFF_HEADER.fullmatch(line)
             if header is None or header[1] != header[2] or header[1] not in write_paths:
-                raise _Refused
+                raise _Refused('DIFF_INVALID')
     outside = {str(root), os.path.realpath(root)}
     home = os.path.expanduser('~')
     if home not in ('', '/', '~'):
         outside.add(home)
     if any(value and value in diff for value in outside):
-        raise _Refused
+        raise _Refused('DIFF_SENSITIVE')
 
 
-def partial_state_path(store, task_id, assignment_id):
+def partial_state_path(store, task_id, assignment_id, *, directory_name=PARTIAL_DIR_NAME):
     """The private file a Task run's saved partial diff is kept in."""
     if (type(task_id) is not str or _ID.fullmatch(task_id) is None or
-            type(assignment_id) is not str or _ID.fullmatch(assignment_id) is None):
-        raise _Refused
+            type(assignment_id) is not str or _ID.fullmatch(assignment_id) is None or
+            directory_name not in (PARTIAL_DIR_NAME, CODEX_BLOCKED_DIR_NAME)):
+        raise _Refused('SETTLE_INPUT_INVALID')
     root = getattr(store, 'root', None)
     if root is None:
-        raise _Refused
-    return Path(root).parent / PARTIAL_DIR_NAME / f'{task_id}.{assignment_id}.json'
+        raise _Refused('SETTLE_INPUT_INVALID')
+    return Path(root).parent / directory_name / f'{task_id}.{assignment_id}.json'
 
 
-def _save(store, task_id, assignment_id, head, plan, diff):
-    target = partial_state_path(store, task_id, assignment_id)
+def _save(store, task_id, assignment_id, head, plan, diff, directory_name=PARTIAL_DIR_NAME):
+    target = partial_state_path(store, task_id, assignment_id,
+                                directory_name=directory_name)
     directory = target.parent
     try:
         try:
@@ -274,7 +289,7 @@ def _save(store, task_id, assignment_id, head, plan, diff):
         info = os.lstat(directory)
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or
                 stat.S_IMODE(info.st_mode) != 0o700):
-            raise _Refused
+            raise _Refused('SAVE_FAILED')
         payload = json.dumps({
             'schema_version': 1, 'task_id': task_id, 'assignment_id': assignment_id,
             'start_head': head,
@@ -295,8 +310,8 @@ def _save(store, task_id, assignment_id, head, plan, diff):
     except _Refused:
         raise
     except OSError:
-        raise _Refused from None
-    return target
+        raise _Refused('SAVE_FAILED') from None
+    return target, hashlib.sha256(diff.encode('utf-8')).hexdigest()
 
 
 def _restore_one(root_fd, parts, change, mode, blob):
@@ -349,7 +364,59 @@ def _open_root(root):
         return os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW |
                        getattr(os, 'O_CLOEXEC', 0))
     except OSError:
-        raise _Refused from None
+        raise _Refused('SETTLE_INPUT_INVALID') from None
+
+
+def _settle(store, *, task_id, assignment_id, root, start_head, write_paths, restore,
+            directory_name=PARTIAL_DIR_NAME):
+    """The shared save-and-restore step. Returns one of
+
+    - ('CLEAN', None): no write path differs from the start head;
+    - ('KEPT', None): a write path differs and ``restore`` is not True, so
+      nothing was touched;
+    - ('SETTLED', (saved file, diff digest)): the diff was saved, then every
+      touched write path was put back and the write paths are clean;
+    - ('REFUSED', reason): a fixed, content-free code; nothing more was
+      deleted after the failing step.
+
+    Never raises and never returns the diff.
+    """
+    root_fd = None
+    try:
+        if (type(root) is not str or not os.path.isabs(root) or
+                type(start_head) is not str or _HEX40.fullmatch(start_head) is None or
+                type(write_paths) not in (list, tuple)):
+            raise _Refused('SETTLE_INPUT_INVALID')
+        root_fd = _open_root(root)
+        # The start head is what the run's writes are measured against; a D6
+        # whose HEAD moved is never restored to it.
+        head = _git(root, ('rev-parse', '--verify', 'HEAD'), limit=4096)
+        if head.strip().decode('ascii', 'replace') != start_head:
+            raise _Refused('D6_HEAD_MOVED')
+        plan = _plan(root, root_fd, start_head, write_paths)
+        if not plan:
+            return 'CLEAN', None
+        if restore is not True:
+            return 'KEPT', None
+        diff = _partial_diff(root, start_head, plan)
+        _screen_diff(diff, root, list(write_paths))
+        saved = _save(store, task_id, assignment_id, start_head, plan, diff,
+                      directory_name)
+        try:
+            for _path, parts, change, mode, blob in plan:
+                _restore_one(root_fd, parts, change, mode, blob)
+        except Exception:
+            raise _Refused('RESTORE_FAILED') from None
+        if _plan(root, root_fd, start_head, write_paths):
+            raise _Refused('D6_STILL_DIRTY')
+        return 'SETTLED', saved
+    except _Refused as exc:
+        return 'REFUSED', exc.reason
+    except Exception:
+        return 'REFUSED', 'SETTLE_REFUSED'
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
 
 
 def settle(store, *, task_id, assignment_id, root, start_head, write_paths, restore):
@@ -363,33 +430,55 @@ def settle(store, *, task_id, assignment_id, root, start_head, write_paths, rest
     first step that fails so nothing more is deleted. Never raises, never
     prints, and never returns the diff.
     """
-    root_fd = None
-    try:
-        if (type(root) is not str or not os.path.isabs(root) or
-                type(start_head) is not str or _HEX40.fullmatch(start_head) is None or
-                type(write_paths) not in (list, tuple)):
-            raise _Refused
-        root_fd = _open_root(root)
-        # The start head is what the run's writes are measured against; a D6
-        # whose HEAD moved is never restored to it.
-        head = _git(root, ('rev-parse', '--verify', 'HEAD'), limit=4096)
-        if head.strip().decode('ascii', 'replace') != start_head:
-            raise _Refused
-        plan = _plan(root, root_fd, start_head, write_paths)
-        if not plan:
-            return None
-        if restore is not True:
-            return DIRTY_AFTER_FAILURE
-        diff = _partial_diff(root, start_head, plan)
-        _screen_diff(diff, root, list(write_paths))
-        _save(store, task_id, assignment_id, start_head, plan, diff)
-        for _path, parts, change, mode, blob in plan:
-            _restore_one(root_fd, parts, change, mode, blob)
-        if _plan(root, root_fd, start_head, write_paths):
-            return DIRTY_AFTER_FAILURE
+    outcome, _detail = _settle(
+        store, task_id=task_id, assignment_id=assignment_id, root=root,
+        start_head=start_head, write_paths=write_paths, restore=restore)
+    return None if outcome in ('CLEAN', 'SETTLED') else DIRTY_AFTER_FAILURE
+
+
+# #4353: a Codex Developer run that ended BLOCKED with edits in its write
+# paths. Its edits are saved beside the Task store, in their own private
+# directory, and the D6 is put back to the commit the run started from, so the
+# next dispatch to the D6 passes its clean-tree check.
+CODEX_BLOCKED_DIR_NAME = 'codex-blocked-diffs'
+# The record's fixed cause codes: the edits were saved and the D6 is clean
+# (the saved file is codex_blocked_state_path(store, task id, assignment id),
+# holding the diff and its digest), or the settle was not done and the D6 is
+# left as the run left it (the reason code goes beside it).
+CODEX_BLOCKED_EDITS_SAVED = 'CODEX_BLOCKED_EDITS_SAVED'
+CODEX_BLOCKED_D6_DIRTY = 'CODEX_BLOCKED_D6_DIRTY'
+# The reason a settle was not started: the run's process end is not confirmed.
+CODEX_RUN_END_UNCONFIRMED = 'RUN_END_UNCONFIRMED'
+
+
+def codex_blocked_state_path(store, task_id, assignment_id):
+    """The private file a blocked Codex run's saved edits are kept in."""
+    return partial_state_path(store, task_id, assignment_id,
+                              directory_name=CODEX_BLOCKED_DIR_NAME)
+
+
+def settle_codex_blocked(store, *, task_id, assignment_id, root, start_head,
+                         write_paths, run_ended):
+    """#4353: save and put back a blocked Codex run's edits in its write paths.
+
+    Returns None when no write path holds an edit (the record stays as on
+    main), ('CODEX_BLOCKED_EDITS_SAVED', diff sha256) when the edits were saved
+    and the write paths are back at ``start_head``, or
+    ('CODEX_BLOCKED_D6_DIRTY', reason) when the settle was not done. Only
+    ``run_ended`` exactly True (the run's process cleanup confirmed) lets
+    anything be touched; otherwise the write paths are only read. A refusal
+    before the first put-back (a moved HEAD, content that is not text or may
+    be sensitive, a save that failed) leaves every file as the run left it.
+    Paths outside ``write_paths`` are never read or written here. Never raises.
+    """
+    outcome, detail = _settle(
+        store, task_id=task_id, assignment_id=assignment_id, root=root,
+        start_head=start_head, write_paths=write_paths, restore=run_ended is True,
+        directory_name=CODEX_BLOCKED_DIR_NAME)
+    if outcome == 'CLEAN':
         return None
-    except Exception:
-        return DIRTY_AFTER_FAILURE
-    finally:
-        if root_fd is not None:
-            os.close(root_fd)
+    if outcome == 'SETTLED':
+        return CODEX_BLOCKED_EDITS_SAVED, detail[1]
+    if outcome == 'KEPT':
+        return CODEX_BLOCKED_D6_DIRTY, CODEX_RUN_END_UNCONFIRMED
+    return CODEX_BLOCKED_D6_DIRTY, detail
