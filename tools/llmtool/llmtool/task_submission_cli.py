@@ -3565,48 +3565,51 @@ def _repair_root_task_refusal(store, task_id):
     Any read failure while scanning to decide the question fails closed with
     ``REPAIR_COUNT_UNAVAILABLE``.
     """
-    if not callable(getattr(store, 'task_ids', None)):
-        return None
+    from .task_store import scans_in_one_pass
+
     try:
-        candidate_ids = list(store.task_ids())
+        if scans_in_one_pass(store):
+            root_id = store.repair_root_id(task_id)
+        else:
+            root_id = _listed_repair_root_id(store, task_id)
     except Exception:
         return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
                 'next': 'REFUSED', 'codes': ['REPAIR_COUNT_UNAVAILABLE'], 'acked': []}
-    for other_id in candidate_ids:
+    if root_id is None:
+        return None
+    return {
+        'task_id': task_id,
+        'root_task_id': root_id,
+        'step': 'REFUSED',
+        'result': None,
+        'next': 'REFUSED',
+        'codes': ['REPAIR_ROOT_TASK_REQUIRED'],
+        'acked': [],
+        'message': (f'REPAIR_ROOT_TASK_REQUIRED: Task {task_id} is a repair Task; '
+                    f'use ROOT Task {root_id}'),
+    }
+
+
+def _listed_repair_root_id(store, task_id):
+    """Keep the public listing and read semantics of custom stores."""
+    if not callable(getattr(store, 'task_ids', None)):
+        return None
+    for other_id in list(store.task_ids()):
         if other_id == task_id:
             continue
-        try:
-            other_record = store.get(other_id)
-        except Exception:
-            return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
-                    'next': 'REFUSED', 'codes': ['REPAIR_COUNT_UNAVAILABLE'], 'acked': []}
-        if type(other_record) is not dict:
-            return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
-                    'next': 'REFUSED', 'codes': ['REPAIR_COUNT_UNAVAILABLE'], 'acked': []}
-        if other_record.get('task_id') == task_id:
+        record = store.get(other_id)
+        if type(record) is not dict:
+            raise ValueError('invalid Task record')
+        if record.get('task_id') == task_id:
             continue
-        other_claims = other_record.get('review_repair_claims')
-        if other_claims is None:
+        claims = record.get('review_repair_claims')
+        if claims is None:
             continue
-        if (type(other_claims) is not list or
-                any(type(item) is not dict for item in other_claims)):
-            return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
-                    'next': 'REFUSED', 'codes': ['REPAIR_COUNT_UNAVAILABLE'], 'acked': []}
-        if any(item.get('repair_task_id') == task_id for item in other_claims):
-            root_id = other_record.get('task_id')
-            if type(root_id) is not str or not root_id:
-                root_id = other_id
-            return {
-                'task_id': task_id,
-                'root_task_id': root_id,
-                'step': 'REFUSED',
-                'result': None,
-                'next': 'REFUSED',
-                'codes': ['REPAIR_ROOT_TASK_REQUIRED'],
-                'acked': [],
-                'message': (f'REPAIR_ROOT_TASK_REQUIRED: Task {task_id} is a repair Task; '
-                            f'use ROOT Task {root_id}'),
-            }
+        if type(claims) is not list or any(type(item) is not dict for item in claims):
+            raise ValueError('invalid repair claims')
+        if any(item.get('repair_task_id') == task_id for item in claims):
+            root_id = record.get('task_id')
+            return root_id if type(root_id) is str and root_id else other_id
     return None
 
 
