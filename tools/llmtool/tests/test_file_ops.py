@@ -112,6 +112,10 @@ class _RepoCase(unittest.TestCase):
         os.makedirs(self.root)
         os.makedirs(self.outside)
         git(self.root, 'init', '-q')
+        # Keep Git from starting auto gc/maintenance (detached by default) in the
+        # temporary repository while it is being removed after a test.
+        git(self.root, 'config', 'gc.auto', '0')
+        git(self.root, 'config', 'maintenance.auto', 'false')
         self.write('README.txt', 'readme\n')
         self.write('docs/a.txt', 'alpha\n')
         self.write('docs/b.txt', 'bravo\n')
