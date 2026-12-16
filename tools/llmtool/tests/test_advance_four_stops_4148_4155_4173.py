@@ -29,18 +29,20 @@ class WorkflowTests(unittest.TestCase):
 
     def test_mac_rerun_waits_only_for_valid_same_head_jobs(self):
         running = dict(mac._make_job('shards (1/2)', None, job_id=301), status='in_progress')
-        for sibling, waits in ((mac._make_job('select'), True),
-                               (mac._make_job('select', head='b' * 40), False),
-                               (mac._make_job('select', None), False)):
+        cases = (
+            (mac._make_job('select'), 'WAITING_CI', ['MAC_CI_RERUN_PENDING']),
+            (mac._make_job('select', head='b' * 40), 'CI_FAILED', None),
+            (mac._make_job('select', None), 'WAITING_CI', [task_advance.MAC_CI_EVIDENCE_UNAVAILABLE]),
+        )
+        for sibling, expected_step, expected_codes in cases:
             with self.subTest(sibling=sibling):
                 get = mac._make_fake_github_get({'total_count': 2, 'jobs': [running, sibling]})
                 repairs = []
                 step, codes, _ = mac._call_route(mac._make_run(), get, repairs)
-                if waits:
-                    self.assertEqual((step, codes), ('WAITING_CI', ['MAC_CI_RERUN_PENDING']))
+                self.assertEqual(step, expected_step)
+                if expected_codes is not None:
+                    self.assertEqual(codes, expected_codes)
                     self.assertEqual(repairs, [])
-                else:
-                    self.assertEqual(step, 'CI_FAILED')
 
 
 class SecurityTests(unittest.TestCase):
