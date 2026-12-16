@@ -255,6 +255,12 @@ class StandaloneTests(unittest.TestCase):
                 os.path.join(llmtool, 'tests', 'test_user_config_plan.py'),
                 # This only creates an empty package dir for gw-agent route setup.
                 os.path.join(llmtool, 'tests', 'test_repair_pm_guidance_3615.py'),
+                # This only imports the gateway contract to read the request shape in a test.
+                os.path.join(llmtool, 'tests', 'test_gw_agent_commands_request_4202.py'),
+                # This only creates an empty package dir in a temporary tree.
+                os.path.join(llmtool, 'tests', 'test_gw_agent_command_records_4202.py'),
+                # This only creates an empty package dir in a temporary tree.
+                os.path.join(llmtool, 'tests', 'test_gw_agent_read_confined_4202.py'),
             }
             self.assertLessEqual(set(hits.stdout.splitlines()), allowed)
 
