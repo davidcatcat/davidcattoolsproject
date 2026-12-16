@@ -2185,12 +2185,7 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         _refuse(CI_REPAIR_PROFILE_INVALID)
     test_failure = (remote_test_receipt is not None or ci_failure is not None or
                     completion_test_failure is not None)
-    if pm_guidance is not None:
-        if test_failure:
-            _refuse('REPAIR_GUIDANCE_INVALID')
-        validated_guidance = _validate_pm_guidance(pm_guidance)
-    else:
-        validated_guidance = None
+    validated_guidance = _validate_pm_guidance(pm_guidance) if pm_guidance is not None else None
     task = store.get(task_id)
     if type(task) is not dict or task.get('task_id') != task_id:
         _refuse('REPAIR_TASK_INVALID')
@@ -2607,8 +2602,6 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                 packet = dict(packet,
                               high_debug_report_untrusted_data=rca_entry['report'][:6000],
                               high_debug_report_sha256=rca_entry['report_sha256'])
-            if validated_guidance is not None:
-                packet = dict(packet, pm_guidance=validated_guidance)
         else:
             test_policy = _policy()
             used = counts['test_fails']
@@ -2642,6 +2635,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             pm_session_id = task.get('pm_session_id')
             if type(pm_session_id) is not str or not pm_session_id:
                 _refuse('REPAIR_TASK_INVALID')
+            # Guidance is bound separately from the base failure identity.
+            packet = dict(packet, pm_guidance=validated_guidance)
             claim['pm_guidance'] = {
                 'pm_session_id': pm_session_id,
                 'recorded_at': claimed_at,
