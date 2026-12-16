@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import hashlib
 import json
 import os
 import re
@@ -10,19 +11,30 @@ import re
 from . import deployment_setting as deployment
 from . import place_catalogue, remote_route_setting as legacy, settings_migration as migration
 from . import test_request
+from .worker_dispatch import worker_key_for
 
 
-def probe_boundary(route, place, spec):
-    """Evidence available at admission, before any host or local process.
+def probe_boundary(route, place, spec, proof=None):
+    """Bind a boundary proof to its profile and the facts it actually proved.
 
-    Neither CLI declares a command boundary. The host's later bwrap /true
+    Without a proof, nothing is attested. The host's later bwrap /true
     checks startup only. It does not test write_paths, protected reads, Git
     or egress. A catalogue declaration is not a probe or a policy digest.
     """
+    proof = proof if isinstance(proof, dict) else {}
+    facts = dict(
+        writes_confined=proof.get('writes_confined') is True,
+        reads_confined=proof.get('reads_confined') is True,
+        git_protected=proof.get('git_protected') is True,
+        network_confined=proof.get('network_confined') is True,
+        probe_verified=proof.get('verified') is True)
+    profile = proof.get('policy_sha256')
+    digest = ''
+    if type(profile) is str and re.fullmatch('[0-9a-f]{64}', profile):
+        payload = json.dumps(dict(policy_sha256=profile, **facts), sort_keys=True)
+        digest = hashlib.sha256(payload.encode('utf-8')).hexdigest()
     return deployment.BoundaryEvidence(
-        place, route, spec.get('confinement') or 'none', '',
-        writes_confined=False, reads_confined=False, git_protected=False,
-        network_confined=False, probe_verified=False)
+        place, route, spec.get('confinement') or 'none', digest, **facts)
 
 
 @dataclass(frozen=True)
@@ -67,7 +79,7 @@ class Selection:
         spec = self.view.places[name]['routes'][self.route]
         evidence = probe_boundary(self.route, name, spec)
         ability = deployment.command_ability(
-            self.view.setting, self.route + '-developer', self.route, name, evidence=evidence)
+            self.view.setting, worker_key_for(self.route), self.route, name, evidence=evidence)
         return Decision('deployment', evidence, ability)
 
     def in_run_tests(self):
@@ -84,7 +96,7 @@ class Selection:
             return None
         try:
             setting = self.view.setting
-            places = sorted(setting.assignment(self.route + '-developer').commands)
+            places = sorted(setting.assignment(worker_key_for(self.route)).commands)
             in_run = setting.tests.in_run
             return bool(places) and all(
                 test_request.resolve_test_route(True, name, in_run) ==
@@ -107,7 +119,7 @@ class Selection:
                 return None
             name = self.names[position]
             setting = self.view.setting
-            commands = setting.assignment(self.route + '-developer').commands
+            commands = setting.assignment(worker_key_for(self.route)).commands
             if name not in commands:
                 return None
             if (test_request.resolve_test_route(True, name, setting.tests.in_run) !=
@@ -175,7 +187,7 @@ def _host(place, route, account):
 
 
 def _deployment_selection(route, view, account):
-    assignment = view.setting.assignment(route + '-developer')
+    assignment = view.setting.assignment(worker_key_for(route))
     names = assignment.places
     if assignment.overflow:
         names += (assignment.overflow,)
@@ -188,8 +200,10 @@ def _deployment_selection(route, view, account):
             # The local executor has no "full, nothing started" outcome.
             # Nothing following it can be reached by either route.
             break
-        entries.append(_host(place, route, account))
-    if entries:
+        # The gateway's checked catalogue entry has an environment reference,
+        # not a config directory. It cannot be a legacy CLI launch entry.
+        entries.append(place if route == 'gw-agent' else _host(place, route, account))
+    if entries and route != 'gw-agent':
         entries = legacy._checked_entries(entries)
     return Selection(route, tuple(entries), bool(entries) and len(entries) < len(names),
                      view=view, names=names, several=len(entries) > 1)
