@@ -141,6 +141,7 @@ def agy_quota_retry_pending_record():
                 'session_id': 'agy-session-1',
             },
             'execution': {
+                'status': 'BLOCKED',
                 'native_session_id': None,
                 'process_exit_code': None,
                 'stdout_sha256': None,
