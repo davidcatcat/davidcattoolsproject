@@ -110,7 +110,7 @@ class _CardsCase(unittest.TestCase):
                 review_dispatch._REVIEW_RULES_FOOTER)
 
     def _dispatch(self, root, reviewer_key, store, *, create=None, send=None, bind=None,
-                  runner=None, renderer=None):
+                  runner=None, renderer=None, claude=None):
         """Run dispatch_review with every external step injected or patched."""
         executor = SimpleNamespace(root=str(root), common_dir=str(root / '.git'))
         preflight = (TASK, executor, HEAD, 'f' * 40, reviewer_key)
@@ -128,7 +128,8 @@ class _CardsCase(unittest.TestCase):
                 patch.object(review_dispatch.role_config, 'resolve_role',
                              side_effect=lambda role: roles[role]), \
                 patch.object(review_dispatch.task_completion, 'read_d6_registration',
-                             return_value=SimpleNamespace(root=str(self.tmp / 'reviewer'))):
+                             return_value=SimpleNamespace(root=str(self.tmp / 'reviewer'))), \
+                patch.object(review_dispatch, '_security_diff_section', return_value=''):
             return review_dispatch.dispatch_review(
                 store=store, task_id=TASK, executor_task='executor-d6', pr_number=42,
                 version=1, reviewer=reviewer_key,
@@ -136,7 +137,7 @@ class _CardsCase(unittest.TestCase):
                 create_d6=create or (lambda **_kw: None),
                 dispatch_session=send or (lambda **_kw: 'native-session'),
                 bind_session=bind or (lambda **_kw: None),
-                codex_runner=runner,
+                codex_runner=runner, claude_runner=claude,
                 prompt_renderer=renderer or (lambda *_args: RENDERED))
 
 
@@ -189,9 +190,11 @@ class PromptAndClaimTests(_CardsCase):
         self.assertIn('candidate content', review_dispatch._REVIEW_RULES_HEADER)
         prompts = {}
 
-        def send(**kwargs):
+        def claude_run(**kwargs):
+            # #4203 1B: a Claude formal review runs once in the foreground.
             prompts['claude'] = kwargs['prompt']
-            return 'native-session'
+            return {'thread_id': 'native-session', 'verdict': 'PASS',
+                    'review_text': 'Plain review text for the test.'}
 
         def runner(**kwargs):
             prompts['codex'] = kwargs['prompt']
@@ -199,10 +202,10 @@ class PromptAndClaimTests(_CardsCase):
                     'review_text': 'Plain review text for the test.'}
 
         claude_store, codex_store = _Store(), _Store()
-        claude = self._dispatch(root, 'claude-reviewer', claude_store, send=send)
+        claude = self._dispatch(root, 'claude-reviewer', claude_store, claude=claude_run)
         codex = self._dispatch(root, 'codex-reviewer', codex_store, runner=runner)
 
-        self.assertEqual(claude['state'], 'DISPATCHED')
+        self.assertEqual(claude['state'], 'COMPLETED')
         self.assertEqual(codex['state'], 'COMPLETED')
         self.assertEqual(prompts['claude'], prompts['codex'])
         self.assertEqual(prompts['claude'], expected + RENDERED)

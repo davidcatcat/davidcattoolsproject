@@ -203,7 +203,7 @@ class CodexReviewerQuotaTests(unittest.TestCase):
         return _preflight
 
     def _dispatch(self, store, *, author='non_claude', version=1, kind='formal',
-                  reviewer=None, proc=None, dispatch_session=None):
+                  reviewer=None, proc=None, dispatch_session=None, claude_runner=None):
         """Run the real dispatch with fake launchers; return (result, error)."""
         created, launched = [], []
 
@@ -212,6 +212,10 @@ class CodexReviewerQuotaTests(unittest.TestCase):
             if dispatch_session is None:
                 raise AssertionError('no Claude Reviewer session expected')
             return dispatch_session(**kwargs)
+
+        def _claude(**kwargs):
+            launched.append(kwargs)
+            return claude_runner(**kwargs)
 
         def _run(*_args, **_kwargs):
             if proc is None:
@@ -234,6 +238,9 @@ class CodexReviewerQuotaTests(unittest.TestCase):
                 patch.object(review_dispatch.task_completion, 'read_d6_registration',
                              return_value=SimpleNamespace(root='/repo/reviewer')), \
                 patch.object(review_dispatch.shutil, 'which', return_value='/fake/cli'), \
+                patch.object(review_dispatch, '_security_diff_section',
+                             new=((lambda *_a: '') if claude_runner is not None
+                                  else review_dispatch._security_diff_section)), \
                 patch.object(review_dispatch.developer_routes, 'role_timeout',
                              return_value=60), \
                 patch.object(review_dispatch.subprocess, 'run', side_effect=_run):
@@ -244,6 +251,7 @@ class CodexReviewerQuotaTests(unittest.TestCase):
                     github_get=_no_rule_files_github_get(),
                     create_d6=lambda **kw: created.append(kw),
                     dispatch_session=_send,
+                    claude_runner=_claude if claude_runner is not None else None,
                     bind_session=lambda **_: None,
                     prompt_renderer=lambda *_: 'prompt')
             except LLMToolError as exc:
@@ -293,10 +301,14 @@ class CodexReviewerQuotaTests(unittest.TestCase):
         task = _author(store.get(TASK), 'non_claude')
         self.assertEqual(self._select(task, store, 'formal'), 'claude-reviewer')
 
+        # #4203 1B: a Claude formal review runs once in the foreground.
+        from test_claude_reviewer_synchronous_4203 import formal_answer
         result, error, created, launched = self._dispatch(
-            store, version=2, kind='formal', dispatch_session=lambda **_: SESSION)
+            store, version=2, kind='formal',
+            claude_runner=lambda **kw: formal_answer(
+                kw['task'], kw['head'], kw['version'], session=SESSION))
         self.assertIsNone(error)
-        self.assertEqual(result['state'], 'DISPATCHED')
+        self.assertEqual(result['state'], 'COMPLETED')
         self.assertEqual(result['version'], 2)
         self.assertEqual([item['reviewer_key'] for item in created], ['claude-reviewer'])
         self.assertEqual(len(launched), 1)
