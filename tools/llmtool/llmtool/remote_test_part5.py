@@ -296,6 +296,10 @@ def _hosted_find_run(nonce, *, get=None):
     if len(kept) == 1:
         return kept[0]
     if len(kept) == 0:
+        # A miss is a confirmed absence only when the listing reported its
+        # count; a response without total_count is unreadable, not a miss.
+        if total_count is None:
+            return 'UNREADABLE'
         return None
     return 'AMBIGUOUS'
 

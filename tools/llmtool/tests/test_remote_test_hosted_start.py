@@ -186,7 +186,7 @@ class RemoteTestHostedStartTests(unittest.TestCase):
             return 'DISPATCHED'
 
         def fake_get_empty(path):
-            return {'workflow_runs': []}
+            return {'total_count': 0, 'workflow_runs': []}
 
         # Young: 10 minutes elapsed (< 30 minutes)
         young_time = base_time + timedelta(minutes=10)
