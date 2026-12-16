@@ -4,6 +4,7 @@ import base64
 import fcntl
 import hashlib
 import contextlib
+import contextvars
 from datetime import datetime, timedelta, timezone
 import io
 import importlib.util
@@ -64,10 +65,127 @@ _HEX40 = re.compile(r'[0-9a-f]{40}')
 
 _REMOTE_GIT_COMMANDS = frozenset(('push', 'fetch', 'pull', 'ls-remote', 'clone'))
 _PUSH_IDENTITY_MARKER = b'llmtool: GITHUB_AI_IDENTITY_REFUSED'
+_PROJECT_GIT_SAFE = contextvars.ContextVar('_PROJECT_GIT_SAFE', default=False)
+_PROJECT_GIT_ARGS = (
+    '--no-optional-locks',
+    '--no-replace-objects',
+    '-c', 'core.fsmonitor=false',
+    '-c', 'core.hooksPath=/dev/null',
+    '-c', 'commit.gpgsign=false',
+    '-c', 'tag.gpgsign=false',
+    '-c', 'gc.auto=0',
+)
+_PROJECT_GIT_ENV_OVERRIDES = {
+    'GIT_CONFIG_NOSYSTEM': '1',
+    'GIT_CONFIG_GLOBAL': os.devnull,
+    'GIT_ATTR_NOSYSTEM': '1',
+    'GIT_OPTIONAL_LOCKS': '0',
+    'GIT_NO_LAZY_FETCH': '1',
+    'GIT_TERMINAL_PROMPT': '0',
+    'GIT_PAGER': 'cat',
+    'PAGER': 'cat',
+}
+_PROJECT_PROGRAM_CONFIG_RE = re.compile(
+    r'filter\..*|include\..*|includeif\..*|submodule\..*|alias\..*|pager\..*|'
+    r'credential\..*|gpg\..*|commit\.gpgsign|tag\.gpgsign|'
+    r'diff\.external|diff\..+\.(?:textconv|command)|difftool\..*|'
+    r'merge\..+\.driver|mergetool\..*|guitool\..*|browser\..*|man\..*|web\..*|'
+    r'core\.(?:hookspath|sshcommand|editor|pager|askpass|gitproxy|'
+    r'alternaterefscommand|fsmonitor)|sequence\.editor|uploadpack\.packobjectshook|'
+    r'extensions\.partialclone|trailer\..+\.command|'
+    r'remote\..+\.(?:uploadpack|receivepack|vcs|promisor|partialclonefilter)',
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+@contextlib.contextmanager
+def _project_git_safe_context():
+    token = _PROJECT_GIT_SAFE.set(True)
+    try:
+        yield
+    finally:
+        _PROJECT_GIT_SAFE.reset(token)
+
+
+def _project_protected_git(root, *args):
+    env = {
+        'PATH': '/usr/bin:/bin',
+        'HOME': os.path.expanduser('~'),
+        'LC_ALL': 'C',
+        **_PROJECT_GIT_ENV_OVERRIDES,
+    }
+    try:
+        return subprocess.run(
+            ['/usr/bin/git', '--no-optional-locks', '--no-replace-objects',
+             '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
+             *args],
+            cwd=str(root),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _project_git_safe(root):
+    """Refuse a project worktree whose Git settings or hooks could run a program."""
+    if not task_end_worktrees.project_git_reads_safe(root):
+        return False
+    config = _project_protected_git(root, 'config', '--list', '-z', '--show-scope')
+    if config is None or config.returncode != 0:
+        return False
+    raw = getattr(config, 'stdout', None)
+    if type(raw) is not bytes or (raw and not raw.endswith(b'\0')):
+        return False
+    fields = raw.split(b'\0')[:-1]
+    if len(fields) % 2:
+        return False
+    for scope, entry in zip(fields[::2], fields[1::2]):
+        if scope == b'command':
+            continue
+        key = entry.partition(b'\n')[0].decode('utf-8', 'surrogateescape')
+        if not key or _PROJECT_PROGRAM_CONFIG_RE.fullmatch(key):
+            return False
+    hooks_proc = _project_protected_git(root, 'rev-parse', '--git-path', 'hooks')
+    if hooks_proc is None or hooks_proc.returncode != 0:
+        return False
+    hooks_raw = getattr(hooks_proc, 'stdout', None)
+    if type(hooks_raw) is not bytes:
+        return False
+    hooks_rel = hooks_raw.decode('utf-8', 'surrogateescape').strip()
+    if not hooks_rel:
+        return False
+    hooks_dir = Path(hooks_rel)
+    if not hooks_dir.is_absolute():
+        hooks_dir = Path(root) / hooks_dir
+    try:
+        if hooks_dir.is_symlink():
+            return False
+        if hooks_dir.exists():
+            if not hooks_dir.is_dir():
+                return False
+            with os.scandir(hooks_dir) as entries:
+                for entry in entries:
+                    if entry.name.endswith('.sample'):
+                        continue
+                    if entry.is_symlink():
+                        return False
+                    if entry.is_file(follow_symlinks=False):
+                        mode = entry.stat(follow_symlinks=False).st_mode
+                        if mode & 0o111:
+                            return False
+    except OSError:
+        return False
+    return True
 
 
 def _publish_run_git(root, args):
-    cmd = ['git', *args]
+    project_safe = _PROJECT_GIT_SAFE.get()
+    cmd = ['git', *_PROJECT_GIT_ARGS, *args] if project_safe else ['git', *args]
     if args and args[0] in _REMOTE_GIT_COMMANDS:
         try:
             env = verified_ai_env()
@@ -77,6 +195,8 @@ def _publish_run_git(root, args):
             # exception text) so _publish_push_cause reports AUTHENTICATION.
             marker = _PUSH_IDENTITY_MARKER if args[0] == 'push' else b''
             return subprocess.CompletedProcess(cmd, 2, stdout=b'', stderr=marker)
+        if project_safe:
+            env = dict(env, **_PROJECT_GIT_ENV_OVERRIDES)
         # #3318: only a push keeps its stderr, and only so _publish_push_cause can
         # match fixed patterns. The text stays in this result object: it is never
         # stored, printed or reported.
@@ -84,9 +204,12 @@ def _publish_run_git(root, args):
                               stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE if args[0] == 'push' else subprocess.DEVNULL,
                               check=False, timeout=30, env=env)
+    run_kwargs = {}
+    if project_safe:
+        run_kwargs['env'] = dict(os.environ, **_PROJECT_GIT_ENV_OVERRIDES)
     return subprocess.run(cmd, cwd=root, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          check=False, timeout=30)
+                          check=False, timeout=30, **run_kwargs)
 
 
 def _publish_run_gh(root, args):
@@ -6094,8 +6217,24 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
                 for path in write_paths)):
         raise _PublishRefusal('PUBLISH_BINDING_UNAVAILABLE')
     project = _publish_project_id(record, d6)
-    if project is not None and not task_end_worktrees.project_git_reads_safe(root):
+    if project is not None and not _project_git_safe(root):
         raise _PublishRefusal('D6_PROJECT_GIT_PROGRAM_CONFIGURED')
+    with _project_git_safe_context() if project is not None else contextlib.nullcontext():
+        return _publish_task_with_project(
+            record, d6, executor_task, project=project,
+            git_runner=git_runner, gh_runner=gh_runner,
+            record_result_call=record_result_call)
+
+
+def _publish_task_with_project(record, d6, executor_task, *, project, git_runner,
+                               gh_runner, record_result_call):
+    """Execute _publish_task after project binding and Git safety checks."""
+    task_id = record.get('task_id')
+    root = d6.get('root')
+    branch = d6.get('branch')
+    common_dir = d6.get('common_dir')
+    developer = record.get('developer')
+    write_paths = developer.get('write_paths')
     canonical_root = str(Path(common_dir).parent)
     actual_root = _publish_command(git_runner, root, ['rev-parse', '--show-toplevel'])
     actual_branch = _publish_command(git_runner, root, ['branch', '--show-current'])
@@ -8786,12 +8925,16 @@ def _guidance_candidate(d6, pr, runner, *, plan):
         if (not snapshot.clean or snapshot.branch != branch or snapshot.head != head or
                 snapshot.common_dir != d6['common_dir']):
             return None
+        if d6.get('project_id') is not None and not _project_git_safe(root):
+            return None
         main = task_completion.read_authenticated_main_sha()
         if not task_completion._commit_present(root, main):
             if plan:
                 return None
-            _publish_command(runner, root, ['fetch', '--no-auto-gc', '--no-tags',
-                                            '--no-write-fetch-head', 'origin', main])
+            with (_project_git_safe_context()
+                  if d6.get('project_id') is not None else contextlib.nullcontext()):
+                _publish_command(runner, root, ['fetch', '--no-auto-gc', '--no-tags',
+                                                '--no-write-fetch-head', 'origin', main])
         if guidance_conflict.can_resolve(root, head, main):
             return main
     except Exception:
@@ -8819,38 +8962,39 @@ def _resolve_guidance(record, store, d6, number, main, runner, guard, record_res
                 type(paths) is not list or not guidance_refresh.GUIDANCE_FILES.intersection(paths)):
             return _advance_refused(task_id, 'PUBLISH_BINDING_UNAVAILABLE')
         project = _publish_project_id(record, d6)
-        if project is not None and not task_end_worktrees.project_git_reads_safe(root):
+        if project is not None and not _project_git_safe(root):
             raise _PublishRefusal('D6_PROJECT_GIT_PROGRAM_CONFIGURED')
-        guard()
-        _require_published_head(runner, root, branch, old)
-        candidate = guidance_conflict.build(root, old, main)
-        current = _pr_snapshot(number, get)
-        if (not _pr_open_for_head(current, number, old) or
-                current['head']['ref'] != branch or current['base']['ref'] != 'main' or
-                current['head']['repo']['full_name'] != task_completion._trusted_slug()):
-            return _advance_refused(task_id, 'PUBLISH_HEAD_MOVED')
-        snapshot = task_completion.collect_git_snapshot(root)
-        if (not snapshot.clean or snapshot.head != old or snapshot.branch != branch or
-                snapshot.common_dir != d6['common_dir'] or
-                task_completion.read_authenticated_main_sha() != main):
-            return _advance_refused(task_id, 'PUBLISH_HEAD_MOVED')
-        _require_published_head(runner, root, branch, old)
-        # Push the verified object first. An interrupted local update can then
-        # use normal publish's trusted-main adoption on the next advance.
-        _publish_command(runner, root, ['push', 'origin', f'{candidate}:refs/heads/{branch}'],
-                         code='PUBLISH_PUSH_FAILED', cause=True)
-        _publish_command(runner, root, ['merge', '--ff-only', '--no-overwrite-ignore', candidate])
-        _require_published_head(runner, root, branch, candidate)
-        guard()
-        record_kwargs = {'task_id': d6['task_id'],
-                         'canonical_root': str(Path(d6['common_dir']).parent),
-                         'root': root, 'write_paths': paths}
-        if project is not None:
-            record_kwargs['project'] = project
-        recorded = (record_result or _record_d6_result)(**record_kwargs)
-        if recorded not in (None, candidate):
-            return _advance_refused(task_id, 'PUBLISH_RESULT_RECORD_FAILED')
-        store.record_published_pr(task_id, number, candidate)
+        with _project_git_safe_context() if project is not None else contextlib.nullcontext():
+            guard()
+            _require_published_head(runner, root, branch, old)
+            candidate = guidance_conflict.build(root, old, main)
+            current = _pr_snapshot(number, get)
+            if (not _pr_open_for_head(current, number, old) or
+                    current['head']['ref'] != branch or current['base']['ref'] != 'main' or
+                    current['head']['repo']['full_name'] != task_completion._trusted_slug()):
+                return _advance_refused(task_id, 'PUBLISH_HEAD_MOVED')
+            snapshot = task_completion.collect_git_snapshot(root)
+            if (not snapshot.clean or snapshot.head != old or snapshot.branch != branch or
+                    snapshot.common_dir != d6['common_dir'] or
+                    task_completion.read_authenticated_main_sha() != main):
+                return _advance_refused(task_id, 'PUBLISH_HEAD_MOVED')
+            _require_published_head(runner, root, branch, old)
+            # Push the verified object first. An interrupted local update can then
+            # use normal publish's trusted-main adoption on the next advance.
+            _publish_command(runner, root, ['push', 'origin', f'{candidate}:refs/heads/{branch}'],
+                             code='PUBLISH_PUSH_FAILED', cause=True)
+            _publish_command(runner, root, ['merge', '--ff-only', '--no-overwrite-ignore', candidate])
+            _require_published_head(runner, root, branch, candidate)
+            guard()
+            record_kwargs = {'task_id': d6['task_id'],
+                             'canonical_root': str(Path(d6['common_dir']).parent),
+                             'root': root, 'write_paths': paths}
+            if project is not None:
+                record_kwargs['project'] = project
+            recorded = (record_result or _record_d6_result)(**record_kwargs)
+            if recorded not in (None, candidate):
+                return _advance_refused(task_id, 'PUBLISH_RESULT_RECORD_FAILED')
+            store.record_published_pr(task_id, number, candidate)
     except _PublishRefusal as exc:
         return _publish_refusal_result(store, task_id, exc)
     except Exception:

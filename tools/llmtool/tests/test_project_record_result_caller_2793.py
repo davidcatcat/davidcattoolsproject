@@ -496,5 +496,98 @@ class ProjectRecordResultCallerTests(unittest.TestCase):
                 self.assertEqual(self.recorded, [])
 
 
+    def _write_executable_hook(self, hooks_dir, hook_name, marker_path):
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        hook_file = hooks_dir / hook_name
+        hook_file.write_text(
+            f'#!/bin/sh\necho ran > "{marker_path}"\nexit 0\n',
+            encoding='utf-8',
+        )
+        hook_file.chmod(0o755)
+        return hook_file
+
+    def test_publish_project_hooks_path_does_not_run_commit_hook(self):
+        hooks_dir = self.root / '.githooks'
+        marker = self.base / 'hook_ran.txt'
+        self._write_executable_hook(hooks_dir, 'pre-commit', marker)
+        self.git(['config', 'core.hooksPath', str(hooks_dir)], cwd=self.root)
+        (self.root / 'allowed.txt').write_text('hooksPath change\n', encoding='utf-8')
+        before_head = self.head()
+        with self.assertRaises(task_advance._PublishRefusal) as caught:
+            self._publish(
+                d6_project=PROJECT_KEY,
+                task_project=PROJECT_KEY,
+                selected_project=PROJECT_KEY,
+            )
+        self.assertEqual(caught.exception.code, 'D6_PROJECT_GIT_PROGRAM_CONFIGURED')
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.recorded, [])
+        self.assertEqual(self.git_calls, [])
+        self.assertEqual(self.head(), before_head)
+        self.assertEqual(self.git(['diff', '--cached', '--name-only'], cwd=self.root), '')
+
+    def test_publish_project_default_hooks_dir_executable_hook_refused(self):
+        hooks_dir = self.root / '.git' / 'hooks'
+        marker = self.base / 'default_hook_ran.txt'
+        self._write_executable_hook(hooks_dir, 'pre-commit', marker)
+        (self.root / 'allowed.txt').write_text('default hook change\n', encoding='utf-8')
+        before_head = self.head()
+        with self.assertRaises(task_advance._PublishRefusal) as caught:
+            self._publish(
+                d6_project=PROJECT_KEY,
+                task_project=PROJECT_KEY,
+                selected_project=PROJECT_KEY,
+            )
+        self.assertEqual(caught.exception.code, 'D6_PROJECT_GIT_PROGRAM_CONFIGURED')
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.recorded, [])
+        self.assertEqual(self.git_calls, [])
+        self.assertEqual(self.head(), before_head)
+        self.assertEqual(self.git(['diff', '--cached', '--name-only'], cwd=self.root), '')
+
+    def test_guidance_refresh_project_hooks_path_does_not_run_hook(self):
+        main_sha, old_head = self._setup_guidance_conflict()
+        hooks_dir = self.root / '.githooks'
+        marker = self.base / 'guidance_hook_ran.txt'
+        self._write_executable_hook(hooks_dir, 'post-merge', marker)
+        self.git(['config', 'core.hooksPath', str(hooks_dir)], cwd=self.root)
+        self.recorded.clear()
+        result = self._run_guidance(
+            main_sha,
+            old_head,
+            d6_project=PROJECT_KEY,
+            task_project=PROJECT_KEY,
+            selected_project=PROJECT_KEY,
+        )
+        self.assertEqual(result.get('codes'), ['D6_PROJECT_GIT_PROGRAM_CONFIGURED'])
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.recorded, [])
+
+    def test_publish_run_git_project_safe_context_disables_hooks_and_global_config(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((list(cmd), kwargs.get('env')))
+            return subprocess.CompletedProcess(cmd, 0, stdout=b'', stderr=b'')
+
+        with patch.object(task_advance.subprocess, 'run', side_effect=fake_run):
+            task_advance._publish_run_git(str(self.root), ['status'])
+            with task_advance._project_git_safe_context():
+                task_advance._publish_run_git(str(self.root), ['commit', '-m', 'msg'])
+        self.assertEqual(calls[0][0], ['git', 'status'])
+        self.assertIsNone(calls[0][1])
+        protected_cmd, protected_env = calls[1]
+        self.assertEqual(protected_cmd[0], 'git')
+        self.assertEqual(protected_cmd[-3:], ['commit', '-m', 'msg'])
+        self.assertIn('--no-optional-locks', protected_cmd)
+        self.assertIn('--no-replace-objects', protected_cmd)
+        self.assertIn('core.hooksPath=/dev/null', protected_cmd)
+        self.assertIn('core.fsmonitor=false', protected_cmd)
+        self.assertIn('commit.gpgsign=false', protected_cmd)
+        self.assertIn('tag.gpgsign=false', protected_cmd)
+        self.assertEqual(protected_env.get('GIT_CONFIG_NOSYSTEM'), '1')
+        self.assertEqual(protected_env.get('GIT_CONFIG_GLOBAL'), os.devnull)
+
+
 if __name__ == '__main__':
     unittest.main()
