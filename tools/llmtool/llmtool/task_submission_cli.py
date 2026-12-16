@@ -17191,7 +17191,7 @@ def run_task_direct_result_event(task_id, executor_task_id, *, store=None,
             (task.get('pm_route_binding') is None and not _active_pm_runtime(task))):
         raise LLMToolError('direct Executor result callback is unavailable')
     from . import task_advance  # task_advance imports this module at load time.
-    if task_advance._continuation_result_empty(task, store=store):
+    if task_advance._continuation_result_empty_for_store(task, store):
         # #3490: a continuation result that changed nothing is refused where the
         # result is taken, by the same classification advance uses, before any
         # claim, test run, PM call or review hand-off. Nothing is written, so the

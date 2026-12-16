@@ -7,6 +7,7 @@ import contextlib
 from datetime import datetime, timedelta, timezone
 import io
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -11029,6 +11030,21 @@ def _continuation_result_empty(record, *, store=None):
     return not _is_carried_spec_correction_original(record, store)
 
 
+def _continuation_result_empty_for_store(record, store):
+    """Call _continuation_result_empty, passing store when the callable accepts it.
+
+    Test doubles from before #4344 may patch _continuation_result_empty with a
+    one-argument function (record).
+    """
+    try:
+        accepts_store = 'store' in inspect.signature(_continuation_result_empty).parameters
+    except (TypeError, ValueError):
+        accepts_store = False
+    if accepts_store:
+        return _continuation_result_empty(record, store=store)
+    return _continuation_result_empty(record)
+
+
 def _continuation_empty_refusal(task_id):
     """The refusal for an empty continuation result; it writes no Task record.
 
@@ -11925,7 +11941,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         return consume(
             {'task_id': task_id, 'step': 'D6_BINDING_UNAVAILABLE', 'result': None,
              'next': 'D6_BINDING_UNAVAILABLE', 'codes': [code]}, record, store, None)
-    if _continuation_result_empty(record, store=store):
+    if _continuation_result_empty_for_store(record, store):
         # #3490: an empty continuation result is refused here, before any publish,
         # test, review or repair step is spent on it. Nothing is written.
         ack_context['failed'] = True
