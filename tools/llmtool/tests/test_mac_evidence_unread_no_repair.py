@@ -118,6 +118,7 @@ def _advance_merge(github_get, *, record=None):
             'task_id': TASK_ID,
             'run_id': '2' * 32,
             'developer': {
+                'state': 'DEVELOPER_RESPONDED',
                 'provider_profile': 'custom',
                 'read_paths': ['tools/llmtool/llmtool/task_advance.py'],
                 'write_paths': ['tools/llmtool/llmtool/task_advance.py'],
@@ -168,6 +169,7 @@ def _advance_ordinary(github_get, *, record=None):
             'task_id': TASK_ID,
             'run_id': '2' * 32,
             'developer': {
+                'state': 'DEVELOPER_RESPONDED',
                 'provider_profile': 'custom',
                 'read_paths': ['tools/llmtool/llmtool/task_advance.py'],
                 'write_paths': ['tools/llmtool/llmtool/task_advance.py'],
