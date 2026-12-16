@@ -547,7 +547,7 @@ class ProjectRecordResultCallerTests(unittest.TestCase):
 
     def test_guidance_refresh_project_hooks_path_does_not_run_hook(self):
         main_sha, old_head = self._setup_guidance_conflict()
-        hooks_dir = self.root / '.githooks'
+        hooks_dir = self.base / 'guidance-hooks'
         marker = self.base / 'guidance_hook_ran.txt'
         self._write_executable_hook(hooks_dir, 'post-merge', marker)
         self.git(['config', 'core.hooksPath', str(hooks_dir)], cwd=self.root)
