@@ -12,17 +12,23 @@ This page records the state of the command decision work, built on the design no
 - PR 4364 makes the setting admit the Owner's acceptance of network use for Claude Developer commands at named remote places.
 - PR 4369 lets the place selection name the points a remote run must prove and decide from the host's returned evidence.
 - PR 4379 lets the place selection decide a local run's commands from that run's own boundary proof.
-
-None of these turns commands on for anyone: no caller uses the new steps yet.
+- PR 4405 wires remote Claude dispatch to the host proof. The host checks the required points before launch and the delegate records the decision from that attempt's evidence.
 
 ## In flight, not merged
 
-- The Claude delegate, for a remote place that needs proof, asks the host to prove the boundary points before a run with commands starts and takes and records the command decision from that host's evidence of that run; with commands not configured, and with the old settings files, nothing changes.
+- The local home LLM delegate records the decision from the current run's checked proof before the gateway task file is written. Writes, reads and Git must be confined. The local boundary leaves the network open, so the setting must explicitly accept network use for this role and place. A failed proof or record write stops launch. With commands off or legacy settings, the delegate writes no decision record.
+
+## Advisor rulings
+
+- Local Claude keeps its pre-launch refusal. Its boundary leaves the network open and the rule admits no local network acceptance for Claude. No local Claude wiring is planned.
+- The home LLM no-shell rule stays in force. This change leaves commands off. The rule text changes in a separate pull request before the settings change.
 
 ## Still to cut, in this order
 
-1. The local delegates decide from the run's own proof and record its facts.
-2. Last, the home LLM gets commands at the local place, in the same change that updates the rule text that says it has no shell.
+1. Update the home LLM rule text in its own pull request.
+2. Only on the Owner's word, move the machine to the paired settings and configure home LLM commands with local network acceptance.
+
+OpenCode, Codex and AGY keep their command refusals.
 
 ## Owner decisions recorded on the Issue
 
@@ -33,7 +39,3 @@ None of these turns commands on for anyone: no caller uses the new steps yet.
 
 - No boundary fact is ever taken as proved from a declaration or a default.
 - When commands are configured and the proof fails, the run is refused, never run quietly without commands.
-
-## Waiting on this work
-
-Moving a machine from the old settings files to the new pair, which is done only on the Owner's word and only after the remote Claude piece is on main.
