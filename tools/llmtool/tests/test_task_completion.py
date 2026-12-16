@@ -2495,7 +2495,7 @@ class TaskCompletionTests(unittest.TestCase):
         with self.assertRaises(LLMToolError) as rejected:
             task_completion.bind_executor_task(
                 self.task_id, expected_common_dir=self.common, root=str(self.root))
-        self.assertEqual(rejected.exception.completion_code, 'D6_SOURCE_BINDING_MISMATCH')
+        self.assertEqual(rejected.exception.completion_code, 'D6_TREE_NOT_CLEAN')
 
     def test_registered_branch_head_may_advance_from_its_approved_base(self):
         result_sha, _ = self._make_result()

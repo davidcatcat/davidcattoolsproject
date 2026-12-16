@@ -531,17 +531,18 @@ def bind_executor_task(task_id, *, expected_common_dir, root=None):
     """Bind a proposal to the current D6 root and its registered branch HEAD."""
     root = os.getcwd() if root is None else root
     registration = read_d6_registration(task_id, expected_common_dir)
-    snapshot = collect_git_snapshot(root)
-    if (snapshot.root != registration.root or snapshot.common_dir != registration.common_dir or
-            snapshot.branch != registration.branch or snapshot.head != registration.result_sha or
-            not snapshot.clean):
+    snap = collect_git_snapshot(root)
+    if (snap.root != registration.root or snap.common_dir != registration.common_dir or
+            snap.branch != registration.branch or snap.head != registration.result_sha):
         _stop('D6_SOURCE_BINDING_MISMATCH')
     try:
-        _git(root, ('merge-base', '--is-ancestor', registration.source_sha, snapshot.head),
+        _git(root, ('merge-base', '--is-ancestor', registration.source_sha, snap.head),
              limit=4096)
     except LLMToolError:
         _stop('D6_SOURCE_BINDING_MISMATCH')
-    return registration, snapshot
+    if not snap.clean:
+        _stop('D6_TREE_NOT_CLEAN')
+    return registration, snap
 
 
 def validate_task_binding(*, stored_binding, task_id, run_id, contract_digest):
