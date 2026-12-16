@@ -295,14 +295,14 @@ class HostedOutcomeMappingTests(unittest.TestCase):
                 job = {'status': 'completed', 'conclusion': 'success', 'labels': list(remote_test._HOSTED_LABELS), 'runner_group_name': remote_test._HOSTED_RUNNER_GROUP}
                 self.assertEqual(
                     remote_test._hosted_outcome(run, job, self.pass_raw, sha=_SHA, modules=_MODULES),
-                    ('OUTCOME', 'UNAVAILABLE', 'HOSTED_PENDING'),
+                    ('OUTCOME', 'UNAVAILABLE', 'HOSTED_RUN_IN_PROGRESS'),
                 )
             with self.subTest(status_on_job=status):
                 run = {'status': 'completed', 'conclusion': 'success'}
                 job = {'status': status, 'labels': list(remote_test._HOSTED_LABELS), 'runner_group_name': remote_test._HOSTED_RUNNER_GROUP}
                 self.assertEqual(
                     remote_test._hosted_outcome(run, job, self.pass_raw, sha=_SHA, modules=_MODULES),
-                    ('OUTCOME', 'UNAVAILABLE', 'HOSTED_PENDING'),
+                    ('OUTCOME', 'UNAVAILABLE', 'HOSTED_RUN_IN_PROGRESS'),
                 )
 
     def test_timed_out_with_no_valid_receipt_yields_hosted_timeout(self):
