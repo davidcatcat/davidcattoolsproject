@@ -31,11 +31,15 @@ EXECUTOR_TASK = 'task-exec-synthetic-2602'
 
 
 class _Boundary:
+    def with_gw_agent_tmp(self, *, package, protected):
+        return self
+
     def prepare(self, root, write_paths, state_dirs=()):
         return [], 'a' * 64
 
     def verify(self, root, write_paths, state_dirs=(), *, runner):
-        return {'verified': True, 'policy_sha256': 'a' * 64, 'probes': []}
+        return {'verified': True, 'policy_sha256': 'a' * 64, 'probes': [],
+                'writes_confined': True, 'git_protected': True, 'reads_confined': True}
 
 
 class GwAgentSessionResume2602Tests(unittest.TestCase):

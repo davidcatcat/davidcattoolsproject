@@ -19,7 +19,7 @@ import tempfile
 from urllib.parse import urlsplit
 
 from .base import DeveloperRoute, RouteError, usage_reported
-from .write_boundary import SandboxExecBoundary
+from .write_boundary import UnsupportedBoundary
 from .. import claude_run_commands
 from .. import config as llm_config
 from .. import gateway_profiles
@@ -260,6 +260,23 @@ def installed_gateway_stale(package_path, source_dir=None):
         return True
 
 
+class _GatewayBoundary:
+    """Require all three confinement claims before run_route can launch."""
+
+    def __init__(self, boundary):
+        self.boundary = boundary
+
+    def prepare(self, *args, **kwargs):
+        return self.boundary.prepare(*args, **kwargs)
+
+    def verify(self, *args, **kwargs):
+        proof = self.boundary.verify(*args, **kwargs)
+        if not all(proof.get(key) is True for key in
+                   ('writes_confined', 'git_protected', 'reads_confined')):
+            return dict(proof, verified=False)
+        return proof
+
+
 class GwAgentRoute(DeveloperRoute):
     name = 'gw_agent'
     worker_key = 'gw'
@@ -357,11 +374,13 @@ class GwAgentRoute(DeveloperRoute):
         self.audit_copy_path = None
 
     def configure_boundary(self, boundary):
-        # The gateway writes through a temp file beside the target, so a literal
-        # write path alone refuses every edit. Other boundaries stay fail-closed.
-        if isinstance(boundary, SandboxExecBoundary):
-            return boundary.with_gw_agent_tmp()
-        return boundary
+        # Both dispatch and the availability probe enter through run_route.
+        # The gateway uses local Git checks only and needs no gh sign-in.
+        if boundary is None or isinstance(boundary, UnsupportedBoundary):
+            return boundary
+        home = os.environ.get('HOME') or str(Path.home())
+        return _GatewayBoundary(boundary.with_gw_agent_tmp(
+            package=self.package_path, protected=(github_identity.ai_gh_config_dir(home),)))
 
     @property
     def default_model(self):

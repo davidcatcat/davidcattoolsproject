@@ -20,11 +20,15 @@ from llmtool.developer_routes.write_boundary import SandboxExecBoundary, Unsuppo
 
 
 class Boundary:
+    def with_gw_agent_tmp(self, *, package, protected):
+        return self
+
     def prepare(self, root, write_paths, state_dirs=()):
         return ['/verified-boundary'], 'a' * 64
 
     def verify(self, root, write_paths, state_dirs=(), *, runner):
-        return {'verified': True, 'policy_sha256': 'a' * 64, 'probes': []}
+        return {'verified': True, 'policy_sha256': 'a' * 64, 'probes': [],
+                'writes_confined': True, 'git_protected': True, 'reads_confined': True}
 
 
 class DirectBoundary(Boundary):
@@ -723,7 +727,7 @@ class GwAgentRouteTests(unittest.TestCase):
     def test_route_requests_the_gateway_temp_allowance_from_the_sandbox(self):
         plain = SandboxExecBoundary(executable='/bin/true', denied_dirs=('blocked',),
                                     tmpdir='/tmp')
-        configured = self.route.configure_boundary(plain)
+        configured = self.route.configure_boundary(plain).boundary
         self.assertIsInstance(configured, SandboxExecBoundary)
         self.assertTrue(configured.allow_gw_agent_tmp)
         self.assertEqual((configured.executable, configured.denied_dirs, configured.tmpdir),

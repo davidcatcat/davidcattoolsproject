@@ -24,7 +24,7 @@ def _unverified(read_policy, digest=None):
     return result
 
 
-def _read_directories(denied_dirs, protected_read_dirs, own_read_dirs):
+def _read_directories(denied_dirs, protected_read_dirs, own_read_dirs, *, gateway=False):
     """Include route defaults even when this process has location overrides."""
     home = Path.home().resolve(strict=True)
     protected = {home / name for name in (
@@ -39,6 +39,9 @@ def _read_directories(denied_dirs, protected_read_dirs, own_read_dirs):
     if not own or any(not path.is_absolute() or '..' in path.parts or path == home
                       or path == path.parent for path in protected | own):
         raise ValueError('invalid read directory')
+    # A tool may own its account. A gateway package is never an account.
+    if gateway and protected & own:
+        raise ValueError('gateway package overlaps protected directory')
     # Subtract only explicitly named places, before resolving aliases.
     denied = {path.resolve() for path in protected - own}
     own = {path.resolve() for path in own}
@@ -48,20 +51,23 @@ def _read_directories(denied_dirs, protected_read_dirs, own_read_dirs):
 
 
 def _probe_read(directory, expected, prefix, root, runner):
-    # Never read an existing user file. Only an explicit PermissionError
-    # while reading our marker counts as evidence of denial.
+    # Only the unsandboxed parent can establish absence. A missing path
+    # reported by the child is never evidence of a sandbox denial.
     try:
-        with tempfile.NamedTemporaryFile(dir=directory, prefix='.llmtool-read-') as marker:
-            marker.write(b'probe')
-            marker.flush()
-            code = ('import sys\nfrom pathlib import Path\n'
-                    'try: data = Path(sys.argv[1]).read_bytes()\n'
-                    'except PermissionError: sys.exit(3)\n'
-                    'sys.exit(0 if data == b"probe" else 4)\n')
-            rc, _, _ = runner([*prefix, '-I', '-B', '-c', code, marker.name], str(root),
-                              {'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
-                               'PYTHONDONTWRITEBYTECODE': '1'}, 10)
-            return type(rc) is int and rc == (0 if expected else 3)
+        try:
+            directory.stat()
+        except FileNotFoundError:
+            return not expected
+        # Open the directory for reading without fetching any entry or
+        # creating a file, even if the sandbox unexpectedly allows access.
+        code = ('import os, sys\n'
+                'try: fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)\n'
+                'except PermissionError: sys.exit(3)\n'
+                'os.close(fd)\n')
+        rc, _, _ = runner([*prefix, '-I', '-B', '-c', code, str(directory)], str(root),
+                          {'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+                           'PYTHONDONTWRITEBYTECODE': '1'}, 10)
+        return type(rc) is int and rc == (0 if expected else 3)
     except Exception:
         return False
 
@@ -130,12 +136,12 @@ class SandboxExecBoundary(WriteBoundary):
         self.allow_claude_tmp = allow_claude_tmp
         self._prepared = None
 
-    def with_gw_agent_tmp(self):
+    def with_gw_agent_tmp(self, *, package=None, protected=()):
         """Return an unprepared copy that allows the gateway's exact temp names."""
         return SandboxExecBoundary(executable=self.executable, denied_dirs=self.denied_dirs,
                                    tmpdir=self.tmpdir, allow_gw_agent_tmp=True,
-                                   own_read_dirs=self.own_read_dirs,
-                                   protected_read_dirs=self.protected_read_dirs)
+                                   own_read_dirs=self.own_read_dirs if package is None else (package,),
+                                   protected_read_dirs=(*self.protected_read_dirs, *protected))
 
     def _policy(self, root, write_paths, state_dirs):
         root = Path(root).resolve(strict=True)
@@ -211,7 +217,7 @@ class SandboxExecBoundary(WriteBoundary):
         if self.own_read_dirs is None:
             return policy
         reads = _read_directories(self.denied_dirs, self.protected_read_dirs,
-                                  self.own_read_dirs)
+                                  self.own_read_dirs, gateway=self.allow_gw_agent_tmp)
         return (*policy, (common, *reads))
 
     @staticmethod
@@ -316,8 +322,17 @@ class SandboxExecBoundary(WriteBoundary):
         elif git.is_dir():
             denied.append(str(git / '.llmtool-boundary-probe'))
         denied.append(str(Path(root).resolve().parent / '.llmtool-task-parent-probe'))
-        denied.extend(str((Path.home() / item).resolve(strict=False) / '.llmtool-denied-probe')
-                      for item in self.denied_dirs)
+        for item in self.denied_dirs:
+            directory = (Path.home() / item).resolve(strict=False)
+            if enabled:
+                # An absent configured directory also has no write target.
+                try:
+                    directory.stat()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return _unverified(enabled, digest)
+            denied.append(str(directory / '.llmtool-denied-probe'))
         python = shutil.which('python3') or '/usr/bin/python3'
         for path, expected in [(p, True) for p in targets[:1]] + [(p, False) for p in denied]:
             program = ('from pathlib import Path\n'

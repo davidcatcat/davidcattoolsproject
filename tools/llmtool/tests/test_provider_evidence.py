@@ -124,11 +124,15 @@ def _gw_route(result=None):
 
 
 class _Boundary:
+    def with_gw_agent_tmp(self, *, package, protected):
+        return self
+
     def prepare(self, root, paths, state_dirs=()):
         return [], POLICY
 
     def verify(self, root, paths, state_dirs=(), *, runner):
-        return {'verified': True, 'policy_sha256': POLICY}
+        return {'verified': True, 'policy_sha256': POLICY,
+                'writes_confined': True, 'git_protected': True, 'reads_confined': True}
 
 
 def _runner(code, stdout, stderr=b'', log=None):
@@ -153,6 +157,7 @@ class _AgyFixture(AgyRoute):
 class _GwFixture(GwAgentRoute):
     def __init__(self, result):
         base.DeveloperRoute.__init__(self, {})
+        self.package_path = '/fixture/api-agent-gateway'
         self.expected_served_model = None
         self._validated_request = None
         self._fixture = result
