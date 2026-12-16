@@ -1,4 +1,4 @@
-"""One-shot, cross-family formal Reviewer dispatch for a completed Task."""
+"""One-shot Reviewer dispatch for a completed Task."""
 
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
@@ -73,7 +73,7 @@ REVIEW_FAILURE_REASONS = _D6_CREATE_FAILURE_REASONS | frozenset((
     'VERDICT_WRONG_FIELDS',
     'VERDICT_BINDING_MISMATCH', 'VERDICT_STATUS_INVALID', 'VERDICT_TEXT_INVALID',
     'REVIEW_HEADER_MISMATCH', 'REVIEW_BINDING_LINE_MISSING',
-    'REVIEW_CLASSIFIER_REJECTED',
+    'REVIEW_CLASSIFIER_REJECTED', 'REVIEW_SAME_FAMILY_LABEL_MISSING',
     # The review prompt was refused before any Reviewer session started.
     'REVIEW_PROMPT_REFUSED',
     # Claude Reviewer bridge reported the launched session never took the prompt (#2753).
@@ -153,7 +153,8 @@ def _refuse(code, message='Reviewer dispatch refused; details omitted', *, reaso
             claim_reason=None, mismatch_keys=None, excerpt=None,
             reply_diagnostic=None, reply_diagnostic_label=None,
             stream_diagnostic=None, bind_reason=None, binding_diagnostic=None,
-            exit_facts=None, native_session_id=None, quota_reset_at=None):
+            exit_facts=None, native_session_id=None, quota_reset_at=None,
+            refused_word=None):
     error = LLMToolError(message)
     error.review_dispatch_code = code
     if quota_reset_at is not None:
@@ -164,6 +165,8 @@ def _refuse(code, message='Reviewer dispatch refused; details omitted', *, reaso
         error.review_exit_facts = exit_facts
     if reason is not None:
         error.review_failure_reason = reason
+    if refused_word is not None:
+        error.review_refused_word = refused_word
     if bind_reason is not None:
         error.review_bind_failure_reason = bind_reason
     if claim_reason is not None:
@@ -382,11 +385,26 @@ def _mapped_reviewer(task, families, *, store=None):
     return reviewer_key
 
 
-def _first_usable_reviewer(task, families, store, *, keys, same_family):
-    """The first of ``keys`` that is cross-family, ALLOWED and not quota-blocked."""
+def _formal_candidate(task, families, key):
+    """A quota hold never removes an authorized cross-family alternative."""
+    from . import reviewer_families, single_ai_mode
+    if reviewer_families.reviewer_allowed_for_families(families, key):
+        return True
+    if not single_ai_mode.same_family_allowed(families, key):
+        return False
+    # Check the same pool even when advance names one particular Reviewer.
+    pool = reviewer_setting.reviewers('formal') or _FORMAL_REVIEWERS
+    return not any(other != 'agy-reviewer' and
+                   reviewer_families.reviewer_allowed_for_families(families, other) and
+                   _policy(task, other).allowed for other in pool)
+
+
+def _first_usable_reviewer(task, families, store, *, keys, same_family, formal=False):
+    """The first eligible, authorized Reviewer without a quota hold."""
     from . import reviewer_families
     candidates = [key for key in keys
-                  if reviewer_families.reviewer_allowed_for_families(families, key)]
+                  if (_formal_candidate(task, families, key) if formal else
+                      reviewer_families.reviewer_allowed_for_families(families, key))]
     if not candidates:
         _refuse(same_family)
     quota_blocked = False
@@ -425,7 +443,7 @@ def _select_reviewer(task, requested=None, *, store=None, kind='formal'):
     if requested is None:
         chosen = reviewer_setting.reviewers('formal')
         if chosen is not None:
-            return _first_usable_reviewer(task, families, store, keys=chosen,
+            return _first_usable_reviewer(task, families, store, keys=chosen, formal=True,
                                           same_family='REVIEWER_SAME_FAMILY')
         order = _formal_reviewer_order()
         mapped = _mapped_reviewer(task, families, store=store)
@@ -445,7 +463,7 @@ def _select_reviewer(task, requested=None, *, store=None, kind='formal'):
         # codex-reviewer first then claude-reviewer so non-Claude authors still
         # prefer codex-reviewer whenever it is eligible.
         effective_order = ('codex-reviewer', 'claude-reviewer') if order is None else order
-        # The eligible keys are the cross-family keys of the order whose route
+        # The eligible keys are the formal candidates of the order whose route
         # is ALLOWED and not quota-blocked. agy-reviewer is explicit-only, so it
         # is never an implicit candidate even when the order lists it. For
         # non-Claude authors, codex-reviewer is preferred over claude-reviewer
@@ -453,7 +471,7 @@ def _select_reviewer(task, requested=None, *, store=None, kind='formal'):
         # so an eligible codex-reviewer short-circuits without extra policy calls.
         candidates = [
             key for key in effective_order
-            if key != 'agy-reviewer' and _reviewer_family(key) not in families]
+            if key != 'agy-reviewer' and _formal_candidate(task, families, key)]
         if 'codex-reviewer' in candidates:
             candidates = ['codex-reviewer'] + [
                 key for key in candidates if key != 'codex-reviewer']
@@ -471,8 +489,7 @@ def _select_reviewer(task, requested=None, *, store=None, kind='formal'):
     reviewer_key = requested
     if reviewer_key not in _FORMAL_REVIEWERS:
         _refuse('REVIEWER_INVALID')
-    from . import reviewer_families
-    if not reviewer_families.reviewer_allowed_for_families(families, reviewer_key):
+    if not _formal_candidate(task, families, reviewer_key):
         _refuse('REVIEWER_SAME_FAMILY')
     policy = _policy(task, reviewer_key)
     if not policy.allowed:
@@ -817,6 +834,15 @@ def _parse_codex_review_inner(raw, *, task_id, run_id, contract_digest, head, ve
         verdict, final=final, thread_id=thread_id, actor='Codex', task_id=task_id,
         run_id=run_id, contract_digest=contract_digest, head=head, version=version,
         kind=kind)
+
+
+def _require_formal_label(families, key, text, word):
+    from . import same_family_verdict
+    if (families and _reviewer_family(key) in families and
+            same_family_verdict.accepted_label(families, key, text, word) is None):
+        reason = 'REVIEW_SAME_FAMILY_LABEL_MISSING'
+        _refuse('REVIEW_NOT_POSTED', f'{reason} (verdict {word})',
+                reason=reason, refused_word=word)
 
 
 def _checked_verdict(verdict, *, final, thread_id, actor, task_id, run_id,
@@ -1907,6 +1933,11 @@ def _parse_agy_review(raw, *, task, head, version=1,
                     review, task_id=task_id, run_id=run_id,
                     contract_digest=contract_digest, head=head, reply=response))
     from . import review_result
+    # AGY classifies against the real author here, before dispatch sees the result.
+    from . import single_ai_mode
+    if single_ai_mode.enabled():
+        _require_formal_label(task_completion._head_writer_families(task),
+                              'agy-reviewer', review, status)
     classified = review_result._comment_verdict(
         {'id': 0, 'body': review,
          'created_at': '2000-01-01T00:00:00Z',
@@ -2157,7 +2188,11 @@ def _dispatch_claude_foreground(*, reviewer_root, prompt, task, head, version, m
         try:
             outcome = dispute_arbiter.parse_ruling(
                 payload['ruling'], actor='Claude', head=head, **ruling)
-        except LLMToolError:
+        except LLMToolError as exc:
+            if (getattr(exc, 'dispute_code', None) ==
+                    dispute_arbiter.DISPUTE_RULING_SAME_FAMILY_LABEL_MISSING):
+                _refuse('REVIEW_NOT_POSTED',
+                        reason=dispute_arbiter.REVIEW_SAME_FAMILY_LABEL_MISSING)
             _refuse('REVIEW_NOT_POSTED', reason='REVIEW_HEADER_MISMATCH')
         if outcome != payload['outcome']:
             _refuse('REVIEW_NOT_POSTED', reason='REVIEW_HEADER_MISMATCH')
@@ -3588,6 +3623,12 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
                 # Withheld or screened text is never posted.
                 output['verdict_post'] = {'state': 'WITHHELD'}
                 return output
+            # A replay can select a different route from the stored verdict's author.
+            from . import single_ai_mode
+            if kind == review_classify.KIND_FORMAL and single_ai_mode.enabled():
+                _require_formal_label(task_completion._head_writer_families(task, store),
+                                      _claim_reviewer_key(prior) or reviewer_key,
+                                      stored, review_classify.classify_stored_verdict(prior))
             output['verdict_post'] = _ensure_verdict_posted(
                 store=store, task=task, task_id=task_id, claim=prior, text=stored,
                 login_resolver=_resolve_github_login, root=executor.root,
@@ -3774,6 +3815,9 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             _refuse(gate.reason_code)
         if worker_availability.fresh_quota_fail(store, reviewer_key):
             _refuse(worker_availability.REFUSAL_CODE)
+        # Capture the verified writers before passing the task to any runner.
+        writer_families = (task_completion._head_writer_families(task, store)
+                           if kind == review_classify.KIND_FORMAL else None)
         structured_result = None
         if reviewer_key == 'codex-reviewer':
             reviewer = task_completion.read_d6_registration(
@@ -3847,6 +3891,12 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
                 _refuse('REVIEW_NOT_POSTED')
             bind(task_id=reviewer_task, session_id=session_id, repo_root=repo_root,
                  **bind_options)
+        # All three routes, including caller-provided runners, converge here.
+        # Refuse before the screen's withheld-result handler or any result write.
+        if kind == review_classify.KIND_FORMAL:
+            _require_formal_label(writer_families, reviewer_key,
+                                  structured_result.get('review_text'),
+                                  review_classify.formal_result_word(structured_result))
         dispatched = dict(claim, state='COMPLETED', reviewer_task=reviewer_task,
                           native_session_id=session_id, updated_at=_now())
         binding = task.get('task_binding')
@@ -3977,6 +4027,12 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
                                            else str(receipt_path))
             except Exception:
                 pass
+            if reason == 'REVIEW_SAME_FAMILY_LABEL_MISSING':
+                # Only the live refusal shows the classified word, never the receipt.
+                word = review_classify.classify_verdict_word(
+                    getattr(exc, 'review_refused_word', None),
+                    review_classify.PLACE_STORED_FORMAL_RESULT)
+                refusal['label'] = f'Verdict: {word}'
             exc.review_refusal = refusal
         if getattr(exc, 'review_dispatch_code', None):
             raise
@@ -4005,20 +4061,28 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
 
 
 def _arbiter_output_contract(*, actor, finding_id, pr_number, review_version, head,
-                             binding_line, task_id, run_id):
+                             binding_line, task_id, run_id, writer_families=None):
+    from . import single_ai_mode
+    key = _ACTOR_REVIEWERS.get(actor)
     header = (
         f'<!-- activity: type=dispute_ruling actor={actor} target=PM status=<UPHELD|WITHDRAWN> -->\n'
         f'Ruling: {finding_id} <UPHELD|WITHDRAWN> | PR: #{pr_number} | '
         f'Version: {review_version} | HEAD: {head}\n'
         f'{binding_line}'
     )
+    count = 'three'
+    if single_ai_mode.same_family_allowed(writer_families, key):
+        family = _reviewer_family(key)
+        header += (f'\n{review_classify.SAME_FAMILY_LABEL_PREFIX} v1 '
+                   f'author={family} reviewer={family}')
+        count = 'four'
     return (
         'Return one raw JSON object with exact keys '
         '{"task_id", "run_id", "head", "outcome", "ruling"} where '
         f'task_id="{task_id}", run_id="{run_id}", head="{head}", '
         'outcome is "UPHELD" or "WITHDRAWN", and ruling is a UTF-8 string '
         '(at most 65536 bytes, no review_verdict marker or Verdict: line) '
-        'whose first three non-empty lines are:\n' + header
+        f'whose first {count} non-empty lines are:\n' + header
     )
 
 
@@ -4200,10 +4264,11 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
         if hashlib.sha256(dispute_text.encode('utf-8')).hexdigest() != claim['dispute']['dispute_text_sha256']:
             dispute_refuse('DISPUTE_TEXT_INVALID')
         actor = 'Codex' if selected == 'codex-reviewer' else 'Claude'
+        writer_families = task_completion._head_writer_families(task, store)
         output_contract = _arbiter_output_contract(
             actor=actor, finding_id=finding_id, pr_number=pr_number,
             review_version=review_version, head=head, binding_line=binding_line,
-            task_id=task_id, run_id=task.get('run_id'))
+            task_id=task_id, run_id=task.get('run_id'), writer_families=writer_families)
         prompt = dispute_arbiter.render_ruling_prompt(
             rules_prefix=rules_prefix,
             binding_line=binding_line,
@@ -4238,7 +4303,8 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
                     return dispute_arbiter.parse_codex_ruling(
                         raw, task_id=task_id, run_id=run_id,
                         contract_digest=contract_digest, head=head,
-                        finding_id=finding_id, pr=pr_number, review_version=review_version)
+                        finding_id=finding_id, pr=pr_number, review_version=review_version,
+                        writer_families=writer_families)
                 except LLMToolError as exc:
                     tid = _codex_thread_id(raw)
                     if tid is not None and getattr(exc, 'native_session_id', None) is None:
@@ -4267,7 +4333,7 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
                 config_dir=config_dir, usage_out=usage, session_out=arbiter_session,
                 ruling=dict(finding_id=finding_id, pr=pr_number,
                             review_version=review_version, binding_line=binding_line,
-                            writer_families=task_completion._head_writer_families(task, store)))
+                            writer_families=writer_families))
         if type(ruling_result) is not dict:
             _refuse('REVIEW_NOT_POSTED')
         session_id = ruling_result.get('thread_id')

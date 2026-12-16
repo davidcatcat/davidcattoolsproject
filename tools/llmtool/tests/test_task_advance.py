@@ -5025,7 +5025,8 @@ class CodexReviewFailureReasonTests(unittest.TestCase):
         bridge_reasons = {'SESSION_NOT_STARTED', 'PROMPT_NOT_DELIVERED'}
         self.assertEqual(set(cases) | agy_reached | {rejected} |
                          review_dispatch._D6_CREATE_FAILURE_REASONS |
-                         {'REVIEW_PROMPT_REFUSED'} | bridge_reasons,
+                         {'REVIEW_PROMPT_REFUSED', 'REVIEW_SAME_FAMILY_LABEL_MISSING'} |
+                         bridge_reasons,
                          review_dispatch.REVIEW_FAILURE_REASONS)
 
     def _agy_reason(self, response):
