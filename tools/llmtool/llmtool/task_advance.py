@@ -1,6 +1,7 @@
 """Advance one durable Task by one step: publish, EC2 remote test, review, repair, completion, merge or closure."""
 
 import base64
+import contextvars
 import fcntl
 import hashlib
 import contextlib
@@ -3517,6 +3518,7 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
         planned = _plan_action(record, 'REPAIR_REVIEW', [])
         if planned['step'] == 'REFUSED':
             return 'REFUSED', planned['codes'], None
+        _probe_test_repair(TEST_REPAIR_KIND_CI, action == 'REPAIR_RETRY')
         return 'CI_FAILED', [], None
     if shard_job_ids is None:
         shard_job_ids = (_failed_linux_shard_job_ids(run, head, github_get)
@@ -10882,6 +10884,69 @@ def _advance_refused(task_id, code):
             'next': 'REFUSED', 'codes': [code], 'acked': []}
 
 
+# #4295: PM guidance for the one test repair a single advance call opens or
+# retries (`task advance --test-repair-guidance TEXT`). A test repair is a
+# repair_review call with a remote_test_receipt, a ci_failure or a
+# completion_test_failure. Any other step refuses with this code before any
+# write, so a guidance text is never dropped silently.
+ADVANCE_GUIDANCE_NOT_TEST_REPAIR = 'ADVANCE_GUIDANCE_NOT_TEST_REPAIR'
+TEST_REPAIR_KIND_REMOTE = 'REMOTE_TEST'
+TEST_REPAIR_KIND_CI = 'REQUIRED_CHECK'
+TEST_REPAIR_KIND_COMPLETION = 'COMPLETION_TEST'
+_TEST_FAILURE_ARGS = ('remote_test_receipt', 'ci_failure', 'completion_test_failure')
+# Set only by a guidance plan pass; a plan without guidance never records anything.
+_TEST_REPAIR_PROBE = contextvars.ContextVar('llmtool_test_repair_probe', default=None)
+
+
+def _probe_test_repair(kind, retry):
+    """Record, in a guidance plan pass, that the planned step is a test repair."""
+    probe = _TEST_REPAIR_PROBE.get()
+    if probe is not None:
+        probe.update(kind=kind, retry=bool(retry))
+
+
+class _TestRepairReached(BaseException):
+    """The planned completion route reached its repair call; nothing was called."""
+
+
+def _probe_completion_route(**route_kwargs):
+    """Follow the stored completion-failure route without calling the repair."""
+    def reached(**kwargs):
+        raise _TestRepairReached(kwargs.get('retry_claim_id') is not None)
+    try:
+        _route_completion_test_failure(repair_review_call=reached, **route_kwargs)
+    except _TestRepairReached as hit:
+        _probe_test_repair(TEST_REPAIR_KIND_COMPLETION, hit.args[0])
+
+
+def _guidance_refusal(test_repair_guidance):
+    """The repair function's own refusal code for this guidance text, or None."""
+    try:
+        review_repair._validate_pm_guidance(test_repair_guidance)
+    except LLMToolError as exc:
+        return _refusal(exc, 'review_repair_code')
+    return None
+
+
+def _planned_test_repair(result, probe):
+    """The probe of a guidance plan pass when its step is a test repair, else None."""
+    if not probe or result.get('step') in ('REFUSED', 'PLAN_UNKNOWN'):
+        return None
+    return {'kind': probe['kind'], 'retry': probe['retry']}
+
+
+def _with_test_repair_guidance(invoke, guidance, delivered):
+    """Pass guidance to a test-repair call only; any other repair call refuses."""
+    def call(**kwargs):
+        if all(kwargs.get(name) is None for name in _TEST_FAILURE_ARGS):
+            error = LLMToolError('Advance guidance refused; details omitted')
+            error.review_repair_code = ADVANCE_GUIDANCE_NOT_TEST_REPAIR
+            raise error
+        delivered.append(True)
+        return invoke(**dict(kwargs, pm_guidance=guidance))
+    return call
+
+
 # #4116: a Task that another live Task continues must not run a step itself.
 TASK_ADVANCE_CONTINUED = 'TASK_ADVANCE_CONTINUED'
 # #4116 follow-up: the continuation check could not be made (its lock was busy past the
@@ -11371,6 +11436,12 @@ def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
     #1781 (security v91): the step runs holding the Task's advance lease, so no
     split reserves the Task while it runs, and every external action re-checks
     the Task under its update lock right before it runs.
+
+    #4295: test_repair_guidance (a PM guidance text) is checked as the repair
+    function checks it, then a read-only plan pass under the lease decides
+    whether this call opens or retries a test repair. If it does, the text goes
+    to that repair call as pm_guidance; otherwise the call refuses
+    ADVANCE_GUIDANCE_NOT_TEST_REPAIR before any write and takes no step.
     """
     if owner_acceptance is not None and not merge:
         # An Owner acceptance is only for a merge; refuse before anything runs.
@@ -11379,7 +11450,13 @@ def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
         return _advance_refused(task_id, 'OWNER_EXCEPTION_EXECUTOR_REQUIRES_EXCEPTION')
     if owner_exception is not None and not merge:
         return _advance_refused(task_id, 'OWNER_EXCEPTION_REQUIRES_MERGE')
+    guidance = options.pop('test_repair_guidance', None)
+    if guidance is not None:
+        code = _guidance_refusal(guidance)
+        if code is not None:
+            return _advance_refused(task_id, code)
     store = TaskStore() if store is None else store
+    delivered = []
     with contextlib.ExitStack() as held:
         lease = getattr(store, 'advance_lease', None)
         if callable(lease):
@@ -11390,6 +11467,17 @@ def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                 return _advance_refused(task_id, 'TASK_ADVANCE_LEASE_BUSY'
                                         if code == 'TASK_ADVANCE_LEASE_BUSY'
                                         else 'TASK_RECORD_UNAVAILABLE')
+        if guidance is not None:
+            planned, probe = _guidance_plan_step(
+                task_id=task_id, store=store, merge=merge,
+                owner_acceptance=owner_acceptance, owner_exception=owner_exception,
+                executor_task=executor_task, publish_git_runner=publish_git_runner,
+                publish_gh_runner=publish_gh_runner, merge_gh_runner=merge_gh_runner,
+                options=options)
+            if _planned_test_repair(planned, probe) is None:
+                return _advance_refused(task_id, ADVANCE_GUIDANCE_NOT_TEST_REPAIR)
+            repair_review_call = _with_test_repair_guidance(
+                repair_review_call or review_repair.repair_review, guidance, delivered)
         guard = _external_action_guard(store, task_id)
         ack_context = {}
         try:
@@ -11415,6 +11503,12 @@ def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                 **options)
         except _ExternalActionRefused as refused:
             return _advance_refused(task_id, refused.code)
+        if (guidance is not None and not delivered and type(result) is dict and
+                type(result.get('codes')) is list and
+                ADVANCE_GUIDANCE_NOT_TEST_REPAIR not in result['codes']):
+            # #4295: the plan pass named a test repair but this step reached none;
+            # the result says the guidance was not used.
+            result = dict(result, codes=[*result['codes'], ADVANCE_GUIDANCE_NOT_TEST_REPAIR])
         # Still under the advance lease.
         result = _ack_remote_test_events(result, store, task_id, ack_context)
         result = _ack_reviewer_events(result, store, task_id, ack_context)
@@ -11550,6 +11644,11 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
     advance decides again under its own locks, and an action it starts may
     still refuse or end in another step. A decision that needs a git fetch is
     PLAN_UNKNOWN.
+
+    #4295: with test_repair_guidance the plan names the test repair that would
+    use the text (test_repair_guidance: kind and retry), or gives the refusal
+    the real advance gives (the repair function's guidance code, or
+    ADVANCE_GUIDANCE_NOT_TEST_REPAIR).
     """
     def answer(result):
         codes = result.get('codes')
@@ -11610,15 +11709,41 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                                        'OWNER_EXCEPTION_EXECUTOR_REQUIRES_EXCEPTION'))
     if owner_exception is not None and not merge:
         return answer(_advance_refused(task_id, 'OWNER_EXCEPTION_REQUIRES_MERGE'))
+    guidance = options.pop('test_repair_guidance', None)
+    if guidance is not None:
+        # #4295: the same refusals as the real advance, without a write.
+        code = _guidance_refusal(guidance)
+        if code is not None:
+            return answer(_advance_refused(task_id, code))
     store = TaskStore() if store is None else store
+    step_kwargs = dict(
+        task_id=task_id, store=store, merge=merge, owner_acceptance=owner_acceptance,
+        owner_exception=owner_exception, executor_task=executor_task,
+        publish_git_runner=publish_git_runner, publish_gh_runner=publish_gh_runner,
+        merge_gh_runner=merge_gh_runner, options=options)
+    if guidance is None:
+        return answer(_plan_step(**step_kwargs))
+    result, probe = _guidance_plan_step(**step_kwargs)
+    test_repair = _planned_test_repair(result, probe)
+    if test_repair is None:
+        return answer(_advance_refused(task_id, ADVANCE_GUIDANCE_NOT_TEST_REPAIR))
+    planned = answer(result)
+    planned['test_repair_guidance'] = test_repair
+    return planned
+
+
+def _plan_step(*, task_id, store, merge, owner_acceptance, owner_exception, executor_task,
+               publish_git_runner, publish_gh_runner, merge_gh_runner, options):
+    """The plan's _advance_step run: read-only runners, every action call blocked."""
     # Every action call is replaced, whatever the caller passed.
+    options = dict(options)
     options.update(dict.fromkeys((
         'dispatch_review_call', 'repair_review_call', 'record_review_result_call',
         'relay_verdict_call', 'run_task_complete_call', 'record_github_event_call',
         'record_result_call', 'ci_rerun_call'), _plan_blocked))
     merge_runner = _plan_runner(merge_gh_runner or _publish_run_gh, gh=True)
     try:
-        result = _advance_step(
+        return _advance_step(
             task_id=task_id, store=store, merge=merge, guard=_plan_blocked, plan=True,
             ack_context={}, owner_acceptance=owner_acceptance,
             owner_exception=owner_exception, executor_task=executor_task,
@@ -11627,8 +11752,21 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
             publish_gh_runner=_plan_runner(publish_gh_runner or _publish_run_gh, gh=True),
             merge_gh_runner=merge_runner, label_gh_runner=merge_runner, **options)
     except _PlanStop as stopped:
-        result = {'step': 'PLAN_UNKNOWN', 'codes': [stopped.code]}
-    return answer(result)
+        return {'step': 'PLAN_UNKNOWN', 'codes': [stopped.code]}
+
+
+def _guidance_plan_step(**step_kwargs):
+    """#4295: (plan result, probe) of a plan pass that records a planned test repair."""
+    probe = {}
+    token = _TEST_REPAIR_PROBE.set(probe)
+    try:
+        result = _plan_step(**step_kwargs)
+    except Exception:
+        # A plan pass that cannot decide never admits the guidance.
+        result, probe = {'step': 'PLAN_UNKNOWN', 'codes': []}, {}
+    finally:
+        _TEST_REPAIR_PROBE.reset(token)
+    return result, probe
 
 
 def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
@@ -12319,6 +12457,15 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             planned['redispatch'] = _redispatch_attribution(
                 redispatch_from, redispatch_reason,
                 _next_review_version(record, rerun_version, d6.get('result_head')))
+        if (step == 'RUN_TASK_COMPLETE' and planned.get('step') == step and
+                _TEST_REPAIR_PROBE.get() is not None and type(d6) is dict and
+                _completion_test_hold(record, d6, executor_task, related)):
+            # #4295: with a claim on the stored failure the real step runs no test;
+            # it routes the stored failure, so the plan follows that route.
+            _probe_completion_route(
+                store=store, record=record, fresh=record, task_id=task_id,
+                executor_task=executor_task, number=number, d6=d6, related=related,
+                github_get=get, job_log_fetch=ci_job_log_fetch, profile=ci)
         return planned
     if step == 'RUN_REMOTE_TEST':
         guard()  # #1781: an EC2 run is an external action
@@ -12742,7 +12889,12 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         result = _with_hosted_failure_backend(result, failure_receipt)
                 if step in ('REPAIR_REVIEW', 'REPAIR_RETRY'):
                     if plan:
-                        return _plan_action(record, step, codes)
+                        planned = _plan_action(record, step, codes)
+                        if remote_status == 'FAIL' and planned['step'] != 'REFUSED':
+                            # #4295: the real advance passes remote_test_receipt.
+                            _probe_test_repair(TEST_REPAIR_KIND_REMOTE,
+                                               step == 'REPAIR_RETRY')
+                        return planned
                     invoke = repair_review_call or review_repair.repair_review
                     try:
                         captured = io.StringIO()
