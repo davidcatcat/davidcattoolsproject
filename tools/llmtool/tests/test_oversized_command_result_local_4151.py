@@ -183,8 +183,9 @@ class OversizedCommandResultLocal4151Tests(unittest.TestCase):
         kept_before = len(collector._kept)
 
         # Feed all but the final newline in small chunks; nothing is emitted mid-line.
-        for idx in range(0, len(oversized) - 1, 17):
-            collector.feed(oversized[idx:idx + 17])
+        body = oversized[:-1]
+        for idx in range(0, len(body), 17):
+            collector.feed(body[idx:idx + 17])
             self.assertLessEqual(len(collector._line_buf), max_bytes + 1)
             self.assertEqual(len(collector._kept), kept_before)
 
@@ -312,7 +313,7 @@ class OversizedCommandResultLocal4151Tests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, "ROUTE_OUTPUT_TOO_LARGE")
 
     def test_kept_output_over_bound_raises_route_output_too_large(self):
-        collector = _ClaudeStdoutCollector(256, commands=True)
+        collector = _ClaudeStdoutCollector(550, commands=True)
         for i in range(4):
             assistant = (_bash_event(f"toolu_cap_{i}", "echo ok") + "\n").encode("utf-8")
             collector.feed(assistant)
