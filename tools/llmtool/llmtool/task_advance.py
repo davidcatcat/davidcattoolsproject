@@ -33,6 +33,7 @@ from . import test_profile, test_place_selection
 from .test_profile import TestProfile
 from . import dispute_arbiter
 from . import formal_review_setting
+from . import task_end_worktrees, trust
 from .ai_github_exec import AiIdentityError, verified_ai_env
 from .errors import LLMToolError
 from .task_store import TASK_ID, TaskStore, _json_bytes, external_action_refusal, valid_merged_into
@@ -5734,15 +5735,36 @@ def _lifecycle_error_code(exc):
     return code
 
 
-def _record_d6_result(*, task_id, canonical_root, root, write_paths=None):
+def _record_d6_result(*, task_id, canonical_root, root, write_paths=None, project=None):
     lifecycle_path = Path(__file__).resolve().parents[1] / 'scripts' / 'd6_worktree_lifecycle.py'
     spec = importlib.util.spec_from_file_location('_llmtool_d6_worktree_lifecycle', lifecycle_path)
     if spec is None or spec.loader is None:
         raise _PublishRefusal('PUBLISH_RESULT_RECORD_FAILED')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.record_result(task_id=task_id, canonical_root=canonical_root, root=root,
-                                 write_paths=write_paths)
+    kwargs = {'task_id': task_id, 'canonical_root': canonical_root, 'root': root,
+              'write_paths': write_paths}
+    if project is not None:
+        kwargs['project'] = project
+    return module.record_result(**kwargs)
+
+
+def _publish_project_id(record, d6):
+    """Return the verified project key for publish/guidance, or None for llmtool.
+
+    Fails closed with PUBLISH_BINDING_UNAVAILABLE if the registration's project
+    identity, the Task's project binding, or the selected project disagrees, or
+    if any present project value is malformed.
+    """
+    d6_project = d6.get('project_id') if type(d6) is dict else None
+    task_project = record.get('project_id') if type(record) is dict else None
+    selected_project = os.environ.get(trust.PROJECT_ENV)
+    for value in (d6_project, task_project, selected_project):
+        if value is not None and (type(value) is not str or not value):
+            raise _PublishRefusal('PUBLISH_BINDING_UNAVAILABLE')
+    if d6_project != task_project or d6_project != selected_project:
+        raise _PublishRefusal('PUBLISH_BINDING_UNAVAILABLE')
+    return d6_project
 
 
 def _publish_recorded_main_pin(record):
@@ -6071,6 +6093,9 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
                 '\\' in path or any(part in ('', '.', '..') for part in path.split('/'))
                 for path in write_paths)):
         raise _PublishRefusal('PUBLISH_BINDING_UNAVAILABLE')
+    project = _publish_project_id(record, d6)
+    if project is not None and not task_end_worktrees.project_git_reads_safe(root):
+        raise _PublishRefusal('D6_PROJECT_GIT_PROGRAM_CONFIGURED')
     canonical_root = str(Path(common_dir).parent)
     actual_root = _publish_command(git_runner, root, ['rev-parse', '--show-toplevel'])
     actual_branch = _publish_command(git_runner, root, ['branch', '--show-current'])
@@ -6216,8 +6241,11 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
     if changed or d6.get('recorded_result_head') != local_head:
         try:
             record_result_call = _record_d6_result if record_result_call is None else record_result_call
-            recorded = record_result_call(task_id=executor_task, canonical_root=canonical_root,
-                                          root=root, write_paths=write_paths)
+            record_kwargs = {'task_id': executor_task, 'canonical_root': canonical_root,
+                             'root': root, 'write_paths': write_paths}
+            if project is not None:
+                record_kwargs['project'] = project
+            recorded = record_result_call(**record_kwargs)
         except Exception as exc:
             code = _lifecycle_error_code(exc)
             raise _PublishRefusal(
@@ -8730,7 +8758,8 @@ def _d6_snapshot(record, executor_task, allow_cwd_fallback=False, cwd=None):
             'base_sha': registration.source_sha,
             'state': 'CLEAN' if clean else 'DIRTY',
             'registration_state': getattr(registration, 'state', None),
-            'trusted_agent_id': getattr(registration, 'trusted_agent_id', getattr(registration, 'agent_id', None))}
+            'trusted_agent_id': getattr(registration, 'trusted_agent_id', getattr(registration, 'agent_id', None)),
+            'project_id': getattr(registration, 'project_id', None)}
 
 
 def _pr_snapshot(number, github_get):
@@ -8789,6 +8818,9 @@ def _resolve_guidance(record, store, d6, number, main, runner, guard, record_res
         if (record['developer']['state'] != 'DEVELOPER_RESPONDED' or
                 type(paths) is not list or not guidance_refresh.GUIDANCE_FILES.intersection(paths)):
             return _advance_refused(task_id, 'PUBLISH_BINDING_UNAVAILABLE')
+        project = _publish_project_id(record, d6)
+        if project is not None and not task_end_worktrees.project_git_reads_safe(root):
+            raise _PublishRefusal('D6_PROJECT_GIT_PROGRAM_CONFIGURED')
         guard()
         _require_published_head(runner, root, branch, old)
         candidate = guidance_conflict.build(root, old, main)
@@ -8810,9 +8842,12 @@ def _resolve_guidance(record, store, d6, number, main, runner, guard, record_res
         _publish_command(runner, root, ['merge', '--ff-only', '--no-overwrite-ignore', candidate])
         _require_published_head(runner, root, branch, candidate)
         guard()
-        recorded = (record_result or _record_d6_result)(
-            task_id=d6['task_id'], canonical_root=str(Path(d6['common_dir']).parent),
-            root=root, write_paths=paths)
+        record_kwargs = {'task_id': d6['task_id'],
+                         'canonical_root': str(Path(d6['common_dir']).parent),
+                         'root': root, 'write_paths': paths}
+        if project is not None:
+            record_kwargs['project'] = project
+        recorded = (record_result or _record_d6_result)(**record_kwargs)
         if recorded not in (None, candidate):
             return _advance_refused(task_id, 'PUBLISH_RESULT_RECORD_FAILED')
         store.record_published_pr(task_id, number, candidate)
