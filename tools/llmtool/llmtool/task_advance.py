@@ -84,7 +84,17 @@ _PROJECT_GIT_ENV_OVERRIDES = {
     'GIT_TERMINAL_PROMPT': '0',
     'GIT_PAGER': 'cat',
     'PAGER': 'cat',
+    'GIT_ALLOW_PROTOCOL': 'https:ssh:file',
 }
+_PROJECT_SCP_SSH_RE = re.compile(
+    r'(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9._-]+:(?!:)[^\x00-\x1f\x7f\s]+\Z'
+)
+_PROJECT_SCHEME_URL_RE = re.compile(
+    r'(?:https|ssh)://[^\x00-\x1f\x7f\s/]+(?:/[^\x00-\x1f\x7f\s]*)?\Z'
+)
+_PROJECT_FILE_URL_RE = re.compile(
+    r'file://[^\x00-\x1f\x7f]+\Z'
+)
 _PROJECT_PROGRAM_CONFIG_RE = re.compile(
     r'filter\..*|include\..*|includeif\..*|submodule\..*|alias\..*|pager\..*|'
     r'credential\..*|gpg\..*|commit\.gpgsign|tag\.gpgsign|'
@@ -131,6 +141,42 @@ def _project_protected_git(root, *args):
         return None
 
 
+def _project_safe_remote_url(url):
+    """True only for https, ssh (including SCP-like), or local/file remotes."""
+    if type(url) is not str or not url:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in url):
+        return False
+    if url.startswith(('/', './', '../')):
+        return True
+    if _PROJECT_SCHEME_URL_RE.fullmatch(url) is not None:
+        return True
+    if _PROJECT_FILE_URL_RE.fullmatch(url) is not None:
+        return True
+    return _PROJECT_SCP_SSH_RE.fullmatch(url) is not None
+
+
+def _project_remotes_safe(root):
+    """Refuse a project worktree whose resolved fetch or push remote is unsafe."""
+    for args in (
+        ('-c', 'protocol.allow=never', 'remote', 'get-url', '--all', 'origin'),
+        ('-c', 'protocol.allow=never', 'remote', 'get-url', '--push', '--all', 'origin'),
+    ):
+        proc = _project_protected_git(root, *args)
+        if proc is None or proc.returncode != 0:
+            return False
+        raw = getattr(proc, 'stdout', None)
+        if type(raw) is not bytes:
+            return False
+        urls = [
+            line for line in raw.decode('utf-8', 'surrogateescape').splitlines()
+            if line
+        ]
+        if not urls or any(not _project_safe_remote_url(url) for url in urls):
+            return False
+    return True
+
+
 def _project_git_safe(root):
     """Refuse a project worktree whose Git settings or hooks could run a program."""
     if not task_end_worktrees.project_git_reads_safe(root):
@@ -147,9 +193,15 @@ def _project_git_safe(root):
     for scope, entry in zip(fields[::2], fields[1::2]):
         if scope == b'command':
             continue
-        key = entry.partition(b'\n')[0].decode('utf-8', 'surrogateescape')
+        raw_key, _, raw_val = entry.partition(b'\n')
+        key = raw_key.decode('utf-8', 'surrogateescape')
         if not key or _PROJECT_PROGRAM_CONFIG_RE.fullmatch(key):
             return False
+        if key.lower().startswith(('remote.', 'url.')) and (
+                b'\n' in raw_val or b'\r' in raw_val):
+            return False
+    if not _project_remotes_safe(root):
+        return False
     common_proc = _project_protected_git(root, 'rev-parse', '--git-common-dir')
     if common_proc is None or common_proc.returncode != 0:
         return False
@@ -8929,6 +8981,8 @@ def _guidance_candidate(d6, pr, runner, *, plan):
         main = task_completion.read_authenticated_main_sha()
         if not task_completion._commit_present(root, main):
             if plan:
+                return None
+            if d6.get('project_id') is not None and not _project_git_safe(root):
                 return None
             with (_project_git_safe_context()
                   if d6.get('project_id') is not None else contextlib.nullcontext()):

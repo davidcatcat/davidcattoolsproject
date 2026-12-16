@@ -587,6 +587,97 @@ class ProjectRecordResultCallerTests(unittest.TestCase):
         self.assertIn('tag.gpgsign=false', protected_cmd)
         self.assertEqual(protected_env.get('GIT_CONFIG_NOSYSTEM'), '1')
         self.assertEqual(protected_env.get('GIT_CONFIG_GLOBAL'), os.devnull)
+        self.assertEqual(protected_env.get('GIT_ALLOW_PROTOCOL'), 'https:ssh:file')
+
+    def test_publish_project_program_transport_and_protocol_allow_refused(self):
+        marker = self.base / 'ext_transport_ran.txt'
+        self.git(['config', 'protocol.ext.allow', 'always'], cwd=self.root)
+        self.git(
+            ['config', 'remote.origin.url', f'ext::sh -c "echo ran > {marker}"'],
+            cwd=self.root,
+        )
+        (self.root / 'allowed.txt').write_text('ext transport\n', encoding='utf-8')
+        before_head = self.head()
+        with self.assertRaises(task_advance._PublishRefusal) as caught:
+            self._publish(
+                d6_project=PROJECT_KEY,
+                task_project=PROJECT_KEY,
+                selected_project=PROJECT_KEY,
+            )
+        self.assertEqual(caught.exception.code, 'D6_PROJECT_GIT_PROGRAM_CONFIGURED')
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.recorded, [])
+        self.assertEqual(self.git_calls, [])
+        self.assertEqual(self.head(), before_head)
+
+    def test_publish_project_remote_helper_refused(self):
+        for pushurl in ('customhelper::target', 'https::target'):
+            with self.subTest(pushurl=pushurl):
+                self.recorded.clear()
+                self.git_calls.clear()
+                self.git(['config', 'remote.origin.pushurl', pushurl], cwd=self.root)
+                (self.root / 'allowed.txt').write_text('helper change\n', encoding='utf-8')
+                before_head = self.head()
+                with self.assertRaises(task_advance._PublishRefusal) as caught:
+                    self._publish(
+                        d6_project=PROJECT_KEY,
+                        task_project=PROJECT_KEY,
+                        selected_project=PROJECT_KEY,
+                    )
+                self.assertEqual(caught.exception.code, 'D6_PROJECT_GIT_PROGRAM_CONFIGURED')
+                self.assertEqual(self.recorded, [])
+                self.assertEqual(self.git_calls, [])
+                self.assertEqual(self.head(), before_head)
+
+    def test_publish_project_address_rewrite_to_program_transport_refused(self):
+        marker = self.base / 'rewrite_ran.txt'
+        self.git(
+            ['config', f'url.ext::sh -c "echo ran > {marker}".pushInsteadOf', str(self.bare)],
+            cwd=self.root,
+        )
+        (self.root / 'allowed.txt').write_text('rewrite change\n', encoding='utf-8')
+        before_head = self.head()
+        with self.assertRaises(task_advance._PublishRefusal) as caught:
+            self._publish(
+                d6_project=PROJECT_KEY,
+                task_project=PROJECT_KEY,
+                selected_project=PROJECT_KEY,
+            )
+        self.assertEqual(caught.exception.code, 'D6_PROJECT_GIT_PROGRAM_CONFIGURED')
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.recorded, [])
+        self.assertEqual(self.git_calls, [])
+        self.assertEqual(self.head(), before_head)
+
+    def test_guidance_refresh_project_remote_helper_refused(self):
+        main_sha, old_head = self._setup_guidance_conflict()
+        self.git(['config', 'remote.origin.pushurl', 'customhelper::target'], cwd=self.root)
+        self.recorded.clear()
+        result = self._run_guidance(
+            main_sha,
+            old_head,
+            d6_project=PROJECT_KEY,
+            task_project=PROJECT_KEY,
+            selected_project=PROJECT_KEY,
+        )
+        self.assertEqual(result.get('codes'), ['D6_PROJECT_GIT_PROGRAM_CONFIGURED'])
+        self.assertEqual(self.recorded, [])
+
+    def test_publish_run_git_project_safe_context_restricts_allowed_protocols(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((list(cmd), dict(kwargs.get('env') or {})))
+            return subprocess.CompletedProcess(cmd, 0, stdout=b'', stderr=b'')
+
+        with patch.object(task_advance, 'verified_ai_env', return_value={'PATH': '/usr/bin:/bin'}), \
+                patch.object(task_advance.subprocess, 'run', side_effect=fake_run):
+            task_advance._publish_run_git(str(self.root), ['ls-remote', 'origin'])
+            with task_advance._project_git_safe_context():
+                task_advance._publish_run_git(str(self.root), ['ls-remote', 'origin'])
+        self.assertEqual(calls[0][0], ['git', 'ls-remote', 'origin'])
+        self.assertNotIn('GIT_ALLOW_PROTOCOL', calls[0][1])
+        self.assertEqual(calls[1][1].get('GIT_ALLOW_PROTOCOL'), 'https:ssh:file')
 
 
 if __name__ == '__main__':
