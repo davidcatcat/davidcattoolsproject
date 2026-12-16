@@ -180,9 +180,18 @@ def _base_env(identity=None):
     return env
 
 
-def _execute(root, args, env, *, limit):
-    """Run ``/usr/bin/git SWITCHES args`` once; return (stdout, exit status)."""
-    timeout = task_completion._TIMEOUT
+_LOCAL_TIMEOUT = object()
+
+
+def _execute(root, args, env, *, limit, timeout=_LOCAL_TIMEOUT, stderr_sink=None):
+    """Run ``/usr/bin/git SWITCHES args`` once; return (stdout, exit status).
+
+    The local runner uses the defaults: the completion module's Git timeout and
+    no error text kept. ``timeout`` and ``stderr_sink`` (a bytearray that
+    receives the bounded error output) exist only for the network module.
+    """
+    if timeout is _LOCAL_TIMEOUT:
+        timeout = task_completion._TIMEOUT
     try:
         process = subprocess.Popen(
             [GIT, *SWITCHES, *args], cwd=root, env=env, stdin=subprocess.DEVNULL,
@@ -211,10 +220,13 @@ def _execute(root, args, env, *, limit):
                         _stop(OUTPUT_TOO_LARGE)
                     out.extend(chunk)
                 else:
-                    # Error text is never kept; only its size is bounded.
+                    # Error text is not kept unless a sink was given; its size
+                    # is bounded either way.
                     errors += len(chunk)
                     if errors > _STDERR_LIMIT:
                         _stop(OUTPUT_TOO_LARGE)
+                    if stderr_sink is not None:
+                        stderr_sink.extend(chunk)
         returncode = process.wait(timeout=max(0, deadline - time.monotonic()))
         if time.monotonic() >= deadline:
             _stop(GIT_TIMEOUT)
@@ -415,6 +427,25 @@ def _check_no_gitlink(root, env, allowed_origins):
             _stop(TREE_REFUSED)
 
 
+def _check_worktree(root, common_dir, env, allowed_origins):
+    """Steps 1 to 5 of the module text: binding, tree files, settings, index."""
+    git_dir = _check_binding(root, common_dir, env)
+    _check_tree_files(root, common_dir, git_dir)
+    _check_no_gitlink(root, env, allowed_origins)
+    _checked_settings(root, env, allowed_origins)
+
+
+def check_project_worktree(root, common_dir, *, allowed_origins):
+    """Run the binding, tree and settings checks alone, or refuse.
+
+    The same checks, environment and switches ``run_project_git`` uses before
+    a command, with no command after them. For the network module (#2793
+    piece 2), which must not reach the project's objects before they pass.
+    """
+    _check_inputs(root, common_dir, ('status',), allowed_origins, None)
+    _check_worktree(root, common_dir, _base_env(), allowed_origins)
+
+
 def run_project_git(root, common_dir, args, *, allowed_origins, identity=None,
                     limit=None, allow_exit_1=False):
     """Run one local Git command in a registered project worktree, or refuse.
@@ -427,10 +458,7 @@ def run_project_git(root, common_dir, args, *, allowed_origins, identity=None,
     _check_inputs(root, common_dir, args, allowed_origins, identity)
     limit = task_completion._GIT_LIMIT if limit is None else limit
     env = _base_env(identity if args[0] == 'commit' else None)
-    git_dir = _check_binding(root, common_dir, env)
-    _check_tree_files(root, common_dir, git_dir)
-    _check_no_gitlink(root, env, allowed_origins)
-    _checked_settings(root, env, allowed_origins)
+    _check_worktree(root, common_dir, env, allowed_origins)
     out, status = _execute(root, tuple(args), env, limit=limit)
     if status not in ((0, 1) if allow_exit_1 else (0,)):
         _stop(GIT_FAILED, exit_status=status)
