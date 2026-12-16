@@ -37,6 +37,9 @@ REMOTE_HOST_HELD = 'REMOTE_HOST_HELD'
 # #4200: the history extract written into the run directory was changed,
 # removed or added to by the run.
 REMOTE_HISTORY_CHANGED = 'REMOTE_HISTORY_CHANGED'
+# #4202: the host's probe did not prove a point the run required; the host
+# started nothing. Not a code for which another place is tried.
+REMOTE_BOUNDARY_UNPROVED = remote_run_process.REMOTE_BOUNDARY_UNPROVED
 
 HISTORY_DIR = remote_run_dir.HISTORY_DIR
 HISTORY_FILES = remote_run_dir.HISTORY_FILES
@@ -1158,6 +1161,7 @@ def run_remote_developer(
     max_stderr_bytes: int = _DEFAULT_MAX_STDERR_BYTES,
     history_files: Mapping[str, bytes] | None = None,
     request_tests: Callable[..., Any] | None = None,
+    required_points: Any = None,
 ) -> dict[str, Any]:
     """Run one complete remote Developer execution for ``account_name`` on ``host_entry``.
 
@@ -1216,7 +1220,18 @@ def run_remote_developer(
     ``NOT_LAUNCHED`` carries ``sandbox_evidence`` when the supervisor received
     the probe's evidence on the last call that reached the host: the four
     points and the digest exactly as remote_sandbox_evidence parses them. Any
-    other result has no such key. Nothing here decides anything from it.
+    other result has no such key, except the one below. Nothing here decides
+    anything from it.
+
+    #4202: ``required_points`` (default None) is the set of the host probe's
+    points that must be proved for this run (a non-empty set of names from
+    ``remote_run_process.REQUIRED_POINT_NAMES``); anything else is refused
+    with ``REMOTE_ARGUMENT_INVALID`` before any connection. The host compares
+    its probe with it before anything is launched or recorded as launched;
+    when a required point is not literally True the run ends
+    ``REMOTE_BOUNDARY_UNPROVED`` and ``NOT_LAUNCHED``, and that result (for
+    any CLI) still carries the probe's ``sandbox_evidence``. Without a
+    requirement everything is as before.
     """
     not_launched = LAUNCH_STATE_NOT_LAUNCHED
     agy_prompt_bytes: bytes | None = None
@@ -1281,6 +1296,11 @@ def run_remote_developer(
             raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
         if history_files is not None and not _valid_history_files(history_files):
             raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
+        try:
+            valid_required_points = remote_run_process.validate_required_points(
+                required_points)
+        except RouteError:
+            raise _InvalidInput(REMOTE_ARGUMENT_INVALID) from None
         if cli == 'opencode':
             try:
                 remote_run_process._encode_opencode_settings(opencode_settings)
@@ -1446,6 +1466,10 @@ def run_remote_developer(
                 transport=tracked_process_transport,
                 requests=requests,
                 use_user_ssh_config=entry.get('ssh_config', False),
+                # #4202: passed only with a requirement, so a run without one
+                # builds its runner exactly as before.
+                **({'required_points': frozenset(valid_required_points)}
+                   if valid_required_points is not None else {}),
             )
 
             def runner(
@@ -1723,6 +1747,13 @@ def run_remote_developer(
             launch_state != LAUNCH_STATE_NOT_LAUNCHED):
         # #4139: carried only; nothing decides anything from it.
         log_extra[SANDBOX_EVIDENCE_KEY] = last_sandbox_evidence
+    boundary_unproved_extra = {}
+    if (valid_required_points is not None and failure_code == REMOTE_BOUNDARY_UNPROVED and
+            last_sandbox_evidence is not None):
+        # #4202: the one not-launched result that keeps the probe's evidence,
+        # so the decision record can show what the host found. It is used
+        # only when this code is the result's own code (below).
+        boundary_unproved_extra[SANDBOX_EVIDENCE_KEY] = last_sandbox_evidence
     if cleanup_uncertain:
         return {
             'ok': False,
@@ -1754,6 +1785,7 @@ def run_remote_developer(
             'launch_state': launch_state,
             **stop_extra,
             **log_extra,
+            **boundary_unproved_extra,
         }
     return {
         'ok': True,
