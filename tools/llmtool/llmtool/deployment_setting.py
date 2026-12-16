@@ -14,6 +14,10 @@ from .worker_dispatch import DEBUG_WORKERS, WORKERS, worker_key_for
 _ROLES = WORKERS | DEBUG_WORKERS | {'pm'}
 _INVALID = 'DEPLOYMENT_SHAPE_INVALID'
 _CANNOT_CONFINE = 'PLACE_CANNOT_CONFINE_COMMANDS'
+# O-11: the home LLM route reaches its model through the network, so the
+# Owner may accept that network use, only for this role at local places.
+_NETWORK_ACCEPT_ROLE = 'gw-agent'
+_NETWORK_ACCEPTED = 'command_network_accepted'
 
 
 @dataclass(frozen=True)
@@ -21,6 +25,8 @@ class Assignment:
     places: tuple[str, ...]
     overflow: str | None
     commands: frozenset[str]
+    # Only from the Owner's setting file; never defaulted or from evidence.
+    network_accepted: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -82,6 +88,11 @@ def command_ability(setting: Deployment, role: str, route: str, place: str,
     if assignment is None or place not in assignment.commands:
         return Ability('off')
     kind = setting.boundaries.get((place, route))
+    # The setting check admits the acceptance only for gw-agent at local
+    # places; re-check both here so no other path can widen it.
+    network_accepted = (role == _NETWORK_ACCEPT_ROLE and
+                        place in setting.local_ids and
+                        place in assignment.network_accepted)
     if (kind not in ('place', 'route') or
             (role != 'pm' and worker_key_for(route) != role) or
             evidence is None or
@@ -91,7 +102,7 @@ def command_ability(setting: Deployment, role: str, route: str, place: str,
             evidence.writes_confined is not True or
             evidence.reads_confined is not True or
             evidence.git_protected is not True or
-            evidence.network_confined is not True or
+            (evidence.network_confined is not True and not network_accepted) or
             (kind == 'place' and evidence.probe_verified is not True)):
         return Ability(_CANNOT_CONFINE)
     return Ability('on', kind, evidence.digest)
@@ -121,7 +132,8 @@ def _ids(values: Any, places: dict) -> tuple[str, ...]:
 def _assignment(role: str, entry: Any, places: dict) -> Assignment:
     if role not in _ROLES:
         raise _Invalid('DEPLOYMENT_UNKNOWN_ROLE')
-    if type(entry) is not dict or entry.keys() - {'places', 'overflow', 'commands'}:
+    if (type(entry) is not dict or
+            entry.keys() - {'places', 'overflow', 'commands', _NETWORK_ACCEPTED}):
         raise _Invalid(_INVALID)
     ordered = _ids(entry.get('places'), places)
     if not ordered:
@@ -140,7 +152,28 @@ def _assignment(role: str, entry: Any, places: dict) -> Assignment:
             raise _Invalid(_INVALID)
     if commands and (role in DEBUG_WORKERS or role.endswith('-reviewer')):
         raise _Invalid('DEPLOYMENT_READ_ONLY_COMMANDS')
-    return Assignment(ordered, overflow, frozenset(commands))
+    return Assignment(ordered, overflow, frozenset(commands),
+                      _network_accepted(role, entry, commands, places))
+
+
+def _network_accepted(role: str, entry: dict, commands: dict,
+                      places: dict) -> frozenset[str]:
+    """Read the Owner's O-11 acceptance; absent means none.
+
+    Every fault refuses the whole setting as invalid, as an unknown key does:
+    another role, an unknown or non-local place, or a place where this role's
+    commands are not on.
+    """
+    if _NETWORK_ACCEPTED not in entry:
+        return frozenset()
+    names = entry[_NETWORK_ACCEPTED]
+    if (role != _NETWORK_ACCEPT_ROLE or type(names) is not list or not names or
+            any(type(name) is not str for name in names) or
+            len(set(names)) != len(names) or
+            any(name not in places or places[name]['kind'] != 'local' or
+                name not in commands for name in names)):
+        raise _Invalid(_INVALID)
+    return frozenset(names)
 
 
 def _tests(entry: Any, places: dict) -> TestPlaces:
