@@ -17,7 +17,7 @@ A repair. When advance routes a failed test or a failed check to a repair, it re
 ## What you do, in order
 
 1. Look at the worktree: which files changed, and when.
-2. Read the repair Task's record and confirm that its Developer state is the responded one and that it names a run.
+2. Read the repair Task's record and confirm that its Developer state is the responded one. The run is named at the top level of the repair Task's record; an empty run field inside the Developer part is no reason to stop.
 3. If so, run advance without the plan option. It publishes the change to the same pull request as a new head.
 4. Then follow the ordinary flow on that head: remote tests, the reviews that head needs, the checks.
 
