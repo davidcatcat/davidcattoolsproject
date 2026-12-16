@@ -1312,6 +1312,12 @@ _ALLOWED_JOB_CONCLUSIONS = frozenset({
 MAC_CI_EVIDENCE_UNAVAILABLE = 'MAC_CI_EVIDENCE_UNAVAILABLE'
 
 
+def _cancelled_without_runner(job):
+    """True when a job was cancelled without a runner or any step run."""
+    return (job.get('conclusion') == 'cancelled' and
+            not job.get('runner_name') and not job.get('steps'))
+
+
 def _mac_capacity_check(run, head, github_get, number=None, *, profile=_UNSET):
     """Classify a Mac check run for live rerun, capacity cancel, unread evidence, or refusal.
 
@@ -1448,8 +1454,7 @@ def _mac_capacity_check(run, head, github_get, number=None, *, profile=_UNSET):
     # succeeded (choosing the subset) or was itself cancelled with nothing failed
     # or timed out in the run.
     if (mac_job.get('status') == 'completed' and
-            mac_job.get('conclusion') == 'cancelled' and
-            not mac_job.get('runner_name') and not mac_job.get('steps')):
+            _cancelled_without_runner(mac_job)):
         if (select_job.get('conclusion') not in ('success', 'cancelled') or
                 any(job.get('conclusion') in ('failure', 'timed_out') for job in jobs)):
             return ('NOT_CAPACITY', None)
@@ -1481,20 +1486,22 @@ def _mac_capacity_check(run, head, github_get, number=None, *, profile=_UNSET):
     select_conclusion = select_job.get('conclusion')
     shards_jobs = [j for j in jobs if j.get('name', '').startswith('shards')]
 
-    if select_conclusion == 'timed_out' or any(j.get('conclusion') == 'timed_out' for j in shards_jobs):
+    if any(j.get('conclusion') == 'timed_out' for j in jobs):
         return ('NOT_CAPACITY', None)
 
     is_capacity = False
     if select_conclusion in _CANCEL_CONCLUSIONS:
         is_capacity = True
-    elif select_conclusion == 'success':
-        if shards_jobs and all(
-            j.get('conclusion') in (_CANCEL_CONCLUSIONS | {'skipped'})
-            for j in shards_jobs
-        ) and any(
-            j.get('conclusion') in _CANCEL_CONCLUSIONS
-            for j in shards_jobs
-        ):
+    elif select_conclusion == 'success' and shards_jobs:
+        if (all(j.get('conclusion') in (_CANCEL_CONCLUSIONS | {'skipped'})
+                for j in shards_jobs) and
+                any(j.get('conclusion') in _CANCEL_CONCLUSIONS
+                    for j in shards_jobs)):
+            is_capacity = True
+        elif (all(j.get('conclusion') in ('success', 'skipped') or
+                  _cancelled_without_runner(j)
+                  for j in shards_jobs) and
+              any(_cancelled_without_runner(j) for j in shards_jobs)):
             is_capacity = True
 
     if not is_capacity:

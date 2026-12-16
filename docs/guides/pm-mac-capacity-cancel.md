@@ -16,8 +16,18 @@ these shapes:
    *Shard results*.
 3. The select job succeeded, every shard job was cancelled or skipped with at least one
    cancelled, and the check job failed only in the step named *Shard results*.
+4. The select job succeeded, at least one shard job was cancelled with no runner and no
+   steps, every other shard job succeeded, was skipped, or was itself cancelled with no
+   runner and no steps, no job failed or timed out, and the check job failed only in the
+   step named *Shard results*. (A cancelled shard that was taken by a runner or ran a
+   step in a run where other shards succeeded is still treated as a failure.)
 
 This answer starts no run and opens no repair.
+
+If the Mac run's job listing, workflow run, or pull request file list is unreadable,
+unusable, or not yet settled, advance answers with the state **WAITING_CI** and the
+code **MAC_CI_EVIDENCE_UNAVAILABLE** without opening a repair, and the next advance
+reads the run again.
 
 ## Which Mac run counts
 
@@ -49,18 +59,8 @@ label — any label. It allows one run per pull request and cancels the one in p
 when a new one starts. So adding any label, or pushing, while a Mac run is in progress
 cancels that run. Removing a label starts nothing.
 
-## A shape advance does not recognise
-
-The select job succeeded, some shard jobs succeeded, and another was cancelled with no
-runner. Advance treats that shape as a failure.
-
-## Known open defect, Issue #4396
-
-An advance that reads the Mac run in the moment it completes can find the job listing
-not settled, get no capacity answer, and open a counted repair that a Developer then
-answers. If that happens and the worktree holds the Developer's change, the way on is
-the ordinary publish of that change by advance, not a rerun of the old run.
-
 ## Related
 
-Issue #4374, for the shape with both jobs cancelled.
+- Issue #4374, for the shape with both jobs cancelled.
+- Issue #4396, for the mixed-shard no-runner shape and waiting on an unsettled or
+  unreadable listing.
