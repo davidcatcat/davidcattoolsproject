@@ -7,12 +7,22 @@ from unittest.mock import patch
 
 from llmtool import lineage_counts, review_repair, start_failure, task_submission_cli
 from llmtool.errors import LLMToolError
+import review_trust_fixture
 import worker_policy_fixture
 from test_review_repair import EC2_FAMILY, EXECUTOR, HEAD, PR, TASK, TempTaskStore, _receipt, _record
 from test_start_failure import failed_developer
 
 
 GUIDANCE = 'Check the empty input case.\nKeep the existing output format.'
+
+
+def setUpModule():
+    # Worker policy evaluation also needs a trusted repository on clean runners.
+    review_trust_fixture.start_module()
+
+
+def tearDownModule():
+    review_trust_fixture.stop_module()
 
 
 class TestRepairGuidance4375(unittest.TestCase):
