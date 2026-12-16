@@ -47,13 +47,29 @@ def tearDownModule():
     _stop_trust_fixture()
 
 
-def _result(status, cleanup_status='CONFIRMED'):
+REASON = 'a needed file is outside the write list'
+# Ordinary text that the mocked screen below treats as refused (Owner #763 A:
+# no credential-shaped string; the screen function is injected instead).
+SCREEN_REFUSES = 'text the fixture screen refuses'
+
+
+def _result(status, cleanup_status='CONFIRMED', *, summary=None, blocked_reason=None):
     return DirectResult(
-        status=status, summary='stopped here' if status == 'BLOCKED' else 'updated',
+        status=status,
+        summary=summary or ('stopped here' if status == 'BLOCKED' else 'updated'),
         tests=(), self_review='checked',
-        blocked_reason='a needed file is outside the write list' if status == 'BLOCKED' else None,
+        blocked_reason=(blocked_reason or REASON) if status == 'BLOCKED' else None,
         exit_code=0, thread_id=str(uuid4()), stdout_sha256='a' * 64, elapsed_ms=1,
         cleanup_status=cleanup_status, usage=None)
+
+
+def _fixture_screen(real):
+    """The text screen with one ordinary fixture text marked as refused."""
+    def screen(value):
+        if type(value) is str and SCREEN_REFUSES in value:
+            return True
+        return real(value)
+    return screen
 
 
 class CodexBlockedLeftoverTests(unittest.TestCase):
@@ -68,14 +84,14 @@ class CodexBlockedLeftoverTests(unittest.TestCase):
     _wait_for_release = codex_fixture.CodexDelegateTests._wait_for_release
     _dispatch = codex_fixture.CodexDelegateTests._dispatch
 
-    def _run(self, status, *, edit=EDITED, cleanup_status='CONFIRMED'):
+    def _run(self, status, *, edit=EDITED, cleanup_status='CONFIRMED', **texts):
         task = self._task()
 
         def codex(**_kwargs):
             if edit is not None:
                 path = self.root / 'src.py'
                 (path.write_bytes if type(edit) is bytes else path.write_text)(edit)
-            return _result(status, cleanup_status)
+            return _result(status, cleanup_status, **texts)
 
         with redirect_stdout(io.StringIO()):
             code, saved, callback = self._dispatch(task, codex_error=codex)
@@ -161,6 +177,53 @@ class CodexBlockedLeftoverTests(unittest.TestCase):
                 # The dirty D6 is still refused by the next dispatch's check.
                 with self.assertRaises(task_submission_cli.LLMToolError):
                     self._next_dispatch_binding()
+
+    def test_a_run_with_a_text_the_screen_refused_is_not_settled(self):
+        screen = _fixture_screen(task_submission_cli._emitted_sensitive)
+        for index, (label, texts) in enumerate((
+                ('blocked reason', {'blocked_reason': SCREEN_REFUSES}),
+                ('other text', {'summary': SCREEN_REFUSES}))):
+            with self.subTest(label=label):
+                self.store = TaskStore(self.base / f'refused-{index}')
+                (self.root / 'src.py').write_text(ORIGINAL)
+                self.assertEqual(self._status(), '')
+                with patch.object(task_submission_cli, '_emitted_sensitive',
+                                  side_effect=screen):
+                    task, code, developer, callback = self._run('BLOCKED', **texts)
+                self.assertEqual(code, 1)
+                callback.assert_not_called()
+                # The blocked outcome as on main, without a refused reason.
+                self.assertEqual(developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+                self.assertEqual(developer['error_code'], 'CODEX_BLOCKED')
+                if 'blocked_reason' in texts:
+                    self.assertNotIn('blocked_reason', developer)
+                else:
+                    self.assertEqual(developer['blocked_reason'], REASON)
+                    self.assertNotIn('summary', developer.get('reported', {}))
+                self.assertNotIn('error_cause', developer)
+                self.assertNotIn('error_cause_detail', developer)
+                # The tree is left as the run left it; nothing was saved.
+                self.assertEqual((self.root / 'src.py').read_text(), EDITED)
+                self.assertFalse(self._saved_file(task, developer).exists())
+
+    def test_a_restore_that_fails_keeps_the_saved_diff_and_records_the_cause(self):
+        with patch.object(partial_restore, '_restore_one',
+                          side_effect=partial_restore._Refused):
+            task, code, developer, _callback = self._run('BLOCKED')
+        self.assertEqual(code, 1)
+        self.assertEqual(developer['error_code'], 'CODEX_BLOCKED')
+        self.assertEqual(developer['error_cause'], DIRTY)
+        self.assertEqual(developer['error_cause_detail'], 'CODEX_SETTLE_RESTORE_FAILED')
+        self.assertEqual((self.root / 'src.py').read_text(), EDITED)
+        # Every edit of the run is in the saved diff, where the record says.
+        payload = json.loads(self._saved_file(task, developer).read_text())
+        self.assertEqual(payload['paths'], [{'path': 'src.py', 'change': 'changed'}])
+        self.assertIn('+' + EDITED, payload['diff'])
+        self.assertEqual(payload['diff_sha256'],
+                         hashlib.sha256(payload['diff'].encode('utf-8')).hexdigest())
+        # The next dispatch is refused by the clean-tree check, as on main.
+        with self.assertRaises(task_submission_cli.LLMToolError):
+            self._next_dispatch_binding()
 
     def test_a_finished_result_keeps_its_uncommitted_diff(self):
         task, code, developer, callback = self._run('DONE')
@@ -253,6 +316,46 @@ class SettleCodexBlockedTests(unittest.TestCase):
         self.assertEqual((self.root / 'changed.py').read_text(), 'changed.py edited\n')
         self.assertFalse(partial_restore.codex_blocked_state_path(
             self.store, 'task1', 'assign1').exists())
+
+    def test_a_diff_the_screen_refuses_leaves_every_file_as_the_run_left_it(self):
+        (self.root / 'changed.py').write_text('changed.py edited\n')
+        # The screen function is injected (Owner #763 A): no sensitive text.
+        with patch.object(partial_restore, '_emitted_sensitive', return_value=True):
+            self.assertEqual(self.settle(['changed.py']), (DIRTY, 'DIFF_SENSITIVE'))
+        self.assertEqual((self.root / 'changed.py').read_text(), 'changed.py edited\n')
+        self.assertFalse((self.base / partial_restore.CODEX_BLOCKED_DIR_NAME).exists())
+
+    def test_a_restore_that_fails_part_way_touches_no_further_file(self):
+        (self.root / 'changed.py').write_text('changed.py edited\n')
+        (self.root / 'created.py').write_text('created by the run\n')
+        (self.root / 'other.py').write_text('other.py edited\n')
+        real_restore = partial_restore._restore_one
+        calls = []
+
+        def restore_one(root_fd, parts, change, mode, blob):
+            calls.append('/'.join(parts))
+            if len(calls) == 2:
+                raise partial_restore._Refused
+            return real_restore(root_fd, parts, change, mode, blob)
+
+        with patch.object(partial_restore, '_restore_one', side_effect=restore_one):
+            outcome = self.settle(['changed.py', 'created.py', 'other.py'])
+        self.assertEqual(outcome, (DIRTY, 'RESTORE_FAILED'))
+        # Stopped at the failing step: nothing after it was touched.
+        self.assertEqual(calls, ['changed.py', 'created.py'])
+        self.assertEqual((self.root / 'changed.py').read_text(), 'changed.py original\n')
+        self.assertEqual((self.root / 'created.py').read_text(), 'created by the run\n')
+        self.assertEqual((self.root / 'other.py').read_text(), 'other.py edited\n')
+        # The saved diff, made before the first put-back, holds every edit.
+        payload = json.loads(partial_restore.codex_blocked_state_path(
+            self.store, 'task1', 'assign1').read_text())
+        self.assertEqual(payload['paths'], [{'path': 'changed.py', 'change': 'changed'},
+                                            {'path': 'created.py', 'change': 'created'},
+                                            {'path': 'other.py', 'change': 'changed'}])
+        for line in ('+changed.py edited', '+created by the run', '+other.py edited'):
+            self.assertIn(line, payload['diff'])
+        self.assertEqual(payload['diff_sha256'],
+                         hashlib.sha256(payload['diff'].encode('utf-8')).hexdigest())
 
     def test_no_edit_in_the_write_paths_gives_nothing_to_record(self):
         (self.root / 'other.py').write_text('other.py edited outside\n')

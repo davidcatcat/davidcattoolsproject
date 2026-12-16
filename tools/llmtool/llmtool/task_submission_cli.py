@@ -12565,19 +12565,41 @@ def _normalize_agy_usage(value):
     return dict(value)
 
 
-def _codex_developer_report(result):
-    """Keep only bounded, screened, explicitly unverified result claims."""
+def _codex_text_present(value):
+    """#4353: a run's text value the screen is asked to judge (not absent or blank)."""
+    return type(value) is str and bool(value.strip())
+
+
+def _codex_developer_report(result, refused=None):
+    """Keep only bounded, screened, explicitly unverified result claims.
+
+    #4353: when ``refused`` is a list, the name of each present text field the
+    text screen refused is appended to it (the name only, never the text), so
+    the caller can tell a run with a rejected output from one with none.
+    """
+    def note_refused(field, value):
+        if type(refused) is list and _codex_text_present(value):
+            refused.append(field)
+
     reported = {}
     for field in ('summary', 'self_review'):
+        value = getattr(result, field, None)
         try:
-            reported[field] = _screen_text(getattr(result, field), 8 * 1024)
-        except (LLMToolError, AttributeError):
-            pass
+            reported[field] = _screen_text(value, 8 * 1024)
+        except LLMToolError:
+            note_refused(field, value)
     try:
         tests = result.tests
         if type(tests) not in (tuple, list) or len(tests) > 32:
             raise LLMToolError('reported tests are invalid')
-        reported['tests'] = [_screen_text(item, 1024) for item in tests]
+        screened_tests = []
+        for item in tests:
+            try:
+                screened_tests.append(_screen_text(item, 1024))
+            except LLMToolError:
+                note_refused('tests', item)
+                raise
+        reported['tests'] = screened_tests
     except (LLMToolError, AttributeError):
         pass
     # The PM packet is ASCII JSON. Bound that representation so non-ASCII
@@ -13112,8 +13134,11 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
         'usage_source': 'CLI_REPORTED' if result.usage is not None else 'UNKNOWN',
         'source_bytes': None, 'source_file_count': None,
         'source_manifest_sha256': None}
+    # #4353 PSC 1: names of the run's texts the screen refused; such a run has
+    # a rejected output and its blocked edits are never settled.
+    text_refused = []
     if result.status in ('DONE', 'BLOCKED'):
-        developer['reported'] = _codex_developer_report(result)
+        developer['reported'] = _codex_developer_report(result, refused=text_refused)
         if not developer['reported']:
             developer.pop('reported')
     output_rejection = None
@@ -13167,10 +13192,16 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
                 developer['blocked_reason'] = _screen_text(result.blocked_reason, 2048)
             except LLMToolError:
                 developer.pop('blocked_reason', None)
-            # #4353: no output was rejected and the D6 is still at the run's
-            # start commit (checked above); settle the unfinished edits.
-            _settle_codex_blocked(store, task, developer, registration.root,
-                                  snapshot.head, write_paths, result.cleanup_status)
+                if _codex_text_present(result.blocked_reason):
+                    text_refused.append('blocked_reason')
+            # #4353: settle the unfinished edits only when no output was
+            # rejected (no diff rejection above and no text the screen
+            # refused) and the D6 is still at the run's start commit (checked
+            # above). A run with a refused text keeps its tree as it left it
+            # and its record as on main.
+            if not text_refused:
+                _settle_codex_blocked(store, task, developer, registration.root,
+                                      snapshot.head, write_paths, result.cleanup_status)
         else:
             developer.update(state='DEVELOPER_RESPONDED', artifact=artifact,
                 artifact_sha256=hashlib.sha256(artifact.encode('utf-8')).hexdigest(),
