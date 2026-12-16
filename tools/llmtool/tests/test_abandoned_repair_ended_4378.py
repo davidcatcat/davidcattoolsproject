@@ -340,19 +340,28 @@ class AbandonedRepairStateTests(unittest.TestCase):
                     self.assertEqual(len(retry_calls), 1)
                     self.assertEqual(retry_calls[0]['retry_claim_id'], REPAIR_TASK_ID)
 
-    def test_lineage_counts_unchanged_for_abandoned_repair(self):
-        for make_original in (original_test_repair_record, original_review_repair_record):
-            original = make_original()
-            non_abandoned_repair = {
-                'task_id': REPAIR_TASK_ID,
-                'state': 'PM_RESPONDED',
-                'developer': {'provider_profile': 'claude', 'state': 'DEVELOPER_DISPATCHING'},
-            }
-            abandoned_repair = dict(non_abandoned_repair, abandonment=ABANDONMENT)
-            before = lineage_counts.lineage_counts(
-                _Store(original, non_abandoned_repair), original, base_family='pr-17'
-            )
-            after = lineage_counts.lineage_counts(
-                _Store(original, abandoned_repair), original, base_family='pr-17'
-            )
-            self.assertEqual(after, before)
+    def test_lineage_counts_for_abandoned_repair_drops_only_test_repair(self):
+        for kind, make_original in (
+            ('test_repair', original_test_repair_record),
+            ('review_repair', original_review_repair_record),
+        ):
+            with self.subTest(kind=kind):
+                original = make_original()
+                non_abandoned_repair = {
+                    'task_id': REPAIR_TASK_ID,
+                    'state': 'PM_RESPONDED',
+                    'developer': {'provider_profile': 'claude', 'state': 'DEVELOPER_DISPATCHING'},
+                }
+                abandoned_repair = dict(non_abandoned_repair, abandonment=ABANDONMENT)
+                before = lineage_counts.lineage_counts(
+                    _Store(original, non_abandoned_repair), original, base_family='pr-17'
+                )
+                after = lineage_counts.lineage_counts(
+                    _Store(original, abandoned_repair), original, base_family='pr-17'
+                )
+                # #4377: abandoned pending/dispatching test repairs with no work are not counted.
+                if kind == 'test_repair':
+                    expected = dict(before, test_fails=before['test_fails'] - 1)
+                else:
+                    expected = before
+                self.assertEqual(after, expected)
