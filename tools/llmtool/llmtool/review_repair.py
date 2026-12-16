@@ -1057,7 +1057,11 @@ CI_EXCERPT_MAX_LINES = 40
 CI_PACKET_HEADER = 'CI_CHECK_FAILURE'
 _CI_FAILURE_FIELDS = frozenset(('head', 'check_name', 'check_run_id', 'conclusion', 'excerpt'))
 _CI_FAILURE_OPTIONAL_FIELDS = frozenset((
-    'failing_tests', 'failing_modules', 'workflow_run_id', 'job_id', 'details_unavailable'))
+    'failing_tests', 'failing_modules', 'workflow_run_id', 'job_id',
+    'details_unavailable', 'rerun_attempt'))
+_CI_RERUN_ATTEMPT_FIELDS = frozenset((
+    'attempt', 'check_run_id', 'workflow_run_id', 'job_id',
+    'failing_tests', 'failing_modules'))
 
 
 def _resolve_ci_profile(value):
@@ -1137,6 +1141,22 @@ def _ci_failure(task, *, executor_task, pr_number, ci_failure, profile=_UNSET):
                 _refuse('CI_FAILURE_INVALID')
     if 'details_unavailable' in ci_failure and type(ci_failure['details_unavailable']) is not bool:
         _refuse('CI_FAILURE_INVALID')
+    rerun_attempt = ci_failure.get('rerun_attempt')
+    if rerun_attempt is not None:
+        if (type(rerun_attempt) is not dict or not rerun_attempt or
+                not set(rerun_attempt) <= _CI_RERUN_ATTEMPT_FIELDS):
+            _refuse('CI_FAILURE_INVALID')
+        for key in ('attempt', 'check_run_id', 'workflow_run_id', 'job_id'):
+            if key in rerun_attempt:
+                val = rerun_attempt[key]
+                if type(val) is not int or isinstance(val, bool) or val < 1:
+                    _refuse('CI_FAILURE_INVALID')
+        for key in ('failing_tests', 'failing_modules'):
+            if key in rerun_attempt:
+                items = rerun_attempt[key]
+                if (type(items) is not list or len(items) > 20 or
+                        any(type(item) is not str or len(item) > 256 for item in items)):
+                    _refuse('CI_FAILURE_INVALID')
     excerpt = ci_failure['excerpt']
     if excerpt.strip():
         excerpt = task_submission_cli._screen_text(excerpt, CI_EXCERPT_MAX_BYTES + 1024)
@@ -1159,6 +1179,14 @@ def _ci_failure(task, *, executor_task, pr_number, ci_failure, profile=_UNSET):
             lines.append(f"failing_tests={screened_tests}")
         else:
             lines.append('failing_tests=unavailable')
+        if type(rerun_attempt) is dict:
+            prior_tests = rerun_attempt.get('failing_tests')
+            if prior_tests:
+                screened_prior = task_submission_cli._screen_text(
+                    ', '.join(prior_tests), CI_EXCERPT_MAX_BYTES + 1024)
+            else:
+                screened_prior = 'unavailable'
+            lines.append(f"rerun_attempt_1_failing_tests={screened_prior}")
         if failing_modules:
             lines.append(f"failing_modules={', '.join(failing_modules)}")
         else:

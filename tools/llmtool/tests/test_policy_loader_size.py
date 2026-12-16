@@ -69,6 +69,7 @@ class PolicyLoaderSizeTests(unittest.TestCase):
             GOOD, parent_debug_max=3, timeout_continuation_max=1,
             route_failure_pause_after=3,
             mac_ci_label_no_run_wait_seconds=1800,
+            ci_rerun_before_repair_max=1,
             formal_reviewer_order=['codex-reviewer', 'claude-reviewer'],
             # #3572: shipped policy maps gw-agent to codex-reviewer.
             # Owner 2026-12-12 (#289): codex maps to claude-reviewer.

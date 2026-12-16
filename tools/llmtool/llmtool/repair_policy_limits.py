@@ -241,3 +241,14 @@ def monitor_ec2_busy_window_seconds(
     """#2281 row 20: the EC2 busy window, in seconds (not a stuck threshold)."""
     policy = _m.load_policy(path)
     return policy.get('monitor_ec2_busy_window_seconds', default)
+
+
+def ci_rerun_before_repair_max(path=None):
+    """#4045: max CI failed-job reruns per head before repair (0 turns off)."""
+    replacement = _replacement(
+        'ci_rerun_before_repair_max', ci_rerun_before_repair_max, path)
+    if replacement is not _NOT_REPLACED:
+        return replacement
+    policy = _m.load_policy(path)
+    return policy.get('ci_rerun_before_repair_max',
+                      _m.CI_RERUN_BEFORE_REPAIR_MAX)

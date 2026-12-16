@@ -392,14 +392,19 @@ class PolicyLimitKeysTests(unittest.TestCase):
         self.assertEqual(rp.POLICY_KEYS, (
             'repair_max', 'parent_debug_max', 'group_debug_max', 'child_max',
             'replan_max', 'test_fail_max', 'review_fail_max', 'waiting_notify_after_hours'))
-        self.assertEqual(rp.OPTIONAL_POLICY_LIMITS, {'timeout_continuation_max': (0, 3)})
+        self.assertEqual(rp.OPTIONAL_POLICY_LIMITS, {
+            'timeout_continuation_max': (0, 3),
+            'ci_rerun_before_repair_max': (0, 1),
+        })
         policy = rp.load_policy()
         self.assertEqual({key: policy[key] for key in BASE}, dict(BASE, parent_debug_max=3))
         self.assertEqual(policy['timeout_continuation_max'], 1)
+        self.assertEqual(policy['ci_rerun_before_repair_max'], 1)
         # Row 12 (and row 18) are omitted from the repository policy.json;
         # #2622 adds route_failure_pause_after at its Owner value, 3.
         # #3280 adds mac_ci_label_no_run_wait_seconds, 1800.
-        self.assertEqual(set(policy), {*BASE, 'timeout_continuation_max', *LIMITS,
+        self.assertEqual(set(policy), {*BASE, 'timeout_continuation_max',
+                                       'ci_rerun_before_repair_max', *LIMITS,
                                        *LATER_LIMITS, ROUTE_FAILURE_KEY,
                                        MAC_LABEL_WAIT_KEY,
                                        FORMAL_REVIEWER_ORDER_KEY,
