@@ -1501,11 +1501,15 @@ class RealPolicyReviewerFallbackTests(unittest.TestCase):
 class _NoSandboxBoundary:
     """The OS sandbox is proven by the real-sandbox route test; this runs on any host."""
 
+    def with_gw_agent_tmp(self, *, package, protected):
+        return self
+
     def prepare(self, root, write_paths, state_dirs=()):
         return [], 'a' * 64
 
     def verify(self, root, write_paths, state_dirs=(), *, runner):
-        return {'verified': True, 'policy_sha256': 'a' * 64, 'probes': []}
+        return {'verified': True, 'policy_sha256': 'a' * 64, 'probes': [],
+                'writes_confined': True, 'git_protected': True, 'reads_confined': True}
 
 
 # #1072: sessions in the format TaskStore accepts for a DONE gw-agent run.

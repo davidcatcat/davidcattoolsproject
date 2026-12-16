@@ -42,19 +42,19 @@ class ReadBoundaryTests(unittest.TestCase):
             self.assertIn(f'(deny file-read* (subpath "{directory}"))', prefix[-1])
         self.assertNotIn(f'(subpath "{self.own}")', prefix[-1])
         self.assertIn('(allow network*)', prefix[-1])
-        markers = []
+        directories = []
         wrappers = []
 
         def runner(argv, *_):
             wrappers.append(argv[:3])
             code = argv[-1]
-            if '.llmtool-read-' in code:
-                marker = Path(argv[-1])
-                markers.append((marker, marker.read_bytes()))
-                if marker.parent == self.own:
+            if 'os.O_DIRECTORY' in argv[-2]:
+                directory = Path(argv[-1])
+                directories.append(directory)
+                if directory == self.own:
                     rc = own_rc
                 else:
-                    rc = 0 if leak and marker.parent == self.home / '.ssh' else 3
+                    rc = 0 if leak and directory == self.home / '.ssh' else 3
             elif '.llmtool-git-probe' in code:
                 rc = git_rc
             elif 'touch(exist_ok=False)' in code:
@@ -66,10 +66,7 @@ class ReadBoundaryTests(unittest.TestCase):
         result = boundary.verify(self.root, ['out'], runner=runner)
         self.assertEqual(result['policy_sha256'], digest)
         self.assertTrue(all(wrapper == prefix for wrapper in wrappers))
-        self.assertCountEqual([path.parent for path, _ in markers], self.denied | {self.own})
-        for path, contents in markers:
-            self.assertEqual(contents, b'probe')
-            self.assertFalse(path.exists())
+        self.assertCountEqual(directories, self.denied | {self.own})
         self.assertTrue(result['writes_confined'])
         self.assertFalse(result['network_confined'])
         return result
