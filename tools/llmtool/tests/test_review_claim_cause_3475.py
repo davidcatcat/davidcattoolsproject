@@ -115,7 +115,14 @@ class ReviewClaimCauseTests(unittest.TestCase):
                     'source': 'roles',
                 },
             }
-            with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
+            # #4203 1B: a new Claude formal review runs in the foreground; these
+            # bridge-receipt cases keep driving the old launcher through it.
+            from contextlib import nullcontext
+            from test_claude_reviewer_synchronous_4203 import legacy_bridge_failure
+            bridge = (legacy_bridge_failure(store, registered=True)
+                      if reviewer_key == 'claude-reviewer' else nullcontext())
+            with bridge, \
+                    patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
                     patch.object(review_dispatch.worker_dispatch, 'evaluate', return_value=gate), \
                     patch.object(review_dispatch, '_resolve_github_login', return_value='reviewer-user'), \
                     patch.object(review_dispatch, '_review_rules',
