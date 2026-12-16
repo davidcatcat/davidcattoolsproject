@@ -1,4 +1,5 @@
 import os
+from typing import NamedTuple
 
 from . import test_profile
 
@@ -233,6 +234,78 @@ def _removed_module_names(task, profile):
 
 
 HOSTED_RUN_NOT_LISTED = 'HOSTED_RUN_NOT_LISTED'
+
+
+class _HostedAnswer(NamedTuple):
+    kind: str
+    reason: str | None = None
+    run_id: int | None = None
+
+
+def _hosted_refusal_reason(message):
+    """Only the error wording can distinguish causes for this endpoint."""
+    message = message.strip().lower().rstrip('.')
+    if re.search(r'\bworkflow\b.*\b(?:is|has been) disabled\b', message):
+        return 'WORKFLOW_DISABLED'
+    if (message == 'not found' or message.startswith('no ref found for') or
+            re.search(r'\b(?:workflow|ref)\b.*\bnot found\b', message)):
+        return 'WORKFLOW_NOT_FOUND'
+    if (message.startswith(('unexpected input', 'invalid input', 'missing required input'))
+            or re.search(r'\binput\b.*\b(?:required|not provided|invalid)\b', message)):
+        return 'INPUT_REFUSED'
+    return 'OTHER'
+
+
+def _hosted_answer(code, stdout, stderr):
+    """Reduce bounded gh output here. Never propagate text or parser errors."""
+    unknown = _HostedAnswer('NO_ANSWER')
+    if code == 0 and not stdout:
+        return _HostedAnswer('ACCEPTED')
+    if code not in (0, 1):
+        return unknown
+
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError
+        return obj
+
+    def invalid_constant(value):
+        raise ValueError
+
+    try:
+        data = json.loads(stdout.decode('utf-8'), object_pairs_hook=unique_object,
+                          parse_constant=invalid_constant)
+    except (ValueError, RecursionError):
+        return unknown
+    if type(data) is not dict:
+        return unknown
+    if code == 0:
+        if 'message' in data or 'errors' in data or 'status' in data:
+            return unknown
+        if not data:
+            return _HostedAnswer('ACCEPTED')
+        run_id = data.get('workflow_run_id')
+        if type(run_id) is int and run_id > 0:
+            return _HostedAnswer('ACCEPTED', run_id=run_id)
+        return unknown
+
+    # A failed command alone proves nothing. Require a complete API error
+    # and corroborate a client error via its status or gh's HTTP diagnostic.
+    message = data.get('message')
+    if type(message) is not str or not message.strip() or 'workflow_run_id' in data:
+        return unknown
+    diagnostic = re.fullmatch(rb'gh: [^\r\n]+ \(HTTP ([0-9]{3})\)', stderr.strip())
+    status = diagnostic[1].decode('ascii') if diagnostic else None
+    if 'status' in data:
+        if type(data['status']) not in (int, str):
+            return unknown
+        if status and str(data['status']) != status:
+            return unknown
+        status = str(data['status'])
+    if not status or not re.fullmatch(r'4[0-9]{2}', status) or status == '408':
+        return unknown
+    return _HostedAnswer('REFUSED', reason=_hosted_refusal_reason(message))
 
 
 def _hosted_find_run(nonce, *, get=None):
