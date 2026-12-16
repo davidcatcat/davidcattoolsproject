@@ -92,6 +92,11 @@ _REMOTE_FULL_FALLBACK = 'HOST_FULL'
 _REMOTE_FULL_OR_UNREACHABLE_FALLBACK = 'HOST_FULL_OR_UNREACHABLE'
 # The run's own fixed code when the named-host command screen said no.
 COMMANDS_WITHHELD_CODE = 'OPENCODE_COMMANDS_WITHHELD'
+# #4410: the exit codes the TaskStore accepts in developer.execution
+# (process_exit_code). A host reports any integer and the store refuses the
+# whole record for one outside this range, so such a code is not kept.
+_STORED_EXIT_CODE_MIN = -127
+_STORED_EXIT_CODE_MAX = 255
 
 
 class DirectOpenCodeError(LLMToolError):
@@ -1149,6 +1154,56 @@ def _remote_error(remote, *, source_bytes, source_file_count,
     )
 
 
+def _storable_exit_code(code):
+    """#4410: the exit code when the TaskStore accepts it, else None."""
+    if (type(code) is int and
+            _STORED_EXIT_CODE_MIN <= code <= _STORED_EXIT_CODE_MAX):
+        return code
+    return None
+
+
+def _provider_failure_facts(code, *, exit_code, stdout, stderr,
+                            provider_evidence, stdout_sha256, event_summary=None):
+    """#4410: what the provider step of a remote run keeps of its own failure.
+
+    Made on the Mac where the raw streams are read, as the Mac run makes them:
+    the stderr excerpt is developer_stderr.safe_excerpt's screened, bounded
+    text, and only it, the output hash, the storable exit code and the session
+    seen in the output are kept; the raw streams are not.
+    """
+    return {
+        'code': code,
+        'process_exit_code': _storable_exit_code(exit_code),
+        'stdout_sha256': stdout_sha256,
+        'stderr_excerpt': developer_stderr.safe_excerpt(stderr),
+        'native_session_id': _observed_native_session(stdout),
+        'provider_evidence': provider_evidence,
+        'event_summary': event_summary,
+    }
+
+
+def _attach_provider_failure(exc, remote, facts):
+    """#4410: put the provider step's failure facts on a remote run's error.
+
+    Only a launched remote failure whose own code is the code the provider
+    step raised gets them (the model of the Claude remote route); a failure
+    with another code (cleanup, removal) or a run whose provider step never
+    ran keeps nothing, as before.
+    """
+    if (facts is None or type(remote) is not dict or remote.get('ok') is True or
+            _remote_launch_state(remote) != _REMOTE_LAUNCHED or
+            _remote_code(remote) != facts['code']):
+        return exc
+    exc.process_exit_code = facts['process_exit_code']
+    exc.stdout_sha256 = facts['stdout_sha256']
+    exc.stderr_excerpt = facts['stderr_excerpt']
+    exc.native_session_id = facts['native_session_id']
+    exc.provider_evidence = facts['provider_evidence']
+    if facts['event_summary'] is not None:
+        exc.event_summary = facts['event_summary']
+    return exc
+
+
 def _remote_sandbox_evidence(remote):
     """#4139: the remote result's own sandbox evidence, else None."""
     from . import remote_developer_run as remote_run
@@ -1220,9 +1275,13 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
     cli_arguments = _cli_arguments(model)
     started = time.monotonic()
     started_at = _utc_now()
+    # #4410: the provider step's own failure facts, remembered on the Mac
+    # beside the remote run; never the raw streams.
+    provider_failure = {'facts': None}
 
     def run_fn(runner, mapper):
         del mapper
+        provider_failure['facts'] = None
         try:
             code, stdout, stderr = runner(
                 [remote_executable, *cli_arguments], str(root), None,
@@ -1239,12 +1298,21 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
         if code != 0:
             failure_code = (_classify_provider_error(stdout, stderr=stderr) or
                             'OPENCODE_PROVIDER_FAILED')
-            raise RouteError(failure_code,
-                             provider_evidence=exit_condition_evidence(
-                                 code, failure_code))
+            evidence = exit_condition_evidence(code, failure_code)
+            provider_failure['facts'] = _provider_failure_facts(
+                failure_code, exit_code=code, stdout=stdout, stderr=stderr,
+                provider_evidence=evidence,
+                stdout_sha256=(hashlib.sha256(stdout).hexdigest()
+                               if stdout else None))
+            raise RouteError(failure_code, provider_evidence=evidence)
         try:
             session_id, text, usage = parse_json_events(stdout, step_limit=steps)
         except DirectOpenCodeError as exc:
+            provider_failure['facts'] = _provider_failure_facts(
+                exc.direct_opencode_code, exit_code=code, stdout=stdout,
+                stderr=stderr, provider_evidence=exc.provider_evidence,
+                stdout_sha256=hashlib.sha256(stdout).hexdigest(),
+                event_summary=summarize_events(stdout, step_limit=steps))
             raise RouteError(exc.direct_opencode_code,
                              provider_evidence=exc.provider_evidence) from None
         return {
@@ -1295,7 +1363,7 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
     result = remote.get('result') if type(remote) is dict else None
     if (type(remote) is not dict or remote.get('ok') is not True or
             launch_state != _REMOTE_LAUNCHED or type(result) is not dict):
-        raise _remote_error(
+        raise _attach_provider_failure(_remote_error(
             remote, source_bytes=source_bytes,
             source_file_count=source_file_count,
             source_manifest_sha256=source_manifest_sha256,
@@ -1303,7 +1371,8 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
             ended_at=ended_at, elapsed_ms=elapsed,
             fallback_reason=_remote_fallback_reason(remote), host=host_name,
             test_requests=test_requests,
-            commands=commands, commands_code=commands_code)
+            commands=commands, commands_code=commands_code),
+            remote, provider_failure['facts'])
     raw = result.get('stdout') if type(result.get('stdout')) is bytes else b''
     stderr = result.get('stderr') if type(result.get('stderr')) is bytes else b''
     events = _json_event_prefix(raw)[0]
