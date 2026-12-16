@@ -117,6 +117,36 @@ class ProjectTrustSchemaTest(unittest.TestCase):
     def test_valid_document_passes(self):
         self._validate()
 
+    def test_optional_provider_declaration_preserved(self):
+        original = copy.deepcopy(self.data)
+        self._validate()
+        self.assertEqual(self.data, original)
+        for category in ("PUBLIC", "INTERNAL", "RESTRICTED", "LOCAL_ONLY"):
+            with self.subTest(category=category):
+                doc = dict(self.data, data_class=category, allowed_providers=["gw-agent"])
+                self._validate(doc)
+                self.assertEqual(doc["data_class"], category)
+                self.assertEqual(doc["allowed_providers"], ["gw-agent"])
+        self._validate(dict(self.data, data_class="PUBLIC", allowed_providers=[
+            "claude", "codex", "agy", "opencode", "gw-agent",
+        ]))
+
+    def test_invalid_provider_declarations(self):
+        for fields in (
+            {"data_class": "PUBLIC"},
+            {"allowed_providers": ["codex"]},
+            {"data_class": "unknown", "allowed_providers": ["codex"]},
+            {"data_class": [], "allowed_providers": ["codex"]},
+            {"data_class": "PUBLIC", "allowed_providers": ["codex"], "extra": True},
+        ):
+            with self.subTest(fields=fields):
+                self._assert_error({**self.data, **fields}, "TRUST_SCHEMA_INVALID")
+        for providers in ([], None, "codex", ("codex",), ["codex", "unknown"],
+                          ["claude-reviewer"], ["agy", "agy"], ["codex", {}]):
+            with self.subTest(providers=providers):
+                doc = dict(self.data, data_class="PUBLIC", allowed_providers=providers)
+                self._assert_error(doc, "TRUST_SCHEMA_INVALID")
+
     def test_approval_refs_absent_and_present(self):
         self._validate()
 

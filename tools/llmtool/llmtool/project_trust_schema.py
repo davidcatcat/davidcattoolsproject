@@ -31,6 +31,11 @@ _TOP_LEVEL_KEYS = frozenset({
     "checks",
     "tools",
 })
+_DECLARED_KEYS = _TOP_LEVEL_KEYS | {"data_class", "allowed_providers"}
+_DATA_CLASSES = frozenset({"PUBLIC", "INTERNAL", "RESTRICTED", "LOCAL_ONLY"})
+# Project code routes named by worker_dispatch.worker_key_for, excluding
+# the retired company gateway. Reviewer identities are not provider names.
+PROJECT_PROVIDERS = frozenset({"claude", "codex", "opencode", "agy", "gw-agent"})
 _REPOSITORY_IDENTITY_KEYS = frozenset({"host", "repository_id"})
 _ROOT_IDENTITY_KEYS = frozenset({"canonical_root", "git_dir"})
 _DEVICE_INODE_KEYS = frozenset({"device", "inode"})
@@ -114,6 +119,20 @@ def _validate_permissions(permissions):
             trust._fail("TRUST_SCHEMA_INVALID")
 
 
+def _validate_declaration(value):
+    data_class = value["data_class"]
+    providers = value["allowed_providers"]
+    if type(data_class) is not str or data_class not in _DATA_CLASSES:
+        trust._fail("TRUST_SCHEMA_INVALID")
+    if type(providers) is not list or not providers:
+        trust._fail("TRUST_SCHEMA_INVALID")
+    seen = set()
+    for provider in providers:
+        if type(provider) is not str or provider not in PROJECT_PROVIDERS or provider in seen:
+            trust._fail("TRUST_SCHEMA_INVALID")
+        seen.add(provider)
+
+
 def _build_legacy_view(value):
     repository = value["repository"]
     if type(repository) is not dict or set(repository) not in (
@@ -167,8 +186,12 @@ def _resolve_uid_and_home(uid, home):
 
 
 def validate_project_trust(value, *, uid=None, home=None):
-    """Validate an already-parsed project trust object against section 4.2."""
-    trust._exact(value, _TOP_LEVEL_KEYS)
+    """Validate in place without adding defaults to undeclared records."""
+    if type(value) is dict and "data_class" in value:
+        trust._exact(value, _DECLARED_KEYS)
+        _validate_declaration(value)
+    else:
+        trust._exact(value, _TOP_LEVEL_KEYS)
     if type(value["schema_version"]) is not int or value["schema_version"] != 1:
         trust._fail("TRUST_SCHEMA_VERSION_UNSUPPORTED")
 
