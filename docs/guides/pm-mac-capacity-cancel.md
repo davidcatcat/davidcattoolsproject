@@ -1,7 +1,8 @@
 # The Mac check ends without a result: no Mac runner
 
 The Mac check on a pull request ends without a result because GitHub had no Mac runner
-for one of its jobs. Nothing in the pull request is wrong.
+for one of its jobs. Nothing in the pull request is wrong. A pull request that changes
+only documentation has no Mac check to wait for.
 
 ## What advance answers
 
@@ -18,13 +19,28 @@ these shapes:
 
 This answer starts no run and opens no repair.
 
+## Which Mac run counts
+
+For the head of a pull request, completion takes its Mac evidence from the one Mac
+workflow run with the highest run number, and the capacity check reads the newest Mac
+check run. A run started by a label is always newer than the runs before it.
+
+So a rerun of an older Mac run is not read: while it runs, advance keeps answering
+from the newest run, and the PM's stepper stops on that answer. A rerun of the newest
+run is seen as in progress, and advance answers that it waits for CI with the code
+**MAC_CI_RERUN_PENDING**.
+
 ## What you do
 
-- Rerun the failed jobs of that Mac run, one rerun at a time, then advance again.
-- After a second capacity cancel on the same head, add the `mac-ci-intel` label once so
-  the run goes to an Intel runner.
-- If the Intel run is also cancelled for capacity, the pull request waits for capacity
-  and is retried later.
+- Rerun the failed jobs of the newest Mac run, one rerun at a time, then advance
+  again. A rerun keeps the run on the same kind of runner.
+- After a second capacity cancel on the same head, add the `mac-ci-intel` label so
+  the new run goes to an Intel runner. Adding the label starts a new run and is not a
+  rerun, so add it only when no Mac run is in progress on the pull request, and
+  remove it after that run has ended.
+- To go back from an Intel run to an ordinary runner, do not rerun the earlier run:
+  with no Mac run in progress on the pull request, remove the `mac-ci` label and add
+  it again, which starts a fresh run with the newest number.
 
 ## What cancels a Mac run by accident
 
