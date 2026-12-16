@@ -179,16 +179,8 @@ def _unknown():
             'test_fails': UNKNOWN}
 
 
-def _test_repair_no_change(store, claim):
-    """True only when claim's stored repair Task proves a BLOCKED no-change run.
-
-    Fails closed (returns False, so the claim still counts toward test_fails)
-    whenever the store or repair Task is missing/unreadable, developer.state or
-    the derived repair state is not 'BLOCKED', any diff or changed file is
-    recorded, execution is missing or lacks CONFIRMED cleanup (or has a status
-    other than BLOCKED, except AGY_BLOCKED on profile 'agy' which also accepts
-    DONE), or any committed result head is present.
-    """
+def _test_repair_exempt(store, claim):
+    """Decide all exemptions from the same repair record. Doubt counts."""
     if store is None or type(claim) is not dict:
         return False
     repair_task_id = claim.get('repair_task_id')
@@ -201,8 +193,55 @@ def _test_repair_no_change(store, claim):
     if type(record) is not dict or record.get('task_id') != repair_task_id:
         return False
     developer = record.get('developer')
-    if type(developer) is not dict or developer.get('state') != 'BLOCKED':
+    if type(developer) is not dict:
         return False
+    if developer.get('state') == 'BLOCKED':
+        return _test_repair_no_change(record, developer)
+    if not _no_launch_evidence(record, developer):
+        return False
+    if (developer.get('state') == 'DEVELOPER_UNAVAILABLE' and
+            developer.get('error_code') in ('REMOTE_HOST_BUSY', 'REMOTE_HOST_HELD')):
+        return developer.get('error_cause') == 'REMOTE_D6_UNCHANGED'
+    return _test_repair_no_work(record, developer)
+
+
+def _test_repair_no_work(record, developer):
+    """#4377: a route failure or abandoned dispatch with no work or result."""
+    from . import worker_availability
+
+    state = developer.get('state')
+    if state in ('DEVELOPER_PENDING', 'DEVELOPER_DISPATCHING'):
+        # TaskStore validates the PM's abandonment mark on read.
+        mark = record.get('abandonment')
+        if type(mark) is not dict or not mark or developer.get('error_code') is not None:
+            return False
+    elif state in ('DEVELOPER_UNAVAILABLE', 'DEVELOPER_OUTCOME_UNKNOWN'):
+        if not worker_availability.route_failure(record):
+            return False
+    else:
+        return False
+    if any(developer.get(key) is not None for key in (
+            'reported', 'claude_result', 'result_status', 'final_answer', 'result',
+            'result_head', 'no_changes_diagnosis')):
+        return False
+    # Even an uncommitted result can have a null head. The shared check
+    # already validated the shape of completion and evidence.
+    completion = record.get('completion') or {}
+    evidence = completion.get('evidence') or {}
+    return (completion.get('state', 'WAITING_EXECUTOR') == 'WAITING_EXECUTOR' and
+            evidence.get('result') is None and evidence.get('result_head') is None)
+
+
+def _test_repair_no_change(record, developer):
+    """True only when claim's stored repair Task proves a BLOCKED no-change run.
+
+    Fails closed (returns False, so the claim still counts toward test_fails)
+    whenever the store or repair Task is missing/unreadable, developer.state or
+    the derived repair state is not 'BLOCKED', any diff or changed file is
+    recorded, execution is missing or lacks CONFIRMED cleanup (or has a status
+    other than BLOCKED, except AGY_BLOCKED on profile 'agy' which also accepts
+    DONE), or any committed result head is present.
+    """
     if developer.get('artifact') not in (None, ''):
         return False
     if developer.get('artifact_sha256') is not None:
@@ -254,37 +293,8 @@ def _test_repair_no_change(store, claim):
         return False
 
 
-def _test_repair_no_free_place(store, claim):
-    """True only when claim's stored repair Task proves a no-free-place run.
-
-    The run must have ended DEVELOPER_UNAVAILABLE with REMOTE_HOST_BUSY or
-    REMOTE_HOST_HELD, which the remote run reports only when admission found no
-    free place and nothing was launched. The post-apply check must say the D6
-    was unchanged, no execution, progress or provider usage was recorded, and no
-    artifact, changed file or result head is present. Any other state or code, a
-    different check result, a malformed value, a missing/unreadable record or
-    any sign that a run started makes the claim count as before (fail closed).
-    """
-    if store is None or type(claim) is not dict:
-        return False
-    repair_task_id = claim.get('repair_task_id')
-    if type(repair_task_id) is not str or not repair_task_id:
-        return False
-    try:
-        record = store.get(repair_task_id)
-    except Exception:
-        return False
-    if type(record) is not dict or record.get('task_id') != repair_task_id:
-        return False
-    developer = record.get('developer')
-    if type(developer) is not dict:
-        return False
-    if developer.get('state') != 'DEVELOPER_UNAVAILABLE':
-        return False
-    if developer.get('error_code') not in ('REMOTE_HOST_BUSY', 'REMOTE_HOST_HELD'):
-        return False
-    if developer.get('error_cause') != 'REMOTE_D6_UNCHANGED':
-        return False
+def _no_launch_evidence(record, developer):
+    """Shared by no-free-place and no-work claims. Malformed evidence counts."""
     if developer.get('usage') is not None:
         return False
     if developer.get('execution') is not None:
@@ -329,7 +339,8 @@ def lineage_counts(store, task, *, base_family, include_successors=False):
       itself included, adds every '-ec2' claim and every legacy EC2 claim, any
       PR, except claims whose stored repair Task proves a BLOCKED no-change run
       (fail closed on any doubt), or a run recorded unavailable before launch
-      for want of a free place on a host with nothing changed.
+      for want of a free place on a host with nothing changed, or a route
+      failure or abandoned pending/dispatching Task with no work recorded.
     chain: the Task IDs of the chain, the Task first.
 
     A Task alone in its chain (no continues and, when include_successors, no
@@ -385,8 +396,7 @@ def lineage_counts(store, task, *, base_family, include_successors=False):
                     heads[head] = 'FAIL'
                 else:
                     heads_known = False
-            if (is_test and not _test_repair_no_change(store, claim) and
-                    not _test_repair_no_free_place(store, claim)):
+            if is_test and not _test_repair_exempt(store, claim):
                 tests += 1
     return {'chain': [record.get('task_id') for record in records],
             'review_repairs': review,
