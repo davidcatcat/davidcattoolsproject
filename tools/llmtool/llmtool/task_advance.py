@@ -3306,9 +3306,20 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
     if conclusion not in ('failure', 'timed_out'):
         return None
     if conclusion == 'failure' and run.get('name') == mac_check:
-        mac_capacity = _mac_capacity_cancel(run, head, github_get, number, profile=profile)
-        if mac_capacity is not None:
-            return mac_capacity
+        mac_kind, mac_routed = _mac_capacity_check(
+            run, head, github_get, number, profile=profile)
+        if mac_kind in ('CAPACITY', 'RERUN_PENDING'):
+            return mac_routed
+        if mac_kind == 'UNREAD':
+            return (
+                'WAITING_CI',
+                [MAC_CI_EVIDENCE_UNAVAILABLE],
+                {
+                    'check': run['name'],
+                    'check_run_id': run['id'],
+                    'head': head,
+                },
+            )
     action = _remote_fail_action(related, head)
     if action == 'REPAIR_OUTCOME_UNKNOWN':
         unknown = _unknown_repair_detail(related, head)
@@ -11938,28 +11949,12 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                                     codes=[*merge_result['codes'], chain_code])
             routed = None
             if mac_run is not None and chain_code is None:
-                if mac_run.get('conclusion') == 'failure':
-                    mac_kind, mac_routed = _mac_capacity_check(
-                        mac_run, d6['result_head'], get, number, profile=ci)
-                    if mac_kind in ('CAPACITY', 'RERUN_PENDING'):
-                        routed = mac_routed
-                    elif mac_kind == 'UNREAD':
-                        routed = (
-                            'WAITING_CI',
-                            [MAC_CI_EVIDENCE_UNAVAILABLE],
-                            {
-                                'check': mac_run['name'],
-                                'check_run_id': mac_run['id'],
-                                'head': d6['result_head'],
-                            },
-                        )
-                if routed is None:
-                    routed = _route_ci_failure(
-                        store=store, record=record, task_id=task_id,
-                        executor_task=executor_task, number=number, d6=d6,
-                        related=related, run=mac_run, fail_code='MAC_CI_FAILED',
-                        github_get=get, repair_review_call=repair_review_call,
-                        job_log_fetch=ci_job_log_fetch, profile=ci, **plan_kwargs)
+                routed = _route_ci_failure(
+                    store=store, record=record, task_id=task_id,
+                    executor_task=executor_task, number=number, d6=d6,
+                    related=related, run=mac_run, fail_code='MAC_CI_FAILED',
+                    github_get=get, repair_review_call=repair_review_call,
+                    job_log_fetch=ci_job_log_fetch, profile=ci, **plan_kwargs)
             if routed is not None:
                 if _ci_route_refused(routed):
                     ack_context['failed'] = True
