@@ -19,6 +19,7 @@ from .base import (
 )
 from .. import claude_run_commands
 from .. import github_identity
+from .. import oversized_result_scan
 
 # #2302 part 1 (Owner B): the route accepts any well-formed model id; the shared
 # admission check (developer_routes.check_route_model) also needs a known family.
@@ -188,6 +189,7 @@ def _collect_outside_reads(events, root, read_scope):
 
 
 _DISCARDABLE_LINE_PREFIX = re.compile(rb'^\s*\{\s*"type"\s*:\s*"(?:user|system)"\s*[,}]')
+_USER_LINE_PREFIX = re.compile(rb'^\s*\{\s*"type"\s*:\s*"user"\s*[,}]')
 
 
 def _kept_assistant_line(item, command_ids=None):
@@ -238,11 +240,36 @@ class _ClaudeStdoutCollector:
         self._kept = bytearray()
         self._line_buf = bytearray()
         self._discard_until_newline = False
+        self._oversized_scanner = None
 
     def _append_kept(self, data):
         if len(self._kept) + len(data) > self.max_bytes:
             raise RouteError('ROUTE_OUTPUT_TOO_LARGE')
         self._kept.extend(data)
+
+    def _feed_oversized_scanner(self, data):
+        if not data or self._oversized_scanner is None:
+            return
+        try:
+            self._oversized_scanner.feed(data)
+        except oversized_result_scan.OversizedResultTooLarge:
+            self._oversized_scanner = None
+            raise RouteError('ROUTE_OUTPUT_TOO_LARGE') from None
+
+    def _finish_oversized_scanner(self):
+        scanner = self._oversized_scanner
+        self._oversized_scanner = None
+        if scanner is None:
+            return
+        try:
+            kept = scanner.finish()
+        except oversized_result_scan.OversizedResultTooLarge:
+            raise RouteError('ROUTE_OUTPUT_TOO_LARGE') from None
+        if not kept:
+            return
+        compact = {'type': 'user', 'message': {'content': kept}}
+        line = json.dumps(compact, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
+        self._append_kept(line)
 
     def _process_line(self, raw_line):
         stripped = raw_line.rstrip(b'\r')
@@ -280,13 +307,32 @@ class _ClaudeStdoutCollector:
                 return
             self._discard_until_newline = False
             pos = nl + 1
+        elif self._oversized_scanner is not None:
+            nl = chunk.find(b'\n')
+            if nl == -1:
+                self._feed_oversized_scanner(chunk)
+                return
+            self._feed_oversized_scanner(chunk[:nl])
+            self._finish_oversized_scanner()
+            pos = nl + 1
         while pos < len(chunk):
             nl = chunk.find(b'\n', pos)
             if nl == -1:
                 tail = chunk[pos:]
                 if len(self._line_buf) + len(tail) > self.max_bytes:
-                    self._line_buf.extend(tail[:self.max_bytes - len(self._line_buf) + 1])
+                    take = self.max_bytes - len(self._line_buf) + 1
+                    self._line_buf.extend(tail[:take])
                     if _DISCARDABLE_LINE_PREFIX.match(self._line_buf):
+                        if self._command_ids and _USER_LINE_PREFIX.match(self._line_buf):
+                            prefix = bytes(self._line_buf)
+                            self._line_buf.clear()
+                            self._oversized_scanner = oversized_result_scan.OversizedUserResultScanner(
+                                self._command_ids,
+                                max_kept_bytes=self.max_bytes - len(self._kept),
+                            )
+                            self._feed_oversized_scanner(prefix)
+                            self._feed_oversized_scanner(tail[take:])
+                            return
                         self._discard_until_newline = True
                         self._line_buf.clear()
                         return
@@ -303,6 +349,8 @@ class _ClaudeStdoutCollector:
             pos = nl + 1
 
     def finish(self):
+        if self._oversized_scanner is not None:
+            self._finish_oversized_scanner()
         if self._line_buf:
             line = bytes(self._line_buf)
             self._line_buf.clear()
