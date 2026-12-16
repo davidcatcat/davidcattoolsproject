@@ -7,6 +7,7 @@ import contextlib
 from datetime import datetime, timedelta, timezone
 import io
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -10974,14 +10975,45 @@ def _repair_has_result(developer):
 CONTINUATION_RESULT_EMPTY = 'CONTINUATION_RESULT_EMPTY'
 
 
-def _continuation_result_empty(record):
+def _is_carried_spec_correction_original(record, store):
+    """True only when a continuation is an established PSC original with a Claude carry.
+
+    Uses the existing #3277 PSC-original recogniser (task_submission_cli._is_psc_original).
+    Fails closed (False) whenever the store cannot be scanned, claims are malformed,
+    or the recogniser cannot tell.
+    """
+    if store is None or type(record) is not dict:
+        return False
+    task_id = record.get('task_id')
+    if type(task_id) is not str or not task_id:
+        return False
+    developer = record.get('developer')
+    if type(developer) is not dict or developer.get('provider_profile') != 'claude':
+        return False
+    records = lineage_counts.store_records(store)
+    if records is None:
+        return False
+    all_records = list(records.values())
+    claimed_repair_ids = task_submission_cli._claimed_repair_task_ids(all_records)
+    if claimed_repair_ids is None:
+        return False
+    new_ec2_ids, legacy_ec2_ids = set(), set()
+    for item in all_records:
+        task_submission_cli._collect_ec2_repair_task_ids(item, new_ec2_ids, legacy_ec2_ids)
+    return task_submission_cli._is_psc_original(
+        task_id, record, claimed_repair_ids, new_ec2_ids | legacy_ec2_ids)
+
+
+def _continuation_result_empty(record, *, store=None):
     """#3490: True for a continuation Task whose responded result changed nothing.
 
     A continuation records ``continues``. Its result is empty when the recorded
     diff is empty by the #2974 classification (_empty_direct_diff), or when the
     Claude run recorded that it carried the lineage's committed head and made
-    no change of its own (carried_result mode NO_RUN_CHANGES). A Task without
-    ``continues`` is never judged here.
+    no change of its own (carried_result mode NO_RUN_CHANGES), unless the
+    continuation is an established PM_SPEC_CORRECTION original
+    (_is_carried_spec_correction_original). A Task without ``continues`` is
+    never judged here.
     """
     if type(record) is not dict or type(record.get('continues')) is not str:
         return False
@@ -10993,7 +11025,24 @@ def _continuation_result_empty(record):
     callback = developer.get('direct_result_callback')
     evidence = callback.get('evidence') if type(callback) is dict else None
     carried = evidence.get('carried_result') if type(evidence) is dict else None
-    return type(carried) is dict and carried.get('mode') == 'NO_RUN_CHANGES'
+    if not (type(carried) is dict and carried.get('mode') == 'NO_RUN_CHANGES'):
+        return False
+    return not _is_carried_spec_correction_original(record, store)
+
+
+def _continuation_result_empty_for_store(record, store):
+    """Call _continuation_result_empty, passing store when the callable accepts it.
+
+    Test doubles from before #4344 may patch _continuation_result_empty with a
+    one-argument function (record).
+    """
+    try:
+        accepts_store = 'store' in inspect.signature(_continuation_result_empty).parameters
+    except (TypeError, ValueError):
+        accepts_store = False
+    if accepts_store:
+        return _continuation_result_empty(record, store=store)
+    return _continuation_result_empty(record)
 
 
 def _continuation_empty_refusal(task_id):
@@ -11892,7 +11941,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         return consume(
             {'task_id': task_id, 'step': 'D6_BINDING_UNAVAILABLE', 'result': None,
              'next': 'D6_BINDING_UNAVAILABLE', 'codes': [code]}, record, store, None)
-    if _continuation_result_empty(record):
+    if _continuation_result_empty_for_store(record, store):
         # #3490: an empty continuation result is refused here, before any publish,
         # test, review or repair step is spent on it. Nothing is written.
         ack_context['failed'] = True
