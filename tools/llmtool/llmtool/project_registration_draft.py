@@ -75,13 +75,23 @@ def build_registration_draft(
     ci_trust: dict[str, Any] | None = _ABSENT,
     checks: list[Any] = _ABSENT,
     tools: dict[str, Any] = _ABSENT,
+    data_class: str = _ABSENT,
+    allowed_providers: list[Any] = _ABSENT,
 ) -> dict[str, Any]:
     """Assemble the proposed project trust document from explicit inputs.
 
-    Every argument must be supplied. An omitted argument, or ``None`` for any
-    argument other than ``ci_trust`` (whose format allows an explicit null),
-    raises ``TrustError("PROJECT_INPUT_REQUIRED")``. A value that cannot be
-    copied without possibly running caller code raises
+    Every base argument must be supplied. An omitted base argument, or
+    ``None`` for any base argument other than ``ci_trust`` (whose format
+    allows an explicit null), raises ``TrustError("PROJECT_INPUT_REQUIRED")``.
+
+    The declaration (``data_class`` and ``allowed_providers``) is optional
+    but comes as a pair: when neither is supplied the result holds the base
+    keys only, exactly as before; when both are supplied they are appended
+    after the base keys; supplying only one raises
+    ``TrustError("PROJECT_INPUT_REQUIRED")``. Their values are copied, not
+    validated (the project trust schema checks them).
+
+    A value that cannot be copied without possibly running caller code raises
     ``TrustError("TRUST_SCHEMA_INVALID")``. The result shares no mutable
     container with the inputs and is not validated.
     """
@@ -104,6 +114,12 @@ def build_registration_draft(
     for name, value in inputs.items():
         if value is _ABSENT or (value is None and name != "ci_trust"):
             raise TrustError("PROJECT_INPUT_REQUIRED")
+    declared = (data_class is not _ABSENT, allowed_providers is not _ABSENT)
+    if declared[0] != declared[1]:
+        raise TrustError("PROJECT_INPUT_REQUIRED")
+    if declared[0]:
+        inputs["data_class"] = data_class
+        inputs["allowed_providers"] = allowed_providers
 
     # The document itself is the first nesting level.
     remaining = [MAX_TRUST_BYTES]
