@@ -83,6 +83,29 @@ REMOTE_DIRECTORY_MISSING = 'REMOTE_DIRECTORY_MISSING'
 REMOTE_LAUNCH_DECISION_EXISTS = 'REMOTE_LAUNCH_DECISION_EXISTS'
 REMOTE_SANDBOX_UNAVAILABLE = 'REMOTE_SANDBOX_UNAVAILABLE'
 REMOTE_SANDBOX_REFUSED = 'REMOTE_SANDBOX_REFUSED'
+# #4202: the host's probe did not prove every point the run required, so the
+# host started nothing and wrote no launch record.
+REMOTE_BOUNDARY_UNPROVED = 'REMOTE_BOUNDARY_UNPROVED'
+
+# #4202: the four points the host's sandbox probe reports; a run may require
+# any non-empty set of them.
+REQUIRED_POINT_NAMES = ('writes', 'reads', 'git', 'network')
+
+
+def validate_required_points(value: Any) -> tuple[str, ...] | None:
+    """None for no requirement, else the sorted names of a valid requirement.
+
+    A requirement is a non-empty set (or frozenset) of names from
+    ``REQUIRED_POINT_NAMES``. Anything else raises ``REMOTE_RUN_INVALID``.
+    """
+    if value is None:
+        return None
+    if type(value) not in (set, frozenset) or not value:
+        raise RouteError(REMOTE_RUN_INVALID)
+    for point in value:
+        if type(point) is not str or point not in REQUIRED_POINT_NAMES:
+            raise RouteError(REMOTE_RUN_INVALID)
+    return tuple(sorted(value))
 
 # Launch state of the remote process for one runner call (#3897).
 # LAUNCHED: the host script reported that the sandboxed CLI exec succeeded.
@@ -2172,6 +2195,36 @@ _REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
 _REMOTE_SCRIPT_TEMPLATE = _REMOTE_SCRIPT_TEMPLATE.replace(
     '__OVERSIZED_RESULT_SCANNER_SOURCE__', oversized_result_scan.host_scanner_source(), 1)
 
+# #4202: the host's own refusal when its probe did not prove a required point.
+_BOUNDARY_REFUSAL_FRAME = b'R BOUNDARY_UNPROVED'
+# The line after which the host compares its probe with the requirement: the
+# probe's evidence is already written, and nothing is launched or recorded as
+# launched yet (no launch record, no spawn).
+_PROBE_FRAME_LINE = (
+    "    _write_frame(f'P {len(evidence_bytes)}\\n'.encode('ascii') + evidence_bytes)\n")
+# Added to the host script only for a run that carries a requirement, so a run
+# without one sends exactly the script main sends. A point counts as proved
+# only when the probe reports the literal True for it; a missing or malformed
+# requirement in the payload is refused the same way.
+_REQUIRED_POINTS_CHECK = (
+    "    required_points = payload.get('required_points')\n"
+    "    if (type(required_points) is not list or not required_points or\n"
+    "            any(type(point) is not str or point not in "
+    + repr(REQUIRED_POINT_NAMES) + " for point in required_points) or\n"
+    "            any(evidence.get(point) is not True for point in required_points)):\n"
+    "        _write_frame(" + repr(_BOUNDARY_REFUSAL_FRAME + b'\n') + ")\n"
+    "        return 0\n"
+)
+if _REMOTE_SCRIPT_TEMPLATE.count(_PROBE_FRAME_LINE) != 1:
+    raise RuntimeError('remote script has no single probe frame line')
+
+
+def _script_with_required_points(template: str) -> str:
+    """The host script with the requirement check right after the probe frame."""
+    if template.count(_PROBE_FRAME_LINE) != 1:
+        raise RouteError(REMOTE_RUN_INVALID)
+    return template.replace(_PROBE_FRAME_LINE, _PROBE_FRAME_LINE + _REQUIRED_POINTS_CHECK, 1)
+
 
 def _has_control_or_dot_segment(value: str) -> bool:
     if any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in value):
@@ -2827,6 +2880,7 @@ def _parse_framed_output(
     claude_stream: bool = False,
     claude_commands: bool = False,
     opencode_commands: bool = False,
+    points_required: bool = False,
 ) -> tuple[int, bytes, bytes]:
     if not raw.startswith(_STARTED_HEADER):
         raise RouteError(REMOTE_CONNECTION_FAILED, facts={'result_known': False})
@@ -2838,7 +2892,14 @@ def _parse_framed_output(
     claude_filter = (
         _ClaudeStreamFilter(max_stdout_bytes, commands=claude_commands is True)
         if claude_stream else None)
-    seen = {'spawned': False, 'not_spawned': False, 'refused': False, 'output': False}
+    # #4202: the host's boundary refusal is a known frame only for a call that
+    # sent a requirement; for any other call it stays an unknown frame, as on
+    # main.
+    refusal_codes = (
+        {**_HOST_REFUSAL_CODES, _BOUNDARY_REFUSAL_FRAME: REMOTE_BOUNDARY_UNPROVED}
+        if points_required is True else _HOST_REFUSAL_CODES)
+    seen = {'spawned': False, 'not_spawned': False, 'refused': False, 'output': False,
+            'probe': False}
     if progress is None:
         progress = _new_launch_progress()
 
@@ -2875,8 +2936,12 @@ def _parse_framed_output(
                 raise _contradiction()
             seen['not_spawned'] = True
             continue
-        if header in _HOST_REFUSAL_CODES:
+        if header in refusal_codes:
             if seen['spawned'] or seen['output']:
+                raise _contradiction()
+            if header == _BOUNDARY_REFUSAL_FRAME and not seen['probe']:
+                # The host refuses this way only after it wrote its probe's
+                # evidence; without it the refusal is not the host's.
                 raise _contradiction()
             if pos != total_len:
                 # Validate the rest of the stream before the refusal counts:
@@ -2884,7 +2949,7 @@ def _parse_framed_output(
                 seen['refused'] = True
                 continue
             progress['not_spawned'] = True
-            raise _RemoteHostRefusal(_HOST_REFUSAL_CODES[header])
+            raise _RemoteHostRefusal(refusal_codes[header])
 
         if header.startswith(b'T 1 ') and seen['spawned'] and pos == total_len:
             match = re.fullmatch(rb'T 1 (0 -|[1-9][0-9]{0,17} [0-9]{1,18})', header)
@@ -2951,6 +3016,7 @@ def _parse_framed_output(
             parsed = remote_sandbox_evidence.parse_evidence(chunk)
             if parsed is None:
                 raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
+            seen['probe'] = True
             if evidence_holder is not None:
                 evidence_holder[0] = parsed
             continue
@@ -3027,6 +3093,7 @@ def build_remote_runner(
     sandbox_executable: str | None = None,
     use_user_ssh_config: bool = False,
     requests: remote_run_test_request.Requests | None = None,
+    required_points: Any = None,
 ) -> Callable[[Sequence[str], Any, Mapping[str, str] | None, int | float], tuple[int, bytes, bytes]]:
     """Return a runner for ``run_route`` that executes the command on a remote host via SSH.
 
@@ -3117,7 +3184,19 @@ def build_remote_runner(
     first connection, so the caller waits the call's own limit for the start
     report and then gives the run that limit again plus the report allowance
     (#3987).
+
+    #4202: ``required_points`` (default None) is the set of probe points
+    (``REQUIRED_POINT_NAMES``) that must be proved for this run; anything but
+    None or a non-empty set of those names is refused with
+    ``REMOTE_RUN_INVALID`` here, before any connection. With a requirement the
+    host compares its own probe result with it after the probe and before any
+    launch record or spawn; when a required point is not literally True it
+    writes its own refusal and starts nothing, and the call ends with
+    ``REMOTE_BOUNDARY_UNPROVED``, ``NOT_LAUNCHED`` and the probe's evidence in
+    ``runner.last_sandbox_evidence``. Without one, the payload, the script and
+    every answer are as before.
     """
+    valid_required_points = validate_required_points(required_points)
     valid_host = _validate_host(host)
     valid_user = _validate_user(user)
     valid_executable = _validate_remote_path(remote_executable, allow_slash_only=False)
@@ -3309,10 +3388,16 @@ def build_remote_runner(
             payload['stdin_b64'] = base64.b64encode(prompt_bytes).decode('ascii')
         if valid_launch_record_path is not None:
             payload['launch_record_path'] = valid_launch_record_path
+        template = _REMOTE_SCRIPT_TEMPLATE
+        if valid_required_points is not None:
+            # #4202: only a run with a requirement carries it and the host's
+            # comparison; every other run sends what main sends.
+            payload['required_points'] = list(valid_required_points)
+            template = _script_with_required_points(template)
         encoded_payload = base64.b64encode(
             json.dumps(payload, ensure_ascii=True, separators=(',', ':')).encode('ascii')
         ).decode('ascii')
-        script = _REMOTE_SCRIPT_TEMPLATE.replace('__PAYLOAD_B64__', encoded_payload, 1)
+        script = template.replace('__PAYLOAD_B64__', encoded_payload, 1)
         if requests is not None:
             script = script.replace('_write_packet = None', remote_run_test_request.HOST, 1)
 
@@ -3368,6 +3453,7 @@ def build_remote_runner(
                         claude_stream=is_claude_stream,
                         claude_commands=is_claude_commands,
                         opencode_commands=payload.get('opencode_commands') is True,
+                        points_required=valid_required_points is not None,
                     )
                 except _RemoteTimeout as rto:
                     record_timeout(rto)
@@ -3418,6 +3504,7 @@ def build_remote_runner(
                 claude_stream=is_claude_stream,
                 claude_commands=is_claude_commands,
                 opencode_commands=payload.get('opencode_commands') is True,
+                points_required=valid_required_points is not None,
             )
         except _RemoteTimeout as rto:
             record_timeout(rto)
