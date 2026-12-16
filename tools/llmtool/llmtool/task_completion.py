@@ -533,14 +533,15 @@ def bind_executor_task(task_id, *, expected_common_dir, root=None):
     registration = read_d6_registration(task_id, expected_common_dir)
     snapshot = collect_git_snapshot(root)
     if (snapshot.root != registration.root or snapshot.common_dir != registration.common_dir or
-            snapshot.branch != registration.branch or snapshot.head != registration.result_sha or
-            not snapshot.clean):
+            snapshot.branch != registration.branch or snapshot.head != registration.result_sha):
         _stop('D6_SOURCE_BINDING_MISMATCH')
     try:
         _git(root, ('merge-base', '--is-ancestor', registration.source_sha, snapshot.head),
              limit=4096)
     except LLMToolError:
         _stop('D6_SOURCE_BINDING_MISMATCH')
+    if not snapshot.clean:
+        _stop('D6_TREE_NOT_CLEAN')
     return registration, snapshot
 
 
