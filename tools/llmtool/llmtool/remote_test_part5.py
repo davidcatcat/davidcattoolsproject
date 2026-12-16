@@ -234,6 +234,13 @@ def _removed_module_names(task, profile):
 
 
 HOSTED_RUN_NOT_LISTED = 'HOSTED_RUN_NOT_LISTED'
+HOSTED_WORKFLOW_NOT_FOUND = 'HOSTED_WORKFLOW_NOT_FOUND'
+HOSTED_INPUT_REFUSED = 'HOSTED_INPUT_REFUSED'
+_HOSTED_REFUSED_OUTCOME_CODES = {
+    'WORKFLOW_DISABLED': HOSTED_WORKFLOW_DISABLED,
+    'WORKFLOW_NOT_FOUND': HOSTED_WORKFLOW_NOT_FOUND,
+    'INPUT_REFUSED': HOSTED_INPUT_REFUSED,
+}
 
 
 class _HostedAnswer(NamedTuple):
@@ -348,12 +355,13 @@ def _hosted_identity_run(run_id, nonce, *, get=None):
 
 
 def _hosted_start_answer(store, task_id, entry, sha, ref, modules, nonce, post, get):
-    """Act on a dispatch answer: a disabled refusal stops, a valid identity is adopted."""
+    """Act on a dispatch answer: a named refusal stops, a valid identity is adopted."""
     status, answer = _hosted_dispatch_answer(sha, ref, modules, nonce, post=post)
-    if answer.kind == 'REFUSED' and answer.reason == 'WORKFLOW_DISABLED':
+    if answer.kind == 'REFUSED' and answer.reason in _HOSTED_REFUSED_OUTCOME_CODES:
+        code = _HOSTED_REFUSED_OUTCOME_CODES[answer.reason]
         store.update_remote_test_dispatch(task_id, nonce, state='ABANDONED')
         entry['state'] = 'ABANDONED'
-        return ('OUTCOME', 'UNAVAILABLE', HOSTED_WORKFLOW_DISABLED, None)
+        return ('OUTCOME', 'UNAVAILABLE', code, None)
     if status == 'UNCONFIRMED':
         return ('OUTCOME', 'UNAVAILABLE', 'HOSTED_DISPATCH_UNCONFIRMED', nonce)
     if answer.kind == 'ACCEPTED' and answer.run_id is not None:
