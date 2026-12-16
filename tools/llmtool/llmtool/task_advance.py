@@ -7592,15 +7592,23 @@ def derive_repair_state(repair_record, *, d6=_D6_UNSET):
     d6 is not given, the record's own completion evidence is read for that live
     snapshot; without a readable clean snapshot the outcome stays UNKNOWN. Any
     other outcome keeps its former state.
+
+    #4378: an abandoned repair Task (``abandonment`` is not None) whose
+    record would otherwise read PENDING or RUNNING (including an AGY quota
+    retry pending) derives UNAVAILABLE, so advance takes its retry step
+    instead of waiting forever. Any outcome the record already shows (BLOCKED,
+    START_FAILED, RECOVERABLE_DIRECT, RESPONDED, OUTPUT_REJECTED, UNAVAILABLE,
+    UNKNOWN) keeps its present reading even when abandoned.
     """
     if type(repair_record) is not dict:
         return 'UNKNOWN'
+    abandoned = repair_record.get('abandonment') is not None
     developer = repair_record.get('developer')
     state = developer.get('state') if type(developer) is dict else None
     # #3887: a retried AGY no-change quota stop waits for its new run; it is
     # not a direct reassignment candidate (both are a pending AGY record).
     if _agy_quota_retry_pending(repair_record, developer):
-        return 'PENDING'
+        return 'UNAVAILABLE' if abandoned else 'PENDING'
     # This failure updates only the developer field, so check it before the
     # top-level state, which may still read PM_PENDING.
     if state == 'BLOCKED' and developer.get('error_code') == 'CLAUDE_NO_CHANGES':
@@ -7626,9 +7634,9 @@ def derive_repair_state(repair_record, *, d6=_D6_UNSET):
     if direct_reassignment.replacement_candidate(developer):
         return 'RECOVERABLE_DIRECT'
     if state == 'DEVELOPER_PENDING' or repair_record.get('state') == 'PM_PENDING':
-        return 'PENDING'
+        return 'UNAVAILABLE' if abandoned else 'PENDING'
     if state == 'DEVELOPER_DISPATCHING':
-        return 'RUNNING'
+        return 'UNAVAILABLE' if abandoned else 'RUNNING'
     if state == 'DEVELOPER_UNAVAILABLE':
         return 'UNAVAILABLE'
     if state == 'DEVELOPER_OUTPUT_REJECTED':
