@@ -40,7 +40,7 @@ from .task_store import (TaskStore, TaskStoreConflict, new_id, _json_bytes,
                          DEVELOPER_STDERR_EXCERPT_MAX_BYTES, valid_quota_basis,
                          QUOTA_BASIS_OBSERVATION_KEYS, QUOTA_BASIS_UNKNOWN_REASON,
                          valid_outside_reads, valid_sandbox_evidence,
-                         SANDBOX_EVIDENCE_FIELD)
+                         SANDBOX_EVIDENCE_FIELD, valid_gw_agent_commands)
 from . import active_pm_inbox
 from . import ci_profile
 from . import remote_test
@@ -965,6 +965,23 @@ def _attach_run_commands(developer, route):
         hook = getattr(route, 'run_commands', None)
         value = hook() if callable(hook) else getattr(route, 'commands', None)
         if type(value) is list and claude_run_commands.valid_commands(value):
+            developer[claude_run_commands.FIELD] = value
+    except Exception:
+        pass
+
+
+def _attach_gw_agent_commands(developer, route):
+    """#4202: set developer.commands from a home LLM run that had commands on.
+
+    The gw-agent route's command_records() gives None unless the run asked for
+    the command tool and its result parsed, so a run without it (every run on
+    main) stores no field. A value the store would refuse is never stored, and
+    this never raises.
+    """
+    try:
+        hook = getattr(route, 'command_records', None)
+        value = hook() if callable(hook) else None
+        if type(value) is list and valid_gw_agent_commands(value):
             developer[claude_run_commands.FIELD] = value
     except Exception:
         pass
@@ -12323,6 +12340,7 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
         else:
             _attach_developer_reply(developer, reply)
         _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
+        _attach_gw_agent_commands(developer, route)
         site.after_result(result.session_id, task_input)
         # #1535: a D6 keeps the first gw-agent session it took. A later PM Task
         # (fresh session, #1509) or repair round there keeps that session; a D6

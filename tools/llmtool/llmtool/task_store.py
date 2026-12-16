@@ -1359,6 +1359,8 @@ _DEVELOPER_PARTIAL_WORK_FIELDS = frozenset(('d6_partial_work',))
 _DEVELOPER_RUN_PLACE_FIELDS = frozenset((developer_run_place.FIELD,))
 # #4139: the commands a Claude or OpenCode host run started and how each ended
 # (claude_run_commands). Optional; a record written before it omits it.
+# #4202: a home LLM (gw-agent) record keeps the same field in its own shape
+# (valid_gw_agent_commands).
 _DEVELOPER_COMMANDS_FIELDS = frozenset((claude_run_commands.FIELD,))
 # #4199: the test-request record of a Claude or OpenCode Developer run
 # (test_request_record). Optional; a record written before it omits it, and
@@ -1452,19 +1454,54 @@ def _check_developer_run_place(developer):
         _fail(developer_run_place.RUN_PLACE_INVALID)
 
 
+def valid_gw_agent_commands(value):
+    """#4202: True only for the home LLM (gw-agent) shape of developer.commands.
+
+    A list of at most claude_run_commands.MAX_COMMANDS records, each exactly
+    {'command', 'truncated'}: a printable, stripped command text of 1 to
+    claude_run_commands.MAX_COMMAND_CHARS characters that the sensitive screen
+    does not flag (claude_run_commands.WITHHELD in its place), and a plain
+    bool. An empty list is accepted. Never raises; a screen that fails refuses.
+    """
+    try:
+        if type(value) is not list or len(value) > claude_run_commands.MAX_COMMANDS:
+            return False
+        for item in value:
+            if type(item) is not dict or set(item) != {'command', 'truncated'}:
+                return False
+            command = item['command']
+            if (type(command) is not str or
+                    not 1 <= len(command) <= claude_run_commands.MAX_COMMAND_CHARS or
+                    not command.isprintable() or command != command.strip() or
+                    type(item['truncated']) is not bool):
+                return False
+            if command != claude_run_commands.WITHHELD and _emitted_sensitive(command):
+                return False
+        return True
+    except Exception:
+        return False
+
+
 def _check_developer_commands(developer):
     """#4139: refuse developer.commands in any but its stated bounded shape.
 
     A record without the field (any record written before it) passes. The
-    field is accepted only on a Claude or OpenCode record and only as a list that
-    claude_run_commands.valid_commands accepts (an empty list included);
-    anything else refuses with the fixed claude_run_commands.COMMANDS_INVALID.
+    field is accepted on a Claude or OpenCode record only as a list that
+    claude_run_commands.valid_commands accepts, and (#4202) on a home LLM
+    (gw-agent) record only as a list valid_gw_agent_commands accepts (an
+    empty list included in both); anything else refuses with the fixed
+    claude_run_commands.COMMANDS_INVALID.
     """
     if claude_run_commands.FIELD not in developer:
         return
+    profile = developer.get('provider_profile')
     try:
-        valid = (developer.get('provider_profile') in ('claude', 'opencode') and
-                 claude_run_commands.valid_commands(developer[claude_run_commands.FIELD]))
+        if profile in ('claude', 'opencode'):
+            valid = claude_run_commands.valid_commands(developer[claude_run_commands.FIELD])
+        elif profile == 'gw-agent':
+            valid = valid_gw_agent_commands(developer[claude_run_commands.FIELD])
+        else:
+            valid = False
     except Exception:
         valid = False
     if not valid:
