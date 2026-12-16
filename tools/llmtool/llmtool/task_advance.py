@@ -6949,6 +6949,13 @@ def _hosted_refusal_message(code):
     return None
 
 
+def _hosted_run_not_listed_instruction():
+    """Name the explicit option that gives up a waiting hosted start."""
+    return ('The GitHub-hosted test start is waiting: no run for this request is listed '
+            'yet. To give the start up, run `task remote-test --hosted --abandon-start`; '
+            'that option sends no request and the next advance sends a new request.')
+
+
 def _hosted_workflow_disabled_message():
     """Return the fixed Owner-facing message for a disabled hosted workflow."""
     choice = test_place_selection.read()
@@ -12664,6 +12671,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 hosted_unavailable = (hosted and code in
                                       selfdev_test_backend.HOSTED_UNAVAILABLE_CODES)
                 hosted_refused = hosted and code in _HOSTED_REFUSAL_CODES
+                hosted_waiting = hosted and code == remote_test.HOSTED_RUN_NOT_LISTED
                 # #3560 slice S2 (R5): likewise a local attempt that ended
                 # without a receipt reports its own outcome, never an older
                 # receipt on the head.
@@ -12677,7 +12685,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 run_host = _attempt_host(remote_result)
                 if run_host is not None:
                     result['host'] = run_host
-                summary = (None if hosted_unavailable or hosted_refused or local_no_receipt else
+                summary = (None if (hosted_unavailable or hosted_refused or
+                                    hosted_waiting or local_no_receipt) else
                            _remote_test_receipt_summary(fresh_record, d6['result_head']))
                 if (summary is not None and run_host is not None and
                         (summary.get('host') != run_host or
@@ -12716,6 +12725,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     message = _hosted_refusal_message(code)
                     result['message'] = message
                     review_unknown_next = message
+                elif hosted_waiting:
+                    instruction = _hosted_run_not_listed_instruction()
+                    result['instruction'] = instruction
+                    review_unknown_next = instruction
             except Exception as exc:
                 ack_context['failed'] = True
                 codes.append(_refusal(exc, 'remote_test_code'))

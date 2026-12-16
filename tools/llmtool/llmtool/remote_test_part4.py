@@ -441,12 +441,7 @@ def _hosted_start(store, task_id, task, *, executor_task, sha, ref, modules,
     if run == 'UNREADABLE':
         return ('OUTCOME', 'UNAVAILABLE', 'HOSTED_PENDING', nonce)
     if run is None:
-        dispatched_dt = _parse_dispatched_at(entry['dispatched_at'])
-        if (now_dt - dispatched_dt).total_seconds() < 1800:
-            return ('OUTCOME', 'UNAVAILABLE', HOSTED_RUN_NOT_LISTED, nonce)
-        store.update_remote_test_dispatch(task_id, nonce, state='ABANDONED')
-        entry['state'] = 'ABANDONED'
-        return ('OUTCOME', 'UNAVAILABLE', 'HOSTED_DISPATCH_UNCONFIRMED', nonce)
+        return _hosted_start_wait(store, task_id, entry, nonce, get=get)
     if isinstance(run, dict):
         if entry.get('state') == 'DISPATCHED':
             run_id = int(run['id'])

@@ -446,6 +446,16 @@ def _hosted_find_run(nonce, *, get=None):
     return 'AMBIGUOUS'
 
 
+def _hosted_start_wait(store, task_id, entry, nonce, *, get=None):
+    """A readable listing with no run waits; a disabled workflow ends the start."""
+    state = _hosted_workflow_state(get=get)
+    if state is not None and state != 'active':
+        store.update_remote_test_dispatch(task_id, nonce, state='ABANDONED')
+        entry['state'] = 'ABANDONED'
+        return ('OUTCOME', 'UNAVAILABLE', HOSTED_WORKFLOW_DISABLED, None)
+    return ('OUTCOME', 'UNAVAILABLE', HOSTED_RUN_NOT_LISTED, nonce)
+
+
 def _hosted_not_listed(store, task_id, task, *, executor_task, sha, modules):
     """Record an accepted request's unlisted miss once per dispatch, not per read."""
     current = task

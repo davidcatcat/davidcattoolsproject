@@ -1664,6 +1664,9 @@ def add_task_submission_parsers(actions):
     remote_test.add_argument('--pr', type=int, help='PR whose recorded head is the expected SHA')
     remote_test.add_argument('--hosted', action='store_true',
                              help='run on the GitHub-hosted workflow instead of EC2')
+    remote_test.add_argument('--abandon-start', action='store_true',
+                             help=('mark this Task\'s waiting hosted start as abandoned '
+                                   'without sending a request (hosted place only)'))
     remote_test.add_argument('--host', metavar='NAME',
                              help=('configured EC2 host name (e.g. ec2-2); default: the '
                                    'configured default host; an unknown name is refused '
@@ -2896,7 +2899,61 @@ def run_task_replan(args, *, store=None, stdout=None, main_sha_reader=None):
         main_sha_reader=main_sha_reader))
 
 
+def _abandon_hosted_start(args, store):
+    """Mark the waiting hosted start of this Task, head and module set abandoned."""
+    def refused(code, message):
+        return {'result': 'ADMISSION_DENIED', 'code': code, 'message': message}
+
+    host = getattr(args, 'host', None)
+    try:
+        choice = remote_test._places.read()
+        hosted, _local = remote_test._execution_kind(
+            choice, getattr(args, 'hosted', False), False)
+    except remote_test._backend.SelfdevTestBackendError:
+        return refused('SELFDEV_TEST_BACKEND_INVALID',
+                       'The exact-head test place setting is invalid; no start was changed.')
+    except ValueError:
+        return refused('ARGUMENT_INVALID',
+                       'The test place flags contradict the configured place; no start was changed.')
+    if host is not None or not hosted:
+        return refused('HOSTED_ABANDON_NOT_HOSTED',
+                       '--abandon-start is valid only for the GitHub-hosted test place; '
+                       'no start was changed.')
+    store = TaskStore() if store is None else store
+    try:
+        task = store.get(args.task_id)
+    except (KeyError, LLMToolError):
+        return refused('TASK_UNREADABLE', 'The Task could not be read; no start was changed.')
+    modules = list(getattr(args, 'module', None) or ())
+    selected = [item for item in sorted(set(modules))
+                if type(item) is str and remote_test._MODULE.fullmatch(item)]
+    if not modules:
+        admitted = remote_test.remote_required_modules(task)
+        selected = list(admitted) if admitted is not None else []
+    dispatches = task.get('remote_test_dispatches')
+    waiting = [
+        item for item in (dispatches if isinstance(dispatches, list) else ())
+        if (isinstance(item, dict) and item.get('state') == 'DISPATCHED' and
+            item.get('executor_task') == args.executor_task and
+            item.get('sha') == args.sha and item.get('modules') == selected)
+    ]
+    if not waiting:
+        return refused('HOSTED_ABANDON_NO_WAITING_START',
+                       'No waiting hosted start matches this Task, head and module set; '
+                       'no start was changed.')
+    for item in waiting:
+        store.update_remote_test_dispatch(args.task_id, item['nonce'], state='ABANDONED')
+    return {'result': 'ABANDONED', 'code': 'HOSTED_START_ABANDONED',
+            'task_id': args.task_id, 'sha': args.sha,
+            'nonces': [item['nonce'] for item in waiting],
+            'message': ('Marked the waiting hosted start as abandoned; no request was sent. '
+                        'The next advance sends a new request.')}
+
+
 def run_task_remote_test(args, *, store=None, stdout=None):
+    if getattr(args, 'abandon_start', False):
+        result = _abandon_hosted_start(args, store)
+        return _print(result, stdout)
     from .remote_test import run_remote_test
     # #3920: --host names one configured EC2 host; without it the configured
     # default host runs the test, as before.
