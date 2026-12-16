@@ -60,12 +60,27 @@ needs it:
 
 Each one is a pull request:
 
-1. The settings rule and the local runner. This piece is in flight and
-   not merged.
-2. The network leg.
+1. The settings rule and the local runner. This piece is merged, in
+   pull request 4389. The rule judges the Git settings in effect in a
+   project's worktree by a list of what is known harmless, and the
+   protected runner covers a closed list of local Git commands. They
+   are on main in a module of their own, and nothing calls them yet.
+2. The network leg. This piece is in flight and not merged: it reads
+   one branch head, fetches one exact commit and pushes one exact
+   commit to the registered address, given to Git explicitly over
+   HTTPS from a private repository. It has no caller either. Two
+   Advisor rulings bind it. The private repository gets its own exact
+   check of its settings, because the check of piece 1 is made for a
+   worktree. The helper that supplies llmtool's own sign-in must find
+   the GitHub command line tool without widening the narrow search
+   path that piece 1 gives Git and without taking anything from the
+   project.
 3. Publish in project mode.
 4. The GitHub command line tool in project mode.
 5. The guidance refusal in project mode.
+
+Pieces 3 to 5 stay as listed and are not started. None of this runs
+publish for any project.
 
 ## The authorization boundary
 
