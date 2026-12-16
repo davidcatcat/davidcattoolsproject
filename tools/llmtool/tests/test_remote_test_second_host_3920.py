@@ -1055,6 +1055,54 @@ class TaskStoreHostFieldTests(unittest.TestCase):
             self.assertEqual(caught.exception.task_store_error_code,
                              'REMOTE_TEST_OUTCOME_INVALID')
 
+    def test_timeout_diagnostic_is_recorded_and_bounded(self):
+        diagnostic = {'phase': 'TESTS', 'stage': 'TESTS', 'module_stage': 'STARTED',
+                      'module_ordinal': 2, 'module_total': 3}
+        task = self.store.get(self.task_id)
+        with patch.object(remote_test, 'record_remote_test_outcome_event',
+                          return_value={'event_id': 'evt-1'}):
+            result = remote_test._record_outcome(
+                self.store, self.task_id, task, result='TIMEOUT', code='SSH_TIMEOUT',
+                executor_task='d6-task', sha='a' * 40, modules=['test_task_store'],
+                diagnostic=diagnostic)
+        self.assertTrue(result['persisted'])
+        saved = self.store.get(self.task_id)['remote_test_outcomes']
+        self.assertEqual(saved[-1]['diagnostic'], diagnostic)
+        valid = (
+            {'phase': 'NONE', 'stage': 'NONE'},
+            {'phase': 'PREPARATION', 'stage': 'WORKSPACE'},
+            {'phase': 'TESTS', 'stage': 'TESTS', 'module_stage': 'INVALID'},
+        )
+        for detail in valid:
+            with self.subTest(detail=detail):
+                self.store.append_remote_test_outcome(
+                    self.task_id, self.outcome(diagnostic=detail))
+        bad = (
+            self.outcome(diagnostic=dict(diagnostic, extra='x')),
+            self.outcome(diagnostic=dict(diagnostic, module_ordinal='2')),
+            self.outcome(diagnostic=dict(diagnostic, module_total=0)),
+            self.outcome(diagnostic=dict(diagnostic, module_ordinal=4)),
+            self.outcome(diagnostic=dict(diagnostic, phase='READY')),
+            self.outcome(diagnostic=dict(diagnostic, module_stage='NONE')),
+            self.outcome(result='UNAVAILABLE', code='SSH_UNAVAILABLE',
+                         diagnostic={'phase': 'NONE', 'stage': 'NONE'}),
+            self.outcome(diagnostic=[]),
+            self.outcome(diagnostic=None),
+        )
+        for outcome in bad:
+            with self.subTest(outcome=outcome):
+                before = self.store.get(self.task_id)
+                with self.assertRaises(LLMToolError) as caught:
+                    self.store.append_remote_test_outcome(self.task_id, outcome)
+                self.assertEqual(caught.exception.task_store_error_code,
+                                 'REMOTE_TEST_OUTCOME_INVALID')
+                self.assertEqual(self.store.get(self.task_id), before)
+                with self.assertRaises(LLMToolError) as caught:
+                    task_store_module._validate_remote_test_outcomes(
+                        dict(before, remote_test_outcomes=[outcome]))
+                self.assertEqual(caught.exception.task_store_error_code,
+                                 'REMOTE_TEST_OUTCOME_INVALID')
+
 
 if __name__ == '__main__':
     unittest.main()

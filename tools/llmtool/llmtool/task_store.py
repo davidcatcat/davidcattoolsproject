@@ -1133,10 +1133,52 @@ _REMOTE_TEST_OUTCOME_FIELDS = frozenset((
 # #3920: an EC2 attempt outcome since #3920 also names its host.
 _REMOTE_TEST_OUTCOME_SHAPES = (_REMOTE_TEST_OUTCOME_FIELDS,
                                _REMOTE_TEST_OUTCOME_FIELDS | frozenset(('host',)))
+# Bounded SSH timeout progress: fixed phase/stage words and small whole numbers.
+_REMOTE_TIMEOUT_STAGES = {
+    'NONE': ('NONE',),
+    'PREPARATION': ('WORKSPACE', 'ARCHIVE', 'VENV', 'REQUIREMENTS', 'PACKAGE'),
+    'TESTS': ('TESTS',),
+    'CLEANUP_OR_RECEIPT': ('CLEANUP', 'RECEIPT'),
+}
+
+
+def _valid_remote_test_timeout_diagnostic(diagnostic):
+    if type(diagnostic) is not dict:
+        return False
+    keys = set(diagnostic)
+    if not {'phase', 'stage'} <= keys:
+        return False
+    phase, stage = diagnostic['phase'], diagnostic['stage']
+    if type(phase) is not str or type(stage) is not str:
+        return False
+    if stage not in _REMOTE_TIMEOUT_STAGES.get(phase, ()):
+        return False
+    if 'module_stage' not in diagnostic:
+        return keys == {'phase', 'stage'}
+    if phase != 'TESTS' or stage != 'TESTS':
+        return False
+    if diagnostic['module_stage'] == 'INVALID':
+        return keys == {'phase', 'stage', 'module_stage'}
+    if diagnostic['module_stage'] != 'STARTED':
+        return False
+    if keys != {'phase', 'stage', 'module_stage', 'module_ordinal', 'module_total'}:
+        return False
+    ordinal = diagnostic['module_ordinal']
+    total = diagnostic['module_total']
+    return (type(ordinal) is int and type(total) is int and
+            1 <= ordinal <= total <= 1024)
 
 
 def _valid_remote_test_outcome_shape(outcome):
-    if type(outcome) is not dict or set(outcome) not in _REMOTE_TEST_OUTCOME_SHAPES:
+    if type(outcome) is not dict:
+        return False
+    core = set(outcome)
+    if 'diagnostic' in core:
+        if (outcome.get('result') != 'TIMEOUT' or
+                not _valid_remote_test_timeout_diagnostic(outcome['diagnostic'])):
+            return False
+        core = core - {'diagnostic'}
+    if core not in _REMOTE_TEST_OUTCOME_SHAPES:
         return False
     if 'host' not in outcome or _valid_host_name(outcome['host']):
         return True
