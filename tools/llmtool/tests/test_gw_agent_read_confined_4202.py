@@ -128,6 +128,14 @@ class GatewayReadTests(unittest.TestCase):
                 self.assert_blocked(self.boundary, 'BOUNDARY_PREPARATION_FAILED')
         self.assert_blocked(write_boundary.for_platform('linux'), 'BOUNDARY_PREPARATION_FAILED')
 
+    def test_write_only_boundary_cannot_authorize_launch(self):
+        legacy = mock.Mock(spec=write_boundary.WriteBoundary)
+        legacy.prepare.return_value = ([], 'a' * 64)
+        legacy.verify.return_value = {'verified': True, 'policy_sha256': 'a' * 64}
+        self.assert_blocked(legacy, 'UNSUPPORTED_BOUNDARY')
+        legacy.prepare.assert_not_called()
+        legacy.verify.assert_not_called()
+
     def test_verified_alone_cannot_authorize_launch(self):
         claims = dict(verified=True, writes_confined=True, reads_confined=True, git_protected=True)
         for missing in ('writes_confined', 'reads_confined', 'git_protected'):
