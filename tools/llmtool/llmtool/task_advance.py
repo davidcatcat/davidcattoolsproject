@@ -12459,9 +12459,12 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 _next_review_version(record, rerun_version, d6.get('result_head')))
         if (step == 'RUN_TASK_COMPLETE' and planned.get('step') == step and
                 _TEST_REPAIR_PROBE.get() is not None and type(d6) is dict and
-                _completion_test_hold(record, d6, executor_task, related)):
-            # #4295: with a claim on the stored failure the real step runs no test;
-            # it routes the stored failure, so the plan follows that route.
+                _completion_test_source(record, d6, executor_task) is not None):
+            # #4295: an admitted stored completion failure on this head is routed
+            # the same way with or without a repair claim on it (security v91 F1):
+            # with a claim the real step runs no test and routes the stored
+            # failure; without one it opens the first repair of that failure. The
+            # plan follows that route in both cases and calls nothing.
             _probe_completion_route(
                 store=store, record=record, fresh=record, task_id=task_id,
                 executor_task=executor_task, number=number, d6=d6, related=related,

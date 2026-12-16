@@ -199,6 +199,21 @@ class AdvanceGuidanceTests(unittest.TestCase):
         return completion3494.AdvanceRoutingTests.record(
             None, completion=completion3494._adv_completion(), claims=claims)
 
+    def test_completion_test_repair_opens_with_the_guidance(self):
+        # Security v91 F1: an admitted stored completion failure with no repair
+        # claim yet; the step opens its first repair, as it does with a claim.
+        record = self.completion_record()
+        complete, repair = Mock(return_value=1), Mock(return_value={'state': 'DISPATCHED'})
+        store, kwargs = self.completion_kwargs(record, repair, complete)
+        planned, result = self.run_both(kwargs, patches=self.completion_patches())
+        self.assertEqual((planned['step'], planned['test_repair_guidance']),
+                         ('RUN_TASK_COMPLETE', {'kind': 'COMPLETION_TEST', 'retry': False}))
+        self.assertEqual((result['step'], result['codes']), ('REPAIR_REVIEW', []))
+        call = self.assert_guided(repair, 'completion_test_failure')
+        self.assertIsNone(call.get('retry_claim_id'))
+        complete.assert_called_once()
+        self.assertEqual(store.writes, [])
+
     def test_completion_test_repair_retry_carries_the_guidance(self):
         answered = completion3494._adv_identity(
             completion3494.ADV_HEAD, [(completion3494.FAIL_PATH, completion3494.OUT1)])
@@ -260,10 +275,11 @@ class AdvanceGuidanceTests(unittest.TestCase):
                                      return_value=1)), [rerun, repair]
 
         def completion_run_case():
-            # Opening a completion test repair first runs the completion tests,
-            # a write whose outcome is not known before it runs.
+            # No completion failure is stored for this head, so the step is a
+            # completion run whose outcome is not known before it runs.
             complete, repair = Mock(return_value=1), Mock()
-            store, kwargs = self.completion_kwargs(self.completion_record(), repair, complete)
+            record = completion3494.AdvanceRoutingTests.record(None)
+            store, kwargs = self.completion_kwargs(record, repair, complete)
             return store, kwargs, self.completion_patches(), [complete, repair]
 
         for label, case, step in (('review repair', review_repair_case, 'REPAIR_REVIEW'),
