@@ -17,6 +17,7 @@ from llmtool import (  # noqa: E402
     task_submission_cli,
     worker_availability,
 )
+from test_claude_reviewer_synchronous_4203 import legacy_bridge_failure
 from llmtool.errors import LLMToolError  # noqa: E402
 
 import test_dispute_arbitrate_launch as tdal  # noqa: E402
@@ -185,7 +186,7 @@ class ArbiterUnknownReasonDispatchTests(tdal._ArbitrateLaunchCase):
             'actual_session_id': tdal.CLAUDE_SESSION,
             'reason': 'DISPATCH_FAILED',
         }
-        with patch.object(review_dispatch, '_helper_script',
+        with legacy_bridge_failure(self.store, registered=True), patch.object(review_dispatch, '_helper_script',
                           return_value=Path('/tmp/claude_bg_dispatch.py')), \
              patch.object(review_dispatch.subprocess, 'run',
                           return_value=SimpleNamespace(
@@ -220,7 +221,7 @@ class ArbiterUnknownReasonDispatchTests(tdal._ArbitrateLaunchCase):
             'reason': 'QUOTA_OR_USAGE_LIMIT',
             'quota_reset_at': reset,
         }
-        with patch.object(review_dispatch, '_helper_script',
+        with legacy_bridge_failure(self.store, registered=True), patch.object(review_dispatch, '_helper_script',
                           return_value=Path('/tmp/claude_bg_dispatch.py')), \
              patch.object(review_dispatch.subprocess, 'run',
                           return_value=SimpleNamespace(
@@ -351,7 +352,7 @@ class ArbiterUnknownReasonDispatchTests(tdal._ArbitrateLaunchCase):
             'actual_session_id': tdal.CLAUDE_SESSION,
             'reason': 'DISPATCH_FAILED',
         }
-        with patch.object(review_dispatch, '_helper_script',
+        with legacy_bridge_failure(self.store, registered=True), patch.object(review_dispatch, '_helper_script',
                           return_value=Path('/tmp/claude_bg_dispatch.py')), \
              patch.object(review_dispatch.subprocess, 'run',
                           return_value=SimpleNamespace(

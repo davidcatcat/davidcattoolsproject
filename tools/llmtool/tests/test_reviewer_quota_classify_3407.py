@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from llmtool import review_dispatch, task_store, worker_availability, worker_dispatch
 from llmtool.developer_routes import load_route_config
+from test_claude_reviewer_synchronous_4203 import formal_answer, legacy_bridge_failure
 from llmtool.errors import LLMToolError
 import worker_policy_fixture
 
@@ -123,7 +124,7 @@ class ClaudeReviewerQuotaClassifyTests(unittest.TestCase):
 
     def _dispatch_claude_expecting_unknown(self, store, *, proc):
         preflight = (store.get(TASK), self.executor, HEAD, 'd' * 40, 'claude-reviewer')
-        with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
+        with legacy_bridge_failure(store), patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
                 patch.object(review_dispatch.worker_dispatch, 'evaluate',
                              return_value=SimpleNamespace(allowed=True, reason_code='')), \
                 patch.object(review_dispatch, '_resolve_github_login',
@@ -330,7 +331,7 @@ class ClaudeReviewerBridgeAndBlockTests(unittest.TestCase):
             )
 
         path_val = str(self.bin_dir) + os.pathsep + os.environ.get('PATH', '')
-        with patch.dict(os.environ, {'PATH': path_val}), \
+        with legacy_bridge_failure(store), patch.dict(os.environ, {'PATH': path_val}), \
                 patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
                 patch.object(review_dispatch.worker_dispatch, 'evaluate',
                              return_value=SimpleNamespace(allowed=True, reason_code='')), \
@@ -402,7 +403,7 @@ class ClaudeReviewerBridgeAndBlockTests(unittest.TestCase):
                     store=store, task_id=TASK, executor_task=EXECUTOR,
                     pr_number=PR, version=2,
                     create_d6=lambda **kw: created.append(kw),
-                    dispatch_session=lambda **kw: launched.append(kw) or SESSION,
+                    claude_runner=lambda **kw: launched.append(kw) or formal_answer(session=SESSION, **kw),
                     bind_session=lambda **_: None,
                     prompt_renderer=lambda *_: 'prompt')
         self.assertEqual(raised.exception.review_dispatch_code, worker_availability.REFUSAL_CODE)
@@ -443,7 +444,10 @@ class ClaudeReviewerBridgeAndBlockTests(unittest.TestCase):
             store, 'claude-reviewer', task_id=TASK, reviewer_task=REVIEWER,
             reason='QUOTA_OR_USAGE_LIMIT', now=expired_at)
         self.assertFalse(worker_availability.fresh_quota_fail(store, 'claude-reviewer'))
-        with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
+        with patch.object(review_dispatch, '_security_diff_section', return_value='diff'), \
+                patch.object(review_dispatch.task_completion, 'read_d6_registration',
+                             return_value=SimpleNamespace(root='/repo/reviewer')), \
+                patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
                 patch.object(review_dispatch.worker_dispatch, 'evaluate',
                              return_value=SimpleNamespace(allowed=True, reason_code='')), \
                 patch.object(review_dispatch, '_resolve_github_login',
@@ -456,10 +460,10 @@ class ClaudeReviewerBridgeAndBlockTests(unittest.TestCase):
                 store=store, task_id=TASK, executor_task=EXECUTOR,
                 pr_number=PR, version=2, github_get=_no_rule_files_github_get(),
                 create_d6=lambda **kw: created.append(kw),
-                dispatch_session=lambda **kw: launched.append(kw) or SESSION,
+                claude_runner=lambda **kw: launched.append(kw) or formal_answer(session=SESSION, **kw),
                 bind_session=lambda **_: None,
                 prompt_renderer=lambda *_: 'prompt')
-        self.assertEqual(dispatched['state'], 'DISPATCHED')
+        self.assertEqual(dispatched['state'], 'COMPLETED')
         self.assertEqual(dispatched['version'], 2)
         self.assertEqual(len(created), 1)
         self.assertEqual(len(launched), 1)

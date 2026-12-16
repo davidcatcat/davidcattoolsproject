@@ -20,6 +20,7 @@ from unittest.mock import patch
 from llmtool import review_dispatch, task_store, worker_availability, worker_dispatch
 from llmtool.developer_routes import load_route_config
 from llmtool.developer_routes.claude import ClaudeRoute
+from test_claude_reviewer_synchronous_4203 import legacy_bridge_failure
 from llmtool.errors import LLMToolError
 import worker_policy_fixture
 
@@ -252,7 +253,7 @@ class FormalReviewLimitSessionTests(unittest.TestCase):
         preflight = (store.get(TASK), self.executor, HEAD, 'd' * 40, 'claude-reviewer')
         proc = SimpleNamespace(returncode=1, stdout=json.dumps(receipt).encode('utf-8'),
                                stderr=b'')
-        with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
+        with legacy_bridge_failure(store), patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
                 patch.object(review_dispatch.worker_dispatch, 'evaluate',
                              return_value=SimpleNamespace(allowed=True, reason_code='')), \
                 patch.object(review_dispatch, '_resolve_github_login',

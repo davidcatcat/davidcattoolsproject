@@ -3300,62 +3300,45 @@ def run_task_review_prompt(args, *, store=None):
     except LLMToolError:
         refuse('REVIEW_PROMPT_CONTRACT_MISSING')
     lines.append(write_paths_line)
-    # A security review by Claude also returns its verdict as one JSON object.
-    if (reviewer_actor in ('Codex', 'AGY') or
-            review_classify.is_security_version(version)):
-        lines.extend((
-            '<<< END PM TASK CONTRACT DATA >>>',
-            *developer_reply_lines,
-            *original_lines,
-            '',
-            'Test evidence: EC2 and CI below are the test evidence for this HEAD. '
-            'The PM enforces them as separate gates.',
-            _review_ec2_line(task, expected_head),
-            *_review_ci_lines(expected_head),
-            '',
-            'Verdict FAIL for any unmet acceptance item, a required test absent from the diff, '
-            'a test the evidence shows failing, or any real defect.',
-            'A pending CI check or a test not run here is not unmet.',
-            'Put each code finding on its own line as "Finding: F<n> [<severity>] <file:line> <text>", '
-            'numbered F1, F2, ... in order, with severity Blocker, High, Medium, Low or Advisory; '
-            'Low and Advisory findings are not blocking.',
-            'A verdict with no defect has no such line, and no other line in the review text '
-            'may start with "Finding", "-" or "*".',
-            '',
-            'The review text starts with the marker line, with nothing before it.',
-            'For PASS, use these exact lines:',
-            verdict_line,
-            f'Verdict: PASS | Version: v{version} | HEAD: {expected_head}',
-            task_completion._FORMAL_ACCEPT,
-            binding_line,
-            'For every non-PASS verdict (FIX, FAIL or BLOCKED), use these exact lines:',
-            verdict_line.replace('status=PASS', 'status=FIX'),
-            f'Verdict: FAIL | Version: v{version} | HEAD: {expected_head}',
-            binding_line,
-            'Return one JSON object with exactly these keys: task_id, run_id, '
-            'head, verdict, review.',
-            'The contract digest is bound only through the LLMTOOL-REVIEW-BINDING line; '
-            'copy that line unchanged into the review text.',
-            'Set verdict to PASS, FIX, FAIL, or BLOCKED. Set review to the exact '
-            'review text using the lines above, with no changes to their binding values.',
-            json.dumps({'task_id': task['task_id'], 'run_id': task['run_id'],
-                        'head': expected_head},
-                       sort_keys=True, separators=(',', ':')),
-        ))
-    else:
-        lines.extend((
-            'Verdict FAIL if any acceptance item is unmet; a required test absent from the diff is unmet, and a test not run here is not unmet.',
-            '<<< END PM TASK CONTRACT DATA >>>',
-            *developer_reply_lines,
-            *original_lines,
-            '',
-            'Use these exact lines in your returned review:',
-            verdict_line,
-            f'Verdict: PASS | Version: v{version} | HEAD: {expected_head}',
-            task_completion._FORMAL_ACCEPT,
-            binding_line,
-            f'For a non-pass result, use marker status=FIX and "Verdict: FAIL | Version: v{version} | HEAD: {expected_head}".',
-        ))
+    lines.extend((
+        '<<< END PM TASK CONTRACT DATA >>>',
+        *developer_reply_lines,
+        *original_lines,
+        '',
+        'Test evidence: EC2 and CI below are the test evidence for this HEAD. '
+        'The PM enforces them as separate gates.',
+        _review_ec2_line(task, expected_head),
+        *_review_ci_lines(expected_head),
+        '',
+        'Verdict FAIL for any unmet acceptance item, a required test absent from the diff, '
+        'a test the evidence shows failing, or any real defect.',
+        'A pending CI check or a test not run here is not unmet.',
+        'Put each code finding on its own line as "Finding: F<n> [<severity>] <file:line> <text>", '
+        'numbered F1, F2, ... in order, with severity Blocker, High, Medium, Low or Advisory; '
+        'Low and Advisory findings are not blocking.',
+        'A verdict with no defect has no such line, and no other line in the review text '
+        'may start with "Finding", "-" or "*".',
+        '',
+        'The review text starts with the marker line, with nothing before it.',
+        'For PASS, use these exact lines:',
+        verdict_line,
+        f'Verdict: PASS | Version: v{version} | HEAD: {expected_head}',
+        task_completion._FORMAL_ACCEPT,
+        binding_line,
+        'For every non-PASS verdict (FIX, FAIL or BLOCKED), use these exact lines:',
+        verdict_line.replace('status=PASS', 'status=FIX'),
+        f'Verdict: FAIL | Version: v{version} | HEAD: {expected_head}',
+        binding_line,
+        'Return one JSON object with exactly these keys: task_id, run_id, '
+        'head, verdict, review.',
+        'The contract digest is bound only through the LLMTOOL-REVIEW-BINDING line; '
+        'copy that line unchanged into the review text.',
+        'Set verdict to PASS, FIX, FAIL, or BLOCKED. Set review to the exact '
+        'review text using the lines above, with no changes to their binding values.',
+        json.dumps({'task_id': task['task_id'], 'run_id': task['run_id'],
+                    'head': expected_head},
+                   sort_keys=True, separators=(',', ':')),
+    ))
     if not all(type(line) is str for line in lines):
         refuse('REVIEW_PROMPT_BINDING_MISSING')
     prompt = '\n'.join(lines)

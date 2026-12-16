@@ -13,6 +13,8 @@ from unittest.mock import patch
 
 import yaml
 
+from test_claude_reviewer_synchronous_4203 import formal_answer
+
 from llmtool import cli, review_dispatch, review_result, task_store, task_submission_cli
 from llmtool.config import user_config_path
 from llmtool.developer_routes import load_route_config
@@ -119,6 +121,13 @@ class ReviewDispatchTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.store = DurableFakeStore(Path(self.temp.name) / 'task.json')
+        self.store.data.update(task_id=TASK, run_id='c' * 32,
+                               task_binding={'contract_digest': 'd' * 64})
+        for p in (patch.object(review_dispatch, '_security_diff_section', return_value='diff'),
+                  patch.object(review_dispatch.task_completion, 'read_d6_registration',
+                               return_value=SimpleNamespace(root='/repo/reviewer'))):
+            p.start()
+            self.addCleanup(p.stop)
         self.executor = SimpleNamespace(root='/repo/worktree', common_dir='/repo/.git')
         self.preflight = (TASK, self.executor, HEAD, 'd' * 40, 'claude-reviewer')
         self.created, self.sent, self.bound = [], [], []
@@ -259,7 +268,10 @@ class ReviewDispatchTests(unittest.TestCase):
     def invoke(self, *, create=None, preflight=None, policy=True, codex_runner=None,
                agy_runner=None, reviewer_role=None):
         create = create or (lambda **kw: self.created.append(kw))
-        send = lambda **kw: (self.sent.append(kw) or 'native-session')
+        def send(**kw):
+            self.sent.append(kw)
+            return formal_answer(**kw)
+
         bind = lambda **kw: self.bound.append(kw)
         gate = SimpleNamespace(allowed=policy, reason_code='PAUSED')
         selected = preflight[0] if type(preflight) is list else self.preflight
@@ -288,7 +300,7 @@ class ReviewDispatchTests(unittest.TestCase):
             result = review_dispatch.dispatch_review(
                 store=self.store, task_id=TASK, executor_task='executor-d6',
                 pr_number=42, version=1, github_get=_no_rule_files_github_get(head=selected[2]),
-                create_d6=create, dispatch_session=send,
+                create_d6=create, claude_runner=send,
                 bind_session=bind, prompt_renderer=lambda *_: 'bound prompt',
                 codex_runner=codex_runner, agy_runner=agy_runner)
             if creates_claim:
@@ -316,14 +328,14 @@ class ReviewDispatchTests(unittest.TestCase):
                 'LLMTOOL_ROLE_PM_ACCOUNT': 'other'}):
             result = self.invoke(reviewer_role=role)
         self.assertEqual(result['account_mode'], 'ROLES')
-        self.assertEqual(self.sent[0]['env']['CLAUDE_CONFIG_DIR'], account)
+        self.assertEqual(self.sent[0]['config_dir'], account)
 
     def test_reviewer_explicit_role_override_is_recorded_and_passed(self):
         account = '/private/explicit-reviewer-account'
         result = self.invoke(reviewer_role={
             'config_dir': account, 'source': 'env'})
         self.assertEqual(result['account_mode'], 'EXPLICIT')
-        self.assertEqual(self.sent[0]['env']['CLAUDE_CONFIG_DIR'], account)
+        self.assertEqual(self.sent[0]['config_dir'], account)
 
     def assert_refused_without_side_effects(self):
         self.assertNotIn('review_dispatch_claim', self.store.get(TASK))
@@ -351,7 +363,7 @@ class ReviewDispatchTests(unittest.TestCase):
             'provider': 'claude', 'account': 'claude-account', 'config_dir': account,
             'source': 'roles'})
         self.assertEqual(result['account_mode'], 'ROLES')
-        self.assertEqual(self.sent[0]['env']['CLAUDE_CONFIG_DIR'], account)
+        self.assertEqual(self.sent[0]['config_dir'], account)
         self.assertEqual(self.store.get(TASK)['review_dispatch_claim'][0]['account'],
                          'claude-account')
 
@@ -704,7 +716,7 @@ class ReviewDispatchTests(unittest.TestCase):
         result = self.invoke(reviewer_role={
             'config_dir': '/private/test-reviewer-account', 'source': 'roles',
             'model': CLAUDE_REVIEW_MODEL})
-        self.assertEqual(result['state'], 'DISPATCHED')
+        self.assertEqual(result['state'], 'COMPLETED')
         self.assertEqual(len(self.sent), 1)
 
     def test_resolver_refusal_carries_the_dispatch_code_before_any_claim(self):
@@ -793,7 +805,8 @@ class ReviewDispatchTests(unittest.TestCase):
         first = self.invoke()
         restarted = DurableFakeStore(self.store.path)
         second = self.invoke_store(restarted)
-        self.assertEqual(second, first)
+        self.assertEqual(second['verdict_post']['state'], 'IN_PROGRESS')
+        self.assertEqual(second, dict(first, verdict_post=second['verdict_post']))
         self.assertEqual(len(self.sent), 1)
 
     def test_new_head_and_version_get_a_separate_one_shot_claim(self):
@@ -810,15 +823,15 @@ class ReviewDispatchTests(unittest.TestCase):
                     pr_number=42, version=version,
                     github_get=_no_rule_files_github_get(head=head),
                     create_d6=lambda **_: None,
-                    dispatch_session=lambda **_: 'native-' + str(version),
+                    claude_runner=lambda **kw: formal_answer(session=f'native-{version}', **kw),
                     bind_session=lambda **_: None,
                     prompt_renderer=lambda *_: 'prompt')
 
         first = dispatch(HEAD, 1)
         replay = dispatch(HEAD, 1)
         later = dispatch('e' * 40, 2)
-        self.assertEqual(replay, first)
-        self.assertEqual(later['state'], 'DISPATCHED')
+        self.assertEqual(replay, dict(first, verdict_post={'state': 'IN_PROGRESS'}))
+        self.assertEqual(later['state'], 'COMPLETED')
         self.assertEqual(len(self.store.get(TASK)['review_dispatch_claim']), 2)
         self.assertEqual(len(self.sent), 0)
 
@@ -836,7 +849,8 @@ class ReviewDispatchTests(unittest.TestCase):
                     pr_number=pr_number, version=version,
                     github_get=_no_rule_files_github_get(pr_number=pr_number, head=head),
                     create_d6=lambda **kw: self.created.append(kw),
-                    dispatch_session=lambda **kw: (self.sent.append(kw) or ('native-' + str(version))),
+                    claude_runner=lambda **kw: self.sent.append(kw) or formal_answer(
+                        session=f'native-{version}', **kw),
                     bind_session=lambda **kw: self.bound.append(kw),
                     prompt_renderer=lambda *_: 'prompt')
 
@@ -861,7 +875,7 @@ class ReviewDispatchTests(unittest.TestCase):
         self.assertEqual(self.store.get(TASK)['review_dispatch_claim'], claims_before)
 
         replayed = dispatch('c' * 40, 2)
-        self.assertEqual(replayed, second)
+        self.assertEqual(replayed, dict(second, verdict_post={'state': 'IN_PROGRESS'}))
         self.assertEqual(len(self.created), created_count)
         self.assertEqual(len(self.sent), sent_count)
 
@@ -869,13 +883,13 @@ class ReviewDispatchTests(unittest.TestCase):
         dispatch('c' * 40, 4, pr_number=99)
         dispatch('c' * 40, 4, executor_task='executor-other')
         fourth = dispatch('e' * 40, 4)
-        self.assertEqual(fourth['state'], 'DISPATCHED')
+        self.assertEqual(fourth['state'], 'COMPLETED')
         self.assertEqual(fourth['version'], 4)
         self.assertEqual(fourth['head_sha'], 'e' * 40)
 
         # A new version on the same head also creates a new claim.
         fifth = dispatch(HEAD, 5)
-        self.assertEqual(fifth['state'], 'DISPATCHED')
+        self.assertEqual(fifth['state'], 'COMPLETED')
         self.assertEqual(fifth['version'], 5)
         self.assertEqual(fifth['head_sha'], HEAD)
 

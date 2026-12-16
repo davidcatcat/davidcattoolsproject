@@ -383,6 +383,7 @@ _REVIEW_COMMENT_RESULT_FIELDS = _REVIEW_DISPATCH_RESULT_FIELDS | frozenset((
 _REVIEW_CLAUDE_RESULT_FIELDS = _REVIEW_DISPATCH_RESULT_FIELDS | frozenset((
     'comment_id', 'source'))
 _REVIEW_CLAUDE_SOURCE_KIND = 'CLAUDE_TRANSCRIPT'
+_CLAUDE_JSON_FIELDS = _REVIEW_DISPATCH_RESULT_FIELDS | {'source'}
 # #3899 (security v91 F1): the Reviewer route review dispatch records on an
 # ordinary claim it makes to the Claude Reviewer. ROLES and EXPLICIT are shared
 # with other routes, so only this marker, or an account mode only the Claude
@@ -476,6 +477,11 @@ def _claude_reviewer_result_outcome(record, item):
             hashlib.sha256(text.encode('utf-8', 'surrogatepass')).hexdigest() !=
             source.get('output_sha256')):
         return None
+    return _claude_formal_text_outcome(item, text, version, expected)
+
+
+def _claude_formal_text_outcome(item, text, version, expected, *, foreground=False):
+    head = expected[3]
     lines = [line for line in text.splitlines() if line.strip()]
     if len(lines) < 2:
         return None
@@ -488,6 +494,14 @@ def _claude_reviewer_result_outcome(record, item):
     status_word = review_classify.classify_verdict_word(
         status.group(1), review_classify.PLACE_STATUS_LINE_VERSION_HEAD)
     stored_word = review_classify.classify_stored_verdict(item)
+    if foreground:
+        # The structured contract displays FAIL for every non-PASS answer.
+        if stored_word == review_classify.UNKNOWN:
+            return None
+        if stored_word != review_classify.WORD_PASS:
+            if marker_word != review_classify.WORD_FIX:
+                return None
+            stored_word = review_classify.WORD_FAIL
     if (status_word not in _REVIEW_CLAUDE_RESULT_WORDS or
             stored_word != status_word or
             int(status.group(2)) != version or
@@ -518,6 +532,28 @@ def _claude_reviewer_result_outcome(record, item):
     # A malformed PASS is a REVIEW_FAIL event the stored PASS word disagrees
     # with, which the completed-result reader refuses; it is never stored.
     return _REVIEW_CLAUDE_PASS_EVENT if formal_pass else None
+
+
+def _valid_claude_json_result(record, item):
+    """The caller has checked the task, run, contract and head fields."""
+    result = item['review_result']
+    source = result.get('source')
+    text = result['review_text']
+    if (item.get('reviewer_route') != REVIEW_CLAIM_ROUTE_CLAUDE or
+            not claude_reviewer_claim(item) or
+            set(result) != _CLAUDE_JSON_FIELDS or
+            type(source) is not dict or source != {
+                'kind': 'CLAUDE_JSON',
+                'output_sha256': hashlib.sha256(text.encode('utf-8', 'surrogatepass')).hexdigest()
+            } or len(text.encode('utf-8', 'replace')) > 65536):
+        return False
+    if not text:
+        return review_classify.formal_result_word(result) == review_classify.WORD_BLOCKED
+    expected = (record['task_id'], record['run_id'],
+                record['task_binding']['contract_digest'], item['head_sha'])
+    return _claude_formal_text_outcome(
+        item, text, review_classify.classify_item_version(item), expected,
+        foreground=True) is not None
 
 
 def _claude_reviewer_completion_transition(current, before, after):
@@ -3054,7 +3090,7 @@ _REVIEW_DISPUTE_HISTORY_REF_FIELDS = frozenset((
     'reviewer_task', 'version', 'comment_id', 'claim_sha256',
     'review_text_sha256', 'output_sha256', 'source_sha',
 ))
-_REVIEW_DISPUTE_SOURCE_KINDS = frozenset(('CODEX_JSONL', 'CLAUDE_TRANSCRIPT'))
+_REVIEW_DISPUTE_SOURCE_KINDS = frozenset(('CODEX_JSONL', 'CLAUDE_TRANSCRIPT', 'CLAUDE_JSON'))
 REVIEW_DISPUTE_STATES = ('OPEN', 'RULED', 'DEFERRED', 'WITHDRAWN')
 # Severity words of formal verdict Finding lines (formal-verdict.md, #1502 4.12).
 REVIEW_DISPUTE_SEVERITIES = ('Blocker', 'Blocking', 'Critical', 'High', 'Medium',
@@ -4367,11 +4403,11 @@ def _validate(record, *, strict=True, repository_pattern=None):
                     _fail('REVIEW_DISPATCH_CLAIM_INVALID')
                 if review_classify.has_purpose(item):
                     source = result.get('source')
-                    expected_kind = ('CODEX_JSONL' if item['reviewer'] == 'codex-reviewer'
-                                     else 'CLAUDE_TRANSCRIPT')
+                    expected_kinds = (('CODEX_JSONL',) if item['reviewer'] == 'codex-reviewer'
+                                      else ('CLAUDE_TRANSCRIPT', 'CLAUDE_JSON'))
                     if (type(source) is not dict or
                             set(source) != frozenset(('kind', 'output_sha256')) or
-                            source.get('kind') != expected_kind or
+                            source.get('kind') not in expected_kinds or
                             not _hex64(source.get('output_sha256'))):
                         _fail('REVIEW_DISPATCH_CLAIM_INVALID')
                     verdict = review_classify.ruling_result_word(result)
@@ -4388,6 +4424,9 @@ def _validate(record, *, strict=True, repository_pattern=None):
                                 result['review_text'] != ''):
                             _fail('REVIEW_DISPATCH_CLAIM_INVALID')
                     else:
+                        _fail('REVIEW_DISPATCH_CLAIM_INVALID')
+                elif set(result) == _CLAUDE_JSON_FIELDS:
+                    if not _valid_claude_json_result(record, item):
                         _fail('REVIEW_DISPATCH_CLAIM_INVALID')
                 elif set(result) == _REVIEW_CLAUDE_RESULT_FIELDS:
                     # #3899: an ordinary formal Claude Reviewer claim completed from
@@ -9339,10 +9378,15 @@ class TaskStore:
                                 (type(after.get('review_result')) is not dict or
                                  set(after['review_result']) != _REVIEW_CLAUDE_RESULT_FIELDS) and
                                 (not review_classify.has_purpose(before) or after.get('state') != 'COMPLETED' or
-                                 (before.get('reviewer') == 'codex-reviewer' and
-                                  type(after.get('review_result')) is dict and
+                                 (type(after.get('review_result')) is dict and
                                   type(after['review_result'].get('source')) is dict and
-                                  after['review_result']['source'].get('kind') == 'CODEX_JSONL')) and
+                                  (before.get('reviewer'), after['review_result']['source'].get('kind'))
+                                  in (('codex-reviewer', 'CODEX_JSONL'),
+                                      ('claude-reviewer', 'CLAUDE_JSON')))) and
+                                (before.get('reviewer_route') != REVIEW_CLAIM_ROUTE_CLAUDE or
+                                 after.get('state') != 'COMPLETED' or
+                                 (type(after.get('review_result')) is dict and
+                                  set(after['review_result']) == _CLAUDE_JSON_FIELDS)) and
                                 (('usage' not in after and 'usage_unknown' not in after) or
                                  ('usage' not in before and
                                   'usage_unknown' not in before and

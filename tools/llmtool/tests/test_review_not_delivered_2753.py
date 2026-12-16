@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from llmtool import review_dispatch, task_advance
+from test_claude_reviewer_synchronous_4203 import legacy_bridge_failure
 from llmtool.errors import LLMToolError
 import test_review_dispatch as trd
 
@@ -137,7 +138,7 @@ class DispatchReviewNotDeliveredStoreTests(unittest.TestCase):
         bind_mock = Mock()
         poster_mock = Mock()
         proc = _bridge_proc(receipt, returncode=1)
-        with patch.object(
+        with legacy_bridge_failure(store), patch.object(
                 review_dispatch.role_config, 'resolve_role',
                 return_value={'config_dir': '/private/test-reviewer-account', 'source': 'roles'}), \
              patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
@@ -273,7 +274,7 @@ class TaskAdvanceNotDeliveredRedispatchTests(unittest.TestCase):
             'reason': 'SESSION_NOT_STARTED',
             'actual_session_id': None,
         }, returncode=1)
-        with patch.object(
+        with legacy_bridge_failure(store), patch.object(
                 review_dispatch.role_config, 'resolve_role',
                 return_value={'config_dir': '/private/test-reviewer-account', 'source': 'roles'}), \
              patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \

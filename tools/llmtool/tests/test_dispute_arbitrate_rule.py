@@ -440,28 +440,62 @@ class DisputeArbitrateRuleTests(unittest.TestCase):
                 self.assertEqual(ruling['claim_sha256'], task_store._canonical_claim_sha256(ac))
                 self.assertEqual(entry['history'][-1]['event'], 'RULED')
 
-        # Claude ROLES and EXPLICIT (collected by A2b then ruled by step 12)
+        # Claude ROLES and EXPLICIT reach step 12 in the launch call.
+        from test_claude_reviewer_synchronous_4203 import foreground
+        for mode, source in (('ROLES', 'roles'), ('EXPLICIT', 'env')):
+            with self.subTest(claude_mode=mode):
+                self.posted.clear()
+                self.poster_calls = 0
+                role = self.role_map['claude-reviewer']
+                role['source'] = source
+                self._seed(
+                    developer=_developer(profile='codex', model='gpt-6.1-sol'),
+                    claims=[tdrcr._formal_claim(CONTRACT, actor='Codex')])
+                text = _ruling_text(actor='Claude', outcome='UPHELD')
+                payload = dict(task_id=TASK, run_id=RUN, head=HEAD,
+                               outcome='UPHELD', ruling=text)
+                with patch.object(review_dispatch, '_security_diff_section', return_value='diff'), \
+                        foreground(self, self.rev_root, role, CLAUDE_SESSION, payload):
+                    res = task_submission_cli.dispute_arbitrate(
+                        self.store, TASK, pr=PR, finding_id=FINDING,
+                        current_head=lambda _r, _p: HEAD, github_get=self.fake_github_get,
+                        create_d6=self.fake_create_d6, bind_session=self.fake_bind,
+                        comment_lister=self.fake_lister, comment_poster=self.fake_poster,
+                        login_resolver=lambda: REVIEW_LOGIN)
+                self.assertEqual(res['state'], 'RULED')
+                self.assertEqual(res['outcome'], 'UPHELD')
+                self.assertEqual(self.poster_calls, 1)
+                self.assertEqual(self.posted[0]['body'], text)
+                stored = self.store.get(TASK)
+                self.assertEqual(stored['review_dispatch_claim'][-1]['account_mode'], mode)
+                self.assertEqual(stored['review_disputes'][0]['ruling']['source_kind'], 'CLAUDE_JSON')
+
+    def test_preexisting_claude_sessions_still_collect_and_rule(self):
         for mode, source in (('ROLES', 'roles'), ('EXPLICIT', 'env')):
             with self.subTest(claude_mode=mode):
                 self.posted.clear()
                 self.poster_calls = 0
                 self.role_map['claude-reviewer']['source'] = source
+                # A pre-migration session is still collected and ruled by step 12.
+                rtask = ARBITER_TASK if mode == 'ROLES' else ARBITER_TASK[:-1] + '4'
+                ac = tdrcr._arbiter_claim(CONTRACT, state='DISPATCHED',
+                                          version=ARBITER_VERSION, reviewer='claude-reviewer')
+                ac.update(reviewer_task=rtask, native_session_id=CLAUDE_SESSION,
+                          account_mode=mode, account='claude-acc')
+                ref = {'reviewer_task': rtask, 'version': ARBITER_VERSION}
+                entry = dict(tdrcr._dispute_entry(), evidence_ref=EVIDENCE_REF,
+                             arbiter_claim=ref, history=[{
+                                 'event': 'ARBITER_CLAIMED', 'at': STAMP_1,
+                                 'actor': f'pm:{PM_SESSION}', 'head_sha': HEAD, 'refs': ref,
+                             }])
                 self._seed(
                     developer=_developer(profile='codex', model='gpt-6.1-sol'),
-                    claims=[tdrcr._formal_claim(CONTRACT, actor='Codex')],
-                )
+                    claims=[tdrcr._formal_claim(CONTRACT, actor='Codex'), ac],
+                    disputes=[entry])
+                self.fake_create_d6(task_id=rtask, reviewer_key='claude-reviewer', base_sha=HEAD)
+                self.fake_bind(task_id=rtask, session_id=CLAUDE_SESSION)
                 ruling_text = _ruling_text(actor='Claude', outcome='UPHELD')
                 raw_transcript = _transcript_bytes([_assistant_entry(ruling_text)])
-                dispatched_res = task_submission_cli.dispute_arbitrate(
-                    self.store, TASK, pr=PR, finding_id=FINDING,
-                    current_head=lambda _r, _p: HEAD,
-                    github_get=self.fake_github_get,
-                    create_d6=self.fake_create_d6,
-                    dispatch_session=lambda **_kw: CLAUDE_SESSION,
-                    bind_session=self.fake_bind,
-                )
-                self.assertEqual(dispatched_res['code'], 'ARBITER_PENDING')
-                rtask = dispatched_res['reviewer_task']
                 proj_dir = self.claude_home / 'projects' / f'proj-{rtask}'
                 proj_dir.mkdir(parents=True, exist_ok=True)
                 (proj_dir / f'{CLAUDE_SESSION}.jsonl').write_bytes(raw_transcript)
