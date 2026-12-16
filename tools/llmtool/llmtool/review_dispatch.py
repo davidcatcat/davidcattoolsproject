@@ -837,9 +837,13 @@ def _parse_codex_review_inner(raw, *, task_id, run_id, contract_digest, head, ve
 
 
 def _require_formal_label(families, key, text, word):
+    from . import single_ai_mode
+    # Selection enforces separation when the mode is off. A result that
+    # reaches storage in that mode keeps the original verdict checks.
+    if not single_ai_mode.same_family_allowed(families, key):
+        return
     from . import same_family_verdict
-    if (families and _reviewer_family(key) in families and
-            same_family_verdict.accepted_label(families, key, text, word) is None):
+    if same_family_verdict.accepted_label(families, key, text, word) is None:
         reason = 'REVIEW_SAME_FAMILY_LABEL_MISSING'
         _refuse('REVIEW_NOT_POSTED', f'{reason} (verdict {word})',
                 reason=reason, refused_word=word)

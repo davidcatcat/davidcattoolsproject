@@ -135,6 +135,13 @@ class DispatchTests(launch._ArbitrateLaunchCase):
         self.assertEqual(replay['verdict_post']['state'], 'POSTED')
         self.assertEqual(posted, [body])
 
+    def test_mode_off_skips_label_validation_even_for_a_writer(self):
+        self.mode = False
+        body = launch._verdict_text(actor='Codex')
+        with patch('llmtool.same_family_verdict.accepted_label',
+                   side_effect=AssertionError('Unexpected label check with mode off')):
+            dispatch._require_formal_label(self.families, CODEX, body, 'FAIL')
+
     def test_supplied_runners_cannot_store_unlabelled_pass_or_fail(self):
         for key, actor, family in ((CODEX, 'Codex', 'codex'), (CLAUDE, 'Claude', 'claude'),
                                    ('agy-reviewer', 'AGY', 'claude')):
