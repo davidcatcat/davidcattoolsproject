@@ -173,7 +173,7 @@ class OversizedCommandResultLocal4151Tests(unittest.TestCase):
         )
 
     def test_collector_chunk_splits_wait_for_newline_and_bound_line_buffer(self):
-        max_bytes = 512
+        max_bytes = 1024
         collector = _ClaudeStdoutCollector(max_bytes, commands=True)
         oversized = _oversized_user_line("toolu_1", True, payload_size=5000).encode("utf-8") + b"\n"
         head = (_bash_event("toolu_1", "make test") + "\n").encode("utf-8")
