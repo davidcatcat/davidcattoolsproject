@@ -830,7 +830,8 @@ class RepairLivenessTests(BoardCheckCase):
         for child in (repair_child(), pending(TASK_CHILD)):
             child['abandonment'] = {'reason': 'superseded'}
             result = self.check(child, [process(301, 'd6-dev', at(11, 50))])
-            self.assertRow(result, 'task', board_check.ANOMALY, 'ABANDONED')
+            self.assertRow(result, 'task', board_check.ACTIONABLE, 'REPAIR_RETRY')
+            self.assertEqual(result['exit_code'], 2)
 
     def test_child_of_another_executor_is_not_running(self):
         result = self.check(repair_child(d6_task='d6-other'),
