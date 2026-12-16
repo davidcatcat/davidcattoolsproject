@@ -12664,6 +12664,39 @@ def _reject_claude_reserved_d6(registration):
         raise _prelaunch_error('D6_CLAUDE_RESERVED', 'D6_CLAUDE_RESERVED')
 
 
+def _settle_codex_blocked(store, task, developer, root, start_head, write_paths,
+                          cleanup_status):
+    """#4353: settle a Codex run that ended BLOCKED with edits in its write paths.
+
+    Called only for a BLOCKED result whose output was not rejected and whose
+    D6 is still at ``start_head``, the commit the run started from. Only a
+    confirmed process cleanup lets the step touch the D6. When the edits are
+    saved and put back, the record's ``error_cause`` is
+    CODEX_BLOCKED_EDITS_SAVED: the saved file is
+    gw_agent_partial_restore.codex_blocked_state_path(store, Task id,
+    assignment id) and holds the diff with its digest. When the settle is not
+    done the D6 is left as the run left it and the record carries
+    CODEX_BLOCKED_D6_DIRTY with the fixed reason in ``error_cause_detail``.
+    A run with no edits keeps its record as on main. Never raises.
+    """
+    try:
+        settled = gw_agent_partial_restore.settle_codex_blocked(
+            store, task_id=task.get('task_id'),
+            assignment_id=developer.get('assignment_id'), root=root,
+            start_head=start_head, write_paths=list(write_paths),
+            run_ended=cleanup_status == 'CONFIRMED')
+    except Exception:
+        settled = (gw_agent_partial_restore.CODEX_BLOCKED_D6_DIRTY, 'SETTLE_REFUSED')
+    if settled is None:
+        return
+    cause, detail = settled
+    developer['error_cause'] = cause
+    if cause == gw_agent_partial_restore.CODEX_BLOCKED_D6_DIRTY:
+        code = 'CODEX_SETTLE_' + (detail if type(detail) is str else 'SETTLE_REFUSED')
+        if _ERROR_CAUSE_CODE.fullmatch(code):
+            developer['error_cause_detail'] = code
+
+
 def run_task_codex_delegate(args, *, store, d6_binding=None):
     """Run Codex's own agent loop inside the assigned D6 workspace."""
     task = store.get(args.task_id)
@@ -13134,6 +13167,10 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
                 developer['blocked_reason'] = _screen_text(result.blocked_reason, 2048)
             except LLMToolError:
                 developer.pop('blocked_reason', None)
+            # #4353: no output was rejected and the D6 is still at the run's
+            # start commit (checked above); settle the unfinished edits.
+            _settle_codex_blocked(store, task, developer, registration.root,
+                                  snapshot.head, write_paths, result.cleanup_status)
         else:
             developer.update(state='DEVELOPER_RESPONDED', artifact=artifact,
                 artifact_sha256=hashlib.sha256(artifact.encode('utf-8')).hexdigest(),
