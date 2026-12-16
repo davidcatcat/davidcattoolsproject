@@ -1465,7 +1465,10 @@ def add_task_submission_parsers(actions):
                          help=('bounded PM guidance for the test repair (failed remote '
                                'test, required check or completion test) this advance '
                                'opens or retries; any other step refuses '
-                               'ADVANCE_GUIDANCE_NOT_TEST_REPAIR and takes no step'))
+                               'ADVANCE_GUIDANCE_NOT_TEST_REPAIR and takes no step; a '
+                               'completion step with no repair claim on the head runs, '
+                               'and only a failed completion test it routes to a '
+                               'repair uses the text, else it stops with that code'))
     advance.add_argument('--remote-test-host', metavar='NAME',
                          help=('configured EC2 host name for a remote-test step (e.g. '
                                'ec2-2); default: the configured default host'))

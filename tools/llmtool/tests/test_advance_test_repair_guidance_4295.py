@@ -5,7 +5,11 @@ a failed completion test. With the option, the advance call that opens or
 retries one passes the text to the repair function as pm_guidance. Any other
 step, a review repair included, refuses ADVANCE_GUIDANCE_NOT_TEST_REPAIR before
 any write and takes no step; the plan gives the same answer without a write.
-A text the repair function refuses is refused with its own code.
+A completion step with no repair claim on the head runs and records as without
+the option; only a failed completion test it routes to a repair gets the text,
+any other outcome stops with that code, and the plan says the use depends on
+the completion step. A text the repair function refuses is refused with its
+own code.
 
 Every record, GitHub read, completion run and repair call is synthetic. No test
 runs, no Git write and no network call happens. The guidance texts are plain
@@ -134,7 +138,8 @@ class AdvanceGuidanceTests(unittest.TestCase):
         store, kwargs = self.remote_kwargs(_remote_fail_record(), repair)
         planned, result = self.run_both(kwargs, patches=self.remote_patches())
         self.assertEqual((planned['step'], planned['test_repair_guidance']),
-                         ('REPAIR_REVIEW', {'kind': 'REMOTE_TEST', 'retry': False}))
+                         ('REPAIR_REVIEW', {'kind': 'REMOTE_TEST', 'retry': False,
+                                            'depends_on_completion_step': False}))
         self.assertEqual((result['step'], result['codes']), ('REPAIR_REVIEW', []))
         call = self.assert_guided(repair, 'remote_test_receipt')
         self.assertIsNone(call['retry_claim_id'])
@@ -148,7 +153,8 @@ class AdvanceGuidanceTests(unittest.TestCase):
             lambda: patch.object(task_advance, 'derive_advance_repair_state',
                                  return_value='UNAVAILABLE')))
         self.assertEqual((planned['step'], planned['test_repair_guidance']),
-                         ('REPAIR_RETRY', {'kind': 'REMOTE_TEST', 'retry': True}))
+                         ('REPAIR_RETRY', {'kind': 'REMOTE_TEST', 'retry': True,
+                                           'depends_on_completion_step': False}))
         self.assertEqual(result['step'], 'REPAIR_RETRY')
         call = self.assert_guided(repair, 'remote_test_receipt')
         self.assertEqual(call['retry_claim_id'], '4' * 32)
@@ -172,7 +178,8 @@ class AdvanceGuidanceTests(unittest.TestCase):
             lambda: patch.object(repair_policy, 'ci_rerun_before_repair_max',
                                  return_value=0)))
         self.assertEqual((planned['step'], planned['test_repair_guidance']),
-                         ('CI_FAILED', {'kind': 'REQUIRED_CHECK', 'retry': False}))
+                         ('CI_FAILED', {'kind': 'REQUIRED_CHECK', 'retry': False,
+                                        'depends_on_completion_step': False}))
         self.assertEqual((result['step'], result['codes']), ('CI_FAILED', []))
         call = self.assert_guided(repair, 'ci_failure')
         self.assertEqual(call['ci_failure']['check_run_id'], 1)
@@ -199,20 +206,79 @@ class AdvanceGuidanceTests(unittest.TestCase):
         return completion3494.AdvanceRoutingTests.record(
             None, completion=completion3494._adv_completion(), claims=claims)
 
-    def test_completion_test_repair_opens_with_the_guidance(self):
-        # Security v91 F1: an admitted stored completion failure with no repair
-        # claim yet; the step opens its first repair, as it does with a claim.
-        record = self.completion_record()
-        complete, repair = Mock(return_value=1), Mock(return_value={'state': 'DISPATCHED'})
-        store, kwargs = self.completion_kwargs(record, repair, complete)
+    def completing(self, store, completion):
+        """A completion run that records completion on the Task, as the real one does."""
+        def complete(_args, *, store):
+            store.record['completion'] = copy.deepcopy(completion)
+            return 1
+        return Mock(side_effect=complete)
+
+    def test_completion_run_failure_opens_its_repair_with_the_guidance(self):
+        # No repair claim on the head: the plan cannot know the outcome; the real
+        # step runs the completion tests, which fail, and opens the first repair.
+        record = completion3494.AdvanceRoutingTests.record(None)
+        repair = Mock(return_value={'state': 'DISPATCHED'})
+        store, kwargs = self.completion_kwargs(record, repair, None)
+        kwargs['run_task_complete_call'] = complete = self.completing(
+            store, completion3494._adv_completion())
         planned, result = self.run_both(kwargs, patches=self.completion_patches())
-        self.assertEqual((planned['step'], planned['test_repair_guidance']),
-                         ('RUN_TASK_COMPLETE', {'kind': 'COMPLETION_TEST', 'retry': False}))
+        self.assertEqual((planned['step'], planned['codes']), ('RUN_TASK_COMPLETE', []))
+        self.assertEqual(planned['test_repair_guidance'], {
+            'kind': 'COMPLETION_TEST', 'retry': False, 'depends_on_completion_step': True,
+            'note': task_advance.GUIDANCE_DEPENDS_NOTE})
         self.assertEqual((result['step'], result['codes']), ('REPAIR_REVIEW', []))
+        self.assertEqual(result['test_repair_guidance'], {
+            'kind': 'COMPLETION_TEST', 'used': True, 'completion_step_ran': True})
         call = self.assert_guided(repair, 'completion_test_failure')
         self.assertIsNone(call.get('retry_claim_id'))
         complete.assert_called_once()
         self.assertEqual(store.writes, [])
+
+    def completion_outcome(self, completion, *, guidance):
+        """(advance answer, completion run, repair, CI route) of one completion run."""
+        record = completion3494.AdvanceRoutingTests.record(None)
+        repair = Mock(return_value={'state': 'DISPATCHED'})
+        store, kwargs = self.completion_kwargs(record, repair, None)
+        kwargs['run_task_complete_call'] = complete = self.completing(store, completion)
+        if guidance is not None:
+            kwargs['test_repair_guidance'] = guidance
+        route = Mock(return_value=('CI_FAILED', [], {'repair': 'sent'}))
+        with contextlib.ExitStack() as held:
+            for item in self.completion_patches(
+                    lambda: patch.object(task_advance, '_route_ci_failure', route),
+                    lambda: patch.object(task_advance, '_newest_check_run',
+                                         return_value={'id': 1})):
+                held.enter_context(item())
+            result = task_advance.advance(**kwargs)
+        self.assertEqual(store.writes, [])
+        return result, complete, repair, route
+
+    def test_completion_run_with_no_test_repair_stops_with_the_code(self):
+        not_used = {'kind': 'COMPLETION_TEST', 'used': False, 'completion_step_ran': True,
+                    'note': task_advance.GUIDANCE_NOT_USED_NOTE}
+        with self.subTest('completion passes'):
+            outcome = {'state': 'PM_EVIDENCE_READY', 'missing_gates': []}
+            plain, *_ = self.completion_outcome(outcome, guidance=None)
+            result, complete, repair, _route = self.completion_outcome(
+                outcome, guidance=GUIDANCE)
+            # Run and recorded as without the option; only the stop is added.
+            self.assertEqual(result, dict(plain, codes=[*plain['codes'], REFUSED],
+                                          test_repair_guidance=not_used))
+            complete.assert_called_once()
+            repair.assert_not_called()
+        with self.subTest('a required check failed: no CI repair is routed'):
+            outcome = {'state': 'BLOCKED', 'missing_gates': ['REQUIRED_CI_FAILED']}
+            plain, _complete, _repair, plain_route = self.completion_outcome(
+                outcome, guidance=None)
+            plain_route.assert_called_once()
+            result, complete, repair, route = self.completion_outcome(
+                outcome, guidance=GUIDANCE)
+            self.assertEqual((result['step'], result['codes']),
+                             ('CI_FAILED', ['REQUIRED_CI_FAILED', REFUSED]))
+            self.assertEqual(result['test_repair_guidance'], not_used)
+            complete.assert_called_once()
+            route.assert_not_called()
+            repair.assert_not_called()
 
     def test_completion_test_repair_retry_carries_the_guidance(self):
         answered = completion3494._adv_identity(
@@ -225,7 +291,8 @@ class AdvanceGuidanceTests(unittest.TestCase):
             lambda: patch.object(task_advance, 'derive_advance_repair_state',
                                  return_value='UNAVAILABLE')))
         self.assertEqual((planned['step'], planned['test_repair_guidance']),
-                         ('RUN_TASK_COMPLETE', {'kind': 'COMPLETION_TEST', 'retry': True}))
+                         ('RUN_TASK_COMPLETE', {'kind': 'COMPLETION_TEST', 'retry': True,
+                                                'depends_on_completion_step': False}))
         self.assertEqual((result['step'], result['codes']), ('REPAIR_REVIEW', []))
         call = self.assert_guided(repair, 'completion_test_failure')
         self.assertEqual(call['retry_claim_id'], f'{1:032x}')
@@ -274,19 +341,24 @@ class AdvanceGuidanceTests(unittest.TestCase):
                 lambda: patch.object(repair_policy, 'ci_rerun_before_repair_max',
                                      return_value=1)), [rerun, repair]
 
-        def completion_run_case():
-            # No completion failure is stored for this head, so the step is a
-            # completion run whose outcome is not known before it runs.
+        def completion_hold_case():
+            # The stored completion failure has a repair claim on the head whose
+            # repair is still running: the step waits and opens no test repair.
+            answered = completion3494._adv_identity(
+                completion3494.ADV_HEAD, [(completion3494.FAIL_PATH, completion3494.OUT1)])
+            record = self.completion_record([completion3494._adv_claim(
+                completion3494.ADV_HEAD, answered)])
             complete, repair = Mock(return_value=1), Mock()
-            record = completion3494.AdvanceRoutingTests.record(None)
             store, kwargs = self.completion_kwargs(record, repair, complete)
-            return store, kwargs, self.completion_patches(), [complete, repair]
+            return store, kwargs, self.completion_patches(
+                lambda: patch.object(task_advance, 'derive_advance_repair_state',
+                                     return_value='RUNNING')), [complete, repair]
 
         for label, case, step in (('review repair', review_repair_case, 'REPAIR_REVIEW'),
                                   ('review dispatch', review_dispatch_case, 'DISPATCH_REVIEW'),
                                   ('ci re-run before repair', ci_rerun_case, 'WAITING_CI'),
-                                  ('completion run', completion_run_case,
-                                   'RUN_TASK_COMPLETE')):
+                                  ('completion repair still running',
+                                   completion_hold_case, 'RUN_TASK_COMPLETE')):
             with self.subTest(label):
                 store, kwargs, patches, calls = case()
                 with contextlib.ExitStack() as held:
