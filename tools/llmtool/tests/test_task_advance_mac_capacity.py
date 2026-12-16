@@ -292,8 +292,15 @@ class TestTaskAdvanceMacCapacity(unittest.TestCase):
 
         repair_calls = []
         route_result = _call_route(run, fake_github_get, repair_calls)
-        self.assertEqual(len(repair_calls), 1)
-        self.assertEqual(route_result[0], 'CI_FAILED')
+        self.assertEqual(repair_calls, [])
+        self.assertEqual(
+            route_result,
+            (
+                'WAITING_CI',
+                [task_advance.MAC_CI_EVIDENCE_UNAVAILABLE],
+                {'check': MAC_CHECK, 'check_run_id': run['id'], 'head': HEAD},
+            ),
+        )
 
     def test_none_total_count_mismatch(self):
         run = _make_run()
@@ -312,8 +319,15 @@ class TestTaskAdvanceMacCapacity(unittest.TestCase):
 
         repair_calls = []
         route_result = _call_route(run, fake_github_get, repair_calls)
-        self.assertEqual(len(repair_calls), 1)
-        self.assertEqual(route_result[0], 'CI_FAILED')
+        self.assertEqual(repair_calls, [])
+        self.assertEqual(
+            route_result,
+            (
+                'WAITING_CI',
+                [task_advance.MAC_CI_EVIDENCE_UNAVAILABLE],
+                {'check': MAC_CHECK, 'check_run_id': run['id'], 'head': HEAD},
+            ),
+        )
 
     def test_none_jobs_read_error(self):
         run = _make_run()
@@ -324,8 +338,15 @@ class TestTaskAdvanceMacCapacity(unittest.TestCase):
 
         repair_calls = []
         route_result = _call_route(run, fake_github_get, repair_calls)
-        self.assertEqual(len(repair_calls), 1)
-        self.assertEqual(route_result[0], 'CI_FAILED')
+        self.assertEqual(repair_calls, [])
+        self.assertEqual(
+            route_result,
+            (
+                'WAITING_CI',
+                [task_advance.MAC_CI_EVIDENCE_UNAVAILABLE],
+                {'check': MAC_CHECK, 'check_run_id': run['id'], 'head': HEAD},
+            ),
+        )
 
     def test_none_details_url_missing(self):
         run = _make_run(details_url=None)
@@ -453,8 +474,15 @@ class TestTaskAdvanceMacCapacity(unittest.TestCase):
 
         repair_calls = []
         route_result = _call_route(run, fake_github_get, repair_calls)
-        self.assertEqual(len(repair_calls), 1)
-        self.assertEqual(route_result[0], 'CI_FAILED')
+        self.assertEqual(repair_calls, [])
+        self.assertEqual(
+            route_result,
+            (
+                'WAITING_CI',
+                [task_advance.MAC_CI_EVIDENCE_UNAVAILABLE],
+                {'check': MAC_CHECK, 'check_run_id': run['id'], 'head': HEAD},
+            ),
+        )
 
     def test_none_workflow_run_path_differs(self):
         run = _make_run()
