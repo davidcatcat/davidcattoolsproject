@@ -12,10 +12,9 @@ Status of the single-AI mode described in the design note [single-ai-mode-3830.m
 - The formal review prompt asks a same-family Reviewer for the label, and the step that records a ruling checks the label before the dispute is ruled (T5b, PR 4334).
 - With the mode off, every piece leaves behaviour as it was before the mode existed.
 - The label is never taken as proof of a family; the families come from the records of the reviewed head.
-
-## Not yet on main
-
-- The review dispatcher (T6) still refuses every same-family Reviewer at selection, so the mode cannot yet be used from start to end.
+- The review dispatcher (T6, PR 4340) takes a same-family formal Reviewer, or a same-family arbiter of a formal dispute, only when the mode is on and no Reviewer of another family is allowed by the dispatch file; a Reviewer of another family that is allowed but out of quota is waited for and not replaced.
+- A same-family formal verdict is stored and posted only with the label; without it the review ends not posted with the failure reason REVIEW_SAME_FAMILY_LABEL_MISSING.
+- With T6 the mode can be used from start to end for formal reviews, and every piece of the design is on main.
 
 ## Where the design note is out of date
 
