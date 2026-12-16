@@ -440,7 +440,7 @@ def _hosted_start(store, task_id, task, *, executor_task, sha, ref, modules,
     if run is None:
         dispatched_dt = _parse_dispatched_at(entry['dispatched_at'])
         if (now_dt - dispatched_dt).total_seconds() < 1800:
-            return ('OUTCOME', 'UNAVAILABLE', 'HOSTED_PENDING', nonce)
+            return ('OUTCOME', 'UNAVAILABLE', HOSTED_RUN_NOT_LISTED, nonce)
         store.update_remote_test_dispatch(task_id, nonce, state='ABANDONED')
         entry['state'] = 'ABANDONED'
         return ('OUTCOME', 'UNAVAILABLE', 'HOSTED_DISPATCH_UNCONFIRMED', nonce)
@@ -566,6 +566,9 @@ def _run_hosted(store, task_id, task, *, executor_task, sha, ref, modules,
         )
         if start_res[0] == 'OUTCOME':
             _, result, code, *rest = start_res
+            if result == 'UNAVAILABLE' and code == HOSTED_RUN_NOT_LISTED:
+                return _hosted_not_listed(store, task_id, task, executor_task=executor_task,
+                                          sha=sha, modules=modules)
             return _record_outcome(store, task_id, task, result=result, code=code,
                                    executor_task=executor_task, sha=sha, modules=modules)
         if start_res[0] == 'RUN':

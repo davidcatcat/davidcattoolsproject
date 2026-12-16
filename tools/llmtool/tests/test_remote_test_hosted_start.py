@@ -197,7 +197,7 @@ class RemoteTestHostedStartTests(unittest.TestCase):
 
         self.assertEqual(tag, 'OUTCOME')
         self.assertEqual(result, 'UNAVAILABLE')
-        self.assertEqual(code, 'HOSTED_PENDING')
+        self.assertEqual(code, remote_test.HOSTED_RUN_NOT_LISTED)
 
         stored = self.store.get(TASK_ID)['remote_test_dispatches'][0]
         self.assertEqual(stored['state'], 'DISPATCHED')
@@ -209,7 +209,7 @@ class RemoteTestHostedStartTests(unittest.TestCase):
             executor_task=EXECUTOR_TASK, sha=SHA, ref=REF, modules=MODULES,
             get=fake_get_empty, post=fake_post, now=young_time)
         self.assertEqual((tag_young, res_young, code_young, nonce_young),
-                         ('OUTCOME', 'UNAVAILABLE', 'HOSTED_PENDING', nonce))
+                         ('OUTCOME', 'UNAVAILABLE', remote_test.HOSTED_RUN_NOT_LISTED, nonce))
         stored = self.store.get(TASK_ID)['remote_test_dispatches'][0]
         self.assertEqual(stored['state'], 'DISPATCHED')
 
