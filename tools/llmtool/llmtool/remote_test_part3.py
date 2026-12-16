@@ -387,48 +387,6 @@ def _hosted_dispatch(sha, ref, modules, nonce, *, post=None):
         return 'UNCONFIRMED'
 
 
-def _hosted_find_run(nonce, *, get=None):
-    """Find the single matching workflow run for the given nonce."""
-    if type(nonce) is not str or not _NONCE.fullmatch(nonce):
-        raise ValueError('Invalid nonce')
-    if get is None:
-        get = _github_get
-    workflow_file = _HOSTED_WORKFLOW_PATH.rsplit('/', 1)[-1]
-    path = f'actions/workflows/{workflow_file}/runs?event=workflow_dispatch&branch=main'
-    try:
-        data = get(path)
-    except Exception:
-        return 'UNREADABLE'
-    if not isinstance(data, dict):
-        return 'UNREADABLE'
-    runs = data.get('workflow_runs')
-    if not isinstance(runs, list):
-        return 'UNREADABLE'
-    expected_title = _HOSTED_TITLE_PREFIX + nonce
-    kept = []
-    for run in runs:
-        if not isinstance(run, dict):
-            return 'UNREADABLE'
-        if run.get('display_title') != expected_title:
-            continue
-        if run.get('head_branch') != 'main':
-            continue
-        if run.get('path') != _HOSTED_WORKFLOW_PATH:
-            continue
-        actor = run.get('actor')
-        if not isinstance(actor, dict) or actor.get('login') not in _HOSTED_ACTORS:
-            continue
-        triggering = run.get('triggering_actor')
-        if not isinstance(triggering, dict) or triggering.get('login') not in _HOSTED_ACTORS:
-            continue
-        kept.append(run)
-    if len(kept) == 1:
-        return kept[0]
-    if len(kept) == 0:
-        return None
-    return 'AMBIGUOUS'
-
-
 def _extract_check_run_id(job):
     """Extract check-run ID string from a job dict, or return None."""
     if not isinstance(job, dict):

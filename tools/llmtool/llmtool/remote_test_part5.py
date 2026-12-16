@@ -232,6 +232,104 @@ def _removed_module_names(task, profile):
         return frozenset()
 
 
+HOSTED_RUN_NOT_LISTED = 'HOSTED_RUN_NOT_LISTED'
+
+
+def _hosted_find_run(nonce, *, get=None):
+    """Find the single matching workflow run for the given nonce.
+
+    Reads bounded pages of the workflow's run listing so a run of this request
+    beyond the first page is still found within ``_HOSTED_PAGE_LIMIT``.
+    """
+    if type(nonce) is not str or not _NONCE.fullmatch(nonce):
+        raise ValueError('Invalid nonce')
+    if get is None:
+        get = _github_get
+    workflow_file = _HOSTED_WORKFLOW_PATH.rsplit('/', 1)[-1]
+    base = f'actions/workflows/{workflow_file}/runs?event=workflow_dispatch&branch=main'
+    expected_title = _HOSTED_TITLE_PREFIX + nonce
+    kept = []
+    seen = 0
+    total_count = None
+    for page in range(1, _HOSTED_PAGE_LIMIT + 1):
+        path = f'{base}&per_page=100&page={page}'
+        try:
+            data = get(path)
+        except Exception:
+            return 'UNREADABLE'
+        if not isinstance(data, dict):
+            return 'UNREADABLE'
+        page_total = data.get('total_count')
+        if page_total is not None:
+            if (type(page_total) is not int or
+                    isinstance(page_total, bool) or page_total < 0):
+                return 'UNREADABLE'
+            total_count = page_total
+        runs = data.get('workflow_runs')
+        if not isinstance(runs, list):
+            return 'UNREADABLE'
+        for run in runs:
+            if not isinstance(run, dict):
+                return 'UNREADABLE'
+            if run.get('display_title') != expected_title:
+                continue
+            if run.get('head_branch') != 'main':
+                continue
+            if run.get('path') != _HOSTED_WORKFLOW_PATH:
+                continue
+            actor = run.get('actor')
+            if not isinstance(actor, dict) or actor.get('login') not in _HOSTED_ACTORS:
+                continue
+            triggering = run.get('triggering_actor')
+            if not isinstance(triggering, dict) or triggering.get('login') not in _HOSTED_ACTORS:
+                continue
+            kept.append(run)
+        seen += len(runs)
+        if len(kept) > 1:
+            return 'AMBIGUOUS'
+        if not runs:
+            break
+        if total_count is not None:
+            if seen >= total_count:
+                break
+        elif len(runs) < 100:
+            break
+    if len(kept) == 1:
+        return kept[0]
+    if len(kept) == 0:
+        # A miss is a confirmed absence only when the listing reported its
+        # count; a response without total_count is unreadable, not a miss.
+        if total_count is None:
+            return 'UNREADABLE'
+        return None
+    return 'AMBIGUOUS'
+
+
+def _hosted_not_listed(store, task_id, task, *, executor_task, sha, modules):
+    """Record an accepted request's unlisted miss once per dispatch, not per read."""
+    current = task
+    try:
+        fetched = store.get(task_id)
+        if isinstance(fetched, dict):
+            current = fetched
+    except Exception:
+        pass
+    outcomes = current.get('remote_test_outcomes') if isinstance(current, dict) else None
+    wanted = sorted({item for item in modules
+                     if type(item) is str and _MODULE.fullmatch(item)})[:32]
+    for item in reversed(outcomes if isinstance(outcomes, list) else ()):
+        if (not isinstance(item, dict) or item.get('executor_task') != executor_task or
+                item.get('sha') != sha or item.get('modules') != wanted):
+            continue
+        if item.get('result') == 'UNAVAILABLE' and item.get('code') == HOSTED_RUN_NOT_LISTED:
+            return {'result': 'UNAVAILABLE', 'code': HOSTED_RUN_NOT_LISTED,
+                    'outcome': item, 'persisted': True, 'event_id': None}
+        break
+    return _record_outcome(store, task_id, task, result='UNAVAILABLE',
+                           code=HOSTED_RUN_NOT_LISTED, executor_task=executor_task,
+                           sha=sha, modules=modules)
+
+
 def remote_required_modules(task, extra_modules=(), pinned_modules=None):
     """Task test modules a Linux remote receipt must cover (#2573, #2491, #3662).
 

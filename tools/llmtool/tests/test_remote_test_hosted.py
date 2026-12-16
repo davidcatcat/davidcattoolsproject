@@ -241,7 +241,8 @@ class HostedFindRunTests(unittest.TestCase):
         def fake_get(path):
             self.assertEqual(
                 path,
-                'actions/workflows/llmtool-remote-test.yml/runs?event=workflow_dispatch&branch=main',
+                'actions/workflows/llmtool-remote-test.yml/runs'
+                '?event=workflow_dispatch&branch=main&per_page=100&page=1',
             )
             return data
 
