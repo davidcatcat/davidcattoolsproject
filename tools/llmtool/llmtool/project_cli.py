@@ -3,7 +3,10 @@
 For ``list``, the registry and each project's trust bytes come only from
 ``project_files_read``; the rows come only from
 ``project_listing.list_projects``.  This module formats those rows and
-performs no parsing, schema check, write, prompt or network access.
+performs no parsing, schema check, write, prompt or network access.  An OK
+row also shows the project's declared data category and allowed providers,
+or that it is undeclared (JSON: ``data_class`` ``null`` and an empty
+``allowed_providers`` list); a refused row is shown without them.
 
 ``project register`` has two non-interactive forms.  ``--plan --config``
 delegates to ``project_register_plan`` and writes nothing.  The apply form
@@ -87,6 +90,46 @@ def _legacy_migrated_id(registry):
     return None
 
 
+def declaration_values(row):
+    """Return ``(data_class, allowed_providers)`` for an OK row.
+
+    An undeclared project gives ``(None, [])``.  The values come only from
+    the row; nothing else is read.  Refused rows carry no declaration and
+    are never passed here.
+    """
+    providers = row.allowed_providers
+    return row.data_class, ([] if providers is None else list(providers))
+
+
+def _json_row(row, legacy_id):
+    item = {
+        "project_id": row.key,
+        "repository": row.slug,
+        "target_branch": row.target_branch,
+        "status": row.status,
+        "legacy_migrated": row.key == legacy_id,
+    }
+    if row.status == project_listing.OK:
+        data_class, providers = declaration_values(row)
+        item["data_class"] = data_class
+        item["allowed_providers"] = providers
+    return item
+
+
+def _text_row(row, legacy_id):
+    line = str(row.key) + " " + row.status
+    if row.key == legacy_id:
+        line += " legacy-migrated"
+    if row.status == project_listing.OK:
+        data_class, providers = declaration_values(row)
+        if data_class is None:
+            line += " undeclared"
+        else:
+            line += (" data_class=" + data_class +
+                     " providers=" + ",".join(providers))
+    return line
+
+
 def run_project_list(args):
     """Print the registered projects and return the command's exit code."""
     home = os.path.expanduser("~")
@@ -109,24 +152,12 @@ def run_project_list(args):
     if args.json:
         output = {
             "schema_version": 1,
-            "projects": [
-                {
-                    "project_id": row.key,
-                    "repository": row.slug,
-                    "target_branch": row.target_branch,
-                    "status": row.status,
-                    "legacy_migrated": row.key == legacy_id,
-                }
-                for row in rows
-            ],
+            "projects": [_json_row(row, legacy_id) for row in rows],
         }
         print(json.dumps(output, indent=2))
     else:
         for row in rows:
-            line = str(row.key) + " " + row.status
-            if row.key == legacy_id:
-                line += " legacy-migrated"
-            print(line)
+            print(_text_row(row, legacy_id))
     return 0
 
 

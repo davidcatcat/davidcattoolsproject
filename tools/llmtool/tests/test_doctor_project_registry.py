@@ -169,7 +169,11 @@ class DoctorProjectRegistryTests(unittest.TestCase):
         entry = by_name['project_registry']
         self.assertEqual(entry['status'], 'PASS')
         self.assertEqual(entry['code'], 'PROJECT_REGISTRY_OK')
-        self.assertEqual(entry['details'], {'projects': {'alpha': 'OK', 'beta': 'OK'}})
+        undeclared = {'data_class': None, 'allowed_providers': []}
+        self.assertEqual(entry['details'], {
+            'projects': {'alpha': 'OK', 'beta': 'OK'},
+            'declarations': {'alpha': undeclared, 'beta': undeclared},
+        })
 
         serialized = json.dumps(entry)
         for forbidden in (
@@ -217,6 +221,7 @@ class DoctorProjectRegistryTests(unittest.TestCase):
         entry = by_name['project_registry']
         self.assertEqual(entry['status'], 'FAIL')
         self.assertEqual(entry['code'], 'PROJECT_REGISTRY_PROJECTS_INVALID')
+        undeclared = {'data_class': None, 'allowed_providers': []}
         self.assertEqual(
             entry['details'],
             {
@@ -227,10 +232,12 @@ class DoctorProjectRegistryTests(unittest.TestCase):
                     'delta': 'PROJECT_TRUST_DIGEST_MISMATCH',
                     'epsilon': 'TRUST_FILE_NOT_PRIVATE',
                 },
+                'declarations': {'alpha': undeclared, 'gamma': undeclared},
             },
         )
-        # Details carry only project keys, statuses and fixed codes.
-        self.assertEqual(set(entry['details']), {'projects'})
+        # Details carry only project keys, statuses and fixed codes, plus
+        # the declaration of each OK project.
+        self.assertEqual(set(entry['details']), {'projects', 'declarations'})
         for key, value in entry['details']['projects'].items():
             self.assertIn(key, registry_doc['projects'])
             self.assertRegex(value, re.compile(r'^[A-Z0-9_]+$'))

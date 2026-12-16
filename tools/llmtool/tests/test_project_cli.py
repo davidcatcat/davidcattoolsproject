@@ -212,6 +212,8 @@ class ProjectListCLITests(unittest.TestCase):
             "target_branch": "main",
             "status": "OK",
             "legacy_migrated": False,
+            "data_class": None,
+            "allowed_providers": [],
         })
         self.assertEqual(rows["beta"]["status"], "TRUST_MISSING")
         self.assertEqual(rows["gamma"]["status"], "TRUST_MALFORMED")
@@ -238,7 +240,7 @@ class ProjectListCLITests(unittest.TestCase):
         self.assertEqual(result.stderr, b"")
         self.assertEqual(
             result.stdout.decode("utf-8").splitlines(),
-            ["alpha OK legacy-migrated", "beta OK"],
+            ["alpha OK legacy-migrated undeclared", "beta OK undeclared"],
         )
 
         result = self.run_cli("project", "list", "--json")

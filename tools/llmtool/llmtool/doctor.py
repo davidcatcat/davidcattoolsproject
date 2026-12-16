@@ -1004,18 +1004,30 @@ def _check_project_registry(scope=None):
         row.key: read_errors.get(row.key, row.status)
         for row in rows
     }
+    # Only the two declared values of an OK row are added; they are not
+    # secrets. An undeclared project shows data_class None and no providers.
+    declarations = {}
+    for row in rows:
+        if projects[row.key] != project_listing.OK:
+            continue
+        data_class, providers = project_cli.declaration_values(row)
+        declarations[row.key] = {
+            'data_class': data_class,
+            'allowed_providers': providers,
+        }
+    details = {'projects': projects, 'declarations': declarations}
     if all(status == project_listing.OK for status in projects.values()):
         return _component(
             'project_registry',
             'PROJECT_REGISTRY_OK',
             'PASS',
-            {'projects': projects},
+            details,
         )
     return _component(
         'project_registry',
         'PROJECT_REGISTRY_PROJECTS_INVALID',
         'FAIL',
-        {'projects': projects},
+        details,
     )
 
 
