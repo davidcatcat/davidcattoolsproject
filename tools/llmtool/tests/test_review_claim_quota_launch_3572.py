@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from llmtool import review_dispatch, task_store, worker_availability, worker_dispatch
 from llmtool.developer_routes import load_route_config
+from test_claude_reviewer_synchronous_4203 import legacy_bridge_failure
 from llmtool.errors import LLMToolError
 import worker_policy_fixture
 
@@ -131,7 +132,7 @@ class ReviewerQuotaLaunchClaimTests(unittest.TestCase):
 
     def _dispatch_launch_result(self, store, proc):
         preflight = (store.get(TASK), self.executor, HEAD, 'd' * 40, 'claude-reviewer')
-        with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
+        with legacy_bridge_failure(store), patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
                 patch.object(review_dispatch.worker_dispatch, 'evaluate',
                              return_value=SimpleNamespace(allowed=True, reason_code='')), \
                 patch.object(review_dispatch, '_resolve_github_login',

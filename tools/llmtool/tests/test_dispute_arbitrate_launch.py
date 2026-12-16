@@ -595,53 +595,53 @@ class ArbitrateLaunchTests(_ArbitrateLaunchCase):
                     )
                 self.assertEqual(replay_err.exception.dispute_code, 'ARBITER_OUTCOME_UNKNOWN')
 
-    def test_claude_launch_to_dispatched_and_replay_pending(self):
-        self._seed(
-            developer={
-                'assignment_id': 'f' * 32, 'selection_source': 'PM',
-                'state': 'DEVELOPER_RESPONDED', 'provider_profile': 'codex',
-                'provider_type': 'codex-cli', 'model': 'gpt-6.1-sol',
-                'backend_session_semantics': 'CLI_REPORTED_SESSION_ID',
-                'session_id': 'dev-' + ('1' * 32), 'source_sha': HEAD,
-                'source_sha_binding': 'D6_REGISTRY_OBSERVED',
-                'read_paths': ['tools/a.py'], 'write_paths': ['tools/a.py'],
-                'acceptance': ['A1'], 'context_sha256': '1' * 64,
-                'egress_basis': 'bounded', 'input_bytes': 10, 'max_tokens': None,
-                'artifact_format': 'unified_diff', 'artifact': _DIFF,
-                'artifact_sha256': _DIFF_SHA256, 'usage': None, 'error_code': None,
-                'created_at': STAMP_1, 'executor_task_id': EXECUTOR,
-            },
-            claims=[_formal_claim(actor='Codex', account_mode='CODEX_CLI')],
-        )
-        res = task_submission_cli.dispute_arbitrate(
-            self.store, TASK, pr=PR, finding_id=FINDING,
-            current_head=lambda _r, _p: HEAD,
-            github_get=lambda _p: _dispute_comment(),
-            create_d6=self.fake_create_d6,
-            dispatch_session=lambda **_kw: CLAUDE_SESSION,
-            bind_session=self.fake_bind,
-        )
-        self.assertEqual(res['state'], 'DISPATCHED')
-        self.assertEqual(res['code'], 'ARBITER_PENDING')
+    def test_claude_launch_completes_and_replays_ruling(self):
+        from test_claude_reviewer_synchronous_4203 import foreground
+        self._seed_claude_arbiter()
+        text = _ruling_text(actor='Claude')
+        payload = dict(task_id=TASK, run_id=RUN, head=HEAD, outcome='UPHELD', ruling=text)
+        posted = []
+
+        def post(_root, _pr, body):
+            comment = {'id': 2002, 'user': {'login': REVIEW_LOGIN}, 'body': body}
+            posted.append(comment)
+            return comment
+
+        def get(path):
+            if path == 'issues/comments/2002':
+                return dict(posted[0], issue_url=f'https://api.github.com/repos/{REPOSITORY}/issues/{PR}',
+                            created_at='2026-11-23T00:05:00Z', updated_at='2026-11-23T00:05:00Z')
+            return self.fake_github_get(path)
+
+        def arbitrate():
+            return task_submission_cli.dispute_arbitrate(
+                self.store, TASK, pr=PR, finding_id=FINDING,
+                current_head=lambda _r, _p: HEAD, github_get=get,
+                create_d6=self.fake_create_d6, bind_session=self.fake_bind,
+                comment_lister=lambda _pr: list(posted), comment_poster=post,
+                login_resolver=lambda: REVIEW_LOGIN)
+
+        role = self._resolve_role('claude-reviewer')
+        with patch.object(review_dispatch, '_security_diff_section',
+                          return_value='reviewed diff') as diff, \
+                foreground(self, self.rev_root, role, CLAUDE_SESSION, payload) as calls:
+            res = arbitrate()
+            replay = arbitrate()
+        diff.assert_called_once_with(str(self.rev_root), '0' * 40, HEAD)
+        self.assertIn(b'reviewed diff', calls[0][1]['input'])
+        self.assertEqual(res['state'], 'RULED')
+        self.assertEqual(replay['state'], 'RULED')
         self.assertEqual(res['reviewer'], 'claude-reviewer')
         self.assertEqual(res['reviewer_session'], CLAUDE_SESSION)
         self.assertEqual(self.bound_sessions[0]['session_id'], CLAUDE_SESSION)
+        self.assertEqual([c['body'] for c in posted], [text])
         stored = self.store.get(TASK)
-        ac = [c for c in stored['review_dispatch_claim'] if c.get('purpose') == 'dispute_ruling'][0]
-        self.assertEqual(ac['state'], 'DISPATCHED')
-        # Replay reports ARBITER_PENDING without launching again
-        with patch('llmtool.role_config.resolve_role',
-                   return_value=self._resolve_role('claude-reviewer')), \
-             patch('llmtool.review_transcript.session_state', return_value='RUNNING'):
-            replay = task_submission_cli.dispute_arbitrate(
-                self.store, TASK, pr=PR, finding_id=FINDING,
-                current_head=lambda _r, _p: HEAD,
-                github_get=lambda _p: _dispute_comment(),
-                create_d6=self.fake_create_d6,
-                dispatch_session=lambda **_kw: self.fail('must not relaunch'),
-                bind_session=self.fake_bind,
-            )
-        self.assertEqual(replay['code'], 'ARBITER_PENDING')
+        ac, = [c for c in stored['review_dispatch_claim'] if c.get('purpose') == 'dispute_ruling']
+        self.assertEqual(ac['state'], 'COMPLETED')
+        self.assertEqual(ac['usage']['total_tokens'], 5)
+        self.assertEqual(ac['rules_sha256'], '9' * 64)
+        self.assertEqual(ac['review_result']['source']['kind'], 'CLAUDE_JSON')
+        self.assertEqual(stored['review_disputes'][0]['ruling']['source_kind'], 'CLAUDE_JSON')
 
     def _seed_refused_arbiter(self, *, receipt=True):
         claim = tdrcr._arbiter_claim(CONTRACT, state='UNKNOWN')
@@ -870,22 +870,16 @@ class ArbitrateLaunchTests(_ArbitrateLaunchCase):
         # Claude launch path refuses DISPUTE_ARBITER_UNVERIFIED without launching or binding
         self._seed_claude_arbiter()
         self.bound_sessions.clear()
-        claude_calls = []
-
-        def record_claude(**kw):
-            claude_calls.append(kw)
-            return CLAUDE_SESSION
-
-        with self.assertRaises(LLMToolError) as caught:
+        with patch.object(review_dispatch, '_dispatch_claude_foreground') as launch, \
+                self.assertRaises(LLMToolError) as caught:
             task_submission_cli.dispute_arbitrate(
                 self.store, TASK, pr=PR, finding_id=FINDING,
                 current_head=lambda _r, _p: HEAD,
                 github_get=lambda _p: _dispute_comment(),
                 create_d6=create_d6,
-                dispatch_session=record_claude,
                 bind_session=self.fake_bind,
             )
-        self.assertEqual(claude_calls, [])
+        launch.assert_not_called()
         self.assertEqual(self.bound_sessions, [])
         self.assertEqual(caught.exception.dispute_code, 'DISPUTE_ARBITER_UNVERIFIED')
         stored = self.store.get(TASK)
@@ -961,21 +955,23 @@ class ArbitrateLaunchTests(_ArbitrateLaunchCase):
             ('ARBITER_COMPLETED', 'ARBITER_DISPATCHED'),
         )
 
-        # Claude path: PR head moves during dispatch_session -> DISPUTE_STALE, UNKNOWN (not DISPATCHED)
+        # Claude path: PR head moves during the foreground run -> DISPUTE_STALE, UNKNOWN (not DISPATCHED)
         self.pr_head = HEAD
         self._seed_claude_arbiter()
 
         def move_head_claude(**_kw):
             self.pr_head = NEW_HEAD
-            return CLAUDE_SESSION
+            return dict(thread_id=CLAUDE_SESSION, review_text=_ruling_text(actor='Claude'),
+                        outcome='UPHELD', output_sha256='a' * 64)
 
-        with self.assertRaises(LLMToolError) as caught:
+        with patch.object(review_dispatch, '_security_diff_section', return_value='diff'), \
+                patch.object(review_dispatch, '_dispatch_claude_foreground', move_head_claude), \
+                self.assertRaises(LLMToolError) as caught:
             task_submission_cli.dispute_arbitrate(
                 self.store, TASK, pr=PR, finding_id=FINDING,
                 current_head=lambda _r, _p: self.pr_head,
                 github_get=lambda _p: _dispute_comment(),
                 create_d6=self.fake_create_d6,
-                dispatch_session=move_head_claude,
                 bind_session=self.fake_bind,
             )
         self.assertEqual(caught.exception.dispute_code, 'DISPUTE_STALE')

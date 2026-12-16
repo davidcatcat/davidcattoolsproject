@@ -57,7 +57,10 @@ class ReviewBindFailureReasonDispatchTests(unittest.TestCase):
              patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
              patch.object(review_dispatch.worker_dispatch, 'evaluate',
                           return_value=SimpleNamespace(allowed=True, reason_code='')), \
-             patch.object(review_dispatch, '_resolve_github_login', return_value='reviewer-user'):
+             patch.object(review_dispatch, '_resolve_github_login', return_value='reviewer-user'), \
+             patch.object(review_dispatch.task_completion, 'read_d6_registration',
+                          return_value=SimpleNamespace(root='/repo/reviewer')), \
+             patch.object(review_dispatch, '_security_diff_section', return_value=''):
             def _bind(**_kw):
                 raise exc
 
@@ -70,7 +73,9 @@ class ReviewBindFailureReasonDispatchTests(unittest.TestCase):
                     version=1,
                     github_get=trd._no_rule_files_github_get(),
                     create_d6=lambda **_kw: None,
-                    dispatch_session=lambda **_kw: 'native-1',
+                    # #4203 1B: a Claude formal review runs once in the foreground.
+                    claude_runner=lambda **_kw: {
+                        'thread_id': 'native-1', 'verdict': 'PASS', 'review_text': 'text'},
                     bind_session=_bind,
                     prompt_renderer=lambda *_: 'prompt',
                 )

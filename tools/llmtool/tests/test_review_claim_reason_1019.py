@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from llmtool import review_dispatch, review_result, task_advance, task_store, worker_dispatch
 from llmtool.developer_routes import load_route_config
+from test_claude_reviewer_synchronous_4203 import legacy_bridge_failure
 from llmtool.errors import LLMToolError
 import worker_policy_fixture
 
@@ -312,7 +313,7 @@ class DispatchUnknownClaimReasonTests(unittest.TestCase):
                     stderr=b'')
                 run_kwargs = ({'side_effect': run_exc} if run_exc is not None
                               else {'return_value': proc})
-                with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
+                with legacy_bridge_failure(store), patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
                         patch.object(review_dispatch.worker_dispatch, 'evaluate',
                                      return_value=SimpleNamespace(allowed=True, reason_code='')), \
                         patch.object(review_dispatch, '_resolve_github_login',

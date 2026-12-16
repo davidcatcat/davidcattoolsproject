@@ -2,7 +2,6 @@
 
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
-import functools
 import hashlib
 import io
 import json
@@ -2066,7 +2065,17 @@ def _claude_security_argv(model, effort):
 
 def _dispatch_claude_security(*, reviewer_root, prompt, task, head, version, model,
                               effort, config_dir, usage_out=None):
-    """Run one read-only Claude security review in its own D6 and parse its verdict."""
+    return _dispatch_claude_foreground(
+        reviewer_root=reviewer_root, prompt=prompt, task=task, head=head, version=version,
+        model=model, effort=effort, config_dir=config_dir, usage_out=usage_out,
+        kind=review_classify.KIND_SECURITY)
+
+
+def _dispatch_claude_foreground(*, reviewer_root, prompt, task, head, version, model,
+                                effort, config_dir, usage_out=None,
+                                kind=review_classify.KIND_FORMAL, ruling=None,
+                                session_out=None):
+    """Collect one restricted Claude process in the registered Reviewer checkout."""
     from . import task_store
     from .developer_routes.claude import ClaudeRoute
     model = _review_model('claude-reviewer', model)
@@ -2076,7 +2085,7 @@ def _dispatch_claude_security(*, reviewer_root, prompt, task, head, version, mod
     except developer_routes.RouteError:
         _refuse('ROUTE_CONFIG_UNAVAILABLE')
     started = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix='llmtool-claude-security-') as tmpdir:
+    with tempfile.TemporaryDirectory(prefix='llmtool-claude-review-') as tmpdir:
         try:
             result = _review_process(
                 'claude-reviewer',
@@ -2094,6 +2103,8 @@ def _dispatch_claude_security(*, reviewer_root, prompt, task, head, version, mod
         parsed = None
     session_id = parsed.get('session_id') if parsed is not None else None
     session_seen = type(session_id) is str
+    if session_seen and session_out is not None:
+        session_out['session_id'] = session_id
     if parsed is not None and usage_out is not None:
         try:
             task_store._validate_usage(parsed['usage'])
@@ -2131,6 +2142,28 @@ def _dispatch_claude_security(*, reviewer_root, prompt, task, head, version, mod
         _refuse('REVIEW_NOT_POSTED', reason='NO_FINAL_MESSAGE')
     if len(final.encode('utf-8', 'replace')) > _CODEX_REVIEW_MAX_OUTPUT:
         _refuse('REVIEW_NOT_POSTED', reason='OUTPUT_UNREADABLE')
+    if ruling is not None:
+        from . import dispute_arbiter
+        try:
+            payload = json.loads(final, object_pairs_hook=_unique_json_object)
+        except (ValueError, TypeError, RecursionError):
+            _refuse('REVIEW_NOT_POSTED', reason='OUTPUT_UNREADABLE')
+        if type(payload) is not dict or set(payload) != {
+                'task_id', 'run_id', 'head', 'outcome', 'ruling'}:
+            _refuse('REVIEW_NOT_POSTED', reason='VERDICT_WRONG_FIELDS')
+        if (payload['task_id'], payload['run_id'], payload['head']) != (
+                task['task_id'], task['run_id'], head):
+            _refuse('REVIEW_NOT_POSTED', reason='VERDICT_BINDING_MISMATCH')
+        try:
+            outcome = dispute_arbiter.parse_ruling(
+                payload['ruling'], actor='Claude', head=head, **ruling)
+        except LLMToolError:
+            _refuse('REVIEW_NOT_POSTED', reason='REVIEW_HEADER_MISMATCH')
+        if outcome != payload['outcome']:
+            _refuse('REVIEW_NOT_POSTED', reason='REVIEW_HEADER_MISMATCH')
+        return {'thread_id': session_id, 'review_text': payload['ruling'],
+                'outcome': outcome,
+                'output_sha256': hashlib.sha256(result.stdout).hexdigest()}
     try:
         verdict = json.loads(final, object_pairs_hook=_unique_json_object)
     except (ValueError, TypeError, RecursionError):
@@ -2143,7 +2176,7 @@ def _dispatch_claude_security(*, reviewer_root, prompt, task, head, version, mod
         verdict, final=final, thread_id=session_id, actor='Claude',
         task_id=task.get('task_id'), run_id=task.get('run_id'),
         contract_digest=binding.get('contract_digest'), head=head, version=version,
-        kind=review_classify.KIND_SECURITY)
+        kind=kind)
 
 
 def _claude_launch_quota_refusal(stdout, stderr):
@@ -3480,16 +3513,13 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
                     reviewer=None, claude_runner=None,
                     comment_lister=None, comment_poster=None, post_clock=None,
                     kind=None, refusal_rerun=False, github_get=None):
-    """Claim once, create a read-only Reviewer D6 and bind its dispatched session.
+    """Run once in a read-only Reviewer D6 and bind the completed run ID.
 
     #1705: a fresh COMPLETED Codex verdict is handed to the caller to post under
     a durable caller-owned post receipt. A replay of a COMPLETED claim posts the
     stored text itself, once and verbatim, under the claim's exclusive lock.
 
-    #2199 PR 1 (security v91 F1, CWE-841): only ``kind='formal'`` is accepted.
-    PR 1 adds no security writer, so any other kind is refused
-    ``REVIEW_KIND_UNSUPPORTED`` before the store is read, before any preflight,
-    claim, Reviewer D6 or session. The kind-aware readers below stay in place.
+    The legacy dispatch_session argument is never used to launch new runs.
     """
     if kind is None:
         space = review_classify.classify_version_space(
@@ -3543,8 +3573,8 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             _refuse_if_security_already_passed(task, claims, pr_number, head)
         if (prior.get('state') == 'COMPLETED' and
                 review_result.is_claude_transcript_result(prior)):
-            # #3899: a Claude Reviewer claim completes only from a verdict already
-            # posted on the PR. A replay posts nothing and returns the claim as
+            # #3899: a transcript result was already posted on the PR.
+            # A replay posts nothing and returns the claim as
             # its DISPATCHED form was returned, without the stored text.
             replay = dict(prior)
             replay.pop('review_result', None)
@@ -3674,10 +3704,8 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
     if reviewer_role.get('account') is not None:
         claim['account'] = reviewer_role['account']
     if reviewer_key == 'claude-reviewer' and kind == review_classify.KIND_FORMAL:
-        # #3899 (security v91 F1): the account mode does not name the route, so
-        # the claim records it; only such a claim may later complete from its
-        # Claude session transcript. Codex and AGY claims, and security claims
-        # (security v93 F2), stay as they were on main.
+        # Shared account modes cannot identify the route. The store uses this
+        # marker to validate Claude JSON and legacy transcript results separately.
         claim['reviewer_route'] = 'claude-reviewer'
     try:
         store.compare_and_update(task_id, expected={'record_sha256': task['record_sha256']},
@@ -3686,10 +3714,6 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
         _refuse('REVIEW_DISPATCH_CLAIM_UNAVAILABLE')
 
     create = create_d6 or _create_d6
-    # The built-in Claude bridge always receives the admitted model explicitly.
-    send = dispatch_session or functools.partial(
-        _dispatch, model=claude_model, authorization_task_id=task_id,
-        owner_assignment_ref=(task.get("developer") or {}).get("owner_assignment_ref"))
     bind = bind_session or _bind_d6
     # #2793: as the lease reference, the project is passed only on the default
     # path and only for a project, so no stand-in sees a new argument.
@@ -3750,13 +3774,6 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             _refuse(gate.reason_code)
         if worker_availability.fresh_quota_fail(store, reviewer_key):
             _refuse(worker_availability.REFUSAL_CODE)
-        env = os.environ.copy()
-        if config_dir:
-            env['CLAUDE_CONFIG_DIR'] = config_dir
-        else:
-            env.pop('CLAUDE_CONFIG_DIR', None)
-        home = env.get('HOME') or os.path.expanduser('~')
-        env = github_identity.ai_github_env(env, home)
         structured_result = None
         if reviewer_key == 'codex-reviewer':
             reviewer = task_completion.read_d6_registration(
@@ -3810,15 +3827,15 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             bind(task_id=reviewer_task, session_id=session_id, repo_root=repo_root,
                  **bind_options)
             structured_result = agy_result
-        elif kind == review_classify.KIND_SECURITY:
-            # A security verdict is bound only as a structured result (never read
-            # from a comment), so Claude runs once here like the two routes above.
+        else:
             reviewer = task_completion.read_d6_registration(
                 reviewer_task, executor.common_dir,
                 allowed_states=task_completion._D6_EVIDENCE_STATES)
             prompt += _security_diff_section(reviewer.root, base_sha, head)
             reviewer_started = True
-            structured_result = (claude_runner or _dispatch_claude_security)(
+            launch = (_dispatch_claude_security if kind == review_classify.KIND_SECURITY
+                      else _dispatch_claude_foreground)
+            structured_result = (claude_runner or launch)(
                 reviewer_root=reviewer.root, prompt=prompt, task=task, head=head,
                 version=version, model=claude_model,
                 effort=reviewer_role.get('effort') or _CODEX_REVIEW_EFFORT,
@@ -3830,44 +3847,39 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
                 _refuse('REVIEW_NOT_POSTED')
             bind(task_id=reviewer_task, session_id=session_id, repo_root=repo_root,
                  **bind_options)
-        else:
-            reviewer_started = True
-            session_id = send(task_id=reviewer_task, prompt=prompt,
-                              repo_root=repo_root, env=env)
-            bind(task_id=reviewer_task, session_id=session_id, repo_root=repo_root,
-                 **bind_options)
-        result_state = 'COMPLETED' if structured_result is not None else 'DISPATCHED'
-        dispatched = dict(claim, state=result_state, reviewer_task=reviewer_task,
+        dispatched = dict(claim, state='COMPLETED', reviewer_task=reviewer_task,
                           native_session_id=session_id, updated_at=_now())
-        if result_state == 'COMPLETED':
-            binding = task.get('task_binding')
-            try:
-                from .task_submission_cli import _screen_text
-                review_text = _screen_text(structured_result['review_text'], 65536)
-                verdict = review_classify.formal_result_word(structured_result)
-            except LLMToolError:
-                # The claim schema has no separate withheld state. BLOCKED with
-                # empty text is its durable, non-PASS withheld representation.
-                review_text = ''
-                verdict = 'BLOCKED'
-            dispatched['review_result'] = {
-                'task_id': task_id, 'run_id': task.get('run_id'),
-                'contract_digest': binding.get('contract_digest'), 'head': head,
-                'verdict': verdict, 'review_text': review_text,
+        binding = task.get('task_binding')
+        try:
+            from .task_submission_cli import _screen_text
+            review_text = _screen_text(structured_result['review_text'], 65536)
+            verdict = review_classify.formal_result_word(structured_result)
+        except LLMToolError:
+            # The claim schema has no separate withheld state. BLOCKED with
+            # empty text is its durable, non-PASS withheld representation.
+            review_text = ''
+            verdict = 'BLOCKED'
+        dispatched['review_result'] = {
+            'task_id': task_id, 'run_id': task.get('run_id'),
+            'contract_digest': binding.get('contract_digest'), 'head': head,
+            'verdict': verdict, 'review_text': review_text,
+        }
+        if 'reviewer_route' in claim:
+            dispatched['review_result']['source'] = {
+                'kind': 'CLAUDE_JSON',
+                'output_sha256': hashlib.sha256(review_text.encode('utf-8')).hexdigest(),
             }
-            if 'usage' in codex_usage:
-                dispatched['usage'] = codex_usage['usage']
-            elif 'usage_unknown' in codex_usage:
-                dispatched['usage_unknown'] = codex_usage['usage_unknown']
-            else:
-                dispatched['usage_unknown'] = {
-                    'reason': ('STREAM_USAGE_ABSENT' if reviewer_key == 'codex-reviewer'
-                               else 'USAGE_ABSENT')}
+        if 'usage' in codex_usage:
+            dispatched['usage'] = codex_usage['usage']
+        elif 'usage_unknown' in codex_usage:
+            dispatched['usage_unknown'] = codex_usage['usage_unknown']
+        else:
+            dispatched['usage_unknown'] = {
+                'reason': ('STREAM_USAGE_ABSENT' if reviewer_key == 'codex-reviewer'
+                           else 'USAGE_ABSENT')}
         updated_claims = [dispatched if item is claim else item for item in claims + [claim]]
         store.compare_and_update(task_id, expected={'review_dispatch_claim': claims + [claim]},
                                  review_dispatch_claim=updated_claims)
-        if structured_result is None:
-            return dispatched
         # #2680: the stored result holds the screened text and its verdict, or
         # BLOCKED with empty text when the screen refused it.
         output = _review_return(dispatched)
@@ -4000,18 +4012,13 @@ def _arbiter_output_contract(*, actor, finding_id, pr_number, review_version, he
         f'Version: {review_version} | HEAD: {head}\n'
         f'{binding_line}'
     )
-    if actor == 'Codex':
-        return (
-            'Return one raw JSON object with exact keys '
-            '{"task_id", "run_id", "head", "outcome", "ruling"} where '
-            f'task_id="{task_id}", run_id="{run_id}", head="{head}", '
-            'outcome is "UPHELD" or "WITHDRAWN", and ruling is a UTF-8 string '
-            '(at most 65536 bytes, no review_verdict marker or Verdict: line) '
-            'whose first three non-empty lines are:\n' + header
-        )
     return (
-        'Output one ruling text (at most 65536 UTF-8 bytes, no review_verdict '
-        'marker or Verdict: line) whose first three non-empty lines are:\n' + header
+        'Return one raw JSON object with exact keys '
+        '{"task_id", "run_id", "head", "outcome", "ruling"} where '
+        f'task_id="{task_id}", run_id="{run_id}", head="{head}", '
+        'outcome is "UPHELD" or "WITHDRAWN", and ruling is a UTF-8 string '
+        '(at most 65536 bytes, no review_verdict marker or Verdict: line) '
+        'whose first three non-empty lines are:\n' + header
     )
 
 
@@ -4039,7 +4046,7 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
         dispute_refuse('DISPUTE_TASK_ABANDONED')
 
     try:
-        _, executor, head, _base, selected = _preflight(
+        _, executor, head, base_sha, selected = _preflight(
             store, task_id, executor_task, pr_number, review_version,
             task=task, reviewer=reviewer_key, kind=review_kind)
     except LLMToolError as exc:
@@ -4163,10 +4170,6 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
 
     arbiter_session = {}
     create = create_d6 or _create_d6
-    send = dispatch_session or functools.partial(
-        _dispatch, model=claude_model, authorization_task_id=task_id,
-        owner_assignment_ref=(task.get("developer") or {}).get("owner_assignment_ref"),
-        session_out=arbiter_session)
     bind = bind_session or _bind_d6
     bind_options = ({'project': project}
                     if bind_session is None and project is not None else {})
@@ -4228,15 +4231,7 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
             task, reviewer=selected, reviewer_task=reviewer_task, head=head,
             require_clean=True)
 
-        env = os.environ.copy()
-        if config_dir:
-            env['CLAUDE_CONFIG_DIR'] = config_dir
-        else:
-            env.pop('CLAUDE_CONFIG_DIR', None)
-        home = env.get('HOME') or os.path.expanduser('~')
-        env = github_identity.ai_github_env(env, home)
-
-        codex_usage = {}
+        usage = {}
         if selected == 'codex-reviewer':
             def ruling_parser(raw, *, task_id, run_id, contract_digest, head, version=1):
                 try:
@@ -4252,29 +4247,35 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
 
             reviewer_started = True
             if codex_runner is None:
-                codex_result = _dispatch_codex(
+                ruling_result = _dispatch_codex(
                     reviewer_root=reg.root, prompt=prompt, task=task,
                     head=head, version=version, model=codex_model, effort=codex_effort,
-                    config_dir=config_dir, parser=ruling_parser, usage_out=codex_usage,
+                    config_dir=config_dir, parser=ruling_parser, usage_out=usage,
                     session_out=arbiter_session)
             else:
-                codex_result = codex_runner(
+                ruling_result = codex_runner(
                     reviewer_root=reg.root, prompt=prompt, task=task,
                     head=head, version=version, model=codex_model, effort=codex_effort,
                     config_dir=config_dir, parser=ruling_parser)
-            if type(codex_result) is not dict:
-                _refuse('REVIEW_NOT_POSTED')
-            session_id = codex_result.get('thread_id')
-            if type(session_id) is not str or not session_id:
-                _refuse('REVIEW_NOT_POSTED')
-            bind(task_id=reviewer_task, session_id=session_id, repo_root=repo_root,
-                 **bind_options)
         else:
+            prompt += _security_diff_section(reg.root, base_sha, head)
             reviewer_started = True
-            session_id = send(task_id=reviewer_task, prompt=prompt,
-                              repo_root=repo_root, env=env)
-            bind(task_id=reviewer_task, session_id=session_id, repo_root=repo_root,
-                 **bind_options)
+            ruling_result = _dispatch_claude_foreground(
+                reviewer_root=reg.root, prompt=prompt, task=task, head=head,
+                version=version, model=claude_model,
+                effort=reviewer_role.get('effort') or _CODEX_REVIEW_EFFORT,
+                config_dir=config_dir, usage_out=usage, session_out=arbiter_session,
+                ruling=dict(finding_id=finding_id, pr=pr_number,
+                            review_version=review_version, binding_line=binding_line,
+                            writer_families=task_completion._head_writer_families(task, store)))
+        if type(ruling_result) is not dict:
+            _refuse('REVIEW_NOT_POSTED')
+        session_id = ruling_result.get('thread_id')
+        if type(session_id) is not str or not session_id:
+            _refuse('REVIEW_NOT_POSTED')
+        # Authenticate the completed run ID for the ruling and replay checks.
+        bind(task_id=reviewer_task, session_id=session_id, repo_root=repo_root,
+             **bind_options)
 
         fresh = store.get(task_id)
         if type(fresh) is not dict or fresh.get('task_id') != task_id:
@@ -4317,55 +4318,48 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
             dispute_refuse('DISPUTE_RULING_CLAIM_INVALID')
 
         done_at = _now()
-        if selected == 'codex-reviewer':
-            fresh_binding = fresh.get('task_binding')
-            output_sha256 = codex_result['output_sha256']
-            withheld = False
-            try:
-                from .task_submission_cli import _screen_text
-                review_text = _screen_text(codex_result['review_text'], 65536)
-                outcome = codex_result['outcome']
-                verdict = 'RULING'
-            except LLMToolError:
-                review_text = ''
-                outcome = None
-                verdict = 'BLOCKED'
-                withheld = True
-            review_result = {
-                'task_id': task_id,
-                'run_id': fresh.get('run_id'),
-                'contract_digest': fresh_binding.get('contract_digest'),
-                'head': head,
-                'verdict': verdict,
-                'review_text': review_text,
-                'source': {'kind': 'CODEX_JSONL', 'output_sha256': output_sha256},
-            }
-            if not withheld:
-                review_result['outcome'] = outcome
-            next_claim = dict(
-                fresh_claims[claim_idx], state='COMPLETED',
-                native_session_id=session_id, updated_at=done_at,
-                review_result=review_result)
-            if 'usage' in codex_usage:
-                next_claim['usage'] = codex_usage['usage']
-            elif 'usage_unknown' in codex_usage:
-                next_claim['usage_unknown'] = codex_usage['usage_unknown']
-            else:
-                next_claim['usage_unknown'] = {'reason': 'STREAM_USAGE_ABSENT'}
-            hist_event = 'ARBITER_WITHHELD' if withheld else 'ARBITER_COMPLETED'
-            refs = {'reviewer_task': reviewer_task, 'version': version,
-                    'output_sha256': output_sha256}
-            if not withheld:
-                refs['review_text_sha256'] = hashlib.sha256(
-                    review_text.encode('utf-8')).hexdigest()
-        else:
-            withheld = False
+        fresh_binding = fresh.get('task_binding')
+        output_sha256 = ruling_result['output_sha256']
+        withheld = False
+        try:
+            from .task_submission_cli import _screen_text
+            review_text = _screen_text(ruling_result['review_text'], 65536)
+            outcome = ruling_result['outcome']
+            verdict = 'RULING'
+        except LLMToolError:
+            review_text = ''
             outcome = None
-            next_claim = dict(
-                fresh_claims[claim_idx], state='DISPATCHED',
-                native_session_id=session_id, updated_at=done_at)
-            hist_event = 'ARBITER_DISPATCHED'
-            refs = {'reviewer_task': reviewer_task, 'version': version}
+            verdict = 'BLOCKED'
+            withheld = True
+        review_result = {
+            'task_id': task_id,
+            'run_id': fresh.get('run_id'),
+            'contract_digest': fresh_binding.get('contract_digest'),
+            'head': head,
+            'verdict': verdict,
+            'review_text': review_text,
+            'source': {'kind': ('CODEX_JSONL' if selected == 'codex-reviewer' else 'CLAUDE_JSON'),
+                       'output_sha256': output_sha256},
+        }
+        if not withheld:
+            review_result['outcome'] = outcome
+        next_claim = dict(
+            fresh_claims[claim_idx], state='COMPLETED',
+            native_session_id=session_id, updated_at=done_at,
+            review_result=review_result)
+        if 'usage' in usage:
+            next_claim['usage'] = usage['usage']
+        elif 'usage_unknown' in usage:
+            next_claim['usage_unknown'] = usage['usage_unknown']
+        else:
+            next_claim['usage_unknown'] = {
+                'reason': 'STREAM_USAGE_ABSENT' if selected == 'codex-reviewer' else 'USAGE_ABSENT'}
+        hist_event = 'ARBITER_WITHHELD' if withheld else 'ARBITER_COMPLETED'
+        refs = {'reviewer_task': reviewer_task, 'version': version,
+                'output_sha256': output_sha256}
+        if not withheld:
+            refs['review_text_sha256'] = hashlib.sha256(
+                review_text.encode('utf-8')).hexdigest()
 
         fresh_claims[claim_idx] = next_claim
         updated_entry = dict(fresh_disputes[fresh_entry_idx])
@@ -4384,13 +4378,6 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
 
         if withheld:
             dispute_refuse('DISPUTE_RULING_WITHHELD')
-        if selected != 'codex-reviewer':
-            return {
-                'task_id': task_id, 'state': 'DISPATCHED', 'code': 'ARBITER_PENDING',
-                'pr': pr_number, 'finding_id': finding_id, 'head_sha': head,
-                'reviewer': selected, 'reviewer_task': reviewer_task,
-                'reviewer_session': session_id, 'version': version,
-            }
         return {
             'task_id': task_id, 'state': 'COMPLETED', 'verdict': 'RULING',
             'outcome': outcome, 'pr': pr_number, 'finding_id': finding_id,

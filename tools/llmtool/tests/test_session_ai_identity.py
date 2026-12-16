@@ -99,19 +99,24 @@ class SessionAIIdentityTests(unittest.TestCase):
         """Claude reviewer session environment passes through ai_github_env."""
         captured_env = None
         fake_config_dir = str(self.tmp_path / 'claude-config')
-        fake_executor = type('Executor', (), {'common_dir': str(self.tmp_path / 'common')})()
+        fake_executor = type('Executor', (), {'root': str(self.tmp_path), 'common_dir': str(self.tmp_path / 'common')})()
 
         fake_store = type('Store', (), {
             'get': lambda self, tid: {'record_sha256': 'sha-1'},
             'compare_and_update': lambda self, tid, **kw: True,
         })()
 
-        def fake_dispatch_session(*, task_id, prompt, repo_root, env):
+        def fake_process(role, argv, **kwargs):
             nonlocal captured_env
-            captured_env = env
-            return 'session-123'
+            captured_env = kwargs['env']
+            raise subprocess.TimeoutExpired(argv, 1)
 
-        with patch.object(review_dispatch, '_preflight',
+        with self.assertRaises(LLMToolError) as caught, \
+             patch.object(review_dispatch, '_review_process', fake_process), \
+             patch.object(review_dispatch, '_security_diff_section', return_value='diff'), \
+             patch.object(review_dispatch.task_completion, 'read_d6_registration',
+                          return_value=fake_executor), \
+             patch.object(review_dispatch, '_preflight',
                           lambda *args, **kwargs: (None, fake_executor, 'head-1', 'base-1', 'claude-reviewer')), \
              patch.object(review_dispatch, '_policy',
                           lambda *args, **kwargs: type('Gate', (), {'allowed': True})()), \
@@ -129,11 +134,11 @@ class SessionAIIdentityTests(unittest.TestCase):
                 version=1,
                 github_get=_no_rule_files_github_get(pr_number=1, head='head-1'),
                 create_d6=lambda **kw: None,
-                dispatch_session=fake_dispatch_session,
                 bind_session=lambda **kw: None,
                 prompt_renderer=lambda *args: 'prompt',
                 reviewer='claude-reviewer',
             )
+        self.assertEqual(caught.exception.review_dispatch_code, 'REVIEWER_TIMEOUT')
 
         self.assertIsNotNone(captured_env)
         home = captured_env.get('HOME') or os.path.expanduser('~')
