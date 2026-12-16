@@ -556,9 +556,6 @@ class OversizedUserResultScanner:
 # --- HOST_SCANNER_END ---
 
 
-OversizedUserResultScanner._root_seen_keys = property(lambda self: self._top_seen_keys)
-
-
 def host_scanner_source():
     """Python source of OversizedUserResultScanner and its helpers, for the host script."""
     from pathlib import Path
