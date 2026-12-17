@@ -37,9 +37,14 @@ and gives each one a treatment, and cuts the work into six pieces.
    This applies to every run, of llmtool's own repository too, because
    the boundary does not know what kind of Task it serves. Its second
    part, taking the common directory from the registration in project
-   mode, is in work, in two parts: the boundary side first, then the
-   callers.
-5. Makes the fetch that piece 1 skips go through the network leg.
+   mode, is merged, in two parts: pull request 4500 lets the
+   boundary take the common directory without starting Git, and
+   pull request 4510 makes the AGY, Claude and home LLM runs of a
+   project Task give it the registered one.
+5. Makes the fetch that piece 1 skips go through the network leg. Deferred:
+   publish does not need that fetch, and taking a result needs the commit only
+   when the project head holds merge commits; such a result stops with a fixed
+   code, and the piece is cut when one is met.
 6. The project's own checks, which follow the page
    [a13-project-tests-wiring-plan-2793.md](a13-project-tests-wiring-plan-2793.md)
    in this folder.
