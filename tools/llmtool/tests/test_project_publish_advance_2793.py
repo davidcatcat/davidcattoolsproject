@@ -58,6 +58,9 @@ EXECUTOR = 'executor-2793'
 PROJECT_TRUST_DIGEST = 'fixture-project-trust'
 PROJECT_BINDING = 'fixture-project-binding'
 PROTECTED = [GIT, *runner.SWITCHES]
+# The registered permissions these tests stand in with: worktree writes only.
+WORKTREE_WRITE = {'worktree_write': True, 'branch_push': False,
+                  'pull_request_write': False, 'issue_write': False, 'merge': False}
 # d6_worktree_lifecycle._run_git: the recording step's own protected Git.
 LIFECYCLE_GIT = [GIT, '--no-optional-locks', '--no-replace-objects',
                  '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
@@ -191,7 +194,8 @@ class _Base(unittest.TestCase):
             EXECUTOR, 'pm-deterministic', 'session-ref', self.fx.root, self.fx.common,
             'task', self.fx.start, self.fx.start, 'ACTIVE', 'LOCKED', 0, 0, 0, None, None,
             None, None, project_id=KEY, llmtool_environment=PROJECT_NO_ENVIRONMENT)
-        self.project = task_advance.ProjectMode(KEY, SLUG, (ORIGIN,), str(self.fx.repo), 'main')
+        self.project = task_advance.ProjectMode(KEY, SLUG, (ORIGIN,), str(self.fx.repo), 'main',
+                                                WORKTREE_WRITE)
         self.remote = {'main': self.fx.main_head}
         self.recorded, self.network_calls, self.unprotected = [], [], []
         self.guard_calls, self.processes, self.refused_processes = [], [], []
@@ -434,7 +438,8 @@ class RefusalTests(_Base):
                     self.registration, project_id=registered,
                     llmtool_environment=None if registered is None else PROJECT_NO_ENVIRONMENT)
                 self.project = task_advance.ProjectMode(
-                    KEY, SLUG, (ORIGIN,), canonical or str(self.fx.repo), 'main')
+                    KEY, SLUG, (ORIGIN,), canonical or str(self.fx.repo), 'main',
+                    WORKTREE_WRITE)
                 result = self.advance(self.task(project_id=task_project), selected=selected)
                 self.assert_refused(result, task_advance.PROJECT_MODE_MISMATCH)
                 self.assertEqual(self.processes, [])
@@ -453,7 +458,7 @@ class RefusalTests(_Base):
 
     def test_target_branch_other_than_main_is_refused(self):
         self.project = task_advance.ProjectMode(KEY, SLUG, (ORIGIN,), str(self.fx.repo),
-                                                'develop')
+                                                'develop', WORKTREE_WRITE)
         (self.fx.worktree / 'notes.txt').write_text('plain notes\n', encoding='utf-8')
         result = self.advance(self.task())
         self.assert_published_nothing(result, 'PROJECT_TARGET_BRANCH_UNSUPPORTED')
