@@ -195,7 +195,7 @@ class HostedStartRefusedOtherTests(unittest.TestCase):
                     self.assertEqual(self._unavailable_count(store), 2)
                     self.assertEqual(
                         res2['result'].get('instruction'),
-                        selfdev_test_backend.switch_to_ec2_instruction(),
+                        selfdev_test_backend.switch_to_ec2_instruction(cfg),
                     )
                     self.assertEqual(
                         res2['result'].get('message'),
@@ -213,7 +213,7 @@ class HostedStartRefusedOtherTests(unittest.TestCase):
                     )
                     self.assertEqual(
                         res3['result'].get('instruction'),
-                        selfdev_test_backend.switch_to_ec2_instruction(),
+                        selfdev_test_backend.switch_to_ec2_instruction(cfg),
                     )
 
     def test_no_answer_and_named_refusals_unchanged_and_no_github_text_kept(self):
