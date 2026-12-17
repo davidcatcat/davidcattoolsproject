@@ -107,16 +107,23 @@ Each one is a pull request:
 4. The push and the GitHub command line tool in project mode. The
    Owner has allowed this piece to be built (the answer to decision
    sheet 2, relayed by the PM on the Issue 2793). It is cut in two
-   parts, the push first and the pull request second, and neither is
-   started. Its limits: only a registered project, only the Task's
-   own branch and never the default branch, no force, no merge, and
-   the project's declared permissions are checked first.
+   parts. The push is merged, in pull request 4487: with the
+   registered permission for pushing a branch, publish in project
+   mode pushes the exact recorded commit to the Task's own branch at
+   the registered address, never forced, checks the pushed head, and
+   then stops with a fixed code before any GitHub command line call.
+   Without that permission, or for a Task on the project's target
+   branch, it refuses before any network call. The pull request part
+   is not started. Its limits: only a registered project, only the
+   Task's own branch and never the default branch, no force, no
+   merge, and the project's declared permissions are checked first.
 5. The guidance refusal in project mode is done inside piece 3b for
    the publish step.
 
-Piece 4 is allowed and not started. On main, publish in project mode
-still ends before the push, and none of this runs publish for any
-project.
+The push part of piece 4 is merged and the pull request part is not
+started. On main, publish in project mode ends after the verified
+push and before any pull request step, and none of this has run
+publish for any real project.
 
 ## The authorization boundary
 
