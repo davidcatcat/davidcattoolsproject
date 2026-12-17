@@ -97,7 +97,7 @@ def _sbpl_quote(value):
 
 
 class UnsupportedBoundary(WriteBoundary):
-    def __init__(self, *, read_policy=False):
+    def __init__(self, *, read_policy=False, common_dir=None):
         self.read_policy = read_policy
 
     def prepare(self, root, write_paths, state_dirs=()):
@@ -105,6 +105,56 @@ class UnsupportedBoundary(WriteBoundary):
 
     def verify(self, root, write_paths, state_dirs=(), *, runner):
         return _unverified(self.read_policy)
+
+
+def _resolve_common_dir(common_dir, git_path):
+    """Validate an explicit Git common directory without starting Git."""
+    if not isinstance(common_dir, (str, os.PathLike)):
+        raise ValueError('git common directory unavailable')
+    candidate = Path(common_dir)
+    if not candidate.is_absolute() or candidate.is_symlink():
+        raise ValueError('git common directory unavailable')
+    try:
+        common = candidate.resolve(strict=True)
+    except OSError:
+        raise ValueError('git common directory unavailable') from None
+    if not common.is_dir():
+        raise ValueError('git common directory unavailable')
+    if git_path.is_dir():
+        if common != git_path:
+            raise ValueError('git common directory unavailable')
+        return common
+    if not git_path.is_file():
+        raise ValueError('git common directory unavailable')
+    try:
+        first_line = git_path.read_text(encoding='utf-8').splitlines()[0].strip()
+    except (OSError, UnicodeDecodeError, IndexError):
+        raise ValueError('git common directory unavailable') from None
+    if not first_line.startswith('gitdir:'):
+        raise ValueError('git common directory unavailable')
+    target = first_line[len('gitdir:'):].strip()
+    if not target:
+        raise ValueError('git common directory unavailable')
+    try:
+        named_git_dir = (git_path.parent / target).resolve(strict=True)
+    except OSError:
+        raise ValueError('git common directory unavailable') from None
+    if not named_git_dir.is_dir():
+        raise ValueError('git common directory unavailable')
+    commondir_file = named_git_dir / 'commondir'
+    if commondir_file.is_file():
+        try:
+            rel_common = commondir_file.read_text(encoding='utf-8').strip()
+            resolved_common = (named_git_dir / rel_common).resolve(strict=True)
+        except (OSError, UnicodeDecodeError):
+            raise ValueError('git common directory unavailable') from None
+        if not rel_common or resolved_common != common:
+            raise ValueError('git common directory unavailable')
+        return common
+    if named_git_dir == common or (named_git_dir.parent.name == 'worktrees'
+                                   and named_git_dir.parent.parent == common):
+        return common
+    raise ValueError('git common directory unavailable')
 
 
 class SandboxExecBoundary(WriteBoundary):
@@ -117,7 +167,7 @@ class SandboxExecBoundary(WriteBoundary):
 
     def __init__(self, *, executable='/usr/bin/sandbox-exec', denied_dirs=(),
                  tmpdir=None, allow_gw_agent_tmp=False, allow_claude_tmp=False,
-                 own_read_dirs=None, protected_read_dirs=()):
+                 own_read_dirs=None, protected_read_dirs=(), common_dir=None):
         self.executable = executable
         self.denied_dirs = tuple(denied_dirs)
         if (type(protected_read_dirs) not in (list, tuple) or
@@ -134,6 +184,7 @@ class SandboxExecBoundary(WriteBoundary):
         if type(allow_claude_tmp) is not bool:
             raise ValueError('invalid Claude temporary allowance')
         self.allow_claude_tmp = allow_claude_tmp
+        self.common_dir = common_dir
         self._prepared = None
 
     def with_gw_agent_tmp(self, *, package=None, protected=()):
@@ -141,7 +192,8 @@ class SandboxExecBoundary(WriteBoundary):
         return SandboxExecBoundary(executable=self.executable, denied_dirs=self.denied_dirs,
                                    tmpdir=self.tmpdir, allow_gw_agent_tmp=True,
                                    own_read_dirs=self.own_read_dirs if package is None else (package,),
-                                   protected_read_dirs=(*self.protected_read_dirs, *protected))
+                                   protected_read_dirs=(*self.protected_read_dirs, *protected),
+                                   common_dir=self.common_dir)
 
     def _policy(self, root, write_paths, state_dirs):
         root = Path(root).resolve(strict=True)
@@ -161,17 +213,21 @@ class SandboxExecBoundary(WriteBoundary):
         # must not accidentally deny the authorized root subtree. Relative
         # paths cannot name a sibling task; Git and configured paths are denied.
         denied = [git_path]
-        try:
-            common = Path(os.fsdecode(__import__(
-                'subprocess').check_output(['/usr/bin/git', '-C', str(root),
-                    'rev-parse', '--path-format=absolute', '--git-common-dir'],
-                    stdin=__import__('subprocess').DEVNULL, stderr=__import__('subprocess').DEVNULL,
-                    env={'PATH': '/usr/bin:/bin', 'GIT_CONFIG_NOSYSTEM': '1',
-                         'GIT_CONFIG_GLOBAL': '/dev/null'})).strip()).resolve(strict=True)
+        if self.common_dir is not None:
+            common = _resolve_common_dir(self.common_dir, git_path)
             denied.append(common)
-        except Exception:
-            # A worktree whose Git metadata cannot be read cannot be isolated.
-            raise ValueError('git common directory unavailable') from None
+        else:
+            try:
+                common = Path(os.fsdecode(__import__(
+                    'subprocess').check_output(['/usr/bin/git', '-C', str(root),
+                        'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                        stdin=__import__('subprocess').DEVNULL, stderr=__import__('subprocess').DEVNULL,
+                        env={'PATH': '/usr/bin:/bin', 'GIT_CONFIG_NOSYSTEM': '1',
+                             'GIT_CONFIG_GLOBAL': '/dev/null'})).strip()).resolve(strict=True)
+                denied.append(common)
+            except Exception:
+                # A worktree whose Git metadata cannot be read cannot be isolated.
+                raise ValueError('git common directory unavailable') from None
         home = Path.home().resolve(strict=True)
         for item in self.denied_dirs:
             if (type(item) is not str or not item or Path(item).is_absolute() or
@@ -526,4 +582,5 @@ def for_platform(platform=None, **kwargs):
     platform = sys.platform if platform is None else platform
     if platform == 'darwin':
         return SandboxExecBoundary(**kwargs)
-    return UnsupportedBoundary(read_policy=kwargs.get('own_read_dirs') is not None)
+    return UnsupportedBoundary(read_policy=kwargs.get('own_read_dirs') is not None,
+                               common_dir=kwargs.get('common_dir'))
