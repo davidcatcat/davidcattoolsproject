@@ -1,0 +1,258 @@
+"""Publish-shaped Git runner for one project worktree (#2793 piece 3).
+
+``task_advance._publish_task`` calls Git through a runner it is handed: a
+callable ``runner(root, args)`` that gives back an object with ``returncode``,
+``stdout`` and ``stderr``. ``project_publish_runner`` builds such a callable for
+one project target and one commit identity, so that publish could be handed
+it. Nothing calls this module yet; no behaviour of llmtool changes.
+
+Every local command goes through the protected runner
+(``project_git_runner.run_project_git``) and every remote branch head read,
+fetch and push through the network leg (``project_git_network``); this module
+starts Git no other way. An argument list is accepted only when it is one the
+publish path on main uses (``_local_command``, ``_remote_command``); any other
+list is refused before any process starts.
+
+How the publish path's lists are fitted to the protected runner:
+
+- ``--no-replace-objects`` before the subcommand is dropped: the protected
+  runner always applies it. ``--literal-pathspecs`` is dropped too: the
+  protected runner always takes paths literally (``_literal_paths``).
+- ``merge-base --is-ancestor`` and ``cat-file -e`` answer by exit status.
+- A branch head read, a fetch and a push that name the remote ``origin`` are
+  the network leg's ``read_remote_head``, ``fetch_commit`` and
+  ``push_commit`` with the registered address. A branch head read answers
+  ``<commit>\\trefs/heads/<branch>\\n``, or nothing for a missing branch, as
+  ``git ls-remote`` does. The push sends the exact commit ``HEAD`` names,
+  read through the protected runner just before.
+- A commit carries the identity the caller gave; there is no default.
+
+Only the protected runner's own report that Git exited non-zero
+(``PROJECT_GIT_FAILED`` with an exit status, from a local command) becomes an
+exit status in the answer, with empty output. Every other refusal (a refused
+setting, command, address or argument list, a network failure, a push refusal
+with its cause and reason words) is raised as it is, so a caller cannot
+mistake a refusal for an answer.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+import subprocess
+
+from . import project_context
+from . import project_git_network as _network
+from . import project_git_runner as _runner
+from .project_git_runner import ProjectGitError
+
+ARGUMENTS_REFUSED = 'PROJECT_PUBLISH_ARGUMENTS_REFUSED'
+HEAD_UNREADABLE = 'PROJECT_PUBLISH_HEAD_UNREADABLE'
+
+_NO_REPLACE = ('--no-replace-objects',)
+_LITERAL_NO_REPLACE = ('--literal-pathspecs', '--no-replace-objects')
+# task_advance._PUBLISH_SCREEN_DIFF, written out: a change there refuses here.
+SCREEN_DIFF = ('--no-renames', '--no-ext-diff', '--no-textconv', '--no-color',
+               '--text', '--src-prefix=a/', '--dst-prefix=b/')
+# Fixed lists of the publish path (no variable part).
+_FIXED = {
+    ('rev-parse', '--show-toplevel'),
+    ('branch', '--show-current'),
+    ('ls-files', '--others', '--ignored', '--exclude-standard', '-z'),
+    ('ls-files', '--others', '--exclude-standard', '-z'),
+    ('diff', '--no-renames', '--name-only', '-z', 'HEAD'),
+    ('diff', '--cached', '--no-renames', '--name-only', '-z', 'HEAD'),
+    ('rev-parse', '--verify', 'HEAD'),
+}
+_COMMIT = re.compile(r'[0-9a-f]{40}\Z')
+_TASK_LINE = re.compile(r'llmtool Task [A-Za-z0-9._-]{1,200}\Z')
+_TITLE_MAX = 200
+
+
+def _stop(code):
+    raise ProjectGitError(code) from None
+
+
+def _commit(value):
+    return type(value) is str and _COMMIT.fullmatch(value) is not None
+
+
+def _revision(value):
+    return value == 'HEAD' or _commit(value)
+
+
+def _path(value):
+    """A relative path as publish's write paths are: no pattern is judged here."""
+    return (type(value) is str and bool(value) and not value.startswith('/') and
+            '\\' not in value and '\0' not in value and
+            all(part not in ('', '.', '..') for part in value.split('/')))
+
+
+def _title(value):
+    return (type(value) is str and 0 < len(value) <= _TITLE_MAX and
+            '\0' not in value and value == value.strip())
+
+
+@dataclass(frozen=True)
+class ProjectTarget:
+    """One registered project worktree; checked without starting a process."""
+
+    root: str
+    common_dir: str
+    slug: str
+    allowed_origins: tuple
+    project_key: str
+    branch: str
+
+    def __post_init__(self):
+        if not _runner._absolute_real(self.root) or not _runner._absolute_real(self.common_dir):
+            _stop(_runner.INPUT_INVALID)
+        try:
+            project_context._validate_project_id(self.project_key)
+        except project_context.ProjectContextError:
+            _stop(_runner.INPUT_INVALID)
+        if not _runner.valid_branch_name(self.branch) or self.branch == 'HEAD':
+            _stop(_runner.INPUT_INVALID)
+        if type(self.allowed_origins) is not tuple:
+            _stop(_runner.INPUT_INVALID)
+        _network.registered_address(self.slug, list(self.allowed_origins))
+
+
+def _local_command(args):
+    """Return (protected runner arguments, answers by exit status) or None."""
+    for prefix in (_LITERAL_NO_REPLACE, _NO_REPLACE, ()):
+        if args[:len(prefix)] == prefix:
+            rest = args[len(prefix):]
+            break
+    shape = _local_shape(prefix, rest)
+    return None if shape is None else (rest, shape)
+
+
+def _local_shape(prefix, rest):
+    """True for an exit-status question, False for another list, None if unknown."""
+    size = len(rest)
+    if prefix == ():
+        if rest in _FIXED:
+            return False
+        if size == 4 and rest[:2] == ('merge-base', '--is-ancestor'):
+            return True if _revision(rest[2]) and _revision(rest[3]) else None
+        if (size == 3 and rest[:2] == ('cat-file', '-e') and
+                rest[2].endswith('^{commit}') and _commit(rest[2][:-len('^{commit}')])):
+            return True
+        if size == 3 and rest[:2] == ('merge', '--ff-only') and _commit(rest[2]):
+            return False
+        if size > 2 and rest[:2] == ('add', '--') and all(map(_path, rest[2:])):
+            return False
+        if (size == 5 and rest[0] == 'commit' and rest[1] == rest[3] == '-m' and
+                _title(rest[2]) and _TASK_LINE.fullmatch(rest[4])):
+            return False
+        return None
+    if prefix == _NO_REPLACE:
+        if size == 3 and rest[0] == 'merge-base' and _commit(rest[1]) and _commit(rest[2]):
+            return False
+        if (size == 6 and rest[:4] == ('diff', '--no-renames', '--name-only', '-z') and
+                _commit(rest[4]) and _commit(rest[5])):
+            return False
+        if (size > 4 and rest[:4] == ('rev-list', '--parents', 'HEAD', '--not') and
+                all(map(_commit, rest[4:]))):
+            return False
+        if (size == 5 and rest[:4] == ('ls-tree', '-r', '--name-only', '-z') and
+                _commit(rest[4])):
+            return False
+        if size == 3 and rest[:2] == ('cat-file', 'blob'):
+            commit, colon, path = rest[2].partition(':')
+            return False if colon and _commit(commit) and _path(path) else None
+        if (size == 6 + len(SCREEN_DIFF) and
+                rest[:5] == ('diff-tree', '-r', '-p', '--root', '--no-commit-id') and
+                rest[5:-1] == SCREEN_DIFF and _commit(rest[-1])):
+            return False
+        if (size == 3 + len(SCREEN_DIFF) and rest[0] == 'diff' and
+                rest[1:-2] == SCREEN_DIFF and _commit(rest[-2]) and _commit(rest[-1])):
+            return False
+        return None
+    head = 1 + len(SCREEN_DIFF)
+    if (size > head + 3 and rest[0] == 'diff' and rest[1:head] == SCREEN_DIFF and
+            _commit(rest[head]) and _commit(rest[head + 1]) and rest[head + 2] == '--' and
+            all(map(_path, rest[head + 3:]))):
+        return False
+    return None
+
+
+def _remote_command(target, args):
+    """Return (network operation, its argument) for a publish remote list, or None."""
+    if len(args) == 4 and args[:3] == ('ls-remote', '--heads', 'origin'):
+        branch = args[3][len('refs/heads/'):] if args[3].startswith('refs/heads/') else None
+        if branch in (target.branch, 'main'):
+            return 'ls-remote', branch
+    if (len(args) == 5 and args[:4] == ('fetch', '--no-auto-gc', '--no-tags', 'origin') and
+            _commit(args[4])):
+        return 'fetch', args[4]
+    if args == ('push', 'origin', f'HEAD:refs/heads/{target.branch}'):
+        return 'push', target.branch
+    return None
+
+
+def _answer(args, returncode=0, stdout=b''):
+    return subprocess.CompletedProcess(list(args), returncode, stdout=stdout, stderr=b'')
+
+
+def project_publish_runner(target, *, identity):
+    """Return ``runner(root, args)`` for ``target``; ``identity`` has no default.
+
+    ``target`` is a ``ProjectTarget``; ``identity`` a
+    ``project_git_runner.CommitIdentity``, the only source of a commit's
+    author and committer. ``root`` must be the target's root.
+    """
+    if type(target) is not ProjectTarget or type(identity) is not _runner.CommitIdentity:
+        _stop(_runner.INPUT_INVALID)
+    origins = list(target.allowed_origins)
+
+    def local(args, *, exit_answer=False):
+        try:
+            return _runner.run_project_git(
+                target.root, target.common_dir, list(args), allowed_origins=origins,
+                identity=identity if args[0] == 'commit' else None,
+                allow_exit_1=exit_answer)
+        except ProjectGitError as error:
+            if (type(error) is ProjectGitError and error.code == _runner.GIT_FAILED and
+                    type(error.exit_status) is int and error.exit_status != 0):
+                return _runner.ProjectGitResult(b'', error.exit_status)
+            raise
+
+    def remote(operation, value):
+        where = (target.root, target.common_dir, target.slug, origins)
+        if operation == 'ls-remote':
+            head = _network.read_remote_head(*where, value)
+            return b'' if head is None else f'{head}\trefs/heads/{value}\n'.encode('ascii')
+        if operation == 'fetch':
+            _network.fetch_commit(*where, value)
+            return b''
+        # The exact commit HEAD names; a failure to read it is raised, never
+        # given back as the push's exit status.
+        out = _runner.run_project_git(
+            target.root, target.common_dir, ['rev-parse', '--verify', 'HEAD'],
+            allowed_origins=origins).stdout
+        commit = out.decode('ascii', 'replace').strip()
+        if not _commit(commit) or out != f'{commit}\n'.encode('ascii'):
+            _stop(HEAD_UNREADABLE)
+        _network.push_commit(*where, commit, value)
+        return b''
+
+    def run(root, args):
+        if root != target.root:
+            _stop(_runner.INPUT_INVALID)
+        if (type(args) not in (list, tuple) or not args or
+                any(type(item) is not str or '\0' in item for item in args)):
+            _stop(ARGUMENTS_REFUSED)
+        args = tuple(args)
+        found = _remote_command(target, args)
+        if found is not None:
+            return _answer(args, stdout=remote(*found))
+        found = _local_command(args)
+        if found is None:
+            _stop(ARGUMENTS_REFUSED)
+        command, exit_answer = found
+        result = local(command, exit_answer=exit_answer)
+        return _answer(args, result.exit_status, result.stdout)
+
+    return run

@@ -443,14 +443,15 @@ class NoProcessRefusalTests(_Base):
 
 
 class ModuleBoundaryTests(unittest.TestCase):
-    def test_sensitive_path_and_no_caller(self):
+    def test_sensitive_path_and_no_caller_but_project_publish(self):
         self.assertTrue(sensitive_paths.is_sensitive(
             'tools/llmtool/llmtool/project_git_network.py'))
         package = Path(network.__file__).resolve().parent
         callers = [path.name for path in sorted(package.rglob('*.py'))
                    if path.name != 'project_git_network.py' and
                    'project_git_network' in path.read_text(encoding='utf-8')]
-        self.assertEqual(callers, [])
+        # #2793 piece 3: exactly the publish-shaped runner, which has no caller.
+        self.assertEqual(callers, ['project_publish.py'])
 
 
 if __name__ == '__main__':
