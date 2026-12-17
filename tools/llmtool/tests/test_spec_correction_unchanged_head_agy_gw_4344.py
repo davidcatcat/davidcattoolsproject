@@ -396,18 +396,9 @@ class BothPlacesTests(unittest.TestCase):
                     piece1._event_record(piece1._carried_developer(
                         provider_profile=route), response=response, repair_packet='{}'))
 
-    def test_the_exception_covers_opencode_and_not_codex(self):
-        # Piece 3 (#4344) widens it to the OpenCode route; Codex stays as on main.
-        # Its carry going on at both places is pinned in
-        # test_spec_correction_unchanged_head_opencode_4344.
-        self.assertIn('opencode', piece1.task_advance.CARRIED_SPEC_CORRECTION_PROFILES)
-        response = _psc_response('codex')
-        piece1._assert_refused_both(
-            self,
-            piece1._advance_record(piece1._carried_developer(
-                provider_profile='codex'), response=response),
-            piece1._event_record(piece1._carried_developer(
-                provider_profile='codex'), response=response))
+    def test_the_exception_covers_opencode_and_codex(self):
+        for route in ('opencode', 'codex'):
+            self.assertIn(route, piece1.task_advance.CARRIED_SPEC_CORRECTION_PROFILES)
 
 
 class AgyDelegateCarryTests(unittest.TestCase):

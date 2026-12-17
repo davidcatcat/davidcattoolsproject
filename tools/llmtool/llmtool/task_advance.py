@@ -11394,14 +11394,14 @@ def _repair_has_result(developer):
 
 CONTINUATION_RESULT_EMPTY = 'CONTINUATION_RESULT_EMPTY'
 # #4344: the routes whose carried result a spec correction original may hold.
-CARRIED_SPEC_CORRECTION_PROFILES = frozenset(('claude', 'agy', 'gw-agent', 'opencode'))
+CARRIED_SPEC_CORRECTION_PROFILES = frozenset(('claude', 'agy', 'gw-agent', 'opencode', 'codex'))
 
 
 def _is_carried_spec_correction_original(record, store):
     """True only when a continuation is an established PSC original with a route carry.
 
     Uses the existing #3277 PSC-original recogniser (task_submission_cli._is_psc_original).
-    #4344: the carry may come from the Claude, AGY, gw-agent or OpenCode route
+    #4344: the carry may come from the Claude, AGY, gw-agent, OpenCode or Codex route
     (CARRIED_SPEC_CORRECTION_PROFILES) and from no other route.
     Fails closed (False) whenever the store cannot be scanned, claims are malformed,
     or the recogniser cannot tell.
@@ -11434,7 +11434,7 @@ def _continuation_result_empty(record, *, store=None):
 
     A continuation records ``continues``. Its result is empty when the recorded
     diff is empty by the #2974 classification (_empty_direct_diff), or when the
-    run (Claude, AGY, gw-agent or OpenCode, #4344) recorded that it carried the lineage's committed head and made
+    run recorded that it carried the lineage's committed head and made
     no change of its own (carried_result mode NO_RUN_CHANGES), unless the
     continuation is an established PM_SPEC_CORRECTION original
     (_is_carried_spec_correction_original). A Task without ``continues`` is

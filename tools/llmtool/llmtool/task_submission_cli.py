@@ -10677,16 +10677,16 @@ def _route_carry_spec_correction_original(store, task_id):
 _CARRY_MAX_BYTES = 5 * 1024 * 1024
 # #4344: the routes _route_committed_carry serves, each with the execution
 # status it records for a run that ended successfully.
-_ROUTE_CARRY_SUCCESS_STATUS = {'agy': 'DONE', 'gw-agent': 'DONE', 'opencode': 'SUCCEEDED'}
+_ROUTE_CARRY_SUCCESS_STATUS = {'agy': 'DONE', 'gw-agent': 'DONE', 'opencode': 'SUCCEEDED',
+                               'codex': 'DONE'}
 
 
 def _route_committed_carry(profile, task, store, registration, snapshot, developer,
                            completion, result, write_paths, reply, *, dispatch_model=None):
     """#4344: (developer, completion) carrying the lineage's committed result, else None.
 
-    For the AGY, gw-agent and OpenCode delegates. ``developer`` and ``completion`` are
-    the records the route would write on main for a run that changed nothing
-    (DEVELOPER_RESPONDED with an empty diff). Only an established spec
+    The caller supplies a DEVELOPER_RESPONDED candidate with an empty diff.
+    Codex builds it before persisting its empty-envelope rejection. Only an established spec
     correction original qualifies, and every check of the Claude carry
     (_claude_committed_carry) holds: the run ended properly; the registered
     result head is the launch head and differs from the D6 base; the worktree
@@ -10716,8 +10716,9 @@ def _route_committed_carry(profile, task, store, registration, snapshot, develop
         callback = developer.get('direct_result_callback')
         evidence = completion.get('evidence') if type(completion) is dict else None
         success = _ROUTE_CARRY_SUCCESS_STATUS[profile]
+        session = result.thread_id if profile == 'codex' else result.session_id
         if ((profile != 'opencode' and result.status != 'DONE') or
-                result.exit_code != 0 or not result.session_id or
+                result.exit_code != 0 or not session or
                 result.cleanup_status != 'CONFIRMED' or type(result.stdout_sha256) is not str or
                 type(execution) is not dict or execution.get('status') != success or
                 execution.get('process_exit_code') != 0 or
@@ -10741,6 +10742,13 @@ def _route_committed_carry(profile, task, store, registration, snapshot, develop
         run_paths, run_raw = task_completion._worktree_diff(registration.root, head)
         changed_paths, raw = task_completion._worktree_diff(registration.root, base)
         lineage = _carry_lineage_ids(store, task)
+        # The store gate counts replays on this assignment. A correction can
+        # also follow an earlier carry on a different Task in the same line.
+        if profile == 'codex' and any(
+                entry.get('action') == 'COMMITTED_RESULT_CARRY' and
+                entry.get('decision') == 'ALLOWED'
+                for prior in lineage for entry in store.get(prior).get('dispatch_audit', ())):
+            return None
         if (run_paths or run_raw or sorted(set(changed_paths)) != committed or not raw or
                 len(raw) > _CARRY_MAX_BYTES or
                 any(path not in write_paths for path in committed) or any(
@@ -13369,7 +13377,10 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
         except Exception:
             raise codex_direct_developer.DirectCodexError(
                 'CODEX_IGNORED_BASELINE_UNAVAILABLE') from None
+        expected_developer = copy.deepcopy(developer)
+
         def record_launch(pid, started_at, pgid):
+            nonlocal expected_developer
             # In background mode the provider CLI can exit before the detached
             # delegate has persisted its result. Track the process that owns
             # that full completion path instead, so a second delegate sees
@@ -13382,9 +13393,11 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
                     pgid = os.getpgid(pid)
                 except OSError:
                     pgid = None
-            store.record_codex_launch(task['task_id'],
+            launched = store.record_codex_launch(task['task_id'],
                 assignment_id=developer['assignment_id'], pid=pid,
                 start_time=started_at, pgid=pgid)
+            if type(launched) is dict and type(launched.get('developer')) is dict:
+                expected_developer = copy.deepcopy(launched['developer'])
             if _background_launch_notifier is not None:
                 _background_launch_notifier(pid)
         from . import place_run
@@ -13583,6 +13596,7 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
             developer.pop('reported')
     output_rejection = None
     rejection_persisted = False
+    carry = None
     try:
         after_registration = task_completion.read_d6_registration(
             registration.task_id, registration.common_dir)
@@ -13617,7 +13631,15 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
         rejection = (ignored_rejection if ignored_rejection is not None else
                      rejection)
         developer.update(execution=execution)
-        if rejection is not None:
+        if (empty_diff and ignored_rejection is None and task_source_sha == snapshot.head and
+                execution.get('native_session_binding') == 'BOUND' and
+                getattr(args, 'repair_packet', None) is None and not text_refused and
+                result.blocked_reason is None and _codex_text_present(result.summary)):
+            carry = _route_committed_carry(
+                'codex', task, store, registration, snapshot,
+                dict(developer, state='DEVELOPER_RESPONDED', artifact='', usage=result.usage),
+                completion, result, write_paths, result.summary)
+        if rejection is not None and carry is None:
             output_rejection = rejection
             saved = _persist_developer_output_rejection(
                 store, task['task_id'], developer, rejection, result.usage,
@@ -13642,7 +13664,7 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
             if not text_refused:
                 _settle_codex_blocked(store, task, developer, registration.root,
                                       snapshot.head, write_paths, result.cleanup_status)
-        else:
+        elif carry is None:
             developer.update(state='DEVELOPER_RESPONDED', artifact=artifact,
                 artifact_sha256=hashlib.sha256(artifact.encode('utf-8')).hexdigest(),
                 error_code=None, execution=execution, usage=result.usage)
@@ -13661,10 +13683,22 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
                     'source_bytes': None, 'source_file_count': None,
                     'source_manifest_sha256': None})
     try:
-        if not rejection_persisted:
+        if carry is not None:
+            # Only a dispatching record can carry. Guard the fallback against
+            # the same launch so a lost comparison never becomes a plain write.
+            if _write_route_committed_carry(store, task['task_id'], expected_developer, carry):
+                developer, completion = carry
+            else:
+                saved = _persist_developer_output_rejection(
+                    store, task['task_id'], developer, rejection, result.usage,
+                    result.final_message, expected_developer=expected_developer)
+        elif not rejection_persisted:
             saved = store.update(task['task_id'], developer=developer,
                                  completion=completion)
     except Exception as exc:
+        if carry is not None and isinstance(exc, TaskStoreConflict):
+            _print(_task_view(store.get(task['task_id'])))
+            return 1
         _write_store_invalid_refusal(exc)
         developer.pop('blocked_reason', None)
         developer.pop('progress', None)
@@ -13675,7 +13709,12 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
             execution={**execution, 'status': 'UNKNOWN', 'usage_source': 'UNKNOWN'},
             usage=None)
         try:
-            saved = store.update(task['task_id'], developer=developer, completion=completion)
+            if carry is not None:
+                saved = store.compare_and_update(
+                    task['task_id'], expected={'developer': expected_developer},
+                    developer=developer, completion=completion)
+            else:
+                saved = store.update(task['task_id'], developer=developer, completion=completion)
         except Exception:
             raise LLMToolError('Codex result was observed but could not be persisted') from None
     if developer['state'] == 'DEVELOPER_RESPONDED':
