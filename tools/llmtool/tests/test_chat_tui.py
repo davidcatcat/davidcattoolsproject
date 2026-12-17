@@ -7969,17 +7969,37 @@ class PMConversationTests(BoundedPMTest):
 
     def test_w60_drag_in_the_detail_selects_and_copies_like_the_conversation(self):
         async def dragged(ui, copies):
-            left, top, _height = ui._pane_geometry()
-            self.assertEqual(ui._mouse_view(), ui.task_view)
-            lines = ui.task_view.text.splitlines()
+            view = ui.task_view
+            text = view.text
+            lines = text.splitlines()
             row = next(n for n, line in enumerate(lines)
                        if line.startswith('來源：TaskStore'))
+            source = len('\n'.join(lines[:row])) + (1 if row else 0)
+
+            def drawn(ui):
+                # w60_open returns once finish_task_view has set the text, which only
+                # invalidates: the drawing of it comes later, and _pane_geometry() is the
+                # render_info of the last drawing (until then the "讀取中…" detail). Act only
+                # once a drawing shows this text and the press cell is the source row's start.
+                info = ui.task_pane.window.render_info
+                return (view.text == text and info is not None
+                        and ui._pane_geometry() is not None and view.rows_current()
+                        and info.ui_content.line_count == len(view.rows)
+                        and view.offset_at(view.top + row, 0) == source)
+            await self.until(ui, drawn, 'source row drawn')
+            left, top, _height = ui._pane_geometry()
+            self.assertEqual(ui._mouse_view(), ui.task_view)
             y = top + 1 + row
-            await self.w60_mouse(ui, press(left + 1, y), drag(left + 16, y))
+            # Each event is sent only after the one before it was handled (no fixed sleeps).
+            ui.app.input.send_text(press(left + 1, y))
+            await self.until(ui, lambda ui: view.dragging, 'press handled')
+            ui.app.input.send_text(drag(left + 16, y))
+            await self.until(ui, lambda ui: view.selected_range(), 'drag handled')
             self.assertTrue(ui.task_view.dragging)
             self.assertTrue(ui.task_view.selected_range())          # highlighted while dragging
             self.assertFalse(ui.view.selected_range())               # never the hidden chat
-            await self.w60_mouse(ui, release(left + 16, y))
+            ui.app.input.send_text(release(left + 16, y))
+            await self.until(ui, lambda ui: not view.dragging, 'release handled')
             self.assertTrue(ui.task_view.wait_copy())
             line = lines[row]
             self.assertTrue(copies and line.startswith(copies[-1]), (copies, line))
@@ -7988,7 +8008,8 @@ class PMConversationTests(BoundedPMTest):
             self.assertNotIn('Task ID 已複製', ui.status_keys())
             count = len(copies)
             ui.app.input.send_text('\x03')                          # Ctrl-C: copy again
-            await asyncio.sleep(0.1)
+            await self.until(ui, lambda ui: not view.selected_range() or ui.quit_pending,
+                             'Ctrl-C handled')
             self.assertTrue(ui.task_view.wait_copy())
             self.assertEqual(copies[count:], [copies[count - 1]])
             self.assertFalse(ui.task_view.selected_range())
