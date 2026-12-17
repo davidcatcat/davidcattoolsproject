@@ -42,13 +42,23 @@ time-bound kind are removed and replaced by finding the cause.
   moves, the workflow is found disabled, or the PM gives the start up
   with the option --abandon-start of the remote test command, which sends
   nothing and lets the next advance send one new request.
+- P5 (PR 4439) is done: a start request that GitHub clearly refused for a
+  cause llmtool does not name ends its start at once and no longer waits
+  for a run that can never appear; such a refusal has an outcome code of
+  its own, and a refusal because of a rate limit has a different one;
+  advance says in fixed words which of the two it was; the next advance
+  sends one new request; no text of GitHub's answer is kept, shown or
+  recorded.
 
 ## Still counted as unavailable on main, as before
 
 - A listing that cannot be read.
 - A start request that GitHub did not accept.
-- A start request that GitHub refused for any other cause, that was
-  refused because of a rate limit of the request, or that got no answer.
+- A start request that GitHub clearly refused for any other cause, or
+  because of a rate limit: it is still counted, so a refusal that keeps
+  coming still reaches the Owner, but its start is ended at once.
+- A start request that got no answer: it is counted and its start is kept
+  waiting, as before, because the run may exist.
 
 ## Time bound not built
 
@@ -60,9 +70,7 @@ good.
 
 ## Still to cut
 
-1. Telling a rate limit refusal, a request with no answer and a refusal
-   of an unknown kind apart, each with an outcome of its own, which has
-   no package yet.
+Nothing; the code line of this work is complete.
 
 ## Related merged item
 
