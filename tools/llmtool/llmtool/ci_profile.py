@@ -12,6 +12,9 @@ __all__ = ('CiProfile', 'CiProfileError', 'default_profile')
 #: Reject names longer than this many characters.
 _MAX_NAME_LEN = 100
 
+#: The pull request label that asks for the Mac check (#2793).
+_DEFAULT_MAC_LABEL = 'mac-ci'
+
 
 class CiProfileError(ValueError):
     """Profile name rejected during construction.
@@ -48,6 +51,8 @@ class CiProfile:
     macos_check: macOS check
     linux_workflow_file: Linux workflow file name
     macos_workflow_file: macOS workflow file name
+    mac_label: pull request label that asks for the Mac check; a profile
+        built without it has the default (#2793)
     """
 
     linux_code_check: str
@@ -57,6 +62,7 @@ class CiProfile:
     macos_check: str
     linux_workflow_file: str
     macos_workflow_file: str
+    mac_label: str = _DEFAULT_MAC_LABEL
 
     def __post_init__(self):
         for _field in fields(self):
@@ -73,4 +79,5 @@ def default_profile():
         macos_check='check (macOS 3.13)',
         linux_workflow_file='llmtool-linux-ci.yml',
         macos_workflow_file='llmtool-mac-ci.yml',
+        mac_label=_DEFAULT_MAC_LABEL,
     )

@@ -23,6 +23,7 @@ _VALID = {
     'macos_check': 'nightly macos check',
     'linux_workflow_file': 'nightly-linux-ci.yml',
     'macos_workflow_file': 'nightly-mac-ci.yml',
+    'mac_label': 'nightly-mac-label',
 }
 
 

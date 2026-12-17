@@ -412,12 +412,18 @@ def _merge_locked(train_id, store, github_get, gh_runner, root, train_root):
     code = task_advance._merge_checks({}, train_pr, train_head, pr, github_get,
                                       allow_missing_macos=True)
     if code in _MACOS_LABEL_CODES:
-        has_mac_ci = task_advance._has_pr_label(pr, 'mac-ci')
+        # The train resolves no profile: the Mac label comes from the default
+        # profile, the same one _merge_checks just accepted above.
+        try:
+            mac_label = task_advance._resolve_ci_profile().mac_label
+        except mac_full_due.ProfileError:
+            return _refused(task_advance.MERGE_CI_PROFILE_INVALID)
+        has_mac_ci = task_advance._has_pr_label(pr, mac_label)
         if has_mac_ci is None:
             return _refused('MERGE_LABELS_UNAVAILABLE')
         if not has_mac_ci:
             try:
-                labeled = gh_runner(root, ['pr', 'edit', str(train_pr), '--add-label', 'mac-ci'])
+                labeled = gh_runner(root, ['pr', 'edit', str(train_pr), '--add-label', mac_label])
             except Exception:
                 labeled = None
             if labeled is None or getattr(labeled, 'returncode', 1) != 0:

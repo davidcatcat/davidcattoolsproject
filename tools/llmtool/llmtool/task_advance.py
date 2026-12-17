@@ -5343,7 +5343,7 @@ def _merge_once(*, store, record, number, head, pr, events, github_get,
         if import_refusal is not None:
             return import_refusal
     if code in ('MERGE_MACOS_CHECK_MISSING', 'MERGE_MACOS_CHECK_SKIPPED'):
-        has_mac_ci = _has_pr_label(current_pr, 'mac-ci')
+        has_mac_ci = _has_pr_label(current_pr, resolved_profile.mac_label)
         if has_mac_ci is None:
             return _merge_refusal('MERGE_LABELS_UNAVAILABLE')
         if not has_mac_ci:
@@ -5351,7 +5351,8 @@ def _merge_once(*, store, record, number, head, pr, events, github_get,
                 return {'step': 'WAITING_CI', 'codes': [],
                         'result': {'pr': number, 'head': head}}
             try:
-                labeled = gh_runner(root, ['pr', 'edit', str(number), '--add-label', 'mac-ci'])
+                labeled = gh_runner(root, ['pr', 'edit', str(number), '--add-label',
+                                           resolved_profile.mac_label])
             except Exception:
                 labeled = None
             if labeled is None or getattr(labeled, 'returncode', 1) != 0:
@@ -5585,7 +5586,6 @@ def _merge_success(record, number, head, review_version, gh_runner, root, warnin
 MAC_CI_LABEL_NO_RUN = 'MAC_CI_LABEL_NO_RUN'
 MAC_CI_LABEL_NO_RUN_NEXT = ('remove the mac-ci label from the PR, then run advance '
                             'again so it labels the PR again')
-_MAC_CI_LABEL = 'mac-ci'
 _MAC_LABEL_EVENTS_PER_PAGE = 100
 _MAC_LABEL_EVENTS_MAX_PAGES = 10
 _MAC_LABEL_RUNS_PER_PAGE = 100
@@ -5596,8 +5596,8 @@ def _utcnow():
     return datetime.now(timezone.utc)
 
 
-def _mac_label_latest_event_time(number, github_get):
-    """The latest mac-ci labeled event time of the PR, or None when in doubt."""
+def _mac_label_latest_event_time(number, github_get, mac_label):
+    """The latest labeled event time of the profile's Mac label, or None when in doubt."""
     latest = None
     for page in range(1, _MAC_LABEL_EVENTS_MAX_PAGES + 1):
         path = f'issues/{number}/events?per_page={_MAC_LABEL_EVENTS_PER_PAGE}'
@@ -5614,7 +5614,7 @@ def _mac_label_latest_event_time(number, github_get):
                 return None
             label = item.get('label')
             if (item.get('event') == 'labeled' and type(label) is dict and
-                    label.get('name') == _MAC_CI_LABEL):
+                    label.get('name') == mac_label):
                 stamp = _utc_time(item.get('created_at'))
                 if stamp is None:
                     return None
@@ -5672,7 +5672,7 @@ def _mac_label_no_run_stop(number, head, github_get, profile=_UNSET):
         wait = repair_policy.mac_ci_label_no_run_wait_seconds()
         if type(wait) is not int or wait < 1:
             return None
-        labeled_at = _mac_label_latest_event_time(number, github_get)
+        labeled_at = _mac_label_latest_event_time(number, github_get, resolved.mac_label)
         if labeled_at is None:
             return None
         if _utcnow() - labeled_at < timedelta(seconds=wait):
@@ -5732,6 +5732,11 @@ def label_mac_ci_for_skipped_check(*, task_id, store=None, pr_number=None,
     if code != 'MERGE_MACOS_CHECK_SKIPPED':
         return None
     try:
+        # _merge_checks already accepted this profile; any doubt keeps None.
+        mac_label = _resolve_ci_profile(profile).mac_label
+    except Exception:
+        return None
+    try:
         current_pr = get(f'pulls/{number}')
     except Exception:
         return None
@@ -5741,7 +5746,7 @@ def label_mac_ci_for_skipped_check(*, task_id, store=None, pr_number=None,
             current_pr.get('state') not in (None, 'open') or
             current_pr.get('merged') is True or current_pr.get('mergeable') is not True):
         return None
-    has_mac_ci = _has_pr_label(current_pr, _MAC_CI_LABEL)
+    has_mac_ci = _has_pr_label(current_pr, mac_label)
     if has_mac_ci is None:
         return None
     if has_mac_ci:
@@ -5759,7 +5764,7 @@ def label_mac_ci_for_skipped_check(*, task_id, store=None, pr_number=None,
             return _merge_refusal(refused.code)
         try:
             labeled = runner(d6.get('root') or cwd or os.getcwd(),
-                             ['pr', 'edit', str(number), '--add-label', 'mac-ci'])
+                             ['pr', 'edit', str(number), '--add-label', mac_label])
         except Exception:
             labeled = None
         if labeled is None or getattr(labeled, 'returncode', 1) != 0:
@@ -12862,7 +12867,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             codes, result, review_unknown_next = _stop_for_unrecordable(
                 record, stop_claim)
     if (plan and step == 'RUN_TASK_COMPLETE' and number is not None and ci is not None and
-            _has_pr_label(pr, _MAC_CI_LABEL) is True):
+            _has_pr_label(pr, ci.mac_label) is True):
         # #3280: a plan shows the MAC_CI_LABEL_NO_RUN stop the real advance reaches
         # at this step. stop_only never labels; any doubt keeps the plan unchanged.
         # Only a PR that already carries the label can stop, so no other plan reads more.
