@@ -52,22 +52,6 @@ class ProjectCheckRunTests(unittest.TestCase):
             seen_dirs.append(tree_dir)
             (Path(tree_dir) / 'marker.txt').write_text('exported\n', encoding='utf-8')
 
-        # CPython on Linux may add LC_CTYPE during C-locale coercion (PEP 538)
-        # when LANG/LC_ALL/LC_CTYPE are absent from the child environment, and
-        # macOS framework/venv launchers set __PYVENV_LAUNCHER__ before exec.
-        script = (
-            'import os, pathlib; '
-            'names = set(os.environ); '
-            'assert {"PATH", "HOME", "TMPDIR"} <= names, names; '
-            'assert names <= {"PATH", "HOME", "TMPDIR", "LC_CTYPE", "__PYVENV_LAUNCHER__"}, names; '
-            f'assert {_PARENT_MARKER!r} not in os.environ.values(), os.environ; '
-            'assert pathlib.Path("marker.txt").read_text(encoding="utf-8") == "exported\\n"; '
-            'base = os.path.dirname(os.getcwd()); '
-            'assert os.path.isdir(os.environ["HOME"]); '
-            'assert os.path.isdir(os.environ["TMPDIR"]); '
-            'assert os.path.dirname(os.environ["HOME"]) == base; '
-            'assert os.path.dirname(os.environ["TMPDIR"]) == base'
-        )
         parent_env = {name: _PARENT_MARKER for name in _PARENT_ONLY_NAMES}
         recorded_envs = []
 
@@ -76,6 +60,28 @@ class ProjectCheckRunTests(unittest.TestCase):
             return _outcome()
 
         with mock.patch.dict(os.environ, parent_env):
+            # Exclude fixed names and variables CPython/macOS launchers may
+            # inject themselves during exec (PEP 538 LC_CTYPE,
+            # __PYVENV_LAUNCHER__, PYTHONEXECUTABLE).
+            leaked_parent_names = sorted(
+                set(os.environ) - {
+                    'PATH', 'HOME', 'TMPDIR',
+                    'LC_CTYPE', '__PYVENV_LAUNCHER__', 'PYTHONEXECUTABLE',
+                }
+            )
+            script = (
+                'import os, pathlib; '
+                'names = set(os.environ); '
+                'assert {"PATH", "HOME", "TMPDIR"} <= names, names; '
+                f'assert names.isdisjoint({leaked_parent_names!r}), names; '
+                f'assert {_PARENT_MARKER!r} not in os.environ.values(), os.environ; '
+                'assert pathlib.Path("marker.txt").read_text(encoding="utf-8") == "exported\\n"; '
+                'base = os.path.dirname(os.getcwd()); '
+                'assert os.path.isdir(os.environ["HOME"]); '
+                'assert os.path.isdir(os.environ["TMPDIR"]); '
+                'assert os.path.dirname(os.environ["HOME"]) == base; '
+                'assert os.path.dirname(os.environ["TMPDIR"]) == base'
+            )
             recorded = project_check_step.run_project_local_check(
                 _COMMIT, [sys.executable, '-c', 'pass'], export,
                 runner=recording_runner, temp_parent=str(self.temp_parent))
