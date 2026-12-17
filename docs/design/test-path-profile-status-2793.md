@@ -14,12 +14,16 @@ The note's option B is accepted: a small layout value beside the test profile, a
 
 Each piece changes no behaviour for this repository.
 
-1. The layout module with a default equal to this repository's layout and no caller. In work.
-2. The read scope advice, the spec template and the spec preflight script read the layout. Not started.
-3. The main incident store reads the layout. Not started.
-4. The advance module reads the layout for its module search, candidate paths and failing test dependencies. Not started; it waits for other work on the same file.
-5. The submission module reads the layout for the test paths of a remote Task and the Codex Developer prompt. Not started; it waits for other work on the same file.
+1. The layout module with a default equal to this repository's layout. Merged, pull request 4463.
+2. The spec template and the spec preflight script read the layout. Merged, pull request 4467. The read scope advice was left out, because it holds no test folder literal.
+3. The main incident store reads the layout for the folder and keeps its own narrower rule for a module name. Merged, pull request 4466.
+4. The advance module reads the layout in the four places that turn a test module name into paths; each place keeps its own name rule. Merged, pull request 4469.
+5. The submission module reads the layout where it builds a Task's default test commands. Merged, pull request 4468.
+
+## What stays a literal on purpose
+
+The rule for which chat window tests need the Owner's acceptance, the helper files and file pattern of a carried change, the Mac paths, the pattern kept for old importers, the folders of the two repository checks that the failure overlap rule names, the table that maps this repository's source files to their tests, and the default profile itself. These are rules or data about this repository alone.
 
 ## What this does not do
 
-It adds no setting and no way for a project to give its own layout yet; that comes after the callers are wired.
+All five pieces are merged and nothing is left of this work. It adds no setting and no way for a project to give its own layout; that is decided with the work on tests of a registered project.
