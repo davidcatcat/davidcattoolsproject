@@ -1,13 +1,14 @@
 """Network leg of the protected project Git runner (#2793 piece 2).
 
 Implements design note ``docs/design/project-publish-git-2793.md`` §3 (how a
-remote is reached) with three operations and, for now, no caller:
+remote is reached) with three network operations:
 
 - ``read_remote_head``: the head of one branch at the remote (``ls-remote``);
 - ``fetch_commit``: one exact commit into the project's object directory;
 - ``push_commit``: one exact commit to one branch, never forced.
 
-Each takes the registered worktree root and Git common directory, the
+The separate local export borrows only the objects and never signs in.
+Each network operation takes the registered worktree root and Git common directory, the
 project's slug and registered origin list, and a commit or branch name, all as
 arguments. In order, and before any process starts, the inputs are checked:
 the address is built only from the validated slug in its HTTPS form, covered
@@ -61,6 +62,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+from pathlib import Path
 import re
 import shutil
 import stat
@@ -70,6 +72,7 @@ from types import SimpleNamespace
 from . import ai_github_exec
 from . import project_context
 from . import project_git_runner as _runner
+from . import selfdev_local_check as _local
 from .origin_url_check import verify_origin_urls
 from .project_git_runner import ProjectGitError, valid_branch_name
 from .trust import TrustError
@@ -80,6 +83,7 @@ HELPER_UNAVAILABLE = 'PROJECT_GIT_HELPER_UNAVAILABLE'
 PRIVATE_REPOSITORY_FAILED = 'PROJECT_GIT_PRIVATE_REPOSITORY_FAILED'
 REMOTE_ANSWER_INVALID = 'PROJECT_GIT_REMOTE_ANSWER_INVALID'
 PUSH_FAILED = 'PROJECT_GIT_PUSH_FAILED'
+EXPORT_FAILED = 'PROJECT_GIT_EXPORT_FAILED'
 
 # task_advance._publish_run_git runs push, fetch and ls-remote with timeout=30.
 NETWORK_TIMEOUT = 30
@@ -190,10 +194,10 @@ def network_switches(program):
 
 
 @contextlib.contextmanager
-def _private_repository():
+def _private_repository(*, parent=None):
     """A bare repository for one call, mode 0700, removed afterwards."""
     try:
-        made = tempfile.mkdtemp(prefix='llmtool-project-git-')
+        made = tempfile.mkdtemp(prefix='llmtool-project-git-', dir=parent)
     except OSError:
         _stop(PRIVATE_REPOSITORY_FAILED)
     try:
@@ -214,7 +218,130 @@ def _private_repository():
             _stop(PRIVATE_REPOSITORY_FAILED)
         yield private
     finally:
-        shutil.rmtree(made, ignore_errors=True)
+        shutil.rmtree(made, ignore_errors=parent is None)
+
+
+def _export_parent(root, common_dir):
+    # Never use a caller's TMPDIR. Require the system sticky temporary
+    # directory and exclude checkouts and bare or linked Git directories.
+    parent = Path('/tmp').resolve(strict=True)
+    info = parent.stat()
+    if (info.st_uid != 0 or not stat.S_ISDIR(info.st_mode) or
+            not info.st_mode & stat.S_ISVTX):
+        _stop(EXPORT_FAILED)
+    for ancestor in (parent, *parent.parents):
+        if str(ancestor) in (root, common_dir):
+            _stop(EXPORT_FAILED)
+        for marker in ('.git', 'HEAD'):
+            try:
+                (ancestor / marker).lstat()
+            except FileNotFoundError:
+                continue
+            _stop(EXPORT_FAILED)
+    return parent
+
+
+def _export_objects(common_dir):
+    objects = _project_objects(common_dir)
+    if os.pathsep in objects:
+        _stop(EXPORT_FAILED)
+    # Git follows alternates recursively, even in a borrowed object store.
+    try:
+        os.lstat(os.path.join(objects, 'info', 'alternates'))
+    except FileNotFoundError:
+        return objects
+    _stop(EXPORT_FAILED)
+
+
+def _export_entries(raw):
+    """Parse NUL-delimited full-tree records, accepting only file blobs."""
+    entries = {}
+    if raw and not raw.endswith(b'\0'):
+        _stop(EXPORT_FAILED)
+    for record in raw.split(b'\0')[:-1]:
+        header, _, name = record.partition(b'\t')
+        mode, kind, oid = header.split(b' ')
+        if (mode not in _runner._INDEX_MODES or kind != b'blob' or
+                name in entries or any(part in (b'', b'.', b'..', b'.git')
+                                       for part in name.split(b'/'))):
+            _stop(EXPORT_FAILED)
+        object_id = oid.decode('ascii')
+        _check_commit(object_id)
+        entries[name] = mode, object_id
+    return entries
+
+
+def _read_export(private, objects, commit):
+    home = os.path.join(private, 'home')
+    scratch = os.path.join(private, 'tmp')
+    os.mkdir(home, 0o700)
+    os.mkdir(scratch, 0o700)
+    env = _runner._base_env()
+    env.update(HOME=home, TMPDIR=scratch, GIT_DIR=private,
+               GIT_ALTERNATE_OBJECT_DIRECTORIES=objects, GIT_ALLOW_PROTOCOL='')
+
+    def read(*args, limit=_runner._STAGE_LIMIT):
+        data, status = _runner._execute(private, args, env, limit=limit)
+        if status:
+            _stop(EXPORT_FAILED)
+        return data
+
+    settings = read('config', '--list', '-z', '--show-scope', '--includes',
+                    limit=_runner._SETTINGS_LIMIT)
+    check_private_settings(settings, _runner.COMMAND_SETTINGS)
+    if read('cat-file', '-t', commit, limit=64) != b'commit\n':
+        _stop(EXPORT_FAILED)
+    entries = _export_entries(read('ls-tree', '-r', '-z', '--full-tree', commit))
+    archive = os.path.join(private, 'export.tar')
+    with open(archive, 'xb') as handle:
+        handle.write(read('archive', '--format=tar', commit))
+    return entries, archive
+
+
+@contextlib.contextmanager
+def export_commit(root, common_dir, commit):
+    """Yield a verified fresh directory for one commit, removing it on exit."""
+    workspace = None
+    try:
+        try:
+            _check_paths(root, common_dir)
+            _check_commit(commit)
+            objects = _export_objects(common_dir)
+            if not os.path.isdir(root):
+                _stop(EXPORT_FAILED)
+            parent = _export_parent(root, common_dir)
+            workspace = tempfile.mkdtemp(prefix='llmtool-export-', dir=str(parent))
+            tree = os.path.join(workspace, 'tree')
+            os.mkdir(tree, 0o700)
+            with _private_repository(parent=workspace) as private:
+                entries, archive = _read_export(private, objects, commit)
+                _local._unpack_archive(archive, tree)
+            _local._verify_export(tree, entries)
+            # The shared verifier counts files and links. Also reject stray
+            # directories that are not ancestors of any listed blob.
+            directories = set()
+            for name in entries:
+                directory = os.path.dirname(name)
+                while directory and directory not in directories:
+                    directories.add(directory)
+                    directory = os.path.dirname(directory)
+            tree_bytes = os.fsencode(tree)
+            for directory, _, _ in os.walk(tree_bytes):
+                if directory != tree_bytes:
+                    directories.remove(os.path.relpath(directory, tree_bytes))
+            if directories:
+                _stop(EXPORT_FAILED)
+        except Exception:
+            _stop(EXPORT_FAILED)
+        yield tree
+    finally:
+        if workspace is not None:
+            try:
+                removed = _local._remove_tree(workspace)
+            except Exception:
+                _stop(EXPORT_FAILED)
+            if not removed:
+                _stop(EXPORT_FAILED)
 
 
 def _first_difference(got, want):
