@@ -9964,21 +9964,32 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
     # #4344: a spec correction original whose run changed nothing carries the
     # lineage's committed result, as the Claude route does; any other run, or a
     # carry that fails a check or the gate, writes the main record below.
-    if _write_route_committed_carry(store, task['task_id'], expected_developer,
-                                    _route_committed_carry(
-                                        'agy', task, store, registration, snapshot,
-                                        developer, completion, result, write_paths, summary)):
+    # Security review v91 F1: a carry the store refuses as sensitive takes the
+    # sensitive stop below in place of the main write, with the carried text
+    # as the refused artifact; it never falls back to the main record.
+    carry = _route_committed_carry('agy', task, store, registration, snapshot,
+                                   developer, completion, result, write_paths, summary)
+    carry_refusal = None
+    try:
+        carried = _write_route_committed_carry(store, task['task_id'], expected_developer,
+                                               carry)
+    except Exception as exc:
+        carried, carry_refusal = False, exc
+    if carried:
         return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
     try:
+        if carry_refusal is not None:
+            raise carry_refusal
         saved = store.compare_and_update(task['task_id'], expected={'developer': expected_developer},
                                  developer=developer, completion=completion)
     except Exception as exc:
+        refused = (developer.get('artifact') if carry_refusal is None else
+                   carry[0].get('artifact'))
         if (getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE' and
-                type(developer.get('artifact')) is str):
+                type(refused) is str):
             # #3839: the final pre-write screen should already have refused this
             # exact artifact; this keeps the same text-free record if the store
             # refuses it first, and strips every provider-derived text field.
-            refused = developer['artifact']
             try:
                 developer.update(artifact=None, artifact_sha256=None)
                 saved = _persist_developer_output_rejection(
@@ -10624,14 +10635,19 @@ def _write_route_committed_carry(store, task_id, expected_developer, carry):
     """#4344: write a route carry by compare-and-set; True when it is stored.
 
     The dispatch gate validates the write (COMMITTED_RESULT_CARRY). A refused
-    or failed write returns False, and the route then writes its main record."""
+    or failed write returns False, and the route then writes its main record.
+    Security review v91 F1: a sensitive-content refusal of the carried result
+    is raised instead, so the route stops as on main for its own refused
+    result and never writes its main record after it."""
     if carry is None:
         return False
     try:
         store.compare_and_update(task_id, expected={'developer': expected_developer},
                                  developer=carry[0], completion=carry[1])
         return True
-    except Exception:
+    except Exception as exc:
+        if getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE':
+            raise
         try:
             return store.get(task_id).get('developer') == carry[0]
         except Exception:

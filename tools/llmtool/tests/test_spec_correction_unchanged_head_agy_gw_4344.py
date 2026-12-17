@@ -13,17 +13,26 @@ that changes nothing; a worktree with something uncommitted, a path outside the
 write list or another Task's result; a second carry beyond the gate's limit;
 and a run that is not a spec correction original, which records what it
 records on main with no additional Git call.
+
+Security review v91 F1: when the store refuses the carried result as sensitive
+content, each route stops as it stops on main for its own refused result, with
+no fallback write of its main record; any other refusal of the carry still
+falls back to that record.
 """
+import copy
 import dataclasses
 import hashlib
 import inspect
+import json
 import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
-from llmtool import repair_policy, task_submission_cli as cli, worker_dispatch as wd
+from llmtool import repair_policy, task_store, task_submission_cli as cli, worker_dispatch as wd
+from llmtool.errors import LLMToolError
 
 import test_agy_route_wiring as agy_wiring
+import test_gw_agent_route_wiring as gw_wiring
 import test_spec_correction_unchanged_head_4344 as piece1
 
 ROUTES = ('agy', 'gw-agent')
@@ -180,6 +189,28 @@ def _run_carry(route, *, task=None, extra_records=None, developer=None, reply=RE
 
 def _allowed(worker):
     return wd.PolicyDecision(worker, True, 'OWNER_POLICY_ALLOWED', None)
+
+
+# A plain marker for the refused carried text (never credential-shaped): the
+# store refusal is injected, so only its absence from the record is checked.
+SENTINEL = 'CARRY-SCREEN-SENTINEL-4344'
+SENTINEL_DIFF = 'diff --git a/src.py b/src.py\n+' + SENTINEL + '\n'
+
+
+def _sensitive_refusal():
+    """The error the store raises when its screen refuses an artifact."""
+    try:
+        task_store._fail('TASK_STORE_ARTIFACT_SENSITIVE')
+    except LLMToolError as exc:
+        return exc
+    raise AssertionError('the store refusal was not raised')
+
+
+def _is_carry_write(updates):
+    developer = updates.get('developer')
+    callback = developer.get('direct_result_callback') if type(developer) is dict else None
+    evidence = callback.get('evidence') if type(callback) is dict else None
+    return type(evidence) is dict and 'carried_result' in evidence
 
 
 class RouteCarryTests(unittest.TestCase):
@@ -391,14 +422,15 @@ class AgyDelegateCarryTests(unittest.TestCase):
     def tearDownClass(cls):
         agy_wiring.tearDownModule()
 
-    def _run(self, task_fields=None):
+    def _run(self, task_fields=None, *, refuse_write=None, diff=None):
         harness = agy_wiring.AgyRouteWiringTests(
             'test_agy_success_records_response_and_emits_direct_result_event')
         bases = []
+        diff = self.DIFF if diff is None else diff
 
         def worktree_diff(_root, base):
             bases.append(base)
-            return ([], b'') if base == self.HEAD else (['src.py'], self.DIFF)
+            return ([], b'') if base == self.HEAD else (['src.py'], diff)
 
         git = Mock(return_value='')
         committed = Mock(return_value=['src.py'])
@@ -408,7 +440,8 @@ class AgyDelegateCarryTests(unittest.TestCase):
              patch.object(cli.task_completion, '_committed_changed_paths', committed):
             status, task, events, _prompts = harness._run_agy_delegate(
                 summary=REPLY, worktree_diff=worktree_diff,
-                record_fields={'source_sha': BASE}, task_fields=task_fields)
+                record_fields={'source_sha': BASE}, task_fields=task_fields,
+                refuse_write=refuse_write)
         # Each Git command by name: main's own call (the skill card delivery
         # checks its commit is present) is counted apart from the carry's.
         commands = [call.args[1][0] for call in git.call_args_list]
@@ -446,6 +479,49 @@ class AgyDelegateCarryTests(unittest.TestCase):
         # Only main's own Git call: the carry adds none.
         self.assertEqual((bases, git_commands, committed_calls), ([self.HEAD], ['cat-file'], 0))
 
+    def _refusing(self, refusal):
+        """A store write hook refusing the carry write with ``refusal()``."""
+        attempts = []
+
+        def refuse_write(updates):
+            if _is_carry_write(updates):
+                attempts.append('carry')
+                return refusal()
+            developer = updates.get('developer')
+            attempts.append(developer.get('state') if type(developer) is dict else None)
+            return None
+        return attempts, refuse_write
+
+    def test_sensitive_refusal_of_the_carry_stops_as_main_with_no_main_write(self):
+        attempts, refuse_write = self._refusing(_sensitive_refusal)
+        status, task, events, *_rest = self._run(
+            {'continues': PREDECESSOR, 'response': _psc_response('agy')},
+            refuse_write=refuse_write, diff=SENTINEL_DIFF.encode())
+        developer = task['developer']
+        self.assertEqual((status, events), (1, []))
+        # Main's sensitive stop (#3839): the text-free refusal record only.
+        self.assertEqual((developer['state'], developer['error_code'],
+                          developer['artifact'], developer['artifact_sha256']),
+                         ('DEVELOPER_OUTPUT_REJECTED', 'DEVELOPER_OUTPUT_SENSITIVE',
+                          None, None))
+        self.assertNotIn('reported', developer)
+        self.assertEqual(attempts[attempts.index('carry'):],
+                         ['carry', 'DEVELOPER_OUTPUT_REJECTED'])
+        self.assertNotIn(SENTINEL, json.dumps(task))
+
+    def test_other_refusal_of_the_carry_still_writes_the_main_record(self):
+        attempts, refuse_write = self._refusing(task_store.TaskStoreConflict)
+        status, task, events, *_rest = self._run(
+            {'continues': PREDECESSOR, 'response': _psc_response('agy')},
+            refuse_write=refuse_write)
+        developer = task['developer']
+        self.assertEqual((status, len(events)), (0, 1))
+        self.assertEqual((developer['state'], developer['source_sha'], developer['artifact']),
+                         ('DEVELOPER_RESPONDED', self.HEAD, ''))
+        self.assertNotIn('carried_result', developer['direct_result_callback']['evidence'])
+        self.assertEqual(attempts[attempts.index('carry'):],
+                         ['carry', 'DEVELOPER_RESPONDED'])
+
 
 class GwAgentDelegateCarryTests(unittest.TestCase):
     """The home LLM delegate writes the carry inside the result write step."""
@@ -468,6 +544,65 @@ class GwAgentDelegateCarryTests(unittest.TestCase):
                       source[carry:main_write])
         self.assertIn("getattr(result, 'summary', None)", source[carry:main_write])
         self.assertEqual(source.count('return run_task_direct_result_event('), 1)
+
+
+class GwAgentSensitiveCarryTests(unittest.TestCase):
+    """The home LLM delegate (real store harness) when the carry is refused as sensitive.
+
+    The carry is injected in place of _route_committed_carry and the store
+    refusal by a store wrapper; the write step and its stop are the real ones."""
+
+    @classmethod
+    def setUpClass(cls):
+        gw_wiring.setUpModule()
+
+    @classmethod
+    def tearDownClass(cls):
+        gw_wiring.tearDownModule()
+
+    def test_sensitive_refusal_of_the_carry_stops_as_main_with_no_main_write(self):
+        harness = gw_wiring.GwAgentRealStoreTests(
+            'test_sensitive_artifact_refusal_records_its_cause')
+        harness.setUp()
+        self.addCleanup(harness.doCleanups)
+        attempts = []
+
+        def carry(_profile, _task, _store, _registration, _snapshot, developer,
+                  completion, *_args, **_kwargs):
+            return (dict(copy.deepcopy(developer), artifact=SENTINEL_DIFF,
+                         artifact_sha256=hashlib.sha256(SENTINEL_DIFF.encode()).hexdigest()),
+                    copy.deepcopy(completion))
+
+        def wrap_store(base):
+            class _Store:
+                def __getattr__(self, name):
+                    return getattr(base, name)
+
+                def compare_and_update(self, task_id, *, expected, **updates):
+                    developer = updates.get('developer')
+                    if type(developer) is dict and developer.get('artifact') == SENTINEL_DIFF:
+                        attempts.append('carry')
+                        raise _sensitive_refusal()
+                    attempts.append(developer.get('state') if type(developer) is dict
+                                    else None)
+                    return base.compare_and_update(task_id, expected=expected, **updates)
+            return _Store()
+
+        with patch.object(cli, '_route_committed_carry', side_effect=carry), \
+             patch.object(cli, 'run_task_direct_result_event') as callback:
+            code, task = harness._delegate('gw-agent-carry-sensitive.md',
+                                           wrap_store=wrap_store)
+        callback.assert_not_called()
+        developer = task['developer']
+        self.assertEqual(code, 1)
+        # Main's stop for its own result refused as sensitive (#2532).
+        self.assertEqual((developer['state'], developer['error_code'],
+                          developer['error_cause'], developer['artifact']),
+                         ('DEVELOPER_OUTCOME_UNKNOWN', 'DEVELOPER_RESULT_PERSISTENCE_REJECTED',
+                          'TASK_STORE_ARTIFACT_SENSITIVE', None))
+        self.assertIn('carry', attempts)
+        self.assertNotIn('DEVELOPER_RESPONDED', attempts[attempts.index('carry'):])
+        self.assertNotIn(SENTINEL, json.dumps(task))
 
 
 if __name__ == '__main__':

@@ -123,10 +123,11 @@ class AgyRouteWiringTests(unittest.TestCase):
                           fetch_result=True, record_fields=None, task_project=None,
                           owner_ref=('https://github.com/davidcatcat/davidcattoolsproject/'
                                      'issues/289#issuecomment-1'),
-                          task_fields=None, worktree_diff=None):
+                          task_fields=None, worktree_diff=None, refuse_write=None):
         # #4344: task_fields adds fields to the stored Task (a continuation's
         # continues and response); worktree_diff answers each worktree diff
-        # read by its base revision.
+        # read by its base revision; refuse_write, given a write's updates,
+        # returns the error the store raises for it, or None to store it.
         # #1502 WP-F: role cards go through the real build_role_cards(); only
         # its Git object reads are served in memory.
         if card_git is None:
@@ -172,6 +173,9 @@ class AgyRouteWiringTests(unittest.TestCase):
             def compare_and_update(self, _task_id, *, expected, **updates):
                 if any(self.task.get(key) != value for key, value in expected.items()):
                     raise TaskStoreConflict()
+                refusal = None if refuse_write is None else refuse_write(updates)
+                if refusal is not None:
+                    raise refusal
                 if (fail_success_persist and
                         updates.get('developer', {}).get('state') == 'DEVELOPER_RESPONDED'):
                     raise RuntimeError('simulated persistence rejection')
