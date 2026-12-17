@@ -13,22 +13,26 @@ This page records the state of the command decision work, built on the design no
 - PR 4369 lets the place selection name the points a remote run must prove and decide from the host's returned evidence.
 - PR 4379 lets the place selection decide a local run's commands from that run's own boundary proof.
 - PR 4405 wires remote Claude dispatch to the host proof. The host checks the required points before launch and the delegate records the decision from that attempt's evidence.
+- PR 4417: the local home LLM delegate records the decision from the current run's checked proof before the gateway task file is written. Writes, reads and Git must be confined. The local boundary leaves the network open, so the setting must explicitly accept network use for this role and place. A failed proof or record write stops launch. With commands off or legacy settings, the delegate writes no decision record.
 
 ## In flight, not merged
 
-- The local home LLM delegate records the decision from the current run's checked proof before the gateway task file is written. Writes, reads and Git must be confined. The local boundary leaves the network open, so the setting must explicitly accept network use for this role and place. A failed proof or record write stops launch. With commands off or legacy settings, the delegate writes no decision record.
+- The check-only mode of the settings converter reads the new pair of settings files as the runtime does and answers OK or the refusal without writing anything or printing a setting value.
 
 ## Advisor rulings
 
 - Local Claude keeps its pre-launch refusal. Its boundary leaves the network open and the rule admits no local network acceptance for Claude. No local Claude wiring is planned.
-- The home LLM no-shell rule stays in force. This change leaves commands off. The rule text changes in a separate pull request before the settings change.
+- The home LLM no-shell rule stays in force. The rule text was changed in pull requests 4425 and 4426, and it now says that the home LLM has no shell unless the Owner's setting turns commands on for it at the local place; those pull requests change text only and turn nothing on.
+- On 2026-12-18 the Advisor ruled that no machine is moved to the paired settings before the check-only mode and a written move procedure exist, because the converter writes no network acceptance, makes no backup, and cannot convert back after a hand edit.
 
 ## Still to cut, in this order
 
-1. Update the home LLM rule text in its own pull request.
-2. Only on the Owner's word, move the machine to the paired settings and configure home LLM commands with local network acceptance.
+1. The check-only mode of the converter (in work).
+2. A written move procedure with backup and the way back.
+3. A proof path for the OpenCode Developer on a remote host; whether network use is accepted for it there is an open Owner question.
+4. Only on the Owner's word, move the machine to the paired settings and configure home LLM commands with local network acceptance.
 
-OpenCode, Codex and AGY keep their command refusals.
+Codex and AGY keep their command refusals.
 
 ## Owner decisions recorded on the Issue
 
