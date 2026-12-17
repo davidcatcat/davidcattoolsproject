@@ -104,18 +104,27 @@ Each one is a pull request:
     of steps: the result is recorded by the lifecycle script's project
     mode with that script's own protected Git. llmtool's own repository
     behaves as before.
-4. The push and the GitHub command line tool in project mode. Not
-   started: it waits for the Owner's authorization to write to a
-   project's repository.
+4. The push and the GitHub command line tool in project mode. The
+   Owner has allowed this piece to be built (the answer to decision
+   sheet 2, relayed by the PM on the Issue 2793). It is cut in two
+   parts, the push first and the pull request second, and neither is
+   started. Its limits: only a registered project, only the Task's
+   own branch and never the default branch, no force, no merge, and
+   the project's declared permissions are checked first.
 5. The guidance refusal in project mode is done inside piece 3b for
    the publish step.
 
-Piece 4 is not started. None of this runs publish for any project: on
-main, publish in project mode ends before the push.
+Piece 4 is allowed and not started. On main, publish in project mode
+still ends before the push, and none of this runs publish for any
+project.
 
 ## The authorization boundary
 
-Building and testing these pieces needs no new authorization. Writing to
-a project's repository has no authorization, as the design note's first
-lines recall. Running publish for a real project waits for the Owner's
-decision.
+Building and testing every piece, piece 4 included, is allowed.
+Building piece 4 runs nothing against a real repository: its tests use
+throwaway repositories. The first real use of publish on a real
+project waits for the Owner's word naming that project. Merging in a
+project's repository, registering a project, and any credential or
+account are not covered by the Owner's answer. Until the work recorded
+on the Issue 4478 is merged (programs started in a project worktree
+before publish), no Task of a registered project is dispatched.
