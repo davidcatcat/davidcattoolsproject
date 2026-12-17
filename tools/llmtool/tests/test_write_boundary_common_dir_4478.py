@@ -181,6 +181,32 @@ class WriteBoundaryCommonDirTests(unittest.TestCase):
         with mock.patch('subprocess.check_output', side_effect=_fail_if_git_started):
             copy.prepare(root, ['out.txt'])
 
+    def test_given_common_dir_without_read_policy_starts_no_git(self):
+        root = self.home / 'repo'
+        git_dir = root / '.git'
+        git_dir.mkdir(parents=True)
+        with mock.patch('subprocess.check_output', side_effect=_fail_if_git_started):
+            boundary = SandboxExecBoundary(
+                executable=sys.executable,
+                tmpdir=str(self.home),
+                common_dir=str(git_dir),
+            )
+            prefix, digest = boundary.prepare(root, ['out.txt'])
+            self.assertEqual(prefix[:2], [sys.executable, '-p'])
+            self.assertEqual(len(digest), 64)
+            with self.assertRaises(ValueError):
+                boundary._policy(root, ['.git/config'], [])
+            proof = boundary.verify(
+                root,
+                ['out.txt'],
+                runner=lambda argv, *_a: (
+                    (0 if 'os.link' in argv[-1] or 'Path("/dev/null")' in argv[-1] or 'out.txt' in argv[-1] else 1),
+                    b'',
+                    b'',
+                ),
+            )
+        self.assertTrue(proof['verified'])
+
     def test_other_platform_accepts_and_ignores_common_dir(self):
         boundary = for_platform('linux', common_dir='relative/ignored')
         self.assertIsInstance(boundary, UnsupportedBoundary)
