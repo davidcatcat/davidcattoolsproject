@@ -32,6 +32,11 @@ the role.
 - There is no proof path for it. If the setting asks for commands, the run is
   refused; if it does not, the run is made without commands.
 - A move therefore ends OpenCode's remote commands.
+- The converter carries the old request for remote commands over into the pair,
+  so right after a conversion every OpenCode run on a remote host is refused
+  until that request is taken out by hand; and under the pair OpenCode goes to
+  the local place only when the hosts are full, never because a host cannot be
+  reached.
 
 ### Claude Developer, at the local place
 
@@ -40,9 +45,8 @@ the role.
 
 ### Home LLM, at the local place
 
-- With the piece in flight as pull request 4417, commands only on a complete
-  proof of the run plus the setting and its network acceptance.
-- Before that piece is merged, never.
+- Commands only on a complete proof of the run plus the setting and its network
+  acceptance; with no such setting, never.
 
 ### AGY and Codex Developer
 
@@ -55,10 +59,29 @@ the role.
 - The rule admits the network acceptance only for the Home LLM at local places
   and for the Claude Developer at remote hosts.
 
+## What the converter does and does not do
+
+- It writes the pair from the old files and leaves the old files where they
+  are; it makes no backup.
+- It writes no network acceptance, so right after a conversion a Claude
+  Developer run on a remote host with commands asked for is refused, until the
+  acceptance list is added by hand.
+- Any hand edit makes the pair disagree with the old files, so the old files
+  must be taken away before the first hand edit.
+- After a hand edit the converter cannot convert the pair back to old files;
+  only a copy of the old files kept beforehand can restore them.
+- Its preview prints private setting values and is for the machine's user only;
+  it is never pasted into an Issue or a pull request.
+- A mistake in a hand edit refuses every Developer dispatch and every exact-head
+  test read and can stop the PM runtime from opening.
+
 ## About the move itself
 
-- An incomplete pair of settings files is refused, and so is a pair beside old
-  files that are still present.
+- The old files may stay beside the pair as long as the two say the same; the
+  pair is refused only when it disagrees with old files that are still present;
+  an incomplete pair is always refused.
 - A machine is moved only on the Owner's word.
 - The rule text that says the Home LLM has no shell is changed in its own pull
   request, before any setting that turns home LLM commands on is written.
+- The Advisor ruled on 2026-12-18 that no machine is moved before a check-only
+  mode of the converter and a written move procedure exist.
