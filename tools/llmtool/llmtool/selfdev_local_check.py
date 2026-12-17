@@ -62,6 +62,7 @@ __all__ = [
     'SELFDEV_LOCAL_TREE_DIRTY',
     'SelfdevLocalCheckError',
     'SelfdevLocalCheckResult',
+    'run_exported_local_check',
     'run_selfdev_local_check',
 ]
 
@@ -151,10 +152,7 @@ def _refuse(code):
     raise SelfdevLocalCheckError(code)
 
 
-def _checked_inputs(repository, commit, argv, timeout_seconds, max_output_bytes, env):
-    if (type(repository) is not str or not repository or '\x00' in repository or
-            not os.path.isabs(repository)):
-        _refuse(SELFDEV_LOCAL_INPUT_INVALID)
+def _checked_run_inputs(commit, argv, timeout_seconds, max_output_bytes, env):
     if type(commit) is not str or _COMMIT_ID.match(commit) is None:
         _refuse(SELFDEV_LOCAL_INPUT_INVALID)
     if type(argv) not in (list, tuple) or not argv:
@@ -183,6 +181,13 @@ def _checked_inputs(repository, commit, argv, timeout_seconds, max_output_bytes,
     if any(name not in ALLOWED_ENV_NAMES for name in checked):
         _refuse(SELFDEV_LOCAL_ENV_NOT_ALLOWED)
     return checked
+
+
+def _checked_inputs(repository, commit, argv, timeout_seconds, max_output_bytes, env):
+    if (type(repository) is not str or not repository or '\x00' in repository or
+            not os.path.isabs(repository)):
+        _refuse(SELFDEV_LOCAL_INPUT_INVALID)
+    return _checked_run_inputs(commit, argv, timeout_seconds, max_output_bytes, env)
 
 
 def _git_environment():
@@ -478,20 +483,9 @@ def _remove_tree(path):
     return not os.path.lexists(path)
 
 
-def _run(repository, commit, argv, timeout_seconds, max_output_bytes, env, runner,
-         temp_parent):
-    caller_env = _checked_inputs(
-        repository, commit, argv, timeout_seconds, max_output_bytes, env)
-    if runner is None:
-        runner = local_check_runner.run_local_check
-    elif not callable(runner):
-        _refuse(SELFDEV_LOCAL_INPUT_INVALID)
-    program = _git_program()
-    root = _checked_repository(program, repository)
-    _check_commit(program, root, commit)
-    _check_clean(program, root)
-    parent = _checked_temp_parent(temp_parent, _worktree_roots(program, root))
-
+def _run_in_copy(commit, argv, export, timeout_seconds, max_output_bytes,
+                 caller_env, runner, temp_parent, forbidden_roots):
+    parent = _checked_temp_parent(temp_parent, forbidden_roots)
     if not _ACTIVE.acquire(blocking=False):
         _refuse(SELFDEV_LOCAL_BUSY)
     process_lock = _CrossProcessLock(parent)
@@ -507,14 +501,7 @@ def _run(repository, commit, argv, timeout_seconds, max_output_bytes, env, runne
                 os.mkdir(directory, 0o700)
         except OSError:
             _refuse(SELFDEV_LOCAL_EXPORT_FAILED)
-        archive_path = os.path.join(base, 'export.tar')
-        _write_archive(program, root, commit, archive_path)
-        _unpack_archive(archive_path, tree_dir)
-        _verify_export(tree_dir, _tree_entries(program, root, commit))
-        try:
-            os.unlink(archive_path)
-        except OSError:
-            _refuse(SELFDEV_LOCAL_EXPORT_FAILED)
+        export(tree_dir)
         try:
             outcome = runner(list(argv), tree_dir, timeout_seconds, max_output_bytes,
                              _check_environment(caller_env, home_dir, scratch_dir))
@@ -534,6 +521,63 @@ def _run(repository, commit, argv, timeout_seconds, max_output_bytes, env, runne
             # way out: the caller must know the directory still exists.
             raise SelfdevLocalCheckError(SELFDEV_LOCAL_CLEANUP_FAILED) from None
     return result
+
+
+def _run(repository, commit, argv, timeout_seconds, max_output_bytes, env, runner,
+         temp_parent):
+    caller_env = _checked_inputs(
+        repository, commit, argv, timeout_seconds, max_output_bytes, env)
+    if runner is None:
+        runner = local_check_runner.run_local_check
+    elif not callable(runner):
+        _refuse(SELFDEV_LOCAL_INPUT_INVALID)
+    program = _git_program()
+    root = _checked_repository(program, repository)
+    _check_commit(program, root, commit)
+    _check_clean(program, root)
+    roots = _worktree_roots(program, root)
+
+    def export(tree_dir):
+        archive_path = os.path.join(os.path.dirname(tree_dir), 'export.tar')
+        _write_archive(program, root, commit, archive_path)
+        _unpack_archive(archive_path, tree_dir)
+        _verify_export(tree_dir, _tree_entries(program, root, commit))
+        try:
+            os.unlink(archive_path)
+        except OSError:
+            _refuse(SELFDEV_LOCAL_EXPORT_FAILED)
+
+    return _run_in_copy(
+        commit, argv, export, timeout_seconds, max_output_bytes, caller_env,
+        runner, temp_parent, roots)
+
+
+def run_exported_local_check(commit, argv, export, *, timeout_seconds,
+                             max_output_bytes, env=None, runner=None,
+                             temp_parent=None):
+    """Run one check on an already-exported copy supplied by ``export``.
+
+    ``commit`` is a full lower-case hexadecimal commit id. ``argv`` is the
+    check command. ``export`` is a callable taking the empty target directory
+    path and populating it with the verified export. ``env``, ``runner`` and
+    ``temp_parent`` behave as in ``run_selfdev_local_check``.
+    """
+    try:
+        caller_env = _checked_run_inputs(
+            commit, argv, timeout_seconds, max_output_bytes, env)
+        if not callable(export):
+            _refuse(SELFDEV_LOCAL_INPUT_INVALID)
+        if runner is None:
+            runner = local_check_runner.run_local_check
+        elif not callable(runner):
+            _refuse(SELFDEV_LOCAL_INPUT_INVALID)
+        return _run_in_copy(
+            commit, argv, export, timeout_seconds, max_output_bytes,
+            caller_env, runner, temp_parent, ())
+    except SelfdevLocalCheckError as refusal:
+        raise SelfdevLocalCheckError(refusal.code) from None
+    except Exception:
+        raise SelfdevLocalCheckError(SELFDEV_LOCAL_INTERNAL) from None
 
 
 def run_selfdev_local_check(repository, commit, argv, *, timeout_seconds,
