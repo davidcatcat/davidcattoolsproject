@@ -43,6 +43,7 @@ if HERE not in sys.path:
 
 import llmtool_monitor as monitor  # noqa: E402  (the shared monitor data source)
 import llmtool_board_term as board_term  # noqa: E402  (Terminal page, #3416)
+import llmtool_board_meeting as board_meeting  # noqa: E402  (advisor meeting room)
 
 WEB_DIR = os.path.join(HERE, "llmtool_board_web")
 TASKS_DIR = monitor.LLMTOOL_TASKS
@@ -2457,6 +2458,8 @@ STATIC = {
     "pixel.js": "text/javascript; charset=utf-8",
     "board_view.js": "text/javascript; charset=utf-8",
     "office_cat.js": "text/javascript; charset=utf-8",
+    "meeting.js": "text/javascript; charset=utf-8",
+    "meeting.css": "text/css; charset=utf-8",
 }
 # The monitor's policy, except that a page of this same server may frame the board.
 BOARD_CSP = ("default-src 'none'; frame-ancestors 'none'; form-action 'none'; "
@@ -2508,6 +2511,10 @@ class BoardRequestHandler(monitor.StateRequestHandler):
         from urllib.parse import parse_qsl
         return "/".join(pieces[2:]), dict(parse_qsl(query, keep_blank_values=True))
 
+    def _meetings(self):
+        """The advisor meeting room, or None where this server has none."""
+        return None if self.server.mode == "terminal" else getattr(self.server, "meetings", None)
+
     def _send_terminal_page(self, send_body: bool) -> None:
         self._send_page("terminal.html", board_term.page_csp(self.server.server_port), send_body)
 
@@ -2533,6 +2540,8 @@ class BoardRequestHandler(monitor.StateRequestHandler):
         name = route[0]
         if name in board_term.POST_OPS and self.server.mode != "board":
             board_term.post(self, name, self.server.term_state_dir)
+        elif name in board_meeting.POST_OPS and self._meetings() is not None:
+            board_meeting.post(self, name, self._meetings())
         elif name == "notices-clear" and self.server.mode != "terminal" and self.server.clear_notices:
             # Same-origin only, like the terminal POST routes; the body is not read.
             if not board_term.same_origin(self):
@@ -2599,6 +2608,14 @@ class BoardRequestHandler(monitor.StateRequestHandler):
         elif name == "board.json":
             self._send_reply(200, self.server.get_bytes(), "application/json",
                              send_body=send_body)
+        elif name in ("meeting", "meeting.json") and self._meetings() is None:
+            self._send_reply(404, b"Not Found\n", send_body=send_body)
+        elif name == "meeting":
+            # The advisor meeting room (Owner 2026-12-14); its routes are in
+            # llmtool_board_meeting.
+            self._send_page("meeting.html", BOARD_CSP, send_body)
+        elif name == "meeting.json":
+            board_meeting.state(self, query, self._meetings(), send_body)
         elif name in STATIC:
             self._send_reply(200, _static(name), STATIC[name], send_body=send_body)
         else:
@@ -2642,7 +2659,7 @@ def board_token(path: str = TOKEN_FILE, renew: bool = False) -> str:
 
 def make_board_server(get_bytes, port: int = 0, token: str | None = None,
                       term_state_dir: str | None = None, mode: str = "both",
-                      terminal_port: int = 0, clear_notices=None):
+                      terminal_port: int = 0, clear_notices=None, meetings=None):
     """``mode`` "board" needs ``terminal_port``: where the terminal server listens."""
     if mode not in ("both", "board", "terminal") or (mode == "board") != bool(terminal_port):
         raise ValueError("mode")
@@ -2652,6 +2669,7 @@ def make_board_server(get_bytes, port: int = 0, token: str | None = None,
     server.term_state_dir = term_state_dir or board_term.term.STATE_DIR
     server.mode = mode
     server.clear_notices = clear_notices
+    server.meetings = meetings
     server.terminal_port = terminal_port
     server.terminal_url = f"http://127.0.0.1:{terminal_port}/{token}/terminal" if terminal_port else ""
     return server, f"http://127.0.0.1:{server.server_port}/{token}/"
@@ -2674,7 +2692,7 @@ PHONE_NETWORKS = tuple(ipaddress.ip_network(net) for net in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"))
 PHONE_PAGES = {"": "home.html", "home": "home.html", "board": "board.html",
                "office": "office.html"}
-PHONE_STATIC = tuple(name for name in STATIC if not name.startswith("terminal"))
+PHONE_STATIC = tuple(name for name in STATIC if not name.startswith(("terminal", "meeting")))
 
 
 def phone_host(text: str) -> str:
@@ -2864,6 +2882,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="also serve the read-only pages (no terminal) on this private "
                              "address of this machine, for a phone on the same network; "
                              "plain HTTP with its own access value. Default: off")
+    parser.add_argument("--no-meeting", action="store_true",
+                        help="do not serve the advisor meeting room")
+    parser.add_argument("--meeting-claude-home", default="",
+                        help="Claude account directory the meeting room's Claude advisor uses "
+                             "(default: this process's own)")
+    parser.add_argument("--meeting-codex-home", default="",
+                        help="Codex account directory the meeting room's Codex advisor uses "
+                             "(default: this process's own)")
     parser.add_argument("--phone-port", type=int, default=PHONE_PORT,
                         help=f"port of the phone view (default {PHONE_PORT})")
     args = parser.parse_args(argv)
@@ -2906,7 +2932,11 @@ def main(argv: list[str] | None = None) -> int:
     server, url = make_board_server(board.get_bytes, args.port, token=token,
                                     mode="board" if args.terminal_port else "both",
                                     terminal_port=args.terminal_port,
-                                    clear_notices=board.clear_notices)
+                                    clear_notices=board.clear_notices,
+                                    meetings=None if args.no_meeting else
+                                    board_meeting.advisor_meeting.MeetingRoom(
+                                        claude_home=args.meeting_claude_home or None,
+                                        codex_home=args.meeting_codex_home or None))
     stop = threading.Event()
     threading.Thread(target=board.run_forever, args=(stop,), daemon=True).start()
     if ci is not None:
