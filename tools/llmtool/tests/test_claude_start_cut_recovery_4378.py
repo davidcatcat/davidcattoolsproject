@@ -62,6 +62,20 @@ class ClaudeStartCutRecoveryTests(unittest.TestCase):
         self.assertEqual(store.get(task_id)['developer']['dispatch_boundary'], phase)
         return store, args
 
+    def _legacy_no_boundary(self):
+        src_store, src_args = self._interrupt('PREPARED')
+        src = src_store.get(src_args.task_id)
+        dev = dict(src['developer'])
+        dev.pop('dispatch_boundary')
+        dev.pop('card_delivery', None)
+        store = self._new_store()
+        task_id = task_store.new_id()
+        store.create(fixture._task_record(task_id))
+        store.d6_bind_compare_and_update(
+            task_id, executor_task_id=fixture.D6, expected={'developer': None},
+            developer=dev, completion=src['completion'])
+        return store, self._delegate_args(task_id)
+
     def test_retry_start_recovers_prepared_dispatching_and_counts_as_one_retry(self):
         store, args = self._interrupt('PREPARED')
         before = store.get(args.task_id)
@@ -153,14 +167,13 @@ class ClaudeStartCutRecoveryTests(unittest.TestCase):
         base = store.get(args.task_id)
 
         # Legacy record with no dispatch_boundary: refused by retry-start.
-        no_boundary = dict(base['developer'])
-        no_boundary.pop('dispatch_boundary')
-        saved_no_boundary = store.update(args.task_id, developer=no_boundary)
+        legacy_store, legacy_args = self._legacy_no_boundary()
+        saved_no_boundary = legacy_store.get(legacy_args.task_id)
         with self.assertRaisesRegex(LLMToolError, 'START_RETRY_NOT_START_FAILURE'):
             cli.run_task_retry_start(
-                self._retry_args(args.task_id), store=store, route_runner=remote._never,
-                d6_unchanged=_clean_probe)
-        self.assertEqual(store.get(args.task_id), saved_no_boundary)
+                self._retry_args(legacy_args.task_id), store=legacy_store,
+                route_runner=remote._never, d6_unchanged=_clean_probe)
+        self.assertEqual(legacy_store.get(legacy_args.task_id), saved_no_boundary)
 
         # Execution facts or result fields: refused by retry_checks.
         execution = dict(
@@ -217,11 +230,8 @@ class ClaudeStartCutRecoveryTests(unittest.TestCase):
     def test_store_refuses_starting_and_no_boundary_on_real_store(self):
         for kind in ('starting', 'no_boundary'):
             with self.subTest(kind=kind):
-                store, args = self._interrupt('STARTING' if kind == 'starting' else 'PREPARED')
-                if kind == 'no_boundary':
-                    dev = dict(store.get(args.task_id)['developer'])
-                    dev.pop('dispatch_boundary')
-                    store.update(args.task_id, developer=dev)
+                store, args = (self._interrupt('STARTING') if kind == 'starting'
+                               else self._legacy_no_boundary())
                 current = store.get(args.task_id)
                 old = current['developer']
                 pending = dict(
@@ -245,7 +255,7 @@ class ClaudeStartCutRecoveryTests(unittest.TestCase):
                         expected={'developer': old, 'completion': current['completion']},
                         d6_unchanged=_clean_probe, developer=pending, start_failures=[entry])
                 expected_code = ('DIRECT_DISPATCH_BOUNDARY_FORBIDDEN' if kind == 'starting'
-                                 else 'WORKER_REPLAY_FORBIDDEN')
+                                 else 'WORKER_REASSIGN_PRECONDITION')
                 actual_code = (getattr(caught.exception, 'task_store_error_code', None) or
                                getattr(caught.exception, 'dispatch_code', None))
                 self.assertEqual(actual_code, expected_code)
