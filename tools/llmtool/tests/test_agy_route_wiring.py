@@ -122,7 +122,11 @@ class AgyRouteWiringTests(unittest.TestCase):
                           ledger_record=None, pin_dispatch=None, summary='', stderr=None,
                           fetch_result=True, record_fields=None, task_project=None,
                           owner_ref=('https://github.com/davidcatcat/davidcattoolsproject/'
-                                     'issues/289#issuecomment-1')):
+                                     'issues/289#issuecomment-1'),
+                          task_fields=None, worktree_diff=None):
+        # #4344: task_fields adds fields to the stored Task (a continuation's
+        # continues and response); worktree_diff answers each worktree diff
+        # read by its base revision.
         # #1502 WP-F: role cards go through the real build_role_cards(); only
         # its Git object reads are served in memory.
         if card_git is None:
@@ -151,6 +155,8 @@ class AgyRouteWiringTests(unittest.TestCase):
         if task_project is not None:
             # #2793: a Task of a registered project.
             task['project_id'] = task_project
+        if task_fields is not None:
+            task.update(task_fields)
 
         class Store:
             def __init__(self):
@@ -217,7 +223,7 @@ class AgyRouteWiringTests(unittest.TestCase):
             task, registration, snapshot.head, test_policy='LOCAL')
         usage = ({'prompt_tokens': 3, 'completion_tokens': 2, 'total_tokens': 5}
                  if usage is None else usage)
-        result = SimpleNamespace(session_id=session_id, model=verified_model, exit_code=0, summary=summary, stderr_excerpt=stderr,
+        result = SimpleNamespace(status='DONE', session_id=session_id, model=verified_model, exit_code=0, summary=summary, stderr_excerpt=stderr,
             stdout_sha256='e' * 64, elapsed_ms=42, cleanup_status='CONFIRMED', usage=usage)
         allowed = SimpleNamespace(allowed=True, reason_code='OWNER_ASSIGNMENT_MATCHED')
         denied = SimpleNamespace(allowed=False, reason_code='OWNER_ASSIGNMENT_MISMATCH')
@@ -307,7 +313,9 @@ class AgyRouteWiringTests(unittest.TestCase):
              patch.object(task_submission_cli.task_completion, '_worktree_diff',
                           side_effect=lambda *_args, **_kwargs:
                               diff_calls.append(True) or
-                              (changed_paths if changed_paths is not None else ['src.py'], diff_bytes)), \
+                              (worktree_diff(*_args, **_kwargs) if worktree_diff is not None else
+                               (changed_paths if changed_paths is not None else ['src.py'],
+                                diff_bytes))), \
              patch.object(task_submission_cli, '_assignment_paths',
                           return_value=(read_paths or ['src.py'], ['src.py'])), \
              patch.object(task_submission_cli, '_remote_receipt_test_policy', return_value='LOCAL'), \
