@@ -7878,18 +7878,24 @@ def _result_project_mode(task, executor_task_id, common_dir):
     (a registration holding either project value counts); own mode only when
     neither does, and own mode keeps every call of main. A Task and
     registration that disagree raise D6_PROJECT_TASK_MISMATCH before any Git.
-    When the registration cannot be read, the Task record alone decides, as
-    for the advice (note §3); every result collector reads the same record
-    first and stops on it, so such a result never passes. Reads one
-    owner-only registry file; starts no program.
+    When the registration cannot be read, its refusal is raised (Advisor spec
+    changes 1 and 2): the step stops before its first Git call or program
+    start in the worktree root, and own mode is never chosen on an unread
+    registration. Reads one owner-only registry file; starts no program.
     """
     task_project = task.get('project_id') if type(task) is dict else None
     try:
         registration = task_completion.read_d6_registration(
             executor_task_id, common_dir,
             allowed_states=task_completion._D6_EVIDENCE_STATES)
+    except LLMToolError as exc:
+        if getattr(exc, 'completion_code', None) is None:
+            exc.completion_code = 'D6_REGISTRY_UNAVAILABLE'
+        raise
     except Exception:
-        return task_project is not None
+        error = LLMToolError('Executor completion evidence is unavailable; details omitted')
+        error.completion_code = 'D6_REGISTRY_UNAVAILABLE'
+        raise error from None
     project = _record_project_value(registration, 'project_id')
     environment = _record_project_value(registration, 'llmtool_environment')
     if task_project is None and project is None and environment is None:
@@ -16903,7 +16909,8 @@ def _direct_result_main_pin(task, developer, evidence, *, project_mode=None):
     the same validated pin the task-complete path records. Capture is best
     effort: without a pin the publish base lookup still fails closed.
     #4478 row T4: in project mode (decided here when the caller did not) the
-    main commit is never fetched.
+    main commit is never fetched. When the decision refuses (an unreadable
+    registration or a Task/registration mismatch) no Git is started at all.
     """
     source_sha = developer.get('source_sha') if type(developer) is dict else None
     if type(source_sha) is not str:
@@ -16914,11 +16921,8 @@ def _direct_result_main_pin(task, developer, evidence, *, project_mode=None):
         return None
     try:
         if project_mode is None:
-            try:
-                project_mode = _result_project_mode(
-                    task, evidence.get('executor_task_id'), evidence.get('common_dir'))
-            except LLMToolError:
-                project_mode = True
+            project_mode = _result_project_mode(
+                task, evidence.get('executor_task_id'), evidence.get('common_dir'))
         _main_commit_present(evidence.get('root'), pin['sha'], project_mode=project_mode)
     except Exception:
         pass

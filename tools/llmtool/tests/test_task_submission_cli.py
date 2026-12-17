@@ -3890,7 +3890,12 @@ class TaskSubmissionCLITests(unittest.TestCase):
                     patch.object(submission_cli.task_completion, 'head_adds_only_main',
                                  return_value=only_main) as main_check, \
                     patch.object(submission_cli, '_repair_head_admitted',
-                                 return_value=repair):
+                                 return_value=repair), \
+                    patch.object(submission_cli.task_completion, 'read_d6_registration',
+                                 return_value=SimpleNamespace(
+                                     project_id=None, llmtool_environment=None)):
+                # #4478 (Advisor spec change 1): a readable registration that
+                # names no project, so the own-mode check is what is pinned.
                 self.assertIs(submission_cli.result_head_admitted(
                     {}, None, {}, executor_task='executor', root='/repo',
                     recorded_head=recorded_head, head=head), expected)

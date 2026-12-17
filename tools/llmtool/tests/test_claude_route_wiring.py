@@ -1419,7 +1419,11 @@ class ClaudeRouteWiringTests(unittest.TestCase):
 
             def read_registration(task, common_dir, *, allowed_states=None):
                 registration_reads.append((task, common_dir, allowed_states))
-                if reviewer_read_error or d6.state not in allowed_states:
+                # #4478 (Advisor spec change 3): the read error is the
+                # reviewer D6's; the executor D6 stays a readable registration
+                # that names no project, so task complete stays in own mode.
+                if ((reviewer_read_error and task == reviewer_task) or
+                        d6.state not in allowed_states):
                     raise LLMToolError('reviewer D6 registration unavailable')
                 return d6
 

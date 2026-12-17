@@ -10,6 +10,8 @@ Pinned (note project-worktree-git-start-result-2793.md, sections 3 to 5):
   before any process, and the result waits for the executor.
 - P1d own mode keeps main's argument lists, environment and working directory.
 - P1e a Task and registration that disagree refuse before any Git.
+- Advisor spec changes 1 and 2: an unreadable registration stops taking a
+  result and task complete on its refusal before any Git or program start.
 
 Each project-mode test has a control: a test-owned marker program that only
 creates a marker file shows that the unprotected call would have started it.
@@ -444,14 +446,50 @@ class TestStepTests(_MarkerCase):
     def test_project_mode_decision_is_one_sided(self):
         half = SimpleNamespace(project_id=None, llmtool_environment='NONE_PROJECT_WORKTREE')
         cases = ((None, OWN_RECORD, False), ('alpha', PROJECT_RECORD, True),
-                 (None, half, True), ('alpha', LLMToolError('unreadable'), True),
-                 (None, LLMToolError('unreadable'), False))
+                 (None, half, True))
         for project_id, record, expected in cases:
             with self.subTest(project_id=project_id, record=record), \
                     patch.object(task_completion, 'read_d6_registration',
                                  side_effect=[record]):
                 self.assertIs(cli._result_project_mode(
                     task_record(project_id=project_id), EXECUTOR, COMMON_DIR), expected)
+
+    def test_unreadable_registration_never_chooses_own_mode(self):
+        for project_id in ('alpha', None):
+            refusal = LLMToolError('unreadable')
+            refusal.completion_code = 'D6_REGISTRY_UNAVAILABLE'
+            with self.subTest(project_id=project_id), \
+                    patch.object(task_completion, 'read_d6_registration',
+                                 side_effect=refusal), \
+                    self.assertRaises(LLMToolError) as caught:
+                cli._result_project_mode(task_record(project_id=project_id),
+                                         EXECUTOR, COMMON_DIR)
+            self.assertEqual(caught.exception.completion_code, 'D6_REGISTRY_UNAVAILABLE')
+
+    def test_unreadable_registration_stops_before_any_program(self):
+        """Spec changes 1 and 2: no Git and no test process, for either Task."""
+        refusal = LLMToolError('unreadable')
+        refusal.completion_code = 'D6_REGISTRY_UNAVAILABLE'
+        self.patch(task_completion, 'read_d6_registration', side_effect=refusal)
+        self.patch(task_completion, '_commit_present',
+                   side_effect=AssertionError('Git started'))
+        for project_id in ('alpha', None):
+            with self.subTest(project_id=project_id), \
+                    patch('subprocess.Popen', side_effect=AssertionError('started')):
+                callback = self.direct_result(project_id)
+                self.assertEqual(callback['missing_gates'], ['D6_REGISTRY_UNAVAILABLE'])
+                self.assertEqual(callback['state'], 'WAITING_EXECUTOR')
+                self.collect.assert_not_called()
+                completion = self.complete(project_id)
+                self.assertEqual(completion['missing_gates'], ['D6_REGISTRY_UNAVAILABLE'])
+                self.assertEqual(completion['state'], 'WAITING_EXECUTOR')
+                self.collect.assert_not_called()
+                record = task_record(project_id=project_id, root=str(self.root))
+                self.assertIsNotNone(cli._direct_result_main_pin(
+                    record, record['developer'], record['completion']['evidence']))
+                self.assertEqual(self.main_calls, [])
+                self.assertEqual(self.test_calls, [])
+        self.assertFalse(self.marker.exists())
 
 
 if __name__ == '__main__':
