@@ -179,16 +179,18 @@ class RemoteTestHostedStartTests(unittest.TestCase):
         self.assertEqual(stored['state'], 'DISPATCHED')
         self.assertEqual(stored['nonce'], nonce)
 
-    def test_run_not_found_young_and_old_abandoned(self):
+    def test_run_not_found_any_age_keeps_the_wait(self):
         base_time = datetime(2026, 11, 9, 12, 0, 0, tzinfo=timezone.utc)
 
         def fake_post(path, body):
             return 'DISPATCHED'
 
         def fake_get_empty(path):
+            if path == remote_test._HOSTED_WORKFLOW_API_PATH:
+                return {'state': 'active'}
             return {'total_count': 0, 'workflow_runs': []}
 
-        # Young: 10 minutes elapsed (< 30 minutes)
+        # Young: 10 minutes elapsed
         young_time = base_time + timedelta(minutes=10)
         tag, result, code, nonce = remote_test._hosted_start(
             self.store, TASK_ID, self.task,
@@ -213,17 +215,20 @@ class RemoteTestHostedStartTests(unittest.TestCase):
         stored = self.store.get(TASK_ID)['remote_test_dispatches'][0]
         self.assertEqual(stored['state'], 'DISPATCHED')
 
-        # Old: 30 minutes elapsed (>= 30 minutes) -> ABANDONED
-        old_time = base_time + timedelta(minutes=30)
-        tag_old, res_old, code_old, nonce_old = remote_test._hosted_start(
-            self.store, TASK_ID, self.task,
-            executor_task=EXECUTOR_TASK, sha=SHA, ref=REF, modules=MODULES,
-            get=fake_get_empty, post=fake_post, now=old_time)
-        self.assertEqual((tag_old, res_old, code_old, nonce_old),
-                         ('OUTCOME', 'UNAVAILABLE', 'HOSTED_DISPATCH_UNCONFIRMED', nonce))
+        # Old: 30 minutes elapsed and far later still wait with the start kept
+        for old_time in (base_time + timedelta(minutes=30),
+                         base_time + timedelta(days=30)):
+            self.task = self.store.get(TASK_ID)
+            tag_old, res_old, code_old, nonce_old = remote_test._hosted_start(
+                self.store, TASK_ID, self.task,
+                executor_task=EXECUTOR_TASK, sha=SHA, ref=REF, modules=MODULES,
+                get=fake_get_empty, post=fake_post, now=old_time)
+            self.assertEqual((tag_old, res_old, code_old, nonce_old),
+                             ('OUTCOME', 'UNAVAILABLE',
+                              remote_test.HOSTED_RUN_NOT_LISTED, nonce))
 
-        stored = self.store.get(TASK_ID)['remote_test_dispatches'][0]
-        self.assertEqual(stored['state'], 'ABANDONED')
+            stored = self.store.get(TASK_ID)['remote_test_dispatches'][0]
+            self.assertEqual(stored['state'], 'DISPATCHED')
 
     def test_run_ambiguous(self):
         def fake_post(path, body):
