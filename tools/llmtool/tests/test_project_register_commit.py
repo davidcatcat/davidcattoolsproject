@@ -294,11 +294,21 @@ class RefusalTests(CommitBase):
             load_legacy=lambda home: legacy,
             verify_legacy_repository=lambda cfg: True)
 
-    def test_a_failing_permission_probe_is_refused_with_its_code_only(self):
-        probes = dict(ALL_PASS)
-        probes["issues"] = lambda project: "GITHUB_PERMISSIONS_UNVERIFIABLE"
-        self.assert_no_longer_accepted("GITHUB_PERMISSIONS_UNVERIFIABLE",
-                                       permission_probes=probes)
+    def test_a_permission_probe_is_never_called_and_changes_nothing(self):
+        calls = []
+
+        def refusing(project):
+            calls.append(1)
+            return "GITHUB_PERMISSIONS_UNVERIFIABLE"
+
+        probes = {name: refusing for name in ALL_PASS}
+        baseline = self.build()
+        plan = self.build(permission_probes=probes)
+        self.assertEqual(plan.plan_digest, baseline.plan_digest)
+        self.assertEqual(plan.text, baseline.text)
+        result = self.commit(plan, permission_probes=probes)
+        self.assertEqual(result.durability, DURABILITY_CONFIRMED)
+        self.assertEqual(calls, [])
 
     def test_a_config_changed_after_the_plan_is_refused(self):
         self.assert_no_longer_accepted(

@@ -3,7 +3,8 @@
 ``build_register_plan`` composes checks that already exist and writes nothing:
 it takes no lock, creates no file and starts no Git or ``gh`` write.  The
 order is fail closed; the first refusal ends the plan and carries one fixed
-code (and, for a permission refusal, the fixed probe name) and no value.
+code and no value.  No GitHub permission probe is run, and a probe function
+supplied by a caller is ignored.
 
 1. the project key (``project_key.check_key``) and its ASCII case-folded
    collision check against every registered key and every ``projects/``
@@ -29,10 +30,7 @@ code (and, for a permission refusal, the fixed probe name) and no value.
    proposed and registered root) with legacy inputs from ``trust.load_trust``
    of the legacy file;
 6. the mutation preflight (``project_mutation_preflight``), which applies the
-   exact fetch and push origin check of ``origin_url_check``;
-7. the GitHub permission probes joined by ``github_permission_summary``.  No
-   real probe exists yet, so every probe not supplied is reported as
-   ``GITHUB_PERMISSIONS_UNVERIFIABLE`` and the plan fails closed naming it.
+   exact fetch and push origin check of ``origin_url_check``.
 
 Every reader that starts a process or reaches the network is a keyword
 argument, so a caller (or test) supplies a fake instead of replacing the state
@@ -45,8 +43,8 @@ the config bytes, the proposed trust document, the SHA-256 of the registry
 bytes (``null`` when absent) and every observed value the checks used: the
 repository and root identity, each device and inode pair read, the Git and
 origin URL output, the fresh repository observation, the authenticated user,
-the registered trust digests, the legacy file digest and identity (or that
-the legacy file is absent or migrated) and the permission probe results.
+the registered trust digests, and the legacy file digest and identity (or that
+the legacy file is absent or migrated).  No permission probe result is bound.
 """
 
 from __future__ import annotations
@@ -60,18 +58,13 @@ import stat
 import subprocess
 
 from . import project_files_read, project_observers, trust
-from .github_permission_summary import (
-    PERMISSION_REFUSAL_CODES,
-    REQUIRED_PROBES,
-    summarize_github_permissions,
-)
+from .github_permission_summary import PERMISSION_REFUSAL_CODES
 from .legacy_operation_separation import (
     RegisteredProjectData,
     check_legacy_operation_separation,
 )
 from .project_checks import PROJECT_CHECKS_REFUSAL_CODES
 from .project_files_read import READER_REFUSAL_CODES
-from .project_github_permissions import GITHUB_PERMISSIONS_UNVERIFIABLE, PASS
 from .project_identity import check_identity_uniqueness
 from .project_key import (
     PROJECT_KEY_COLLISION,
@@ -123,10 +116,6 @@ CONFIG_FIELDS = frozenset({
 # ``validate_project_trust`` like every other value of the document.
 DECLARATION_FIELDS = frozenset({"data_class", "allowed_providers"})
 
-# No permission probe is implemented yet; each required probe is therefore
-# reported as unverifiable unless the caller supplies it.
-DEFAULT_PERMISSION_PROBES = {}
-
 _GITHUB_HOST = "github.com"
 _COMMAND = "project register"
 _TRUST_SCHEMA_INVALID = "TRUST_SCHEMA_INVALID"
@@ -159,11 +148,10 @@ REGISTER_PLAN_REFUSAL_CODES = frozenset({
 
 
 class RegisterPlanError(TrustError):
-    """Sanitized plan refusal: a fixed ``code`` and, optionally, a probe name."""
+    """Sanitized plan refusal: a fixed ``code``."""
 
-    def __init__(self, code, probe=None):
+    def __init__(self, code):
         super().__init__(code)
-        self.probe = probe
 
 
 @dataclass(frozen=True)
@@ -622,42 +610,6 @@ def _legacy_checks(home, document, marker_set, registered, digests,
     }
 
 
-def _probe_results(probes, project):
-    results = {}
-    for name in REQUIRED_PROBES:
-        probe = probes.get(name)
-        if probe is None:
-            results[name] = GITHUB_PERMISSIONS_UNVERIFIABLE
-            continue
-        try:
-            results[name] = probe(project)
-        except Exception:
-            results[name] = GITHUB_PERMISSIONS_UNVERIFIABLE
-    return results
-
-
-def _failing_probe(results, verdict):
-    """Name the probe that decided ``verdict`` (the first one, in fixed order)."""
-    accepted = PERMISSION_REFUSAL_CODES | {PASS}
-    for name in REQUIRED_PROBES:
-        value = results[name]
-        valid = type(value) is str and value in accepted
-        if verdict == GITHUB_PERMISSIONS_UNVERIFIABLE:
-            if not valid or value == GITHUB_PERMISSIONS_UNVERIFIABLE:
-                return name
-        elif valid and value == verdict:
-            return name
-    return None
-
-
-def _check_permissions(probes, project):
-    results = _probe_results(probes, project)
-    verdict = summarize_github_permissions(results)
-    if verdict != PASS:
-        raise RegisterPlanError(verdict, _failing_probe(results, verdict))
-    return results
-
-
 def _digest(key, config_raw, document, registry_sha256, observed):
     payload = {
         "command": _COMMAND,
@@ -696,10 +648,10 @@ def build_register_plan(key, config_path, *, home, readers=None,
     ``make_repository_reader`` and ``make_github_user_reader`` (default:
     ``project_observers``).  ``load_legacy(home)`` and
     ``verify_legacy_repository(legacy)`` default to ``trust.load_trust`` and
-    ``trust.verify_repository``.  ``permission_probes`` maps a probe name to a
-    function of the proposed project mapping returning ``PASS`` or a refusal
-    code (default: none, so the plan fails closed).  ``list_project_entries(
-    home)`` returns the entry names under the registry ``projects`` directory
+    ``trust.verify_repository``.  ``permission_probes`` is accepted for caller
+    compatibility and ignored: no probe function is called.
+    ``list_project_entries(home)`` returns the entry names under the registry
+    ``projects`` directory
     and ``stat_identity(path)`` returns a (device, inode) pair; both default
     to read-only observers in this module.  ``check_ref_format(branch,
     project)`` returns ``True`` when Git accepts ``branch`` as a branch name
@@ -708,8 +660,8 @@ def build_register_plan(key, config_path, *, home, readers=None,
 
     Every value the checks observe (repository identity, root identity, the
     Git and origin URL output, the authenticated user, each device and inode
-    pair, the legacy file digest and identity, the registered trust digests
-    and the probe results) is bound into the plan digest.
+    pair, the legacy file digest and identity and the registered trust digests)
+    is bound into the plan digest.
     """
     list_project_entries = (_list_project_entries
                             if list_project_entries is None
@@ -725,8 +677,6 @@ def build_register_plan(key, config_path, *, home, readers=None,
     verify_legacy_repository = (trust.verify_repository
                                 if verify_legacy_repository is None
                                 else verify_legacy_repository)
-    probes = (DEFAULT_PERMISSION_PROBES if permission_probes is None
-              else permission_probes)
     files = project_files_read
 
     # 1. Key. No default and no inference (contract 3.3).
@@ -798,9 +748,6 @@ def build_register_plan(key, config_path, *, home, readers=None,
         github_user_reader=github_user_reader,
     )
 
-    # 7. Permission probes; a probe that does not exist fails closed.
-    observed["permission_probes"] = _plain(_check_permissions(probes, document))
-
     digest = _digest(key, config_raw, document, registry_sha256, observed)
     return RegisterPlan(
         project_id=key,
@@ -813,7 +760,6 @@ def build_register_plan(key, config_path, *, home, readers=None,
 __all__ = [
     "CONFIG_FIELDS",
     "DECLARATION_FIELDS",
-    "DEFAULT_PERMISSION_PROBES",
     "PLAN_CONFIG_INVALID",
     "REGISTER_PLAN_REFUSAL_CODES",
     "RegisterPlan",

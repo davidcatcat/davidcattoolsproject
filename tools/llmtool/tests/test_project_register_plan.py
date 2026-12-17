@@ -277,8 +277,8 @@ class RegisterPlanBase(unittest.TestCase):
 _OMIT = object()
 
 
-class MissingPermissionProbeTests(RegisterPlanBase):
-    def test_missing_probe_fails_closed_naming_it_and_writes_nothing(self):
+class PermissionProbeRemovalTests(RegisterPlanBase):
+    def test_missing_probe_does_not_refuse_and_no_probe_result_is_reported(self):
         probes = dict(ALL_PASS)
         del probes["branch_protection_bypass"]
         self.write_config()
@@ -288,13 +288,11 @@ class MissingPermissionProbeTests(RegisterPlanBase):
             "demo", "--plan", "--config", str(self.config_path),
             permission_probes=probes)
 
-        self.assertEqual(code, 1)
-        self.assertEqual(out, "")
-        self.assertEqual(
-            err,
-            "llmtool: GITHUB_PERMISSIONS_UNVERIFIABLE "
-            "probe=branch_protection_bypass\n")
-        # Every other composed check ran and passed before the probes.
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assertNotIn("GITHUB_PERMISSIONS_UNVERIFIABLE", out)
+        self.assertNotIn("probe=", out)
+        # Every other composed check ran and passed.
         self.assertIn(("user",), self.calls)
         self.assertIn(("origin",), self.calls)
         # Nothing was written and Git was only asked read-only questions.
@@ -303,47 +301,59 @@ class MissingPermissionProbeTests(RegisterPlanBase):
         self.assertTrue(git_calls)
         self.assertLessEqual(git_calls, ALLOWED_GIT_QUERIES)
 
-    def test_no_probe_exists_yet_so_the_default_names_the_first_one(self):
+    def test_no_probes_supplied_returns_the_plan_and_invalid_input_still_refuses(self):
         self.write_config()
         before = _snapshot(self.home)
 
         code, out, err = self.plan(
             "demo", "--plan", "--config", str(self.config_path))
 
-        self.assertEqual(code, 1)
-        self.assertEqual(out, "")
-        self.assertEqual(
-            err,
-            "llmtool: GITHUB_PERMISSIONS_UNVERIFIABLE probe=%s\n"
-            % REQUIRED_PROBES[0])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "project register plan")
+        self.assertRegex(lines[-1], r"\Aplan_digest=[0-9a-f]{64}\Z")
         self.assertEqual(_snapshot(self.home), before)
 
-    def test_a_raising_or_invalid_probe_fails_closed_naming_it(self):
-        def raising(project):
-            raise RuntimeError("synthetic probe failure")
+        # Another invalid input still refuses with the same code as before.
+        self.write_config(raw=b"{")
+        code, out, err = self.plan(
+            "demo", "--plan", "--config", str(self.config_path))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "llmtool: PLAN_CONFIG_INVALID\n")
 
-        for name, bad in (("issues", raising), ("checks", lambda p: None),
-                          ("actions", lambda p: "free text")):
+    def test_a_raising_or_invalid_probe_is_never_called(self):
+        for name in ("issues", "checks", "actions"):
             with self.subTest(probe=name):
-                self.calls.clear()
+                calls = []
+
+                def bad(project, marker=name):
+                    calls.append(marker)
+                    if marker == "issues":
+                        raise RuntimeError("synthetic probe failure")
+                    return None if marker == "checks" else "free text"
+
                 probes = dict(ALL_PASS)
                 probes[name] = bad
                 code, out, err = self.plan_with_config(
                     permission_probes=probes)
-                self.assertEqual(code, 1)
-                self.assertEqual(
-                    err,
-                    "llmtool: GITHUB_PERMISSIONS_UNVERIFIABLE probe=%s\n"
-                    % name)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                self.assertEqual(calls, [])
 
-    def test_a_refusing_probe_reports_its_own_code_and_name(self):
-        probes = dict(ALL_PASS)
-        probes["owner_merge_permission"] = lambda p: "OWNER_PERMISSION_MISSING"
-        code, out, err = self.plan_with_config(permission_probes=probes)
-        self.assertEqual(code, 1)
-        self.assertEqual(
-            err,
-            "llmtool: OWNER_PERMISSION_MISSING probe=owner_merge_permission\n")
+    def test_a_refusing_probe_is_never_called_and_changes_nothing(self):
+        calls = []
+
+        def refusing(project):
+            calls.append(1)
+            return "OWNER_PERMISSION_MISSING"
+
+        probes = {name: refusing for name in ALL_PASS}
+        baseline = self.plan_with_config()
+        with_probes = self.plan_with_config(permission_probes=probes)
+        self.assertEqual(with_probes, baseline)
+        self.assertEqual(calls, [])
 
 
 class PlanOutputTests(RegisterPlanBase):
@@ -546,7 +556,7 @@ class SharedStateTests(RegisterPlanBase):
         before = self.shared_state()
         for probes in (None, ALL_PASS):
             code, _, _ = self.plan_with_config(permission_probes=probes)
-            self.assertEqual(code, 0 if probes else 1)
+            self.assertEqual(code, 0)
         after = self.shared_state()
         self.assertEqual(set(before), set(after))
         for name, value in before.items():

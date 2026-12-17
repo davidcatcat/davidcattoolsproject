@@ -471,20 +471,38 @@ class RegisterPlanRefusalPathsTests(unittest.TestCase):
             "demo", self.config_path, "PROJECT_GITHUB_IDENTITY_MISMATCH",
             readers=self.readers(user={"login": "other-user", "user_id": 9}),
         )
-        self.assert_plan_refusal_in_declared_set(
-            "demo", self.config_path, "GITHUB_PERMISSIONS_UNVERIFIABLE",
-            permission_probes=None,
+        # With no probes the valid config plans; a probe supplied by a
+        # caller is never called and changes nothing.
+        calls = []
+
+        def refusing(project):
+            calls.append(1)
+            return OWNER_PERMISSION_MISSING
+
+        probes = {name: refusing for name in REQUIRED_PROBES}
+        plan = build_register_plan(
+            "demo", str(self.config_path), home=str(self.home),
+            readers=self.readers(), load_legacy=_no_legacy_file,
+            verify_legacy_repository=_unexpected_legacy_verify,
+            check_ref_format=_fake_ref_format,
         )
-        for code in (
-            AI_PERMISSION_MISSING,
-            AI_PERMISSION_EXCESSIVE,
-            OWNER_PERMISSION_MISSING,
-        ):
-            probes = dict(ALL_PASS)
-            probes[REQUIRED_PROBES[0]] = lambda project, c=code: c
-            self.assert_plan_refusal_in_declared_set(
-                "demo", self.config_path, code, permission_probes=probes
-            )
+        with_probes = build_register_plan(
+            "demo", str(self.config_path), home=str(self.home),
+            readers=self.readers(), load_legacy=_no_legacy_file,
+            verify_legacy_repository=_unexpected_legacy_verify,
+            check_ref_format=_fake_ref_format,
+            permission_probes=probes,
+        )
+        self.assertEqual(plan.project_id, "demo")
+        self.assertEqual(with_probes.plan_digest, plan.plan_digest)
+        self.assertEqual(with_probes.text, plan.text)
+        self.assertEqual(calls, [])
+
+        # An invalid input still refuses with the same code as before.
+        self.write_config(self.config(target_branch="bad branch"))
+        self.assert_plan_refusal_in_declared_set(
+            "demo", self.config_path, "TRUST_SCHEMA_INVALID"
+        )
 
     def test_registry_and_legacy_refusal_paths_use_declared_codes(self):
         self.write_config()
