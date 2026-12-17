@@ -18,10 +18,12 @@ _CANNOT_CONFINE = 'PLACE_CANNOT_CONFINE_COMMANDS'
 # Owner may accept that network use, only for this role at local places.
 # #4202: the Claude CLI must reach its model service from a remote host, so
 # the Owner may accept that network use, only for this role at ssh places.
-# No other role may carry the list.
+# The Owner also accepted the same terms for the OpenCode Developer at ssh
+# places. No other role may carry the list.
 _NETWORK_ACCEPT_KIND = MappingProxyType({
     'gw-agent': 'local',
     'claude-developer': 'ssh',
+    'opencode-developer': 'ssh',
 })
 _NETWORK_ACCEPTED = 'command_network_accepted'
 
@@ -96,8 +98,8 @@ def command_ability(setting: Deployment, role: str, route: str, place: str,
         return Ability('off')
     kind = setting.boundaries.get((place, route))
     # The setting check admits the acceptance only for gw-agent at local
-    # places and claude-developer at remote places; re-check both here so no
-    # other path can widen it.
+    # places and claude-developer or opencode-developer at remote places;
+    # re-check both here so no other path can widen it.
     accept_kind = _NETWORK_ACCEPT_KIND.get(role)
     kind_ids = {'local': setting.local_ids, 'ssh': setting.remote_ids}
     network_accepted = (accept_kind is not None and
@@ -172,8 +174,8 @@ def _network_accepted(role: str, entry: dict, commands: dict,
 
     Every fault refuses the whole setting as invalid, as an unknown key does:
     another role, an unknown place, a place of the wrong kind for the role
-    (gw-agent: local; claude-developer: ssh), or a place where this role's
-    commands are not on.
+    (gw-agent: local; claude-developer and opencode-developer: ssh), or a
+    place where this role's commands are not on.
     """
     if _NETWORK_ACCEPTED not in entry:
         return frozenset()

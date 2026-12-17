@@ -97,7 +97,7 @@ class ClaudeRemoteNetworkAcceptedTests(catalogue._TempDirCase):
                 ('commands off', {ROLE: dict(self.entry, commands={'run-2': 'on'})}),
                 ('repeated', {ROLE: dict(self.entry, **{ACCEPTED: ['run-1', 'run-1']})}),
                 ('empty', {ROLE: dict(self.entry, **{ACCEPTED: []})}),
-                ('other role', {'opencode-developer': remote_only}),
+                ('other role', {'codex-developer': remote_only}),
                 ('agy', {'agy': remote_only}),
                 ('home LLM remote', {'gw-agent': remote_only})):
             with self.subTest(case=name):
@@ -124,8 +124,8 @@ class ClaudeRemoteNetworkAcceptedTests(catalogue._TempDirCase):
         self.assertEqual(ds.command_ability(local, ROLE, ROUTE, 'local-1',
                                             evidence=self.proof('local-1')),
                          REFUSAL)
-        other = replace(setting, roles=MappingProxyType(
-            {'opencode-developer': widened}))
+        other = replace(setting, roles=MappingProxyType({'gw-agent': widened}))
         self.assertEqual(ds.command_ability(
-            other, 'opencode-developer', 'opencode', 'run-1',
-            evidence=self.proof('run-1', 'opencode')), REFUSAL)
+            other, 'gw-agent', 'gw-agent', 'run-1',
+            evidence=replace(self.proof('run-1', 'gw-agent'), kind='route')),
+            REFUSAL)
