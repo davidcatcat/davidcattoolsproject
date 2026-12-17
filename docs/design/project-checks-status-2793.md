@@ -27,14 +27,24 @@ refuses with a fixed code.
   result, and it records a run that hits its time limit as timed out,
   distinct from a failure.
 - None of these is called by advance yet.
+- Project mode carries the declared checks, validated, from the registered
+  trust (pull request 4505).
+- A design note for running them before the push (pull request 4515,
+  [project-checks-run-before-push-2793.md](project-checks-run-before-push-2793.md)
+  in this folder).
+- A private export of the exact commit that starts no Git in the project or
+  under its settings (pull request 4517).
+- A private store of check decisions keyed by project, Task, commit and
+  trust digest (pull request 4519).
 
 ## The pieces
 
-1. Project mode carries the declared checks, validated, from the registered
-   trust: in work.
-2. advance runs the declared local checks on the exact commit before the
-   push, and stops before the push if one fails, does not finish or is
-   refused: not started.
+1. Project mode carries the declared checks: merged.
+2. Running them before the push, in four code pieces from the design note:
+   the private export (merged), the run of one check in that copy with
+   network allowed and no sign-in (in work), the store of decisions
+   (merged), and the wiring into publish, which stops before the push if a
+   check fails, does not finish or is refused (after the run piece).
 3. Registering the test repository and one real Task on it: after piece 2.
 
 [a13-project-tests-wiring-plan-2793.md](a13-project-tests-wiring-plan-2793.md)
