@@ -114,16 +114,27 @@ Each one is a pull request:
    then stops with a fixed code before any GitHub command line call.
    Without that permission, or for a Task on the project's target
    branch, it refuses before any network call. The pull request part
-   is not started. Its limits: only a registered project, only the
-   Task's own branch and never the default branch, no force, no
+   is merged, in pull request 4493: with the registered permission
+   for writing pull requests, publish finds or opens the pull request
+   of the Task's branch in the project's repository, with the
+   project's target branch as its base, and records it; every
+   GitHub call names the project's repository and runs in a private
+   empty directory, and it is made from the publish module, the
+   only module that may use the network leg. Without that permission
+   it refuses before any GitHub call. Nothing else is written to the
+   project's repository: no merge, no label, no close and no
+   comment; an older open pull request of the same branch at another
+   head is left as it is and refused. After the recorded pull
+   request, every later step of advance for a project Task stops
+   with a fixed code. Its limits: only a registered project, only
+   the Task's own branch and never the default branch, no force, no
    merge, and the project's declared permissions are checked first.
 5. The guidance refusal in project mode is done inside piece 3b for
    the publish step.
 
-The push part of piece 4 is merged and the pull request part is not
-started. On main, publish in project mode ends after the verified
-push and before any pull request step, and none of this has run
-publish for any real project.
+Both parts of piece 4 are merged. On main, publish in project mode
+ends at the recorded pull request, and none of this has run publish
+for any real project.
 
 ## The authorization boundary
 
