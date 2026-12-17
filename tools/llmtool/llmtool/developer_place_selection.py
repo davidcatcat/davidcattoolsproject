@@ -488,6 +488,28 @@ def select(route, path, *, config=None, account=None, commands_only=False):
     return Selection(route, error=code)
 
 
+def select_hosts_for_doctor(route, path):
+    """Return ``(route_kind, host_entries, refusal, needs_proof)`` for doctor.
+
+    ``route_kind`` is ``'MAC'``, ``'REMOTE'`` or ``'REFUSED'``.
+    ``host_entries`` is always a tuple of validated host entry dicts when
+    ``route_kind`` is ``'REMOTE'`` (whether one host or several), else None.
+    When the only reason the selection refuses the first remote place is that
+    only each run's host proof can decide commands there, ``route_kind`` is
+    ``'REMOTE'``, ``host_entries`` is ``selection.entries``, ``refusal`` is
+    None, and ``needs_proof`` is True.
+    """
+    selection = select(route, path)
+    kind, _entries, refusal = selection.result()[:3]
+    deferred = (not selection.error and bool(selection.entries) and
+                selection.command_need(0) == NEEDS_PROOF)
+    if deferred:
+        return 'REMOTE', selection.entries, None, True
+    if kind == 'REMOTE':
+        return 'REMOTE', selection.entries, None, False
+    return kind, None, refusal, False
+
+
 def record(store, task, developer, decision, *, withheld=None):
     """Atomic admission record beside the strict Task, keyed by assignment.
 
