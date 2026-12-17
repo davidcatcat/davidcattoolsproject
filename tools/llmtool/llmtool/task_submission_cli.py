@@ -8508,6 +8508,26 @@ _SKILL_CARD_ROUTES = {'agy': 'agy', 'claude': 'claude-developer',
 # #3715: the card pin's own fetch of origin/main failed, so the pinned main
 # commit could not be confirmed. A fixed code, with no fetch output, URL or path.
 SKILL_MANIFEST_FETCH_FAILED = 'SKILL_MANIFEST_FETCH_FAILED'
+# #4478 (#2793 design note, row S5, piece 2): a project Task's card step runs
+# only with exactly its own project selected; with no selection or another
+# one its fetch and Git reads would run in the project's worktree.
+PROJECT_SELECTION_MISMATCH = 'PROJECT_SELECTION_MISMATCH'
+
+
+def _check_card_project_selection(task):
+    """Refuse a project Task whose project is not the selected one (#4478).
+
+    A Task that names no project passes whatever is selected. Reads only the
+    Task record and the environment: no Git program, fetch or Task write.
+    """
+    task_project = task.get('project_id') if type(task) is dict else None
+    if task_project is None:
+        return
+    if os.environ.get(trust.PROJECT_ENV) != task_project:
+        raise _prelaunch_error(
+            f'{PROJECT_SELECTION_MISMATCH}: a project Task starts only with its own '
+            'project selected; no Task write was made',
+            PROJECT_SELECTION_MISMATCH)
 
 
 def _developer_card_prefix(task, registration, provider):
@@ -8525,7 +8545,10 @@ def _developer_card_prefix(task, registration, provider):
     SKILL_MANIFEST_FETCH_FAILED, and any other card build failure (not on
     main, not a file, not UTF-8, prefix over 14 KiB) keeps its
     SKILL_MANIFEST_* code. The legacy whole-file manifest is not used.
+    #4478: first of all, a project Task without exactly its own project
+    selected is PROJECT_SELECTION_MISMATCH, before the pin or any Git.
     """
+    _check_card_project_selection(task)
     route = _SKILL_CARD_ROUTES[provider]
     label = provider.upper()
     cards_root = own_repository_cards.resolve_card_root(registration.root)
