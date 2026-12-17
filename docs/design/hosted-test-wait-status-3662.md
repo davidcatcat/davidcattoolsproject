@@ -27,7 +27,10 @@ time-bound kind are removed and replaced by finding the cause.
   workflow already does. GitHub's documentation does not confirm that the
   answer carries a run identity for the API version llmtool names, so that
   case may not occur in practice and is harmless when it does not.
-- P2b is done: a refusal for any other reason stops the head with its reason.
+- P2b (PR 4404) is done: a start request that GitHub refuses stops the
+  head with its reason in three cases: the workflow is disabled,
+  the workflow or the ref is not found or is not accessible, or GitHub
+  refuses an input of the request.
 - This piece of P3 is done: a run that matches by name but fails another
   check (branch, workflow path, actor or triggering actor) is reported as an
   untrusted match with result not known and its own code, never as absent,
@@ -38,6 +41,8 @@ time-bound kind are removed and replaced by finding the cause.
 
 - A listing that cannot be read.
 - A start request that GitHub did not accept, or that was given up.
+- A start request that GitHub refused for any other cause, that was
+  refused because of a rate limit of the request, or that got no answer.
 
 ## Time bound not built
 
@@ -50,13 +55,16 @@ good.
 ## Still to cut
 
 1. P4, removing the fixed give-up point.
+2. Telling a rate limit refusal, a request with no answer and a refusal
+   of an unknown kind apart, each with an outcome of its own, which has
+   no package yet.
 
 Advisor's ruling of 2026-12-16 for P4: a start whose answer was lost waits in
 plain view with no clock and no count, and ends when a run appears, the head
 moves, the workflow is disabled or an explicit command gives it up.
 
-## Related open item
+## Related merged item
 
-PR 4383 (Issue #4374) recognises a Mac run in which both the select job and
-the check job were cancelled with no runner as a capacity cancel, so advance
-says so and does not only report that it waits.
+PR 4383 (Issue #4374) was merged. It recognised a Mac run in which both the
+select job and the check job were cancelled with no runner as a capacity
+cancel, so advance said so and did not only report that it waited.
