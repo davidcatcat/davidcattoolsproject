@@ -718,22 +718,22 @@ def _developer_identity_changed(old_developer, new_developer):
 
 
 # #4344: the routes whose finished run may carry the D6's committed head. Claude
-# carries on any Task (#1148); AGY, the home LLM (gw-agent) and OpenCode routes
+# carries on any Task (#1148); AGY, the home LLM (gw-agent), OpenCode and Codex
 # carry only for an established spec correction original, which their
 # delegates decide.
-COMMITTED_CARRY_PROFILES = frozenset(('claude', 'agy', 'gw-agent', 'opencode'))
+COMMITTED_CARRY_PROFILES = frozenset(('claude', 'agy', 'gw-agent', 'opencode', 'codex'))
 # #4344: the status each carrying route records for a run that ended
 # successfully. OpenCode keeps its own word, the only one the store accepts
 # for it; the store's rule is unchanged.
 _CARRY_SUCCESS_STATUS = {'opencode': 'SUCCEEDED'}
 # Routes that store a launch record (RUNNING) before the run's result.
-_CARRY_LAUNCH_RECORD_PROFILES = frozenset(('agy', 'opencode'))
+_CARRY_LAUNCH_RECORD_PROFILES = frozenset(('agy', 'opencode', 'codex'))
 
 
 def _carry_old_execution_valid(old):
     """#4344: the dispatching record a carry replaces has no run result yet.
 
-    Claude and gw-agent record none (None). AGY and OpenCode record only their
+    Claude and gw-agent record none (None). AGY, OpenCode and Codex record only their
     launch (status RUNNING, no exit code) before the run's result is written."""
     execution = old.get('execution')
     if execution is None:
@@ -750,11 +750,9 @@ def _committed_carry_valid(current, changes, expected, old, new):
 
     Only source_sha moves, from the launch head to the D6 base. The Claude route
     checks the Git facts (registered head, ancestry, committed paths) first.
-    #4344: an AGY, gw-agent or OpenCode carry passes the same checks (with the
-    route's own success status); it must also be a
-    continuation without a repair packet, and as those records name the D6
-    only in the callback and completion, a developer without executor_task_id
-    is bound by those two."""
+    #4344: other routes also require a continuation without a repair packet.
+    Claude and Codex name the D6 in the Developer record. The remaining
+    routes bind it through the callback and completion."""
     head, base = old.get('source_sha'), new.get('source_sha')
     execution, artifact = new.get('execution'), new.get('artifact')
     callback = new.get('direct_result_callback')
@@ -782,7 +780,7 @@ def _committed_carry_valid(current, changes, expected, old, new):
     bound = {'task_id': current.get('task_id'), 'run_id': current.get('run_id'),
              'source_sha': base, 'result_head': head}
     executor = (new.get('executor_task_id')
-                if profile == 'claude' or 'executor_task_id' in new
+                if profile in ('claude', 'codex') or 'executor_task_id' in new
                 else callback.get('executor_task_id'))
     return (execution.get('status') == _CARRY_SUCCESS_STATUS.get(profile, 'DONE') and
             execution.get('cleanup_status') == 'CONFIRMED' and
@@ -1083,7 +1081,7 @@ def task_store_attempts(current, changes):
     old, new = current.get('developer'), changes.get('developer')
     callback = new.get('direct_result_callback') if type(new) is dict else None
     # A carry never starts a Reviewer handoff; such a write keeps the normal path.
-    # #4344: AGY, gw-agent and OpenCode carries are classified here too, and validated
+    # #4344: all supported carries are classified here and validated
     # by the same gate below (_committed_carry_valid and the carry limit).
     if (type(old) is dict and type(callback) is dict and
             old.get('provider_profile') in COMMITTED_CARRY_PROFILES and
