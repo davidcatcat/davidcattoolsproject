@@ -6930,9 +6930,21 @@ _HOSTED_WORKFLOW_DISABLED_STATUS = 'HOSTED_WORKFLOW_DISABLED'
 HOSTED_WORKFLOW_DISABLED = remote_test.HOSTED_WORKFLOW_DISABLED
 HOSTED_WORKFLOW_NOT_FOUND = remote_test.HOSTED_WORKFLOW_NOT_FOUND
 HOSTED_INPUT_REFUSED = remote_test.HOSTED_INPUT_REFUSED
+HOSTED_RATE_LIMITED = remote_test.HOSTED_RATE_LIMITED
+HOSTED_START_REFUSED = remote_test.HOSTED_START_REFUSED
 _HOSTED_REFUSAL_CODES = frozenset((
     HOSTED_WORKFLOW_DISABLED, HOSTED_WORKFLOW_NOT_FOUND, HOSTED_INPUT_REFUSED,
 ))
+_HOSTED_UNAVAILABLE_START_MESSAGES = {
+    HOSTED_RATE_LIMITED: (
+        'The GitHub-hosted test start request was refused by GitHub because of a '
+        'rate limit; no run was started and the next advance will send a new request.'
+    ),
+    HOSTED_START_REFUSED: (
+        'The GitHub-hosted test start request was refused by GitHub; no run was '
+        'started and the next advance will send a new request.'
+    ),
+}
 
 
 def _hosted_refusal_message(code):
@@ -12731,15 +12743,19 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         review_unknown_next = instruction
                     # #3657: a REMOTE_BUSY outcome is recorded and reported
                     # with no stop; the next advance runs the test again.
-                elif (hosted_unavailable and
-                        _remote_test_hosted_unavailable_count(fresh_record, d6) >=
-                        selfdev_test_backend.HOSTED_UNAVAILABLE_LIMIT):
-                    # #3560 slice S1 (R3): the second hosted could-not-start or
-                    # pending attempt names the explicit switch back to EC2; the
-                    # next advance waits. Nothing switches by itself.
-                    instruction = selfdev_test_backend.switch_to_ec2_instruction()
-                    result['instruction'] = instruction
-                    review_unknown_next = instruction
+                elif hosted_unavailable:
+                    if code in _HOSTED_UNAVAILABLE_START_MESSAGES:
+                        message = _HOSTED_UNAVAILABLE_START_MESSAGES[code]
+                        result['message'] = message
+                        review_unknown_next = message
+                    if (_remote_test_hosted_unavailable_count(fresh_record, d6) >=
+                            selfdev_test_backend.HOSTED_UNAVAILABLE_LIMIT):
+                        # #3560 slice S1 (R3): the second hosted could-not-start or
+                        # pending attempt names the explicit switch back to EC2; the
+                        # next advance waits. Nothing switches by itself.
+                        instruction = selfdev_test_backend.switch_to_ec2_instruction()
+                        result['instruction'] = instruction
+                        review_unknown_next = instruction
                 elif hosted_refused:
                     message = _hosted_refusal_message(code)
                     result['message'] = message

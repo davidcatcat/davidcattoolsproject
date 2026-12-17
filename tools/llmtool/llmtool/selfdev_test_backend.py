@@ -68,7 +68,12 @@ LOCAL_OUTCOME_CODE_PREFIX = 'SELFDEV_LOCAL_'
 # #3560 slice S1 (R3): hosted outcomes meaning the run could not be confirmed as
 # started or stayed pending. Like an unreachable EC2 runner, the first one is
 # rerun on the same commit and the second waits with an Owner notice.
-HOSTED_UNAVAILABLE_CODES = frozenset(('HOSTED_DISPATCH_UNCONFIRMED', 'HOSTED_PENDING'))
+HOSTED_UNAVAILABLE_CODES = frozenset((
+    'HOSTED_DISPATCH_UNCONFIRMED',
+    'HOSTED_PENDING',
+    'HOSTED_RATE_LIMITED',
+    'HOSTED_START_REFUSED',
+))
 HOSTED_UNAVAILABLE_LIMIT = 2
 
 MAX_CONFIG_BYTES = 4096

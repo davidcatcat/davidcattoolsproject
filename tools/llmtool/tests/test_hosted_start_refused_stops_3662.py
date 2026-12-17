@@ -167,14 +167,16 @@ class HostedRefusedStartTests(unittest.TestCase):
                     code, selfdev_test_backend.HOSTED_UNAVAILABLE_CODES)
                 self.assertEqual(self._unavailable_count(store), 0)
 
-    def test_other_refusal_and_no_answer_keep_unconfirmed_and_count(self):
+    def test_other_refusal_ends_start_and_no_answer_keeps_unconfirmed_and_both_count(self):
         cases = (
             ('OTHER', _dispatch_post(
-                'UNCONFIRMED', _answer('REFUSED', reason='OTHER'))),
+                'UNCONFIRMED', _answer('REFUSED', reason='OTHER')),
+             rt.HOSTED_START_REFUSED, 'ABANDONED'),
             ('NO_ANSWER', _dispatch_post(
-                'UNCONFIRMED', _answer('NO_ANSWER'))),
+                'UNCONFIRMED', _answer('NO_ANSWER')),
+             'HOSTED_DISPATCH_UNCONFIRMED', 'DISPATCHED'),
         )
-        for index, (label, post) in enumerate(cases):
+        for index, (label, post, expected_code, expected_state) in enumerate(cases):
             with self.subTest(label=label):
                 start_store = self._new_store(f'tasks-unconfirmed-start-{index}')
                 paths = []
@@ -185,9 +187,12 @@ class HostedRefusedStartTests(unittest.TestCase):
                 dispatch = stored['remote_test_dispatches'][0]
                 self.assertEqual(result[0], 'OUTCOME')
                 self.assertEqual(result[1], 'UNAVAILABLE')
-                self.assertEqual(result[2], 'HOSTED_DISPATCH_UNCONFIRMED')
-                self.assertEqual(result[3], dispatch['nonce'])
-                self.assertEqual(dispatch['state'], 'DISPATCHED')
+                self.assertEqual(result[2], expected_code)
+                if expected_state == 'ABANDONED':
+                    self.assertIsNone(result[3])
+                else:
+                    self.assertEqual(result[3], dispatch['nonce'])
+                self.assertEqual(dispatch['state'], expected_state)
 
                 run_store = self._new_store(f'tasks-unconfirmed-run-{index}')
                 paths = []
@@ -196,11 +201,11 @@ class HostedRefusedStartTests(unittest.TestCase):
                 self.assertEqual(paths, [rt._HOSTED_WORKFLOW_API_PATH])
                 self.assertEqual(
                     (outcome['result'], outcome['code']),
-                    ('UNAVAILABLE', 'HOSTED_DISPATCH_UNCONFIRMED'),
+                    ('UNAVAILABLE', expected_code),
                 )
                 self.assertEqual(
                     run_store.get(TASK_ID)['remote_test_dispatches'][0]['state'],
-                    'DISPATCHED',
+                    expected_state,
                 )
                 self.assertEqual(self._unavailable_count(run_store), 1)
 

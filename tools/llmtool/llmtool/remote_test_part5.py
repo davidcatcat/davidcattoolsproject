@@ -238,10 +238,14 @@ HOSTED_RUN_UNTRUSTED_MATCH = 'HOSTED_RUN_UNTRUSTED_MATCH'
 _HOSTED_UNTRUSTED = HOSTED_RUN_UNTRUSTED_MATCH
 HOSTED_WORKFLOW_NOT_FOUND = 'HOSTED_WORKFLOW_NOT_FOUND'
 HOSTED_INPUT_REFUSED = 'HOSTED_INPUT_REFUSED'
+HOSTED_RATE_LIMITED = 'HOSTED_RATE_LIMITED'
+HOSTED_START_REFUSED = 'HOSTED_START_REFUSED'
 _HOSTED_REFUSED_OUTCOME_CODES = {
     'WORKFLOW_DISABLED': HOSTED_WORKFLOW_DISABLED,
     'WORKFLOW_NOT_FOUND': HOSTED_WORKFLOW_NOT_FOUND,
     'INPUT_REFUSED': HOSTED_INPUT_REFUSED,
+    'RATE_LIMITED': HOSTED_RATE_LIMITED,
+    'OTHER': HOSTED_START_REFUSED,
 }
 
 
@@ -251,8 +255,8 @@ class _HostedAnswer(NamedTuple):
     run_id: Optional[int] = None
 
 
-def _hosted_refusal_reason(message):
-    """Only the error wording can distinguish causes for this endpoint."""
+def _hosted_refusal_reason(message, status=None):
+    """Only the status and error wording can distinguish causes for this endpoint."""
     message = message.strip().lower().rstrip('.')
     if re.search(r'\bworkflow\b.*\b(?:is|has been) disabled\b', message):
         return 'WORKFLOW_DISABLED'
@@ -262,6 +266,10 @@ def _hosted_refusal_reason(message):
     if (message.startswith(('unexpected input', 'invalid input', 'missing required input'))
             or re.search(r'\binput\b.*\b(?:required|not provided|invalid)\b', message)):
         return 'INPUT_REFUSED'
+    if status == '429' or (
+            status in ('403', None) and
+            re.search(r'\b(?:rate[- ]?limit|too many requests)\b', message)):
+        return 'RATE_LIMITED'
     return 'OTHER'
 
 
@@ -314,7 +322,7 @@ def _hosted_answer(code, stdout, stderr):
         status = str(data['status'])
     if not status or not re.fullmatch(r'4[0-9]{2}', status) or status == '408':
         return unknown
-    return _HostedAnswer('REFUSED', reason=_hosted_refusal_reason(message))
+    return _HostedAnswer('REFUSED', reason=_hosted_refusal_reason(message, status=status))
 
 
 def _hosted_title_matches(run, nonce):
