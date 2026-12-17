@@ -16,7 +16,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -5983,29 +5982,9 @@ def _project_gh_refused(*_args, **_kwargs):
     raise LLMToolError(PROJECT_GITHUB_CLI_UNSUPPORTED)
 
 
-def _project_publish_gh(_root, args):
-    """Use the push's verified identity without inheriting Git discovery settings."""
-    from . import project_git_runner
-    verified = verified_ai_env()
-    config = verified.get('GH_CONFIG_DIR')
-    search = verified.get('PATH')
-    if (type(config) is not str or not os.path.isabs(config) or
-            '\0' in config or '\n' in config):
-        raise _PublishRefusal('PUBLISH_GITHUB_FAILED')
-    program = shutil.which('gh', path=search) if type(search) is str else None
-    if program is None:
-        raise _PublishRefusal('PUBLISH_GITHUB_FAILED')
-    program = os.path.realpath(program)
-    if (not re.fullmatch(r'/[A-Za-z0-9._/+-]{1,1023}', program) or
-            not os.path.isfile(program) or not os.access(program, os.X_OK)):
-        raise _PublishRefusal('PUBLISH_GITHUB_FAILED')
-    with tempfile.TemporaryDirectory(prefix='llmtool-project-gh-') as directory:
-        cwd = os.path.realpath(directory)
-        env = project_git_runner._base_env()
-        env.update(GH_CONFIG_DIR=config, GIT_CEILING_DIRECTORIES=os.path.dirname(cwd))
-        return subprocess.run([program, *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              timeout=30, check=False)
+def _project_publish_gh(root, args):
+    from . import project_publish
+    return project_publish.project_publish_gh(root, args)
 
 
 def _project_publish_pr(runner, project, branch, head, title, body):

@@ -76,7 +76,7 @@ class ProjectPullRequestTests(base._Base):
         with super().stand_ins(selected), \
                 mock.patch.object(network, 'read_remote_head', read), \
                 mock.patch.object(network, 'push_commit', send), \
-                mock.patch.object(task_advance, 'verified_ai_env', return_value={
+                mock.patch.object(network.ai_github_exec, 'verified_ai_env', return_value={
                     'GH_CONFIG_DIR': str(self.fx.home), 'PATH': str(self.fx.base),
                 }) as identity, \
                 mock.patch.object(tempfile, 'TemporaryDirectory', side_effect=directory), \
