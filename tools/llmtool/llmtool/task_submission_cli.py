@@ -11137,7 +11137,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     task = store.get(args.task_id)
     previous = task.get('developer')
     if (type(previous) is dict and previous.get('provider_profile') == 'claude' and
-            previous.get('state') == 'DEVELOPER_DISPATCHING'):
+            previous.get('state') == 'DEVELOPER_DISPATCHING' and
+            not (retry and start_failure.is_claude_prepared_dispatching(previous))):
         raise LLMToolError('Claude outcome is ambiguous; replay refused')
     if (task.get('state') != 'PM_RESPONDED' or not task.get('response') or
             task.get('schema_version') != 2):

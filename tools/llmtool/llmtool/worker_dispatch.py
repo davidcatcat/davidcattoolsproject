@@ -1163,7 +1163,8 @@ def task_store_attempts(current, changes):
             (old_profile == 'claude' and
              (old_state == 'BLOCKED' or
               start_failure.is_remote_no_free_place_start(old_developer) or
-              start_failure.is_remote_prepare_start(old_developer)) and
+              start_failure.is_remote_prepare_start(old_developer) or
+              start_failure.is_claude_prepared_dispatching(old_developer)) and
              (same_profile or 'start_failures' in changes)) or
             (('start_failures' in changes or (archive_full and same_profile)) and (
                 (old_profile == 'agy' and old_state == 'BLOCKED') or
