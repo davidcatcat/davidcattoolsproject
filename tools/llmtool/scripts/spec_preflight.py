@@ -33,6 +33,7 @@ from typing import Any
 LLMTOOL_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(LLMTOOL_ROOT))
 
+from llmtool import test_layout  # noqa: E402
 from llmtool.errors import LLMToolError  # noqa: E402
 from llmtool.repair_policy import load_policy  # noqa: E402
 from llmtool.task_submission_cli import (  # noqa: E402
@@ -433,6 +434,17 @@ def _check_read_import_closure(
     return [f"read_import_closure_missing:{path}" for path in sorted(missing)]
 
 
+def _test_folders() -> tuple[tuple[str, ...], tuple[str, ...]]:
+    layout = test_layout.default_layout()
+    unit_dirs = tuple(f"{folder}/" for folder in layout.unittest_dirs)
+    unit_set = set(layout.unittest_dirs)
+    script_dirs = tuple(
+        f"{folder}/" for folder in layout.search_dirs
+        if folder not in unit_set
+    )
+    return unit_dirs, script_dirs
+
+
 def check_read_scope(
     spec: dict[str, Any],
     repo: str | Path,
@@ -455,19 +467,21 @@ def check_read_scope(
 
     failures: list[str] = []
 
+    unit_dirs, script_dirs = _test_folders()
     code_writes = [
         _norm_path(w) for w in writes
         if isinstance(w, str)
         and _norm_path(w).endswith(".py")
         and (_norm_path(w).startswith("tools/") or _norm_path(w).startswith("scripts/"))
-        and not _norm_path(w).startswith("tools/llmtool/tests/")
+        and not any(_norm_path(w).startswith(test_dir) for test_dir in unit_dirs)
     ]
     if code_writes:
-        # #2206 follow-up: monitor code in scripts/ keeps its tests in scripts/test_*.py;
-        # accept those only when every code write is under scripts/.
-        test_dirs = ["tools/llmtool/tests/"]
-        if all(w.startswith("scripts/") for w in code_writes):
-            test_dirs.append("scripts/")
+        test_dirs = list(unit_dirs)
+        for script_dir in script_dirs:
+            # #2206 follow-up: monitor code in scripts/ keeps its tests in scripts/test_*.py;
+            # accept those only when every code write is under scripts/.
+            if all(w.startswith(script_dir) for w in code_writes):
+                test_dirs.append(script_dir)
         has_test_module = any(
             isinstance(r, str)
             and _norm_path(r).startswith(test_dir + "test_")
