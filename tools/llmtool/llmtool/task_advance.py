@@ -8940,6 +8940,18 @@ def _resolve_guidance(record, store, d6, number, main, runner, guard, record_res
             'pr': number, 'head': candidate, 'next': f'llmtool task advance {task_id}'}
 
 
+def _conflict_reapply_message(task_id, pr_number):
+    """Fixed guidance for a MERGE_PR_CONFLICT stop that is not digest-only."""
+    pr_label = f'PR #{pr_number}' if type(pr_number) is int else 'This pull request'
+    task_label = task_id if type(task_id) is str and task_id else 'this Task'
+    return (
+        f'{pr_label} conflicts with main in a file other than the guidance digest file. '
+        f'A repair or a continuation on the same worktree cannot resolve this conflict. '
+        f'The step is a reapply from current main in a new worktree, continuing Task {task_label}; '
+        f'close {pr_label} as superseded once the new pull request exists.'
+    )
+
+
 def _dirty_bound_pr(pr, number, d6, record):
     """True when the bound open PR snapshot at the result head is 'dirty' (#3213).
 
@@ -11815,6 +11827,9 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                 type(result.get('next')) is str):
             # #3270, #3280: the stop names its next step, as the real advance does.
             planned['next'] = result['next']
+        if ('MERGE_PR_CONFLICT' in planned['codes'] and
+                type(result.get('message')) is str):
+            planned['message'] = result['message']
         if ((SAME_OUT_OF_WRITE_FAILURE in planned['codes'] or
                 SAME_OUT_OF_READ_FAILURE in planned['codes']) and
                 type(result.get('next')) is str):
@@ -12076,6 +12091,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             else:
                 return _resolve_guidance(record, store, d6, number, main,
                                          publish_git_runner, guard, record_result_call, get)
+        else:
+            stop['message'] = _conflict_reapply_message(task_id, number)
         return stop
     related = {'events': record.get('completion_events', []),
                'repair_claims': record.get('review_repair_claims', [])}
@@ -12210,10 +12227,12 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 merge_result = {'step': routed[0], 'codes': list(routed[1]),
                                 'result': routed[2]}
         merge_result.update(task_id=task_id, next=merge_result['step'])
-        if ('MERGE_PR_CONFLICT' in merge_result.get('codes', []) and
-                _dirty_bound_pr(pr, number, d6, record) and
-                _guidance_candidate(d6, pr, publish_git_runner, plan=plan)):
-            merge_result['next'] = f'llmtool task advance {task_id} --pr {number}'
+        if 'MERGE_PR_CONFLICT' in merge_result.get('codes', []):
+            if (_dirty_bound_pr(pr, number, d6, record) and
+                    _guidance_candidate(d6, pr, publish_git_runner, plan=plan)):
+                merge_result['next'] = f'llmtool task advance {task_id} --pr {number}'
+            else:
+                merge_result['message'] = _conflict_reapply_message(task_id, number)
         merged_result = merge_result.get('result')
         if merge_result.get('step') == 'MERGED' and type(merged_result) is dict:
             # #3830 T3: an accepted same-family PASS is named in the final
