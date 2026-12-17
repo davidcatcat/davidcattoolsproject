@@ -265,7 +265,8 @@ def _publish_push_refusal(code, cause, reason=None):
         details={'push_cause': cause, 'push_reason': reason})
 
 
-def _publish_command(runner, root, args, *, code='PUBLISH_COMMAND_FAILED', cause=False):
+def _publish_command(runner, root, args, *, code='PUBLISH_COMMAND_FAILED', cause=False,
+                     project_push=False):
     """Run one publish command; a refusal carries its code only.
 
     cause=True (#3318) also adds the fixed cause word and its next-step hint;
@@ -274,6 +275,13 @@ def _publish_command(runner, root, args, *, code='PUBLISH_COMMAND_FAILED', cause
     try:
         result = runner(root, args)
     except Exception as exc:
+        if project_push:
+            from .project_git_runner import ProjectGitError
+            if isinstance(exc, ProjectGitError) and exc.code == 'PROJECT_GIT_PUSH_FAILED':
+                word = getattr(exc, 'cause', None)
+                if isinstance(word, str) and word in _PUSH_CAUSE_HINTS:
+                    raise _publish_push_refusal(
+                        code, word, getattr(exc, 'reason', None)) from None
         if cause:
             raise _publish_push_refusal(code, _publish_push_cause(exc=exc)) from None
         raise _PublishRefusal(code) from None
@@ -5837,8 +5845,7 @@ def _record_d6_result(*, task_id, canonical_root, root, write_paths=None, projec
 # In project mode every Git command in the worktree goes through the protected
 # runner or the network leg (project_publish); the GitHub command line tool is
 # never called; a step with no protected form yet refuses with a fixed code.
-# Writing to a project's repository has no Owner authorization, so publish
-# stops before any push (PROJECT_PUSH_NOT_AUTHORIZED). Stated limit (piece 1):
+# Project publish stops after checking the pushed head. Stated limit (piece 1):
 # a writer acting between a settings check and its command is not defended
 # against; it rests on one writer per worktree.
 PROJECT_MODE_MISMATCH = 'PROJECT_MODE_MISMATCH'
@@ -5847,11 +5854,7 @@ PROJECT_STEP_UNSUPPORTED = 'PROJECT_STEP_UNSUPPORTED'
 PROJECT_REPAIR_CHAIN_UNSUPPORTED = 'PROJECT_REPAIR_CHAIN_UNSUPPORTED'
 PROJECT_GUIDANCE_UNSUPPORTED = 'PROJECT_GUIDANCE_UNSUPPORTED'
 PROJECT_GITHUB_CLI_UNSUPPORTED = 'PROJECT_GITHUB_CLI_UNSUPPORTED'
-PROJECT_PUSH_NOT_AUTHORIZED = 'PROJECT_PUSH_NOT_AUTHORIZED'
-PROJECT_PUSH_NOT_AUTHORIZED_MESSAGE = (
-    'PROJECT_PUSH_NOT_AUTHORIZED: the result is committed and recorded in the '
-    "project's worktree, but pushing to a project's repository is not authorized, "
-    'so nothing was pushed and no pull request was opened.')
+PROJECT_PULL_REQUEST_UNSUPPORTED = 'PROJECT_PULL_REQUEST_UNSUPPORTED'
 # The fixed identity of llmtool's own internal commits
 # (task_completion_part3._private_git_repository); never a setting or account.
 PROJECT_COMMIT_NAME = 'llmtool'
@@ -6298,13 +6301,15 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
     than main refuses; a head behind the remote branch refuses
     PUBLISH_NON_FAST_FORWARD (no adoption of a remote main merge); paths that
     would trigger the guidance refresh refuse before staging; the result is
-    recorded for the project; then publish stops before any push.
+    recorded for the project. Only branch_push permits remote reads and
+    the push. Publish stops before the pull request step.
 
     #2793: in project mode publish refuses, with the policy gate's own code,
     before any Git command here (so before any add or commit and before the
     result is recorded) unless the registered ``worktree_write`` permission
     is exactly true.
     """
+    push_denial = None
     if project is not None:
         from . import project_policy_gate
         from . import project_target_branch_guard as branch_guard
@@ -6320,6 +6325,11 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
                 project.permissions, 'worktree_write')
         except TrustError as exc:
             raise _PublishRefusal(exc.code) from None
+        try:
+            project_policy_gate.require_operation_permission(
+                project.permissions, 'branch_push')
+        except TrustError as exc:
+            push_denial = exc.code
         if git_runner is None:
             raise _PublishRefusal('PUBLISH_BINDING_UNAVAILABLE')
     git_runner = _publish_run_git if git_runner is None else git_runner
@@ -6343,7 +6353,8 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
     actual_branch = _publish_command(git_runner, root, ['branch', '--show-current'])
     if os.path.realpath(actual_root.strip()) != os.path.realpath(root) or actual_branch.strip() != branch:
         raise _PublishRefusal('PUBLISH_D6_MISMATCH')
-    if branch in ('main', 'master', 'default'):
+    if branch in ('main', 'master', 'default') or (
+            project is not None and branch == project.target_branch):
         raise _PublishRefusal('PUBLISH_PROTECTED_BRANCH')
 
     ignored = _publish_command(git_runner, root,
@@ -6365,8 +6376,10 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
         raise _out_of_scope_refusal(
             [path for path in changed if path not in write_paths])
 
-    remote_sha = _publish_command(git_runner, root,
-        ['ls-remote', '--heads', 'origin', f'refs/heads/{branch}']).strip()
+    remote_sha = ''
+    if push_denial is None:
+        remote_sha = _publish_command(git_runner, root,
+            ['ls-remote', '--heads', 'origin', f'refs/heads/{branch}']).strip()
     local_head = _publish_command(git_runner, root, ['rev-parse', '--verify', 'HEAD']).strip()
     remote_head = None
     if remote_sha:
@@ -6408,8 +6421,18 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
             type(developer.get('direct_result_callback')) is dict):
         materialize = materialize_main
     main_bases = []
-    bases = _publish_base_commits(git_runner, root, remote_head, recorded_main,
-                                  materialize=materialize, main_out=main_bases)
+    if push_denial is None:
+        bases = _publish_base_commits(git_runner, root, remote_head, recorded_main,
+                                      materialize=materialize, main_out=main_bases)
+    else:
+        # Local recording only. Walk every commit since the registered D6
+        # start. Never treat that start as published history on a later push.
+        base = d6.get('base_sha')
+        if type(base) is not str or _HEX40.fullmatch(base) is None:
+            raise _PublishRefusal('PUBLISH_BINDING_UNAVAILABLE')
+        _publish_command(git_runner, root, ['merge-base', '--is-ancestor', base, 'HEAD'],
+                         code='PUBLISH_BINDING_UNAVAILABLE')
+        bases = [base]
     # The protected runner refuses a grafts file before each of its commands.
     grafts = {} if project is None else {'check_grafts': False}
     committed = _publish_added_commits(git_runner, root, bases, **grafts)
@@ -6418,7 +6441,8 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
     # net content they still differ from main by; judge every later commit
     # one by one as before. Without a usable registered base, all commits are
     # judged one by one (fail closed).
-    task_bases = _publish_task_scope_bases(git_runner, root, d6, bases, write_paths)
+    task_bases = (None if push_denial is not None else
+                  _publish_task_scope_bases(git_runner, root, d6, bases, write_paths))
     scoped = (committed if task_bases is None else
               _publish_added_commits(git_runner, root, task_bases, **grafts))
     task_paths = set(changed)
@@ -6507,18 +6531,24 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
         if recorded not in (None, local_head):
             raise _PublishRefusal('PUBLISH_RESULT_RECORD_FAILED')
 
-    if project is not None:
-        # #2793 piece 3b: writing to a project's repository has no Owner
-        # authorization. Nothing is pushed and no GitHub command line call or
-        # pull request lookup is made.
-        raise _PublishRefusal(PROJECT_PUSH_NOT_AUTHORIZED,
-                              message=PROJECT_PUSH_NOT_AUTHORIZED_MESSAGE,
-                              details={'head': local_head})
+    if push_denial is not None:
+        raise _PublishRefusal(push_denial, details={'head': local_head})
     if remote_head != local_head:
+        if project is not None:
+            # Row 30 resolves HEAD inside the protected runner. Check it
+            # against the recorded commit before handing off the push.
+            current = _publish_command(git_runner, root, ['rev-parse', '--verify', 'HEAD'])
+            if current.strip() != local_head:
+                raise _PublishRefusal('PUBLISH_HEAD_MOVED')
         _publish_command(git_runner, root,
             ['push', 'origin', f'HEAD:refs/heads/{branch}'],
-            code='PUBLISH_PUSH_FAILED', cause=True)
+            code='PUBLISH_PUSH_FAILED', cause=True, project_push=project is not None)
     _require_published_head(git_runner, root, branch, local_head)
+    if project is not None:
+        raise _PublishRefusal(
+            PROJECT_PULL_REQUEST_UNSUPPORTED,
+            message='The branch head is verified. Project pull requests are not implemented.',
+            details={'head': local_head})
     title, body = _publication_text(record, executor_task, branch)
     number = _publish_pr(gh_runner, root, branch, task_id, local_head, title, body,
                          bound_pr=_pr_number(record, None))

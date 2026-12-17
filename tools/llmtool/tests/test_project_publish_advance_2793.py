@@ -335,8 +335,7 @@ class PublishTests(_Base):
         (self.fx.worktree / 'notes.txt').write_text('plain notes\n', encoding='utf-8')
         record = self.task()
         first = self.advance(record)
-        self.assertEqual(first['codes'], [task_advance.PROJECT_PUSH_NOT_AUTHORIZED])
-        self.assertIn('not authorized', first['message'])
+        self.assertEqual(first['codes'], ['PROJECT_PERMISSION_DENIED'])
         head = self.fx.read('rev-parse', 'HEAD')
         self.assertEqual(first['head'], head)
         self.assertEqual(self.fx.read('log', '-1', '--format=%an <%ae>|%cn <%ce>|%P|%s|%b'),
@@ -356,11 +355,8 @@ class PublishTests(_Base):
         # It judged the settings before any other Git command of its own.
         self.assertEqual(self.recording_processes[0][len(LIFECYCLE_GIT):],
                          ['config', '--list', '-z', '--show-scope'])
-        # Only branch head reads went to the network leg, never a fetch or push.
-        self.assertEqual(sorted(call[-1] for call in self.network_calls),
-                         ['main', 'main', 'task'])
-        self.assertTrue(all(call[1:5] == (self.fx.root, self.fx.common, SLUG, (ORIGIN,))
-                            for call in self.network_calls))
+        # Without branch_push even the branch head reads are refused.
+        self.assertEqual(self.network_calls, [])
         # The status was read through the protected runner, and advance's guard
         # ran before staging and before committing.
         self.assertIn('status', self.subcommands())
@@ -374,7 +370,8 @@ class PublishTests(_Base):
         self.processes.clear()
         self.recording_processes.clear()
         second = self.advance(record)
-        self.assertEqual(second['codes'], [task_advance.PROJECT_PUSH_NOT_AUTHORIZED])
+        self.assertEqual(second['codes'], ['PROJECT_PERMISSION_DENIED'])
+        self.assertEqual(self.network_calls, [])
         self.assertEqual(self.fx.read('rev-parse', 'HEAD'), head)
         self.assertEqual(len(self.recorded), 1)
         self.assertEqual(self.recording_processes, [])
@@ -465,15 +462,22 @@ class RefusalTests(_Base):
         self.assertEqual(self.network_calls, [])
 
     def test_head_behind_the_remote_branch_is_not_fast_forward(self):
+        self.project.permissions['branch_push'] = True
         self.remote['task'] = self.fx.main_head
         (self.fx.worktree / 'notes.txt').write_text('plain notes\n', encoding='utf-8')
         result = self.advance(self.task())
         self.assert_published_nothing(result, 'PUBLISH_NON_FAST_FORWARD')
 
     def test_paths_that_trigger_the_guidance_refresh_are_refused(self):
+        self.project.permissions['branch_push'] = True
         (self.fx.worktree / 'AGENTS.md').write_text('project text\n', encoding='utf-8')
         result = self.advance(self.task(write_paths=('AGENTS.md',)))
         self.assert_published_nothing(result, task_advance.PROJECT_GUIDANCE_UNSUPPORTED)
+        # Only branch head reads went to the network leg, never a fetch or push.
+        self.assertEqual(sorted(call[-1] for call in self.network_calls),
+                         ['main', 'main', 'task'])
+        self.assertTrue(all(call[1:5] == (self.fx.root, self.fx.common, SLUG, (ORIGIN,))
+                            for call in self.network_calls))
 
 
 if __name__ == '__main__':
