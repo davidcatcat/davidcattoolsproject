@@ -24,6 +24,8 @@ Piece 2, pull request 4424, gives the AGY and home LLM routes the same carried r
 
 Piece 3a, pull request 4451, gives the OpenCode route the same carried result, on the same conditions; a run on that route that changes nothing and gives no reply is rejected as an invalid answer, as before.
 
+Piece 3b, pull request 4460, gives the Codex Developer route the same carried result, on the same conditions. On this route the carried result takes the place of the rejection before the rejection is recorded, and it is written only if the Task record is still the one that was read.
+
 ## 3. What stays refused on every route
 
 A result with an empty change.
@@ -34,18 +36,8 @@ Any continuation that is not an established spec correction.
 
 ## 4. The other routes
 
-On the Codex Developer route a run that changes nothing is rejected as an invalid answer.
-
-That happens in the route's delegate after the run ended, before the rule is reached, and the rejection is recorded.
-
-So on this route a spec correction at an unchanged head has no way forward on main yet.
+The carried result now works on all five Developer routes: Claude, AGY, the home LLM, OpenCode and Codex. On every route it is recorded only for an established spec correction.
 
 ## 5. Still to do
 
-The last piece gives the Codex Developer route the carried result. On this route the carried result has to take the place of the rejection before it is recorded. It is in work.
-
-## 6. What a PM does meanwhile on the Codex Developer route without the carried result
-
-Do not send a spec correction whose only change is acceptance text and expect it to pass.
-
-Ask the Advisor.
+Nothing. All pieces of this work are merged.
