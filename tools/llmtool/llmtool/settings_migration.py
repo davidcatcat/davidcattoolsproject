@@ -18,6 +18,7 @@ import stat
 import sys
 import tempfile
 
+from . import ci_profile
 from . import claude_run_commands, remote_route_setting, selfdev_test_backend as backend
 from . import deployment_setting as deployment
 from . import place_catalogue as catalogue
@@ -31,7 +32,7 @@ REMOTE = 'remote-test.json'
 BACKEND = 'selfdev-test-backend.json'
 OLD = ('claude-route.json', 'opencode-route.json', REMOTE, BACKEND)
 NEW = ('places.json', 'deployment.json')
-WORKFLOW = '.github/workflows/llmtool-remote-test.yml'
+WORKFLOW = ci_profile.HOSTED_TEST_WORKFLOW_PATH
 # The catalogue requires a nonempty route even for a test-only SSH place.
 # These references cannot launch a CLI and declare no confinement.
 UNAVAILABLE = {'executable': '/dev/null', 'signin': '/dev/null'}

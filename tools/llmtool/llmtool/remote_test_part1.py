@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .active_pm_inbox import record_remote_test_event, record_remote_test_outcome_event
+from .ci_profile import HOSTED_TEST_RUNNER_LABEL, HOSTED_TEST_WORKFLOW_PATH
 from .errors import LLMToolError
 from . import ai_github_exec, github_identity
 from .task_completion import _github_get, _trusted_slug, read_d6_registration
@@ -40,9 +41,9 @@ _REF = re.compile(r'(?:refs/pull/[0-9]+/head|[A-Za-z0-9][A-Za-z0-9._/-]{0,99})\Z
 _MODULE = re.compile(r'test_[a-z0-9_]{1,80}\Z')
 _TASK = re.compile(r'[a-z0-9][a-z0-9-]{0,95}\Z')
 _NONCE = re.compile(r'[0-9a-f]{32}\Z')
-_HOSTED_WORKFLOW_PATH = '.github/workflows/llmtool-remote-test.yml'
+_HOSTED_WORKFLOW_PATH = HOSTED_TEST_WORKFLOW_PATH
 _HOSTED_JOB_NAME = 'remote-test'
-_HOSTED_LABELS = ('ubuntu-24.04',)
+_HOSTED_LABELS = (HOSTED_TEST_RUNNER_LABEL,)
 _HOSTED_RUNNER_GROUP = 'GitHub Actions'
 _HOSTED_APP_ID = 15368
 _HOSTED_ACTORS = (github_identity.owner_login(), github_identity.ai_login())
@@ -57,7 +58,8 @@ _MEMBER_LIMIT = 32768
 _HOSTED_PAGE_LIMIT = 10
 _HOSTED_ARTIFACT_PAGE_LIMIT = 10
 _ARTIFACT_ZIP_PATH = re.compile(r'actions/artifacts/[0-9]+/zip\Z')
-_HOSTED_DISPATCH_PATH = 'actions/workflows/llmtool-remote-test.yml/dispatches'
+_HOSTED_DISPATCH_PATH = (
+    'actions/workflows/' + _HOSTED_WORKFLOW_PATH.rsplit('/', 1)[-1] + '/dispatches')
 _GH_PATH = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin'
 _REMOTE_LIMIT = 32768
 _TRANSPORT_STDOUT_LIMIT = _REMOTE_LIMIT + 1

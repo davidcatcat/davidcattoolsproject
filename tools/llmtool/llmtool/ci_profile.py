@@ -7,7 +7,12 @@ string checks only: no file, network, or process access.
 
 from dataclasses import dataclass, fields
 
-__all__ = ('CiProfile', 'CiProfileError', 'default_profile')
+__all__ = ('CiProfile', 'CiProfileError', 'HOSTED_TEST_RUNNER_LABEL',
+           'HOSTED_TEST_WORKFLOW_PATH', 'default_profile')
+
+#: Workflow file and runner label for the GitHub-hosted exact-head test.
+HOSTED_TEST_WORKFLOW_PATH = '.github/workflows/llmtool-remote-test.yml'
+HOSTED_TEST_RUNNER_LABEL = 'ubuntu-24.04'
 
 #: Reject names longer than this many characters.
 _MAX_NAME_LEN = 100
