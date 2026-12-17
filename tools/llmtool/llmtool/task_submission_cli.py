@@ -9890,7 +9890,7 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
                                    'AGY_PM_ASSIGNMENT_INVALID')
     registration, snapshot = _delegate_d6_binding(args)
     # #2793: AGY sets up no environment; only the project match is checked.
-    _project_worktree(task, registration)
+    project_worktree = _project_worktree(task, registration)
     if previous_developer is None or retry:
         # A retry is a first dispatch again: the same D6 refusals apply.
         _reject_claude_reserved_d6(registration)
@@ -10093,7 +10093,9 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
                 raise LLMToolError('AGY D6 source binding changed before provider invocation')
             return True
         validate_binding()
-        boundary_impl = for_platform(denied_dirs=route_config['denied_dirs'])
+        boundary_impl = for_platform(
+            denied_dirs=route_config['denied_dirs'],
+            **({'common_dir': registration.common_dir} if project_worktree else {}))
         def route_gate():
             nonlocal owner_gate_denied
             try:
@@ -11152,15 +11154,18 @@ def _attach_claude_run_place(developer, place):
         _attach_opencode_run_place(developer, place, True)
 
 
-def _claude_mac_write_boundary(route_config, root, write_paths):
+def _claude_mac_write_boundary(route_config, root, write_paths, *, common_dir=None):
     """The Mac run's write boundary, prepared for the Task write paths.
 
     Any failure, or an unsupported platform, raises BLOCKED_WRITE_ISOLATION.
     """
     try:
         # #1002's kernel log observed Claude writing <target>.tmp.<pid>.<12 hex>.
-        boundary_impl = for_platform(denied_dirs=route_config['denied_dirs'],
-                                     allow_claude_tmp=True)
+        kwargs = {'denied_dirs': route_config['denied_dirs'],
+                  'allow_claude_tmp': True}
+        if common_dir is not None:
+            kwargs['common_dir'] = common_dir
+        boundary_impl = for_platform(**kwargs)
     except Exception:
         raise LLMToolError('BLOCKED_WRITE_ISOLATION') from None
     if isinstance(boundary_impl, UnsupportedBoundary):
@@ -11264,7 +11269,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         raise LLMToolError('no matching low-risk Claude recommendation from the selected PM route')
     registration, snapshot = _delegate_d6_binding(args)
     # #2793: Claude sets up no environment; only the project match is checked.
-    _project_worktree(task, registration)
+    project_worktree = _project_worktree(task, registration)
     if registration.trusted_agent_id != 'claude-developer':
         raise LLMToolError('D6_CLAUDE_AGENT_REQUIRED')
     decision = worker_dispatch.evaluate('claude-developer', owner_ref, registration.task_id)
@@ -11334,8 +11339,9 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     route = _DiagnosedClaudeRoute(route_config)
     boundary_impl = None
     if claude_route == CLAUDE_ROUTE_MAC:
-        boundary_impl = _claude_mac_write_boundary(route_config, registration.root,
-                                                   write_paths)
+        boundary_impl = _claude_mac_write_boundary(
+            route_config, registration.root, write_paths,
+            common_dir=registration.common_dir if project_worktree else None)
     pm_goal = _screen_text(assignment.get('goal'), REQUEST_LIMIT)
     prompt_packet = {
         'task_id': task['task_id'], 'run_id': task['run_id'],
@@ -11616,7 +11622,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     raise RouteError('CLAUDE_MAC_UNAVAILABLE')
                 try:
                     boundary_impl = _claude_mac_write_boundary(
-                        route_config, registration.root, write_paths)
+                        route_config, registration.root, write_paths,
+                        common_dir=registration.common_dir if project_worktree else None)
                 except LLMToolError:
                     raise RouteError('BLOCKED_WRITE_ISOLATION') from None
                 route.config['executable'] = executable
@@ -12480,7 +12487,7 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
         raise LLMToolError('no matching low-risk gw-agent recommendation from the selected PM route')
     registration, snapshot = _delegate_d6_binding(args)
     # #2793: gw-agent sets up no environment; only the project match is checked.
-    _project_worktree(task, registration)
+    project_worktree = _project_worktree(task, registration)
     _reject_claude_reserved_d6(registration)
     read_paths, write_paths = _assignment_paths(args.read_path, args.write_path, route='gw-agent')
     _validate_delegate_workflow_grants(task, registration, snapshot, read_paths, write_paths)
@@ -12846,8 +12853,10 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                 'prompt': prompt, 'task': task_input, 'timeout': timeout,
                 'state_dirs': (), **site.route_fields()},
                 prompt_limit=prompt_limit, diff_limit=diff_limit, config=config,
-                run_route=execute, gate=route_gate, boundary=for_platform(), **route_kwargs,
-                on_launch=on_launch)
+                run_route=execute, gate=route_gate,
+                boundary=(for_platform(common_dir=registration.common_dir)
+                          if project_worktree else for_platform()),
+                **route_kwargs, on_launch=on_launch)
         except BaseException:
             # #3781: a refusal raised after the launch without execution facts
             # (a timeout, a collect failure) or an unexpected fault raised
