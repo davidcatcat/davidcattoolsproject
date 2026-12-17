@@ -74,6 +74,8 @@ Repository metadata (`gh api repos/{owner}/{repo}`) reports only role flags (`ad
   1. Which token mechanism (e.g., GitHub App installation token with inspectable repository/permission grants vs. Owner-attested fine-grained PAT) is required to satisfy PR, issue, checks, Actions, and single-repo write verification.
   2. What constitutes an excessive Owner permission beyond `admin` on the target repository (e.g., org-wide/cross-repo scope thresholds).
 
+**Decision**: The Owner decided to remove the permission check from project registration (relayed on issue 4501). Since pull request 4502 the registration plan runs no permission probe, never refuses with a permission code and binds no probe result into its digest; its other steps are unchanged. The table and rules above are kept as the record of the earlier design and no longer describe registration.
+
 ---
 
 ## 4. Refusal Code Mapping and Changed/Unchanged Declarations
