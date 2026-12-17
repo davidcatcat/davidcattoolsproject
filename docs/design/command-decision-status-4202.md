@@ -14,23 +14,25 @@ This page records the state of the command decision work, built on the design no
 - PR 4379 lets the place selection decide a local run's commands from that run's own boundary proof.
 - PR 4405 wires remote Claude dispatch to the host proof. The host checks the required points before launch and the delegate records the decision from that attempt's evidence.
 - PR 4417: the local home LLM delegate records the decision from the current run's checked proof before the gateway task file is written. Writes, reads and Git must be confined. The local boundary leaves the network open, so the setting must explicitly accept network use for this role and place. A failed proof or record write stops launch. With commands off or legacy settings, the delegate writes no decision record.
+- PR 4433 gives the settings converter a check-only mode that reads the new pair of settings files as the runtime does and answers OK or the refusal, writing nothing and printing no setting value.
+- PR 4436 is the written move procedure, the page docs/guides/settings-pair-move-procedure.md, with backup, convert, check and the way back.
+- PR 4437 makes the setting admit the Owner's acceptance of network use for OpenCode Developer commands at named remote places.
+- PR 4441 makes doctor, under the paired settings with Claude commands asked for, check each named remote host as before and say that commands are decided for each run from that host's proof; doctor proves nothing itself.
 
 ## In flight, not merged
 
-- The check-only mode of the settings converter reads the new pair of settings files as the runtime does and answers OK or the refusal without writing anything or printing a setting value.
+- The proof path for the OpenCode Developer on a remote host, in work as pull request 4443; by itself it starts no commands anywhere, because no settings file is changed by it.
 
 ## Advisor rulings
 
 - Local Claude keeps its pre-launch refusal. Its boundary leaves the network open and the rule admits no local network acceptance for Claude. No local Claude wiring is planned.
 - The home LLM no-shell rule stays in force. The rule text was changed in pull requests 4425 and 4426, and it now says that the home LLM has no shell unless the Owner's setting turns commands on for it at the local place; those pull requests change text only and turn nothing on.
-- On 2026-12-18 the Advisor ruled that no machine is moved to the paired settings before the check-only mode and a written move procedure exist, because the converter writes no network acceptance, makes no backup, and cannot convert back after a hand edit.
+- On 2026-12-18 the Advisor ruled that no machine is moved to the paired settings before four things are on main: the check-only mode, the written move procedure, the proof path for the OpenCode Developer on a remote host, and the doctor line; three are merged and the proof path is in work. The reasons stay: the converter writes no network acceptance, makes no backup, and cannot convert back after a hand edit.
 
 ## Still to cut, in this order
 
-1. The check-only mode of the converter (in work).
-2. A written move procedure with backup and the way back.
-3. A proof path for the OpenCode Developer on a remote host; whether network use is accepted for it there is an open Owner question.
-4. Only on the Owner's word, move the machine to the paired settings and configure home LLM commands with local network acceptance.
+1. The proof path for the OpenCode Developer on a remote host (in work).
+2. Only on the Owner's word, move the machine to the paired settings and configure home LLM commands with local network acceptance.
 
 Codex and AGY keep their command refusals.
 
@@ -38,6 +40,7 @@ Codex and AGY keep their command refusals.
 
 - Network use is accepted for home LLM commands at the local place.
 - On 2026-12-16, for Claude Developer commands at remote hosts named in the setting, with writes, reads and Git still proved on every run.
+- On 2026-12-18, for OpenCode Developer commands at remote hosts named in the setting, on the same conditions as for the Claude Developer.
 
 ## Rules that hold throughout
 
