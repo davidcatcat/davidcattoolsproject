@@ -21,12 +21,15 @@ and gives each one a treatment, and cuts the work into six pieces.
 
 ## The pieces
 
-1. **Skip and refuse.** In work. For a project Task the dispatch advice
+1. **Skip and refuse.** Merged, in pull request 4483. For a project Task the dispatch advice
    starts no Git, the main pin step does not fetch, and the test step
    refuses with a fixed code before any process starts, because a result
-   with no test entry would read as having no failure.
+   with no test entry would read as having no failure. When the worktree
+   registration cannot be read, these steps stop before their first Git
+   call or program start, and never treat the Task as one of llmtool's
+   own.
 2. Refuses a project Task at Developer start unless the selected project
-   is the Task's project.
+   is the Task's project. In work.
 3. Moves the reads that a result needs onto the protected runner.
 4. Hardens the macOS probe. Its first part is merged, in pull request
    4485: every Python probe of the macOS write boundary now starts
@@ -34,13 +37,16 @@ and gives each one a treatment, and cuts the work into six pieces.
    This applies to every run, of llmtool's own repository too, because
    the boundary does not know what kind of Task it serves. Its second
    part, taking the common directory from the registration in project
-   mode, is not started.
+   mode, is in work, in two parts: the boundary side first, then the
+   callers.
 5. Makes the fetch that piece 1 skips go through the network leg.
 6. The project's own checks, which follow the page
    [a13-project-tests-wiring-plan-2793.md](a13-project-tests-wiring-plan-2793.md)
    in this folder.
 
-Pieces 2, 3, 5 and 6 are not started.
+Pieces 3, 5 and 6 are not started; piece 6 is to run the project's own
+checks on the Owner's Mac with network allowed, as the Owner decided
+(relayed on issue 2793).
 
 ## Until then
 
