@@ -84,16 +84,34 @@ Each one is a pull request:
    path that piece 1 gives Git and without taking anything from the
    project.
 3a. A new module that lets the publish path's own Git calls run
-    through the protected runner and the network leg, with no caller.
-    It is in work and not merged.
-3b. Wiring publish to it in project mode. It is not started. On a
-    production machine publish in project mode stops before the push,
-    because writing to a project's repository has no authorization.
-4. The GitHub command line tool in project mode.
-5. The guidance refusal in project mode.
+    through the protected runner and the network leg. This piece is
+    merged, in pull request 4431.
+3b. Wiring advance and publish to it in project mode. This piece is
+    merged, in pull request 4445. Project mode is decided from three
+    facts that must agree, the selected project, the project recorded
+    on the Task and the project recorded on the worktree registration;
+    any other combination is refused before any Git command runs in
+    the worktree. In project mode the worktree's status is read only
+    after its settings are judged, the fetch of the repair chain check
+    does not run, and the lookup of an already published pull request
+    is left out. Publish refuses a project whose target branch is not
+    main, a head that is behind, and a Task whose paths would trigger
+    the guidance refresh; it makes the commit with a fixed llmtool
+    identity, never one from settings, records the result, and then
+    stops with a fixed code before any push. The product code holds no
+    call that pushes to a project's repository. One exception to the
+    rule of the protected runner is settled by the design note's table
+    of steps: the result is recorded by the lifecycle script's project
+    mode with that script's own protected Git. llmtool's own repository
+    behaves as before.
+4. The push and the GitHub command line tool in project mode. Not
+   started: it waits for the Owner's authorization to write to a
+   project's repository.
+5. The guidance refusal in project mode is done inside piece 3b for
+   the publish step.
 
-Pieces 3 to 5 stay as listed and are not started. None of this runs
-publish for any project.
+Piece 4 is not started. None of this runs publish for any project: on
+main, publish in project mode ends before the push.
 
 ## The authorization boundary
 
