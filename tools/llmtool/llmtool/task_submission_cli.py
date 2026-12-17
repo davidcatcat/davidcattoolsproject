@@ -9524,6 +9524,13 @@ def _codex_direct_prompt(task, *, source_sha, read_paths, write_paths,
                    'repair_attempts': 1},
         'model': model, 'reasoning_effort': reasoning_effort,
     }
+    if test_policy == 'REMOTE_RECEIPT':
+        packet['remote_test_bytecode_rule'] = (
+            'The run already sets PYTHONPYCACHEPREFIX and keeps bytecode outside '
+            'the worktree. When locally compiling changed files with '
+            'python3 -m py_compile, do not set a bytecode folder or cache variable '
+            'yourself, and leave no cache folder (such as __pycache__) in the '
+            'worktree; a result that leaves one is refused whole.')
     if repair_packet is not None:
         packet['untrusted_repair_reference'] = _validate_repair_packet(repair_packet)
     if timeout_recovery is not None:
