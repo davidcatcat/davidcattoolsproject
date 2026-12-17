@@ -27,6 +27,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .action_contract import TaskBinding
+from . import ci_profile
 from .diagnostics import validate_provider_usage
 from .errors import LLMToolError
 from . import file_ops
@@ -1105,8 +1106,8 @@ _REMOTE_TEST_FAILURE_EXCERPT_LINES = 40
 _REMOTE_TEST_ACTIONS_FIELDS = frozenset((
     'run_id', 'run_attempt', 'job_id', 'check_run_id', 'workflow_path',
     'workflow_sha', 'labels', 'runner_group', 'nonce'))
-_REMOTE_TEST_ACTIONS_WORKFLOW_PATH = '.github/workflows/llmtool-remote-test.yml'
-_REMOTE_TEST_ACTIONS_LABELS = ('ubuntu-24.04',)
+_REMOTE_TEST_ACTIONS_WORKFLOW_PATH = ci_profile.HOSTED_TEST_WORKFLOW_PATH
+_REMOTE_TEST_ACTIONS_LABELS = (ci_profile.HOSTED_TEST_RUNNER_LABEL,)
 _REMOTE_TEST_ACTIONS_RUNNER_GROUP = 'GitHub Actions'
 _REMOTE_TEST_ACTIONS_ID_MAX = 2 ** 53
 _REMOTE_TEST_ACTIONS_ATTEMPT_MAX = 100
