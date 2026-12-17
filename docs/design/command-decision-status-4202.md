@@ -18,21 +18,22 @@ This page records the state of the command decision work, built on the design no
 - PR 4436 is the written move procedure, the page docs/guides/settings-pair-move-procedure.md, with backup, convert, check and the way back.
 - PR 4437 makes the setting admit the Owner's acceptance of network use for OpenCode Developer commands at named remote places.
 - PR 4441 makes doctor, under the paired settings with Claude commands asked for, check each named remote host as before and say that commands are decided for each run from that host's proof; doctor proves nothing itself.
+- PR 4443 gives the OpenCode Developer on a remote host the proof path the Claude Developer has: with commands asked for under the paired settings, the host proves the required points before it starts anything, the run has commands only when every point is proved, and a host that cannot prove one starts nothing.
+- PR 4449 makes doctor print one line for each remote host named for the OpenCode Developer, saying whether the tool is present and its version, and that sign-in is not checked.
 
 ## In flight, not merged
 
-- The proof path for the OpenCode Developer on a remote host, in work as pull request 4443; by itself it starts no commands anywhere, because no settings file is changed by it.
+Nothing.
 
 ## Advisor rulings
 
 - Local Claude keeps its pre-launch refusal. Its boundary leaves the network open and the rule admits no local network acceptance for Claude. No local Claude wiring is planned.
 - The home LLM no-shell rule stays in force. The rule text was changed in pull requests 4425 and 4426, and it now says that the home LLM has no shell unless the Owner's setting turns commands on for it at the local place; those pull requests change text only and turn nothing on.
-- On 2026-12-18 the Advisor ruled that no machine is moved to the paired settings before four things are on main: the check-only mode, the written move procedure, the proof path for the OpenCode Developer on a remote host, and the doctor line; three are merged and the proof path is in work. The reasons stay: the converter writes no network acceptance, makes no backup, and cannot convert back after a hand edit.
+- On 2026-12-18 the Advisor ruled that no machine is moved to the paired settings before five things are on main: the check-only mode, the written move procedure, the proof path for the OpenCode Developer on a remote host, and the doctor lines for the Claude and for the OpenCode hosts. All five are merged. The reasons stay: the converter writes no network acceptance, makes no backup, and cannot convert back after a hand edit. The move itself is the Owner's to decide.
 
 ## Still to cut, in this order
 
-1. The proof path for the OpenCode Developer on a remote host (in work).
-2. Only on the Owner's word, move the machine to the paired settings and configure home LLM commands with local network acceptance.
+1. Only on the Owner's word, move the machine to the paired settings and configure home LLM commands with local network acceptance.
 
 Codex and AGY keep their command refusals.
 
