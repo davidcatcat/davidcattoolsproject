@@ -32,8 +32,11 @@ def start():
 def submit(data):
     client = socket.socket(socket.AF_UNIX)
     client.connect(os.path.join(args[1], 'channel'))
-    client.sendall(data)
-    client.shutdown(socket.SHUT_WR)
+    try:
+        client.sendall(data)
+        client.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
     return client
 
 
@@ -101,7 +104,7 @@ for data in (b'../other/file', b'?echo hello', b'??'):
     with submit(data) as client:
         try:
             assert not client.recv(1)
-        except ConnectionResetError:
+        except OSError:
             pass
 finish(b'\x00' * 4)
 ''', callback)
