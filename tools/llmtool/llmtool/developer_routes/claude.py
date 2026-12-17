@@ -745,6 +745,25 @@ def select_claude_hosts_and_commands(path):
     return developer_place_selection.select('claude', path).result()
 
 
+def select_claude_hosts_for_doctor(path):
+    """select_claude_hosts plus whether only a run's proof decides the first place.
+
+    The last value is True only when the delegate's own deferral applies:
+    there is no selection error, hosts are named, and command_need(0) is
+    NEEDS_PROOF. Then the named hosts are selection.entries and the plain
+    answer's refusal is caused only by the missing per-run host proof.
+    """
+    from .. import developer_place_selection
+    selection = developer_place_selection.select('claude', path)
+    route, host_entries, refusal, full_to_mac = selection.result()[:4]
+    deferred = (not selection.error and bool(selection.entries) and
+                selection.command_need(0) == developer_place_selection.NEEDS_PROOF)
+    if deferred:
+        return (CLAUDE_ROUTE_REMOTE, selection.entries, None,
+                selection.full_to_mac, True)
+    return route, host_entries, refusal, full_to_mac, False
+
+
 def remote_no_free_place(outcome):
     """True when a run_remote_claude outcome is only a host with no free place.
 

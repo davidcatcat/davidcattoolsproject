@@ -113,6 +113,10 @@ REMOTE_DOCTOR_ANSWER_INVALID = 'REMOTE_DOCTOR_ANSWER_INVALID'
 REMOTE_DOCTOR_ROOT_REFUSED = 'REMOTE_DOCTOR_ROOT_REFUSED'
 REMOTE_DOCTOR_PROBE_FAILED = 'REMOTE_DOCTOR_PROBE_FAILED'
 REMOTE_DOCTOR_FAILED = 'REMOTE_DOCTOR_FAILED'
+# #4202: fixed words when the only reason the selection refuses the first
+# remote place is that only each run's host proof can decide commands there.
+# Doctor proves nothing itself and reports no decision for a run.
+REMOTE_COMMANDS_PROOF_NOTE = ' commands=decided_per_run_from_host_proof'
 
 _REMOTE_DOCTOR_TIMEOUT_SECONDS = 30
 _REMOTE_DOCTOR_ANSWER_LIMIT = 4096
@@ -568,13 +572,20 @@ def remote_claude_line(route_setting_path=None, *, transport=None, account_resol
     host gives the one line as before. One that names several gives one line
     per named host, in order, each ending with ``host=`` and that host's name,
     and makes one bounded call per host.
+
+    When the only reason the selection refuses the first remote place is that
+    the delegate leaves its command decision to each run's host proof, the
+    named hosts are still probed as on main and each line carries the fixed
+    per-run proof words (REMOTE_COMMANDS_PROOF_NOTE). Every other refusal is
+    shown with no host call.
     """
     from .developer_routes import claude as claude_route
 
     try:
         path = (claude_route.claude_route_setting_path() if route_setting_path is None
                 else route_setting_path)
-        route, host_entries, refusal, _full_to_mac = claude_route.select_claude_hosts(path)
+        (route, host_entries, refusal, _full_to_mac, needs_proof) = (
+            claude_route.select_claude_hosts_for_doctor(path))
     except Exception:
         return _remote_line(claude_route.CLAUDE_ROUTE_SETTING_UNREADABLE)
     if route == claude_route.CLAUDE_ROUTE_MAC:
@@ -583,8 +594,9 @@ def remote_claude_line(route_setting_path=None, *, transport=None, account_resol
             not host_entries or any(type(entry) is not dict for entry in host_entries)):
         return _remote_line(refusal if refusal is not None
                             else claude_route.CLAUDE_ROUTE_SETTING_UNREADABLE)
+    note = REMOTE_COMMANDS_PROOF_NOTE if needs_proof else ''
     if len(host_entries) == 1:
-        return _remote_host_line(host_entries[0], account_resolver, transport)
+        return _remote_host_line(host_entries[0], account_resolver, transport) + note
     lines = []
     for entry in host_entries:
         host = entry.get('host')
@@ -592,7 +604,7 @@ def remote_claude_line(route_setting_path=None, *, transport=None, account_resol
                 any(char.isspace() or not char.isprintable() for char in host)):
             return _remote_line('ROUTE_SETTING_HOST_ENTRY_INVALID')
         lines.append(_remote_host_line(entry, account_resolver, transport) +
-                     ' host=' + host)
+                     note + ' host=' + host)
     return '\n'.join(lines)
 
 
