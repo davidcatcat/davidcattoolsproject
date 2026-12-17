@@ -39,7 +39,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
-from . import worker_dispatch
+from . import test_layout, worker_dispatch
 from .errors import LLMToolError
 
 KINDS = ('developer', 'investigation', 'debug', 'reviewer', 'sub_pm')
@@ -207,19 +207,33 @@ def _cited_paths(acceptance):
     return cited
 
 
+def _test_folders():
+    layout = test_layout.default_layout()
+    unit_dirs = tuple(f'{folder}/' for folder in layout.unittest_dirs)
+    unit_set = set(layout.unittest_dirs)
+    script_dirs = tuple(
+        f'{folder}/' for folder in layout.search_dirs
+        if folder not in unit_set
+    )
+    return unit_dirs, script_dirs
+
+
 def _code_writes(writes):
+    unit_dirs, _ = _test_folders()
     return [
         path for path in writes
         if path.endswith('.py')
         and (path.startswith('tools/') or path.startswith('scripts/'))
-        and not path.startswith('tools/llmtool/tests/')
+        and not any(path.startswith(test_dir) for test_dir in unit_dirs)
     ]
 
 
 def _has_test_module(reads, code_writes):
-    test_dirs = ['tools/llmtool/tests/']
-    if all(path.startswith('scripts/') for path in code_writes):
-        test_dirs.append('scripts/')
+    unit_dirs, script_dirs = _test_folders()
+    test_dirs = list(unit_dirs)
+    for script_dir in script_dirs:
+        if all(path.startswith(script_dir) for path in code_writes):
+            test_dirs.append(script_dir)
     for path in reads:
         for test_dir in test_dirs:
             name = path[len(test_dir):] if path.startswith(test_dir) else ''
