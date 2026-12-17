@@ -9381,14 +9381,41 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
                 # Parsed step usage travels with the session refusal.
                 execution={**_direct_execution(result, status='UNKNOWN', evidence=True),
                            'usage_source': 'UNKNOWN'})
+        # #4344: a spec correction original whose run changed nothing carries
+        # the lineage's committed result, as the AGY route does. Local and
+        # remote runs share this step. Any other run, or a carry that fails a
+        # check or the gate, writes the main record below (a run that is not a
+        # spec correction original makes no Git call for the carry). A carry
+        # the store refuses as sensitive takes the sensitive stop below in
+        # place of the main write, with the carried text as the refused
+        # artifact; it never falls back to the main record.
+        final_reply = getattr(result, 'final_reply', None)
+        carry = _route_committed_carry(
+            'opencode', task, store, registration, snapshot, developer, completion,
+            result, write_paths,
+            getattr(result, 'text', None) if final_reply is None else final_reply)
+        carry_refusal = None
         try:
-            saved = store.compare_and_update(
-                task['task_id'], expected={'developer': expected_developer}, **final_write)
+            carried = _write_route_committed_carry(
+                store, task['task_id'], expected_developer, carry)
+        except Exception as exc:
+            carried, carry_refusal = False, exc
+        try:
+            if carried:
+                saved = None
+            elif carry_refusal is not None:
+                raise carry_refusal
+            else:
+                saved = store.compare_and_update(
+                    task['task_id'], expected={'developer': expected_developer},
+                    **final_write)
         except (KeyboardInterrupt, CLIHostTermination):
             raise
         except Exception as exc:
+            refused_artifact = (developer.get('artifact') if carry_refusal is None
+                                else carry[0].get('artifact'))
             if not (getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE' and
-                    type(developer.get('artifact')) is str):
+                    type(refused_artifact) is str):
                 _write_store_invalid_refusal(exc)
                 raise
             # #3839: mirror #3450 (Claude route). When the store refuses the
@@ -9396,7 +9423,8 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
             # plus the text-free screen record so the #981 disposition applies.
             # The refused text is kept nowhere: the screen record is written
             # from it in memory, and no diagnostic capture is made.
-            refused = developer['artifact']
+            refused = refused_artifact
+            refused_artifact = carry = None
             observed = copy.deepcopy(developer)
             try:
                 developer.update(artifact=None, artifact_sha256=None)
@@ -10637,13 +10665,16 @@ def _route_carry_spec_correction_original(store, task_id):
 
 
 _CARRY_MAX_BYTES = 5 * 1024 * 1024
+# #4344: the routes _route_committed_carry serves, each with the execution
+# status it records for a run that ended successfully.
+_ROUTE_CARRY_SUCCESS_STATUS = {'agy': 'DONE', 'gw-agent': 'DONE', 'opencode': 'SUCCEEDED'}
 
 
 def _route_committed_carry(profile, task, store, registration, snapshot, developer,
                            completion, result, write_paths, reply, *, dispatch_model=None):
     """#4344: (developer, completion) carrying the lineage's committed result, else None.
 
-    For the AGY and gw-agent delegates. ``developer`` and ``completion`` are
+    For the AGY, gw-agent and OpenCode delegates. ``developer`` and ``completion`` are
     the records the route would write on main for a run that changed nothing
     (DEVELOPER_RESPONDED with an empty diff). Only an established spec
     correction original qualifies, and every check of the Claude carry
@@ -10656,10 +10687,12 @@ def _route_committed_carry(profile, task, store, registration, snapshot, develop
     never carried. The gate checks the carry limit when it is written. Any
     other case, or any error, returns None, and the route records what it
     records on main. A Task that is not a spec correction original returns
-    before any Git call.
+    before any Git call. OpenCode records a run that ended successfully under
+    its own status word (SUCCEEDED, the only one the store accepts for it) and
+    its run result has no status of its own; the carried record keeps it.
     """
     try:
-        if (profile not in ('agy', 'gw-agent') or
+        if (profile not in _ROUTE_CARRY_SUCCESS_STATUS or
                 developer.get('provider_profile') != profile or
                 developer.get('state') != 'DEVELOPER_RESPONDED' or
                 developer.get('artifact') != '' or developer.get('error_code') is not None or
@@ -10672,9 +10705,11 @@ def _route_committed_carry(profile, task, store, registration, snapshot, develop
         execution = developer.get('execution')
         callback = developer.get('direct_result_callback')
         evidence = completion.get('evidence') if type(completion) is dict else None
-        if (result.status != 'DONE' or result.exit_code != 0 or not result.session_id or
+        success = _ROUTE_CARRY_SUCCESS_STATUS[profile]
+        if ((profile != 'opencode' and result.status != 'DONE') or
+                result.exit_code != 0 or not result.session_id or
                 result.cleanup_status != 'CONFIRMED' or type(result.stdout_sha256) is not str or
-                type(execution) is not dict or execution.get('status') != 'DONE' or
+                type(execution) is not dict or execution.get('status') != success or
                 execution.get('process_exit_code') != 0 or
                 execution.get('cleanup_status') != 'CONFIRMED' or
                 type(callback) is not dict or type(evidence) is not dict or
