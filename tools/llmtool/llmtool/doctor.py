@@ -138,7 +138,12 @@ _REMOTE_SSH_OPTIONS = (
 # The fixed remote command: the script arrives on stdin, never as arguments.
 _REMOTE_DOCTOR_COMMAND = ('python3', '-I', '-X', 'utf8', '-')
 _REMOTE_VERSION_RE = re.compile(r'[0-9]{1,6}(?:\.[0-9]{1,6}){1,3}\Z')
+_REMOTE_OPENCODE_VERSION_RE = re.compile(
+    r'[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}'
+    r'(?:-[0-9A-Za-z.-]{1,64})?(?:\+[0-9A-Za-z.-]{1,64})?\Z')
 _REMOTE_REPLY_KEYS = frozenset(('v', 'present', 'version', 'status_exit', 'logged_in'))
+_REMOTE_OPENCODE_REPLY_KEYS = frozenset(('v', 'present', 'version'))
+_OPENCODE_ROUTE_SETTING_RELATIVE = '.config/llmtool/opencode-route.json'
 _REMOTE_REPLY_ERRORS = {
     'ROOT_REFUSED': REMOTE_DOCTOR_ROOT_REFUSED,
     'PROBE_FAILED': REMOTE_DOCTOR_PROBE_FAILED,
@@ -298,6 +303,125 @@ if __name__ == '__main__':
     sys.stdout.flush()
 '''
 
+_REMOTE_OPENCODE_DOCTOR_SCRIPT = r'''import base64, json, os, re, stat, subprocess, sys, threading, time
+
+COMMAND_TIMEOUT = 10
+OUTPUT_LIMIT = 65536
+READ_CHUNK = 4096
+VERSION_RE = re.compile(
+    r'opencode v([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}'
+    r'(?:-[0-9A-Za-z.-]{1,64})?(?:\+[0-9A-Za-z.-]{1,64})?)\Z')
+
+
+def _present(path):
+    try:
+        info = os.stat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK)
+
+
+def _read_bounded(stream, limit, holder):
+    chunks = []
+    total = 0
+    try:
+        while True:
+            chunk = stream.read(READ_CHUNK)
+            if not chunk:
+                break
+            if type(chunk) is not bytes:
+                holder['failed'] = True
+                return
+            total += len(chunk)
+            if total > limit:
+                holder['too_large'] = True
+                return
+            chunks.append(chunk)
+    except (OSError, ValueError):
+        holder['failed'] = True
+        return
+    holder['out'] = b''.join(chunks)
+
+
+def _stop(proc):
+    try:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=COMMAND_TIMEOUT)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+
+
+def _run(argv, env):
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            cwd='/',
+            shell=False,
+            close_fds=True,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None, None
+    deadline = time.monotonic() + COMMAND_TIMEOUT
+    holder = {}
+    reader = threading.Thread(target=_read_bounded,
+                              args=(proc.stdout, OUTPUT_LIMIT, holder), daemon=True)
+    code = None
+    try:
+        reader.start()
+        reader.join(COMMAND_TIMEOUT)
+        if not reader.is_alive() and 'out' in holder:
+            code = proc.wait(timeout=max(deadline - time.monotonic(), 0.001))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        code = None
+    finally:
+        _stop(proc)
+        if not reader.is_alive():
+            try:
+                proc.stdout.close()
+            except (OSError, ValueError):
+                pass
+    if type(code) is not int or 'out' not in holder:
+        return None, None
+    return code, holder['out']
+
+
+def _version(code, out):
+    if code != 0 or not out:
+        return None
+    try:
+        text = out.decode('utf-8', 'strict').strip()
+    except UnicodeError:
+        return None
+    match = VERSION_RE.fullmatch(text)
+    return match.group(1) if match is not None else None
+
+
+def main():
+    if hasattr(os, 'geteuid') and os.geteuid() == 0:
+        return {'v': 1, 'error': 'ROOT_REFUSED'}
+    payload = json.loads(base64.b64decode('__PAYLOAD_B64__').decode('ascii'))
+    executable = payload['executable']
+    if not _present(executable):
+        return {'v': 1, 'present': False, 'version': None}
+    env = {name: os.environ[name] for name in payload['env_names'] if name in os.environ}
+    version_code, version_out = _run([executable, '--version'], env)
+    return {'v': 1, 'present': True, 'version': _version(version_code, version_out)}
+
+
+if __name__ == '__main__':
+    try:
+        reply = main()
+    except Exception:
+        reply = {'v': 1, 'error': 'PROBE_FAILED'}
+    sys.stdout.write(json.dumps(reply, separators=(',', ':'), sort_keys=True))
+    sys.stdout.flush()
+'''
+
 
 def _uses_user_ssh_config(host_entry):
     """True only when the entry asks for the user's SSH configuration.
@@ -331,6 +455,13 @@ def _remote_doctor_script(executable, config_dir, env_names):
     return _REMOTE_DOCTOR_SCRIPT.replace('__PAYLOAD_B64__', encoded, 1)
 
 
+def _remote_opencode_doctor_script(executable, env_names):
+    payload = json.dumps({'executable': executable, 'env_names': list(env_names)},
+                         ensure_ascii=True, separators=(',', ':'), sort_keys=True)
+    encoded = base64.b64encode(payload.encode('ascii')).decode('ascii')
+    return _REMOTE_OPENCODE_DOCTOR_SCRIPT.replace('__PAYLOAD_B64__', encoded, 1)
+
+
 def _resolve_remote_account():
     """The account the remote run uses: the claude-developer role's account."""
     from . import role_config
@@ -347,6 +478,13 @@ def _remote_line(code, present='unknown', version='unknown', signed_in='unknown'
         code = REMOTE_DOCTOR_FAILED
     return ('remote_claude_cli=' + present + ' version=' + version +
             ' signed_in=' + signed_in + ' code=' + code)
+
+
+def _remote_opencode_line(code, present='unknown', version='unknown'):
+    if type(code) is not str or _FIXED_LINE_CODE.fullmatch(code) is None:
+        code = REMOTE_DOCTOR_FAILED
+    return ('remote_opencode_cli=' + present + ' version=' + version +
+            ' signed_in=not_checked code=' + code)
 
 
 def _remote_reply_line(data):
@@ -385,6 +523,31 @@ def _remote_reply_line(data):
     return _remote_line(REMOTE_CLI_PRESENT, present='present',
                         version=version if version is not None else 'unknown',
                         signed_in=signed_in)
+
+
+def _remote_opencode_reply_line(data):
+    """Render a validated OpenCode host reply; anything unexpected is invalid."""
+    if type(data) is not dict or data.get('v') != 1 or type(data.get('v')) is not int:
+        return _remote_opencode_line(REMOTE_DOCTOR_ANSWER_INVALID)
+    if 'error' in data:
+        if (set(data) != {'v', 'error'} or type(data['error']) is not str or
+                data['error'] not in _REMOTE_REPLY_ERRORS):
+            return _remote_opencode_line(REMOTE_DOCTOR_ANSWER_INVALID)
+        return _remote_opencode_line(_REMOTE_REPLY_ERRORS[data['error']])
+    if set(data) != _REMOTE_OPENCODE_REPLY_KEYS:
+        return _remote_opencode_line(REMOTE_DOCTOR_ANSWER_INVALID)
+    present = data['present']
+    version = data['version']
+    if (type(present) is not bool or
+            not (version is None or (type(version) is str and
+                                     _REMOTE_OPENCODE_VERSION_RE.fullmatch(version) is not None))):
+        return _remote_opencode_line(REMOTE_DOCTOR_ANSWER_INVALID)
+    if not present:
+        if version is not None:
+            return _remote_opencode_line(REMOTE_DOCTOR_ANSWER_INVALID)
+        return _remote_opencode_line(REMOTE_CLI_ABSENT, present='absent')
+    return _remote_opencode_line(REMOTE_CLI_PRESENT, present='present',
+                                 version=version if version is not None else 'unknown')
 
 
 class _RemoteAnswerTooLarge(Exception):
@@ -497,6 +660,37 @@ def _remote_doctor_ssh_transport(argv, script, timeout, *, limit=_REMOTE_DOCTOR_
                 pass
 
 
+def _execute_remote_probe(argv, script, transport, line_fn):
+    execute = transport if transport is not None else _remote_doctor_ssh_transport
+    try:
+        result = execute(argv, script, _REMOTE_DOCTOR_TIMEOUT_SECONDS)
+    except (subprocess.TimeoutExpired, TimeoutError):
+        return None, line_fn(REMOTE_DOCTOR_TIMEOUT)
+    except _RemoteAnswerTooLarge:
+        return None, line_fn(REMOTE_DOCTOR_ANSWER_TOO_LARGE)
+    except _RemoteAnswerUnreadable:
+        return None, line_fn(REMOTE_DOCTOR_ANSWER_INVALID)
+    except Exception:
+        return None, line_fn(REMOTE_HOST_UNAVAILABLE)
+    returncode = getattr(result, 'returncode', None)
+    stdout = getattr(result, 'stdout', None)
+    if type(returncode) is not int:
+        return None, line_fn(REMOTE_DOCTOR_ANSWER_INVALID)
+    if returncode == 255:
+        return None, line_fn(REMOTE_HOST_UNAVAILABLE)
+    if returncode != 0:
+        return None, line_fn(REMOTE_DOCTOR_HOST_FAILED)
+    if type(stdout) is not bytes:
+        return None, line_fn(REMOTE_DOCTOR_ANSWER_INVALID)
+    if len(stdout) > _REMOTE_DOCTOR_ANSWER_LIMIT:
+        return None, line_fn(REMOTE_DOCTOR_ANSWER_TOO_LARGE)
+    try:
+        data = json.loads(stdout.decode('utf-8', 'strict'))
+    except (UnicodeError, ValueError, RecursionError):
+        return None, line_fn(REMOTE_DOCTOR_ANSWER_INVALID)
+    return data, None
+
+
 def _remote_probe_line(host_entry, account_resolver, transport):
     # The merged remote run module validates the host entry exactly as the
     # run does (host, user, port, executable and every config directory); the
@@ -527,34 +721,48 @@ def _remote_probe_line(host_entry, account_resolver, transport):
     argv = _remote_doctor_ssh_argv(host, user, port,
                                    _uses_user_ssh_config(entry))
     script = _remote_doctor_script(executable, config_dir, _REMOTE_HOST_ENV_NAMES)
-    execute = transport if transport is not None else _remote_doctor_ssh_transport
-    try:
-        result = execute(argv, script, _REMOTE_DOCTOR_TIMEOUT_SECONDS)
-    except (subprocess.TimeoutExpired, TimeoutError):
-        return _remote_line(REMOTE_DOCTOR_TIMEOUT)
-    except _RemoteAnswerTooLarge:
-        return _remote_line(REMOTE_DOCTOR_ANSWER_TOO_LARGE)
-    except _RemoteAnswerUnreadable:
-        return _remote_line(REMOTE_DOCTOR_ANSWER_INVALID)
-    except Exception:
-        return _remote_line(REMOTE_HOST_UNAVAILABLE)
-    returncode = getattr(result, 'returncode', None)
-    stdout = getattr(result, 'stdout', None)
-    if type(returncode) is not int:
-        return _remote_line(REMOTE_DOCTOR_ANSWER_INVALID)
-    if returncode == 255:
-        return _remote_line(REMOTE_HOST_UNAVAILABLE)
-    if returncode != 0:
-        return _remote_line(REMOTE_DOCTOR_HOST_FAILED)
-    if type(stdout) is not bytes:
-        return _remote_line(REMOTE_DOCTOR_ANSWER_INVALID)
-    if len(stdout) > _REMOTE_DOCTOR_ANSWER_LIMIT:
-        return _remote_line(REMOTE_DOCTOR_ANSWER_TOO_LARGE)
-    try:
-        data = json.loads(stdout.decode('utf-8', 'strict'))
-    except (UnicodeError, ValueError, RecursionError):
-        return _remote_line(REMOTE_DOCTOR_ANSWER_INVALID)
+    data, error_line = _execute_remote_probe(argv, script, transport, _remote_line)
+    if error_line is not None:
+        return error_line
     return _remote_reply_line(data)
+
+
+def _remote_opencode_probe_line(host_entry, transport):
+    from . import remote_developer_run
+
+    try:
+        entry = remote_developer_run._validate_host_entry(host_entry)
+    except Exception:
+        return _remote_opencode_line('ROUTE_SETTING_HOST_ENTRY_INVALID')
+    host = entry.get('host')
+    user = entry.get('user')
+    port = entry.get('port')
+    executable = entry.get('executable')
+    if (type(host) is not str or type(user) is not str or
+            not (port is None or type(port) is int) or
+            type(executable) is not str):
+        return _remote_opencode_line('ROUTE_SETTING_HOST_ENTRY_INVALID')
+    argv = _remote_doctor_ssh_argv(host, user, port,
+                                   _uses_user_ssh_config(entry))
+    script = _remote_opencode_doctor_script(executable, _REMOTE_HOST_ENV_NAMES)
+    data, error_line = _execute_remote_probe(argv, script, transport, _remote_opencode_line)
+    if error_line is not None:
+        return error_line
+    return _remote_opencode_reply_line(data)
+
+
+def _render_remote_lines(host_entries, needs_proof, probe_fn, line_fn):
+    note = REMOTE_COMMANDS_PROOF_NOTE if needs_proof else ''
+    if len(host_entries) == 1:
+        return probe_fn(host_entries[0]) + note
+    lines = []
+    for entry in host_entries:
+        host = entry.get('host')
+        if (type(host) is not str or not 1 <= len(host) <= 255 or
+                any(char.isspace() or not char.isprintable() for char in host)):
+            return line_fn('ROUTE_SETTING_HOST_ENTRY_INVALID')
+        lines.append(probe_fn(entry) + note + ' host=' + host)
+    return '\n'.join(lines)
 
 
 def remote_claude_line(route_setting_path=None, *, transport=None, account_resolver=None):
@@ -594,18 +802,10 @@ def remote_claude_line(route_setting_path=None, *, transport=None, account_resol
             not host_entries or any(type(entry) is not dict for entry in host_entries)):
         return _remote_line(refusal if refusal is not None
                             else claude_route.CLAUDE_ROUTE_SETTING_UNREADABLE)
-    note = REMOTE_COMMANDS_PROOF_NOTE if needs_proof else ''
-    if len(host_entries) == 1:
-        return _remote_host_line(host_entries[0], account_resolver, transport) + note
-    lines = []
-    for entry in host_entries:
-        host = entry.get('host')
-        if (type(host) is not str or not 1 <= len(host) <= 255 or
-                any(char.isspace() or not char.isprintable() for char in host)):
-            return _remote_line('ROUTE_SETTING_HOST_ENTRY_INVALID')
-        lines.append(_remote_host_line(entry, account_resolver, transport) +
-                     note + ' host=' + host)
-    return '\n'.join(lines)
+    return _render_remote_lines(
+        host_entries, needs_proof,
+        lambda entry: _remote_host_line(entry, account_resolver, transport),
+        _remote_line)
 
 
 def _remote_host_line(host_entry, account_resolver, transport):
@@ -613,6 +813,51 @@ def _remote_host_line(host_entry, account_resolver, transport):
         return _remote_probe_line(host_entry, account_resolver, transport)
     except Exception:
         return _remote_line(REMOTE_DOCTOR_FAILED)
+
+
+def opencode_route_setting_path(home=None):
+    """The user setting file that chooses where an OpenCode Developer run executes."""
+    return (Path(home) if home is not None else Path.home()) / _OPENCODE_ROUTE_SETTING_RELATIVE
+
+
+def remote_opencode_line(route_setting_path=None, *, transport=None):
+    """Return the remote OpenCode CLI doctor line, or None for the Mac.
+
+    None (no line at all) for no setting or a Mac selection. A refused setting
+    gives a line with the reader's own fixed code and makes no host call. A
+    remote selection makes one bounded read-only host call per named host,
+    checking presence and version only (sign-in is never checked).
+
+    When the only reason the selection refuses the first remote place is that
+    the delegate leaves its command decision to each run's host proof, the
+    named hosts are still probed and each line carries REMOTE_COMMANDS_PROOF_NOTE.
+    """
+    from . import developer_place_selection
+
+    try:
+        path = (opencode_route_setting_path() if route_setting_path is None
+                else route_setting_path)
+        route, host_entries, refusal, needs_proof = (
+            developer_place_selection.select_hosts_for_doctor('opencode', path))
+    except Exception:
+        return _remote_opencode_line('ROUTE_SETTING_UNREADABLE')
+    if route == 'MAC':
+        return None
+    if (route != 'REMOTE' or type(host_entries) is not tuple or
+            not host_entries or any(type(entry) is not dict for entry in host_entries)):
+        return _remote_opencode_line(refusal if refusal is not None
+                                     else 'ROUTE_SETTING_UNREADABLE')
+    return _render_remote_lines(
+        host_entries, needs_proof,
+        lambda entry: _remote_opencode_host_line(entry, transport),
+        _remote_opencode_line)
+
+
+def _remote_opencode_host_line(host_entry, transport):
+    try:
+        return _remote_opencode_probe_line(host_entry, transport)
+    except Exception:
+        return _remote_opencode_line(REMOTE_DOCTOR_FAILED)
 
 
 class _Scope(NamedTuple):
@@ -645,7 +890,8 @@ def _diagnostics_reader(scope=None):
 
 
 def doctor_output(*, remote=True, route_setting_path=None, remote_transport=None,
-                  remote_account_resolver=None, scope=None):
+                  remote_account_resolver=None, scope=None,
+                  opencode_route_setting_path=None):
     """Buffer the complete safe projection before touching stdout.
 
     Returns the rendered report and whether diagnostics metadata is degraded.
@@ -709,10 +955,14 @@ def doctor_output(*, remote=True, route_setting_path=None, remote_transport=None
                  'displayed or traced.' if degraded else
                  'Metadata validated read-only; trace evidence and write access unverified.')
     if remote and scope is None:
-        remote_line =remote_claude_line(route_setting_path, transport=remote_transport,
+        remote_line = remote_claude_line(route_setting_path, transport=remote_transport,
                                          account_resolver=remote_account_resolver)
         if remote_line is not None:
             lines.append(remote_line)
+        opencode_line = remote_opencode_line(
+            opencode_route_setting_path, transport=remote_transport)
+        if opencode_line is not None:
+            lines.append(opencode_line)
     return '\n'.join(lines) + '\n', degraded, overall
 
 
