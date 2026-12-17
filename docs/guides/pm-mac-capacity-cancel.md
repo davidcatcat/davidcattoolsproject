@@ -40,6 +40,19 @@ from the newest run, and the PM's stepper stops on that answer. A rerun of the n
 run is seen as in progress, and advance answers that it waits for CI with the code
 **MAC_CI_RERUN_PENDING**.
 
+## While a job is still queued
+
+A Mac run can stay unsettled for a long time. Its select job may end cancelled
+after about fifteen minutes with no runner and no steps, while its check job stays
+queued, waiting for the same kind of runner. That run is still alive: nothing on
+our side cancelled it, because a cancel by a new run or by a label ends the whole
+run. While any job of the newest Mac run is queued or running, advance answers
+that it waits for CI, and the code may be CI_WORKFLOW_JOBS_INVALID. Then wait and
+change nothing: add no label, push nothing and start no rerun, because a label or
+a push cancels the queued run and a rerun is possible only after the run has
+ended. A queued job is not a hung job, however long it waits. When the run has
+ended, read the answer of advance again and follow the section What you do.
+
 ## What you do
 
 - Rerun the failed jobs of the newest Mac run, one rerun at a time, then advance
