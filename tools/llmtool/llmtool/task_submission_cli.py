@@ -11343,13 +11343,34 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         # call, with no local run, as an unavailable outcome under its own code.
         return _record_claude_remote_outcome(store, task['task_id'], developer, model,
                                              'DEVELOPER_UNAVAILABLE', setting_refusal)
+    dispatching = dict(developer, state='DEVELOPER_DISPATCHING', provider_type='claude-cli',
+                       model=model, model_provenance=_model_provenance(claude_profile, model))
+    prepared = store.prepare_direct_dispatch(
+        task['task_id'], expected_developer=developer, developer=dispatching)
+    developer = copy.deepcopy(prepared['developer'])
+    spawn_refusal = None
+
+    def authorize_claude_spawn():
+        nonlocal developer, spawn_refusal
+        # One assignment can try several hosts and then the Mac.
+        if developer['dispatch_boundary'] == 'STARTING':
+            return
+        try:
+            saved = store.authorize_direct_spawn(task['task_id'], expected_developer=developer)
+            developer = copy.deepcopy(saved['developer'])
+        except Exception:
+            # Executors may translate this exception into an outcome. Never
+            # persist that outcome over the record that refused the CAS.
+            spawn_refusal = _prelaunch_error(
+                'Claude launch authorization refused; no launch attempted',
+                'DIRECT_DISPATCH_SPAWN_NOT_AUTHORIZED')
+            spawn_refusal.attempted = False
+            raise RouteError('CLAUDE_DISPATCH_DENIED') from None
+
     owner_gate_denied = False
     # Bound before the try: every failure handler asks whether a result returned.
     result = None
     try:
-        developer.update(state='DEVELOPER_DISPATCHING', provider_type='claude-cli', model=model,
-                         model_provenance=_model_provenance(claude_profile, model))
-        store.update(task['task_id'], developer=developer)
         def validate_binding():
             current = store.get(task['task_id'])
             if (current.get('developer') != developer or current.get('task_binding') != binding or
@@ -11444,9 +11465,12 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     host_entry=entry,
                     account_name=getattr(claude_profile, 'account', None), gate=route_gate,
                     snapshot=capture_snapshot, run_route_fn=route_runner,
+                    on_launch=authorize_claude_spawn,
                     dir_transport=remote_dir_transport,
                     process_transport=remote_process_transport,
                     selection=selection, position=position, **command_options)
+                if spawn_refusal is not None:
+                    raise spawn_refusal
                 if remote_run.get('refused_before_host'):
                     place_record = None
                 if not remote_no_free_place(remote_run):
@@ -11517,7 +11541,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             executor = place_run.LocalExecutor(
                 route=route, route_request=route_request, gate=route_gate,
                 boundary=GatedBoundary(), snapshot=capture_snapshot, run_route=execute,
-                delegate_checks_diff=True, **launch_kwargs)
+                delegate_checks_diff=True, on_launch=authorize_claude_spawn, **launch_kwargs)
             record = place_run.run(place_run.RunRequest(
                 role='claude-developer', route='claude', d6_root=registration.root,
                 head_sha=snapshot.head, ref=registration.branch, write_paths=write_paths,
@@ -11529,6 +11553,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     'changed_entries': resolve_route_max_task_paths('claude', config=config),
                     'changed_bytes': local_diff_limit,
                 }), executor)
+            if spawn_refusal is not None:
+                raise spawn_refusal
             if record.get('error') is not None:
                 raise record['error']
             if not record['ok']:
@@ -11627,6 +11653,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     except _ClaudeCommittedCarry:
         return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
     except RouteError as exc:
+        if spawn_refusal is not None:
+            raise spawn_refusal from None
         error_code = ('CLAUDE_DISPATCH_DENIED' if owner_gate_denied else exc.code)
         _claude_route_refusal_record(developer, exc, error_code, model=model, result=result,
                                      owner_gate_denied=owner_gate_denied)
@@ -11665,6 +11693,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         _print(_task_view(store.get(task['task_id'])))
         return 1
     except Exception as exc:
+        if spawn_refusal is not None:
+            raise spawn_refusal from None
         developer.update(state='BLOCKED', provider_type='claude-cli', model=model,
                          error_code='CLAUDE_RESULT_UNKNOWN', artifact=None,
                          artifact_sha256=None)
@@ -15498,8 +15528,7 @@ _START_RETRY_SCOPE_FIELDS = (
 # #3495 B2: the routes whose delegate writes no executor_task_id (and, for
 # gw-agent, no owner_assignment_ref); their record is matched field by field.
 _START_RETRY_COMPLETION_BOUND_ROUTES = frozenset(('agy', 'gw-agent'))
-# Fields only a direct-child developer (task_store._DIRECT_DISPATCH_PROFILES)
-# may carry; a home LLM record holding one is not a record its delegate wrote.
+# A home LLM delegate writes neither a dispatch boundary nor handoff history.
 _START_RETRY_DIRECT_CHILD_FIELDS = ('dispatch_boundary', 'direct_handoffs')
 # The --data-class values the home LLM delegate accepts and stores
 # (developer_routes.gw_agent._GATEWAY_DATA_CLASS keys).

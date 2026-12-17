@@ -190,6 +190,16 @@ class _GateStore:
                                    d6_unchanged=None, **changes):
         return self._commit(task_id, expected, changes, d6_unchanged)
 
+    def prepare_direct_dispatch(self, task_id, *, expected_developer, developer):
+        return self.compare_and_update(
+            task_id, expected={'developer': expected_developer},
+            developer=dict(developer, dispatch_boundary='PREPARED'))
+
+    def authorize_direct_spawn(self, task_id, *, expected_developer):
+        return self.compare_and_update(
+            task_id, expected={'developer': expected_developer},
+            developer=dict(expected_developer, dispatch_boundary='STARTING'))
+
     def _commit(self, task_id, expected, changes, d6_unchanged):
         current = self.get(task_id)
         if expected is not None and any(current.get(key) != value
