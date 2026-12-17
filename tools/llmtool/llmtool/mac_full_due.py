@@ -24,8 +24,6 @@ _DEFAULT_PROFILE = ci_profile.default_profile()
 
 QUIET_SECONDS = 1800
 SHARD_JOBS = ('shards (1/3)', 'shards (2/3)', 'shards (3/3)')
-RUNS = (f'actions/workflows/{_DEFAULT_PROFILE.macos_workflow_file}'
-        '/runs?branch=main&event=workflow_dispatch&per_page=50')
 JOBS = SHARD_JOBS + (_DEFAULT_PROFILE.macos_check,)
 ACTIVE = frozenset({'queued', 'waiting', 'pending', 'requested', 'in_progress'})
 KNOWN = ACTIVE | frozenset({'completed', 'cancelled', 'failure'})
@@ -96,6 +94,10 @@ def runs_path(workflow_file):
     """Return the GitHub workflow runs API path for one Mac workflow file."""
     return (f'actions/workflows/{workflow_file}'
             '/runs?branch=main&event=workflow_dispatch&per_page=50')
+
+
+# Default-profile runs path; built by runs_path so the address is written once (#2793).
+RUNS = runs_path(_DEFAULT_PROFILE.macos_workflow_file)
 
 
 def full_jobs(profile):
