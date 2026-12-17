@@ -3,7 +3,6 @@
 import hashlib
 from unittest.mock import patch
 
-from llmtool import developer_place_selection as selection
 from llmtool import opencode_direct_developer as direct
 from llmtool import remote_developer_run, remote_run_dir, remote_run_test_request, remote_test
 from llmtool import task_completion, task_store, task_submission_cli as cli
@@ -12,7 +11,7 @@ from llmtool import test_request_commands, test_request_offer, test_request_reco
 import test_opencode_remote_route_3987 as opencode
 import test_remote_claude_route_wiring_3718 as claude
 from test_developer_place_selection_4198 import (
-    _ProofTransport, _complete, _deploy_tests, _put, _with_records)
+    DIGEST, _ProofTransport, _deploy_tests, _put, _with_records)
 from test_in_run_prompt_4199 import (
     MAIN_CLAUDE_COMMANDS, MAIN_OPENCODE, NO_TESTS, OPENCODE_OVERRIDE, _CommandTransport,
     _with_config)
@@ -61,6 +60,9 @@ class OfferTests(claude._TmpCase):
                               process_cleanup_confirmed=True,
                               result=dict(exit_code=0, session_id=opencode._SESSION,
                                           text='Updated fixture.'))
+                if 'required_points' in kwargs:
+                    result['sandbox_evidence'] = dict(
+                        writes=True, reads=True, git=True, network=True, digest=DIGEST)
             result['test_requests'] = dict(count=len(results), results=results)
             return result
 
@@ -70,8 +72,6 @@ class OfferTests(claude._TmpCase):
             if legacy:
                 _with_config(run, 'on')
                 run.setting_path.write_bytes(claude._remote_setting())
-            else:
-                _with_records(run, self.tmp / ('records-' + name))
             dispatch = run.run
         else:
             run = opencode._Dispatch(self.tmp, name=name)
@@ -101,11 +101,11 @@ class OfferTests(claude._TmpCase):
             ])
             dispatch = run.dispatch
         if not legacy:
+            _with_records(run, self.tmp / ('records-' + name))
             _deploy_tests(run, route, **settings)
         run.patches.append(patch.object(cli, '_assignment_paths',
                                         return_value=(READ if listed else WRITE, WRITE)))
-        with patch.object(selection, 'probe_boundary', _complete), \
-                patch.object(remote_developer_run, 'run_remote_developer', side_effect=host):
+        with patch.object(remote_developer_run, 'run_remote_developer', side_effect=host):
             status = dispatch()
         developer = run.store.task['developer']
         self.assertEqual(status, int(failed), developer.get('error_code'))

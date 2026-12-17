@@ -98,7 +98,44 @@ def _with_records(run, root):
     return run
 
 
+class _OpenCodeDispatch(opencode._Dispatch):
+    """Keep the delegate and runner together, scripting only the remote answers."""
+
+    def __init__(self, tmp, *, name):
+        super().__init__(tmp, name=name)
+        self.runner = hosts.odd.run
+        self.requests = []
+        self.started = []
+        self.evidence = dict(writes=True, reads=True, git=True, network=True, digest=DIGEST)
+        self.busy = False
+        self.returned = None
+
+    def _remote(self, **kwargs):
+        self.requests.append(kwargs)
+        if self.busy and len(self.requests) == 1:
+            return dict(ok=False, code='REMOTE_HOST_BUSY', launch_state='NOT_LAUNCHED')
+        if not all(self.evidence[key] for key in kwargs.get('required_points', ())):
+            return dict(ok=False, code='REMOTE_BOUNDARY_UNPROVED', launch_state='NOT_LAUNCHED',
+                        sandbox_evidence=self.evidence)
+        self.started.append(kwargs['host_entry']['host'])
+        return dict(hosts._DONE, sandbox_evidence=(
+            self.evidence if self.returned is None else self.returned))
+
+    def _provider_run(self, **kwargs):
+        self.runs.append(kwargs)
+        root = self.setting_path.parent / 'd6'
+        root.mkdir()
+        (root / 'src.py').write_text('VALUE = 1\n', encoding='utf-8')
+        with patch.object(hosts.rdr, 'run_remote_developer', side_effect=self._remote), \
+                patch.object(hosts.odd.worker_dispatch, 'authorize_dispatch'), \
+                patch.object(task_completion, '_git', return_value=_tree(root, 'src.py')):
+            return self.runner(**dict(kwargs, root=root, spawn_authorization=lambda: None))
+
+
 class _AdmissionCase(claude._TmpCase):
+    def _opencode(self, name):
+        return _with_records(_OpenCodeDispatch(self.tmp, name=name), self.tmp / ('records-' + name))
+
     def _run(self, route, name='a'):
         if route == 'claude':
             run = claude._Run(self.tmp, name=name, dir_transport=claude._DirTransport(),
@@ -133,6 +170,8 @@ class AdmissionTests(_AdmissionCase):
         if route == 'claude':
             args = run.process_transport.runs[0]['args']
             self.assertEqual(_tools(args), COMMAND_TOOL_ARGS if enabled else FILE_TOOLS_ARGS)
+        elif isinstance(run, _OpenCodeDispatch):
+            self.assertIs(BASH in run.requests[0]['opencode_settings']['permissions'], enabled)
         else:
             self.assertEqual(run.runs[0].get('remote_commands', False), enabled)
         record = self._record(run)
@@ -163,17 +202,25 @@ class AdmissionTests(_AdmissionCase):
         for route, name in (('claude', 'a'), ('opencode', 'b')):
             for local in (True, False):
                 with self.subTest(route=route, local=local):
-                    run = self._run(route, name if local else name + 'c')
+                    run = (self._opencode(name + 'c') if route == 'opencode' and not local
+                           else self._run(route, name if local else name + 'c'))
                     order = ('local',) if local else ('first', 'second')
                     _deploy(run, route, commands=order[:1], order=order,
                             overflow=None if local else 'local')
-                    if route == 'claude' and not local:
+                    if not local:
                         self._host_refused(run)
                     else:
                         self._refused(run, route, 'PLACE_CANNOT_CONFINE_COMMANDS')
                     self.assertFalse(self._record(run)['command_tool'])
 
     def _host_refused(self, run):
+        if isinstance(run, _OpenCodeDispatch):
+            run.evidence['network'] = False
+            self.assertEqual(run.dispatch(), 1)
+            self.assertEqual(run.store.task['developer']['error_code'], 'REMOTE_BOUNDARY_UNPROVED')
+            self.assertEqual(len(run.requests), 1)
+            self.assertEqual(run.started, [])
+            return
         run.process_transport = _ProofTransport(network=False)
         self.assertEqual(run.dispatch(), 1)
         self.assertEqual(run.developer['error_code'], 'REMOTE_BOUNDARY_UNPROVED')
@@ -184,7 +231,7 @@ class AdmissionTests(_AdmissionCase):
     def test_complete_probe_grants_and_records_boundary(self):
         for route, name in (('claude', 'a'), ('opencode', 'b')):
             with self.subTest(route=route), patch.object(selection, 'probe_boundary', _complete):
-                run = self._run(route, name)
+                run = self._opencode(name) if route == 'opencode' else self._run(route, name)
                 _deploy(run, route, commands=('first',))
                 if route == 'claude':
                     run.process_transport = _ProofTransport()
@@ -196,15 +243,12 @@ class AdmissionTests(_AdmissionCase):
     def test_one_missing_point_refuses_and_preserves_partial_evidence(self):
         for route, name in (('claude', 'a'), ('opencode', 'b')):
             with self.subTest(route=route):
-                run = self._run(route, name)
+                run = self._opencode(name) if route == 'opencode' else self._run(route, name)
                 _deploy(run, route, commands=('first',), order=('first', 'second'))
                 evidence = replace(_complete(route, 'first', {'confinement': 'place'}),
                                    network_confined=False)
                 with patch.object(selection, 'probe_boundary', return_value=evidence) as probe:
-                    if route == 'claude':
-                        self._host_refused(run)
-                    else:
-                        self._refused(run, route, 'PLACE_CANNOT_CONFINE_COMMANDS')
+                    self._host_refused(run)
                 probe.assert_called_once()
                 record = self._record(run)
                 self.assertEqual(record['evidence'], asdict(evidence))
@@ -310,7 +354,12 @@ class OpenCodeHostTests(hosts._RunCase):
         self.rules = kwargs['opencode_settings']['permissions']
         if len(self.calls) == 1:
             return dict(ok=False, code='REMOTE_HOST_BUSY', launch_state='NOT_LAUNCHED')
-        return hosts._DONE
+        self.points = kwargs['required_points']
+        evidence = dict(writes=True, reads=True, git=True, network=self.network, digest=DIGEST)
+        if not self.network:
+            return dict(ok=False, code='REMOTE_BOUNDARY_UNPROVED', launch_state='NOT_LAUNCHED',
+                        sandbox_evidence=evidence)
+        return dict(hosts._DONE, sandbox_evidence=evidence)
 
     def _attempt(self):
         run = opencode._Dispatch(self.tmp)
@@ -320,14 +369,18 @@ class OpenCodeHostTests(hosts._RunCase):
                          more_host_entries=plan.entries[1:],
                          record_decision=lambda decision, withheld=None: None)
 
-    def test_refusal_after_full_host_stops_before_second_call(self):
-        with self.assertRaises(hosts.odd.DirectOpenCodeError) as caught:
+    def test_refusal_after_full_host_comes_from_second_host(self):
+        self.network = False
+        with patch.object(task_completion, '_git', return_value=_tree(self.root, 'src.py')), \
+                self.assertRaises(hosts.odd.DirectOpenCodeError) as caught:
             self._attempt()
-        self.assertEqual(caught.exception.direct_opencode_code, 'PLACE_CANNOT_CONFINE_COMMANDS')
-        self.assertEqual(self.calls, [FIRST])
-        self.assertNotIn(BASH, self.rules)
+        self.assertEqual(caught.exception.direct_opencode_code, 'REMOTE_BOUNDARY_UNPROVED')
+        self.assertEqual(self.calls, [FIRST, 'second-host.example'])
+        self.assertIn('network', self.points)
+        self.assertFalse(caught.exception.attempted)
 
     def test_only_second_host_gets_command_permission_after_complete_probe(self):
+        self.network = True
         with patch.object(selection, 'probe_boundary', _complete), patch.object(
                 task_completion, '_git', return_value=_tree(self.root, 'src.py')):
             result = self._attempt()

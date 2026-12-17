@@ -164,6 +164,7 @@ class StoreRefusalPlaceTests(unittest.TestCase):
             text='Done.', final_reply='Done.', stderr_excerpt=None,
         )
         selection = SimpleNamespace(
+            error=None, entries=(),
             first=SimpleNamespace(enabled=False, refusal=None),
             in_run_tests=lambda: None,
             result=lambda: ('MAC', None, None, False, False),

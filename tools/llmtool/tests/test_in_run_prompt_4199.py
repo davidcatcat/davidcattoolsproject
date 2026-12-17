@@ -24,7 +24,8 @@ import test_remote_claude_route_wiring_3718 as claude
 from test_claude_host_commands_4139 import (
     COMMAND_TOOL_ARGS, FILE_TOOLS_ARGS, _CommandTransport, _tools, _with_config)
 from test_developer_place_selection_4198 import (
-    _ProofTransport, _complete, _deploy, _put, _with_records)
+    _OpenCodeDispatch, _ProofTransport, _deploy, _put, _with_records)
+from test_opencode_host_commands_4139 import BASH
 
 setUpModule = claude.setUpModule
 tearDownModule = claude.tearDownModule
@@ -103,14 +104,18 @@ class _Case(claude._TmpCase):
         return run.prompts[0]
 
     def _deployed_prompt(self, route, name, **settings):
-        run = self._run(route, name)
+        run = (_OpenCodeDispatch(self.tmp, name=name) if route == 'opencode'
+               else self._run(route, name))
         _deploy_tests(run, route, **settings)
+        _with_records(run, self.tmp / ('records-' + name))
         if route == 'claude':
             run.process_transport = _ProofTransport()
-            _with_records(run, self.tmp / ('records-' + name))
             return self._prompt(run, route, True)
-        with patch.object(selection, 'probe_boundary', _complete):
-            return self._prompt(run, route, True)
+        self.assertEqual(run.dispatch(), 0)
+        [request] = run.requests
+        self.assertTrue(request['required_points'])
+        self.assertIn(BASH, request['opencode_settings']['permissions'])
+        return request['prompt'].decode('utf-8')
 
     def _assert_may_test(self, route, prompt):
         if route == 'claude':
