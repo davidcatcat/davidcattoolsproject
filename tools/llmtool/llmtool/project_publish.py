@@ -39,8 +39,10 @@ mistake a refusal for an answer.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 import re
 import subprocess
+import tempfile
 
 from . import project_context
 from . import project_git_network as _network
@@ -235,6 +237,18 @@ def read_worktree_status(target):
 
 def _answer(args, returncode=0, stdout=b''):
     return subprocess.CompletedProcess(list(args), returncode, stdout=stdout, stderr=b'')
+
+
+def project_publish_gh(_root, args):
+    """Run a repository-explicit PR API call with the push's verified gh."""
+    config, program = _network._signed_in()
+    with tempfile.TemporaryDirectory(prefix='llmtool-project-gh-') as directory:
+        cwd = os.path.realpath(directory)
+        env = _runner._base_env()
+        env.update(GH_CONFIG_DIR=config, GIT_CEILING_DIRECTORIES=os.path.dirname(cwd))
+        return subprocess.run([program, *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=30, check=False)
 
 
 def project_publish_runner(target, *, identity):

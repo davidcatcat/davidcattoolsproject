@@ -105,7 +105,7 @@ class ProjectPushTests(base._Base):
         record = self.task()
         with self.local_remote() as bare:
             first = self.advance(record)
-            self.assertEqual(first['codes'], ['PROJECT_PULL_REQUEST_UNSUPPORTED'])
+            self.assertEqual(first['codes'], ['PROJECT_PERMISSION_DENIED'])
             head = self.fx.registered_head()
             self.assertEqual(first['head'], head)
             self.assertEqual(self.head_at_push, head)
