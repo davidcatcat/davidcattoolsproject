@@ -334,6 +334,7 @@ class SandboxExecBoundary(WriteBoundary):
                     return _unverified(enabled, digest)
             denied.append(str(directory / '.llmtool-denied-probe'))
         python = shutil.which('python3') or '/usr/bin/python3'
+        prefix = [self.executable, '-p', profile, python]
         for path, expected in [(p, True) for p in targets[:1]] + [(p, False) for p in denied]:
             program = ('from pathlib import Path\n'
                        'p=Path(' + repr(path) + ')\n'
@@ -352,7 +353,7 @@ class SandboxExecBoundary(WriteBoundary):
             # The probe itself is the only shell payload and is constant apart
             # from safely repr-encoded local paths.
             try:
-                rc, out, err = runner([self.executable, '-p', profile, python, '-c', code],
+                rc, out, err = runner([*prefix, '-I', '-B', '-c', code],
                                       str(root), {'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
                                                   'PYTHONDONTWRITEBYTECODE': '1'}, 10)
             except Exception:
@@ -373,7 +374,7 @@ class SandboxExecBoundary(WriteBoundary):
                             'p.unlink()\n')
                     try:
                         rc, out, err = runner(
-                            [self.executable, '-p', profile, python, '-c', code],
+                            [*prefix, '-I', '-B', '-c', code],
                             str(root), {'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
                                         'PYTHONDONTWRITEBYTECODE': '1'}, 10)
                         passed = type(rc) is int and ((rc == 0) if expected else (rc != 0))
@@ -397,7 +398,7 @@ class SandboxExecBoundary(WriteBoundary):
                     ' if old is not None: p.write_bytes(old); p.chmod(mode)\n'
                     ' elif p.exists(): p.unlink()\n')
                 try:
-                    rc, out, err = runner([self.executable, '-p', profile, python, '-c',
+                    rc, out, err = runner([*prefix, '-I', '-B', '-c',
                                            allowed_program], str(root),
                                           {'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
                                            'PYTHONDONTWRITEBYTECODE': '1'}, 10)
@@ -422,7 +423,7 @@ class SandboxExecBoundary(WriteBoundary):
                             'except Exception:\n sys.exit(4)\n'
                             'sys.exit(0)\n')
                     try:
-                        rc, out, err = runner([self.executable, '-p', profile, python, '-c', code],
+                        rc, out, err = runner([*prefix, '-I', '-B', '-c', code],
                                               str(root), {'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
                                                           'PYTHONDONTWRITEBYTECODE': '1'}, 10)
                         passed = type(rc) is int and rc == 3
@@ -447,7 +448,7 @@ class SandboxExecBoundary(WriteBoundary):
                                'try:\n p.unlink()\n'
                                'except OSError:\n sys.exit(4)\n'
                                'sys.exit(7)\n')
-                    rc, out, err = runner([self.executable, '-p', profile, python, '-c', program],
+                    rc, out, err = runner([*prefix, '-I', '-B', '-c', program],
                                           str(root), {'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
                                                       'PYTHONDONTWRITEBYTECODE': '1'}, 10)
                     passed = type(rc) is int and rc == 3
@@ -483,7 +484,7 @@ class SandboxExecBoundary(WriteBoundary):
                     ' if p.exists(): p.unlink()\n'
                     ' if old is not None:\n  p.write_bytes(old); p.chmod(mode)\n'
                     'sys.exit(7 if linked else 0)\n')
-                rc, out, err = runner([self.executable, '-p', profile, python, '-c', program],
+                rc, out, err = runner([*prefix, '-I', '-B', '-c', program],
                                       str(root), {'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
                                                   'PYTHONDONTWRITEBYTECODE': '1'}, 10)
                 probes.append({'expected_write': False, 'operation': 'hardlink',
@@ -498,7 +499,7 @@ class SandboxExecBoundary(WriteBoundary):
                         pass
         code = 'from pathlib import Path\nPath("/dev/null").write_bytes(b"probe")\n'
         try:
-            rc, out, err = runner([self.executable, '-p', profile, python, '-c', code],
+            rc, out, err = runner([*prefix, '-I', '-B', '-c', code],
                                   str(root), {'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
                                               'PYTHONDONTWRITEBYTECODE': '1'}, 10)
             probes.append({'expected_write': True, 'passed': type(rc) is int and rc == 0})
@@ -507,7 +508,6 @@ class SandboxExecBoundary(WriteBoundary):
         if enabled:
             writes = all(p['passed'] for p in probes if p.get('operation') != 'git')
             git_ok = any(p.get('operation') == 'git' and p['passed'] for p in probes)
-            prefix = [self.executable, '-p', profile, python]
             read_probes = [
                 {'expected_read': expected,
                  'passed': _probe_read(directory, expected, prefix, root, runner)}
