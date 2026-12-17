@@ -10,7 +10,8 @@ each test that needs it shows plain Git on the same fixture does run one.
 
 Only these are replaced: advance's worktree registration read (a real
 ``D6Registration`` value), the selected project's registered values, the two
-trust file reads of the lifecycle script (they read the user's home), and the
+trust file reads of the lifecycle script (they read the user's home) with its
+own-checkout location (the host's temporary folder may lie inside it), and the
 network leg's three operations. The result is recorded by the lifecycle
 script's real ``record_result`` in project mode, with its own protected Git
 (spec correction 1). Stand-ins for every unprotected path (main's Git and
@@ -180,6 +181,12 @@ class _Base(unittest.TestCase):
         self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
         self.fx = Fixture(directory)
         self.lifecycle = _load_lifecycle()
+        # The lifecycle refuses a project overlapping its own checkout (the
+        # tree it was loaded from). The test host may keep its temporary
+        # folder inside that tree, so this test's private copy of the script
+        # is given the fixture's own checkout, as its own trust is above; the
+        # refusal itself still runs against it.
+        self.lifecycle.OWN_CHECKOUT_ROOT = Path(self.fx.own_trust()['canonical_root'])
         self.registration = D6Registration(
             EXECUTOR, 'pm-deterministic', 'session-ref', self.fx.root, self.fx.common,
             'task', self.fx.start, self.fx.start, 'ACTIVE', 'LOCKED', 0, 0, 0, None, None,
