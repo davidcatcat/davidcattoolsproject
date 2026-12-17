@@ -110,6 +110,25 @@ def is_remote_prepare_start(developer):
             developer.get('execution') is None)
 
 
+def is_claude_prepared_dispatching(developer):
+    """#4378: True only for a Claude record cut while dispatching at PREPARED.
+
+    The one shared definition of the case the retry check, the dispatch gate
+    and the store's archive validation admit: a Claude CLI Developer record in
+    DEVELOPER_DISPATCHING with dispatch_boundary == 'PREPARED', no error_code
+    and no execution. A record at STARTING, a record with no boundary, or one
+    with execution facts is refused.
+    """
+    return (type(developer) is dict and
+            developer.get('provider_profile') == 'claude' and
+            developer.get('backend_session_semantics') == 'CLI_REPORTED_SESSION_ID' and
+            developer.get('state') == 'DEVELOPER_DISPATCHING' and
+            developer.get('dispatch_boundary') == 'PREPARED' and
+            developer.get('error_code') is None and
+            'execution' in developer and
+            developer.get('execution') is None)
+
+
 # Per-route pre-spawn codes for AGY (developer_routes/agy.py + base.py run_route).
 AGY_START_FAILURE_CODES = frozenset((
     'AGY_PROFILE_INVALID', 'AGY_ENV_INVALID',
@@ -822,7 +841,8 @@ def valid_archive_state(failed):
     if failed.get('state') == expected_state:
         return True
     return (is_remote_no_free_place_start(failed) or
-            is_remote_prepare_start(failed))
+            is_remote_prepare_start(failed) or
+            is_claude_prepared_dispatching(failed))
 
 
 # The pre-#4088 private name, kept for callers and tests that import it.
@@ -1011,6 +1031,22 @@ def _check_5(record):
     return _START_FAILURE
 
 
+def _prepared_dispatching_retry_checks(record):
+    """Checks 1-5 for task retry-start of a cut Claude start at PREPARED (#4378)."""
+    developer = record.get('developer') if type(record) is dict else None
+    if not is_claude_prepared_dispatching(developer):
+        return _not(1)
+    changed_files_empty = ('changed_files' not in developer or
+                           (type(developer['changed_files']) is list and
+                            not developer['changed_files']))
+    if not (all(field in developer and developer[field] is None
+                for field in _EMPTY_RESULT_FIELDS) and
+            not any(field in developer for field in _ABSENT_RESULT_FIELDS) and
+            changed_files_empty):
+        return _not(3)
+    return _check_5(record)
+
+
 def retry_checks(record):
     """Checks 1-5 for ``task retry-start``: a start failure or a run that did no work.
 
@@ -1021,9 +1057,11 @@ def retry_checks(record):
     failure. #4088: a Claude remote no-free-place stop is admitted here, and
     only with its two codes and the later no-run checks. #3962: a Claude remote
     preparation stop is admitted the same way, with the preparation step's
-    codes, the unchanged-D6 cause and the same later no-run checks. #3840: an
-    auth refusal is checked as a status failure; whether the worker is still
-    held is the dispatch gate's decision, not this one.
+    codes, the unchanged-D6 cause and the same later no-run checks. #4378: a
+    Claude record cut while dispatching at PREPARED with no execution is
+    admitted here and never by record_checks. #3840: an auth refusal is checked
+    as a status failure; whether the worker is still held is the dispatch
+    gate's decision, not this one.
     """
     verdict = record_checks(record)
     if verdict.start_failure:
@@ -1033,6 +1071,8 @@ def retry_checks(record):
         return _remote_no_place_retry_checks(record)
     if verdict.failed_check == 1 and is_remote_prepare_start(developer):
         return _remote_prepare_retry_checks(record)
+    if verdict.failed_check == 1 and is_claude_prepared_dispatching(developer):
+        return _prepared_dispatching_retry_checks(record)
     if verdict.failed_check != 2:
         return verdict
     if developer.get('error_code') in _EMPTY_RUN_CODES:
