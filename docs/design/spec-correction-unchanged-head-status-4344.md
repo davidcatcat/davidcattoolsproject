@@ -20,6 +20,8 @@ An established spec correction with such a carried result is no longer refused. 
 
 The tests run again over the whole change. A new review binds the corrected contract at the same head. No gate is skipped.
 
+Piece 2, pull request 4424, gives the AGY and home LLM routes the same carried result. On these two routes the carried result is recorded only when the Task is an established spec correction; a repair Task that changes nothing is recorded as before.
+
 ## 3. What stays refused on every route
 
 A result with an empty change.
@@ -30,19 +32,17 @@ Any continuation that is not an established spec correction.
 
 ## 4. The other routes
 
-On the AGY, home LLM and OpenCode routes a run that changes nothing records an answer with an empty change. That is refused with CONTINUATION_RESULT_EMPTY.
+On the OpenCode route a run that changes nothing records an answer with an empty change. That is refused with CONTINUATION_RESULT_EMPTY.
 
 On the Codex Developer route such a run is rejected inside the route as an invalid answer. That happens before the rule is reached.
 
-So on these four routes a spec correction at an unchanged head has no way forward on main yet.
+So on these two routes a spec correction at an unchanged head has no way forward on main yet.
 
 ## 5. Still to do
 
-Piece 2 gives the AGY and home LLM routes the same carried result. It is in work as pull request 4424 and is not merged.
+A later piece gives the OpenCode and Codex Developer routes the carried result. Their results have another shape. It has no package yet.
 
-A later piece does the same for the OpenCode and Codex Developer routes. Their results have another shape.
-
-## 6. What a PM does meanwhile on a route without the carried result
+## 6. What a PM does meanwhile on the OpenCode and Codex Developer routes without the carried result
 
 Do not send a spec correction whose only change is acceptance text and expect it to pass.
 
