@@ -268,6 +268,9 @@ class MainPinFetchTests(_MarkerCase):
         self.patch(source_freshness, '_fetch_origin_main',
                    side_effect=lambda root: self.fetches.append(root))
         self.patch(task_completion, 'read_d6_registration', return_value=PROJECT_RECORD)
+        # The piece 3 worktree check (pinned in test_project_result_settings_
+        # gate_4478.py) is injected: this fixture's hook setting would refuse.
+        self.patch(cli, '_project_worktree_check', return_value=None)
 
     def test_control_the_old_fetch_starts_the_marker_hook(self):
         self.assertFalse(task_completion._commit_present(self.root, self.missing_sha))
@@ -343,6 +346,8 @@ class TestStepTests(_MarkerCase):
                    side_effect=self.unprotected_tests)
         self.patch(task_completion, 'run_bounded_tests',
                    side_effect=self.unprotected_tests)
+        # The piece 3 worktree check is pinned in its own module; injected here.
+        self.patch(cli, '_project_worktree_check', return_value=None)
 
     def unprotected_tests(self, **kwargs):
         """The old test step: it starts the project's test discovery."""

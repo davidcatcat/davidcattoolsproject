@@ -1,0 +1,361 @@
+"""#4478: piece 3 of the #2793 note on programs started in a project worktree,
+as the Advisor narrowed it (note project-worktree-git-start-result-2793.md).
+
+Pinned:
+- In project mode, taking a result (the direct result step and task
+  complete) runs the protected runner's worktree check on the registered root
+  and common directory before its first Git read: a clean filter named by the
+  worktree's settings (with a matching attribute) refuses with
+  PROJECT_GIT_SETTING_REFUSED and the filter's marker program is not started;
+  a gitlink in the index refuses with PROJECT_GIT_TREE_REFUSED.
+- A route run checks again after the Developer process has ended and before
+  the after-run snapshot, so a setting written during the run refuses before
+  any read.
+- An own-repository Task takes its result as on main, with no check run.
+
+Each refusal has a control showing that the unprotected read on the same
+fixture does start the marker program (or that the gitlink is really in the
+index). The marker program is test-owned and only creates a marker file. No
+test reaches the network; the origin below is a fixed example address that is
+never contacted.
+"""
+
+import contextlib
+import copy
+import io
+import os
+import subprocess
+import tempfile
+import unittest
+from argparse import Namespace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from llmtool import project_git_runner
+from llmtool import task_completion
+from llmtool import task_submission_cli as cli
+from llmtool.developer_routes import base as route_base
+from llmtool.errors import LLMToolError
+
+
+TASK_ID = '1' * 32
+RUN_ID = '2' * 32
+CONTRACT_DIGEST = '4' * 64
+SOURCE_SHA = 'a' * 40
+MAIN_SHA = 'e' * 40
+EXECUTOR = 'executor-1'
+PROJECT = 'alpha'
+ORIGIN = 'https://github.com/example-owner/example-repo.git'
+
+
+def fixture_git(cwd, *args):
+    """Plain Git for building the fixture (no protective switch)."""
+    env = {'PATH': '/usr/bin:/bin', 'HOME': str(cwd), 'LC_ALL': 'C',
+           'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
+           'GIT_AUTHOR_NAME': 'fixture', 'GIT_AUTHOR_EMAIL': 'fixture@invalid',
+           'GIT_COMMITTER_NAME': 'fixture', 'GIT_COMMITTER_EMAIL': 'fixture@invalid'}
+    return subprocess.run(['/usr/bin/git', *args], cwd=str(cwd), env=env, check=True,
+                          stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True).stdout.strip()
+
+
+class _Store:
+    """The small TaskStore surface these steps use."""
+
+    def __init__(self, record):
+        self.record = copy.deepcopy(record)
+
+    def get(self, task_id):
+        if task_id != self.record['task_id']:
+            raise AssertionError('unexpected Task read')
+        return copy.deepcopy(self.record)
+
+    def compare_and_update(self, task_id, *, expected, **updates):
+        for key, value in expected.items():
+            if self.record.get(key) != value:
+                raise AssertionError('unexpected expected state for ' + key)
+        self.record.update(copy.deepcopy(updates))
+        return copy.deepcopy(self.record)
+
+    def update(self, task_id, **updates):
+        self.record.update(copy.deepcopy(updates))
+        return copy.deepcopy(self.record)
+
+
+def task_record(root, common_dir, *, project_id=None, direct=False):
+    admission = {
+        'task_id': TASK_ID, 'run_id': RUN_ID, 'contract_digest': CONTRACT_DIGEST,
+        'executor_task_id': EXECUTOR, 'executor_identity': 'opencode-developer',
+        'executor_session_ref': 'session-ref', 'executor_native_session_id': None,
+        'executor_native_session': 'UNKNOWN', 'execution_mode': 'DIRECT_D6',
+        'root': root, 'common_dir': common_dir, 'branch': 'main',
+        'source_sha': SOURCE_SHA, 'result_head': None,
+    }
+    developer = {
+        'state': 'DEVELOPER_RESPONDED', 'provider_profile': 'opencode',
+        'model': 'opencode-model', 'session_id': 'dev-' + '5' * 32,
+        'source_sha': SOURCE_SHA, 'artifact': 'diff\n', 'artifact_sha256': 'f' * 64,
+        'execution': {'status': 'SUCCEEDED', 'process_exit_code': 0,
+                      'native_session_id': None, 'usage_source': 'UNKNOWN'},
+        'read_paths': ['a.txt'], 'write_paths': ['a.txt'], 'usage': None,
+    }
+    if direct:
+        developer['direct_result_callback'] = {
+            'state': 'WAITING_EXECUTOR', 'executor_task_id': EXECUTOR,
+            'evidence': {**admission, 'verification_state': 'NOT_STARTED',
+                         'test_policy': 'LOCAL'},
+            'missing_gates': [], 'pm_dispatch': 'NOT_STARTED', 'pm_response': None,
+            'pm_recommendation': None, 'pm_usage': None, 'pm_error_code': None}
+    record = {
+        'schema_version': 2, 'task_id': TASK_ID, 'run_id': RUN_ID,
+        'pm_session_id': 'pm-' + '3' * 32, 'pm_provider_profile': 'pm-profile',
+        'pm_provider_type': 'openai-compatible', 'pm_model': 'pm-model',
+        'backend_session_semantics': 'EPHEMERAL_SINGLE_CALL', 'native_session_id': None,
+        'state': 'PM_RESPONDED',
+        'pm_route_binding': {'type': 'openai-compatible', 'model': 'pm-model',
+                             'base_url': None},
+        'created_at': '2026-01-01T00:00:00Z', 'updated_at': '2026-01-01T00:00:00Z',
+        'task_contract': {}, 'task_binding': {'contract_digest': CONTRACT_DIGEST},
+        'request': 'request', 'request_sha256': 'f' * 64, 'response': '{}',
+        'usage': None, 'error_code': None, 'record_sha256': '0' * 64,
+        'pm_assignment': None, 'developer': developer,
+        'completion': {'executor_task_id': EXECUTOR, 'state': 'WAITING_EXECUTOR',
+                       'pm_dispatch': 'NOT_STARTED', 'evidence': admission},
+    }
+    if project_id is not None:
+        record['project_id'] = project_id
+    return record
+
+
+class _Case(unittest.TestCase):
+    """A real repository on ``main`` whose attributes name ``filter=m``.
+
+    The filter is not defined until a test (or the Developer stand-in) writes
+    ``filter.m.clean``; an undefined filter is ignored by Git.
+    """
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+        self.marker = self.base / 'marker' / 'started'
+        self.marker.parent.mkdir()
+        self.program = self.base / 'clean-filter'
+        # A test-owned program: it only creates the marker file and passes
+        # its input through, as a clean filter must.
+        self.program.write_text(f'#!/bin/sh\n: > "{self.marker}"\nexec cat\n',
+                                encoding='utf-8')
+        self.program.chmod(0o755)
+        work = self.base / 'work'
+        work.mkdir()
+        fixture_git(work, 'init', '-q')
+        fixture_git(work, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+        (work / '.gitattributes').write_text('* filter=m\n', encoding='utf-8')
+        (work / 'a.txt').write_text('one\n', encoding='utf-8')
+        fixture_git(work, 'add', '.gitattributes', 'a.txt')
+        fixture_git(work, 'commit', '-q', '-m', 'one')
+        self.root = str(work)
+        self.common_dir = str(work / '.git')
+        self.head = fixture_git(work, 'rev-parse', 'HEAD')
+        self.registration = SimpleNamespace(
+            project_id=PROJECT, llmtool_environment='NONE_PROJECT_WORKTREE',
+            root=self.root, common_dir=self.common_dir)
+        selection = SimpleNamespace(project_id=PROJECT,
+                                    repository={'allowed_origins': (ORIGIN,)})
+        self.patch(cli.trust, 'load_trust', return_value=selection)
+        self.patch(cli.skill_gate, 'check_completion', return_value=None)
+        self.patch(task_completion, 'validate_task_binding', return_value=None)
+
+    def patch(self, *args, **kwargs):
+        patcher = patch.object(*args, **kwargs)
+        value = patcher.start()
+        self.addCleanup(patcher.stop)
+        return value
+
+    def plant_clean_filter(self):
+        """Name the marker as the clean filter and make Git re-read a.txt.
+
+        a.txt keeps its content; only its time changes, so a status read must
+        pass the file through the clean filter to compare it.
+        """
+        fixture_git(self.root, 'config', 'filter.m.clean', str(self.program))
+        path = Path(self.root) / 'a.txt'
+        stamp = path.stat().st_mtime + 100
+        os.utime(path, (stamp, stamp))
+
+    def plant_gitlink(self):
+        fixture_git(self.root, 'update-index', '--add', '--cacheinfo',
+                    f'160000,{self.head},sub')
+
+    def unprotected_read(self, **_kwargs):
+        """The helper read a result step makes in the worktree (rows T1, C3)."""
+        task_completion.collect_git_snapshot(self.root)
+        raise AssertionError('the result was read')
+
+
+class ResultTakingTests(_Case):
+    """Rows T1 and C2/C3: the check runs before the first Git read."""
+
+    def take(self, entry, project_id):
+        self.patch(task_completion, 'read_d6_registration',
+                   return_value=self.registration)
+        if entry == 'direct':
+            store = _Store(task_record(self.root, self.common_dir,
+                                       project_id=project_id, direct=True))
+            collect = self.patch(task_completion, 'collect_executor_worktree_result',
+                                 side_effect=self.unprotected_read)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.run_task_direct_result_event(
+                    TASK_ID, EXECUTOR, store=store), 1)
+            state = store.record['developer']['direct_result_callback']
+        else:
+            store = _Store(task_record(self.root, self.common_dir, project_id=project_id))
+            self.patch(cli, '_completion_repair_artifact_segments',
+                       side_effect=AssertionError('repair segments read'))
+            self.patch(cli, '_capture_trusted_main_pin',
+                       side_effect=AssertionError('main pin read'))
+            collect = self.patch(task_completion, 'collect_executor_result',
+                                 side_effect=self.unprotected_read)
+            args = Namespace(task_id=TASK_ID, executor_task=EXECUTOR,
+                             reviewer_task=None, pr=None)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.run_task_complete(args, store=store), 1)
+            state = store.record['completion']
+        collect.assert_not_called()
+        self.assertEqual(state['state'], 'WAITING_EXECUTOR')
+        return state['missing_gates']
+
+    def test_control_the_unprotected_read_starts_the_clean_filter(self):
+        self.plant_clean_filter()
+        task_completion.collect_git_snapshot(self.root)
+        self.assertTrue(self.marker.exists())
+
+    def test_clean_filter_refuses_taking_a_result_and_starts_nothing(self):
+        self.plant_clean_filter()
+        for entry in ('direct', 'complete'):
+            with self.subTest(entry=entry):
+                self.assertEqual(self.take(entry, PROJECT),
+                                 [project_git_runner.SETTING_REFUSED])
+                self.assertFalse(self.marker.exists())
+
+    def test_gitlink_refuses_taking_a_result(self):
+        self.plant_gitlink()
+        self.assertIn(b'160000 ', task_completion._git(self.root, ('ls-files', '--stage')))
+        for entry in ('direct', 'complete'):
+            with self.subTest(entry=entry):
+                self.assertEqual(self.take(entry, PROJECT),
+                                 [project_git_runner.TREE_REFUSED])
+
+    def test_own_task_takes_its_result_as_on_main_with_no_check(self):
+        self.registration = SimpleNamespace(project_id=None, llmtool_environment=None,
+                                            root=self.root, common_dir=self.common_dir)
+        self.patch(project_git_runner, 'check_project_worktree',
+                   side_effect=AssertionError('check run'))
+        self.patch(cli, '_project_worktree_check', side_effect=AssertionError('check run'))
+        self.patch(cli, '_capture_trusted_main_pin', return_value=None)
+        self.patch(task_completion, 'ensure_main_commit', return_value=True)
+        self.patch(cli, '_recollect_direct_worktree', return_value=None)
+        self.patch(task_completion, 'run_bounded_worktree_tests',
+                   return_value=[{'path': 'a.txt', 'status': 'FAILED', 'exit_code': 1}])
+        result = {'source_sha': SOURCE_SHA, 'result_head': None, 'diff_sha256': 'b' * 64,
+                  'changed_paths': ['a.txt'], 'root': self.root,
+                  'common_dir': self.common_dir, 'branch': 'main'}
+        self.patch(task_completion, 'read_d6_registration', return_value=self.registration)
+        collect = self.patch(task_completion, 'collect_executor_worktree_result',
+                             return_value=result)
+        store = _Store(task_record(self.root, self.common_dir, direct=True))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.run_task_direct_result_event(TASK_ID, EXECUTOR,
+                                                              store=store), 1)
+        callback = store.record['developer']['direct_result_callback']
+        self.assertEqual(callback['missing_gates'], ['TEST_FAILED'])
+        collect.assert_called_once_with(
+            task_id=EXECUTOR, expected_common_dir=self.common_dir,
+            expected_root=self.root, expected_branch='main', source_sha=SOURCE_SHA,
+            expected_result_head=None, task_binding={'contract_digest': CONTRACT_DIGEST},
+            expected_agent='opencode-developer', expected_session_ref='session-ref',
+            expected_native_session_id=None, read_paths=['a.txt'], write_paths=['a.txt'],
+            artifact='diff\n', artifact_sha256='f' * 64)
+        # A route run of an own Task keeps its runner unchanged.
+        self.assertIs(cli._with_worktree_check(route_base.run_route, {}, self.registration,
+                                               False), route_base.run_route)
+
+
+class _Route:
+    """A stand-in route: just enough of the route contract for run_route."""
+
+    name = 'stub'
+
+    def __init__(self, root, head):
+        self.request = {'root': root, 'expected_branch': 'main', 'expected_head': head,
+                        'write_paths': ['a.txt'], 'read_paths': ['a.txt'],
+                        'executable': 'developer', 'model': 'model', 'effort': 'low',
+                        'prompt': 'prompt', 'timeout': 60, 'state_dirs': ()}
+
+    def validate_request(self, request):
+        return dict(request)
+
+    def configure_boundary(self, boundary):
+        return boundary
+
+    def prepare_files(self, tmpdir, value):
+        pass
+
+    def build_env(self, tmpdir):
+        return {}
+
+    def build_argv(self, executable, value):
+        return [executable]
+
+    def stdout_collector(self):
+        return None
+
+    def collect(self, tmpdir, value):
+        pass
+
+    def parse_output(self, stdout, stderr, log_text):
+        raise AssertionError('output parsed after a refused check')
+
+
+class RouteRunTests(_Case):
+    """Rows S7 and S8: the check runs after the run, before the after-run snapshot."""
+
+    def developer_writes_the_filter(self, argv, cwd, env, timeout):
+        """The Developer process: it writes the clean filter setting, then ends."""
+        self.plant_clean_filter()
+        return 0, b'', b''
+
+    def test_control_a_read_after_the_written_setting_starts_the_filter(self):
+        self.developer_writes_the_filter(None, None, None, None)
+        task_completion.collect_git_snapshot(self.root)
+        self.assertTrue(self.marker.exists())
+
+    def test_setting_written_during_the_run_refuses_before_the_after_snapshot(self):
+        snapshots = []
+
+        def snapshot(root):
+            snapshots.append(root)
+            return task_completion.collect_git_snapshot(root)
+
+        boundary = SimpleNamespace(
+            prepare=lambda root, paths, state_dirs: ((), 'f' * 64),
+            verify=lambda root, paths, state_dirs, runner: {
+                'verified': True, 'policy_sha256': 'f' * 64})
+        route = _Route(self.root, self.head)
+        task = {'task_id': TASK_ID, 'project_id': PROJECT}
+        execute = cli._with_worktree_check(route_base.run_route, task, self.registration,
+                                           True)
+        self.assertIsNot(execute, route_base.run_route)
+        with self.assertRaises(route_base.RouteError) as caught:
+            execute(route, route.request, gate=lambda: True,
+                    runner=self.developer_writes_the_filter, boundary=boundary,
+                    snapshot=snapshot)
+        self.assertEqual(caught.exception.code, project_git_runner.SETTING_REFUSED)
+        self.assertEqual(snapshots, [self.root])  # the snapshot before the run only
+        self.assertFalse(self.marker.exists())
+        self.assertIsInstance(caught.exception, LLMToolError)
+
+
+if __name__ == '__main__':
+    unittest.main()

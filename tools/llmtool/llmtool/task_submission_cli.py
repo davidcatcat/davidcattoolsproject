@@ -7883,6 +7883,13 @@ def _result_project_mode(task, executor_task_id, common_dir):
     start in the worktree root, and own mode is never chosen on an unread
     registration. Reads one owner-only registry file; starts no program.
     """
+    return _result_project_registration(task, executor_task_id, common_dir)[0]
+
+
+def _result_project_registration(task, executor_task_id, common_dir):
+    """``(project mode, registration)``: the decision of _result_project_mode
+    and the registration it read (#4478 piece 3 takes the root and common
+    directory from it)."""
     task_project = task.get('project_id') if type(task) is dict else None
     try:
         registration = task_completion.read_d6_registration(
@@ -7899,14 +7906,94 @@ def _result_project_mode(task, executor_task_id, common_dir):
     project = _record_project_value(registration, 'project_id')
     environment = _record_project_value(registration, 'llmtool_environment')
     if task_project is None and project is None and environment is None:
-        return False
+        return False, registration
     if task_project != project:
         error = LLMToolError(
             f'{D6_PROJECT_TASK_MISMATCH}: the Task and the worktree record belong to '
             'different projects (or one to none)')
         error.completion_code = D6_PROJECT_TASK_MISMATCH
         raise error
-    return True
+    return True, registration
+
+
+# #4478 (#2793 note project-worktree-git-start-result-2793.md, piece 3 as the
+# Advisor narrowed it): in project mode the protected runner's own worktree
+# check (binding of root and common directory, tree files, settings against
+# its accepted list, gitlinks) runs before the first Git read of a result
+# path and, for a route run, again after the Developer process has ended and
+# before the after-run snapshot. A refusal carries the runner's fixed code
+# (for example PROJECT_GIT_SETTING_REFUSED or PROJECT_GIT_TREE_REFUSED) and
+# no further Git is started in the worktree. The reads themselves stay as
+# they are; own mode runs no check.
+PROJECT_SELECTION_UNAVAILABLE = 'PROJECT_SELECTION_UNAVAILABLE'
+
+
+def _project_allowed_origins(project_id):
+    """The registered origins of the selected project, which must be ``project_id``.
+
+    Read from the trust llmtool selected for this process (``LLMTOOL_PROJECT``),
+    never from the worktree, the Task or the registration. No selection, another
+    project or an unreadable trust refuses PROJECT_SELECTION_UNAVAILABLE.
+    """
+    try:
+        config = trust.load_trust()
+        selected = getattr(config, 'project_id', None)
+        origins = tuple(config.repository['allowed_origins'])
+    except Exception:
+        selected, origins = None, ()
+    if type(project_id) is not str or not project_id or selected != project_id or not origins:
+        error = LLMToolError(
+            f'{PROJECT_SELECTION_UNAVAILABLE}: the Task\'s project is not the selected '
+            'project, or its registration is unreadable; no Git was started')
+        error.completion_code = PROJECT_SELECTION_UNAVAILABLE
+        raise error
+    return origins
+
+
+def _project_worktree_check(registration, project_id):
+    """Run the protected runner's worktree check on the registered worktree (#4478).
+
+    Raises the runner's refusal (an LLMToolError whose ``completion_code`` is
+    its fixed code) or PROJECT_SELECTION_UNAVAILABLE. The runner starts only
+    the fixed /usr/bin/git with its own built environment and switches.
+    """
+    from . import project_git_runner
+    origins = _project_allowed_origins(project_id)
+    project_git_runner.check_project_worktree(
+        getattr(registration, 'root', None), getattr(registration, 'common_dir', None),
+        allowed_origins=origins)
+
+
+def _result_project_gate(task, executor_task_id, common_dir):
+    """The project-mode decision of a result path, with the worktree check (#4478).
+
+    Own mode returns False with no check and no other change. Project mode
+    runs _project_worktree_check on the registration's root and common
+    directory, before any Git in the worktree, and returns True.
+    """
+    project_mode, registration = _result_project_registration(
+        task, executor_task_id, common_dir)
+    if project_mode:
+        _project_worktree_check(registration, task.get('project_id'))
+    return project_mode
+
+
+def _with_worktree_check(execute, task, registration, project_worktree):
+    """The route runner a project run uses: ``run_route`` with the check (#4478).
+
+    Own mode, and an injected runner (tests) that does not name
+    ``worktree_check``, keep the runner unchanged.
+    """
+    if not project_worktree or not _route_runner_takes_keyword(execute, 'worktree_check'):
+        return execute
+    project_id = task.get('project_id') if type(task) is dict else None
+
+    def worktree_check():
+        _project_worktree_check(registration, project_id)
+
+    def run(*args, **kwargs):
+        return execute(*args, worktree_check=worktree_check, **kwargs)
+    return run
 
 
 def _project_tests_refusal():
@@ -10144,6 +10231,8 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
                             if hasattr(proof, 'get') else None}
                 return proof
         execute = run_route if route_runner is None else route_runner
+        # #4478: a project run checks its worktree before and after the run.
+        execute = _with_worktree_check(execute, task, registration, project_worktree)
         diff_limit = resolve_route_max_diff_bytes('agy', config=config)
         result = _run_local_developer_route('agy', route, {
             'root': registration.root, 'model': model, 'effort': effort,
@@ -11670,6 +11759,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 # keeps its own signature; the place is set as it is called.
                 mark_mac_started(None)
                 launch_kwargs = {}
+            # #4478: a project run checks its worktree before and after the run.
+            execute = _with_worktree_check(execute, task, registration, project_worktree)
             from . import place_run
             local_diff_limit = resolve_route_max_diff_bytes('claude', config=config)
             executor = place_run.LocalExecutor(
@@ -12835,6 +12926,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     site = None
     try:
         execute = run_route if route_runner is None else route_runner
+        # #4478: a project run checks its worktree before and after the run.
+        execute = _with_worktree_check(execute, task, registration, project_worktree)
         command_decision = _gw_agent_command_decision(store, task, developer)
         site = gw_agent_callsite.SessionCallSite(store.root, executor_task_id=registration.task_id, task_id=task['task_id'], repair_excerpt=(None if repair_packet is None else repair_packet['reviewer_text_excerpt_untrusted_data']), data_class=data_class).__enter__()
         if site.is_repair:
@@ -17151,8 +17244,9 @@ def run_task_complete(args, *, store=None, reviewer_adapter=None):
     missing = []
     try:
         # #4478: one project-mode decision for this run, before any Git; a
-        # Task and registration that disagree stop here.
-        project_mode = _result_project_mode(task, args.executor_task,
+        # Task and registration that disagree stop here. In project mode the
+        # protected runner's worktree check runs before rows C2 and C3.
+        project_mode = _result_project_gate(task, args.executor_task,
                                             initial.get('common_dir'))
         if evidence['source_sha'] != developer['source_sha']:
             error = LLMToolError('Executor admission source does not match Developer source')
@@ -18063,8 +18157,9 @@ def run_task_direct_result_event(task_id, executor_task_id, *, store=None,
         evidence = dict(callback['evidence'])
         try:
             # #4478: one project-mode decision for this result, before any Git;
-            # a Task and registration that disagree stop here.
-            project_mode = _result_project_mode(task, executor_task_id,
+            # a Task and registration that disagree stop here. In project mode
+            # the protected runner's worktree check runs before rows T1 and T3.
+            project_mode = _result_project_gate(task, executor_task_id,
                                                 evidence.get('common_dir'))
             result = task_completion.collect_executor_worktree_result(
                 task_id=executor_task_id,
@@ -18153,6 +18248,19 @@ def run_task_direct_result_event(task_id, executor_task_id, *, store=None,
           evidence.get('verification_state') == 'READY'):
         # A configuration failure may be retried, but tests and provider calls
         # are never replayed. Revalidate the same live diff and file snapshot.
+        if _task_project_mode(task):
+            # #4478 row T3: a project Task's worktree is checked before the
+            # recollection reads it; a refusal keeps the runner's code.
+            try:
+                _result_project_gate(task, executor_task_id, evidence.get('common_dir'))
+            except LLMToolError as exc:
+                waiting = {**callback, 'state': 'WAITING_EXECUTOR',
+                           'evidence': {**evidence, 'verification_state': 'FAILED'},
+                           'missing_gates': [getattr(exc, 'completion_code', None) or
+                                             'DIRECT_RESULT_EVIDENCE_UNAVAILABLE']}
+                _persist_direct_callback(store, task, developer, waiting)
+                _print(_task_view(store.get(task_id)))
+                return 1
         try:
             _recollect_direct_worktree(task, developer, callback, evidence['result'])
         except (KeyboardInterrupt, CLIHostTermination) as exc:
