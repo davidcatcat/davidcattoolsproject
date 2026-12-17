@@ -36,11 +36,17 @@ time-bound kind are removed and replaced by finding the cause.
   untrusted match with result not known and its own code, never as absent,
   never given up by age and never read for a result. A run passing every
   check still wins.
+- P4 (PR 4429) is done: a start whose run is not listed waits with no
+  clock and no count; llmtool no longer gives it up by age and sends no
+  second request by itself; the wait ends when a run appears, the head
+  moves, the workflow is found disabled, or the PM gives the start up
+  with the option --abandon-start of the remote test command, which sends
+  nothing and lets the next advance send one new request.
 
 ## Still counted as unavailable on main, as before
 
 - A listing that cannot be read.
-- A start request that GitHub did not accept, or that was given up.
+- A start request that GitHub did not accept.
 - A start request that GitHub refused for any other cause, that was
   refused because of a rate limit of the request, or that got no answer.
 
@@ -54,17 +60,14 @@ good.
 
 ## Still to cut
 
-1. P4, removing the fixed give-up point.
-2. Telling a rate limit refusal, a request with no answer and a refusal
+1. Telling a rate limit refusal, a request with no answer and a refusal
    of an unknown kind apart, each with an outcome of its own, which has
    no package yet.
-
-Advisor's ruling of 2026-12-16 for P4: a start whose answer was lost waits in
-plain view with no clock and no count, and ends when a run appears, the head
-moves, the workflow is disabled or an explicit command gives it up.
 
 ## Related merged item
 
 PR 4383 (Issue #4374) was merged. It recognised a Mac run in which both the
 select job and the check job were cancelled with no runner as a capacity
 cancel, so advance said so and did not only report that it waited.
+
+The PM guide for a waiting start is pm-hosted-test-start-waiting.md in docs/guides.
