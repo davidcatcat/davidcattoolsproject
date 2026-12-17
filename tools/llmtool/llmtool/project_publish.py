@@ -251,6 +251,17 @@ def project_publish_gh(_root, args):
                               timeout=30, check=False)
 
 
+def project_export_runner(target):
+    """Bind the registered paths. Use the returned callable as with export(id)."""
+    if type(target) is not ProjectTarget:
+        _stop(_runner.INPUT_INVALID)
+
+    def export(commit):
+        return _network.export_commit(target.root, target.common_dir, commit)
+
+    return export
+
+
 def project_publish_runner(target, *, identity):
     """Return ``runner(root, args)`` for ``target``; ``identity`` has no default.
 
