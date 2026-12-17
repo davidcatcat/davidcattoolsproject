@@ -4,6 +4,19 @@ Status: design note only. It changes no code, setting or rule, and it authorizes
 
 Source commit: `52db6ab62f25c9bdb743d07f9f5838c19dc03cc6`.
 
+## Changes since this note
+
+Since this note was written at commit `52db6ab6`, several decisions and merges have changed the picture (recorded on `main` at `0324c651`):
+
+- **Checks on the Owner's Mac and network use:** The Owner decided that a registered project's declared checks may run on the Owner's Mac and may use the network (relayed on issue 2793). This answers open questions 2 and 3, and rule 5 of section 4 and the network probe of piece 2 no longer hold.
+- **Project-mode push and pull request:** The Owner allowed project-mode push and pull request to be built (relayed on issue 2793), and both are now merged (pull requests 4487 and 4493). Publish in project mode now commits, pushes the Task's branch, and opens or finds its pull request, never merging.
+- **Commit permission gate:** The commit permission gate of piece 5 is merged (pull request 4480).
+- **Test step refusal:** The test step of a project Task refuses with a fixed code until the checks are wired (pull request 4483).
+- **Project registration:** Project registration no longer checks GitHub permissions (relayed on issue 4501, merged in pull request 4502).
+- **Current status:** The short status of this work is kept on [project-checks-status-2793.md](project-checks-status-2793.md) in this folder.
+
+The rest of this note is kept as written, as the record of the design.
+
 This note follows [a13-project-tests-and-data-class.md](a13-project-tests-and-data-class.md) (called **the earlier note** below), whose pinned commit is older. It covers only the tests part of the earlier note. The data category part is out of scope.
 
 ## How this note separates facts from reasoning
