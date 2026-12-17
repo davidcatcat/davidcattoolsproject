@@ -1304,6 +1304,8 @@ CLAUDE_FAILURE_MAX_TURNS = _NO_CHANGES_MAX_TURNS
 CLAUDE_FAILURE_MAX_DURATION_MS = 86_400_000
 CLAUDE_FAILURE_EXIT_CODE_RANGE = (-255, 255)
 _DIRECT_DISPATCH_PROFILES = frozenset(('opencode', 'agy'))
+# Claude records launch authority but is not a direct reassignment target.
+_DISPATCH_BOUNDARY_PROFILES = _DIRECT_DISPATCH_PROFILES | {'claude'}
 _DIRECT_DISPATCH_SOURCE_PROFILES = _DIRECT_DISPATCH_PROFILES | frozenset(('claude', 'gw-agent'))
 _DIRECT_REASSIGN_SOURCE_STATES = frozenset((
     'DEVELOPER_DISPATCHING', 'DEVELOPER_PENDING', 'DEVELOPER_OUTCOME_UNKNOWN',
@@ -4107,6 +4109,21 @@ def _check_start_failures_write(current, changes):
         _fail('START_RETRY_INVALID')
 
 
+def _claude_start_retry_boundary_admitted(current, changes, old, new, before, after):
+    """Only a Claude START_RETRY may drop its boundary for a fresh assignment.
+
+    The dispatch gate below checks the full retry evidence, including the
+    D6 probe and the archive append (or a full archive).
+    """
+    from . import worker_dispatch
+    return (before in ('PREPARED', 'STARTING') and after is None and
+            _DIRECT_DISPATCH_BOUNDARY not in new and
+            old.get('provider_profile') == new.get('provider_profile') == 'claude' and
+            new.get('state') == 'DEVELOPER_PENDING' and
+            ('claude-developer', 'START_RETRY') in
+            worker_dispatch.task_store_attempts(current, changes))
+
+
 def _agy_start_retry_boundary_admitted(current, changes, old, new, before, after):
     """#3699: admit PREPARED -> None only for an AGY START_RETRY replacement."""
     if not (before == 'PREPARED' and after is None and
@@ -4868,7 +4885,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                     not _valid_card_delivery(developer)):
                 _fail('CARD_DELIVERY_INVALID')
             if (_DIRECT_DISPATCH_BOUNDARY in developer and
-                    (developer.get('provider_profile') not in _DIRECT_DISPATCH_PROFILES or
+                    (developer.get('provider_profile') not in _DISPATCH_BOUNDARY_PROFILES or
                      developer.get(_DIRECT_DISPATCH_BOUNDARY) not in ('PREPARED', 'STARTING', 'STOPPED') or
                      developer['state'] == 'DEVELOPER_PENDING' or
                      (developer[_DIRECT_DISPATCH_BOUNDARY] == 'PREPARED' and
@@ -9337,7 +9354,7 @@ class TaskStore:
                     valid = (before is None and after == 'PREPARED' and
                              old.get('state') == 'DEVELOPER_PENDING' and
                              new.get('state') == 'DEVELOPER_DISPATCHING' and
-                             old.get('provider_profile') in _DIRECT_DISPATCH_PROFILES and
+                             old.get('provider_profile') in _DISPATCH_BOUNDARY_PROFILES and
                              new.get('provider_profile') == old.get('provider_profile') and
                              new.get('assignment_id') == old.get('assignment_id') and
                              old.get('execution') is None and new.get('execution') is None)
@@ -9362,8 +9379,10 @@ class TaskStore:
                     valid = (before == after or
                              (direct_reassign_verify is not None and after is None) or
                              (direct_dispatch_boundary is None and
-                              _agy_start_retry_boundary_admitted(
-                                  current, changes, old, new, before, after)))
+                              (_agy_start_retry_boundary_admitted(
+                                  current, changes, old, new, before, after) or
+                               _claude_start_retry_boundary_admitted(
+                                   current, changes, old, new, before, after))))
                 if not valid:
                     _fail('DIRECT_DISPATCH_BOUNDARY_FORBIDDEN')
                 if (before == 'PREPARED' and trusted_launch_profile is not None or

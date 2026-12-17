@@ -924,7 +924,8 @@ def remote_outcome(remote):
 
 def run_remote_claude(route, request, *, host_entry, account_name, gate, snapshot,
                       run_route_fn=None, dir_transport=None, process_transport=None,
-                      command_tool=False, selection=None, position=0, required_points=None):
+                      command_tool=False, selection=None, position=0, required_points=None,
+                      on_launch=None):
     """Run one Claude Developer request on the remote host (#3718 R-4).
 
     The same request (so the same CLI arguments and prompt) goes through
@@ -973,8 +974,9 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
 
         mapped_runner.last_cleanup_status = getattr(runner, 'last_cleanup_status', 'UNKNOWN')
         try:
+            launch = {} if on_launch is None else {'on_launch': on_launch}
             result = execute(route, run_request, gate=gate, runner=mapped_runner,
-                             boundary=boundary, snapshot=snapshot)
+                             boundary=boundary, snapshot=snapshot, **launch)
         except RouteError as exc:
             observed['error'] = exc
             raise

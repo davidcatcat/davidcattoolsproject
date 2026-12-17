@@ -150,6 +150,16 @@ class ClaudeRouteWiringTests(unittest.TestCase):
                 self.d6_bindings.append(executor_task_id)
                 return self.compare_and_update(task_id, expected=expected, **updates)
 
+            def prepare_direct_dispatch(self, task_id, *, expected_developer, developer):
+                return self.compare_and_update(
+                    task_id, expected={'developer': expected_developer},
+                    developer=dict(developer, dispatch_boundary='PREPARED'))
+
+            def authorize_direct_spawn(self, task_id, *, expected_developer):
+                return self.compare_and_update(
+                    task_id, expected={'developer': expected_developer},
+                    developer=dict(expected_developer, dispatch_boundary='STARTING'))
+
             def update(self, _task_id, **updates):
                 self.writes += 1
                 self.task.update(updates)
