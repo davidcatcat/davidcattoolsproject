@@ -717,22 +717,52 @@ def _developer_identity_changed(old_developer, new_developer):
             not _gw_agent_served_model_binding(old_developer, new_developer))
 
 
+# #4344: the routes whose finished run may carry the D6's committed head. Claude
+# carries on any Task (#1148); AGY and the home LLM (gw-agent) route carry only
+# for an established spec correction original, which their delegates decide.
+COMMITTED_CARRY_PROFILES = frozenset(('claude', 'agy', 'gw-agent'))
+
+
+def _carry_old_execution_valid(old):
+    """#4344: the dispatching record a carry replaces has no run result yet.
+
+    Claude and gw-agent record none (None). AGY records only its launch
+    (status RUNNING, no exit code) before the run's result is written."""
+    execution = old.get('execution')
+    if execution is None:
+        return True
+    return (old.get('provider_profile') == 'agy' and type(execution) is dict and
+            execution.get('status') == 'RUNNING' and
+            execution.get('process_exit_code') is None and
+            type(execution.get('child_pid')) is int)
+
+
 def _committed_carry_valid(current, changes, expected, old, new):
     """#1148: a finished Claude run with no new edit carries the D6's committed head.
 
     Only source_sha moves, from the launch head to the D6 base. The Claude route
-    checks the Git facts (registered head, ancestry, committed paths) first."""
+    checks the Git facts (registered head, ancestry, committed paths) first.
+    #4344: an AGY or gw-agent carry passes the same checks; it must also be a
+    continuation without a repair packet, and as those records name the D6
+    only in the callback and completion, a developer without executor_task_id
+    is bound by those two."""
     head, base = old.get('source_sha'), new.get('source_sha')
     execution, artifact = new.get('execution'), new.get('artifact')
     callback = new.get('direct_result_callback')
     completion = changes.get('completion', current.get('completion'))
+    profile = old.get('provider_profile')
+    if profile not in COMMITTED_CARRY_PROFILES or new.get('provider_profile') != profile:
+        return False
+    if profile != 'claude' and (type(current.get('continues')) is not str or
+                                not current.get('continues') or 'repair_packet' in current):
+        return False
     if not (type(expected) is dict and expected.get('developer') == old and
             all(type(sha) is str and re.fullmatch(r'[0-9a-f]{40}', sha) for sha in (head, base)) and
             all(old.get(field) == new.get(field) for field in (
                 'executor_task_id', 'read_paths', 'write_paths', 'acceptance',
                 'context_sha256', 'egress_basis', 'input_bytes', 'created_at')) and
             set(changes) <= {'developer', 'completion'} and
-            old.get('execution') is None and type(execution) is dict and
+            _carry_old_execution_valid(old) and type(execution) is dict and
             type(callback) is dict and type(completion) is dict and
             callback.get('state') == 'WAITING_EXECUTOR' and
             callback.get('pm_dispatch') == 'NOT_STARTED' and
@@ -742,12 +772,16 @@ def _committed_carry_valid(current, changes, expected, old, new):
     session, digest = execution.get('native_session_id'), execution.get('stdout_sha256')
     bound = {'task_id': current.get('task_id'), 'run_id': current.get('run_id'),
              'source_sha': base, 'result_head': head}
+    executor = (new.get('executor_task_id')
+                if profile == 'claude' or 'executor_task_id' in new
+                else callback.get('executor_task_id'))
     return (execution.get('status') == 'DONE' and execution.get('cleanup_status') == 'CONFIRMED' and
             type(execution.get('process_exit_code')) is int and
             execution['process_exit_code'] == 0 and type(session) is str and bool(session) and
             type(digest) is str and re.fullmatch(r'[0-9a-f]{64}', digest) is not None and
+            (profile == 'claude' or type(executor) is str) and
             callback.get('executor_task_id') == completion.get('executor_task_id') ==
-            new.get('executor_task_id') and
+            executor and
             all(type(item) is dict and all(item.get(key) == value for key, value in bound.items())
                 for item in (callback.get('evidence'), completion.get('evidence'))) and
             callback['evidence'].get('carried_result') == {
@@ -1039,14 +1073,17 @@ def task_store_attempts(current, changes):
     old, new = current.get('developer'), changes.get('developer')
     callback = new.get('direct_result_callback') if type(new) is dict else None
     # A carry never starts a Reviewer handoff; such a write keeps the normal path.
-    if (type(old) is dict and type(callback) is dict and old.get('provider_profile') == 'claude' and
+    # #4344: AGY and gw-agent carries are classified here too, and validated
+    # by the same gate below (_committed_carry_valid and the carry limit).
+    if (type(old) is dict and type(callback) is dict and
+            old.get('provider_profile') in COMMITTED_CARRY_PROFILES and
             not {'review_handoff', 'review_return'} & set(callback) and
             old.get('state') == 'DEVELOPER_DISPATCHING' and
             new.get('state') == 'DEVELOPER_RESPONDED' and
             old.get('source_sha') != new.get('source_sha') and
             all(old.get(field) == new.get(field)
                 for field in _DEVELOPER_IDENTITY_FIELDS if field != 'source_sha')):
-        return [('claude-developer', 'COMMITTED_RESULT_CARRY')]
+        return [(worker_key_for(old['provider_profile']), 'COMMITTED_RESULT_CARRY')]
     old_developer = current.get('developer')
     new_developer = changes.get('developer', old_developer)
     if type(new_developer) is not dict:

@@ -10057,16 +10057,35 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
                                  developer=developer)
         _print(_task_view(store.get(task['task_id'])))
         return 1
+    # #4344: a spec correction original whose run changed nothing carries the
+    # lineage's committed result, as the Claude route does; any other run, or a
+    # carry that fails a check or the gate, writes the main record below.
+    # Security review v91 F1: a carry the store refuses as sensitive takes the
+    # sensitive stop below in place of the main write, with the carried text
+    # as the refused artifact; it never falls back to the main record.
+    carry = _route_committed_carry('agy', task, store, registration, snapshot,
+                                   developer, completion, result, write_paths, summary)
+    carry_refusal = None
     try:
+        carried = _write_route_committed_carry(store, task['task_id'], expected_developer,
+                                               carry)
+    except Exception as exc:
+        carried, carry_refusal = False, exc
+    if carried:
+        return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
+    try:
+        if carry_refusal is not None:
+            raise carry_refusal
         saved = store.compare_and_update(task['task_id'], expected={'developer': expected_developer},
                                  developer=developer, completion=completion)
     except Exception as exc:
+        refused = (developer.get('artifact') if carry_refusal is None else
+                   carry[0].get('artifact'))
         if (getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE' and
-                type(developer.get('artifact')) is str):
+                type(refused) is str):
             # #3839: the final pre-write screen should already have refused this
             # exact artifact; this keeps the same text-free record if the store
             # refuses it first, and strips every provider-derived text field.
-            refused = developer['artifact']
             try:
                 developer.update(artifact=None, artifact_sha256=None)
                 saved = _persist_developer_output_rejection(
@@ -10582,6 +10601,153 @@ def _claude_committed_carry(task, store, registration, snapshot, developer, comp
                     completion['evidence'], source_sha=base, result_head=head))
     except Exception:
         return None
+
+
+def _d6_result_executor_ids(record):
+    """#4344: every D6 a Task record names for its Developer result.
+
+    A Claude record names it in developer.executor_task_id; AGY and gw-agent
+    records name it only in the completion and the result callback."""
+    developer = record.get('developer') if type(record) is dict else None
+    if type(developer) is not dict:
+        return frozenset()
+    completion = record.get('completion')
+    callback = developer.get('direct_result_callback')
+    return frozenset(
+        value for value in (
+            developer.get('executor_task_id'),
+            completion.get('executor_task_id') if type(completion) is dict else None,
+            callback.get('executor_task_id') if type(callback) is dict else None)
+        if type(value) is str)
+
+
+def _route_carry_spec_correction_original(store, task_id):
+    """#4344: True only for an established spec correction original (fail closed).
+
+    The existing recogniser decides (task_advance._is_carried_spec_correction_original,
+    on the stored record). It reads the store only and makes no Git call."""
+    try:
+        record = store.get(task_id)
+        if type(record) is not dict or type(record.get('continues')) is not str:
+            return False
+        from . import task_advance  # task_advance imports this module at load time.
+        return task_advance._is_carried_spec_correction_original(record, store) is True
+    except Exception:
+        return False
+
+
+_CARRY_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _route_committed_carry(profile, task, store, registration, snapshot, developer,
+                           completion, result, write_paths, reply, *, dispatch_model=None):
+    """#4344: (developer, completion) carrying the lineage's committed result, else None.
+
+    For the AGY and gw-agent delegates. ``developer`` and ``completion`` are
+    the records the route would write on main for a run that changed nothing
+    (DEVELOPER_RESPONDED with an empty diff). Only an established spec
+    correction original qualifies, and every check of the Claude carry
+    (_claude_committed_carry) holds: the run ended properly; the registered
+    result head is the launch head and differs from the D6 base; the worktree
+    holds exactly the committed change (the run left nothing uncommitted);
+    every committed path is in write_paths; the size bound; and no Task outside
+    this lineage delivered a result on this D6, read from every field a route
+    names its D6 in. A Developer marker reply (BLOCKED:, SPEC_MISMATCH:) is
+    never carried. The gate checks the carry limit when it is written. Any
+    other case, or any error, returns None, and the route records what it
+    records on main. A Task that is not a spec correction original returns
+    before any Git call.
+    """
+    try:
+        if (profile not in ('agy', 'gw-agent') or
+                developer.get('provider_profile') != profile or
+                developer.get('state') != 'DEVELOPER_RESPONDED' or
+                developer.get('artifact') != '' or developer.get('error_code') is not None or
+                (type(reply) is str and
+                 reply.lstrip().startswith(('BLOCKED:', 'SPEC_MISMATCH:')))):
+            return None
+        if not _route_carry_spec_correction_original(store, task['task_id']):
+            return None
+        base, head = registration.source_sha, snapshot.head
+        execution = developer.get('execution')
+        callback = developer.get('direct_result_callback')
+        evidence = completion.get('evidence') if type(completion) is dict else None
+        if (result.status != 'DONE' or result.exit_code != 0 or not result.session_id or
+                result.cleanup_status != 'CONFIRMED' or type(result.stdout_sha256) is not str or
+                type(execution) is not dict or execution.get('status') != 'DONE' or
+                execution.get('process_exit_code') != 0 or
+                execution.get('cleanup_status') != 'CONFIRMED' or
+                type(callback) is not dict or type(evidence) is not dict or
+                type(base) is not str or re.fullmatch(r'[0-9a-f]{40}', base) is None or
+                base == head or registration.result_sha != head or
+                developer.get('source_sha') != head or evidence.get('source_sha') != head or
+                callback.get('evidence', {}).get('source_sha') != head):
+            return None
+        # The registry may since name the run's session (bound on main before
+        # this step); every other registered fact must be unchanged.
+        current = task_completion.read_d6_registration(
+            registration.task_id, registration.common_dir)
+        if current != dataclasses.replace(
+                registration, native_session_id=evidence.get('executor_native_session_id')):
+            return None
+        task_completion._git(registration.root, ('merge-base', '--is-ancestor', base, head),
+                             limit=4096)
+        committed = task_completion._committed_changed_paths(registration.root, base, head)
+        run_paths, run_raw = task_completion._worktree_diff(registration.root, head)
+        changed_paths, raw = task_completion._worktree_diff(registration.root, base)
+        lineage = _carry_lineage_ids(store, task)
+        if (run_paths or run_raw or sorted(set(changed_paths)) != committed or not raw or
+                len(raw) > _CARRY_MAX_BYTES or
+                any(path not in write_paths for path in committed) or any(
+                    registration.task_id in _d6_result_executor_ids(store.get(other)) and
+                    (store.get(other).get('developer') or {}).get('state') ==
+                    'DEVELOPER_RESPONDED' for other in store.task_ids()
+                    if other != task['task_id'] and other not in lineage)):
+            return None
+        artifact = raw.decode('utf-8', 'strict')
+        carried_callback = copy.deepcopy(callback)
+        carried_callback['evidence'] = dict(
+            carried_callback['evidence'], source_sha=base, result_head=head,
+            carried_result={'mode': 'NO_RUN_CHANGES',
+                            'assignment_id': developer['assignment_id'],
+                            'd6_base': base, 'carried_head': head})
+        carried = dict(copy.deepcopy(developer), source_sha=base, artifact=artifact,
+                       artifact_sha256=hashlib.sha256(raw).hexdigest(),
+                       direct_result_callback=carried_callback)
+        if profile == 'gw-agent':
+            # Only a delivery of the run's own change replaces the dispatch
+            # model; the served model stays in model_provenance, as on a stop.
+            carried['model'] = dispatch_model
+            usage = carried.get('usage')
+            if type(usage) is dict and usage.get('served_model') != dispatch_model:
+                usage.pop('served_model', None)
+        return carried, dict(completion, evidence=dict(evidence, source_sha=base,
+                                                       result_head=head))
+    except Exception:
+        return None
+
+
+def _write_route_committed_carry(store, task_id, expected_developer, carry):
+    """#4344: write a route carry by compare-and-set; True when it is stored.
+
+    The dispatch gate validates the write (COMMITTED_RESULT_CARRY). A refused
+    or failed write returns False, and the route then writes its main record.
+    Security review v91 F1: a sensitive-content refusal of the carried result
+    is raised instead, so the route stops as on main for its own refused
+    result and never writes its main record after it."""
+    if carry is None:
+        return False
+    try:
+        store.compare_and_update(task_id, expected={'developer': expected_developer},
+                                 developer=carry[0], completion=carry[1])
+        return True
+    except Exception as exc:
+        if getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE':
+            raise
+        try:
+            return store.get(task_id).get('developer') == carry[0]
+        except Exception:
+            return False
 
 
 def _claude_route_refusal_record(developer, exc, error_code, *, model, result,
@@ -12578,10 +12744,21 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     # is never undone; an unrecorded one of a known-ended run is saved and
     # restored before its failure record (_gw_agent_run_ended decides); one in
     # doubt keeps every write.
+    # #4344: a spec correction original whose run changed nothing carries the
+    # lineage's committed result, as the Claude route does. That write shares
+    # this step: the hook stays armed through it and is cleared below once the
+    # result is recorded. Any other run, or a carry that fails a check or the
+    # gate, writes the main record (a run that is not a spec correction
+    # original makes no Git call for the carry).
     try:
-        store.compare_and_update(
-            task['task_id'], expected={'developer': expected_developer},
-            developer=developer, completion=completion)
+        if not _write_route_committed_carry(
+                store, task['task_id'], expected_developer, _route_committed_carry(
+                    'gw-agent', task, store, registration, snapshot, developer,
+                    completion, result, write_paths, getattr(result, 'summary', None),
+                    dispatch_model=expected_developer.get('model'))):
+            store.compare_and_update(
+                task['task_id'], expected={'developer': expected_developer},
+                developer=developer, completion=completion)
     except Exception as exc:
         _write_store_invalid_refusal(exc)
         recorded = _gw_agent_result_recorded(store, task, developer)
