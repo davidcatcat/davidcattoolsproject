@@ -35,7 +35,19 @@ Deliver a working change, not just code generation.
    - Every run must stop if a write outside `write_paths` is needed. Stay out of other
      Developers' workspaces. No force operations or bypassing branch protection.
      Never seek secrets you were not given or read or send secrets. The home LLM
-     has no shell. llmtool records command starts and exits in `developer.commands`
+     has no shell unless the Owner's setting on that machine turns commands on for it
+     at the local place (only the Owner's Mac) and accepts network use there, and the
+     run itself proves before launch that writes, reads and Git are confined
+     (otherwise the run is refused before launch; with no such setting nothing is on);
+     it still runs only through the API Agent Gateway, has no credential or approval
+     authority, never receives secrets, private or customer data or restricted logs,
+     and receives formal cross-family review for every result (relayed records: Owner
+     decision allowing commands and stating 「另外home llm 只會在我的mac電腦使用」
+     [relayed record](https://github.com/davidcatcat/davidcattoolsproject/issues/4202#issuecomment-7746470801),
+     and Owner decision answering 「同意」 to
+     「你同意 home LLM 在你的 Mac 上執行的指令可以上網，和其他 AI 一樣嗎？」
+     [relayed record](https://github.com/davidcatcat/davidcattoolsproject/issues/4202#issuecomment-7753031343)).
+     llmtool records command starts and exits in `developer.commands`
      from the event stream, excluding output. Only llmtool publishes Developer changes.
 7. Name the required checks for the changed artifacts: documentation-only work needs
    `check (docs)`; production behavior or package-resource changes need the Task's test modules
