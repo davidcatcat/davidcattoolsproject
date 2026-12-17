@@ -23,6 +23,12 @@ nothing (``_base_env``) and the note's switches (``SWITCHES``), so the
 repository's hooks folder, the file monitor, signing, pagers, editors and
 global or system settings cannot start anything.
 
+Paths are always taken literally, never as patterns (``_literal_paths``): in
+a command that reads paths, every argument after ``--`` gets Git's
+``:(literal)`` prefix; a command that also takes revisions gets a closing
+``--`` when it has none, so no argument before it is read as a path; a command
+that takes only paths accepts nothing but options before ``--``.
+
 Refusal codes carry no value. ``PROJECT_GIT_SETTING_REFUSED`` carries the scope
 and key name of the first refused setting (``scope``, ``key``) and every
 refused pair (``refused``); a key whose subsection could hold an address is
@@ -88,6 +94,13 @@ LOCAL_SUBCOMMANDS = frozenset((
     'ls-tree', 'merge', 'merge-base', 'rev-list', 'rev-parse', 'status',
     'update-ref',
 ))
+
+# Commands that read paths (#2793 piece 3: paths are always literal). The
+# first group also takes revisions; the second takes only paths as positional
+# arguments.
+_PATH_AND_REVISION_COMMANDS = frozenset(('diff', 'diff-tree', 'rev-list'))
+_PATH_ONLY_COMMANDS = frozenset(('add', 'commit', 'ls-files', 'status'))
+LITERAL_PATH = ':(literal)'
 
 _SCOPES = frozenset(('system', 'global', 'local', 'worktree', 'command'))
 _BOOLEAN_WORDS = frozenset(('true', 'false', 'yes', 'no', 'on', 'off', '1', '0'))
@@ -378,6 +391,42 @@ def _check_inputs(root, common_dir, args, allowed_origins, identity):
         _stop(COMMAND_REFUSED)
 
 
+def _literal_paths(args):
+    """Return ``args`` so that Git reads every path literally, or refuse.
+
+    Never a pattern: each argument after the first ``--`` gets the
+    ``:(literal)`` prefix (an empty one refuses). A command that also takes
+    revisions without ``--`` gets one at the end, so every argument is a
+    revision or an option. Before ``--`` a path-only command accepts options
+    only (and the value after commit's ``-m``); an option that reads paths from
+    a file (``--pathspec-from-file`` or an abbreviation) refuses.
+    """
+    command, rest = args[0], list(args[1:])
+    if command not in _PATH_AND_REVISION_COMMANDS | _PATH_ONLY_COMMANDS:
+        return tuple(args)
+    index, separator = 0, None
+    while index < len(rest):
+        item = rest[index]
+        if item == '--':
+            separator = index
+            break
+        if item.startswith('--path'):
+            _stop(COMMAND_REFUSED)
+        if command in _PATH_ONLY_COMMANDS:
+            if command == 'commit' and item == '-m':
+                index += 2
+                continue
+            if item == '-' or not item.startswith('-'):
+                _stop(COMMAND_REFUSED)
+        index += 1
+    if separator is None:
+        return (command, *rest, *(('--',) if command in _PATH_AND_REVISION_COMMANDS else ()))
+    paths = rest[separator + 1:]
+    if any(not path for path in paths):
+        _stop(COMMAND_REFUSED)
+    return (command, *rest[:separator + 1], *(LITERAL_PATH + path for path in paths))
+
+
 def _check_binding(root, common_dir, env):
     out, status = _execute(
         root, ('rev-parse', '--path-format=absolute', '--show-toplevel',
@@ -456,10 +505,11 @@ def run_project_git(root, common_dir, args, *, allowed_origins, identity=None,
     and is the only source of the commit's author and committer.
     """
     _check_inputs(root, common_dir, args, allowed_origins, identity)
+    args = _literal_paths(tuple(args))
     limit = task_completion._GIT_LIMIT if limit is None else limit
     env = _base_env(identity if args[0] == 'commit' else None)
     _check_worktree(root, common_dir, env, allowed_origins)
-    out, status = _execute(root, tuple(args), env, limit=limit)
+    out, status = _execute(root, args, env, limit=limit)
     if status not in ((0, 1) if allow_exit_1 else (0,)):
         _stop(GIT_FAILED, exit_status=status)
     return ProjectGitResult(out, status)
