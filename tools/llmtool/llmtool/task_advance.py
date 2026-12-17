@@ -1444,13 +1444,21 @@ def _mac_capacity_check(run, head, github_get, number=None, *, profile=_UNSET):
             return ('RERUN_PENDING', ('WAITING_CI', ['MAC_CI_RERUN_PENDING'], None))
         return ('UNREAD', None)
 
+    # #4503: right after a rerun the live workflow run can list no jobs yet,
+    # or not yet select or the Mac check. That is a pending rerun, not a
+    # settled non-capacity failure. Without a live status, keep main's answer.
+    live_workflow = workflow_run.get('status') in _LIVE_MAC_STATUSES
     select_jobs = [j for j in jobs if j.get('name') == 'select']
     if len(select_jobs) != 1:
+        if not select_jobs and live_workflow:
+            return ('RERUN_PENDING', ('WAITING_CI', ['MAC_CI_RERUN_PENDING'], None))
         return ('NOT_CAPACITY', None)
     select_job = select_jobs[0]
 
     mac_jobs = [j for j in jobs if j.get('name') == mac_check]
     if len(mac_jobs) != 1:
+        if not mac_jobs and live_workflow:
+            return ('RERUN_PENDING', ('WAITING_CI', ['MAC_CI_RERUN_PENDING'], None))
         return ('NOT_CAPACITY', None)
     mac_job = mac_jobs[0]
     # Trust 3: the job id parsed from details_url must equal the int 'id' of the single
