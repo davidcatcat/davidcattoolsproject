@@ -44,17 +44,25 @@ The runner lives in a new module of its own, listed as a sensitive path,
 because the completion module and its parts have no room under their
 pinned sizes.
 
-## Not settled yet
+## Settled for piece 3
 
-Each point is to be decided from a read of the code before the piece that
-needs it:
-
-- Which identity a commit in a project repository carries.
-- How advance learns that a Task is in project mode.
-- How the recorded main pin is bound for a project Task.
-- Whether the GitHub command line tool can open a pull request from
-  outside any repository.
-- What the missing remote-tracking refs mean for the Task-end cleanup.
+- Commit identity: the protected runner never takes an identity from
+  settings; the caller must give one, and which one publish uses is
+  decided when publish is wired.
+- Project mode: advance has no project branch on main; it will decide
+  from three facts that must agree, the selected project, the project
+  recorded on the Task and the project recorded on the worktree
+  registration, and refuse when they disagree.
+- Main pin: the recorded pin is bound to the selected project's
+  repository but always to the branch named main, so publish in
+  project mode is refused for a project whose target branch is another
+  branch, until a later piece.
+- GitHub command line tool: publish ends after the push is confirmed
+  and before any call of that tool; opening a pull request stays
+  piece 4.
+- Remote-tracking refs: a push by the network leg leaves the
+  worktree's refs untouched, so the Task-end cleanup keeps such a
+  worktree unless a merge record matches, which is the safe direction.
 
 ## Order of the pieces
 
@@ -65,9 +73,9 @@ Each one is a pull request:
    project's worktree by a list of what is known harmless, and the
    protected runner covers a closed list of local Git commands. They
    are on main in a module of their own, and nothing calls them yet.
-2. The network leg. This piece is in flight and not merged: it reads
-   one branch head, fetches one exact commit and pushes one exact
-   commit to the registered address, given to Git explicitly over
+2. The network leg. This piece was merged, in pull request 4411: it
+   reads one branch head, fetches one exact commit and pushes one
+   exact commit to the registered address, given to Git explicitly over
    HTTPS from a private repository. It has no caller either. Two
    Advisor rulings bind it. The private repository gets its own exact
    check of its settings, because the check of piece 1 is made for a
@@ -75,7 +83,12 @@ Each one is a pull request:
    the GitHub command line tool without widening the narrow search
    path that piece 1 gives Git and without taking anything from the
    project.
-3. Publish in project mode.
+3a. A new module that lets the publish path's own Git calls run
+    through the protected runner and the network leg, with no caller.
+    It is in work and not merged.
+3b. Wiring publish to it in project mode. It is not started. On a
+    production machine publish in project mode stops before the push,
+    because writing to a project's repository has no authorization.
 4. The GitHub command line tool in project mode.
 5. The guidance refusal in project mode.
 
