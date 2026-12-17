@@ -5858,6 +5858,7 @@ def _record_d6_result(*, task_id, canonical_root, root, write_paths=None, projec
 # against; it rests on one writer per worktree.
 PROJECT_MODE_MISMATCH = 'PROJECT_MODE_MISMATCH'
 PROJECT_SELECTION_UNAVAILABLE = 'PROJECT_SELECTION_UNAVAILABLE'
+PROJECT_DECLARED_CHECKS_REFUSED = 'PROJECT_DECLARED_CHECKS_REFUSED'
 PROJECT_STEP_UNSUPPORTED = 'PROJECT_STEP_UNSUPPORTED'
 PROJECT_REPAIR_CHAIN_UNSUPPORTED = 'PROJECT_REPAIR_CHAIN_UNSUPPORTED'
 PROJECT_GUIDANCE_UNSUPPORTED = 'PROJECT_GUIDANCE_UNSUPPORTED'
@@ -5872,10 +5873,10 @@ class ProjectMode:
     """The selected project's registered values that project mode uses."""
 
     __slots__ = ('key', 'slug', 'allowed_origins', 'canonical_root', 'target_branch',
-                 'permissions')
+                 'permissions', 'declared_checks', 'checks_refusal')
 
     def __init__(self, key, slug, allowed_origins, canonical_root, target_branch,
-                 permissions):
+                 permissions, *, declared_checks=None):
         self.key = key
         self.slug = slug
         self.allowed_origins = tuple(allowed_origins)
@@ -5884,6 +5885,21 @@ class ProjectMode:
         # #2793: the Owner-declared permissions from the same registered trust
         # bytes; anything that is not a mapping is kept as None (refused).
         self.permissions = dict(permissions) if type(permissions) is dict else None
+        self.declared_checks = declared_checks
+        self.checks_refusal = (PROJECT_DECLARED_CHECKS_REFUSED
+                               if declared_checks is None else None)
+
+
+def _declared_checks(document):
+    """Keep NOT_TESTED distinct from a refusal, without gating publish."""
+    from .project_checks import ProjectChecksError, validate_project_checks
+    try:
+        result = validate_project_checks(document.get('checks'), document.get('ci_trust'))
+    except ProjectChecksError:
+        return None
+    if any(check.mode == 'remote' for check in result.checks):
+        return None
+    return result
 
 
 class _ProjectModeRefused(Exception):
@@ -5896,7 +5912,7 @@ def _load_project(key):
     """Return the selected project's ProjectMode, read from its registered trust.
 
     The trust is the one llmtool already selected for this process; the
-    target branch and the permissions are read from the same trust file bytes
+    target branch, permissions and checks come from the same trust file bytes
     (same digest), never from the worktree, the Task or the environment.
     """
     import pwd
@@ -5909,11 +5925,13 @@ def _load_project(key):
     if source is None or source.sha256 != config.sha256:
         raise _ProjectModeRefused(PROJECT_SELECTION_UNAVAILABLE)
     document = trust._parse_document(source.raw)
+    if type(document) is not dict:
+        document = {}
     repository = config.repository
     return ProjectMode(key, repository['slug'], repository['allowed_origins'],
                        os.path.realpath(config.canonical_root),
-                       document.get('target_branch') if type(document) is dict else None,
-                       document.get('permissions') if type(document) is dict else None)
+                       document.get('target_branch'), document.get('permissions'),
+                       declared_checks=_declared_checks(document))
 
 
 def _project_mode(record):
