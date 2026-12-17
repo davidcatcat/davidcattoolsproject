@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -5843,9 +5844,9 @@ def _record_d6_result(*, task_id, canonical_root, root, write_paths=None, projec
 # repository. None of the three: own mode, exactly as before. Any other mix
 # refuses PROJECT_MODE_MISMATCH before any Git command runs in the worktree.
 # In project mode every Git command in the worktree goes through the protected
-# runner or the network leg (project_publish); the GitHub command line tool is
-# never called; a step with no protected form yet refuses with a fixed code.
-# Project publish stops after checking the pushed head. Stated limit (piece 1):
+# runner or the network leg (project_publish). Only publish can call the
+# project pull request API, and advance stops at the recorded PR.
+# Stated limit (piece 1):
 # a writer acting between a settings check and its command is not defended
 # against; it rests on one writer per worktree.
 PROJECT_MODE_MISMATCH = 'PROJECT_MODE_MISMATCH'
@@ -5854,7 +5855,6 @@ PROJECT_STEP_UNSUPPORTED = 'PROJECT_STEP_UNSUPPORTED'
 PROJECT_REPAIR_CHAIN_UNSUPPORTED = 'PROJECT_REPAIR_CHAIN_UNSUPPORTED'
 PROJECT_GUIDANCE_UNSUPPORTED = 'PROJECT_GUIDANCE_UNSUPPORTED'
 PROJECT_GITHUB_CLI_UNSUPPORTED = 'PROJECT_GITHUB_CLI_UNSUPPORTED'
-PROJECT_PULL_REQUEST_UNSUPPORTED = 'PROJECT_PULL_REQUEST_UNSUPPORTED'
 # The fixed identity of llmtool's own internal commits
 # (task_completion_part3._private_git_repository); never a setting or account.
 PROJECT_COMMIT_NAME = 'llmtool'
@@ -5979,8 +5979,57 @@ def _project_git_runner(project, d6):
 
 
 def _project_gh_refused(*_args, **_kwargs):
-    """Stands in for every GitHub command line call in project mode."""
+    """Refuse project GitHub calls outside the publish API."""
     raise LLMToolError(PROJECT_GITHUB_CLI_UNSUPPORTED)
+
+
+def _project_publish_gh(_root, args):
+    """Use the push's verified identity without inheriting Git discovery settings."""
+    from . import project_git_network, project_git_runner
+    config, program = project_git_network._signed_in()
+    with tempfile.TemporaryDirectory(prefix='llmtool-project-gh-') as directory:
+        cwd = os.path.realpath(directory)
+        env = project_git_runner._base_env()
+        env.update(GH_CONFIG_DIR=config, GIT_CEILING_DIRECTORIES=os.path.dirname(cwd))
+        return subprocess.run([program, *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=30, check=False)
+
+
+def _project_publish_pr(runner, project, branch, head, title, body):
+    """Find or open one same-repository PR. Never modify an existing PR."""
+    slug = project.slug
+    path = f'repos/{slug}/pulls'
+    failure = 'PUBLISH_GITHUB_FAILED'
+
+    def api(endpoint, method, **fields):
+        args = ['api', endpoint, '--method', method]
+        for key, value in fields.items():
+            args.extend(['-f', f'{key}={value}'])
+        output = _publish_command(runner, None, args, code=failure)
+        try:
+            return json.loads(output)
+        except (ValueError, TypeError):
+            raise _PublishRefusal(failure) from None
+
+    def matches(ref, name):
+        repo = ref.get('repo') if type(ref) is dict else None
+        return (type(repo) is dict and repo.get('full_name') == slug and
+                ref.get('ref') == name)
+
+    owner = slug.split('/', 1)[0]
+    pulls = api(path, 'GET', state='open', head=f'{owner}:{branch}')
+    if type(pulls) is not list or len(pulls) > 1:
+        raise _PublishRefusal(failure)
+    pull = (pulls[0] if pulls else
+            api(path, 'POST', head=branch, base=project.target_branch, title=title, body=body))
+    number = pull.get('number') if type(pull) is dict else None
+    if (type(number) is not int or not 1 <= number <= 9999999 or
+            pull.get('state') != 'open' or
+            not matches(pull.get('base'), project.target_branch) or
+            not matches(pull.get('head'), branch) or pull['head'].get('sha') != head):
+        raise _PublishRefusal(failure)
+    return number
 
 
 def _publish_recorded_main_pin(record):
@@ -6302,7 +6351,7 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
     PUBLISH_NON_FAST_FORWARD (no adoption of a remote main merge); paths that
     would trigger the guidance refresh refuse before staging; the result is
     recorded for the project. Only branch_push permits remote reads and
-    the push. Publish stops before the pull request step.
+    the push. Pull request access also requires pull_request_write.
 
     #2793: in project mode publish refuses, with the policy gate's own code,
     before any Git command here (so before any add or commit and before the
@@ -6333,7 +6382,8 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
         if git_runner is None:
             raise _PublishRefusal('PUBLISH_BINDING_UNAVAILABLE')
     git_runner = _publish_run_git if git_runner is None else git_runner
-    gh_runner = _publish_run_gh if gh_runner is None else gh_runner
+    if gh_runner is None:
+        gh_runner = _publish_run_gh if project is None else _project_publish_gh
     task_id = record.get('task_id')
     root = d6.get('root') if type(d6) is dict else None
     branch = d6.get('branch') if type(d6) is dict else None
@@ -6545,10 +6595,14 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
             code='PUBLISH_PUSH_FAILED', cause=True, project_push=project is not None)
     _require_published_head(git_runner, root, branch, local_head)
     if project is not None:
-        raise _PublishRefusal(
-            PROJECT_PULL_REQUEST_UNSUPPORTED,
-            message='The branch head is verified. Project pull requests are not implemented.',
-            details={'head': local_head})
+        try:
+            project_policy_gate.require_operation_permission(
+                project.permissions, 'pull_request_write')
+        except TrustError as exc:
+            raise _PublishRefusal(exc.code, details={'head': local_head}) from None
+        title, body = _publication_text(record, executor_task, branch)
+        number = _project_publish_pr(gh_runner, project, branch, local_head, title, body)
+        return {'pr': number, 'head': local_head}
     title, body = _publication_text(record, executor_task, branch)
     number = _publish_pr(gh_runner, root, branch, task_id, local_head, title, body,
                          bound_pr=_pr_number(record, None))
@@ -12339,6 +12393,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         # protected form yet in project mode.
         return _advance_refused(task_id, PROJECT_STEP_UNSUPPORTED)
     ack_context['read_outcomes'] = read_outcomes
+    if project is not None:
+        github_get = _project_gh_refused
     ack_context['github_get'] = (task_completion._github_get if github_get is None
                                  else github_get)
     ack_context['review_events'] = _review_event_ids(record)
@@ -12379,7 +12435,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         except Exception as exc:
             return _advance_refused(task_id, _refusal(exc, 'completion_code'))
         # Every Git command of this step in the worktree goes through the
-        # protected runner; the GitHub command line tool is never called.
+        # protected runner. Keep the general GitHub runners disabled.
         publish_git_runner = (_plan_runner(project_runner, gh=False) if plan else
                               _guarded_runner(guard, project_runner, gh=False))
         installed_git_runner = publish_git_runner
@@ -13673,6 +13729,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         pass
     elif step == 'PUBLISH':
         try:
+            if project is not None:
+                publish_gh_runner = _guarded_runner(guard, _project_publish_gh, gh=True)
             result = _publish_task(record, d6, executor_task,
                 git_runner=publish_git_runner, gh_runner=publish_gh_runner,
                 record_result_call=record_result_call,
