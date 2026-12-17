@@ -80,11 +80,11 @@ class PublishPermissionTests(base._Base):
                 self.assertEqual(self.fx.registered_head(), self.fx.start)
                 self.assert_nothing_unprotected()
 
-    def test_exactly_true_commits_and_stops_before_push_as_on_main(self):
+    def test_exactly_true_commits_even_without_push_permission(self):
         self.with_permissions(_permissions(True))
         (self.fx.worktree / 'notes.txt').write_text('plain notes\n', encoding='utf-8')
         result = self.advance(self.task())
-        self.assertEqual(result['codes'], [task_advance.PROJECT_PUSH_NOT_AUTHORIZED])
+        self.assertEqual(result['codes'], ['PROJECT_PERMISSION_DENIED'])
         head = self.fx.read('rev-parse', 'HEAD')
         self.assertEqual(result['head'], head)
         self.assertEqual(self.fx.read('rev-parse', 'HEAD^'), self.fx.start)
