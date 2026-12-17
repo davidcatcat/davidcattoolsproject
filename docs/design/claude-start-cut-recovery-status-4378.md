@@ -14,7 +14,9 @@ The note's option 2 is accepted: the start writes a mark before the launch, and 
 
 1. The Claude route writes the existing boundary and moves it before the launch; no recovery yet. Merged, in pull request 4473.
 2. The retry of a failed start recovers a record at prepared. Merged, in pull request 4490: task retry-start now recovers a Claude record that is dispatching with the boundary still at prepared and no execution, as one ordinary start retry; a record at starting, or with no boundary, is refused as before.
-3. The PM guide for an interrupted start is brought up to date. In work.
+3. The PM guide for an interrupted start is brought up to date. Merged, in pull request 4497.
+
+All three pieces are merged and the work of issue 4378 is complete. The PM guide for it is the page [pm-recover-interrupted-claude-repair-start.md](../guides/pm-recover-interrupted-claude-repair-start.md) in the folder docs/guides.
 
 A related fault was found while this was traced and is fixed, in pull request 4481 (issue 4475): the retry of a failed start admitted an AGY run stopped by quota, but the Task store refused the retry's write because the record carried the boundary at starting. The store now accepts that one write, for the AGY route and the quota code only, when the dispatch gate attests it as a start retry.
 
