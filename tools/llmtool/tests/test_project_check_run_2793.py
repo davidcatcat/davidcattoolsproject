@@ -52,9 +52,14 @@ class ProjectCheckRunTests(unittest.TestCase):
             seen_dirs.append(tree_dir)
             (Path(tree_dir) / 'marker.txt').write_text('exported\n', encoding='utf-8')
 
+        # CPython on Linux may add LC_CTYPE during C-locale coercion (PEP 538)
+        # when LANG/LC_ALL/LC_CTYPE are absent from the child environment.
         script = (
             'import os, pathlib; '
-            'assert set(os.environ) == {"PATH", "HOME", "TMPDIR"}, set(os.environ); '
+            'names = set(os.environ); '
+            'assert {"PATH", "HOME", "TMPDIR"} <= names, names; '
+            'assert names <= {"PATH", "HOME", "TMPDIR", "LC_CTYPE"}, names; '
+            f'assert {_PARENT_MARKER!r} not in os.environ.values(), os.environ; '
             'assert pathlib.Path("marker.txt").read_text(encoding="utf-8") == "exported\\n"; '
             'base = os.path.dirname(os.getcwd()); '
             'assert os.path.isdir(os.environ["HOME"]); '
@@ -63,7 +68,16 @@ class ProjectCheckRunTests(unittest.TestCase):
             'assert os.path.dirname(os.environ["TMPDIR"]) == base'
         )
         parent_env = {name: _PARENT_MARKER for name in _PARENT_ONLY_NAMES}
+        recorded_envs = []
+
+        def recording_runner(_argv, _cwd, _timeout, _bound, env):
+            recorded_envs.append(dict(env))
+            return _outcome()
+
         with mock.patch.dict(os.environ, parent_env):
+            recorded = project_check_step.run_project_local_check(
+                _COMMIT, [sys.executable, '-c', 'pass'], export,
+                runner=recording_runner, temp_parent=str(self.temp_parent))
             first = project_check_step.run_project_local_check(
                 _COMMIT, [sys.executable, '-c', script], export,
                 temp_parent=str(self.temp_parent))
@@ -71,8 +85,11 @@ class ProjectCheckRunTests(unittest.TestCase):
                 _COMMIT, [sys.executable, '-c', script], export,
                 temp_parent=str(self.temp_parent))
 
-        self.assertEqual(len(seen_dirs), 2)
-        self.assertNotEqual(seen_dirs[0], seen_dirs[1])
+        self.assertTrue(recorded.passed)
+        self.assertEqual(len(recorded_envs), 1)
+        self.assertEqual(set(recorded_envs[0]), {'PATH', 'HOME', 'TMPDIR'})
+        self.assertEqual(len(seen_dirs), 3)
+        self.assertEqual(len(set(seen_dirs)), 3)
         for result in (first, second):
             self.assertIs(type(result), slc.SelfdevLocalCheckResult)
             self.assertEqual(result.backend, slc.BACKEND_LOCAL)
