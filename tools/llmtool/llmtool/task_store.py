@@ -6519,14 +6519,27 @@ class TaskStore:
         """
         if not _safe_identifier(executor_task_id, D6_TASK_ID):
             _fail()
-        task_ids = self.task_ids()
-        directory = self._dirfd(create=False)
-        if directory is None:
-            return []
+        if not self._command:
+            task_ids = self.task_ids()
+            directory = self._dirfd(create=False)
+            if directory is None:
+                return []
+        else:
+            task_ids = self._all_task_ids()
+            if not task_ids:
+                return []
+            directory = self._dirfd(create=False)
+            if directory is None:
+                return []
         try:
             matching = []
             for task_id in task_ids:
-                record = self._read_at(directory, task_id, validate=False)
+                if self._command:
+                    record, _ = self._read_raw_at(directory, task_id)
+                    if not self._matches_project(record):
+                        continue
+                else:
+                    record = self._read_at(directory, task_id, validate=False)
                 completion = record.get('completion')
                 if (type(completion) is dict and
                         completion.get('executor_task_id') == executor_task_id):
