@@ -18,7 +18,7 @@ class WriteBoundaryProbeIsolatedTests(unittest.TestCase):
             root = home / 'repo'
             git = root / '.git'
             git.mkdir(parents=True)
-            own = home / '.claude'
+            own = home / 'own'
             own.mkdir(parents=True)
             denied = home / '.ssh'
             denied.mkdir(parents=True)
