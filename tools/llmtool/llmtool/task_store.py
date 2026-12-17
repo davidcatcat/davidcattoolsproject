@@ -4145,6 +4145,19 @@ def _agy_start_retry_boundary_admitted(current, changes, old, new, before, after
             proposed[-1].get('retry_assignment_id') == new.get('assignment_id'))
 
 
+def _agy_quota_start_retry_boundary_admitted(current, changes, old, new, before, after):
+    """#4475: admit STARTING -> None only for an AGY quota START_RETRY."""
+    from . import worker_dispatch
+    return (before == 'STARTING' and after is None and
+            _DIRECT_DISPATCH_BOUNDARY not in new and
+            old.get('provider_profile') == new.get('provider_profile') == 'agy' and
+            old.get('state') == 'BLOCKED' and
+            old.get('error_code') == start_failure.QUOTA_STOP_CODES['agy'] and
+            new.get('state') == 'DEVELOPER_PENDING' and
+            ('agy', 'START_RETRY') in
+            worker_dispatch.task_store_attempts(current, changes))
+
+
 def _validate_abandonment(item, pm_session_id):
     """The abandonment mark rule of _validate, shared with continues_links."""
     if (type(item) is not dict or set(item) !=
@@ -9381,6 +9394,8 @@ class TaskStore:
                              (direct_dispatch_boundary is None and
                               (_agy_start_retry_boundary_admitted(
                                   current, changes, old, new, before, after) or
+                               _agy_quota_start_retry_boundary_admitted(
+                                   current, changes, old, new, before, after) or
                                _claude_start_retry_boundary_admitted(
                                    current, changes, old, new, before, after))))
                 if not valid:
