@@ -28,17 +28,24 @@ and gives each one a treatment, and cuts the work into six pieces.
 2. Refuses a project Task at Developer start unless the selected project
    is the Task's project.
 3. Moves the reads that a result needs onto the protected runner.
-4. Hardens the macOS probe, in project mode only.
+4. Hardens the macOS probe. Its first part is merged, in pull request
+   4485: every Python probe of the macOS write boundary now starts
+   isolated, so a file in the worktree root is never loaded by a probe.
+   This applies to every run, of llmtool's own repository too, because
+   the boundary does not know what kind of Task it serves. Its second
+   part, taking the common directory from the registration in project
+   mode, is not started.
 5. Makes the fetch that piece 1 skips go through the network leg.
 6. The project's own checks, which follow the page
    [a13-project-tests-wiring-plan-2793.md](a13-project-tests-wiring-plan-2793.md)
    in this folder.
 
-Pieces 2 to 6 are not started.
+Pieces 2, 3, 5 and 6 are not started.
 
 ## Until then
 
 No Task of a registered project is dispatched until the pieces 1 to 4
 are merged; this is a working caution of the PM and the Advisor, not a
-stop built into the code. llmtool's own repository behaves as before in
-every piece.
+stop built into the code. llmtool's own repository behaves as before
+in every piece, with one exception: the isolated probes of piece 4
+apply to every run.
