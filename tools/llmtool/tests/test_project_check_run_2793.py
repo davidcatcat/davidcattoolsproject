@@ -53,12 +53,13 @@ class ProjectCheckRunTests(unittest.TestCase):
             (Path(tree_dir) / 'marker.txt').write_text('exported\n', encoding='utf-8')
 
         # CPython on Linux may add LC_CTYPE during C-locale coercion (PEP 538)
-        # when LANG/LC_ALL/LC_CTYPE are absent from the child environment.
+        # when LANG/LC_ALL/LC_CTYPE are absent from the child environment, and
+        # macOS framework/venv launchers set __PYVENV_LAUNCHER__ before exec.
         script = (
             'import os, pathlib; '
             'names = set(os.environ); '
             'assert {"PATH", "HOME", "TMPDIR"} <= names, names; '
-            'assert names <= {"PATH", "HOME", "TMPDIR", "LC_CTYPE"}, names; '
+            'assert names <= {"PATH", "HOME", "TMPDIR", "LC_CTYPE", "__PYVENV_LAUNCHER__"}, names; '
             f'assert {_PARENT_MARKER!r} not in os.environ.values(), os.environ; '
             'assert pathlib.Path("marker.txt").read_text(encoding="utf-8") == "exported\\n"; '
             'base = os.path.dirname(os.getcwd()); '
