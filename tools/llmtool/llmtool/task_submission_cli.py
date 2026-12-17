@@ -52,6 +52,7 @@ from . import developer_stderr
 from . import developer_run_place
 from . import developer_place_selection
 from . import test_request_offer
+from . import test_layout
 from . import claude_run_commands
 from . import codex_direct_developer
 from . import worker_dispatch
@@ -7211,36 +7212,54 @@ def _direct_execution(result, *, status='SUCCEEDED', evidence=False):
     return execution
 
 
+def _submission_test_layout():
+    """Return the test layout these submission defaults use (#2793 piece 4)."""
+    return test_layout.default_layout()
+
+
+def _unittest_command_folders():
+    """Return ``(unit_folder, discovery_start, discovery_cwd)`` from the layout.
+
+    The layout gives folders only; the default command shape, the read-path
+    test-file rule and every refusal stay in the callers.
+    """
+    layout = _submission_test_layout()
+    start, cwd = layout.unittest_discovery()
+    return layout.unittest_dirs[0], start, cwd
+
+
 def _remote_task_test_paths(task, *, read_paths=()):
+    unit_folder, discovery_start, discovery_cwd = _unittest_command_folders()
+    unit_prefix = unit_folder + '/'
     contract = task.get('task_contract') if type(task) is dict else None
     commands = contract.get('test_commands') if type(contract) is dict else None
     if not commands:
         commands = [
             {'argv': ['python3', '-m', 'unittest', 'discover', '-s',
-                      'tools/llmtool/tests', '-p', Path(path).name], 'cwd': '.'}
+                      discovery_start, '-p', Path(path).name], 'cwd': discovery_cwd}
             for path in read_paths
             if type(path) is str and
-            path.startswith('tools/llmtool/tests/test_') and path.endswith('.py') and
-            '/' not in path[len('tools/llmtool/tests/'):]
+            path.startswith(unit_prefix + 'test_') and path.endswith('.py') and
+            '/' not in path[len(unit_prefix):]
         ]
     if type(commands) is not list or not commands:
         return ()
     paths = []
     for command in commands:
         argv = command.get('argv') if type(command) is dict else None
-        if (type(command) is not dict or command.get('cwd') != '.' or
+        if (type(command) is not dict or command.get('cwd') != discovery_cwd or
                 type(argv) is not list or len(argv) < 7 or argv[0] not in ('python', 'python3') or
                 argv[1:5] != ['-m', 'unittest', 'discover', '-s'] or
-                argv[5] != 'tools/llmtool/tests' or argv[6] != '-p' or
+                argv[5] != discovery_start or argv[6] != '-p' or
                 len(argv) != 8 or type(argv[7]) is not str or
                 re.fullmatch(r'test_[a-z0-9_]{1,80}\.py', argv[7]) is None):
             return ()
-        paths.append('tools/llmtool/tests/' + argv[7])
+        paths.append(unit_prefix + argv[7])
     if read_paths:
         task_test_paths = {path for path in read_paths if type(path) is str and
-                           path.startswith('tools/llmtool/tests/test_') and
+                           path.startswith(unit_prefix + 'test_') and
                            path.endswith('.py') and
-                           '/' not in path[len('tools/llmtool/tests/'): ]}
+                           '/' not in path[len(unit_prefix):]}
         if task_test_paths and task_test_paths != set(paths):
             return ()
     admitted_task = dict(task)
@@ -9478,13 +9497,15 @@ def _codex_direct_prompt(task, *, source_sha, read_paths, write_paths,
         raise LLMToolError('Codex Developer Task Contract is unavailable')
     test_commands = contract.get('test_commands')
     if not test_commands:
+        unit_folder, discovery_start, discovery_cwd = _unittest_command_folders()
+        unit_prefix = unit_folder + '/'
         test_commands = [
             {'argv': ['python3', '-m', 'unittest', 'discover', '-s',
-                      'tools/llmtool/tests', '-p', Path(path).name],
-             'cwd': '.'}
+                      discovery_start, '-p', Path(path).name],
+             'cwd': discovery_cwd}
             for path in read_paths
-            if (path.startswith('tools/llmtool/tests/test_') and
-                path.endswith('.py') and '/' not in path[len('tools/llmtool/tests/'):])
+            if (path.startswith(unit_prefix + 'test_') and
+                path.endswith('.py') and '/' not in path[len(unit_prefix):])
         ]
     test_policy = _remote_receipt_test_policy(task, read_paths=read_paths)
     packet = {
