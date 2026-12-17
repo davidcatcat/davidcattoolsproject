@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -29,6 +30,9 @@ _ENV = {
 _AGENT = 'gw-agent'
 _SESSION = 'session-1'
 _FINGERPRINT = 'cpython3.13-testbase-local-0123456789ab'
+# #4478 (Advisor spec change 3): a readable worktree registration that names
+# no project, for the stand-in Tasks that have no registration on disk.
+_OWN_REGISTRATION = SimpleNamespace(project_id=None, llmtool_environment=None)
 
 
 class _DictStore:
@@ -674,6 +678,8 @@ class StackedChainCliTests(unittest.TestCase):
 
         with mock.patch.object(task_completion, 'collect_executor_result',
                                side_effect=fake_collector), \
+                mock.patch.object(task_completion, 'read_d6_registration',
+                                  return_value=_OWN_REGISTRATION), \
                 mock.patch.object(task_submission_cli, '_completion_repair_artifact_segments',
                                   side_effect=[None, None, [('a', 'd', s1, s2)]]):
             for task_id, d6_id in ((_id(2), 'd6-2'), (_id(4), 'd6-4'), (_id(5), 'd6-5')):
@@ -703,6 +709,8 @@ class StackedChainCliTests(unittest.TestCase):
                                   return_value=True), \
                 mock.patch.object(task_submission_cli, '_completion_repair_artifact_segments',
                                   return_value=[('a', 'd', s1, s2)]), \
+                mock.patch.object(task_completion, 'read_d6_registration',
+                                  return_value=_OWN_REGISTRATION), \
                 mock.patch.object(task_completion, 'collect_executor_result',
                                   side_effect=fake_repair_collector):
             admitted = task_submission_cli._repair_head_admitted(
@@ -732,6 +740,8 @@ class StackedChainCliTests(unittest.TestCase):
                                   return_value=True), \
                 mock.patch.object(task_submission_cli, '_completion_repair_artifact_segments',
                                   return_value=[('a', 'd', s1, s2)]), \
+                mock.patch.object(task_completion, 'read_d6_registration',
+                                  return_value=_OWN_REGISTRATION), \
                 mock.patch.object(task_completion, 'collect_claude_result',
                                   side_effect=fake_claude_repair_collector):
             claude_admitted = task_submission_cli._repair_head_admitted(
@@ -772,6 +782,8 @@ class StackedChainCliTests(unittest.TestCase):
 
         with mock.patch.object(task_completion, 'collect_claude_result',
                                side_effect=fake_claude_collector), \
+                mock.patch.object(task_completion, 'read_d6_registration',
+                                  return_value=_OWN_REGISTRATION), \
                 mock.patch.object(task_submission_cli, '_completion_repair_artifact_segments',
                                   return_value=None), \
                 mock.patch.object(task_submission_cli, '_matching_remote_test_receipt',

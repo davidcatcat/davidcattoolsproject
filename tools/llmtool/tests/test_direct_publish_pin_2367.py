@@ -5,6 +5,7 @@ import copy
 import io
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from llmtool import task_advance
@@ -19,6 +20,9 @@ TASK_ID = '1' * 32
 RUN_ID = '2' * 32
 CONTRACT_DIGEST = '4' * 64
 REPOSITORY = 'example-owner/example-repo'
+# #4478 (Advisor spec change 2): a readable worktree registration that names
+# no project, so taking the result stays in own mode.
+OWN_REGISTRATION = SimpleNamespace(project_id=None, llmtool_environment=None)
 
 
 class _Result:
@@ -155,6 +159,8 @@ class DirectPublishPinTests(unittest.TestCase):
                              return_value=True), \
                 patch.object(task_submission_cli.task_completion, '_trusted_slug',
                              return_value=REPOSITORY), \
+                patch.object(task_submission_cli.task_completion, 'read_d6_registration',
+                             return_value=OWN_REGISTRATION), \
                 patch.object(task_submission_cli.active_pm_inbox, 'recovery',
                              return_value=None), \
                 patch.object(task_submission_cli, 'resolve_profile_config',

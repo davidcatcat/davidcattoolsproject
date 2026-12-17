@@ -7480,12 +7480,16 @@ def _matching_remote_test_receipt(task, *, executor_task, source_sha, paths):
     return None, 'REMOTE_TEST_RECEIPT_MISSING'
 
 
-def _direct_result_tests(task, evidence, result, developer, *, config_loader=None):
+def _direct_result_tests(task, evidence, result, developer, *, config_loader=None,
+                         project_mode=False):
     if evidence.get('test_policy') == 'REMOTE_RECEIPT':
         return [_deferred_remote_test(
             path, evidence['source_sha'], diff_sha256=result['diff_sha256'])
                 for path in _remote_task_test_paths(
                     task, read_paths=developer['read_paths'])]
+    if project_mode:
+        # #4478 row T2: no entry is written that could read as no failure.
+        raise _project_tests_refusal()
     return task_completion.run_bounded_worktree_tests(
         root=evidence['root'], source_sha=evidence['source_sha'],
         diff_sha256=result['diff_sha256'], changed_paths=result['changed_paths'],
@@ -7849,6 +7853,98 @@ def _project_worktree(task, registration):
             "Task's own project; no Task write was made",
             D6_PROJECT_TASK_MISMATCH)
     return project is not None
+
+
+# #4478 (#2793 design note project-worktree-git-start-result-2793.md, piece 1):
+# the test step of a project Task refuses before any process starts; the
+# project checks of the wiring plan replace this refusal later.
+PROJECT_TESTS_NOT_WIRED = 'PROJECT_TESTS_NOT_WIRED'
+
+
+def _task_project_mode(task):
+    """Whether the Task record names a project (#4478, note §3).
+
+    The read scope advice runs before the D6 registration is read, so there
+    the Task record alone decides. A forged project on an own Task only loses
+    advisory output, never a check.
+    """
+    return type(task) is dict and task.get('project_id') is not None
+
+
+def _result_project_mode(task, executor_task_id, common_dir):
+    """The one project-mode decision of taking a result and task complete (#4478).
+
+    Project mode when the Task record or the D6 registration names a project
+    (a registration holding either project value counts); own mode only when
+    neither does, and own mode keeps every call of main. A Task and
+    registration that disagree raise D6_PROJECT_TASK_MISMATCH before any Git.
+    When the registration cannot be read, its refusal is raised (Advisor spec
+    changes 1 and 2): the step stops before its first Git call or program
+    start in the worktree root, and own mode is never chosen on an unread
+    registration. Reads one owner-only registry file; starts no program.
+    """
+    task_project = task.get('project_id') if type(task) is dict else None
+    try:
+        registration = task_completion.read_d6_registration(
+            executor_task_id, common_dir,
+            allowed_states=task_completion._D6_EVIDENCE_STATES)
+    except LLMToolError as exc:
+        if getattr(exc, 'completion_code', None) is None:
+            exc.completion_code = 'D6_REGISTRY_UNAVAILABLE'
+        raise
+    except Exception:
+        error = LLMToolError('Executor completion evidence is unavailable; details omitted')
+        error.completion_code = 'D6_REGISTRY_UNAVAILABLE'
+        raise error from None
+    project = _record_project_value(registration, 'project_id')
+    environment = _record_project_value(registration, 'llmtool_environment')
+    if task_project is None and project is None and environment is None:
+        return False
+    if task_project != project:
+        error = LLMToolError(
+            f'{D6_PROJECT_TASK_MISMATCH}: the Task and the worktree record belong to '
+            'different projects (or one to none)')
+        error.completion_code = D6_PROJECT_TASK_MISMATCH
+        raise error
+    return True
+
+
+def _project_tests_refusal():
+    """The fixed refusal of a project Task's test step; no process was started."""
+    error = LLMToolError(
+        f'{PROJECT_TESTS_NOT_WIRED}: the test step of a project Task is not wired '
+        'yet; no test process was started')
+    error.completion_code = PROJECT_TESTS_NOT_WIRED
+    return error
+
+
+def _main_commit_present(root, main_sha, *, project_mode):
+    """Whether main_sha is local; own mode may fetch origin/main as on main.
+
+    #4478: project mode never fetches (the note's rows T4, C1 and C6). It
+    keeps only the presence read, so a head that needs the commit and lacks
+    it still stops with MAIN_PIN_COMMIT_MISSING: skipping can only make a
+    project result stop, never pass.
+    """
+    if project_mode:
+        return task_completion._commit_present(root, main_sha)
+    return task_completion.ensure_main_commit(root, main_sha)
+
+
+def _head_adds_only_main_without_fetch(root, recorded_head, head):
+    """task_completion.head_adds_only_main for project mode: the same walk, no fetch."""
+    if any(type(sha) is not str or re.fullmatch(r'[0-9a-f]{40}', sha) is None
+           for sha in (recorded_head, head)):
+        return False
+    try:
+        main_sha = task_completion.read_authenticated_main_sha()
+        if not task_completion._commit_present(root, main_sha):
+            return False
+        task_completion._reject_legacy_grafts(root)
+        return task_completion._developer_tip(root, recorded_head, head,
+                                              main_sha) == recorded_head
+    except Exception:
+        return False
 
 
 class _D6SessionRefused(Exception):
@@ -15010,6 +15106,10 @@ def _scope_advice_items(args, store):
             if type(entries) is list:
                 reports = [item.get('report') for item in entries if type(item) is dict]
         root = getattr(args, 'cwd', None) or os.getcwd()
+        # #4478 rows S1 and S2: the Git-backed advice starts plain Git in the
+        # root, so a project Task skips it. The advice is advisory and fails
+        # open; the COMPANION_READ gate below uses no Git and stays.
+        project_mode = _task_project_mode(task)
     except Exception:
         return []
     read_paths = getattr(args, 'read_path', None)
@@ -15025,17 +15125,19 @@ def _scope_advice_items(args, store):
 
     texts = [goal, getattr(args, 'acceptance', None),
              getattr(args, 'repair_packet', None), reports]
-    add(lambda: [read_scope_advice.item(read_scope_advice.READ_MISSING, path,
-                                        'named in the spec, findings or RCA but not in read')
-                 for path in read_scope_advice.missing_read_paths(
-                     texts=texts,
-                     read_paths=read_paths, write_paths=write_paths,
-                     exists=read_scope_advice.git_exists(root))])
+    if not project_mode:
+        add(lambda: [read_scope_advice.item(read_scope_advice.READ_MISSING, path,
+                                            'named in the spec, findings or RCA but not in read')
+                     for path in read_scope_advice.missing_read_paths(
+                         texts=texts,
+                         read_paths=read_paths, write_paths=write_paths,
+                         exists=read_scope_advice.git_exists(root))])
     add(lambda: read_scope_advice.companion_items(
         read_paths=read_paths, write_paths=write_paths))
-    add(lambda: read_scope_advice.referencing_tests(
-        root=root, commit='HEAD', read_paths=read_paths, write_paths=write_paths,
-        texts=texts))
+    if not project_mode:
+        add(lambda: read_scope_advice.referencing_tests(
+            root=root, commit='HEAD', read_paths=read_paths, write_paths=write_paths,
+            texts=texts))
     provider = getattr(args, 'provider', None)
     add(lambda: read_scope_advice.route_path_items(
         provider, list(read_paths or []) + list(write_paths or [])))
@@ -15059,6 +15161,11 @@ def _record_scope_advice(args, store, items):
         if not items and reason is None:
             return
         try:
+            # #4478 row S3: a project Task starts no Git here and records no
+            # source_sha, as when rev-parse fails. A Task that cannot be read
+            # is treated as a project Task.
+            if _task_project_mode(store.get(args.task_id)):
+                raise LookupError('project Task: no Git in the root')
             head = subprocess.run(['git', 'rev-parse', 'HEAD'],
                                   cwd=getattr(args, 'cwd', None) or os.getcwd(),
                                   stdin=subprocess.DEVNULL, capture_output=True, text=True,
@@ -16675,8 +16782,13 @@ def _completion_repair_artifact_segments(task, store, *, executor_task, common_d
     return artifacts
 
 
-def _repair_head_admitted(task, store, evidence, *, executor_task, head):
-    """Return whether head ends a verified Task-bound repair chain."""
+def _repair_head_admitted(task, store, evidence, *, executor_task, head,
+                          project_mode=None):
+    """Return whether head ends a verified Task-bound repair chain.
+
+    #4478 row C6: in project mode (decided here when the caller did not) the
+    main commit is never fetched.
+    """
     if not task.get('review_repair_claims'):
         # #1886: a PM continuation repair of this lineage can end the chain too.
         try:
@@ -16687,8 +16799,11 @@ def _repair_head_admitted(task, store, evidence, *, executor_task, head):
     try:
         developer = task['developer']
         root = evidence.get('root')
+        if project_mode is None:
+            project_mode = _result_project_mode(task, executor_task,
+                                                evidence.get('common_dir'))
         main_sha = task_completion.read_authenticated_main_sha()
-        if not task_completion.ensure_main_commit(root, main_sha):
+        if not _main_commit_present(root, main_sha, project_mode=project_mode):
             return False
         segments = _completion_repair_artifact_segments(
             task, store, executor_task=executor_task,
@@ -16731,6 +16846,16 @@ def result_head_admitted(task, store, evidence, *, executor_task, root, recorded
     """
     if recorded_head is None or recorded_head == head:
         return True
+    try:
+        project_mode = _result_project_mode(
+            task, executor_task, evidence.get('common_dir') if type(evidence) is dict else None)
+    except LLMToolError:
+        return False
+    if project_mode:
+        # #4478 row C6: the same admission with the main commit never fetched.
+        return (_head_adds_only_main_without_fetch(root, recorded_head, head) or
+                _repair_head_admitted(task, store, evidence, executor_task=executor_task,
+                                      head=head, project_mode=True))
     return (task_completion.head_adds_only_main(root, recorded_head, head) or
             _repair_head_admitted(task, store, evidence, executor_task=executor_task,
                                   head=head))
@@ -16784,13 +16909,16 @@ def _capture_trusted_main_pin(task, source_sha):
     return _validate_trusted_main_pin(pin, task, source_sha)
 
 
-def _direct_result_main_pin(task, developer, evidence):
+def _direct_result_main_pin(task, developer, evidence, *, project_mode=None):
     """Capture the authenticated main pin a direct result needs to publish (#2367).
 
     A direct result is an uncommitted D6 worktree. Its first publish needs a
     published base that survives main moving past the D6 base, so it records
     the same validated pin the task-complete path records. Capture is best
     effort: without a pin the publish base lookup still fails closed.
+    #4478 row T4: in project mode (decided here when the caller did not) the
+    main commit is never fetched. When the decision refuses (an unreadable
+    registration or a Task/registration mismatch) no Git is started at all.
     """
     source_sha = developer.get('source_sha') if type(developer) is dict else None
     if type(source_sha) is not str:
@@ -16800,7 +16928,10 @@ def _direct_result_main_pin(task, developer, evidence):
     except Exception:
         return None
     try:
-        task_completion.ensure_main_commit(evidence.get('root'), pin['sha'])
+        if project_mode is None:
+            project_mode = _result_project_mode(
+                task, evidence.get('executor_task_id'), evidence.get('common_dir'))
+        _main_commit_present(evidence.get('root'), pin['sha'], project_mode=project_mode)
     except Exception:
         pass
     return pin
@@ -16987,6 +17118,10 @@ def run_task_complete(args, *, store=None, reviewer_adapter=None):
                 'source_sha': initial.get('source_sha', developer['source_sha'])})
     missing = []
     try:
+        # #4478: one project-mode decision for this run, before any Git; a
+        # Task and registration that disagree stop here.
+        project_mode = _result_project_mode(task, args.executor_task,
+                                            initial.get('common_dir'))
         if evidence['source_sha'] != developer['source_sha']:
             error = LLMToolError('Executor admission source does not match Developer source')
             error.completion_code = 'D6_ADMISSION_SOURCE_MISMATCH'
@@ -17004,7 +17139,9 @@ def run_task_complete(args, *, store=None, reviewer_adapter=None):
         evidence['trusted_main_pin'] = main_pin
         # Best effort: only a head with merges needs this commit, and for those
         # the collect step below fails closed if it is still missing.
-        task_completion.ensure_main_commit(initial.get('root'), main_pin['sha'])
+        # #4478 row C1: project mode never fetches.
+        _main_commit_present(initial.get('root'), main_pin['sha'],
+                             project_mode=project_mode)
         artifact_segments = _completion_repair_artifact_segments(
             task, store, executor_task=args.executor_task,
             common_dir=initial.get('common_dir'), root=initial.get('root'),
@@ -17061,10 +17198,15 @@ def run_task_complete(args, *, store=None, reviewer_adapter=None):
             # formal Reviewer PASS.
             tests = docs_only_tests
         elif remote_receipt_route:
-            paths = _without_removed_test_paths(
-                _remote_task_test_paths(task, read_paths=developer['read_paths']),
-                root=git_evidence['root'], base=developer['source_sha'],
-                head=git_evidence['result_head'])
+            paths = _remote_task_test_paths(task, read_paths=developer['read_paths'])
+            if project_mode:
+                # #4478 row C4: skipped; nothing is removed, so every path
+                # stays required.
+                paths = tuple(paths)
+            else:
+                paths = _without_removed_test_paths(
+                    paths, root=git_evidence['root'], base=developer['source_sha'],
+                    head=git_evidence['result_head'])
             receipt, receipt_gate = _matching_remote_test_receipt(
                 task, executor_task=args.executor_task,
                 source_sha=git_evidence['result_head'], paths=paths)
@@ -17073,6 +17215,10 @@ def run_task_complete(args, *, store=None, reviewer_adapter=None):
                      for path in paths]
             if receipt_gate is not None:
                 missing.append(receipt_gate)
+        elif project_mode:
+            # #4478 row C5: refused before any process; no test entry is
+            # written that could read as no failure.
+            raise _project_tests_refusal()
         else:
             tests = task_completion.run_bounded_tests(root=git_evidence['root'],
                 source_sha=developer['source_sha'],
@@ -17884,6 +18030,10 @@ def run_task_direct_result_event(task_id, executor_task_id, *, store=None,
         callback = developer['direct_result_callback']
         evidence = dict(callback['evidence'])
         try:
+            # #4478: one project-mode decision for this result, before any Git;
+            # a Task and registration that disagree stop here.
+            project_mode = _result_project_mode(task, executor_task_id,
+                                                evidence.get('common_dir'))
             result = task_completion.collect_executor_worktree_result(
                 task_id=executor_task_id,
                 expected_common_dir=evidence['common_dir'], expected_root=evidence['root'],
@@ -17895,13 +18045,15 @@ def run_task_direct_result_event(task_id, executor_task_id, *, store=None,
                 expected_native_session_id=evidence['executor_native_session_id'],
                 read_paths=developer['read_paths'], write_paths=developer['write_paths'],
                 artifact=developer['artifact'], artifact_sha256=developer['artifact_sha256'])
-            tests = _direct_result_tests(task, evidence, result, developer)
+            tests = _direct_result_tests(task, evidence, result, developer,
+                                         project_mode=project_mode)
             # Tests can run long enough for the D6 record or files to change.
             # Recollect the full registration and worktree snapshot before READY.
             _recollect_direct_worktree(task, developer, callback, result)
             # Capture the authenticated main pin only for a fully verified
             # result, so a failed verification never leaves publish evidence.
-            main_pin = _direct_result_main_pin(task, developer, evidence)
+            main_pin = _direct_result_main_pin(task, developer, evidence,
+                                               project_mode=project_mode)
             evidence.update({
                 'verification_state': 'READY', 'result': result, 'tests': tests,
                 'review_pr_ci': {'stage': 'EXECUTOR_RESULT',

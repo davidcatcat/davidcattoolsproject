@@ -8,6 +8,7 @@ only.
 
 import copy
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from llmtool import active_pm_inbox, task_advance, task_completion, task_submission_cli
@@ -19,6 +20,9 @@ SESSION = 'pm-session'
 FAILED = 'b' * 40
 NEWER = 'c' * 40
 MAIN = 'e' * 40
+# #4478 (Advisor spec change 3): a readable worktree registration that names
+# no project, so the result head admission stays in own mode.
+OWN_REGISTRATION = SimpleNamespace(project_id=None, llmtool_environment=None)
 
 
 def record(**changes):
@@ -276,6 +280,8 @@ class FailingReceiptTests(Case):
              patch.object(task_completion, '_is_ancestor', return_value=ancestor), \
              patch.object(task_completion, '_developer_tip', **developer_tip), \
              patch.object(task_completion, 'head_adds_only_main', return_value=False), \
+             patch.object(task_completion, 'read_d6_registration',
+                          return_value=OWN_REGISTRATION), \
              patch.object(task_submission_cli, '_repair_head_admitted',
                           return_value=chain) as admitted:
             result = self.advance(**kwargs)

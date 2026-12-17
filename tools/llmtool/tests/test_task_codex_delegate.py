@@ -208,7 +208,7 @@ class CodexDelegateTests(unittest.TestCase):
                   registration=None, bound_registration=None, codex_error=None,
                   codex_result=None, codex_timeout=600, run_observer=None,
                   empty_diff=False, large_diff=False, background=False,
-                  dispatch_observer=None, bind=None):
+                  dispatch_observer=None, bind=None, result_registration=None):
         self._fake_codex(ignored=ignored, bytecode=bytecode,
                          overwrite_ignored=overwrite_ignored,
                          empty_diff=empty_diff, large_diff=large_diff)
@@ -261,7 +261,11 @@ class CodexDelegateTests(unittest.TestCase):
                      patch.object(task_completion, 'bind_executor_task',
                           wraps=task_completion.bind_executor_task)), \
                     (patch.object(task_completion, 'read_d6_registration',
-                          side_effect=[registration, bound_registration])
+                          side_effect=[registration, bound_registration,
+                                       # #4478 (Advisor spec change 2): the
+                                       # result step's own registration read.
+                                       *([result_registration]
+                                         if result_registration is not None else [])])
                      if registration and bound_registration else
                      patch.object(task_completion, 'read_d6_registration',
                           wraps=task_completion.read_d6_registration)), \
@@ -623,7 +627,8 @@ class CodexDelegateTests(unittest.TestCase):
              redirect_stdout(io.StringIO()):
             _result, saved, _callback = self._dispatch(task,
                 callback_handler=callback_handler, registration=registration,
-                bound_registration=bound_registration, codex_error=done_with_report)
+                bound_registration=bound_registration, codex_error=done_with_report,
+                result_registration=bound_registration)
 
         developer = saved['developer']
         callback = developer['direct_result_callback']
@@ -1278,7 +1283,8 @@ class CodexDelegateTests(unittest.TestCase):
              redirect_stdout(io.StringIO()):
             _dispatch_result, saved, callback = self._dispatch(task,
                 callback_handler=callback_handler, registration=registration,
-                bound_registration=bound_registration)
+                bound_registration=bound_registration,
+                result_registration=bound_registration)
 
         self.assertEqual(saved['developer']['execution']['native_session_binding'], 'BOUND')
         self.assertEqual(saved['developer']['direct_result_callback']['state'],
