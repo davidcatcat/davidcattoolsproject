@@ -17,6 +17,7 @@ from llmtool import codex_direct_developer as codex
 from llmtool import repair_policy, task_store, task_submission_cli as cli
 from llmtool.task_store import TaskStore
 
+import review_trust_fixture
 import test_codex_blocked_leftover_4353 as answers
 import test_opencode_store_sensitive_3839 as fixture
 import test_spec_correction_unchanged_head_4344 as piece1
@@ -25,11 +26,13 @@ import worker_policy_fixture
 
 
 def setUpModule():
+    review_trust_fixture.start_module()
     piece1.setUpModule()
 
 
 def tearDownModule():
     piece1.tearDownModule()
+    review_trust_fixture.stop_module()
 
 
 class CodexDelegateCarryTests(unittest.TestCase):
