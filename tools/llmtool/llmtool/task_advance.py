@@ -5861,14 +5861,19 @@ PROJECT_COMMIT_EMAIL = 'llmtool@invalid'
 class ProjectMode:
     """The selected project's registered values that project mode uses."""
 
-    __slots__ = ('key', 'slug', 'allowed_origins', 'canonical_root', 'target_branch')
+    __slots__ = ('key', 'slug', 'allowed_origins', 'canonical_root', 'target_branch',
+                 'permissions')
 
-    def __init__(self, key, slug, allowed_origins, canonical_root, target_branch):
+    def __init__(self, key, slug, allowed_origins, canonical_root, target_branch,
+                 permissions):
         self.key = key
         self.slug = slug
         self.allowed_origins = tuple(allowed_origins)
         self.canonical_root = canonical_root
         self.target_branch = target_branch
+        # #2793: the Owner-declared permissions from the same registered trust
+        # bytes; anything that is not a mapping is kept as None (refused).
+        self.permissions = dict(permissions) if type(permissions) is dict else None
 
 
 class _ProjectModeRefused(Exception):
@@ -5881,7 +5886,8 @@ def _load_project(key):
     """Return the selected project's ProjectMode, read from its registered trust.
 
     The trust is the one llmtool already selected for this process; the
-    target branch is read from the same trust file bytes (same digest).
+    target branch and the permissions are read from the same trust file bytes
+    (same digest), never from the worktree, the Task or the environment.
     """
     import pwd
     from . import project_files_read, trust
@@ -5896,7 +5902,8 @@ def _load_project(key):
     repository = config.repository
     return ProjectMode(key, repository['slug'], repository['allowed_origins'],
                        os.path.realpath(config.canonical_root),
-                       document.get('target_branch') if type(document) is dict else None)
+                       document.get('target_branch') if type(document) is dict else None,
+                       document.get('permissions') if type(document) is dict else None)
 
 
 def _project_mode(record):
@@ -6292,15 +6299,27 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
     PUBLISH_NON_FAST_FORWARD (no adoption of a remote main merge); paths that
     would trigger the guidance refresh refuse before staging; the result is
     recorded for the project; then publish stops before any push.
+
+    #2793: in project mode publish refuses, with the policy gate's own code,
+    before any Git command here (so before any add or commit and before the
+    result is recorded) unless the registered ``worktree_write`` permission
+    is exactly true.
     """
     if project is not None:
+        from . import project_policy_gate
         from . import project_target_branch_guard as branch_guard
+        from .trust import TrustError
         try:
             branch_guard.require_supported_target_branch(project.target_branch, False)
         except Exception:
             # An invalid or missing branch is refused the same way.
             raise _PublishRefusal(
                 branch_guard.ProjectTargetBranchUnsupportedError.code) from None
+        try:
+            project_policy_gate.require_operation_permission(
+                project.permissions, 'worktree_write')
+        except TrustError as exc:
+            raise _PublishRefusal(exc.code) from None
         if git_runner is None:
             raise _PublishRefusal('PUBLISH_BINDING_UNAVAILABLE')
     git_runner = _publish_run_git if git_runner is None else git_runner
