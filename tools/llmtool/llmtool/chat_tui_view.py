@@ -684,6 +684,31 @@ class ConversationView:
         self._clamp(keep_anchor=rewrapped)
         return self.rows
 
+    def rows_current(self):
+        """True when ``rows`` were laid out from the present text at the present width."""
+        return not self._dirty
+
+    def ensure_layout(self):
+        """Lay the text out again at the last drawn size if it changed since (#4366).
+
+        ``set_text`` and ``replace`` leave the old rows in place until the next drawing, so
+        a mouse event between a text change and that drawing would be mapped through rows
+        of the older text. Mouse handling calls this first: the rows (and ``top``) become
+        exactly those the next drawing lays out for the current text. A view that was
+        never laid out has no size to lay out at and stays as it is. Returns
+        ``rows_current()``.
+        """
+        if self._dirty and self.width > 0:
+            self.layout(self.width, self.height)
+        return self.rows_current()
+
+    def pointer_offset(self, pane_row, column):
+        """Text offset under ``column`` of the pane's ``pane_row`` (0 = the top row shown),
+        mapped against rows of the current text; None when there are none yet (#4366)."""
+        if not self.ensure_layout():
+            return None
+        return self.offset_at(self.top + pane_row, column)
+
     def _rewrap_tail(self, changed_from):
         """Re-wrap only the logical lines from the first changed character on.
 
@@ -753,8 +778,11 @@ class ConversationView:
         """Text offset under screen column ``column`` of ``row``; past its end, the row end.
 
         A column inside a cluster (the right half of a wide char, a joined emoji) maps to
-        the cluster start, so a selection never splits one.
+        the cluster start, so a selection never splits one. Rows of an older text are
+        never used: a changed text is laid out again first (``ensure_layout``), so callers
+        that compute ``row`` from ``top`` call ``ensure_layout`` before reading ``top``.
         """
+        self.ensure_layout()
         if not self.rows:
             return 0
         row = max(0, min(row, len(self.rows) - 1))
@@ -820,11 +848,16 @@ class ConversationView:
         self.dragging = False
 
     def begin_drag(self, offset):
+        """Start a selection at ``offset``; None (no rows of the current text) selects
+        nothing and starts no drag (#4366)."""
+        if offset is None:
+            self.clear_selection()
+            return
         self.anchor = self.head = offset
         self.dragging = True
 
     def extend_drag(self, offset):
-        if self.dragging:
+        if self.dragging and offset is not None:
             self.head = offset
 
     def end_drag(self, offset=None):
