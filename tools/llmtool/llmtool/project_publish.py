@@ -3,8 +3,9 @@
 ``task_advance._publish_task`` calls Git through a runner it is handed: a
 callable ``runner(root, args)`` that gives back an object with ``returncode``,
 ``stdout`` and ``stderr``. ``project_publish_runner`` builds such a callable for
-one project target and one commit identity, so that publish could be handed
-it. Nothing calls this module yet; no behaviour of llmtool changes.
+one project target and one commit identity. Its only caller is ``task_advance``
+in project mode (piece 3b), which also reads the worktree's status through
+``read_worktree_status``; a Task in own mode never reaches this module.
 
 Every local command goes through the protected runner
 (``project_git_runner.run_project_git``) and every remote branch head read,
@@ -190,6 +191,46 @@ def _remote_command(target, args):
     if args == ('push', 'origin', f'HEAD:refs/heads/{target.branch}'):
         return 'push', target.branch
     return None
+
+
+@dataclass(frozen=True)
+class WorktreeStatus:
+    branch: str
+    head: str
+    clean: bool
+
+
+_STATUS_LIST = ('status', '--porcelain=v1', '-z', '--untracked-files=all')
+
+
+def read_worktree_status(target):
+    """Return the target worktree's ``WorktreeStatus`` through the protected runner.
+
+    Each of the three reads (current branch, ``HEAD``, porcelain status) is a
+    ``run_project_git`` call, so the worktree's binding, tree files and
+    settings are judged by that runner's check before each one, the status
+    read included. Any refusal is raised as it is.
+    """
+    if type(target) is not ProjectTarget:
+        _stop(_runner.INPUT_INVALID)
+
+    def read(args):
+        return _runner.run_project_git(
+            target.root, target.common_dir, list(args),
+            allowed_origins=list(target.allowed_origins)).stdout
+
+    branch = read(('branch', '--show-current'))
+    head = read(('rev-parse', '--verify', 'HEAD'))
+    status = read(_STATUS_LIST)
+    try:
+        branch_text = branch.decode('utf-8', 'strict')
+        head_text = head.decode('ascii', 'strict')
+    except UnicodeError:
+        _stop(HEAD_UNREADABLE)
+    if (not branch_text.endswith('\n') or not head_text.endswith('\n') or
+            not _commit(head_text[:-1]) or (status and not status.endswith(b'\0'))):
+        _stop(HEAD_UNREADABLE)
+    return WorktreeStatus(branch_text[:-1], head_text[:-1], status == b'')
 
 
 def _answer(args, returncode=0, stdout=b''):

@@ -303,13 +303,14 @@ class BoundaryTests(_Base):
         parameter = inspect.signature(publish.project_publish_runner).parameters['identity']
         self.assertIs(parameter.default, inspect.Parameter.empty)
 
-    def test_sensitive_path_and_no_caller(self):
+    def test_sensitive_path_and_only_caller(self):
         self.assertTrue(sensitive_paths.is_sensitive('tools/llmtool/llmtool/project_publish.py'))
         package = Path(publish.__file__).resolve().parent
         callers = [path.name for path in sorted(package.rglob('*.py'))
                    if path.name != 'project_publish.py' and
                    'project_publish' in path.read_text(encoding='utf-8')]
-        self.assertEqual(callers, [])
+        # #2793 piece 3b: advance in project mode is the only caller.
+        self.assertEqual(callers, ['task_advance.py'])
         from llmtool import task_advance
         self.assertEqual(publish.SCREEN_DIFF, task_advance._PUBLISH_SCREEN_DIFF)
 
