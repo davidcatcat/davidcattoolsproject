@@ -70,7 +70,16 @@ class ClaudeStartCutRecoveryTests(unittest.TestCase):
         dev.pop('card_delivery', None)
         store = self._new_store()
         task_id = task_store.new_id()
-        store.create(fixture._task_record(task_id))
+        target = fixture._task_record(task_id)
+        store.create(target)
+        callback = dict(dev['direct_result_callback'])
+        callback['evidence'] = dict(
+            callback['evidence'],
+            task_id=target['task_id'],
+            run_id=target['run_id'],
+            contract_digest=target['task_binding']['contract_digest'],
+        )
+        dev['direct_result_callback'] = callback
         store.d6_bind_compare_and_update(
             task_id, executor_task_id=fixture.D6, expected={'developer': None},
             developer=dev, completion=src['completion'])
