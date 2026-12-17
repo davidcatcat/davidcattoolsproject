@@ -97,6 +97,8 @@ class HostedUntrustedMatchTests(unittest.TestCase):
 
                 def fake_get(path, nonce=nonce, changes=changes, paths=paths):
                     paths.append(path)
+                    if path == rt._HOSTED_WORKFLOW_API_PATH:
+                        return {'state': 'active'}
                     if path == _listing_path():
                         return {'total_count': 1, 'workflow_runs': [
                             _make_run(RUN_ID_INT, nonce, **changes)]}
@@ -113,7 +115,7 @@ class HostedUntrustedMatchTests(unittest.TestCase):
                 self.assertEqual(
                     (result['result'], result['code']),
                     ('UNKNOWN', rt.HOSTED_RUN_UNTRUSTED_MATCH))
-                self.assertEqual(paths, [_listing_path()])
+                self.assertEqual(paths, [rt._HOSTED_WORKFLOW_API_PATH, _listing_path()])
                 stored = store.get(TASK_ID)
                 entry = stored['remote_test_dispatches'][0]
                 self.assertEqual(entry['state'], 'DISPATCHED')
@@ -139,6 +141,8 @@ class HostedUntrustedMatchTests(unittest.TestCase):
         valid = _make_run(LISTING_RUN_ID, nonce)
 
         def fake_get(path, untrusted=untrusted, valid=valid):
+            if path == rt._HOSTED_WORKFLOW_API_PATH:
+                return {'state': 'active'}
             if path == _listing_path():
                 return {'total_count': 2, 'workflow_runs': [untrusted, valid]}
             raise AssertionError(f'Unexpected GET path: {path}')

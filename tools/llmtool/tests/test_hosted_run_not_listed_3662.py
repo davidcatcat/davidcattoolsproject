@@ -262,7 +262,7 @@ class HostedRunNotListedTests(unittest.TestCase):
             record, _d6()), 1)
         self.assertEqual(_pre_review_action(record, self.cfg), 'RUN_REMOTE_TEST')
 
-    def test_give_up_point_is_still_abandoned_and_counted(self):
+    def test_old_start_waits_without_give_up(self):
         store = self._store('tasks-give-up')
         entry = {
             'nonce': NONCE,
@@ -281,25 +281,28 @@ class HostedRunNotListedTests(unittest.TestCase):
             return 'DISPATCHED'
 
         def fake_get(path):
+            if path == remote_test._HOSTED_WORKFLOW_API_PATH:
+                return {'state': 'active'}
             if path.startswith(RUNS_PREFIX):
                 return {'total_count': 0, 'workflow_runs': []}
             raise AssertionError(f'Unexpected GET path: {path}')
 
-        result = remote_test._run_hosted(
-            store, TASK_ID, store.get(TASK_ID),
-            executor_task=EXECUTOR_TASK, sha=SHA, ref=REF, modules=MODULES,
-            get=fake_get, post=fake_post, now=BASE_TIME)
-        self.assertEqual((result['result'], result['code']),
-                         ('UNAVAILABLE', 'HOSTED_DISPATCH_UNCONFIRMED'))
-        self.assertEqual(post_calls, [])
-        stored = store.get(TASK_ID)
-        self.assertEqual(stored['remote_test_dispatches'][0]['state'], 'ABANDONED')
-        self.assertEqual([item['code'] for item in stored['remote_test_outcomes']],
-                         ['HOSTED_DISPATCH_UNCONFIRMED'])
-        record = _base_record(stored['remote_test_outcomes'])
-        self.assertEqual(task_advance._remote_test_hosted_unavailable_count(
-            record, _d6()), 1)
-        self.assertEqual(_pre_review_action(record, self.cfg), 'RUN_REMOTE_TEST')
+        for age in (BASE_TIME, BASE_TIME + timedelta(days=30)):
+            result = remote_test._run_hosted(
+                store, TASK_ID, store.get(TASK_ID),
+                executor_task=EXECUTOR_TASK, sha=SHA, ref=REF, modules=MODULES,
+                get=fake_get, post=fake_post, now=age)
+            self.assertEqual((result['result'], result['code']),
+                             ('UNAVAILABLE', remote_test.HOSTED_RUN_NOT_LISTED))
+            self.assertEqual(post_calls, [])
+            stored = store.get(TASK_ID)
+            self.assertEqual(stored['remote_test_dispatches'][0]['state'], 'DISPATCHED')
+            self.assertEqual([item['code'] for item in stored['remote_test_outcomes']],
+                             [remote_test.HOSTED_RUN_NOT_LISTED])
+            record = _base_record(stored['remote_test_outcomes'])
+            self.assertEqual(task_advance._remote_test_hosted_unavailable_count(
+                record, _d6()), 0)
+            self.assertEqual(_pre_review_action(record, self.cfg), 'RUN_REMOTE_TEST')
 
 
 if __name__ == '__main__':

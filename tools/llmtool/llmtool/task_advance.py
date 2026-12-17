@@ -12671,6 +12671,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 hosted_unavailable = (hosted and code in
                                       selfdev_test_backend.HOSTED_UNAVAILABLE_CODES)
                 hosted_refused = hosted and code in _HOSTED_REFUSAL_CODES
+                hosted_waiting = hosted and code == remote_test.HOSTED_RUN_NOT_LISTED
                 # #3560 slice S2 (R5): likewise a local attempt that ended
                 # without a receipt reports its own outcome, never an older
                 # receipt on the head.
@@ -12684,7 +12685,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 run_host = _attempt_host(remote_result)
                 if run_host is not None:
                     result['host'] = run_host
-                summary = (None if hosted_unavailable or hosted_refused or local_no_receipt else
+                summary = (None if (hosted_unavailable or hosted_refused or hosted_waiting or
+                                    local_no_receipt) else
                            _remote_test_receipt_summary(fresh_record, d6['result_head']))
                 if (summary is not None and run_host is not None and
                         (summary.get('host') != run_host or
@@ -12721,6 +12723,16 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     review_unknown_next = instruction
                 elif hosted_refused:
                     message = _hosted_refusal_message(code)
+                    result['message'] = message
+                    review_unknown_next = message
+                elif hosted_waiting:
+                    message = (
+                        'The GitHub-hosted test start is waiting: its run is not listed yet. '
+                        'To give up this start, run task remote-test with --abandon-start '
+                        '(also --abandon-waiting-start, --abandon-hosted-start or '
+                        '--give-up-start) for this Task, head and modules.'
+                    )
+                    result['instruction'] = message
                     result['message'] = message
                     review_unknown_next = message
             except Exception as exc:
