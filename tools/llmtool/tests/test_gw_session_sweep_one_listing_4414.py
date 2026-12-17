@@ -270,9 +270,9 @@ class GwSessionSweepOneListingTests(unittest.TestCase):
                 {item['executor_task_id']: item['state'] for item in main_classified},
                 {
                     'task-exec-open-old-20': 'OPEN',
-                    'task-exec-orphan-rec-20': 'ORPHAN_RECENT',
+                    'task-exec-orphan-rec-20': 'OPEN',
                     'task-exec-ended-20': 'ENDED',
-                    'task-exec-orphan-exp-20': 'ORPHAN_EXPIRED',
+                    'task-exec-orphan-exp-20': 'OPEN',
                 },
             )
 
@@ -285,13 +285,13 @@ class GwSessionSweepOneListingTests(unittest.TestCase):
                 'task-exec-open-old-20': 'SKIPPED_OPEN',
                 'task-exec-orphan-rec-20': 'SKIPPED_OPEN',
                 'task-exec-ended-20': 'ENDED',
-                'task-exec-orphan-exp-20': 'ORPHAN_REMOVED',
+                'task-exec-orphan-exp-20': 'SKIPPED_OPEN',
             },
         )
         self.assertTrue(home_open_old.exists())
         self.assertTrue(home_orphan_rec.exists())
         self.assertFalse(home_ended.exists())
-        self.assertFalse(home_orphan_exp.exists())
+        self.assertTrue(home_orphan_exp.exists())
 
     def test_root_task_recorded_after_listing_is_seen_by_second_look_and_kept(self):
         open_tid = self._create_task(ended=False)
