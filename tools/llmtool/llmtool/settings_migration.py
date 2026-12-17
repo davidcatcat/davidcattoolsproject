@@ -1,6 +1,7 @@
 """Offline legacy view and two-way settings converter (#4197).
 
-Run with --dry-run, --write or --to-legacy. Only --overwrite permits replacement.
+Run with --dry-run, --write, --to-legacy or --check. Only --overwrite permits replacement.
+--check validates the installed pair without writing and reports only codes and role counts.
 The preview contains private configuration and is intended for the user only.
 No place in this view is authority to launch a process.
 """
@@ -235,14 +236,46 @@ def read_settings(directory=None):
     return read_new_settings(root)
 
 
-def read_new_settings(root):
-    """Once a new file was observed, never fall back to the old settings."""
+def _read_pair(root):
+    """Validate the installed pair and both histories without recording bindings."""
     view = _new(root)
     if any(_present(root / name) for name in OLD):
         _agree(view, _legacy(root, preview=True))
     _check_history(root, view)
+    return view
+
+
+def read_new_settings(root):
+    """Once a new file was observed, never fall back to the old settings."""
+    view = _read_pair(root)
     catalogue._bind_place_ids(str(root / NEW[0]), view.places)
     return view
+
+
+def _check_pair():
+    root = catalogue.default_path().parent
+    try:
+        if not any(_present(root / name) for name in NEW):
+            raise MigrationError('SETTINGS_PAIR_ABSENT')
+        view = _read_pair(root)
+    except (catalogue._Refused, remote_route_setting._Refused) as exc:
+        code = exc.code
+    except (MigrationError, deployment._Invalid) as exc:
+        code = str(exc)
+    except ValueError:
+        code = INVALID
+    except (OSError, TypeError, KeyError, RecursionError, task_store.LLMToolError):
+        # Match Developer selection without exposing underlying exception text.
+        code = remote_route_setting.ROUTE_SETTING_UNREADABLE
+    else:
+        counts = [
+            f'{role} commands={len(entry.commands)} network_accepted={len(entry.network_accepted)}'
+            for role, entry in sorted(view.setting.roles.items()) if entry.commands
+        ]
+        print('OK', *counts)
+        return 0
+    print(code, file=sys.stderr)
+    return 1
 
 
 def recorded_place_kind(root, name):
@@ -375,10 +408,12 @@ def convert(directory=None, *, write=False, to_legacy=False, overwrite=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
-    for flag in ('--dry-run', '--write', '--to-legacy'):
+    for flag in ('--dry-run', '--write', '--to-legacy', '--check'):
         group.add_argument(flag, action='store_true')
     parser.add_argument('--overwrite', action='store_true')
     args = parser.parse_args(argv)
+    if args.check:
+        return _check_pair()
     try:
         files = convert(write=args.write, to_legacy=args.to_legacy, overwrite=args.overwrite)
         if args.dry_run:
