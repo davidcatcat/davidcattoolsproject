@@ -345,10 +345,11 @@ class HostedStartAnswerUsedTests(unittest.TestCase):
         self.assertEqual(paths, [rt._HOSTED_WORKFLOW_API_PATH])
         self.assertEqual(stored['state'], 'DISPATCHED')
 
-    def test_other_refusals_stay_unconfirmed_without_lookup(self):
+    def test_other_refusals_end_start_with_own_code_without_lookup(self):
         expected_codes = {
             'WORKFLOW_NOT_FOUND': rt.HOSTED_WORKFLOW_NOT_FOUND,
             'INPUT_REFUSED': rt.HOSTED_INPUT_REFUSED,
+            'OTHER': rt.HOSTED_START_REFUSED,
         }
         for index, reason in enumerate(('WORKFLOW_NOT_FOUND', 'INPUT_REFUSED', 'OTHER')):
             with self.subTest(reason=reason):
@@ -366,16 +367,9 @@ class HostedStartAnswerUsedTests(unittest.TestCase):
                 result = self._start(store, fake_get, post)
                 stored = store.get(TASK_ID)['remote_test_dispatches'][0]
                 self.assertEqual(paths, [rt._HOSTED_WORKFLOW_API_PATH])
-                if reason in expected_codes:
-                    code = expected_codes[reason]
-                    self.assertEqual(result, ('OUTCOME', 'UNAVAILABLE', code, None))
-                    self.assertEqual(stored['state'], 'ABANDONED')
-                else:
-                    self.assertEqual(result[0], 'OUTCOME')
-                    self.assertEqual(result[1], 'UNAVAILABLE')
-                    self.assertEqual(result[2], 'HOSTED_DISPATCH_UNCONFIRMED')
-                    self.assertEqual(result[3], stored['nonce'])
-                    self.assertEqual(stored['state'], 'DISPATCHED')
+                code = expected_codes[reason]
+                self.assertEqual(result, ('OUTCOME', 'UNAVAILABLE', code, None))
+                self.assertEqual(stored['state'], 'ABANDONED')
 
 
 if __name__ == '__main__':
