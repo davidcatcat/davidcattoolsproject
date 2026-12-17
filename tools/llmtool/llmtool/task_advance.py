@@ -32,6 +32,7 @@ from . import main_incident_graph
 from . import merge_import_gate
 from . import test_profile, test_place_selection
 from .test_profile import TestProfile
+from .test_layout import default_layout as _default_test_layout
 from . import dispute_arbiter
 from . import formal_review_setting
 from .ai_github_exec import AiIdentityError, verified_ai_env
@@ -1643,8 +1644,30 @@ _OVERLAP_SOURCE_MAX_BYTES = 1048576
 _OVERLAP_SOURCE_MAX_MODULES = 8
 _OVERLAP_HEAD_RE = re.compile(r'[0-9a-f]{40}')
 
+# #2793: the test folders the four module-to-path places below use come from
+# the project test layout. Each place keeps its own module-name rule and its own
+# candidate order; the layout gives folders only.
+_TEST_LAYOUT = _default_test_layout()
 
-def _failing_test_dependencies(failing_modules, head, github_get):
+
+def _unittest_folder(layout=None):
+    """The layout's first unit test folder (the default layout when None)."""
+    return (_TEST_LAYOUT if layout is None else layout).unittest_dirs[0]
+
+
+def _expand_short_test_path(path, layout=None):
+    """Expand the short form '<last part of unit test folder>/...' or return None.
+
+    With the default layout 'tests/x.py' becomes 'tools/llmtool/tests/x.py'.
+    A unit test folder without a parent has no short form to expand.
+    """
+    parent, sep, last = _unittest_folder(layout).rpartition('/')
+    if sep and path.startswith(f'{last}/'):
+        return f'{parent}/{path}'
+    return None
+
+
+def _failing_test_dependencies(failing_modules, head, github_get, *, layout=None):
     """Return {test module: llmtool module names it imports} read at head.
 
     A module whose source cannot be read, is too large or does not parse is left
@@ -1658,7 +1681,7 @@ def _failing_test_dependencies(failing_modules, head, github_get):
     for module in failing_modules[:_OVERLAP_SOURCE_MAX_MODULES]:
         if type(module) is not str or not _TEST_MODULE_TOKEN_RE.fullmatch(module):
             continue
-        path = f'tools/llmtool/tests/{module}.py'
+        path = f'{_unittest_folder(layout)}/{module}.py'
         try:
             payload = github_get(f'contents/{path}?ref={head}')
             if (type(payload) is not dict or payload.get('encoding') != 'base64' or
@@ -1742,10 +1765,11 @@ def _admissible_test_module_path(path, d6_root):
     return True
 
 
-def _resolve_admissible_test_modules(candidates, d6_root):
+def _resolve_admissible_test_modules(candidates, d6_root, *, layout=None):
     """Resolve candidate test module names/paths to admissible repo-relative paths."""
     if type(candidates) not in (list, tuple) or not candidates:
         return []
+    search_dirs = (_TEST_LAYOUT if layout is None else layout).search_dirs
     resolved = []
     seen = set()
     has_root = type(d6_root) is str and os.path.isdir(d6_root)
@@ -1755,11 +1779,11 @@ def _resolve_admissible_test_modules(candidates, d6_root):
         if type(item) is not str or not item:
             continue
         if item.endswith('.py'):
-            paths = [f'tools/llmtool/{item}'] if item.startswith('tests/') else [item]
+            paths = [_expand_short_test_path(item, layout) or item]
         elif _TEST_MODULE_TOKEN_RE.fullmatch(item):
             if not has_root:
                 continue
-            paths = [f'tools/llmtool/tests/{item}.py', f'scripts/{item}.py']
+            paths = [f'{directory}/{item}.py' for directory in search_dirs]
         else:
             continue
         for cand in paths:
@@ -2137,7 +2161,7 @@ SAME_OUT_OF_WRITE_FAILURE = 'SAME_FAILURE_OUTSIDE_WRITE_SCOPE'
 SAME_OUT_OF_WRITE_NEXT = (
     'the PM records a PM_SPEC_CORRECTION or a split child that adds these failing '
     'test modules to write; no further counted repair is opened')
-_TEST_MODULE_SEARCH_DIRS = ('tools/llmtool/tests', 'scripts')
+_TEST_MODULE_SEARCH_DIRS = _TEST_LAYOUT.search_dirs
 
 
 def _failing_module_stems(modules):
@@ -2160,7 +2184,7 @@ def _task_write_paths(record):
     return paths
 
 
-def _module_candidate_paths(module):
+def _module_candidate_paths(module, *, layout=None):
     """The repository paths one failing module may live at.
 
     A module given with a directory part is one known path. A bare module name
@@ -2170,13 +2194,13 @@ def _module_candidate_paths(module):
         path = module.strip()
         while path.startswith('./'):
             path = path[2:]
-        if path.startswith('tests/'):
-            path = f'tools/llmtool/{path}'
+        path = _expand_short_test_path(path, layout) or path
         return [path]
     stem = ci_failure_overlap._module_name(module)
     if stem is None:
         return []
-    return [f'{directory}/{stem}.py' for directory in _TEST_MODULE_SEARCH_DIRS]
+    search_dirs = _TEST_MODULE_SEARCH_DIRS if layout is None else layout.search_dirs
+    return [f'{directory}/{stem}.py' for directory in search_dirs]
 
 
 def _module_matches(first, second):
@@ -3776,14 +3800,17 @@ _TEST_MODULE_NAME = re.compile(
     r'(?:tools/llmtool/tests/)?(test_[A-Za-z0-9_]{1,100})(?:\.py)?\Z')
 
 
-def _test_module_path(module):
-    """Return tools/llmtool/tests/<test>.py for a requested module, or None."""
+def _test_module_path(module, *, layout=None):
+    """Return <unit test folder>/<test>.py for a requested module, or None.
+
+    With the default layout the folder is tools/llmtool/tests.
+    """
     if type(module) is not str:
         return None
     match = _TEST_MODULE_NAME.fullmatch(module)
     if match is None:
         return None
-    return f'tools/llmtool/tests/{match.group(1)}.py'
+    return f'{_unittest_folder(layout)}/{match.group(1)}.py'
 
 
 def _test_module_presence(paths, head, github_get):
