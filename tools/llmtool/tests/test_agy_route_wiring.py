@@ -2,6 +2,7 @@ import copy
 import contextlib
 import io
 import json
+import os
 import dataclasses
 import hashlib
 import tempfile
@@ -643,10 +644,19 @@ class AgyRouteWiringTests(unittest.TestCase):
         # #2793: a project Task in its project's worktree record (as
         # d6_worktree_lifecycle.py --project writes it) starts with no
         # environment step, and its session is bound on that record.
+        # #4478: the Task's own project is selected, so the card step and the
+        # dispatch gate read llmtool's own checkout: a stand-in here (the
+        # fixture trust's repository), so no trust file is read.
         audit = {}
         project = {'project_id': 'alpha', 'llmtool_environment': 'NONE_PROJECT_WORKTREE',
                    'env2_approved_tooling_sha': None}
-        with patch.object(task_submission_cli, '_bootstrap_registered_d6',
+        own_checkout = SimpleNamespace(canonical_root='/own/llmtool')
+        with patch.dict(os.environ, {'LLMTOOL_PROJECT': 'alpha'}), \
+             patch.object(task_submission_cli.own_repository_cards, '_verified_own_trust',
+                          return_value=own_checkout), \
+             patch.object(worker_dispatch, '_own_repository_config',
+                          side_effect=lambda _home=None: worker_dispatch.repository_config()), \
+             patch.object(task_submission_cli, '_bootstrap_registered_d6',
                           side_effect=AssertionError('no environment step')) as bootstrap:
             status, task, events, _prompts = self._run_agy_delegate(
                 audit=audit, record_fields=project, task_project='alpha')
