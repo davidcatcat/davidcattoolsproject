@@ -26,6 +26,8 @@ class ProjectPullRequestTests(base._Base):
         self.existing = False
         self.old_head = False
         self.program = str(self.fx.base / 'gh')
+        Path(self.program).write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
+        Path(self.program).chmod(0o700)
         self.marker = self.fx.markers / 'parent-found'
 
     def store(self, record):
@@ -74,8 +76,9 @@ class ProjectPullRequestTests(base._Base):
         with super().stand_ins(selected), \
                 mock.patch.object(network, 'read_remote_head', read), \
                 mock.patch.object(network, 'push_commit', send), \
-                mock.patch.object(network, '_signed_in',
-                                  return_value=(str(self.fx.home), self.program)) as identity, \
+                mock.patch.object(task_advance, 'verified_ai_env', return_value={
+                    'GH_CONFIG_DIR': str(self.fx.home), 'PATH': str(self.fx.base),
+                }) as identity, \
                 mock.patch.object(tempfile, 'TemporaryDirectory', side_effect=directory), \
                 mock.patch.object(subprocess, 'run', side_effect=gh):
             before = len(self.calls)
