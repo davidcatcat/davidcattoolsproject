@@ -60,6 +60,7 @@ from pathlib import Path
 
 from . import main_incident
 from . import task_store
+from . import test_layout
 from .errors import LLMToolError
 from .remote_log_path import is_valid_remote_log_path
 
@@ -168,7 +169,6 @@ _RECORD_NAME = re.compile(r'(mi-x?[0-9a-f]{40})\.json')
 _SHA40 = re.compile(r'[0-9a-f]{40}')
 _SHA256 = re.compile(r'[0-9a-f]{64}')
 _TEST_MODULE = re.compile(r'test_[a-z0-9_]{1,80}')
-_TEST_PATH = re.compile(r'tools/llmtool/tests/(test_[a-z0-9_]{1,80})\.py')
 _REMOTE_CODE = re.compile(r'[A-Z][A-Z0-9_]{0,63}')
 _RECEIPT_STAMP = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ')
 
@@ -339,18 +339,25 @@ def _valid_events(events, outcome):
     return outcome == state
 
 
-def failing_test_module(test):
+def failing_test_module(test, layout=None):
     """The unittest module of one failing test ID or test file path, or None.
 
-    ``tools/llmtool/tests/test_x.py`` gives ``test_x``. A dotted test ID gives
-    its first ``test_*`` part, but never its last part when it has several:
-    in ``__main__.Case.test_y`` the ``test_y`` part is a method, not a module.
+    A test file path under ``layout.unittest_dirs`` (defaulting to
+    ``test_layout.default_layout()``) whose stem matches ``_TEST_MODULE`` gives
+    that stem. A dotted test ID gives its first ``test_*`` part, but never its
+    last part when it has several: in ``__main__.Case.test_y`` the ``test_y``
+    part is a method, not a module.
     """
     if type(test) is not str or not test:
         return None
-    match = _TEST_PATH.fullmatch(test)
-    if match is not None:
-        return match.group(1)
+    if layout is None:
+        layout = test_layout.default_layout()
+    for folder in layout.unittest_dirs:
+        prefix = f'{folder}/'
+        if test.startswith(prefix) and test.endswith('.py'):
+            stem = test[len(prefix):-3]
+            if _TEST_MODULE.fullmatch(stem) is not None:
+                return stem
     if '/' in test:
         return None
     parts = test.split('.')
