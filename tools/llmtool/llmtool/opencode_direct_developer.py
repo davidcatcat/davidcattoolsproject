@@ -1098,13 +1098,12 @@ def _remote_fallback_reason(remote):
     return None
 
 
-def _no_free_place(exc):
+def _no_free_place(launch_state, code):
     """True when the host only refused the run because no place is free.
 
     The refusal itself must prove that this run started nothing there.
     """
-    return (exc.launch_state == _REMOTE_NOT_LAUNCHED and
-            exc.direct_opencode_code in _REMOTE_NO_FREE_PLACE_CODES)
+    return launch_state == _REMOTE_NOT_LAUNCHED and code in _REMOTE_NO_FREE_PLACE_CODES
 
 
 def _name_full_host_fallback(exc, fallback_reason):
@@ -1220,7 +1219,8 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
                 source_manifest_sha256, source_manifest,
                 dir_transport=None, process_transport=None,
                 authorized=False, run_id=None, command_tool=False,
-                commands_code=None, selection=None, position=0):
+                commands_code=None, selection=None, position=0,
+                required_points=None, record_decision=None):
     """Run the same OpenCode Task through the remote run (#3987).
 
     Every pre-start refusal of a run on the Mac has already happened; this adds
@@ -1337,6 +1337,7 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
         run_fn=run_fn,
         cli='opencode',
         opencode_settings=config,
+        required_points=required_points,
         dir_transport=dir_transport,
         process_transport=process_transport,
         **offer,
@@ -1360,10 +1361,23 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
     elapsed = max(0, int((time.monotonic() - started) * 1000))
     ended_at = _utc_now()
     launch_state = _remote_launch_state(remote)
+    proof_error = None
+    if required_points and not _no_free_place(launch_state, _remote_code(remote)):
+        from .developer_place_selection import HOST_PROOF_INVALID
+
+        decision = selection.decide_from_host(
+            position, _remote_sandbox_evidence(remote), launch_state)
+        try:
+            if record_decision(decision) is False:
+                proof_error = 'COMMAND_RECORD_UNAVAILABLE'
+        except (LLMToolError, OSError, ValueError):
+            proof_error = 'COMMAND_RECORD_UNAVAILABLE'
+        if launch_state == _REMOTE_LAUNCHED and not decision.enabled:
+            proof_error = proof_error or decision.refusal or HOST_PROOF_INVALID
     result = remote.get('result') if type(remote) is dict else None
-    if (type(remote) is not dict or remote.get('ok') is not True or
+    if (proof_error or type(remote) is not dict or remote.get('ok') is not True or
             launch_state != _REMOTE_LAUNCHED or type(result) is not dict):
-        raise _attach_provider_failure(_remote_error(
+        error = _remote_error(
             remote, source_bytes=source_bytes,
             source_file_count=source_file_count,
             source_manifest_sha256=source_manifest_sha256,
@@ -1371,8 +1385,11 @@ def _run_remote(*, host_entry, root, read_paths, write_paths, payload, config,
             ended_at=ended_at, elapsed_ms=elapsed,
             fallback_reason=_remote_fallback_reason(remote), host=host_name,
             test_requests=test_requests,
-            commands=commands, commands_code=commands_code),
-            remote, provider_failure['facts'])
+            commands=commands, commands_code=commands_code)
+        if proof_error:
+            error.direct_opencode_code = proof_error
+            raise error
+        raise _attach_provider_failure(error, remote, provider_failure['facts'])
     raw = result.get('stdout') if type(result.get('stdout')) is bytes else b''
     stderr = result.get('stderr') if type(result.get('stderr')) is bytes else b''
     events = _json_event_prefix(raw)[0]
@@ -1451,8 +1468,8 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
     raising that refusal. The proof is unchanged: any attempt that launched or
     may have launched ends the call.
 
-    Legacy remote_commands applies to hosts only. A deployment decides
-    separately before each attempt. Both paths keep the source screen.
+    Legacy remote_commands applies to hosts only. Each deployment host must
+    prove its own command request. Both paths keep the source screen.
 
     delivered_callback (optional, no arguments) is called once at the delivery
     boundary (#1502 WP-F design section 2.2 step 5): after os.write has
@@ -1490,14 +1507,14 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
     sources_ok = None
     commands_code = None
 
-    def commands_for(position):
+    def commands_for(position, points=None):
         nonlocal sources_ok
-        decision = selection.decide(position) if selection is not None else None
+        decision = selection.decide(position) if selection is not None and not points else None
         if decision is not None and decision.refusal:
             record_decision(decision)
             _reject(decision.refusal)
         wanted = (decision.enabled if decision is not None else
-                  position < len(hosts) and remote_commands is True)
+                  bool(points) or (position < len(hosts) and remote_commands is True))
         if wanted and sources_ok is None:
             sources_ok = _command_sources_ok(root, head_sha)
         withheld = COMMANDS_WITHHELD_CODE if wanted and not sources_ok else None
@@ -1507,8 +1524,18 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
             _reject(withheld)
         return wanted and not withheld, withheld
 
+    if deployed:
+        from .developer_place_selection import HOST_PROOF_INVALID, NEEDS_PROOF
+
     for position, entry in enumerate(hosts):
-        command_tool, commands_code = commands_for(position)
+        points = None
+        if deployed and selection.command_need(position) == NEEDS_PROOF:
+            points = selection.required_points(position)
+            if not points:
+                _reject(HOST_PROOF_INVALID)
+            if not callable(record_decision):
+                _reject('COMMAND_RECORD_UNAVAILABLE')
+        command_tool, commands_code = commands_for(position, points)
         try:
             return _run_remote(
                 host_entry=entry, root=root, read_paths=read_paths,
@@ -1528,6 +1555,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                 dir_transport=dir_transport, process_transport=process_transport,
                 authorized=position > 0, run_id=fallback_run_id,
                 selection=selection, position=position,
+                required_points=points, record_decision=record_decision,
                 command_tool=command_tool, commands_code=commands_code)
         except DirectOpenCodeError as exc:
             # #3987: only a connection failure or a timeout that proved nothing
@@ -1537,7 +1565,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
             # #4028: a host with no free place also lets the next named host
             # try, under the same one authorization, but the Mac only when
             # full_to_mac is on (below).
-            if _no_free_place(exc):
+            if _no_free_place(exc.launch_state, exc.direct_opencode_code):
                 if no_free_place is None:
                     no_free_place = exc
             elif deployed or exc.fallback_reason is None:

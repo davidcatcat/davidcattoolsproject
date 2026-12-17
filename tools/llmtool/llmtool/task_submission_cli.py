@@ -8899,7 +8899,14 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
     timeout = _delegate_timeout(args, 'opencode')
     selection = developer_place_selection.select(
         'opencode', opencode_route_setting_path() if route_setting_path is None else route_setting_path)
-    opencode_route, remote_entry, setting_refusal, full_to_mac, remote_commands = selection.result()
+    # As for Claude, only the delegate can defer the first remote decision.
+    defer_first = (not selection.error and bool(selection.entries) and
+                   selection.command_need(0) == developer_place_selection.NEEDS_PROOF)
+    if defer_first:
+        opencode_route, remote_entry = OPENCODE_ROUTE_REMOTE, list(selection.entries)
+        setting_refusal, full_to_mac, remote_commands = None, selection.full_to_mac, False
+    else:
+        opencode_route, remote_entry, setting_refusal, full_to_mac, remote_commands = selection.result()
     more_entries = []
     if type(remote_entry) is list:
         remote_entry, *more_entries = remote_entry
@@ -9096,9 +9103,12 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
 
     def record_decision(decision, withheld=None):
         developer_place_selection.record(store, task, developer, decision, withheld=withheld)
+        # record() silently skips stores without a writer.
+        return callable(getattr(store, '_write_sidecar_at', None))
 
     try:
-        record_decision(selection.first)
+        if not defer_first:
+            record_decision(selection.first)
     except (LLMToolError, OSError, ValueError):
         setting_refusal = setting_refusal or 'COMMAND_RECORD_UNAVAILABLE'
     if setting_refusal is not None:
