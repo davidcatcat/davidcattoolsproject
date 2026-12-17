@@ -5780,15 +5780,165 @@ def _lifecycle_error_code(exc):
     return code
 
 
-def _record_d6_result(*, task_id, canonical_root, root, write_paths=None):
+def _record_d6_result(*, task_id, canonical_root, root, write_paths=None, project=None):
     lifecycle_path = Path(__file__).resolve().parents[1] / 'scripts' / 'd6_worktree_lifecycle.py'
     spec = importlib.util.spec_from_file_location('_llmtool_d6_worktree_lifecycle', lifecycle_path)
     if spec is None or spec.loader is None:
         raise _PublishRefusal('PUBLISH_RESULT_RECORD_FAILED')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    # #2793 piece 3b: a project result is recorded on the project's own record;
+    # an llmtool result is asked with exactly the arguments it was before.
+    project_kwargs = {} if project is None else {'project': project}
     return module.record_result(task_id=task_id, canonical_root=canonical_root, root=root,
-                                 write_paths=write_paths)
+                                 write_paths=write_paths, **project_kwargs)
+
+
+# #2793 piece 3b: project mode of `task advance`, up to and including the local
+# part of publish (design note docs/design/project-publish-git-2793.md, status
+# note project-publish-git-status-2793.md). Project mode is decided once from
+# three facts that must agree: the selected project (LLMTOOL_PROJECT), the
+# project recorded on the Task, and the project recorded on the worktree's
+# registration, whose worktree must belong to that project's canonical
+# repository. None of the three: own mode, exactly as before. Any other mix
+# refuses PROJECT_MODE_MISMATCH before any Git command runs in the worktree.
+# In project mode every Git command in the worktree goes through the protected
+# runner or the network leg (project_publish); the GitHub command line tool is
+# never called; a step with no protected form yet refuses with a fixed code.
+# Writing to a project's repository has no Owner authorization, so publish
+# stops before any push (PROJECT_PUSH_NOT_AUTHORIZED). Stated limit (piece 1):
+# a writer acting between a settings check and its command is not defended
+# against; it rests on one writer per worktree.
+PROJECT_MODE_MISMATCH = 'PROJECT_MODE_MISMATCH'
+PROJECT_SELECTION_UNAVAILABLE = 'PROJECT_SELECTION_UNAVAILABLE'
+PROJECT_STEP_UNSUPPORTED = 'PROJECT_STEP_UNSUPPORTED'
+PROJECT_REPAIR_CHAIN_UNSUPPORTED = 'PROJECT_REPAIR_CHAIN_UNSUPPORTED'
+PROJECT_GUIDANCE_UNSUPPORTED = 'PROJECT_GUIDANCE_UNSUPPORTED'
+PROJECT_GITHUB_CLI_UNSUPPORTED = 'PROJECT_GITHUB_CLI_UNSUPPORTED'
+PROJECT_PUSH_NOT_AUTHORIZED = 'PROJECT_PUSH_NOT_AUTHORIZED'
+PROJECT_PUSH_NOT_AUTHORIZED_MESSAGE = (
+    'PROJECT_PUSH_NOT_AUTHORIZED: the result is committed and recorded in the '
+    "project's worktree, but pushing to a project's repository is not authorized, "
+    'so nothing was pushed and no pull request was opened.')
+# The fixed identity of llmtool's own internal commits
+# (task_completion_part3._private_git_repository); never a setting or account.
+PROJECT_COMMIT_NAME = 'llmtool'
+PROJECT_COMMIT_EMAIL = 'llmtool@invalid'
+
+
+class ProjectMode:
+    """The selected project's registered values that project mode uses."""
+
+    __slots__ = ('key', 'slug', 'allowed_origins', 'canonical_root', 'target_branch')
+
+    def __init__(self, key, slug, allowed_origins, canonical_root, target_branch):
+        self.key = key
+        self.slug = slug
+        self.allowed_origins = tuple(allowed_origins)
+        self.canonical_root = canonical_root
+        self.target_branch = target_branch
+
+
+class _ProjectModeRefused(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _load_project(key):
+    """Return the selected project's ProjectMode, read from its registered trust.
+
+    The trust is the one llmtool already selected for this process; the
+    target branch is read from the same trust file bytes (same digest).
+    """
+    import pwd
+    from . import project_files_read, trust
+    config = trust.load_trust()
+    if getattr(config, 'project_id', None) != key:
+        raise _ProjectModeRefused(PROJECT_MODE_MISMATCH)
+    home = pwd.getpwuid(os.geteuid()).pw_dir
+    source = project_files_read.read_project_trust(home, key)
+    if source is None or source.sha256 != config.sha256:
+        raise _ProjectModeRefused(PROJECT_SELECTION_UNAVAILABLE)
+    document = trust._parse_document(source.raw)
+    repository = config.repository
+    return ProjectMode(key, repository['slug'], repository['allowed_origins'],
+                       os.path.realpath(config.canonical_root),
+                       document.get('target_branch') if type(document) is dict else None)
+
+
+def _project_mode(record):
+    """None (own mode) or the selected ProjectMode; else raise _ProjectModeRefused.
+
+    Reads two of the three facts, before any worktree read: the selection and
+    the Task's project. The worktree registration's project is checked in
+    _d6_snapshot, after its file is read and before any Git command.
+    """
+    from .trust import PROJECT_ENV
+    selected = os.environ.get(PROJECT_ENV)
+    recorded = record.get('project_id') if type(record) is dict else None
+    if selected is None and recorded is None:
+        return None
+    if type(selected) is not str or not selected or selected != recorded:
+        raise _ProjectModeRefused(PROJECT_MODE_MISMATCH)
+    try:
+        project = _load_project(selected)
+    except _ProjectModeRefused:
+        raise
+    except Exception:
+        raise _ProjectModeRefused(PROJECT_SELECTION_UNAVAILABLE) from None
+    if type(project) is not ProjectMode or project.key != selected:
+        raise _ProjectModeRefused(PROJECT_MODE_MISMATCH)
+    return project
+
+
+def _project_registration_refusal(registration, project):
+    """The code refusing this worktree record for the mode, or None.
+
+    Own mode refuses a record that names a project. Project mode needs the
+    record to name the selected project, to pass the project record rule, and
+    its worktree to belong to the project's canonical repository.
+    """
+    recorded = task_submission_cli._record_project_value(registration, 'project_id')
+    if project is None:
+        return None if recorded is None else PROJECT_MODE_MISMATCH
+    if (recorded != project.key or type(registration.common_dir) is not str or
+            os.path.dirname(registration.common_dir) != project.canonical_root):
+        return PROJECT_MODE_MISMATCH
+    try:
+        task_completion._check_worktree_env(
+            registration, expected_root=registration.root, current_head=None,
+            write_paths=None)
+    except Exception:
+        return PROJECT_MODE_MISMATCH
+    return None
+
+
+def _project_target(project, root, common_dir, branch):
+    from . import project_publish
+    return project_publish.ProjectTarget(root, common_dir, project.slug,
+                                         project.allowed_origins, project.key, branch)
+
+
+def _project_status(registration, project):
+    """A project worktree's status (head, clean), read only through the protected runner."""
+    from . import project_publish
+    return project_publish.read_worktree_status(_project_target(
+        project, registration.root, registration.common_dir, registration.branch))
+
+
+def _project_git_runner(project, d6):
+    """The publish-shaped protected runner for this project worktree."""
+    from . import project_git_runner, project_publish
+    identity = project_git_runner.CommitIdentity(PROJECT_COMMIT_NAME, PROJECT_COMMIT_EMAIL)
+    return project_publish.project_publish_runner(
+        _project_target(project, d6['root'], d6['common_dir'], d6['branch']),
+        identity=identity)
+
+
+def _project_gh_refused(*_args, **_kwargs):
+    """Stands in for every GitHub command line call in project mode."""
+    raise LLMToolError(PROJECT_GITHUB_CLI_UNSUPPORTED)
 
 
 def _publish_recorded_main_pin(record):
@@ -5917,15 +6067,17 @@ def _publish_task_scope_bases(git_runner, root, d6, bases, write_paths):
     return list(bases) + [base]
 
 
-def _publish_added_commits(git_runner, root, bases):
+def _publish_added_commits(git_runner, root, bases, *, check_grafts=True):
     """Return (commit, parents) for every commit HEAD adds over bases.
 
     Grafts are refused and replace refs ignored, so the walk sees what push
-    sends.
+    sends. check_grafts=False only with a project's protected runner, which
+    refuses a grafts file itself before each command (#2793 piece 3b).
     """
     try:
         # A graft file could rewrite the parents the walk reads.
-        task_completion._reject_legacy_grafts(root)
+        if check_grafts:
+            task_completion._reject_legacy_grafts(root)
     except Exception:
         raise _PublishRefusal('PUBLISH_COMMAND_FAILED') from None
     listed = _publish_command(git_runner, root,
@@ -6099,8 +6251,26 @@ def _adopt_remote_main_merge(git_runner, root, d6, changed, local_head, remote_h
 
 
 def _publish_task(record, d6, executor_task, *, git_runner=None,
-                  gh_runner=None, record_result_call=None):
-    """Commit scoped D6 changes, record the result, push and open or reuse a PR."""
+                  gh_runner=None, record_result_call=None, project=None):
+    """Commit scoped D6 changes, record the result, push and open or reuse a PR.
+
+    #2793 piece 3b: with ``project`` (a ProjectMode) ``git_runner`` is the
+    project's protected runner. Before any Git command a target branch other
+    than main refuses; a head behind the remote branch refuses
+    PUBLISH_NON_FAST_FORWARD (no adoption of a remote main merge); paths that
+    would trigger the guidance refresh refuse before staging; the result is
+    recorded for the project; then publish stops before any push.
+    """
+    if project is not None:
+        from . import project_target_branch_guard as branch_guard
+        try:
+            branch_guard.require_supported_target_branch(project.target_branch, False)
+        except Exception:
+            # An invalid or missing branch is refused the same way.
+            raise _PublishRefusal(
+                branch_guard.ProjectTargetBranchUnsupportedError.code) from None
+        if git_runner is None:
+            raise _PublishRefusal('PUBLISH_BINDING_UNAVAILABLE')
     git_runner = _publish_run_git if git_runner is None else git_runner
     gh_runner = _publish_run_gh if gh_runner is None else gh_runner
     task_id = record.get('task_id')
@@ -6158,7 +6328,10 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
         except Exception:
             raise _PublishRefusal('PUBLISH_COMMAND_FAILED') from None
         if getattr(ancestor, 'returncode', 1) != 0:
-            if not _adopt_remote_main_merge(git_runner, root, d6, changed, local_head, remote_head):
+            # #2793 piece 3b: no adoption in project mode; it reads llmtool's
+            # own trusted main and fetches with no protection.
+            if project is not None or not _adopt_remote_main_merge(
+                    git_runner, root, d6, changed, local_head, remote_head):
                 raise _PublishRefusal('PUBLISH_NON_FAST_FORWARD')
             local_head = remote_head
 
@@ -6173,6 +6346,10 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
     # effort), fetch only this validated pin now; other records and the
     # unauthenticated remote tip keep today's local-presence rule.
     def materialize_main(sha):
+        if project is not None:
+            # The network leg's exact-commit fetch, never the unprotected one.
+            _publish_command(git_runner, root, ['fetch', '--no-auto-gc', '--no-tags', 'origin', sha])
+            return True
         return task_completion.ensure_main_commit(root, sha)
 
     materialize = None
@@ -6182,7 +6359,9 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
     main_bases = []
     bases = _publish_base_commits(git_runner, root, remote_head, recorded_main,
                                   materialize=materialize, main_out=main_bases)
-    committed = _publish_added_commits(git_runner, root, bases)
+    # The protected runner refuses a grafts file before each of its commands.
+    grafts = {} if project is None else {'check_grafts': False}
+    committed = _publish_added_commits(git_runner, root, bases, **grafts)
     # #2534: commits the D6 already held when the integrator registered it
     # (base_sha) are branch history, not this Task's work. Judge them by the
     # net content they still differ from main by; judge every later commit
@@ -6190,7 +6369,7 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
     # judged one by one (fail closed).
     task_bases = _publish_task_scope_bases(git_runner, root, d6, bases, write_paths)
     scoped = (committed if task_bases is None else
-              _publish_added_commits(git_runner, root, task_bases))
+              _publish_added_commits(git_runner, root, task_bases, **grafts))
     task_paths = set(changed)
     out_of_scope = set()
     scan_error = None
@@ -6208,6 +6387,10 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
     if scan_error is not None:
         raise scan_error
     _publish_screen_commits(git_runner, root, committed)
+    if project is not None and any(
+            path in guidance_refresh.GUIDANCE_FILES for path in task_paths):
+        # The guidance refresh is llmtool's own; refused before staging.
+        raise _PublishRefusal(PROJECT_GUIDANCE_UNSUPPORTED)
 
     task_commits = list(scoped)
     if changed:
@@ -6226,7 +6409,7 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
             ['rev-parse', '--verify', 'HEAD']).strip()
         # The commit this publish just made gets the same screen before it is
         # recorded or pushed: it must be the one commit over the old head.
-        own = _publish_added_commits(git_runner, root, [previous_head])
+        own = _publish_added_commits(git_runner, root, [previous_head], **grafts)
         if len(own) != 1 or own[0][0] != local_head or own[0][1] != [previous_head]:
             raise _PublishRefusal('PUBLISH_COMMAND_FAILED')
         _publish_screen_commits(git_runner, root, own)
@@ -6239,7 +6422,7 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
     if not changed and not committed and local_head in main_bases:
         raise _no_new_commit_refusal()
 
-    if any(path in guidance_refresh.GUIDANCE_FILES for path in task_paths):
+    if project is None and any(path in guidance_refresh.GUIDANCE_FILES for path in task_paths):
         title, _ = _publication_text(record, executor_task, branch)
         try:
             refreshed = guidance_refresh.refresh_guidance_hashes(
@@ -6262,8 +6445,9 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
     if changed or d6.get('recorded_result_head') != local_head:
         try:
             record_result_call = _record_d6_result if record_result_call is None else record_result_call
+            project_kwargs = {} if project is None else {'project': project.key}
             recorded = record_result_call(task_id=executor_task, canonical_root=canonical_root,
-                                          root=root, write_paths=write_paths)
+                                          root=root, write_paths=write_paths, **project_kwargs)
         except Exception as exc:
             code = _lifecycle_error_code(exc)
             raise _PublishRefusal(
@@ -6272,6 +6456,13 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
         if recorded not in (None, local_head):
             raise _PublishRefusal('PUBLISH_RESULT_RECORD_FAILED')
 
+    if project is not None:
+        # #2793 piece 3b: writing to a project's repository has no Owner
+        # authorization. Nothing is pushed and no GitHub command line call or
+        # pull request lookup is made.
+        raise _PublishRefusal(PROJECT_PUSH_NOT_AUTHORIZED,
+                              message=PROJECT_PUSH_NOT_AUTHORIZED_MESSAGE,
+                              details={'head': local_head})
     if remote_head != local_head:
         _publish_command(git_runner, root,
             ['push', 'origin', f'HEAD:refs/heads/{branch}'],
@@ -8810,11 +9001,18 @@ def _pr_number(record, requested):
     return claims[-1].get('pr') if claims and type(claims[-1]) is dict else None
 
 
-def _d6_snapshot(record, executor_task, allow_cwd_fallback=False, cwd=None):
+def _d6_snapshot(record, executor_task, allow_cwd_fallback=False, cwd=None, *, project=None):
+    """The D6 binding and status, or D6_BINDING_UNAVAILABLE with a code.
+
+    #2793 piece 3b: the worktree registration's project is checked against the
+    mode (_project_registration_refusal) after its file is read and before any
+    Git command. In project mode the status is read only through the
+    protected runner, which judges the worktree's settings before each read.
+    """
     completion = record.get('completion') or {}
     evidence = completion.get('evidence') or {}
     common_dir = evidence.get('common_dir')
-    if type(common_dir) is not str and allow_cwd_fallback:
+    if type(common_dir) is not str and allow_cwd_fallback and project is None:
         try:
             cmd = ['git', 'rev-parse', '--path-format=absolute', '--git-common-dir']
             proc = subprocess.run(
@@ -8830,7 +9028,11 @@ def _d6_snapshot(record, executor_task, allow_cwd_fallback=False, cwd=None):
         registration = task_completion.read_d6_registration(
             executor_task, common_dir,
             allowed_states=task_completion._D6_EVIDENCE_STATES)
-        snapshot = task_completion.collect_git_snapshot(registration.root)
+        mode_code = _project_registration_refusal(registration, project)
+        if mode_code is not None:
+            return {'state': 'D6_BINDING_UNAVAILABLE', 'code': mode_code}
+        snapshot = (task_completion.collect_git_snapshot(registration.root)
+                    if project is None else _project_status(registration, project))
     except Exception as exc:
         return {'state': 'D6_BINDING_UNAVAILABLE',
                 'code': _refusal(exc, 'completion_code')}
@@ -11265,7 +11467,8 @@ def _continuation_empty_refusal(task_id):
             'next': 'REFUSED', 'codes': [CONTINUATION_RESULT_EMPTY], 'acked': []}
 
 
-def _repair_chain_refusal(record, store, executor_task, d6, *, main_commit_call=None):
+def _repair_chain_refusal(record, store, executor_task, d6, *, main_commit_call=None,
+                          project=None):
     """#1019: completion's repair chain check, applied before advance dispatches.
 
     Return None, or the code to refuse with. A dirty D6 refuses when the latest
@@ -11279,6 +11482,10 @@ def _repair_chain_refusal(record, store, executor_task, d6, *, main_commit_call=
     part of the chain and is never judged as having moved the head. Any doubt
     refuses. Writes no Task record. main_commit_call replaces
     task_completion.ensure_main_commit (#1019: a plan never fetches).
+
+    #2793 piece 3b: with ``project`` the check has no protected form yet: a
+    chain with PM continuation repairs, or one the full check would judge,
+    refuses PROJECT_REPAIR_CHAIN_UNSUPPORTED before any fetch or Git read.
     """
     developer = record.get('developer')
     if (type(developer) is not dict or developer.get('state') != 'DEVELOPER_RESPONDED' or
@@ -11309,6 +11516,8 @@ def _repair_chain_refusal(record, store, executor_task, d6, *, main_commit_call=
                 claim_entries.append(entry)
         members = task_submission_cli._continuation_repair_members(
             record, store, executor_task)
+        if project is not None and members:
+            return PROJECT_REPAIR_CHAIN_UNSUPPORTED
 
         def chain_order(entries):
             if not members:
@@ -11329,6 +11538,8 @@ def _repair_chain_refusal(record, store, executor_task, d6, *, main_commit_call=
                 moved = True
         if not moved:
             return None
+        if project is not None:
+            return PROJECT_REPAIR_CHAIN_UNSUPPORTED
         main_sha = task_completion.read_authenticated_main_sha()
         if not (main_commit_call or task_completion.ensure_main_commit)(root, main_sha):
             return 'MAIN_PIN_COMMIT_MISSING'
@@ -12023,6 +12234,17 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         # read. A CLOSED Task keeps its read-only record path; the per-action
         # guard refuses its every external action.
         return _advance_refused(task_id, lineage_refusal)
+    # #2793 piece 3b: project mode is decided once, before any worktree read.
+    try:
+        project = _project_mode(record)
+    except _ProjectModeRefused as refused:
+        return _advance_refused(task_id, refused.code)
+    if project is not None and (merge or pr_number is not None or integration_pr is not None or
+                                executor_task is not None or
+                                _pr_number(record, None) is not None):
+        # A merge, a bound pull request or an executor override has no
+        # protected form yet in project mode.
+        return _advance_refused(task_id, PROJECT_STEP_UNSUPPORTED)
     ack_context['read_outcomes'] = read_outcomes
     ack_context['github_get'] = (task_completion._github_get if github_get is None
                                  else github_get)
@@ -12052,10 +12274,34 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     get = task_completion._github_get if github_get is None else github_get
     if using_executor_task:
         d6 = _d6_snapshot(record, executor_task, allow_cwd_fallback=True, cwd=cwd)
+    elif project is not None:
+        d6 = (_d6_snapshot(record, executor_task, project=project)
+              if type(executor_task) is str else
+              {'state': 'D6_BINDING_UNAVAILABLE', 'code': 'D6_BINDING_UNAVAILABLE'})
+        if d6.get('state') == 'D6_BINDING_UNAVAILABLE':
+            code = d6.get('code') if type(d6.get('code')) is str else 'D6_BINDING_UNAVAILABLE'
+            return _advance_refused(task_id, code)
+        try:
+            project_runner = _project_git_runner(project, d6)
+        except Exception as exc:
+            return _advance_refused(task_id, _refusal(exc, 'completion_code'))
+        # Every Git command of this step in the worktree goes through the
+        # protected runner; the GitHub command line tool is never called.
+        publish_git_runner = (_plan_runner(project_runner, gh=False) if plan else
+                              _guarded_runner(guard, project_runner, gh=False))
+        installed_git_runner = publish_git_runner
+        publish_gh_runner = merge_gh_runner = label_gh_runner = _project_gh_refused
+        chain_kwargs = dict(chain_kwargs, project=project)
     else:
         d6 = _d6_snapshot(record, executor_task) if type(executor_task) is str else None
+    if type(d6) is dict and d6.get('code') == PROJECT_MODE_MISMATCH:
+        # Own mode on a worktree record that names a project.
+        return _advance_refused(task_id, PROJECT_MODE_MISMATCH)
     recovered_pr = False
-    if (number is None and type(d6) is dict and d6.get('dirty') is False and
+    # #2793 piece 3b: the lookup of an already published PR is left out in
+    # project mode (it calls the GitHub command line tool in the worktree).
+    if (project is None and
+            number is None and type(d6) is dict and d6.get('dirty') is False and
             type(d6.get('root')) is str and d6.get('root') and
             type(d6.get('branch')) is str and d6.get('branch') and
             type(d6.get('result_head')) is str and
@@ -12276,6 +12522,11 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     except selfdev_test_backend.SelfdevTestBackendError as exc:
         ack_context['failed'] = True
         return _advance_refused(task_id, exc.code)
+    if project is not None and step != 'PUBLISH':
+        # #2793 piece 3b: only the publish step has a protected form so far.
+        refused = _advance_refused(task_id, PROJECT_STEP_UNSUPPORTED)
+        refused['decided_step'] = step
+        return refused
     result, codes, refusal_dict = None, [], None
     redispatch_reason = None
     redispatch_from = None       # #3227: version of the claim whose refusal caused it
@@ -13327,7 +13578,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         try:
             result = _publish_task(record, d6, executor_task,
                 git_runner=publish_git_runner, gh_runner=publish_gh_runner,
-                record_result_call=record_result_call)
+                record_result_call=record_result_call,
+                **({} if project is None else {'project': project}))
         except _PublishRefusal as exc:
             return _publish_refusal_result(store, task_id, exc)
         except Exception:
