@@ -16,6 +16,7 @@ records on main with no additional Git call.
 """
 import dataclasses
 import hashlib
+import inspect
 import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
@@ -408,10 +409,13 @@ class AgyDelegateCarryTests(unittest.TestCase):
             status, task, events, _prompts = harness._run_agy_delegate(
                 summary=REPLY, worktree_diff=worktree_diff,
                 record_fields={'source_sha': BASE}, task_fields=task_fields)
-        return status, task, events, bases, git.call_count, committed.call_count
+        # Each Git command by name: main's own call (the skill card delivery
+        # checks its commit is present) is counted apart from the carry's.
+        commands = [call.args[1][0] for call in git.call_args_list]
+        return status, task, events, bases, commands, committed.call_count
 
     def test_spec_correction_original_records_the_carried_result(self):
-        status, task, events, bases, git_calls, committed_calls = self._run(
+        status, task, events, bases, git_commands, committed_calls = self._run(
             {'continues': PREDECESSOR, 'response': _psc_response('agy')})
         developer = task['developer']
         evidence = developer['direct_result_callback']['evidence']
@@ -428,18 +432,42 @@ class AgyDelegateCarryTests(unittest.TestCase):
         self.assertEqual((evidence['executor_native_session'], evidence['test_policy']),
                          ('VERIFIED', 'LOCAL'))
         self.assertEqual(developer['reported'], {'summary': REPLY})
-        self.assertEqual((bases, git_calls, committed_calls),
-                         ([self.HEAD, self.HEAD, BASE], 1, 1))
+        self.assertEqual((bases, git_commands, committed_calls),
+                         ([self.HEAD, self.HEAD, BASE], ['cat-file', 'merge-base'], 1))
 
     def test_other_run_records_the_main_answer_with_no_additional_git_call(self):
-        status, task, events, bases, git_calls, committed_calls = self._run()
+        status, task, events, bases, git_commands, committed_calls = self._run()
         developer = task['developer']
         self.assertEqual(status, 0)
         self.assertEqual(len(events), 1)
         self.assertEqual((developer['state'], developer['source_sha'], developer['artifact']),
                          ('DEVELOPER_RESPONDED', self.HEAD, ''))
         self.assertNotIn('carried_result', developer['direct_result_callback']['evidence'])
-        self.assertEqual((bases, git_calls, committed_calls), ([self.HEAD], 0, 0))
+        # Only main's own Git call: the carry adds none.
+        self.assertEqual((bases, git_commands, committed_calls), ([self.HEAD], ['cat-file'], 0))
+
+
+class GwAgentDelegateCarryTests(unittest.TestCase):
+    """The home LLM delegate writes the carry inside the result write step."""
+
+    def test_carry_write_keeps_the_hook_armed_until_the_result_is_recorded(self):
+        source = inspect.getsource(cli.run_task_gw_agent_delegate)
+        armed = source.index('partial_restore=partial_hook)')
+        carry = source.index("_route_committed_carry(\n                    'gw-agent'")
+        main_write = source.index('developer=developer, completion=completion)')
+        cleared = source.rindex('partial_hook = None')
+        # Same try as the main write (so an interrupted carry write is handled
+        # as one), the dispatch model replaces the served one, the route's
+        # final reply decides a marker, and the hook is cleared only after.
+        self.assertLess(armed, carry)
+        self.assertLess(carry, main_write)
+        self.assertLess(main_write, cleared)
+        self.assertNotIn('partial_hook = None', source[armed:carry])
+        self.assertNotIn('return ', source[carry:main_write])
+        self.assertIn("dispatch_model=expected_developer.get('model')",
+                      source[carry:main_write])
+        self.assertIn("getattr(result, 'summary', None)", source[carry:main_write])
+        self.assertEqual(source.count('return run_task_direct_result_event('), 1)
 
 
 if __name__ == '__main__':

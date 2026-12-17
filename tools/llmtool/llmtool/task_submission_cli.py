@@ -12633,21 +12633,20 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     # restored before its failure record (_gw_agent_run_ended decides); one in
     # doubt keeps every write.
     # #4344: a spec correction original whose run changed nothing carries the
-    # lineage's committed result, as the Claude route does. The run made no
-    # edit, so there is nothing to restore; any other run, or a carry that
-    # fails a check or the gate, writes the main record below.
-    if _write_route_committed_carry(store, task['task_id'], expected_developer,
-                                    _route_committed_carry(
-                                        'gw-agent', task, store, registration, snapshot,
-                                        developer, completion, result, write_paths,
-                                        getattr(result, 'summary', None),
-                                        dispatch_model=expected_developer.get('model'))):
-        partial_hook = None
-        return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
+    # lineage's committed result, as the Claude route does. That write shares
+    # this step: the hook stays armed through it and is cleared below once the
+    # result is recorded. Any other run, or a carry that fails a check or the
+    # gate, writes the main record (a run that is not a spec correction
+    # original makes no Git call for the carry).
     try:
-        store.compare_and_update(
-            task['task_id'], expected={'developer': expected_developer},
-            developer=developer, completion=completion)
+        if not _write_route_committed_carry(
+                store, task['task_id'], expected_developer, _route_committed_carry(
+                    'gw-agent', task, store, registration, snapshot, developer,
+                    completion, result, write_paths, getattr(result, 'summary', None),
+                    dispatch_model=expected_developer.get('model'))):
+            store.compare_and_update(
+                task['task_id'], expected={'developer': expected_developer},
+                developer=developer, completion=completion)
     except Exception as exc:
         _write_store_invalid_refusal(exc)
         recorded = _gw_agent_result_recorded(store, task, developer)
