@@ -276,9 +276,12 @@ def _publish_command(runner, root, args, *, code='PUBLISH_COMMAND_FAILED', cause
         result = runner(root, args)
     except Exception as exc:
         if project_push:
-            from .project_git_network import PushRefused
-            if isinstance(exc, PushRefused) and exc.cause in _PUSH_CAUSE_HINTS:
-                raise _publish_push_refusal(code, exc.cause, exc.reason) from None
+            from .project_git_runner import ProjectGitError
+            if isinstance(exc, ProjectGitError) and exc.code == 'PROJECT_GIT_PUSH_FAILED':
+                word = getattr(exc, 'cause', None)
+                if isinstance(word, str) and word in _PUSH_CAUSE_HINTS:
+                    raise _publish_push_refusal(
+                        code, word, getattr(exc, 'reason', None)) from None
         if cause:
             raise _publish_push_refusal(code, _publish_push_cause(exc=exc)) from None
         raise _PublishRefusal(code) from None
