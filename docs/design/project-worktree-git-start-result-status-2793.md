@@ -29,7 +29,7 @@ and gives each one a treatment, and cuts the work into six pieces.
    call or program start, and never treat the Task as one of llmtool's
    own.
 2. Refuses a project Task at Developer start unless the selected project
-   is the Task's project. In work.
+   is the Task's project. Merged, in pull request 4507.
 3. Moves the reads that a result needs onto the protected runner.
 4. Hardens the macOS probe. Its first part is merged, in pull request
    4485: every Python probe of the macOS write boundary now starts
@@ -47,11 +47,11 @@ and gives each one a treatment, and cuts the work into six pieces.
    code, and the piece is cut when one is met.
 6. The project's own checks, which follow the page
    [a13-project-tests-wiring-plan-2793.md](a13-project-tests-wiring-plan-2793.md)
-   in this folder.
+   in this folder. In work: its code pieces (a private export of the commit, the run of one check, and the store of results) are in pull requests under issue 2793.
 
-Pieces 3, 5 and 6 are not started; piece 6 is to run the project's own
-checks on the Owner's Mac with network allowed, as the Owner decided
-(relayed on issue 2793).
+Piece 3 is not started; piece 5 is deferred; piece 6 is in work and runs
+the project's own checks on the Owner's Mac with network allowed, as the
+Owner decided (relayed on issue 2793).
 
 ## Until then
 
