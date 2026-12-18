@@ -8025,30 +8025,51 @@ def _git_pointer_common_dir(root):
     return os.path.realpath(os.path.join(git_dir, common))
 
 
+# The start binding's project for a caller that could not read its Task
+# (#4478 security v91 F1): _project_start_check takes it from the record.
+_PROJECT_FROM_RECORD = object()
+
+
 def _project_start_check(requested_root, executor_task_id, task_project):
     """The start binding's project worktree check, before its first Git read (#4478 F1).
 
     ``task_project`` is the Task's project, given only for a Task naming one;
-    for any other call nothing is read here and the binding goes on exactly
-    as on main. For a project Task the registration is found by file reads
-    only (the root's ``.git`` pointer, then the owner-only registry record);
-    the record must be the Task's project's (_project_worktree, whose
-    refusals keep their codes) and its root the requested root, and
-    _project_worktree_check then runs on the registered root and common
-    directory. An unreadable pointer or record refuses
-    D6_SOURCE_BINDING_MISMATCH. Every refusal is a pre-launch refusal with its
-    fixed code, and no Git was started in the worktree.
+    for an own Task nothing is read here and the binding goes on exactly as
+    on main. Every call in this module passes it (_binding_project, or
+    _store_binding_project for a caller holding no Task record; pinned by
+    test_project_result_settings_gate_4478). For a project Task the
+    registration is found by file reads only (the root's ``.git`` pointer,
+    then the owner-only registry record); the record must be the Task's
+    project's (_project_worktree, whose refusals keep their codes) and its
+    root the requested root, and _project_worktree_check then runs on the
+    registered root and common directory. An unreadable pointer or record
+    refuses D6_SOURCE_BINDING_MISMATCH.
+
+    ``_PROJECT_FROM_RECORD`` (#4478 security v91 F1) is passed when the
+    caller could not read the Task, or by a guard that adds no Task read
+    (_refuse_other_route_session_for_dispatch): the project is then the
+    record's own. A record that cannot be read or holds neither project
+    value goes on as on main; any other record is checked as its project's,
+    so neither path can skip the check. Every refusal is a pre-launch
+    refusal with its fixed code, and no Git was started in the worktree.
     """
     if task_project is None:
         return
+    root = os.path.realpath(requested_root)
     try:
-        root = os.path.realpath(requested_root)
         registration = task_completion.read_d6_registration(
             executor_task_id, _git_pointer_common_dir(root))
     except Exception:
+        if task_project is _PROJECT_FROM_RECORD:
+            return
         raise _prelaunch_error('D6_SOURCE_BINDING_MISMATCH: the project worktree '
                                'registration could not be read; no Git was started',
                                'D6_SOURCE_BINDING_MISMATCH') from None
+    if task_project is _PROJECT_FROM_RECORD:
+        task_project = _record_project_value(registration, 'project_id')
+        if (task_project is None and
+                _record_project_value(registration, 'llmtool_environment') is None):
+            return
     try:
         _project_worktree({'project_id': task_project}, registration)
     except LLMToolError as exc:
@@ -8074,6 +8095,33 @@ def _binding_project(task):
     """
     project = task.get('project_id') if type(task) is dict else None
     return {} if project is None else {'task_project': project}
+
+
+def _store_binding_project(args, store):
+    """_binding_project of the Task ``args`` names, read from ``store`` (#4478 v91 F1).
+
+    For the start-binding callers that hold no Task record (the repair-cap
+    probes and the other-route session guard). A readable own Task gives {},
+    the call of main. An unreadable Task gives _PROJECT_FROM_RECORD, and the
+    binding then finds the project from its record (_project_start_check),
+    so no read failure can skip the check.
+    """
+    try:
+        task = store.get(getattr(args, 'task_id', None))
+    except Exception:
+        return {'task_project': _PROJECT_FROM_RECORD}
+    if type(task) is not dict:
+        return {'task_project': _PROJECT_FROM_RECORD}
+    return _binding_project(task)
+
+
+def _reraise_project_refusal(exc):
+    """Re-raise a project worktree check refusal a caller would otherwise absorb.
+
+    A refusal stops the step before any further Git (#4478 v91 F1).
+    """
+    if getattr(exc, 'project_worktree_refusal', False):
+        raise exc
 
 
 def _result_project_gate(task, executor_task_id, common_dir):
@@ -13275,7 +13323,8 @@ def _direct_child_liveness(execution):
 def _direct_recovery_binding(args, record, developer, identity):
     try:
         registration, snapshot = _delegate_d6_binding(args, **_binding_project(record))
-    except Exception:
+    except Exception as exc:
+        _reraise_project_refusal(exc)
         raise LLMToolError('DIRECT_CHILD_D6_BINDING_UNVERIFIED') from None
     completion = record.get('completion') or {}
     executor = developer.get('executor_task_id') or completion.get('executor_task_id')
@@ -14622,7 +14671,7 @@ def _check_delegate_repair_cap(args, store, d6_binding=None):
     new_ec2_ids = set()
     legacy_ec2_ids = set()
     newest_assignment = None
-    d6_unchanged = _d6_unchanged_probe(args, d6_binding)
+    d6_unchanged = _d6_unchanged_probe(args, d6_binding, store)
 
     d6_records = []
     records_by_id = {}
@@ -14769,8 +14818,12 @@ def _recorded_start_failure(record):
         return False
 
 
-def _d6_unchanged_probe(args, d6_binding):
-    """d6_unchanged(source_sha, write_paths=None) for the delegated D6, evaluated lazily once."""
+def _d6_unchanged_probe(args, d6_binding, store=None):
+    """d6_unchanged(source_sha, write_paths=None) for the delegated D6, evaluated lazily once.
+
+    #4478 v91 F1: a lazy binding passes the Task's project (from ``store``)
+    and a project worktree check refusal is raised, not counted as a doubt.
+    """
     d6_state = []
 
     def d6_unchanged(source_sha, write_paths=None):
@@ -14779,13 +14832,15 @@ def _d6_unchanged_probe(args, d6_binding):
         if not d6_state:
             try:
                 binding = (d6_binding if d6_binding is not None
-                           else _delegate_d6_binding(args))
+                           else _delegate_d6_binding(
+                               args, **_store_binding_project(args, store)))
                 registration, snapshot = binding
                 changed_paths, raw = task_completion._worktree_diff(
                     registration.root, snapshot.head)
                 status_paths = set(_git_status_paths(registration.root))
                 d6_state.append((snapshot.head, not changed_paths and not raw, status_paths))
-            except Exception:
+            except Exception as exc:
+                _reraise_project_refusal(exc)
                 d6_state.append((None, False))
         head, clean = d6_state[0][:2]
         status_paths = d6_state[0][2] if len(d6_state[0]) > 2 else set()
@@ -14863,7 +14918,7 @@ def _formal_pass_at_repair_head(args, store, d6_binding, current_task_id):
     try:
         executor_task = getattr(args, 'executor_task', None)
         if d6_binding is None:
-            d6_binding = _delegate_d6_binding(args)
+            d6_binding = _delegate_d6_binding(args, **_store_binding_project(args, store))
         head = getattr(d6_binding[1], 'head', None)
         if (type(executor_task) is not str or type(head) is not str or
                 re.fullmatch(r'[0-9a-f]{40}', head) is None):
@@ -14901,7 +14956,8 @@ def _formal_pass_at_repair_head(args, store, d6_binding, current_task_id):
                 review_classify.formal_result_word(result) == review_classify.WORD_PASS and result.get('head') == head and
                 type(record.get('task_id')) is str and
                 result.get('task_id') == record.get('task_id'))
-    except Exception:
+    except Exception as exc:
+        _reraise_project_refusal(exc)
         return False
 
 
@@ -15152,8 +15208,9 @@ def _check_repair_rca(args, store, d6_binding, newest_assignment, *, covered=Fal
                                'DELEGATE_HIGH_DEBUG_TASK_INVALID') from None
     if d6_binding is None:
         try:
-            d6_binding = _delegate_d6_binding(args)
+            d6_binding = _delegate_d6_binding(args, **_store_binding_project(args, store))
         except Exception as exc:
+            _reraise_project_refusal(exc)
             raise _d6_binding_prelaunch_error(exc) from None
     _registration, snapshot = d6_binding
     current_head = getattr(snapshot, 'head', None)
@@ -15221,7 +15278,7 @@ def _check_chain_repair_count(args, store, d6_binding, policy, view):
     """The chain-wide Developer repair cap over every view member but the Task."""
     task_id = getattr(args, 'task_id', None)
     executor_task = getattr(args, 'executor_task', None)
-    same_d6 = _d6_unchanged_probe(args, d6_binding)
+    same_d6 = _d6_unchanged_probe(args, d6_binding, store)
     counted, new_ec2_ids, legacy_ec2_ids, newest_assignment = [], set(), set(), None
     stamps = {}
     for member_id in sorted(view['members']):
@@ -15514,11 +15571,16 @@ def _refuse_other_route_session_for_dispatch(args, route):
     """Refuse a dispatch whose D6 holds another route's session, before it runs.
 
     The pre-launch check is read-only. A D6 binding failure is left to the route
-    delegate, which refuses it unchanged before it starts a run.
+    delegate, which refuses it unchanged before it starts a run. #4478 v91
+    F1: the binding takes the project from the D6 record it binds (file
+    reads only, so this guard adds no Task read), and a project worktree
+    check refusal keeps its code and stops here, before any Git.
     """
     try:
-        registration, _snapshot = _delegate_d6_binding(args)
-    except Exception:
+        registration, _snapshot = _delegate_d6_binding(
+            args, task_project=_PROJECT_FROM_RECORD)
+    except Exception as exc:
+        _reraise_project_refusal(exc)
         return
     _refuse_other_route_d6_session(registration, route)
 

@@ -15,6 +15,10 @@ Pinned:
 - F1: a project Task's start binding finds its registration by file reads
   and runs the check before its first Git read; a clean filter refuses there
   and its marker is not written. An own Task's binding reads no pointer.
+- Security v91 F1: every call of the start binding in the module passes the
+  Task's project (or has the record give it); run_task_delegate for the home
+  LLM (gw-agent) and OpenCode and the repair-cap probes refuse before any
+  Git, and a Task that cannot be read still binds as its record's project.
 - F2: after an OpenCode run and after a Codex run (normal and recovery
   path), the check runs before the first Git read; a setting the Developer
   wrote during the run refuses with the runner's code and no marker.
@@ -28,8 +32,10 @@ test reaches the network; the origin below is a fixed example address that is
 never contacted.
 """
 
+import ast
 import contextlib
 import copy
+import inspect
 import io
 import os
 import subprocess
@@ -487,6 +493,65 @@ class StartBindingTests(_DeveloperCase):
         self.assertEqual(cli._delegate_d6_binding(self.args('codex')),
                          (self.registration, self.snapshot))
         self.assertEqual(self.reads, [self.root])
+
+
+class StartBindingCallerTests(_DeveloperCase):
+    """Security v91 F1: no caller of the start binding can skip the check."""
+
+    def setUp(self):
+        super().setUp()
+        self.plant_clean_filter()
+        self.patch(task_completion, 'read_d6_registration', return_value=self.registration)
+
+    def assert_refused(self, call):
+        with self.assertRaises(LLMToolError) as caught:
+            call()
+        self.assertEqual(caught.exception.code, project_git_runner.SETTING_REFUSED)
+        self.assertEqual(self.reads, [])
+        self.assertFalse(self.marker.exists())
+
+    def test_run_task_delegate_home_llm_and_opencode_refuse_before_any_git(self):
+        self.patch(cli, '_check_delegate_repair_cap',
+                   side_effect=AssertionError('repair cap reached'))
+        self.patch(cli, 'run_task_gw_agent_delegate',
+                   side_effect=AssertionError('route delegate reached'))
+        self.patch(cli, 'run_task_opencode_delegate',
+                   side_effect=AssertionError('route delegate reached'))
+        for route, mode in (('gw-agent', 'direct'), ('opencode', 'proposal')):
+            with self.subTest(route=route):
+                args = self.args(route)
+                args.mode = mode
+                store = _DelegateStore(delegate_task(route))
+                self.assert_refused(lambda: cli.run_task_delegate(args, store=store))
+                self.assertIsNone(store.record['developer'])
+
+    def test_repair_cap_paths_refuse_before_any_git(self):
+        args = self.args('codex')
+        store = _DelegateStore(delegate_task('codex'))
+        self.assert_refused(lambda: cli._d6_unchanged_probe(args, None, store)(SOURCE_SHA))
+        self.assert_refused(lambda: cli._formal_pass_at_repair_head(
+            args, store, None, TASK_ID))
+        # A Task that cannot be read still binds as its record's project.
+        self.assert_refused(lambda: cli._d6_unchanged_probe(args, None, None)(SOURCE_SHA))
+        self.assert_refused(lambda: cli._delegate_d6_binding(
+            args, **cli._store_binding_project(args, None)))
+
+    def test_every_start_binding_call_passes_the_task_project(self):
+        tree = ast.parse(inspect.getsource(cli))
+        passers = {'_binding_project', '_store_binding_project'}
+        calls = [node for node in ast.walk(tree)
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and
+                 node.func.id == '_delegate_d6_binding']
+        self.assertGreaterEqual(len(calls), 13)
+        for node in calls:
+            with self.subTest(line=node.lineno):
+                passed = [keyword for keyword in node.keywords
+                          if keyword.arg == 'task_project' or (
+                              keyword.arg is None and
+                              isinstance(keyword.value, ast.Call) and
+                              isinstance(keyword.value.func, ast.Name) and
+                              keyword.value.func.id in passers)]
+                self.assertEqual(len(passed), 1)
 
 
 class AfterRunTests(_DeveloperCase):
