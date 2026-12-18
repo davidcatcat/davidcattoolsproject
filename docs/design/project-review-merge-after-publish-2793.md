@@ -335,19 +335,22 @@ and injected readers, never a real project.
    section 2, through `review_dispatch.dispatch_review`'s project
    handling. First settle in code the section 2 opens on the pull
    request read and the worktree snapshot. Every other step stays
-   `PROJECT_STEP_UNSUPPORTED`.
+   `PROJECT_STEP_UNSUPPORTED`. Merged, in pull request 4546.
 2. **Merge decision.** In a new module, build the inputs of section 3
    from the `project_check_store` record, the trust and the review
    record, and call `project_merge_gate.decide_project_merge`. It has no
    caller yet. Its tests pin a refusal for each missing, stale or
-   mismatched input.
+   mismatched input. Merged, in pull request 4536.
 3. **Merge call.** Add the exact-head merge to `project_publish.py`
    behind the rules of section 4. It has no caller yet. Its tests trace
    every GitHub call and check that it names the project's repository.
+   Merged, in pull request 4537.
 4. **Wiring the merge.** Advance's merge in project mode calls pieces 2
    and 3 in that order and stops on any refusal. Its first real use
-   waits for the Owner's word naming the repository.
-5. **One review repair.** Section 5, after piece 4.
+   waits for the Owner's word naming the repository. Merged, in pull
+   request 4540.
+5. **One review repair.** Section 5, after piece 4. Merged, in pull
+   request 4550.
 
 Out of scope:
 
@@ -362,3 +365,9 @@ Out of scope:
 - labels, comments and closing pull requests in a project's repository;
 - merges by any other path than advance;
 - any change to llmtool's own merge path.
+
+With these pieces, the project review and merge chain is complete on
+main. A project pull request follows the same formal review setting as
+llmtool's own, as the Owner's answer recorded on issue 2793, comment
+7846691164. The earlier sections describe the design as proposed
+before these pieces.
