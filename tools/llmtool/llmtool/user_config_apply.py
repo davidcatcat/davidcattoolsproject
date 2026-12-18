@@ -7,6 +7,10 @@ the plan from the current state and writes only when the rebuilt digest is
 still the confirmed one; a stale digest refuses with one fixed code and
 writes no planned file.
 
+A plan may also carry ``single-ai-mode.json`` when its input has the optional
+``single_ai_mode`` field; it is written under the same target, lock and
+digest checks as the two base files.
+
 Writes go through ``project_atomic_write.write_project_file`` (an exclusive
 0600 temporary file in the destination directory, synced and renamed), so
 each target holds either its old bytes or its planned bytes.  A file the plan
@@ -170,7 +174,8 @@ def _check_target(directory, name):
     real (non-symlink) directory, the target's parent resolves to it and the
     target, when present, is a regular non-symlink file.  Nothing is written.
     """
-    if name not in user_config_plan.PLANNED_FILES:
+    if (name not in user_config_plan.PLANNED_FILES and
+            name != user_config_plan.SINGLE_AI_MODE_FILE):
         raise _refuse()
     base = os.path.realpath(os.fspath(directory))
     if os.path.islink(os.fspath(directory)) or not os.path.isdir(base):

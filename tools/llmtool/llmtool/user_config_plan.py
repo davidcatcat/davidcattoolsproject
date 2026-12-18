@@ -6,8 +6,13 @@ directory and returns what the wizard would create or update.  It writes
 nothing: it creates no file or directory, takes no lock, starts no process
 and uses no network.
 
-The plan covers exactly two files in the per-user configuration directory
-(``user_config_paths.user_config_dir``) and nothing else:
+The plan covers the two base files in the per-user configuration directory
+(``user_config_paths.user_config_dir``) and, only when the input carries the
+optional boolean ``single_ai_mode``, the user setting
+``single-ai-mode.json``.  A present ``single_ai_mode`` field requires the
+configuration directory to be the home's ``.config/llmtool`` (the only
+directory the setting reader uses), or the plan refuses with
+``USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH``:
 
 * ``worker-dispatch.json``, the per-user worker dispatch policy.  When it is
   absent the plan creates the all-paused policy of
@@ -19,6 +24,9 @@ The plan covers exactly two files in the per-user configuration directory
   declared fields are set; every other key keeps its value.  No route is
   added: a ``gw-agent`` profile is only planned for a file that already has
   a ``gw-agent`` route.
+* ``single-ai-mode.json``, only when ``single_ai_mode`` is present in the
+  input: the exact JSON object holding that boolean.  Existing bytes equal
+  to the planned bytes are kept; any other present file is replaced.
 
 Existing files are judged by their real loaders, never by a copy of their
 rules here:
@@ -88,6 +96,8 @@ INPUT_SCHEMA_VERSION = 1
 
 POLICY_FILE = 'worker-dispatch.json'
 ROUTES_FILE = 'developer-routes.json'
+SINGLE_AI_MODE_FILE = 'single-ai-mode.json'
+SINGLE_AI_MODE_KEY = 'single_ai_mode'
 PLANNED_FILES = (POLICY_FILE, ROUTES_FILE)
 
 #: Environment variable name reported when XDG_CONFIG_HOME is not set (the
@@ -105,6 +115,8 @@ USER_CONFIG_PLAN_INPUT_TOO_DEEP = 'USER_CONFIG_PLAN_INPUT_TOO_DEEP'
 USER_CONFIG_PLAN_INPUT_TOO_LARGE = 'USER_CONFIG_PLAN_INPUT_TOO_LARGE'
 USER_CONFIG_PLAN_DIR_INVALID = 'USER_CONFIG_PLAN_DIR_INVALID'
 USER_CONFIG_PLAN_ROUTE_ABSENT = 'USER_CONFIG_PLAN_ROUTE_ABSENT'
+USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH = (
+    'USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH')
 
 OWN_CODES = frozenset((
     USER_CONFIG_PLAN_FAILED,
@@ -114,6 +126,7 @@ OWN_CODES = frozenset((
     USER_CONFIG_PLAN_INPUT_TOO_LARGE,
     USER_CONFIG_PLAN_DIR_INVALID,
     USER_CONFIG_PLAN_ROUTE_ABSENT,
+    USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH,
 ))
 
 # Codes of the readers and loaders this module calls.
@@ -158,7 +171,9 @@ STRING = 'string'
 NULLABLE_STRING = 'nullable-string'
 INTEGER = 'integer'
 STRING_LIST = 'string-list'
-KINDS = frozenset((OBJECT, STRING, NULLABLE_STRING, INTEGER, STRING_LIST))
+BOOLEAN = 'boolean'
+KINDS = frozenset((OBJECT, STRING, NULLABLE_STRING, INTEGER, STRING_LIST,
+                   BOOLEAN))
 
 
 class Field(NamedTuple):
@@ -257,6 +272,9 @@ def _check_value(value, field):
     elif kind == STRING_LIST:
         if type(value) is not list or any(type(item) is not str for item in value):
             raise _input_invalid()
+    elif kind == BOOLEAN:
+        if type(value) is not bool:
+            raise _input_invalid()
     else:
         raise _input_invalid()
 
@@ -316,8 +334,21 @@ def _validate_input(input_bytes):
                               parse_constant=_refuse_constant)
     except (ValueError, RecursionError):
         raise UserConfigPlanError(USER_CONFIG_PLAN_INPUT_NOT_JSON) from None
-    _check_value(document, INPUT_DECLARATION)
+    _check_document(document)
     return document
+
+
+def _check_document(document):
+    """Check the base declaration and the optional boolean field."""
+    if type(document) is not dict:
+        raise _input_invalid()
+    base = document
+    if SINGLE_AI_MODE_KEY in document:
+        if type(document[SINGLE_AI_MODE_KEY]) is not bool:
+            raise _input_invalid()
+        base = {name: value for name, value in document.items()
+                if name != SINGLE_AI_MODE_KEY}
+    _check_value(base, INPUT_DECLARATION)
 
 
 # -- plan result ------------------------------------------------------------
@@ -597,6 +628,52 @@ def _plan_routes(directory, routes_input):
                        _planner_bytes(current) != raw)
 
 
+# -- single-AI mode user setting ---------------------------------------------
+
+def _is_home_config_dir(directory, home):
+    """Return whether ``directory`` is the home's ``.config/llmtool`` directory."""
+    expected = Path(home) / '.config' / 'llmtool'
+    return (os.path.realpath(os.fspath(directory)) ==
+            os.path.realpath(os.fspath(expected)))
+
+
+def _read_single_ai_mode(directory):
+    """Return the existing setting bytes, or ``None`` when absent.
+
+    The directory and file are judged by the real per-user override resolver
+    and reader, with the same limit and refusal code as the routes override.
+    """
+    limit = resource_locator.MAX_RESOURCE_BYTES
+    path = config_override._check_user_override(
+        directory, SINGLE_AI_MODE_FILE, limit)
+    if path is None:
+        return None
+    try:
+        raw = resource_locator._read_regular_file(
+            path, USER_OVERRIDE_INVALID_CODE, limit)
+    except ResourceLocatorError as error:
+        raise ConfigOverrideError(error.code) from None
+    if raw is None:
+        raise ConfigOverrideError(USER_OVERRIDE_INVALID_CODE)
+    return raw
+
+
+def _plan_single_ai_mode(directory, enabled):
+    """Plan the user setting file holding exactly the boolean ``enabled``."""
+    planned = _planner_bytes({SINGLE_AI_MODE_KEY: enabled})
+    current = _read_single_ai_mode(directory)
+    if current is None:
+        return PlannedFile(SINGLE_AI_MODE_FILE, 'absent', 'create', None,
+                           _sha256(planned), planned)
+    if current == planned:
+        digest = _sha256(current)
+        return PlannedFile(SINGLE_AI_MODE_FILE, 'present', 'keep', digest,
+                           digest, current)
+    return PlannedFile(SINGLE_AI_MODE_FILE, 'present', 'update',
+                       _sha256(current), _sha256(planned), planned,
+                       (SINGLE_AI_MODE_KEY,), False)
+
+
 # -- digest and text ---------------------------------------------------------
 
 def _plan_digest(command, format_version, input_sha256, directory_identity,
@@ -640,9 +717,16 @@ def _render(config_dir_from, files, digest):
 
 def _build_plan(input_bytes, document, env, home):
     directory, config_dir_from = _resolve_directory(env, home)
+    has_single_ai_mode = SINGLE_AI_MODE_KEY in document
+    if has_single_ai_mode and not _is_home_config_dir(directory, home):
+        raise UserConfigPlanError(USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH)
     policy = _plan_policy(directory, document['policy'], document['repository'])
     routes = _plan_routes(directory, document['developer_routes'])
-    files = (policy, routes)
+    files = [policy, routes]
+    if has_single_ai_mode:
+        files.append(_plan_single_ai_mode(
+            directory, document[SINGLE_AI_MODE_KEY]))
+    files = tuple(files)
     digest = _plan_digest(
         COMMAND, PLAN_FORMAT_VERSION, _sha256(input_bytes),
         _directory_identity(directory),
@@ -702,6 +786,8 @@ __all__ = [
     'PLANNED_FILES',
     'PlannedFile',
     'ROUTE_LIMITS_DECLARATION',
+    'SINGLE_AI_MODE_FILE',
+    'SINGLE_AI_MODE_KEY',
     'USER_CONFIG_PLAN_FAILED',
     'UserConfigPlan',
     'UserConfigPlanError',
