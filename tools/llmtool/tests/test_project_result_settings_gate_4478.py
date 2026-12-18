@@ -912,15 +912,11 @@ class RemoteClaudeProjectTests(_DeveloperCase):
                                      entries=({'executable': '/remote/claude'},),
                                      error=None))
         self.git = self.patch(task_completion, '_git', side_effect=AssertionError('Git'))
-
-        def repair_cap(args, store, d6_binding=None, before_binding=None):
-            # The cap's D6 probe as a counted earlier run would evaluate it.
-            self.assertIsNone(d6_binding)
-            cli._d6_unchanged_probe(args, d6_binding, store, before_binding)(SOURCE_SHA)
-            raise AssertionError('repair cap probe bound the D6')
-        self.patch(cli, '_check_delegate_repair_cap', side_effect=repair_cap)
+        self.repair_cap = self.patch(cli, '_check_delegate_repair_cap',
+                                     side_effect=AssertionError('repair cap reached'))
 
     def test_project_task_is_refused_before_any_git(self):
+        # The refusal is its own step, before the repair-cap check.
         self.patch(cli, '_delegate_d6_binding', side_effect=AssertionError('binding'))
         for entry in ('delegate', 'claude'):
             with self.subTest(entry=entry):
@@ -936,6 +932,7 @@ class RemoteClaudeProjectTests(_DeveloperCase):
                 self.assertIs(caught.exception.prelaunch_refusal, True)
                 self.assertIsNone(store.record['developer'])
         self.git.assert_not_called()
+        self.repair_cap.assert_not_called()
         self.assertEqual(self.reads, [])
         self.assertFalse(self.marker.exists())
 
@@ -946,6 +943,23 @@ class RemoteClaudeProjectTests(_DeveloperCase):
         with self.assertRaises(_GuardPassed):  # the start binding, as on main
             cli.run_task_claude_delegate(self.args('claude'), store=_DelegateStore(task))
         self.select.assert_not_called()
+        # The delegate entry goes on to the repair-cap check, called as on main.
+        self.repair_cap.side_effect = _GuardPassed
+        args = self.args('claude')
+        store = _DelegateStore(task)
+        with self.assertRaises(_GuardPassed):
+            cli.run_task_delegate(args, store=store)
+        self.repair_cap.assert_called_once_with(args, store)
+
+    def test_no_remote_host_reads_no_task_before_the_repair_cap(self):
+        self.select.return_value = SimpleNamespace(entries=(), error=None)
+        self.repair_cap.side_effect = _GuardPassed
+        store = _DelegateStore(delegate_task('claude'))
+        store.get = lambda _task_id: self.fail('Task read before the repair cap')
+        args = self.args('claude')
+        with self.assertRaises(_GuardPassed):
+            cli.run_task_delegate(args, store=store)
+        self.repair_cap.assert_called_once_with(args, store)
 
 
 if __name__ == '__main__':

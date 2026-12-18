@@ -8016,18 +8016,53 @@ def _refuse_project_remote_claude(task, route_setting_path=None):
     """
     if type(task) is not dict or task.get('project_id') is None:
         return
+    if _claude_remote_host_named(route_setting_path):
+        raise _project_route_unsupported()
+
+
+def _claude_remote_host_named(route_setting_path=None):
+    """Whether the Claude route setting names any remote host (#4478).
+
+    Reads only the route configuration and the Claude route setting, as the
+    Claude delegate does, and starts no program. No usable Claude route
+    configuration names no host.
+    """
     config = load_route_config()
     routes = config.get('routes') if type(config) is dict else None
     route_value = routes.get('claude') if type(routes) is dict else None
     if type(route_value) is not dict:
-        return
+        return False
     profile = _claude_developer_profile(dict(route_value))
     selection = developer_place_selection.select(
         'claude', (claude_route_setting_path() if route_setting_path is None
                    else route_setting_path),
         config=config, account=getattr(profile, 'account', None))
-    if selection.entries:
-        raise _project_route_unsupported()
+    return bool(selection.entries)
+
+
+def _refuse_project_remote_claude_at_delegate(args, store):
+    """run_task_delegate's own step: refuse a project Task on a remote Claude host.
+
+    Runs before the repair-cap check and so before any Git (#4478). The
+    setting is read first; the Task is read only when a remote host is named,
+    so with no remote host no Task is read and an own-repository Task goes on
+    exactly as on main. An unreadable Task, or a Task of no project, is left
+    to the delegate. A configuration or setting that cannot be read names no
+    host here and is left to the delegate's own refusal, which
+    run_task_claude_delegate raises before its start binding.
+    """
+    try:
+        if not _claude_remote_host_named():
+            return
+    except Exception:
+        return
+    try:
+        task = store.get(getattr(args, 'task_id', None))
+    except Exception:
+        return
+    if type(task) is not dict or task.get('project_id') is None:
+        return
+    raise _project_route_unsupported()
 
 
 def _git_pointer_common_dir(root):
@@ -14763,7 +14798,7 @@ def _first_run_is_psc(records_by_id, task_ids, psc_ids, stamps):
     return any(tid in psc_set for tid in candidates)
 
 
-def _check_delegate_repair_cap(args, store, d6_binding=None, before_binding=None):
+def _check_delegate_repair_cap(args, store, d6_binding=None):
     """Fail closed before dispatch when this D6 has exhausted its repair rounds.
 
     Review rounds and EC2 remote-test repair rounds are counted separately.
@@ -14775,8 +14810,7 @@ def _check_delegate_repair_cap(args, store, d6_binding=None, before_binding=None
     root cause through the High Debug arguments or repair packet, except a
     repair without a packet whose D6 head holds a bound formal PASS (#2688,
     _formal_pass_at_repair_head). A recorded start failure is not a run. This
-    check never changes a Task. ``before_binding`` is passed to the D6 probe
-    (_d6_unchanged_probe).
+    check never changes a Task.
     """
     executor_task = getattr(args, 'executor_task', None)
     current_task_id = getattr(args, 'task_id', None)
@@ -14797,7 +14831,7 @@ def _check_delegate_repair_cap(args, store, d6_binding=None, before_binding=None
     new_ec2_ids = set()
     legacy_ec2_ids = set()
     newest_assignment = None
-    d6_unchanged = _d6_unchanged_probe(args, d6_binding, store, before_binding)
+    d6_unchanged = _d6_unchanged_probe(args, d6_binding, store)
 
     d6_records = []
     records_by_id = {}
@@ -14944,14 +14978,11 @@ def _recorded_start_failure(record):
         return False
 
 
-def _d6_unchanged_probe(args, d6_binding, store=None, before_binding=None):
+def _d6_unchanged_probe(args, d6_binding, store=None):
     """d6_unchanged(source_sha, write_paths=None) for the delegated D6, evaluated lazily once.
 
     #4478 v91 F1: a lazy binding passes the Task's project (from ``store``)
     and a project worktree check refusal is raised, not counted as a doubt.
-    #4478 G6-G8: ``before_binding(task)`` runs on the Task read from ``store``
-    (None when unreadable) before a lazy binding and so before any Git; its
-    prelaunch refusal is raised, not counted as a doubt.
     """
     d6_state = []
 
@@ -14959,12 +14990,6 @@ def _d6_unchanged_probe(args, d6_binding, store=None, before_binding=None):
         # Evaluated lazily: a run that changed nothing leaves the D6 head at
         # its source SHA with a clean tree. Any doubt means the run counts.
         if not d6_state:
-            if d6_binding is None and before_binding is not None:
-                try:
-                    task = store.get(getattr(args, 'task_id', None))
-                except Exception:
-                    task = None
-                before_binding(task)
             try:
                 binding = (d6_binding if d6_binding is not None
                            else _delegate_d6_binding(
@@ -15845,12 +15870,11 @@ def run_task_delegate(args, *, store=None):
         if getattr(args, 'background', False):
             raise LLMToolError('--provider claude does not support --background')
         _validate_acceptance_scope(getattr(args, 'acceptance', None))
-        # #4478: a project Task on a remote Claude host is refused before the
-        # repair-cap probe's binding and so before any Git. The check runs
-        # only when the probe binds, so the delegate's reads stay as on main;
+        # #4478: a project Task on a remote Claude host is refused here, as
+        # its own step before the repair-cap check and so before any Git.
         # run_task_claude_delegate refuses again before its own binding.
-        _check_delegate_repair_cap(args, store,
-                                   before_binding=_refuse_project_remote_claude)
+        _refuse_project_remote_claude_at_delegate(args, store)
+        _check_delegate_repair_cap(args, store)
         return _with_quota_observation(
             store, args.task_id, lambda: run_task_claude_delegate(args, store=store))
     if provider == 'gw-agent':
