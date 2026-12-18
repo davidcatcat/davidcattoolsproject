@@ -10,6 +10,7 @@
 | [Billing and Cost](billing-and-cost.md) | Runner 分鐘計費、預算、節費實測／估算、成本追蹤 |
 | [GitHub Actions Guide](github-actions-guide.md) | PR HEAD、Merge Ref、main、Matrix、`wait_ci` 與安全門檻 |
 | [Lessons Learned](lessons-learned.md) | Issue #99／PR #100 的決策過程與反面案例 |
+| [Oversized Result Scan Measurement #4345](oversized-result-scan-measurement-4345.md) | #4151 過大結果掃描器在遠端執行主機上的實測方法與時間 |
 
 ## 維護規則（供人及 Claude／Codex／ChatGPT 使用）
 
