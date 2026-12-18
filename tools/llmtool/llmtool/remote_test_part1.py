@@ -46,7 +46,13 @@ _HOSTED_JOB_NAME = 'remote-test'
 _HOSTED_LABELS = (HOSTED_TEST_RUNNER_LABEL,)
 _HOSTED_RUNNER_GROUP = 'GitHub Actions'
 _HOSTED_APP_ID = 15368
-_HOSTED_ACTORS = (github_identity.owner_login(), github_identity.ai_login())
+
+
+def _hosted_actors():
+    """Hosted-run actor logins, read when a run is checked, never at import."""
+    return (github_identity.owner_login(), github_identity.ai_login())
+
+
 _HOSTED_TITLE_PREFIX = 'llmtool remote-test '
 _HOSTED_ARTIFACT_PREFIX = 'remote-test-receipt-'
 _HOSTED_ZIP_LIMIT = 65536

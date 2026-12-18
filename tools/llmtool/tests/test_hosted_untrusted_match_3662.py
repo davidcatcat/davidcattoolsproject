@@ -55,8 +55,8 @@ def _make_run(run_id, nonce, **changes):
         'display_title': rt._HOSTED_TITLE_PREFIX + nonce,
         'head_branch': 'main',
         'path': rt._HOSTED_WORKFLOW_PATH,
-        'actor': {'login': rt._HOSTED_ACTORS[0]},
-        'triggering_actor': {'login': rt._HOSTED_ACTORS[0]},
+        'actor': {'login': rt._hosted_actors()[0]},
+        'triggering_actor': {'login': rt._hosted_actors()[0]},
     }
     run.update(changes)
     return run

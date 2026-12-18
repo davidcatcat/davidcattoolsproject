@@ -1,8 +1,10 @@
+import ast
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from llmtool import github_identity as github_identity_module
 from llmtool.github_identity import (
     GitHubIdentity,
     GitHubIdentityError,
@@ -58,6 +60,44 @@ class GitHubIdentityTests(unittest.TestCase):
         for forbidden in ("subprocess", "os.environ", "open("):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, source)
+
+    def test_test_login_seam_sets_and_clears_logins(self):
+        self.addCleanup(github_identity_module.clear_test_login_seam)
+        github_identity_module.set_test_login_seam("example-owner", "example-ai")
+        self.assertEqual(owner_login(), "example-owner")
+        self.assertEqual(ai_login(), "example-ai")
+        identity = github_identity("/Users/example")
+        self.assertEqual(identity.owner_login, "example-owner")
+        self.assertEqual(identity.ai_login, "example-ai")
+        github_identity_module.clear_test_login_seam()
+        self.assertEqual(owner_login(), "davidcatcat")
+        self.assertEqual(ai_login(), "ddavidccatssun")
+
+    def test_test_login_seam_is_named_only_by_github_identity(self):
+        package = Path(__file__).parents[1] / "llmtool"
+        naming = sorted(
+            path.relative_to(package).as_posix()
+            for path in package.rglob("*.py")
+            if "__pycache__" not in path.parts
+            and "test_login_seam" in path.read_text(encoding="utf-8").lower())
+        self.assertEqual(naming, ["github_identity.py"])
+
+    def test_test_login_seam_reads_no_environment_option_or_file(self):
+        source_path = Path(__file__).parents[1] / "llmtool" / "github_identity.py"
+        tree = ast.parse(source_path.read_text(encoding="utf-8"))
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imported.add(node.module)
+        self.assertEqual(imported, {"dataclasses", "pathlib", "re"})
+        forbidden = {"os", "sys", "environ", "getenv", "argv", "argparse",
+                     "open", "input", "read_text", "read_bytes", "__import__"}
+        used = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+        used |= {node.attr for node in ast.walk(tree)
+                 if isinstance(node, ast.Attribute)}
+        self.assertEqual(used & forbidden, set())
 
     def test_ai_github_env_removes_inherited_github_and_git_overrides(self):
         base_env = {

@@ -2,6 +2,8 @@
 
 import re
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from llmtool import github_identity
 from llmtool import remote_test
@@ -23,7 +25,7 @@ class HostedRemoteTestConstantsTests(unittest.TestCase):
         self.assertEqual(remote_test._HOSTED_RUNNER_GROUP, 'GitHub Actions')
         self.assertEqual(remote_test._HOSTED_APP_ID, 15368)
         self.assertEqual(
-            remote_test._HOSTED_ACTORS,
+            remote_test._hosted_actors(),
             (github_identity.owner_login(), github_identity.ai_login()),
         )
         self.assertEqual(
@@ -53,6 +55,28 @@ class HostedRemoteTestConstantsTests(unittest.TestCase):
         self.assertIsNotNone(remote_test._NONCE.fullmatch(nonce1))
         self.assertIsNotNone(remote_test._NONCE.fullmatch(nonce2))
         self.assertNotEqual(nonce1, nonce2)
+
+
+class HostedActorImportTests(unittest.TestCase):
+    def test_loading_the_parts_calls_no_login_accessor(self):
+        package = Path(remote_test.__file__).resolve().parent
+        namespace = {'__name__': remote_test.__name__,
+                     '__package__': remote_test.__package__,
+                     '__file__': remote_test.__file__}
+
+        def load_part(filename):
+            path = package / filename
+            exec(compile(path.read_bytes(), str(path), 'exec'), namespace)
+
+        namespace['_load_part'] = load_part
+        with patch.object(github_identity, 'owner_login') as owner, \
+                patch.object(github_identity, 'ai_login') as ai:
+            for name in ('remote_test_part1.py', 'remote_test_part2.py',
+                         'remote_test_part3.py', 'remote_test_part4.py'):
+                load_part(name)
+            self.assertIn('_hosted_run_matches', namespace)
+            owner.assert_not_called()
+            ai.assert_not_called()
 
 
 class HostedDispatchTests(unittest.TestCase):
@@ -248,6 +272,20 @@ class HostedFindRunTests(unittest.TestCase):
 
         found = remote_test._hosted_find_run(_NONCE, get=fake_get)
         self.assertEqual(found, valid_run)
+
+    def test_actor_check_reads_logins_when_used(self):
+        github_identity.set_test_login_seam('example-owner', 'example-ai')
+        self.addCleanup(github_identity.clear_test_login_seam)
+        synthetic = self.make_run(actor='example-owner',
+                                  triggering_actor='example-ai')
+        fixed = self.make_run(actor=self.owner, triggering_actor=self.ai)
+
+        found = remote_test._hosted_find_run(
+            _NONCE, get=lambda _: {'total_count': 1, 'workflow_runs': [synthetic]})
+        self.assertEqual(found, synthetic)
+        found = remote_test._hosted_find_run(
+            _NONCE, get=lambda _: {'total_count': 1, 'workflow_runs': [fixed]})
+        self.assertEqual(found, remote_test.HOSTED_RUN_UNTRUSTED_MATCH)
 
     def test_filter_title(self):
         bad_title_run = self.make_run(title='different title')

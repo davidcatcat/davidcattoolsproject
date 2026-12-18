@@ -127,8 +127,8 @@ def _make_run(run_id=RUN_ID_INT, nonce=NONCE, status='completed', conclusion='su
         'head_sha': WORKFLOW_SHA,
         'display_title': remote_test._HOSTED_TITLE_PREFIX + nonce,
         'head_branch': 'main',
-        'actor': {'login': remote_test._HOSTED_ACTORS[0]},
-        'triggering_actor': {'login': remote_test._HOSTED_ACTORS[0]},
+        'actor': {'login': remote_test._hosted_actors()[0]},
+        'triggering_actor': {'login': remote_test._hosted_actors()[0]},
     }
 
 

@@ -68,8 +68,8 @@ def _make_run(run_id, nonce):
         'display_title': remote_test._HOSTED_TITLE_PREFIX + nonce,
         'head_branch': 'main',
         'path': remote_test._HOSTED_WORKFLOW_PATH,
-        'actor': {'login': remote_test._HOSTED_ACTORS[0]},
-        'triggering_actor': {'login': remote_test._HOSTED_ACTORS[0]},
+        'actor': {'login': remote_test._hosted_actors()[0]},
+        'triggering_actor': {'login': remote_test._hosted_actors()[0]},
     }
 
 
