@@ -5854,8 +5854,8 @@ def _record_d6_result(*, task_id, canonical_root, root, write_paths=None, projec
 # repository. None of the three: own mode, exactly as before. Any other mix
 # refuses PROJECT_MODE_MISMATCH before any Git command runs in the worktree.
 # In project mode every Git command in the worktree goes through the protected
-# runner or the network leg (project_publish). Only publish can call the
-# project pull request API, and advance stops at the recorded PR.
+# runner or the network leg (project_publish). A recorded project PR
+# goes directly to the project merge decision on the next plain advance.
 # Stated limit (piece 1):
 # a writer acting between a settings check and its command is not defended
 # against; it rests on one writer per worktree.
@@ -5876,10 +5876,10 @@ class ProjectMode:
     """The selected project's registered values that project mode uses."""
 
     __slots__ = ('key', 'slug', 'allowed_origins', 'canonical_root', 'target_branch',
-                 'permissions', 'declared_checks', 'checks_refusal', 'trust_digest')
+                 'permissions', 'declared_checks', 'checks_refusal', 'trust_digest', 'ci_trust')
 
     def __init__(self, key, slug, allowed_origins, canonical_root, target_branch,
-                 permissions, *, declared_checks=None, trust_digest=None):
+                 permissions, *, declared_checks=None, trust_digest=None, ci_trust=None):
         self.key = key
         self.slug = slug
         self.allowed_origins = tuple(allowed_origins)
@@ -5890,6 +5890,7 @@ class ProjectMode:
         self.permissions = dict(permissions) if type(permissions) is dict else None
         self.declared_checks = declared_checks
         self.trust_digest = trust_digest
+        self.ci_trust = ci_trust
         self.checks_refusal = (PROJECT_DECLARED_CHECKS_REFUSED
                                if declared_checks is None else None)
 
@@ -5935,7 +5936,8 @@ def _load_project(key):
     return ProjectMode(key, repository['slug'], repository['allowed_origins'],
                        os.path.realpath(config.canonical_root),
                        document.get('target_branch'), document.get('permissions'),
-                       declared_checks=_declared_checks(document), trust_digest=source.sha256)
+                       declared_checks=_declared_checks(document), trust_digest=source.sha256,
+                       ci_trust=document.get('ci_trust'))
 
 
 def _require_project_checks(project, task_id, head, d6):
@@ -6022,6 +6024,89 @@ def _project_target(project, root, common_dir, branch):
     from . import project_publish
     return project_publish.ProjectTarget(root, common_dir, project.slug,
                                          project.allowed_origins, project.key, branch)
+
+
+def _advance_project_merge(project, record, store, guard, plan):
+    """Decide locally, then claim and merge only the published project head."""
+    from . import project_merge_decision, project_publish
+    from .task_store import MAX_PUBLISH_OPERATIONS
+
+    task_id = record['task_id']
+    published = record['published_pr']
+    number, head = published['pr'], published['head_sha']
+    prior = record.get('merge_attempt')
+    if prior is not None:
+        if prior['pr'] != number or prior['head_sha'] != head:
+            return _advance_refused(task_id, 'MERGE_CONFLICTING_PR')
+        if prior['state'] != 'UNKNOWN':
+            return _advance_refused(task_id, 'MERGE_ALREADY_CLAIMED')
+    if project.declared_checks is None:
+        return _advance_refused(task_id, PROJECT_DECLARED_CHECKS_REFUSED)
+    decision = project_merge_decision.decide_project_task_merge(
+        project=project.key, task=task_id, head=head, trust_digest=project.trust_digest,
+        repository=project.slug, checks_result=project.declared_checks,
+        ci_trust=project.ci_trust)
+    if decision.formal_review_required:
+        return _advance_refused(task_id, 'PROJECT_FORMAL_REVIEW_UNSUPPORTED')
+    if not decision.allowed:
+        return _advance_refused(task_id, decision.code)
+
+    executor = (record.get('completion') or {}).get('executor_task_id')
+    if type(executor) is not str:
+        return _advance_refused(task_id, 'D6_BINDING_UNAVAILABLE')
+    d6 = _d6_snapshot(record, executor, project=project)
+    if d6.get('state') == 'D6_BINDING_UNAVAILABLE':
+        return _advance_refused(task_id, d6['code'])
+    target = _project_target(project, d6['root'], d6['common_dir'], d6['branch'])
+    try:
+        current = _load_project(project.key)
+    except Exception:
+        return _advance_refused(task_id, project_publish.MERGE_TRUST_CHANGED)
+    if current.trust_digest != project.trust_digest:
+        return _advance_refused(task_id, project_publish.MERGE_TRUST_CHANGED)
+    if plan:
+        return {'step': 'PROJECT_MERGED', 'codes': [], 'result': None}
+
+    guard()
+    claim = dict(pr=number, head_sha=head, state='CLAIMED',
+                 claimed_at=datetime.now(timezone.utc).isoformat(timespec='microseconds'))
+    try:
+        store.compare_and_update(task_id, expected={'record_sha256': record['record_sha256']},
+                                 merge_attempt=claim)
+    except Exception as exc:
+        return _advance_refused(task_id, getattr(exc, 'task_store_error_code',
+                                                'PROJECT_MERGE_CLAIM_FAILED'))
+    try:
+        answer = project_publish.merge_project_pull_request(
+            target, number=number, task_number=published['pr'], repository=project.slug,
+            base=project.target_branch, target_branch=current.target_branch,
+            permissions=current.permissions, trust_digest=current.trust_digest,
+            decided_trust_digest=project.trust_digest, head=head)
+    except project_publish.ProjectGitError as exc:
+        # Release the claim for a later advance, which rechecks the open PR.
+        with contextlib.suppress(Exception):
+            store.compare_and_update(task_id, expected={'merge_attempt': claim},
+                                     merge_attempt=dict(claim, state='UNKNOWN'))
+        return _advance_refused(task_id, exc.code)
+
+    # The fixed merge_attempt schema binds the PR and its original head.
+    # Keep the squash commit in the same atomic write using the operation log.
+    operation = dict(task_id=task_id, repository=project.slug, branch=d6['branch'],
+                     pr=answer.number, creation_url=None, expected_head=answer.head,
+                     observed_head=answer.commit, recheck=None, close_attempted=False,
+                     record_comment=False, outcome='PROJECT_MERGED', next_action=None)
+    operations = [*record.get('publish_operations', []), operation]
+    result = {'pr': answer.number, 'head': answer.head, 'merge_sha': answer.commit}
+    expected = {'merge_attempt': claim, 'published_pr': published,
+                'publish_operations': record.get('publish_operations')}
+    try:
+        store.compare_and_update(task_id, expected=expected,
+                                 merge_attempt=dict(claim, state='MERGED'),
+                                 publish_operations=operations[-MAX_PUBLISH_OPERATIONS:])
+    except Exception:
+        return dict(_advance_refused(task_id, 'PROJECT_MERGE_RECORD_FAILED'), result=result)
+    return dict(task_id=task_id, step='PROJECT_MERGED', next='PROJECT_MERGE_DONE',
+                result=result, codes=[], acked=[])
 
 
 def _project_status(registration, project):
@@ -11974,6 +12059,13 @@ def _ended_task_worktrees(result, store, task_id):
     return result
 
 
+def _executor_override_code():
+    from .trust import PROJECT_ENV
+    if os.environ.get(PROJECT_ENV):
+        return PROJECT_STEP_UNSUPPORTED
+    return 'OWNER_EXCEPTION_EXECUTOR_REQUIRES_EXCEPTION'
+
+
 def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
             owner_exception=None, executor_task=None, dispatch_review_call=None,
             repair_review_call=None, publish_git_runner=None, publish_gh_runner=None,
@@ -12000,7 +12092,7 @@ def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
         # An Owner acceptance is only for a merge; refuse before anything runs.
         return _advance_refused(task_id, 'OWNER_ACCEPTANCE_REQUIRES_MERGE')
     if executor_task is not None and (not merge or owner_exception is None):
-        return _advance_refused(task_id, 'OWNER_EXCEPTION_EXECUTOR_REQUIRES_EXCEPTION')
+        return _advance_refused(task_id, _executor_override_code())
     if owner_exception is not None and not merge:
         return _advance_refused(task_id, 'OWNER_EXCEPTION_REQUIRES_MERGE')
     guidance = options.pop('test_repair_guidance', None)
@@ -12084,6 +12176,8 @@ def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                 'kind': TEST_REPAIR_KIND_COMPLETION, 'used': used,
                 'completion_step_ran': bool(completion_ran),
                 **({} if used else {'note': GUIDANCE_NOT_USED_NOTE})})
+        if ack_context.get('project_merge'):
+            return result
         # Still under the advance lease.
         result = _ack_remote_test_events(result, store, task_id, ack_context)
         result = _ack_reviewer_events(result, store, task_id, ack_context)
@@ -12285,8 +12379,7 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
     if owner_acceptance is not None and not merge:
         return answer(_advance_refused(task_id, 'OWNER_ACCEPTANCE_REQUIRES_MERGE'))
     if executor_task is not None and (not merge or owner_exception is None):
-        return answer(_advance_refused(task_id,
-                                       'OWNER_EXCEPTION_EXECUTOR_REQUIRES_EXCEPTION'))
+        return answer(_advance_refused(task_id, _executor_override_code()))
     if owner_exception is not None and not merge:
         return answer(_advance_refused(task_id, 'OWNER_EXCEPTION_REQUIRES_MERGE'))
     guidance = options.pop('test_repair_guidance', None)
@@ -12383,16 +12476,24 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     consume = _plan_unacked if plan else _ack_consumed_events
     if ci_job_log_fetch is None:
         ci_job_log_fetch = job_log_fetch
-    # #2793 A13.0 slice 6: resolve the CI profile once per step. None (invalid)
-    # is passed down, so each CI site refuses with MERGE_CI_PROFILE_INVALID.
-    try:
-        ci = _resolve_ci_profile(profile)
-    except mac_full_due.ProfileError:
-        ci = None
     try:
         record = store.get(task_id)
     except Exception:
         return _advance_refused(task_id, 'TASK_RECORD_UNAVAILABLE')
+    # A project merge is terminal even after lifecycle retire removes D6.
+    if type(record) is dict and record.get('project_id'):
+        from .trust import PROJECT_ENV
+        if os.environ.get(PROJECT_ENV) == record['project_id']:
+            if (merge or pr_number is not None or integration_pr is not None or
+                    executor_task is not None):
+                return _advance_refused(task_id, PROJECT_STEP_UNSUPPORTED)
+            attempt = record.get('merge_attempt') or {}
+            published = record.get('published_pr') or {}
+            if (attempt.get('state') == 'MERGED' and attempt.get('pr') == published.get('pr')
+                    and attempt.get('head_sha') == published.get('head_sha')):
+                ack_context['project_merge'] = True
+                return dict(task_id=task_id, step='PROJECT_MERGE_DONE', result=None,
+                            next='PROJECT_MERGE_DONE', codes=['PROJECT_MERGE_DONE'], acked=[])
     # #4116: refuse before any step when another live Task continues this one.
     # The check runs under the caller's advance lease (plan mode reads only).
     # #4116 follow-up: a check that cannot read a record is not made; it refuses with
@@ -12443,12 +12544,18 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         project = _project_mode(record)
     except _ProjectModeRefused as refused:
         return _advance_refused(task_id, refused.code)
-    if project is not None and (merge or pr_number is not None or integration_pr is not None or
-                                executor_task is not None or
-                                _pr_number(record, None) is not None):
-        # A merge, a bound pull request or an executor override has no
-        # protected form yet in project mode.
-        return _advance_refused(task_id, PROJECT_STEP_UNSUPPORTED)
+    if project is not None:
+        if record.get('published_pr') is not None:
+            ack_context['project_merge'] = True
+            return _advance_project_merge(project, record, store, guard, plan)
+        if _pr_number(record, None) is not None:
+            return _advance_refused(task_id, PROJECT_STEP_UNSUPPORTED)
+    # #2793 A13.0 slice 6: resolve the CI profile once per step. None (invalid)
+    # is passed down, so each CI site refuses with MERGE_CI_PROFILE_INVALID.
+    try:
+        ci = _resolve_ci_profile(profile)
+    except mac_full_due.ProfileError:
+        ci = None
     ack_context['read_outcomes'] = read_outcomes
     if project is not None:
         github_get = _project_gh_refused
@@ -12729,7 +12836,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         ack_context['failed'] = True
         return _advance_refused(task_id, exc.code)
     if project is not None and step != 'PUBLISH':
-        # #2793 piece 3b: only the publish step has a protected form so far.
+        # Project merges already returned above. Only publish reaches this path.
         refused = _advance_refused(task_id, PROJECT_STEP_UNSUPPORTED)
         refused['decided_step'] = step
         return refused
