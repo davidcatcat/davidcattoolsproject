@@ -2923,7 +2923,10 @@ def _abandon_hosted_start(args, store):
     else:
         try:
             hosted = selfdev_test_backend.is_hosted_backend(
-                selfdev_test_backend.read_setting()['backend'])
+                selfdev_test_backend.read_unpaired_setting()['backend'])
+        except selfdev_test_backend.SelfdevTestBackendFileRetired as exc:
+            # #4203: a present old file keeps its own code; nothing is marked.
+            return _abandon_denied(exc.code, exc.message)
         except selfdev_test_backend.SelfdevTestBackendError:
             return _abandon_denied(selfdev_test_backend.SELFDEV_TEST_BACKEND_INVALID,
                                    'The test place setting is invalid.')

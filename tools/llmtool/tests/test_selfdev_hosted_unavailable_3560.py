@@ -1,4 +1,8 @@
-"""Issue #3560 slice S1 (R3): hosted unavailable wait, EC2 switch instruction, backend names."""
+"""Issue #3560 slice S1 (R3): hosted unavailable wait, EC2 switch instruction, backend names.
+
+#4203: hosted is chosen in the deployment setting and EC2 is the default place;
+the old test backend file is not read here.
+"""
 
 import contextlib
 import copy
@@ -18,6 +22,11 @@ from llmtool import selfdev_test_backend
 from llmtool import task_advance
 from llmtool import task_submission_cli
 from llmtool.task_store import _json_bytes, external_action_refusal
+
+try:
+    from tests.test_selfdev_test_backend_3560 import write_place_setting
+except ImportError:
+    from test_selfdev_test_backend_3560 import write_place_setting
 
 
 TASK = '1' * 32
@@ -162,10 +171,10 @@ class _FakeStore:
         return {'event': saved, 'created': True}
 
 
-def _write_config(tmp, backend, **extra):
-    path = Path(tmp) / 'selfdev-test-backend.json'
-    path.write_text(json.dumps(dict({'backend': backend}, **extra)), encoding='utf-8')
-    return path
+def _write_config(tmp, backend, **_former_keys):
+    """#4203: the place in the deployment setting (EC2: the default), in a new
+    directory under tmp. Keys only the old file carried have no place there."""
+    return write_place_setting(tempfile.mkdtemp(dir=tmp), backend)
 
 
 def _run_advance(store, *, config_path, remote_test=None):
@@ -244,8 +253,12 @@ class HostedUnavailableTests(unittest.TestCase):
     def assert_ec2_instruction(self, res, config_path):
         instruction = (res.get('result') or {}).get('instruction')
         self.assertIsInstance(instruction, str)
-        self.assertIn('"backend": "ec2"', instruction)
-        self.assertIn(str(config_path), instruction)
+        # #4203: hosted is chosen in the deployment setting, so the instruction
+        # names it and never the old file.
+        self.assertEqual(instruction,
+                         selfdev_test_backend.switch_to_ec2_instruction(config_path))
+        self.assertIn('deployment.json tests.exact_head', instruction)
+        self.assertNotIn(str(config_path), instruction)
         self.assertNotIn('github-hosted', instruction)
         self.assertEqual(res.get('next'), instruction)
 

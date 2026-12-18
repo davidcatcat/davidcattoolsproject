@@ -13554,12 +13554,16 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         guard()  # #1781: an EC2 run is an external action
         try:
             choice = test_place_selection.read()
+            # #4203: without a deployment choice the old file never chooses
+            # the place; a present old file refuses and nothing runs.
             setting = ({'backend': choice.kind} if choice else
-                       selfdev_test_backend.read_legacy_setting())
+                       selfdev_test_backend.read_unpaired_setting())
         except selfdev_test_backend.SelfdevTestBackendError as exc:
             ack_context['failed'] = True
             step = 'REFUSED'
             codes.append(exc.code)
+            if isinstance(exc, selfdev_test_backend.SelfdevTestBackendFileRetired):
+                result = {'message': exc.message}
         else:
             backend = setting['backend']
             hosted = selfdev_test_backend.is_hosted_backend(backend)
