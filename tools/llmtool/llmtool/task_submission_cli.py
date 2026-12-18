@@ -8030,6 +8030,31 @@ def _git_pointer_common_dir(root):
 _PROJECT_FROM_RECORD = object()
 
 
+def _root_in_own_repository(root):
+    """Whether file reads show ``root`` is a worktree of llmtool's own repository.
+
+    #4478 security v92 F1: the fallback of _project_start_check when the D6
+    registration cannot be read. The nearest ``.git`` entry at or above
+    ``root`` must name, through its pointer, the common directory of the
+    canonical root in llmtool's own trust.json (read regardless of project
+    selection). Starts no program. Anything else, and every read failure,
+    gives False, so the caller refuses: no root of a registered project can
+    pass, and an unsettled root never does.
+    """
+    try:
+        own_common = _git_pointer_common_dir(
+            os.path.realpath(load_own_repository_trust().canonical_root))
+        path = root
+        while not os.path.lexists(os.path.join(path, '.git')):
+            parent = os.path.dirname(path)
+            if parent == path:
+                return False
+            path = parent
+        return _git_pointer_common_dir(path) == own_common
+    except Exception:
+        return False
+
+
 def _project_start_check(requested_root, executor_task_id, task_project):
     """The start binding's project worktree check, before its first Git read (#4478 F1).
 
@@ -8046,12 +8071,15 @@ def _project_start_check(requested_root, executor_task_id, task_project):
     refuses D6_SOURCE_BINDING_MISMATCH.
 
     ``_PROJECT_FROM_RECORD`` (#4478 security v91 F1) is passed when the
-    caller could not read the Task, or by a guard that adds no Task read
-    (_refuse_other_route_session_for_dispatch): the project is then the
-    record's own. A record that cannot be read or holds neither project
-    value goes on as on main; any other record is checked as its project's,
-    so neither path can skip the check. Every refusal is a pre-launch
-    refusal with its fixed code, and no Git was started in the worktree.
+    caller could not read the Task (_store_binding_project): the project is
+    then the record's own. A record holding neither project value goes on
+    as on main; any other record is checked as its project's. A record that
+    cannot be read (security v92 F1) goes on as on main only when file reads
+    show the root is a worktree of llmtool's own repository
+    (_root_in_own_repository); otherwise, including when that cannot be
+    settled, it refuses D6_SOURCE_BINDING_MISMATCH, so neither path can skip
+    the check. Every refusal is a pre-launch refusal with its fixed code,
+    and no Git was started in the worktree.
     """
     if task_project is None:
         return
@@ -8060,11 +8088,13 @@ def _project_start_check(requested_root, executor_task_id, task_project):
         registration = task_completion.read_d6_registration(
             executor_task_id, _git_pointer_common_dir(root))
     except Exception:
-        if task_project is _PROJECT_FROM_RECORD:
+        if task_project is _PROJECT_FROM_RECORD and _root_in_own_repository(root):
             return
-        raise _prelaunch_error('D6_SOURCE_BINDING_MISMATCH: the project worktree '
-                               'registration could not be read; no Git was started',
-                               'D6_SOURCE_BINDING_MISMATCH') from None
+        error = _prelaunch_error('D6_SOURCE_BINDING_MISMATCH: the project worktree '
+                                 'registration could not be read; no Git was started',
+                                 'D6_SOURCE_BINDING_MISMATCH')
+        error.project_worktree_refusal = True  # no caller may absorb it
+        raise error from None
     if task_project is _PROJECT_FROM_RECORD:
         task_project = _record_project_value(registration, 'project_id')
         if (task_project is None and
@@ -15567,18 +15597,20 @@ def _delegate_with_scope_advice(args, store, call):
     return result
 
 
-def _refuse_other_route_session_for_dispatch(args, route):
+def _refuse_other_route_session_for_dispatch(args, route, store=None):
     """Refuse a dispatch whose D6 holds another route's session, before it runs.
 
     The pre-launch check is read-only. A D6 binding failure is left to the route
-    delegate, which refuses it unchanged before it starts a run. #4478 v91
-    F1: the binding takes the project from the D6 record it binds (file
-    reads only, so this guard adds no Task read), and a project worktree
-    check refusal keeps its code and stops here, before any Git.
+    delegate, which refuses it unchanged before it starts a run. #4478
+    security v92 F1: the binding takes the project of the Task ``store``
+    holds (_store_binding_project; an unreadable Task gives the record's,
+    and an unreadable record refuses unless the root is shown to be an own
+    worktree), and a project worktree check refusal keeps its code and stops
+    here, before any Git.
     """
     try:
         registration, _snapshot = _delegate_d6_binding(
-            args, task_project=_PROJECT_FROM_RECORD)
+            args, **_store_binding_project(args, store))
     except Exception as exc:
         _reraise_project_refusal(exc)
         return
@@ -15714,7 +15746,7 @@ def run_task_delegate(args, *, store=None):
     if provider == 'gw-agent':
         if getattr(args, 'mode', 'proposal') != 'direct':
             raise LLMToolError('--provider gw-agent requires --mode direct')
-        _refuse_other_route_session_for_dispatch(args, 'gw-agent')
+        _refuse_other_route_session_for_dispatch(args, 'gw-agent', store)
         _check_delegate_repair_cap(args, store)
         return _with_quota_observation(
             store, args.task_id, lambda: run_task_gw_agent_delegate(args, store=store))
@@ -15726,7 +15758,7 @@ def run_task_delegate(args, *, store=None):
         return _with_quota_observation(
             store, args.task_id, lambda: run_task_codex_delegate(args, store=store))
     if provider == 'opencode':
-        _refuse_other_route_session_for_dispatch(args, 'opencode')
+        _refuse_other_route_session_for_dispatch(args, 'opencode', store)
         _check_delegate_repair_cap(args, store)
         return _with_quota_observation(
             store, args.task_id, lambda: run_task_opencode_delegate(args, store=store))

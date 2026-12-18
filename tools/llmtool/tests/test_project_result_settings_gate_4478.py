@@ -19,6 +19,12 @@ Pinned:
   Task's project (or has the record give it); run_task_delegate for the home
   LLM (gw-agent) and OpenCode and the repair-cap probes refuse before any
   Git, and a Task that cannot be read still binds as its record's project.
+- Security v92 F1: when the registration is missing, unreadable or
+  invalid, run_task_delegate for the home LLM and OpenCode refuses
+  D6_SOURCE_BINDING_MISMATCH before any Git (no marker), for a Task naming
+  its project and for a Task that cannot be read; only a root that file
+  reads show to be a worktree of llmtool's own repository goes on as on
+  main. An own Task's dispatch binds as on main, with no check.
 - F2: after an OpenCode run and after a Codex run (normal and recovery
   path), the check runs before the first Git read; a setting the Developer
   wrote during the run refuses with the runner's code and no marker.
@@ -552,6 +558,90 @@ class StartBindingCallerTests(_DeveloperCase):
                               isinstance(keyword.value.func, ast.Name) and
                               keyword.value.func.id in passers)]
                 self.assertEqual(len(passed), 1)
+
+
+class _GuardPassed(Exception):
+    """Raised by the step after the other-route guard: the guard went on."""
+
+
+class UnreadableRegistrationTests(_DeveloperCase):
+    """Security v92 F1: an unreadable registration fails closed before any Git."""
+
+    FAILURES = (
+        ('missing', FileNotFoundError('registration absent')),
+        ('unreadable', PermissionError('registration unreadable')),
+        ('invalid', LLMToolError('registration invalid')),
+    )
+
+    def setUp(self):
+        super().setUp()
+        # llmtool's own repository is another checkout, so the fixture root
+        # is not shown to be an own worktree.
+        own = self.base / 'own'
+        (own / '.git').mkdir(parents=True)
+        self.patch(cli, 'load_own_repository_trust',
+                   return_value=SimpleNamespace(canonical_root=str(own)))
+        self.patch(cli, '_check_delegate_repair_cap',
+                   side_effect=AssertionError('repair cap reached'))
+        self.patch(cli, 'run_task_gw_agent_delegate',
+                   side_effect=AssertionError('route delegate reached'))
+        self.patch(cli, 'run_task_opencode_delegate',
+                   side_effect=AssertionError('route delegate reached'))
+
+    def delegate(self, route, store):
+        args = self.args(route)
+        args.mode = 'direct' if route == 'gw-agent' else 'proposal'
+        return cli.run_task_delegate(args, store=store)
+
+    def assert_refused(self, call):
+        with self.assertRaises(LLMToolError) as caught:
+            call()
+        self.assertEqual(caught.exception.code, 'D6_SOURCE_BINDING_MISMATCH')
+        self.assertEqual(self.reads, [])
+        self.assertFalse(self.marker.exists())
+
+    def test_home_llm_and_opencode_refuse_before_any_git(self):
+        self.plant_clean_filter()
+        unreadable_task = _DelegateStore(delegate_task('opencode'))
+        unreadable_task.get = lambda _task_id: (_ for _ in ()).throw(OSError('no Task'))
+        for name, failure in self.FAILURES:
+            self.patch(task_completion, 'read_d6_registration', side_effect=failure)
+            for route in ('gw-agent', 'opencode'):
+                with self.subTest(registration=name, route=route):
+                    store = _DelegateStore(delegate_task(route))
+                    self.assert_refused(lambda: self.delegate(route, store))
+                    self.assertIsNone(store.record['developer'])
+                    # The guard of a Task that cannot be read refuses too.
+                    self.assert_refused(lambda: cli._refuse_other_route_session_for_dispatch(
+                        self.args(route), route, unreadable_task))
+
+    def test_own_task_dispatch_binds_as_on_main(self):
+        self.patch(cli, '_git_pointer_common_dir',
+                   side_effect=AssertionError('pointer read'))
+        self.patch(cli, '_project_worktree_check', side_effect=AssertionError('check run'))
+        self.patch(task_completion, 'read_d6_registration',
+                   side_effect=AssertionError('registration read'))
+        refused = self.patch(cli, '_refuse_other_route_d6_session')
+        self.patch(cli, '_check_delegate_repair_cap', side_effect=_GuardPassed)
+        for route in ('gw-agent', 'opencode'):
+            with self.subTest(route=route):
+                self.reads.clear()
+                task = delegate_task(route)
+                del task['project_id']
+                with self.assertRaises(_GuardPassed):  # the step after the guard
+                    self.delegate(route, _DelegateStore(task))
+                self.assertEqual(self.reads, [self.root])
+                refused.assert_called_with(self.registration, route)
+
+    def test_unreadable_record_of_an_own_worktree_goes_on_as_on_main(self):
+        self.patch(cli, 'load_own_repository_trust',
+                   return_value=SimpleNamespace(canonical_root=self.root))
+        self.patch(task_completion, 'read_d6_registration',
+                   side_effect=FileNotFoundError('registration absent'))
+        self.assertEqual(cli._delegate_d6_binding(
+            self.args('opencode'), task_project=cli._PROJECT_FROM_RECORD),
+            (self.registration, self.snapshot))
+        self.assertEqual(self.reads, [self.root])
 
 
 class AfterRunTests(_DeveloperCase):
