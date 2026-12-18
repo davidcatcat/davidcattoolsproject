@@ -143,6 +143,7 @@ The per-user `trust.json` (`d6_worktree_lifecycle._read_trust_bytes`), the appro
 - **Q4.** Exit entry 1 (`_retain_release_re`) holds no Owner value but matches the `issues/(?:` rule. Should R2 refine the rule, reshape the line, or keep the entry with a label that says so?
 - **Q5.** Does publication mean a snapshot or a repository with history? If history, what review covers values held only in earlier commits?
 - **Q6.** What does a public checkout, and the npm tree, place at the checkout-policy path so that `worker_dispatch.evaluate` neither refuses nor carries Owner policy? Is that a generated all-paused file, or a code change to `_checkout_policy_path` / `_installed_layout` for the packed layout?
+  **Answer:** Answered by the addendum of this note: the packed tree part merged in pull request 4559, and the per-user all-paused policy comes from the setup's user-config plan (`user_config_plan`, `policy_template.build_all_paused_policy`). A public source checkout still needs a checkout policy of its own, as the addendum says.
 - **Q7.** Section 3.3 lists forms of Owner-specific data no guard rule looks for. Should R2 add rules for them before publication?
 
 ## 8. Non-claims
