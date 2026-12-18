@@ -296,6 +296,32 @@ class NoClockWaitTests(unittest.TestCase):
         self.assertEqual(
             store.get(TASK_ID)['remote_test_dispatches'][0]['state'], 'DISPATCHED')
 
+    def test_option_keeps_retired_and_invalid_setting_codes(self):
+        # #4203: a present old file without a deployment choice keeps its own
+        # code; an invalid setting keeps SELFDEV_TEST_BACKEND_INVALID.
+        old_dir = Path(tempfile.mkdtemp(dir=self.temp_dir.name))
+        old_cfg = old_dir / 'selfdev-test-backend.json'
+        old_cfg.write_text('{"backend": "github-hosted"}', encoding='utf-8')
+        bad_dir = Path(tempfile.mkdtemp(dir=self.temp_dir.name))
+        (bad_dir / 'deployment.json').write_text('{}', encoding='utf-8')
+        for label, cfg, code in (
+                ('retired', old_cfg, selfdev_test_backend.SELFDEV_TEST_BACKEND_FILE_RETIRED),
+                ('invalid', bad_dir / 'selfdev-test-backend.json',
+                 selfdev_test_backend.SELFDEV_TEST_BACKEND_INVALID)):
+            with self.subTest(setting=label):
+                store = self._store(f'tasks-{label}')
+                store.append_remote_test_dispatch(TASK_ID, _waiting_entry())
+                out = io.StringIO()
+                with patch.object(selfdev_test_backend, 'default_config_path',
+                                  return_value=cfg):
+                    task_submission_cli.run_task_remote_test(
+                        _namespace(hosted=False), store=store, stdout=out)
+                refused = json.loads(out.getvalue())
+                self.assertEqual(refused['result'], 'ADMISSION_DENIED')
+                self.assertEqual(refused['code'], code)
+                self.assertEqual(
+                    store.get(TASK_ID)['remote_test_dispatches'][0]['state'], 'DISPATCHED')
+
     def test_option_refused_when_no_start_is_waiting(self):
         store = self._store('tasks-refused-none')
         out = io.StringIO()
