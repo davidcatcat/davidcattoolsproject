@@ -912,8 +912,13 @@ class RemoteClaudeProjectTests(_DeveloperCase):
                                      entries=({'executable': '/remote/claude'},),
                                      error=None))
         self.git = self.patch(task_completion, '_git', side_effect=AssertionError('Git'))
-        self.patch(cli, '_check_delegate_repair_cap',
-                   side_effect=AssertionError('repair cap reached'))
+
+        def repair_cap(args, store, d6_binding=None, before_binding=None):
+            # The cap's D6 probe as a counted earlier run would evaluate it.
+            self.assertIsNone(d6_binding)
+            cli._d6_unchanged_probe(args, d6_binding, store, before_binding)(SOURCE_SHA)
+            raise AssertionError('repair cap probe bound the D6')
+        self.patch(cli, '_check_delegate_repair_cap', side_effect=repair_cap)
 
     def test_project_task_is_refused_before_any_git(self):
         self.patch(cli, '_delegate_d6_binding', side_effect=AssertionError('binding'))
