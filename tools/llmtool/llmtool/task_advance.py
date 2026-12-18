@@ -6095,7 +6095,127 @@ def _project_target(project, root, common_dir, branch):
                                          project.allowed_origins, project.key, branch)
 
 
-def _advance_project_merge(project, record, store, guard, plan):
+def _project_review_permission(project):
+    from . import project_policy_gate, trust
+    try:
+        project_policy_gate.require_operation_permission(project.permissions, 'pull_request_write')
+    except trust.TrustError:
+        review_dispatch._refuse('PROJECT_PERMISSION_DENIED')
+
+
+class _ProjectReview:
+    """Repository-explicit access to the published PR, including its conversation."""
+
+    def __init__(self, project, record, number, head):
+        published = record.get('published_pr')
+        if (record.get('project_id') != project.key or type(published) is not dict or
+                type(number) is not int or not 1 <= number <= 9999999 or
+                published.get('pr') != number or published.get('head_sha') != head):
+            review_dispatch._refuse('PROJECT_REVIEW_PR_MISMATCH')
+        self.project = project
+        self.number = number
+        self.head = head
+
+    def _api(self, path, body=None):
+        from . import project_publish
+        args = ['api', f'repos/{self.project.slug}/{path}', '--method']
+        try:
+            if body is None:
+                response = project_publish.project_publish_gh(None, args + ['GET'])
+            else:
+                response = project_publish.project_publish_gh(
+                    None, args + ['POST', '--input', '-'],
+                    payload=json.dumps({'body': body}).encode('utf-8'))
+            if response.returncode == 0:
+                return json.loads(response.stdout)
+        except Exception:
+            pass
+        review_dispatch._refuse('PROJECT_REVIEW_GITHUB_FAILED')
+
+    def get(self, path):
+        if not (path == f'pulls/{self.number}' or
+                path.startswith(f'pulls/{self.number}/files?') or
+                path.startswith(f'issues/{self.number}/comments?')):
+            review_dispatch._refuse('PROJECT_REVIEW_PR_MISMATCH')
+        return self._api(path)
+
+    def comments(self, number):
+        comments, code = _issue_comments(number, self.get)
+        if code:
+            review_dispatch._refuse(code)
+        return comments
+
+    def post(self, _root, number, body):
+        if number != self.number or type(body) is not str:
+            review_dispatch._refuse('PROJECT_REVIEW_PR_MISMATCH')
+        _project_review_permission(self.project)
+        # GitHub's PR conversation uses the issue-comments REST endpoint.
+        return self._api(f'issues/{self.number}/comments', body)
+
+
+def _advance_project_review(project, record, store, plan, dispatch):
+    """Return a step to stop here, or an exact-head FormalPass for the decision."""
+    from .merge_gate_decision import FormalPass
+    task_id = record['task_id']
+    published = record['published_pr']
+    number, head = published['pr'], published['head_sha']
+    executor = (record.get('completion') or {}).get('executor_task_id')
+    if type(executor) is not str:
+        return _advance_refused(task_id, 'D6_BINDING_UNAVAILABLE'), None
+    versions = []
+    for claim in _claims(record):
+        if type(claim) is not dict:
+            return _advance_refused(task_id, 'PROJECT_REVIEW_INVALID'), None
+        if claim.get('pr') != number:
+            continue
+        version = review_classify.classify_item_version(claim)
+        kind = review_classify.classify_item_kind(claim)
+        if type(version) is not int or kind == review_classify.UNKNOWN:
+            return _advance_refused(task_id, 'PROJECT_REVIEW_INVALID'), None
+        versions.append(version)
+        if kind != review_classify.KIND_FORMAL or claim.get('head_sha') != head:
+            continue
+        if (claim.get('executor_task') != executor or
+                not review_classify.version_fits_kind(version, kind)):
+            return _advance_refused(task_id, 'PROJECT_REVIEW_INVALID'), None
+    current = _head_review_claim(record, number, head)
+    if current is not None:
+        if current.get('state') != 'COMPLETED':
+            return _advance_refused(task_id, 'PROJECT_REVIEW_PENDING'), None
+        if not review_classify.eligible_to_pass(review_classify.classify_stored_verdict(current)):
+            return _advance_refused(task_id, 'PROJECT_FORMAL_REVIEW_FAILED'), None
+        version = review_classify.recorded_version(current)
+        try:
+            review_result._completed_claim_result(record, current, version=version, store=store)
+        except LLMToolError:
+            return _advance_refused(task_id, 'PROJECT_REVIEW_INVALID'), None
+        code, _ = _same_family_merge_gate(record, number, head, version)
+        if code:
+            return _advance_refused(task_id, code), None
+        access = _ProjectReview(project, record, number, head)
+        if _verified_posted_verdict_id(record, current, access.get) is None:
+            return _advance_refused(task_id, 'PROJECT_REVIEW_POST_UNVERIFIED'), None
+        return None, FormalPass(passed=True, head=head)
+
+    version = _next_version(versions, True)
+    if not review_classify.version_fits_kind(version, review_classify.KIND_FORMAL):
+        return _advance_refused(task_id, REVIEW_VERSION_RANGE_EXHAUSTED), None
+    step = dict(task_id=task_id, step='DISPATCH_REVIEW', next='ADVANCE',
+                codes=[], result=None, acked=[])
+    try:
+        _project_review_permission(project)
+        if not plan:
+            output = dispatch(store=store, task_id=task_id, executor_task=executor,
+                              pr_number=number, version=version)
+            step['result'] = dict(pr=number, head=head, version=version,
+                                  state=output.get('state'))
+    except LLMToolError as exc:
+        return _advance_refused(task_id, getattr(exc, 'review_dispatch_code',
+                                                'PROJECT_REVIEW_DISPATCH_FAILED')), None
+    return step, None
+
+
+def _advance_project_merge(project, record, store, guard, plan, dispatch):
     """Decide locally, then claim and merge only the published project head."""
     from . import project_merge_decision, project_publish
     from .task_store import MAX_PUBLISH_OPERATIONS
@@ -6111,12 +6231,18 @@ def _advance_project_merge(project, record, store, guard, plan):
             return _advance_refused(task_id, 'MERGE_ALREADY_CLAIMED')
     if project.declared_checks is None:
         return _advance_refused(task_id, PROJECT_DECLARED_CHECKS_REFUSED)
-    decision = project_merge_decision.decide_project_task_merge(
+    inputs = dict(
         project=project.key, task=task_id, head=head, trust_digest=project.trust_digest,
         repository=project.slug, checks_result=project.declared_checks,
         ci_trust=project.ci_trust)
+    decision = project_merge_decision.decide_project_task_merge(**inputs)
     if decision.formal_review_required:
-        return _advance_refused(task_id, 'PROJECT_FORMAL_REVIEW_UNSUPPORTED')
+        if decision.code != 'FORMAL_PASS_MISSING':
+            return _advance_refused(task_id, decision.code or 'PROJECT_REVIEW_INVALID')
+        step, passed = _advance_project_review(project, record, store, plan, dispatch)
+        if step is not None:
+            return step
+        decision = project_merge_decision.decide_project_task_merge(**inputs, formal_pass=passed)
     if not decision.allowed:
         return _advance_refused(task_id, decision.code)
 
@@ -12616,7 +12742,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     if project is not None:
         if record.get('published_pr') is not None:
             ack_context['project_merge'] = True
-            return _advance_project_merge(project, record, store, guard, plan)
+            return _advance_project_merge(project, record, store, guard, plan, dispatch_review_call)
         if _pr_number(record, None) is not None:
             return _advance_refused(task_id, PROJECT_STEP_UNSUPPORTED)
     # #2793 A13.0 slice 6: resolve the CI profile once per step. None (invalid)
