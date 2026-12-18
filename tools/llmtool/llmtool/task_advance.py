@@ -5924,7 +5924,7 @@ def _record_d6_result(*, task_id, canonical_root, root, write_paths=None, projec
 # refuses PROJECT_MODE_MISMATCH before any Git command runs in the worktree.
 # In project mode every Git command in the worktree goes through the protected
 # runner or the network leg (project_publish). A recorded project PR
-# goes directly to the project merge decision on the next plain advance.
+# goes to the project merge decision, including formal review and one repair.
 # Stated limit (piece 1):
 # a writer acting between a settings check and its command is not defended
 # against; it rests on one writer per worktree.
@@ -6153,7 +6153,48 @@ class _ProjectReview:
         return self._api(f'issues/{self.number}/comments', body)
 
 
-def _advance_project_review(project, record, store, plan, dispatch):
+def _invoke_review_repair(invoke, **kwargs):
+    with contextlib.redirect_stdout(io.StringIO()) as captured:
+        value = invoke(**kwargs)
+    emitted = captured.getvalue().strip()
+    try:
+        return json.loads(emitted) if emitted else value
+    except (TypeError, ValueError):
+        return value
+
+
+def _advance_project_repair(project, record, store, plan, current, repair):
+    task_id = record['task_id']
+    if record.get('review_repair_claims') or record.get('merge_attempt'):
+        return _advance_refused(task_id, PROJECT_REPAIR_CHAIN_UNSUPPORTED)
+    number, head = current['pr'], current['head_sha']
+    executor = current['executor_task']
+    access = _ProjectReview(project, record, number, head)
+    try:
+        latest, _ = review_result._completed_claim_result(
+            record, current, version=review_classify.recorded_version(current), store=store)
+        if not latest[3]:
+            return _advance_refused(task_id, 'PROJECT_FORMAL_REVIEW_FAILED')
+        comment = _verified_posted_verdict_id(record, current, access.get)
+        if comment is None:
+            return _advance_refused(task_id, 'PROJECT_REVIEW_POST_UNVERIFIED')
+        if plan:
+            return _plan_action(record, 'REPAIR_REVIEW', [])
+        _record_completed_codex_result(store=store, task=record, claim=current,
+                                       comment_id=comment)
+        result = _invoke_review_repair(
+            repair, store=store, task_id=task_id, executor_task=executor,
+            pr_number=number, auto=True, auto_review=False, github_get=access.get,
+            kind=review_classify.KIND_FORMAL)
+    except _ExternalActionRefused:
+        raise
+    except Exception as exc:
+        return _advance_refused(task_id, _refusal(exc, 'review_repair_code'))
+    return dict(task_id=task_id, step='REPAIR_REVIEW', next='ADVANCE',
+                codes=[], result=result, acked=[])
+
+
+def _advance_project_review(project, record, store, plan, dispatch, repair):
     """Return a step to stop here, or an exact-head FormalPass for the decision."""
     from .merge_gate_decision import FormalPass
     task_id = record['task_id']
@@ -6182,7 +6223,10 @@ def _advance_project_review(project, record, store, plan, dispatch):
     if current is not None:
         if current.get('state') != 'COMPLETED':
             return _advance_refused(task_id, 'PROJECT_REVIEW_PENDING'), None
-        if not review_classify.eligible_to_pass(review_classify.classify_stored_verdict(current)):
+        verdict = review_classify.classify_stored_verdict(current)
+        if verdict == review_classify.WORD_FAIL:
+            return _advance_project_repair(project, record, store, plan, current, repair), None
+        if not review_classify.eligible_to_pass(verdict):
             return _advance_refused(task_id, 'PROJECT_FORMAL_REVIEW_FAILED'), None
         version = review_classify.recorded_version(current)
         try:
@@ -6215,7 +6259,60 @@ def _advance_project_review(project, record, store, plan, dispatch):
     return step, None
 
 
-def _advance_project_merge(project, record, store, guard, plan, dispatch):
+def _project_repair_step(project, record, store, guard, plan, record_result_call):
+    """Return None only when review of the published head may proceed."""
+    task_id = record['task_id']
+    executor = (record.get('completion') or {}).get('executor_task_id')
+    try:
+        member = task_submission_cli._project_repair_member(record, store, executor)
+    except Exception:
+        return _advance_refused(task_id, PROJECT_REPAIR_CHAIN_UNSUPPORTED)
+    if member is None:
+        return None
+    failed = record['review_repair_claims'][0]['head_sha']
+    published = record['published_pr']['head_sha']
+    developer = member.get('developer')
+    if not _repair_has_result(developer):
+        if published == failed and (developer is None or developer.get('state') in (
+                'DEVELOPER_PENDING', 'DEVELOPER_RUNNING')):
+            return dict(task_id=task_id, step='WAITING_REPAIR', next='ADVANCE',
+                        result=None, codes=[], acked=[])
+        return _advance_refused(task_id, PROJECT_REPAIR_CHAIN_UNSUPPORTED)
+    d6 = _d6_snapshot(record, executor, project=project)
+    if d6.get('state') == 'D6_BINDING_UNAVAILABLE':
+        return _advance_refused(task_id, d6['code'])
+    if published != failed:
+        if (d6['dirty'] or d6['result_head'] != published or
+                d6['recorded_result_head'] != published):
+            return _advance_refused(task_id, PROJECT_REPAIR_CHAIN_UNSUPPORTED)
+        code = _repair_chain_refusal(record, store, executor, d6, project=project,
+                                     project_member=member)
+        return _advance_refused(task_id, code) if code else None
+    if record.get('merge_attempt') or (not d6['dirty'] and d6['result_head'] == failed):
+        return _advance_refused(task_id, PROJECT_REPAIR_CHAIN_UNSUPPORTED)
+    if plan:
+        return _plan_action(record, 'PUBLISH', [])
+    try:
+        result = _publish_task(
+            record, d6, executor, project=project, repair_developer=developer,
+            git_runner=_guarded_runner(guard, _project_git_runner(project, d6), gh=False),
+            gh_runner=_guarded_runner(guard, _project_publish_gh, gh=True),
+            record_result_call=record_result_call)
+    except _PublishRefusal as exc:
+        return _publish_refusal_result(store, task_id, exc)
+    except _ExternalActionRefused:
+        raise
+    except Exception:
+        return _advance_refused(task_id, 'PUBLISH_FAILED')
+    try:
+        store.record_published_pr(task_id, result['pr'], result['head'])
+    except Exception:
+        return _advance_refused(task_id, 'PUBLISH_PR_RECORD_FAILED')
+    return dict(result, task_id=task_id, step='PUBLISH', next='ADVANCE', codes=[], acked=[])
+
+
+def _advance_project_merge(project, record, store, guard, plan, dispatch, repair,
+                           record_result_call):
     """Decide locally, then claim and merge only the published project head."""
     from . import project_merge_decision, project_publish
     from .task_store import MAX_PUBLISH_OPERATIONS
@@ -6239,7 +6336,10 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch):
     if decision.formal_review_required:
         if decision.code != 'FORMAL_PASS_MISSING':
             return _advance_refused(task_id, decision.code or 'PROJECT_REVIEW_INVALID')
-        step, passed = _advance_project_review(project, record, store, plan, dispatch)
+        step = _project_repair_step(project, record, store, guard, plan, record_result_call)
+        if step is not None:
+            return step
+        step, passed = _advance_project_review(project, record, store, plan, dispatch, repair)
         if step is not None:
             return step
         decision = project_merge_decision.decide_project_task_merge(**inputs, formal_pass=passed)
@@ -6330,7 +6430,7 @@ def _project_publish_gh(root, args):
     return project_publish.project_publish_gh(root, args)
 
 
-def _project_publish_pr(runner, project, branch, head, title, body):
+def _project_publish_pr(runner, project, branch, head, title, body, *, bound_pr=None):
     """Find or open one same-repository PR. Never modify an existing PR."""
     slug = project.slug
     path = f'repos/{slug}/pulls'
@@ -6351,15 +6451,18 @@ def _project_publish_pr(runner, project, branch, head, title, body):
         return (type(repo) is dict and repo.get('full_name') == slug and
                 ref.get('ref') == name)
 
-    owner = slug.split('/', 1)[0]
-    pulls = api(path, 'GET', state='open', head=f'{owner}:{branch}')
-    if type(pulls) is not list or len(pulls) > 1:
-        raise _PublishRefusal(failure)
-    pull = (pulls[0] if pulls else
-            api(path, 'POST', head=branch, base=project.target_branch, title=title, body=body))
+    if bound_pr is not None:
+        pull = api(f'{path}/{bound_pr}', 'GET')
+    else:
+        owner = slug.split('/', 1)[0]
+        pulls = api(path, 'GET', state='open', head=f'{owner}:{branch}')
+        if type(pulls) is not list or len(pulls) > 1:
+            raise _PublishRefusal(failure)
+        pull = (pulls[0] if pulls else
+                api(path, 'POST', head=branch, base=project.target_branch, title=title, body=body))
     number = pull.get('number') if type(pull) is dict else None
     if (type(number) is not int or not 1 <= number <= 9999999 or
-            pull.get('state') != 'open' or
+            (bound_pr is not None and number != bound_pr) or pull.get('state') != 'open' or
             not matches(pull.get('base'), project.target_branch) or
             not matches(pull.get('head'), branch) or pull['head'].get('sha') != head):
         raise _PublishRefusal(failure)
@@ -6676,7 +6779,7 @@ def _adopt_remote_main_merge(git_runner, root, d6, changed, local_head, remote_h
 
 
 def _publish_task(record, d6, executor_task, *, git_runner=None,
-                  gh_runner=None, record_result_call=None, project=None):
+                  gh_runner=None, record_result_call=None, project=None, repair_developer=None):
     """Commit scoped D6 changes, record the result, push and open or reuse a PR.
 
     #2793 piece 3b: with ``project`` (a ProjectMode) ``git_runner`` is the
@@ -6787,7 +6890,17 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
     # D6 writer) pass the same write-scope check and Developer-output
     # sensitive screen as uncommitted changes, before this publish commits,
     # records or pushes anything.
-    recorded_main = _publish_recorded_main_pin(record)
+    bound_pr = None
+    if repair_developer is not None:
+        bound_pr = record['published_pr']['pr']
+        failed = record['published_pr']['head_sha']
+        if (project is None or remote_head not in (failed, local_head) or
+                (changed and local_head != failed) or
+                d6['recorded_result_head'] not in (failed, local_head)):
+            raise _PublishRefusal(PROJECT_REPAIR_CHAIN_UNSUPPORTED)
+        _project_publish_pr(gh_runner, project, branch, remote_head, None, None,
+                            bound_pr=bound_pr)
+    recorded_main = None if bound_pr is not None else _publish_recorded_main_pin(record)
 
     # A direct-route result records its authenticated pin before this publish.
     # If that pin's commit was not materialized then (the capture is best
@@ -6805,7 +6918,9 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
             type(developer.get('direct_result_callback')) is dict):
         materialize = materialize_main
     main_bases = []
-    if push_denial is None:
+    if bound_pr is not None:
+        bases = [failed]
+    elif push_denial is None:
         bases = _publish_base_commits(git_runner, root, remote_head, recorded_main,
                                       materialize=materialize, main_out=main_bases)
     else:
@@ -6901,6 +7016,9 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
     # it as it is. PUBLISH never merges main into the head; a head behind main
     # or conflicting with it is handled at the merge gate (BEHIND/dirty path).
     # A head committed by an earlier interrupted publish is recorded here too.
+    if bound_pr is not None and not task_submission_cli._project_repair_diff_matches(
+            project, d6, failed, local_head, repair_developer):
+        raise _PublishRefusal(PROJECT_REPAIR_CHAIN_UNSUPPORTED)
     if changed or d6.get('recorded_result_head') != local_head:
         try:
             record_result_call = _record_d6_result if record_result_call is None else record_result_call
@@ -6938,7 +7056,8 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
             raise _PublishRefusal(exc.code, details={'head': local_head}) from None
         title, body = _publication_text(record, executor_task, branch)
         _require_project_trust(project, local_head)
-        number = _project_publish_pr(gh_runner, project, branch, local_head, title, body)
+        number = _project_publish_pr(gh_runner, project, branch, local_head, title, body,
+                                     bound_pr=bound_pr)
         return {'pr': number, 'head': local_head}
     title, body = _publication_text(record, executor_task, branch)
     number = _publish_pr(gh_runner, root, branch, task_id, local_head, title, body,
@@ -11952,7 +12071,7 @@ def _continuation_empty_refusal(task_id):
 
 
 def _repair_chain_refusal(record, store, executor_task, d6, *, main_commit_call=None,
-                          project=None):
+                          project=None, project_member=None):
     """#1019: completion's repair chain check, applied before advance dispatches.
 
     Return None, or the code to refuse with. A dirty D6 refuses when the latest
@@ -11967,10 +12086,25 @@ def _repair_chain_refusal(record, store, executor_task, d6, *, main_commit_call=
     refuses. Writes no Task record. main_commit_call replaces
     task_completion.ensure_main_commit (#1019: a plan never fetches).
 
-    #2793 piece 3b: with ``project`` the check has no protected form yet: a
-    chain with PM continuation repairs, or one the full check would judge,
-    refuses PROJECT_REPAIR_CHAIN_UNSUPPORTED before any fetch or Git read.
+    The project repair path requires a published PR. _project_repair_step
+    judges that chain separately through the protected runner. Never use
+    the authenticated main walk below for project work.
     """
+    if (project is not None and record.get('review_repair_claims') and
+            (project_member is not None or formal_review_setting.required())):
+        try:
+            member = project_member or task_submission_cli._project_repair_member(
+                record, store, executor_task)
+            failed = record['review_repair_claims'][0]['head_sha']
+            if d6['result_head'] == failed:
+                if not d6.get('dirty') or _repair_has_result(member.get('developer')):
+                    return None
+            elif not d6.get('dirty') and task_submission_cli._project_repair_diff_matches(
+                    project, d6, failed, d6['result_head'], member['developer']):
+                return None
+        except Exception:
+            pass
+        return PROJECT_REPAIR_CHAIN_UNSUPPORTED
     developer = record.get('developer')
     if (type(developer) is not dict or developer.get('state') != 'DEVELOPER_RESPONDED' or
             type(executor_task) is not str or type(d6) is not dict or
@@ -12742,7 +12876,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     if project is not None:
         if record.get('published_pr') is not None:
             ack_context['project_merge'] = True
-            return _advance_project_merge(project, record, store, guard, plan, dispatch_review_call)
+            return _advance_project_merge(project, record, store, guard, plan, dispatch_review_call,
+                                          repair_review_call, record_result_call)
         if _pr_number(record, None) is not None:
             return _advance_refused(task_id, PROJECT_STEP_UNSUPPORTED)
     # #2793 A13.0 slice 6: resolve the CI profile once per step. None (invalid)
@@ -13861,7 +13996,6 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         return planned
                     invoke = repair_review_call or review_repair.repair_review
                     try:
-                        captured = io.StringIO()
                         repair_args = dict(store=store, task_id=task_id,
                             executor_task=executor_task, pr_number=number,
                             auto_review=False, github_get=get,
@@ -13878,13 +14012,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                             repair_args['remote_test_details'] = remote_details
                             if extra_read:
                                 repair_args['extra_read_paths'] = extra_read
-                        with contextlib.redirect_stdout(captured):
-                            result_value = invoke(**repair_args)
-                        emitted = captured.getvalue().strip()
-                        try:
-                            result = json.loads(emitted) if emitted else result_value
-                        except (TypeError, ValueError):
-                            result = result_value
+                        result = _invoke_review_repair(invoke, **repair_args)
                     except Exception as exc:
                         ack_context['failed'] = True
                         code = getattr(exc, 'task_store_error_code', None)

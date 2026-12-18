@@ -17367,6 +17367,82 @@ def _completion_repair_artifact_segments(task, store, *, executor_task, common_d
     return artifacts
 
 
+def _project_repair_enabled(task):
+    return bool(task.get('project_id') and formal_review_setting.required())
+
+
+def _project_repair_member(task, store, executor_task):
+    """Bind the only supported repair to the root, failed PR and Developer D6."""
+    from . import lineage_counts, task_advance
+    claims = task.get('review_repair_claims', [])
+    if (type(claims) is not list or len(claims) > 1 or task.get('continues') or
+            _continuation_repair_members(task, store, executor_task)):
+        _artifact_chain_invalid()
+    if callable(getattr(store, 'task_ids', None)):
+        # A continuation can precede its D6 binding or continue the repair
+        # itself. Include abandoned members and fail closed on unreadable links.
+        for parent in [task['task_id']] + [c['repair_task_id'] for c in claims]:
+            links = lineage_counts.continuation_links(store, parent)
+            if parent not in links or any(link == parent for link, _ in links.values()):
+                _artifact_chain_invalid()
+    if not claims:
+        return None
+    claim = claims[0]
+    number = task['published_pr']['pr']
+    failed = claim['head_sha']
+    review = task_advance._head_review_claim(task, number, failed)
+    if (claim.get('pr') != number or claim.get('executor_task') != executor_task or
+            claim.get('attempt') != 1 or claim.get('state') != 'DISPATCHED' or
+            claim.get('family') != f'pr-{number}' or not claim.get('comment_id') or
+            not re.fullmatch(r'[0-9a-f]{40}', failed) or
+            review is None or review.get('state') != 'COMPLETED' or
+            review.get('executor_task') != executor_task or
+            review_classify.classify_stored_verdict(review) != review_classify.WORD_FAIL or
+            review_classify.recorded_version(review) != review_classify.recorded_version(claim)):
+        _artifact_chain_invalid()
+    member = store.get(claim['repair_task_id'])
+    if (member.get('task_id') != claim['repair_task_id'] or
+            member.get('project_id') != task.get('project_id') or
+            member.get('continues') or member.get('review_repair_claims')):
+        _artifact_chain_invalid()
+    developer = member.get('developer')
+    if developer is not None and (
+            developer.get('source_sha') != failed or
+            developer.get('executor_task_id', executor_task) != executor_task or
+            (member.get('completion') or {}).get('executor_task_id') != executor_task or
+            member['completion']['evidence']['common_dir'] != task['completion']['evidence']['common_dir'] or
+            developer.get('write_paths') != task['developer']['write_paths']):
+        _artifact_chain_invalid()
+    return member
+
+
+def _project_repair_diff_matches(project, d6, failed, head, developer):
+    """Check the actual commit over the published head against the captured diff."""
+    from . import project_git_runner, task_advance
+    artifact = developer.get('artifact')
+    if (not task_advance._repair_has_result(developer) or
+            not re.fullmatch(r'[0-9a-f]{40}', failed) or
+            type(artifact) is not str or not artifact or
+            hashlib.sha256(artifact.encode()).hexdigest() != developer.get('artifact_sha256') or
+            not re.fullmatch(r'[0-9a-f]{40}', head)):
+        return False
+    runner = task_advance._project_git_runner(project, d6)
+    commits = task_advance._publish_added_commits(
+        runner, d6['root'], [failed], check_grafts=False)
+    if commits != [(head, [failed])]:
+        return False
+    raw = project_git_runner.run_project_git(
+        d6['root'], d6['common_dir'],
+        ['diff', '--binary', '--no-ext-diff', '--no-textconv', '--no-renames', failed, head],
+        allowed_origins=project.allowed_origins).stdout
+    # _worktree_diff appends new files after tracked files. Git sorts the
+    # committed tree by path, so compare complete file patches in either order.
+    def patches(data):
+        return sorted(re.split(br'(?m)(?=^diff --git )', data))
+
+    return patches(raw) == patches(artifact.encode())
+
+
 def _repair_head_admitted(task, store, evidence, *, executor_task, head,
                           project_mode=None):
     """Return whether head ends a verified Task-bound repair chain.
@@ -17387,6 +17463,18 @@ def _repair_head_admitted(task, store, evidence, *, executor_task, head,
         if project_mode is None:
             project_mode = _result_project_mode(task, executor_task,
                                                 evidence.get('common_dir'))
+        if project_mode and formal_review_setting.required():
+            from . import task_advance
+            project = task_advance._project_mode(task)
+            member = _project_repair_member(task, store, executor_task)
+            d6 = task_advance._d6_snapshot(task, executor_task, project=project)
+            return (member is not None and d6.get('root') == root and
+                    d6.get('branch') == evidence.get('branch') and
+                    d6.get('state') == 'CLEAN' and d6['result_head'] == head and
+                    d6['recorded_result_head'] == head and
+                    _project_repair_diff_matches(
+                        project, d6, task['review_repair_claims'][0]['head_sha'],
+                        head, member['developer']))
         main_sha = task_completion.read_authenticated_main_sha()
         if not _main_commit_present(root, main_sha, project_mode=project_mode):
             return False
@@ -17437,6 +17525,10 @@ def result_head_admitted(task, store, evidence, *, executor_task, root, recorded
     except LLMToolError:
         return False
     if project_mode:
+        if _project_repair_enabled(task) and (
+                task.get('review_repair_claims') or task.get('continues')):
+            return _repair_head_admitted(task, store, evidence, executor_task=executor_task,
+                                         head=head, project_mode=True)
         # #4478 row C6: the same admission with the main commit never fetched.
         return (_head_adds_only_main_without_fetch(root, recorded_head, head) or
                 _repair_head_admitted(task, store, evidence, executor_task=executor_task,

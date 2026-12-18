@@ -74,7 +74,7 @@ def _invoke_claimed_adapter(*, store, task_id, claim, repair_task, developer,
                             packet, executor_task, profile, dispatch_adapter,
                             delegate_callable, high_debug_task=None,
                             high_debug_ref=None, high_debug_family=None,
-                            quota_basis=None):
+                            quota_basis=None, project=None):
     adapter = dispatch_adapter
     if adapter is None:
         adapter = lambda **request: _delegate_repair(
@@ -82,7 +82,7 @@ def _invoke_claimed_adapter(*, store, task_id, claim, repair_task, developer,
             high_debug_task=high_debug_task,
             high_debug_ref=high_debug_ref,
             high_debug_family=high_debug_family,
-            quota_basis=quota_basis)
+            quota_basis=quota_basis, **({} if project is None else {'project': project}))
     try:
         result = adapter(task=repair_task, developer=developer, packet=packet,
                          executor_task=executor_task, provider_profile=profile,
@@ -593,7 +593,7 @@ def _repair_quota_gate(store, worker, provider):
 
 def _delegate_repair(*, task, developer, packet, executor_task, delegate=None,
                      store=None, high_debug_task=None, high_debug_ref=None,
-                     high_debug_family=None, quota_basis=None, **_route_metadata):
+                     high_debug_family=None, quota_basis=None, project=None, **_route_metadata):
     """Resume the original direct Developer route with a bounded repair request."""
     from . import task_submission_cli
 
@@ -616,7 +616,12 @@ def _delegate_repair(*, task, developer, packet, executor_task, delegate=None,
     if type(original_task) is not dict:
         _refuse('REPAIR_HEAD_MOVED', prelaunch=True)
     try:
-        registration, _snapshot = _registered_d6(original_task, executor_task)
+        registration, _snapshot = _registered_d6(original_task, executor_task,
+                                                **({} if project is None else {'project': project}))
+        if (project is not None and
+                (task.get('project_id') != project.key or
+                 registration.result_sha != packet['failed_head'])):
+            _refuse('REPAIR_HEAD_MOVED')
     except LLMToolError as exc:
         exc.prelaunch_refusal = True
         raise
@@ -737,7 +742,7 @@ def _record_repair_task(*, task, developer, packet, attempt, store, repair_task_
     return record
 
 
-def _registered_d6(task, executor_task):
+def _registered_d6(task, executor_task, *, project=None):
     completion = task.get('completion')
     evidence = completion.get('evidence') if type(completion) is dict else None
     if (type(evidence) is not dict or evidence.get('common_dir') is None or
@@ -747,6 +752,16 @@ def _registered_d6(task, executor_task):
         registration = task_completion.read_d6_registration(
             executor_task, evidence['common_dir'],
             allowed_states=task_completion._D6_EVIDENCE_STATES)
+        if project is not None:
+            from . import task_advance
+            if (task.get('project_id') != project.key or
+                    task_advance._project_registration_refusal(registration, project)):
+                _refuse('REPAIR_HEAD_MOVED')
+            snapshot = task_advance._project_status(registration, project)
+            if (not snapshot.clean or snapshot.head != registration.result_sha or
+                    snapshot.branch != registration.branch):
+                _refuse('REPAIR_HEAD_MOVED')
+            return registration, snapshot
         snapshot = task_completion.collect_git_snapshot(registration.root)
     except Exception:
         _refuse('REPAIR_HEAD_MOVED')
@@ -1428,7 +1443,7 @@ def _no_code_finding(task, packet):
                for claim in claims)
 
 
-def _read_scope_gate(task, developer, packet, executor_task, text):
+def _read_scope_gate(task, developer, packet, executor_task, text, *, project=None):
     """#3202: refuse a review repair whose findings name a file outside its scope.
 
     A repair keeps the parent's read list (#2503), so a finding about a file the
@@ -1450,9 +1465,22 @@ def _read_scope_gate(task, developer, packet, executor_task, text):
     if type(read_paths) is not list or type(write_paths) is not list:
         return  # the delegate refuses REPAIR_DEVELOPER_BINDING_INVALID itself
     try:
-        registration, _snapshot = _registered_d6(task, executor_task)
-        tracked = read_scope_advice.git_tracked_files(registration.root, packet['failed_head'])
+        if project is not None:
+            from . import task_advance
+            registration, _snapshot = _registered_d6(task, executor_task, project=project)
+            runner = task_advance._project_git_runner(project, {
+                'root': registration.root, 'common_dir': registration.common_dir,
+                'branch': registration.branch})
+            raw = task_advance._publish_command(runner, registration.root, [
+                '--no-replace-objects', 'ls-tree', '-r', '--name-only', '-z',
+                packet['failed_head']])
+            tracked = [path for path in raw.split('\0') if path]
+        else:
+            registration, _snapshot = _registered_d6(task, executor_task)
+            tracked = read_scope_advice.git_tracked_files(registration.root, packet['failed_head'])
     except Exception:
+        if project is not None:
+            _refuse('REPAIR_HEAD_MOVED')
         return
     resolved, _ambiguous = read_scope_advice.resolve_named_paths(lines, tracked)
     allowed = {path.strip('/') for path in read_paths + write_paths if type(path) is str}
@@ -2189,6 +2217,37 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
     task = store.get(task_id)
     if type(task) is not dict or task.get('task_id') != task_id:
         _refuse('REPAIR_TASK_INVALID')
+    from . import task_submission_cli
+    project_repair = task_submission_cli._project_repair_enabled(task)
+    project_args = {}
+    if project_repair:
+        from . import task_advance
+        try:
+            if (test_failure or retry_claim_id is not None or
+                    family not in (None, f'pr-{pr_number}') or
+                    kind not in (None, review_classify.KIND_FORMAL) or
+                    task.get('review_repair_claims') or task.get('merge_attempt') or
+                    task_submission_cli._project_repair_member(task, store, executor_task)):
+                _refuse(task_advance.PROJECT_REPAIR_CHAIN_UNSUPPORTED)
+            project = task_advance._project_mode(task)
+            project_args = {'project': project}
+            head = task['published_pr']['head_sha']
+            access = task_advance._ProjectReview(project, task, pr_number, head)
+            current = task_advance._head_review_claim(task, pr_number, head)
+            if (not current or current.get('state') != 'COMPLETED' or
+                    current.get('executor_task') != executor_task or
+                    review_classify.classify_stored_verdict(current) != review_classify.WORD_FAIL):
+                _refuse('REVIEW_FAIL_EVENT_MISSING')
+            review_result._completed_claim_result(
+                task, current, version=review_classify.recorded_version(current), store=store)
+            posted = task_advance._verified_posted_verdict_id(task, current, access.get)
+            if posted is None:
+                _refuse('PROJECT_REVIEW_POST_UNVERIFIED')
+        except Exception as exc:
+            _refuse(getattr(exc, 'review_repair_code', task_advance.PROJECT_REPAIR_CHAIN_UNSUPPORTED))
+        github_get = access.get
+        kind = review_classify.KIND_FORMAL
+        auto, auto_review = True, False
     developer = task.get('developer')
     completion = task.get('completion')
     if (type(developer) is not dict or type(completion) is not dict or
@@ -2235,7 +2294,11 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
     def get_d6_head():
         nonlocal resolved_d6_head, has_d6_head
         if not has_d6_head:
-            resolved_d6_head = _current_d6_head(task, executor_task, current_head)
+            if project_repair:
+                registration, _ = _registered_d6(task, executor_task, project=project)
+                resolved_d6_head = registration.result_sha
+            else:
+                resolved_d6_head = _current_d6_head(task, executor_task, current_head)
             has_d6_head = True
         return resolved_d6_head
 
@@ -2277,6 +2340,12 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                                       details=remote_test_details)
     if get_d6_head() != packet['failed_head']:
         _refuse('REPAIR_HEAD_MOVED')
+    if project_repair and (head != packet['failed_head'] or
+                           posted != packet['verdict_comment_id'] or
+                           review_classify.recorded_version(current) !=
+                           review_classify.recorded_version(packet) or
+                           body_holder != [current['review_result']['review_text']]):
+        _refuse('REVIEW_FAIL_EVENT_MISSING')
     # #1502 WP-D D13: no review repair while a dispute on this PR head is OPEN.
     if not test_failure and dispute_open_on(task, pr_number, packet['failed_head']):
         _refuse('REPAIR_DISPUTE_OPEN')
@@ -2597,7 +2666,7 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             # here, before any claim or count, for a PM spec correction.
             _read_scope_gate(task, developer, packet, executor_task,
                              body if body is not None
-                             else packet['reviewer_text_excerpt_untrusted_data'])
+                             else packet['reviewer_text_excerpt_untrusted_data'], **project_args)
             if rca_entry is not None:
                 packet = dict(packet,
                               high_debug_report_untrusted_data=rca_entry['report'][:6000],
@@ -2674,7 +2743,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         except Exception:
             _refuse_unclaimed('REPAIR_TASK_RECORD_UNAVAILABLE', repair_task_id)
         if (type(repair_task) is not dict or
-                repair_task.get('task_id') != repair_task_id):
+                repair_task.get('task_id') != repair_task_id or
+                (project_repair and repair_task.get('project_id') != task['project_id'])):
             _refuse_unclaimed('REPAIR_TASK_RECORD_UNAVAILABLE', repair_task_id)
 
         # Re-read the Owner switch immediately before the claim and the provider side effect.
@@ -2709,7 +2779,7 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             high_debug_task=high_debug_task,
             high_debug_ref=high_debug_ref,
             high_debug_family=high_debug_family,
-            quota_basis=repair_quota_basis)
+            quota_basis=repair_quota_basis, **project_args)
     finally:
         dispatch_guard.close()
     claim['state'] = 'DISPATCHED'
