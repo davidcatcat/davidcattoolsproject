@@ -50,7 +50,14 @@ test step refuses with a fixed code; publish now runs them.
    the push if a check fails, does not finish or is refused (merged, in
    pull request 4529).
 3. The test repository is registered, under the Owner's word relayed on
-   issue 2793, and one real Task on it is next.
+   issue 2793, and the first real Task on it ran its declared check on
+   the exact commit before the push, which passed, and opened its pull
+   request, as recorded on issue 2793.
+4. The steps that follow publish (review, the merge decision at the exact
+   head, the merge and one review repair) follow the design note
+   [project-review-merge-after-publish-2793.md](project-review-merge-after-publish-2793.md)
+   in this folder, merged in pull request 4533 (c768858c), and its code
+   pieces are in work under issue 2793.
 
 [a13-project-tests-wiring-plan-2793.md](a13-project-tests-wiring-plan-2793.md)
 holds the plan in this folder. This page is the short status and the plan
