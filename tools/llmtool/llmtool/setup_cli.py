@@ -73,6 +73,9 @@ def add_setup_parser(subparsers):
     parser.add_argument(
         '--json', action='store_true',
         help='output version-1 JSON')
+    parser.add_argument(
+        'action', nargs='?', choices=('run',),
+        help='guide a first-time user through setup at a terminal')
     return parser
 
 
@@ -239,23 +242,73 @@ def _format_apply_text(results):
     return '\n'.join(lines)
 
 
+def _apply_confirmed_plan(plan, plan_digest, *, user_config_bytes,
+                          registration, env, home):
+    """Apply ``plan`` when ``plan_digest`` confirms its combined digest.
+
+    Returns ``(refusal_code, results)``.  On a refusal before any step runs
+    ``results`` is ``None``; when the plan is appliable and confirmed, each
+    requested step runs through the step's own apply function.
+    """
+    if not plan.appliable:
+        return SETUP_CLI_PLAN_NOT_APPLIABLE, None
+    if type(plan_digest) is not str or plan_digest != plan.digest:
+        return SETUP_CLI_PLAN_DIGEST_MISMATCH, None
+    results = _apply_plan(
+        plan,
+        user_config_bytes=user_config_bytes,
+        registration=registration,
+        env=env,
+        home=home,
+    )
+    for result in results:
+        if result.result == REFUSED:
+            return result.refusal, results
+    return None, results
+
+
+def _is_terminal():
+    for stream in (sys.stdin, sys.stdout):
+        try:
+            if not stream.isatty():
+                return False
+        except Exception:
+            return False
+    return True
+
+
 def run_setup(args, *, env=None, home=None, build_plan=None):
-    """Run ``setup --plan`` or ``setup --apply`` and return exit status (0, 1 or 2)."""
+    """Run ``setup --plan``, ``setup --apply`` or guided ``setup [run]``."""
     plan_form = bool(getattr(args, 'plan', False))
     apply_form = bool(getattr(args, 'apply', False))
+    action = getattr(args, 'action', None)
     plan_digest = getattr(args, 'plan_digest', None)
+    project = getattr(args, 'project', None)
+    project_config = getattr(args, 'project_config', None)
+    user_config_path = getattr(args, 'user_config', None)
+    as_json = bool(getattr(args, 'json', False))
+    if action == 'run':
+        if (plan_form or apply_form or plan_digest is not None or
+                user_config_path is not None or project is not None or
+                project_config is not None or as_json):
+            return _usage_error()
+        from . import setup_guided
+        return setup_guided.run_guided_setup(env=env, home=home)
     if plan_form == apply_form:
+        if (action is None and not plan_form and not apply_form and
+                plan_digest is None and user_config_path is None and
+                project is None and project_config is None and
+                not as_json and _is_terminal()):
+            from . import setup_guided
+            return setup_guided.run_guided_setup(env=env, home=home)
         return _usage_error()
     if plan_form and plan_digest is not None:
         return _usage_error()
     if apply_form and plan_digest is None:
         return _usage_error()
-    project = getattr(args, 'project', None)
-    project_config = getattr(args, 'project_config', None)
     if (project is None) != (project_config is None):
         return _usage_error()
 
-    user_config_path = getattr(args, 'user_config', None)
     user_config_bytes = None
     if user_config_path is not None:
         try:
@@ -280,7 +333,6 @@ def run_setup(args, *, env=None, home=None, build_plan=None):
         user_config=user_config_bytes,
         registration=registration,
     )
-    as_json = bool(getattr(args, 'json', False))
     if plan_form:
         if as_json:
             print(json.dumps(_plan_json(plan), ensure_ascii=True, indent=2))
@@ -288,24 +340,22 @@ def run_setup(args, *, env=None, home=None, build_plan=None):
             print(_format_text(plan))
         return 0 if plan.appliable else 1
 
-    if not plan.appliable:
-        return _refusal(SETUP_CLI_PLAN_NOT_APPLIABLE)
-    if type(plan_digest) is not str or plan_digest != plan.digest:
-        return _refusal(SETUP_CLI_PLAN_DIGEST_MISMATCH)
-    results = _apply_plan(
+    refusal, results = _apply_confirmed_plan(
         plan,
+        plan_digest,
         user_config_bytes=user_config_bytes,
         registration=registration,
         env=env,
         home=home,
     )
+    if results is None:
+        return _refusal(refusal)
     if as_json:
         print(json.dumps(_apply_json(results), ensure_ascii=True, indent=2))
     else:
         print(_format_apply_text(results))
-    for result in results:
-        if result.result == REFUSED:
-            return _refusal(result.refusal)
+    if refusal is not None:
+        return _refusal(refusal)
     return 0
 
 
