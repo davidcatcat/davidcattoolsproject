@@ -285,7 +285,7 @@ def project_publish_runner(target, *, identity):
                 return _runner.ProjectGitResult(b'', error.exit_status)
             raise
 
-    def remote(operation, value):
+    def remote(operation, value, tested_head):
         where = (target.root, target.common_dir, target.slug, origins)
         if operation == 'ls-remote':
             head = _network.read_remote_head(*where, value)
@@ -301,10 +301,12 @@ def project_publish_runner(target, *, identity):
         commit = out.decode('ascii', 'replace').strip()
         if not _commit(commit) or out != f'{commit}\n'.encode('ascii'):
             _stop(HEAD_UNREADABLE)
+        if tested_head is not None and commit != tested_head:
+            _stop('PUBLISH_HEAD_MOVED')
         _network.push_commit(*where, commit, value)
         return b''
 
-    def run(root, args):
+    def run(root, args, *, tested_head=None):
         if root != target.root:
             _stop(_runner.INPUT_INVALID)
         if (type(args) not in (list, tuple) or not args or
@@ -313,7 +315,7 @@ def project_publish_runner(target, *, identity):
         args = tuple(args)
         found = _remote_command(target, args)
         if found is not None:
-            return _answer(args, stdout=remote(*found))
+            return _answer(args, stdout=remote(*found, tested_head))
         found = _local_command(args)
         if found is None:
             _stop(ARGUMENTS_REFUSED)

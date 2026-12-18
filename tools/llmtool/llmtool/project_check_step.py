@@ -10,10 +10,14 @@ decision on #2793.
 
 from __future__ import annotations
 
-from . import local_check_runner, selfdev_local_check
+import shutil
+
+from . import local_check_runner, project_check_store as store, selfdev_local_check
+from .project_local_checks_run import ProjectLocalChecksError, run_project_local_checks
 
 __all__ = [
     'run_project_local_check',
+    'publish_checks',
 ]
 
 
@@ -48,3 +52,56 @@ def run_project_local_check(
         runner=runner,
         temp_parent=temp_parent,
     )
+
+
+def publish_checks(project, task, head, digest, checks, export):
+    """Return the durable decision and, on a stop, the affected local name."""
+    keys = project, task, head, digest
+    local = tuple(check for check in checks if check.mode == 'local')
+    if not local or any(check.mode not in ('local', 'github') for check in checks):
+        return store.DECISION_REFUSED, None
+    names = tuple(check.name for check in local)
+    claim = store.claim_project_check_record(*keys, names)
+    if claim.action == store.CLAIM_REUSE:
+        if claim.decision == store.DECISION_PASSED:
+            return claim.decision, None
+        record = store.load_project_check_record(*keys)
+        return claim.decision, record.entries[-1].check if record and record.entries else None
+    if claim.action != store.CLAIM_RUN:
+        return store.DECISION_REFUSED, None
+
+    def populate(directory):
+        with export(head) as source:
+            shutil.copytree(source, directory, symlinks=True, dirs_exist_ok=True)
+
+    def run(_repository, commit, argv, **limits):
+        result = run_project_local_check(commit, argv, populate, **limits)
+        if result.commit != head:
+            raise ValueError
+        return result
+
+    def save(_project, _head, name, outcome):
+        store.save_project_check_result(*keys, name, outcome)
+
+    decision = store.DECISION_PASSED
+    stopped = None
+    for check in local:
+        try:
+            item, = run_project_local_checks(
+                project, (check,), None, head, run=run, save=save)
+            refusal = item.refusal_code
+        except ProjectLocalChecksError as exc:
+            refusal = exc.code
+        if refusal is not None:
+            store.save_project_check_refusal(*keys, check.name, refusal)
+            decision = store.DECISION_REFUSED
+        else:
+            outcome = store.outcome_from_result(item.result)
+            if outcome == store.OUTCOME_PASS:
+                continue
+            decision = (store.DECISION_FAILED if outcome == store.OUTCOME_FAIL
+                        else store.DECISION_NOT_FINISHED)
+        stopped = check.name
+        break
+    store.save_project_check_decision(*keys, decision)
+    return decision, stopped
