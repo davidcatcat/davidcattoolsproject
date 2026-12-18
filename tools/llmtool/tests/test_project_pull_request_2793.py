@@ -111,10 +111,11 @@ class ProjectPullRequestTests(base._Base):
             self.assertEqual(record['published_pr'],
                              {'pr': 17, 'head_sha': self.fx.registered_head()})
             counts = len(self.processes), len(self.commands)
-            for merge in (False, True):
+            for options in ({'merge': True}, {'pr_number': 17}, {'integration_pr': 17},
+                            {'executor_task': base.EXECUTOR}):
                 with self.stand_ins():
                     stopped = task_advance.advance(task_id=base.TASK_ID, store=self.store(record),
-                        merge=merge, github_get=self.fail_if_called('github_get'))
+                        **options, github_get=self.fail_if_called('github_get'))
                 self.assertEqual(stopped['codes'], ['PROJECT_STEP_UNSUPPORTED'])
                 self.assertEqual((len(self.processes), len(self.commands)), counts)
         self.check_calls(['GET', 'POST'])

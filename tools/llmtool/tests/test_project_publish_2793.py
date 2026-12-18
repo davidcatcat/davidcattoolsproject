@@ -453,12 +453,12 @@ class MergeTests(_Base):
                 self.assertIn(f'sha={self.fx.head}', calls[1]['argv'])
                 self.assert_private_calls(calls)
 
-    def test_merge_has_no_caller(self):
+    def test_only_advance_calls_merge(self):
         package = Path(publish.__file__).resolve().parent
         callers = [path.name for path in sorted(package.rglob('*.py'))
                    if path.name != 'project_publish.py' and
                    'merge_project_pull_request' in path.read_text(encoding='utf-8')]
-        self.assertEqual(callers, [])
+        self.assertEqual(callers, ['task_advance.py'])
 
 
 if __name__ == '__main__':
