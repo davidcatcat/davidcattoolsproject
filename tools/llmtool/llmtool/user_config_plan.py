@@ -78,6 +78,7 @@ from types import MappingProxyType
 from typing import Mapping, NamedTuple
 
 from . import config_override, policy_template, resource_locator, worker_dispatch
+from . import user_config_places_plan
 from .config_override import (
     INVALID_ENV_CODE,
     USER_OVERRIDE_INVALID_CODE,
@@ -98,6 +99,10 @@ POLICY_FILE = 'worker-dispatch.json'
 ROUTES_FILE = 'developer-routes.json'
 SINGLE_AI_MODE_FILE = 'single-ai-mode.json'
 SINGLE_AI_MODE_KEY = 'single_ai_mode'
+PLACES_KEY = user_config_places_plan.PLACES_KEY
+DEPLOYMENT_KEY = user_config_places_plan.DEPLOYMENT_KEY
+PLACES_FILE = user_config_places_plan.PLACES_FILE
+DEPLOYMENT_FILE = user_config_places_plan.DEPLOYMENT_FILE
 PLANNED_FILES = (POLICY_FILE, ROUTES_FILE)
 
 #: Environment variable name reported when XDG_CONFIG_HOME is not set (the
@@ -106,6 +111,9 @@ HOME_ENV = 'HOME'
 
 MAX_INPUT_BYTES = 16 * 1024
 MAX_INPUT_DEPTH = 5
+# The optional places and deployment sections are whole file documents, so
+# they nest deeper than the base declaration; the files' own checks bound it.
+_MAX_SECTION_INPUT_DEPTH = 64
 
 # Codes this module defines.
 USER_CONFIG_PLAN_FAILED = 'USER_CONFIG_PLAN_FAILED'
@@ -117,6 +125,16 @@ USER_CONFIG_PLAN_DIR_INVALID = 'USER_CONFIG_PLAN_DIR_INVALID'
 USER_CONFIG_PLAN_ROUTE_ABSENT = 'USER_CONFIG_PLAN_ROUTE_ABSENT'
 USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH = (
     'USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH')
+USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH = (
+    user_config_places_plan.DIR_MISMATCH_CODE)
+USER_CONFIG_PLAN_PLACES_DIR_MISMATCH = (
+    user_config_places_plan.USER_CONFIG_PLAN_PLACES_DIR_MISMATCH)
+USER_CONFIG_PLAN_DEPLOYMENT_DIR_MISMATCH = (
+    user_config_places_plan.USER_CONFIG_PLAN_DEPLOYMENT_DIR_MISMATCH)
+USER_CONFIG_PLAN_EXTRA_DIR_MISMATCH = (
+    user_config_places_plan.USER_CONFIG_PLAN_EXTRA_DIR_MISMATCH)
+USER_CONFIG_PLAN_LOCAL_SETTINGS_DIR_MISMATCH = (
+    user_config_places_plan.USER_CONFIG_PLAN_LOCAL_SETTINGS_DIR_MISMATCH)
 
 OWN_CODES = frozenset((
     USER_CONFIG_PLAN_FAILED,
@@ -127,6 +145,7 @@ OWN_CODES = frozenset((
     USER_CONFIG_PLAN_DIR_INVALID,
     USER_CONFIG_PLAN_ROUTE_ABSENT,
     USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH,
+    USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH,
 ))
 
 # Codes of the readers and loaders this module calls.
@@ -140,7 +159,7 @@ CALLED_CODES = frozenset((
     USER_OVERRIDE_INVALID_CODE,
     INVALID_ENV_CODE,
     CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE,
-))
+)) | user_config_places_plan.REFUSAL_CODES
 
 #: The closed set of codes that leave the public entry unchanged.
 PASSTHROUGH_CODES = OWN_CODES | CALLED_CODES
@@ -315,6 +334,15 @@ def _refuse_constant(_name):
     raise ValueError('non-finite constant')
 
 
+def _value_depth(value):
+    if type(value) is dict:
+        return 1 + max((_value_depth(item) for item in value.values()),
+                       default=0)
+    if type(value) is list:
+        return 1 + max((_value_depth(item) for item in value), default=0)
+    return 0
+
+
 def _validate_input(input_bytes):
     """The one input validation step: bounds, strict JSON, then the declaration."""
     if type(input_bytes) is not bytes:
@@ -327,27 +355,42 @@ def _validate_input(input_bytes):
         text = input_bytes.decode('utf-8')
     except UnicodeError:
         raise UserConfigPlanError(USER_CONFIG_PLAN_INPUT_NOT_JSON) from None
-    if not _depth_within(text, MAX_INPUT_DEPTH):
+    within = _depth_within(text, MAX_INPUT_DEPTH)
+    if not within and not _depth_within(text, _MAX_SECTION_INPUT_DEPTH):
         raise UserConfigPlanError(USER_CONFIG_PLAN_INPUT_TOO_DEEP)
     try:
         document = json.loads(text, object_pairs_hook=_unique_pairs,
                               parse_constant=_refuse_constant)
     except (ValueError, RecursionError):
+        if not within:
+            raise UserConfigPlanError(USER_CONFIG_PLAN_INPUT_TOO_DEEP) from None
         raise UserConfigPlanError(USER_CONFIG_PLAN_INPUT_NOT_JSON) from None
+    if not within:
+        has_section = (type(document) is dict and
+                       (PLACES_KEY in document or DEPLOYMENT_KEY in document))
+        if not has_section:
+            raise UserConfigPlanError(USER_CONFIG_PLAN_INPUT_TOO_DEEP)
+        base = {name: value for name, value in document.items()
+                if name not in (PLACES_KEY, DEPLOYMENT_KEY)}
+        if _value_depth(base) > MAX_INPUT_DEPTH:
+            raise UserConfigPlanError(USER_CONFIG_PLAN_INPUT_TOO_DEEP)
     _check_document(document)
     return document
 
 
 def _check_document(document):
-    """Check the base declaration and the optional boolean field."""
+    """Check the base declaration and the optional sections and boolean field."""
     if type(document) is not dict:
         raise _input_invalid()
-    base = document
-    if SINGLE_AI_MODE_KEY in document:
-        if type(document[SINGLE_AI_MODE_KEY]) is not bool:
-            raise _input_invalid()
-        base = {name: value for name, value in document.items()
-                if name != SINGLE_AI_MODE_KEY}
+    base = {}
+    for name, value in document.items():
+        if name == SINGLE_AI_MODE_KEY:
+            if type(value) is not bool:
+                raise _input_invalid()
+        elif name in (PLACES_KEY, DEPLOYMENT_KEY):
+            continue
+        else:
+            base[name] = value
     _check_value(base, INPUT_DECLARATION)
 
 
@@ -718,14 +761,21 @@ def _render(config_dir_from, files, digest):
 def _build_plan(input_bytes, document, env, home):
     directory, config_dir_from = _resolve_directory(env, home)
     has_single_ai_mode = SINGLE_AI_MODE_KEY in document
+    has_places = PLACES_KEY in document
+    has_deployment = DEPLOYMENT_KEY in document
     if has_single_ai_mode and not _is_home_config_dir(directory, home):
         raise UserConfigPlanError(USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH)
+    if (has_places or has_deployment) and not _is_home_config_dir(directory, home):
+        raise UserConfigPlanError(
+            USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH)
     policy = _plan_policy(directory, document['policy'], document['repository'])
     routes = _plan_routes(directory, document['developer_routes'])
     files = [policy, routes]
     if has_single_ai_mode:
         files.append(_plan_single_ai_mode(
             directory, document[SINGLE_AI_MODE_KEY]))
+    if has_places or has_deployment:
+        files.extend(user_config_places_plan.plan_extra_files(directory, document))
     files = tuple(files)
     digest = _plan_digest(
         COMMAND, PLAN_FORMAT_VERSION, _sha256(input_bytes),
@@ -782,12 +832,21 @@ __all__ = [
     'MAX_INPUT_BYTES',
     'MAX_INPUT_DEPTH',
     'PASSTHROUGH_CODES',
+    'DEPLOYMENT_FILE',
+    'DEPLOYMENT_KEY',
+    'PLACES_FILE',
+    'PLACES_KEY',
     'PLAN_FORMAT_VERSION',
     'PLANNED_FILES',
     'PlannedFile',
     'ROUTE_LIMITS_DECLARATION',
     'SINGLE_AI_MODE_FILE',
     'SINGLE_AI_MODE_KEY',
+    'USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH',
+    'USER_CONFIG_PLAN_PLACES_DIR_MISMATCH',
+    'USER_CONFIG_PLAN_DEPLOYMENT_DIR_MISMATCH',
+    'USER_CONFIG_PLAN_EXTRA_DIR_MISMATCH',
+    'USER_CONFIG_PLAN_LOCAL_SETTINGS_DIR_MISMATCH',
     'USER_CONFIG_PLAN_FAILED',
     'UserConfigPlan',
     'UserConfigPlanError',

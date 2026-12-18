@@ -534,6 +534,25 @@ def _write_history(path: Path, names: dict[str, list[str]]) -> None:
         raise _Refused(PLACE_CATALOGUE_HISTORY_UNWRITABLE) from None
 
 
+def _check_endpoint_bindings(names: dict[str, list[str]],
+                             places: dict[str, dict[str, Any]]) -> None:
+    for place_id, place in places.items():
+        endpoint = _endpoint(place)
+        if place_id in names and names[place_id] != endpoint:
+            raise _Refused(PLACE_CATALOGUE_ENDPOINT_CHANGED)
+
+
+def _checked_existing_endpoints(raw: bytes | None) -> dict[str, list[str]]:
+    """Return endpoints of an existing catalogue document, ignoring bad bytes."""
+    if raw is None:
+        return {}
+    try:
+        places = _checked_catalogue(_parse_json(raw, PLACE_CATALOGUE_JSON_INVALID))
+    except _Refused:
+        return {}
+    return {place_id: _endpoint(place) for place_id, place in places.items()}
+
+
 def _bind_place_ids(catalogue_path: str, places: dict[str, dict[str, Any]]) -> None:
     if not places:
         return
@@ -570,6 +589,47 @@ def _bind_place_ids(catalogue_path: str, places: dict[str, dict[str, Any]]) -> N
             _write_history(path, {**names, **added})
     finally:
         os.close(lock)
+
+
+def check_planned_catalogue(path: str | Path, raw: bytes, *,
+                            previous: bytes | None = None) -> dict[str, Any]:
+    """Check planned catalogue bytes without writing the catalogue or history.
+
+    The planned bytes pass the catalogue's own size, strict JSON and field
+    checks. Endpoint bindings are checked read-only against the history file
+    and, when given, the previous catalogue bytes. Nothing is created.
+    """
+    try:
+        checked = _checked_path(path)
+        if len(raw) > MAX_CATALOGUE_BYTES:
+            raise _Refused(PLACE_CATALOGUE_TOO_LARGE)
+        places = _checked_catalogue(
+            _parse_json(raw, PLACE_CATALOGUE_JSON_INVALID))
+        names = _read_history(history_path_for(checked))
+        _check_endpoint_bindings(names, places)
+        _check_endpoint_bindings(_checked_existing_endpoints(previous), places)
+        return {'ok': True, 'code': PLACE_CATALOGUE_OK, 'places': places}
+    except _Refused as exc:
+        return _refusal(exc.code)
+
+
+def check_catalogue_readonly(path: str | Path) -> dict[str, Any]:
+    """Read and check the catalogue like the reader does, without binding ids.
+
+    The history file is only read; no lock or history write is performed.
+    """
+    try:
+        checked = _checked_path(path)
+        raw = _read_bytes(checked)
+        if raw is None:
+            return {'ok': True, 'code': PLACE_CATALOGUE_ABSENT, 'places': {}}
+        places = _checked_catalogue(
+            _parse_json(raw, PLACE_CATALOGUE_JSON_INVALID))
+        names = _read_history(history_path_for(checked))
+        _check_endpoint_bindings(names, places)
+        return {'ok': True, 'code': PLACE_CATALOGUE_OK, 'places': places}
+    except _Refused as exc:
+        return _refusal(exc.code)
 
 
 def read_place_catalogue(path: str | Path | None = None) -> dict[str, Any]:
