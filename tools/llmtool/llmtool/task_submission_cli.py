@@ -7994,11 +7994,15 @@ def _project_check_refusal(registration, project_id):
 PROJECT_DEVELOPER_ROUTE_UNSUPPORTED = 'PROJECT_DEVELOPER_ROUTE_UNSUPPORTED'
 
 
-def _project_route_unsupported():
-    """The fixed pre-launch refusal of a project Task on the remote Claude route."""
+def _project_route_unsupported(route_name='Claude'):
+    """The fixed pre-launch refusal of a project Task on a remote Developer host.
+
+    ``route_name`` names the route in the message (Claude or OpenCode); the
+    code is the same for both.
+    """
     error = _prelaunch_error(
         f'{PROJECT_DEVELOPER_ROUTE_UNSUPPORTED}: a project Task cannot run on a remote '
-        'Claude host; no Git was started', PROJECT_DEVELOPER_ROUTE_UNSUPPORTED)
+        f'{route_name} host; no Git was started', PROJECT_DEVELOPER_ROUTE_UNSUPPORTED)
     error.completion_code = PROJECT_DEVELOPER_ROUTE_UNSUPPORTED
     return error
 
@@ -8063,6 +8067,42 @@ def _refuse_project_remote_claude_at_delegate(args, store):
     if type(task) is not dict or task.get('project_id') is None:
         return
     raise _project_route_unsupported()
+
+
+def _opencode_remote_host_named():
+    """Whether the OpenCode place selection names any remote host (#4478).
+
+    Reads only the OpenCode place selection, as run_task_opencode_delegate
+    does, and starts no program. A selection that cannot be read names no
+    host here; the delegate refuses it under its own code.
+    """
+    selection = developer_place_selection.select('opencode', opencode_route_setting_path())
+    return not selection.error and bool(selection.entries)
+
+
+def _refuse_project_remote_opencode_at_delegate(args, store):
+    """run_task_delegate's own step: refuse a project Task on a remote OpenCode host.
+
+    Runs before the D6 session check and the repair-cap check, and so before
+    any Git, any transport and any Task or worktree write (#4478). A selection
+    naming any remote host, tried before the Mac or with overflow to the Mac,
+    refuses PROJECT_DEVELOPER_ROUTE_UNSUPPORTED. The selection is read first;
+    the Task is read only when a remote host is named, so the Mac selection
+    and every own-repository Task go on exactly as on main. An unreadable
+    selection or Task, or a Task of no project, is left to the delegate.
+    """
+    try:
+        if not _opencode_remote_host_named():
+            return
+    except Exception:
+        return
+    try:
+        task = store.get(getattr(args, 'task_id', None))
+    except Exception:
+        return
+    if type(task) is not dict or task.get('project_id') is None:
+        return
+    raise _project_route_unsupported('OpenCode')
 
 
 def _git_pointer_common_dir(root):
@@ -15786,6 +15826,10 @@ def run_task_delegate(args, *, store=None):
         if provider not in ('codex', 'opencode'):
             raise LLMToolError('--background is supported only for direct Codex and OpenCode Developers')
         _validate_acceptance_scope(getattr(args, 'acceptance', None))
+        if provider == 'opencode':
+            # #4478: a project Task on a remote OpenCode host is refused
+            # before the D6 binding below and so before any Git.
+            _refuse_project_remote_opencode_at_delegate(args, store)
         worker_key = provider + '-developer'
         dispatch_decision = worker_dispatch.evaluate(worker_key)
         if not dispatch_decision.allowed:
@@ -15892,6 +15936,10 @@ def run_task_delegate(args, *, store=None):
         return _with_quota_observation(
             store, args.task_id, lambda: run_task_codex_delegate(args, store=store))
     if provider == 'opencode':
+        # #4478: a project Task on a remote OpenCode host is refused here, as
+        # its own step before the D6 session check and the repair-cap check
+        # and so before any Git.
+        _refuse_project_remote_opencode_at_delegate(args, store)
         _refuse_other_route_session_for_dispatch(args, 'opencode', store)
         _check_delegate_repair_cap(args, store)
         return _with_quota_observation(
