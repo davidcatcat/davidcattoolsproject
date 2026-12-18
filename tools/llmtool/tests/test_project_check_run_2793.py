@@ -60,21 +60,17 @@ class ProjectCheckRunTests(unittest.TestCase):
             return _outcome()
 
         with mock.patch.dict(os.environ, parent_env):
-            # Exclude fixed names and variables CPython/macOS launchers may
-            # inject themselves during exec (PEP 538 LC_CTYPE,
-            # __PYVENV_LAUNCHER__, PYTHONEXECUTABLE).
-            leaked_parent_names = sorted(
-                set(os.environ) - {
-                    'PATH', 'HOME', 'TMPDIR',
-                    'LC_CTYPE', '__PYVENV_LAUNCHER__', 'PYTHONEXECUTABLE',
-                }
-            )
+            parent_only = sorted(_PARENT_ONLY_NAMES)
+            parent_home = os.environ.get('HOME')
+            parent_tmpdir = os.environ.get('TMPDIR')
             script = (
                 'import os, pathlib; '
                 'names = set(os.environ); '
                 'assert {"PATH", "HOME", "TMPDIR"} <= names, names; '
-                f'assert names.isdisjoint({leaked_parent_names!r}), names; '
+                f'assert names.isdisjoint({parent_only!r}), names; '
                 f'assert {_PARENT_MARKER!r} not in os.environ.values(), os.environ; '
+                f'assert os.environ["HOME"] != {parent_home!r}; '
+                f'assert os.environ["TMPDIR"] != {parent_tmpdir!r}; '
                 'assert pathlib.Path("marker.txt").read_text(encoding="utf-8") == "exported\\n"; '
                 'base = os.path.dirname(os.getcwd()); '
                 'assert os.path.isdir(os.environ["HOME"]); '
