@@ -20,7 +20,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from llmtool import worker_dispatch
+from llmtool import artifact_manifest, worker_dispatch
 import worker_policy_fixture
 
 
@@ -403,6 +403,77 @@ class InstalledLayoutUserPolicyTests(_LayoutTestCase):
         self._assert_allowed_from(self.user)
         self.user.unlink()
         self._assert_refused('WORKER_POLICY_MISSING')
+
+
+class PackedLayoutUserPolicyTests(_LayoutTestCase):
+    """Packed npm tree layout: recognised via artifact-manifest.json; per-user policy decides alone."""
+
+    def _module_path(self):
+        return self.root / 'packed' / 'python' / 'llmtool' / 'worker_dispatch.py'
+
+    def setUp(self):
+        super().setUp()
+        self.tree = self.root / 'packed'
+        self.manifest = self.tree / 'artifact-manifest.json'
+        manifest_bytes = artifact_manifest.build_manifest(
+            self.tree, ['python/llmtool/worker_dispatch.py'])
+        self.assertIsInstance(manifest_bytes, bytes)
+        self.manifest.write_bytes(manifest_bytes)
+
+    def test_fixture_is_recognised_as_installed(self):
+        self.assertTrue(worker_dispatch._installed_layout())
+        self.assertIsNone(worker_dispatch._checkout_policy_path())
+
+    def test_user_file_alone_decides(self):
+        self._write(self.user, 'PAUSED')
+        self.assertEqual(self._select(), self.user)
+        self.assertEqual(worker_dispatch._policy_candidates(), [self.user])
+        decision = self._assert_refused('OWNER_PAUSED')
+        self.assertEqual(decision.policy_sha256,
+                         hashlib.sha256(self.user.read_bytes()).hexdigest())
+        self._write(self.user)
+        self._assert_allowed_from(self.user)
+
+    def test_missing_manifest_is_not_recognised_and_refuses_user_file_alone(self):
+        self.manifest.unlink()
+        self.assertFalse(worker_dispatch._installed_layout())
+        self.assertEqual(worker_dispatch._checkout_policy_path(), self.source)
+        self._write(self.user)
+        self.assertEqual(self._select(), self.user)
+        self._assert_refused('WORKER_POLICY_MISSING')
+
+    def test_invalid_or_incomplete_manifest_is_not_recognised(self):
+        self.manifest.write_text('{broken', encoding='utf-8')
+        self.assertFalse(worker_dispatch._installed_layout())
+        self.manifest.write_text('[]', encoding='utf-8')
+        self.assertFalse(worker_dispatch._installed_layout())
+
+    def test_symlinked_manifest_is_not_recognised(self):
+        target = self.root / 'real-manifest.json'
+        target.write_bytes(self.manifest.read_bytes())
+        self.manifest.unlink()
+        try:
+            self.manifest.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest('symlinks are unavailable')
+        self.assertFalse(worker_dispatch._installed_layout())
+
+    def test_missing_policy_refuses_worker_policy_missing(self):
+        self.assertEqual(self._select(), Path(os.path.abspath(self.source)))
+        self.assertEqual(worker_dispatch._policy_candidates(), [])
+        self._assert_refused('WORKER_POLICY_MISSING')
+
+    def test_invalid_user_policy_refuses_worker_policy_invalid(self):
+        self.user.parent.mkdir(parents=True)
+        self.user.write_text('{broken', encoding='utf-8')
+        self.assertEqual(self._select(), self.user)
+        self._assert_refused('WORKER_POLICY_INVALID')
+
+    def test_disagreeing_candidates_refuse_worker_policy_ambiguous(self):
+        self._write(self.installed, 'PAUSED')
+        self._write(self.user)
+        self.assertEqual(self._select(), self.user)
+        self.assertIsNone(self._assert_refused('WORKER_POLICY_AMBIGUOUS').policy_sha256)
 
 
 class UndecidableLayoutTests(_LayoutTestCase):
