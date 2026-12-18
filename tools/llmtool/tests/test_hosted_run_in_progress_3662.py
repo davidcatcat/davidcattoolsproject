@@ -19,9 +19,11 @@ from llmtool.task_store import TaskStore, MAX_REMOTE_TEST_OUTCOMES
 try:
     import review_trust_fixture
     import test_remote_test_hosted_finish as finish_fixtures
+    from test_selfdev_test_backend_3560 import write_place_setting
 except ImportError:
     from tests import review_trust_fixture
     from tests import test_remote_test_hosted_finish as finish_fixtures
+    from tests.test_selfdev_test_backend_3560 import write_place_setting
 
 
 def setUpModule():
@@ -80,9 +82,9 @@ def _base_record(outcomes=(), receipts=()):
 
 
 def _write_config(tmp):
-    path = Path(tmp) / 'selfdev-test-backend.json'
-    path.write_text(json.dumps({'backend': 'github-hosted'}), encoding='utf-8')
-    return path
+    """#4203: the place in the deployment setting (EC2: the default), in a new
+    directory under tmp; the old test backend file is not written."""
+    return write_place_setting(tempfile.mkdtemp(dir=tmp), 'github-hosted')
 
 
 def _pre_review_action(record, cfg):

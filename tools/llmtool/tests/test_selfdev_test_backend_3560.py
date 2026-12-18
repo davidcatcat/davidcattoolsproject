@@ -1,4 +1,10 @@
-"""Issue #3560 slice S1: explicit self-development test backend selection."""
+"""Issue #3560 slice S1: explicit self-development test backend selection.
+
+#4203: outside the settings converter the exact-head test place comes from the
+deployment setting (or the default place), never from the old test backend
+file. ``write_place_setting`` writes the deployment setting the tests use; the
+old file's own validation is tested through the converter's legacy reader.
+"""
 
 import contextlib
 import copy
@@ -17,6 +23,7 @@ from llmtool import active_pm_inbox
 from llmtool import merge_train_store
 from llmtool import remote_test
 from llmtool import selfdev_test_backend
+from llmtool import settings_migration
 from llmtool import task_advance
 from llmtool import task_submission_cli
 from llmtool.task_store import _json_bytes, external_action_refusal
@@ -29,6 +36,42 @@ MAIN_SHA = 'e' * 40
 PR_NUMBER = 17
 REF = f'refs/pull/{PR_NUMBER}/head'
 EXECUTOR_TASK = 'executor-1'
+
+
+OLD_FILE_NAME = 'selfdev-test-backend.json'
+# #4203: the hosted place write_place_setting names, as the converter does.
+HOSTED_PLACE = 'suite'
+
+
+def _write_owned_json(path, data):
+    path.write_text(json.dumps(data), encoding='utf-8')
+    path.chmod(0o600)
+
+
+def write_place_setting(directory, backend):
+    """#4203: choose the exact-head place in the deployment setting in directory.
+
+    ``github-hosted`` writes the hosted workflow place and ``local`` the local
+    place with its acknowledgement, as the settings converter writes them. EC2
+    is the default place, so ``ec2`` writes nothing. Returns the path of the
+    old file in directory, which is never written: tests patch it in as
+    ``default_config_path`` so the deployment setting is read from directory.
+    """
+    root = Path(directory)
+    if backend == selfdev_test_backend.BACKEND_GITHUB_HOSTED:
+        places = [{'id': HOSTED_PLACE, 'kind': 'ci', 'workflow': settings_migration.WORKFLOW}]
+        tests = {'exact_head': [HOSTED_PLACE]}
+    elif backend == selfdev_test_backend.BACKEND_LOCAL:
+        places = [{'id': 'local', 'kind': 'local', 'capacity': 1,
+                   'routes': {'claude': settings_migration.UNAVAILABLE}}]
+        tests = {'exact_head': ['local'], 'local_risk_acknowledged': True}
+    elif backend == selfdev_test_backend.BACKEND_EC2:
+        return root / OLD_FILE_NAME
+    else:
+        raise ValueError(backend)
+    _write_owned_json(root / 'places.json', {'places': places})
+    _write_owned_json(root / 'deployment.json', {'roles': {}, 'tests': tests})
+    return root / OLD_FILE_NAME
 
 
 def _base_record(**changes):
@@ -175,6 +218,7 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
             self.assertEqual(setting, {'backend': selfdev_test_backend.BACKEND_EC2})
 
     def test_valid_backends_are_accepted(self):
+        # #4203: the old file's own validation, through the converter's reader.
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'selfdev-test-backend.json'
             for value, expected_hosted in (
@@ -183,10 +227,10 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
             ):
                 with self.subTest(backend=value):
                     path.write_text(json.dumps({'backend': value}), encoding='utf-8')
-                    got = selfdev_test_backend.read_backend(path)
+                    setting = selfdev_test_backend.read_legacy_setting(path)
+                    got = setting['backend']
                     self.assertEqual(got, value)
                     self.assertIs(selfdev_test_backend.is_hosted_backend(got), expected_hosted)
-                    setting = selfdev_test_backend.read_setting(path)
                     self.assertEqual(setting, {'backend': value})
 
     def test_setting_has_no_busy_limit_value(self):
@@ -211,32 +255,30 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
                         path.write_text(
                             json.dumps({'backend': backend, 'ec2_busy_limit': value}),
                             encoding='utf-8')
-                        self.assertEqual(selfdev_test_backend.read_setting(path),
+                        # #4203: read through the converter's legacy reader.
+                        self.assertEqual(selfdev_test_backend.read_legacy_setting(path),
                                          {'backend': backend})
-                        self.assertEqual(selfdev_test_backend.read_backend(path), backend)
 
     def test_former_busy_limit_key_file_honours_backend_in_advance(self):
-        # Issue #3657: advance with such a file runs the selected backend.
+        # Issue #3657: advance runs the selected backend. #4203: the old file
+        # (and its former busy key) is read only by the converter, so the
+        # place is chosen in the deployment setting or is the default.
         captured = []
 
         def fake_run(args, *, store):
             captured.append(bool(getattr(args, 'hosted', False)))
             return {'result': 'PASS', 'code': 0}
 
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'selfdev-test-backend.json'
-            for backend, expected_hosted in (('ec2', False), ('github-hosted', True)):
-                with self.subTest(backend=backend):
-                    path.write_text(
-                        json.dumps({'backend': backend, 'ec2_busy_limit': 1}),
-                        encoding='utf-8')
-                    captured.clear()
-                    store = _FakeStore(_base_record())
-                    with patch.object(task_submission_cli, 'run_task_remote_test',
-                                      side_effect=fake_run):
-                        result = _run_advance(store, config_path=path)
-                    self.assertEqual(result['step'], 'RUN_REMOTE_TEST')
-                    self.assertEqual(captured, [expected_hosted])
+        for backend, expected_hosted in (('ec2', False), ('github-hosted', True)):
+            with self.subTest(backend=backend), tempfile.TemporaryDirectory() as tmp:
+                path = write_place_setting(tmp, backend)
+                captured.clear()
+                store = _FakeStore(_base_record())
+                with patch.object(task_submission_cli, 'run_task_remote_test',
+                                  side_effect=fake_run):
+                    result = _run_advance(store, config_path=path)
+                self.assertEqual(result['step'], 'RUN_REMOTE_TEST')
+                self.assertEqual(captured, [expected_hosted])
 
     def test_invalid_inputs_refuse_with_fixed_code_and_start_no_test(self):
         oversized = '{"backend":"' + ('a' * (selfdev_test_backend.MAX_CONFIG_BYTES + 64)) + '"}'
@@ -265,13 +307,21 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
                 with self.subTest(case=name):
                     path = Path(tmp) / f'{name}.json'
                     path.write_text(raw_text, encoding='utf-8')
+                    # #4203: the old file's own validation, through the
+                    # converter's legacy reader.
                     with self.assertRaises(selfdev_test_backend.SelfdevTestBackendError) as ctx:
-                        selfdev_test_backend.read_backend(path)
+                        selfdev_test_backend.read_legacy_setting(path)
                     self.assertEqual(
                         ctx.exception.code,
                         selfdev_test_backend.SELFDEV_TEST_BACKEND_INVALID,
                     )
 
+                    # #4203: advance reads the deployment setting; the same
+                    # text there is an invalid setting too.
+                    setting_dir = Path(tmp) / name
+                    setting_dir.mkdir()
+                    (setting_dir / 'deployment.json').write_text(raw_text, encoding='utf-8')
+                    path = setting_dir / OLD_FILE_NAME
                     store = _FakeStore(_base_record())
                     with patch.object(
                         task_submission_cli,
@@ -295,14 +345,15 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
             target.write_text('{"backend": "ec2"}', encoding='utf-8')
             symlink_path = root / 'symlink.json'
             symlink_path.symlink_to(target)
+            # #4203: the old file's own checks, through the converter's reader.
             with self.assertRaises(selfdev_test_backend.SelfdevTestBackendError) as ctx:
-                selfdev_test_backend.read_backend(symlink_path)
+                selfdev_test_backend.read_legacy_setting(symlink_path)
             self.assertEqual(ctx.exception.code, selfdev_test_backend.SELFDEV_TEST_BACKEND_INVALID)
 
             dir_path = root / 'dir.json'
             dir_path.mkdir()
             with self.assertRaises(selfdev_test_backend.SelfdevTestBackendError) as ctx:
-                selfdev_test_backend.read_backend(dir_path)
+                selfdev_test_backend.read_legacy_setting(dir_path)
             self.assertEqual(ctx.exception.code, selfdev_test_backend.SELFDEV_TEST_BACKEND_INVALID)
 
             fake_stat = SimpleNamespace(
@@ -312,21 +363,116 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
             )
             with patch.object(Path, 'lstat', return_value=fake_stat):
                 with self.assertRaises(selfdev_test_backend.SelfdevTestBackendError) as ctx:
-                    selfdev_test_backend.read_backend(target)
+                    selfdev_test_backend.read_legacy_setting(target)
                 self.assertEqual(
                     ctx.exception.code,
                     selfdev_test_backend.SELFDEV_TEST_BACKEND_INVALID,
                 )
 
 
+class OldFileRetiredTests(unittest.TestCase):
+    """#4203: without a deployment choice the old file never chooses the place."""
+
+    def _old_file_shapes(self, root):
+        """The old file present in several shapes, each next to no deployment setting."""
+        shapes = {}
+        for name, text in (('ec2', '{"backend": "ec2"}'),
+                           ('hosted', '{"backend": "github-hosted"}'),
+                           ('local', '{"backend": "local", "local_risk_acknowledged": true}'),
+                           ('invalid', '{not-json')):
+                (root / name).mkdir()
+                path = root / name / OLD_FILE_NAME
+                path.write_text(text, encoding='utf-8')
+                shapes[name] = path
+        (root / 'directory').mkdir()
+        shapes['directory'] = root / 'directory' / OLD_FILE_NAME
+        shapes['directory'].mkdir()
+        (root / 'dangling').mkdir()
+        shapes['dangling'] = root / 'dangling' / OLD_FILE_NAME
+        shapes['dangling'].symlink_to(root / 'dangling' / 'missing.json')
+        return shapes
+
+    def test_absent_old_file_uses_the_default_place(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / OLD_FILE_NAME
+            self.assertEqual(selfdev_test_backend.read_unpaired_setting(path),
+                             {'backend': selfdev_test_backend.DEFAULT_BACKEND})
+            self.assertEqual(selfdev_test_backend.read_setting(path),
+                             {'backend': selfdev_test_backend.DEFAULT_BACKEND})
+
+    def test_present_old_file_in_any_shape_refuses_the_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for shape, path in self._old_file_shapes(Path(tmp)).items():
+                with self.subTest(shape=shape):
+                    for read in (selfdev_test_backend.read_setting,
+                                 selfdev_test_backend.read_backend,
+                                 selfdev_test_backend.read_unpaired_setting):
+                        with self.assertRaises(
+                                selfdev_test_backend.SelfdevTestBackendFileRetired) as ctx:
+                            read(path)
+                        self.assertEqual(
+                            ctx.exception.code,
+                            selfdev_test_backend.SELFDEV_TEST_BACKEND_FILE_RETIRED)
+
+    def test_message_names_the_deployment_setting_and_the_converter(self):
+        message = selfdev_test_backend.SelfdevTestBackendFileRetired().message
+        self.assertIn('deployment.json tests.exact_head', message)
+        self.assertIn("llmtool's settings converter", message)
+        self.assertNotIn('settings_migration', message)
+        self.assertNotIn(OLD_FILE_NAME, message)
+
+    def test_present_old_file_stops_advance_at_the_test_step_and_runs_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for shape, path in self._old_file_shapes(Path(tmp)).items():
+                with self.subTest(shape=shape):
+                    store = _FakeStore(_base_record())
+                    with patch.object(
+                        task_submission_cli,
+                        'run_task_remote_test',
+                        side_effect=AssertionError('no test may start with the old file'),
+                    ), patch.object(task_advance, 'decide', return_value='RUN_REMOTE_TEST'):
+                        result = _run_advance(store, config_path=path)
+                    self.assertEqual(result['step'], 'REFUSED')
+                    self.assertEqual(
+                        result['codes'],
+                        [selfdev_test_backend.SELFDEV_TEST_BACKEND_FILE_RETIRED])
+                    self.assertEqual(result['result'], {
+                        'message': selfdev_test_backend.RETIRED_FILE_MESSAGE})
+                    self.assertEqual(store.record['remote_test_outcomes'], [])
+                    self.assertEqual(store.record['remote_test_receipts'], [])
+
+    def test_hosted_switch_instruction_names_the_deployment_setting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for config_path in (None, Path(tmp) / OLD_FILE_NAME):
+                with self.subTest(config_path=config_path):
+                    with patch.object(selfdev_test_backend, 'default_config_path',
+                                      return_value=Path(tmp) / OLD_FILE_NAME):
+                        text = selfdev_test_backend.switch_to_hosted_instruction(config_path)
+                    self.assertIn('deployment.json tests.exact_head', text)
+                    self.assertNotIn(OLD_FILE_NAME, text)
+                    self.assertNotIn(tmp, text)
+
+    def test_converter_still_reads_the_old_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / OLD_FILE_NAME
+            path.write_text('{"backend": "github-hosted"}', encoding='utf-8')
+            with patch.object(selfdev_test_backend, 'read_legacy_setting',
+                              wraps=selfdev_test_backend.read_legacy_setting) as legacy:
+                view = settings_migration.read_settings(tmp)
+            legacy.assert_called_once_with(path)
+            self.assertEqual(view.setting.tests.exact_head, ('suite',))
+
+
 class TaskAdvanceBackendSelectionTests(unittest.TestCase):
     def test_advance_routes_default_ec2_and_hosted_with_same_head_ref_pr(self):
         with tempfile.TemporaryDirectory() as tmp:
             absent_path = Path(tmp) / 'absent.json'
-            ec2_path = Path(tmp) / 'ec2.json'
-            hosted_path = Path(tmp) / 'hosted.json'
-            ec2_path.write_text(json.dumps({'backend': 'ec2'}), encoding='utf-8')
-            hosted_path.write_text(json.dumps({'backend': 'github-hosted'}), encoding='utf-8')
+            # #4203: EC2 is the default place; hosted is chosen in the
+            # deployment setting.
+            (Path(tmp) / 'ec2').mkdir()
+            (Path(tmp) / 'hosted').mkdir()
+            ec2_path = write_place_setting(Path(tmp) / 'ec2', 'ec2')
+            hosted_path = write_place_setting(Path(tmp) / 'hosted', 'github-hosted')
 
             captured_calls = []
 
@@ -372,8 +518,7 @@ class TaskAdvanceBackendSelectionTests(unittest.TestCase):
 
     def test_advance_hosted_setting_reaches_hosted_runner_and_records_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
-            hosted_path = Path(tmp) / 'hosted.json'
-            hosted_path.write_text(json.dumps({'backend': 'github-hosted'}), encoding='utf-8')
+            hosted_path = write_place_setting(tmp, 'github-hosted')
 
             store = _FakeStore(_base_record())
             hosted_calls = []

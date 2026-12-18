@@ -103,7 +103,8 @@ class MigrationTests(unittest.TestCase):
 
     def test_hosted(self):
         self.put('selfdev-test-backend.json', {'backend': 'github-hosted'})
-        self.assertTrue(selfdev_test_backend.is_hosted_backend(selfdev_test_backend.read_backend()))
+        self.assertTrue(selfdev_test_backend.is_hosted_backend(
+            selfdev_test_backend.read_legacy_setting(self.root / migration.BACKEND)['backend']))
         view = self.check_readers()
         place, = view.setting.tests.exact_head
         self.assertEqual(view.places[place]['kind'], 'ci')
@@ -117,7 +118,8 @@ class MigrationTests(unittest.TestCase):
         view = self.check_readers()
         self.assertEqual(view.setting.tests.exact_head, ('local',))
         self.assertEqual(view.setting.tests.local_risk_acknowledged,
-                         selfdev_test_backend.read_setting()['local_risk_acknowledged'])
+                         selfdev_test_backend.read_legacy_setting(
+                             self.root / migration.BACKEND)['local_risk_acknowledged'])
 
     def test_preview_write_and_restore_from_new_files_alone(self):
         self.pool()

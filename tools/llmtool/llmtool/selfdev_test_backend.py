@@ -13,6 +13,13 @@ existing invalid-setting refusal. Nothing selects ``local`` by itself.
 #3657: the setting has no EC2 busy limit any more. An EC2 test that finds EC2
 busy waits its turn, so a busy outcome never stops a head. A file that still
 carries the former ``ec2_busy_limit`` key is accepted and the key is ignored.
+
+#4203: outside llmtool's settings converter the old file no longer chooses the
+exact-head test place. The deployment setting (deployment.json
+``tests.exact_head``) chooses it. When that setting gives no choice, the
+default place is used if the old file is absent; if the old file is present, in
+any shape, ``read_setting`` refuses with ``SELFDEV_TEST_BACKEND_FILE_RETIRED``.
+Only the converter still reads the old file, through ``read_legacy_setting``.
 """
 
 import json
@@ -35,14 +42,19 @@ __all__ = (
     'LOCAL_OUTCOME_CODE_PREFIX',
     'LOCAL_RISK_KEY',
     'MAX_CONFIG_BYTES',
+    'RETIRED_FILE_MESSAGE',
+    'SELFDEV_TEST_BACKEND_FILE_RETIRED',
     'SELFDEV_TEST_BACKEND_INVALID',
     'SelfdevTestBackendError',
+    'SelfdevTestBackendFileRetired',
     'attempt_backend',
     'default_config_path',
     'is_hosted_backend',
     'is_local_backend',
     'read_backend',
+    'read_legacy_setting',
     'read_setting',
+    'read_unpaired_setting',
     'switch_to_ec2_instruction',
     'switch_to_hosted_instruction',
 )
@@ -78,6 +90,13 @@ HOSTED_UNAVAILABLE_LIMIT = 2
 
 MAX_CONFIG_BYTES = 4096
 SELFDEV_TEST_BACKEND_INVALID = 'SELFDEV_TEST_BACKEND_INVALID'
+# #4203: the old file is present while the deployment setting gives no choice.
+SELFDEV_TEST_BACKEND_FILE_RETIRED = 'SELFDEV_TEST_BACKEND_FILE_RETIRED'
+RETIRED_FILE_MESSAGE = (
+    'The old test backend file no longer chooses the exact-head test place. '
+    'Choose it in the deployment setting (deployment.json tests.exact_head, '
+    'with the place in places.json); llmtool\'s settings converter writes both '
+    'from the old file. Then run task advance again.')
 
 
 class SelfdevTestBackendError(LLMToolError):
@@ -88,6 +107,21 @@ class SelfdevTestBackendError(LLMToolError):
 
     def __init__(self):
         super().__init__(SELFDEV_TEST_BACKEND_INVALID)
+
+
+class SelfdevTestBackendFileRetired(SelfdevTestBackendError):
+    """#4203: refusal raised when the old file is present without a deployment choice.
+
+    A subclass, so every caller that stops on an invalid setting also stops
+    here, with this code. ``message`` names the way forward.
+    """
+
+    CODE = SELFDEV_TEST_BACKEND_FILE_RETIRED
+    code = SELFDEV_TEST_BACKEND_FILE_RETIRED
+    message = RETIRED_FILE_MESSAGE
+
+    def __init__(self):
+        LLMToolError.__init__(self, SELFDEV_TEST_BACKEND_FILE_RETIRED)
 
 
 def default_config_path():
@@ -111,15 +145,13 @@ def _paired(config_path):
 
 
 def switch_to_hosted_instruction(config_path=None):
-    """Return the user instruction for explicitly selecting the hosted backend."""
-    if _paired(config_path):
-        return ('Select the GitHub-hosted workflow first in deployment.json '
-                'tests.exact_head and run task advance again.')
-    path = default_config_path() if config_path is None else Path(config_path)
-    return (
-        f'To switch exact-head tests to the GitHub-hosted backend, set '
-        f'{{"backend": "{BACKEND_GITHUB_HOSTED}"}} in {path} and run task advance again.'
-    )
+    """Return the user instruction for explicitly selecting the hosted backend.
+
+    #4203: the deployment setting is named in every case, never the old file.
+    ``config_path`` is accepted for existing callers and is not read.
+    """
+    return ('Select the GitHub-hosted workflow first in deployment.json '
+            'tests.exact_head and run task advance again.')
 
 
 def switch_to_ec2_instruction(config_path=None):
@@ -232,17 +264,44 @@ def _read_bounded_regular_file(path):
 
 
 def read_setting(config_path=None):
-    """Use the checked exact-head choice, including the deployment's local consent."""
+    """Use the checked exact-head choice, including the deployment's local consent.
+
+    #4203: without a deployment choice this is ``read_unpaired_setting``; the
+    old file never chooses the place here.
+    """
     choice = _paired(config_path)
     if choice is None:
-        return read_legacy_setting(config_path)
+        return read_unpaired_setting(config_path)
     if is_local_backend(choice.kind):
         return {'backend': choice.kind, LOCAL_RISK_KEY: True}
     return {'backend': choice.kind}
 
 
+def read_unpaired_setting(config_path=None):
+    """The setting when the deployment setting gives no exact-head choice (#4203).
+
+    Returns ``{'backend': DEFAULT_BACKEND}`` when the old file is absent. When
+    it is present, in any shape (regular file, link, directory or other), raises
+    :class:`SelfdevTestBackendFileRetired`; the file is never opened. When its
+    presence cannot be established, raises :class:`SelfdevTestBackendError`
+    with ``SELFDEV_TEST_BACKEND_INVALID``, as the old reader did. No other
+    exception leaves this function.
+    """
+    try:
+        path = default_config_path() if config_path is None else Path(config_path)
+        path.lstat()
+    except FileNotFoundError:
+        return {'backend': DEFAULT_BACKEND}
+    except Exception:
+        raise SelfdevTestBackendError() from None
+    raise SelfdevTestBackendFileRetired()
+
+
 def read_legacy_setting(config_path=None):
     """Return the validated setting dict or raise SelfdevTestBackendError.
+
+    #4203: only llmtool's settings converter reads the old file, through this
+    function; nothing else takes the exact-head test place from it.
 
     Single entry validation step for ``selfdev-test-backend.json``. Returns
     ``{'backend': <str>}`` using ``DEFAULT_BACKEND`` (EC2) when the file is
@@ -289,7 +348,8 @@ def read_backend(config_path=None):
     """Return the configured backend or default EC2; refuse invalid settings.
 
     For any input, returns a member of ``KNOWN_BACKENDS`` or raises
-    :class:`SelfdevTestBackendError` with code ``SELFDEV_TEST_BACKEND_INVALID``.
-    No other exception leaves this function.
+    :class:`SelfdevTestBackendError` with code ``SELFDEV_TEST_BACKEND_INVALID``
+    or, for a present old file without a deployment choice (#4203),
+    ``SELFDEV_TEST_BACKEND_FILE_RETIRED``. No other exception leaves this function.
     """
     return read_setting(config_path)['backend']

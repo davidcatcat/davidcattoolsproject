@@ -5,6 +5,9 @@ Advance-level tests replace the part A local check
 still built, validated and stored by the real code. The real part A check and
 the real local driver run only in TemporaryRepositoryTests, on temporary
 repositories built by the test. No network is used.
+
+#4203: advance takes the local place from the deployment setting; the old test
+backend file's own validation is tested through the converter's legacy reader.
 """
 
 import contextlib
@@ -35,6 +38,11 @@ from llmtool import task_advance
 from llmtool import task_store
 from llmtool import task_submission_cli
 from llmtool.task_store import _json_bytes, external_action_refusal
+
+try:
+    from tests.test_selfdev_test_backend_3560 import write_place_setting
+except ImportError:
+    from test_selfdev_test_backend_3560 import write_place_setting
 
 
 TASK = '1' * 32
@@ -256,24 +264,31 @@ class LocalSettingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = _write_setting(tmp, {'backend': 'local'})
             with self.assertRaises(selfdev_test_backend.SelfdevTestBackendError) as ctx:
-                selfdev_test_backend.read_setting(path)
+                selfdev_test_backend.read_legacy_setting(path)
             self.assertEqual(ctx.exception.code,
                              selfdev_test_backend.SELFDEV_TEST_BACKEND_INVALID)
 
     def test_local_with_acknowledgement_is_accepted(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = _write_setting(tmp, LOCAL_SETTING)
-            self.assertEqual(selfdev_test_backend.read_setting(path), {
+            self.assertEqual(selfdev_test_backend.read_legacy_setting(path), {
                 'backend': 'local',
                 'local_risk_acknowledged': True,
             })
             # #3657: the former busy-limit key has no effect next to local.
             legacy = _write_setting(tmp, dict(LOCAL_SETTING, ec2_busy_limit=2))
-            self.assertEqual(selfdev_test_backend.read_setting(legacy), {
+            self.assertEqual(selfdev_test_backend.read_legacy_setting(legacy), {
                 'backend': 'local',
                 'local_risk_acknowledged': True,
             })
-            self.assertEqual(selfdev_test_backend.read_backend(path), 'local')
+            # #4203: outside the converter, local is chosen in the deployment setting.
+            (Path(tmp) / 'paired').mkdir()
+            paired = write_place_setting(Path(tmp) / 'paired', 'local')
+            self.assertEqual(selfdev_test_backend.read_setting(paired), {
+                'backend': 'local',
+                'local_risk_acknowledged': True,
+            })
+            self.assertEqual(selfdev_test_backend.read_backend(paired), 'local')
             self.assertTrue(selfdev_test_backend.is_local_backend('local'))
             self.assertFalse(selfdev_test_backend.is_hosted_backend('local'))
 
@@ -295,15 +310,20 @@ class LocalSettingTests(unittest.TestCase):
                 with self.subTest(case=name):
                     path = _write_setting(tmp, text)
                     with self.assertRaises(selfdev_test_backend.SelfdevTestBackendError) as ctx:
-                        selfdev_test_backend.read_setting(path)
+                        selfdev_test_backend.read_legacy_setting(path)
                     self.assertEqual(ctx.exception.code,
                                      selfdev_test_backend.SELFDEV_TEST_BACKEND_INVALID)
 
     def test_wrong_acknowledgement_refuses_advance_and_runs_nothing(self):
         calls = []
         with tempfile.TemporaryDirectory() as tmp:
-            path = _write_setting(
-                tmp, '{"backend": "local", "local_risk_acknowledged": "yes"}')
+            # #4203: the local place with a wrong acknowledgement in the
+            # deployment setting.
+            path = write_place_setting(tmp, 'local')
+            deployment = Path(tmp) / 'deployment.json'
+            doc = json.loads(deployment.read_text(encoding='utf-8'))
+            doc['tests']['local_risk_acknowledged'] = 'yes'
+            deployment.write_text(json.dumps(doc), encoding='utf-8')
             store = _FakeStore(_base_record())
             result = _run_advance(store, config_path=path, check=_standin(calls))
         self.assertEqual(result['step'], 'REFUSED')
@@ -321,17 +341,28 @@ class LocalSettingTests(unittest.TestCase):
                             {'backend': 'ec2', 'ec2_busy_limit': 5}):
                 with self.subTest(payload=payload):
                     path = _write_setting(tmp, payload)
-                    self.assertEqual(selfdev_test_backend.read_setting(path), {
+                    # #4203: the old file reads as before in the converter's reader.
+                    self.assertEqual(selfdev_test_backend.read_legacy_setting(path), {
                         'backend': payload['backend'],
                     })
 
 
 class LocalAdvanceTests(unittest.TestCase):
+    def setUp(self):
+        # #4203: local is chosen in the deployment setting, which stays the
+        # setting in use for the whole test, so the checks after an advance
+        # read the same places.
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = write_place_setting(temp.name, 'local')
+        setting = patch.object(selfdev_test_backend, 'default_config_path',
+                               return_value=self.path)
+        setting.start()
+        self.addCleanup(setting.stop)
+
     def _advance(self, check, store=None, comments=None):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = _write_setting(tmp, LOCAL_SETTING)
-            store = store or _FakeStore(_base_record())
-            result = _run_advance(store, config_path=path, check=check, comments=comments)
+        store = store or _FakeStore(_base_record())
+        result = _run_advance(store, config_path=self.path, check=check, comments=comments)
         return store, result
 
     def test_local_pass_records_a_receipt_the_existing_checks_accept(self):
@@ -438,28 +469,26 @@ class LocalAdvanceTests(unittest.TestCase):
         repairs = []
         store = _FakeStore(_base_record(remote_test_receipts=[copy.deepcopy(receipt)]))
         runner = lambda _root, _args: SimpleNamespace(returncode=0, stdout=b'')
-        with tempfile.TemporaryDirectory() as tmp:
-            path = _write_setting(tmp, LOCAL_SETTING)
-            with patch.object(selfdev_test_backend, 'default_config_path',
-                              return_value=path), \
-                 patch.object(task_advance, '_d6_snapshot', return_value=_d6()), \
-                 patch.object(task_advance, '_review_outcomes', return_value=[]), \
-                 patch.object(task_advance, '_same_out_of_write_remote_failure',
-                              return_value=None), \
-                 patch.object(task_advance, '_test_family_used_up', return_value=False), \
-                 patch.object(merge_train_store, 'find_by_pr', return_value=None), \
-                 patch.object(active_pm_inbox, 'ack', return_value={'acknowledged_now': True}), \
-                 patch.object(slc, 'run_selfdev_local_check',
-                              side_effect=AssertionError('no exact-head test may start here')), \
-                 patch.object(task_submission_cli, 'run_task_remote_test',
-                              side_effect=AssertionError('no exact-head test may start here')), \
-                 redirect_stdout(io.StringIO()):
-                task_advance.advance(
-                    task_id=TASK, store=store, pr_number=PR_NUMBER, cwd=D6_ROOT,
-                    github_get=_github(),
-                    repair_review_call=lambda **kw: repairs.append(kw) or {'repair': 'sent'},
-                    publish_git_runner=runner, publish_gh_runner=runner,
-                    merge_gh_runner=runner)
+        with patch.object(selfdev_test_backend, 'default_config_path',
+                          return_value=self.path), \
+             patch.object(task_advance, '_d6_snapshot', return_value=_d6()), \
+             patch.object(task_advance, '_review_outcomes', return_value=[]), \
+             patch.object(task_advance, '_same_out_of_write_remote_failure',
+                          return_value=None), \
+             patch.object(task_advance, '_test_family_used_up', return_value=False), \
+             patch.object(merge_train_store, 'find_by_pr', return_value=None), \
+             patch.object(active_pm_inbox, 'ack', return_value={'acknowledged_now': True}), \
+             patch.object(slc, 'run_selfdev_local_check',
+                          side_effect=AssertionError('no exact-head test may start here')), \
+             patch.object(task_submission_cli, 'run_task_remote_test',
+                          side_effect=AssertionError('no exact-head test may start here')), \
+             redirect_stdout(io.StringIO()):
+            task_advance.advance(
+                task_id=TASK, store=store, pr_number=PR_NUMBER, cwd=D6_ROOT,
+                github_get=_github(),
+                repair_review_call=lambda **kw: repairs.append(kw) or {'repair': 'sent'},
+                publish_git_runner=runner, publish_gh_runner=runner,
+                merge_gh_runner=runner)
         self.assertEqual(len(repairs), 1)
         details = repairs[0]['remote_test_details']
         self.assertEqual(details['check_name'], 'local exact-head test')

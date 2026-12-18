@@ -253,6 +253,10 @@ class HostedRefusedStartTests(unittest.TestCase):
                     ]))
             res = disabled_fixtures._run_advance(
                 advance_store, config_path=cfg)
+            # #4203: the message for the place the deployment setting chose.
+            with patch.object(selfdev_test_backend, 'default_config_path',
+                              return_value=cfg):
+                expected_message = task_advance._hosted_workflow_disabled_message()
             self.assertEqual(res['step'], 'WAITING_OWNER')
             self.assertEqual(
                 res['codes'], [rt.HOSTED_WORKFLOW_DISABLED, 'OWNER_NOTICE'])
@@ -262,7 +266,7 @@ class HostedRefusedStartTests(unittest.TestCase):
             )
             self.assertEqual(
                 res['result'].get('message'),
-                task_advance._hosted_workflow_disabled_message(),
+                expected_message,
             )
 
 

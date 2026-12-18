@@ -2,6 +2,10 @@
 
 Issue #3657: EC2 busy outcomes no longer stop a head; they are handled like a
 head with no exact-head result, so the next advance runs the test again.
+
+#4203: the place is the default (EC2) or chosen in the deployment setting, never
+in the old test backend file, and the switch instruction names the deployment
+setting.
 """
 
 import contextlib
@@ -22,6 +26,11 @@ from llmtool import selfdev_test_backend
 from llmtool import task_advance
 from llmtool import task_submission_cli
 from llmtool.task_store import _json_bytes, external_action_refusal
+
+try:
+    from tests.test_selfdev_test_backend_3560 import write_place_setting
+except ImportError:
+    from test_selfdev_test_backend_3560 import write_place_setting
 
 
 TASK = '1' * 32
@@ -194,8 +203,10 @@ def _run_advance(store, *, config_path, head=HEAD, repair_review_call=None):
 
 def _assert_has_switch_instruction(testcase, advance_result, config_path):
     instruction = (advance_result.get('result') or {}).get('instruction', '')
-    testcase.assertIn('github-hosted', instruction)
-    testcase.assertIn(str(config_path), instruction)
+    # #4203: the instruction names the deployment setting, never the old file.
+    testcase.assertEqual(instruction, selfdev_test_backend.switch_to_hosted_instruction())
+    testcase.assertIn('deployment.json tests.exact_head', instruction)
+    testcase.assertNotIn(str(config_path), instruction)
     testcase.assertEqual(advance_result.get('next'), instruction)
 
 
@@ -206,6 +217,7 @@ def _assert_no_switch_instruction(testcase, advance_result):
     next_val = advance_result.get('next')
     if isinstance(next_val, str):
         testcase.assertNotIn('github-hosted', next_val)
+        testcase.assertNotEqual(next_val, selfdev_test_backend.switch_to_hosted_instruction())
 
 
 class SelfdevSwitch3560Tests(unittest.TestCase):
@@ -347,8 +359,9 @@ class SelfdevSwitch3560Tests(unittest.TestCase):
         # exactly as for a head with no outcome.
         with tempfile.TemporaryDirectory() as tmp:
             absent = Path(tmp) / 'absent.json'
-            explicit = Path(tmp) / 'ec2.json'
-            explicit.write_text(json.dumps({'backend': 'ec2'}), encoding='utf-8')
+            # #4203: EC2 is the default place; no old file chooses it.
+            (Path(tmp) / 'ec2').mkdir()
+            explicit = write_place_setting(Path(tmp) / 'ec2', 'ec2')
 
             def run_with(result_value):
                 calls = []
@@ -386,7 +399,7 @@ class SelfdevSwitch3560Tests(unittest.TestCase):
                         # A FAIL receipt moves the head on to the failure handling.
                         self.assertNotEqual(clean_next, 'RUN_REMOTE_TEST')
                     for busy in (1, 3, 10):
-                        with self.subTest(config=cfg_path.name, result=result_value,
+                        with self.subTest(config=str(cfg_path), result=result_value,
                                           busy=busy):
                             outcomes = [_outcome('REMOTE_BUSY') for _ in range(busy)]
                             store = _FakeStore(_base_record(
@@ -411,9 +424,8 @@ class SelfdevSwitch3560Tests(unittest.TestCase):
     def test_plan_gives_the_test_step_for_trailing_ec2_busy_outcomes(self):
         # #3657: the planning step never plans a busy stop either.
         with tempfile.TemporaryDirectory() as tmp:
-            cfg_path = Path(tmp) / 'selfdev-test-backend.json'
-            cfg_path.write_text(json.dumps({'backend': 'ec2', 'ec2_busy_limit': 1}),
-                                encoding='utf-8')
+            # #4203: the default place; the old file is not read.
+            cfg_path = write_place_setting(tmp, 'ec2')
             runner = lambda _root, _args: SimpleNamespace(returncode=0, stdout=b'')
 
             def plan(record):
@@ -447,9 +459,8 @@ class SelfdevSwitch3560Tests(unittest.TestCase):
         # file with the former key) runs the test on its next advance, with no
         # manual command in between.
         with tempfile.TemporaryDirectory() as tmp:
-            cfg_path = Path(tmp) / 'selfdev-test-backend.json'
-            cfg_path.write_text(json.dumps({'backend': 'ec2', 'ec2_busy_limit': 3}),
-                                encoding='utf-8')
+            # #4203: the default place; the old file is not read.
+            cfg_path = write_place_setting(tmp, 'ec2')
             store = _FakeStore(_base_record(remote_test_outcomes=[
                 _outcome('REMOTE_BUSY'), _outcome('REMOTE_BUSY'), _outcome('REMOTE_BUSY')]))
             calls = []
@@ -469,9 +480,8 @@ class SelfdevSwitch3560Tests(unittest.TestCase):
 
     def test_head_change_and_mixed_outcomes_run_the_test(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cfg_path = Path(tmp) / 'selfdev-test-backend.json'
-            cfg_path.write_text(json.dumps({'backend': 'ec2', 'ec2_busy_limit': 2}),
-                                encoding='utf-8')
+            # #4203: the default place; the old file is not read.
+            cfg_path = write_place_setting(tmp, 'ec2')
 
             # HEAD has 2 consecutive busy outcomes, OTHER_HEAD has 0 -> runs test for OTHER_HEAD
             record_other_head = _base_record(
@@ -512,11 +522,8 @@ class SelfdevSwitch3560Tests(unittest.TestCase):
 
     def test_github_hosted_keeps_existing_handling_and_no_automatic_failover(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cfg_path = Path(tmp) / 'selfdev-test-backend.json'
-            cfg_path.write_text(
-                json.dumps({'backend': 'github-hosted', 'ec2_busy_limit': 2}),
-                encoding='utf-8',
-            )
+            # #4203: hosted is chosen in the deployment setting.
+            cfg_path = write_place_setting(tmp, 'github-hosted')
 
             # Even with prior busy outcomes, hosted backend runs hosted with no stop
             store = _FakeStore(_base_record(remote_test_outcomes=[

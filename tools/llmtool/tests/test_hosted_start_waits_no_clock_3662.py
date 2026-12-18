@@ -22,10 +22,12 @@ from llmtool.task_store import TaskStore
 try:
     import review_trust_fixture
     import test_remote_test_hosted_finish as finish_fixtures
+    from test_selfdev_test_backend_3560 import write_place_setting
     import test_hosted_workflow_disabled_3662 as disabled_fixtures
 except ImportError:
     from tests import review_trust_fixture
     from tests import test_remote_test_hosted_finish as finish_fixtures
+    from tests.test_selfdev_test_backend_3560 import write_place_setting
     from tests import test_hosted_workflow_disabled_3662 as disabled_fixtures
 
 
@@ -83,9 +85,9 @@ def _base_record(outcomes=()):
 
 
 def _write_config(tmp, backend='github-hosted'):
-    path = Path(tmp) / 'selfdev-test-backend.json'
-    path.write_text(json.dumps({'backend': backend}), encoding='utf-8')
-    return path
+    """#4203: the place in the deployment setting (EC2: the default), in a new
+    directory under tmp; the old test backend file is not written."""
+    return write_place_setting(tempfile.mkdtemp(dir=tmp), backend)
 
 
 def _pre_review_action(record, cfg):

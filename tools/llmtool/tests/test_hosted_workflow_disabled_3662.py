@@ -17,12 +17,18 @@ from llmtool import active_pm_inbox
 from llmtool import merge_train_store
 from llmtool import remote_test
 from llmtool import selfdev_test_backend
+from llmtool import settings_migration
 from llmtool import task_advance
 from llmtool import task_submission_cli
 from llmtool.task_store import TaskStore, _json_bytes, external_action_refusal
 from llmtool.task_submission_cli import _record
 
 import review_trust_fixture
+
+try:
+    from test_selfdev_test_backend_3560 import HOSTED_PLACE, write_place_setting
+except ImportError:
+    from tests.test_selfdev_test_backend_3560 import HOSTED_PLACE, write_place_setting
 
 
 def setUpModule():
@@ -218,9 +224,9 @@ class _FakeStore:
 
 
 def _write_config(tmp, backend):
-    path = Path(tmp) / 'selfdev-test-backend.json'
-    path.write_text(json.dumps({'backend': backend}), encoding='utf-8')
-    return path
+    """#4203: the place in the deployment setting (EC2: the default), in a new
+    directory under tmp; the old test backend file is not written."""
+    return write_place_setting(tempfile.mkdtemp(dir=tmp), backend)
 
 
 def _run_advance(store, *, config_path, remote_test_fn=None):
@@ -381,7 +387,10 @@ class HostedWorkflowDisabledDispatchTests(unittest.TestCase):
 class HostedWorkflowDisabledAdvanceTests(unittest.TestCase):
     def assert_disabled_message(self, message):
         self.assertIsInstance(message, str)
-        self.assertIn(remote_test._HOSTED_WORKFLOW_PATH, message)
+        # #4203: hosted is chosen in the deployment setting, so the message
+        # names its hosted place, whose workflow is the hosted workflow.
+        self.assertIn(HOSTED_PLACE, message)
+        self.assertEqual(settings_migration.WORKFLOW, remote_test._HOSTED_WORKFLOW_PATH)
         self.assertIn('disabled', message.lower())
         self.assertIn('Owner', message)
 
