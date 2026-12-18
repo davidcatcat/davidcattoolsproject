@@ -242,6 +242,18 @@ class NoCheckTest(unittest.TestCase):
 
 
 class FormalAnswerTest(unittest.TestCase):
+    def test_review_off_still_checks_local_evidence(self):
+        for exit_code, expected in (
+                (0, ALLOWED), (1, _refused('REQUIRED_CHECK_FAILED'))):
+            with self.subTest(exit_code=exit_code):
+                decision = decide_project_merge(
+                    checks_result=validate_project_checks([LOCAL_ENTRY]),
+                    ci_trust=None, repository=REPO, head=HEAD,
+                    formal_pass=None, formal_review_required=False,
+                    merge_kind='automatic', read=Read(),
+                    local_results={LOCAL_NAME: _local(exit_code=exit_code)})
+                self.assertEqual(decision, expected)
+
     def test_formal_answer_not_passed_for_the_head_refuses_passing_checks(self):
         cases = (
             ('missing', None, 'FORMAL_PASS_MISSING'),
