@@ -34,11 +34,18 @@ exit status in the answer, with empty output. Every other refusal (a refused
 setting, command, address or argument list, a network failure, a push refusal
 with its cause and reason words) is raised as it is, so a caller cannot
 mistake a refusal for an answer.
+
+``merge_project_pull_request`` (#2793 piece 3 of the review-and-merge note,
+section 4) merges one project pull request at an exact head. It has no caller
+yet. Like the pull request call of publish it runs ``gh`` through
+``project_publish_gh``: repository-explicit API paths only, from a private
+empty working directory.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import os
 import re
 import subprocess
@@ -47,10 +54,23 @@ import tempfile
 from . import project_context
 from . import project_git_network as _network
 from . import project_git_runner as _runner
+from . import project_policy_gate
 from .project_git_runner import ProjectGitError
 
 ARGUMENTS_REFUSED = 'PROJECT_PUBLISH_ARGUMENTS_REFUSED'
 HEAD_UNREADABLE = 'PROJECT_PUBLISH_HEAD_UNREADABLE'
+
+# Merge refusals (fixed codes; none is retried).
+PERMISSION_DENIED = 'PROJECT_PERMISSION_DENIED'
+TARGET_BRANCH_MISMATCH = 'PROJECT_TARGET_BRANCH_MISMATCH'
+MERGE_PULL_REQUEST_REFUSED = 'PROJECT_MERGE_PULL_REQUEST_REFUSED'
+MERGE_TRUST_CHANGED = 'PROJECT_MERGE_TRUST_CHANGED'
+MERGE_HEAD_MOVED = 'PROJECT_MERGE_HEAD_MOVED'
+MERGE_REFUSED = 'PROJECT_MERGE_REFUSED'
+MERGE_UNCLEAR = 'PROJECT_MERGE_UNCLEAR'
+# llmtool's own pull requests are merged with --squash (task_advance).
+MERGE_METHOD = 'squash'
+_PR_NUMBER_MAX = 9999999
 
 _NO_REPLACE = ('--no-replace-objects',)
 _LITERAL_NO_REPLACE = ('--literal-pathspecs', '--no-replace-objects')
@@ -249,6 +269,112 @@ def project_publish_gh(_root, args):
         return subprocess.run([program, *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               timeout=30, check=False)
+
+
+@dataclass(frozen=True)
+class ProjectMerge:
+    """A merge GitHub reported done: the pull request, its head and the new commit."""
+
+    number: int
+    head: str
+    commit: str
+
+
+def _pr_number(value):
+    return type(value) is int and 1 <= value <= _PR_NUMBER_MAX
+
+
+def _gh_json(args):
+    """One ``gh`` call; (exit status, parsed answer or None). A failed start is unclear."""
+    try:
+        result = project_publish_gh(None, args)
+    except ProjectGitError:
+        raise
+    except Exception:
+        _stop(MERGE_UNCLEAR)
+    returncode = getattr(result, 'returncode', None)
+    if type(returncode) is not int:
+        _stop(MERGE_UNCLEAR)
+    try:
+        answer = json.loads(result.stdout)
+    except (ValueError, TypeError):
+        answer = None
+    return returncode, answer
+
+
+def _same_repository(ref, slug):
+    repo = ref.get('repo') if type(ref) is dict else None
+    return type(repo) is dict and repo.get('full_name') == slug
+
+
+def merge_project_pull_request(target, *, number, task_number, repository, base,
+                               target_branch, permissions, trust_digest,
+                               decided_trust_digest, head):
+    """Squash-merge the Task's own pull request at exactly ``head``; no caller yet.
+
+    ``target`` is the project's ``ProjectTarget`` (its ``slug`` the project's
+    repository, its ``branch`` the pull request's head branch). ``number`` is
+    the pull request to merge; ``task_number`` and ``repository`` are the
+    pull request recorded for this Task. ``base`` is that pull request's
+    recorded base and ``target_branch`` the registered target branch.
+    ``trust_digest`` is the trust digest read now and ``decided_trust_digest``
+    the one the caller's merge decision was made with; ``head`` the exact
+    head of that decision.
+
+    Before any GitHub call (and before the sign-in check) it refuses: a wrong
+    pull request or repository (``PROJECT_MERGE_PULL_REQUEST_REFUSED``), a
+    base other than the target branch (``PROJECT_TARGET_BRANCH_MISMATCH``),
+    no merge permission (``PROJECT_PERMISSION_DENIED``) and a changed trust
+    digest (``PROJECT_MERGE_TRUST_CHANGED``). It then reads the pull request
+    and refuses one that is not open, not the target's branch in the same
+    repository, on another base, or at another head
+    (``PROJECT_MERGE_HEAD_MOVED``). The merge call carries ``sha=head``, so
+    GitHub itself refuses a head that moved after the read. A merge GitHub
+    refuses is ``PROJECT_MERGE_REFUSED``; any unclear answer
+    ``PROJECT_MERGE_UNCLEAR``. Nothing is retried. No force, no admin
+    override and no change to the branch or its protection is ever asked.
+    """
+    if type(target) is not ProjectTarget or not _commit(head):
+        _stop(_runner.INPUT_INVALID)
+    slug = target.slug
+    if (not _pr_number(number) or number != task_number or type(repository) is not str or
+            repository != slug):
+        _stop(MERGE_PULL_REQUEST_REFUSED)
+    try:
+        project_policy_gate.require_target_branch(target_branch, base)
+    except Exception:
+        _stop(TARGET_BRANCH_MISMATCH)
+    try:
+        project_policy_gate.require_operation_permission(permissions, 'merge')
+    except Exception:
+        _stop(PERMISSION_DENIED)
+    if (type(trust_digest) is not str or not trust_digest or
+            type(decided_trust_digest) is not str or trust_digest != decided_trust_digest):
+        _stop(MERGE_TRUST_CHANGED)
+
+    path = f'repos/{slug}/pulls/{number}'
+    status, pull = _gh_json(['api', path, '--method', 'GET'])
+    if status != 0 or type(pull) is not dict or pull.get('number') != number:
+        _stop(MERGE_UNCLEAR)
+    pull_base, pull_head = pull.get('base'), pull.get('head')
+    if type(pull_base) is not dict or type(pull_head) is not dict:
+        _stop(MERGE_UNCLEAR)
+    if (pull.get('state') != 'open' or pull.get('merged') is True or
+            not _same_repository(pull_head, slug) or pull_head.get('ref') != target.branch):
+        _stop(MERGE_PULL_REQUEST_REFUSED)
+    if not _same_repository(pull_base, slug) or pull_base.get('ref') != target_branch:
+        _stop(TARGET_BRANCH_MISMATCH)
+    if pull_head.get('sha') != head:
+        _stop(MERGE_HEAD_MOVED)
+
+    status, merged = _gh_json(['api', f'{path}/merge', '--method', 'PUT',
+                               '-f', f'merge_method={MERGE_METHOD}', '-f', f'sha={head}'])
+    if status != 0:
+        _stop(MERGE_REFUSED)
+    if type(merged) is not dict or merged.get('merged') is not True or not _commit(
+            merged.get('sha')):
+        _stop(MERGE_UNCLEAR)
+    return ProjectMerge(number, head, merged['sha'])
 
 
 def project_export_runner(target):
