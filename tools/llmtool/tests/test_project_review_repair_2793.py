@@ -3,6 +3,7 @@
 import dataclasses
 import hashlib
 import json
+from functools import partial
 from types import SimpleNamespace
 from unittest import mock
 
@@ -45,6 +46,10 @@ class ProjectRepairTests(base._Base):
         patch(formal_review_setting, 'required', return_value=True)
         patch(project_publish, 'project_publish_gh', side_effect=self.github)
         patch(task_completion, '_github_get', side_effect=self.fail_if_called('own GitHub'))
+        # Formal verdict parsing looks up repair handoffs without forwarding
+        # advance's store. Resolve them against the same in-memory project.
+        patch(task_completion, '_head_writer_families',
+              side_effect=partial(task_completion._head_writer_families, store=self.db))
         patch(review_dispatch, '_resolve_github_login', return_value='reviewer')
         patch(review_repair.shutil, 'which', return_value='/fixture')
         patch(review_repair.worker_dispatch, 'evaluate', return_value=SimpleNamespace(allowed=True))
@@ -160,7 +165,8 @@ class ProjectRepairTests(base._Base):
     def test_one_repair_pass_and_merge_on_same_pull(self):
         self.republish()
         self.verdict('PASS')
-        self.assertEqual(self.step()['step'], 'PROJECT_MERGED')
+        merged = self.step()
+        self.assertEqual(merged['step'], 'PROJECT_MERGED', merged)
         self.assertEqual(self.calls[-1][1], f'repos/{base.SLUG}/pulls/17/merge')
         self.assertEqual(self.calls[-1][-1], 'sha=' + self.remote['task'])
         self.assertTrue(all(call[3] == 'GET' for call in self.calls[:-1]))
