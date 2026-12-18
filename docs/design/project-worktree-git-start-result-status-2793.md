@@ -31,6 +31,12 @@ and gives each one a treatment, and cuts the work into six pieces.
 2. Refuses a project Task at Developer start unless the selected project
    is the Task's project. Merged, in pull request 4507.
 3. Moves the reads that a result needs onto the protected runner.
+   Merged, in pull request 4520: in project mode every step that takes
+   a Developer result checks the worktree's settings before its first
+   Git read and after the Developer process ends, and a refusal stops
+   every further Git in that worktree; the Codex route checks after
+   its run, and the remote Claude route refuses a project Task before
+   any Git until it gets the same check.
 4. Hardens the macOS probe. Its first part is merged, in pull request
    4485: every Python probe of the macOS write boundary now starts
    isolated, so a file in the worktree root is never loaded by a probe.
@@ -47,16 +53,19 @@ and gives each one a treatment, and cuts the work into six pieces.
    code, and the piece is cut when one is met.
 6. The project's own checks, which follow the page
    [a13-project-tests-wiring-plan-2793.md](a13-project-tests-wiring-plan-2793.md)
-   in this folder. In work: its code pieces (a private export of the commit, the run of one check, and the store of results) are in pull requests under issue 2793.
+   in this folder. Its code pieces (a private export of the commit,
+   the run of one check, and the store of results) are merged, in
+   pull requests 4517, 4518, 4519 and 4529, and publish runs the
+   declared local checks before the push.
 
-Piece 3 is not started; piece 5 is deferred; piece 6 is in work and runs
-the project's own checks on the Owner's Mac with network allowed, as the
-Owner decided (relayed on issue 2793).
+Pieces 1 to 4 and 6 are merged; piece 5 is deferred, and piece 6
+runs the project's own checks on the Owner's Mac with network
+allowed, as the Owner decided (relayed on issue 2793).
 
 ## Until then
 
-No Task of a registered project is dispatched until the pieces 1 to 4
-are merged; this is a working caution of the PM and the Advisor, not a
-stop built into the code. llmtool's own repository behaves as before
-in every piece, with one exception: the isolated probes of piece 4
-apply to every run.
+The pieces 1 to 4 are merged, so a Task of a registered project may
+be dispatched, starting with the test repository the Owner named; the
+remote Claude route is the one exception. llmtool's own repository
+behaves as before in every piece, with one exception: the isolated
+probes of piece 4 apply to every run.
