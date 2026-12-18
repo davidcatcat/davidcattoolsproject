@@ -3155,6 +3155,27 @@ def _update_ci_rerun_sidecar_outcome(store, task_id, head, check_name, outcome, 
     _update_ci_rerun_sidecar(store, task_id, head, check_name, **fields)
 
 
+def _ci_rerun_pass_pending(record, task_id, head, check_name):
+    """True when an accepted CI rerun on (head, check_name) has no final marker yet."""
+    return (
+        _has_ci_rerun_marker(record, task_id, head, check_name, CI_RERUN_REQUESTED) and
+        _has_ci_rerun_marker(record, task_id, head, check_name, CI_RERUN_ACCEPTED) and
+        not _has_ci_rerun_marker(record, task_id, head, check_name, CI_RERUN_REFUSED) and
+        not _has_ci_rerun_marker(record, task_id, head, check_name, CI_RERUN_PASSED) and
+        not _has_ci_rerun_marker(record, task_id, head, check_name, CI_RERUN_FAILED))
+
+
+def _record_ci_rerun_passed(store, record, task_id, number, head, check_name):
+    """Record that the accepted CI rerun on (head, check_name) passed."""
+    try:
+        _record_ci_rerun_marker(
+            store, record, task_id, number, head, check_name, CI_RERUN_PASSED)
+        _update_ci_rerun_sidecar_outcome(
+            store, task_id, head, check_name, CI_RERUN_PASSED)
+    except Exception:
+        pass
+
+
 def _record_ci_rerun_marker(store, record, task_id, number, head, check_name, status,
                             *, workflow_run_id=None):
     """Record a durable CI rerun marker on the Task via github_events._record."""
@@ -3495,7 +3516,7 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
     check_name = run.get('name')
     already_rerun = _has_ci_rerun_marker(record, task_id, head, check_name)
     if (action == 'REPAIR_REVIEW' and conclusion == 'failure' and
-            check_name == linux_check and not already_rerun):
+            check_name in (linux_check, mac_check) and not already_rerun):
         try:
             rerun_max = repair_policy.ci_rerun_before_repair_max()
         except Exception:
@@ -3508,13 +3529,21 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
                 type(record) is dict and bool(record))
             if workflow_run_id is not None and can_record:
                 pr_changed_stems = _ci_rerun_pr_changed_test_stems(number, github_get)
+                rerun_failing_modules = failing_modules
+                if check_name == mac_check and not rerun_failing_modules:
+                    (_mac_excerpt, mac_tests, mac_modules, _mac_wf_id,
+                     _mac_job_id, _mac_unavailable) = _ci_failure_details(
+                        run, d6.get('root'), job_log_fetch=cached_job_log_fetch,
+                        shard_job_ids=())
+                    _screen_ci_failing_tests(mac_tests)
+                    rerun_failing_modules = mac_modules
                 if not _failing_module_is_pr_changed_test(
-                        failing_modules, pr_changed_stems):
+                        rerun_failing_modules, pr_changed_stems):
                     if plan:
                         return ('WAITING_CI', [CI_RERUN_REQUESTED],
                                 {'check': check_name, 'check_run_id': run['id'],
                                  'head': head, 'workflow_run_id': workflow_run_id})
-                    if shard_job_ids is None:
+                    if shard_job_ids is None and check_name == linux_check:
                         shard_job_ids = _failed_linux_shard_job_ids(
                             run, head, github_get)
                     (_excerpt, attempt1_tests, attempt1_modules,
@@ -3581,7 +3610,8 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
                                      'head': head, 'workflow_run_id': workflow_run_id})
     attempt_1_entry = (
         _ci_rerun_attempt_1_entry(store, task_id, head, check_name)
-        if already_rerun and check_name == linux_check and conclusion == 'failure'
+        if already_rerun and check_name in (linux_check, mac_check) and
+        conclusion == 'failure'
         else None)
     is_accepted_rerun = (
         attempt_1_entry is not None and
@@ -12551,6 +12581,15 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         else:
             stop['message'] = _conflict_reapply_message(task_id, number)
         return stop
+    if (not plan and ci is not None and type(number) is int and number >= 1 and
+            type(d6) is dict and type(d6.get('result_head')) is str and
+            _ci_rerun_pass_pending(
+                record, task_id, d6['result_head'], ci.macos_check)):
+        mac_passed_run = _newest_check_run(d6['result_head'], ci.macos_check, get)
+        if (type(mac_passed_run) is dict and
+                mac_passed_run.get('conclusion') == 'success'):
+            _record_ci_rerun_passed(
+                store, record, task_id, number, d6['result_head'], ci.macos_check)
     related = {'events': record.get('completion_events', []),
                'repair_claims': record.get('review_repair_claims', [])}
     repair_claims = []
@@ -12677,7 +12716,9 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     executor_task=executor_task, number=number, d6=d6,
                     related=related, run=mac_run, fail_code='MAC_CI_FAILED',
                     github_get=get, repair_review_call=repair_review_call,
-                    job_log_fetch=ci_job_log_fetch, profile=ci, **plan_kwargs)
+                    job_log_fetch=ci_job_log_fetch, profile=ci,
+                    ci_rerun_call=ci_rerun_call,
+                    publish_gh_runner=publish_gh_runner, **plan_kwargs)
             if routed is not None:
                 if _ci_route_refused(routed):
                     ack_context['failed'] = True
@@ -13717,7 +13758,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 executor_task=executor_task, number=number, d6=d6, related=related,
                 run=mac_run, fail_code='MAC_CI_FAILED', github_get=get,
                 repair_review_call=repair_review_call, job_log_fetch=ci_job_log_fetch,
-                profile=ci)
+                profile=ci, ci_rerun_call=ci_rerun_call,
+                publish_gh_runner=publish_gh_runner)
             if routed is not None:
                 if _ci_route_refused(routed):
                     ack_context['failed'] = True
