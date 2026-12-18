@@ -1,23 +1,43 @@
-"""CLI handler for ``llmtool setup --plan`` (issue #3094).
+"""CLI handler for ``llmtool setup --plan`` and ``--apply`` (issue #3094).
 
 ``setup --plan`` builds the read-only setup plan for the current user's home
 through ``setup_plan.build_setup_plan`` and prints either text or version-1
-JSON.  It writes nothing, prompts for nothing and starts no program beyond
-what ``setup_plan.build_setup_plan`` already does.
+JSON.  ``setup --apply --plan-digest`` rebuilds the same plan and applies
+each requested step through that step's own apply function, passing the
+rebuilt step digest.  Neither form prompts; ``--plan`` writes nothing, and
+``--apply`` refuses without writing when the plan is not appliable or its
+combined digest differs from the confirmed one.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
+import re
 import stat
 import sys
 
-from . import setup_plan, user_config_plan
+from . import (project_register_commit, setup_plan, user_config_apply,
+               user_config_plan)
 
 COMMAND = 'setup'
 SETUP_CLI_INPUT_INVALID = 'SETUP_CLI_INPUT_INVALID'
+SETUP_CLI_PLAN_NOT_APPLIABLE = 'SETUP_CLI_PLAN_NOT_APPLIABLE'
+SETUP_CLI_PLAN_DIGEST_MISMATCH = 'SETUP_CLI_PLAN_DIGEST_MISMATCH'
 USAGE_MESSAGE = 'llmtool: invalid command or options; use --help'
+
+APPLIED = 'applied'
+REFUSED = 'refused'
+NOT_ATTEMPTED = 'not_attempted'
+_CODE = re.compile(r'[A-Z][A-Z0-9_]{0,99}')
+
+
+@dataclass(frozen=True)
+class _StepResult:
+    name: str
+    result: str
+    refusal: str | None = None
 
 
 class _InputError(Exception):
@@ -29,12 +49,18 @@ class _InputError(Exception):
 
 
 def add_setup_parser(subparsers):
-    """Register ``setup`` with its read-only ``--plan`` form."""
+    """Register ``setup`` with its ``--plan`` and ``--apply`` forms."""
     parser = subparsers.add_parser(
-        COMMAND, help='Plan a full setup for the current home')
+        COMMAND, help='Plan or apply a full setup for the current home')
     parser.add_argument(
         '--plan', action='store_true',
         help='print the setup plan; write nothing')
+    parser.add_argument(
+        '--apply', action='store_true',
+        help='apply the plan confirmed by --plan-digest')
+    parser.add_argument(
+        '--plan-digest', dest='plan_digest',
+        help='combined digest of the plan confirmed by --apply')
     parser.add_argument(
         '--user-config', dest='user_config',
         help='explicit input document file for user configuration')
@@ -144,9 +170,85 @@ def _format_text(plan):
     return '\n'.join(lines)
 
 
+def _refusal_code(error):
+    """Return the fixed code carried by an apply refusal, or ``None``."""
+    code = getattr(error, 'code', None)
+    if type(code) is str and _CODE.fullmatch(code):
+        return code
+    return None
+
+
+def _apply_step(step, *, user_config_bytes, registration, env, home):
+    if step.name == setup_plan.USER_CONFIG_STEP:
+        user_config_apply.apply_user_config_plan(
+            user_config_bytes, step.digest, env=env, home=home)
+    elif step.name == setup_plan.PROJECT_REGISTER_STEP:
+        config_path = (None if registration is None
+                       else registration.config_path)
+        project_register_commit.commit_register_plan(
+            step.plan, step.digest, config_path, home=home)
+    else:
+        raise ValueError('unknown setup step')
+
+
+def _apply_plan(plan, *, user_config_bytes, registration, env, home):
+    """Apply requested steps in plan order; stop at the first refusal."""
+    results = []
+    stopped = False
+    for step in plan.steps:
+        if step.state == setup_plan.NOT_REQUESTED:
+            results.append(_StepResult(step.name, setup_plan.NOT_REQUESTED))
+            continue
+        if stopped:
+            results.append(_StepResult(step.name, NOT_ATTEMPTED))
+            continue
+        try:
+            _apply_step(step, user_config_bytes=user_config_bytes,
+                        registration=registration, env=env, home=home)
+        except Exception as error:
+            code = _refusal_code(error)
+            if code is None:
+                raise
+            results.append(_StepResult(step.name, REFUSED, code))
+            stopped = True
+        else:
+            results.append(_StepResult(step.name, APPLIED))
+    return tuple(results)
+
+
+def _apply_json(results):
+    steps = []
+    for result in results:
+        item = {'name': result.name, 'result': result.result}
+        if result.refusal is not None:
+            item['refusal'] = result.refusal
+        steps.append(item)
+    return {
+        'schema_version': 1,
+        'steps': steps,
+    }
+
+
+def _format_apply_text(results):
+    lines = []
+    for result in results:
+        line = 'step=' + result.name + ' result=' + result.result
+        if result.refusal is not None:
+            line += ' refusal=' + result.refusal
+        lines.append(line)
+    return '\n'.join(lines)
+
+
 def run_setup(args, *, env=None, home=None, build_plan=None):
-    """Run ``setup --plan`` and return its exit status (0, 1 or 2)."""
-    if not bool(getattr(args, 'plan', False)):
+    """Run ``setup --plan`` or ``setup --apply`` and return exit status (0, 1 or 2)."""
+    plan_form = bool(getattr(args, 'plan', False))
+    apply_form = bool(getattr(args, 'apply', False))
+    plan_digest = getattr(args, 'plan_digest', None)
+    if plan_form == apply_form:
+        return _usage_error()
+    if plan_form and plan_digest is not None:
+        return _usage_error()
+    if apply_form and plan_digest is None:
         return _usage_error()
     project = getattr(args, 'project', None)
     project_config = getattr(args, 'project_config', None)
@@ -178,16 +280,43 @@ def run_setup(args, *, env=None, home=None, build_plan=None):
         user_config=user_config_bytes,
         registration=registration,
     )
-    if bool(getattr(args, 'json', False)):
-        print(json.dumps(_plan_json(plan), ensure_ascii=True, indent=2))
+    as_json = bool(getattr(args, 'json', False))
+    if plan_form:
+        if as_json:
+            print(json.dumps(_plan_json(plan), ensure_ascii=True, indent=2))
+        else:
+            print(_format_text(plan))
+        return 0 if plan.appliable else 1
+
+    if not plan.appliable:
+        return _refusal(SETUP_CLI_PLAN_NOT_APPLIABLE)
+    if type(plan_digest) is not str or plan_digest != plan.digest:
+        return _refusal(SETUP_CLI_PLAN_DIGEST_MISMATCH)
+    results = _apply_plan(
+        plan,
+        user_config_bytes=user_config_bytes,
+        registration=registration,
+        env=env,
+        home=home,
+    )
+    if as_json:
+        print(json.dumps(_apply_json(results), ensure_ascii=True, indent=2))
     else:
-        print(_format_text(plan))
-    return 0 if plan.appliable else 1
+        print(_format_apply_text(results))
+    for result in results:
+        if result.result == REFUSED:
+            return _refusal(result.refusal)
+    return 0
 
 
 __all__ = [
+    'APPLIED',
     'COMMAND',
+    'NOT_ATTEMPTED',
+    'REFUSED',
     'SETUP_CLI_INPUT_INVALID',
+    'SETUP_CLI_PLAN_DIGEST_MISMATCH',
+    'SETUP_CLI_PLAN_NOT_APPLIABLE',
     'USAGE_MESSAGE',
     'add_setup_parser',
     'run_setup',

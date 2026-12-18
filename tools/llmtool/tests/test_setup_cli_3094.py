@@ -9,7 +9,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from llmtool import cli, doctor, project_register_plan, setup_cli, setup_plan, user_config_plan
+from llmtool import (cli, doctor, project_register_commit, project_register_plan,
+                     setup_cli, setup_plan, user_config_plan)
 from llmtool.trust import TrustError
 
 READY = doctor.Readiness((), False, 'ready')
@@ -195,6 +196,131 @@ class SetupCliTests(unittest.TestCase):
             code = cli.main(['setup', '--plan'])
         self.assertEqual(code, 0)
         mocked_run.assert_called_once()
+
+    def _plan_digest(self, *argv):
+        code, out, err = self._run(['--plan', *argv])
+        self.assertEqual(code, 0, err)
+        return out.strip().splitlines()[-1].split('=', 1)[1]
+
+    def test_apply_user_config_with_plan_digest_and_second_plan_shows_result(self):
+        user_file = self.base / 'user-config.json'
+        user_file.write_bytes(_user_config_bytes())
+        argv = ['--user-config', str(user_file)]
+        digest = self._plan_digest(*argv)
+        code, out, err = self._run(
+            ['--apply', '--plan-digest', digest, *argv])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, '')
+        self.assertEqual(out.strip().splitlines(), [
+            'step=user_config result=applied',
+            'step=project_register result=not_requested',
+        ])
+        config_dir = self.home / '.config' / 'llmtool'
+        for name in user_config_plan.PLANNED_FILES:
+            self.assertTrue((config_dir / name).is_file(), name)
+        code2, out2, err2 = self._run(['--plan', *argv])
+        self.assertEqual(code2, 0, err2)
+        self.assertEqual(err2, '')
+        lines = out2.strip().splitlines()
+        self.assertEqual(lines[0].split()[0:2],
+                         ['step=user_config', 'state=planned'])
+        self.assertNotEqual(lines[-1], 'plan_digest=' + digest)
+
+    def test_apply_json_names_each_step_result(self):
+        user_file = self.base / 'user-config.json'
+        user_file.write_bytes(_user_config_bytes())
+        argv = ['--user-config', str(user_file)]
+        digest = self._plan_digest(*argv)
+        code, out, err = self._run(
+            ['--apply', '--json', '--plan-digest', digest, *argv])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, '')
+        self.assertEqual(json.loads(out), {
+            'schema_version': 1,
+            'steps': [
+                {'name': 'user_config', 'result': 'applied'},
+                {'name': 'project_register', 'result': 'not_requested'},
+            ],
+        })
+
+    def test_a_different_digest_refuses_and_writes_nothing(self):
+        user_file = self.base / 'user-config.json'
+        user_file.write_bytes(_user_config_bytes())
+        code, out, err = self._run([
+            '--apply', '--user-config', str(user_file),
+            '--plan-digest', 'b' * 64,
+        ])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, '')
+        self.assertEqual(
+            err.strip(),
+            'llmtool: ' + setup_cli.SETUP_CLI_PLAN_DIGEST_MISMATCH)
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_a_plan_that_is_not_appliable_refuses_and_writes_nothing(self):
+        user_file = self.base / 'user-config.json'
+        user_file.write_bytes(_user_config_bytes())
+        digest = self._plan_digest('--user-config', str(user_file))
+        code, out, err = self._run([
+            '--apply', '--user-config', str(user_file),
+            '--plan-digest', digest,
+        ], readiness=NOT_READY_REQUIRED)
+        self.assertEqual(code, 1)
+        self.assertEqual(out, '')
+        self.assertEqual(
+            err.strip(),
+            'llmtool: ' + setup_cli.SETUP_CLI_PLAN_NOT_APPLIABLE)
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_a_later_step_refusal_reports_its_code_and_earlier_applied(self):
+        user_file = self.base / 'user-config.json'
+        user_file.write_bytes(_user_config_bytes())
+        project_file = self.base / 'project.json'
+        project_file.write_text('{}', encoding='utf-8')
+        fake_reg_plan = SimpleNamespace(plan_digest='f' * 64)
+        argv = [
+            '--user-config', str(user_file),
+            '--project', 'alpha',
+            '--project-config', str(project_file),
+        ]
+        with patch.object(project_register_plan, 'build_register_plan',
+                          return_value=fake_reg_plan):
+            digest = self._plan_digest(*argv)
+        with patch.object(project_register_plan, 'build_register_plan',
+                          return_value=fake_reg_plan), \
+                patch.object(
+                    project_register_commit, 'commit_register_plan',
+                    side_effect=project_register_commit.RegisterCommitError(
+                        'TRUST_CHANGED_DURING_RUN')) as commit_step:
+            code, out, err = self._run(
+                ['--apply', '--plan-digest', digest, *argv])
+        self.assertEqual(code, 1)
+        self.assertEqual(out.strip().splitlines(), [
+            'step=user_config result=applied',
+            'step=project_register result=refused refusal=TRUST_CHANGED_DURING_RUN',
+        ])
+        self.assertEqual(err.strip(), 'llmtool: TRUST_CHANGED_DURING_RUN')
+        commit_step.assert_called_once_with(
+            fake_reg_plan, 'f' * 64, str(project_file), home=str(self.home))
+        config_dir = self.home / '.config' / 'llmtool'
+        for name in user_config_plan.PLANNED_FILES:
+            self.assertTrue((config_dir / name).is_file(), name)
+
+    def test_apply_usage_errors_return_two(self):
+        for argv in (
+            ['--apply'],
+            ['--plan', '--apply', '--plan-digest', 'a' * 64],
+            ['--plan', '--plan-digest', 'a' * 64],
+            ['--apply', '--plan-digest', 'a' * 64,
+             '--project', 'alpha'],
+            ['--apply', '--plan-digest', 'a' * 64,
+             '--project-config', str(self.base / 'p.json')],
+        ):
+            with self.subTest(argv=argv):
+                code, out, err = self._run(argv)
+                self.assertEqual(code, 2)
+                self.assertEqual(out, '')
+                self.assertEqual(err.strip(), setup_cli.USAGE_MESSAGE)
 
 
 if __name__ == '__main__':
