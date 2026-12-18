@@ -1834,9 +1834,11 @@ def _ci_run_identity(run):
 # #1019: the Linux aggregate check only reports its shard jobs' results, so the
 # failing tests are in the failed shard job's log, not in the aggregate job's.
 _LINUX_SHARD_JOB_RE = re.compile(r'linux shard [1-3]/3 \([0-9]+\.[0-9]+\)')
+# The Mac full-suite workflow runs its tests in shard jobs named 'shards ...'.
+_MAC_SHARD_JOB_RE = re.compile(r'shards.*')
 
 
-def _failed_linux_shard_job_ids(run, head, github_get):
+def _failed_shard_job_ids(run, head, github_get, shard_re):
     """Ids of the failed shard jobs of this aggregate check's own run attempt.
 
     Return [] unless one complete job listing of that workflow run holds the
@@ -1870,8 +1872,28 @@ def _failed_linux_shard_job_ids(run, head, github_get):
     if type(attempt) is not int or attempt < 1:
         return []
     shards = [job for job in jobs if bound(job) and job.get('run_attempt') == attempt and
-              type(job.get('name')) is str and _LINUX_SHARD_JOB_RE.fullmatch(job['name'])]
+              type(job.get('name')) is str and shard_re.fullmatch(job['name'])]
     return [job['id'] for job in sorted(shards, key=lambda job: (job['name'], job['id']))]
+
+
+def _failed_linux_shard_job_ids(run, head, github_get):
+    """Ids of the failed Linux shard jobs of this aggregate check's own attempt."""
+    return _failed_shard_job_ids(run, head, github_get, _LINUX_SHARD_JOB_RE)
+
+
+def _failed_mac_shard_job_ids(run, head, github_get):
+    """Ids of the failed Mac shard jobs of this aggregate check's own attempt."""
+    return _failed_shard_job_ids(run, head, github_get, _MAC_SHARD_JOB_RE)
+
+
+def _failed_check_shard_job_ids(run, head, github_get, linux_check, mac_check):
+    """Failed shard job ids behind this failed code check, or []."""
+    name = run.get('name') if type(run) is dict else None
+    if name == linux_check:
+        return _failed_linux_shard_job_ids(run, head, github_get)
+    if name == mac_check:
+        return _failed_mac_shard_job_ids(run, head, github_get)
+    return []
 
 
 def _ci_job_log_details(job_id, d6_root, fetch):
@@ -2876,12 +2898,14 @@ def _same_out_of_write_failure(record, related, number, head, current_modules,
     }
 
 
-def _ci_check_failing_modules(run, head, linux_check, github_get, job_log_fetch):
+def _ci_check_failing_modules(run, head, linux_check, github_get, job_log_fetch,
+                              mac_check=None):
     """Failing test modules of one failed check run, as the CI routing reads them."""
     modules = _failing_test_modules(run)
     if (not modules and run.get('conclusion') == 'failure' and
-            run.get('name') == linux_check):
-        shard_job_ids = _failed_linux_shard_job_ids(run, head, github_get)
+            run.get('name') in (linux_check, mac_check)):
+        shard_job_ids = _failed_check_shard_job_ids(
+            run, head, github_get, linux_check, mac_check)
         if shard_job_ids:
             modules = _shard_log_failing_modules(shard_job_ids, job_log_fetch=job_log_fetch)
     return modules
@@ -2909,7 +2933,7 @@ def _ci_claim_identity_sha(record, number, executor_task, head, check_name, chec
 
 
 def _previous_ci_failure(record, number, executor_task, name, previous_head, linux_check,
-                         github_get, job_log_fetch):
+                         github_get, job_log_fetch, mac_check=None):
     """(claim identity, failing modules) of the named check at previous_head, or None."""
     if type(name) is not str or not callable(github_get):
         return None
@@ -2922,7 +2946,8 @@ def _previous_ci_failure(record, number, executor_task, name, previous_head, lin
             previous_run.get('name') != name):
         return None
     modules = _ci_check_failing_modules(
-        previous_run, previous_head, linux_check, github_get, job_log_fetch)
+        previous_run, previous_head, linux_check, github_get, job_log_fetch,
+        mac_check=mac_check)
     return (_ci_claim_identity_sha(record, number, executor_task, previous_head, name, run_id),
             modules)
 
@@ -2982,7 +3007,7 @@ def _previous_completion_failure(record, number, executor_task, previous_head):
 
 
 def _previous_failures(record, number, executor_task, d6, previous_head, *, check_names,
-                       linux_check, github_get, job_log_fetch):
+                       linux_check, github_get, job_log_fetch, mac_check=None):
     """Yield the failures on previous_head the last counted repair may have answered.
 
     The earlier failure may be an EC2 or hosted remote-test receipt, a failed
@@ -3001,7 +3026,7 @@ def _previous_failures(record, number, executor_task, d6, previous_head, *, chec
         try:
             yield _previous_ci_failure(
                 record, number, executor_task, name, previous_head, linux_check,
-                github_get, job_log_fetch)
+                github_get, job_log_fetch, mac_check=mac_check)
         except Exception:
             yield None
     try:
@@ -3023,16 +3048,18 @@ def _same_out_of_write_remote_failure(record, related, number, executor_task, d6
     if current is None:
         return None
     if profile is None:
-        check_names, linux_check = (), None
+        check_names, linux_check, mac_check = (), None, None
     else:
         linux_check = profile.linux_code_check
-        check_names = (linux_check, profile.macos_check)
+        mac_check = profile.macos_check
+        check_names = (linux_check, mac_check)
     fetch = _read_ci_job_log if job_log_fetch is None else job_log_fetch
 
     def previous(previous_head):
         return _previous_failures(
             record, number, executor_task, d6, previous_head, check_names=check_names,
-            linux_check=linux_check, github_get=github_get, job_log_fetch=fetch)
+            linux_check=linux_check, github_get=github_get, job_log_fetch=fetch,
+            mac_check=mac_check)
 
     return _same_out_of_write_failure(
         record, related, number, head, current, previous, d6_root)
@@ -3436,8 +3463,9 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
             return 'CI_FAILED', [fail_code, 'REPAIR_CLAIM_UNAVAILABLE'], None
     else:
         if (not _failing_test_modules(run) and conclusion == 'failure' and
-                run.get('name') == linux_check):
-            shard_job_ids = _failed_linux_shard_job_ids(run, head, github_get)
+                run.get('name') in (linux_check, mac_check)):
+            shard_job_ids = _failed_check_shard_job_ids(
+                run, head, github_get, linux_check, mac_check)
         overlap_status, failing_modules = _ci_failure_overlap_status(
             run, record, number, github_get,
             shard_job_ids=shard_job_ids or (), job_log_fetch=cached_job_log_fetch,
@@ -3484,8 +3512,9 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
             no_test = []
         else:
             if (shard_job_ids is None and conclusion == 'failure' and
-                    run.get('name') == linux_check):
-                shard_job_ids = _failed_linux_shard_job_ids(run, head, github_get)
+                    run.get('name') in (linux_check, mac_check)):
+                shard_job_ids = _failed_check_shard_job_ids(
+                    run, head, github_get, linux_check, mac_check)
             no_test = _ci_no_test_modules(run, shard_job_ids or (), cached_job_log_fetch,
                                           shard_logs=True)
         scope_stop = _ci_test_repair_scope_precheck(
@@ -3504,7 +3533,7 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
                 check_names=tuple(dict.fromkeys(
                     (run.get('name'), linux_check, mac_check))),
                 linux_check=linux_check, github_get=github_get,
-                job_log_fetch=cached_job_log_fetch),
+                job_log_fetch=cached_job_log_fetch, mac_check=mac_check),
             d6.get('root') if type(d6) is dict else None)
         if same_failure is not None:
             # #3610: outside read gives its own code; see _same_out_of_write_failure.
@@ -3531,21 +3560,27 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
                 pr_changed_stems = _ci_rerun_pr_changed_test_stems(number, github_get)
                 rerun_failing_modules = failing_modules
                 if check_name == mac_check and not rerun_failing_modules:
+                    if shard_job_ids is None:
+                        shard_job_ids = _failed_mac_shard_job_ids(
+                            run, head, github_get)
                     (_mac_excerpt, mac_tests, mac_modules, _mac_wf_id,
                      _mac_job_id, _mac_unavailable) = _ci_failure_details(
                         run, d6.get('root'), job_log_fetch=cached_job_log_fetch,
-                        shard_job_ids=())
+                        shard_job_ids=shard_job_ids or ())
                     _screen_ci_failing_tests(mac_tests)
                     rerun_failing_modules = mac_modules
-                if not _failing_module_is_pr_changed_test(
-                        rerun_failing_modules, pr_changed_stems):
+                mac_modules_unreadable = (
+                    check_name == mac_check and not rerun_failing_modules)
+                if (not mac_modules_unreadable and
+                        not _failing_module_is_pr_changed_test(
+                            rerun_failing_modules, pr_changed_stems)):
                     if plan:
                         return ('WAITING_CI', [CI_RERUN_REQUESTED],
                                 {'check': check_name, 'check_run_id': run['id'],
                                  'head': head, 'workflow_run_id': workflow_run_id})
-                    if shard_job_ids is None and check_name == linux_check:
-                        shard_job_ids = _failed_linux_shard_job_ids(
-                            run, head, github_get)
+                    if shard_job_ids is None and check_name in (linux_check, mac_check):
+                        shard_job_ids = _failed_check_shard_job_ids(
+                            run, head, github_get, linux_check, mac_check)
                     (_excerpt, attempt1_tests, attempt1_modules,
                      _wf_id, attempt1_job_id, _unavail) = _ci_failure_details(
                         run, d6.get('root'), job_log_fetch=cached_job_log_fetch,
@@ -3637,8 +3672,10 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
         _probe_test_repair(TEST_REPAIR_KIND_CI, action == 'REPAIR_RETRY')
         return 'CI_FAILED', [], None
     if shard_job_ids is None:
-        shard_job_ids = (_failed_linux_shard_job_ids(run, head, github_get)
-                         if conclusion == 'failure' and run.get('name') == linux_check else [])
+        shard_job_ids = (
+            _failed_check_shard_job_ids(run, head, github_get, linux_check, mac_check)
+            if conclusion == 'failure' and run.get('name') in (linux_check, mac_check)
+            else [])
     excerpt, failing_tests, failing_modules, workflow_run_id, job_id, details_unavailable = (
         _ci_failure_details(run, d6.get('root'), job_log_fetch=cached_job_log_fetch,
                             shard_job_ids=shard_job_ids))
@@ -3782,10 +3819,11 @@ def _route_completion_test_failure(*, store, record, fresh, task_id, executor_ta
         # #3319: the same failing set outside write as after the last counted
         # repair; judged before the repair-count limit.
         if profile is None:
-            check_names, linux_check = (), None
+            check_names, linux_check, mac_check = (), None, None
         else:
             linux_check = profile.linux_code_check
-            check_names = (linux_check, profile.macos_check)
+            mac_check = profile.macos_check
+            check_names = (linux_check, mac_check)
         fetch = _read_ci_job_log if job_log_fetch is None else job_log_fetch
         paths = [item['path'] for item in source['failing_tests']]
         same_failure = _same_out_of_write_failure(
@@ -3793,7 +3831,8 @@ def _route_completion_test_failure(*, store, record, fresh, task_id, executor_ta
             lambda previous_head: _previous_failures(
                 record, number, executor_task, d6, previous_head,
                 check_names=check_names, linux_check=linux_check,
-                github_get=github_get, job_log_fetch=fetch),
+                github_get=github_get, job_log_fetch=fetch,
+                mac_check=mac_check),
             d6.get('root') if type(d6) is dict else None)
         if same_failure is not None:
             return 'STOPPED', [_same_failure_code(same_failure)], same_failure

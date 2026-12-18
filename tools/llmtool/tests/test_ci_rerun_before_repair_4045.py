@@ -171,7 +171,30 @@ def _jobs_listing(aggregate_id, conclusion='failure', attempt=1):
     }
 
 
-def _github_standin(check_runs_sequence, *, pr_files=None):
+def _mac_jobs_listing(aggregate_id, shards):
+    jobs = [{
+        'id': aggregate_id,
+        'run_id': WORKFLOW_RUN_ID,
+        'run_attempt': 1,
+        'head_sha': HEAD,
+        'name': MAC_CHECK,
+        'status': 'completed',
+        'conclusion': 'failure',
+    }]
+    for shard_id, name, conclusion in shards:
+        jobs.append({
+            'id': shard_id,
+            'run_id': WORKFLOW_RUN_ID,
+            'run_attempt': 1,
+            'head_sha': HEAD,
+            'name': name,
+            'status': 'completed',
+            'conclusion': conclusion,
+        })
+    return {'total_count': len(jobs), 'jobs': jobs}
+
+
+def _github_standin(check_runs_sequence, *, pr_files=None, jobs_listing=None):
     files = pr_files if pr_files is not None else [
         {'filename': 'tools/llmtool/llmtool/task_advance.py', 'status': 'modified'}
     ]
@@ -201,6 +224,8 @@ def _github_standin(check_runs_sequence, *, pr_files=None):
         if path == f'actions/runs/{WORKFLOW_RUN_ID}':
             return {'head_sha': HEAD, 'path': MAC_WORKFLOW, 'status': 'completed'}
         if path == f'actions/runs/{WORKFLOW_RUN_ID}/jobs?per_page=100':
+            if jobs_listing is not None:
+                return jobs_listing
             runs = check_runs_sequence[-1] if isinstance(check_runs_sequence[0], list) else check_runs_sequence
             latest = max(runs, key=lambda item: item['id'])
             return _jobs_listing(latest['id'], conclusion=latest['conclusion'])
@@ -871,6 +896,99 @@ class CiRerunBeforeRepair4045Tests(unittest.TestCase):
         rec = self.store.get(task_id)
         self.assertTrue(task_advance._has_ci_rerun_marker(
             rec, task_id, HEAD, MAC_CHECK, task_advance.CI_RERUN_FAILED))
+
+    def test_mac_sharded_rerun_skipped_when_failing_shard_holds_pr_changed_test(self):
+        changed_test = 'tools/llmtool/tests/test_alpha.py'
+        task_id = _create_task(self.store, pr_changed_files=(changed_test,))
+        run_1 = _mac_check_run(9301, 'failure')
+        linux_ok = _check_run(AGGREGATE_JOB_ID_1, 'success')
+        jobs = _mac_jobs_listing(9301, [
+            (9401, 'shards (1)', 'failure'),
+            (9402, 'shards (2)', 'success'),
+        ])
+        logs = {
+            9401: 'FAIL: test_one (test_alpha.AlphaTests.test_one)\nAssertionError: 1\n',
+        }
+        pr_files = [
+            {'filename': 'tools/llmtool/llmtool/task_advance.py', 'status': 'modified'},
+            {'filename': changed_test, 'status': 'modified'},
+        ]
+        rerun_calls = []
+        repairs = []
+        with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
+                patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                patch.object(task_advance.formal_review_setting, 'required', return_value=False), \
+                patch.object(task_advance.formal_review_setting, 'security_gate_code', return_value=None), \
+                patch.object(task_advance, '_security_dispatch_needed', return_value=False):
+            res = task_advance.advance(
+                task_id=task_id, store=self.store, pr_number=PR_NUMBER,
+                github_get=_github_standin(
+                    [[linux_ok, run_1]], pr_files=pr_files, jobs_listing=jobs),
+                job_log_fetch=lambda jid: logs.get(jid),
+                ci_rerun_call=lambda wf_id: rerun_calls.append(wf_id),
+                repair_review_call=lambda **kw: repairs.append(kw) or {'state': 'DISPATCHED'},
+                run_task_complete_call=self._completion_call(
+                    task_id, ['REQUIRED_CI_FAILED']))
+        self.assertEqual(res['step'], 'CI_FAILED')
+        self.assertEqual(rerun_calls, [])
+        self.assertEqual(len(repairs), 1)
+
+    def test_mac_sharded_rerun_asked_when_failing_shard_holds_only_other_tests(self):
+        task_id = _create_task(self.store)
+        run_1 = _mac_check_run(9301, 'failure')
+        linux_ok = _check_run(AGGREGATE_JOB_ID_1, 'success')
+        jobs = _mac_jobs_listing(9301, [
+            (9401, 'shards (1)', 'failure'),
+            (9402, 'shards (2)', 'success'),
+        ])
+        logs = {
+            9401: 'FAIL: test_one (test_alpha.AlphaTests.test_one)\nAssertionError: 1\n',
+        }
+        rerun_calls = []
+        repairs = []
+        with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
+                patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                patch.object(task_advance.formal_review_setting, 'required', return_value=False), \
+                patch.object(task_advance.formal_review_setting, 'security_gate_code', return_value=None), \
+                patch.object(task_advance, '_security_dispatch_needed', return_value=False):
+            res = task_advance.advance(
+                task_id=task_id, store=self.store, pr_number=PR_NUMBER,
+                github_get=_github_standin([[linux_ok, run_1]], jobs_listing=jobs),
+                job_log_fetch=lambda jid: logs.get(jid),
+                ci_rerun_call=lambda wf_id: rerun_calls.append(wf_id),
+                repair_review_call=lambda **kw: repairs.append(kw) or {'state': 'DISPATCHED'},
+                run_task_complete_call=self._completion_call(
+                    task_id, ['REQUIRED_CI_FAILED']))
+        self.assertEqual(res['step'], 'WAITING_CI')
+        self.assertEqual(res['codes'], [task_advance.CI_RERUN_REQUESTED])
+        self.assertEqual(rerun_calls, [WORKFLOW_RUN_ID])
+        self.assertEqual(repairs, [])
+
+    def test_mac_unreadable_failing_modules_ask_no_rerun(self):
+        task_id = _create_task(self.store)
+        run_1 = _mac_check_run(9301, 'failure')
+        linux_ok = _check_run(AGGREGATE_JOB_ID_1, 'success')
+        jobs = _mac_jobs_listing(9301, [
+            (9401, 'shards (1)', 'failure'),
+        ])
+        rerun_calls = []
+        repairs = []
+        with patch.object(task_advance, '_d6_snapshot', return_value=self.d6), \
+                patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                patch.object(task_advance.formal_review_setting, 'required', return_value=False), \
+                patch.object(task_advance.formal_review_setting, 'security_gate_code', return_value=None), \
+                patch.object(task_advance, '_security_dispatch_needed', return_value=False):
+            res = task_advance.advance(
+                task_id=task_id, store=self.store, pr_number=PR_NUMBER,
+                github_get=_github_standin([[linux_ok, run_1]], jobs_listing=jobs),
+                job_log_fetch=lambda jid: None,
+                ci_rerun_call=lambda wf_id: rerun_calls.append(wf_id),
+                repair_review_call=lambda **kw: repairs.append(kw) or {'state': 'DISPATCHED'},
+                run_task_complete_call=self._completion_call(
+                    task_id, ['REQUIRED_CI_FAILED']))
+        self.assertEqual(res['step'], 'CI_FAILED')
+        self.assertEqual(rerun_calls, [])
+        self.assertEqual(len(repairs), 1)
 
     def test_mac_policy_zero_goes_to_repair_with_no_rerun(self):
         task_id = _create_task(self.store)
