@@ -6,13 +6,15 @@ test-owned marker directory, and each test that shows no marker ran has a
 control in which plain Git on the same fixture does start one. Network
 commands use the network leg's tests' stand-in: only that process start is
 replaced by a harmless shell printing a canned answer, after its exact
-arguments are recorded. No test uses the network or any credential.
+arguments are recorded. The merge tests replace every ``gh`` start the same
+way (``MergeTests.gh``). No test uses the network or any credential.
 """
 
 from __future__ import annotations
 
 import contextlib
 import inspect
+import json
 import os
 from pathlib import Path
 import shutil
@@ -313,6 +315,150 @@ class BoundaryTests(_Base):
         self.assertEqual(callers, ['task_advance.py'])
         from llmtool import task_advance
         self.assertEqual(publish.SCREEN_DIFF, task_advance._PUBLISH_SCREEN_DIFF)
+
+
+PR_NUMBER = 7
+FIXTURE_TRUST = 'fixture-project-trust'
+
+
+class MergeTests(_Base):
+    """The exact-head merge of the Task's own pull request (review-and-merge §4).
+
+    Every ``gh`` process start is replaced by a stand-in that records its
+    arguments, working directory (and that directory's contents at the call)
+    and environment, then gives a canned answer; nothing reaches GitHub.
+    """
+
+    def inputs(self, **changes):
+        values = dict(number=PR_NUMBER, task_number=PR_NUMBER, repository=SLUG, base='main',
+                      target_branch='main', permissions={'merge': True},
+                      trust_digest=FIXTURE_TRUST, decided_trust_digest=FIXTURE_TRUST,
+                      head=self.fx.head)
+        values.update(changes)
+        return values
+
+    def pull(self, sha=None, **changes):
+        data = {'number': PR_NUMBER, 'state': 'open', 'merged': False,
+                'base': {'ref': 'main', 'repo': {'full_name': SLUG}},
+                'head': {'ref': 'task', 'sha': sha or self.fx.head,
+                         'repo': {'full_name': SLUG}}}
+        data.update(changes)
+        return (json.dumps(data), 0)
+
+    def merged(self):
+        return (json.dumps({'merged': True, 'sha': self.fx.main_head}), 0)
+
+    @contextlib.contextmanager
+    def gh(self, answers):
+        calls = []
+        answers = list(answers)
+
+        def run(argv, **kwargs):
+            cwd = kwargs['cwd']
+            calls.append({'argv': list(argv), 'cwd': cwd, 'listing': os.listdir(cwd),
+                          'config': kwargs['env'].get('GH_CONFIG_DIR')})
+            answer = answers.pop(0)
+            if isinstance(answer, BaseException):
+                raise answer
+            stdout, status = answer
+            return subprocess.CompletedProcess(argv, status, stdout=stdout.encode(),
+                                               stderr=None)
+        with mock.patch.object(publish.subprocess, 'run', side_effect=run):
+            yield calls
+
+    def merge(self, answers, **changes):
+        with self.gh(answers) as calls:
+            try:
+                result = publish.merge_project_pull_request(self.fx.target(),
+                                                            **self.inputs(**changes))
+            except runner.ProjectGitError as error:
+                result = error.code
+        return result, calls
+
+    def assert_private_calls(self, calls):
+        for call in calls:
+            self.assertEqual(call['argv'][0], self.fx.gh)
+            self.assertEqual(call['listing'], [])
+            self.assertTrue(os.path.basename(call['cwd']).startswith('llmtool-project-gh-'))
+            self.assertFalse(os.path.exists(call['cwd']))
+            self.assertNotIn(str(self.fx.base), call['cwd'])
+            self.assertEqual(call['config'], self.fx.gh_config)
+            self.assertTrue(call['argv'][2].startswith(f'repos/{SLUG}/pulls/{PR_NUMBER}'))
+
+    def test_reads_the_pull_request_then_squash_merges_bound_to_the_exact_head(self):
+        result, calls = self.merge([self.pull(), self.merged()])
+        self.assertEqual(result, publish.ProjectMerge(PR_NUMBER, self.fx.head,
+                                                      self.fx.main_head))
+        self.assertEqual([call['argv'][1:] for call in calls], [
+            ['api', f'repos/{SLUG}/pulls/{PR_NUMBER}', '--method', 'GET'],
+            ['api', f'repos/{SLUG}/pulls/{PR_NUMBER}/merge', '--method', 'PUT',
+             '-f', 'merge_method=squash', '-f', f'sha={self.fx.head}']])
+        self.assert_private_calls(calls)
+        self.assertEqual(self.fx.markers_left(), [])
+
+    def test_each_input_refusal_comes_before_any_github_call(self):
+        cases = (
+            ({'number': PR_NUMBER + 1}, 'PROJECT_MERGE_PULL_REQUEST_REFUSED'),
+            ({'number': 0, 'task_number': 0}, 'PROJECT_MERGE_PULL_REQUEST_REFUSED'),
+            ({'repository': 'example-org/other-repo'}, 'PROJECT_MERGE_PULL_REQUEST_REFUSED'),
+            ({'base': 'release'}, 'PROJECT_TARGET_BRANCH_MISMATCH'),
+            ({'permissions': {'merge': False}}, 'PROJECT_PERMISSION_DENIED'),
+            ({'permissions': {'pull_request_write': True}}, 'PROJECT_PERMISSION_DENIED'),
+            ({'permissions': {'merge': 'true'}}, 'PROJECT_PERMISSION_DENIED'),
+            ({'trust_digest': FIXTURE_TRUST + '-changed'}, 'PROJECT_MERGE_TRUST_CHANGED'),
+            ({'head': 'HEAD'}, 'PROJECT_GIT_INPUT_INVALID'),
+        )
+        for changes, code in cases:
+            with self.subTest(changes=changes):
+                result, calls = self.merge([], **changes)
+                self.assertEqual((result, calls), (code, []))
+        with self.gh([]) as calls, self.assertRaises(runner.ProjectGitError) as caught:
+            publish.merge_project_pull_request(object(), **self.inputs())
+        self.assertEqual((caught.exception.code, calls), ('PROJECT_GIT_INPUT_INVALID', []))
+        self.identity_check.assert_not_called()
+
+    def test_moved_head_or_other_pull_request_refuses_before_the_merge_call(self):
+        fork = {'ref': 'task', 'sha': self.fx.head,
+                'repo': {'full_name': 'example-org/fork-repo'}}
+        cases = (
+            (self.pull(sha=self.fx.main_head), 'PROJECT_MERGE_HEAD_MOVED'),
+            (self.pull(state='closed'), 'PROJECT_MERGE_PULL_REQUEST_REFUSED'),
+            (self.pull(head=fork), 'PROJECT_MERGE_PULL_REQUEST_REFUSED'),
+            (self.pull(base={'ref': 'release', 'repo': {'full_name': SLUG}}),
+             'PROJECT_TARGET_BRANCH_MISMATCH'),
+            (self.pull(number=PR_NUMBER + 1), 'PROJECT_MERGE_UNCLEAR'),
+            (('not json', 0), 'PROJECT_MERGE_UNCLEAR'),
+            (('{}', 1), 'PROJECT_MERGE_UNCLEAR'),
+        )
+        for answer, code in cases:
+            with self.subTest(code=code, answer=answer[0][:40]):
+                result, calls = self.merge([answer])
+                self.assertEqual(result, code)
+                self.assertEqual([call['argv'][1:] for call in calls], [
+                    ['api', f'repos/{SLUG}/pulls/{PR_NUMBER}', '--method', 'GET']])
+                self.assert_private_calls(calls)
+
+    def test_refused_or_unclear_merge_stops_once_without_retry(self):
+        cases = (
+            (('{"message": "Head branch was modified"}', 1), 'PROJECT_MERGE_REFUSED'),
+            ((json.dumps({'merged': False}), 0), 'PROJECT_MERGE_UNCLEAR'),
+            (('not json', 0), 'PROJECT_MERGE_UNCLEAR'),
+            (subprocess.TimeoutExpired('gh', 30), 'PROJECT_MERGE_UNCLEAR'),
+        )
+        for answer, code in cases:
+            with self.subTest(code=code, answer=repr(answer)[:40]):
+                result, calls = self.merge([self.pull(), answer])
+                self.assertEqual(result, code)
+                self.assertEqual(len(calls), 2)
+                self.assertIn(f'sha={self.fx.head}', calls[1]['argv'])
+                self.assert_private_calls(calls)
+
+    def test_merge_has_no_caller(self):
+        package = Path(publish.__file__).resolve().parent
+        callers = [path.name for path in sorted(package.rglob('*.py'))
+                   if path.name != 'project_publish.py' and
+                   'merge_project_pull_request' in path.read_text(encoding='utf-8')]
+        self.assertEqual(callers, [])
 
 
 if __name__ == '__main__':
