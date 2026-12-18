@@ -182,9 +182,26 @@ a released command.
 ```
 
 As in Step 4, `<LLMTOOL_CLI>` is the invocation left UNKNOWN in Step 2. Both
-forms are non-interactive (`setup_cli.py` `run_setup` and `add_setup_parser`);
-a guided question-and-answer form of `setup` is not yet on `main`. If `setup`
-is unavailable, use the separate steps in this guide instead (Step 6 onward).
+forms shown above are non-interactive (`setup_cli.py` `run_setup` and
+`add_setup_parser`). If `setup` is unavailable, use the separate steps in this
+guide instead (Step 6 onward).
+
+**Guided form (neither `--plan` nor `--apply`):** `setup_guided.py`
+`run_guided_setup` needs a terminal; when standard input or standard output is
+not a terminal it writes nothing and refuses with `SETUP_GUIDED_TTY_REQUIRED`,
+naming the `--plan` and `--apply` forms. At a terminal it asks, showing each
+default, for the repository (`owner/name`, default `example/project`), one AI or
+several (`one`/`several`, default `several`), and where exact-head tests run
+(`hosted`/`remote`/`local`, default `hosted`); `remote` adds the SSH host for
+exact-head tests (default `build.example`), and `local` adds confirmation that
+running exact-head tests on this local machine carries risk (`yes`/`no`, default
+`no`) (`setup_guided.py` `build_input_document`, `_ask_validated`, and
+`_ask_tests_location`). Each answer is judged by the real plan code; on a plan
+refusal it shows the refusal code and asks again, up to three attempts. It then
+prints the plan in the `--plan` text form and asks `Apply this plan? Type yes to
+apply` (default `no`); it applies through the same confirmed apply path as
+`--apply` only on an explicit `yes`, and writes nothing on any other answer. It
+asks for no sign-in, credential, or token.
 
 **`--plan` (read-only):** builds the setup plan for the current home through
 `setup_plan.py` `build_setup_plan` and writes nothing (no files, directories,
