@@ -5,8 +5,8 @@
 A registered project is another repository that llmtool works in. Before
 llmtool pushes a project Task's branch, the project's own declared checks —
 the commands the Owner registers with the project — should run on the exact
-commit. On main, llmtool runs none of them, and a project Task's test step
-refuses with a fixed code.
+commit. Before this work, llmtool ran none of them, and a project Task's
+test step refuses with a fixed code; publish now runs them.
 
 ## What the Owner decided
 
@@ -26,7 +26,10 @@ refuses with a fixed code.
 - A runner of the declared local checks over that copy. It records each
   result, and it records a run that hits its time limit as timed out,
   distinct from a failure.
-- None of these is called by advance yet.
+- Publish calls them, in pull request 4529: in project mode, publish runs
+  the declared local checks on the exact commit before the push and stops
+  before the push when a check fails, does not finish or is refused, and a
+  project with no declared check stops as not tested.
 - Project mode carries the declared checks, validated, from the registered
   trust (pull request 4505).
 - A design note for running them before the push (pull request 4515,
@@ -44,8 +47,10 @@ refuses with a fixed code.
    the private export (merged), the run of one check in that copy with
    network allowed and no sign-in (merged, in pull request 4518), the store
    of decisions (merged), and the wiring into publish, which stops before
-   the push if a check fails, does not finish or is refused (in work).
-3. Registering the test repository and one real Task on it: after piece 2.
+   the push if a check fails, does not finish or is refused (merged, in
+   pull request 4529).
+3. The test repository is registered, under the Owner's word relayed on
+   issue 2793, and one real Task on it is next.
 
 [a13-project-tests-wiring-plan-2793.md](a13-project-tests-wiring-plan-2793.md)
 holds the plan in this folder. This page is the short status and the plan
