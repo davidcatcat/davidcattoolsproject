@@ -56,8 +56,13 @@ test step refuses with a fixed code; publish now runs them.
 4. The steps that follow publish (review, the merge decision at the exact
    head, the merge and one review repair) follow the design note
    [project-review-merge-after-publish-2793.md](project-review-merge-after-publish-2793.md)
-   in this folder, merged in pull request 4533 (c768858c), and its code
-   pieces are in work under issue 2793.
+   in this folder, merged in pull request 4533 (c768858c). Three of its
+   code pieces are merged: the merge decision at the exact head (pull
+   request 4536), the exact-head merge call (pull request 4537) and the
+   wiring of advance to them (pull request 4540); the first two Tasks
+   of the test repository were merged by advance at their published
+   heads, as recorded on issue 2793. The review dispatch and the one
+   review repair of the note are still in work under issue 2793.
 
 [a13-project-tests-wiring-plan-2793.md](a13-project-tests-wiring-plan-2793.md)
 holds the plan in this folder. This page is the short status and the plan

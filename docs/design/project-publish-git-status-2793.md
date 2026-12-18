@@ -136,7 +136,9 @@ Both parts of piece 4 are merged. On main, publish in project mode
 ends at the recorded pull request, and publish has run once on a real
 project: the test repository the Owner named for acceptance, where a
 Task's pull request 1 was opened at its published head after the
-declared check passed.
+declared check passed. With the formal review setting off, advance in
+project mode now merges the recorded pull request at its published head,
+and it has done so for the first two Tasks of the test repository.
 
 ## The authorization boundary
 
@@ -149,4 +151,9 @@ in that test repository only (relayed on issue 2793); merging or
 registering in any other repository, and any credential or account,
 still need the Owner's word. The work recorded on issue 4478 is merged,
 in pull request 4520 (main 711d64a6), so Tasks of a registered project
-may be dispatched.
+may be dispatched. The Owner decided that project work runs on the
+Owner's Mac only, relayed on issue 4478, so the remote Claude route
+keeps refusing a project Task. The design note
+[project-remote-claude-developer-4478.md](project-remote-claude-developer-4478.md)
+in this folder, merged in pull request 4539, records what lifting that
+refusal would take and is not being built.
