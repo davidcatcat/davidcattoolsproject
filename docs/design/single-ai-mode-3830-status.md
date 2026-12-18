@@ -5,6 +5,7 @@ Status of the single-AI mode described in the design note [single-ai-mode-3830.m
 ## On main
 
 - The mode's setting and its reader (T1).
+- The mode can be turned on in `tools/llmtool/policy.json` with `"single_ai_mode": true`, or on the machine that runs llmtool by a user-level settings file beside the formal review settings file (`formal_review_setting.setting_path`): `~/.config/llmtool/single-ai-mode.json` (`single_ai_mode.setting_path`), holding exactly `{"single_ai_mode": true}`. `single_ai_mode.enabled` reads both sources at every call and never caches them; a bad or absent settings file never turns the mode on.
 - A same-family formal verdict counts only with the mode on and a label naming the shared family as author and reviewer (T2).
 - The merge check accepts such a labelled formal PASS (T3).
 - A same-family arbiter's ruling counts only with the mode on and the label (T4).

@@ -80,16 +80,27 @@ is that it must differ from every writer's family.
 
 ## 2. How the mode is turned on
 
-- **One value:** `"single_ai_mode": true` in `tools/llmtool/policy.json`. Absent or
-  `false` means off. This repository's `policy.json` does not have the key.
+- **Two sources:** either can turn the mode on.
+  - `"single_ai_mode": true` in `tools/llmtool/policy.json`. Absent or
+    `false` means off. This repository's `policy.json` does not have the key.
+  - The user-level settings file of the machine that runs llmtool,
+    `~/.config/llmtool/single-ai-mode.json`
+    (`single_ai_mode.setting_path`), beside the formal review settings file
+    (`formal_review_setting.setting_path`). It turns the mode on only when
+    it is exactly `{"single_ai_mode": true}`. A file that is absent,
+    unreadable, not a regular file owned by this user, too large, not JSON,
+    of another shape or with another value leaves the answer to the policy
+    value alone and never turns the mode on.
 - **Nothing else turns it on.** There is no command option, environment variable,
   Task field, specification field, dispatch entry or label that does. In
   particular, no per-Task option can.
-- **Where it is checked:** `repair_policy_limits.load_policy` 51. The key joins the
-  allowed set (61-63) and must be exactly JSON `true` or `false`.
-- **Where it is read:** a new module `single_ai_mode.py`. It reads the value through
-  `repair_policy.load_policy()` at each use and never caches it or stores it on a Task.
-  It also holds the one same-family test (section 3.1).
+- **Where the policy is checked:** `repair_policy_limits.load_policy`. The key
+  joins the allowed set and must be exactly JSON `true` or `false`.
+- **Where it is read:** `single_ai_mode.enabled` reads the policy through
+  `repair_policy.load_policy()` and the settings file through
+  `single_ai_mode.user_setting_enabled()` at each use, and never caches either
+  or stores it on a Task. The module also holds the one same-family test
+  (section 3.1).
 
 **Malformed value.** `1`, `"true"`, `null`, a list or a misspelt key is refused as
 `POLICY_INVALID` by `load_policy` (81).
