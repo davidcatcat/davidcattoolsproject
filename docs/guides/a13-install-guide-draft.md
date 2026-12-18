@@ -174,24 +174,127 @@ a released command.
 
 ## Step 5: Run `llmtool setup`, or use the separate steps
 
-**Command (unresolved template):**
+**Commands (unresolved template):**
 
 ```sh
-<LLMTOOL_CLI> setup
+<LLMTOOL_CLI> setup --plan [--user-config <file>] [--project <key> --project-config <file>] [--json]
+<LLMTOOL_CLI> setup --apply --plan-digest <digest> [--user-config <file>] [--project <key> --project-config <file>] [--json]
 ```
 
-As in Step 4, `<LLMTOOL_CLI>` is the invocation left UNKNOWN in Step 2.
+As in Step 4, `<LLMTOOL_CLI>` is the invocation left UNKNOWN in Step 2. Both
+forms are non-interactive (`setup_cli.py` `run_setup` and `add_setup_parser`);
+a guided question-and-answer form of `setup` is not yet on `main`. If `setup`
+is unavailable, use the separate steps in this guide instead (Step 6 onward).
 
-**What you see:** UNKNOWN. The read design notes do not define a `setup`
-command, its options, or its output. If it is unavailable, use the separate
-steps in this guide instead (Step 6 onward); the proposed registration command
-in A13.1 design §2.4 is the recorded path.
+**`--plan` (read-only):** builds the setup plan for the current home through
+`setup_plan.py` `build_setup_plan` and writes nothing (no files, directories,
+locks, or processes). It prints the ordered steps (`user_config`,
+`project_register`), each with state `not_requested`, `planned` (with its step
+digest), or `refused` (with its refusal code), followed by `doctor` readiness
+(`overall`, `degraded`, `required_failures`), `appliable` (`yes` or `no`), and
+the combined `plan_digest` (SHA-256 over the compact, key-sorted JSON of the
+ordered step names and their digests or refusal codes, computed by
+`setup_plan.py` `_combined_digest`). Passing `--json` prints version-1 JSON
+instead of text. Exit status is `0` when `appliable` is true and `1` otherwise.
+
+**`--apply --plan-digest <digest>`:** rebuilds the same plan via
+`setup_plan.py` `build_setup_plan`. If the rebuilt plan is not appliable, it
+refuses with `SETUP_CLI_PLAN_NOT_APPLIABLE` and writes nothing; if `--plan-digest`
+differs from the rebuilt `plan_digest`, it refuses with
+`SETUP_CLI_PLAN_DIGEST_MISMATCH` and writes nothing (`setup_cli.py`
+`run_setup`). Otherwise, `setup_cli.py` `_apply_plan` applies each requested
+step in order (`user_config` then `project_register`) using the rebuilt step
+plan and digest, and stops at the first refusal (marking any remaining
+requested steps `not_attempted`).
+
+**Input options (`setup_cli.py` `add_setup_parser` and `run_setup`):**
+
+- `--user-config <file>` — explicit regular JSON input document for per-user
+  configuration (up to 16 KiB).
+- `--project <key>` and `--project-config <file>` — project key and explicit
+  config file for project registration; both must be given together or both
+  omitted (otherwise `run_setup` exits with usage error `2`).
+- `--json` — print version-1 JSON output instead of text.
+
+**User-config input document fields (`user_config_plan.py` `INPUT_DECLARATION`, `_check_document`, and `user_config_places_plan.py` `plan_extra_files`):**
+
+- `schema_version` (required integer) — must be `1`.
+- `repository` (required object) — `slug` (string), `dispatch_issue` (integer
+  >= 1), and `dispatch_evidence_pr` (integer >= 1); sets the repository
+  reference patterns used to validate and build `worker-dispatch.json`.
+- `policy` (required object) — `evidence_ref` (string) and `decided_at` (ISO
+  date string). When `worker-dispatch.json` is absent, `user_config_plan.py`
+  `_plan_policy` calls `policy_template.py` `build_all_paused_policy` to create
+  a per-user policy with every Worker (`WORKERS | DEBUG_WORKERS`, including
+  `gw-agent`) set to `PAUSED`. A new user starts with every Worker paused and
+  enables one only by their own explicit policy change; an existing
+  `worker-dispatch.json` is kept unchanged.
+- `developer_routes` (required object) — plans `developer-routes.json`
+  (`user_config_plan.py` `_plan_routes`, creating the minimal `agy` route when
+  absent or updating declared fields when present without adding routes):
+  - `agy` (required object): `default_model` (string), `default_effort`
+    (string), and optional `limits` (object with optional integer keys
+    `default_timeout`, `max_timeout`, `max_diff_bytes`, `max_task_paths`,
+    `max_prompt_bytes`).
+  - `gw-agent` (optional object): `profile` (object with `auth_env` [nullable
+    string], `adapter` [string], `base_url` [string], `context_cap_tokens`
+    [integer], `max_output_tokens` [integer], `allowed_data_classes` [string
+    list], `model` [string], and optional `data_class_map` [object with
+    `SYNTHETIC` and `PUBLIC_REPO` strings]). Planned only when
+    `developer-routes.json` already has a `gw-agent` route; otherwise refuses
+    with `USER_CONFIG_PLAN_ROUTE_ABSENT`.
+- `single_ai_mode` (optional boolean) — when present, requires the resolved
+  configuration directory to be `<home>/.config/llmtool` (otherwise refuses with
+  `USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH`) and plans
+  `single-ai-mode.json` holding `{"single_ai_mode": <boolean>}`.
+- `places` (optional object) — whole JSON document for `places.json`; requires
+  `<home>/.config/llmtool` (otherwise refuses with
+  `USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH`) and is validated by the
+  place catalogue checker in `user_config_places_plan.py` `plan_extra_files`.
+- `deployment` (optional object) — whole JSON document for `deployment.json`;
+  requires `<home>/.config/llmtool`, is checked against the planned or present
+  `places.json` catalogue, and plans `deployment.json` in
+  `user_config_places_plan.py` `plan_extra_files`.
+
+**Example user-config input document (synthetic values only):**
+
+```json
+{
+  "schema_version": 1,
+  "repository": {
+    "slug": "example-org/example-repo",
+    "dispatch_issue": 1,
+    "dispatch_evidence_pr": 2
+  },
+  "policy": {
+    "evidence_ref": "https://github.com/example-org/example-repo/issues/1#issuecomment-1",
+    "decided_at": "2026-01-01"
+  },
+  "developer_routes": {
+    "agy": {
+      "default_model": "example-model",
+      "default_effort": "medium"
+    }
+  },
+  "single_ai_mode": false
+}
+```
 
 **Refusals:**
 
 - `LLMTOOL_CORE_MISSING` — the installed package is incomplete; reinstall.
 - `LLMTOOL_PYTHON_DEPENDENCY_MISSING` — the bundled dependency could not be
   loaded; reinstall.
+- `SETUP_CLI_INPUT_INVALID` — `--user-config` is missing, unreadable, or not a
+  regular file (`setup_cli.py` `_read_user_config_file`).
+- `SETUP_CLI_PLAN_NOT_APPLIABLE` — `--apply` was requested when a step refused
+  or `doctor` readiness reported required failures (`setup_cli.py` `run_setup`).
+- `SETUP_CLI_PLAN_DIGEST_MISMATCH` — `--plan-digest` does not match the rebuilt
+  plan (`setup_cli.py` `run_setup`).
+- Step-level plan or apply refusals (such as `USER_CONFIG_PLAN_INPUT_INVALID`,
+  `USER_CONFIG_PLAN_ROUTE_ABSENT`, `USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH`,
+  `USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH`, or
+  `SETUP_PLAN_READER_NOT_SCOPED`) are reported on the failing step.
 
 ## Step 6: Register a project
 
@@ -289,8 +392,8 @@ design set and is recorded here from the Task's fixed set.
 - The validation-run command that records `NOT_TESTED` for an empty `checks`
   list: UNKNOWN (A13.1 design §4.2, §4.3; A13.0 test-execution-modes note,
   "No-test path").
-- The `llmtool setup` command and `llmtool doctor` output: UNKNOWN in the read
-  design set; doctor is only named as planned A13.4 diagnostics.
+- The `llmtool doctor` output: UNKNOWN in the read design set; doctor is only
+  named as planned A13.4 diagnostics.
 - How a clean user Python obtains the core's declared runtime dependencies,
   and the fixed dependency-refusal name: open (npm launcher design §5).
 - Native Windows support, bundled Python, and an installer: not supported in
