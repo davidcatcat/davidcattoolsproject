@@ -1,4 +1,5 @@
 import dataclasses
+import contextlib
 import importlib.util
 import io
 import hashlib
@@ -208,7 +209,8 @@ class CodexDelegateTests(unittest.TestCase):
                   registration=None, bound_registration=None, codex_error=None,
                   codex_result=None, codex_timeout=600, run_observer=None,
                   empty_diff=False, large_diff=False, background=False,
-                  dispatch_observer=None, bind=None, result_registration=None):
+                  dispatch_observer=None, bind=None, result_registration=None,
+                  project_check=None):
         self._fake_codex(ignored=ignored, bytecode=bytecode,
                          overwrite_ignored=overwrite_ignored,
                          empty_diff=empty_diff, large_diff=large_diff)
@@ -261,7 +263,11 @@ class CodexDelegateTests(unittest.TestCase):
                      patch.object(task_completion, 'bind_executor_task',
                           wraps=task_completion.bind_executor_task)), \
                     (patch.object(task_completion, 'read_d6_registration',
-                          side_effect=[registration, bound_registration,
+                          side_effect=[
+                                       # #4478 F1: a project Task's start
+                                       # binding reads its registration first.
+                                       *([registration] if project_check is not None else []),
+                                       registration, bound_registration,
                                        # #4478 (Advisor spec change 2): the
                                        # result step's own registration read.
                                        *([result_registration]
@@ -283,6 +289,9 @@ class CodexDelegateTests(unittest.TestCase):
                      patch('llmtool.task_submission_cli._bind_codex_native_session',
                           wraps=task_submission_cli._bind_codex_native_session)), \
                     run_patch as codex_run, \
+                    (patch('llmtool.task_submission_cli._project_worktree_check',
+                           side_effect=project_check) if project_check is not None
+                     else contextlib.nullcontext()), \
                     patch('llmtool.task_submission_cli.run_task_direct_result_event',
                           side_effect=callback_handler, return_value=0) as callback:
                 if dispatch_observer is not None:
@@ -358,12 +367,20 @@ class CodexDelegateTests(unittest.TestCase):
             bound_on.append((record, session))
             return 'BOUND'
 
+        checked = []
+
+        def project_check(record, project_id):
+            # #4478: the protected runner's check is a stand-in here; it must
+            # run on the registered worktree at the start and after the run.
+            checked.append((record.root, record.common_dir, project_id))
+
         with redirect_stdout(io.StringIO()):
             result, saved, callback = self._dispatch(
                 task, registration=registration,
                 bound_registration=dataclasses.replace(registration, native_session_id=thread),
                 bind=bind, dispatch_observer=lambda bootstrap, run, _callback:
-                    observed.append((bootstrap, run)))
+                    observed.append((bootstrap, run)), project_check=project_check)
+        self.assertEqual(checked, [(str(self.root), self.common_dir, 'alpha')] * 2)
         (bootstrap, codex_run), = observed
         codex_run.assert_called_once()
         bootstrap.assert_not_called()

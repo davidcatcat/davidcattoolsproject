@@ -124,7 +124,8 @@ class AgyRouteWiringTests(unittest.TestCase):
                           fetch_result=True, record_fields=None, task_project=None,
                           owner_ref=('https://github.com/davidcatcat/davidcattoolsproject/'
                                      'issues/289#issuecomment-1'),
-                          task_fields=None, worktree_diff=None, refuse_write=None):
+                          task_fields=None, worktree_diff=None, refuse_write=None,
+                          cwd=None):
         # #4344: task_fields adds fields to the stored Task (a continuation's
         # continues and response); worktree_diff answers each worktree diff
         # read by its base revision; refuse_write, given a write's updates,
@@ -299,6 +300,8 @@ class AgyRouteWiringTests(unittest.TestCase):
             context_stdin=False, selection_source='PM', acceptance=['the result is recorded'],
             egress_basis='Approved non-sensitive Task context.', executor_task='executor-d6',
             read_path=['src.py'], write_path=['src.py'], repair_packet=repair_packet)
+        if cwd is not None:
+            args.cwd = cwd  # #4478 F1: the requested root of the start binding
         boundary = SimpleNamespace(prepare=lambda *_args: ((), 'f' * 64),
                                    verify=lambda *_args, **_kwargs: {'verified': True,
                                                                      'policy_sha256': 'f' * 64})
@@ -657,10 +660,20 @@ class AgyRouteWiringTests(unittest.TestCase):
              patch.object(worker_dispatch, '_own_repository_config',
                           side_effect=lambda _home=None: worker_dispatch.repository_config()), \
              patch.object(task_submission_cli, '_bootstrap_registered_d6',
-                          side_effect=AssertionError('no environment step')) as bootstrap:
+                          side_effect=AssertionError('no environment step')) as bootstrap, \
+             patch.object(task_submission_cli, '_git_pointer_common_dir',
+                          return_value='/repo/.git'), \
+             patch.object(task_submission_cli, '_project_worktree_check',
+                          return_value=None) as check:
+            # #4478 F1: the start binding reads the fixture root's pointer
+            # and checks the registered worktree; both are stand-ins here.
             status, task, events, _prompts = self._run_agy_delegate(
-                audit=audit, record_fields=project, task_project='alpha')
+                audit=audit, record_fields=project, task_project='alpha',
+                cwd='/registered/root')
         bootstrap.assert_not_called()
+        checked_on, checked_project = check.call_args_list[0].args
+        self.assertEqual((checked_on.root, checked_on.common_dir, checked_project),
+                         ('/registered/root', '/repo/.git', 'alpha'))
         self.assertEqual(status, 0)
         self.assertEqual(audit['provider_results'], 1)
         self.assertEqual(task['developer']['state'], 'DEVELOPER_RESPONDED')

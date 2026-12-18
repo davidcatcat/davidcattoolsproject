@@ -12,6 +12,14 @@ Pinned:
   the after-run snapshot, so a setting written during the run refuses before
   any read.
 - An own-repository Task takes its result as on main, with no check run.
+- F1: a project Task's start binding finds its registration by file reads
+  and runs the check before its first Git read; a clean filter refuses there
+  and its marker is not written. An own Task's binding reads no pointer.
+- F2: after an OpenCode run and after a Codex run (normal and recovery
+  path), the check runs before the first Git read; a setting the Developer
+  wrote during the run refuses with the runner's code and no marker.
+- F3: the text route's apply check runs the check before its first Git read
+  and raises the runner's refusal; no marker.
 
 Each refusal has a control showing that the unprotected read on the same
 fixture does start the marker program (or that the gitlink is really in the
@@ -32,6 +40,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from llmtool import codex_direct_developer
+from llmtool import opencode_direct_developer
+from llmtool import place_run as place_run_module
 from llmtool import project_git_runner
 from llmtool import task_completion
 from llmtool import task_submission_cli as cli
@@ -355,6 +366,210 @@ class RouteRunTests(_Case):
         self.assertEqual(snapshots, [self.root])  # the snapshot before the run only
         self.assertFalse(self.marker.exists())
         self.assertIsInstance(caught.exception, LLMToolError)
+
+
+def delegate_task(route):
+    """A PM-responded Task of project ``alpha`` with no Developer yet."""
+    return {
+        'schema_version': 2, 'task_id': TASK_ID, 'run_id': RUN_ID,
+        'state': 'PM_RESPONDED', 'response': 'PM response', 'request': 'request',
+        'task_binding': {'contract_digest': CONTRACT_DIGEST},
+        'pm_assignment': {'route': route, 'risk': 'LOW', 'goal': 'goal',
+                          'acceptance': ['a.txt is changed']},
+        'developer': None, 'completion': None, 'project_id': PROJECT,
+    }
+
+
+class _DelegateStore(_Store):
+    """The TaskStore surface a Developer start and run use."""
+
+    def task_ids(self):
+        return [TASK_ID]
+
+    def d6_bind_compare_and_update(self, task_id, *, executor_task_id, expected, **updates):
+        return self.compare_and_update(task_id, expected=expected, **updates)
+
+    def prepare_direct_dispatch(self, task_id, *, expected_developer, developer):
+        return self.compare_and_update(task_id, expected={'developer': expected_developer},
+                                       developer=dict(developer, dispatch_boundary='PREPARED'))
+
+    def authorize_direct_spawn(self, task_id, *, expected_developer):
+        return self.compare_and_update(
+            task_id, expected={'developer': expected_developer},
+            developer=dict(expected_developer, dispatch_boundary='STARTING'))
+
+    def record_opencode_launch(self, task_id, **_launch):
+        return self.get(task_id)
+
+    def record_codex_launch(self, task_id, **_launch):
+        return self.get(task_id)
+
+
+class _DeveloperCase(_Case):
+    """A project Task started in the fixture worktree, with its registration."""
+
+    def setUp(self):
+        super().setUp()
+        self.registration = SimpleNamespace(
+            task_id=EXECUTOR, root=self.root, common_dir=self.common_dir,
+            branch='main', source_sha=self.head, result_sha=self.head,
+            trusted_agent_id='opencode-developer', session_ref='session-ref',
+            native_session_id=None, project_id=PROJECT,
+            llmtool_environment='NONE_PROJECT_WORKTREE', env2_pass_marker=None,
+            env2_approved_tooling_sha=None)
+        self.snapshot = SimpleNamespace(root=self.root, common_dir=self.common_dir,
+                                        branch='main', head=self.head, clean=True)
+        # Every helper Git read in the worktree is recorded; each still runs
+        # for real, so a read past a planted filter would write the marker.
+        self.reads = []
+        real_snapshot = task_completion.collect_git_snapshot
+
+        def recorded_snapshot(root):
+            self.reads.append(root)
+            return real_snapshot(root)
+        self.patch(task_completion, 'collect_git_snapshot', side_effect=recorded_snapshot)
+        self.patch(task_completion, 'bind_executor_task',
+                   return_value=(self.registration, self.snapshot))
+        self.patch(cli, '_delegate_chain_gate',
+                   side_effect=lambda _args, _store, _binding, claim: claim())
+        self.patch(cli, '_remote_receipt_test_policy', return_value='LOCAL')
+        self.patch(cli, '_direct_result_callback',
+                   return_value={'state': 'WAITING_EXECUTOR', 'evidence': {}})
+        self.patch(cli, '_dispatch_quota_basis', return_value=None)
+        self.patch(cli, '_task_view', return_value={})
+        self.patch(cli, '_print')
+
+    def args(self, route):
+        return Namespace(
+            task_id=TASK_ID, provider=route, mode='direct', background=False,
+            executor_task=EXECUTOR, cwd=self.root, selection_source='PM',
+            acceptance=['a.txt is changed'], read_path=['a.txt'], write_path=['a.txt'],
+            egress_basis='Approved bounded fixture.', context_stdin=False,
+            repair_packet=None, reassign_from=None, timeout=None)
+
+    def assert_refused_after_run(self, store):
+        developer = store.record['developer']
+        self.assertEqual((developer['state'], developer['error_code']),
+                         ('DEVELOPER_OUTCOME_UNKNOWN', project_git_runner.SETTING_REFUSED))
+        self.assertEqual(self.reads, [])
+        self.assertFalse(self.marker.exists())
+
+
+class StartBindingTests(_DeveloperCase):
+    """F1 (row S4): the check runs before the start binding's first Git read."""
+
+    def test_clean_filter_refuses_the_start_binding_before_any_git(self):
+        self.plant_clean_filter()
+        read = self.patch(task_completion, 'read_d6_registration',
+                          return_value=self.registration)
+        with self.assertRaises(LLMToolError) as caught:
+            cli._delegate_d6_binding(self.args('codex'), task_project=PROJECT)
+        self.assertEqual(caught.exception.code, project_git_runner.SETTING_REFUSED)
+        self.assertIs(caught.exception.prelaunch_refusal, True)
+        # The registration came from the root's .git folder, by a file read.
+        read.assert_called_once_with(EXECUTOR, self.common_dir)
+        self.assertEqual(self.reads, [])
+        self.assertFalse(self.marker.exists())
+        # A Developer start passes the Task's project and keeps the code.
+        store = _DelegateStore(delegate_task('codex'))
+        with self.assertRaises(LLMToolError) as caught:
+            cli.run_task_codex_delegate(self.args('codex'), store=store)
+        self.assertEqual(caught.exception.code, project_git_runner.SETTING_REFUSED)
+        self.assertIsNone(store.record['developer'])
+        self.assertEqual(self.reads, [])
+        self.assertFalse(self.marker.exists())
+
+    def test_own_task_binding_reads_no_pointer_as_on_main(self):
+        self.patch(cli, '_git_pointer_common_dir',
+                   side_effect=AssertionError('pointer read'))
+        self.patch(cli, '_project_worktree_check', side_effect=AssertionError('check run'))
+        self.assertEqual(cli._binding_project({'project_id': None}), {})
+        self.assertEqual(cli._delegate_d6_binding(self.args('codex')),
+                         (self.registration, self.snapshot))
+        self.assertEqual(self.reads, [self.root])
+
+
+class AfterRunTests(_DeveloperCase):
+    """F2 (rows S7, S10): the check runs after the run, before the first Git read."""
+
+    def test_opencode_setting_written_during_the_run_refuses(self):
+        def developer_run(**_kwargs):
+            self.plant_clean_filter()
+            return opencode_direct_developer.DirectResult(
+                0, 'ses_Abc123', 'Updated.', None, 'UNKNOWN', 'a' * 64, 10,
+                'CONFIRMED', 'opencode v2.0.32', 10, 1, 'b' * 64)
+        selection = SimpleNamespace(
+            error=None, entries=(), full_to_mac=False, first=None,
+            result=lambda: (cli.OPENCODE_ROUTE_MAC, None, None, False, False),
+            in_run_tests=lambda: False)
+        self.patch(cli.developer_place_selection, 'select', return_value=selection)
+        self.patch(cli.developer_place_selection, 'record', return_value=None)
+        self.patch(cli.test_request_offer, 'advertise', return_value=False)
+        self.patch(cli, '_delegate_timeout', return_value=60)
+        self.patch(cli, '_direct_reassignment_plan', return_value=None)
+        self.patch(cli, '_validate_delegate_workflow_grants', return_value=None)
+        self.patch(cli, '_opencode_developer_prompt', return_value='prompt')
+        self.patch(cli, '_opencode_developer_profile', return_value=('opencode/model', 12))
+        self.patch(cli, '_developer_card_prefix', return_value=('', 'c' * 64))
+        self.patch(cli, '_record_skill_delivery', return_value=None)
+        self.patch(cli.opencode_direct_developer, 'run', side_effect=developer_run)
+        store = _DelegateStore(delegate_task('opencode'))
+        self.assertEqual(cli.run_task_opencode_delegate(
+            self.args('opencode'), store=store,
+            d6_binding=(self.registration, self.snapshot)), 1)
+        self.assert_refused_after_run(store)
+
+    def run_codex(self, outcome):
+        def place_run(_request, _executor):
+            self.plant_clean_filter()  # the Codex process, before it ends
+            return outcome
+        self.patch(cli, '_codex_developer_profile',
+                   return_value=({'model': 'codex-model'}, 'high'))
+        self.patch(cli, 'codex_direct_timeout', return_value=60)
+        self.patch(cli, '_codex_direct_prompt', return_value='prompt')
+        self.patch(cli, '_ignored_file_fingerprints', return_value={})
+        self.patch(cli, '_bind_codex_native_session',
+                   side_effect=AssertionError('session bound'))
+        self.patch(cli, '_codex_timeout_outcome',
+                   side_effect=AssertionError('timeout diff read'))
+        self.patch(place_run_module, 'run', side_effect=place_run)
+        store = _DelegateStore(delegate_task('codex'))
+        self.assertEqual(cli.run_task_codex_delegate(
+            self.args('codex'), store=store,
+            d6_binding=(self.registration, self.snapshot)), 1)
+        self.assert_refused_after_run(store)
+
+    def test_codex_setting_written_during_the_run_refuses(self):
+        result = codex_direct_developer.DirectResult(
+            status='DONE', summary='Changed a.txt.', tests=(), self_review='Reviewed.',
+            blocked_reason=None, exit_code=0,
+            thread_id='12345678-1234-4234-8234-123456789abc',
+            stdout_sha256='b' * 64, elapsed_ms=10, cleanup_status='CONFIRMED', usage=None)
+        self.run_codex({'error': None, 'ok': True, 'output': result})
+
+    def test_codex_recovery_path_refuses_before_its_read(self):
+        error = codex_direct_developer.DirectCodexError(
+            'CODEX_FINAL_JSON_INVALID', attempted=True, process_exit_code=0,
+            stdout_sha256='b' * 64, elapsed_ms=10, cleanup_status='CONFIRMED',
+            native_session_id='12345678-1234-4234-8234-123456789abc')
+        self.run_codex({'error': error, 'ok': False})
+
+
+class TextApplyCheckTests(_DeveloperCase):
+    """F3 (row S11): the apply check runs the check before its first Git read."""
+
+    def test_apply_check_refuses_with_the_runner_code_and_starts_no_git(self):
+        self.plant_clean_filter()
+        git = self.patch(task_completion, '_git', side_effect=AssertionError('Git read'))
+        with self.assertRaises(LLMToolError) as caught:
+            cli._text_developer_apply_check(
+                self.root, self.head, 'diff\n',
+                worktree_check=lambda: cli._project_worktree_check(
+                    self.registration, PROJECT))
+        self.assertEqual(caught.exception.completion_code,
+                         project_git_runner.SETTING_REFUSED)
+        git.assert_not_called()
+        self.assertFalse(self.marker.exists())
 
 
 if __name__ == '__main__':

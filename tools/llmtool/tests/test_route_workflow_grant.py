@@ -658,9 +658,18 @@ class DispatchCallerWorkflowGrantTests(unittest.TestCase):
             with self.subTest(route=route):
                 store = _DispatchStore(self._task(route, 'a' * 32, project='alpha'))
                 # Paths outside .github/workflows: no workflow grant is in play.
-                status, store, requests, launched = self._run(
-                    route, store=store, record=PROJECT_RECORD,
-                    read_paths=['src.py'], write_paths=['src.py'])
+                # #4478 F2: the protected runner's worktree check is a
+                # stand-in (the fixture root is no real worktree); OpenCode
+                # runs it after its run, on the project's own record.
+                with patch.object(task_submission_cli, '_project_worktree_check',
+                                  return_value=None) as check:
+                    status, store, requests, launched = self._run(
+                        route, store=store, record=PROJECT_RECORD,
+                        read_paths=['src.py'], write_paths=['src.py'])
+                if route == 'opencode':
+                    checked_on, checked_project = check.call_args.args
+                    self.assertEqual((checked_on.task_id, checked_on.project_id,
+                                      checked_project), ('executor-d6', 'alpha', 'alpha'))
                 self.assertEqual(status, 0)
                 self.assertEqual(len(requests), 1)
                 self.assertEqual(launched, [True])
