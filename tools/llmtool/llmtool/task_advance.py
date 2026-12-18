@@ -266,17 +266,20 @@ def _publish_push_refusal(code, cause, reason=None):
 
 
 def _publish_command(runner, root, args, *, code='PUBLISH_COMMAND_FAILED', cause=False,
-                     project_push=False):
+                     tested_head=None):
     """Run one publish command; a refusal carries its code only.
 
     cause=True (#3318) also adds the fixed cause word and its next-step hint;
     for REMOTE_REJECTED it adds one fixed reason word as well.
     """
     try:
-        result = runner(root, args)
+        result = (runner(root, args) if tested_head is None else
+                  runner(root, args, tested_head=tested_head))
     except Exception as exc:
-        if project_push:
+        if tested_head is not None:
             from .project_git_runner import ProjectGitError
+            if isinstance(exc, ProjectGitError) and exc.code == 'PUBLISH_HEAD_MOVED':
+                raise _PublishRefusal(exc.code, details={'head': tested_head}) from None
             if isinstance(exc, ProjectGitError) and exc.code == 'PROJECT_GIT_PUSH_FAILED':
                 word = getattr(exc, 'cause', None)
                 if isinstance(word, str) and word in _PUSH_CAUSE_HINTS:
@@ -5873,10 +5876,10 @@ class ProjectMode:
     """The selected project's registered values that project mode uses."""
 
     __slots__ = ('key', 'slug', 'allowed_origins', 'canonical_root', 'target_branch',
-                 'permissions', 'declared_checks', 'checks_refusal')
+                 'permissions', 'declared_checks', 'checks_refusal', 'trust_digest')
 
     def __init__(self, key, slug, allowed_origins, canonical_root, target_branch,
-                 permissions, *, declared_checks=None):
+                 permissions, *, declared_checks=None, trust_digest=None):
         self.key = key
         self.slug = slug
         self.allowed_origins = tuple(allowed_origins)
@@ -5886,12 +5889,13 @@ class ProjectMode:
         # bytes; anything that is not a mapping is kept as None (refused).
         self.permissions = dict(permissions) if type(permissions) is dict else None
         self.declared_checks = declared_checks
+        self.trust_digest = trust_digest
         self.checks_refusal = (PROJECT_DECLARED_CHECKS_REFUSED
                                if declared_checks is None else None)
 
 
 def _declared_checks(document):
-    """Keep NOT_TESTED distinct from a refusal, without gating publish."""
+    """Keep NOT_TESTED distinct from a refusal until publish."""
     from .project_checks import ProjectChecksError, validate_project_checks
     try:
         result = validate_project_checks(document.get('checks'), document.get('ci_trust'))
@@ -5931,7 +5935,40 @@ def _load_project(key):
     return ProjectMode(key, repository['slug'], repository['allowed_origins'],
                        os.path.realpath(config.canonical_root),
                        document.get('target_branch'), document.get('permissions'),
-                       declared_checks=_declared_checks(document))
+                       declared_checks=_declared_checks(document), trust_digest=source.sha256)
+
+
+def _require_project_checks(project, task_id, head, d6):
+    from . import project_check_step, project_check_store, project_checks, project_publish
+    details = {'head': head}
+    declared = project.declared_checks
+    if declared is None:
+        raise _PublishRefusal(PROJECT_DECLARED_CHECKS_REFUSED, details=details)
+    if declared.status == project_checks.NOT_TESTED:
+        raise _PublishRefusal(project_checks.NOT_TESTED, details=details)
+    try:
+        target = _project_target(project, d6['root'], d6['common_dir'], d6['branch'])
+        decision, name = project_check_step.publish_checks(
+            project.key, task_id, head, project.trust_digest, declared.checks,
+            project_publish.project_export_runner(target))
+    except Exception:
+        raise _PublishRefusal(PROJECT_DECLARED_CHECKS_REFUSED, details=details) from None
+    if decision != project_check_store.DECISION_PASSED:
+        if name is not None:
+            details['check'] = name
+        code = {project_check_store.DECISION_FAILED: 'PROJECT_CHECK_FAILED',
+                project_check_store.DECISION_NOT_FINISHED: 'PROJECT_CHECK_NOT_FINISHED'}
+        raise _PublishRefusal(code.get(decision, PROJECT_DECLARED_CHECKS_REFUSED),
+                              details=details)
+
+
+def _require_project_trust(project, head):
+    try:
+        if _load_project(project.key).trust_digest == project.trust_digest:
+            return
+    except Exception:
+        pass
+    raise _PublishRefusal(PROJECT_DECLARED_CHECKS_REFUSED, details={'head': head})
 
 
 def _project_mode(record):
@@ -6595,21 +6632,23 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
             raise _PublishRefusal(
                 'PUBLISH_RESULT_RECORD_FAILED',
                 details=None if code is None else {'lifecycle_code': code}) from None
-        if recorded not in (None, local_head):
+        if recorded != local_head and (project is not None or recorded is not None):
             raise _PublishRefusal('PUBLISH_RESULT_RECORD_FAILED')
 
     if push_denial is not None:
         raise _PublishRefusal(push_denial, details={'head': local_head})
+    if project is not None:
+        _require_project_checks(project, task_id, local_head, d6)
+        current = _publish_command(git_runner, root, ['rev-parse', '--verify', 'HEAD'])
+        if current.strip() != local_head:
+            raise _PublishRefusal('PUBLISH_HEAD_MOVED', details={'head': local_head})
     if remote_head != local_head:
         if project is not None:
-            # Row 30 resolves HEAD inside the protected runner. Check it
-            # against the recorded commit before handing off the push.
-            current = _publish_command(git_runner, root, ['rev-parse', '--verify', 'HEAD'])
-            if current.strip() != local_head:
-                raise _PublishRefusal('PUBLISH_HEAD_MOVED')
+            _require_project_trust(project, local_head)
         _publish_command(git_runner, root,
             ['push', 'origin', f'HEAD:refs/heads/{branch}'],
-            code='PUBLISH_PUSH_FAILED', cause=True, project_push=project is not None)
+            code='PUBLISH_PUSH_FAILED', cause=True,
+            tested_head=local_head if project is not None else None)
     _require_published_head(git_runner, root, branch, local_head)
     if project is not None:
         try:
@@ -6618,6 +6657,7 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
         except TrustError as exc:
             raise _PublishRefusal(exc.code, details={'head': local_head}) from None
         title, body = _publication_text(record, executor_task, branch)
+        _require_project_trust(project, local_head)
         number = _project_publish_pr(gh_runner, project, branch, local_head, title, body)
         return {'pr': number, 'head': local_head}
     title, body = _publication_text(record, executor_task, branch)

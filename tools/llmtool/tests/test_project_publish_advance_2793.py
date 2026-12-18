@@ -42,7 +42,7 @@ from unittest import mock
 from llmtool import ai_github_exec, guidance_refresh, project_context, source_freshness
 from llmtool import project_git_network as network
 from llmtool import project_git_runner as runner
-from llmtool import task_advance, task_completion
+from llmtool import local_check_runner, project_check_store, task_advance, task_completion
 from llmtool.task_completion_part2 import D6Registration, PROJECT_NO_ENVIRONMENT
 from llmtool.trust import PROJECT_ENV
 
@@ -194,8 +194,10 @@ class _Base(unittest.TestCase):
             EXECUTOR, 'pm-deterministic', 'session-ref', self.fx.root, self.fx.common,
             'task', self.fx.start, self.fx.start, 'ACTIVE', 'LOCKED', 0, 0, 0, None, None,
             None, None, project_id=KEY, llmtool_environment=PROJECT_NO_ENVIRONMENT)
-        self.project = task_advance.ProjectMode(KEY, SLUG, (ORIGIN,), str(self.fx.repo), 'main',
-                                                WORKTREE_WRITE)
+        self.project = task_advance.ProjectMode(
+            KEY, SLUG, (ORIGIN,), str(self.fx.repo), 'main', WORKTREE_WRITE,
+            trust_digest='a' * 64, declared_checks=task_advance._declared_checks({
+                'checks': [{'name': 'unit', 'mode': 'local', 'command': ['make', 'test']}]}))
         self.remote = {'main': self.fx.main_head}
         self.recorded, self.network_calls, self.unprotected = [], [], []
         self.guard_calls, self.processes, self.refused_processes = [], [], []
@@ -282,6 +284,11 @@ class _Base(unittest.TestCase):
         with mock.patch.object(subprocess, 'Popen', side_effect=start):
             yield
 
+    def local_check(self, argv, directory, timeout, limit, env):
+        stream = local_check_runner.StreamDigest('0' * 64, 0, 0, 0)
+        return local_check_runner.LocalCheckResult(
+            local_check_runner.STATUS_EXITED, 0, 0.0, stream, stream)
+
     @contextlib.contextmanager
     def stand_ins(self, selected=KEY):
         def read_head(root, common_dir, slug, origins, branch):
@@ -289,6 +296,13 @@ class _Base(unittest.TestCase):
             return self.remote.get(branch)
 
         with contextlib.ExitStack() as stack:
+            # Exercise export and the decision store, replacing only the child
+            # command. Use a fixture-private lock directory and record root.
+            stack.enter_context(mock.patch.object(tempfile, 'tempdir', str(self.fx.base)))
+            stack.enter_context(mock.patch.object(
+                project_check_store, 'user_config_dir', return_value=self.fx.home / 'config'))
+            stack.enter_context(mock.patch.object(
+                local_check_runner, 'run_local_check', side_effect=self.local_check))
             env = stack.enter_context(mock.patch.dict(os.environ))
             env.pop(PROJECT_ENV, None)
             if selected is not None:

@@ -38,6 +38,7 @@ class DeclaredChecksTests(unittest.TestCase):
                                       return_value=source) as read:
                 project = task_advance._project_mode(record)
                 read.assert_called_once_with(mock.ANY, 'sample')
+                self.assertEqual(project.trust_digest, digest)
                 return project
 
     def test_registered_checks_and_ci_trust_override_worktree_and_task(self):

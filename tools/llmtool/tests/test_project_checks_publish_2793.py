@@ -1,0 +1,175 @@
+"""Project publish runs checks on the recorded commit before any push (#2793)."""
+
+import contextlib
+import copy
+import dataclasses
+import json
+from pathlib import Path
+import subprocess
+import unittest
+from unittest import mock
+
+from llmtool import local_check_runner, project_check_store as decisions
+from llmtool import project_checks, task_advance
+import test_project_publish_advance_2793 as base
+import test_task_advance
+
+
+class PublishChecksTests(base._Base):
+    def setUp(self):
+        super().setUp()
+        self.project.permissions.update(branch_push=True, pull_request_write=True)
+        self.project.declared_checks = task_advance._declared_checks({'checks': [
+            {'name': name, 'mode': 'local', 'command': ['make', name]}
+            for name in ('unit', 'lint')]})
+        (self.fx.worktree / 'notes.txt').write_text('plain notes\n', encoding='utf-8')
+        self.events = []
+        self.mode = 'pass'
+        self.pull = None
+
+    def store(self, record):
+        store = super().store(record)
+        store.record_published_pr = mock.Mock()
+        return store
+
+    def record_result(self, **kwargs):
+        head = super().record_result(**kwargs)
+        self.events.append(('record', head))
+        return None if self.mode == 'missing' else head
+
+    def local_check(self, argv, directory, timeout, limit, env):
+        path = Path(directory) / 'notes.txt'
+        self.events.append((argv[-1], self.fx.registered_head(), path.read_text()))
+        path.write_text('modified in copy')
+        result = super().local_check(argv, directory, timeout, limit, env)
+        if self.mode == 'fail':
+            return dataclasses.replace(result, exit_code=1)
+        if self.mode == 'timeout':
+            return dataclasses.replace(result, status=local_check_runner.STATUS_TIMEOUT,
+                                       exit_code=None)
+        if self.mode == 'refuse':
+            raise OSError
+        if self.mode == 'trust':
+            self.project = copy.copy(self.project)
+            self.project.trust_digest = 'b' * 64
+        return result
+
+    def push(self, root, common, slug, origins, head, branch):
+        record = decisions.load_project_check_record(
+            base.KEY, base.TASK_ID, head, self.project.trust_digest)
+        self.events.append(('push', head, record.decision, record.checks))
+        self.remote[branch] = head
+
+    def gh(self, root, args):
+        self.events.append(('pr', args[3]))
+        if args[3] == 'GET':
+            response = [] if self.pull is None else [self.pull]
+        else:
+            repo = {'full_name': base.SLUG}
+            self.pull = response = {
+                'number': 17, 'state': 'open', 'base': {'ref': 'main', 'repo': repo},
+                'head': {'ref': 'task', 'repo': repo, 'sha': self.remote['task']}}
+        return subprocess.CompletedProcess(args, 0, json.dumps(response))
+
+    @contextlib.contextmanager
+    def stand_ins(self, selected=base.KEY):
+        original = base.runner.run_project_git
+        reads = 0
+
+        def git(root, common, args, **kwargs):
+            nonlocal reads
+            if (self.mode == 'move' and self.events and self.events[-1][0] == 'lint'
+                    and args == ['rev-parse', '--verify', 'HEAD']):
+                reads += 1
+                if reads == 2:  # Movement inside the push adapter.
+                    return base.runner.ProjectGitResult((self.fx.start + '\n').encode(), 0)
+            return original(root, common, args, **kwargs)
+
+        with super().stand_ins(selected), \
+                mock.patch.object(base.runner, 'run_project_git', side_effect=git), \
+                mock.patch.object(base.network, 'push_commit', side_effect=self.push), \
+                mock.patch.object(task_advance, '_project_publish_gh', side_effect=self.gh):
+            yield
+
+    def resume(self):
+        self.registration = dataclasses.replace(
+            self.registration, result_sha=self.fx.registered_head())
+        return self.advance(self.task())
+
+    def test_order_and_reuse_on_matching_remote(self):
+        first = self.advance(self.task())
+        head = self.fx.registered_head()
+        self.assertEqual(first['codes'], [])
+        self.assertEqual(first['pr'], 17)
+        self.assertEqual(self.events, [
+            ('record', head), ('unit', head, 'plain notes\n'), ('lint', head, 'plain notes\n'),
+            ('push', head, decisions.DECISION_PASSED, ('unit', 'lint')),
+            ('pr', 'GET'), ('pr', 'POST')])
+        self.events.clear()
+        self.assertEqual(self.resume()['pr'], 17)
+        self.assertEqual(self.events, [('pr', 'GET')])
+        self.assert_nothing_unprotected()
+
+    def assert_stop(self, mode, code):
+        self.mode = mode
+        first = self.advance(self.task())
+        self.assertEqual(first['codes'], [code])
+        self.assertEqual(first['check'], 'unit')
+        self.assertEqual(self.resume()['codes'], [code])
+        self.assertEqual([event[0] for event in self.events], ['record', 'unit'])
+
+    def test_failure(self):
+        self.assert_stop('fail', 'PROJECT_CHECK_FAILED')
+
+    def test_timeout(self):
+        self.assert_stop('timeout', 'PROJECT_CHECK_NOT_FINISHED')
+
+    def test_runner_refusal(self):
+        self.assert_stop('refuse', 'PROJECT_DECLARED_CHECKS_REFUSED')
+
+    def test_partial_record_blocks_reentry(self):
+        with mock.patch.object(decisions, 'save_project_check_decision', side_effect=OSError):
+            first = self.advance(self.task())
+        self.assertEqual(first['codes'], ['PROJECT_DECLARED_CHECKS_REFUSED'])
+        self.assertEqual(self.resume()['codes'], first['codes'])
+        self.assertEqual([event[0] for event in self.events], ['record', 'unit', 'lint'])
+
+    def test_empty_invalid_and_github_only(self):
+        github = project_checks.ProjectCheck('ci', 'github', github_check='ci')
+        for declared, code in (
+                (task_advance._declared_checks({'checks': []}), 'NOT_TESTED'),
+                (None, 'PROJECT_DECLARED_CHECKS_REFUSED'),
+                (project_checks.ProjectChecksResult(project_checks.CONFIGURED, (github,)),
+                 'PROJECT_DECLARED_CHECKS_REFUSED')):
+            self.project.declared_checks = declared
+            self.assertEqual(self.advance(self.task())['codes'], [code])
+            self.registration = dataclasses.replace(
+                self.registration, result_sha=self.fx.registered_head())
+        self.assertEqual([event[0] for event in self.events], ['record'])
+
+    def test_missing_record_reply(self):
+        self.mode = 'missing'
+        self.assertEqual(self.advance(self.task())['codes'], ['PUBLISH_RESULT_RECORD_FAILED'])
+        self.assertEqual([event[0] for event in self.events], ['record'])
+
+    def test_changed_trust(self):
+        self.mode = 'trust'
+        self.assertEqual(self.advance(self.task())['codes'], ['PROJECT_DECLARED_CHECKS_REFUSED'])
+        self.assertEqual([event[0] for event in self.events], ['record', 'unit', 'lint'])
+
+    def test_moved_head_at_push(self):
+        self.mode = 'move'
+        self.assertEqual(self.advance(self.task())['codes'], ['PUBLISH_HEAD_MOVED'])
+        self.assertEqual([event[0] for event in self.events], ['record', 'unit', 'lint'])
+
+
+class OwnPublishTests(unittest.TestCase):
+    def test_own_publish_skips_project_checks(self):
+        fixture = test_task_advance.TaskAdvancePublishTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        fixture.change_file()
+        with mock.patch.object(task_advance, '_require_project_checks') as gate:
+            self.assertEqual(fixture.publish()['pr'], 23)
+            gate.assert_not_called()
+        self.assertEqual(fixture.pushed_head(), fixture.head())
