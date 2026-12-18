@@ -10,21 +10,16 @@ The Owner chose option B of that note: a hard refusal of the four old user-level
 
 ## Why it is parked
 
-- While a machine has neither of the two new settings files, `llmtool` runs in the old settings mode.
-- In that mode, a Claude Developer run at a remote place can have commands on.
-- Once the two new files exist, the old mode no longer applies, and the deployment setting decides commands.
-- That decision asks for a proved boundary. Since PR 4405 a remote Claude run is asked to prove the required points on its host before it starts, and since PR 4417 a local home LLM run proves them before it starts; for the OpenCode Developer at a remote place the same proof is in work.
-- The proof alone does not turn commands on: the network point must also be accepted in the deployment setting for that role and place, and the settings converter writes no such acceptance.
-- So on a machine in the old mode, writing the new files would still switch commands off for remote Claude runs until the acceptance is added by hand, and retiring the old files must not come before that.
+- While a machine has any of the four old user-level settings files, `llmtool` can still fall back to or check against the old settings mode when the new pair is absent or incomplete.
+- Once the two new files exist and are verified, the old mode is no longer needed, and the deployment setting decides commands from each run's boundary proof and recorded network acceptance.
+- The move to the new files and the home LLM commands decision are recorded on Issue 4202 (comment 7798325711), so the retirement is no longer waiting on that move decision; it remains parked only until the section 5 checks of [old-settings-retirement-4203.md](old-settings-retirement-4203.md) confirm that active machines are clean before retiring the old files under option B.
 
 ## Order
 
-1. The deployment setting path must be able to prove the boundary at the point of decision and turn commands on, for the local home LLM place (planned under #4202) and for the remote Claude place. This is on main for both places (PR 4405 and PR 4417).
-2. The new files are written on the machine. That changes user-level settings, and it needs the Owner's word. The Advisor ruled that this step is not put to the Owner before its preparations are on main; they are listed on the command decision status page, command-decision-status-4202.md in this folder, and include the converter's check-only mode (PR 4433) and the written move procedure (PR 4436).
-3. The section 5 checks.
-4. The retirement.
-
-Turning the home LLM commands on also needs the new files, so it waits for the same step as step 2.
+1. **Merged:** The deployment setting path proves the boundary at the point of decision and turns commands on for the local home LLM place (PR 4417) and for the remote Claude (PR 4405) and OpenCode (PR 4443) places.
+2. **Decided:** The move to the new files and the home LLM commands decision are decided by the Owner and recorded on Issue 4202 (comment 7798325711).
+3. **Merged:** The prerequisites of the retirement named in [session-runs-in-one-run-mechanism-4203.md](session-runs-in-one-run-mechanism-4203.md) are merged (pull requests 4310 and 4329).
+4. **Next:** Run the section 5 checks of [old-settings-retirement-4203.md](old-settings-retirement-4203.md), followed by the retirement under option B.
 
 ## A machine with no settings files
 

@@ -33,7 +33,7 @@ Nothing.
 
 ## Still to cut, in this order
 
-1. Only on the Owner's word, move the machine to the paired settings and configure home LLM commands with local network acceptance.
+Nothing is left to cut on this page. The move to the paired settings and the home LLM commands decision are recorded on Issue 4202 (comment 7798325711).
 
 Codex and AGY keep their command refusals.
 
