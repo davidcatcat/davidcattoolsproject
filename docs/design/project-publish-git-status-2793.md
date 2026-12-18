@@ -133,16 +133,20 @@ Each one is a pull request:
    the publish step.
 
 Both parts of piece 4 are merged. On main, publish in project mode
-ends at the recorded pull request, and none of this has run publish
-for any real project.
+ends at the recorded pull request, and publish has run once on a real
+project: the test repository the Owner named for acceptance, where a
+Task's pull request 1 was opened at its published head after the
+declared check passed.
 
 ## The authorization boundary
 
 Building and testing every piece, piece 4 included, is allowed.
 Building piece 4 runs nothing against a real repository: its tests use
-throwaway repositories. The first real use of publish on a real
-project waits for the Owner's word naming that project. Merging in a
-project's repository, registering a project, and any credential or
-account are not covered by the Owner's answer. Until the work recorded
-on the Issue 4478 is merged (programs started in a project worktree
-before publish), no Task of a registered project is dispatched.
+throwaway repositories. The Owner's word naming the test repository for
+the first real use of publish was given (relayed on issue 2793), and
+that first use has happened. The Owner allowed registering and merging
+in that test repository only (relayed on issue 2793); merging or
+registering in any other repository, and any credential or account,
+still need the Owner's word. The work recorded on issue 4478 is merged,
+in pull request 4520 (main 711d64a6), so Tasks of a registered project
+may be dispatched.
