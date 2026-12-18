@@ -411,12 +411,33 @@ Files on main read for this revision, and the row each serves:
 - `tools/llmtool/tests/test_owner_literal_guard.py` — serves none of the
   four rows; it guards the portability boundary outside this matrix.
 
+## Closure check (2026-12-19)
+
+Advisor check against the [Roadmap](../../tools/llmtool/ROADMAP.md) A13.0 exit
+text revised on 2026-12-12:
+
+- **Traceable inventory — met.** That exit text names the item-level inventory
+  as the evidence in place of the historical count; the evidence is the four
+  merged parts:
+  [a13-binding-inventory-part1.md](./a13-binding-inventory-part1.md),
+  [a13-binding-inventory-part2.md](./a13-binding-inventory-part2.md),
+  [a13-binding-inventory-part3.md](./a13-binding-inventory-part3.md) and
+  [a13-binding-inventory-part4.md](./a13-binding-inventory-part4.md).
+- **Real profile wiring and non-default regression — met.** Met by the merged
+  regression tests this page already lists and by the real project Tasks of
+  issue #2793, which ran a registered project's own declared checks with no
+  fallback to the original repository, as recorded on issue #2793.
+- **Migration and rollback — met.** Both checklists linked in this page are on
+  main, their four recorded gaps stay recorded, and no rollback drill is
+  demanded.
+- **Test mode interface handoff — met.** Met, as already stated.
+
 ## Status
 
-Closure is **pending**. Blocked work stays blocked: nothing here waives a
-hold, declares runtime validation, or creates new requirements. This revision
-places the window's merges and changes no decision; closure stays pending
-until the outstanding rows are met.
+The A13.0 exit rows are **met** by the Advisor's closure check of 2026-12-19.
+The Roadmap row's status is updated separately by its own change. Blocked work
+stays blocked: nothing here waives a hold, declares runtime validation, or
+creates new requirements.
 
 ## Gates
 
