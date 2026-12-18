@@ -22,14 +22,40 @@ class GitHubIdentity:
     ai_gh_config_dir: str
 
 
+# Test-only, in-process login seam. Only tests set it, through
+# set_test_login_seam; no production module names it. It is never read from an
+# environment variable, a command option or a file. While it is None the
+# accessors give the fixed logins above.
+_TEST_LOGIN_SEAM = None
+
+
+def set_test_login_seam(owner, ai):
+    """Test only: make owner_login and ai_login give synthetic logins."""
+    global _TEST_LOGIN_SEAM
+    if type(owner) is not str or type(ai) is not str:
+        raise TypeError("test logins must be str")
+    _TEST_LOGIN_SEAM = (owner, ai)
+
+
+def clear_test_login_seam():
+    """Test only: restore the fixed logins."""
+    global _TEST_LOGIN_SEAM
+    _TEST_LOGIN_SEAM = None
+
+
+def _logins():
+    seam = _TEST_LOGIN_SEAM
+    return _GITHUB_LOGINS if seam is None else seam
+
+
 def owner_login():
     """Return the configured owner GitHub login."""
-    return _GITHUB_LOGINS[0]
+    return _logins()[0]
 
 
 def ai_login():
     """Return the configured AI GitHub login."""
-    return _GITHUB_LOGINS[1]
+    return _logins()[1]
 
 
 def ai_gh_config_dir(home):

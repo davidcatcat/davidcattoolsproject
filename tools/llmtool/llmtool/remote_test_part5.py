@@ -341,12 +341,13 @@ def _hosted_run_matches(run, nonce):
         return False
     if run.get('path') != _HOSTED_WORKFLOW_PATH:
         return False
+    actors = _hosted_actors()
     actor = run.get('actor')
-    if not isinstance(actor, dict) or actor.get('login') not in _HOSTED_ACTORS:
+    if not isinstance(actor, dict) or actor.get('login') not in actors:
         return False
     triggering = run.get('triggering_actor')
     return (isinstance(triggering, dict) and
-            triggering.get('login') in _HOSTED_ACTORS)
+            triggering.get('login') in actors)
 
 
 def _hosted_identity_run(run_id, nonce, *, get=None):
