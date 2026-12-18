@@ -15,6 +15,7 @@ import uuid
 
 from .errors import LLMToolError
 from .config import RepositoryConfigError, _read_yaml, repository_config, user_config_path
+from . import artifact_manifest
 from . import trust
 from .own_repository_trust import load_own_repository_trust
 from . import role_timeout
@@ -85,17 +86,69 @@ def _user_policy_path(environ=None, home=None):
     return Path(directory) / 'worker-dispatch.json'
 
 
+_PACKED_MANIFEST_NAME = 'artifact-manifest.json'
+_PACKED_WORKER_DISPATCH_REL = 'python/llmtool/worker_dispatch.py'
+_MAX_PACKED_MANIFEST_BYTES = 16 * 1024 * 1024
+
+
+def _is_packed_tree_layout(package_dir):
+    """True only when ``package_dir`` sits inside a manifest-verified packed npm tree."""
+    try:
+        if package_dir.name != 'llmtool' or package_dir.parent.name != 'python':
+            return False
+        manifest_path = package_dir.parent.parent / _PACKED_MANIFEST_NAME
+        info = manifest_path.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            return False
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+        fd = os.open(manifest_path, flags)
+        try:
+            fd_info = os.fstat(fd)
+            if (not stat.S_ISREG(fd_info.st_mode) or
+                    fd_info.st_size > _MAX_PACKED_MANIFEST_BYTES):
+                return False
+            chunks = []
+            remaining = _MAX_PACKED_MANIFEST_BYTES + 1
+            while remaining:
+                chunk = os.read(fd, min(65536, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b''.join(chunks)
+        finally:
+            os.close(fd)
+        if len(raw) > _MAX_PACKED_MANIFEST_BYTES:
+            return False
+        parsed = artifact_manifest._parse_manifest(raw)
+        if type(parsed) is not list:
+            return False
+        return any(entry[0] == _PACKED_WORKER_DISPATCH_REL for entry in parsed)
+    except Exception:  # undecidable layout: fail closed as a source checkout
+        return False
+
+
 def _installed_layout():
     """True only when this module is positively an installed copy.
 
-    The fact is the module's own location: its package directory is `llmtool`
-    directly under the interpreter's purelib or platlib directory. It does not
-    look at any policy file. Anything that cannot be decided (a sysconfig error,
-    an unusable path) and any other place, including an editable install that
+    An installed copy is either:
+    - a ``purelib`` or ``platlib`` install whose package directory is
+      ``llmtool`` directly under the interpreter's ``purelib`` or ``platlib``
+      directory; or
+    - a packed npm tree whose package directory is ``python/llmtool`` under a
+      tree root carrying a regular, non-symlink ``artifact-manifest.json``
+      (written by ``pack_manifest.write_manifest``) that parses as a canonical
+      artifact manifest and lists ``python/llmtool/worker_dispatch.py``.
+
+    It does not look at any policy file. Anything that cannot be decided (a
+    sysconfig error, an unusable path, a missing, symlinked, unreadable or
+    invalid manifest) and any other place, including an editable install that
     runs from the source tree, counts as the source checkout (fail closed).
     """
     try:
         package_dir = Path(os.path.realpath(Path(__file__).resolve().parent))
+        if _is_packed_tree_layout(package_dir):
+            return True
         for name in ('purelib', 'platlib'):
             root = sysconfig.get_path(name)
             if (type(root) is str and root and
