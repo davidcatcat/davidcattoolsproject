@@ -332,6 +332,23 @@ def _d6_has_changes(root):
     return result.returncode == 0 and bool(result.stdout)
 
 
+def _worktree_refusal(worktree_check):
+    """#4478: None when the project worktree check passes, else its fixed code.
+
+    ``worktree_check`` raises the protected runner's refusal (an error whose
+    ``completion_code`` is its fixed code). A refusal with no valid code reads
+    PROJECT_GIT_BINDING_INVALID. Never raises.
+    """
+    try:
+        worktree_check()
+    except Exception as exc:
+        code = getattr(exc, 'completion_code', None)
+        if type(code) is not str or re.fullmatch(r'[A-Z0-9_]{1,64}', code) is None:
+            code = 'PROJECT_GIT_BINDING_INVALID'
+        return code
+    return None
+
+
 def _quota_exhausted_from_events(raw):
     """Whether the run's own rate-limit report shows a used-up usage window.
 
@@ -428,7 +445,18 @@ def _argv(executable, root, model, effort, *, pycache_prefix, command_path=None)
 
 def run(*, root, prompt, model, reasoning_effort, dispatch_store, dispatch_task_id,
         prelaunch_validate=None, launch_callback=None, timeout=None,
-        dispatch_action='DISPATCH', codex_home=None):
+        dispatch_action='DISPATCH', codex_home=None, worktree_check=None):
+    """Run one bounded Codex Developer process in ``root``.
+
+    ``worktree_check`` (optional, #4478) is given only for a project
+    worktree: a callable with no arguments that raises the protected
+    runner's refusal. It runs after the provider process has ended and
+    before this run's own change scan (``git status``); a refusal replaces
+    the error's code with the check's fixed code and starts no Git. None
+    (own mode) runs nothing and changes nothing.
+    """
+    if worktree_check is not None and not callable(worktree_check):
+        _fail('CODEX_REQUEST_INVALID')
     root = Path(root).resolve(strict=True)
     if type(prompt) is not str or len(prompt.encode('utf-8')) > MAX_PROMPT_BYTES:
         _fail('CODEX_PROMPT_INVALID')
@@ -586,9 +614,16 @@ def run(*, root, prompt, model, reasoning_effort, dispatch_store, dispatch_task_
         if (error.direct_codex_code in ('CODEX_FINAL_JSON_INVALID',
                                         'CODEX_FINAL_MESSAGE_INVALID',
                                         'CODEX_FINAL_MESSAGE_MISSING') and
-                process is not None and process.returncode == 0 and
-                _d6_has_changes(root)):
-            error.direct_codex_code = 'CODEX_FINAL_INVALID_WITH_CHANGES'
+                process is not None and process.returncode == 0):
+            # #4478: the process has ended (its lifecycle is closed above); a
+            # project worktree is checked before the change scan, and a
+            # refusal keeps its code with no Git started in the worktree.
+            refusal = (None if worktree_check is None else
+                       _worktree_refusal(worktree_check))
+            if refusal is not None:
+                error.direct_codex_code = refusal
+            elif _d6_has_changes(root):
+                error.direct_codex_code = 'CODEX_FINAL_INVALID_WITH_CHANGES'
         error.attempted = process is not None
         error.process_exit_code = process.returncode if process is not None else None
         error.stdout_sha256 = (output.digest.hexdigest()

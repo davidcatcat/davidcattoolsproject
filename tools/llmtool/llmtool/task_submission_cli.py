@@ -7988,6 +7988,48 @@ def _project_check_refusal(registration, project_id):
     return None
 
 
+# #4478 (Debug pr-4520 G6-G8): the remote Claude route runs Git in the
+# worktree outside the project worktree check, so a project Task is refused
+# on it at the start, before any Git, with this one fixed code.
+PROJECT_DEVELOPER_ROUTE_UNSUPPORTED = 'PROJECT_DEVELOPER_ROUTE_UNSUPPORTED'
+
+
+def _project_route_unsupported():
+    """The fixed pre-launch refusal of a project Task on the remote Claude route."""
+    error = _prelaunch_error(
+        f'{PROJECT_DEVELOPER_ROUTE_UNSUPPORTED}: a project Task cannot run on a remote '
+        'Claude host; no Git was started', PROJECT_DEVELOPER_ROUTE_UNSUPPORTED)
+    error.completion_code = PROJECT_DEVELOPER_ROUTE_UNSUPPORTED
+    return error
+
+
+def _refuse_project_remote_claude(task, route_setting_path=None):
+    """Refuse a project Task whose Claude setting names a remote host (#4478).
+
+    Reads only the route configuration and the Claude route setting, as the
+    Claude delegate does, and starts no program. A Task of no project returns
+    at once, so own-repository Tasks go on exactly as on main. A setting that
+    names any remote host (tried before the Mac, ``full_to_mac`` or not)
+    refuses PROJECT_DEVELOPER_ROUTE_UNSUPPORTED. A configuration the delegate
+    would refuse is left to its own later refusal; a refused setting runs
+    nothing either way.
+    """
+    if type(task) is not dict or task.get('project_id') is None:
+        return
+    config = load_route_config()
+    routes = config.get('routes') if type(config) is dict else None
+    route_value = routes.get('claude') if type(routes) is dict else None
+    if type(route_value) is not dict:
+        return
+    profile = _claude_developer_profile(dict(route_value))
+    selection = developer_place_selection.select(
+        'claude', (claude_route_setting_path() if route_setting_path is None
+                   else route_setting_path),
+        config=config, account=getattr(profile, 'account', None))
+    if selection.entries:
+        raise _project_route_unsupported()
+
+
 def _git_pointer_common_dir(root):
     """The Git common directory of ``root`` from its ``.git`` entry, by file reads only.
 
@@ -11585,6 +11627,9 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             assignment.get('risk') != 'LOW' or
             getattr(args, 'acceptance', None) != assignment.get('acceptance')):
         raise LLMToolError('no matching low-risk Claude recommendation from the selected PM route')
+    # #4478 (Debug G6-G8): a project Task on a remote Claude host is refused
+    # here, before the start binding and so before any Git.
+    _refuse_project_remote_claude(task, route_setting_path)
     registration, snapshot = _delegate_d6_binding(args, **_binding_project(task))
     # #2793: Claude sets up no environment; only the project match is checked.
     project_worktree = _project_worktree(task, registration)
@@ -11631,6 +11676,10 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         setting_refusal, full_to_mac = None, selection.full_to_mac
     else:
         claude_route, remote_entries, setting_refusal, full_to_mac, _ = selection.result()
+    if project_worktree and selection.entries:
+        # #4478: the setting read again after the binding; a remote host named
+        # since the first read still refuses before any remote run or Task write.
+        raise _project_route_unsupported()
     # One conditional prompt covers later hosts with a different permission.
     command_tool = (selection.first is not None and selection.first.enabled)
     if selection.view is not None:
@@ -12503,7 +12552,20 @@ def _gw_agent_result_recorded(store, task, record):
     return current.get('developer') == record
 
 
-def _gw_agent_partial_hook(store, task, developer, root, start_head, write_paths):
+class _ProjectSettleRefused(Exception):
+    """#4478: the project worktree check refused before a failed run's settle.
+
+    Raised only by the settle step of _gw_agent_partial_hook; ``code`` is the
+    check's fixed code. The failure writer records it and skips the settle.
+    """
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _gw_agent_partial_hook(store, task, developer, root, start_head, write_paths,
+                           project_check=None):
     """#3781: the failure writer's save-and-restore step for one launched run.
 
     Returns a callable ``(state, error_code, cleanup_status=None,
@@ -12511,12 +12573,23 @@ def _gw_agent_partial_hook(store, task, developer, root, start_head, write_paths
     code. It restores only when _gw_agent_run_ended says the run is known to
     have ended without a recorded result; otherwise it only reads the write
     paths.
+
+    #4478: ``project_check`` (given only for a project worktree) is a callable
+    returning None or the project worktree check's fixed code
+    (_project_check_refusal). It runs first, on every failure path after the
+    launch; a refusal raises _ProjectSettleRefused and the settle (its Git
+    reads, diff and restore) is never started, so the worktree stays as the
+    run left it. None (own mode) changes nothing.
     """
     task_id = task.get('task_id') if type(task) is dict else None
     assignment_id = developer.get('assignment_id') if type(developer) is dict else None
     paths = list(write_paths)
 
     def settle(state, error_code, cleanup_status=None, result_recorded=None):
+        if project_check is not None:
+            code = project_check()
+            if code is not None:
+                raise _ProjectSettleRefused(code)
         return gw_agent_partial_restore.settle(
             store, task_id=task_id, assignment_id=assignment_id, root=root,
             start_head=start_head, write_paths=paths,
@@ -12568,6 +12641,18 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
         try:
             dirty_cause = partial_restore(state, error_code, cleanup_status,
                                           result_recorded)
+        except _ProjectSettleRefused as refused:
+            # #4478: the project worktree check refused before the settle, so
+            # no Git ran in the worktree and it stays as the run left it. The
+            # record carries the check's code; the failure it ended (when
+            # another) is kept as the cause, any earlier cause beside it.
+            dirty_cause = None
+            if error_code not in (refused.code, 'DEVELOPER_' + refused.code):
+                if type(error_cause) is str and _ERROR_CAUSE_CODE.fullmatch(error_cause):
+                    error_cause_detail = error_cause
+                error_cause = error_code[:64]
+            state = 'DEVELOPER_OUTCOME_UNKNOWN'
+            error_code = refused.code
         except Exception:
             dirty_cause = gw_agent_partial_restore.DIRTY_AFTER_FAILURE
         # Security review v92 F2: a D6 left dirty always says so, a rejected
@@ -13155,8 +13240,14 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
             # failure with no recorded result saves and undoes the run's
             # partial write (or reports the D6 dirty when it cannot).
             nonlocal partial_hook
-            partial_hook = _gw_agent_partial_hook(store, task, developer, registration.root,
-                                                  snapshot.head, write_paths)
+            # #4478: in a project worktree every failure after the launch
+            # (a post-run refusal, a timeout, a runner or collect failure, an
+            # oversized output, a fault or an interruption) runs the project
+            # worktree check before the settle; a refusal skips the settle.
+            partial_hook = _gw_agent_partial_hook(
+                store, task, developer, registration.root, snapshot.head, write_paths,
+                project_check=((lambda: _project_check_refusal(
+                    registration, task.get('project_id'))) if project_worktree else None))
             # Only this run's own runner may now confirm its cleanup.
             _gw_agent_runner_reset_cleanup(process_runner)
             # #1502 WP-F: gw-agent receives no role cards. run_route records
@@ -13917,7 +14008,11 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
                 dispatch_store=store, dispatch_task_id=task['task_id'],
                 prelaunch_validate=validate_binding, launch_callback=on_launch,
                 timeout=limits['wall_seconds'],
-                dispatch_action=('TIMEOUT_CONTINUATION' if recovering_timeout else 'DISPATCH'))
+                dispatch_action=('TIMEOUT_CONTINUATION' if recovering_timeout else 'DISPATCH'),
+                # #4478: the Codex run checks a project worktree after its
+                # process ends, before its own change scan; own mode passes none.
+                **({'worktree_check': lambda: _project_worktree_check(
+                    registration, task.get('project_id'))} if project_worktree else {}))
 
         def codex_error_code(exc):
             if isinstance(exc, worker_dispatch.WorkerDispatchDenied):
@@ -15740,6 +15835,14 @@ def run_task_delegate(args, *, store=None):
         if getattr(args, 'background', False):
             raise LLMToolError('--provider claude does not support --background')
         _validate_acceptance_scope(getattr(args, 'acceptance', None))
+        # #4478: a project Task on a remote Claude host is refused before the
+        # repair-cap probe's binding and so before any Git. A Task that cannot
+        # be read here is refused by the steps below as on main.
+        try:
+            claude_task = store.get(args.task_id)
+        except Exception:
+            claude_task = None
+        _refuse_project_remote_claude(claude_task)
         _check_delegate_repair_cap(args, store)
         return _with_quota_observation(
             store, args.task_id, lambda: run_task_claude_delegate(args, store=store))

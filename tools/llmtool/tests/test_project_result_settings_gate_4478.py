@@ -30,6 +30,16 @@ Pinned:
   wrote during the run refuses with the runner's code and no marker.
 - F3: the text route's apply check runs the check before its first Git read
   and raises the runner's refusal; no marker.
+- Debug pr-4520 G1-G4 (security F1 at 00246c61): on every home LLM failure
+  path after the launch (post-run refusal, timeout, runner or collect
+  failure, output too large, fault, interruption) the check runs before the
+  partial settle; a refusal skips the settle, the record keeps the check's
+  code (the failure it ended as its cause), no Git runs and no marker.
+- Debug G5: the Codex direct run checks after its process ends and before
+  its own change scan; a refusal keeps its code and starts no Git.
+- Debug G6-G8: a project Task on a remote Claude host is refused at the
+  start with PROJECT_DEVELOPER_ROUTE_UNSUPPORTED before any Git; an own
+  Task goes on as on main.
 
 Each refusal has a control showing that the unprotected read on the same
 fixture does start the marker program (or that the gitlink is really in the
@@ -725,6 +735,212 @@ class TextApplyCheckTests(_DeveloperCase):
                          project_git_runner.SETTING_REFUSED)
         git.assert_not_called()
         self.assertFalse(self.marker.exists())
+
+
+class _SessionSite:
+    """A stand-in gw-agent session call site: a first run, no repair."""
+
+    is_repair = False
+
+    def __init__(self, *_args, **_kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def route_fields(self):
+        return {}
+
+
+class HomeLlmFailureTests(_DeveloperCase):
+    """Debug pr-4520 G1-G4: every home LLM failure after the launch checks first.
+
+    The run writes the clean filter setting; each failure path must run the
+    project worktree check before the partial settle, skip the settle on its
+    refusal and record the check's code, with no Git in the worktree.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.patch(cli.worker_availability, 'gw_agent_refusal', return_value=None)
+        self.patch(cli.worker_availability, 'record_gw_agent_failure', return_value=None)
+        self.patch(cli.worker_dispatch, 'authorize_dispatch', return_value=None)
+        self.patch(cli, '_delegate_d6_binding',
+                   return_value=(self.registration, self.snapshot))
+        self.patch(cli, '_assignment_paths', return_value=(['a.txt'], ['a.txt']))
+        self.patch(cli, '_validate_delegate_workflow_grants', return_value=None)
+        self.patch(cli, '_gw_agent_endpoint', return_value=(
+            {'type': 'openai-compatible', 'model': 'home-model',
+             'base_url': 'https://home.example'}, {'max_tokens': 4096}))
+        self.patch(cli, 'installed_gateway_stale', return_value=False)
+        self.patch(cli, '_gw_agent_developer_profile', return_value=('home-model', 'low'))
+        self.patch(cli, '_gw_agent_command_decision', return_value=None)
+        self.patch(cli.skill_ledger, 'record_not_delivered', return_value=None)
+        self.patch(cli, 'GwAgentRoute',
+                   return_value=SimpleNamespace(validate_profile=lambda *_a: None))
+        self.patch(cli, 'for_platform', return_value=None)
+        self.patch(cli.gw_agent_callsite, 'SessionCallSite', _SessionSite)
+        self.settles = []
+        self.patch(cli.gw_agent_partial_restore, 'settle',
+                   side_effect=lambda *_a, **kwargs: self.settles.append(kwargs))
+
+    def delegate(self, failure, *, plant=True):
+        """Start the home LLM run; it writes the setting, then ``failure`` ends it."""
+        def local_route(_name, route, request, *, run_route, on_launch, **_kwargs):
+            on_launch()  # the launch boundary: the settle step is armed
+            if plant:
+                self.plant_clean_filter()  # the run writes the setting
+            return run_route(route, request)
+
+        def route_runner(route, _request, *, worktree_check=None, **_kwargs):
+            if failure == 'post-run':
+                route_base._worktree_check(route, worktree_check)
+                raise AssertionError('the post-run check passed')
+            if failure == 'fault':
+                raise ValueError('fault')
+            if failure == 'interruption':
+                raise KeyboardInterrupt
+            raise route_base.RouteError(failure)
+
+        self.patch(cli, '_run_local_developer_route', side_effect=local_route)
+        args = self.args('gw-agent')
+        args.data_class = 'PUBLIC_REPO'
+        store = _DelegateStore(delegate_task('gw-agent'))
+        store.root = str(self.base / 'store')
+        if failure == 'interruption':
+            with self.assertRaises(KeyboardInterrupt):
+                cli.run_task_gw_agent_delegate(args, store=store, route_runner=route_runner)
+        else:
+            self.assertEqual(cli.run_task_gw_agent_delegate(
+                args, store=store, route_runner=route_runner), 1)
+        return store.record['developer']
+
+    def assert_refused(self, failure, cause):
+        developer = self.delegate(failure)
+        self.assertEqual((developer['state'], developer['error_code']),
+                         ('DEVELOPER_OUTCOME_UNKNOWN', project_git_runner.SETTING_REFUSED))
+        self.assertEqual(developer.get('error_cause'), cause)
+        self.assertEqual(self.settles, [])  # no settle, restore or diff
+        self.assertEqual(self.reads, [])
+        self.assertFalse(self.marker.exists())
+
+    def test_control_a_failure_with_no_setting_settles_as_before(self):
+        developer = self.delegate('GW_AGENT_TIMEOUT', plant=False)
+        self.assertEqual(developer['error_code'], 'DEVELOPER_GW_AGENT_TIMEOUT')
+        self.assertEqual(len(self.settles), 1)
+
+    def test_post_run_refusal_keeps_its_code_and_skips_the_settle(self):
+        self.assert_refused('post-run', None)
+
+    def test_timeout_checks_before_the_settle(self):
+        self.assert_refused('GW_AGENT_TIMEOUT', 'DEVELOPER_GW_AGENT_TIMEOUT')
+
+    def test_runner_failure_checks_before_the_settle(self):
+        self.assert_refused('GW_AGENT_RUNNER_FAILED', 'DEVELOPER_GW_AGENT_RUNNER_FAILED')
+
+    def test_collect_failure_checks_before_the_settle(self):
+        self.assert_refused('GW_AGENT_COLLECT_FAILED', 'DEVELOPER_GW_AGENT_COLLECT_FAILED')
+
+    def test_output_too_large_checks_before_the_settle(self):
+        self.assert_refused('ROUTE_OUTPUT_TOO_LARGE', 'DEVELOPER_ROUTE_OUTPUT_TOO_LARGE')
+
+    def test_fault_checks_before_the_settle(self):
+        self.assert_refused('fault', 'DEVELOPER_RESULT_UNKNOWN')
+
+    def test_interruption_checks_before_the_settle(self):
+        self.assert_refused('interruption', 'DEVELOPER_INTERRUPTED')
+
+
+class CodexDirectRunCheckTests(_Case):
+    """Debug pr-4520 G5: the Codex run checks before its own change scan."""
+
+    def run_codex(self, **kwargs):
+        # A test-owned stand-in for the Codex CLI: it reads its prompt, names
+        # a thread and ends with no final message, so the run's change scan
+        # would follow. The setting is written while the process runs.
+        program = self.base / 'codex'
+        program.write_text(
+            '#!/bin/sh\ncat > /dev/null\n'
+            'printf \'%s\\n\' \'{"type":"thread.started",'
+            '"thread_id":"12345678-1234-4234-8234-123456789abc"}\'\n',
+            encoding='utf-8')
+        program.chmod(0o755)
+        self.patch(codex_direct_developer.shutil, 'which', return_value=str(program))
+        self.patch(codex_direct_developer.worker_dispatch, 'authorize_dispatch',
+                   return_value=None)
+        with self.assertRaises(codex_direct_developer.DirectCodexError) as caught:
+            codex_direct_developer.run(
+                root=self.root, prompt='prompt', model='codex-model',
+                reasoning_effort='high', dispatch_store=None, dispatch_task_id=TASK_ID,
+                launch_callback=lambda *_a: self.plant_clean_filter(), timeout=60,
+                **kwargs)
+        return caught.exception
+
+    def test_control_the_change_scan_starts_the_clean_filter(self):
+        error = self.run_codex()
+        self.assertTrue(error.attempted)
+        self.assertTrue(self.marker.exists())
+
+    def test_check_after_the_run_refuses_before_the_change_scan(self):
+        checks = []
+
+        def worktree_check():
+            checks.append(self.marker.exists())
+            cli._project_worktree_check(self.registration, PROJECT)
+        error = self.run_codex(worktree_check=worktree_check)
+        self.assertEqual(error.direct_codex_code, project_git_runner.SETTING_REFUSED)
+        self.assertEqual((error.attempted, error.process_exit_code), (True, 0))
+        self.assertEqual(checks, [False])
+        self.assertFalse(self.marker.exists())
+
+
+class RemoteClaudeProjectTests(_DeveloperCase):
+    """Debug pr-4520 G6-G8: a project Task is refused on a remote Claude host."""
+
+    def setUp(self):
+        super().setUp()
+        self.plant_clean_filter()
+        self.patch(cli, '_delegate_timeout', return_value=60)
+        self.patch(cli, 'load_route_config', return_value={'routes': {'claude': {}}})
+        self.patch(cli, '_claude_developer_profile',
+                   return_value=SimpleNamespace(account=None))
+        self.select = self.patch(cli.developer_place_selection, 'select',
+                                 return_value=SimpleNamespace(
+                                     entries=({'executable': '/remote/claude'},),
+                                     error=None))
+        self.git = self.patch(task_completion, '_git', side_effect=AssertionError('Git'))
+        self.patch(cli, '_check_delegate_repair_cap',
+                   side_effect=AssertionError('repair cap reached'))
+
+    def test_project_task_is_refused_before_any_git(self):
+        self.patch(cli, '_delegate_d6_binding', side_effect=AssertionError('binding'))
+        for entry in ('delegate', 'claude'):
+            with self.subTest(entry=entry):
+                store = _DelegateStore(delegate_task('claude'))
+                args = self.args('claude')
+                with self.assertRaises(LLMToolError) as caught:
+                    if entry == 'delegate':
+                        cli.run_task_delegate(args, store=store)
+                    else:
+                        cli.run_task_claude_delegate(args, store=store)
+                self.assertEqual(caught.exception.code,
+                                 cli.PROJECT_DEVELOPER_ROUTE_UNSUPPORTED)
+                self.assertIs(caught.exception.prelaunch_refusal, True)
+                self.assertIsNone(store.record['developer'])
+        self.git.assert_not_called()
+        self.assertEqual(self.reads, [])
+        self.assertFalse(self.marker.exists())
+
+    def test_own_task_on_a_remote_host_goes_on_as_on_main(self):
+        self.patch(cli, '_delegate_d6_binding', side_effect=_GuardPassed)
+        task = delegate_task('claude')
+        del task['project_id']
+        with self.assertRaises(_GuardPassed):  # the start binding, as on main
+            cli.run_task_claude_delegate(self.args('claude'), store=_DelegateStore(task))
+        self.select.assert_not_called()
 
 
 if __name__ == '__main__':
