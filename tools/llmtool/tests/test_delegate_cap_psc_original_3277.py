@@ -68,7 +68,39 @@ def _make_store(records):
     return store
 
 
+_REAL_STORE_BINDING_PROJECT = task_submission_cli._store_binding_project
+
+
+class _OwnTaskRead:
+    """A Task read that yields a readable own Task record (no project) for any id."""
+
+    def get(self, task_id):
+        return {'task_id': task_id}
+
+
+def _own_task_binding_project(args, store):
+    """The real _store_binding_project, reading the current id as an own Task (#4478 v92).
+
+    These fixtures are own-mode Tasks whose store does not hold the current
+    id. The binding's Task read yields an own Task record, so the path is the
+    call of main; the test's store is not read, and the fail-closed branch for
+    an unreadable Task is left as it is.
+    """
+    return _REAL_STORE_BINDING_PROJECT(args, _OwnTaskRead())
+
+
+def patch_own_task_binding(case):
+    """Patch the binding's Task read for ``case`` (a TestCase) for its whole run."""
+    patcher = mock.patch.object(task_submission_cli, '_store_binding_project',
+                                side_effect=_own_task_binding_project)
+    patcher.start()
+    case.addCleanup(patcher.stop)
+
+
 class DelegateCapPscOriginalTests(unittest.TestCase):
+    def setUp(self):
+        patch_own_task_binding(self)
+
     def _args(self, task_id, executor_task='ex1'):
         return SimpleNamespace(task_id=task_id, executor_task=executor_task)
 
