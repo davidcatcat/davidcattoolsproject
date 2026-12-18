@@ -42,9 +42,9 @@ refuses with a fixed code.
 1. Project mode carries the declared checks: merged.
 2. Running them before the push, in four code pieces from the design note:
    the private export (merged), the run of one check in that copy with
-   network allowed and no sign-in (in work), the store of decisions
-   (merged), and the wiring into publish, which stops before the push if a
-   check fails, does not finish or is refused (after the run piece).
+   network allowed and no sign-in (merged, in pull request 4518), the store
+   of decisions (merged), and the wiring into publish, which stops before
+   the push if a check fails, does not finish or is refused (in work).
 3. Registering the test repository and one real Task on it: after piece 2.
 
 [a13-project-tests-wiring-plan-2793.md](a13-project-tests-wiring-plan-2793.md)
