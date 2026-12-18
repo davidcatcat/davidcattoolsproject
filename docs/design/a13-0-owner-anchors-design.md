@@ -275,3 +275,53 @@ These fall outside this Task's write scope and are for the implementing Task.
 | (c) digest | c4 with A3 and R1 or R3: `trust.json` and its digest unchanged, so no consumer re-keys or lapses. Conditional: under A1, A2 or R2 the digest changes, authorizations lapse and the section 6.2 handling applies |
 | (d) monitor | d2 now (by-path load of the stdlib-only reader); d1 once the venv fix has landed |
 | guard test (section 7) | G2: the AI-login scan uses a committed digest fingerprint, so it stays effective on hosted CI with no home file. A separate cross-check test compares the fingerprint with the real login where the reader works, and is skipped visibly elsewhere. The scan is never skipped |
+
+## Addendum for step 2: logins in tests and on hosts with no file
+
+This addendum decides how the test suite and any host with no `owner-anchors.json` file behave once `github_identity.owner_login` and `github_identity.ai_login` read the file via `owner_anchors.load_owner_anchors`.
+
+### Facts
+
+* **Current accessors (`github_identity.py`).** `owner_login` and `ai_login` return entries from the module-level `_GITHUB_LOGINS` tuple and cannot fail today. `github_identity` calls `owner_login` and `ai_login`, validates them against `_GITHUB_LOGIN_PATTERN` and distinctness (raising `GitHubIdentityError` with code `GITHUB_IDENTITY_INVALID`), and calls `ai_gh_config_dir`. `ai_gh_config_dir` and `ai_github_env` do not call `owner_login` or `ai_login`.
+* **Owner-anchors loader (`owner_anchors.py`).** `load_owner_anchors` reads and validates `<home>/.config/llmtool/owner-anchors.json` via `_read_anchors_bytes` and `_validate_schema`, caches the result in `_ANCHORS_CACHE` when `home` is `None`, and fails closed with `OwnerAnchorsError` (such as `OWNER_ANCHORS_MISSING` when the file or directory is absent, or `GITHUB_IDENTITY_INVALID` for invalid logins). Importing `owner_anchors.py` performs no filesystem I/O. `preflight` and `main` expose a read-only check returning `(exit_code, status_code)` without printing values.
+* **Import-time caller and remote test execution (`remote_test_part1.py`).** Module-level `_HOSTED_ACTORS` calls `github_identity.owner_login` and `github_identity.ai_login` at import time. `_ssh_transport` runs `_REMOTE_SCRIPT` on a remote host; `_REMOTE_SCRIPT` runs `python -m unittest discover` as `nobody` (via `nobody_run`) with `HOME` set to a fresh temporary `.home` directory (`nobody_cli` creating `work + "/.home"`), which has no `owner-anchors.json`.
+* **Completion module (`task_completion.py`).** `_github_get` calls `github_identity.ai_gh_config_dir`, not `owner_login` or `ai_login`. `collect_github_evidence` uses `reviewer.github_login` from `read_d6_registration`. Whether `task_completion_part1` through `task_completion_part5` call `owner_login` or `ai_login` is UNKNOWN (those files were not read).
+* **Identity unit tests (`test_github_identity.py`).** `GitHubIdentityTests.test_configured_values`, `test_logins_are_distinct`, and `test_identity_is_frozen` call `owner_login`, `ai_login`, and `github_identity` without an `owner-anchors.json` file. `test_invalid_or_duplicate_logins_raise_coded_error` patches `llmtool.github_identity._GITHUB_LOGINS`. `test_module_source_has_no_process_or_file_access` asserts that `github_identity.py` source contains none of `subprocess`, `os.environ`, or `open(`.
+* **Owner-literal guard (`test_owner_literal_guard.py`).** `OwnerLiteralGuardTest.test_production_python_has_no_new_owner_literal` calls `github_identity.ai_login` and asserts it is truthy before passing it to `find_violations` and `find_hits`. `ALLOWLIST` still holds the `GITHUB_LOGINS` entry for `github_identity.py` `_GITHUB_LOGINS`.
+* **Reaching test modules (stated by the Task).** Roughly 200 test modules reach `github_identity.owner_login` or `github_identity.ai_login` (for example, by importing `remote_test_part1.py`). Which specific modules those are and whether they call the accessors only at import time or also at test runtime is UNKNOWN from the read files.
+* **No silent fallback (`ROADMAP.md`).** A13.0 exit evidence requires "no silent fallback to the original repository"; Alignment ("Where a run happens is not where tests run") and Execution contract state "nothing is inferred and there is no silent fallback" and "no silent fallback". Product outcome requires that an independent user on a clean Mac or Linux machine does not require the original Owner's paths, credentials, EC2, or GitHub account.
+
+### Remote-host callers
+
+From the read code only:
+
+* **Controller/caller import time (`remote_test_part1.py`).** `_HOSTED_ACTORS` calls `github_identity.owner_login` and `github_identity.ai_login` at module import time on whichever host imports `remote_test_part1.py`.
+* **Remote test runner (`remote_test_part1.py`).** `_REMOTE_SCRIPT` does not invoke `llmtool` CLI commands on the remote host; it runs `unittest discover` with `HOME` pointing to an empty temporary `.home` directory. Any discovered test module that imports `remote_test_part1.py` or calls `owner_login`/`ai_login` executes them on that remote host with no `owner-anchors.json`.
+* **`task_completion.py`.** `_github_get` calls `github_identity.ai_gh_config_dir` only, not `owner_login` or `ai_login`.
+* **Which `llmtool` CLI commands call `owner_login` or `ai_login` on a remote host:** UNKNOWN. Neither `llmtool.py` nor the CLI command modules were in `read_paths`.
+
+### Behavior on hosts with no `owner-anchors.json`
+
+In production (outside tests), `github_identity.owner_login` and `github_identity.ai_login` must **fail closed** when `owner_anchors.load_owner_anchors` raises `OwnerAnchorsError` (for example `OWNER_ANCHORS_MISSING` on a clean install, an unprovisioned remote host, or a hosted CI runner). They must never fall back to `_GITHUB_LOGINS` or infer an Owner identity.
+
+### Options for the test suite
+
+1. **Test-only injection seam in `github_identity` that production code never sets**
+   * **Mechanism:** Add an explicit, in-process, test-only override seam in `github_identity.py` (such as a module-level `_TEST_LOGINS` variable with a test-only setter/context-manager helper) that production code never sets and that never reads environment variables or config files. When the seam is unset, `owner_login` and `ai_login` call `owner_anchors.load_owner_anchors()` and fail closed. Pair this with making `_HOSTED_ACTORS` in `remote_test_part1.py` lazy (or setting the seam in test-suite bootstrap before importing `remote_test_part1.py`) so module import does not read disk.
+   * **Cost to the ~200 reaching test modules:** Low. If `_HOSTED_ACTORS` is made lazy (or the seam is installed once at test-runner startup), the ~200 reaching test modules that do not directly test `github_identity` need no per-module edits. Only `github_identity.py`, `remote_test_part1.py`, and the tests that directly exercise `github_identity` (`test_github_identity.py`, `test_owner_literal_guard.py`, and any test of `_HOSTED_ACTORS`) need updates.
+   * **Security effect:** Production code never sets the seam, so any host without `owner-anchors.json` fails closed. The seam must stay unreachable from environment variables, CLI flags, or files, and a unit/static check should verify no production module calls the test setter. Tests use synthetic logins per the #763 A test data rule.
+
+2. **Per-module `patch` in each reaching test**
+   * **Mechanism:** Leave `github_identity.py` with no test seam and add `unittest.mock.patch` (patching `owner_login`/`ai_login` or `owner_anchors.load_owner_anchors`) in each of the ~200 reaching test modules.
+   * **Cost to the ~200 reaching test modules:** Very high and brittle. Roughly 200 test modules must be modified and kept updated as new tests import `remote_test_part1.py`. Because `_HOSTED_ACTORS` in `remote_test_part1.py` calls the accessors at import time, `setUp`-level patches would run too late unless `_HOSTED_ACTORS` is also made lazy or every module patches before importing `remote_test_part1.py`.
+   * **Security effect:** Strongest production surface (no test-only seam exists in `github_identity.py`), and production fails closed on hosts with no file. High churn across ~200 test files increases review burden and risk of skipped tests.
+
+3. **Keep `_GITHUB_LOGINS` tuple as a fallback when `owner-anchors.json` is missing**
+   * **Mechanism:** `owner_login` and `ai_login` try `owner_anchors.load_owner_anchors()` and fall back to `_GITHUB_LOGINS` when `OWNER_ANCHORS_MISSING` (or any `OwnerAnchorsError`) is raised.
+   * **Cost to the ~200 reaching test modules:** Zero immediate edits; tests running with an empty `HOME` silently receive `_GITHUB_LOGINS`.
+   * **Security effect and Roadmap verdict:** **Rejected.** It directly violates the `ROADMAP.md` rule of no silent fallback (A13.0 exit evidence, Alignment, and Execution contract). On any host with no `owner-anchors.json`, production would silently assume the original Owner's GitHub logins instead of failing closed, keeping `_GITHUB_LOGINS` in `test_owner_literal_guard.py`'s `ALLOWLIST` and breaking clean-user isolation.
+
+### Recommendation and smallest first code piece
+
+* **Recommendation:** Adopt **Option 1** (a test-only injection seam in `github_identity.py` that production code never sets, with fail-closed `owner_anchors.load_owner_anchors` in production) and **reject Option 3**. Hosts without `owner-anchors.json` fail closed in production, while tests use synthetic logins through the test-only seam without editing ~200 test modules.
+* **Smallest first code piece:** In `github_identity.py`, add the test-only override seam (a module-level `_TEST_LOGINS = None` with a test-only setter/reset helper never called by production code) and update `owner_login` and `ai_login` to return from `_TEST_LOGINS` when set and otherwise call `owner_anchors.load_owner_anchors()` (keeping file I/O inside `owner_anchors.py` so `test_module_source_has_no_process_or_file_access` continues to pass), and in `remote_test_part1.py` replace the import-time `_HOSTED_ACTORS` tuple with a helper function called at use time so importing `remote_test_part1.py` performs no file read.
