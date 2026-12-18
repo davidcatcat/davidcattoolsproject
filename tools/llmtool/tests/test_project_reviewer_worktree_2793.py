@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 import review_trust_fixture
 import test_review_dispatch_cards as cards
 
-from llmtool import review_dispatch, review_result, task_submission_cli, trust
+from llmtool import review_dispatch, review_result, task_advance, task_submission_cli, trust
 from llmtool.errors import LLMToolError
 
 TASK = cards.TASK
@@ -59,6 +59,7 @@ class _Store:
 class ProjectReviewerWorktreeTests(unittest.TestCase):
     def setUp(self):
         self.store = _Store()
+        self.store.data.update(project_id='alpha', published_pr=dict(pr=PR, head_sha=HEAD))
         self.executor = SimpleNamespace(
             root='/tasks/executor', common_dir='/repo/.git', project_id='alpha',
             llmtool_environment='NONE_PROJECT_WORKTREE')
@@ -67,12 +68,19 @@ class ProjectReviewerWorktreeTests(unittest.TestCase):
         self.runner = Mock(side_effect=self.run_reviewer)
         self.reads = []
         self.load_trust = Mock(return_value=SimpleNamespace(
-            project_id='alpha', canonical_root='/repo',
+            project_id='alpha', canonical_root='/repo', sha256='a' * 64,
             data_class='INTERNAL', allowed_providers=('codex',)))
         role = {'config_dir': None, 'source': 'builtin', 'model': cards.CODEX_REVIEW_MODEL}
         for item in (
             patch.dict(os.environ, {trust.PROJECT_ENV: 'alpha'}),
             patch.object(trust, 'load_trust', self.load_trust),
+            patch.object(task_advance, '_load_project', return_value=task_advance.ProjectMode(
+                'alpha', 'example/alpha', ['https://github.com/example/alpha.git'],
+                '/repo', 'main', {'pull_request_write': True}, trust_digest='a' * 64)),
+            # This fixture exercises create and bind. The project dispatch
+            # tests exercise the post lock and the GitHub runner.
+            patch.object(review_dispatch, '_ensure_verdict_posted',
+                         return_value={'state': 'POSTED'}),
             patch.object(review_dispatch, '_preflight', side_effect=lambda *_a, **_k: (
                 TASK, self.executor, HEAD, 'f' * 40, 'codex-reviewer')),
             patch.object(review_dispatch, '_review_rules', return_value=('RULES\n', '9' * 64)),
@@ -150,6 +158,7 @@ class ProjectReviewerWorktreeTests(unittest.TestCase):
 
     def test_no_project_keeps_the_main_arguments(self):
         os.environ.pop(trust.PROJECT_ENV)
+        del self.store.data['project_id']
         del self.executor.project_id, self.executor.llmtool_environment
         self.invoke('formal')
         create, bind = self.lifecycle.call_args_list

@@ -31,7 +31,7 @@ def tearDownModule():
 def _setting(providers):
     """A selected project's setting; providers None means nothing was declared."""
     return SimpleNamespace(
-        project_id='alpha', canonical_root='/repo', tasks_root='/tasks',
+        project_id='alpha', canonical_root='/repo', tasks_root='/tasks', sha256='a' * 64,
         data_class=None if providers is None else 'INTERNAL',
         allowed_providers=providers)
 
@@ -74,6 +74,7 @@ class ReviewProviderTests(unittest.TestCase):
 
     def test_own_repository_is_not_judged(self):
         os.environ.pop(trust.PROJECT_ENV)
+        del self.store.data['project_id']
         del self.executor.project_id, self.executor.llmtool_environment
         decide = Mock()
         with patch.object(project_provider_allowance, 'config_provider_allowance', decide):

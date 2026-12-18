@@ -21,6 +21,7 @@ from llmtool import (
     own_repository_rules,
     review_dispatch,
     skill_manifest,
+    task_advance,
     task_completion,
     trust,
 )
@@ -151,9 +152,16 @@ class OwnRepositoryRulesTests(unittest.TestCase):
             from llmtool.task_completion_part2 import PROJECT_NO_ENVIRONMENT
             executor.project_id = selected
             executor.llmtool_environment = PROJECT_NO_ENVIRONMENT
+            store.data.update(project_id=selected,
+                              published_pr=dict(pr=42, head_sha=review_cards_fixtures.HEAD))
             selected_trust = mock.Mock(return_value=SimpleNamespace(
-                project_id=selected, canonical_root=str(repo_root),
+                project_id=selected, canonical_root=str(repo_root), sha256='a' * 64,
                 data_class='INTERNAL', allowed_providers=('claude', 'codex')))
+        project = task_advance.ProjectMode(
+            selected, PROJECT_SLUG, [f'https://github.com/{PROJECT_SLUG}.git'],
+            str(repo_root), 'main', {'pull_request_write': True}, trust_digest='a' * 64)
+        read_pr = review_cards_fixtures.dispatch_fixtures._no_rule_files_github_get(
+            pr_number=42, head=review_cards_fixtures.HEAD)
         preflight = (review_cards_fixtures.TASK, executor,
                      review_cards_fixtures.HEAD, 'f' * 40, reviewer_key)
         roles = {
@@ -164,6 +172,8 @@ class OwnRepositoryRulesTests(unittest.TestCase):
         }
         create, send, bind, runner, renderer = (mock.Mock() for _ in range(5))
         with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
+                patch.object(task_advance, '_load_project', return_value=project), \
+                patch.object(task_advance._ProjectReview, 'get', side_effect=read_pr), \
                 patch.object(review_dispatch.trust, 'load_trust', selected_trust), \
                 patch.object(review_dispatch.worker_dispatch, 'evaluate',
                              return_value=SimpleNamespace(allowed=True, reason_code='')), \
@@ -178,8 +188,7 @@ class OwnRepositoryRulesTests(unittest.TestCase):
                     store=store, task_id=review_cards_fixtures.TASK,
                     executor_task='executor-d6', pr_number=42,
                     version=1, reviewer=reviewer_key,
-                    github_get=review_cards_fixtures.dispatch_fixtures._no_rule_files_github_get(
-                        pr_number=42, head=review_cards_fixtures.HEAD),
+                    github_get=read_pr,
                     create_d6=create, dispatch_session=send, bind_session=bind,
                     codex_runner=runner, prompt_renderer=renderer)
                 code = None

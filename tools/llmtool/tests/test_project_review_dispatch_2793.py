@@ -60,7 +60,7 @@ class ProjectReviewTests(unittest.TestCase):
         self.own = patch(task_completion, '_github_get', side_effect=AssertionError)
         self.protected = patch(project_publish, 'read_worktree_status',
                                return_value=project_publish.WorktreeStatus('task', self.head, True))
-        patch(project_publish, 'project_publish_gh', side_effect=self.github)
+        self.runner = patch(project_publish, 'project_publish_gh', side_effect=self.github)
         patch(review, '_select_reviewer', return_value='claude-reviewer')
         patch(review, '_refuse_unless_project_allows')
         patch(review, '_policy', return_value=SimpleNamespace(allowed=True))
@@ -125,3 +125,29 @@ class ProjectReviewTests(unittest.TestCase):
         self.assertEqual(caught.exception.review_dispatch_code, 'PROJECT_PERMISSION_DENIED')
         self.assertEqual(self.calls, [])
         self.assertNotIn('review_dispatch_claim', self.task)
+
+    def test_permission_revoked_while_reviewing_prevents_post(self):
+        def revoke_on_list(root, args, **kwargs):
+            if '/comments?' in args[1]:
+                self.project.permissions.update(pull_request_write=False, issue_write=True)
+            return self.github(root, args, **kwargs)
+
+        self.runner.side_effect = revoke_on_list
+        with self.assertRaises(LLMToolError) as caught:
+            self.dispatch()
+        self.assertEqual(caught.exception.review_dispatch_code, 'PROJECT_PERMISSION_DENIED')
+        self.assertTrue(self.calls)
+        self.assertTrue(all(args[3] == 'GET' for args in self.calls))
+
+    def test_protected_executor_snapshot_must_be_clean_at_published_head(self):
+        for head, clean, code in (
+                (self.head, False, 'REVIEW_PROMPT_EXECUTOR_DIRTY'),
+                ('a' * 40, True, 'REVIEW_PROMPT_EXECUTOR_HEAD_MISMATCH')):
+            with self.subTest(code=code):
+                self.protected.return_value = project_publish.WorktreeStatus('task', head, clean)
+                with self.assertRaises(LLMToolError) as caught:
+                    self.dispatch()
+                self.assertEqual(caught.exception.review_dispatch_code, code)
+                self.assertEqual(self.calls, [])
+                self.assertNotIn('review_dispatch_claim', self.task)
+        self.helper.assert_not_called()

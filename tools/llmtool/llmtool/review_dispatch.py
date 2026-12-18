@@ -534,6 +534,11 @@ def _resolve_github_login():
 
 def _project_access(task, executor, pr_number, head):
     key, config = _review_project_config(executor)
+    return _bound_project_access(task, key, config, pr_number, head)
+
+
+def _bound_project_access(task, key, config, pr_number, head):
+    """Bind PR access to the same trust bytes as the checked D6 registration."""
     if key != task.get('project_id'):
         _refuse(REVIEWER_D6_PROJECT_MISMATCH)
     if key is None:
@@ -3700,9 +3705,10 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
     # #2793: a project that did not declare, or does not allow the chosen
     # Reviewer route's provider, is refused here with the decision's code.
     _refuse_unless_project_allows(project, project_config, reviewer_key)
-    access = None
-    if project is not None:
-        access = _project_access(task, executor, pr_number, head)
+    # A changed registration must not pair an earlier provider allowance
+    # with a different repository or its pull request permissions.
+    access = _bound_project_access(task, project, project_config, pr_number, head)
+    if access is not None:
         github_get = access.get
         comment_lister = access.comments
         comment_poster = access.post
