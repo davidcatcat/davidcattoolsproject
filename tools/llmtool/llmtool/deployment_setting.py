@@ -222,6 +222,26 @@ def _checked(data: Any, places: dict) -> Deployment:
                       MappingProxyType(boundaries), local, remote)
 
 
+def check_planned_deployment(raw: bytes, places: dict) -> dict[str, Any]:
+    """Check planned deployment bytes against already checked places.
+
+    Uses the reader's own size, strict JSON and deployment checks, and writes
+    nothing. Returns the same result shape as ``read_deployment_setting``.
+    """
+    try:
+        if len(raw) > catalogue.MAX_CATALOGUE_BYTES:
+            raise _Invalid('DEPLOYMENT_TOO_LARGE')
+        data = catalogue._parse_json(raw, 'DEPLOYMENT_JSON_INVALID')
+        setting = _checked(data, places)
+    except catalogue._Refused as exc:
+        code = exc.code.replace('PLACE_CATALOGUE_', 'DEPLOYMENT_', 1)
+    except _Invalid as exc:
+        code = str(exc)
+    else:
+        return {'ok': True, 'code': 'DEPLOYMENT_OK', 'setting': setting}
+    return {'ok': False, 'code': code, 'setting': None}
+
+
 def default_path() -> Path:
     return Path.home() / '.config' / 'llmtool' / 'deployment.json'
 

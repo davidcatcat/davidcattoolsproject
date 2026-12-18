@@ -32,7 +32,7 @@ import os
 from pathlib import Path
 import stat
 
-from . import project_atomic_write, project_registry_lock, user_config_plan
+from . import project_atomic_write, project_registry_lock, user_config_places_plan, user_config_plan
 
 # Codes this module defines.
 USER_CONFIG_APPLY_FAILED = 'USER_CONFIG_APPLY_FAILED'
@@ -175,7 +175,8 @@ def _check_target(directory, name):
     target, when present, is a regular non-symlink file.  Nothing is written.
     """
     if (name not in user_config_plan.PLANNED_FILES and
-            name != user_config_plan.SINGLE_AI_MODE_FILE):
+            name != user_config_plan.SINGLE_AI_MODE_FILE and
+            not user_config_places_plan.is_planned_file_name(name)):
         raise _refuse()
     base = os.path.realpath(os.fspath(directory))
     if os.path.islink(os.fspath(directory)) or not os.path.isdir(base):
