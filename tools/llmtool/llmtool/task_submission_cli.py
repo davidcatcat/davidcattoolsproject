@@ -6989,8 +6989,15 @@ def _text_developer_source_files(root, source_sha, write_paths):
     return files
 
 
-def _text_developer_apply_check(root, source_sha, artifact):
-    """Check the proposal against the source worktree without applying it."""
+def _text_developer_apply_check(root, source_sha, artifact, *, worktree_check=None):
+    """Check the proposal against the source worktree without applying it.
+
+    #4478 F3: ``worktree_check`` (given only for a project worktree) runs
+    before the first Git read; its refusal is raised unchanged, with the
+    protected runner's fixed code, and no Git is started.
+    """
+    if worktree_check is not None:
+        worktree_check()
     try:
         head = task_completion._git(
             root, ('rev-parse', '--verify', f'{source_sha}^{{commit}}'), limit=128
@@ -7883,6 +7890,13 @@ def _result_project_mode(task, executor_task_id, common_dir):
     start in the worktree root, and own mode is never chosen on an unread
     registration. Reads one owner-only registry file; starts no program.
     """
+    return _result_project_registration(task, executor_task_id, common_dir)[0]
+
+
+def _result_project_registration(task, executor_task_id, common_dir):
+    """``(project mode, registration)``: the decision of _result_project_mode
+    and the registration it read (#4478 piece 3 takes the root and common
+    directory from it)."""
     task_project = task.get('project_id') if type(task) is dict else None
     try:
         registration = task_completion.read_d6_registration(
@@ -7899,14 +7913,354 @@ def _result_project_mode(task, executor_task_id, common_dir):
     project = _record_project_value(registration, 'project_id')
     environment = _record_project_value(registration, 'llmtool_environment')
     if task_project is None and project is None and environment is None:
-        return False
+        return False, registration
     if task_project != project:
         error = LLMToolError(
             f'{D6_PROJECT_TASK_MISMATCH}: the Task and the worktree record belong to '
             'different projects (or one to none)')
         error.completion_code = D6_PROJECT_TASK_MISMATCH
         raise error
-    return True
+    return True, registration
+
+
+# #4478 (#2793 note project-worktree-git-start-result-2793.md, piece 3 as the
+# Advisor narrowed it): in project mode the protected runner's own worktree
+# check (binding of root and common directory, tree files, settings against
+# its accepted list, gitlinks) runs before the first Git read of a result
+# path and, for a route run, again after the Developer process has ended and
+# before the after-run snapshot. A refusal carries the runner's fixed code
+# (for example PROJECT_GIT_SETTING_REFUSED or PROJECT_GIT_TREE_REFUSED) and
+# no further Git is started in the worktree. The reads themselves stay as
+# they are; own mode runs no check.
+PROJECT_SELECTION_UNAVAILABLE = 'PROJECT_SELECTION_UNAVAILABLE'
+
+
+def _project_allowed_origins(project_id):
+    """The registered origins of the selected project, which must be ``project_id``.
+
+    Read from the trust llmtool selected for this process (``LLMTOOL_PROJECT``),
+    never from the worktree, the Task or the registration. No selection, another
+    project or an unreadable trust refuses PROJECT_SELECTION_UNAVAILABLE.
+    """
+    try:
+        config = trust.load_trust()
+        selected = getattr(config, 'project_id', None)
+        origins = tuple(config.repository['allowed_origins'])
+    except Exception:
+        selected, origins = None, ()
+    if type(project_id) is not str or not project_id or selected != project_id or not origins:
+        error = LLMToolError(
+            f'{PROJECT_SELECTION_UNAVAILABLE}: the Task\'s project is not the selected '
+            'project, or its registration is unreadable; no Git was started')
+        error.completion_code = PROJECT_SELECTION_UNAVAILABLE
+        raise error
+    return origins
+
+
+def _project_worktree_check(registration, project_id):
+    """Run the protected runner's worktree check on the registered worktree (#4478).
+
+    Raises the runner's refusal (an LLMToolError whose ``completion_code`` is
+    its fixed code) or PROJECT_SELECTION_UNAVAILABLE. The runner starts only
+    the fixed /usr/bin/git with its own built environment and switches.
+    """
+    from . import project_git_runner
+    origins = _project_allowed_origins(project_id)
+    project_git_runner.check_project_worktree(
+        getattr(registration, 'root', None), getattr(registration, 'common_dir', None),
+        allowed_origins=origins)
+
+
+def _project_check_refusal(registration, project_id):
+    """Run _project_worktree_check; None when it passes, else its fixed code (#4478).
+
+    For the reads after a Developer run (OpenCode, Codex) and the text route's
+    apply check: the caller records the code and starts no further Git in the
+    worktree. A refusal with no valid code reads PROJECT_GIT_BINDING_INVALID.
+    """
+    try:
+        _project_worktree_check(registration, project_id)
+    except Exception as exc:
+        code = getattr(exc, 'completion_code', None)
+        if type(code) is not str or re.fullmatch(r'[A-Z0-9_]{1,64}', code) is None:
+            code = 'PROJECT_GIT_BINDING_INVALID'
+        return code
+    return None
+
+
+# #4478 (Debug pr-4520 G6-G8): the remote Claude route runs Git in the
+# worktree outside the project worktree check, so a project Task is refused
+# on it at the start, before any Git, with this one fixed code.
+PROJECT_DEVELOPER_ROUTE_UNSUPPORTED = 'PROJECT_DEVELOPER_ROUTE_UNSUPPORTED'
+
+
+def _project_route_unsupported():
+    """The fixed pre-launch refusal of a project Task on the remote Claude route."""
+    error = _prelaunch_error(
+        f'{PROJECT_DEVELOPER_ROUTE_UNSUPPORTED}: a project Task cannot run on a remote '
+        'Claude host; no Git was started', PROJECT_DEVELOPER_ROUTE_UNSUPPORTED)
+    error.completion_code = PROJECT_DEVELOPER_ROUTE_UNSUPPORTED
+    return error
+
+
+def _refuse_project_remote_claude(task, route_setting_path=None):
+    """Refuse a project Task whose Claude setting names a remote host (#4478).
+
+    Reads only the route configuration and the Claude route setting, as the
+    Claude delegate does, and starts no program. A Task of no project returns
+    at once, so own-repository Tasks go on exactly as on main. A setting that
+    names any remote host (tried before the Mac, ``full_to_mac`` or not)
+    refuses PROJECT_DEVELOPER_ROUTE_UNSUPPORTED. A configuration the delegate
+    would refuse is left to its own later refusal; a refused setting runs
+    nothing either way.
+    """
+    if type(task) is not dict or task.get('project_id') is None:
+        return
+    if _claude_remote_host_named(route_setting_path):
+        raise _project_route_unsupported()
+
+
+def _claude_remote_host_named(route_setting_path=None):
+    """Whether the Claude route setting names any remote host (#4478).
+
+    Reads only the route configuration and the Claude route setting, as the
+    Claude delegate does, and starts no program. No usable Claude route
+    configuration names no host.
+    """
+    config = load_route_config()
+    routes = config.get('routes') if type(config) is dict else None
+    route_value = routes.get('claude') if type(routes) is dict else None
+    if type(route_value) is not dict:
+        return False
+    profile = _claude_developer_profile(dict(route_value))
+    selection = developer_place_selection.select(
+        'claude', (claude_route_setting_path() if route_setting_path is None
+                   else route_setting_path),
+        config=config, account=getattr(profile, 'account', None))
+    return bool(selection.entries)
+
+
+def _refuse_project_remote_claude_at_delegate(args, store):
+    """run_task_delegate's own step: refuse a project Task on a remote Claude host.
+
+    Runs before the repair-cap check and so before any Git (#4478). The
+    setting is read first; the Task is read only when a remote host is named,
+    so with no remote host no Task is read and an own-repository Task goes on
+    exactly as on main. An unreadable Task, or a Task of no project, is left
+    to the delegate. A configuration or setting that cannot be read names no
+    host here and is left to the delegate's own refusal, which
+    run_task_claude_delegate raises before its start binding.
+    """
+    try:
+        if not _claude_remote_host_named():
+            return
+    except Exception:
+        return
+    try:
+        task = store.get(getattr(args, 'task_id', None))
+    except Exception:
+        return
+    if type(task) is not dict or task.get('project_id') is None:
+        return
+    raise _project_route_unsupported()
+
+
+def _git_pointer_common_dir(root):
+    """The Git common directory of ``root`` from its ``.git`` entry, by file reads only.
+
+    A ``.git`` folder is its own common directory; a ``.git`` file names the
+    Git directory (``gitdir: <path>``), whose ``commondir`` file, when present,
+    names the common directory. Starts no program; any other shape raises.
+    """
+    def read_line(path):
+        with open(path, 'rb') as stream:
+            raw = stream.read(4097)
+        if len(raw) > 4096:
+            raise ValueError('pointer too large')
+        text = raw.decode('utf-8', 'strict')
+        if text.endswith('\n'):
+            text = text[:-1]
+        if not text or '\n' in text or '\0' in text:
+            raise ValueError('pointer invalid')
+        return text
+
+    dot_git = os.path.join(root, '.git')
+    mode = os.lstat(dot_git).st_mode
+    if stat.S_ISDIR(mode):
+        return os.path.realpath(dot_git)
+    if not stat.S_ISREG(mode):
+        raise ValueError('pointer invalid')
+    line = read_line(dot_git)
+    if not line.startswith('gitdir: '):
+        raise ValueError('pointer invalid')
+    git_dir = os.path.realpath(os.path.join(root, line[len('gitdir: '):]))
+    commondir = os.path.join(git_dir, 'commondir')
+    try:
+        common = read_line(commondir)
+    except FileNotFoundError:
+        return git_dir
+    return os.path.realpath(os.path.join(git_dir, common))
+
+
+# The start binding's project for a caller that could not read its Task
+# (#4478 security v91 F1): _project_start_check takes it from the record.
+_PROJECT_FROM_RECORD = object()
+
+
+def _root_in_own_repository(root):
+    """Whether file reads show ``root`` is a worktree of llmtool's own repository.
+
+    #4478 security v92 F1: the fallback of _project_start_check when the D6
+    registration cannot be read. The nearest ``.git`` entry at or above
+    ``root`` must name, through its pointer, the common directory of the
+    canonical root in llmtool's own trust.json (read regardless of project
+    selection). Starts no program. Anything else, and every read failure,
+    gives False, so the caller refuses: no root of a registered project can
+    pass, and an unsettled root never does.
+    """
+    try:
+        own_common = _git_pointer_common_dir(
+            os.path.realpath(load_own_repository_trust().canonical_root))
+        path = root
+        while not os.path.lexists(os.path.join(path, '.git')):
+            parent = os.path.dirname(path)
+            if parent == path:
+                return False
+            path = parent
+        return _git_pointer_common_dir(path) == own_common
+    except Exception:
+        return False
+
+
+def _project_start_check(requested_root, executor_task_id, task_project):
+    """The start binding's project worktree check, before its first Git read (#4478 F1).
+
+    ``task_project`` is the Task's project, given only for a Task naming one;
+    for an own Task nothing is read here and the binding goes on exactly as
+    on main. Every call in this module passes it (_binding_project, or
+    _store_binding_project for a caller holding no Task record; pinned by
+    test_project_result_settings_gate_4478). For a project Task the
+    registration is found by file reads only (the root's ``.git`` pointer,
+    then the owner-only registry record); the record must be the Task's
+    project's (_project_worktree, whose refusals keep their codes) and its
+    root the requested root, and _project_worktree_check then runs on the
+    registered root and common directory. An unreadable pointer or record
+    refuses D6_SOURCE_BINDING_MISMATCH.
+
+    ``_PROJECT_FROM_RECORD`` (#4478 security v91 F1) is passed when the
+    caller could not read the Task (_store_binding_project): the project is
+    then the record's own. A record holding neither project value goes on
+    as on main; any other record is checked as its project's. A record that
+    cannot be read (security v92 F1) goes on as on main only when file reads
+    show the root is a worktree of llmtool's own repository
+    (_root_in_own_repository); otherwise, including when that cannot be
+    settled, it refuses D6_SOURCE_BINDING_MISMATCH, so neither path can skip
+    the check. Every refusal is a pre-launch refusal with its fixed code,
+    and no Git was started in the worktree.
+    """
+    if task_project is None:
+        return
+    root = os.path.realpath(requested_root)
+    try:
+        registration = task_completion.read_d6_registration(
+            executor_task_id, _git_pointer_common_dir(root))
+    except Exception:
+        if task_project is _PROJECT_FROM_RECORD and _root_in_own_repository(root):
+            return
+        error = _prelaunch_error('D6_SOURCE_BINDING_MISMATCH: the project worktree '
+                                 'registration could not be read; no Git was started',
+                                 'D6_SOURCE_BINDING_MISMATCH')
+        error.project_worktree_refusal = True  # no caller may absorb it
+        raise error from None
+    if task_project is _PROJECT_FROM_RECORD:
+        task_project = _record_project_value(registration, 'project_id')
+        if (task_project is None and
+                _record_project_value(registration, 'llmtool_environment') is None):
+            return
+    try:
+        _project_worktree({'project_id': task_project}, registration)
+    except LLMToolError as exc:
+        exc.project_worktree_refusal = True  # callers keep its code
+        raise
+    if registration.root != root:
+        raise _prelaunch_error('D6_SOURCE_BINDING_MISMATCH: the requested root is not '
+                               'the registered project worktree; no Git was started',
+                               'D6_SOURCE_BINDING_MISMATCH')
+    code = _project_check_refusal(registration, task_project)
+    if code is not None:
+        error = _prelaunch_error(f'{code}: the project worktree check refused at the '
+                                 'Developer start; no Git was started in it', code)
+        error.completion_code = code
+        error.project_worktree_refusal = True
+        raise error
+
+
+def _binding_project(task):
+    """The keyword a Developer start passes to _delegate_d6_binding (#4478 F1).
+
+    Empty for a Task of no project, so its binding call is the call of main.
+    """
+    project = task.get('project_id') if type(task) is dict else None
+    return {} if project is None else {'task_project': project}
+
+
+def _store_binding_project(args, store):
+    """_binding_project of the Task ``args`` names, read from ``store`` (#4478 v91 F1).
+
+    For the start-binding callers that hold no Task record (the repair-cap
+    probes and the other-route session guard). A readable own Task gives {},
+    the call of main. An unreadable Task gives _PROJECT_FROM_RECORD, and the
+    binding then finds the project from its record (_project_start_check),
+    so no read failure can skip the check.
+    """
+    try:
+        task = store.get(getattr(args, 'task_id', None))
+    except Exception:
+        return {'task_project': _PROJECT_FROM_RECORD}
+    if type(task) is not dict:
+        return {'task_project': _PROJECT_FROM_RECORD}
+    return _binding_project(task)
+
+
+def _reraise_project_refusal(exc):
+    """Re-raise a project worktree check refusal a caller would otherwise absorb.
+
+    A refusal stops the step before any further Git (#4478 v91 F1).
+    """
+    if getattr(exc, 'project_worktree_refusal', False):
+        raise exc
+
+
+def _result_project_gate(task, executor_task_id, common_dir):
+    """The project-mode decision of a result path, with the worktree check (#4478).
+
+    Own mode returns False with no check and no other change. Project mode
+    runs _project_worktree_check on the registration's root and common
+    directory, before any Git in the worktree, and returns True.
+    """
+    project_mode, registration = _result_project_registration(
+        task, executor_task_id, common_dir)
+    if project_mode:
+        _project_worktree_check(registration, task.get('project_id'))
+    return project_mode
+
+
+def _with_worktree_check(execute, task, registration, project_worktree):
+    """The route runner a project run uses: ``run_route`` with the check (#4478).
+
+    Own mode, and an injected runner (tests) that does not name
+    ``worktree_check``, keep the runner unchanged.
+    """
+    if not project_worktree or not _route_runner_takes_keyword(execute, 'worktree_check'):
+        return execute
+    project_id = task.get('project_id') if type(task) is dict else None
+
+    def worktree_check():
+        _project_worktree_check(registration, project_id)
+
+    def run(*args, **kwargs):
+        return execute(*args, worktree_check=worktree_check, **kwargs)
+    return run
 
 
 def _project_tests_refusal():
@@ -9082,7 +9436,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
         if args.acceptance != pm_assignment['acceptance']:
             raise LLMToolError('acceptance differs from the selected PM assignment')
     registration, snapshot = (d6_binding if d6_binding is not None else
-                              _delegate_d6_binding(args))
+                              _delegate_d6_binding(args, **_binding_project(task)))
     # #2793: refused before any Task write; a project worktree has no
     # llmtool environment step below.
     project_worktree = _project_worktree(task, registration)
@@ -9415,6 +9769,22 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
         _print(_task_view(saved))
         return 1
 
+    # #4478 F2: the OpenCode process has ended; a project worktree is checked
+    # before the first Git read after the run. A refusal records the check's
+    # code and starts no further Git in the worktree.
+    check_code = (_project_check_refusal(registration, task.get('project_id'))
+                  if project_worktree else None)
+    if check_code is not None:
+        developer.update(state='DEVELOPER_OUTCOME_UNKNOWN',
+            provider_type='opencode-cli', model=model,
+            max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
+            error_code=check_code,
+            execution=_direct_execution(result, status='UNKNOWN', evidence=True))
+        _attach_opencode_run_place(developer, result, place_open)
+        saved = store.compare_and_update(
+            task['task_id'], expected={'developer': expected_developer}, developer=developer)
+        _print(_task_view(saved))
+        return 1
     rejection = None
     try:
         after = task_completion.collect_git_snapshot(registration.root)
@@ -9911,7 +10281,7 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
                 assignment.get('risk') != 'LOW' or args.acceptance != assignment.get('acceptance')):
             raise _prelaunch_error('no matching low-risk AGY recommendation from the selected PM route',
                                    'AGY_PM_ASSIGNMENT_INVALID')
-    registration, snapshot = _delegate_d6_binding(args)
+    registration, snapshot = _delegate_d6_binding(args, **_binding_project(task))
     # #2793: AGY sets up no environment; only the project match is checked.
     project_worktree = _project_worktree(task, registration)
     if previous_developer is None or retry:
@@ -10144,6 +10514,8 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
                             if hasattr(proof, 'get') else None}
                 return proof
         execute = run_route if route_runner is None else route_runner
+        # #4478: a project run checks its worktree before and after the run.
+        execute = _with_worktree_check(execute, task, registration, project_worktree)
         diff_limit = resolve_route_max_diff_bytes('agy', config=config)
         result = _run_local_developer_route('agy', route, {
             'root': registration.root, 'model': model, 'effort': effort,
@@ -11290,7 +11662,10 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             assignment.get('risk') != 'LOW' or
             getattr(args, 'acceptance', None) != assignment.get('acceptance')):
         raise LLMToolError('no matching low-risk Claude recommendation from the selected PM route')
-    registration, snapshot = _delegate_d6_binding(args)
+    # #4478 (Debug G6-G8): a project Task on a remote Claude host is refused
+    # here, before the start binding and so before any Git.
+    _refuse_project_remote_claude(task, route_setting_path)
+    registration, snapshot = _delegate_d6_binding(args, **_binding_project(task))
     # #2793: Claude sets up no environment; only the project match is checked.
     project_worktree = _project_worktree(task, registration)
     if registration.trusted_agent_id != 'claude-developer':
@@ -11336,6 +11711,10 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         setting_refusal, full_to_mac = None, selection.full_to_mac
     else:
         claude_route, remote_entries, setting_refusal, full_to_mac, _ = selection.result()
+    if project_worktree and selection.entries:
+        # #4478: the setting read again after the binding; a remote host named
+        # since the first read still refuses before any remote run or Task write.
+        raise _project_route_unsupported()
     # One conditional prompt covers later hosts with a different permission.
     command_tool = (selection.first is not None and selection.first.enabled)
     if selection.view is not None:
@@ -11670,6 +12049,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 # keeps its own signature; the place is set as it is called.
                 mark_mac_started(None)
                 launch_kwargs = {}
+            # #4478: a project run checks its worktree before and after the run.
+            execute = _with_worktree_check(execute, task, registration, project_worktree)
             from . import place_run
             local_diff_limit = resolve_route_max_diff_bytes('claude', config=config)
             executor = place_run.LocalExecutor(
@@ -12206,7 +12587,20 @@ def _gw_agent_result_recorded(store, task, record):
     return current.get('developer') == record
 
 
-def _gw_agent_partial_hook(store, task, developer, root, start_head, write_paths):
+class _ProjectSettleRefused(Exception):
+    """#4478: the project worktree check refused before a failed run's settle.
+
+    Raised only by the settle step of _gw_agent_partial_hook; ``code`` is the
+    check's fixed code. The failure writer records it and skips the settle.
+    """
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _gw_agent_partial_hook(store, task, developer, root, start_head, write_paths,
+                           project_check=None):
     """#3781: the failure writer's save-and-restore step for one launched run.
 
     Returns a callable ``(state, error_code, cleanup_status=None,
@@ -12214,12 +12608,23 @@ def _gw_agent_partial_hook(store, task, developer, root, start_head, write_paths
     code. It restores only when _gw_agent_run_ended says the run is known to
     have ended without a recorded result; otherwise it only reads the write
     paths.
+
+    #4478: ``project_check`` (given only for a project worktree) is a callable
+    returning None or the project worktree check's fixed code
+    (_project_check_refusal). It runs first, on every failure path after the
+    launch; a refusal raises _ProjectSettleRefused and the settle (its Git
+    reads, diff and restore) is never started, so the worktree stays as the
+    run left it. None (own mode) changes nothing.
     """
     task_id = task.get('task_id') if type(task) is dict else None
     assignment_id = developer.get('assignment_id') if type(developer) is dict else None
     paths = list(write_paths)
 
     def settle(state, error_code, cleanup_status=None, result_recorded=None):
+        if project_check is not None:
+            code = project_check()
+            if code is not None:
+                raise _ProjectSettleRefused(code)
         return gw_agent_partial_restore.settle(
             store, task_id=task_id, assignment_id=assignment_id, root=root,
             start_head=start_head, write_paths=paths,
@@ -12271,6 +12676,18 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
         try:
             dirty_cause = partial_restore(state, error_code, cleanup_status,
                                           result_recorded)
+        except _ProjectSettleRefused as refused:
+            # #4478: the project worktree check refused before the settle, so
+            # no Git ran in the worktree and it stays as the run left it. The
+            # record carries the check's code; the failure it ended (when
+            # another) is kept as the cause, any earlier cause beside it.
+            dirty_cause = None
+            if error_code not in (refused.code, 'DEVELOPER_' + refused.code):
+                if type(error_cause) is str and _ERROR_CAUSE_CODE.fullmatch(error_cause):
+                    error_cause_detail = error_cause
+                error_cause = error_code[:64]
+            state = 'DEVELOPER_OUTCOME_UNKNOWN'
+            error_code = refused.code
         except Exception:
             dirty_cause = gw_agent_partial_restore.DIRTY_AFTER_FAILURE
         # Security review v92 F2: a D6 left dirty always says so, a rejected
@@ -12508,7 +12925,7 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     if (type(assignment) is not dict or assignment.get('route') != 'gw-agent' or
             assignment.get('risk') != 'LOW' or args.acceptance != assignment.get('acceptance')):
         raise LLMToolError('no matching low-risk gw-agent recommendation from the selected PM route')
-    registration, snapshot = _delegate_d6_binding(args)
+    registration, snapshot = _delegate_d6_binding(args, **_binding_project(task))
     # #2793: gw-agent sets up no environment; only the project match is checked.
     project_worktree = _project_worktree(task, registration)
     _reject_claude_reserved_d6(registration)
@@ -12835,6 +13252,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     site = None
     try:
         execute = run_route if route_runner is None else route_runner
+        # #4478: a project run checks its worktree before and after the run.
+        execute = _with_worktree_check(execute, task, registration, project_worktree)
         command_decision = _gw_agent_command_decision(store, task, developer)
         site = gw_agent_callsite.SessionCallSite(store.root, executor_task_id=registration.task_id, task_id=task['task_id'], repair_excerpt=(None if repair_packet is None else repair_packet['reviewer_text_excerpt_untrusted_data']), data_class=data_class).__enter__()
         if site.is_repair:
@@ -12856,8 +13275,14 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
             # failure with no recorded result saves and undoes the run's
             # partial write (or reports the D6 dirty when it cannot).
             nonlocal partial_hook
-            partial_hook = _gw_agent_partial_hook(store, task, developer, registration.root,
-                                                  snapshot.head, write_paths)
+            # #4478: in a project worktree every failure after the launch
+            # (a post-run refusal, a timeout, a runner or collect failure, an
+            # oversized output, a fault or an interruption) runs the project
+            # worktree check before the settle; a refusal skips the settle.
+            partial_hook = _gw_agent_partial_hook(
+                store, task, developer, registration.root, snapshot.head, write_paths,
+                project_check=((lambda: _project_check_refusal(
+                    registration, task.get('project_id'))) if project_worktree else None))
             # Only this run's own runner may now confirm its cleanup.
             _gw_agent_runner_reset_cleanup(process_runner)
             # #1502 WP-F: gw-agent receives no role cards. run_route records
@@ -13053,8 +13478,9 @@ def _direct_child_liveness(execution):
 
 def _direct_recovery_binding(args, record, developer, identity):
     try:
-        registration, snapshot = _delegate_d6_binding(args)
-    except Exception:
+        registration, snapshot = _delegate_d6_binding(args, **_binding_project(record))
+    except Exception as exc:
+        _reraise_project_refusal(exc)
         raise LLMToolError('DIRECT_CHILD_D6_BINDING_UNVERIFIED') from None
     completion = record.get('completion') or {}
     executor = developer.get('executor_task_id') or completion.get('executor_task_id')
@@ -13270,14 +13696,21 @@ def _codex_child_liveness(execution):
     return 'ALIVE'
 
 
-def _delegate_d6_binding(args):
-    """Bind a delegate to its requested D6 root, defaulting to the CLI cwd."""
+def _delegate_d6_binding(args, *, task_project=None):
+    """Bind a delegate to its requested D6 root, defaulting to the CLI cwd.
+
+    #4478 F1: a registered project worktree is checked first
+    (_project_start_check, file reads and the protected runner only); its
+    refusal keeps the check's code and no Git read follows. ``task_project``
+    is the Task's project, passed only for a Task naming one (_binding_project).
+    """
     requested_root = getattr(args, 'cwd', None)
     explicit_root = requested_root is not None
     if not explicit_root:
         requested_root = os.getcwd()
     if not isinstance(requested_root, (str, os.PathLike)):
         raise _prelaunch_error('D6_SOURCE_BINDING_MISMATCH', 'D6_SOURCE_BINDING_MISMATCH')
+    _project_start_check(requested_root, getattr(args, 'executor_task', None), task_project)
     try:
         snapshot = task_completion.collect_git_snapshot(requested_root)
         registration, snapshot = task_completion.bind_executor_task(
@@ -13362,8 +13795,10 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
             previous_developer.get('provider_profile') == 'codex' and
             previous_developer.get('state') == 'DEVELOPER_DISPATCHING'):
         try:
-            current_registration, _ = _delegate_d6_binding(args)
-        except Exception:
+            current_registration, _ = _delegate_d6_binding(args, **_binding_project(task))
+        except Exception as exc:
+            if getattr(exc, 'project_worktree_refusal', False):
+                raise  # #4478 F1: the check's own code, before any Git.
             raise LLMToolError('CODEX_LIVENESS_UNKNOWN') from None
         if (previous_developer.get('executor_task_id') != current_registration.task_id or
                 current_registration.trusted_agent_id != 'codex-developer'):
@@ -13413,8 +13848,10 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
         contract_digest=task.get('task_binding', {}).get('contract_digest'))
     try:
         registration, snapshot = (d6_binding if d6_binding is not None else
-                                  _delegate_d6_binding(args))
+                                  _delegate_d6_binding(args, **_binding_project(task)))
     except LLMToolError as exc:
+        if getattr(exc, 'project_worktree_refusal', False):
+            raise  # #4478 F1: the check's own code, before any Git.
         raise LLMToolError(
             'Codex direct D6 binding failed (' + codex_direct_developer.adapter_error_code(
                 exc, prefix='') + '): run it with the current directory at the registered '
@@ -13606,7 +14043,11 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
                 dispatch_store=store, dispatch_task_id=task['task_id'],
                 prelaunch_validate=validate_binding, launch_callback=on_launch,
                 timeout=limits['wall_seconds'],
-                dispatch_action=('TIMEOUT_CONTINUATION' if recovering_timeout else 'DISPATCH'))
+                dispatch_action=('TIMEOUT_CONTINUATION' if recovering_timeout else 'DISPATCH'),
+                # #4478: the Codex run checks a project worktree after its
+                # process ends, before its own change scan; own mode passes none.
+                **({'worktree_check': lambda: _project_worktree_check(
+                    registration, task.get('project_id'))} if project_worktree else {}))
 
         def codex_error_code(exc):
             if isinstance(exc, worker_dispatch.WorkerDispatchDenied):
@@ -13634,7 +14075,12 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
         _print(_task_view(saved))
         return 1
     except codex_direct_developer.DirectCodexError as exc:
-        if (exc.direct_codex_code in ('CODEX_FINAL_INVALID_WITH_CHANGES',
+        # #4478 F2: after a launched run, a project worktree is checked before
+        # the recovery read and the timeout diff; a refusal records its code
+        # and starts no further Git in the worktree.
+        check_code = (_project_check_refusal(registration, task.get('project_id'))
+                      if project_worktree and exc.attempted else None)
+        if check_code is None and (exc.direct_codex_code in ('CODEX_FINAL_INVALID_WITH_CHANGES',
                                       'CODEX_FINAL_JSON_INVALID',
                                       'CODEX_FINAL_MESSAGE_INVALID',
                                       'CODEX_FINAL_MESSAGE_MISSING') and
@@ -13708,12 +14154,14 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
                                                     store=store)
         # FAILED needs an observed exit; a launched process with no exit
         # (unowned, or an adapter exception) has an UNKNOWN outcome.
-        execution_status = ('TIMEOUT' if exc.direct_codex_code == 'CODEX_TIMEOUT' else
+        execution_status = ('UNKNOWN' if check_code is not None else
+                            'TIMEOUT' if exc.direct_codex_code == 'CODEX_TIMEOUT' else
                              'FAILED' if exc.attempted and exc.process_exit_code is not None and
                              not exc.direct_codex_code.startswith('CODEX_ADAPTER_') else
                              'UNKNOWN')
-        error_code, timeout_diff = _codex_timeout_outcome(
-            exc.direct_codex_code, exc.attempted, registration.root, task_source_sha)
+        error_code, timeout_diff = ((check_code, None) if check_code is not None else
+                                    _codex_timeout_outcome(exc.direct_codex_code, exc.attempted,
+                                                           registration.root, task_source_sha))
         developer.update(state='DEVELOPER_OUTCOME_UNKNOWN' if exc.attempted else 'DEVELOPER_UNAVAILABLE',
             provider_type='codex-cli', model=provider['model'], error_code=error_code,
             execution={'status': execution_status, 'native_session_id': exc.native_session_id,
@@ -13784,7 +14232,14 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
     output_rejection = None
     rejection_persisted = False
     carry = None
+    # #4478 F2: the Codex process has ended; a project worktree is checked
+    # before the first Git read after the run. A refusal takes the
+    # outcome-unknown record below with the check's code, and no further Git.
+    check_code = (_project_check_refusal(registration, task.get('project_id'))
+                  if project_worktree else None)
     try:
+        if check_code is not None:
+            raise LLMToolError(check_code)
         after_registration = task_completion.read_d6_registration(
             registration.task_id, registration.common_dir)
         after = task_completion.collect_git_snapshot(registration.root)
@@ -13862,7 +14317,8 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
                 artifact=None, artifact_sha256=None, error_code=output_rejection,
                 execution=execution, usage=result.usage)
         else:
-            developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', error_code='CODEX_RESULT_EVIDENCE_UNKNOWN',
+            developer.update(state='DEVELOPER_OUTCOME_UNKNOWN',
+                error_code=check_code or 'CODEX_RESULT_EVIDENCE_UNKNOWN',
                 execution={'status': 'UNKNOWN', 'native_session_id': result.thread_id,
                     'process_exit_code': result.exit_code, 'stdout_sha256': result.stdout_sha256,
                     'elapsed_ms': result.elapsed_ms, 'cleanup_status': result.cleanup_status,
@@ -14375,7 +14831,7 @@ def _check_delegate_repair_cap(args, store, d6_binding=None):
     new_ec2_ids = set()
     legacy_ec2_ids = set()
     newest_assignment = None
-    d6_unchanged = _d6_unchanged_probe(args, d6_binding)
+    d6_unchanged = _d6_unchanged_probe(args, d6_binding, store)
 
     d6_records = []
     records_by_id = {}
@@ -14522,8 +14978,12 @@ def _recorded_start_failure(record):
         return False
 
 
-def _d6_unchanged_probe(args, d6_binding):
-    """d6_unchanged(source_sha, write_paths=None) for the delegated D6, evaluated lazily once."""
+def _d6_unchanged_probe(args, d6_binding, store=None):
+    """d6_unchanged(source_sha, write_paths=None) for the delegated D6, evaluated lazily once.
+
+    #4478 v91 F1: a lazy binding passes the Task's project (from ``store``)
+    and a project worktree check refusal is raised, not counted as a doubt.
+    """
     d6_state = []
 
     def d6_unchanged(source_sha, write_paths=None):
@@ -14532,13 +14992,15 @@ def _d6_unchanged_probe(args, d6_binding):
         if not d6_state:
             try:
                 binding = (d6_binding if d6_binding is not None
-                           else _delegate_d6_binding(args))
+                           else _delegate_d6_binding(
+                               args, **_store_binding_project(args, store)))
                 registration, snapshot = binding
                 changed_paths, raw = task_completion._worktree_diff(
                     registration.root, snapshot.head)
                 status_paths = set(_git_status_paths(registration.root))
                 d6_state.append((snapshot.head, not changed_paths and not raw, status_paths))
-            except Exception:
+            except Exception as exc:
+                _reraise_project_refusal(exc)
                 d6_state.append((None, False))
         head, clean = d6_state[0][:2]
         status_paths = d6_state[0][2] if len(d6_state[0]) > 2 else set()
@@ -14616,7 +15078,7 @@ def _formal_pass_at_repair_head(args, store, d6_binding, current_task_id):
     try:
         executor_task = getattr(args, 'executor_task', None)
         if d6_binding is None:
-            d6_binding = _delegate_d6_binding(args)
+            d6_binding = _delegate_d6_binding(args, **_store_binding_project(args, store))
         head = getattr(d6_binding[1], 'head', None)
         if (type(executor_task) is not str or type(head) is not str or
                 re.fullmatch(r'[0-9a-f]{40}', head) is None):
@@ -14654,7 +15116,8 @@ def _formal_pass_at_repair_head(args, store, d6_binding, current_task_id):
                 review_classify.formal_result_word(result) == review_classify.WORD_PASS and result.get('head') == head and
                 type(record.get('task_id')) is str and
                 result.get('task_id') == record.get('task_id'))
-    except Exception:
+    except Exception as exc:
+        _reraise_project_refusal(exc)
         return False
 
 
@@ -14905,8 +15368,9 @@ def _check_repair_rca(args, store, d6_binding, newest_assignment, *, covered=Fal
                                'DELEGATE_HIGH_DEBUG_TASK_INVALID') from None
     if d6_binding is None:
         try:
-            d6_binding = _delegate_d6_binding(args)
+            d6_binding = _delegate_d6_binding(args, **_store_binding_project(args, store))
         except Exception as exc:
+            _reraise_project_refusal(exc)
             raise _d6_binding_prelaunch_error(exc) from None
     _registration, snapshot = d6_binding
     current_head = getattr(snapshot, 'head', None)
@@ -14974,7 +15438,7 @@ def _check_chain_repair_count(args, store, d6_binding, policy, view):
     """The chain-wide Developer repair cap over every view member but the Task."""
     task_id = getattr(args, 'task_id', None)
     executor_task = getattr(args, 'executor_task', None)
-    same_d6 = _d6_unchanged_probe(args, d6_binding)
+    same_d6 = _d6_unchanged_probe(args, d6_binding, store)
     counted, new_ec2_ids, legacy_ec2_ids, newest_assignment = [], set(), set(), None
     stamps = {}
     for member_id in sorted(view['members']):
@@ -15263,15 +15727,22 @@ def _delegate_with_scope_advice(args, store, call):
     return result
 
 
-def _refuse_other_route_session_for_dispatch(args, route):
+def _refuse_other_route_session_for_dispatch(args, route, store=None):
     """Refuse a dispatch whose D6 holds another route's session, before it runs.
 
     The pre-launch check is read-only. A D6 binding failure is left to the route
-    delegate, which refuses it unchanged before it starts a run.
+    delegate, which refuses it unchanged before it starts a run. #4478
+    security v92 F1: the binding takes the project of the Task ``store``
+    holds (_store_binding_project; an unreadable Task gives the record's,
+    and an unreadable record refuses unless the root is shown to be an own
+    worktree), and a project worktree check refusal keeps its code and stops
+    here, before any Git.
     """
     try:
-        registration, _snapshot = _delegate_d6_binding(args)
-    except Exception:
+        registration, _snapshot = _delegate_d6_binding(
+            args, **_store_binding_project(args, store))
+    except Exception as exc:
+        _reraise_project_refusal(exc)
         return
     _refuse_other_route_d6_session(registration, route)
 
@@ -15353,8 +15824,11 @@ def run_task_delegate(args, *, store=None):
         # Bind the requested D6 worktree before forking so an invalid binding
         # is always a synchronous refusal and cannot start a detached child.
         try:
-            registration, _snapshot = _delegate_d6_binding(args)
+            registration, _snapshot = _delegate_d6_binding(
+                args, **_binding_project(existing))
         except Exception as exc:
+            if getattr(exc, 'project_worktree_refusal', False):
+                raise  # #4478 F1: the check's own code, before any Git.
             if provider == 'codex':
                 raise LLMToolError(
                     'Codex direct D6 binding failed (' +
@@ -15396,13 +15870,17 @@ def run_task_delegate(args, *, store=None):
         if getattr(args, 'background', False):
             raise LLMToolError('--provider claude does not support --background')
         _validate_acceptance_scope(getattr(args, 'acceptance', None))
+        # #4478: a project Task on a remote Claude host is refused here, as
+        # its own step before the repair-cap check and so before any Git.
+        # run_task_claude_delegate refuses again before its own binding.
+        _refuse_project_remote_claude_at_delegate(args, store)
         _check_delegate_repair_cap(args, store)
         return _with_quota_observation(
             store, args.task_id, lambda: run_task_claude_delegate(args, store=store))
     if provider == 'gw-agent':
         if getattr(args, 'mode', 'proposal') != 'direct':
             raise LLMToolError('--provider gw-agent requires --mode direct')
-        _refuse_other_route_session_for_dispatch(args, 'gw-agent')
+        _refuse_other_route_session_for_dispatch(args, 'gw-agent', store)
         _check_delegate_repair_cap(args, store)
         return _with_quota_observation(
             store, args.task_id, lambda: run_task_gw_agent_delegate(args, store=store))
@@ -15414,7 +15892,7 @@ def run_task_delegate(args, *, store=None):
         return _with_quota_observation(
             store, args.task_id, lambda: run_task_codex_delegate(args, store=store))
     if provider == 'opencode':
-        _refuse_other_route_session_for_dispatch(args, 'opencode')
+        _refuse_other_route_session_for_dispatch(args, 'opencode', store)
         _check_delegate_repair_cap(args, store)
         return _with_quota_observation(
             store, args.task_id, lambda: run_task_opencode_delegate(args, store=store))
@@ -15443,8 +15921,8 @@ def run_task_delegate(args, *, store=None):
             raise LLMToolError('no validated low-risk recommendation from the selected PM route')
         if args.acceptance != pm_assignment['acceptance']:
             raise LLMToolError('acceptance differs from the selected PM assignment')
-    registration, snapshot = _delegate_d6_binding(args)
-    _project_worktree(task, registration)
+    registration, snapshot = _delegate_d6_binding(args, **_binding_project(task))
+    project_worktree = _project_worktree(task, registration)
     if task.get('developer') is None:
         _reject_claude_reserved_d6(registration)
     _check_delegate_repair_cap(args, store, (registration, snapshot))
@@ -15582,6 +16060,22 @@ def run_task_delegate(args, *, store=None):
         _print(_task_view(saved))
         return 1
     usage = reply_usage(result.metadata)
+
+    def project_check_refused(code):
+        # #4478 F3: the check's code; no further Git in the worktree.
+        developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', error_code=code, usage=None)
+        _print(_task_view(store.update(task['task_id'], developer=developer)))
+        return 1
+
+    worktree_check = None
+    if project_worktree:
+        # The check also runs before this route's source file reads.
+        check_code = _project_check_refusal(registration, task.get('project_id'))
+        if check_code is not None:
+            return project_check_refused(check_code)
+
+        def worktree_check():
+            _project_worktree_check(registration, task.get('project_id'))
     source_files = _text_developer_source_files(
         registration.root, source_sha, write_paths)
     if source_files is None:
@@ -15602,7 +16096,18 @@ def run_task_delegate(args, *, store=None):
                 result.content, rejection_code, source_files))
         _print(_task_view(saved))
         return 1
-    if not _text_developer_apply_check(registration.root, source_sha, artifact):
+    try:
+        applies = _text_developer_apply_check(
+            registration.root, source_sha, artifact,
+            **({} if worktree_check is None else {'worktree_check': worktree_check}))
+    except Exception as exc:
+        if worktree_check is None:
+            raise
+        code = getattr(exc, 'completion_code', None)
+        if type(code) is not str or re.fullmatch(r'[A-Z0-9_]{1,64}', code) is None:
+            code = 'PROJECT_GIT_BINDING_INVALID'
+        return project_check_refused(code)
+    if not applies:
         saved = _persist_developer_output_rejection(
             store, task['task_id'], developer, 'DEVELOPER_OUTPUT_APPLY_FAILED',
             usage, result.content,
@@ -17151,8 +17656,9 @@ def run_task_complete(args, *, store=None, reviewer_adapter=None):
     missing = []
     try:
         # #4478: one project-mode decision for this run, before any Git; a
-        # Task and registration that disagree stop here.
-        project_mode = _result_project_mode(task, args.executor_task,
+        # Task and registration that disagree stop here. In project mode the
+        # protected runner's worktree check runs before rows C2 and C3.
+        project_mode = _result_project_gate(task, args.executor_task,
                                             initial.get('common_dir'))
         if evidence['source_sha'] != developer['source_sha']:
             error = LLMToolError('Executor admission source does not match Developer source')
@@ -18063,8 +18569,9 @@ def run_task_direct_result_event(task_id, executor_task_id, *, store=None,
         evidence = dict(callback['evidence'])
         try:
             # #4478: one project-mode decision for this result, before any Git;
-            # a Task and registration that disagree stop here.
-            project_mode = _result_project_mode(task, executor_task_id,
+            # a Task and registration that disagree stop here. In project mode
+            # the protected runner's worktree check runs before rows T1 and T3.
+            project_mode = _result_project_gate(task, executor_task_id,
                                                 evidence.get('common_dir'))
             result = task_completion.collect_executor_worktree_result(
                 task_id=executor_task_id,
@@ -18153,6 +18660,19 @@ def run_task_direct_result_event(task_id, executor_task_id, *, store=None,
           evidence.get('verification_state') == 'READY'):
         # A configuration failure may be retried, but tests and provider calls
         # are never replayed. Revalidate the same live diff and file snapshot.
+        if _task_project_mode(task):
+            # #4478 row T3: a project Task's worktree is checked before the
+            # recollection reads it; a refusal keeps the runner's code.
+            try:
+                _result_project_gate(task, executor_task_id, evidence.get('common_dir'))
+            except LLMToolError as exc:
+                waiting = {**callback, 'state': 'WAITING_EXECUTOR',
+                           'evidence': {**evidence, 'verification_state': 'FAILED'},
+                           'missing_gates': [getattr(exc, 'completion_code', None) or
+                                             'DIRECT_RESULT_EVIDENCE_UNAVAILABLE']}
+                _persist_direct_callback(store, task, developer, waiting)
+                _print(_task_view(store.get(task_id)))
+                return 1
         try:
             _recollect_direct_worktree(task, developer, callback, evidence['result'])
         except (KeyboardInterrupt, CLIHostTermination) as exc:

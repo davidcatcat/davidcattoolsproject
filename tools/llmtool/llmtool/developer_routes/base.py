@@ -1213,8 +1213,34 @@ def _fire_delivered(route, on_delivered):
         raise RouteError(_route_code(route, 'DELIVERY_CALLBACK_FAILED')) from None
 
 
-def _partial_work_facts(root, snapshot, before, before_status_paths):
+def _worktree_check(route, worktree_check):
+    """#4478: run the caller's project worktree check, or refuse with its code.
+
+    ``worktree_check`` is None (own mode: nothing runs) or a callable that
+    raises the protected runner's refusal. The refusal keeps the runner's
+    fixed code (its ``completion_code``); anything without one refuses
+    <ROUTE>_D6_BINDING_INVALID.
+    """
+    if worktree_check is None:
+        return
+    try:
+        worktree_check()
+    except Exception as exc:
+        code = getattr(exc, 'completion_code', None)
+        if type(code) is not str or _ERROR_CODE.fullmatch(code) is None:
+            code = _route_code(route, 'D6_BINDING_INVALID')
+        raise RouteError(code) from None
+
+
+def _partial_work_facts(root, snapshot, before, before_status_paths, route=None,
+                        worktree_check=None):
     """Observe whether the D6 worktree holds partial work after a run refusal."""
+    if worktree_check is not None:
+        try:
+            # #4478: no Git after a run in a project worktree that fails its check.
+            _worktree_check(route, worktree_check)
+        except Exception:
+            return {'d6_partial_work': 'UNKNOWN', 'changed_files': ()}
     try:
         after = snapshot(root)
         changed_paths = _changed_files(before, after)
@@ -1255,11 +1281,21 @@ def _apply_command_decision(route, value, proof, command_decision):
 def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
               runner=None, boundary, snapshot, on_launch=None, on_delivered=None,
               on_child=None, max_stdout_bytes=None, max_stderr_bytes=None,
-              command_decision=None):
+              command_decision=None, worktree_check=None):
     """Run one route only after dispatch, D6, and OS write-boundary checks.
 
     Optional command_decision receives a copy of the checked proof before
     input preparation and returns 'off', 'on' or a RouteError code.
+
+    ``worktree_check`` (optional, #4478) is given only for a project
+    worktree: a callable with no arguments that raises the protected
+    runner's refusal. It runs before the dispatch gate (a caller's gate may
+    re-read its D6) and so before the first Git read of the worktree in this
+    function, and again after the Developer process has
+    ended and before the after-run snapshot (and before the partial-work
+    snapshot of an oversized output). A refusal raises a RouteError with the
+    runner's fixed code and starts no further Git in the worktree. None (the
+    default, own mode) runs nothing and changes nothing.
 
     ``max_stdout_bytes`` and ``max_stderr_bytes`` (optional, #4200) are the
     run's own stream bounds: a whole number from 1 up to ``MAX_STDOUT_BYTES``
@@ -1301,6 +1337,8 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
         raise RouteError(_route_code(route, 'REQUEST_INVALID'))
     if on_delivered is not None and not callable(on_delivered):
         raise RouteError(_route_code(route, 'REQUEST_INVALID'))
+    if worktree_check is not None and not callable(worktree_check):
+        raise RouteError(_route_code(route, 'REQUEST_INVALID'))
     try:
         value = route.validate_request(request)
     except RouteError:
@@ -1309,6 +1347,8 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
         raise RouteError(_route_code(route, 'REQUEST_INVALID')) from None
     if not callable(gate):
         raise RouteError(_route_code(route, 'DISPATCH_DENIED'))
+    # #4478: before the gate too, since a caller's gate may re-read its D6.
+    _worktree_check(route, worktree_check)
     try:
         decision = gate()
     except Exception:
@@ -1464,7 +1504,8 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
         shutil.rmtree(private_tmp, ignore_errors=True)
         if exc.code == 'ROUTE_OUTPUT_TOO_LARGE':
             exc.observed_facts.update(
-                _partial_work_facts(value['root'], snapshot, before, before_status_paths))
+                _partial_work_facts(value['root'], snapshot, before, before_status_paths,
+                                    route, worktree_check))
             if exc.execution_facts is None:
                 exc.execution_facts = _post_run_execution_facts(None, None, started, execute)
         raise
@@ -1505,6 +1546,9 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
         if (type(code) is not int or type(stdout) is not bytes or type(stderr) is not bytes or
                 len(stdout) > stdout_cap or len(stderr) > stderr_cap):
             raise RouteError(_route_code(route, 'RUNNER_RESULT_INVALID'))
+        # #4478: the Developer process has ended; a setting it wrote refuses
+        # here, before any Git reads the worktree after the run.
+        _worktree_check(route, worktree_check)
         try:
             after = snapshot(value['root'])
         except Exception as exc:
@@ -1615,7 +1659,8 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
     except RouteError as exc:
         if exc.code == 'ROUTE_OUTPUT_TOO_LARGE':
             exc.observed_facts.update(
-                _partial_work_facts(value['root'], snapshot, before, before_status_paths))
+                _partial_work_facts(value['root'], snapshot, before, before_status_paths,
+                                    route, worktree_check))
         if exc.execution_facts is None:
             exc.execution_facts = _post_run_execution_facts(code, stdout, started, execute)
         if exc.stderr_excerpt is None and type(stderr) is bytes:

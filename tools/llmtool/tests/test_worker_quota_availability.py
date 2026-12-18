@@ -438,6 +438,27 @@ class _CountingStore:
         self.observations.append(observation)
 
 
+_REAL_STORE_BINDING_PROJECT = cli._store_binding_project
+
+
+class _OwnTaskRead:
+    """A Task read that yields a readable own Task record (no project) for any id."""
+
+    def get(self, task_id):
+        return {'task_id': task_id}
+
+
+def _own_task_binding_project(args, store):
+    """The real _store_binding_project, reading the current id as an own Task (#4478 v92).
+
+    The route's other-session guard reads the Task to bind its D6; here that
+    read yields an own Task record, so the guard is the call of main and the
+    store under test is not read by it. The fail-closed branch for an
+    unreadable Task is left as it is.
+    """
+    return _REAL_STORE_BINDING_PROJECT(args, _OwnTaskRead())
+
+
 class NoAddedTaskReadTest(unittest.TestCase):
     """The observation wrapper adds no Task read before or after the route."""
 
@@ -447,6 +468,8 @@ class NoAddedTaskReadTest(unittest.TestCase):
         with mock.patch.object(cli, '_validate_acceptance_scope'), \
                 mock.patch.object(cli, '_check_delegate_repair_cap'), \
                 mock.patch.object(cli, '_delegate_timeout'), \
+                mock.patch.object(cli, '_store_binding_project',
+                                  side_effect=_own_task_binding_project), \
                 mock.patch.object(cli, 'run_task_opencode_delegate', side_effect=effect):
             return cli.run_task_delegate(args, store=store)
 

@@ -12,7 +12,8 @@ from unittest import mock
 
 from llmtool import task_submission_cli
 from llmtool.task_store import LLMToolError
-from test_delegate_cap_psc_original_3277 import _make_run, _make_store, _pm_response
+from test_delegate_cap_psc_original_3277 import (
+    _make_run, _make_store, _pm_response, patch_own_task_binding)
 
 _POLICY = {'repair_max': 5, 'test_fail_max': 5}
 _REQUIRED = 'DELEGATE_HIGH_DEBUG_TASK_REQUIRED'
@@ -38,6 +39,10 @@ def _repairs(first_index, previous, count):
 
 
 class DelegateDebugThresholdPscTests(unittest.TestCase):
+    def setUp(self):
+        # Own-mode Tasks the store does not hold: the binding reads an own Task (#4478 v92).
+        patch_own_task_binding(self)
+
     def _per_d6_root_cause_required(self, records, task_id='cur'):
         """True when the per-D6 gate asks for a root cause; False when it admits the run."""
         store = _make_store(records)

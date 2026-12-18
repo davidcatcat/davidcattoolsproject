@@ -143,6 +143,24 @@ def _task(route, *, project_id=None, request='bounded task'):
 
 
 class BoundaryCommonDirCallersTests(unittest.TestCase):
+    def _start_check_patches(self, registration, project_id):
+        """#4478 F1: the start binding of a project Task reads the root's Git
+        pointer and the registration by file reads, then checks the worktree.
+        The fixture root is not a real worktree, so all three are stand-ins;
+        the check must run on the registered root and common directory."""
+        if project_id is None:
+            return []
+
+        def check(checked, checked_project):
+            self.assertEqual((checked.root, checked.common_dir, checked_project),
+                             (registration.root, registration.common_dir, project_id))
+        return [
+            patch.object(task_submission_cli, '_git_pointer_common_dir',
+                         return_value=registration.common_dir),
+            patch.object(task_completion, 'read_d6_registration', return_value=registration),
+            patch.object(task_submission_cli, '_project_worktree_check', side_effect=check),
+        ]
+
     def _run_agy(self, *, project_id, common_dir='/project/.git'):
         task = _task('agy', project_id=project_id)
         store = _MemoryStore(task)
@@ -209,6 +227,7 @@ class BoundaryCommonDirCallersTests(unittest.TestCase):
             patch.object(task_submission_cli.shutil, 'which', return_value='/usr/bin/agy'),
             patch.object(task_submission_cli, 'for_platform', side_effect=recorder),
             patch.object(task_submission_cli, '_task_view', return_value={}),
+            *self._start_check_patches(registration, project_id),
         ]
         with contextlib.ExitStack() as stack:
             for item in patches:
@@ -300,6 +319,7 @@ class BoundaryCommonDirCallersTests(unittest.TestCase):
             patch.object(task_submission_cli.shutil, 'which', return_value='/usr/bin/claude'),
             patch.object(task_submission_cli, 'for_platform', side_effect=recorder),
             patch.object(task_submission_cli, '_task_view', return_value={}),
+            *self._start_check_patches(registration, project_id),
         ]
         if retry:
             patches.append(
