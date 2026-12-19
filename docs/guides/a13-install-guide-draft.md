@@ -2,12 +2,15 @@
 
 **Status: DRAFT. Not published. Nothing in this note is released.**
 
-This is a first draft only. It describes proposed version 1 behaviour from the
-design notes below. No npm package, install, Python probe, command run, or
-publication has occurred, and the read design notes do not establish that any
-command in this guide exists yet. The npm package name is shown only as
-`<PACKAGE_NAME>`; the real name is an Owner release decision. `llmtool` below
-is the CLI command name used by the proposed design, not the npm package name.
+This is a first draft only. It describes the version 1 pieces that are on main
+(the npm package files under `tools/llmtool/npm`, setup with its plan, apply,
+and guided form, and the fresh source check that admits a verified installed
+tree) together with the proposed behaviour from the design notes below. No npm
+package has been published and no install has been run on a clean machine; the
+read design notes do not establish that every command in this guide exists
+yet. The npm package name is shown only as `<PACKAGE_NAME>`; the real name is
+an Owner release decision. `llmtool` below is the CLI command name used by the
+proposed design, not the npm package name.
 
 Sources read for this draft:
 
@@ -356,6 +359,14 @@ permissions are an upper bound rather than authorization for an external write
 
 **Refusal:** `PROJECT_INPUT_REQUIRED` — a required new value or the
 confirmation is absent (A13.1 design §6.4).
+
+## Uninstalling
+
+`npm uninstall '<PACKAGE_NAME>'` (the package-name placeholder, as in Step 2)
+removes only the npm package tree and its command link. It runs no package
+script. It keeps every per-user configuration and state file, including
+`<home>/.config/llmtool` and its contents. This section adds the note from the
+uninstall addendum of pull request 4577.
 
 ## First run when no checks are configured (NOT_TESTED)
 
