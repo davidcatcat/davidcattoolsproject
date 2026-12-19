@@ -316,6 +316,142 @@ requested steps `not_attempted`).
   `USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH`, or
   `SETUP_PLAN_READER_NOT_SCOPED`) are reported on the failing step.
 
+## Choose models and roles after setup
+
+Per [A13.4 providers, models, and roles](../design/a13-4-providers-models-roles.md) (Option C), `setup` does not plan provider, model, or role choices beyond `agy` (and optionally updating an existing `gw-agent` profile). After a minimal setup, `<LLMTOOL_CLI> roles` exits `1` until the remaining Developer routes (`claude` and `gw-agent`) and the `roles` registry are configured.
+
+### Where Developer routes and the roles registry live
+
+`developer_routes/__init__.py` `load_route_config` (called with no explicit path) resolves `developer-routes.json` through `_default_route_config_path` and `config_override.resolve_config_resource`. A valid per-user `developer-routes.json` in the user configuration directory overrides the shipped default; if none exists, the shipped default is used, and resolver failures raise `ROUTE_CONFIG_UNAVAILABLE`. The exact path-resolution rules inside `config_override.resolve_config_resource` are UNKNOWN from the read code.
+
+`load_route_config` parses strict JSON via `_unique_config_pairs` (duplicate keys, non-finite constants, or unreadable or invalid JSON fail with `ROUTE_CONFIG_INVALID`).
+
+**Top-level `developer-routes.json` shape (`load_route_config`):**
+
+- Required keys: `schema_version` (integer `1`) and `routes` (mapping).
+- Optional keys: `roles` (mapping) and `remote_test_timeout` (integer `1` through `3600`). No other top-level keys are accepted.
+
+**`routes` mapping (`load_route_config`):**
+
+`routes` must contain `agy` and may contain only `agy`, `claude`, `gw-agent`, and `opencode`. Each route entry may also carry the optional `ROUTE_LIMIT_KEYS` (`default_timeout`, `max_timeout`, `max_diff_bytes`, `max_task_paths`, `max_prompt_bytes`); `default_timeout` and `max_timeout` must appear together (`_route_timeouts_ok`), and without them a route keeps the fixed 600-second default and maximum. The exact bounds checked by `max_diff_bytes_ok`, `max_task_paths_ok`, `max_prompt_bytes_ok`, and `HARD_TIMEOUT_CAP_SECONDS` in `developer_routes.base` are UNKNOWN from the read code.
+
+- **`agy` (required):** `executable` (`"agy"`), `default_model` (passing `_agy_model_ok`, which is `_developer_model_ok`), `default_effort` (`"minimal"`, `"low"`, `"medium"`, or `"high"`), `denied_dirs` (`[".gemini"]`), `state_dirs` (`{"policy": "private-temp-only"}`), and optional `allowed_models` (1 to 16 unique strings passing `_agy_model_ok`).
+- **`claude` (optional):** `executable` (`"claude"`), `default_model` (passing `_developer_model_ok`), `default_effort` (`"low"`, `"medium"`, `"high"`, `"xhigh"`, or `"max"`), `denied_dirs` (`[".claude"]`), `state_dirs` (`{"policy": "private-temp-only"}`), optional `allowed_models` (1 to 16 unique strings passing `_developer_model_ok`), and optional `claude_run_commands.SETTING_KEY` (validated by `claude_run_commands.setting_value_ok`; exact key name and accepted values are UNKNOWN from the read code).
+- **`gw-agent` (optional):** `package_path` (string starting with `/` or `~/`), `default_model` (string matching `[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}`), `allowed_models` (exact one-item list `[default_model]`), `default_effort` (`"minimal"`, `"low"`, `"medium"`, or `"high"`), `profile_name` (non-empty string), `profile` (mapping containing `auth_env` equal to `null` or `"GW_AGENT_API_KEY"`, and `model` equal to `default_model`; any additional profile keys read at runtime are UNKNOWN here), `authorization_ref` (non-empty string after stripping), `allowed_data_classes` (non-empty list of unique non-empty strings), and `budgets` (passing `_gw_agent_budgets_ok` with direct token limits or profile-based multipliers).
+- **`opencode` (optional):** `executable` (`"opencode"`), `default_model` (passing `_opencode_model_ok`: 1 to 128 characters in `provider/name` form with optional `#variant`, no `://`, `..`, `\n`, or `\r`), `default_effort` (`"low"`, `"medium"`, or `"high"`), and optional `allowed_models` (1 to 16 unique strings passing `_opencode_model_ok`).
+
+For `agy` and `claude`, `_developer_model_ok` requires a lower-case generic model id (max 128 characters, no `://` or `..`) whose `model_family` is known (`claude`, `gemini`, `codex`, `qwen`, `deepseek`, `kimi`, `glm`, `llama`, `mistral`, or `grok`, with no conflicting vendor markers). `check_route_model` admits any model passing the route's format and family check (`_gw_agent_model_ok` also accepts `"gw"`); `allowed_models` is validated for shape when present, not used as a membership list (except `gw-agent`, where `load_route_config` requires `[default_model]`).
+
+**`roles` registry (`_role_models`, `_ROLE_MODEL_CHECKS`, `check_registry_role_model`):**
+
+- When present, `roles` must name **exact** entries for all five canonical roles: `codex-reviewer`, `claude-reviewer`, `agy-reviewer`, `codex-debug`, and `claude-debug`.
+- Each entry may carry only `default_model`, `allowed_models`, and `timeout`, and must include at least one of `default_model` or `allowed_models` (`registry_default_model` selects `default_model` when present, else the first `allowed_models` item). `timeout` must be an integer from `1` through `HARD_TIMEOUT_CAP_SECONDS`.
+- Accepted model families (lower-case, no provider prefix, no foreign family markers):
+  - `codex-reviewer` and `codex-debug` (`_codex_role_model_ok`): Codex/GPT family (`(?:gpt|codex)-[a-z0-9][a-z0-9.-]{0,120}`, no `claude` or `anthropic`).
+  - `claude-reviewer`, `agy-reviewer`, and `claude-debug` (`_claude_role_model_ok`): Claude family (`claude-[a-z0-9][a-z0-9.-]{0,120}`, no `gpt`, `codex`, or `openai`).
+- `check_registry_role_model` admits any model of the role's family (`allowed_models` is not a membership list).
+
+### Where per-user role and account settings live
+
+`role_config.py` `resolve_role` loads per-user YAML through `_load_user`, which calls `config.user_config_path` and `config._read_yaml`. The exact file path and filename returned by `config.user_config_path` are UNKNOWN from the read code.
+
+`role_config.py` `validate_role_config` accepts:
+
+- `accounts` (mapping): each entry name matches `[A-Za-z0-9][A-Za-z0-9_-]{0,63}` and must have **exact** keys `kind` (`"claude"` or `"codex"`) and `config_dir`. During `resolve_role`, `_validate_account_dir` checks `config_dir` as metadata only (an absolute path to an existing, non-symlink directory owned by the current user and not group- or world-writable); its contents are never read.
+- `roles` (mapping): each entry may carry only `provider` (`"claude"` or `"codex"`), `provider_profile` (name string), `account` (must exist in `accounts`), `model` (safe text, 1–256 characters), and `effort` (safe text, 1–256 characters). When both `account` and `provider` are set, `provider` must match the account's `kind`.
+- `pm_runtime` (legacy mapping, optional): `claude_config_dir` used for `pm` when no `account` is set.
+
+`resolve_role` resolves in order: CLI overrides > environment overrides (`_env_values`, reading `LLMTOOL_ROLE_<ROLE>_` for `PROVIDER`, `PROVIDER_PROFILE`, `ACCOUNT`, `MODEL`, `EFFORT`) > user config `roles` (or legacy alias `reviewer` mapped to `claude-reviewer`) > `developer-routes.json` route or registry default. `ROUTE_ROLES` binds `agy-developer` to `agy`, `claude-developer` to `claude`, and `gw-agent-developer` to `gw-agent`; `codex-developer`, `opencode-developer`, and `pm` are in `KNOWN_ROLES` with no route or registry entry in the read code (how `opencode-developer` is expected to resolve a route default is UNKNOWN).
+
+### No credentials in configuration files
+
+No credential value belongs in `developer-routes.json` or the `role_config.py` user file. In `developer-routes.json`, `gw-agent` `profile.auth_env` accepts only `null` or the environment-variable name `"GW_AGENT_API_KEY"`. In `role_config.py`, `accounts.<name>.config_dir` is only a directory path whose metadata is checked by `_validate_account_dir`.
+
+### Synthetic example accepted by the loaders
+
+The following `developer-routes.json` example uses synthetic model ids of the required families and passes `developer_routes/__init__.py` `load_route_config`:
+
+```json
+{
+  "schema_version": 1,
+  "routes": {
+    "agy": {
+      "executable": "agy",
+      "default_model": "gemini-example",
+      "default_effort": "medium",
+      "denied_dirs": [".gemini"],
+      "state_dirs": { "policy": "private-temp-only" }
+    },
+    "claude": {
+      "executable": "claude",
+      "default_model": "claude-example",
+      "default_effort": "medium",
+      "denied_dirs": [".claude"],
+      "state_dirs": { "policy": "private-temp-only" }
+    },
+    "gw-agent": {
+      "package_path": "/opt/example/gw-agent",
+      "default_model": "gemini-example",
+      "allowed_models": ["gemini-example"],
+      "default_effort": "medium",
+      "profile_name": "example-profile",
+      "profile": {
+        "auth_env": null,
+        "model": "gemini-example"
+      },
+      "authorization_ref": "example-auth-ref",
+      "allowed_data_classes": ["SYNTHETIC"],
+      "budgets": {
+        "max_turns": 10,
+        "max_input_tokens": 100000,
+        "max_output_tokens": 4096,
+        "max_wall_seconds": 3600,
+        "max_tool_result_bytes": 65536,
+        "max_sent_bytes": 1048576
+      }
+    },
+    "opencode": {
+      "executable": "opencode",
+      "default_model": "example-provider/claude-example",
+      "default_effort": "medium"
+    }
+  },
+  "roles": {
+    "codex-reviewer": { "default_model": "gpt-example" },
+    "claude-reviewer": { "default_model": "claude-example" },
+    "agy-reviewer": { "default_model": "claude-example" },
+    "codex-debug": { "default_model": "gpt-example" },
+    "claude-debug": { "default_model": "claude-example" }
+  }
+}
+```
+
+Optional per-user role and account overrides accepted by `role_config.py` `validate_role_config` (with `config_dir` pointing to an existing private directory owned by the current user):
+
+```yaml
+accounts:
+  example-claude:
+    kind: claude
+    config_dir: /path/to/private/claude-config
+roles:
+  claude-developer:
+    account: example-claude
+  codex-developer:
+    provider: codex
+    model: gpt-example
+    effort: medium
+```
+
+### Check the result with `llmtool roles`
+
+**Command (unresolved template):**
+
+```sh
+<LLMTOOL_CLI> roles
+```
+
+`roles_cli.py` `run_roles` (via `role_lines`) is read-only: it writes no configuration and never prints `config_dir` paths, credentials, or other account data. It resolves every role in `KNOWN_ROLES` plus any roles named in the user config and prints one tab-separated line per role (`role`, `provider`, `account`, `model`, `effort`, `source`, `model_source`, with `-` for unset fields), or `role`, `ERROR`, `<CODE>` when a role fails. It exits `0` when every role resolves and `1` when any role fails.
+
 ## Step 6: Register a project
 
 **Command (unresolved template):**
