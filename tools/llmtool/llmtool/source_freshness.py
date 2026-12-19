@@ -44,6 +44,16 @@ _ERROR_CODES = {
 _SHA = re.compile(r'[0-9a-f]{40}\Z')
 _JSON_BLOB = re.compile(r'^tools/llmtool/[^/]+\.json\Z')
 _PIN_FIELDS = {'schema_version', 'approved_sha', 'previous_sha', 'approved_at'}
+# Installed-artifact gate (A13.4): file names in the packed tree and read bounds.
+_METADATA_NAME = 'install-metadata.json'
+_MANIFEST_NAME = 'artifact-manifest.json'
+_PACKAGE_JSON_NAME = 'package.json'
+_METADATA_LIMIT = 64 * 1024
+_PACKAGE_JSON_LIMIT = 1024 * 1024
+_MANIFEST_LIMIT = 64 * 1024 * 1024
+# Fixed values of artifact_freshness, kept here so the source path imports nothing new.
+_ARTIFACT_FRESH = 'FRESH'
+_ARTIFACT_FRESHNESS_UNKNOWN = 'LLMTOOL_ARTIFACT_FRESHNESS_UNKNOWN'
 
 
 def pin_path():
@@ -243,12 +253,155 @@ def source_freshness():
         return 'UNKNOWN'
 
 
+def _read_regular(path, limit):
+    """Return the bytes of one regular, non-symlink file of at most ``limit`` bytes.
+
+    Any other file, an oversize file or a read failure raises ValueError with
+    a fixed message that names no path.
+    """
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError('unreadable file') from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError('invalid file')
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ValueError('oversize file')
+            chunks.append(chunk)
+    except OSError as exc:
+        raise ValueError('unreadable file') from exc
+    finally:
+        os.close(fd)
+    return b''.join(chunks)
+
+
+def _read_json(path, limit):
+    """Parse one bounded JSON file with unique keys; ValueError on any refusal."""
+    raw = _read_regular(path, limit)
+    try:
+        return json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_object)
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError('invalid json') from exc
+
+
+def _observed_identity(tree_root):
+    """Read the packed tree's name, version and verified manifest digest.
+
+    ``integrity`` is the SHA-256 of ``artifact-manifest.json`` only when every
+    file the manifest lists matches on disk; otherwise it, like an unreadable
+    name or version, is None, which check_artifact_identity treats as a
+    mismatch. Nothing is written.
+    """
+    from . import artifact_manifest
+
+    observed = {'name': None, 'version': None, 'integrity': None}
+    try:
+        package = _read_json(tree_root / _PACKAGE_JSON_NAME, _PACKAGE_JSON_LIMIT)
+    except ValueError:
+        package = None
+    if type(package) is dict:
+        observed['name'] = package.get('name')
+        observed['version'] = package.get('version')
+    try:
+        manifest = _read_regular(tree_root / _MANIFEST_NAME, _MANIFEST_LIMIT)
+    except ValueError:
+        manifest = None
+    if (manifest is not None and
+            artifact_manifest.verify_manifest(str(tree_root), manifest) ==
+            artifact_manifest.ARTIFACT_VERIFY_MATCH):
+        observed['integrity'] = hashlib.sha256(manifest).hexdigest()
+    return observed
+
+
+def _artifact_status():
+    """Return None when the source check decides, else a fixed artifact status.
+
+    Explicit install metadata is looked for in the two places beside the
+    package that doctor reads (doctor._check_install_mode). With none, None is
+    returned and the source check runs as before; a missing Git directory
+    alone never selects installed mode. With metadata, decide_install_mode
+    decides with the real Git-directory presence: source mode returns None,
+    a refusal returns its LLMTOOL_ARTIFACT_* code, and installed mode returns
+    decide_artifact_freshness for the recorded and observed identity (FRESH
+    or a fixed LLMTOOL_ARTIFACT_* code).
+    """
+    try:
+        package_file = Path(llmtool.__file__).resolve()
+        package_dir = package_file.parent
+        candidates = (package_dir / _METADATA_NAME, package_dir.parent / _METADATA_NAME)
+        found = next((path for path in candidates if os.path.lexists(path)), None)
+    except (OSError, RuntimeError, ValueError):
+        # The source check meets the same failure and reports UNKNOWN.
+        return None
+    if found is None:
+        return None
+
+    from . import artifact_freshness, artifact_identity, install_mode
+
+    try:
+        try:
+            metadata = _read_json(found, _METADATA_LIMIT)
+        except ValueError:
+            return install_mode.ARTIFACT_METADATA_INVALID
+        # Packed layout: <tree>/python/llmtool/__init__.py. The source layout's
+        # checkout root (<repo>/tools/llmtool/llmtool/__init__.py) is the one
+        # doctor and source_freshness use; a Git directory at either conflicts.
+        tree_root = package_dir.parents[1]
+        git_roots = [tree_root]
+        if len(package_file.parents) > 3:
+            git_roots.append(package_file.parents[3])
+        has_git_dir = any(os.path.lexists(root / '.git') for root in git_roots)
+        try:
+            decision = install_mode.decide_install_mode(metadata, has_git_dir=has_git_dir)
+        except LLMToolError as exc:
+            code = getattr(exc, 'completion_code', None)
+            if code in install_mode.ARTIFACT_ERROR_CODES:
+                return code
+            return install_mode.ARTIFACT_METADATA_INVALID
+        if decision.mode is install_mode.InstallMode.SOURCE:
+            return None
+        record = {
+            'name': decision.package_name,
+            'version': decision.package_version,
+            'integrity': decision.artifact_digest,
+        }
+        identity = artifact_identity.check_artifact_identity(
+            record, _observed_identity(tree_root))
+        return artifact_freshness.decide_artifact_freshness(decision, identity)
+    except (OSError, RuntimeError, ValueError, IndexError, TypeError):
+        return artifact_freshness.LLMTOOL_ARTIFACT_FRESHNESS_UNKNOWN
+
+
 def require_fresh_source():
-    """Refuse stale source unless an explicit emergency/test override is set."""
-    status = source_freshness()
-    if status == 'OK':
-        return status
-    code = _ERROR_CODES.get(status, _ERROR_CODES['UNKNOWN'])
+    """Refuse stale source unless an explicit emergency/test override is set.
+
+    With install metadata the installed-artifact gate decides (_artifact_status);
+    otherwise the source check decides exactly as before. Every refusal names
+    only its fixed code.
+    """
+    artifact_status = _artifact_status()
+    if artifact_status is None:
+        status = source_freshness()
+        if status == 'OK':
+            return status
+        code = _ERROR_CODES.get(status, _ERROR_CODES['UNKNOWN'])
+    else:
+        if artifact_status == _ARTIFACT_FRESH:
+            return artifact_status
+        status = artifact_status
+        code = (artifact_status if type(artifact_status) is str and
+                artifact_status.startswith('LLMTOOL_ARTIFACT_')
+                else _ARTIFACT_FRESHNESS_UNKNOWN)
     if os.environ.get('LLMTOOL_ALLOW_STALE_SOURCE') == '1':
         warnings.warn(f'{code}: source freshness check overridden', RuntimeWarning,
                       stacklevel=2)
