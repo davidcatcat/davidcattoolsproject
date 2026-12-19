@@ -25,10 +25,17 @@ with exit 1.
 from __future__ import annotations
 
 import os
+from posixpath import dirname
 import sys
 
-from . import lifecycle_backup, lifecycle_inventory, lifecycle_restore
-from .user_config_paths import UserConfigDirError
+from . import (
+    config,
+    config_dir_agreement,
+    lifecycle_backup,
+    lifecycle_inventory,
+    lifecycle_restore,
+)
+from .user_config_paths import UserConfigDirError, user_config_dir
 
 COMMAND = 'lifecycle'
 LIFECYCLE_FAILED = 'LLMTOOL_LIFECYCLE_FAILED'
@@ -93,6 +100,20 @@ def _format_inventory_line(entry):
     )
 
 
+def _format_agreement_line(config_path, result, environ, home):
+    """Format the config directory resolver agreement line."""
+    line = 'config_dir_agreement: ' + _printable(result)
+    if result == config_dir_agreement.DIFFER:
+        line += (
+            ' (config_dir='
+            + _printable(dirname(str(config_path)))
+            + ', user_config_dir='
+            + _printable(user_config_dir(environ, home))
+            + ')'
+        )
+    return line
+
+
 def _run_action(args, *, home, environ):
     action = getattr(args, 'action', None)
     if action not in _ACTIONS:
@@ -101,6 +122,11 @@ def _run_action(args, *, home, environ):
     if action == 'inventory':
         entries = lifecycle_inventory.inventory_per_user_files(environ, home)
         lines = [_format_inventory_line(entry) for entry in entries]
+        config_path = config.user_config_path(home)
+        result = config_dir_agreement.config_dir_agreement(
+            config_path, environ, home
+        )
+        lines.append(_format_agreement_line(config_path, result, environ, home))
         return lines, 0
 
     if action == 'backup':
