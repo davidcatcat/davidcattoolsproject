@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from llmtool import github_identity
 from llmtool import remote_test
 from llmtool import selfdev_test_backend
 from llmtool import task_advance
@@ -94,6 +95,8 @@ def _pre_review_action(record, cfg):
 
 class HostedRunInProgressTests(unittest.TestCase):
     def setUp(self):
+        github_identity.set_test_login_seam("fixture-owner", "fixture-ai")
+        self.addCleanup(github_identity.clear_test_login_seam)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
         self.cfg = _write_config(self.temp_dir.name)
