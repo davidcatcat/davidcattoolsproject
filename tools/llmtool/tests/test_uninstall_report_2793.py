@@ -15,7 +15,10 @@ import unittest
 from unittest.mock import patch
 
 import llmtool
-from llmtool import cli, setup_data_dirs, source_freshness, uninstall_report
+from llmtool import (
+    cli, lifecycle_inventory, setup_data_dirs, source_freshness, uninstall_report)
+from llmtool.user_config_paths import (
+    CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE, XDG_CONFIG_HOME_ENV, UserConfigDirError)
 
 
 _PACK_MANIFEST = Path(__file__).resolve().parents[1] / 'npm' / 'pack_manifest.py'
@@ -102,6 +105,15 @@ class UninstallReportTests(unittest.TestCase):
                     else 'absent')
                 for entry in plan.entries]
 
+    def _config_dir(self):
+        return self.home / '.config' / 'llmtool'
+
+    def _expected_file_lines(self, states=None):
+        states = states or {}
+        return ['file %s: %s (%s)' % (name, self._config_dir() / name,
+                                      states.get(name, 'absent'))
+                for name in lifecycle_inventory.PER_USER_FILES]
+
     def test_source_checkout_with_missing_directories(self):
         self._use_package(self.source_package)
         self.assertIsNone(source_freshness.install_state())
@@ -113,6 +125,7 @@ class UninstallReportTests(unittest.TestCase):
             'llmtool version: ' + llmtool.__version__,
             'install state: source checkout',
             *self._expected_directory_lines(),
+            *self._expected_file_lines(),
             'install metadata: absent (looked at %s, %s)' % candidates,
             uninstall_report.CLOSING_LINE,
         ])
@@ -133,6 +146,54 @@ class UninstallReportTests(unittest.TestCase):
         lines = out.splitlines()
         self.assertEqual(lines[2:6], self._expected_directory_lines(present_paths=(config_dir,)))
         self.assertIn('directory config: %s (present)' % config_dir, lines)
+
+    def test_per_user_files_in_every_state_between_directories_and_metadata(self):
+        self._use_package(self.source_package)
+        config_dir = self._config_dir()
+        current = self.home
+        for part in config_dir.relative_to(self.home).parts:
+            current = current / part
+            current.mkdir()
+            current.chmod(0o700)
+        marker = 'synthetic-content-marker'
+        li = lifecycle_inventory
+        (config_dir / li.CONFIG_FILE).write_text('label: %s\n' % marker)
+        (config_dir / li.POLICY_FILE).write_text(
+            json.dumps({'schema_version': 2, 'label': marker}))
+        (config_dir / li.ROUTES_FILE).write_text('{not valid json ' + marker)
+        outside = self.base / 'outside.json'
+        outside.write_text(json.dumps({'schema_version': 7, 'label': marker}))
+        (config_dir / li.SINGLE_AI_MODE_FILE).symlink_to(outside)
+        code, out, err = self._run()
+        self.assertEqual((code, err), (0, ''))
+        lines = out.splitlines()
+        self.assertEqual(lines[2:6], self._expected_directory_lines(
+            present_paths=(config_dir,)))
+        self.assertEqual(lines[6:14], self._expected_file_lines({
+            li.CONFIG_FILE: 'unversioned',
+            li.POLICY_FILE: 'versioned, schema version 2',
+            li.ROUTES_FILE: 'unreadable',
+            li.SINGLE_AI_MODE_FILE: 'refused',
+        }))
+        self.assertTrue(lines[14].startswith('install metadata: '))
+        self.assertEqual(lines[15:], [uninstall_report.CLOSING_LINE])
+        # No file content and no value other than the integer version is printed.
+        self.assertNotIn(marker, out)
+        self.assertNotIn('schema version 7', out)
+
+    def test_inventory_failure_prints_one_fixed_code(self):
+        self._use_package(self.source_package)
+        for label, env_update, inventory_patch in (
+                ('relative XDG_CONFIG_HOME', {XDG_CONFIG_HOME_ENV: 'relative/cfg'}, None),
+                ('inventory raises', {}, patch.object(
+                    lifecycle_inventory, 'inventory_per_user_files',
+                    side_effect=UserConfigDirError(CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE)))):
+            with self.subTest(case=label):
+                self.env = {'HOME': str(self.home), **env_update}
+                with inventory_patch or contextlib.nullcontext():
+                    code, out, err = self._run()
+                self.assertEqual((code, out), (1, ''))
+                self.assertEqual(err, 'llmtool: LLMTOOL_UNINSTALL_REPORT_FAILED\n')
 
     def test_installed_tree_fresh_and_refusal(self):
         self._use_package(self.packed_package)
