@@ -68,6 +68,13 @@
 - **處理：** 跟進在 [Issue #3094](https://github.com/davidcatcat/davidcattoolsproject/issues/3094)、[PR #4627](https://github.com/davidcatcat/davidcattoolsproject/pull/4627)（2026-12-19 合併）：這三個模組現在能在 3.9 上載入；加上一個靜態測試（`tools/llmtool/tests/test_python39_import_floor_3094.py` 的 `python39_problems`／`test_package_files_load_on_python39`）遍歷整個 package、對任何 3.10 才有的寫法直接失敗；之後在 3.9 上再做一次全新的 clean-machine run，`llmtool --help` 與 `--version` 都通過。
 - **教訓：** 當 CI 的 Python 比宣告的下限新，唯一可靠的防線是一項靜態檢查，或是在下限版本上真的跑一次；CI 的綠燈只證明 CI 那個版本能載入，不代表宣告的下限能載入。
 
+## L10 — CI 會在第一個失敗就停下時，一次紅 run 看不到完整清單
+
+- **症狀：** 2026-12-19，[PR #4621](https://github.com/davidcatcat/davidcattoolsproject/pull/4621) 與 [PR #4623](https://github.com/davidcatcat/davidcattoolsproject/pull/4623) 各需要連續好幾輪 spec 修正；每一輪 Linux CI run 都出現新的失敗測試模組、一次最多三個，完整清單一直拿不到。
+- **證據：** 原因是 Linux CI workflow 的 Offline test shard step 以 bash 加 `-e` 在迴圈裡逐個執行模組，三個 shard 都在碰到第一個失敗的模組時就停止，其後的模組根本沒有被執行，所以每輪 CI 只「揭露」各 shard 的第一個失敗、最多三個。第一次想取得完整清單的嘗試，把兩個 pull request 的全部模組在同一台機器上同時執行，兩組 run 互相干擾，失敗既會多出、也會被遮住。
+- **處理：** 改為把每個模組一次只跑一個、從不並行，先在各 pull request 的 head 上全部跑過，再把每個失敗模組放到 merge base 上重跑，只保留在 head 失敗、在 base 通過的模組；`scripts/` 底下的測試也一併納入，因為 shard 也會執行它們。Owner 另准了一項變更（[Issue #4631](https://github.com/davidcatcat/davidcattoolsproject/issues/4631)），讓 shard 跑完所有模組、把全部失敗留到最後一併回報。
+- **教訓：** 當一個 CI job 可能在第一個失敗就停止，一次紅 run 不等於完整清單；寫任何修正之前，先以逐模組的串列 run 對 merge base 取得完整清單；同一台機器上絕不同時跑兩趟這樣的排查。
+
 ## 已完成與待追蹤
 
 - **DONE：** Claude 修復、Codex 對新 HEAD 獨立 Review `APPROVE`、PR #100 合併 main `2cd337e...`，新 [main CI](https://github.com/davidcatcat/davidcattoolsproject/actions/runs/38082328745) `SUCCESS`。
