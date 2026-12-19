@@ -73,11 +73,14 @@ class SetupCliTests(unittest.TestCase):
         with patch.object(doctor, 'readiness', return_value=READY):
             expected = setup_plan.build_setup_plan(home=self.home, environ=self.env)
         lines = out.strip().splitlines()
-        self.assertEqual(lines[0], 'step=user_config state=not_requested')
-        self.assertEqual(lines[1], 'step=project_register state=not_requested')
-        self.assertEqual(lines[2], 'readiness=ready degraded=no required_failures=none')
-        self.assertEqual(lines[3], 'appliable=yes')
-        self.assertEqual(lines[4], 'plan_digest=' + expected.digest)
+        self.assertEqual(
+            lines[0],
+            'step=data_directories state=planned digest=' + expected.steps[0].digest)
+        self.assertEqual(lines[1], 'step=user_config state=not_requested')
+        self.assertEqual(lines[2], 'step=project_register state=not_requested')
+        self.assertEqual(lines[3], 'readiness=ready degraded=no required_failures=none')
+        self.assertEqual(lines[4], 'appliable=yes')
+        self.assertEqual(lines[5], 'plan_digest=' + expected.digest)
 
     def test_user_config_and_project_show_digests_and_combined_digest(self):
         user_file = self.base / 'user-config.json'
@@ -110,9 +113,12 @@ class SetupCliTests(unittest.TestCase):
         user_digest = user_config_plan.build_user_config_plan(
             user_bytes, env=self.env, home=str(self.home)).plan_digest
         lines = out.strip().splitlines()
-        self.assertEqual(lines[0], f'step=user_config state=planned digest={user_digest}')
-        self.assertEqual(lines[1], f'step=project_register state=planned digest={"f" * 64}')
-        self.assertEqual(lines[4], 'plan_digest=' + expected.digest)
+        self.assertEqual(
+            lines[0],
+            f'step=data_directories state=planned digest={expected.steps[0].digest}')
+        self.assertEqual(lines[1], f'step=user_config state=planned digest={user_digest}')
+        self.assertEqual(lines[2], f'step=project_register state=planned digest={"f" * 64}')
+        self.assertEqual(lines[5], 'plan_digest=' + expected.digest)
 
     def test_refused_steps_show_refusal_codes_and_exit_one(self):
         user_file = self.base / 'bad-user.json'
@@ -131,15 +137,17 @@ class SetupCliTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(err, '')
         lines = out.strip().splitlines()
+        self.assertTrue(
+            lines[0].startswith('step=data_directories state=planned digest='))
         self.assertEqual(
-            lines[0],
+            lines[1],
             'step=user_config state=refused refusal=USER_CONFIG_PLAN_INPUT_NOT_JSON',
         )
         self.assertEqual(
-            lines[1],
+            lines[2],
             'step=project_register state=refused refusal=PROJECT_CONFIG_INVALID',
         )
-        self.assertEqual(lines[3], 'appliable=no')
+        self.assertEqual(lines[4], 'appliable=no')
 
     def test_json_output_and_appliable_exit_status(self):
         with patch.object(doctor, 'readiness', return_value=NOT_READY_REQUIRED):
@@ -153,6 +161,8 @@ class SetupCliTests(unittest.TestCase):
             'appliable': False,
             'digest': expected.digest,
             'steps': [
+                {'name': 'data_directories', 'state': 'planned',
+                 'digest': expected.steps[0].digest},
                 {'name': 'user_config', 'state': 'not_requested'},
                 {'name': 'project_register', 'state': 'not_requested'},
             ],
@@ -212,6 +222,7 @@ class SetupCliTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(err, '')
         self.assertEqual(out.strip().splitlines(), [
+            'step=data_directories result=applied',
             'step=user_config result=applied',
             'step=project_register result=not_requested',
         ])
@@ -222,7 +233,7 @@ class SetupCliTests(unittest.TestCase):
         self.assertEqual(code2, 0, err2)
         self.assertEqual(err2, '')
         lines = out2.strip().splitlines()
-        self.assertEqual(lines[0].split()[0:2],
+        self.assertEqual(lines[1].split()[0:2],
                          ['step=user_config', 'state=planned'])
         self.assertNotEqual(lines[-1], 'plan_digest=' + digest)
 
@@ -238,6 +249,7 @@ class SetupCliTests(unittest.TestCase):
         self.assertEqual(json.loads(out), {
             'schema_version': 1,
             'steps': [
+                {'name': 'data_directories', 'result': 'applied'},
                 {'name': 'user_config', 'result': 'applied'},
                 {'name': 'project_register', 'result': 'not_requested'},
             ],
@@ -296,6 +308,7 @@ class SetupCliTests(unittest.TestCase):
                 ['--apply', '--plan-digest', digest, *argv])
         self.assertEqual(code, 1)
         self.assertEqual(out.strip().splitlines(), [
+            'step=data_directories result=applied',
             'step=user_config result=applied',
             'step=project_register result=refused refusal=TRUST_CHANGED_DURING_RUN',
         ])
