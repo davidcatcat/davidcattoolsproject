@@ -8,6 +8,7 @@ This is an index of the PM guides in this folder.
 - [A Developer run ended BLOCKED and names files outside its lists](pm-developer-blocked-scope.md)
 - [A first run whose output was rejected](pm-first-run-output-rejected.md)
 - [An OpenCode Developer run failed and did no work](pm-opencode-run-failed-no-work.md)
+- [An idle note was refused: the PM-needed check could not be read](pm-idle-note-unreadable.md)
 - [Recovering an interrupted Claude repair start](pm-recover-interrupted-claude-repair-start.md)
 
 ## Tests and checks
