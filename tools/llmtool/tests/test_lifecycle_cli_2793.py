@@ -102,7 +102,8 @@ class LifecycleCliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(stderr, '')
         lines = stdout.splitlines()
-        self.assertEqual(len(lines), len(li.PER_USER_FILES))
+        self.assertEqual(len(lines), len(li.PER_USER_FILES) + 1)
+        self.assertEqual(lines[-1], 'config_dir_agreement: AGREE')
 
         by_name = {
             line.split(':', 1)[0]: line
@@ -119,6 +120,35 @@ class LifecycleCliTests(unittest.TestCase):
         self.assertIn(li.STATE_ABSENT, by_name[li.ROUTES_FILE])
         self.assertNotIn('synthetic-policy-value', stdout)
         self.assertNotIn('active_provider', stdout)
+
+    def test_inventory_reports_differ_with_both_directories_printable(self):
+        alt_config_dir = self.tmp / 'alt\x07config'
+        parser = self._new_parser()
+        code, stdout, stderr = self._run(
+            parser.parse_args(['lifecycle', 'inventory']),
+            environ={XDG_CONFIG_HOME_ENV: str(alt_config_dir)},
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, '')
+        lines = stdout.splitlines()
+        self.assertEqual(len(lines), len(li.PER_USER_FILES) + 1)
+        agreement = lines[-1]
+        self.assertIn('DIFFER', agreement)
+        self.assertIn(str(self.cfg_dir), agreement)
+        self.assertIn(str(alt_config_dir).replace('\x07', '?'), agreement)
+        self.assertNotIn('\x07', agreement)
+        self.assertFalse(alt_config_dir.exists())
+
+    def test_inventory_reports_xdg_invalid_from_agreement(self):
+        parser = self._new_parser()
+        with mock.patch.object(li, 'inventory_per_user_files', return_value=()):
+            code, stdout, stderr = self._run(
+                parser.parse_args(['lifecycle', 'inventory']),
+                environ={XDG_CONFIG_HOME_ENV: 'relative/path'},
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, '')
+        self.assertEqual(stdout, 'config_dir_agreement: XDG_INVALID\n')
 
     def test_backup_check_and_restore_round_trip(self):
         orig_cfg = b'active_provider: default\n'
