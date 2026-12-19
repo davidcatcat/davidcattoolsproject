@@ -91,6 +91,8 @@ class SetupGuidedTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(err, '')
         self.assertIn(setup_cli._format_text(expected_plan), out)
+        self.assertIn('step=data_directories state=planned', out)
+        self.assertIn('step=data_directories result=applied', out)
         guided_files = snapshot(self.home)
 
         other_home = self.base / 'other-home'

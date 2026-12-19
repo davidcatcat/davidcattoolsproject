@@ -25,7 +25,7 @@ import json
 import os
 from typing import NamedTuple
 
-from . import doctor, project_register_plan, user_config_plan
+from . import doctor, project_register_plan, setup_data_dirs, user_config_plan
 from .config_override import ConfigOverrideError
 from .developer_routes import RouteError
 from .project_github_user import ProjectGitHubUserError
@@ -35,10 +35,11 @@ from .trust import TrustError
 
 SETUP_PLAN_READER_NOT_SCOPED = 'SETUP_PLAN_READER_NOT_SCOPED'
 
+DATA_DIRECTORIES_STEP = 'data_directories'
 USER_CONFIG_STEP = 'user_config'
 PROJECT_REGISTER_STEP = 'project_register'
 #: The fixed step order.
-STEPS = (USER_CONFIG_STEP, PROJECT_REGISTER_STEP)
+STEPS = (DATA_DIRECTORIES_STEP, USER_CONFIG_STEP, PROJECT_REGISTER_STEP)
 
 NOT_REQUESTED = 'not_requested'
 PLANNED = 'planned'
@@ -109,6 +110,16 @@ class _UnscopedReaders:
     make_github_user_reader = refuse
 
 
+def _data_directories_step(environ, home):
+    try:
+        plan = setup_data_dirs.plan_data_directories(home=home, environ=environ)
+    except setup_data_dirs.DataDirsError as error:
+        return SetupStep(DATA_DIRECTORIES_STEP, refusal=error.code)
+    if plan.refusal is not None:
+        return SetupStep(DATA_DIRECTORIES_STEP, plan=plan, refusal=plan.refusal)
+    return SetupStep(DATA_DIRECTORIES_STEP, plan=plan, digest=plan.plan_digest)
+
+
 def _user_config_step(input_bytes, environ, home):
     if input_bytes is None:
         return SetupStep(USER_CONFIG_STEP)
@@ -157,12 +168,14 @@ def build_setup_plan(*, home, environ, user_config=None, registration=None):
     """
     home = os.fspath(home)
     readiness = doctor.readiness(home=home, environ=environ)
-    steps = (_user_config_step(user_config, environ, home),
+    steps = (_data_directories_step(environ, home),
+             _user_config_step(user_config, environ, home),
              _project_register_step(registration, home))
     return SetupPlan(steps, readiness, _combined_digest(steps))
 
 
 __all__ = [
+    'DATA_DIRECTORIES_STEP',
     'NOT_REQUESTED',
     'PLANNED',
     'PROJECT_REGISTER_STEP',

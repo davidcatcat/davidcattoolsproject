@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from llmtool import doctor, project_register_plan, setup_plan, user_config_plan
+from llmtool import (doctor, project_register_plan, setup_data_dirs, setup_plan,
+                     user_config_plan)
 from llmtool.trust import TrustError
 
 MARKER = 'input-value-marker'
@@ -76,19 +77,23 @@ class SetupPlanTests(unittest.TestCase):
         self.assertFalse(config_dir.exists())
         self.assertEqual(list(self.home.iterdir()), [])
         self.assertEqual([(step.name, step.state) for step in plan.steps], [
-            ('user_config', 'planned'), ('project_register', 'not_requested')])
-        self.assertEqual(plan.steps[0].digest, user_config_plan.build_user_config_plan(
+            ('data_directories', 'planned'), ('user_config', 'planned'),
+            ('project_register', 'not_requested')])
+        self.assertEqual(plan.steps[0].digest, setup_data_dirs.plan_data_directories(
+            home=str(self.home), environ=self.env).plan_digest)
+        self.assertEqual(plan.steps[1].digest, user_config_plan.build_user_config_plan(
             raw, env=self.env, home=str(self.home)).plan_digest)
 
     def test_a_refused_step_hides_no_other_and_is_not_appliable(self):
         plan = self.build(user_config=b'not json',
                           registration=setup_plan.Registration('Bad Key', ''))
         self.assertEqual([step.refusal for step in plan.steps], [
-            'USER_CONFIG_PLAN_INPUT_NOT_JSON', 'PROJECT_KEY_INVALID'])
+            None, 'USER_CONFIG_PLAN_INPUT_NOT_JSON', 'PROJECT_KEY_INVALID'])
         self.assertFalse(plan.appliable)
         plan = self.build(user_config=user_config_input(),
                           registration=setup_plan.Registration('Bad Key', ''))
-        self.assertEqual([step.state for step in plan.steps], ['planned', 'refused'])
+        self.assertEqual([step.state for step in plan.steps], [
+            'planned', 'planned', 'refused'])
         self.assertFalse(plan.appliable)
 
     def test_only_a_failing_required_component_is_not_appliable(self):
@@ -104,34 +109,45 @@ class SetupPlanTests(unittest.TestCase):
         inputs = {'user_config': b'{}',
                   'registration': setup_plan.Registration('alpha', 'unused')}
 
-        def digest(first, second, readiness=READY, **override):
+        def digest(first, second, third='d', readiness=READY, **override):
             # An upper-case value is a refusal code, any other value a plan digest.
             def result(value, error_type):
                 if value.isupper():
                     return Mock(side_effect=error_type(value))
                 return Mock(return_value=SimpleNamespace(plan_digest=value))
 
-            with patch.object(user_config_plan, 'build_user_config_plan',
-                              result(first, user_config_plan.UserConfigPlanError)), \
+            def data_dirs_result(value):
+                if value.isupper():
+                    return Mock(side_effect=setup_data_dirs.DataDirsError(value))
+                return Mock(return_value=SimpleNamespace(plan_digest=value, refusal=None))
+
+            with patch.object(setup_data_dirs, 'plan_data_directories',
+                              data_dirs_result(third)), \
+                    patch.object(user_config_plan, 'build_user_config_plan',
+                                 result(first, user_config_plan.UserConfigPlanError)), \
                     patch.object(project_register_plan, 'build_register_plan',
                                  result(second, TrustError)):
                 return self.build(readiness, **dict(inputs, **override)).digest
 
-        base = digest('a', 'b')
+        base = digest('a', 'b', 'd')
         not_ready = doctor.Readiness(
             (doctor._component('config', 'CONFIG_INVALID', 'FAIL'),), False, 'not-ready')
-        self.assertEqual(digest('a', 'b', not_ready), base)
+        self.assertEqual(digest('a', 'b', 'd', not_ready), base)
         variants = {
-            'user_config': [digest('c', 'b'), digest('CODE_A', 'b'), digest('CODE_B', 'b'),
-                            digest('a', 'b', user_config=None)],
-            'project_register': [digest('a', 'c'), digest('a', 'CODE_A'), digest('a', 'CODE_B'),
-                                 digest('a', 'b', registration=None)],
+            'data_directories': [digest('a', 'b', 'e'), digest('a', 'b', 'CODE_A'),
+                                 digest('a', 'b', 'CODE_B')],
+            'user_config': [digest('c', 'b', 'd'), digest('CODE_A', 'b', 'd'),
+                            digest('CODE_B', 'b', 'd'),
+                            digest('a', 'b', 'd', user_config=None)],
+            'project_register': [digest('a', 'c', 'd'), digest('a', 'CODE_A', 'd'),
+                                 digest('a', 'CODE_B', 'd'),
+                                 digest('a', 'b', 'd', registration=None)],
         }
         self.assertEqual(set(variants), set(setup_plan.STEPS))
         for step, digests in variants.items():
             with self.subTest(step=step):
                 self.assertEqual(len({base, *digests}), len(digests) + 1)
-        self.assertNotEqual(digest('a', 'b'), digest('b', 'a'))
+        self.assertNotEqual(digest('a', 'b', 'd'), digest('b', 'a', 'd'))
 
     def test_a_refusal_carries_no_input_or_file_value(self):
         config_dir = self.home / '.config/llmtool'
@@ -141,7 +157,7 @@ class SetupPlanTests(unittest.TestCase):
         plan = self.build(user_config=user_config_input(),
                           registration=self.registration(**{MARKER: MARKER}))
         self.assertEqual([step.refusal for step in plan.steps],
-                         ['WORKER_POLICY_INVALID', 'PLAN_CONFIG_INVALID'])
+                         [None, 'WORKER_POLICY_INVALID', 'PLAN_CONFIG_INVALID'])
         self.assertNotIn(MARKER, repr(plan.steps))
 
     def test_registration_keeps_its_own_code_until_a_program_is_needed(self):
@@ -155,12 +171,12 @@ class SetupPlanTests(unittest.TestCase):
                         registration.key, registration.config_path, home=str(self.home),
                         check_ref_format=reader)
                 reader.assert_not_called()
-                step = self.build(registration=registration).steps[1]
+                step = self.build(registration=registration).steps[2]
                 self.assertEqual(step.refusal, raised.exception.code)
                 self.assertNotEqual(step.refusal, setup_plan.SETUP_PLAN_READER_NOT_SCOPED)
 
         with patch('subprocess.Popen') as started:
-            step = self.build(registration=self.registration()).steps[1]
+            step = self.build(registration=self.registration()).steps[2]
         started.assert_not_called()
         self.assertEqual(step.refusal, setup_plan.SETUP_PLAN_READER_NOT_SCOPED)
         self.assertIsNone(step.plan)

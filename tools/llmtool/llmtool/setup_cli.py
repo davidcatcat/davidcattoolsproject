@@ -18,8 +18,8 @@ import re
 import stat
 import sys
 
-from . import (project_register_commit, setup_plan, user_config_apply,
-               user_config_plan)
+from . import (project_register_commit, setup_data_dirs, setup_plan,
+               user_config_apply, user_config_plan)
 
 COMMAND = 'setup'
 SETUP_CLI_INPUT_INVALID = 'SETUP_CLI_INPUT_INVALID'
@@ -182,7 +182,10 @@ def _refusal_code(error):
 
 
 def _apply_step(step, *, user_config_bytes, registration, env, home):
-    if step.name == setup_plan.USER_CONFIG_STEP:
+    if step.name == setup_plan.DATA_DIRECTORIES_STEP:
+        setup_data_dirs.apply_data_directories_plan(
+            step.plan, step.digest, home=home, environ=env)
+    elif step.name == setup_plan.USER_CONFIG_STEP:
         user_config_apply.apply_user_config_plan(
             user_config_bytes, step.digest, env=env, home=home)
     elif step.name == setup_plan.PROJECT_REGISTER_STEP:
