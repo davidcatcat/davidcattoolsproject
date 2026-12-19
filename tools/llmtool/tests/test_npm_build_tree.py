@@ -6,8 +6,10 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -56,6 +58,7 @@ def _create_synthetic_tree(root):
     _write_file(root / 'llmtool.egg-info' / 'PKG-INFO', 'Name: llmtool\n')
     _write_file(root / 'llmtool.py', '# top-level wrapper\n')
     _write_file(root / 'policy.json', '{"schema_version": 1}\n')
+    _write_file(root / 'pyproject.toml', '[project]\nname = "llmtool"\nversion = "0.1.0"\n')
     _write_file(root / 'other.json', '{}\n')
     _write_file(root / 'README.md', '# readme\n')
 
@@ -145,6 +148,7 @@ class BuildTreeTests(unittest.TestCase):
                 'python/llmtool/subpkg/__init__.py',
                 'python/llmtool/subpkg/helper.py',
                 'python/policy.json',
+                'python/pyproject.toml',
             ]
             self.assertEqual(written, expected)
 
@@ -179,6 +183,7 @@ class BuildTreeTests(unittest.TestCase):
             self.assertIn('python/llmtool/scripts/d6_worktree_lifecycle.py', written_a)
             self.assertIn('python/llmtool/scripts/claude_bg_dispatch.py', written_a)
             self.assertIn('python/policy.json', written_a)
+            self.assertIn('python/pyproject.toml', written_a)
             self.assertTrue(
                 any(
                     path.startswith('python/llmtool/skills/') and path.endswith('/SKILL.md')
@@ -219,6 +224,7 @@ class BuildTreeTests(unittest.TestCase):
                 self.assertEqual(mode, 0o644, rel)
             self.assertIn('python/llmtool/core.py', written_a)
             self.assertIn('python/policy.json', written_a)
+            self.assertIn('python/pyproject.toml', written_a)
             self.assertNotIn('python/llmtool/stale.pyc', written_a)
 
     def test_commit_build_ignores_later_working_tree_changes(self):
@@ -430,6 +436,44 @@ class BuildTreeTests(unittest.TestCase):
             self.assertEqual(bad_code, 1)
             self.assertEqual(stdout_err.getvalue(), '')
             self.assertIn('error:', stderr_err.getvalue())
+
+    def test_built_tree_package_reports_pyproject_version(self):
+        pyproject_bytes = (TOOLS / 'pyproject.toml').read_bytes()
+        match = re.search(
+            rb"(?ms)^\[project\]\s*$.*?^version\s*=\s*['\"]([^'\"]+)['\"]",
+            pyproject_bytes,
+        )
+        self.assertIsNotNone(match)
+        expected_version = match.group(1).decode('ascii')
+        self.assertNotEqual(expected_version, 'unknown')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            out = tmp_path / 'out'
+            written = build_tree_mod.build_tree(TOOLS, out)
+            self.assertIn('python/policy.json', written)
+            self.assertIn('python/pyproject.toml', written)
+            self.assertTrue((out / 'python' / 'policy.json').is_file())
+            self.assertTrue((out / 'python' / 'pyproject.toml').is_file())
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    '-I',
+                    '-S',
+                    '-c',
+                    'import sys; sys.path.insert(0, sys.argv[1]); import llmtool; print(llmtool.__version__)',
+                    str(out / 'python'),
+                ],
+                cwd=str(tmp_path),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            reported = proc.stdout.strip()
+            self.assertNotEqual(reported, 'unknown')
+            self.assertEqual(reported, expected_version)
 
 
 if __name__ == '__main__':

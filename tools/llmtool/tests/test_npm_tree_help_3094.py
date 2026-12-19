@@ -69,6 +69,7 @@ class TreeHelpTests(unittest.TestCase):
             tree = base / 'tree'
             written = build_tree.build_tree(_TOOLS, tree)
             self.assertIn('python/policy.json', written)
+            self.assertIn('python/pyproject.toml', written)
 
             vendor = tree / 'python' / '_vendor'
             if not (vendor.is_dir() and any(vendor.iterdir())):
