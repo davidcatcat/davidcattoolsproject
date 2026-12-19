@@ -1,6 +1,7 @@
 """User trust boundary, config compatibility and pure platform location rules."""
 
 import io
+import os
 import tempfile
 import unittest
 from pathlib import Path, PureWindowsPath
@@ -18,6 +19,10 @@ from llmtool.errors import LLMToolError
 
 class SettingsTests(unittest.TestCase):
     def setUp(self):
+        environment = patch.dict(os.environ, {})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.home = Path(self.temp.name) / 'home'

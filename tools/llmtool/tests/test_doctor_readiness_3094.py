@@ -19,6 +19,10 @@ REPOSITORY = {'slug': 'davidcatcat/davidcattoolsproject', 'dispatch_issue': 289,
 
 class ReadinessTests(unittest.TestCase):
     def setUp(self):
+        environment = patch.dict(os.environ, {})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name).resolve()

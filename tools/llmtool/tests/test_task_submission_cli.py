@@ -126,6 +126,10 @@ class FakeClient:
 
 class TaskSubmissionCLITests(unittest.TestCase):
     def setUp(self):
+        environment = patch.dict(os.environ, {})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
         cap_patch = patch.object(submission_cli, '_check_delegate_repair_cap',
                                  lambda args, store, d6_binding=None: None)
         cap_patch.start()

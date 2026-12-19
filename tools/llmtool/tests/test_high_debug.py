@@ -1,5 +1,6 @@
 """Isolated contract checks for the one-shot high-debug workflow."""
 import functools
+import os
 import tempfile
 import unittest
 import subprocess
@@ -69,6 +70,10 @@ def _review_fail_claim(task_id='a' * 32, *, head='a' * 40, executor='executor', 
 
 class HighDebugTests(unittest.TestCase):
     def setUp(self):
+        environment = patch.dict(os.environ, {})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
         # Codex-first route; the Owner pause of codex-debug is covered in
         # test_high_debug_fallback.PausedCodexDebugTests.
         _codex_paused = patch.object(high_debug, '_codex_debug_owner_paused', return_value=False)

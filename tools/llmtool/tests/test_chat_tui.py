@@ -161,6 +161,8 @@ def lone_escape(ui):
 
 class Base(unittest.TestCase):
     def setUp(self):
+        patch.dict(os.environ, {}).start()
+        os.environ.pop('XDG_CONFIG_HOME', None)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.temp_root = Path(temp.name)
@@ -173,8 +175,6 @@ class Base(unittest.TestCase):
         self.client.complete.return_value = Reply('reply', {})
         self.factory = patch('llmtool.chat.create_client', return_value=self.client).start()
         self.addCleanup(_reset_test_patches)
-        patch.dict(os.environ, {}).start()
-        os.environ.pop('XDG_CONFIG_HOME', None)
         # W56d: the TUI settings file and the PM background read never reach the real HOME;
         # tests that exercise the background read stop this patch.
         patch('llmtool.chat_tui_theme.settings_path',
@@ -9538,6 +9538,12 @@ class TaskGroupListUiTests(Base):
 
 class CodexThreadTaskReadTests(unittest.TestCase):
     """WP-1162b: background, attention and auto-resume reads include Codex thread Tasks."""
+
+    def setUp(self):
+        environment = patch.dict(os.environ, {})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
 
     NATIVE_ID = '11111111-1111-4111-8111-111111111111'
     THREAD_ID = '22222222-2222-4222-8222-222222222222'
