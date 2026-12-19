@@ -15,6 +15,11 @@ step, it is not part of the combined digest, it never makes a plan not
 appliable, and ``--apply`` neither builds nor shows it.  When ``role_lines``
 itself raises, the report carries the single fixed code
 ``SETUP_CLI_ROLES_REPORT_FAILED`` and the plan is otherwise unchanged.
+
+When the data_directories step is refused and its plan holds the refused
+entry, ``setup --plan`` (text and JSON) also shows that entry's name
+(``entry=``), found by ``_refused_entry`` (issue #4633).  Only the name is
+shown, never a path or mode, and the combined digest is unchanged.
 """
 
 from __future__ import annotations
@@ -44,6 +49,7 @@ APPLIED = 'applied'
 REFUSED = 'refused'
 NOT_ATTEMPTED = 'not_attempted'
 _CODE = re.compile(r'[A-Z][A-Z0-9_]{0,99}')
+_ENTRY_NAME = re.compile(r'[a-z][a-z0-9_]{0,63}')
 
 
 @dataclass(frozen=True)
@@ -181,6 +187,28 @@ def _read_user_config_file(filename):
     return raw
 
 
+def _refused_entry(step):
+    """Return the name of the refused data folder of ``step``, or ``None``.
+
+    Only a refused data_directories step whose plan holds the refused entry
+    has one: the first entry planned as refused with the step's own refusal
+    code.  Only the entry name is returned, never its path or mode, and a
+    name that is not a plain lower-case word is not shown.
+    """
+    if (step.name != setup_plan.DATA_DIRECTORIES_STEP or
+            step.state != setup_plan.REFUSED or step.plan is None):
+        return None
+    for entry in getattr(step.plan, 'entries', ()):
+        if getattr(entry, 'status', None) != setup_data_dirs.REFUSED:
+            continue
+        name = getattr(entry, 'name', None)
+        if (getattr(entry, 'refusal', None) == step.refusal and
+                type(name) is str and _ENTRY_NAME.fullmatch(name)):
+            return name
+        return None
+    return None
+
+
 def _step_json(step):
     item = {
         'name': step.name,
@@ -190,6 +218,9 @@ def _step_json(step):
         item['digest'] = step.digest
     if step.refusal is not None:
         item['refusal'] = step.refusal
+    entry = _refused_entry(step)
+    if entry is not None:
+        item['entry'] = entry
     return item
 
 
@@ -218,6 +249,9 @@ def _format_text(plan, roles_report=None):
             line += ' digest=' + step.digest
         elif step.refusal is not None:
             line += ' refusal=' + step.refusal
+            entry = _refused_entry(step)
+            if entry is not None:
+                line += ' entry=' + entry
         lines.append(line)
     if roles_report is not None:
         lines.extend(_roles_report_text(roles_report))
