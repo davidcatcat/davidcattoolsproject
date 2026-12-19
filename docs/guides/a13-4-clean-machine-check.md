@@ -95,6 +95,8 @@ Prepare a synthetic, non-secret `user-config.json` file (up to 16 KiB) following
 
 **Check folder modes before Step 2a:** `tools/llmtool/llmtool/setup_data_dirs.py` (`plan_data_directories`, `_inspect_directory`, `_check_stat`) checks every existing folder between `<home>` and each data directory and refuses any group- or other-writable folder with `DATA_DIR_WRITABLE`. See a folder's mode with `ls -ld <folder>` (for example, `ls -ld <home>/.local`). On Amazon Linux the default umask is `0002`, so the Step 1b install step can create folders under `<home>` group-writable (for example, `drwxrwxr-x`). Before running setup, remove group and other write permission from each such folder, for example `chmod go-w <folder>`.
 
+**Install at least one supported agent CLI before Step 2a:** `tools/llmtool/llmtool/doctor.py` (`_check_agent_clis`, `readiness`) marks `agent_clis` as required, so a setup plan with no agent CLI cannot be applied. Before running `setup --plan` or `setup --apply`, install at least one supported agent CLI (`claude`, `codex`, `agy`, or `opencode`) on `PATH` (it may be installed in a per-user prefix without administrator rights). Presence on `PATH` is all that `setup` and `doctor` check — `_check_agent_clis` never invokes the CLI and reads no sign-in, so no sign-in is needed for this check; without one, `doctor` reports `AGENT_CLIS_NONE_AVAILABLE`.
+
 ### 2a. Preview the plan (`--plan`)
 
 Use this complete synthetic `user-config.json` example; `gemini-2.5-pro` is placed in the `gemini` family by `tools/llmtool/llmtool/developer_routes/__init__.py` (`model_family`) and `low` is a `default_effort` accepted by `load_route_config`, so the planned policy and routes override pass their real loaders:
