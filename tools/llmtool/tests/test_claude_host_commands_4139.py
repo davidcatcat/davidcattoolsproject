@@ -138,9 +138,10 @@ EXPECTED_COMMANDS = [{'command': TEST_COMMAND, 'end': commands.END_SUCCEEDED},
 
 class HostRunToolTests(_TmpCase):
     def _host_run(self, value, *, name='a', transport=None):
-        run = _Run(self.tmp, name=name, setting=_remote_setting(),
+        run = _Run(self.tmp, name=name,
                    dir_transport=_DirTransport(),
                    process_transport=transport or _CommandTransport())
+        run.setting_path.write_bytes(_remote_setting())
         return _with_config(run, value)
 
     def test_setting_on_gives_a_host_run_the_command_tool(self):

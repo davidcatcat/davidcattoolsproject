@@ -39,6 +39,15 @@ def write_hosts(path, config):
     return path
 
 
+def legacy_route_view(path):
+    """Use the converter only for callers supplying a standalone route fixture."""
+    if not path.exists():
+        return contextlib.nullcontext()
+    answer = remote_route_setting.read_legacy_route_setting(
+        path, several_hosts=True, full_to_mac=True, remote_commands=True)
+    return mock.patch.object(migration, 'developer_view', return_value=answer)
+
+
 def write_routes(root, **routes):
     """Build paired fixtures with the converter's field mapping.
 

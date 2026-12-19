@@ -24,7 +24,7 @@ from llmtool import task_store as task_store_module
 from llmtool.cli import parser_for_cli
 from llmtool.errors import LLMToolError
 from llmtool.task_store import TaskStore, read_legacy_remote_test_hosts
-from test_settings_migration import write_hosts as write_config
+from test_settings_migration import write_hosts
 
 try:
     from tests import review_trust_fixture
@@ -74,6 +74,10 @@ def two_hosts(default='ec2-1', second=None, first=None):
     return {'hosts': [dict(LEGACY, name='ec2-1', **(first or {})),
                       dict(SECOND, **(second or {}))],
             'default': default}
+
+
+def write_config(path, value):
+    return write_hosts(path, value)
 
 
 def write_legacy(path, value):

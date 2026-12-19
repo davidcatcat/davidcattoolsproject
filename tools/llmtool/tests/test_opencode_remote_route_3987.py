@@ -74,7 +74,7 @@ class _Dispatch:
 
     def __init__(self, tmp, *, setting=None, outcome=None, repair_packet=None,
                  store=None, name='a'):
-        self.setting_path = tmp / name / 'deployment.json'
+        self.setting_path = tmp / name / 'route-input.json'
         self.setting_path.parent.mkdir()
         if setting is not None:
             from test_settings_migration import write_routes
@@ -143,7 +143,9 @@ class _Dispatch:
         return self.outcome
 
     def dispatch(self, **kwargs):
+        from test_settings_migration import legacy_route_view
         with contextlib.ExitStack() as stack:
+            stack.enter_context(legacy_route_view(self.setting_path))
             for item in self.patches:
                 stack.enter_context(item)
             return submission_cli.run_task_opencode_delegate(

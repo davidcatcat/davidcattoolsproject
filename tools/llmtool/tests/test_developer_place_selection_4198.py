@@ -74,9 +74,8 @@ def _legacy_remote(run, route, value):
 
 
 def _legacy_view(path):
-    answer = settings_migration.remote_route_setting.read_legacy_route_setting(
-        path, several_hosts=True, full_to_mac=True, remote_commands=True)
-    return patch.object(settings_migration, 'developer_view', return_value=answer)
+    from test_settings_migration import legacy_route_view
+    return legacy_route_view(path)
 
 
 def _deploy(run, route, *, commands=(), order=('first',), overflow=None):
@@ -124,21 +123,12 @@ class _OpenCodeDispatch(opencode._Dispatch):
 
     def __init__(self, tmp, *, name):
         super().__init__(tmp, name=name)
-        # Legacy proof cases write a single route here. Keep it separate from
-        # deployment.json so paired cases still exercise the real pair reader.
-        self.setting_path = self.setting_path.with_name('converter-input.json')
         self.runner = hosts.odd.run
         self.requests = []
         self.started = []
         self.evidence = dict(writes=True, reads=True, git=True, network=True, digest=DIGEST)
         self.busy = False
         self.returned = None
-
-    def dispatch(self, **kwargs):
-        if self.setting_path.exists():
-            with _legacy_view(self.setting_path):
-                return super().dispatch(**kwargs)
-        return super().dispatch(**kwargs)
 
     def _remote(self, **kwargs):
         self.requests.append(kwargs)

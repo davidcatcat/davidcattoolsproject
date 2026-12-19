@@ -16,6 +16,7 @@ from unittest.mock import patch
 from llmtool import opencode_direct_developer as odd
 from llmtool import remote_developer_run as rdr
 from llmtool import remote_route_setting as rrs
+from llmtool import settings_migration
 from llmtool import task_submission_cli as submission_cli
 from llmtool.developer_routes import claude as claude_route
 
@@ -34,6 +35,13 @@ _EVENTS = (
 
 
 class SettingTests(_TempCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(
+            settings_migration, 'developer_view',
+            side_effect=lambda path: rrs.read_legacy_route_setting(
+                path, several_hosts=True, full_to_mac=True, remote_commands=True)))
+
     def _path(self, value):
         path = self.tmp / 'route.json'
         path.write_text(json.dumps(value), encoding='utf-8')
@@ -58,6 +66,7 @@ class SettingTests(_TempCase):
                         (submission_cli.OPENCODE_ROUTE_REFUSED, None,
                          rrs.ROUTE_SETTING_SHAPE_INVALID))
 
+    @patch.object(rrs, 'read_route_setting', rrs.read_legacy_route_setting)
     def test_the_claude_route_refuses_the_value(self):
         for word in ('on', 'off'):
             with self.subTest(word=word):

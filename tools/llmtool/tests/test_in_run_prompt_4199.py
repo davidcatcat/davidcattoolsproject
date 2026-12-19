@@ -22,7 +22,7 @@ from llmtool import test_request
 import test_opencode_remote_route_3987 as opencode
 import test_remote_claude_route_wiring_3718 as claude
 from test_claude_host_commands_4139 import (
-    COMMAND_TOOL_ARGS, FILE_TOOLS_ARGS, _CommandTransport, _tools)
+    COMMAND_TOOL_ARGS, FILE_TOOLS_ARGS, _CommandTransport, _tools, _with_config)
 from test_developer_place_selection_4198 import (
     _OpenCodeDispatch, _ProofTransport, _deploy, _legacy_remote, _put, _with_records)
 from test_opencode_host_commands_4139 import BASH
