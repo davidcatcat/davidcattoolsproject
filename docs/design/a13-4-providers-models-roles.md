@@ -1,6 +1,6 @@
 # A13.4 Providers, Models, and Roles
 
-Status: decision-options note for the A13.4 provider, model, and role selection question. Docs only. Nothing in this note is implemented, no option is chosen, and no command, install, test, or publication was run. Source inspection basis: Task source SHA `a533e68a1e8eab5ff2b9838b75a9e65460c71713`.
+Status: decision-options note for the A13.4 provider, model, and role selection question. Docs only. Option C was adopted on 2026-12-20 (Advisor ruling, recorded on issue 3094); the rest of this note remains the decision record. Nothing in this note is implemented, and no command, install, test, or publication was run for it. Source inspection basis: Task source SHA `a533e68a1e8eab5ff2b9838b75a9e65460c71713`.
 
 Read set: `docs/design/a13-4-defaults-options.md`, `docs/design/a13-4-providers-models-roles.md` (created by this Task), `docs/design/a13-4-setup-status.md`, `tools/llmtool/developer-routes.json`, `tools/llmtool/llmtool/developer_routes/__init__.py`, `tools/llmtool/llmtool/role_config.py`, and `tools/llmtool/llmtool/user_config_plan.py`. Code references name file and function only, without line anchors. Anything the read files do not settle is marked **UNKNOWN**.
 
@@ -91,6 +91,8 @@ Do not add provider, model, or role fields to setup planning. Users set routes a
 Recommend **Option C** for A13.4 now: keep setup planning to the existing all-paused policy and narrow route override, leave provider, model, and role selection to existing commands and user files, and show the read-only role report from setup or doctor. This avoids widening setup's input and write surface before the `role_config.py` user-file path and format are settled in the design record, cannot write a credential or a Worker allow, and lets the real loaders remain authoritative. Option A can be revisited after that file's path and existing command behavior are established.
 
 The recommended read-only report already exists on `main` as `llmtool roles` in `tools/llmtool/llmtool/roles_cli.py`: `role_lines` resolves `KNOWN_ROLES` plus roles named in the user configuration through `role_config.resolve_role()` and returns only non-sensitive fields per line (`role`, `provider`, `account`, `model`, `effort`, `source`, `model_source`, or a refusal code), and `run_roles` prints those lines and writes no configuration. The next code piece is to show that report from setup or doctor.
+
+On 2026-12-20 the Advisor adopted Option C as recommended here (ruling recorded on issue 3094). Setup's plan output already shows the read-only roles report, and a section of the install guide draft on choosing models and roles after setup is in work. A clean-machine run on 2026-12-19 showed `llmtool roles` exiting 1 after a minimal setup, as expected under Option C. The user's next step is set out in the install guide draft.
 
 ## 6. Open questions
 
