@@ -65,3 +65,17 @@ gh run view <RUN_ID> --log-failed
 **曾經原因：** 2026-12-15 之前，模組會在 180 秒被終止，看不到最後一行、測試計數為零。就 [Issue #4286](https://github.com/davidcatcat/davidcattoolsproject/issues/4286) 而言，讀程式碼找不到不會結束的等待：該模組是慢、不是掛起，原因是前一個傍晚合併的變更所新增的重複工作，已在 [PR #4287](https://github.com/davidcatcat/davidcattoolsproject/pull/4287) 修正。自 2026-12-15 起（[PR #4281](https://github.com/davidcatcat/davidcattoolsproject/pull/4281)、[Issue #4275](https://github.com/davidcatcat/davidcattoolsproject/issues/4275)），`exact-head` 遠端測試不再有每個測試模組的時間上限；run 僅受其 session 限制，被停止的 run 會記錄為 `timeout`，並標出模組與進行中的測試。
 
 **處理：** 慢的模組不是掛起的模組。重跑前先檢查修正是否已包含在被測的 head：遠端測試執行的是 pull request head 的程式碼，只在 main 上的修正不會讓沒有包含它的 head 變快，而 runner 自身的規則取自 main。Owner 對這類案例的方向是找出並移除原因，不新增或延長時間上限；測試不得以 real-time 的餘裕而 PASS 或 FAIL（[Issue #4258](https://github.com/davidcatcat/davidcattoolsproject/issues/4258)）。
+
+## 8. Linux CI Offline 測試分片一次只看到一個失敗模組
+
+**症狀：** 失敗的 PR 上，Linux CI 的 Offline 測試分片每個分片各只顯示一個失敗模組，修好重跑後又出現新的失敗模組；2026-12-19 有兩個 pull request 因此連續需要數次修正，因為每次 run 都顯示新的一個。
+
+**曾經原因：** 在 [Issue #4631](https://github.com/davidcatcat/davidcattoolsproject/issues/4631) 的變更合併之前，Linux CI workflow 的 Offline 測試分片步驟讓它的三個分片各自在第一個失敗的模組處停止，所以一次 run 每個分片最多只顯示一個失敗模組。
+
+**處理：**
+- 在測試機上（**絕不是 Owner 的 Mac**），為 pull request head 與它跟 main 的 merge base（`git merge-base`）各建立一份 archive。
+- 一次一個地執行 `tools/llmtool/tests` 的每個模組與 `scripts/test_*.py` 的每個檔案；同一台機器上絕不同時跑兩個 run；若變更觸及 per-user 路徑，把 `XDG_CONFIG_HOME` 設成 hosted runner 上的設定。
+- 每個失敗的模組在 merge base 上再執行一次。
+- 只保留在 head 失敗、在 base 通過的模組；在兩者都失敗的模組視為環境或既有問題。
+- 列出完全被 skip 的模組及其 skip 原因。
+- 通過之後，檢查測試機的實際 home 是否有測試留下的檔案，只移除那些檔案。
