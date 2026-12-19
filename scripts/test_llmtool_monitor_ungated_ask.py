@@ -2,6 +2,7 @@ import os
 import sys
 import time
 import unittest
+from unittest.mock import patch
 
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 if SCRIPTS not in sys.path:
@@ -27,6 +28,15 @@ def comment(number, seconds, body):
 
 
 class TestLlmtoolMonitorUngatedAsk(unittest.TestCase):
+    def setUp(self):
+        logins = patch.multiple(
+            mon,
+            TRUSTED_GITHUB_LOGINS=frozenset({"fixture-owner", "fixture-ai"}),
+            OWNER_GITHUB_LOGIN="fixture-owner",
+        )
+        logins.start()
+        self.addCleanup(logins.stop)
+
     def test_waiting_owner_without_line_2_is_ungated(self):
         # A waiting_owner WAITING ask without line 2 is ungated and its star row contains UNGATED_OWNER_ASK
         body = "<!-- activity: type=waiting_owner actor=PM target=Owner status=WAITING -->"

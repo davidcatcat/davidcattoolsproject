@@ -2,6 +2,7 @@ import os
 import sys
 import time
 import unittest
+from unittest.mock import patch
 
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 if SCRIPTS not in sys.path:
@@ -26,7 +27,18 @@ def comment(number, seconds, body):
     }
 
 
-class TestLlmtoolMonitorOwnerInfo(unittest.TestCase):
+class _TrustedMonitorTestCase(unittest.TestCase):
+    def setUp(self):
+        logins = patch.multiple(
+            mon,
+            TRUSTED_GITHUB_LOGINS=frozenset({"fixture-owner", "fixture-ai"}),
+            OWNER_GITHUB_LOGIN="fixture-owner",
+        )
+        logins.start()
+        self.addCleanup(logins.stop)
+
+
+class TestLlmtoolMonitorOwnerInfo(_TrustedMonitorTestCase):
     def test_lone_notice_gives_no_pending_row(self):
         # A lone target=Owner NOTICE comment gives no pending row
         body = "<!-- activity: type=pm_progress actor=PM target=Owner status=NOTICE -->"
@@ -111,7 +123,7 @@ NOTICE = "<!-- activity: type=pm_progress actor=PM target=Owner status=NOTICE --
 ASK = "<!-- activity: type=waiting_owner actor=PM target=Owner status=WAITING -->"
 
 
-class TestOwnerNotices(unittest.TestCase):
+class TestOwnerNotices(_TrustedMonitorTestCase):
     """#2311: notices are listed apart from asks and never look like one."""
 
     def test_notice_is_listed_newest_per_thread(self):
@@ -205,7 +217,7 @@ class TestOwnerNotices(unittest.TestCase):
                              [item])
 
 
-class TestSubPmLeases(unittest.TestCase):
+class TestSubPmLeases(_TrustedMonitorTestCase):
     """#2311: HELD sub-PM leases are lanes the monitor shows."""
 
     def test_held_lease_is_read_and_release_ends_it(self):
