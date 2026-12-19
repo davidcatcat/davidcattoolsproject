@@ -352,7 +352,8 @@ class CommandTests(_Case):
 
     def test_the_command_prints_the_unreadable_code_alone(self):
         with patch.object(self.store, 'task_ids', side_effect=OSError('synthetic')):
-            self.assertEqual(self._run(), (1, {'code': PM_NEEDED_UNREADABLE}))
+            self.assertEqual(self._run(), (1, {
+                'code': PM_NEEDED_UNREADABLE, 'cause': 'SCAN_IN_DOUBT'}))
         self.assertFalse(self._path().exists())
 
     def test_the_command_records_a_route_with_no_pm_needed_task(self):

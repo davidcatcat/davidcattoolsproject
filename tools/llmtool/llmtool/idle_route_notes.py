@@ -38,10 +38,14 @@ would record a false idle-by-choice reason on the board. The refusal code is
 here) and records nothing. The check runs before the finished-run identities are
 read, on the same scan. When the Task store cannot be scanned at all,
 ``pm_needed`` gives None and the refusal is ``IDLE_NOTE_PM_NEEDED_UNREADABLE``:
-a note is never recorded on doubt. An unattributed Task (an unreadable record)
-belongs to no route, so it never blocks a note: ``record`` judges the route view
-and the run identities from the same scan without the all-or-nothing rule of
-``observe_runs``. The refusal still lists it, apart from the route's own Tasks;
+a note is never recorded on doubt. That refusal carries a fixed cause: the
+raised error's task-store code when it has a valid one, else the exception type
+name (or ``UNKNOWN_EXCEPTION``), else ``SCAN_IN_DOUBT`` when ``pm_needed`` gave
+None. No exception message is printed or stored. An unattributed Task (an
+unreadable record) belongs to no route, so it never blocks a note: ``record``
+judges the route view and the run identities from the same scan without the
+all-or-nothing rule of ``observe_runs``. The refusal still lists it, apart from
+the route's own Tasks;
 the inbox read is unchanged and still treats an unreadable record as doubt. A
 record whose route is the named one but whose Developer state cannot be read
 (for example a finished Task) is not unattributed: its run identity is missing,
@@ -79,9 +83,13 @@ _RUN = re.compile(r'[0-9a-f]{64}')
 _NOTE_FIELDS = frozenset(('kind', 'reason', 'reference', 'run', 'noted_at'))
 PM_NEEDED_REFUSED = 'IDLE_NOTE_PM_NEEDED'
 PM_NEEDED_UNREADABLE = 'IDLE_NOTE_PM_NEEDED_UNREADABLE'
+UNKNOWN_EXCEPTION = 'UNKNOWN_EXCEPTION'
+SCAN_IN_DOUBT = 'SCAN_IN_DOUBT'
 # Printed for a Task whose next step cannot be named as a fixed code.
 STEP_UNRECOGNIZED = 'STEP_UNRECOGNIZED'
 _STEP_CODE = re.compile(r'[A-Z][A-Z0-9_]{0,63}')
+_TASK_STORE_ERROR_CODE = re.compile(r'[A-Z0-9_]{1,64}')
+_EXCEPTION_TYPE = re.compile(r'[A-Za-z0-9_]{1,64}')
 
 
 class IdleNoteRefused(LLMToolError):
@@ -89,13 +97,29 @@ class IdleNoteRefused(LLMToolError):
 
     ``tasks`` and ``unattributed`` are set only by the PM-needed refusal: lists
     of ``{'task_id', 'step'}`` for the route's Tasks and for unattributed Tasks.
+    ``idle_note_cause`` is the fixed cause of an unreadable PM-needed check.
     """
 
-    def __init__(self, code, tasks=None, unattributed=None):
+    def __init__(self, code, tasks=None, unattributed=None, cause=None):
         super().__init__('idle route note refused; details omitted')
         self.idle_note_code = code
         self.tasks = tasks
         self.unattributed = unattributed
+        self.idle_note_cause = cause
+
+
+def _exception_cause(exc):
+    """The fixed cause of ``exc``: its store code, else its type name, else UNKNOWN_EXCEPTION."""
+    try:
+        code = getattr(exc, 'task_store_error_code', None)
+    except Exception:
+        code = None
+    if type(code) is str and _TASK_STORE_ERROR_CODE.fullmatch(code) is not None:
+        return code
+    name = getattr(type(exc), '__name__', None)
+    if type(name) is str and _EXCEPTION_TYPE.fullmatch(name) is not None:
+        return name
+    return UNKNOWN_EXCEPTION
 
 
 def _now():
@@ -265,10 +289,11 @@ def _refuse_pm_needed(store, route, pm_session):
     """
     try:
         needed = idle_route_reminder.pm_needed(store, rescan=True)
-    except Exception:
-        needed = None
+    except Exception as exc:
+        raise IdleNoteRefused(PM_NEEDED_UNREADABLE,
+                              cause=_exception_cause(exc)) from None
     if needed is None:
-        raise IdleNoteRefused(PM_NEEDED_UNREADABLE)
+        raise IdleNoteRefused(PM_NEEDED_UNREADABLE, cause=SCAN_IN_DOUBT)
     held = needed.get(route, [])
     ignored = _gone_tasks(store, held, pm_session) if held else []
     if ignored:
@@ -308,8 +333,9 @@ def _holds_unreadable_run(store, route, task_ids):
                 continue
             if idle_route_reminder._developer_route(record) == route:
                 return True
-    except Exception:
-        raise IdleNoteRefused(PM_NEEDED_UNREADABLE) from None
+    except Exception as exc:
+        raise IdleNoteRefused(PM_NEEDED_UNREADABLE,
+                              cause=_exception_cause(exc)) from None
     finally:
         if directory is not None:
             os.close(directory)
@@ -330,7 +356,7 @@ def _route_state(store, route):
     """
     scan = idle_route_reminder._full_scan(store, False)
     if scan is None:
-        raise IdleNoteRefused(PM_NEEDED_UNREADABLE)
+        raise IdleNoteRefused(PM_NEEDED_UNREADABLE, cause=SCAN_IN_DOUBT)
     if _holds_unreadable_run(store, route, sorted(scan[5])):
         raise IdleNoteRefused('IDLE_NOTE_RUN_UNREADABLE')
     return idle_route_reminder._route_view(store, scan[:5]), dict(scan[2])
@@ -495,6 +521,9 @@ def run_idle_note(args, store=None, stdout=None):
         result = {'code': (getattr(exc, 'idle_note_code', None) or
                            getattr(exc, 'task_store_error_code', None) or
                            'IDLE_NOTE_UNAVAILABLE')}
+        cause = getattr(exc, 'idle_note_cause', None)
+        if cause is not None:
+            result['cause'] = cause
         if getattr(exc, 'ignored_task_ids', None):
             result['ignored_task_ids'] = exc.ignored_task_ids
         if getattr(exc, 'tasks', None):
