@@ -91,12 +91,15 @@ class UninstallReportTests(unittest.TestCase):
         self.assertEqual(_snapshot(self.base), before)
         return code, stdout.getvalue(), stderr.getvalue()
 
-    def _expected_directory_lines(self, present=()):
+    def _expected_directory_lines(self, present_paths=()):
+        # Presence follows the path: several standard names may share one directory.
         plan = setup_data_dirs.plan_data_directories(home=str(self.home), environ=self.env)
         self.assertEqual([entry.name for entry in plan.entries],
                          ['config', 'project_registry', 'task_store', 'diagnostics'])
-        return ['directory %s: %s (%s)' % (entry.name, entry.path,
-                                           'present' if entry.name in present else 'absent')
+        return ['directory %s: %s (%s)' % (
+                    entry.name, entry.path,
+                    'present' if os.fspath(entry.path) in map(os.fspath, present_paths)
+                    else 'absent')
                 for entry in plan.entries]
 
     def test_source_checkout_with_missing_directories(self):
@@ -128,7 +131,8 @@ class UninstallReportTests(unittest.TestCase):
         code, out, _err = self._run()
         self.assertEqual(code, 0)
         lines = out.splitlines()
-        self.assertEqual(lines[2:6], self._expected_directory_lines(present=('config',)))
+        self.assertEqual(lines[2:6], self._expected_directory_lines(present_paths=(config_dir,)))
+        self.assertIn('directory config: %s (present)' % config_dir, lines)
 
     def test_installed_tree_fresh_and_refusal(self):
         self._use_package(self.packed_package)
