@@ -6,13 +6,17 @@ Sources read:
 - [A13.4 setup status](../design/a13-4-setup-status.md)
 - [A13.4 data directories](../design/a13-4-data-directories.md)
 - [A13 version 1 install and first-run guide](./a13-install-guide-draft.md)
+- [A13.4 installed freshness design note](../design/a13-4-installed-freshness.md) (the design note merged in pull request 4578)
 - `tools/llmtool/npm/package.json`
 - `tools/llmtool/npm/bin/llmtool.js`
 - `tools/llmtool/llmtool/setup_cli.py`
 - `tools/llmtool/llmtool/setup_guided.py`
 - `tools/llmtool/llmtool/roles_cli.py`
+- `tools/llmtool/llmtool/source_freshness.py`
 
 Facts come only from those read files; anything not settled there is marked `UNKNOWN`. Code references name file and function only, with no line anchors.
+
+**Expected fresh-source stop for `llmtool task` commands in the installed tree.** The design note [A13.4 installed freshness](../design/a13-4-installed-freshness.md) merged in pull request 4578 names the two code pieces that are still in work—install metadata in the build and the installed branch of the fresh-source gate (`tools/llmtool/llmtool/source_freshness.py` `require_fresh_source`). Until the two pieces merge, a `llmtool task` command run in the installed tree (the copy installed by npm in Step 1, not a source checkout) stops with refusal code `LLMTOOL_SOURCE_UNKNOWN`. That stop is the expected result for now: if such a stop is observed, record the refusal code line as the expected result, and do not use the emergency override (`LLMTOOL_ALLOW_STALE_SOURCE`) to get past it. `setup`, `doctor`, `roles`, and project registration are not affected; this guide has no step that runs a `llmtool task` command in the installed tree, so no step below changes.
 
 ## Rules before you start
 
