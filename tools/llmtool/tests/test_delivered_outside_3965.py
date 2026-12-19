@@ -59,6 +59,8 @@ class Reader:
 
 class DeliveredOutsideCase(unittest.TestCase):
     def setUp(self):
+        task_advance.github_identity.set_test_login_seam('owner', 'relay')
+        self.addCleanup(task_advance.github_identity.clear_test_login_seam)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.store = TaskStore(Path(temp.name).resolve() / 'tasks')
@@ -82,11 +84,7 @@ class DeliveredOutsideCase(unittest.TestCase):
     def run_command(self, task_id, owner_ref=OWNER_REF, reader=None):
         out = io.StringIO()
         args = SimpleNamespace(task_id=task_id, owner_ref=owner_ref, pm_session=PM)
-        with patch.object(task_completion, '_trusted_slug', return_value=SLUG), \
-                patch.object(task_advance.github_identity, 'owner_login',
-                             return_value='owner'), \
-                patch.object(task_advance.github_identity, 'ai_login',
-                             return_value='relay'):
+        with patch.object(task_completion, '_trusted_slug', return_value=SLUG):
             code = cli.run_task_delivered_outside(
                 args, store=self.store, stdout=out,
                 github_get=reader or Reader())

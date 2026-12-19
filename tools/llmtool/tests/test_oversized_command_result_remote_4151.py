@@ -10,14 +10,13 @@ import tempfile
 import unittest
 
 from llmtool import claude_run_commands as commands
-from llmtool import github_identity
 from llmtool import oversized_result_scan as scan
 from llmtool import remote_run_process as rrp
 from llmtool import task_store
 from llmtool.developer_routes.claude import ClaudeRoute, _ClaudeStdoutCollector
 
 from test_no_assembled_module_names_4139 import assembles_module_name
-from test_owner_literal_guard import ALLOWLIST, find_violations
+from test_owner_literal_guard import ALLOWLIST, _LOGIN_FINGERPRINTS, find_violations
 from test_remote_run_process_3718 import (
     _STANDIN_SANDBOX_BODY,
     _local_script_transport,
@@ -411,12 +410,12 @@ class OversizedCommandResultRemote4151Tests(unittest.TestCase):
         self.assertNotIn("remote_run_process", scanner_text)
         self.assertFalse(assembles_module_name(scanner_text))
 
-        login = github_identity.ai_login()
         for rel, path in (
             ("tools/llmtool/llmtool/oversized_result_scan.py", scanner_path),
             ("tools/llmtool/llmtool/remote_run_process.py", Path(rrp.__file__)),
         ):
-            violations, _ = find_violations(rel, path.read_text(encoding="utf-8"), login, ALLOWLIST)
+            violations, _ = find_violations(
+                rel, path.read_text(encoding="utf-8"), _LOGIN_FINGERPRINTS, ALLOWLIST)
             self.assertEqual(violations, [])
 
 

@@ -1743,15 +1743,15 @@ SECRETISH = re.compile(
 def _load_github_logins():
     """Load the canonical identities directly, without importing llmtool."""
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                        "tools", "llmtool", "llmtool", "github_identity.py")
-    name = "_llmtool_monitor_github_identity"
+                        "tools", "llmtool", "llmtool", "owner_anchors.py")
+    name = "_llmtool_monitor_owner_anchors"
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
-        raise ImportError("cannot load GitHub identity module")
+        raise ImportError("cannot load owner anchors module")
     module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
     spec.loader.exec_module(module)
-    return frozenset((module.owner_login(), module.ai_login())), module.owner_login()
+    logins = module.load_owner_anchors().github_logins
+    return frozenset((logins.owner, logins.ai)), logins.owner
 
 
 def _github_identity_state():

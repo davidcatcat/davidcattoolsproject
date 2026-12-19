@@ -82,9 +82,7 @@ class PMOwnerMarkerTests(unittest.TestCase):
         fake_gh_code.write_text(f"""import json, os, pathlib, sys
 args = sys.argv[1:]
 if args == ['api', 'user', '--jq', '.login']:
-    sys.path.insert(0, {str(LLMTOOL_DIR)!r})
-    from llmtool import github_identity
-    print(github_identity.ai_login())
+    print("fixture-ai")
     sys.exit(0)
 with open(os.environ['FAKE_GH_CALLS'], 'a', encoding='utf-8') as f:
     row = {{'args': args}}
@@ -136,7 +134,16 @@ elif len(args) >= 2 and args[:2] == ['issue', 'comment']:
         env["FAKE_GH_SCRIPT"] = str(self.tmp / "fake_gh.py")
         if fail:
             env["FAKE_GH_FAIL"] = "1"
-        command = [sys.executable, "-B", str(SCRIPT)]
+        # Install the in-process seam in the CLI child before running the script.
+        bootstrap = (
+            "import runpy, sys\n"
+            f"sys.path.insert(0, {str(LLMTOOL_DIR)!r})\n"
+            "from llmtool import github_identity\n"
+            "github_identity.set_test_login_seam('fixture-owner', 'fixture-ai')\n"
+            "sys.argv.pop(0)\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        )
+        command = [sys.executable, "-B", "-c", bootstrap, str(SCRIPT)]
         if repo:
             command.extend(["--repo", "a/b"])
         command.extend(args)

@@ -13,6 +13,8 @@ from llmtool.errors import LLMToolError
 
 class ReadSitesAiIdentityTests(unittest.TestCase):
     def setUp(self):
+        github_identity.set_test_login_seam("fixture-owner", "fixture-ai")
+        self.addCleanup(github_identity.clear_test_login_seam)
         self.temp_home = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_home.cleanup)
         self.home = str(Path(self.temp_home.name).resolve())

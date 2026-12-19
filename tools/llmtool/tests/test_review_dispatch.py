@@ -73,6 +73,8 @@ def _stub_review_rules(_repo_root):
 
 
 def setUpModule():
+    review_dispatch.github_identity.set_test_login_seam('fixture-owner', 'fixture-ai')
+    unittest.addModuleCleanup(review_dispatch.github_identity.clear_test_login_seam)
     review_trust_fixture.start_module()
     # #1705: verdict-post receipts go to a module temp directory, and no test
     # here may reach GitHub; tests that post inject their own list and post.

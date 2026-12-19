@@ -4,18 +4,27 @@ Scans every ``.py`` file under ``tools/llmtool/llmtool`` and
 ``tools/llmtool/scripts`` plus ``tools/llmtool/llmtool.py``. ``tests/``,
 ``eval/`` and ``build/`` are not scanned. Files are located from this test
 file, never from the cwd or HOME. The test reads no trust.json, starts no
-subprocess and uses no network.
+subprocess and uses no network. Only the separate fingerprint cross-check
+reads owner anchors through the reader.
 
 Today's hits sit on an exact, labelled allowlist. A new hit fails, and so does
 an allowlist entry that no longer matches any line, so the list can only
 shrink.
 """
 
+import hashlib
 import re
 import unittest
 from pathlib import Path
 
-from llmtool import github_identity
+from llmtool import owner_anchors
+
+
+# In reader order (owner, AI). The scan never depends on local configuration.
+_LOGIN_FINGERPRINTS = (
+    (11, 'c7f8f3271beb0f6dd2e4eb6aa9d23ed734b680aae295e402d9a46b97c140af61'),
+    (14, 'bbe19f650d66c7422364d4ee64786b70599ed455a537d9c8a98983d8b8669648'),
+)
 
 
 _LLMTOOL_ROOT = Path(__file__).resolve().parent.parent
@@ -41,9 +50,8 @@ _STATIC_RULES = (
 RETAIN_RELEASE_REFS = 'RETAIN_RELEASE_REFS'
 GW_AGENT_POLICY_REFS = 'GW_AGENT_POLICY_REFS'
 TRIAGE_AUTHORIZER = 'TRIAGE_AUTHORIZER'
-GITHUB_LOGINS = 'GITHUB_LOGINS'
 LABELS = frozenset((RETAIN_RELEASE_REFS, GW_AGENT_POLICY_REFS,
-                    TRIAGE_AUTHORIZER, GITHUB_LOGINS))
+                    TRIAGE_AUTHORIZER))
 
 # Exact (repository-relative path, stripped line text) -> label.
 _TRIAGE_WORKER = 'tools/llmtool/llmtool/test_triage_worker.py'
@@ -74,28 +82,36 @@ ALLOWLIST = {
      r"r'https://github\.com/davidcatcat/davidcattoolsproject/issues/120"
      r"#issuecomment-[0-9]{1,20}')"):
         TRIAGE_AUTHORIZER,
-    (_GITHUB_IDENTITY,
-     '_GITHUB_LOGINS = ("davidcatcat", "ddavidccatssun")'):
-        GITHUB_LOGINS,
 }
 
 
-def find_hits(text, ai_login):
+def _fingerprint(login):
+    return len(login), hashlib.sha256(login.lower().encode('utf-8')).hexdigest()
+
+
+def _login_hit(line, fingerprints):
+    for length, digest in fingerprints:
+        for start in range(len(line) - length + 1):
+            window = line[start:start + length]
+            if _fingerprint(window)[1] == digest:
+                return True
+    return False
+
+
+def find_hits(text, fingerprints):
     """Return ``[(line_number, stripped_line)]`` for Owner-specific literals.
 
     A plain function on text: no file, environment or trust access.
     """
-    rules = _STATIC_RULES
-    if ai_login:
-        rules = rules + (re.compile(re.escape(ai_login)),)
     hits = []
     for number, line in enumerate(text.split('\n'), 1):
-        if any(rule.search(line) for rule in rules):
+        if (any(rule.search(line) for rule in _STATIC_RULES)
+                or _login_hit(line, fingerprints)):
             hits.append((number, line.strip()))
     return hits
 
 
-def find_violations(rel_path, text, ai_login, allowlist):
+def find_violations(rel_path, text, fingerprints, allowlist):
     """Return ``(violations, matched_keys)`` for one file's text.
 
     ``violations`` is ``[(rel_path, line_number, stripped_line)]`` for hits
@@ -103,7 +119,7 @@ def find_violations(rel_path, text, ai_login, allowlist):
     """
     violations = []
     matched = set()
-    for number, stripped in find_hits(text, ai_login):
+    for number, stripped in find_hits(text, fingerprints):
         key = (rel_path, stripped)
         if key in allowlist:
             matched.add(key)
@@ -150,13 +166,11 @@ class OwnerLiteralGuardTest(unittest.TestCase):
                                              'tools/llmtool/eval/',
                                              'tools/llmtool/build/')), rel)
             self.assertNotIn('/__pycache__/', rel)
-        login = github_identity.ai_login()
-        self.assertTrue(login)
         violations = []
         matched = set()
         for rel, path in files:
             text = path.read_text(encoding='utf-8')
-            found, hit_keys = find_violations(rel, text, login, ALLOWLIST)
+            found, hit_keys = find_violations(rel, text, _LOGIN_FINGERPRINTS, ALLOWLIST)
             violations.extend(found)
             matched |= hit_keys
         self.assertEqual(
@@ -168,6 +182,16 @@ class OwnerLiteralGuardTest(unittest.TestCase):
             stale, [],
             'Allowlist entries no longer match any line; remove them:\n' +
             '\n'.join(f'{rel}: {text}' for rel, text in stale))
+
+    def test_login_fingerprints_match_owner_anchors(self):
+        try:
+            logins = owner_anchors.load_owner_anchors().github_logins
+        except owner_anchors.OwnerAnchorsError as exc:
+            if exc.code == 'OWNER_ANCHORS_MISSING':
+                self.skipTest('No owner-anchors.json for login fingerprint cross-check')
+            raise
+        self.assertEqual((_fingerprint(logins.owner), _fingerprint(logins.ai)),
+                         _LOGIN_FINGERPRINTS)
 
     def test_allowlist_labels_are_known(self):
         for key, label in ALLOWLIST.items():
@@ -187,13 +211,13 @@ class OwnerLiteralGuardTest(unittest.TestCase):
 
 
 class FindHitsTest(unittest.TestCase):
-    LOGIN = 'example-ai-bot'
+    FINGERPRINTS = (_fingerprint('example-ai-bot'),)
 
     def assertHit(self, line):
-        self.assertEqual(find_hits(line, self.LOGIN), [(1, line.strip())], line)
+        self.assertEqual(find_hits(line, self.FINGERPRINTS), [(1, line.strip())], line)
 
     def assertNoHit(self, line):
-        self.assertEqual(find_hits(line, self.LOGIN), [], line)
+        self.assertEqual(find_hits(line, self.FINGERPRINTS), [], line)
 
     def test_new_owner_path_is_reported(self):
         self.assertHit("ROOT = Path('/Users/someone/git/project')")
@@ -216,7 +240,9 @@ class FindHitsTest(unittest.TestCase):
 
     def test_ai_login_is_reported(self):
         self.assertHit("LOGIN = 'example-ai-bot'")
-        self.assertEqual(find_hits("LOGIN = 'example-ai-bot'", ''), [])
+        self.assertHit("prefixEXAMPLE-AI-BOTsuffix")
+        self.assertHit("prefixexample-ai-bot")
+        self.assertNoHit("example-ai-box")
 
     def test_generic_slug_code_is_not_reported(self):
         for line in (
@@ -235,18 +261,18 @@ class FindHitsTest(unittest.TestCase):
 
     def test_line_numbers_count_every_line(self):
         text = "a = 1\n\nb = '/Users/x'\nc = 2\r\nd = 'ci-self-runner'\n"
-        self.assertEqual(find_hits(text, self.LOGIN),
+        self.assertEqual(find_hits(text, self.FINGERPRINTS),
                          [(3, "b = '/Users/x'"), (5, "d = 'ci-self-runner'")])
 
 
 class FindViolationsTest(unittest.TestCase):
-    LOGIN = 'example-ai-bot'
+    FINGERPRINTS = (_fingerprint('example-ai-bot'),)
     REL = 'tools/llmtool/llmtool/example.py'
 
     def test_allowlisted_line_is_not_reported(self):
         line = "    LEGACY = 'https://github.com/acme/widget.git'"
         allowlist = {(self.REL, line.strip()): RETAIN_RELEASE_REFS}
-        violations, matched = find_violations(self.REL, line, self.LOGIN, allowlist)
+        violations, matched = find_violations(self.REL, line, self.FINGERPRINTS, allowlist)
         self.assertEqual(violations, [])
         self.assertEqual(matched, {(self.REL, line.strip())})
         self.assertEqual(stale_entries(allowlist, matched), [])
@@ -255,20 +281,20 @@ class FindViolationsTest(unittest.TestCase):
         line = "LEGACY = 'https://github.com/acme/widget.git'"
         allowlist = {('tools/llmtool/llmtool/other.py', line): RETAIN_RELEASE_REFS,
                      (self.REL, line + ' # changed'): RETAIN_RELEASE_REFS}
-        violations, matched = find_violations(self.REL, line, self.LOGIN, allowlist)
+        violations, matched = find_violations(self.REL, line, self.FINGERPRINTS, allowlist)
         self.assertEqual(violations, [(self.REL, 1, line)])
         self.assertEqual(matched, set())
 
     def test_violation_names_path_and_line_number(self):
         text = "x = 1\nROOT = '/Users/someone/project'\n"
-        violations, _ = find_violations(self.REL, text, self.LOGIN, {})
+        violations, _ = find_violations(self.REL, text, self.FINGERPRINTS, {})
         self.assertEqual(len(violations), 1)
         message = format_violation(violations[0])
         self.assertIn(self.REL + ':2:', message)
 
     def test_unmatched_allowlist_entry_is_stale(self):
         allowlist = {(self.REL, "OLD = '/Users/someone/gone'"): RETAIN_RELEASE_REFS}
-        violations, matched = find_violations(self.REL, 'x = 1\n', self.LOGIN, allowlist)
+        violations, matched = find_violations(self.REL, 'x = 1\n', self.FINGERPRINTS, allowlist)
         self.assertEqual(violations, [])
         self.assertEqual(stale_entries(allowlist, matched),
                          [(self.REL, "OLD = '/Users/someone/gone'")])

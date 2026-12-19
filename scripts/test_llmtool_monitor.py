@@ -16,6 +16,7 @@ import time
 import unittest
 import stat
 from unittest.mock import patch
+from types import SimpleNamespace
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,7 +25,33 @@ _PATH = Path(__file__).with_name("llmtool_monitor.py")
 _SPEC = importlib.util.spec_from_file_location("llmtool_monitor_under_test", _PATH)
 mon = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = mon
-_SPEC.loader.exec_module(mon)
+OWNER_LOGIN = "fixture-owner"
+AI_LOGIN = "fixture-ai"
+_spec_from_file = importlib.util.spec_from_file_location
+
+
+def _fixture_spec(name, path, *args, refuse=False, **kwargs):
+    spec = _spec_from_file(name, path, *args, **kwargs)
+    if Path(path).name == "owner_anchors.py":
+        execute = spec.loader.exec_module
+
+        def load_fixture(module):
+            execute(module)
+
+            def read():
+                if refuse:
+                    raise module.OwnerAnchorsError("OWNER_ANCHORS_MISSING")
+                logins = module.GitHubLogins(OWNER_LOGIN, AI_LOGIN)
+                return SimpleNamespace(github_logins=logins)
+
+            module.load_owner_anchors = read
+
+        spec.loader.exec_module = load_fixture
+    return spec
+
+
+with patch.object(importlib.util, "spec_from_file_location", _fixture_spec):
+    _SPEC.loader.exec_module(mon)
 
 SECRETS = ("PROMPT-SECRET", "REASONING-SECRET", "TOOL-OUTPUT-SECRET", "MODEL-OUTPUT-SECRET",
            "RAW-ARGV-SECRET", "CREDENTIAL-SECRET", "token=abc", "/Users/davidsun")
@@ -1440,8 +1467,6 @@ class FakeRun:
 
 
 NOW = 1_800_000_000.0
-OWNER_LOGIN = mon.OWNER_GITHUB_LOGIN
-AI_LOGIN = next(iter(mon.TRUSTED_GITHUB_LOGINS - {OWNER_LOGIN}))
 
 
 def iso(seconds):
@@ -1457,14 +1482,21 @@ def comment(number, seconds, body, kind="issues", association="OWNER", login=OWN
 
 class GitHubActivityTests(unittest.TestCase):
     def test_monitor_identity_load_failures_start_fail_closed(self):
-        loaded_logins, loaded_owner = mon._load_github_logins()
+        with patch.object(importlib.util, "spec_from_file_location", _fixture_spec):
+            loaded_logins, loaded_owner = mon._load_github_logins()
+        self.assertEqual(loaded_logins, frozenset((OWNER_LOGIN, AI_LOGIN)))
+        self.assertEqual(loaded_owner, OWNER_LOGIN)
         self.assertEqual((loaded_logins, loaded_owner),
                          (mon.TRUSTED_GITHUB_LOGINS, mon.OWNER_GITHUB_LOGIN))
         class RaisingLoader:
             def exec_module(self, module):
                 raise RuntimeError("module execution failed")
 
+        def refusing_spec(name, path):
+            return _fixture_spec(name, path, refuse=True)
+
         failures = (
+            ("refused", patch("importlib.util.spec_from_file_location", refusing_spec)),
             ("missing", patch("importlib.util.spec_from_file_location",
                               side_effect=FileNotFoundError("missing"))),
             ("unreadable", patch("importlib.util.spec_from_file_location",
@@ -1475,7 +1507,9 @@ class GitHubActivityTests(unittest.TestCase):
         )
         for label, failure_patch in failures:
             with self.subTest(failure=label), failure_patch:
-                if label == "raising":
+                if label == "refused":
+                    module_patch = contextlib.nullcontext()
+                elif label == "raising":
                     module_patch = patch("importlib.util.module_from_spec",
                                          return_value=__import__("types").SimpleNamespace())
                 else:
@@ -3639,7 +3673,8 @@ class OfficeViewTests(unittest.TestCase):
         sys.modules[spec.name] = fresh
         self.addCleanup(sys.modules.pop, spec.name, None)
         with patch.object(tempfile, "gettempdir", side_effect=FileNotFoundError) as temp:
-            spec.loader.exec_module(fresh)
+            with patch.object(importlib.util, "spec_from_file_location", _fixture_spec):
+                spec.loader.exec_module(fresh)
             temp.assert_not_called()
             self.assertIsNone(fresh.GW_AUDIT_ROOT)
             with patch.object(mon, "GW_AUDIT_ROOT", None):
