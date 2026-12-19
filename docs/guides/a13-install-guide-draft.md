@@ -360,6 +360,24 @@ permissions are an upper bound rather than authorization for an external write
 **Refusal:** `PROJECT_INPUT_REQUIRED` — a required new value or the
 confirmation is absent (A13.1 design §6.4).
 
+## Backing up and restoring your settings
+
+The `llmtool lifecycle` command (`lifecycle_cli.py` `add_lifecycle_parser` and `run_lifecycle`) provides four actions for inspecting, backing up, verifying, and restoring per-user configuration files:
+
+```sh
+llmtool lifecycle inventory
+llmtool lifecycle backup
+llmtool lifecycle check <backup_dir>
+llmtool lifecycle restore <backup_dir>
+```
+
+- **`llmtool lifecycle inventory`:** read-only. Prints one line for each per-user file with its name, path, state, and integer `schema_version` when versioned, followed by one line stating whether the two configuration directory resolvers agree (`config_dir_agreement: AGREE`, `DIFFER` with both resolved directories, or `XDG_INVALID`).
+- **`llmtool lifecycle backup`:** calls `lifecycle_backup.py` `create_backup_set` to create a complete, verified backup set of present per-user files in a new uniquely named folder under `lifecycle-backups` in the per-user configuration directory, and prints that backup folder's path.
+- **`llmtool lifecycle check <backup_dir>`:** read-only. Calls `lifecycle_backup.py` `check_backup_set` on `<backup_dir>`, prints `OK` (exit `0`) or a fixed failure code (`BACKUP_DIR_INVALID`, `MANIFEST_MISSING`, `MANIFEST_INVALID`, `FILE_MISSING`, `FILE_INVALID`, `FILE_SIZE_MISMATCH`, `FILE_DIGEST_MISMATCH`, or `EXTRA_FILE`, exit `1`).
+- **`llmtool lifecycle restore <backup_dir>`:** calls `lifecycle_restore.py` `restore_backup_set` with an explicit backup folder under `lifecycle-backups`. It first backs up the current per-user files (creating a new pre-restore backup set), then puts the backed-up files back atomically, and prints the new pre-restore backup folder's path.
+
+Nothing is deleted by these actions: earlier backup sets and per-user files outside the manifest are never removed. No file content is printed (only the integer `schema_version` in `inventory`). In an installed tree that is not verified, `backup` and `restore` are gated by `installed_write_gate.py` `require_fresh_install` and refuse before writing with an `LLMTOOL_ARTIFACT_*` code and a non-zero exit status; `inventory` and `check` remain available.
+
 ## Uninstalling
 
 Before uninstalling, run `llmtool uninstall-report` (pull request 4584, on
