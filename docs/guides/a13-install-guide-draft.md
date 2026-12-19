@@ -402,6 +402,37 @@ project and head, independent formal PASS, and all applicable mandatory checks
 
 This is a gate, not a refusal: empty checks do not mean the revision passed.
 
+## If an upgrade was interrupted
+
+If the install state of the installed tree is not verified — for example, an
+upgrade that stopped partway through, or package files that changed — the
+commands that write refuse before writing. They print an `LLMTOOL_ARTIFACT_*`
+code (the install-state code reported by `uninstall_report.py`
+`run_uninstall_report`) and exit non-zero (pull request 4602, on main
+eaba8185).
+
+Refused before writing:
+
+- `trust init`
+- `project register`
+- `user-config --apply`
+- `setup` without `--plan` — both the `--apply` form and the guided form
+- `consent grant`
+- `consent revoke`
+- `configure`
+- `config init`
+
+`llmtool task` commands that need a fresh source refuse the same way, printing
+the same `LLMTOOL_ARTIFACT_*` code before writing (pull request 4581). No
+environment variable or flag overrides this refusal.
+
+Read-only commands still run, so you can look at the state before acting:
+`doctor`, `roles`, `uninstall-report`, `setup --plan`, `user-config --plan`,
+`trust show`, `consent show`, `project list`, `config path`, and `help`.
+
+The way forward is to reinstall the complete package (Step 2) and then run the
+command again. Per-user data is kept by the reinstall.
+
 ## The four fixed refusal names
 
 These are the four fixed names this draft must use. The read design notes
