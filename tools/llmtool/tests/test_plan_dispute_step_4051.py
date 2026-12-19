@@ -8,6 +8,8 @@ real advance use the same decision. Placeholder ids only; no credential-shaped
 text (Owner #763 A).
 """
 
+import os
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -102,7 +104,31 @@ class _Store:
         self.writes += 1
 
 
-class DisputeStepTests(unittest.TestCase):
+class _IsolatedHomeTestCase(unittest.TestCase):
+    """Give each test its own temporary HOME, XDG_STATE_HOME and XDG_CONFIG_HOME."""
+
+    def setUp(self):
+        super().setUp()
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        home = tempdir.name
+        state_home = os.path.join(home, 'state')
+        config_home = os.path.join(home, 'config')
+        os.makedirs(state_home, exist_ok=True)
+        os.makedirs(config_home, exist_ok=True)
+        env_patch = patch.dict(
+            os.environ,
+            {
+                'HOME': home,
+                'XDG_STATE_HOME': state_home,
+                'XDG_CONFIG_HOME': config_home,
+            },
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+
+class DisputeStepTests(_IsolatedHomeTestCase):
     def test_an_open_dispute_on_the_head_waits_and_is_not_a_repair(self):
         record = _record([_dispute()])
         self.assertEqual(_decide(record), 'WAITING_DISPUTE')
@@ -146,7 +172,7 @@ class DisputeStepTests(unittest.TestCase):
         self.assertEqual(_decide(record), 'REVIEW_NO_CODE_FINDING')
 
 
-class PlanAndAdvanceAgreeTests(unittest.TestCase):
+class PlanAndAdvanceAgreeTests(_IsolatedHomeTestCase):
     def _run_both(self, record):
         store = _Store(record)
         repaired = []
