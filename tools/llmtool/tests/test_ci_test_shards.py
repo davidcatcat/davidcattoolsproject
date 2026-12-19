@@ -464,6 +464,100 @@ class CiTestShardsTests(unittest.TestCase):
             workflow,
         )
 
+    def test_offline_test_shard_step_runs_every_module_and_reports_failures(self):
+        if shutil.which("bash") is None:
+            self.skipTest("bash is missing")
+
+        workflow = (TOOLS_ROOT.parent.parent / ".github/workflows/llmtool-linux-ci.yml").read_text(
+            encoding="utf-8"
+        )
+        step_match = re.search(
+            r"(?ms)^      - name: Offline test shard\n.*?^        run: \|\n"
+            r"(?P<script>(?:^          [^\n]*\n|^          \n)*)",
+            workflow,
+        )
+        self.assertIsNotNone(step_match)
+        step_script = textwrap.dedent(step_match.group("script")).replace(
+            "${{ matrix.shard }}", "1"
+        )
+        modules = ["test_alpha.py", "test_beta.py", "test_gamma.py"]
+
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            bin_dir = temp / "bin"
+            bin_dir.mkdir()
+            log = temp / "commands.log"
+            fake_make = bin_dir / "make"
+            fake_make.write_text(
+                "#!/bin/sh\n"
+                "printf 'make %s\\n' \"$*\" >> \"$FAKE_COMMAND_LOG\"\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_make.chmod(0o755)
+            fake_python = temp / "fake_python"
+            fake_python.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"tools/llmtool/scripts/ci_test_shards.py\" ]; then\n"
+                "  printf '%s\\n' test_alpha.py test_beta.py test_gamma.py\n"
+                "  exit 0\n"
+                "fi\n"
+                "printf 'python %s\\n' \"$*\" >> \"$FAKE_COMMAND_LOG\"\n"
+                "previous=''\n"
+                "module=''\n"
+                "for argument in \"$@\"; do\n"
+                "  if [ \"$previous\" = '-p' ]; then module=\"$argument\"; fi\n"
+                "  previous=\"$argument\"\n"
+                "done\n"
+                "case \" ${FAKE_PYTHON_FAIL:-} \" in\n"
+                "  *\" $module \"*) exit 1 ;;\n"
+                "esac\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_python.chmod(0o755)
+
+            def run_step(failing):
+                log.write_text("", encoding="utf-8")
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "PATH": f"{bin_dir}{os.pathsep}{env['PATH']}",
+                        "JOB_PYTHON": str(fake_python),
+                        "FAKE_COMMAND_LOG": str(log),
+                        "FAKE_PYTHON_FAIL": failing,
+                    }
+                )
+                return subprocess.run(
+                    ["bash", "-e", "-c", step_script],
+                    cwd=temp,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+
+            passing = run_step("")
+            self.assertEqual(passing.returncode, 0, msg=passing.stdout + passing.stderr)
+            command_lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(command_lines), 1 + len(modules))
+            self.assertTrue(command_lines[0].startswith("make -C tools/llmtool syntax "))
+            for index, module in enumerate(modules, start=1):
+                self.assertIn(f"-p {module}", command_lines[index])
+            self.assertNotIn("failed modules", passing.stdout)
+
+            failing = run_step("test_alpha.py test_gamma.py")
+            self.assertNotEqual(failing.returncode, 0)
+            command_lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(command_lines), 1 + len(modules))
+            self.assertTrue(command_lines[0].startswith("make -C tools/llmtool syntax "))
+            for index, module in enumerate(modules, start=1):
+                self.assertIn(f"-p {module}", command_lines[index])
+            output_lines = [line for line in failing.stdout.splitlines() if line.strip()]
+            self.assertIn(
+                "failed modules: test_alpha.py test_gamma.py",
+                output_lines[-1],
+            )
+
     def test_workflow_paths_include_scripts_and_workflows_preserving_order(self):
         workflow = (TOOLS_ROOT.parent.parent / ".github/workflows/llmtool-linux-ci.yml").read_text(
             encoding="utf-8"

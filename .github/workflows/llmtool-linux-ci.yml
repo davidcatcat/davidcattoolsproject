@@ -306,10 +306,15 @@ jobs:
         run: |
           make -C tools/llmtool syntax PYTHON="$JOB_PYTHON"
           modules=$("$JOB_PYTHON" tools/llmtool/scripts/ci_test_shards.py 3 "${{ matrix.shard }}")
+          failed=""
           while IFS= read -r module; do
             [ -n "$module" ] || continue
-            "$JOB_PYTHON" -m unittest discover -s tools/llmtool/tests -p "$module" < /dev/null
+            "$JOB_PYTHON" -m unittest discover -s tools/llmtool/tests -p "$module" < /dev/null || failed="${failed:+$failed }$module"
           done <<< "$modules"
+          if [ -n "$failed" ]; then
+            echo "::error::failed modules: $failed"
+            exit 1
+          fi
       - name: Host admission checks
         if: matrix.shard == 1
         run: |
