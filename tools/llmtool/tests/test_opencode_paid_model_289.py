@@ -169,6 +169,12 @@ class OpenCodeModelValidatorTests(unittest.TestCase):
     """A4: paid, other-provider and free models admitted; malformed refused."""
 
     def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        environment = patch.dict(os.environ, {
+            'XDG_CONFIG_HOME': str(Path(temp.name).resolve() / '.config')})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.config = load_route_config()
 
     def assert_admitted(self, models):
@@ -262,6 +268,10 @@ class OpenCodeModelPersistenceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        environment = patch.dict(os.environ, {
+            'XDG_CONFIG_HOME': str(Path(self.temp.name).resolve() / '.config')})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.store = TaskStore(Path(self.temp.name).resolve() / 'tasks')
         # #1692: the shared all-ALLOWED test policy, never the live file.
         self.policy_path = worker_policy_fixture.install(self)

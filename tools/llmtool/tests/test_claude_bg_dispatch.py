@@ -185,6 +185,7 @@ class ClaudeBgDispatchTests(unittest.TestCase):
                                       'CLAUDE_CONFIG_DIR': str(self.config)})
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
         gate = patch.object(dispatch_tool.worker_dispatch, 'evaluate',
                             return_value=dispatch_tool.worker_dispatch.PolicyDecision(
                                 'claude-developer', True, 'OWNER_POLICY_ALLOWED', 'a' * 64))
@@ -1192,6 +1193,7 @@ class CrossAccountDeliveryReceiptTests(unittest.TestCase):
                                       os.environ.get('PATH', '')})
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
         store = patch.object(dispatch_tool, 'TaskStore', lambda: self.fx.store)
         store.start()
         self.addCleanup(store.stop)

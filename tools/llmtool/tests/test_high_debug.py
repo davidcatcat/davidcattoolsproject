@@ -2521,6 +2521,10 @@ class HighDebugWrongTaskOrFamilyTests(unittest.TestCase):
         self.addCleanup(_codex_paused.stop)
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
+        environment = patch.dict(os.environ, {
+            'XDG_CONFIG_HOME': str(Path(root.name).resolve() / '.config')})
+        environment.start()
+        self.addCleanup(environment.stop)
         store_root_patch = patch.object(high_debug.task_store, 'default_root',
                                         return_value=Path(root.name) / 'tasks')
         store_root_patch.start()

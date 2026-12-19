@@ -47,6 +47,12 @@ def same_family(role):
 
 class SharedCheckTests(unittest.TestCase):
     def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        environment = patch.dict(os.environ, {
+            'XDG_CONFIG_HOME': str(Path(temp.name).resolve() / '.config')})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.config = load_route_config()
 
     def assert_refused(self, config, role, model):
@@ -272,6 +278,12 @@ class ConsumerAdmissionTests(unittest.TestCase):
     """
 
     def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        environment = patch.dict(os.environ, {
+            'XDG_CONFIG_HOME': str(Path(temp.name).resolve() / '.config')})
+        environment.start()
+        self.addCleanup(environment.stop)
         from llmtool import high_debug, review_authority, review_dispatch
         self.config = load_route_config()
         bg = _bg_dispatch_module()

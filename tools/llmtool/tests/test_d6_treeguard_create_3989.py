@@ -76,7 +76,10 @@ class TreeGuardFixture:
                             encoding="utf-8")
             path.chmod(0o000 if text is None else 0o600)
         try:
-            with patch.dict(os.environ, {"HOME": str(home)}):
+            with patch.dict(os.environ, {
+                "HOME": str(home),
+                "XDG_CONFIG_HOME": str(home / ".config"),
+            }):
                 yield
         finally:
             for relative in LEFTOVER_SETTINGS:

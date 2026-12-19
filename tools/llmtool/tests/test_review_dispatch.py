@@ -1714,6 +1714,10 @@ def _claim(*, head=HEAD, version=1, reviewer='reviewer-a'):
 class RealTaskStoreReviewClaimTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
+        environment = patch.dict(os.environ, {
+            'XDG_CONFIG_HOME': str(Path(self.temp.name).resolve() / '.config')})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.store, self.task_id = _real_store(self.temp.name)
 
     def tearDown(self):
@@ -2161,6 +2165,10 @@ class VerdictPostTests(unittest.TestCase):
 class ReviewRefusalReceiptTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
+        environment = patch.dict(os.environ, {
+            'XDG_CONFIG_HOME': str(Path(self.temp.name).resolve() / '.config')})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.store_dir = Path(self.temp.name).resolve() / 'tasks'
         self.store, self.task_id = _real_store(self.store_dir)
         self.receipt_dir = self.store_dir.parent / 'review-refusals'
@@ -2758,6 +2766,14 @@ def _agy_cli_reply(review_text, *, verdict='PASS', status='SUCCESS',
 
 class AgyReviewerTests(unittest.TestCase):
     """#1019: the AGY formal Reviewer route (model claude-sonnet-5-5-medium)."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        environment = patch.dict(os.environ, {
+            'XDG_CONFIG_HOME': str(Path(temp.name).resolve() / '.config')})
+        environment.start()
+        self.addCleanup(environment.stop)
 
     def _task(self, family='codex'):
         return {'task_id': TASK, 'run_id': 'c' * 32,

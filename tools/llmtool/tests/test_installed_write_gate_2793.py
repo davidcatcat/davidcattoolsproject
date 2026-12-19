@@ -83,6 +83,7 @@ class InstalledWriteGateTests(unittest.TestCase):
                                       'writing handler must not run')) as handler, \
                         patch.dict(os.environ, {
                             'HOME': str(self.home),
+                            'XDG_CONFIG_HOME': str(self.home / '.config'),
                             'LLMTOOL_ALLOW_STALE_SOURCE': '1',
                         }):
                     code, out, err = self._call(argv, refusal)
