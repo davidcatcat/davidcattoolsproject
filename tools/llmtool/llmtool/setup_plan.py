@@ -4,14 +4,20 @@
 of their rules: the per-user configuration plan (``user_config_plan``), the
 project registration plan (``project_register_plan``) and, for readiness,
 ``doctor.readiness`` for the supplied home.  It is a library only: it applies
-nothing, registers no command, prompts for nothing, writes nothing and starts
-no program.
+nothing, registers no command, prompts for nothing and writes nothing; the
+only programs it starts are the read-only registration readers below.
 
 Each step is exactly one of: not requested, planned (the operation's own plan
-and digest), or refused (the operation's own code, unchanged).  The one code
-of this module is ``SETUP_PLAN_READER_NOT_SCOPED``: the registration plan
-reached a reader that starts a program or is not scoped to the supplied home.
-Every registration check before that reader keeps its own code.
+and digest), or refused (the operation's own code, unchanged).  A requested
+registration is planned through readers scoped to the supplied home and
+environment (design note ``docs/design/a13-4-setup-registration.md``, section
+1, option A): ``project_observers.make_git_reader`` and
+``make_origin_urls_reader`` as they are, ``make_repository_reader`` and
+``make_github_user_reader`` bound to that environment and home, and the
+default reference-format check and legacy repository verification of
+``project_register_plan.build_register_plan``.  Without a registration no
+reader is made and no program starts.  ``SETUP_PLAN_READER_NOT_SCOPED`` is no
+longer raised; the name stays exported for callers.
 
 The combined digest is SHA-256 over the compact, key-sorted JSON of the ordered
 step names, each with its digest or refusal code.
@@ -25,7 +31,8 @@ import json
 import os
 from typing import NamedTuple
 
-from . import doctor, project_register_plan, setup_data_dirs, user_config_plan
+from . import (doctor, project_observers, project_register_plan, setup_data_dirs,
+               user_config_plan)
 from .config_override import ConfigOverrideError
 from .developer_routes import RouteError
 from .project_github_user import ProjectGitHubUserError
@@ -33,6 +40,7 @@ from .project_key import ProjectKeyError
 from .project_root_stat import ProjectRootStatError
 from .trust import TrustError
 
+#: Kept for callers; ``build_setup_plan`` no longer refuses with it.
 SETUP_PLAN_READER_NOT_SCOPED = 'SETUP_PLAN_READER_NOT_SCOPED'
 
 DATA_DIRECTORIES_STEP = 'data_directories'
@@ -122,24 +130,32 @@ def _creates_diagnostics_dir(steps):
         for step in steps)
 
 
-class _UnscopedReaders:
-    """Stand-ins for the registration readers that start a program.
+class _ScopedReaders:
+    """The registration readers, with the GitHub ones bound to one setup.
 
-    Each refuses and records that it was reached.  The plan function may turn
-    the refusal into a code of its own, so the record decides, not the code.
+    The Git readers are the observers' own.  The repository and user readers
+    receive the setup's environment and home as their ``base_env`` and
+    ``home``, so the GitHub login check runs for that home only.
     """
 
-    def __init__(self):
-        self.reached = False
+    def __init__(self, observers, environ, home):
+        self._observers = observers
+        self._environ = environ
+        self._home = home
 
-    def refuse(self, *_args, **_kwargs):
-        self.reached = True
-        raise TrustError(SETUP_PLAN_READER_NOT_SCOPED)
+    def make_git_reader(self, project):
+        return self._observers.make_git_reader(project)
 
-    make_git_reader = refuse
-    make_origin_urls_reader = refuse
-    make_repository_reader = refuse
-    make_github_user_reader = refuse
+    def make_origin_urls_reader(self, project):
+        return self._observers.make_origin_urls_reader(project)
+
+    def make_repository_reader(self, project):
+        return self._observers.make_repository_reader(
+            project, base_env=self._environ, home=self._home)
+
+    def make_github_user_reader(self, project):
+        return self._observers.make_github_user_reader(
+            project, base_env=self._environ, home=self._home)
 
 
 def _data_directories_step(environ, home):
@@ -163,22 +179,28 @@ def _user_config_step(input_bytes, environ, home):
     return SetupStep(USER_CONFIG_STEP, plan=plan, digest=plan.plan_digest)
 
 
-def _project_register_step(registration, home):
+def _project_register_step(registration, environ, home, *, observers=None,
+                           check_ref_format=None,
+                           verify_legacy_repository=None):
+    """Plan the registration, or report it not requested or refused.
+
+    ``observers`` supplies the four ``make_*`` reader factories (default:
+    ``project_observers``); ``check_ref_format`` and
+    ``verify_legacy_repository`` are passed to
+    ``project_register_plan.build_register_plan`` unchanged, so ``None`` keeps
+    its defaults.  These keywords are the seam for fakes in tests.
+    """
     if registration is None:
         return SetupStep(PROJECT_REGISTER_STEP)
-    readers = _UnscopedReaders()
-    refusal = None
+    readers = _ScopedReaders(
+        project_observers if observers is None else observers, environ, home)
     try:
         plan = project_register_plan.build_register_plan(
             registration.key, registration.config_path, home=home,
-            readers=readers, verify_legacy_repository=readers.refuse,
-            check_ref_format=readers.refuse)
+            readers=readers, check_ref_format=check_ref_format,
+            verify_legacy_repository=verify_legacy_repository)
     except _REGISTER_ERRORS as error:
-        refusal = error.code
-    if readers.reached:
-        refusal = SETUP_PLAN_READER_NOT_SCOPED
-    if refusal is not None:
-        return SetupStep(PROJECT_REGISTER_STEP, refusal=refusal)
+        return SetupStep(PROJECT_REGISTER_STEP, refusal=error.code)
     return SetupStep(PROJECT_REGISTER_STEP, plan=plan, digest=plan.plan_digest)
 
 
@@ -202,7 +224,7 @@ def build_setup_plan(*, home, environ, user_config=None, registration=None):
     readiness = doctor.readiness(home=home, environ=environ)
     steps = (_data_directories_step(environ, home),
              _user_config_step(user_config, environ, home),
-             _project_register_step(registration, home))
+             _project_register_step(registration, environ, home))
     return SetupPlan(steps, readiness, _combined_digest(steps))
 
 
