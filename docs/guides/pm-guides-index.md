@@ -1,0 +1,22 @@
+# PM guides
+
+This is an index of the PM guides in this folder.
+
+## Runs and repairs
+
+- [Advance plan says publish](pm-advance-plan-says-publish.md)
+- [A first run whose output was rejected](pm-first-run-output-rejected.md)
+- [An OpenCode Developer run failed and did no work](pm-opencode-run-failed-no-work.md)
+- [Recovering an interrupted Claude repair start](pm-recover-interrupted-claude-repair-start.md)
+
+## Tests and checks
+
+- [CI failure outside the pull request scope](pm-ci-failure-outside-pr-scope.md)
+- [The hosted test start is waiting: its run is not listed](pm-hosted-test-start-waiting.md)
+- [The Mac check ends without a result: no Mac runner](pm-mac-capacity-cancel.md)
+- [Guidance for a test repair](pm-test-repair-guidance.md)
+
+## Settings and sign-in
+
+- [How a remote Claude place gets a sign-in for an account](pm-remote-claude-account.md)
+- [Moving a machine to the paired settings files: procedure](settings-pair-move-procedure.md)
