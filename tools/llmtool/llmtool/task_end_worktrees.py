@@ -41,6 +41,7 @@ Safety rules, applied before any removal:
 from __future__ import annotations
 
 from collections.abc import Mapping
+import contextvars
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -346,6 +347,52 @@ def _ended_with_ids(records, ended_task_id):
     return frozenset(ended)
 
 
+class _RecordsIndex:
+    """In-memory answers built once for one Task-records look (#4414).
+
+    The line map and the worktree-name -> users map depend only on the
+    records, so one cleanup call builds each at most once per look and reuses
+    it for every name and every user.  The answers are exactly those of
+    building them afresh.
+    """
+
+    _UNBUILT = object()
+
+    def __init__(self, records):
+        self.records = records
+        self.size = len(records)
+        self._lines = self._UNBUILT
+        self._users = self._UNBUILT
+
+    def lines(self):
+        if self._lines is self._UNBUILT:
+            self._lines = _build_task_lines(self.records)
+        return self._lines
+
+    def users(self):
+        if self._users is self._UNBUILT:
+            self._users = _build_users_map(self.records)
+        return self._users
+
+
+# The looks taken by the running cleanup call, by ``id`` of the records list.
+# Only lists that ``end_task_worktrees`` itself took are listed, and only for
+# the duration of that call.
+_LOOK_INDEXES = contextvars.ContextVar('task_end_look_indexes', default=None)
+
+
+def _index_for(records):
+    """The index of a look taken by the running cleanup call, or None."""
+    indexes = _LOOK_INDEXES.get()
+    if indexes is None:
+        return None
+    index = indexes.get(id(records))
+    if (index is None or index.records is not records or
+            type(records) not in (list, tuple) or index.size != len(records)):
+        return None
+    return index
+
+
 def _task_lines(records):
     """The Task records by ID and their continuations, or None when in doubt.
 
@@ -353,6 +400,14 @@ def _task_lines(records):
     from the later Task to the one before it; anything malformed makes the
     whole line unknown, so no worktree is removed on a partial view.
     """
+    index = _index_for(records)
+    if index is not None:
+        return index.lines()
+    return _build_task_lines(records)
+
+
+def _build_task_lines(records):
+    """Build the ``_task_lines`` answer from the records."""
     if type(records) not in (list, tuple):
         return None
     by_id, successors = {}, {}
@@ -414,10 +469,47 @@ def _ended_with(record, ended_task_id, records):
     return record.get('task_id') in _ended_with_ids(records, ended_task_id)
 
 
+def _build_users_map(records):
+    """(worktree name -> users in record order, unreadable task IDs), or None.
+
+    A record counts as a user of a name when its ``task_id`` is that name or
+    its stored worktree names include it.  A record that is not an object
+    makes every answer unreadable (None).  A record whose worktree names
+    cannot be read makes the answer unreadable for every name except its own
+    ``task_id``, exactly as the one-name scan in ``_users_of`` does.
+    """
+    if type(records) not in (list, tuple):
+        return None
+    by_name, unreadable = {}, []
+    for record in records:
+        if type(record) is not dict:
+            return None
+        task_id = record.get('task_id')
+        keys = []
+        try:
+            keys.extend(worktree_names(record).names())
+        except Exception:
+            unreadable.append(task_id)
+        if isinstance(task_id, str):
+            keys.append(task_id)
+        for key in dict.fromkeys(keys):
+            by_name.setdefault(key, []).append(record)
+    return by_name, tuple(unreadable)
+
+
 def _users_of(name, records):
     """The records that name ``name`` as a worktree, or None if unreadable."""
     if type(records) not in (list, tuple):
         return None
+    index = _index_for(records)
+    if index is not None:
+        built = index.users()
+        if built is None:
+            return None
+        by_name, unreadable = built
+        if any(task_id != name for task_id in unreadable):
+            return None
+        return list(by_name.get(name, ()))
     users = []
     try:
         for record in records:
@@ -737,8 +829,93 @@ def _keep(entry, reason):
     return WorktreeOutcome(entry.kind, entry.name, KEPT, reason)
 
 
-def _handle(entry, environment, ended, ended_task_id, ended_record=None,
-            dry_run=False):
+class _CleanupLooks:
+    """The Task-records looks of one cleanup call (#4414, advisor ruling A1).
+
+    ``snapshot()`` reads ``task_records`` at most once per call, at the first
+    name that needs it, and every name's keep-or-delete decision is made from
+    that snapshot; an unreadable snapshot stays unreadable for the whole call.
+    ``fresh()`` reads it again, once per worktree about to be removed.  Each
+    look gets the ended Task's own record when the store does not list it,
+    and an in-memory index that the cleanup reuses for every name and user.
+    """
+
+    def __init__(self, environment, ended_task_id, ended_record, indexes):
+        self._environment = environment
+        self._ended_task_id = ended_task_id
+        self._ended_record = ended_record
+        self._indexes = indexes
+        self._taken = False
+        self._records = None
+        self._error = None
+
+    def snapshot(self):
+        if not self._taken:
+            self._taken = True
+            try:
+                self._records = self._look()
+            except Exception as error:
+                self._error = error
+        if self._error is not None:
+            raise self._error
+        return self._records
+
+    def fresh(self):
+        return self._look()
+
+    def _look(self):
+        records = self._environment.task_records()
+        ended_record = self._ended_record
+        if (type(records) in (list, tuple) and type(ended_record) is dict and
+                ended_record.get('task_id') == self._ended_task_id and
+                not any(type(item) is dict and
+                        item.get('task_id') == self._ended_task_id
+                        for item in records)):
+            records = list(records) + [ended_record]
+        if type(records) in (list, tuple):
+            # Kept for the whole call, so the id is never reused meanwhile.
+            self._indexes[id(records)] = _RecordsIndex(records)
+        return records
+
+
+def _record_answers(name, records, ended_task_id):
+    """The answers of the facts that depend on the Task records for one name."""
+    return (_all_tasks_ended(name, records, ended_task_id),
+            _is_evidence(records, name),
+            _recorded_squash(ended_task_id, records))
+
+
+def _fresh_keep_reason(name, looks, records, facts, decision, ended_task_id,
+                       squash):
+    """None when a fresh look gives the same delete decision, else the reason.
+
+    The fresh look re-checks the answers that the Task records give for this
+    name: whether every Task using it has ended, whether it is evidence, and
+    the ended Task's squash evidence.  When they equal the snapshot's answers
+    the decision stands.  Otherwise the decision is taken again with the fresh
+    answers in place of the snapshot's; evidence of a squash merge that the
+    fresh look no longer shows counts as unique commits.  An unreadable fresh
+    look keeps the worktree with ``FACT_UNKNOWN``.
+    """
+    try:
+        fresh = looks.fresh()
+        before = _record_answers(name, records, ended_task_id)
+        after = _record_answers(name, fresh, ended_task_id)
+    except Exception:
+        return REASON_FACT_UNKNOWN
+    if after == before:
+        return None
+    fresh_facts = dict(facts)
+    fresh_facts['all_tasks_ended'] = after[0]
+    fresh_facts['keep_as_evidence'] = after[1]
+    if squash is not None and after[2] != squash:
+        fresh_facts['unique_commits'] = True
+    if decide(fresh_facts) == decision:
+        return None
+    return _keep_reason(fresh_facts)
+
+
+def _handle(entry, environment, ended, ended_task_id, looks, dry_run=False):
     """Decide and act on one named worktree."""
     if not ended:
         return _keep(entry, REASON_TASK_NOT_ENDED)
@@ -759,14 +936,9 @@ def _handle(entry, environment, ended, ended_task_id, ended_record=None,
         # why, and there is nothing for the lifecycle script to remove.
         return WorktreeOutcome(entry.kind, entry.name, ALREADY_GONE)
     squash = None
+    records = None
     try:
-        records = environment.task_records()
-        if (type(records) in (list, tuple) and type(ended_record) is dict and
-                ended_record.get('task_id') == ended_task_id and
-                not any(type(item) is dict and
-                        item.get('task_id') == ended_task_id
-                        for item in records)):
-            records = list(records) + [ended_record]
+        records = looks.snapshot()
         facts = environment.facts(entry.name, root, ended_task_id, records)
         squash = _recorded_squash(ended_task_id, records)
     except Exception:
@@ -793,6 +965,13 @@ def _handle(entry, environment, ended, ended_task_id, ended_record=None,
         if verified is not True:
             return _keep(entry, REASON_SAVE_UNVERIFIED)
 
+    # Immediately before the removal, look at the store again: a change made
+    # since the snapshot that turns the decision into a keep keeps it.
+    reason = _fresh_keep_reason(entry.name, looks, records, facts, decision,
+                                ended_task_id, squash)
+    if reason is not None:
+        return _keep(entry, reason)
+
     try:
         options = {} if project is None else {'project': project}
         evidence = () if squash is None else (squash,)
@@ -817,15 +996,24 @@ def end_task_worktrees(record, environment, *, ended_task_id=None, ended=None,
     unchanged.  ``dry_run`` returns what would be deleted without saving or
     calling the lifecycle script.  Returns an ``EndResult`` with one outcome
     per certain worktree name, in record order.
+
+    The Task records are read once per call, at the first name that needs
+    them, plus once more for each worktree about to be removed (#4414).
     """
     naming = worktree_names(record)
     if ended_task_id is None and type(record) is dict:
         ended_task_id = record.get('task_id')
     if ended is None:
         ended = _record_ended(record)
-    outcomes = tuple(_handle(entry, environment, ended, ended_task_id, record,
-                             dry_run=dry_run)
-                     for entry in naming.entries)
+    indexes = {}
+    looks = _CleanupLooks(environment, ended_task_id, record, indexes)
+    token = _LOOK_INDEXES.set(indexes)
+    try:
+        outcomes = tuple(_handle(entry, environment, ended, ended_task_id,
+                                 looks, dry_run=dry_run)
+                         for entry in naming.entries)
+    finally:
+        _LOOK_INDEXES.reset(token)
     return EndResult(outcomes, naming.naming_incomplete)
 
 
