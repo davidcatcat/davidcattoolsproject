@@ -173,6 +173,8 @@ class Base(unittest.TestCase):
         self.client.complete.return_value = Reply('reply', {})
         self.factory = patch('llmtool.chat.create_client', return_value=self.client).start()
         self.addCleanup(_reset_test_patches)
+        patch.dict(os.environ, {}).start()
+        os.environ.pop('XDG_CONFIG_HOME', None)
         # W56d: the TUI settings file and the PM background read never reach the real HOME;
         # tests that exercise the background read stop this patch.
         patch('llmtool.chat_tui_theme.settings_path',

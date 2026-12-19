@@ -29,10 +29,10 @@ class UserConfigPathTest(unittest.TestCase):
             self._path({}),
             Path(HOME) / '.config/llmtool/config.yaml')
 
-    def test_absolute_xdg_config_home_places_config_yaml_inside_it(self):
+    def test_absolute_xdg_config_home_places_config_yaml_inside_its_llmtool_subdirectory(self):
         self.assertEqual(
             self._path({XDG_CONFIG_HOME_ENV: '/srv/llmtool-cfg'}),
-            Path('/srv/llmtool-cfg/config.yaml'))
+            Path('/srv/llmtool-cfg/llmtool/config.yaml'))
 
     def test_relative_or_empty_xdg_config_home_refuses_with_fixed_code(self):
         for raw in ('cfg/llmtool', ''):

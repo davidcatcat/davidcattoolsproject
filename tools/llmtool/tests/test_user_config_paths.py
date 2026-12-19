@@ -33,21 +33,21 @@ class FixedCodeTest(unittest.TestCase):
 
 
 class AbsoluteXdgValueTest(unittest.TestCase):
-    def test_absolute_xdg_value_is_returned_unchanged(self):
+    def test_absolute_xdg_value_gets_the_llmtool_subdirectory(self):
         self.assertEqual(
             user_config_dir({XDG_CONFIG_HOME_ENV: '/srv/llmtool-cfg'}, HOME_A),
-            '/srv/llmtool-cfg')
+            '/srv/llmtool-cfg/llmtool')
 
-    def test_absolute_xdg_value_with_trailing_slash_is_returned_unchanged(self):
+    def test_absolute_xdg_value_with_trailing_slash_gets_the_llmtool_subdirectory(self):
         self.assertEqual(
             user_config_dir({XDG_CONFIG_HOME_ENV: '/srv/llmtool-cfg/'},
                              HOME_A),
-            '/srv/llmtool-cfg/')
+            '/srv/llmtool-cfg/llmtool')
 
     def test_absolute_xdg_value_is_used_regardless_of_home(self):
         self.assertEqual(
             user_config_dir({XDG_CONFIG_HOME_ENV: '/srv/llmtool-cfg'}, HOME_B),
-            '/srv/llmtool-cfg')
+            '/srv/llmtool-cfg/llmtool')
 
 
 class UnsetXdgValueTest(unittest.TestCase):
@@ -112,7 +112,7 @@ class NoSideInputTest(unittest.TestCase):
 
     def test_explicit_mapping_wins_over_any_other_source(self):
         env = {XDG_CONFIG_HOME_ENV: '/srv/llmtool-cfg'}
-        self.assertEqual(user_config_dir(env, HOME_A), '/srv/llmtool-cfg')
+        self.assertEqual(user_config_dir(env, HOME_A), '/srv/llmtool-cfg/llmtool')
 
 
 if __name__ == '__main__':

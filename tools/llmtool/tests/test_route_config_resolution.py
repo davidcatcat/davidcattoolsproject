@@ -93,10 +93,10 @@ class UserOverrideTests(_TempHomeCase):
 
     def test_absolute_xdg_config_home_selects_the_override(self):
         self.write(self.user_file, self.marked(PACKAGED))
-        # user_config_paths.user_config_dir uses an absolute XDG_CONFIG_HOME
-        # unchanged as the config directory: no 'llmtool' part is appended.
+        # user_config_paths.user_config_dir uses the llmtool subdirectory of
+        # an absolute XDG_CONFIG_HOME value as the config directory.
         xdg = self.root / 'xdg'
-        self.write(xdg / FILE_NAME, self.marked(USER))
+        self.write(xdg / 'llmtool' / FILE_NAME, self.marked(USER))
         os.environ['XDG_CONFIG_HOME'] = str(xdg)
         self.assert_loads(USER)
 

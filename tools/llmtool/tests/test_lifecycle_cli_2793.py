@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -30,6 +31,10 @@ class LifecycleCliTests(unittest.TestCase):
         self.home = self.tmp / 'home'
         self.home.mkdir()
         self.cfg_dir = self.home / '.config' / 'llmtool'
+        environment = mock.patch.dict(os.environ, {})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop(XDG_CONFIG_HOME_ENV, None)
 
     def _new_parser(self) -> argparse.ArgumentParser:
         parser = argparse.ArgumentParser(prog='llmtool')

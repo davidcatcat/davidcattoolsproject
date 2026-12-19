@@ -1,5 +1,6 @@
 """Focused coverage for the chat TUI's saved PM account/session management."""
 
+import os
 import sys
 import tempfile
 import unittest
@@ -34,6 +35,10 @@ class PMManagementTests(unittest.TestCase):
         self._script("claude", "exit 0\n")
         self._script("codex", "exit 7\n")
         self.environ = {"HOME": str(self.root), "PATH": str(self.bin)}
+        environment = patch.dict(os.environ, {"HOME": str(self.root)})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("XDG_CONFIG_HOME", None)
         self.config = {
             "accounts": {
                 "claude-main": {"kind": "claude", "config_dir": str(self.claude_home)},

@@ -21,7 +21,7 @@ class ReadBoundaryTests(unittest.TestCase):
         self.own = self.home / '.claude'
         self.denied = {self.home / name for name in (
             '.gemini', '.codex', '.local/share/opencode', '.ssh', '.config/llmtool',
-            'settings', 'other-account', 'route-settings')}
+            'settings/llmtool', 'other-account', 'route-settings')}
         for directory in self.denied | {self.own}:
             directory.mkdir(parents=True)
         for patch in (
