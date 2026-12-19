@@ -5,6 +5,7 @@ This is an index of the PM guides in this folder.
 ## Runs and repairs
 
 - [Advance plan says publish](pm-advance-plan-says-publish.md)
+- [A Developer run ended BLOCKED and names files outside its lists](pm-developer-blocked-scope.md)
 - [A first run whose output was rejected](pm-first-run-output-rejected.md)
 - [An OpenCode Developer run failed and did no work](pm-opencode-run-failed-no-work.md)
 - [Recovering an interrupted Claude repair start](pm-recover-interrupted-claude-repair-start.md)
