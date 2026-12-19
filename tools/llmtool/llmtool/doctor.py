@@ -1082,9 +1082,34 @@ def _check_install_mode():
     except LLMToolError as exc:
         code = getattr(exc, 'completion_code', None) or 'LLMTOOL_ARTIFACT_METADATA_INVALID'
         return _component('install_mode', code, 'FAIL')
-    code = ('INSTALL_MODE_SOURCE' if decision.mode is InstallMode.SOURCE
-            else 'INSTALL_MODE_INSTALLED')
-    return _component('install_mode', code, 'PASS', {'mode': decision.mode.value})
+    if decision.mode is InstallMode.SOURCE:
+        return _component('install_mode', 'INSTALL_MODE_SOURCE', 'PASS',
+                          {'mode': decision.mode.value})
+    return _component('install_mode', 'INSTALL_MODE_INSTALLED', 'PASS',
+                      {'mode': decision.mode.value, 'artifact_state': _artifact_state()})
+
+
+_ARTIFACT_STATE_CODE = re.compile(r'LLMTOOL_ARTIFACT_[A-Z0-9_]{1,64}\Z')
+_ARTIFACT_STATE_UNKNOWN = 'LLMTOOL_ARTIFACT_FRESHNESS_UNKNOWN'
+
+
+def _artifact_state():
+    """Return the installed artifact state as a status, never the identity.
+
+    FRESH or the fixed LLMTOOL_ARTIFACT_* code from
+    source_freshness.install_state; any other answer (including None, which
+    disagrees with installed mode) or any failure gives
+    LLMTOOL_ARTIFACT_FRESHNESS_UNKNOWN. No integrity string, digest or path
+    is returned.
+    """
+    try:
+        from . import source_freshness
+        state = source_freshness.install_state()
+    except Exception:  # noqa: BLE001 - any failure reports the unknown code
+        return _ARTIFACT_STATE_UNKNOWN
+    if type(state) is str and (state == 'FRESH' or _ARTIFACT_STATE_CODE.match(state)):
+        return state
+    return _ARTIFACT_STATE_UNKNOWN
 
 
 def _check_git(scope=None):
