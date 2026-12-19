@@ -241,6 +241,10 @@ class ToolLabelPathTests(unittest.TestCase):
 
 class PMRuntimeTests(unittest.TestCase):
     def setUp(self):
+        environment = patch.dict(os.environ, {})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
         self.original_signal_handlers = {
             signum: signal.getsignal(signum)
             for signum in (signal.SIGTERM, signal.SIGHUP)

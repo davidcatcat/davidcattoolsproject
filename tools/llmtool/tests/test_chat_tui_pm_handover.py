@@ -126,6 +126,7 @@ class TUIHandoverTests(unittest.TestCase):
         }
         self.addCleanup(patch.stopall)
         patch.dict(os.environ, self.environ).start()
+        os.environ.pop('XDG_CONFIG_HOME', None)
         self.store = TaskStore(self.home / "tasks")
         self.session = ChatSession(resolve_config(environ=self.environ, cwd=self.cwd, home=self.home))
         self.client = Mock()

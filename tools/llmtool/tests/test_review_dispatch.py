@@ -1,6 +1,7 @@
 import hashlib
 import json
 import io
+import os
 from contextlib import ExitStack, redirect_stderr
 from pathlib import Path
 import stat
@@ -119,6 +120,10 @@ class DurableFakeStore:
 
 class ReviewDispatchTests(unittest.TestCase):
     def setUp(self):
+        environment = patch.dict(os.environ, {})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
         self.temp = tempfile.TemporaryDirectory()
         self.store = DurableFakeStore(Path(self.temp.name) / 'task.json')
         self.store.data.update(task_id=TASK, run_id='c' * 32,
@@ -2491,6 +2496,10 @@ class ReviewRefusalReceiptTests(unittest.TestCase):
 
 class CodexQuotaRecordingTests(unittest.TestCase):
     def setUp(self):
+        environment = patch.dict(os.environ, {})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
         self.temp = tempfile.TemporaryDirectory()
         self.home = Path(self.temp.name)
         self.quota_file = self.home / '.local' / 'state' / 'llmtool' / 'codex-quota.json'

@@ -1,4 +1,5 @@
 """#1230 refusal-code pin: repository_config fails closed with TRUST_REPOSITORY_CONFIG_INVALID."""
+import os
 import sys
 import tempfile
 import unittest
@@ -11,6 +12,10 @@ from llmtool.errors import LLMToolError
 
 class RepositoryConfigCodeTests(unittest.TestCase):
     def setUp(self):
+        environment = patch.dict(os.environ, {})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
         tmp = tempfile.TemporaryDirectory(dir='/private/tmp' if sys.platform == 'darwin' else None)
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)

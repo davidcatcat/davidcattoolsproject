@@ -4,6 +4,7 @@ GitHub reads are injected fakes; nothing here opens a network connection.
 """
 
 import io
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -44,6 +45,10 @@ def comment(route='agy', model='model-extra', marker=True):
 
 class ResolverBase(unittest.TestCase):
     def setUp(self):
+        environment = mock.patch.dict(os.environ, {})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
