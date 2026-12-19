@@ -391,13 +391,13 @@ The following `developer-routes.json` example uses synthetic model ids of the re
     },
     "gw-agent": {
       "package_path": "/opt/example/gw-agent",
-      "default_model": "qwen-example",
-      "allowed_models": ["qwen-example"],
+      "default_model": "gemini-example",
+      "allowed_models": ["gemini-example"],
       "default_effort": "medium",
       "profile_name": "example-profile",
       "profile": {
         "auth_env": null,
-        "model": "qwen-example"
+        "model": "gemini-example"
       },
       "authorization_ref": "example-auth-ref",
       "allowed_data_classes": ["SYNTHETIC"],
@@ -412,7 +412,7 @@ The following `developer-routes.json` example uses synthetic model ids of the re
     },
     "opencode": {
       "executable": "opencode",
-      "default_model": "example-provider/qwen-example",
+      "default_model": "example-provider/claude-example",
       "default_effort": "medium"
     }
   },
