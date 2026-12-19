@@ -4,7 +4,8 @@
 (``source_freshness.install_state``), one line per standard per-user
 directory from ``setup_data_dirs.plan_data_directories`` with its name, path
 and presence, one line per per-user llmtool file from
-``lifecycle_inventory.inventory_per_user_files`` with its name, path and
+``lifecycle_inventory.inventory_per_user_files`` and
+``lifecycle_inventory.inventory_trust_file`` with its name, path and
 state (and its integer schema version when versioned), where the install
 metadata file is looked for and whether it is present, and a closing line.
 
@@ -80,7 +81,8 @@ def _directory_lines(home, environ):
 
 def _per_user_file_lines(home, environ):
     # Raises (for example UserConfigDirError) are left to run_uninstall_report.
-    entries = lifecycle_inventory.inventory_per_user_files(environ, home)
+    entries = list(lifecycle_inventory.inventory_per_user_files(environ, home))
+    entries.append(lifecycle_inventory.inventory_trust_file(environ, home))
     lines = []
     for entry in entries:
         state = _printable(entry.state)

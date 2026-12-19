@@ -37,8 +37,10 @@ __all__ = (
     'STATE_UNREADABLE',
     'STATE_UNVERSIONED',
     'STATE_VERSIONED',
+    'TRUST_FILE',
     'PerUserFileStatus',
     'inventory_per_user_files',
+    'inventory_trust_file',
 )
 
 CONFIG_FILE = 'config.yaml'
@@ -49,6 +51,7 @@ PLACES_FILE = user_config_places_plan.PLACES_FILE
 DEPLOYMENT_FILE = user_config_places_plan.DEPLOYMENT_FILE
 REGISTRY_FILE = 'registry.json'
 OWNER_ANCHORS_FILE = 'owner-anchors.json'
+TRUST_FILE = 'trust.json'
 
 PER_USER_FILES = (
     CONFIG_FILE,
@@ -272,6 +275,17 @@ def _inspect_file(name: str, path: str) -> PerUserFileStatus:
     )
 
 
+def _inventory_name_in_dir(
+    config_dir: str,
+    dir_state: str | None,
+    name: str,
+) -> PerUserFileStatus:
+    path = posix_join(config_dir, name)
+    if dir_state is not None:
+        return PerUserFileStatus(name=name, path=path, state=dir_state)
+    return _inspect_file(name, path)
+
+
 def inventory_per_user_files(
     env: Mapping[str, str],
     home: str | os.PathLike[str],
@@ -286,16 +300,24 @@ def inventory_per_user_files(
     """
     config_dir = user_config_dir(env, os.fspath(home))
     dir_state = _check_directory(config_dir)
-    if dir_state is not None:
-        return tuple(
-            PerUserFileStatus(
-                name=name,
-                path=posix_join(config_dir, name),
-                state=dir_state,
-            )
-            for name in PER_USER_FILES
-        )
     return tuple(
-        _inspect_file(name, posix_join(config_dir, name))
+        _inventory_name_in_dir(config_dir, dir_state, name)
         for name in PER_USER_FILES
     )
+
+
+def inventory_trust_file(
+    env: Mapping[str, str],
+    home: str | os.PathLike[str],
+) -> PerUserFileStatus:
+    """Return the read-only status of the per-user legacy ``trust.json`` file.
+
+    Resolves the per-user configuration directory via
+    ``user_config_paths.user_config_dir`` for ``env`` and ``home``, then
+    inspects ``TRUST_FILE`` with the same state and ``schema_version``
+    rules as ``inventory_per_user_files``, returning no file content or
+    value other than the integer ``schema_version``.
+    """
+    config_dir = user_config_dir(env, os.fspath(home))
+    dir_state = _check_directory(config_dir)
+    return _inventory_name_in_dir(config_dir, dir_state, TRUST_FILE)
