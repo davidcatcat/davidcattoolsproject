@@ -55,6 +55,8 @@ def _create_synthetic_tree(root):
     _write_file(root / 'build' / 'lib' / 'llmtool' / 'ghost.py', 'GHOST = 1\n')
     _write_file(root / 'llmtool.egg-info' / 'PKG-INFO', 'Name: llmtool\n')
     _write_file(root / 'llmtool.py', '# top-level wrapper\n')
+    _write_file(root / 'policy.json', '{"schema_version": 1}\n')
+    _write_file(root / 'other.json', '{}\n')
     _write_file(root / 'README.md', '# readme\n')
 
 
@@ -142,6 +144,7 @@ class BuildTreeTests(unittest.TestCase):
                 'python/llmtool/skills/alpha/SKILL.md',
                 'python/llmtool/subpkg/__init__.py',
                 'python/llmtool/subpkg/helper.py',
+                'python/policy.json',
             ]
             self.assertEqual(written, expected)
 
@@ -175,6 +178,7 @@ class BuildTreeTests(unittest.TestCase):
             self.assertIn('python/llmtool/__init__.py', written_a)
             self.assertIn('python/llmtool/scripts/d6_worktree_lifecycle.py', written_a)
             self.assertIn('python/llmtool/scripts/claude_bg_dispatch.py', written_a)
+            self.assertIn('python/policy.json', written_a)
             self.assertTrue(
                 any(
                     path.startswith('python/llmtool/skills/') and path.endswith('/SKILL.md')
@@ -214,6 +218,7 @@ class BuildTreeTests(unittest.TestCase):
             for rel, (_, mode) in snap_a.items():
                 self.assertEqual(mode, 0o644, rel)
             self.assertIn('python/llmtool/core.py', written_a)
+            self.assertIn('python/policy.json', written_a)
             self.assertNotIn('python/llmtool/stale.pyc', written_a)
 
     def test_commit_build_ignores_later_working_tree_changes(self):
