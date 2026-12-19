@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -32,6 +33,26 @@ def _modules(count):
 
 
 class _PolicyMixin:
+    def setUp(self):
+        super().setUp()
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        home = Path(temp_dir.name)
+        state_home = home / 'state'
+        config_home = home / 'config'
+        state_home.mkdir(mode=0o700)
+        config_home.mkdir(mode=0o700)
+        env_patch = mock.patch.dict(
+            os.environ,
+            {
+                'HOME': str(home),
+                'XDG_STATE_HOME': str(state_home),
+                'XDG_CONFIG_HOME': str(config_home),
+            },
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
     @staticmethod
     def _policy(**values):
         data = {key: 1 for key in repair_policy.POLICY_KEYS}
