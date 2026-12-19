@@ -1,5 +1,7 @@
 """The read-only setup plan (issue #3094)."""
 
+import functools
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -7,11 +9,12 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from llmtool import (doctor, project_register_plan, setup_data_dirs, setup_plan,
-                     user_config_plan)
+from llmtool import (doctor, project_observers, project_register_plan,
+                     setup_data_dirs, setup_plan, user_config_plan)
 from llmtool.trust import TrustError
 
 MARKER = 'input-value-marker'
+ORIGIN = 'https://github.com/example/project.git'
 READY = doctor.Readiness((), False, 'ready')
 
 
@@ -50,10 +53,10 @@ class SetupPlanTests(unittest.TestCase):
         for path in roots.values():
             path.mkdir(parents=True, exist_ok=True)
             path.chmod(0o755)
+        (roots['canonical_root'] / '.git').mkdir(exist_ok=True)
         config = {name: str(path) for name, path in roots.items()}
         config.update({
-            'repository': {'slug': 'example/project', 'allowed_origins': [
-                'https://github.com/example/project.git']},
+            'repository': {'slug': 'example/project', 'allowed_origins': [ORIGIN]},
             'target_branch': 'main',
             'github_identity': {'login': 'synthetic-user', 'user_id': 1},
             'permissions': {name: False for name in (
@@ -68,6 +71,55 @@ class SetupPlanTests(unittest.TestCase):
         path.write_text(json.dumps(config), encoding='utf-8')
         path.chmod(0o600)
         return setup_plan.Registration(key, str(path))
+
+    def fake_readers(self, calls, **overrides):
+        """Reader functions that answer as a matching repository would."""
+        root = str(self.base / 'repo')
+        outputs = {('rev-parse', '--show-toplevel'): root + '\n',
+                   ('rev-parse', '--path-format=absolute', '--git-common-dir'):
+                       root + '/.git\n',
+                   ('rev-parse', '--absolute-git-dir'): root + '/.git\n'}
+
+        def record(name, value):
+            calls.append(name)
+            return value
+
+        readers = {
+            'git': lambda *args: record('git', outputs[args]),
+            'origin_urls': lambda: record('origin_urls', ([ORIGIN], [ORIGIN])),
+            'repository': lambda slug: record('repository', {
+                'host': 'github.com', 'repository_id': 7, 'slug': slug}),
+            'github_user': lambda: record('github_user', {
+                'login': 'synthetic-user', 'user_id': 1}),
+        }
+        readers.update(overrides)
+        return readers
+
+    def fake_observers(self, calls, **overrides):
+        """Reader factories through the step's seam; each records its kwargs."""
+        readers = self.fake_readers(calls, **overrides)
+
+        def factory(name):
+            def make(_project, **kwargs):
+                calls.append(('make_' + name, kwargs))
+                return readers[name]
+            return make
+
+        return SimpleNamespace(**{'make_%s_reader' % name: factory(name)
+                                  for name in readers})
+
+    def build_with_seam(self, observers, **inputs):
+        """Build through the step's seam with fakes; no git or gh runs."""
+        step = functools.partial(
+            setup_plan._project_register_step, observers=observers,
+            check_ref_format=Mock(return_value=True),
+            verify_legacy_repository=Mock(side_effect=AssertionError('legacy')))
+        with patch.object(setup_plan, '_project_register_step', step), \
+                patch('subprocess.run') as run, patch('subprocess.Popen') as popen:
+            plan = self.build(**inputs)
+        run.assert_not_called()
+        popen.assert_not_called()
+        return plan
 
     def test_plans_in_fixed_order_and_writes_nothing(self):
         config_dir = self.home / '.config'
@@ -178,7 +230,14 @@ class SetupPlanTests(unittest.TestCase):
                          [None, 'WORKER_POLICY_INVALID', 'PLAN_CONFIG_INVALID'])
         self.assertNotIn(MARKER, repr(plan.steps))
 
-    def test_registration_keeps_its_own_code_until_a_program_is_needed(self):
+    def test_no_registration_makes_no_reader(self):
+        calls = []
+        plan = self.build_with_seam(self.fake_observers(calls),
+                                    user_config=user_config_input())
+        self.assertEqual(plan.steps[2].state, setup_plan.NOT_REQUESTED)
+        self.assertEqual(calls, [])
+
+    def test_registration_keeps_its_own_code_before_any_reader(self):
         for key, changes in (('Bad Key', {}), ('alpha', {'unknown': 1}),
                              ('alpha', {'target_branch': 5})):
             with self.subTest(key=key, changes=changes):
@@ -189,15 +248,60 @@ class SetupPlanTests(unittest.TestCase):
                         registration.key, registration.config_path, home=str(self.home),
                         check_ref_format=reader)
                 reader.assert_not_called()
-                step = self.build(registration=registration).steps[2]
+                calls = []
+                step = self.build_with_seam(self.fake_observers(calls),
+                                            registration=registration).steps[2]
                 self.assertEqual(step.refusal, raised.exception.code)
-                self.assertNotEqual(step.refusal, setup_plan.SETUP_PLAN_READER_NOT_SCOPED)
+                self.assertEqual(calls, [])
 
-        with patch('subprocess.Popen') as started:
-            step = self.build(registration=self.registration()).steps[2]
-        started.assert_not_called()
-        self.assertEqual(step.refusal, setup_plan.SETUP_PLAN_READER_NOT_SCOPED)
-        self.assertIsNone(step.plan)
+    def test_registration_with_succeeding_readers_is_planned_and_bound(self):
+        calls = []
+        registration = self.registration()
+        plan = self.build_with_seam(self.fake_observers(calls),
+                                    registration=registration)
+        step = plan.steps[2]
+        self.assertEqual(step.state, setup_plan.PLANNED)
+        self.assertIn('github_user', calls)
+        direct = project_register_plan.build_register_plan(
+            registration.key, registration.config_path, home=str(self.home),
+            readers=self.fake_observers([]), check_ref_format=Mock(return_value=True))
+        self.assertEqual(step.digest, direct.plan_digest)
+        self.assertEqual(step.plan, direct)
+        payload = [{'name': item.name, 'digest': item.digest, 'refusal': item.refusal}
+                   for item in plan.steps]
+        self.assertEqual(payload[2], {'name': 'project_register',
+                                      'digest': direct.plan_digest, 'refusal': None})
+        self.assertEqual(plan.digest, hashlib.sha256(json.dumps(
+            payload, sort_keys=True, separators=(',', ':')).encode('ascii')).hexdigest())
+
+    def test_a_refusing_reader_keeps_its_code(self):
+        def refuse(*_args):
+            raise TrustError('TRUST_REPOSITORY_INVALID')
+
+        for overrides, code in (
+                ({'git': refuse}, 'TRUST_REPOSITORY_INVALID'),
+                ({'github_user': lambda: {'login': 'other-user', 'user_id': 2}},
+                 'PROJECT_GITHUB_IDENTITY_MISMATCH')):
+            with self.subTest(code=code):
+                step = self.build_with_seam(
+                    self.fake_observers([], **overrides),
+                    registration=self.registration()).steps[2]
+                self.assertEqual(step.refusal, code)
+                self.assertIsNone(step.plan)
+
+    def test_github_readers_receive_the_setup_home_and_environment(self):
+        # build_setup_plan's own environment reaches the default observers,
+        # whose factories are replaced, so no program starts.
+        calls = []
+        fakes = self.fake_observers(calls)
+        with patch.multiple(project_observers, **vars(fakes)):
+            plan = self.build_with_seam(None, registration=self.registration())
+        self.assertEqual(plan.steps[2].state, setup_plan.PLANNED)
+        made = {name: kwargs for name, kwargs in
+                (call for call in calls if type(call) is tuple)}
+        scoped = {'base_env': self.env, 'home': str(self.home)}
+        self.assertEqual(made, {'make_git': {}, 'make_origin_urls': {},
+                                'make_repository': scoped, 'make_github_user': scoped})
 
     def test_planned_data_directories_creating_diagnostics_covers_store_failure(self):
         own = ('developer_routes', 'dispatch_policy')
