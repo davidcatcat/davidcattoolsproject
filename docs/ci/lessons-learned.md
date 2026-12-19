@@ -61,6 +61,13 @@
 - **處理：** 跟進在 Issue #2793：這三個測試的 setup 在設 `HOME` 之外也清除 `XDG_CONFIG_HOME`，讓解析回到臨時 home；測試的 assertions 全部維持不變。
 - **教訓：** 要隔離使用者檔案的測試，必須把 resolver 會讀的每一個變數都控制起來，不能只設 `HOME`；一個改動了這類 resolver 的 package，要列出來所有名稱（names）該變數的測試。
 
+## L09 — CI 的 Python 比宣告下限新，下限版本才驗得到載入失敗
+
+- **症狀：** package 在 `tools/llmtool/pyproject.toml` 宣告 `requires-python >=3.9`；2026-12-19 在一台全新的 Linux arm64 機器、用系統 Python 3.9.25 的 clean-machine run 跑到 `llmtool --help` 就失敗。
+- **證據：** 原因是三個模組用了 `X | None` 的註解寫法（`tools/llmtool/llmtool/direct_reassignment.py` 的 `Reassignment`、`tools/llmtool/llmtool/project_active_selection.py` 的 `ProjectTrustConfig`、`tools/llmtool/llmtool/project_provider_allowance.py` 的 `ProviderDecision`），而 Python 3.9 在載入模組時就拒絕這種寫法，它要 3.10 才認得；CI 只跑 Python 3.13 和 3.14（`check (macOS 3.13)`、`check (Linux 3.14)`），所以從沒見過這個問題。
+- **處理：** 跟進在 [Issue #3094](https://github.com/davidcatcat/davidcattoolsproject/issues/3094)、[PR #4627](https://github.com/davidcatcat/davidcattoolsproject/pull/4627)（2026-12-19 合併）：這三個模組現在能在 3.9 上載入；加上一個靜態測試（`tools/llmtool/tests/test_python39_import_floor_3094.py` 的 `python39_problems`／`test_package_files_load_on_python39`）遍歷整個 package、對任何 3.10 才有的寫法直接失敗；之後在 3.9 上再做一次全新的 clean-machine run，`llmtool --help` 與 `--version` 都通過。
+- **教訓：** 當 CI 的 Python 比宣告的下限新，唯一可靠的防線是一項靜態檢查，或是在下限版本上真的跑一次；CI 的綠燈只證明 CI 那個版本能載入，不代表宣告的下限能載入。
+
 ## 已完成與待追蹤
 
 - **DONE：** Claude 修復、Codex 對新 HEAD 獨立 Review `APPROVE`、PR #100 合併 main `2cd337e...`，新 [main CI](https://github.com/davidcatcat/davidcattoolsproject/actions/runs/38082328745) `SUCCESS`。
