@@ -678,9 +678,33 @@ def run_worker_route_resume(args, store=None):
         return 2
 
 
+def _requires_fresh_install(args):
+    """True for the exact commands that may write an installed tree."""
+    command = args.command
+    action = getattr(args, 'action', None)
+    if command == 'trust':
+        return action == 'init'
+    if command == 'project':
+        return action == 'register'
+    if command == USER_CONFIG_COMMAND:
+        return bool(getattr(args, 'apply', False) or action == 'apply')
+    if command == SETUP_COMMAND:
+        return not bool(getattr(args, 'plan', False))
+    if command == 'consent':
+        return action in ('grant', 'revoke')
+    if command == 'configure':
+        return True
+    if command == 'config':
+        return action == 'init'
+    return False
+
+
 def main(argv=None):
     try:
         args = parser_for_cli().parse_args(argv)
+        if _requires_fresh_install(args):
+            from .installed_write_gate import require_fresh_install
+            require_fresh_install()
         if args.command == 'review-authority':
             return run_review_authority_check(args)
         if args.command == 'roles':
