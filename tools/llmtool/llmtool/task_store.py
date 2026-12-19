@@ -6457,6 +6457,20 @@ class TaskStore:
         return sorted(name[:-5] for name in names
                       if name.endswith('.json') and _safe_identifier(name[:-5], TASK_ID))
 
+    def task_listed(self, task_id):
+        """True when task_ids() would list ``task_id`` at this moment (#4414).
+
+        Checks the Task ID format and the store directory listing without
+        reading any other record, then applies continues_visible to ``task_id``.
+        Raises the same store error as task_ids() when the directory cannot
+        be listed.
+        """
+        if not _safe_identifier(task_id, TASK_ID):
+            return False
+        if task_id not in self._all_task_ids():
+            return False
+        return self.continues_visible(task_id)
+
     def repair_root_id(self, task_id):
         """Find the first visible ROOT in task_ids order (#4380).
 
