@@ -24,7 +24,7 @@ _STUB_RULES_PREFIX = 'RULES stub\nRULES_END\n\n'
 _STUB_RULES_SHA256 = hashlib.sha256(_STUB_RULES_PREFIX.encode('utf-8')).hexdigest()
 
 
-def _real_store(tmp_path):
+def _real_store(tmp_path, *, claims=None):
     contract = {
         'schema_version': 1,
         'contract_version': 1,
@@ -66,6 +66,8 @@ def _real_store(tmp_path):
         'pm_assignment': None,
         'completion': None,
     }
+    if claims is not None:
+        record['review_dispatch_claim'] = claims
     store = task_store.TaskStore(Path(tmp_path).resolve())
     store.create(record)
     return store
@@ -230,12 +232,7 @@ class ReviewClaimModelNotSupportedTests(unittest.TestCase):
             'unknown_reason': 'MODEL_NOT_SUPPORTED',
         }
         with tempfile.TemporaryDirectory() as temp_dir:
-            store = _real_store(temp_dir)
-            store.compare_and_update(
-                TASK,
-                expected={'review_dispatch_claim': None},
-                review_dispatch_claim=[claim],
-            )
+            _real_store(temp_dir, claims=[claim])
             reopened = task_store.TaskStore(Path(temp_dir).resolve())
             stored_claims = reopened.get(TASK)['review_dispatch_claim']
             self.assertEqual(stored_claims, [claim])
