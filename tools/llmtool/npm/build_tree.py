@@ -16,12 +16,14 @@ ALLOWLIST_PATTERNS = (
     'scripts/claude_bg_dispatch.py',
     'scripts/d6_worktree_lifecycle.py',
     'policy.json',
+    'pyproject.toml',
 )
 
 # Top-level files of the source directory copied into the tree's python
 # directory. policy.json sits there so repair_policy_limits.policy_path finds it
-# in the directory above the packed llmtool package (#3094).
-_TOP_LEVEL_FILES = ('policy.json',)
+# in the directory above the packed llmtool package (#3094); pyproject.toml sits
+# there so llmtool._source_version finds it in the directory above the package.
+_TOP_LEVEL_FILES = ('policy.json', 'pyproject.toml')
 
 _EXCLUDED_DIR_NAMES = frozenset(('__pycache__', 'tests', 'build', 'dist'))
 _EXCLUDED_DIR_SUFFIXES = ('.egg-info',)
@@ -30,6 +32,7 @@ _REQUIRED_FILES = (
     'scripts/claude_bg_dispatch.py',
     'scripts/d6_worktree_lifecycle.py',
     'policy.json',
+    'pyproject.toml',
 )
 _FILE_MODE = 0o644
 _DIR_MODE = 0o755
@@ -395,7 +398,7 @@ def _read_commit_blobs(repo_root, oids):
 
 
 def build_tree(source_dir, output_dir, commit=None):
-    """Copy the allowlisted Python core, helper scripts and policy.json into output_dir/python.
+    """Copy the allowlisted Python core, helper scripts, policy.json and pyproject.toml into output_dir/python.
 
     With ``commit`` given, read only that exact commit's stored files from the
     repository that holds ``source_dir``; the working tree is not read. Returns
