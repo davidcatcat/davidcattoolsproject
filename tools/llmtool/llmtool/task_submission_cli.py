@@ -1655,7 +1655,8 @@ def add_task_submission_parsers(actions):
                               'the Task; default: CLAUDE_CODE_SESSION_ID or '
                               'CODEX_THREAD_ID'))
     remote_test = actions.add_parser(
-        'remote-test', help='Run admitted Task tests at the place selected by deployment.json tests.exact_head')
+        'remote-test', help=('Run admitted Task tests once on EC2 unless --hosted is given '
+                             'or deployment.json selects another place in tests.exact_head'))
     remote_test.add_argument('task_id', help='existing durable Task ID')
     remote_test.add_argument('--executor-task', required=True, help='registered D6 Executor task')
     remote_test.add_argument('--sha', required=True, help='40-character registered D6 result SHA')
