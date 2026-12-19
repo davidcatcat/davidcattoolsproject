@@ -108,6 +108,8 @@ class FakeRunner:
 
 class _ReaderCase(unittest.TestCase):
     def setUp(self):
+        github_identity.set_test_login_seam("fixture-owner", "fixture-ai")
+        self.addCleanup(github_identity.clear_test_login_seam)
         ai_github_exec.clear_verified_ai_env_cache()
         self.addCleanup(ai_github_exec.clear_verified_ai_env_cache)
         real_process = mock.patch.object(

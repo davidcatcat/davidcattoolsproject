@@ -1,11 +1,12 @@
-"""Static GitHub account identities and the isolated AI gh config location."""
+"""Configured GitHub account identities and the isolated AI gh config location."""
 
 from dataclasses import dataclass
 from pathlib import Path
 import re
 
+from .owner_anchors import OwnerAnchorsError, load_owner_anchors
 
-_GITHUB_LOGINS = ("davidcatcat", "ddavidccatssun")
+
 _GITHUB_LOGIN_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
 
 
@@ -13,6 +14,10 @@ class GitHubIdentityError(Exception):
     """A configured GitHub identity is invalid."""
 
     code = "GITHUB_IDENTITY_INVALID"
+
+    def __init__(self, code=code):
+        self.code = code
+        super().__init__(code)
 
 
 @dataclass(frozen=True)
@@ -25,7 +30,7 @@ class GitHubIdentity:
 # Test-only, in-process login seam. Only tests set it, through
 # set_test_login_seam; no production module names it. It is never read from an
 # environment variable, a command option or a file. While it is None the
-# accessors give the fixed logins above.
+# accessors give the logins from the anchors reader.
 _TEST_LOGIN_SEAM = None
 
 
@@ -38,14 +43,20 @@ def set_test_login_seam(owner, ai):
 
 
 def clear_test_login_seam():
-    """Test only: restore the fixed logins."""
+    """Test only: restore the anchors reader."""
     global _TEST_LOGIN_SEAM
     _TEST_LOGIN_SEAM = None
 
 
 def _logins():
     seam = _TEST_LOGIN_SEAM
-    return _GITHUB_LOGINS if seam is None else seam
+    if seam is not None:
+        return seam
+    try:
+        logins = load_owner_anchors().github_logins
+    except OwnerAnchorsError as exc:
+        raise GitHubIdentityError(exc.code) from exc
+    return logins.owner, logins.ai
 
 
 def owner_login():
@@ -94,7 +105,7 @@ def ai_github_env(base_env, home):
 
 
 def github_identity(home):
-    """Return the fixed identities and AI gh config path for ``home``."""
+    """Return the configured identities and AI gh config path for ``home``."""
     owner = owner_login()
     ai = ai_login()
     if (owner == ai

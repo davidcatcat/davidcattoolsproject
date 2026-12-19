@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from llmtool import github_identity
 from llmtool.github_owner_env import (
     OwnerIdentityError,
     owner_github_env,
@@ -11,6 +12,10 @@ from llmtool.github_owner_env import (
 
 
 class GitHubOwnerEnvTests(unittest.TestCase):
+    def setUp(self):
+        github_identity.set_test_login_seam("owner-example", "ai-example")
+        self.addCleanup(github_identity.clear_test_login_seam)
+
     def test_verified_owner_env_passes_and_isolates_gh_vars(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             owner_dir = Path(tmp_dir) / "gh-owner"
@@ -214,15 +219,11 @@ class GitHubOwnerEnvTests(unittest.TestCase):
             owner_dir.mkdir()
             base_env = {"HOME": tmp_dir}
 
-            with (
-                patch("llmtool.github_owner_env.owner_login", return_value="owner-example"),
-                patch("llmtool.github_owner_env.ai_login", return_value="ai-example"),
-            ):
-                result = verified_owner_env(
-                    str(owner_dir),
-                    lambda _env: b"owner-example\r\n",
-                    base_env=base_env,
-                )
+            result = verified_owner_env(
+                str(owner_dir),
+                lambda _env: b"owner-example\r\n",
+                base_env=base_env,
+            )
             self.assertEqual(result["GH_CONFIG_DIR"], str(owner_dir))
 
     def test_invalid_or_colliding_expected_logins_fail_closed(self):

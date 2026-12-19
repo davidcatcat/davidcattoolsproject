@@ -14,8 +14,8 @@ from llmtool import task_submission_cli
 from llmtool.errors import LLMToolError
 
 
-OWNER = github_identity.owner_login()
-AI = github_identity.ai_login()
+OWNER = 'fixture-owner'
+AI = 'fixture-ai'
 ISSUE = 1144
 COMMENT_ID = 4242
 STAMP = '2026-11-07T01:02:03Z'
@@ -23,12 +23,17 @@ LATER = '2026-11-07T01:09:00Z'
 TASK_ID = '0123456789abcdef0123456789abcdef'
 OTHER_TASK_ID = 'fedcba9876543210fedcba9876543210'
 REQUEST_ID = 'wp5-sync-0001'
-OWNER_REF = ('https://github.com/davidcatcat/davidcattoolsproject/issues/1144'
+OWNER_REF = ('https://github.com/example-org/davidcattoolsproject/issues/1144'
              '#issuecomment-6700000001')
 NOW = datetime(2026, 11, 7, 12, 0, 0, tzinfo=timezone.utc)
 EXPIRES = '2026-11-08T00:00:00Z'
 EXPIRES_AT = datetime(2026, 11, 8, 0, 0, 0, tzinfo=timezone.utc)
 _MISSING = object()
+
+
+def setUpModule():
+    github_identity.set_test_login_seam(OWNER, AI)
+    unittest.addModuleCleanup(github_identity.clear_test_login_seam)
 
 
 def envelope(kind='DISCUSS', **overrides):
@@ -84,7 +89,7 @@ def comment(body, login=OWNER, comment_id=COMMENT_ID, created=STAMP, updated=_MI
         'author_association': 'OWNER',
         'created_at': created,
         'updated_at': created if updated is _MISSING else updated,
-        'html_url': ('https://github.com/davidcatcat/davidcattoolsproject/issues/'
+        'html_url': ('https://github.com/example-org/davidcattoolsproject/issues/'
                      f'{ISSUE}#issuecomment-{COMMENT_ID}'),
     }
 
@@ -576,7 +581,7 @@ class RefusalTest(unittest.TestCase):
                                    sync.SYNC_ISSUER_UNTRUSTED)
 
     def test_missing_user_is_untrusted(self):
-        for user in (_MISSING, None, 'davidcatcat', {}):
+        for user in (_MISSING, None, OWNER, {}):
             with self.subTest(user=user):
                 value = comment(block(envelope()))
                 if user is _MISSING:
@@ -870,17 +875,17 @@ class ExecuteAuthorityTest(unittest.TestCase):
         cases = [
             'record', [], 5, {}, True,
             authorization(extra=True),
-            authorization(owner_ref='http://github.com/davidcatcat/davidcattoolsproject/'
+            authorization(owner_ref='http://github.com/example-org/davidcattoolsproject/'
                                     'issues/1144#issuecomment-1'),
-            authorization(owner_ref='https://example.com/davidcatcat/davidcattoolsproject/'
+            authorization(owner_ref='https://example.com/example-org/davidcattoolsproject/'
                                     'issues/1144#issuecomment-1'),
-            authorization(owner_ref='https://github.com.example.com/davidcatcat/x/'
+            authorization(owner_ref='https://github.com.example.com/example-org/x/'
                                     'issues/1144#issuecomment-1'),
-            authorization(owner_ref='https://github.com/davidcatcat/davidcattoolsproject/'
+            authorization(owner_ref='https://github.com/example-org/davidcattoolsproject/'
                                     'pull/1144#issuecomment-1'),
-            authorization(owner_ref='https://github.com/davidcatcat/davidcattoolsproject/'
+            authorization(owner_ref='https://github.com/example-org/davidcattoolsproject/'
                                     'issues/1144'),
-            authorization(owner_ref='https://github.com/davidcatcat/../issues/1#issuecomment-1'),
+            authorization(owner_ref='https://github.com/example-org/../issues/1#issuecomment-1'),
             authorization(owner_ref=OWNER_REF + '\n'),
             authorization(owner_ref=OWNER_REF + '?x=1'),
             authorization(owner_ref=' ' + OWNER_REF),

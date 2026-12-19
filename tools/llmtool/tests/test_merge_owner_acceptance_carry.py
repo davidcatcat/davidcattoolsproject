@@ -131,11 +131,10 @@ def fake_github(**overrides):
 
 class CarryTestCase(unittest.TestCase):
     def setUp(self):
+        task_advance.github_identity.set_test_login_seam(OWNER_LOGIN, AI_LOGIN)
+        self.addCleanup(task_advance.github_identity.clear_test_login_seam)
         patches = [
             patch.object(task_advance.task_completion, '_trusted_slug', return_value=SLUG),
-            patch.object(task_advance.github_identity, 'owner_login',
-                         return_value=OWNER_LOGIN),
-            patch.object(task_advance.github_identity, 'ai_login', return_value=AI_LOGIN),
             # The rule list is injected so these tests do not depend on it.
             patch.object(sensitive_paths, 'is_sensitive',
                          side_effect=lambda path: path.startswith('.github/')),

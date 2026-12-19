@@ -5,9 +5,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from llmtool import github_identity
 from llmtool import owner_exception, task_advance
 from llmtool.task_store import TaskStore
-from test_owner_exception import (BASE_SHA, FILE_PATH, HEAD_HASH, HEAD_SHA, REPLACEMENT_MAP,
+from test_owner_exception import (AI_LOGIN, BASE_SHA, FILE_PATH, HEAD_HASH, HEAD_SHA,
+                                  OWNER_LOGIN, REPLACEMENT_MAP,
                                   SLUG, URL, make_comment_body, make_fake_github_get)
 from test_task_advance_review_exception_store import _record
 
@@ -16,6 +18,8 @@ OTHER_HEAD = 'c' * 40
 
 class OwnerExceptionReconcileTests(unittest.TestCase):
     def setUp(self):
+        github_identity.set_test_login_seam(OWNER_LOGIN, AI_LOGIN)
+        self.addCleanup(github_identity.clear_test_login_seam)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.store = TaskStore(Path(temp.name).resolve() / 'tasks')
