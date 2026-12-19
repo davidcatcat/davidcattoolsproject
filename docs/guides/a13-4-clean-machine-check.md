@@ -93,7 +93,32 @@ llmtool --help
 
 Prepare a synthetic, non-secret `user-config.json` file (up to 16 KiB) following the schema in `tools/llmtool/llmtool/user_config_plan.py` (documented in [A13 install guide draft](./a13-install-guide-draft.md)), using synthetic values only (such as `example-org/example-repo`).
 
+**Check folder modes before Step 2a:** `tools/llmtool/llmtool/setup_data_dirs.py` (`plan_data_directories`, `_inspect_directory`, `_check_stat`) checks every existing folder between `<home>` and each data directory and refuses any group- or other-writable folder with `DATA_DIR_WRITABLE`. See a folder's mode with `ls -ld <folder>` (for example, `ls -ld <home>/.local`). On Amazon Linux the default umask is `0002`, so the Step 1b install step can create folders under `<home>` group-writable (for example, `drwxrwxr-x`). Before running setup, remove group and other write permission from each such folder, for example `chmod go-w <folder>`.
+
 ### 2a. Preview the plan (`--plan`)
+
+Use this complete synthetic `user-config.json` example; `gemini-2.5-pro` is placed in the `gemini` family by `tools/llmtool/llmtool/developer_routes/__init__.py` (`model_family`) and `low` is a `default_effort` accepted by `load_route_config`, so the planned policy and routes override pass their real loaders:
+
+```json
+{
+  "schema_version": 1,
+  "repository": {
+    "slug": "example-org/example-repo",
+    "dispatch_issue": 1,
+    "dispatch_evidence_pr": 1
+  },
+  "policy": {
+    "evidence_ref": "https://github.com/example-org/example-repo/issues/1",
+    "decided_at": "2026-12-19"
+  },
+  "developer_routes": {
+    "agy": {
+      "default_model": "gemini-2.5-pro",
+      "default_effort": "low"
+    }
+  }
+}
+```
 
 ```sh
 llmtool setup --plan --user-config user-config.json
