@@ -82,7 +82,7 @@ REVIEW_FAILURE_REASONS = _D6_CREATE_FAILURE_REASONS | frozenset((
 # failure_reason or bind_failure_reason; never changes advance behaviour.
 UNKNOWN_CLAIM_REASONS = frozenset((
     'LOGIN_REFUSED', 'QUOTA_OR_USAGE_LIMIT', 'REVIEWER_NOT_STARTED',
-    'CAUSE_NOT_ESTABLISHED'))
+    'MODEL_NOT_SUPPORTED', 'CAUSE_NOT_ESTABLISHED'))
 # #3614: closed-list session status on an UNKNOWN dispute_ruling claim when no
 # arbiter session id was observed before the failure.
 ARBITER_UNKNOWN_SESSION_STATUSES = frozenset(('NOT_STARTED', 'UNOBSERVED'))
@@ -105,6 +105,13 @@ _QUOTA_OR_USAGE_LIMIT_RE = re.compile(
     r'\b(?:5|five)[ _-]?hour(?:ly)?\b[^\n]{0,80}\b(?:limit|usage|reset)|'
     r'\b(?:hit|reached|exceeded)\s+your\s+(?:5[ _-]?hour\s+)?'
     r'(?:usage\s+)?limit\b|\blimit\b[^\n]{0,80}\bresets?\b)',
+    re.IGNORECASE)
+_MODEL_NOT_SUPPORTED_RE = re.compile(
+    r'(?:\bmodel\b[^\n]{0,80}\b(?:not supported|unsupported|not available|'
+    r'unavailable|does not exist|not found)\b|'
+    r'\b(?:unsupported|unavailable)\s+model\b|'
+    r'\bno such model\b|'
+    r'\bmodel_(?:not_supported|not_found|unavailable)\b)',
     re.IGNORECASE)
 _LOGIN_REFUSAL_RE = re.compile(
     r'(?:\b(?:not logged in|(?:please|run)\s+/?log ?in|log ?in required|'
@@ -1620,6 +1627,9 @@ def _nonzero_exit_claim_reason(stdout, stderr, *, returncode=None, session_seen=
     for text in texts:
         if _QUOTA_OR_USAGE_LIMIT_RE.search(text) or _CLAUDE_QUOTA.search(text):
             return 'QUOTA_OR_USAGE_LIMIT'
+    for text in texts:
+        if _MODEL_NOT_SUPPORTED_RE.search(text):
+            return 'MODEL_NOT_SUPPORTED'
     for text in texts:
         if _LOGIN_REFUSAL_RE.search(text):
             return 'LOGIN_REFUSED'
