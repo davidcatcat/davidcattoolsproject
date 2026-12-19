@@ -55,6 +55,7 @@ POLICY = user_config_plan.POLICY_FILE
 ROUTES = user_config_plan.ROUTES_FILE
 SINGLE_AI = user_config_plan.SINGLE_AI_MODE_FILE
 APPLIED_LINES = [
+    'step=data_directories result=applied',
     'step=user_config result=applied',
     'step=project_register result=applied',
 ]
@@ -196,7 +197,7 @@ class SetupInterruptRecoveryTests(unittest.TestCase):
                 user_config=self.user_bytes,
                 registration=setup_plan.Registration(
                     PROJECT_KEY, str(self.project_file)))
-        user_step, register_step = plan.steps
+        _data_step, user_step, register_step = plan.steps
         self.assertEqual(user_step.state, setup_plan.PLANNED)
         return ({item.name: item.action for item in user_step.plan.files},
                 register_step.state)

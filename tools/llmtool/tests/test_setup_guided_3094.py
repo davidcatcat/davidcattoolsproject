@@ -87,10 +87,13 @@ class SetupGuidedTests(unittest.TestCase):
         with patch.object(doctor, 'readiness', return_value=READY):
             expected_plan = setup_plan.build_setup_plan(
                 home=str(self.home), environ=self.env, user_config=raw)
+        expected_report = setup_cli._roles_report(
+            env=self.env, home=str(self.home))
         code, out, err = self.run_guided(['', '', '', 'yes'])
         self.assertEqual(code, 0, err)
         self.assertEqual(err, '')
-        self.assertIn(setup_cli._format_text(expected_plan), out)
+        self.assertIn(
+            setup_cli._format_text(expected_plan, expected_report), out)
         self.assertIn('step=data_directories state=planned', out)
         self.assertIn('step=data_directories result=applied', out)
         guided_files = snapshot(self.home)
