@@ -4,7 +4,7 @@
 shown default, builds the same user-config input document that ``setup
 --user-config`` accepts, builds the setup plan through
 ``setup_plan.build_setup_plan``, prints the plan in the ``--plan`` text form
-and asks for one explicit confirmation.  On ``yes`` it applies through the
+(including its information-only roles report) and asks for one explicit confirmation.  On ``yes`` it applies through the
 same confirmed apply path as ``setup --apply`` using the plan's combined
 digest; on anything else it writes nothing.
 
@@ -314,7 +314,10 @@ def run_guided_setup(*, env=None, home=None, stdin=None, stdout=None,
         return 1
 
     from . import setup_cli
-    stdout.write(setup_cli._format_text(plan) + '\n')
+    # The roles report is information only; the confirmed digest below is
+    # the plan's own combined digest and does not cover it.
+    report = setup_cli._roles_report(env=env, home=home)
+    stdout.write(setup_cli._format_text(plan, report) + '\n')
     stdout.write(CONFIRM_PROMPT + ' [no]: ')
     stdout.flush()
     line = stdin.readline()

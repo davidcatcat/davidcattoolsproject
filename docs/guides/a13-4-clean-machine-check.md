@@ -1,0 +1,180 @@
+# A13.4 Clean-Machine Check Guide
+
+**Procedure only — nothing in this guide has been run.** This guide describes how to collect clean-machine exit evidence for the A13.4 status page ([A13.4 setup status](../design/a13-4-setup-status.md)) on a clean user account of a supported platform. The guide itself executes nothing, packs nothing, installs nothing, and records no run result.
+
+Sources read:
+- [A13.4 setup status](../design/a13-4-setup-status.md)
+- [A13.4 data directories](../design/a13-4-data-directories.md)
+- [A13 version 1 install and first-run guide](./a13-install-guide-draft.md)
+- `tools/llmtool/npm/package.json`
+- `tools/llmtool/npm/bin/llmtool.js`
+- `tools/llmtool/llmtool/setup_cli.py`
+- `tools/llmtool/llmtool/setup_guided.py`
+- `tools/llmtool/llmtool/roles_cli.py`
+
+Facts come only from those read files; anything not settled there is marked `UNKNOWN`. Code references name file and function only, with no line anchors.
+
+## Rules before you start
+
+1. **Clean user account and supported platform:** Run the clean-machine steps on a clean user account on macOS (Intel or ARM) or Linux (`x86_64` or `ARM64`), with no original repository checkout, no Owner-specific path, and no internal file edits ([A13.4 setup status](../design/a13-4-setup-status.md); [A13 install guide draft](./a13-install-guide-draft.md)). Native Windows remains deferred.
+2. **Prerequisites:** Python 3.9 or newer (`python3` or `python` on `PATH`, or `LLMTOOL_PYTHON` set to an absolute path, checked by `tools/llmtool/npm/bin/llmtool.js` `choosePython` and `qualifies`), plus Node.js and `npm`.
+3. **Privacy and redaction:** Record **no** token, credential, sign-in content, real account name, real host name, or home path. Replace any local path or user-specific value with a placeholder such as `<home>` before saving evidence.
+4. **Signing in stays the user's own step:** Neither `setup` nor this guide performs sign-in; `tools/llmtool/llmtool/setup_guided.py` (`run_guided_setup`) asks for no sign-in, credential, or token.
+5. **What to record at every step:** Record (a) the exact command run (with any private path redacted), (b) the exit status, and (c) the non-secret output lines.
+
+---
+
+## Step 1: Pack the npm package locally and install from that file
+
+### 1a. Pack the npm artifact
+
+Run from a source checkout (outside the clean user's home):
+
+```sh
+npm pack ./tools/llmtool/npm
+```
+
+- **Success answer:** `npm pack` exits `0` and writes a local `.tgz` tarball. `tools/llmtool/npm/package.json` declares `"name": "llmtool-placeholder"`, `"version": "0.0.0-placeholder"`, `"private": true`, `"bin": { "llmtool": "bin/llmtool.js" }`, and `"files": ["bin", "python_bootstrap.py", "python", "artifact-manifest.json"]`. How `python/`, `python_bootstrap.py`, and `artifact-manifest.json` are staged into `tools/llmtool/npm` before packing is `UNKNOWN` in the read files.
+- **What to record:** Command, exit status, and the non-secret `npm pack` output lines (redacting any local directory path).
+
+### 1b. Install from the packed file on the clean user account
+
+Copy only the `.tgz` file to the clean user account and install it without any original repository checkout:
+
+```sh
+npm install --global ./llmtool-placeholder-0.0.0-placeholder.tgz
+llmtool --help
+```
+
+*(Note: [A13 install guide draft](./a13-install-guide-draft.md) marks the final install scope—global vs. project-local—as `UNKNOWN`; if installed locally instead of globally, invoke via the package `bin` entry.)*
+
+- **Success answer:** `npm install` exits `0` (exact `npm` output text and whether an install record file is written by this launcher are `UNKNOWN` in the read files). `llmtool --help` exits `0` and prints CLI help without any launcher refusal from `tools/llmtool/npm/bin/llmtool.js` (`main`, `choosePython`, `run`): `LLMTOOL_CORE_MISSING`, `LLMTOOL_PYTHON_NOT_FOUND`, `LLMTOOL_PYTHON_INVALID`, or `LLMTOOL_LAUNCH_FAILED`.
+- **What to record:** Both commands, their exit statuses, and the non-secret output lines (with any home or install path redacted).
+
+---
+
+## Step 2: Run non-interactive `setup --plan` and `setup --apply`
+
+Prepare a synthetic, non-secret `user-config.json` file (up to 16 KiB) following the schema in `tools/llmtool/llmtool/user_config_plan.py` (documented in [A13 install guide draft](./a13-install-guide-draft.md)), using synthetic values only (such as `example-org/example-repo`).
+
+### 2a. Preview the plan (`--plan`)
+
+```sh
+llmtool setup --plan --user-config user-config.json
+```
+
+*(Optional: add `--json` to print version-1 JSON from `tools/llmtool/llmtool/setup_cli.py` `_plan_json`.)*
+
+- **Success answer:** From `tools/llmtool/llmtool/setup_cli.py` (`run_setup`, `_format_text`): exits `0` when `appliable=yes` (or `1` when `appliable=no`), writes nothing, and prints `step=data_directories state=...`, `step=user_config state=planned digest=<step_digest>`, `step=project_register state=not_requested`, `readiness=<overall> degraded=<yes|no> required_failures=none`, `appliable=yes`, and `plan_digest=<digest>`. Note: [A13.4 data directories](../design/a13-4-data-directories.md) and [A13.4 setup status](../design/a13-4-setup-status.md) note that general data-directory coverage beyond the per-user configuration directory is `UNKNOWN` in the status read set.
+- **What to record:** Command, exit status, and the non-secret `step=...`, `readiness=...`, `appliable=...`, and `plan_digest=...` lines.
+
+### 2b. Apply with the shown digest (`--apply --plan-digest`)
+
+Replace `<digest>` with the exact `plan_digest` printed in Step 2a:
+
+```sh
+llmtool setup --apply --plan-digest <digest> --user-config user-config.json
+```
+
+- **Success answer:** From `tools/llmtool/llmtool/setup_cli.py` (`run_setup`, `_apply_confirmed_plan`, `_apply_plan`, `_apply_step`, `_format_apply_text`): exits `0` and prints `step=... result=applied` for each requested step (`user_config`, and `data_directories` if requested), with no `result=refused` or `not_attempted`. When `worker-dispatch.json` was absent, `user_config_plan.py` (`_plan_policy`) via `policy_template.py` (`build_all_paused_policy`) creates a per-user policy with all Workers set to `PAUSED`.
+- **What to record:** Command (with synthetic filename), exit status, and the non-secret `step=... result=...` lines.
+
+---
+
+## Step 3: Run the guided human `setup` form once
+
+On a clean user account (or a separate clean home) at an interactive terminal:
+
+```sh
+llmtool setup
+```
+
+*(Or `llmtool setup run`, handled by `tools/llmtool/llmtool/setup_cli.py` `run_setup` and `tools/llmtool/llmtool/setup_guided.py` `run_guided_setup`.)*
+
+Answer the prompts with synthetic/test values (for example, `example/project`, `several`, `hosted`), inspect the printed `--plan` text, and type `yes` at `Apply this plan? Type yes to apply [no]:`.
+
+- **Success answer:** From `tools/llmtool/llmtool/setup_guided.py` (`run_guided_setup`, `_ask_validated`, `_ask_tests_location`, `build_input_document`): asks for repository, AI mode (`one`/`several`), and exact-head test location (`hosted`/`remote`/`local`); asks for no sign-in, credential, or token; prints the plan in `--plan` text form; and after `yes`, applies through `setup_cli.py` (`_apply_confirmed_plan`), prints `step=... result=applied` lines (`_format_apply_text`), and exits `0`.
+- **What to record:** Command, exit status, and the non-secret prompt, plan, and `step=... result=applied` lines (redacting any real repository, host, or home path).
+
+---
+
+## Step 4: Register a test project
+
+Prepare a synthetic `project-config.json` file and choose a synthetic project key (e.g., `test-project`, matching `[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?` per [A13 install guide draft](./a13-install-guide-draft.md)). The exact schema fields of `project-config.json` are `UNKNOWN` in the read files.
+
+```sh
+llmtool setup --plan --project test-project --project-config project-config.json
+llmtool setup --apply --plan-digest <digest> --project test-project --project-config project-config.json
+```
+
+*(Replace `<digest>` with the `plan_digest` printed by `--plan`.)*
+
+- **Success answer:** From `tools/llmtool/llmtool/setup_cli.py` (`run_setup`, `_apply_step`, `_format_text`, `_format_apply_text`): `--plan` exits `0` with `step=project_register state=planned digest=<step_digest>` and `appliable=yes`; `--apply` exits `0` with `step=project_register result=applied`.
+- **What to record:** Both commands, their exit statuses, and the non-secret `step=project_register ...` lines (with no home path, real account, or real host).
+
+---
+
+## Step 5: Run `doctor` and `llmtool roles`
+
+### 5a. Run `doctor`
+
+```sh
+llmtool doctor
+```
+
+- **Success answer:** `UNKNOWN` for the standalone `llmtool doctor` command's exact output format and exit-status details (`doctor.py` is not in the read files; `setup_plan.py` `build_setup_plan` calls `doctor.readiness` and `setup_cli.py` `_format_text` reports `readiness=<overall> degraded=<yes|no> required_failures=<list|none>`).
+- **What to record:** Command, exit status, and non-secret diagnostic lines (redacting any home path).
+
+### 5b. Run `llmtool roles`
+
+```sh
+llmtool roles
+```
+
+- **Success answer:** From `tools/llmtool/llmtool/roles_cli.py` (`role_lines`, `run_roles`): exits `0` when all roles resolve without error (or `1` if any line reports `ERROR\t<CODE>`), and prints one tab-separated line per role (`role`, `provider`, `account`, `model`, `effort`, `source`, `model_source`, using `-` for empty fields) with no `config_dir` path, credential, or account secret.
+- **What to record:** Command, exit status, and the non-secret tab-separated role lines (omit or redact any real account name if present).
+
+---
+
+## Step 6: Check paused dispatch, blocked readiness, and interruption behavior
+
+### 6a. Check that dispatch stays paused and readiness is blocked when authorization or prerequisites are missing
+
+1. **Paused default policy:** Inspect the non-secret status of `worker-dispatch.json` created by `setup` (or re-check via `setup --plan`): `policy_template.py` (`build_all_paused_policy`) sets every Worker to `PAUSED` until explicitly changed by the user ([A13.4 setup status](../design/a13-4-setup-status.md); [A13 install guide draft](./a13-install-guide-draft.md)).
+2. **Blocked non-appliable plan / missing prerequisites:**
+   ```sh
+   llmtool setup --plan --user-config missing-file.json
+   llmtool setup --apply --plan-digest <digest> --user-config user-config.json
+   ```
+   *(Run `--apply` either against a non-appliable plan where `appliable=no`, or with a deliberately mismatched `<digest>`.)*
+3. **Non-TTY guided refusal:**
+   ```sh
+   llmtool setup < /dev/null
+   ```
+
+- **Success answer:**
+  - Missing/unreadable `--user-config`: `setup_cli.py` (`_read_user_config_file`, `run_setup`) exits `1` and prints `llmtool: SETUP_CLI_INPUT_INVALID`.
+  - Non-appliable plan (`appliable=no`, e.g., refused step or `doctor.readiness` required failures): `--plan` exits `1`; `--apply` (`setup_cli.py` `_apply_confirmed_plan`) exits `1`, prints `llmtool: SETUP_CLI_PLAN_NOT_APPLIABLE`, and writes nothing.
+  - Digest mismatch: `--apply` (`setup_cli.py` `_apply_confirmed_plan`) exits `1`, prints `llmtool: SETUP_CLI_PLAN_DIGEST_MISMATCH`, and writes nothing.
+  - Guided mode without a terminal: `setup_guided.py` (`run_guided_setup`) exits `1`, writes nothing, and prints `llmtool: SETUP_GUIDED_TTY_REQUIRED; use --plan or --apply when not at a terminal`.
+- **What to record:** Commands, exit statuses, and the non-secret refusal code lines.
+
+### 6b. Check interruption behavior
+
+Run `setup --apply` when a step in a multi-step plan refuses during apply, then re-run `setup --plan` to inspect state.
+
+- **Success answer:** From `tools/llmtool/llmtool/setup_cli.py` (`_apply_plan`): stops at the first step refusal, prints `step=<name> result=refused refusal=<CODE>`, and marks later requested steps `result=not_attempted`, exiting `1`. Full resumable interruption recovery across interrupted runs is `UNKNOWN` in the read files ([A13.4 setup status](../design/a13-4-setup-status.md)).
+- **What to record:** Command, exit status, and the non-secret `step=... result=...` lines.
+
+---
+
+## Mapping of A13.4 status page exit evidence items to steps
+
+| Exit evidence item ([A13.4 setup status](../design/a13-4-setup-status.md)) | Status on status page | Steps in this guide | Command(s) | Success answer (or `UNKNOWN`) | What to record |
+| --- | --- | --- | --- | --- | --- |
+| Install from a locally packed npm artifact on a clean supported machine | `missing` | Step 1a, Step 1b | `npm pack ./tools/llmtool/npm`; `npm install --global ./llmtool-placeholder-0.0.0-placeholder.tgz`; `llmtool --help` | `npm pack` exits `0`; `npm install` exits `0` (exact install text and install record `UNKNOWN`); `llmtool --help` exits `0` with no launcher refusal (`choosePython`, `main` in `tools/llmtool/npm/bin/llmtool.js`) | Commands, exit statuses, non-secret output lines (no home/install path) |
+| Setup, preview/apply, registration, and doctor work with no original repo, no Owner-specific path, and no internal file edits | `in work` | Step 2a, Step 2b, Step 4, Step 5a, Step 5b | `llmtool setup --plan ...`; `llmtool setup --apply --plan-digest <digest> ...`; `llmtool doctor`; `llmtool roles` | `setup --plan` exits `0` (`appliable=yes`, `setup_cli.py` `run_setup`); `setup --apply` exits `0` (`result=applied`); `llmtool roles` exits `0` (`roles_cli.py` `run_roles`); standalone `llmtool doctor` output format `UNKNOWN` | Commands, exit statuses, non-secret plan/apply/diagnostic/role lines (no home path or real account) |
+| Interruption recovery | `missing` | Step 6b | `llmtool setup --apply --plan-digest <digest> ...` (mid-plan refusal), then `llmtool setup --plan ...` | `setup_cli.py` (`_apply_plan`) halts at first refusal and marks later steps `not_attempted`; full cross-run interruption recovery `UNKNOWN` | Commands, exit statuses, non-secret `step=... result=...` lines |
+| Human and noninteractive paths each shown once | `in work` | Step 2a, Step 2b, Step 3 | `llmtool setup --plan --user-config user-config.json`; `llmtool setup --apply --plan-digest <digest> --user-config user-config.json`; `llmtool setup` | Both paths exit `0` and print `step=... result=applied` (`setup_cli.py` `run_setup`; `setup_guided.py` `run_guided_setup`) | Commands, exit statuses, non-secret prompt/plan/result lines |
+| Paused/blocked readiness where authorization or prerequisites are missing | `in work` | Step 6a | `llmtool setup --plan --user-config missing-file.json`; `llmtool setup --apply --plan-digest <digest> ...`; `llmtool setup < /dev/null` | All Workers default to `PAUSED`; refusals exit `1` with `SETUP_CLI_INPUT_INVALID`, `SETUP_CLI_PLAN_NOT_APPLIABLE`, `SETUP_CLI_PLAN_DIGEST_MISMATCH`, or `SETUP_GUIDED_TTY_REQUIRED` and write nothing | Commands, exit statuses, non-secret refusal code lines |
+| Public npm publication and package-name availability separately verified/authorized | `missing` | Out of scope of clean-machine checks (Owner release decision) | None (no public publish command is authorized or run here) | `UNKNOWN` (package name and publication remain pending Owner release decision and separate verification per [A13 install guide draft](./a13-install-guide-draft.md)) | Separate Owner release decision and verification record when authorized (not a clean-machine command run) |
