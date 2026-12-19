@@ -154,10 +154,13 @@ class FakeServer(unittest.TestCase):
         FakeHandler.fail_models = True
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(
                 probe, "_config", return_value=(self.base_url, "fake-model", "sample-value")):
-            stdout = io.StringIO()
-            with contextlib.redirect_stdout(stdout):
-                code = probe.main(["--only", "models", "--only", "thinking", "--base-url", self.base_url,
-                                   "--model", "fake-model", "--out-dir", directory])
+            with tempfile.TemporaryDirectory() as state_home:
+                with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(state_home)}):
+                    stdout = io.StringIO()
+                    with contextlib.redirect_stdout(stdout):
+                        code = probe.main(["--only", "models", "--only", "thinking",
+                                           "--base-url", self.base_url,
+                                           "--model", "fake-model", "--out-dir", directory])
             self.assertEqual(code, 0)
             saved = json.loads((Path(directory) / "gw_probe.json").read_text())
             self.assertEqual(saved["probes"]["models"]["error_code"], "HTTP_503")
