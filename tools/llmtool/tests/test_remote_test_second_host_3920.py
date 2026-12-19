@@ -23,7 +23,8 @@ from llmtool import main_incident_store as incident_store
 from llmtool import task_store as task_store_module
 from llmtool.cli import parser_for_cli
 from llmtool.errors import LLMToolError
-from llmtool.task_store import TaskStore
+from llmtool.task_store import TaskStore, read_legacy_remote_test_hosts
+from test_settings_migration import write_hosts
 
 try:
     from tests import review_trust_fixture
@@ -76,6 +77,10 @@ def two_hosts(default='ec2-1', second=None, first=None):
 
 
 def write_config(path, value):
+    return write_hosts(path, value)
+
+
+def write_legacy(path, value):
     path.write_text(json.dumps(value))
     path.chmod(0o600)
     return path
@@ -132,34 +137,42 @@ class HostConfigTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name) / 'remote-test.json'
 
+    def legacy_host(self, name=None):
+        default, hosts = read_legacy_remote_test_hosts(self.path)
+        if name is None:
+            name = default
+        return name, hosts[name]
+
     def test_single_host_file_is_read_as_ec2_1_unedited(self):
-        write_config(self.path, LEGACY)
-        self.assertEqual(remote_test._hosts_config(self.path), ('ec2-1', {'ec2-1': LEGACY}))
-        self.assertEqual(remote_test._select_host(self.path), ('ec2-1', LEGACY))
-        self.assertEqual(remote_test._select_host(self.path, 'ec2-1'), ('ec2-1', LEGACY))
-        self.assertEqual(remote_test._config(self.path), LEGACY)
+        path = self.path.with_name('places.json')
+        write_config(path, LEGACY)
+        self.assertEqual(remote_test._hosts_config(path), ('ec2-1', {'ec2-1': LEGACY}))
+        self.assertEqual(remote_test._select_host(path), ('ec2-1', LEGACY))
+        self.assertEqual(remote_test._select_host(path, 'ec2-1'), ('ec2-1', LEGACY))
+        self.assertEqual(remote_test._config(path), LEGACY)
         with self.assertRaises(remote_test.RemoteHostUnknown):
-            remote_test._select_host(self.path, 'ec2-2')
+            remote_test._select_host(path, 'ec2-2')
 
     def test_two_host_file_selects_by_name_or_default(self):
-        write_config(self.path, two_hosts())
-        self.assertEqual(remote_test._select_host(self.path), ('ec2-1', LEGACY))
-        self.assertEqual(remote_test._select_host(self.path, 'ec2-2'),
+        path = self.path.with_name('places.json')
+        write_config(path, two_hosts())
+        self.assertEqual(remote_test._select_host(path), ('ec2-1', LEGACY))
+        self.assertEqual(remote_test._select_host(path, 'ec2-2'),
                          ('ec2-2', SECOND_ENTRY))
-        self.assertEqual(remote_test._config(self.path), LEGACY)
+        self.assertEqual(remote_test._config(path), LEGACY)
         for name in ('ec2-3', 'ec2-0', 'EC2-2', SECOND_ADDRESS, '', 2):
             with self.subTest(name=name), self.assertRaises(remote_test.RemoteHostUnknown) as caught:
-                remote_test._select_host(self.path, name)
+                remote_test._select_host(path, name)
             self.assertEqual(str(caught.exception), remote_test.REMOTE_HOST_UNKNOWN)
-        write_config(self.path, two_hosts(default='ec2-2'))
-        self.assertEqual(remote_test._select_host(self.path), ('ec2-2', SECOND_ENTRY))
+        write_config(path, two_hosts(default='ec2-2'))
+        self.assertEqual(remote_test._select_host(path), ('ec2-2', SECOND_ENTRY))
 
     def test_every_new_value_is_refused_with_the_existing_config_refusal(self):
         for label, value in bad_configs():
             with self.subTest(label):
-                write_config(self.path, value)
+                write_legacy(self.path, value)
                 with self.assertRaises(LLMToolError) as caught:
-                    remote_test._hosts_config(self.path)
+                    read_legacy_remote_test_hosts(self.path)
                 self.assertNotIsInstance(caught.exception, remote_test.RemoteHostUnknown)
                 self.assertRegex(str(caught.exception),
                                  r'\AADMISSION_DENIED: remote test config is (missing or )?invalid\Z')
@@ -183,22 +196,22 @@ class HostConfigTests(unittest.TestCase):
         return json.loads(remote_test.host_history_path(self.path).read_text())
 
     def assert_refused(self, value):
-        write_config(self.path, value)
+        write_legacy(self.path, value)
         with self.assertRaises(LLMToolError) as caught:
-            remote_test._hosts_config(self.path)
+            read_legacy_remote_test_hosts(self.path)
         self.assertNotIsInstance(caught.exception, remote_test.RemoteHostUnknown)
         self.assertEqual(str(caught.exception), 'ADMISSION_DENIED: remote test config is invalid')
         for address in (OTHER_ADDRESS, FIRST_ADDRESS, SECOND_ADDRESS):
             self.assertNotIn(address, str(caught.exception))
 
     def test_the_single_host_file_writes_no_history(self):
-        write_config(self.path, LEGACY)
-        self.assertEqual(remote_test._hosts_config(self.path), ('ec2-1', {'ec2-1': LEGACY}))
+        write_legacy(self.path, LEGACY)
+        self.assertEqual(read_legacy_remote_test_hosts(self.path), ('ec2-1', {'ec2-1': LEGACY}))
         self.assertEqual([item.name for item in self.path.parent.iterdir()], [self.path.name])
 
     def test_a_name_keeps_its_machine_across_config_edits(self):
-        write_config(self.path, two_hosts())
-        remote_test._hosts_config(self.path)
+        write_legacy(self.path, two_hosts())
+        read_legacy_remote_test_hosts(self.path)
         recorded = {'ec2-1': ['runner', FIRST_ADDRESS], 'ec2-2': ['ubuntu', SECOND_ADDRESS]}
         self.assertEqual(self.history(), {'format': 1, 'hosts': recorded})
         history = remote_test.host_history_path(self.path)
@@ -220,33 +233,33 @@ class HostConfigTests(unittest.TestCase):
                 self.assert_refused(value)
                 self.assertEqual(self.history()['hosts'], recorded)
         # Removing ec2-2 does not free its name: a new machine takes ec2-3.
-        write_config(self.path, {'hosts': [dict(LEGACY, name='ec2-1')], 'default': 'ec2-1'})
-        self.assertEqual(remote_test._select_host(self.path), ('ec2-1', LEGACY))
+        write_legacy(self.path, {'hosts': [dict(LEGACY, name='ec2-1')], 'default': 'ec2-1'})
+        self.assertEqual(self.legacy_host(), ('ec2-1', LEGACY))
         self.assert_refused(two_hosts(second={'host': OTHER_ADDRESS}))
         third = dict(SECOND, name='ec2-3', host=OTHER_ADDRESS)
-        write_config(self.path, {'hosts': [dict(LEGACY, name='ec2-1'), third],
+        write_legacy(self.path, {'hosts': [dict(LEGACY, name='ec2-1'), third],
                                  'default': 'ec2-3'})
-        self.assertEqual(remote_test._select_host(self.path),
+        self.assertEqual(self.legacy_host(),
                          ('ec2-3', dict(SECOND_ENTRY, host=OTHER_ADDRESS)))
         self.assertEqual(self.history()['hosts'],
                          dict(recorded, **{'ec2-3': ['ubuntu', OTHER_ADDRESS]}))
         # The recorded hosts, and the unedited single-host file, still read.
-        write_config(self.path, two_hosts())
-        self.assertEqual(remote_test._select_host(self.path, 'ec2-2'), ('ec2-2', SECOND_ENTRY))
-        write_config(self.path, LEGACY)
-        self.assertEqual(remote_test._select_host(self.path), ('ec2-1', LEGACY))
+        write_legacy(self.path, two_hosts())
+        self.assertEqual(self.legacy_host('ec2-2'), ('ec2-2', SECOND_ENTRY))
+        write_legacy(self.path, LEGACY)
+        self.assertEqual(self.legacy_host(), ('ec2-1', LEGACY))
 
     def test_a_further_host_never_takes_an_earlier_unused_number(self):
         first = dict(LEGACY, name='ec2-1')
-        write_config(self.path, {'hosts': [first, dict(SECOND, name='ec2-3')],
+        write_legacy(self.path, {'hosts': [first, dict(SECOND, name='ec2-3')],
                                  'default': 'ec2-1'})
-        remote_test._hosts_config(self.path)
+        read_legacy_remote_test_hosts(self.path)
         self.assert_refused({'hosts': [first, dict(SECOND, name='ec2-2', host=OTHER_ADDRESS),
                                        dict(SECOND, name='ec2-3')], 'default': 'ec2-1'})
-        write_config(self.path, {'hosts': [first, dict(SECOND, name='ec2-3'),
+        write_legacy(self.path, {'hosts': [first, dict(SECOND, name='ec2-3'),
                                            dict(SECOND, name='ec2-4', host=OTHER_ADDRESS)],
                                  'default': 'ec2-4'})
-        self.assertEqual(remote_test._select_host(self.path)[0], 'ec2-4')
+        self.assertEqual(self.legacy_host()[0], 'ec2-4')
         self.assertEqual(sorted(self.history()['hosts']), ['ec2-1', 'ec2-3', 'ec2-4'])
 
     def test_an_unsafe_or_malformed_history_is_refused(self):
@@ -283,7 +296,7 @@ class HostConfigTests(unittest.TestCase):
 class RemoteRunHostTests(line_fixtures.LineCase):
     def setUp(self):
         super().setUp()
-        self.config = self.base / 'remote-test.json'
+        self.config = self.base / 'places.json'
         write_config(self.config, two_hosts())
         registration = patch.object(
             remote_test, 'read_d6_registration',
@@ -412,6 +425,7 @@ class RemoteRunHostTests(line_fixtures.LineCase):
         self.assertEqual(transport.sent, [])
 
     def test_a_host_with_a_non_ec2_backend_is_refused(self):
+        self.config = self.base / 'unconfigured' / 'places.json'
         with patch.object(remote_test, '_run_hosted', side_effect=AssertionError('hosted')), \
                 patch.object(remote_test, '_run_local', side_effect=AssertionError('local')):
             for backend in ({'hosted': True}, {'local': True}):
@@ -424,12 +438,16 @@ class RemoteRunHostTests(line_fixtures.LineCase):
                     self.assertEqual(transport.sent, [])
 
     def test_an_invalid_config_is_refused_before_ssh(self):
+        self.config = self.base / 'unconfigured' / 'places.json'
+        legacy = self.base / 'remote-test.json'
         for label, value in bad_configs():
             with self.subTest(label):
-                write_config(self.config, value)
+                write_legacy(legacy, value)
                 store = line_fixtures.Store()
                 transport = self.counting()
-                result = self.run_task(store, transport, host='ec2-2')
+                with patch.object(remote_test, '_select_host',
+                                  side_effect=lambda *_: read_legacy_remote_test_hosts(legacy)):
+                    result = self.run_task(store, transport, host='ec2-2')
                 self.assertEqual((result['result'], result['code']),
                                  ('ADMISSION_DENIED', 'CONFIG_INVALID'))
                 self.assertEqual(transport.sent, [])
@@ -439,10 +457,16 @@ class RemoteRunHostTests(line_fixtures.LineCase):
     def test_a_reused_name_is_refused_before_ssh(self):
         first = self.run_task(line_fixtures.Store(), self.counting(), host='ec2-2')
         self.assertEqual((first['result'], first['host']), ('PASS', 'ec2-2'))
-        write_config(self.config, two_hosts(second={'host': OTHER_ADDRESS}))
+        legacy = self.base / 'remote-test.json'
+        write_legacy(legacy, two_hosts())
+        read_legacy_remote_test_hosts(legacy)
+        write_legacy(legacy, two_hosts(second={'host': OTHER_ADDRESS}))
+        self.config = self.base / 'unconfigured' / 'places.json'
         store = line_fixtures.Store()
         transport = self.counting()
-        result = self.run_task(store, transport, host='ec2-2')
+        with patch.object(remote_test, '_select_host',
+                          side_effect=lambda *_: read_legacy_remote_test_hosts(legacy)):
+            result = self.run_task(store, transport, host='ec2-2')
         self.assertEqual((result['result'], result['code']), ('ADMISSION_DENIED', 'CONFIG_INVALID'))
         self.assertEqual(transport.sent, [])
         self.assertEqual(store.task['remote_test_receipts'], [])
@@ -676,7 +700,7 @@ class AdvanceAndCliHostTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.config = Path(temp.name) / 'remote-test.json'
+        self.config = Path(temp.name) / 'places.json'
         # The advance step reads the self-dev test backend setting and user state;
         # both stay under the temporary directory (no file: the EC2 backend).
         env = patch.dict('os.environ', {'XDG_STATE_HOME': str(Path(temp.name) / 'state')})
@@ -760,6 +784,17 @@ class AdvanceAndCliHostTests(unittest.TestCase):
                 return self.record
         return Store()
 
+    def test_advance_preserves_retirement_before_running_the_test(self):
+        self.config.with_name('remote-test.json').write_text('{}')
+        store = self.advance_store()
+        with patch.object(task_advance, '_d6_snapshot', return_value=d6()), \
+                patch.object(task_advance, '_pr_snapshot', return_value=PR), \
+                patch.object(task_submission_cli, 'run_task_remote_test') as run:
+            result = task_advance.advance(
+                task_id=store.record['task_id'], store=store, pr_number=17)
+        self.assertEqual((result['step'], result['codes']), ('REFUSED', ['SETTINGS_FILES_RETIRED']))
+        run.assert_not_called()
+
     def test_advance_runs_the_named_host_and_reports_it(self):
         store = self.advance_store()
         hosts = []
@@ -827,7 +862,7 @@ class IncidentHostTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.root = base / 'state' / 'tasks'
-        self.config = write_config(base / 'remote-test.json', two_hosts())
+        self.config = write_config(base / 'places.json', two_hosts())
         body = incident_store.new_record(
             pm_session_id=incident_fixtures.SESSION,
             observation=incident_fixtures.observation(incident_fixtures.TESTS),

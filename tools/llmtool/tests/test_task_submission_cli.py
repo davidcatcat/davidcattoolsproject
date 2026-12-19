@@ -3954,12 +3954,14 @@ class TaskSubmissionCLITests(unittest.TestCase):
         }
 
     def _write_remote_test_config(self, value):
-        config_path = self.home / '.config/llmtool/remote-test.json'
+        config_path = self.home / '.config/llmtool/places.json'
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(
-            value if isinstance(value, str) else json.dumps(value), encoding='utf-8')
-        config_path.chmod(0o600)
-        return config_path
+        if isinstance(value, str):
+            config_path.write_text(value, encoding='utf-8')
+            config_path.chmod(0o600)
+            return config_path
+        from test_settings_migration import write_hosts
+        return write_hosts(config_path, value)
 
     def _remote_test_config_loader(self, config_path):
         """Load exactly this test-owned config; never consult the host HOME."""
@@ -3997,7 +3999,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
     def test_unconfigured_remote_test_keeps_local_test_behaviour(self):
         task = self._remote_test_task()
         config_loader = self._remote_test_config_loader(
-            self.home / '.config/llmtool/remote-test.json')
+            self.home / '.config/llmtool/places.json')
         evidence, result = self._remote_local_evidence()
         evidence['test_policy'] = 'REMOTE_RECEIPT'
         with patch('llmtool.task_submission_cli.task_completion.'

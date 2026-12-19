@@ -432,7 +432,7 @@ class InvalidPlacesTest(unittest.TestCase):
                         'route': 'remote',
                         'host_entry': _host_entry(places=bad),
                     }), encoding='utf-8')
-                    result = rrs.read_route_setting(path)
+                    result = rrs.read_legacy_route_setting(path)
                     self.assertFalse(result['ok'])
                     self.assertEqual(result['code'], rrs.ROUTE_SETTING_HOST_ENTRY_INVALID)
 

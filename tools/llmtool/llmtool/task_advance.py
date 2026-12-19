@@ -11802,6 +11802,10 @@ def _recorded_merge_lineage_close(record, store, task_id, pr_number, github_get,
 
 
 def _advance_refused(task_id, code):
+    if code == test_place_selection.SettingsFilesRetired.code:
+        return {'task_id': task_id, 'step': 'REFUSED', 'next': 'REFUSED',
+                'result': {'message': test_place_selection.SettingsFilesRetired.message},
+                'codes': [code], 'acked': []}
     return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
             'next': 'REFUSED', 'codes': [code], 'acked': []}
 
@@ -12448,6 +12452,8 @@ def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                 executor_task=executor_task, publish_git_runner=publish_git_runner,
                 publish_gh_runner=publish_gh_runner, merge_gh_runner=merge_gh_runner,
                 options=options)
+            if test_place_selection.SettingsFilesRetired.code in planned.get('codes', ()):
+                return planned
             test_repair = _planned_test_repair(planned, probe)
             if test_repair is None:
                 return _advance_refused(task_id, ADVANCE_GUIDANCE_NOT_TEST_REPAIR)
@@ -12490,6 +12496,8 @@ def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                 # Task itself (I4) right before its `pr edit --add-label mac-ci`.
                 label_gh_runner=merge_gh_runner,
                 **options)
+        except test_place_selection.SettingsFilesRetired as exc:
+            return _advance_refused(task_id, exc.code)
         except _ExternalActionRefused as refused:
             return _advance_refused(task_id, refused.code)
         if (guidance is not None and not delivered and type(result) is dict and
@@ -12655,6 +12663,8 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
         planned = {'task_id': task_id, 'plan': True, 'advisory': True,
                    'step': result.get('step'),
                    'codes': list(codes) if type(codes) is list else []}
+        if test_place_selection.SettingsFilesRetired.code in planned['codes']:
+            planned['result'] = result.get('result')
         if type(result.get('redispatch')) is dict:
             planned['redispatch'] = dict(result['redispatch'])
         if type(result.get('security_review_version')) is int:
@@ -12726,6 +12736,8 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
     if guidance is None:
         return answer(_plan_step(**step_kwargs))
     result, probe = _guidance_plan_step(**step_kwargs)
+    if test_place_selection.SettingsFilesRetired.code in result.get('codes', ()):
+        return answer(result)
     test_repair = _planned_test_repair(result, probe)
     if test_repair is None:
         return answer(_advance_refused(task_id, ADVANCE_GUIDANCE_NOT_TEST_REPAIR))
@@ -12755,6 +12767,8 @@ def _plan_step(*, task_id, store, merge, owner_acceptance, owner_exception, exec
                                             gh=False),
             publish_gh_runner=_plan_runner(publish_gh_runner or _publish_run_gh, gh=True),
             merge_gh_runner=merge_runner, label_gh_runner=merge_runner, **options)
+    except test_place_selection.SettingsFilesRetired as exc:
+        return _advance_refused(task_id, exc.code)
     except _PlanStop as stopped:
         return {'step': 'PLAN_UNKNOWN', 'codes': [stopped.code]}
 
@@ -13519,6 +13533,13 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 mac_stop.get('codes') == [MAC_CI_LABEL_NO_RUN]):
             return {'task_id': task_id, 'step': 'STOPPED', 'result': mac_stop.get('result'),
                     'next': MAC_CI_LABEL_NO_RUN_NEXT, 'codes': [MAC_CI_LABEL_NO_RUN]}
+    if step in ('RUN_REMOTE_TEST', 'WAITING_OWNER'):
+        # Retries can reach this point without reading the backend in decide().
+        try:
+            test_place_selection.check_unpaired()
+        except test_place_selection.SettingsFilesRetired as exc:
+            ack_context['failed'] = True
+            return _advance_refused(task_id, exc.code)
     if plan and not ci_routed and step in _PLAN_ACTION_STEPS:
         # #1019: the decision is made; everything below here acts on it.
         if step == 'DISPATCH_REVIEW' and redispatch_reason is not None:
@@ -13562,6 +13583,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             ack_context['failed'] = True
             step = 'REFUSED'
             codes.append(exc.code)
+            if isinstance(exc, test_place_selection.SettingsFilesRetired):
+                return _advance_refused(task_id, exc.code)
             if isinstance(exc, selfdev_test_backend.SelfdevTestBackendFileRetired):
                 result = {'message': exc.message}
         else:
@@ -13583,6 +13606,9 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         f'refs/pull/{number}/head', number,
                         **run_backend)
                 code = remote_result.get('code') if type(remote_result) is dict else None
+                if code == test_place_selection.SettingsFilesRetired.code:
+                    ack_context['failed'] = True
+                    return _advance_refused(task_id, code)
                 if type(code) is str and re.fullmatch(r'[A-Z0-9_]{1,64}', code):
                     codes.append(code)
                 if (type(remote_result) is dict and

@@ -58,6 +58,26 @@ def _put(path, data):
     path.chmod(0o600)
 
 
+def _legacy_remote(run, route, value):
+    """Inject the converter's route answer without installing an old runtime file."""
+    if route == 'claude':
+        _with_config(run, value)
+        entry = claude._host_entry()
+    else:
+        entry = opencode._host_entry()
+    path = run.setting_path.parent / 'converter-input.json'
+    data = dict(route='remote', host_entry=entry)
+    if route == 'opencode':
+        data['remote_commands'] = value
+    _put(path, data)
+    return _legacy_view(path)
+
+
+def _legacy_view(path):
+    from test_settings_migration import legacy_route_view
+    return legacy_route_view(path)
+
+
 def _deploy(run, route, *, commands=(), order=('first',), overflow=None):
     root = run.setting_path.parent
     entry = claude._host_entry() if route == 'claude' else opencode._host_entry()
@@ -182,14 +202,9 @@ class AdmissionTests(_AdmissionCase):
         for route, name in (('claude', 'a'), ('opencode', 'b')):
             with self.subTest(route=route):
                 run = self._run(route, name)
-                if route == 'claude':
-                    _with_config(run, 'on')
-                    run.setting_path.write_bytes(claude._remote_setting())
-                else:
-                    _put(run.setting_path, dict(route='remote', host_entry=opencode._host_entry(),
-                                                remote_commands='on'))
-                with patch.object(deployment_setting, 'command_ability',
-                                  side_effect=AssertionError('legacy must decide independently')):
+                with _legacy_remote(run, route, 'on'), patch.object(
+                        deployment_setting, 'command_ability',
+                        side_effect=AssertionError('legacy must decide independently')):
                     record = self._tool(run, route, True)
                 self.assertEqual(record['source'], 'legacy')
                 for key in ('writes_confined', 'reads_confined', 'git_protected',
@@ -274,7 +289,7 @@ class AdmissionTests(_AdmissionCase):
         for route, name in (('claude', 'a'), ('opencode', 'b')):
             with self.subTest(route=route):
                 run = self._run(route, name)
-                _put(run.setting_path, dict(route='mac'))
+                _put(run.setting_path.with_name(route + '-route.json'), dict(route='mac'))
                 _deploy(run, route)
                 self._refused(run, route, settings_migration.CONFLICT)
 
@@ -325,7 +340,6 @@ class TestPlaceTests(claude._TmpCase):
                                       process_transport=_CommandTransport())
                 else:
                     run = opencode._Dispatch(self.tmp, name=name)
-                _put(run.setting_path, dict(route='mac'))
                 plan = selection.select(route, run.setting_path)
                 self.assertIsNone(plan.test_place(0))
 

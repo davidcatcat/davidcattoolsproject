@@ -489,14 +489,14 @@ class SshTimeoutDiagnosticTests(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmpdir.cleanup)
-        self.config_path = Path(self.tmpdir.name) / 'remote-test.json'
-        self.config_path.write_text(json.dumps({
+        from test_settings_migration import write_hosts
+        self.config_path = Path(self.tmpdir.name) / 'places.json'
+        write_hosts(self.config_path, {
             'host': 'example.invalid',
             'user': 'runner',
             'repo_path': '/srv/repo',
             'python': '/usr/bin/python3',
-        }), encoding='utf-8')
-        os.chmod(self.config_path, 0o600)
+        })
         self.task = {
             'task_id': 'task-1',
             'run_id': 'run-1',

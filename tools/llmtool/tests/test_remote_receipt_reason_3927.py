@@ -137,12 +137,12 @@ class ReceiptRefusalReasonTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         base = Path(temp.name)
         root = base / 'state' / 'tasks'
-        config = base / 'remote-test.json'
-        config.write_text(json.dumps({
+        from test_settings_migration import write_hosts
+        config = base / 'places.json'
+        write_hosts(config, {
             'host': 'ec2.example.org', 'user': 'runner',
             'repo_path': '/home/runner/project', 'python': '/usr/bin/python3',
-        }))
-        config.chmod(0o600)
+        })
         body = incident_store.new_record(
             pm_session_id=SESSION,
             observation=_observation(('test_alpha.AlphaTests.test_one',)),

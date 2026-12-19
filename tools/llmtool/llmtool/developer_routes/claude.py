@@ -660,7 +660,7 @@ class ClaudeRoute(DeveloperRoute):
 # the Mac. A refusal ends the run under its own code and never leads to the Mac.
 # Only "full_to_mac": "on" lets a run go to the Mac, and only when every named
 # host refused it for want of a free place before anything started there.
-CLAUDE_ROUTE_SETTING_RELATIVE = '.config/llmtool/claude-route.json'
+CLAUDE_ROUTE_SETTING_RELATIVE = '.config/llmtool/deployment.json'
 CLAUDE_ROUTE_MAC = 'MAC'
 CLAUDE_ROUTE_REMOTE = 'REMOTE'
 CLAUDE_ROUTE_REFUSED = 'REFUSED'

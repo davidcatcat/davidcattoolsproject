@@ -55,9 +55,9 @@ class _TempCase(unittest.TestCase):
 
 class SettingTests(_TempCase):
     def _write(self, value):
-        path = self.tmp / 'opencode-route.json'
-        path.write_text(json.dumps(value), encoding='utf-8')
-        return path
+        from test_settings_migration import write_routes
+        write_routes(self.tmp, opencode=value)
+        return self.tmp / 'deployment.json'
 
     def _refusal(self, value):
         route, entry, code = submission_cli.select_opencode_route(self._write(value))
@@ -90,7 +90,9 @@ class SettingTests(_TempCase):
             rrs.ROUTE_SETTING_HOST_REPEATED)
 
     def test_the_claude_route_still_refuses_several_hosts(self):
-        path = self._write(_several(_entry(_FIRST), _entry(_SECOND)))
+        from test_settings_migration import write_routes
+        write_routes(self.tmp, claude=_several(_entry(_FIRST), _entry(_SECOND)))
+        path = self.tmp / 'deployment.json'
         self.assertEqual(claude_route.select_claude_route(path),
                          (claude_route.CLAUDE_ROUTE_REFUSED, None,
                           rrs.ROUTE_SETTING_SHAPE_INVALID))

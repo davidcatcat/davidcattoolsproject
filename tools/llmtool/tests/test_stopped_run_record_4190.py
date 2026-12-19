@@ -52,9 +52,11 @@ class ClaudeStopTests(claude._TmpCase):
         # Drop the normal result. The init event counts even though the host
         # filter omits it from the command stream.
         events = b'\n'.join(claude._command_stream().splitlines()[:-1]) + b'\n'
-        run = claude._with_config(claude._Run(
-            self.tmp, setting=claude._remote_setting(), dir_transport=_Counts(),
-            process_transport=_stopped_stream('_ClaudeStreamFilter', events, last=100)), 'on')
+        run = claude._Run(
+            self.tmp, dir_transport=_Counts(),
+            process_transport=_stopped_stream('_ClaudeStreamFilter', events, last=100))
+        run.setting_path.write_bytes(claude._remote_setting())
+        claude._with_config(run, 'on')
         self.assertEqual(run.run(), 1)
         record = run.developer
         self.assertEqual((record['state'], record['error_code']), ('BLOCKED', 'CLAUDE_TIMEOUT'))
@@ -96,9 +98,9 @@ class OpenCodeStopTests(fallback._Case):
         route = opencode.route
         dispatch = self.tmp / 'dispatch'
         dispatch.mkdir()
-        run = route._Dispatch(dispatch, setting=route._setting({
-            'route': 'remote', 'host_entry': self.entry, 'remote_commands': 'on'}),
-            outcome=caught.exception)
+        run = route._Dispatch(dispatch, outcome=caught.exception)
+        run.setting_path.write_bytes(route._setting({
+            'route': 'remote', 'host_entry': self.entry, 'remote_commands': 'on'}))
         self.assertEqual(run.dispatch(), 1)
         record = run.store.task['developer']
         self.assertEqual((record['state'], record['error_code']),

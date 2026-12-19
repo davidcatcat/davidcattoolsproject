@@ -333,6 +333,9 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
                 'persisted': False, 'delivery': 'NOT_DELIVERED_TASK_UNREADABLE',
                 'event_id': None}
     def denied(code):
+        if code == _places.SettingsFilesRetired.code:
+            return dict(result='ADMISSION_DENIED', code=code, persisted=False,
+                        message=_places.SettingsFilesRetired.message)
         return _record_outcome(store, task_id, task, result='ADMISSION_DENIED',
                                code=code, executor_task=executor_task, sha=sha,
                                modules=modules if type(modules) in (tuple, list, set) else ())
@@ -438,6 +441,8 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
                                             choice.next_host(task, executor_task, sha))
         else:
             host_name, config = _select_host(config_path, host)
+    except _places.SettingsFilesRetired as exc:
+        return denied(exc.code)
     except (KeyError, RemoteHostUnknown):
         return denied(REMOTE_HOST_UNKNOWN)
     except LLMToolError:

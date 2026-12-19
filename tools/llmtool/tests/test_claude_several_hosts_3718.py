@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from test_settings_migration import write_routes
 from llmtool import doctor
 from llmtool import remote_developer_run as rdr
 from llmtool import remote_route_setting as rrs
@@ -95,8 +96,8 @@ def _names_no_place(developer):
 
 class SelectionTests(_TmpCase):
     def _select(self, setting):
-        path = self.tmp / 'claude-route.json'
-        path.write_bytes(setting)
+        path = self.tmp / 'deployment.json'
+        write_routes(self.tmp, claude=setting)
         return claude_route.select_claude_hosts(path)
 
     def test_the_several_host_form_and_the_value_are_read_in_order(self):
@@ -221,8 +222,8 @@ class RefusedSettingTests(_TmpCase):
 
 class DoctorTests(_TmpCase):
     def test_the_doctor_reports_each_named_host(self):
-        path = self.tmp / 'claude-route.json'
-        path.write_bytes(_setting(_first(), _second(), full_to_mac='on'))
+        path = self.tmp / 'deployment.json'
+        write_routes(self.tmp, claude=_setting(_first(), _second(), full_to_mac='on'))
         absent = json.dumps({'v': 1, 'present': False, 'version': None,
                              'status_exit': None, 'logged_in': None}).encode('utf-8')
         replies = [SimpleNamespace(returncode=0, stdout=absent),

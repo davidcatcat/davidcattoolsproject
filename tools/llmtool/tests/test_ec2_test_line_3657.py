@@ -802,11 +802,11 @@ class BusyRetryTests(LineCase):
 class RemoteTestThroughLineTests(LineCase):
     def setUp(self):
         super().setUp()
-        self.config = self.base / 'remote-test.json'
-        self.config.write_text(json.dumps({
+        from test_settings_migration import write_hosts
+        self.config = self.base / 'places.json'
+        write_hosts(self.config, {
             'host': 'ec2.example.org', 'user': 'runner',
-            'repo_path': '/srv/project', 'python': '/usr/bin/python3'}))
-        self.config.chmod(0o600)
+            'repo_path': '/srv/project', 'python': '/usr/bin/python3'})
         self.head = SHA
         registration = patch.object(
             remote_test, 'read_d6_registration',
@@ -883,6 +883,7 @@ class RemoteTestThroughLineTests(LineCase):
                          ('UNAVAILABLE', 'SSH_UNAVAILABLE'))
 
     def test_hosted_and_local_backends_do_not_use_the_line(self):
+        self.config = self.base / 'unconfigured' / 'places.json'
         self.hold()  # a held line would block any call that used it
         with patch.object(line, 'run_in_line', side_effect=AssertionError('line used')), \
                 patch.object(remote_test, '_run_hosted', return_value={'result': 'HOSTED'}), \

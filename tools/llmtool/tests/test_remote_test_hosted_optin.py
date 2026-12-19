@@ -3,6 +3,8 @@
 import argparse
 import io
 import json
+from pathlib import Path
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
@@ -104,6 +106,13 @@ class FakeStore:
 class RemoteTestHostedOptinTests(unittest.TestCase):
     def setUp(self):
         self.store = FakeStore()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.settings = Path(directory.name) / 'deployment.json'
+        default_path = patch.object(remote_test._backend, 'default_config_path',
+                                    return_value=self.settings)
+        default_path.start()
+        self.addCleanup(default_path.stop)
 
     def _make_receipt_bytes(self):
         receipt = {
@@ -292,9 +301,10 @@ class RemoteTestHostedOptinTests(unittest.TestCase):
             'python': '/usr/bin/python3',
         }
 
+        from test_settings_migration import write_hosts
+        write_hosts(self.settings, config_val)
         with patch.object(remote_test, 'read_d6_registration',
                           return_value=SimpleNamespace(result_sha=SHA)), \
-             patch.object(remote_test, '_select_host', return_value=('ec2-1', config_val)), \
              patch.object(remote_test, '_run_hosted') as mock_run_hosted:
             res_explicit = remote_test.run_remote_test(
                 TASK_ID,

@@ -178,11 +178,11 @@ class RemoteDoctorFixture(unittest.TestCase):
         self.state = self.base / 'state'
         self.config_dir = self.user / '.config/llmtool'
         self.config_dir.mkdir(parents=True)
-        self.setting = self.config_dir / 'claude-route.json'
+        self.setting = self.config_dir / 'deployment.json'
 
     def write_setting(self, data):
-        text = data if type(data) is str else json.dumps(data)
-        self.setting.write_text(text, encoding='utf-8')
+        from test_settings_migration import write_routes
+        write_routes(self.config_dir, claude=data.encode() if isinstance(data, str) else data)
 
     def write_remote(self, **overrides):
         self.write_setting({'route': 'remote', 'host_entry': _host_entry(**overrides)})
@@ -293,6 +293,7 @@ class FixedCodeTests(RemoteDoctorFixture):
     def _assert_code(self, transport, code):
         output, _, _ = self.run_doctor_output(
             route_setting_path=self.setting, remote_transport=transport,
+            opencode_route_setting_path=self.project / 'deployment.json',
             remote_account_resolver=lambda: 'main')
         self.assertTrue(output.endswith(
             'remote_claude_cli=unknown version=unknown signed_in=unknown code=' + code + '\n'),

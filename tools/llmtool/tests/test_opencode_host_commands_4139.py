@@ -66,10 +66,11 @@ class HostTests(remote._RemoteCase):
         self.assertEqual(result.commands, [{'command': 'make test', 'end': 'SUCCEEDED'},
                                            {'command': 'make build', 'end': 'FAILED'}])
         self.assertEqual(result.executed_host, self.entry['host'])
-        run = route._Dispatch(self.tmp, setting=route._setting({
-            'route': 'remote', 'host_entry': self.entry, 'remote_commands': 'on'}),
-            outcome=dataclasses.replace(route._result(), executed_on='HOST',
-                                        executed_host=self.entry['host'], commands=result.commands))
+        outcome = dataclasses.replace(route._result(), executed_on='HOST',
+                                      executed_host=self.entry['host'], commands=result.commands)
+        run = route._Dispatch(self.tmp, outcome=outcome)
+        run.setting_path.write_bytes(route._setting({
+            'route': 'remote', 'host_entry': self.entry, 'remote_commands': 'on'}))
         self.assertEqual(run.dispatch(), 0)
         self.assertTrue(run.runs[0]['remote_commands'])
         developer = run.store.task['developer']

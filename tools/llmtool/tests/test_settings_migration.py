@@ -14,6 +14,62 @@ from llmtool import deployment_setting, place_catalogue, remote_route_setting
 from llmtool import selfdev_test_backend, settings_migration as migration, task_store
 
 
+def write_pair(root, files):
+    for name, doc in files.items():
+        path = root / name
+        path.write_text(json.dumps(doc), encoding='utf-8')
+        path.chmod(0o600)
+
+
+def write_hosts(path, config):
+    """Use the familiar receipt IDs as SSH place IDs in runtime fixtures."""
+    hosts = config.get('hosts', [dict(config, name='ec2-1')])
+    first = config.get('default', 'ec2-1')
+    places = []
+    for host in hosts:
+        entry = dict(host)
+        name = entry.pop('name')
+        places.append(dict(entry, id=name, kind='ssh', capacity=1,
+                           routes={'claude': migration.UNAVAILABLE}))
+    order = [first] + [p['id'] for p in places if p['id'] != first]
+    places.append(dict(id='local', kind='local', capacity=1,
+                       routes={route: migration.UNAVAILABLE for route in migration.ROUTES}))
+    write_pair(path.parent, {'places.json': {'places': places},
+                             'deployment.json': {'roles': {}, 'tests': {'exact_head': order}}})
+    return path
+
+
+def legacy_route_view(path):
+    """Use the converter only for callers supplying a standalone route fixture."""
+    if not path.exists():
+        return contextlib.nullcontext()
+    answer = remote_route_setting.read_legacy_route_setting(
+        path, several_hosts=True, full_to_mac=True, remote_commands=True)
+    return mock.patch.object(migration, 'developer_view', return_value=answer)
+
+
+def write_routes(root, **routes):
+    """Build paired fixtures with the converter's field mapping.
+
+    Malformed inputs exercise the installed pair's legacy validation, which
+    preserves the original validation code before either route can run.
+    """
+    selections = {route: remote_route_setting._mac() for route in migration.ROUTES}
+    for route, value in routes.items():
+        path = root / (route + '-route.json')
+        raw = value if isinstance(value, bytes) else json.dumps(value).encode()
+        try:
+            selections[route] = remote_route_setting._selection(
+                remote_route_setting._parse(raw), True, True, True)
+        except remote_route_setting._Refused:
+            path.write_bytes(raw)
+            path.chmod(0o600)
+        else:
+            path.unlink(missing_ok=True)
+    view = migration._build(selections, None, {}, {'backend': 'ec2'}, {})
+    write_pair(root, view.files)
+
+
 def developer(host):
     return dict(host=host, user='runner', repo_path='/srv/repo', places=2,
                 executable='/bin/cli', config_dirs={'alpha': '/srv/alpha'})
@@ -39,7 +95,7 @@ class MigrationTests(unittest.TestCase):
         path.chmod(0o600)
 
     def check_readers(self):
-        view = migration.read_settings()
+        view = migration._legacy(self.root, preview=False)
         migration.convert(write=True)
         self.assertEqual(place_catalogue.read_place_catalogue()['places'], view.places)
         self.assertEqual(deployment_setting.read_deployment_setting()['setting'], view.setting)
@@ -47,7 +103,7 @@ class MigrationTests(unittest.TestCase):
         return view
 
     def route(self, route):
-        return remote_route_setting.read_route_setting(
+        return remote_route_setting.read_legacy_route_setting(
             self.root / (route + '-route.json'), several_hosts=True,
             full_to_mac=True, remote_commands=True)
 
@@ -56,6 +112,38 @@ class MigrationTests(unittest.TestCase):
             'default': 'ec2-4',
             'hosts': [dict(_test_host('first.example'), name='ec2-1'),
                       dict(_test_host('second.example'), name='ec2-4', connect_timeout=20)]})
+
+    def test_unconfigured_defaults_and_unpaired_retirement(self):
+        from llmtool import developer_place_selection, doctor
+        path = self.root / 'deployment.json'
+        self.assertEqual(remote_route_setting.read_route_setting(path)['route'], 'mac')
+        self.assertEqual(migration.read_settings().setting.tests.exact_head, ())
+        self.assertEqual(selfdev_test_backend.read_backend(), 'ec2')
+        with self.assertRaisesRegex(task_store.LLMToolError, 'missing or invalid'):
+            task_store.read_remote_test_hosts()
+        code = 'SETTINGS_FILES_RETIRED'
+        for name in migration.RETIRED:
+            with self.subTest(name=name):
+                old = self.root / name
+                old.mkdir()
+                with self.assertRaises(migration.SettingsFilesRetired):
+                    migration.read_settings()
+                with self.assertRaises(migration.SettingsFilesRetired):
+                    task_store.read_remote_test_hosts()
+                answer = remote_route_setting.read_route_setting(path)
+                self.assertEqual(answer['code'], code)
+                for text in ('places.json', 'deployment.json', "llmtool's settings converter"):
+                    self.assertIn(text, answer['message'])
+                self.assertNotIn('settings_migration', answer['message'])
+                for route in ('claude', 'opencode', 'gw-agent'):
+                    choice = developer_place_selection.select(
+                        route, path, commands_only=route == 'gw-agent')
+                    self.assertEqual(choice.error, code)
+                transport = mock.Mock()
+                for line in (doctor.remote_claude_line, doctor.remote_opencode_line):
+                    self.assertIn(code, line(path, transport=transport))
+                transport.assert_not_called()
+                old.rmdir()
 
     def test_default_and_explicit_mac_never_gain_remote_commands(self):
         self.put('opencode-route.json', {'route': 'mac', 'remote_commands': 'on'})

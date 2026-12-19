@@ -266,10 +266,11 @@ class _Run:
         self.d6.mkdir()
         (self.d6 / 'src.py').write_bytes(ORIGINAL)
         self.originals = {'src.py': ORIGINAL}
-        self.setting_path = tmp / ('setting-' + name) / 'claude-route.json'
+        self.setting_path = tmp / ('setting-' + name) / 'route-input.json'
         self.setting_path.parent.mkdir()
         if setting is not None:
-            self.setting_path.write_bytes(setting)
+            from test_settings_migration import write_routes
+            write_routes(self.setting_path.parent, claude=setting)
         self.route_runner = route_runner
         self.dir_transport = dir_transport
         self.process_transport = process_transport
@@ -356,8 +357,10 @@ class _Run:
 
     @contextlib.contextmanager
     def active(self):
+        from test_settings_migration import legacy_route_view
         (self.tmp / 'tmp').mkdir(exist_ok=True)
         with contextlib.ExitStack() as stack:
+            stack.enter_context(legacy_route_view(self.setting_path))
             for item in self.patches:
                 stack.enter_context(item)
             yield
