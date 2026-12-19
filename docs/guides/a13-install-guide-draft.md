@@ -362,6 +362,17 @@ confirmation is absent (A13.1 design §6.4).
 
 ## Uninstalling
 
+Before uninstalling, run `llmtool uninstall-report` (pull request 4584, on
+main 1d57d0b1; `uninstall_report.py` `run_uninstall_report`). It is read-only
+and changes nothing. It prints the `llmtool` version, the install state (a
+source checkout, a verified installed artifact, or an `LLMTOOL_ARTIFACT_*`
+code), each per-user data directory as present or absent with any refusal
+code, where the install metadata is or was looked for, and a closing line
+saying that `npm uninstall` removes only the package tree and its command link
+and that every listed item is kept. On failure it prints
+`LLMTOOL_UNINSTALL_REPORT_FAILED` and exits 1. Keep the report's output if you
+want a record of what stays, and do not share it where home paths are private.
+
 `npm uninstall '<PACKAGE_NAME>'` (the package-name placeholder, as in Step 2)
 removes only the npm package tree and its command link. It runs no package
 script. It keeps every per-user configuration and state file, including
