@@ -20,6 +20,7 @@ from .developer_routes.gw_agent import (
     read_session_binding,
 )
 from .task_status import derive_state
+from .task_store import scans_in_one_pass
 
 ORPHAN_TTL_SECONDS = 7 * 24 * 60 * 60
 _MAX_TRAVERSAL_LEVELS = 8
@@ -120,7 +121,19 @@ def _classify_single_home(
         task_exists = False
 
         if known_task_ids is _USE_STORE_LISTING:
-            task_ids = _list_task_ids(store)
+            if scans_in_one_pass(store) and hasattr(store, 'task_listed'):
+                try:
+                    listed = store.task_listed(root_task_id)
+                except Exception:
+                    task_ids = None
+                else:
+                    if listed:
+                        task_exists = True
+                    else:
+                        is_orphan = True
+                    task_ids = None
+            else:
+                task_ids = _list_task_ids(store)
         else:
             task_ids = known_task_ids
 
