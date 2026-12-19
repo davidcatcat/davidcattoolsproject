@@ -54,6 +54,13 @@
 - **處理：** 第一件：[PR #4572](https://github.com/davidcatcat/davidcattoolsproject/pull/4572) 把 data directories 那一行補進 `APPLIED_LINES`；當時在等待中的兩個 pull request 先扣住，等它合併後再更新重跑，沒有花任何 repair。第二件：一個只選了 `test_source_freshness_installed_3094.py` 那個模組的 pull request 在 scope 之外失敗，它的 repair 也動不到 `test_installed_tree_end_to_end_3094.py` 那個檔案；最後由 [PR #4586](https://github.com/davidcatcat/davidcattoolsproject/pull/4586) 修 main，把 end-to-end case（`tools/llmtool/tests/test_installed_tree_end_to_end_3094.py` 的 `InstalledTreeEndToEndTests`）加進該件的範圍，並加上限制，只讓它的 setup 改動，讓 source checkout 的 case 回過頭去。
 - **教訓：** 當失敗落在這個 pull request 沒有觸碰的模組時，先查 main 本身在該模組是不是紅的、是哪兩個合併進去的 pull request 在這裡相遇；把受影響的 pull request 扣住，不要在它們上面花任何 repair；用一個小件修好 main；然後再更新被扣住的 pull request。
 
+## L08 — 測試隔離使用者檔案，設定的變數不夠會漏在 CI 上爆
+
+- **症狀：** [PR #4621](https://github.com/davidcatcat/davidcattoolsproject/pull/4621)（[Issue #2793](https://github.com/davidcatcat/davidcattoolsproject/issues/2793)）本身沒有問題，但三個測試模組在 GitHub 的 hosted ubuntu runner 上失敗，約 23 個 error，例如 `CONFIG_PROVIDER_NOT_READY`（`tools/llmtool/llmtool/diagnostics.py` 的 `CONFIG_PROVIDER_NOT_READY`）；同樣的程式碼在本地是過的。
+- **證據：** PR #4621 讓 config 模組改用 `tools/llmtool/llmtool/user_config_paths.py` 的 `user_config_dir` 解析使用者 config 目錄，而它會先讀 `XDG_CONFIG_HOME`、讀不到才回落到 `~/.config`。`tools/llmtool/tests/test_chat_tui.py`、`tools/llmtool/tests/test_chat_tui_pm_management.py` 和 `tools/llmtool/tests/test_ask_signal_unraisable.py` 建立臨時 home 的方式只設了 `HOME`，並在該 home 底下寫出 `config.yaml`；GitHub 的 hosted ubuntu runner 預設已設定 `XDG_CONFIG_HOME`，於是用者 config 解析改指向 runner 的位置、找不到該 home 底下的 `config.yaml`，config 沒有 ready，上述三個模組因此在 runner 上報錯。
+- **處理：** 跟進在 Issue #2793：這三個測試的 setup 在設 `HOME` 之外也清除 `XDG_CONFIG_HOME`，讓解析回到臨時 home；測試的 assertions 全部維持不變。
+- **教訓：** 要隔離使用者檔案的測試，必須把 resolver 會讀的每一個變數都控制起來，不能只設 `HOME`；一個改動了這類 resolver 的 package，要列出來所有名稱（names）該變數的測試。
+
 ## 已完成與待追蹤
 
 - **DONE：** Claude 修復、Codex 對新 HEAD 獨立 Review `APPROVE`、PR #100 合併 main `2cd337e...`，新 [main CI](https://github.com/davidcatcat/davidcattoolsproject/actions/runs/38082328745) `SUCCESS`。
