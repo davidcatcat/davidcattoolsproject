@@ -1,6 +1,7 @@
 """Project code disclosure decisions, independent of dispatch authorization."""
 
 from dataclasses import dataclass
+from typing import Optional
 
 from .project_trust_schema import PROJECT_PROVIDERS
 from .reviewer_families import REVIEWER_FAMILIES
@@ -23,7 +24,7 @@ _REVIEWER_SERVICES = {**REVIEWER_FAMILIES, "agy-reviewer": "agy"}
 @dataclass(frozen=True)
 class ProviderDecision:
     allowed: bool
-    code: str | None
+    code: Optional[str]
 
 
 def project_provider_allowance(record, route_or_provider):

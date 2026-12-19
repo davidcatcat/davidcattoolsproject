@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+from typing import Optional
 
 from . import review_repair, start_failure, task_completion
 from .errors import LLMToolError
@@ -28,9 +29,9 @@ class Reassignment:
     successor: object
     snapshot: object
     assignment: str
-    repair_packet: dict | None
+    repair_packet: Optional[dict]
     resumed: bool = False
-    pm_reason: str | None = None
+    pm_reason: Optional[str] = None
 
 
 def test_policy(plan):

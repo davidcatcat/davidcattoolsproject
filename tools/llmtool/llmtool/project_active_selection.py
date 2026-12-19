@@ -1,6 +1,7 @@
 """Resolve an explicit process selection against the owner's registry."""
 
 from dataclasses import dataclass
+from typing import Optional
 
 from . import project_files_read, trust
 from .project_key import ProjectKeyError, check_key
@@ -15,8 +16,8 @@ class ProjectTrustConfig(trust.TrustConfig):
     checks: tuple
     # Both None for a project that declared neither; the schema refuses one
     # without the other.
-    data_class: str | None
-    allowed_providers: tuple | None
+    data_class: Optional[str]
+    allowed_providers: Optional[tuple]
 
 
 def load_selected(key, home, uid):
