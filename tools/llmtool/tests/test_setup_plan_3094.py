@@ -199,6 +199,41 @@ class SetupPlanTests(unittest.TestCase):
         self.assertEqual(step.refusal, setup_plan.SETUP_PLAN_READER_NOT_SCOPED)
         self.assertIsNone(step.plan)
 
+    def test_planned_data_directories_creating_diagnostics_covers_store_failure(self):
+        own = ('developer_routes', 'dispatch_policy')
+        readiness = doctor.Readiness(tuple(
+            doctor._component(name, 'SYNTHETIC_FAIL', 'FAIL')
+            for name in ('diagnostics_store', *own)), False, 'not-ready')
+        plan = self.build(readiness, user_config=user_config_input())
+        entries = {entry.name: entry for entry in plan.steps[0].plan.entries}
+        self.assertEqual(entries['diagnostics'].status, setup_data_dirs.CREATE)
+        self.assertEqual(plan.readiness, readiness)
+        self.assertTrue(plan.appliable)
+
+        extra = doctor.Readiness(readiness.components + (
+            doctor._component('agent_clis', 'SYNTHETIC_FAIL', 'FAIL'),),
+            False, 'not-ready')
+        self.assertFalse(self.build(extra, user_config=user_config_input()).appliable)
+
+        entries['diagnostics'].path.mkdir(mode=0o700, parents=True)
+        self.assertFalse(self.build(readiness, user_config=user_config_input()).appliable)
+
+    def test_unplanned_or_refused_data_directories_do_not_cover_store_failure(self):
+        readiness = doctor.Readiness((
+            doctor._component('diagnostics_store', 'SYNTHETIC_FAIL', 'FAIL'),),
+            False, 'not-ready')
+        plan = self.build(readiness, user_config=user_config_input())
+        not_planned = setup_plan.SetupPlan((
+            setup_plan.SetupStep(setup_plan.DATA_DIRECTORIES_STEP),
+            *plan.steps[1:]), readiness, plan.digest)
+        self.assertFalse(not_planned.appliable)
+
+        with patch.object(setup_data_dirs, 'plan_data_directories',
+                          side_effect=setup_data_dirs.DataDirsError('DATA_DIR_UNAVAILABLE')):
+            refused = self.build(readiness, user_config=user_config_input())
+        self.assertEqual(refused.steps[0].state, setup_plan.REFUSED)
+        self.assertFalse(refused.appliable)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -47,6 +47,10 @@ REFUSED = 'refused'
 
 #: The readiness components whose files a planned user_config step writes.
 USER_CONFIG_COMPONENTS = frozenset({'developer_routes', 'dispatch_policy'})
+#: The data-directory entry and readiness component a planned data_directories
+#: step covers when that entry is planned as ``create``.
+DIAGNOSTICS_ENTRY = 'diagnostics'
+DIAGNOSTICS_COMPONENT = 'diagnostics_store'
 
 # The refusal types of the two plan functions, as their commands catch them.
 _USER_CONFIG_ERRORS = (user_config_plan.UserConfigPlanError, ConfigOverrideError,
@@ -94,6 +98,9 @@ class SetupPlan:
         step is planned, it writes the files of ``USER_CONFIG_COMPONENTS`` and
         ``user_config_plan.build_user_config_plan`` has already checked them
         with the real loaders, so their failures alone do not block the apply.
+        When the data_directories step is planned and its entry for the
+        diagnostics directory is ``create``, that step creates the directory,
+        so a failure of only ``DIAGNOSTICS_COMPONENT`` does not block.
         """
         if any(step.state == REFUSED for step in self.steps):
             return False
@@ -101,7 +108,18 @@ class SetupPlan:
         if any(step.name == USER_CONFIG_STEP and step.state == PLANNED
                for step in self.steps):
             failures -= USER_CONFIG_COMPONENTS
+        if _creates_diagnostics_dir(self.steps):
+            failures.discard(DIAGNOSTICS_COMPONENT)
         return not failures
+
+
+def _creates_diagnostics_dir(steps):
+    return any(
+        step.name == DATA_DIRECTORIES_STEP and step.state == PLANNED
+        and any(entry.name == DIAGNOSTICS_ENTRY
+                and entry.status == setup_data_dirs.CREATE
+                for entry in getattr(step.plan, 'entries', ()))
+        for step in steps)
 
 
 class _UnscopedReaders:
@@ -190,6 +208,8 @@ def build_setup_plan(*, home, environ, user_config=None, registration=None):
 
 __all__ = [
     'DATA_DIRECTORIES_STEP',
+    'DIAGNOSTICS_COMPONENT',
+    'DIAGNOSTICS_ENTRY',
     'NOT_REQUESTED',
     'PLANNED',
     'PROJECT_REGISTER_STEP',
