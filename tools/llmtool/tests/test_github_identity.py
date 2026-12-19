@@ -17,12 +17,16 @@ from llmtool.github_identity import (
 
 
 class GitHubIdentityTests(unittest.TestCase):
+    def setUp(self):
+        github_identity_module.set_test_login_seam("fixture-owner", "fixture-ai")
+        self.addCleanup(github_identity_module.clear_test_login_seam)
+
     def test_configured_values(self):
         identity = github_identity("/Users/example")
-        self.assertEqual(owner_login(), "davidcatcat")
-        self.assertEqual(ai_login(), "ddavidccatssun")
-        self.assertEqual(identity.owner_login, "davidcatcat")
-        self.assertEqual(identity.ai_login, "ddavidccatssun")
+        self.assertEqual(owner_login(), "fixture-owner")
+        self.assertEqual(ai_login(), "fixture-ai")
+        self.assertEqual(identity.owner_login, "fixture-owner")
+        self.assertEqual(identity.ai_login, "fixture-ai")
         self.assertEqual(
             ai_gh_config_dir("/Users/example"),
             "/Users/example/.config/gh-ai",
@@ -41,11 +45,11 @@ class GitHubIdentityTests(unittest.TestCase):
         self.assertNotEqual(identity.owner_login, identity.ai_login)
 
     def test_invalid_or_duplicate_logins_raise_coded_error(self):
-        for logins in (("bad login", "ddavidccatssun"), ("same", "same")):
+        for logins in (("bad login", "fixture-ai"), ("same", "same")):
             with self.subTest(logins=logins):
-                with patch("llmtool.github_identity._GITHUB_LOGINS", logins):
-                    with self.assertRaises(GitHubIdentityError) as caught:
-                        github_identity("/Users/example")
+                github_identity_module.set_test_login_seam(*logins)
+                with self.assertRaises(GitHubIdentityError) as caught:
+                    github_identity("/Users/example")
                 self.assertEqual(caught.exception.code, "GITHUB_IDENTITY_INVALID")
 
     def test_identity_is_frozen(self):
@@ -62,16 +66,29 @@ class GitHubIdentityTests(unittest.TestCase):
                 self.assertNotIn(forbidden, source)
 
     def test_test_login_seam_sets_and_clears_logins(self):
-        self.addCleanup(github_identity_module.clear_test_login_seam)
         github_identity_module.set_test_login_seam("example-owner", "example-ai")
         self.assertEqual(owner_login(), "example-owner")
         self.assertEqual(ai_login(), "example-ai")
         identity = github_identity("/Users/example")
         self.assertEqual(identity.owner_login, "example-owner")
         self.assertEqual(identity.ai_login, "example-ai")
+        with patch.object(github_identity_module, "load_owner_anchors") as read:
+            logins = read.return_value.github_logins
+            logins.owner, logins.ai = "reader-owner", "reader-ai"
+            github_identity_module.clear_test_login_seam()
+            self.assertEqual(owner_login(), "reader-owner")
+            self.assertEqual(ai_login(), "reader-ai")
+
+    def test_reader_refusal_preserves_code(self):
         github_identity_module.clear_test_login_seam()
-        self.assertEqual(owner_login(), "davidcatcat")
-        self.assertEqual(ai_login(), "ddavidccatssun")
+        for code in ("OWNER_ANCHORS_MISSING", "OWNER_ANCHORS_FILE_NOT_PRIVATE"):
+            error = github_identity_module.OwnerAnchorsError(code)
+            with patch.object(github_identity_module, "load_owner_anchors", side_effect=error):
+                for accessor in (owner_login, ai_login):
+                    with self.subTest(code=code, accessor=accessor):
+                        with self.assertRaises(GitHubIdentityError) as caught:
+                            accessor()
+                        self.assertEqual(caught.exception.code, code)
 
     def test_test_login_seam_is_named_only_by_github_identity(self):
         package = Path(__file__).parents[1] / "llmtool"
@@ -91,7 +108,7 @@ class GitHubIdentityTests(unittest.TestCase):
                 imported.update(alias.name for alias in node.names)
             elif isinstance(node, ast.ImportFrom):
                 imported.add(node.module)
-        self.assertEqual(imported, {"dataclasses", "pathlib", "re"})
+        self.assertEqual(imported, {"dataclasses", "pathlib", "re", "owner_anchors"})
         forbidden = {"os", "sys", "environ", "getenv", "argv", "argparse",
                      "open", "input", "read_text", "read_bytes", "__import__"}
         used = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}

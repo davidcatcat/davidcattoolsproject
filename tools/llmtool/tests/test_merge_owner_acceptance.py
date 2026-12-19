@@ -34,7 +34,7 @@ COMMIT_TIME = '2026-11-08T09:00:00Z'
 LATER = '2026-11-08T10:00:00Z'
 COMMENT_PATH = f'issues/comments/{COMMENT_ID}'
 COMMIT_PATH = f'commits/{HEAD}'
-# Example logins; the configured github_identity logins are patched to these.
+# Example logins; installed through the test seam.
 OWNER_LOGIN = 'example-owner-login'
 AI_LOGIN = 'example-ai-login'
 PERSON = {'login': OWNER_LOGIN, 'type': 'User'}
@@ -104,11 +104,8 @@ class OwnerAcceptanceTestCase(unittest.TestCase):
         slug = patch.object(task_advance.task_completion, '_trusted_slug', return_value=SLUG)
         slug.start()
         self.addCleanup(slug.stop)
-        identity = task_advance.github_identity
-        for name, login in (('owner_login', OWNER_LOGIN), ('ai_login', AI_LOGIN)):
-            login_patch = patch.object(identity, name, return_value=login)
-            login_patch.start()
-            self.addCleanup(login_patch.stop)
+        task_advance.github_identity.set_test_login_seam(OWNER_LOGIN, AI_LOGIN)
+        self.addCleanup(task_advance.github_identity.clear_test_login_seam)
 
     def checks(self, owner_acceptance=None, *, allow_missing_macos=False, **fake):
         github_get, reads = fake_github(**fake)

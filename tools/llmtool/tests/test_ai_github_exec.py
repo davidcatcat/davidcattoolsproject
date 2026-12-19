@@ -12,11 +12,14 @@ from llmtool.ai_github_exec import (
     main,
     verified_ai_env,
 )
+from llmtool import github_identity
 from llmtool.github_identity import ai_login
 
 
 class AiGithubExecTests(unittest.TestCase):
     def setUp(self):
+        github_identity.set_test_login_seam("fixture-owner", "fixture-ai")
+        self.addCleanup(github_identity.clear_test_login_seam)
         clear_verified_ai_env_cache()
         self.temp_dir = tempfile.TemporaryDirectory()
         self.home = self.temp_dir.name
@@ -74,7 +77,7 @@ class AiGithubExecTests(unittest.TestCase):
     def test_plain_auth_status_launches(self):
         launched = []
         runner = lambda argv, **kwargs: subprocess.CompletedProcess(
-            argv, 0, b"ddavidccatssun\n", b""
+            argv, 0, b"fixture-ai\n", b""
         )
         code, stderr = self.invoke(
             ["--", "gh", "auth", "status"], runner,
@@ -94,7 +97,7 @@ class AiGithubExecTests(unittest.TestCase):
 
     def test_exec_failure_has_stable_refusal(self):
         runner = lambda argv, **kwargs: subprocess.CompletedProcess(
-            argv, 0, b"ddavidccatssun\n", b""
+            argv, 0, b"fixture-ai\n", b""
         )
 
         def fail_exec(*args):
@@ -111,7 +114,7 @@ class AiGithubExecTests(unittest.TestCase):
         def runner(argv, **kwargs):
             seen["check_argv"] = argv
             seen["check_kwargs"] = kwargs
-            return subprocess.CompletedProcess(argv, 0, b"ddavidccatssun\n", b"ignored")
+            return subprocess.CompletedProcess(argv, 0, b"fixture-ai\n", b"ignored")
 
         def execer(file, argv, env):
             seen["launch"] = (file, argv, env)
@@ -297,7 +300,7 @@ class AiGithubExecTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             (Path(temp_dir) / ".config" / "gh-ai").mkdir(parents=True)
             wrong_login_runner = lambda argv, **kwargs: subprocess.CompletedProcess(
-                argv, 0, stdout=b"davidcatcat\n", stderr=b""
+                argv, 0, stdout=b"fixture-owner\n", stderr=b""
             )
             with self.assertRaises(AiIdentityError) as caught:
                 verified_ai_env(

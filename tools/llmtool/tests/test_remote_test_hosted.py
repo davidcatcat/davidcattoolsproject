@@ -16,6 +16,8 @@ _NONCE = 'fedcba9876543210fedcba9876543210'
 
 class HostedRemoteTestConstantsTests(unittest.TestCase):
     def test_hosted_constants(self):
+        github_identity.set_test_login_seam("fixture-owner", "fixture-ai")
+        self.addCleanup(github_identity.clear_test_login_seam)
         self.assertEqual(
             remote_test._HOSTED_WORKFLOW_PATH,
             '.github/workflows/llmtool-remote-test.yml',
@@ -235,6 +237,8 @@ class HostedDispatchTests(unittest.TestCase):
 
 class HostedFindRunTests(unittest.TestCase):
     def setUp(self):
+        github_identity.set_test_login_seam("fixture-owner", "fixture-ai")
+        self.addCleanup(github_identity.clear_test_login_seam)
         self.owner = github_identity.owner_login()
         self.ai = github_identity.ai_login()
 
@@ -275,7 +279,6 @@ class HostedFindRunTests(unittest.TestCase):
 
     def test_actor_check_reads_logins_when_used(self):
         github_identity.set_test_login_seam('example-owner', 'example-ai')
-        self.addCleanup(github_identity.clear_test_login_seam)
         synthetic = self.make_run(actor='example-owner',
                                   triggering_actor='example-ai')
         fixed = self.make_run(actor=self.owner, triggering_actor=self.ai)
