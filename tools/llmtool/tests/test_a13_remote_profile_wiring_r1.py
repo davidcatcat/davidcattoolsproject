@@ -395,6 +395,9 @@ class RunRemoteTestProfileTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         from test_settings_migration import write_hosts
         self.config = Path(temp.name) / 'places.json'
+        # Explicit hosted runs need the unconfigured default, without the SSH pair.
+        self.hosted_config = Path(temp.name) / 'hosted' / 'places.json'
+        self.hosted_config.parent.mkdir()
         write_hosts(self.config, {
             'host': 'ec2.example.org', 'user': 'runner',
             'repo_path': '/home/runner/project', 'python': '/usr/bin/python3',
@@ -418,7 +421,8 @@ class RunRemoteTestProfileTests(unittest.TestCase):
             return remote_test.run_remote_test(
                 self.store.task['task_id'], executor_task='d6-task', sha=SHA,
                 ref=f'refs/pull/{PR}/head', modules=modules, pr=pr, store=self.store,
-                config_path=self.config, transport=self.transport, hosted=hosted)
+                config_path=self.hosted_config if hosted else self.config,
+                transport=self.transport, hosted=hosted)
 
     def test_declared_subset_runs_without_widening(self):
         get = changed_files((DIR + 'test_beta_2793.py', 'added'))
