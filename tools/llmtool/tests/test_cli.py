@@ -107,6 +107,19 @@ class CLITests(unittest.TestCase):
                 self.assertIn(b"llmtool", result.stdout)
         self.assertEqual(self.server.requests, [])
 
+    def test_uninstall_report_is_read_only_and_ends_with_closing_line(self):
+        from llmtool.uninstall_report import CLOSING_LINE
+        result = self.run_cli('uninstall-report')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b'')
+        lines = result.stdout.decode('utf-8').splitlines()
+        self.assertTrue(lines[0].startswith('llmtool version: '))
+        self.assertTrue(lines[1].startswith('install state: '))
+        self.assertEqual(len([line for line in lines if line.startswith('directory ')]), 4)
+        self.assertEqual(lines[-1], CLOSING_LINE)
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.assertEqual(self.server.requests, [])
+
     def test_task_action_table_matches_parsers_and_freshness_policy(self):
         self.assertEqual(list(TASK_ACTIONS), sorted(TASK_ACTIONS))
         for function_name, _needs_fresh_source in TASK_ACTIONS.values():

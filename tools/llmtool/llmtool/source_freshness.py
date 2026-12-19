@@ -382,6 +382,16 @@ def _artifact_status():
         return artifact_freshness.LLMTOOL_ARTIFACT_FRESHNESS_UNKNOWN
 
 
+def install_state():
+    """Return the install state decision require_fresh_source uses, read-only.
+
+    None means a source checkout (the source check decides); otherwise FRESH
+    or a fixed LLMTOOL_ARTIFACT_* code, exactly as _artifact_status returns.
+    It starts no process and writes nothing.
+    """
+    return _artifact_status()
+
+
 def require_fresh_source():
     """Refuse stale source unless an explicit emergency/test override is set.
 
