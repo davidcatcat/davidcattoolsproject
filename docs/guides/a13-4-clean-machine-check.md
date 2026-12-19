@@ -13,6 +13,7 @@ Sources read:
 - `tools/llmtool/llmtool/setup_guided.py`
 - `tools/llmtool/llmtool/roles_cli.py`
 - `tools/llmtool/llmtool/source_freshness.py`
+- `tools/llmtool/llmtool/uninstall_report.py`
 
 Facts come only from those read files; anything not settled there is marked `UNKNOWN`. Code references name file and function only, with no line anchors.
 
@@ -169,6 +170,21 @@ Run `setup --apply` when a step in a multi-step plan refuses during apply, then 
 
 - **Success answer:** From `tools/llmtool/llmtool/setup_cli.py` (`_apply_plan`): stops at the first step refusal, prints `step=<name> result=refused refusal=<CODE>`, and marks later requested steps `result=not_attempted`, exiting `1`. Full resumable interruption recovery across interrupted runs is `UNKNOWN` in the read files ([A13.4 setup status](../design/a13-4-setup-status.md)).
 - **What to record:** Command, exit status, and the non-secret `step=... result=...` lines.
+
+---
+
+## Step 7: Run the read-only `uninstall-report` in the installed tree
+
+On the clean user account, with the installed tree from Step 1:
+
+```sh
+llmtool uninstall-report
+```
+
+- **Success answer:** From `tools/llmtool/llmtool/uninstall_report.py` (`run_uninstall_report`, `build_report`, merged in pull request 4584): exits `0` and prints one line for the `llmtool` version, the install state — `source checkout` for a source tree, `installed artifact (verified)` for a verified installed tree, or an `LLMTOOL_ARTIFACT_*` code (`_install_state_line`), one line per per-user data directory with its path and presence (`present` or `absent`, plus a refusal code where a directory could not be inspected; `_directory_lines`), one line for where the `install-metadata.json` install metadata is present or was looked for (`_metadata_line`), and a closing line saying that `npm uninstall` removes only the package tree and its command link and that every listed item is kept and nothing was changed (`CLOSING_LINE`).
+- **What it changes:** nothing — `run_uninstall_report` writes, moves, and deletes nothing; running `npm uninstall` afterwards is optional and not part of this check.
+- **Failure:** Any unexpected failure prints `LLMTOOL_UNINSTALL_REPORT_FAILED` and exits `1`; record that as a failure of this step.
+- **What to record:** Command, exit status, and the non-secret report lines (redacting any local path or user-specific value with a placeholder such as `<home>`, per the privacy and redaction rule above).
 
 ---
 
