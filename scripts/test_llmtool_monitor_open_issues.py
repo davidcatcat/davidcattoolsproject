@@ -25,7 +25,12 @@ _SPEC.loader.exec_module(mon)
 NOW = 1_794_000_000
 
 _ISOLATED = tempfile.TemporaryDirectory()
-_PATCHES = (patch.object(mon, "PM_BOARD", os.path.join(_ISOLATED.name, "pm-board.json")),)
+_LEASE_ISOLATED = tempfile.TemporaryDirectory()
+_PATCHES = (
+    patch.object(mon, "PM_BOARD", os.path.join(_ISOLATED.name, "pm-board.json")),
+    patch.object(mon, "SUBPM_LEASE_FILE",
+                 os.path.join(_LEASE_ISOLATED.name, "subpm-leases.json")),
+)
 
 
 def setUpModule():
@@ -36,6 +41,7 @@ def setUpModule():
 def tearDownModule():
     for item in reversed(_PATCHES):
         item.stop()
+    _LEASE_ISOLATED.cleanup()
     _ISOLATED.cleanup()
 
 
