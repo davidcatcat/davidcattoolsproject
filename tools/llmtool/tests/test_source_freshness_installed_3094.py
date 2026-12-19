@@ -53,6 +53,7 @@ class InstalledFreshnessTests(unittest.TestCase):
             json.dumps({'name': _NAME, 'version': _VERSION}))
         self.digest = pack_manifest.write_manifest(str(self.root))
         self.assertEqual(len(self.digest), 64)
+        (self.root / 'python' / freshness._METADATA_NAME).unlink()
         patcher = patch.object(freshness.llmtool, '__file__',
                                str(self.package_dir / '__init__.py'))
         patcher.start()
