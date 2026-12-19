@@ -112,7 +112,8 @@ class UninstallReportTests(unittest.TestCase):
         states = states or {}
         return ['file %s: %s (%s)' % (name, self._config_dir() / name,
                                       states.get(name, 'absent'))
-                for name in lifecycle_inventory.PER_USER_FILES]
+                for name in (*lifecycle_inventory.PER_USER_FILES,
+                             lifecycle_inventory.TRUST_FILE)]
 
     def test_source_checkout_with_missing_directories(self):
         self._use_package(self.source_package)
@@ -169,14 +170,14 @@ class UninstallReportTests(unittest.TestCase):
         lines = out.splitlines()
         self.assertEqual(lines[2:6], self._expected_directory_lines(
             present_paths=(config_dir,)))
-        self.assertEqual(lines[6:14], self._expected_file_lines({
+        self.assertEqual(lines[6:15], self._expected_file_lines({
             li.CONFIG_FILE: 'unversioned',
             li.POLICY_FILE: 'versioned, schema version 2',
             li.ROUTES_FILE: 'unreadable',
             li.SINGLE_AI_MODE_FILE: 'refused',
         }))
-        self.assertTrue(lines[14].startswith('install metadata: '))
-        self.assertEqual(lines[15:], [uninstall_report.CLOSING_LINE])
+        self.assertTrue(lines[15].startswith('install metadata: '))
+        self.assertEqual(lines[16:], [uninstall_report.CLOSING_LINE])
         # No file content and no value other than the integer version is printed.
         self.assertNotIn(marker, out)
         self.assertNotIn('schema version 7', out)

@@ -142,7 +142,7 @@ class LifecycleTrustListedTests(unittest.TestCase):
             json.dumps({'schema_version': 1, 'canonical_root': marker}),
         )
         # Per-project trust file under projects/<key>/trust.json must not be listed.
-        per_project_trust = Path(str(project_paths.registry_paths(str(self.home), 'proj_a')[3]))
+        per_project_trust = Path(str(project_paths.registry_paths(str(self.home), 'proj-a')[3]))
         per_project_trust.parent.mkdir(parents=True, exist_ok=True)
         per_project_trust.write_text(
             json.dumps({'schema_version': 9, 'note': 'synthetic-project-trust'}),
