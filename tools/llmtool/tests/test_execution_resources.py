@@ -37,7 +37,7 @@ class ExecutionResourcesTests(unittest.TestCase):
         self.assertEqual(inventory['live_busy_state'], 'UNKNOWN')
 
         ids = [host['id'] for host in inventory['hosts']]
-        self.assertEqual(ids, ['local-mac', 'aws-ec2', 'aws-ec2-2'])
+        self.assertEqual(ids, ['local', 'remote-1', 'remote-2'])
         self.assertEqual(len(ids), len(set(ids)))
 
         # Self-hosted CI on the Owner Mac and EC2 is retired (#1253, #1502
@@ -50,7 +50,7 @@ class ExecutionResourcesTests(unittest.TestCase):
                 self.assertTrue((REPOSITORY_ROOT / host['reference']).is_file())
 
         # The second, smaller EC2 host (#1093) stays listed; no host address.
-        ec2_2 = next(host for host in inventory['hosts'] if host['id'] == 'aws-ec2-2')
+        ec2_2 = next(host for host in inventory['hosts'] if host['id'] == 'remote-2')
         self.assertEqual(ec2_2['reported_vcpu'], 2)
         self.assertEqual(ec2_2['reported_memory_gib'], 3)
 

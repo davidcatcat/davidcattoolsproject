@@ -4,7 +4,7 @@
   "as_of": "2026-11-14",
   "hosts": [
     {
-      "id": "local-mac",
+      "id": "local",
       "kind": "owner-local",
       "os": "macOS",
       "reported_memory_gib": 8,
@@ -14,7 +14,7 @@
       "reference": "tools/mac-runner/README.md"
     },
     {
-      "id": "aws-ec2",
+      "id": "remote-1",
       "kind": "owner-cloud",
       "os": "CentOS Stream 9",
       "arch": "x86_64",
@@ -24,7 +24,7 @@
       "reference": "tools/ec2-runner/README.md"
     },
     {
-      "id": "aws-ec2-2",
+      "id": "remote-2",
       "kind": "owner-cloud",
       "os": "CentOS Stream 9",
       "arch": "x86_64",
