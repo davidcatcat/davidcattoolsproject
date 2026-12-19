@@ -15,7 +15,13 @@ ALLOWLIST_PATTERNS = (
     'llmtool/skills/*/SKILL.md',
     'scripts/claude_bg_dispatch.py',
     'scripts/d6_worktree_lifecycle.py',
+    'policy.json',
 )
+
+# Top-level files of the source directory copied into the tree's python
+# directory. policy.json sits there so repair_policy_limits.policy_path finds it
+# in the directory above the packed llmtool package (#3094).
+_TOP_LEVEL_FILES = ('policy.json',)
 
 _EXCLUDED_DIR_NAMES = frozenset(('__pycache__', 'tests', 'build', 'dist'))
 _EXCLUDED_DIR_SUFFIXES = ('.egg-info',)
@@ -23,6 +29,7 @@ _REQUIRED_FILES = (
     'llmtool/__init__.py',
     'scripts/claude_bg_dispatch.py',
     'scripts/d6_worktree_lifecycle.py',
+    'policy.json',
 )
 _FILE_MODE = 0o644
 _DIR_MODE = 0o755
@@ -152,6 +159,26 @@ def _collect_tree_files(root_dir, subdir_name):
     return collected
 
 
+def _collect_top_level_files(root_dir):
+    """Return the present top-level allowlisted files; a missing one is skipped.
+
+    A missing file is refused later by the required-file check in build_tree.
+    """
+    collected = []
+    for name in _TOP_LEVEL_FILES:
+        path = root_dir / name
+        info = _lstat_or_none(path)
+        if info is None:
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            raise BuildTreeError(f'symlinks are refused: {path}')
+        if not stat.S_ISREG(info.st_mode):
+            raise BuildTreeError(f'unsupported file type in source tree: {path}')
+        if _matches_allowlist(name):
+            collected.append((name, path))
+    return collected
+
+
 def _dest_relative_path(src_rel_posix):
     if src_rel_posix.startswith('scripts/'):
         return f'python/llmtool/{src_rel_posix}'
@@ -268,10 +295,15 @@ def _collect_commit_files(repo_root, source_resolved, commit):
     ]
     for name, git_base in zip(source_bases, git_bases):
         _require_commit_directory(repo_root, commit, git_base, name)
+    git_top_level = [
+        f'{prefix}/{name}' if prefix else name
+        for name in _TOP_LEVEL_FILES
+    ]
 
     proc = _run_git(
         repo_root,
-        ['ls-tree', '-r', '-t', '-z', '--full-tree', commit, '--', *git_bases],
+        ['ls-tree', '-r', '-t', '-z', '--full-tree', commit, '--',
+         *git_bases, *git_top_level],
     )
     if proc.returncode != 0:
         raise CommitBuildError('cannot read the commit tree')
@@ -316,6 +348,17 @@ def _collect_commit_files(repo_root, source_resolved, commit):
                     collected.append((rel_path, oid))
             else:
                 raise CommitBuildError(f'non-regular entry in commit: {rel_path}')
+
+    # A missing top-level file is refused later by the required-file check.
+    for name in _TOP_LEVEL_FILES:
+        entry = entries.get(name)
+        if entry is None:
+            continue
+        mode, kind, oid = entry
+        if kind != 'blob' or mode not in _REGULAR_MODES:
+            raise CommitBuildError(f'non-regular entry in commit: {name}')
+        if _matches_allowlist(name):
+            collected.append((name, oid))
     return collected
 
 
@@ -352,7 +395,7 @@ def _read_commit_blobs(repo_root, oids):
 
 
 def build_tree(source_dir, output_dir, commit=None):
-    """Copy the allowlisted Python core and helper scripts into output_dir/python.
+    """Copy the allowlisted Python core, helper scripts and policy.json into output_dir/python.
 
     With ``commit`` given, read only that exact commit's stored files from the
     repository that holds ``source_dir``; the working tree is not read. Returns
@@ -369,6 +412,7 @@ def build_tree(source_dir, output_dir, commit=None):
         matched = []
         matched.extend(_collect_tree_files(source_path, 'llmtool'))
         matched.extend(_collect_tree_files(source_path, 'scripts'))
+        matched.extend(_collect_top_level_files(source_path))
         matched_by_src = {src_rel: src_file for src_rel, src_file in matched}
     else:
         source_resolved = source_path.resolve()
