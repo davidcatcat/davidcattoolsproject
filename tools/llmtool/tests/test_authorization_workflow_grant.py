@@ -10,12 +10,30 @@ from llmtool import sensitive_paths
 
 GRANT_PATH = 'tools/llmtool/workflow-grants.json'
 
-# The committed rule file: Owner-approved CI option A of Issue #2787.
+# The committed rule file: Owner-approved CI option A of Issue #2787 and
+# Linux CI test-shard change of Issue #4631.
 CI_ISSUE = 2787
 CI_OWNER_RECORD = ('https://github.com/davidcatcat/davidcattoolsproject/'
                    'issues/2787#issuecomment-7428044628')
 CI_PATHS = ('.github/workflows/llmtool-linux-ci.yml',
             '.github/workflows/llmtool-mac-ci.yml')
+LINUX_CI_ISSUE = 4631
+LINUX_CI_OWNER_RECORD = ('https://github.com/davidcatcat/davidcattoolsproject/'
+                         'issues/4631#issuecomment-7867378224')
+LINUX_CI_PATHS = ('.github/workflows/llmtool-linux-ci.yml',)
+EXPECTED_REAL_GRANTS = [
+    {'issue': CI_ISSUE, 'owner_record_url': CI_OWNER_RECORD,
+     'mode': mode, 'paths': list(CI_PATHS)}
+    for mode in ('read', 'write')
+] + [
+    {'issue': LINUX_CI_ISSUE, 'owner_record_url': LINUX_CI_OWNER_RECORD,
+     'mode': mode, 'paths': list(LINUX_CI_PATHS)}
+    for mode in ('read', 'write')
+]
+EXPECTED_PARSED_REAL_GRANTS = (
+    {(CI_ISSUE, mode, CI_PATHS) for mode in ('read', 'write')}
+    | {(LINUX_CI_ISSUE, mode, LINUX_CI_PATHS) for mode in ('read', 'write')}
+)
 OTHER_WORKFLOW_PATHS = (
     '.github/workflows/ci.yml',
     '.github/workflows/llmtool-windows-ci.yml',
@@ -118,22 +136,18 @@ class WorkflowGrantTests(unittest.TestCase):
             mode=mode,
             root=self.root)
 
-    def test_real_rule_file_grants_only_issue_2787_ci_workflows(self):
+    def test_real_rule_file_grants_only_issue_2787_and_4631_ci_workflows(self):
         rule = json.loads(grant._grant_list_path().read_text(encoding='utf-8'))
         self.assertEqual(rule, {
             'schema_version': 1,
-            'grants': [
-                {'issue': CI_ISSUE, 'owner_record_url': CI_OWNER_RECORD,
-                 'mode': mode, 'paths': list(CI_PATHS)}
-                for mode in ('read', 'write')
-            ],
+            'grants': EXPECTED_REAL_GRANTS,
         })
 
     def test_real_rule_file_passes_verifier_format_checks(self):
         parsed = grant._parse_grants(grant._grant_list_path().read_bytes())
         self.assertEqual(
             {(item.issue, item.mode, item.paths) for item in parsed},
-            {(CI_ISSUE, mode, CI_PATHS) for mode in ('read', 'write')})
+            EXPECTED_PARSED_REAL_GRANTS)
 
     def _assert_ci_grant_answers(self, base_commit, root):
         def decide(issue, path, mode):
@@ -141,28 +155,37 @@ class WorkflowGrantTests(unittest.TestCase):
                 base_commit=base_commit, issue=issue, path=path, mode=mode,
                 root=root)
 
+        grants = (
+            (CI_ISSUE, CI_PATHS),
+            (LINUX_CI_ISSUE, LINUX_CI_PATHS),
+        )
         for mode in ('read', 'write'):
-            for path in CI_PATHS:
-                with self.subTest(granted=(mode, path)):
-                    decision = decide(CI_ISSUE, path, mode)
-                    self.assertTrue(decision.allowed)
-                    self.assertIs(decision.code, grant.WorkflowGrantCode.GRANTED)
+            for issue, paths in grants:
+                for path in paths:
+                    with self.subTest(granted=(issue, mode, path)):
+                        decision = decide(issue, path, mode)
+                        self.assertTrue(decision.allowed)
+                        self.assertIs(decision.code, grant.WorkflowGrantCode.GRANTED)
         refused = []
         for mode in ('read', 'write'):
             for path in CI_PATHS:
-                for issue in (CI_ISSUE - 1, CI_ISSUE + 1, 2281, 1):
+                for issue in (CI_ISSUE - 1, CI_ISSUE + 1,
+                              LINUX_CI_ISSUE - 1, LINUX_CI_ISSUE + 1, 2281, 1):
                     refused.append(('other issue', issue, path, mode))
-            for path in OTHER_WORKFLOW_PATHS:
-                refused.append(('other workflow', CI_ISSUE, path, mode))
-            for path in PREFIX_SHARING_PATHS:
-                refused.append(('shared prefix', CI_ISSUE, path, mode))
+            refused.append(('ungranted mac workflow', LINUX_CI_ISSUE,
+                            '.github/workflows/llmtool-mac-ci.yml', mode))
+            for issue, _paths in grants:
+                for path in OTHER_WORKFLOW_PATHS:
+                    refused.append(('other workflow', issue, path, mode))
+                for path in PREFIX_SHARING_PATHS:
+                    refused.append(('shared prefix', issue, path, mode))
         for label, issue, path, mode in refused:
             with self.subTest(case=label, issue=issue, path=path, mode=mode):
                 decision = decide(issue, path, mode)
                 self.assertFalse(decision.allowed)
                 self.assertIsNot(decision.code, grant.WorkflowGrantCode.GRANTED)
 
-    def test_committed_rule_file_grants_issue_2787_ci_workflows(self):
+    def test_committed_rule_file_grants_issue_2787_and_4631_ci_workflows(self):
         # The rule file under test is the committed blob at the real HEAD of
         # the repository that holds this test, not the working-tree file and
         # not a temporary copy. Nothing in the verifier is patched: it reads
@@ -180,22 +203,18 @@ class WorkflowGrantTests(unittest.TestCase):
             repository, 'cat-file', 'blob', f'{head}:{GRANT_PATH}').stdout
         self.assertEqual(json.loads(committed.decode('utf-8')), {
             'schema_version': 1,
-            'grants': [
-                {'issue': CI_ISSUE, 'owner_record_url': CI_OWNER_RECORD,
-                 'mode': mode, 'paths': list(CI_PATHS)}
-                for mode in ('read', 'write')
-            ],
+            'grants': EXPECTED_REAL_GRANTS,
         })
         self.assertEqual(
             {(item.issue, item.mode, item.paths)
              for item in grant._parse_grants(committed)},
-            {(CI_ISSUE, mode, CI_PATHS) for mode in ('read', 'write')})
+            EXPECTED_PARSED_REAL_GRANTS)
         # The verifier itself reads the same committed blob at HEAD.
         self.assertEqual(grant._source_bytes(repository, head), committed)
         # root=None makes the verifier use the real repository root.
         self._assert_ci_grant_answers(head, None)
 
-    def test_rule_file_content_grants_issue_2787_ci_workflows(self):
+    def test_rule_file_content_grants_issue_2787_and_4631_ci_workflows(self):
         commit = self._commit_raw(grant._grant_list_path().read_bytes())
         self._assert_ci_grant_answers(commit, self.root)
 
