@@ -9,6 +9,10 @@ Sources read:
 - [A13.4 installed freshness design note](../design/a13-4-installed-freshness.md) (the design note merged in pull request 4578)
 - `tools/llmtool/npm/package.json`
 - `tools/llmtool/npm/bin/llmtool.js`
+- `tools/llmtool/npm/build_tree.py`
+- `tools/llmtool/npm/pack_manifest.py`
+- `tools/llmtool/npm/python_bootstrap.py`
+- `tools/llmtool/npm/vendor_yaml.py`
 - `tools/llmtool/llmtool/setup_cli.py`
 - `tools/llmtool/llmtool/setup_guided.py`
 - `tools/llmtool/llmtool/roles_cli.py`
@@ -22,7 +26,7 @@ Facts come only from those read files; anything not settled there is marked `UNK
 ## Rules before you start
 
 1. **Clean user account and supported platform:** Run the clean-machine steps on a clean user account on macOS (Intel or ARM) or Linux (`x86_64` or `ARM64`), with no original repository checkout, no Owner-specific path, and no internal file edits ([A13.4 setup status](../design/a13-4-setup-status.md); [A13 install guide draft](./a13-install-guide-draft.md)). Native Windows remains deferred.
-2. **Prerequisites:** Python 3.9 or newer (`python3` or `python` on `PATH`, or `LLMTOOL_PYTHON` set to an absolute path, checked by `tools/llmtool/npm/bin/llmtool.js` `choosePython` and `qualifies`), plus Node.js and `npm`.
+2. **Prerequisites:** Python 3.9 or newer (`python3` or `python` on `PATH`, or `LLMTOOL_PYTHON` set to an absolute path, checked by `tools/llmtool/npm/bin/llmtool.js` `choosePython` and `qualifies`), plus Node.js and `npm`; the clean user may install Node.js and `npm` in their own home from the official archive after checking its published checksum.
 3. **Privacy and redaction:** Record **no** token, credential, sign-in content, real account name, real host name, or home path. Replace any local path or user-specific value with a placeholder such as `<home>` before saving evidence.
 4. **Signing in stays the user's own step:** Neither `setup` nor this guide performs sign-in; `tools/llmtool/llmtool/setup_guided.py` (`run_guided_setup`) asks for no sign-in, credential, or token.
 5. **What to record at every step:** Record (a) the exact command run (with any private path redacted), (b) the exit status, and (c) the non-secret output lines.
@@ -33,28 +37,55 @@ Facts come only from those read files; anything not settled there is marked `UNK
 
 ### 1a. Pack the npm artifact
 
-Run from a source checkout (outside the clean user's home):
+Run from a source checkout (outside the clean user's home). Choose an empty or absent output directory outside the repository as `<tree>` and the exact full commit id as `<commit>`. Run these five steps in order:
 
-```sh
-npm pack ./tools/llmtool/npm
-```
+1. **Build the Python core tree:**
+   ```sh
+   python3 tools/llmtool/npm/build_tree.py tools/llmtool <tree> --commit <commit>
+   ```
+   Needs the checkout's `tools/llmtool` directory, an empty or absent output directory outside the repository, and `--commit` with the exact full commit id. It writes only `<tree>/python` and prints the written relative paths (`tools/llmtool/npm/build_tree.py` `build_tree`, `main`).
 
-- **Success answer:** `npm pack` exits `0` and writes a local `.tgz` tarball. `tools/llmtool/npm/package.json` declares `"name": "llmtool-placeholder"`, `"version": "0.0.0-placeholder"`, `"private": true`, `"bin": { "llmtool": "bin/llmtool.js" }`, and `"files": ["bin", "python_bootstrap.py", "python", "artifact-manifest.json"]`. How `python/`, `python_bootstrap.py`, and `artifact-manifest.json` are staged into `tools/llmtool/npm` before packing is `UNKNOWN` in the read files.
-- **What to record:** Command, exit status, and the non-secret `npm pack` output lines (redacting any local directory path).
+2. **Copy the launcher files into the tree root:**
+   ```sh
+   cp tools/llmtool/npm/package.json tools/llmtool/npm/python_bootstrap.py <tree>/
+   cp -R tools/llmtool/npm/bin <tree>/bin
+   ```
+   Needs `package.json`, `python_bootstrap.py`, and the `bin` directory from `tools/llmtool/npm`; it prints nothing when both copies succeed.
+
+3. **Vendor PyYAML:**
+   ```sh
+   python3 tools/llmtool/npm/vendor_yaml.py <pyyaml-archive> --sha256 <digest> --vendor-dir <tree>/python/_vendor
+   ```
+   Needs a PyYAML 6 source archive, `--sha256` with the digest PyPI publishes for that file, and `--vendor-dir` set to the vendor folder inside the tree's `python` directory (the folder name `tools/llmtool/npm/vendor_yaml.py` documents, `_vendor`). It checks the digest before writing anything and prints the written paths relative to `--vendor-dir` (`tools/llmtool/npm/vendor_yaml.py` `vendor_yaml`, `main`).
+
+4. **Write the manifest:**
+   ```sh
+   python3 tools/llmtool/npm/pack_manifest.py <tree>
+   ```
+   Needs the tree and runs last of the file steps because it lists every file. It prints the artifact digest, which is recorded (`tools/llmtool/npm/pack_manifest.py` `write_manifest`, `main`). The npm scripts need the checkout's `tools/llmtool/llmtool` package next to them.
+
+5. **Pack the tree:**
+   ```sh
+   npm pack <tree>
+   ```
+   Needs the completed `<tree>` and prints the `npm pack` output lines (including the tarball filename).
+
+- **Stop on refusal:** Stop at any printed refusal code and record that step as a failure; do not continue to the next step.
+- **Success answer:** All five steps exit `0`, and `npm pack` writes a local `.tgz` tarball. `tools/llmtool/npm/package.json` declares `"name": "llmtool-placeholder"`, `"version": "0.0.0-placeholder"`, `"private": true`, `"bin": { "llmtool": "bin/llmtool.js" }`, and `"files": ["bin", "python_bootstrap.py", "python", "artifact-manifest.json"]`.
+- **What to record:** Commands (with any private path redacted), exit statuses, the non-secret output lines including the recorded artifact digest, and the non-secret `npm pack` output lines (redacting any local directory path).
 
 ### 1b. Install from the packed file on the clean user account
 
-Copy only the `.tgz` file to the clean user account and install it without any original repository checkout:
+Copy only the `.tgz` file to the clean user account and install it into a per-user prefix inside that account's home, with no administrator rights and without any original repository checkout. Choose `<home>` for that account's home directory and `<prefix>` for a directory inside it:
 
 ```sh
-npm install --global ./llmtool-placeholder-0.0.0-placeholder.tgz
+npm install --global --prefix <home>/<prefix> ./llmtool-placeholder-0.0.0-placeholder.tgz
+export PATH="<home>/<prefix>/bin:$PATH"
 llmtool --help
 ```
 
-*(Note: [A13 install guide draft](./a13-install-guide-draft.md) marks the final install scope—global vs. project-local—as `UNKNOWN`; if installed locally instead of globally, invoke via the package `bin` entry.)*
-
-- **Success answer:** `npm install` exits `0` (exact `npm` output text and whether an install record file is written by this launcher are `UNKNOWN` in the read files). `llmtool --help` exits `0` and prints CLI help without any launcher refusal from `tools/llmtool/npm/bin/llmtool.js` (`main`, `choosePython`, `run`): `LLMTOOL_CORE_MISSING`, `LLMTOOL_PYTHON_NOT_FOUND`, `LLMTOOL_PYTHON_INVALID`, or `LLMTOOL_LAUNCH_FAILED`.
-- **What to record:** Both commands, their exit statuses, and the non-secret output lines (with any home or install path redacted).
+- **Success answer:** `npm install --global` with `--prefix` installs into the per-user prefix inside the clean account's home without administrator rights and exits `0` (exact `npm` output text and whether an install record file is written by this launcher are `UNKNOWN` in the read files). The prefix's `bin` directory is on `PATH`, and `llmtool --help` exits `0` and prints CLI help without any launcher refusal from `tools/llmtool/npm/bin/llmtool.js` (`main`, `choosePython`, `run`): `LLMTOOL_CORE_MISSING`, `LLMTOOL_PYTHON_NOT_FOUND`, `LLMTOOL_PYTHON_INVALID`, or `LLMTOOL_LAUNCH_FAILED`.
+- **What to record:** All commands, their exit statuses, and the non-secret output lines (with any home or install path redacted).
 
 ---
 
@@ -192,7 +223,7 @@ llmtool uninstall-report
 
 | Exit evidence item ([A13.4 setup status](../design/a13-4-setup-status.md)) | Status on status page | Steps in this guide | Command(s) | Success answer (or `UNKNOWN`) | What to record |
 | --- | --- | --- | --- | --- | --- |
-| Install from a locally packed npm artifact on a clean supported machine | `missing` | Step 1a, Step 1b | `npm pack ./tools/llmtool/npm`; `npm install --global ./llmtool-placeholder-0.0.0-placeholder.tgz`; `llmtool --help` | `npm pack` exits `0`; `npm install` exits `0` (exact install text and install record `UNKNOWN`); `llmtool --help` exits `0` with no launcher refusal (`choosePython`, `main` in `tools/llmtool/npm/bin/llmtool.js`) | Commands, exit statuses, non-secret output lines (no home/install path) |
+| Install from a locally packed npm artifact on a clean supported machine | `missing` | Step 1a, Step 1b | `python3 tools/llmtool/npm/build_tree.py ...`; `python3 tools/llmtool/npm/vendor_yaml.py ...`; `python3 tools/llmtool/npm/pack_manifest.py <tree>`; `npm pack <tree>`; `npm install --global --prefix <home>/<prefix> ./llmtool-placeholder-0.0.0-placeholder.tgz`; `llmtool --help` | All Step 1a steps exit `0`; `pack_manifest.py` prints the artifact digest (recorded); `npm pack` exits `0`; `npm install --global --prefix` exits `0` into a per-user prefix without administrator rights (exact install text and install record `UNKNOWN`); `llmtool --help` exits `0` with no launcher refusal (`choosePython`, `main` in `tools/llmtool/npm/bin/llmtool.js`) | Commands, exit statuses, non-secret output lines including artifact digest (no home/install path) |
 | Setup, preview/apply, registration, and doctor work with no original repo, no Owner-specific path, and no internal file edits | `in work` | Step 2a, Step 2b, Step 4, Step 5a, Step 5b | `llmtool setup --plan ...`; `llmtool setup --apply --plan-digest <digest> ...`; `llmtool doctor`; `llmtool roles` | `setup --plan` exits `0` (`appliable=yes`, `setup_cli.py` `run_setup`); `setup --apply` exits `0` (`result=applied`); `llmtool roles` exits `0` (`roles_cli.py` `run_roles`); standalone `llmtool doctor` output format `UNKNOWN` | Commands, exit statuses, non-secret plan/apply/diagnostic/role lines (no home path or real account) |
 | Interruption recovery | `missing` | Step 6b | `llmtool setup --apply --plan-digest <digest> ...` (mid-plan refusal), then `llmtool setup --plan ...` | `setup_cli.py` (`_apply_plan`) halts at first refusal and marks later steps `not_attempted`; full cross-run interruption recovery `UNKNOWN` | Commands, exit statuses, non-secret `step=... result=...` lines |
 | Human and noninteractive paths each shown once | `in work` | Step 2a, Step 2b, Step 3 | `llmtool setup --plan --user-config user-config.json`; `llmtool setup --apply --plan-digest <digest> --user-config user-config.json`; `llmtool setup` | Both paths exit `0` and print `step=... result=applied` (`setup_cli.py` `run_setup`; `setup_guided.py` `run_guided_setup`) | Commands, exit statuses, non-secret prompt/plan/result lines |
