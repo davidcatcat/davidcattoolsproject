@@ -45,6 +45,9 @@ NOT_REQUESTED = 'not_requested'
 PLANNED = 'planned'
 REFUSED = 'refused'
 
+#: The readiness components whose files a planned user_config step writes.
+USER_CONFIG_COMPONENTS = frozenset({'developer_routes', 'dispatch_policy'})
+
 # The refusal types of the two plan functions, as their commands catch them.
 _USER_CONFIG_ERRORS = (user_config_plan.UserConfigPlanError, ConfigOverrideError,
                        RouteError)
@@ -85,9 +88,20 @@ class SetupPlan:
 
     @property
     def appliable(self):
-        """False when a requested step refused or a required component failed."""
-        return not (any(step.state == REFUSED for step in self.steps) or
-                    self.readiness.required_failures)
+        """False when a requested step refused or a required component failed.
+
+        Readiness reports the machine before the apply.  When the user_config
+        step is planned, it writes the files of ``USER_CONFIG_COMPONENTS`` and
+        ``user_config_plan.build_user_config_plan`` has already checked them
+        with the real loaders, so their failures alone do not block the apply.
+        """
+        if any(step.state == REFUSED for step in self.steps):
+            return False
+        failures = set(self.readiness.required_failures)
+        if any(step.name == USER_CONFIG_STEP and step.state == PLANNED
+               for step in self.steps):
+            failures -= USER_CONFIG_COMPONENTS
+        return not failures
 
 
 class _UnscopedReaders:
@@ -185,6 +199,7 @@ __all__ = [
     'STEPS',
     'SetupPlan',
     'SetupStep',
+    'USER_CONFIG_COMPONENTS',
     'USER_CONFIG_STEP',
     'build_setup_plan',
 ]

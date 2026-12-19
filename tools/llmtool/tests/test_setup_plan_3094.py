@@ -105,6 +105,24 @@ class SetupPlanTests(unittest.TestCase):
                                   user_config=user_config_input())
                 self.assertEqual(plan.appliable, appliable)
 
+    def test_planned_user_config_covers_only_its_own_components(self):
+        def not_ready(*names):
+            return doctor.Readiness(tuple(
+                doctor._component(name, 'SYNTHETIC_FAIL', 'FAIL') for name in names),
+                False, 'not-ready')
+
+        own = ('developer_routes', 'dispatch_policy')
+        for readiness, user_config, appliable in (
+                (not_ready(*own), user_config_input(), True),
+                (not_ready('agent_clis', *own), user_config_input(), False),
+                (not_ready(*own), None, False),
+                (not_ready(*own), b'not json', False)):
+            with self.subTest(failures=readiness.required_failures,
+                              user_config=user_config is not None):
+                plan = self.build(readiness, user_config=user_config)
+                self.assertEqual(plan.readiness, readiness)
+                self.assertEqual(plan.appliable, appliable)
+
     def test_combined_digest_changes_with_each_step_only(self):
         inputs = {'user_config': b'{}',
                   'registration': setup_plan.Registration('alpha', 'unused')}
