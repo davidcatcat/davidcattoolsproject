@@ -9,6 +9,7 @@ import zipfile
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
+from llmtool import github_identity
 from llmtool import remote_test
 from llmtool.task_store import TaskStore
 from llmtool.task_submission_cli import _record
@@ -147,6 +148,8 @@ def _make_job(job_id=JOB_ID_INT, check_run_id=CHECK_RUN_ID_INT, status='complete
 
 class RemoteTestHostedFinishTests(unittest.TestCase):
     def setUp(self):
+        github_identity.set_test_login_seam("fixture-owner", "fixture-ai")
+        self.addCleanup(github_identity.clear_test_login_seam)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
         self.store = TaskStore(Path(self.temp_dir.name).resolve() / 'tasks')

@@ -9,6 +9,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
+from llmtool import github_identity
 from llmtool import remote_test as rt
 from llmtool import selfdev_test_backend
 from llmtool import task_advance
@@ -71,6 +72,8 @@ def _make_run(run_id, nonce, **changes):
 
 class HostedStartAnswerUsedTests(unittest.TestCase):
     def setUp(self):
+        github_identity.set_test_login_seam("fixture-owner", "fixture-ai")
+        self.addCleanup(github_identity.clear_test_login_seam)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
 

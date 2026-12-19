@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from llmtool import active_pm_inbox
+from llmtool import github_identity
 from llmtool import merge_train_store
 from llmtool import remote_test
 from llmtool import selfdev_test_backend
@@ -254,6 +255,8 @@ def _run_advance(store, *, config_path, remote_test_fn=None):
 
 class HostedWorkflowDisabledDispatchTests(unittest.TestCase):
     def setUp(self):
+        github_identity.set_test_login_seam("fixture-owner", "fixture-ai")
+        self.addCleanup(github_identity.clear_test_login_seam)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
         self.store = TaskStore(Path(self.temp_dir.name).resolve() / 'tasks')
@@ -385,6 +388,10 @@ class HostedWorkflowDisabledDispatchTests(unittest.TestCase):
 
 
 class HostedWorkflowDisabledAdvanceTests(unittest.TestCase):
+    def setUp(self):
+        github_identity.set_test_login_seam("fixture-owner", "fixture-ai")
+        self.addCleanup(github_identity.clear_test_login_seam)
+
     def assert_disabled_message(self, message):
         self.assertIsInstance(message, str)
         # #4203: hosted is chosen in the deployment setting, so the message

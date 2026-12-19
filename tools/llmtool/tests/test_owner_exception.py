@@ -7,6 +7,7 @@ import unittest
 from contextlib import redirect_stdout
 from unittest.mock import MagicMock, patch
 
+from llmtool import github_identity
 from llmtool import owner_exception
 
 
@@ -14,7 +15,9 @@ BASE_SHA = 'a' * 40
 HEAD_SHA = 'b' * 40
 AUTH_TIME = '2026-11-10T10:00:00Z'
 REG_TIME = '2026-11-10T11:00:00Z'
-SLUG = 'davidcatcat/davidcattoolsproject'
+OWNER_LOGIN = 'fixture-owner'
+AI_LOGIN = 'fixture-ai'
+SLUG = f'{OWNER_LOGIN}/davidcattoolsproject'
 URL = f"https://github.com/{SLUG}/issues/1253#issuecomment-9999"
 
 FAKE_VALUE = 'fake-host-a'
@@ -62,10 +65,10 @@ def make_fake_github_get(
     comment_created_at=REG_TIME,
     comment_updated_at=REG_TIME,
     comment_user_type='User',
-    comment_user_login='ddavidccatssun',
+    comment_user_login=AI_LOGIN,
     auth_created_at=AUTH_TIME,
     auth_user_type='User',
-    auth_user_login='davidcatcat',
+    auth_user_login=OWNER_LOGIN,
     pr_state='open',
     pr_merged=False,
     pr_base_sha=BASE_SHA,
@@ -134,6 +137,8 @@ class OwnerExceptionVerifierTests(unittest.TestCase):
     """Test verify() and default_replacement_map()."""
 
     def setUp(self):
+        github_identity.set_test_login_seam(OWNER_LOGIN, AI_LOGIN)
+        self.addCleanup(github_identity.clear_test_login_seam)
         self.slug_patch = patch.object(owner_exception, '_trusted_slug', return_value=SLUG)
         self.slug_patch.start()
 
@@ -175,7 +180,7 @@ class OwnerExceptionVerifierTests(unittest.TestCase):
         self.assertIsNone(evidence)
 
     def test_forged_comment_url_mismatch(self):
-        gh_get = make_fake_github_get(comment_url="https://github.com/davidcatcat/davidcattoolsproject/issues/1253#issuecomment-8888")
+        gh_get = make_fake_github_get(comment_url=f"https://github.com/{SLUG}/issues/1253#issuecomment-8888")
         code, evidence = owner_exception.verify(URL, 42, gh_get, replacement_map=REPLACEMENT_MAP)
         self.assertEqual(code, 'OWNER_EXCEPTION_REF_INVALID')
         self.assertIsNone(evidence)
@@ -194,7 +199,7 @@ class OwnerExceptionVerifierTests(unittest.TestCase):
         self.assertIsNone(evidence)
 
     def test_bot_or_unauthorized_comment_author(self):
-        for user_type, login in (('Bot', 'ddavidccatssun'), ('User', 'unauthorized-user')):
+        for user_type, login in (('Bot', AI_LOGIN), ('User', 'unauthorized-user')):
             with self.subTest(user_type=user_type, login=login):
                 gh_get = make_fake_github_get(comment_user_type=user_type, comment_user_login=login)
                 code, evidence = owner_exception.verify(URL, 42, gh_get, replacement_map=REPLACEMENT_MAP)
@@ -296,7 +301,7 @@ class OwnerExceptionVerifierTests(unittest.TestCase):
             'created_at': '2026-11-10T10:30:00Z',
             'updated_at': '2026-11-10T10:30:00Z',
             'body': make_comment_body(slot='S2a', pr='#41'),
-            'user': {'type': 'User', 'login': 'davidcatcat'},
+            'user': {'type': 'User', 'login': OWNER_LOGIN},
         }
         current_comment = {
             'id': 9999,
@@ -304,7 +309,7 @@ class OwnerExceptionVerifierTests(unittest.TestCase):
             'created_at': REG_TIME,
             'updated_at': REG_TIME,
             'body': make_comment_body(slot='S2a', pr='#42'),
-            'user': {'type': 'User', 'login': 'ddavidccatssun'},
+            'user': {'type': 'User', 'login': AI_LOGIN},
         }
         gh_get = make_fake_github_get(issue_comments=[earlier_comment, current_comment])
         code, evidence = owner_exception.verify(URL, 42, gh_get, replacement_map=REPLACEMENT_MAP)
@@ -318,7 +323,7 @@ class OwnerExceptionVerifierTests(unittest.TestCase):
             'created_at': '2026-11-10T10:30:00Z',
             'updated_at': '2026-11-10T10:30:00Z',
             'body': make_comment_body(slot='S2a', pr='#42'),
-            'user': {'type': 'User', 'login': 'davidcatcat'},
+            'user': {'type': 'User', 'login': OWNER_LOGIN},
         }
         comment_s2b = {
             'id': 9999,
@@ -326,7 +331,7 @@ class OwnerExceptionVerifierTests(unittest.TestCase):
             'created_at': REG_TIME,
             'updated_at': REG_TIME,
             'body': make_comment_body(slot='S2b', pr='#42'),
-            'user': {'type': 'User', 'login': 'ddavidccatssun'},
+            'user': {'type': 'User', 'login': AI_LOGIN},
         }
         gh_get = make_fake_github_get(comment_body=comment_s2b['body'], issue_comments=[comment_s2a, comment_s2b])
         code, evidence = owner_exception.verify(URL, 42, gh_get, replacement_map=REPLACEMENT_MAP)
@@ -340,7 +345,7 @@ class OwnerExceptionVerifierTests(unittest.TestCase):
             'created_at': '2026-11-10T10:30:00Z',
             'updated_at': '2026-11-10T10:30:00Z',
             'body': make_comment_body(slot='S2a', pr='#42', head='c' * 40),
-            'user': {'type': 'User', 'login': 'davidcatcat'},
+            'user': {'type': 'User', 'login': OWNER_LOGIN},
         }
         current_comment = {
             'id': 9999,
@@ -348,7 +353,7 @@ class OwnerExceptionVerifierTests(unittest.TestCase):
             'created_at': REG_TIME,
             'updated_at': REG_TIME,
             'body': make_comment_body(slot='S2a', pr='#42', head=HEAD_SHA),
-            'user': {'type': 'User', 'login': 'ddavidccatssun'},
+            'user': {'type': 'User', 'login': AI_LOGIN},
         }
         gh_get = make_fake_github_get(issue_comments=[earlier_comment, current_comment])
         code, evidence = owner_exception.verify(URL, 42, gh_get, replacement_map=REPLACEMENT_MAP)
@@ -362,7 +367,7 @@ class OwnerExceptionVerifierTests(unittest.TestCase):
             'created_at': '2026-11-10T10:45:00Z',
             'updated_at': '2026-11-10T10:45:00Z',
             'body': owner_exception.RETIRE_MARKER + "\nexception retired",
-            'user': {'type': 'User', 'login': 'davidcatcat'},
+            'user': {'type': 'User', 'login': OWNER_LOGIN},
         }
         current_comment = {
             'id': 9999,
@@ -370,7 +375,7 @@ class OwnerExceptionVerifierTests(unittest.TestCase):
             'created_at': REG_TIME,
             'updated_at': REG_TIME,
             'body': make_comment_body(),
-            'user': {'type': 'User', 'login': 'ddavidccatssun'},
+            'user': {'type': 'User', 'login': AI_LOGIN},
         }
         gh_get = make_fake_github_get(issue_comments=[retire_comment, current_comment])
         code, evidence = owner_exception.verify(URL, 42, gh_get, replacement_map=REPLACEMENT_MAP)
