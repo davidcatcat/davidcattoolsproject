@@ -38,8 +38,17 @@ class _TreeTestCase(unittest.TestCase):
     def manifest_path(self):
         return self.root / pack_manifest.MANIFEST_NAME
 
+    def metadata_path(self):
+        return self.root / 'python' / pack_manifest.METADATA_NAME
+
 
 class WriteManifestTests(_TreeTestCase):
+    def setUp(self):
+        super().setUp()
+        self.write('package.json',
+                   b'{"name":"example-pkg","version":"1.2.3"}')
+        self.write('python/llmtool/__init__.py', b'')
+
     def test_manifest_names_every_file_but_itself_with_its_digest(self):
         self.write('a.txt', b'alpha')
         self.write('sub/b.bin', b'beta\x00')
@@ -48,7 +57,9 @@ class WriteManifestTests(_TreeTestCase):
         manifest_bytes = self.manifest_path().read_bytes()
         entries = json.loads(manifest_bytes.decode('utf-8'))
         expected = []
-        for relative in ('a.txt', 'sub/b.bin'):
+        for relative in (
+                'a.txt', 'package.json', 'python/llmtool/__init__.py',
+                'sub/b.bin'):
             data = (self.root / relative).read_bytes()
             expected.append({
                 'path': relative,
@@ -61,8 +72,11 @@ class WriteManifestTests(_TreeTestCase):
             json.dumps(expected, sort_keys=True, separators=(',', ':'),
                        ensure_ascii=False).encode('utf-8'))
         self.assertEqual([entry['path'] for entry in entries],
-                         ['a.txt', 'sub/b.bin'])
+                         ['a.txt', 'package.json',
+                          'python/llmtool/__init__.py', 'sub/b.bin'])
         self.assertNotIn(pack_manifest.MANIFEST_NAME,
+                         [entry['path'] for entry in entries])
+        self.assertNotIn(pack_manifest.METADATA_RELATIVE_PATH,
                          [entry['path'] for entry in entries])
 
     def test_reported_digest_is_sha256_of_manifest_bytes_as_written(self):
@@ -92,6 +106,7 @@ class RefusalTests(_TreeTestCase):
         result = pack_manifest.write_manifest(self.root)
         self.assertEqual(result, m.ARTIFACT_MANIFEST_NOT_REGULAR)
         self.assertFalse(self.manifest_path().exists())
+        self.assertFalse(self.metadata_path().exists())
 
     def test_refused_name_is_refused_and_no_manifest_is_written(self):
         if os.sep != '/':
@@ -100,6 +115,7 @@ class RefusalTests(_TreeTestCase):
         result = pack_manifest.write_manifest(self.root)
         self.assertEqual(result, m.ARTIFACT_MANIFEST_PATH_INVALID)
         self.assertFalse(self.manifest_path().exists())
+        self.assertFalse(self.metadata_path().exists())
 
 
 class PackageFileListTests(unittest.TestCase):
