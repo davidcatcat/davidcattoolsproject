@@ -3,12 +3,15 @@
 ``llmtool uninstall-report`` prints the llmtool version, the install state
 (``source_freshness.install_state``), one line per standard per-user
 directory from ``setup_data_dirs.plan_data_directories`` with its name, path
-and presence, where the install metadata file is looked for and whether it
-is present, and a closing line.
+and presence, one line per per-user llmtool file from
+``lifecycle_inventory.inventory_per_user_files`` with its name, path and
+state (and its integer schema version when versioned), where the install
+metadata file is looked for and whether it is present, and a closing line.
 
 It writes, moves and deletes nothing, starts no process, prints no file
-contents and reads no credential, token or sign-in content. Any unexpected
-failure prints only ``LLMTOOL_UNINSTALL_REPORT_FAILED`` and exits nonzero.
+contents or values other than the integer schema version, and reads no
+credential, token or sign-in content. Any unexpected failure prints only
+``LLMTOOL_UNINSTALL_REPORT_FAILED`` and exits nonzero.
 """
 
 import os
@@ -18,7 +21,7 @@ import sys
 
 import llmtool
 
-from . import setup_data_dirs, source_freshness
+from . import lifecycle_inventory, setup_data_dirs, source_freshness
 
 COMMAND = 'uninstall-report'
 UNINSTALL_REPORT_FAILED = 'LLMTOOL_UNINSTALL_REPORT_FAILED'
@@ -75,6 +78,20 @@ def _directory_lines(home, environ):
     return lines
 
 
+def _per_user_file_lines(home, environ):
+    # Raises (for example UserConfigDirError) are left to run_uninstall_report.
+    entries = lifecycle_inventory.inventory_per_user_files(environ, home)
+    lines = []
+    for entry in entries:
+        state = _printable(entry.state)
+        if (entry.state == lifecycle_inventory.STATE_VERSIONED and
+                type(entry.schema_version) is int):
+            state += ', schema version ' + str(entry.schema_version)
+        lines.append('file ' + _printable(entry.name) + ': ' +
+                     _printable(os.fspath(entry.path)) + ' (' + state + ')')
+    return lines
+
+
 def _metadata_line():
     # The two places source_freshness._artifact_status looks, in its order.
     package_dir = Path(llmtool.__file__).resolve().parent
@@ -88,10 +105,14 @@ def _metadata_line():
 
 
 def build_report(*, home, environ):
-    """Return the report lines; reads only names, paths and presence."""
+    """Return the report lines.
+
+    Reads only names, paths, presence and schema versions.
+    """
     lines = ['llmtool version: ' + _printable(llmtool.__version__),
              _install_state_line()]
     lines.extend(_directory_lines(home, environ))
+    lines.extend(_per_user_file_lines(home, environ))
     lines.append(_metadata_line())
     lines.append(CLOSING_LINE)
     return lines
