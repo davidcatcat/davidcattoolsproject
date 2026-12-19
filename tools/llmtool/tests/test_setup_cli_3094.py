@@ -78,9 +78,9 @@ class SetupCliTests(unittest.TestCase):
             'step=data_directories state=planned digest=' + expected.steps[0].digest)
         self.assertEqual(lines[1], 'step=user_config state=not_requested')
         self.assertEqual(lines[2], 'step=project_register state=not_requested')
-        self.assertEqual(lines[3], 'readiness=ready degraded=no required_failures=none')
-        self.assertEqual(lines[4], 'appliable=yes')
-        self.assertEqual(lines[5], 'plan_digest=' + expected.digest)
+        self.assertEqual(lines[-3], 'readiness=ready degraded=no required_failures=none')
+        self.assertEqual(lines[-2], 'appliable=yes')
+        self.assertEqual(lines[-1], 'plan_digest=' + expected.digest)
 
     def test_user_config_and_project_show_digests_and_combined_digest(self):
         user_file = self.base / 'user-config.json'
@@ -118,7 +118,7 @@ class SetupCliTests(unittest.TestCase):
             f'step=data_directories state=planned digest={expected.steps[0].digest}')
         self.assertEqual(lines[1], f'step=user_config state=planned digest={user_digest}')
         self.assertEqual(lines[2], f'step=project_register state=planned digest={"f" * 64}')
-        self.assertEqual(lines[5], 'plan_digest=' + expected.digest)
+        self.assertEqual(lines[-1], 'plan_digest=' + expected.digest)
 
     def test_refused_steps_show_refusal_codes_and_exit_one(self):
         user_file = self.base / 'bad-user.json'
@@ -147,7 +147,7 @@ class SetupCliTests(unittest.TestCase):
             lines[2],
             'step=project_register state=refused refusal=PROJECT_CONFIG_INVALID',
         )
-        self.assertEqual(lines[4], 'appliable=no')
+        self.assertEqual(lines[-2], 'appliable=no')
 
     def test_json_output_and_appliable_exit_status(self):
         with patch.object(doctor, 'readiness', return_value=NOT_READY_REQUIRED):
@@ -156,6 +156,9 @@ class SetupCliTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(err, '')
         payload = json.loads(out)
+        # The information-only roles report is its own field, pinned in
+        # test_setup_roles_report_3094.
+        self.assertIsInstance(payload.pop('roles_report'), dict)
         self.assertEqual(payload, {
             'schema_version': 1,
             'appliable': False,

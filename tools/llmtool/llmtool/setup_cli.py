@@ -7,6 +7,14 @@ each requested step through that step's own apply function, passing the
 rebuilt step digest.  Neither form prompts; ``--plan`` writes nothing, and
 ``--apply`` refuses without writing when the plan is not appliable or its
 combined digest differs from the confirmed one.
+
+``setup --plan`` (text and JSON) and the guided form also show a roles
+report after the steps, built by ``roles_cli.role_lines`` for the same home
+and environment as the plan.  The report is information only: it is not a
+step, it is not part of the combined digest, it never makes a plan not
+appliable, and ``--apply`` neither builds nor shows it.  When ``role_lines``
+itself raises, the report carries the single fixed code
+``SETUP_CLI_ROLES_REPORT_FAILED`` and the plan is otherwise unchanged.
 """
 
 from __future__ import annotations
@@ -18,13 +26,18 @@ import re
 import stat
 import sys
 
-from . import (project_register_commit, setup_data_dirs, setup_plan,
-               user_config_apply, user_config_plan)
+from . import (project_register_commit, roles_cli, setup_data_dirs,
+               setup_plan, user_config_apply, user_config_plan)
 
 COMMAND = 'setup'
 SETUP_CLI_INPUT_INVALID = 'SETUP_CLI_INPUT_INVALID'
 SETUP_CLI_PLAN_NOT_APPLIABLE = 'SETUP_CLI_PLAN_NOT_APPLIABLE'
 SETUP_CLI_PLAN_DIGEST_MISMATCH = 'SETUP_CLI_PLAN_DIGEST_MISMATCH'
+SETUP_CLI_ROLES_REPORT_FAILED = 'SETUP_CLI_ROLES_REPORT_FAILED'
+
+ROLES_OK = 'ok'
+ROLES_FAILED = 'failed'
+ROLES_UNAVAILABLE = 'unavailable'
 USAGE_MESSAGE = 'llmtool: invalid command or options; use --help'
 
 APPLIED = 'applied'
@@ -38,6 +51,48 @@ class _StepResult:
     name: str
     result: str
     refusal: str | None = None
+
+
+@dataclass(frozen=True)
+class _RolesReport:
+    """Information-only roles report shown by ``--plan`` and guided setup."""
+    state: str
+    lines: tuple = ()
+    refusal: str | None = None
+
+
+def _roles_report(*, env, home):
+    """Build the roles report from ``roles_cli.role_lines``; write nothing.
+
+    The lines are exactly those ``llmtool roles`` prints, so a role that
+    fails to resolve shows its code the same way.  When ``role_lines`` raises
+    or returns something other than lines of text, the report carries one
+    fixed code and no lines.
+    """
+    try:
+        lines, failed = roles_cli.role_lines(environ=env, home=home)
+        lines = tuple(lines)
+        if any(type(line) is not str or '\n' in line or '\r' in line
+               for line in lines):
+            raise ValueError('roles report line is invalid')
+    except Exception:
+        return _RolesReport(ROLES_UNAVAILABLE, (),
+                            SETUP_CLI_ROLES_REPORT_FAILED)
+    return _RolesReport(ROLES_FAILED if failed else ROLES_OK, lines)
+
+
+def _roles_report_json(report):
+    item = {'state': report.state, 'lines': list(report.lines)}
+    if report.refusal is not None:
+        item['refusal'] = report.refusal
+    return item
+
+
+def _roles_report_text(report):
+    line = 'roles_report=' + report.state
+    if report.refusal is not None:
+        line += ' refusal=' + report.refusal
+    return [line] + ['role=' + role_line for role_line in report.lines]
 
 
 class _InputError(Exception):
@@ -138,8 +193,8 @@ def _step_json(step):
     return item
 
 
-def _plan_json(plan):
-    return {
+def _plan_json(plan, roles_report=None):
+    payload = {
         'schema_version': 1,
         'appliable': plan.appliable,
         'digest': plan.digest,
@@ -150,9 +205,12 @@ def _plan_json(plan):
             'required_failures': list(plan.readiness.required_failures),
         },
     }
+    if roles_report is not None:
+        payload['roles_report'] = _roles_report_json(roles_report)
+    return payload
 
 
-def _format_text(plan):
+def _format_text(plan, roles_report=None):
     lines = []
     for step in plan.steps:
         line = 'step=' + step.name + ' state=' + step.state
@@ -161,6 +219,8 @@ def _format_text(plan):
         elif step.refusal is not None:
             line += ' refusal=' + step.refusal
         lines.append(line)
+    if roles_report is not None:
+        lines.extend(_roles_report_text(roles_report))
     failures = (','.join(plan.readiness.required_failures)
                 if plan.readiness.required_failures else 'none')
     lines.append(
@@ -337,10 +397,14 @@ def run_setup(args, *, env=None, home=None, build_plan=None):
         registration=registration,
     )
     if plan_form:
+        # Information only: built after the plan, never part of its digest
+        # or of whether it is appliable.
+        report = _roles_report(env=env, home=home)
         if as_json:
-            print(json.dumps(_plan_json(plan), ensure_ascii=True, indent=2))
+            print(json.dumps(_plan_json(plan, report), ensure_ascii=True,
+                             indent=2))
         else:
-            print(_format_text(plan))
+            print(_format_text(plan, report))
         return 0 if plan.appliable else 1
 
     refusal, results = _apply_confirmed_plan(
@@ -367,9 +431,13 @@ __all__ = [
     'COMMAND',
     'NOT_ATTEMPTED',
     'REFUSED',
+    'ROLES_FAILED',
+    'ROLES_OK',
+    'ROLES_UNAVAILABLE',
     'SETUP_CLI_INPUT_INVALID',
     'SETUP_CLI_PLAN_DIGEST_MISMATCH',
     'SETUP_CLI_PLAN_NOT_APPLIABLE',
+    'SETUP_CLI_ROLES_REPORT_FAILED',
     'USAGE_MESSAGE',
     'add_setup_parser',
     'run_setup',
