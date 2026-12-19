@@ -75,6 +75,13 @@
 - **處理：** 改為把每個模組一次只跑一個、從不並行，先在各 pull request 的 head 上全部跑過，再把每個失敗模組放到 merge base 上重跑，只保留在 head 失敗、在 base 通過的模組；`scripts/` 底下的測試也一併納入，因為 shard 也會執行它們。Owner 另准了一項變更（[Issue #4631](https://github.com/davidcatcat/davidcattoolsproject/issues/4631)），讓 shard 跑完所有模組、把全部失敗留到最後一併回報。
 - **教訓：** 當一個 CI job 可能在第一個失敗就停止，一次紅 run 不等於完整清單；寫任何修正之前，先以逐模組的串列 run 對 merge base 取得完整清單；同一台機器上絕不同時跑兩趟這樣的排查。
 
+## L11 — Mac check 顯示 cancelled 不一定是 capacity cancel：同一 PR 的任何 label 或 push 都會取消進行中的 run
+
+- **症狀：** 2026-12-16，某一個 pull request 的 Mac CI run 顯示為 cancelled，當時第一時間被讀成 runner capacity cancel。
+- **證據：** main 上的 Mac CI workflow（`.github/workflows/llmtool-mac-ci.yml`）在 pull request 的 `opened`、`synchronize`、`reopened`、`labeled` 事件啟動，它的 concurrency group 是 workflow 加上 pull request 的 ref，`cancel-in-progress` 對除手動 dispatch（`workflow_dispatch`）外的所有事件生效；`select` job 只在 `labeled` 事件、且加的 label 是 `mac-ci` 或 `mac-ci-intel` 時才執行。因此，在一個 pull request 的 Mac run 進行中加任何 label、或向它 push，都會取消那個進行中的 run；若加的 label 不是 `mac-ci`／`mac-ci-intel`，新 run 的 jobs 全部被跳過（`select` job 不通過），pull request 就只剩一個 cancelled 的 Mac check、沒有新的 run 在跑；移除 label 則什麼都不啟動。
+- **處理：** 在一個 pull request 的 Mac run 進行中，不加 label、不向它 push；當 Mac check 顯示 cancelled，先查該 pull request 在那個時間點的 label 與 push 事件，再判斷是不是 capacity cancel；用正常的 advance step 重新啟動一個新的 Mac run。
+- **教訓：** cancelled 的 Mac check 不能直接讀成 capacity cancel；同一 pull request 自己的 label 變更或 push 就會取消進行中的 run，而加的 label 若不是 Mac 觸發的 label，取消之後也不會跟著新的 run；先核對該 pull request 當時的事件，再判斷取消原因。
+
 ## 已完成與待追蹤
 
 - **DONE：** Claude 修復、Codex 對新 HEAD 獨立 Review `APPROVE`、PR #100 合併 main `2cd337e...`，新 [main CI](https://github.com/davidcatcat/davidcattoolsproject/actions/runs/38082328745) `SUCCESS`。
