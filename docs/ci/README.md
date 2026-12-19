@@ -6,10 +6,10 @@
 
 | 文件 | 什麼情況下閱讀 |
 | --- | --- |
-| [Troubleshooting](troubleshooting.md) | Actions 被預算限制、重複觸發、驗證失敗或等待 CI 卡住 |
+| [Troubleshooting](troubleshooting.md) | Actions 被預算限制、重複觸發、驗證失敗或等待 CI 卡住；exact HEAD 的遠端測試模組變慢或停住；shard 提前停掉時取得全部失敗模組清單 |
 | [Billing and Cost](billing-and-cost.md) | Runner 分鐘計費、預算、節費實測／估算、成本追蹤 |
 | [GitHub Actions Guide](github-actions-guide.md) | PR HEAD、Merge Ref、main、Matrix、`wait_ci` 與安全門檻 |
-| [Lessons Learned](lessons-learned.md) | Issue #99／PR #100 的決策過程與反面案例 |
+| [Lessons Learned](lessons-learned.md) | Issue #99 起有編號的 CI 教訓（L01 起），各含症狀、證據、處理與教訓 |
 | [Oversized Result Scan Measurement #4345](oversized-result-scan-measurement-4345.md) | #4151 過大結果掃描器在遠端執行主機上的實測方法與時間 |
 
 ## 維護規則（供人及 Claude／Codex／ChatGPT 使用）
