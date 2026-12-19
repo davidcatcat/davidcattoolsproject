@@ -49,6 +49,8 @@ from .setup_cli import (COMMAND as SETUP_COMMAND,
                         add_setup_parser, run_setup)
 from .uninstall_report import (COMMAND as UNINSTALL_REPORT_COMMAND,
                                add_uninstall_report_parser, run_uninstall_report)
+from .lifecycle_cli import (COMMAND as LIFECYCLE_COMMAND,
+                            add_lifecycle_parser, run_lifecycle)
 from .owner_inbox_cli import add_owner_inbox_parser, run_owner_inbox
 from .consent_cli import add_consent_parser, run_consent
 from .idle_route_notes import add_idle_note_parser, run_idle_note
@@ -248,6 +250,7 @@ def parser_for_cli():
     add_user_config_parser(sub)
     add_setup_parser(sub)
     add_uninstall_report_parser(sub)
+    add_lifecycle_parser(sub)
     add_owner_inbox_parser(sub)
     add_consent_parser(sub)
     validate = sub.add_parser("validate", help="Assess commands or Context Packets offline; never execute")
@@ -696,6 +699,8 @@ def _requires_fresh_install(args):
         return True
     if command == 'config':
         return action == 'init'
+    if command == LIFECYCLE_COMMAND:
+        return action in ('backup', 'restore')
     return False
 
 
@@ -737,6 +742,8 @@ def main(argv=None):
         if args.command == UNINSTALL_REPORT_COMMAND:
             # Read-only report; needs no fresh source and changes nothing.
             return run_uninstall_report(args)
+        if args.command == LIFECYCLE_COMMAND:
+            return run_lifecycle(args)
         if args.command == 'owner-inbox':
             return run_owner_inbox(args)
         if args.command == 'consent':
