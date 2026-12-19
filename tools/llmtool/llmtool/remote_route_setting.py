@@ -1,47 +1,9 @@
-"""Read a Developer route setting from the user configuration (#3718 R-4).
+"""Developer route compatibility answers and converter-only validation.
 
-The setting is one small JSON file whose path the caller passes in. Its
-callers are the Claude Developer route selection
-(``developer_routes.claude.select_claude_hosts``, at
-``claude_route_setting_path()``) and the OpenCode Developer route selection,
-which choose between the Mac and the named remote hosts.
-
-* No file at the path means the Mac.
-* ``{"route": "mac"}`` means the Mac.
-* ``{"route": "remote", "host_entry": {...}}`` selects one host entry. The
-  entry must pass the same check the merged remote run applies
-  (``remote_developer_run._validate_host_entry``).
-* ``{"route": "remote", "host_entries": [{...}, ...]}`` names several hosts in
-  order (#4028). Only a caller that asks for it (``several_hosts=True``: the
-  OpenCode and the Claude Developer routes) may use this form; for every other
-  caller it is a malformed setting. Each entry passes the same check as a
-  single entry, one bad entry refuses the whole setting, and a host named
-  twice is refused.
-* ``"full_to_mac": "on"`` or ``"off"`` beside either remote form (#3987) says
-  whether a run may go to the Mac when no named host has a free place. Only a
-  caller that asks for it (``full_to_mac=True``: the OpenCode and the Claude
-  Developer routes) may use it; for every other caller it is a malformed
-  setting. Any other value refuses the whole setting, and an absent one means
-  off.
-* ``"remote_commands": "on"`` or ``"off"`` beside any form (#4159) is the
-  user's own word on the command tool. Only a caller that asks
-  for it (``remote_commands=True``: Claude and OpenCode) may use it;
-  for every other caller it is a malformed
-  setting, as any unknown key is. Any other value refuses the whole setting.
-  A result carries ``remote_commands`` (True or False) only when the setting
-  states it. Otherwise Claude uses its route configuration and OpenCode defaults off.
-
-Anything else is refused with a fixed code and never falls back to the Mac:
-a malformed setting (including the Mac together with an extra key), an
-unreadable file, a file that is too large, a file owned by another user, or
-a path that is not a regular file (a FIFO, a symlink to anything, a
-directory, a socket or a device). The file is opened with ``O_NOFOLLOW`` and
-``O_NONBLOCK`` after an ``lstat`` check, so a FIFO with no writer never
-blocks the reader.
-
-The reader never raises for a bad setting; it returns a dict with ``ok``,
-``code``, ``route`` and ``host_entry``. It writes nothing and starts no
-process or network connection.
+Runtime selection uses places.json and deployment.json. The converter calls
+read_legacy_route_setting for the old per-route formats, including the
+single-host, several-host, overflow and command options. Its bounded reader
+checks type and ownership before opening and never follows a symlink.
 """
 
 from __future__ import annotations
@@ -70,8 +32,13 @@ ROUTE_SETTING_JSON_INVALID = 'ROUTE_SETTING_JSON_INVALID'
 ROUTE_SETTING_SHAPE_INVALID = 'ROUTE_SETTING_SHAPE_INVALID'
 ROUTE_SETTING_HOST_ENTRY_INVALID = 'ROUTE_SETTING_HOST_ENTRY_INVALID'
 ROUTE_SETTING_HOST_REPEATED = 'ROUTE_SETTING_HOST_REPEATED'
+SETTINGS_FILES_RETIRED = 'SETTINGS_FILES_RETIRED'
+RETIRED_MESSAGE = (
+    "Use llmtool's settings converter to create places.json and deployment.json "
+    "from the old route and test host settings before retrying.")
 
 REFUSAL_CODES = frozenset((
+    SETTINGS_FILES_RETIRED,
     ROUTE_SETTING_PATH_INVALID,
     ROUTE_SETTING_NOT_REGULAR,
     ROUTE_SETTING_CHANGED,
@@ -306,6 +273,38 @@ def _selection(data: Any, several_hosts: bool, full_to_mac: bool,
 def read_route_setting(path: str | Path, *, several_hosts: bool = False,
                        full_to_mac: bool = False,
                        remote_commands: bool = False) -> dict[str, Any]:
+    """Compatibility answer for callers that ask for one route by path."""
+    from . import developer_place_selection
+    try:
+        name = Path(_checked_path(path)).name
+    except _Refused as exc:
+        return _refusal(exc.code)
+    route = 'opencode' if name == 'opencode-route.json' else 'claude'
+    choice = developer_place_selection.select(route, path)
+    code = choice.error or choice.first.refusal
+    if code:
+        result = _refusal(code)
+        if code == SETTINGS_FILES_RETIRED:
+            result['message'] = RETIRED_MESSAGE
+        return result
+    if not choice.entries:
+        return _mac()
+    if (choice.several and not several_hosts) or (choice.full_to_mac and not full_to_mac):
+        return _refusal(ROUTE_SETTING_SHAPE_INVALID)
+    result = dict(ok=True, code=ROUTE_SETTING_REMOTE, route=ROUTE_REMOTE,
+                  host_entry=choice.entries[0])
+    if choice.several:
+        result['host_entries'] = list(choice.entries)
+    if choice.full_to_mac:
+        result['full_to_mac'] = True
+    if remote_commands:
+        result['remote_commands'] = choice.first.enabled
+    return result
+
+
+def read_legacy_route_setting(path: str | Path, *, several_hosts: bool = False,
+                              full_to_mac: bool = False,
+                              remote_commands: bool = False) -> dict[str, Any]:
     """Read the route setting at the absolute ``path``.
 
     Returns ``{'ok', 'code', 'route', 'host_entry'}``. ``ok`` is True only

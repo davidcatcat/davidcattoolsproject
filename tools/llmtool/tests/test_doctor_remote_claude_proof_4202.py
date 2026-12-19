@@ -133,9 +133,10 @@ class DoctorRemoteClaudeProofTests(unittest.TestCase):
                                        'signed_in=unknown code=' + expected)
                 self.assertNotIn(PROOF_WORDS, line)
 
-    def test_old_settings_and_paired_without_commands_are_as_main(self):
-        old = self.root / 'claude-route.json'
-        _write_json(old, {
+    def test_converted_settings_and_paired_without_commands_are_as_main(self):
+        from test_settings_migration import write_routes
+        old = self.root / 'deployment.json'
+        write_routes(self.root, claude={
             'route': 'remote',
             'host_entry': {'host': HOST1, 'user': 'runner', 'repo_path': '/srv/repo',
                            'executable': '/usr/local/bin/claude',

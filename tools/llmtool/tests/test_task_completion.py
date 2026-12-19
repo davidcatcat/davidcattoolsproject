@@ -6260,12 +6260,12 @@ class TaskCompletionTests(unittest.TestCase):
 
         home = self.base / 'home'
         home.mkdir(mode=0o700)
-        remote_config = home / '.config' / 'llmtool' / 'remote-test.json'
+        from test_settings_migration import write_hosts
+        remote_config = home / '.config' / 'llmtool' / 'places.json'
         remote_config.parent.mkdir(parents=True, mode=0o700)
-        remote_config.write_text(json.dumps({
+        write_hosts(remote_config, {
             'host': 'ec2.example.org', 'user': 'runner',
-            'repo_path': '/srv/repo', 'python': '/usr/bin/python3'}))
-        remote_config.chmod(0o600)
+            'repo_path': '/srv/repo', 'python': '/usr/bin/python3'})
         tree = self._git('rev-parse', head + '^{tree}')
         receipt = {
             'result': 'PASS', 'exit_code': 0, 'source_sha': head,

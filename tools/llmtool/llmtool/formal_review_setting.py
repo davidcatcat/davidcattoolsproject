@@ -5,8 +5,8 @@ a relayed record): "no formal review on every PR; a QA review before an
 integrated delivery stage". It changes the earlier decision 023:A for every PR.
 
 The setting is a user-level settings file of the machine that runs llmtool,
-beside that user's other llmtool settings files (``claude-route.json``,
-``opencode-route.json``): ``~/.config/llmtool/formal-review.json``. It is not a
+beside that user's other llmtool settings files (``places.json``,
+``deployment.json``): ``~/.config/llmtool/formal-review.json``. It is not a
 value in the repository; the shipped policy.json does not hold it.
 
 The file has exactly one of two allowed values:

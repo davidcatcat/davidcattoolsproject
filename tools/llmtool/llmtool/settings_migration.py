@@ -23,6 +23,7 @@ from . import claude_run_commands, remote_route_setting, selfdev_test_backend as
 from . import deployment_setting as deployment
 from . import place_catalogue as catalogue
 from . import task_store
+from .errors import LLMToolError
 
 CONFLICT = 'SETTINGS_LEGACY_CONFLICT'
 INVALID = 'SETTINGS_MIGRATION_INVALID'
@@ -30,13 +31,25 @@ UNSUPPORTED = 'SETTINGS_NOT_REPRESENTABLE'
 ROUTES = ('claude', 'opencode')
 REMOTE = 'remote-test.json'
 BACKEND = 'selfdev-test-backend.json'
-OLD = ('claude-route.json', 'opencode-route.json', REMOTE, BACKEND)
+RETIRED = ('claude-route.json', 'opencode-route.json', REMOTE)
+OLD = (*RETIRED, BACKEND)
 NEW = ('places.json', 'deployment.json')
 WORKFLOW = ci_profile.HOSTED_TEST_WORKFLOW_PATH
 # The catalogue requires a nonempty route even for a test-only SSH place.
 # These references cannot launch a CLI and declare no confinement.
 UNAVAILABLE = {'executable': '/dev/null', 'signin': '/dev/null'}
 EXTRA_PATHS = ('base', 'opencode_data_dir', 'agy_data_dir')
+
+
+class SettingsFilesRetired(backend.SelfdevTestBackendError):
+    """One refusal shared by route, place and test-host readers."""
+
+    prelaunch_refusal = True
+    CODE = code = completion_code = remote_route_setting.SETTINGS_FILES_RETIRED
+    message = remote_route_setting.RETIRED_MESSAGE
+
+    def __init__(self):
+        LLMToolError.__init__(self, self.code)
 
 
 class MigrationError(ValueError):
@@ -60,6 +73,15 @@ def _present(path):
     except FileNotFoundError:
         return False
     return True
+
+
+def paired(root):
+    """A partial pair still goes to pair validation. Never open an unpaired old file."""
+    if any(_present(root / name) for name in NEW):
+        return True
+    if any(_present(root / name) for name in RETIRED):
+        raise SettingsFilesRetired()
+    return False
 
 
 def _encode(doc):
@@ -196,7 +218,7 @@ def _build(selections, default, hosts, test_setting, config):
 def _legacy(root, *, preview):
     selections = {}
     for route in ROUTES:
-        result = remote_route_setting.read_route_setting(
+        result = remote_route_setting.read_legacy_route_setting(
             root / (route + '-route.json'), several_hosts=True,
             full_to_mac=True, remote_commands=True)
         if not result['ok']:
@@ -230,11 +252,12 @@ def _agree(left, right):
 def read_settings(directory=None):
     """Return checked values, refusing a partial pair or conflicting sources."""
     root = catalogue.default_path().parent if directory is None else Path(directory).absolute()
-    if not any(_present(root / name) for name in NEW):
-        view = _legacy(root, preview=False)
+    view = read_new_settings(root, optional=True)
+    if view is None:
+        defaults = {route: remote_route_setting._mac() for route in ROUTES}
+        view = _build(defaults, None, {}, backend.read_legacy_setting(root / BACKEND), {})
         _check_history(root, view)
-        return view
-    return read_new_settings(root)
+    return view
 
 
 def _read_pair(root):
@@ -246,8 +269,12 @@ def _read_pair(root):
     return view
 
 
-def read_new_settings(root):
-    """Once a new file was observed, never fall back to the old settings."""
+def read_new_settings(root, *, optional=False):
+    """Only a completely unconfigured route and host may use defaults."""
+    if not paired(root):
+        if optional:
+            return None
+        raise MigrationError('SETTINGS_PAIR_INCOMPLETE')
     view = _read_pair(root)
     catalogue._bind_place_ids(str(root / NEW[0]), view.places)
     return view
@@ -286,16 +313,9 @@ def recorded_place_kind(root, name):
 
 
 def developer_view(path):
-    """Use the paired view or the lossless legacy selection for just this route.
-
-    The offline converter also reads unrelated routes and test settings and
-    imposes catalogue limits. None may invalidate an old Developer dispatch.
-    """
+    """Only an unconfigured machine can use the default local route."""
     root = Path(remote_route_setting._checked_path(path)).parent
-    if any(_present(root / name) for name in NEW):
-        return read_new_settings(root)
-    return remote_route_setting.read_route_setting(
-        path, several_hosts=True, full_to_mac=True, remote_commands=True)
+    return read_new_settings(root, optional=True) or remote_route_setting._mac()
 
 
 def _entry(place, route):

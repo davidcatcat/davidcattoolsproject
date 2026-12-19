@@ -393,12 +393,12 @@ class RunRemoteTestProfileTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.config = Path(temp.name) / 'remote-test.json'
-        self.config.write_text(json.dumps({
+        from test_settings_migration import write_hosts
+        self.config = Path(temp.name) / 'places.json'
+        write_hosts(self.config, {
             'host': 'ec2.example.org', 'user': 'runner',
             'repo_path': '/home/runner/project', 'python': '/usr/bin/python3',
-        }))
-        self.config.chmod(0o600)
+        })
         self.store = remote_fixtures.Store()
         self.store.task['developer']['read_paths'] = [DIR + 'test_alpha_2793.py']
         self.executed = []

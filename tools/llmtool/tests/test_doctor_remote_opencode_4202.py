@@ -122,12 +122,11 @@ class DoctorRemoteOpenCodeFixture(unittest.TestCase):
         self.state = self.base / 'state'
         self.config_dir = self.user / '.config/llmtool'
         self.config_dir.mkdir(parents=True)
-        self.setting = self.config_dir / 'opencode-route.json'
+        self.setting = self.config_dir / 'deployment.json'
 
     def write_setting(self, data):
-        text = data if type(data) is str else json.dumps(data)
-        self.setting.write_text(text, encoding='utf-8')
-        self.setting.chmod(0o600)
+        from test_settings_migration import write_routes
+        write_routes(self.config_dir, opencode=data)
 
     def write_pair(self, places, deployment):
         _write_json(self.config_dir / 'places.json', {'places': places})
@@ -216,9 +215,11 @@ class OldSettingsTests(DoctorRemoteOpenCodeFixture):
             'code=REMOTE_CLI_PRESENT')
 
     def test_line_follows_claude_line_and_never_reuses_claude_setting_path(self):
-        claude_setting = self.config_dir / 'claude-route.json'
-        _write_json(claude_setting, {'route': 'remote', 'host_entry': _host_entry(HOST1)})
-        self.write_setting({'route': 'remote', 'host_entry': _host_entry(HOST2)})
+        from test_settings_migration import write_routes
+        claude_setting = self.config_dir / 'deployment.json'
+        write_routes(self.config_dir,
+                     claude={'route': 'remote', 'host_entry': _host_entry(HOST1)},
+                     opencode={'route': 'remote', 'host_entry': _host_entry(HOST2)})
         transport = FakeTransport(stdout=json.dumps({
             'v': 1, 'present': True, 'version': '2.1.3',
             'status_exit': 0, 'logged_in': True}).encode('ascii'))

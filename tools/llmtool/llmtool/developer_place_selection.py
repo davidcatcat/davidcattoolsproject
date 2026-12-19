@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 
 from . import deployment_setting as deployment
@@ -17,6 +18,7 @@ from .worker_dispatch import worker_key_for
 # #4202: the structural answer for a position whose command decision can only
 # come from the proof of the run itself.
 NEEDS_PROOF = 'needs_proof'
+SettingsFilesRetired = migration.SettingsFilesRetired
 # #4202: fixed codes of a decision from the host's returned evidence.
 COMMAND_POSITION_INVALID = 'COMMAND_POSITION_INVALID'
 HOST_PROOF_INVALID = 'COMMAND_HOST_PROOF_INVALID'
@@ -456,6 +458,15 @@ def _deployment_selection(route, view, account):
                      view=view, names=names, several=len(entries) > 1)
 
 
+def check_unpaired(path):
+    """Stop before binding the worktree if this installation needs conversion."""
+    try:
+        migration.paired(Path(legacy._checked_path(path)).parent)
+    except (legacy._Refused, OSError):
+        # Leave other path errors to the normal selection refusal.
+        pass
+
+
 def select(route, path, *, config=None, account=None, commands_only=False):
     """In commands_only mode return None when no deployment commands are requested.
 
@@ -475,7 +486,7 @@ def select(route, path, *, config=None, account=None, commands_only=False):
             selection = _legacy_selection(route, view, config)
         selection.first = selection.decide(0)
         return selection
-    except (legacy._Refused, place_catalogue._Refused) as exc:
+    except (SettingsFilesRetired, legacy._Refused, place_catalogue._Refused) as exc:
         code = exc.code
     except (migration.MigrationError, deployment._Invalid) as exc:
         code = str(exc)

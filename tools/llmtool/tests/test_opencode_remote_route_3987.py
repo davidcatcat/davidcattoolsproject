@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from llmtool import remote_route_setting
+from llmtool import settings_migration
 from llmtool import task_submission_cli as submission_cli
 from llmtool.errors import LLMToolError
 from llmtool.opencode_direct_developer import DirectOpenCodeError
@@ -74,10 +74,11 @@ class _Dispatch:
 
     def __init__(self, tmp, *, setting=None, outcome=None, repair_packet=None,
                  store=None, name='a'):
-        self.setting_path = tmp / name / 'opencode-route.json'
+        self.setting_path = tmp / name / 'deployment.json'
         self.setting_path.parent.mkdir()
         if setting is not None:
-            self.setting_path.write_bytes(setting)
+            from test_settings_migration import write_routes
+            write_routes(self.setting_path.parent, opencode=setting)
         self.store = _Store(_Task().task) if store is None else store
         self.outcome = _result() if outcome is None else outcome
         self.repair_packet = repair_packet
@@ -222,7 +223,7 @@ class RemoteSelectionTests(unittest.TestCase):
     def test_an_unreadable_setting_refuses_before_any_provider_run(self):
         run = _Dispatch(self.tmp, setting=_setting({'route': 'mac'}),
                         name='unreadable')
-        with patch.object(remote_route_setting, 'read_route_setting',
+        with patch.object(settings_migration, 'read_new_settings',
                           side_effect=PermissionError()):
             self.assertEqual(run.dispatch(), 1)
         self.assertEqual(run.runs, [])

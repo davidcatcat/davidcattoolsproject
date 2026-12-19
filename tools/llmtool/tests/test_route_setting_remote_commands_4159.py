@@ -1,10 +1,7 @@
 """#4159: the remote_commands value in the user's own Claude route setting.
 
-The per-user Claude route setting (claude-route.json) may carry the same
-``"remote_commands"`` value as the Claude route configuration, with the same
-two plain words. When it does, it decides; when it does not, the route
-configuration decides as on main. Only a run sent to a named host ever gets
-the command tool.
+The converter interprets the old command words. A paired deployment requires
+a successful sandbox probe before the host may run with the command tool.
 
 No SSH, network, host access or provider process: the Claude runs go through
 the injected transports and route runner of test_remote_claude_route_wiring_3718,
@@ -15,9 +12,11 @@ non-secret words only (Owner #763 A).
 from __future__ import annotations
 
 import json
+import os
 import unittest
 from unittest import mock
 
+from llmtool import remote_sandbox_evidence, settings_migration
 from llmtool import claude_run_commands as commands
 from llmtool import remote_route_setting as rrs
 from llmtool import task_submission_cli as cli
@@ -50,10 +49,26 @@ def _mac(value):
     return json.dumps({'route': 'mac', commands.SETTING_KEY: value}).encode('utf-8')
 
 
+class ProvedTransport(_ProcessTransport):
+    """The injected host reports the four probe results before spawning."""
+
+    def __call__(self, argv, script, timeout):
+        reply = super().__call__(argv, script, timeout)
+        if b'\nS\n' in reply.stdout and b'\nP ' not in reply.stdout:
+            proof = remote_sandbox_evidence.build_evidence(
+                [], writes=True, reads=True, git=True, network=True)
+            raw = json.dumps(proof).encode()
+            reply.stdout = reply.stdout.replace(
+                b'\nS\n', b'\nP %d\n' % len(raw) + raw + b'S\n', 1)
+        return reply
+
+
 class HostRunTests(_TmpCase):
     def _host_run(self, setting_value, config_value, name):
         run = _Run(self.tmp, name=name, setting=_one_host(setting_value),
-                   dir_transport=_DirTransport(), process_transport=_CommandTransport())
+                   dir_transport=_DirTransport(), process_transport=ProvedTransport())
+        run.store._dirfd = lambda: os.open(self.tmp, os.O_RDONLY)
+        run.store._write_sidecar_at = mock.Mock()
         return _with_config(run, config_value)
 
     def test_the_user_setting_on_gives_the_command_tool_without_the_configuration(self):
@@ -137,18 +152,23 @@ class OpenCodeSettingTests(_TmpCase):
                 (_one_host('off'), cli.OPENCODE_ROUTE_REMOTE, False),
                 (_mac('on'), cli.OPENCODE_ROUTE_MAC, False)):
             path.write_bytes(setting)
-            selected, _, refusal, _, tool = cli._opencode_run_settings(path)
+            value = rrs.read_legacy_route_setting(path, remote_commands=True)
+            selected = value['route'].upper()
+            refusal = None if value['ok'] else value['code']
+            tool = settings_migration.legacy_commands('opencode', value, {})
             self.assertEqual((selected, refusal, tool), (route, None, enabled))
         for setting in (_one_host('yes'), _one_host(True), _mac('ON'), _mac(None)):
             with self.subTest(setting=setting):
                 path.write_bytes(setting)
-                self.assertEqual(cli.select_opencode_route(path),
-                                 (cli.OPENCODE_ROUTE_REFUSED, None,
-                                  rrs.ROUTE_SETTING_SHAPE_INVALID))
+                self.assert_invalid(path)
         # An unknown key is refused the same way on main.
         path.write_bytes(json.dumps({'route': 'mac', 'other': 'on'}).encode('utf-8'))
-        self.assertEqual(cli.select_opencode_route(path),
-                         (cli.OPENCODE_ROUTE_REFUSED, None, rrs.ROUTE_SETTING_SHAPE_INVALID))
+        self.assert_invalid(path)
+
+    def assert_invalid(self, path):
+        value = rrs.read_legacy_route_setting(path, remote_commands=True)
+        self.assertEqual((value['ok'], value['route'], value['code']),
+                         (False, None, rrs.ROUTE_SETTING_SHAPE_INVALID))
 
 
 if __name__ == '__main__':

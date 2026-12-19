@@ -81,10 +81,11 @@ class RemoteDoctorSshConfigTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.setting = Path(self.temp.name).resolve() / 'claude-route.json'
+        self.setting = Path(self.temp.name).resolve() / 'deployment.json'
 
     def write_setting(self, data):
-        self.setting.write_text(json.dumps(data), encoding='utf-8')
+        from test_settings_migration import write_routes
+        write_routes(self.setting.parent, claude=data)
 
     def remote_line(self, transport):
         return doctor.remote_claude_line(

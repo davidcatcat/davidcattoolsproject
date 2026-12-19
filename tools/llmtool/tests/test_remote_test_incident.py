@@ -72,12 +72,12 @@ class IncidentRemoteTestTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         base = Path(temp.name)
         self.root = base / 'state' / 'tasks'
-        self.config = base / 'remote-test.json'
-        self.config.write_text(json.dumps({
+        from test_settings_migration import write_hosts
+        self.config = base / 'places.json'
+        write_hosts(self.config, {
             'host': 'ec2.example.org', 'user': 'runner',
             'repo_path': '/home/runner/project', 'python': '/usr/bin/python3',
-        }))
-        self.config.chmod(0o600)
+        })
         self.calls = []
         self.record = self.make_incident(TESTS)
         self.incident = self.record['incident_id']
@@ -403,6 +403,14 @@ class IncidentRemoteTestTests(unittest.TestCase):
         at_cap = self.run_it(incident=incident, modules=many[:-1])
         self.assertEqual(at_cap['result'], 'PASS')
         self.assertEqual(len(self.calls[0][0][13:]), incident_store.MAX_REMOTE_MODULES)
+
+    def test_unpaired_old_route_refuses_incident_before_transport(self):
+        self.config = self.config.parent / 'unpaired' / 'places.json'
+        self.config.parent.mkdir()
+        self.config.with_name('opencode-route.json').write_text('{}')
+        result = self.run_it(transport=self.refusing_transport)
+        self.assert_denied(result, 'SETTINGS_FILES_RETIRED')
+        self.assertEqual(self.calls, [])
 
     def test_invalid_config_is_refused(self):
         self.config.chmod(0o644)

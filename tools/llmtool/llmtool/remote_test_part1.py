@@ -31,7 +31,7 @@ from .task_store import REMOTE_TEST_HOST_KEYS as _HOST_KEYS
 from .task_store import REMOTE_TEST_HOST_OPTIONS as _HOST_OPTIONS
 from .task_store import check_remote_test_host as _check_host
 from .task_store import read_remote_test_hosts as _hosts_config
-from .task_store import read_legacy_remote_test_hosts as _legacy_hosts
+from .task_store import _REMOTE_TEST_CONFIG_BAD
 from .task_store import REMOTE_TEST_HOST_HISTORY_NAME as HOST_HISTORY_NAME
 from .task_store import remote_test_host_history_path as host_history_path
 from .task_store import bind_remote_test_host_names as _bind_host_names
@@ -407,11 +407,7 @@ def _select_host(path=None, name=None):
             return choice.host(name)
         except KeyError:
             raise RemoteHostUnknown(REMOTE_HOST_UNKNOWN) from None
-    default, hosts = _legacy_hosts(path)
-    name = default if name is None else name
-    if type(name) is not str or name not in hosts:
-        raise RemoteHostUnknown(REMOTE_HOST_UNKNOWN)
-    return name, hosts[name]
+    raise LLMToolError(_REMOTE_TEST_CONFIG_BAD)
 
 
 def _config(path=None):

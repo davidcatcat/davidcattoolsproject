@@ -8,9 +8,9 @@ Actions and never on the Owner's Mac, and the PM is told what was run.
   the plain word ``"on"`` or ``"off"``; the route configuration reader
   refuses any other value. Absent, off, or a configuration that cannot be
   read means the file tools of main (remote_commands_on).
-* #4159: the user's own Claude route setting (claude-route.json) may carry the
-  same value with the same two plain words. When it does, it decides; when it
-  does not, the route configuration decides as above (command_tool_wanted).
+* The settings converter uses command_tool_wanted for the former per-user
+  override. Runtime command permissions come from deployment.json and the
+  proof for the selected place in places.json.
 * Only a run that executes on a named remote host gets the command tool. The
   remote run sets REQUEST_KEY on the request it hands to run_route, from
   inside its own run step, so a run on the Mac (also one that a full host

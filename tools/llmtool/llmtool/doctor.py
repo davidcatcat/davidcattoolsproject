@@ -143,7 +143,7 @@ _REMOTE_OPENCODE_VERSION_RE = re.compile(
     r'(?:-[0-9A-Za-z.-]{1,64})?(?:\+[0-9A-Za-z.-]{1,64})?\Z')
 _REMOTE_REPLY_KEYS = frozenset(('v', 'present', 'version', 'status_exit', 'logged_in'))
 _REMOTE_OPENCODE_REPLY_KEYS = frozenset(('v', 'present', 'version'))
-_OPENCODE_ROUTE_SETTING_RELATIVE = '.config/llmtool/opencode-route.json'
+_OPENCODE_ROUTE_SETTING_RELATIVE = '.config/llmtool/deployment.json'
 _REMOTE_REPLY_ERRORS = {
     'ROOT_REFUSED': REMOTE_DOCTOR_ROOT_REFUSED,
     'PROBE_FAILED': REMOTE_DOCTOR_PROBE_FAILED,
@@ -473,18 +473,25 @@ def _resolve_remote_account():
     return account if type(account) is str and account else None
 
 
+def _settings_hint(code):
+    from . import remote_route_setting
+    if code == remote_route_setting.SETTINGS_FILES_RETIRED:
+        return ' ' + remote_route_setting.RETIRED_MESSAGE
+    return ''
+
+
 def _remote_line(code, present='unknown', version='unknown', signed_in='unknown'):
     if type(code) is not str or _FIXED_LINE_CODE.fullmatch(code) is None:
         code = REMOTE_DOCTOR_FAILED
     return ('remote_claude_cli=' + present + ' version=' + version +
-            ' signed_in=' + signed_in + ' code=' + code)
+            ' signed_in=' + signed_in + ' code=' + code + _settings_hint(code))
 
 
 def _remote_opencode_line(code, present='unknown', version='unknown'):
     if type(code) is not str or _FIXED_LINE_CODE.fullmatch(code) is None:
         code = REMOTE_DOCTOR_FAILED
     return ('remote_opencode_cli=' + present + ' version=' + version +
-            ' signed_in=not_checked code=' + code)
+            ' signed_in=not_checked code=' + code + _settings_hint(code))
 
 
 def _remote_reply_line(data):
@@ -775,8 +782,8 @@ def remote_claude_line(route_setting_path=None, *, transport=None, account_resol
     defaults to its SSH transport. ``account_resolver`` returns the account
     name (default: the claude-developer role's account, as the run uses).
 
-    The setting may name several hosts in order (select_claude_hosts, #4028
-    form) and carry ``full_to_mac`` (#3987 form). A setting that names one
+    The deployment may name several hosts in order with local overflow.
+    A setting that names one
     host gives the one line as before. One that names several gives one line
     per named host, in order, each ending with ``host=`` and that host's name,
     and makes one bounded call per host.

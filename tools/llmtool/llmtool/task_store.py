@@ -893,7 +893,7 @@ def read_remote_test_hosts(path=None):
     from . import test_place_selection
     choice = test_place_selection.read(path)
     if choice is None:
-        return read_legacy_remote_test_hosts(path)
+        raise LLMToolError(_REMOTE_TEST_CONFIG_BAD)
     if choice.names[0] not in choice.hosts:
         raise LLMToolError('REMOTE_HOST_NOT_EC2')
     return choice.names[0], choice.hosts

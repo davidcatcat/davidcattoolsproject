@@ -1655,7 +1655,7 @@ def add_task_submission_parsers(actions):
                               'the Task; default: CLAUDE_CODE_SESSION_ID or '
                               'CODEX_THREAD_ID'))
     remote_test = actions.add_parser(
-        'remote-test', help='Run admitted Task tests once on EC2 unless --hosted is given')
+        'remote-test', help='Run admitted Task tests at the place selected by deployment.json tests.exact_head')
     remote_test.add_argument('task_id', help='existing durable Task ID')
     remote_test.add_argument('--executor-task', required=True, help='registered D6 Executor task')
     remote_test.add_argument('--sha', required=True, help='40-character registered D6 result SHA')
@@ -2913,6 +2913,8 @@ def _abandon_hosted_start(args, store):
     from . import remote_test as rt
     try:
         choice = test_place_selection.read()
+    except test_place_selection.SettingsFilesRetired as exc:
+        return _abandon_denied(exc.code, exc.message)
     except selfdev_test_backend.SelfdevTestBackendError:
         return _abandon_denied(selfdev_test_backend.SELFDEV_TEST_BACKEND_INVALID,
                                'The test place setting is invalid.')
@@ -3072,6 +3074,8 @@ def _review_ec2_line(task, head):
         receipt = task_advance._remote_test_status(task, {'result_head': head})[2]
         summary = (task_advance._remote_test_receipt_summary(
             {'remote_test_receipts': [receipt]}, head) if receipt is not None else None)
+    except developer_place_selection.SettingsFilesRetired:
+        raise
     except Exception:
         return _REVIEW_EC2_NONE
     if summary is None:
@@ -4091,6 +4095,9 @@ def _remote_test_host_refusal(task_id, host, config_path=None):
     from . import remote_test
     try:
         remote_test._select_host(config_path, host)
+    except developer_place_selection.SettingsFilesRetired as exc:
+        from . import task_advance
+        return task_advance._advance_refused(task_id, exc.code)
     except remote_test.RemoteHostUnknown:
         code = remote_test.REMOTE_HOST_UNKNOWN
     except LLMToolError:
@@ -8044,6 +8051,8 @@ def _claude_remote_host_named(route_setting_path=None):
         'claude', (claude_route_setting_path() if route_setting_path is None
                    else route_setting_path),
         config=config, account=getattr(profile, 'account', None))
+    if selection.error == developer_place_selection.SettingsFilesRetired.code:
+        raise developer_place_selection.SettingsFilesRetired()
     return bool(selection.entries)
 
 
@@ -8061,6 +8070,8 @@ def _refuse_project_remote_claude_at_delegate(args, store):
     try:
         if not _claude_remote_host_named():
             return
+    except developer_place_selection.SettingsFilesRetired:
+        raise
     except Exception:
         return
     try:
@@ -8080,6 +8091,8 @@ def _opencode_remote_host_named():
     host here; the delegate refuses it under its own code.
     """
     selection = developer_place_selection.select('opencode', opencode_route_setting_path())
+    if selection.error == developer_place_selection.SettingsFilesRetired.code:
+        raise developer_place_selection.SettingsFilesRetired()
     return not selection.error and bool(selection.entries)
 
 
@@ -8097,6 +8110,8 @@ def _refuse_project_remote_opencode_at_delegate(args, store):
     try:
         if not _opencode_remote_host_named():
             return
+    except developer_place_selection.SettingsFilesRetired:
+        raise
     except Exception:
         return
     try:
@@ -9257,7 +9272,7 @@ def _persist_opencode_adapter_failure(store, task_id, developer, exc, *, model,
 # #3987: where an OpenCode Developer run executes. The setting file has the
 # same shape and reader as the Claude Developer route setting (#3718 R-4), and
 # may also name several hosts in order (#4028).
-OPENCODE_ROUTE_SETTING_RELATIVE = '.config/llmtool/opencode-route.json'
+OPENCODE_ROUTE_SETTING_RELATIVE = '.config/llmtool/deployment.json'
 OPENCODE_ROUTE_MAC = 'MAC'
 OPENCODE_ROUTE_REMOTE = 'REMOTE'
 OPENCODE_ROUTE_REFUSED = 'REFUSED'
@@ -9434,6 +9449,8 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
     timeout = _delegate_timeout(args, 'opencode')
     selection = developer_place_selection.select(
         'opencode', opencode_route_setting_path() if route_setting_path is None else route_setting_path)
+    if selection.error == developer_place_selection.SettingsFilesRetired.code:
+        raise developer_place_selection.SettingsFilesRetired()
     # As for Claude, only the delegate can defer the first remote decision.
     defer_first = (not selection.error and bool(selection.entries) and
                    selection.command_need(0) == developer_place_selection.NEEDS_PROOF)
@@ -11707,6 +11724,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         raise LLMToolError('no matching low-risk Claude recommendation from the selected PM route')
     # #4478 (Debug G6-G8): a project Task on a remote Claude host is refused
     # here, before the start binding and so before any Git.
+    developer_place_selection.check_unpaired(
+        claude_route_setting_path() if route_setting_path is None else route_setting_path)
     _refuse_project_remote_claude(task, route_setting_path)
     registration, snapshot = _delegate_d6_binding(args, **_binding_project(task))
     # #2793: Claude sets up no environment; only the project match is checked.
@@ -11745,6 +11764,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     selection = developer_place_selection.select(
         'claude', claude_route_setting_path() if route_setting_path is None else route_setting_path,
         config=config, account=getattr(claude_profile, 'account', None))
+    if selection.error == developer_place_selection.SettingsFilesRetired.code:
+        raise developer_place_selection.SettingsFilesRetired()
     # The public selector includes the first, evidence-free decision. Only
     # this delegate can defer it until a remote host returns its proof.
     defer_first = (not selection.error and bool(selection.entries) and
@@ -12856,6 +12877,8 @@ def _persist_gw_agent_route_refusal(store, task, developer, expected_developer, 
     """
     cleanup_status = _gw_agent_cleanup_status(exc, cleanup_status)
     code = 'DEVELOPER_' + (exc.code if not owner_gate_denied else 'DISPATCH_DENIED')
+    if not owner_gate_denied and exc.code == developer_place_selection.SettingsFilesRetired.code:
+        code = exc.code
     gateway_code = exc.facts.get('gateway_code') if type(exc.facts) is dict else None
     if (not owner_gate_denied and type(gateway_code) is str and
             re.fullmatch(r'[A-Z0-9_]{1,48}', gateway_code) and
@@ -12883,7 +12906,7 @@ def _persist_gw_agent_route_refusal(store, task, developer, expected_developer, 
 
 def _gw_agent_command_decision(store, task, developer):
     selection = developer_place_selection.select(
-        'gw-agent', Path.home() / '.config/llmtool/gw-agent-route.json', commands_only=True)
+        'gw-agent', Path.home() / '.config/llmtool/deployment.json', commands_only=True)
     if selection is None:
         return None
     if selection.error:
@@ -12930,6 +12953,7 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     """
     from . import gw_agent_sessions, task_store
     retry = expected_failed_developer is not None
+    developer_place_selection.check_unpaired(Path.home() / '.config/llmtool/deployment.json')
     gw_agent_sessions.sweep_quietly(store)
     # #2367 S1: a model-capability pause, a security hold, an unrecorded hold
     # or an active infrastructure pause refuses before any Task or D6 write.
@@ -15927,6 +15951,7 @@ def run_task_delegate(args, *, store=None):
     if provider == 'gw-agent':
         if getattr(args, 'mode', 'proposal') != 'direct':
             raise LLMToolError('--provider gw-agent requires --mode direct')
+        developer_place_selection.check_unpaired(Path.home() / '.config/llmtool/deployment.json')
         _refuse_other_route_session_for_dispatch(args, 'gw-agent', store)
         _check_delegate_repair_cap(args, store)
         return _with_quota_observation(

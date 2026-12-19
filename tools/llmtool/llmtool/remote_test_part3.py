@@ -73,6 +73,8 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
         return _incident_denied(INCIDENT_MODULE_NOT_FAILING, incident_id)
     try:
         host_name, config = _select_host(config_path, host)
+    except _places.SettingsFilesRetired as exc:
+        return dict(_incident_denied(exc.code, incident_id), message=exc.message)
     except RemoteHostUnknown:
         return _incident_denied(REMOTE_HOST_UNKNOWN, incident_id)
     except LLMToolError:

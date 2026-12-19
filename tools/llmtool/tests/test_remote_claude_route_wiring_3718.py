@@ -266,10 +266,11 @@ class _Run:
         self.d6.mkdir()
         (self.d6 / 'src.py').write_bytes(ORIGINAL)
         self.originals = {'src.py': ORIGINAL}
-        self.setting_path = tmp / ('setting-' + name) / 'claude-route.json'
+        self.setting_path = tmp / ('setting-' + name) / 'deployment.json'
         self.setting_path.parent.mkdir()
         if setting is not None:
-            self.setting_path.write_bytes(setting)
+            from test_settings_migration import write_routes
+            write_routes(self.setting_path.parent, claude=setting)
         self.route_runner = route_runner
         self.dir_transport = dir_transport
         self.process_transport = process_transport

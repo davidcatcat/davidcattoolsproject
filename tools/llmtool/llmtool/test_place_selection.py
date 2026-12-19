@@ -1,4 +1,4 @@
-"""Checked exact-head choices. Keep the legacy readers independent when unpaired."""
+"""Checked exact-head choices and the unconfigured default."""
 
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -10,6 +10,9 @@ from pathlib import Path
 from .errors import LLMToolError
 
 from . import selfdev_test_backend as backend, settings_migration as migration, task_store
+
+
+SettingsFilesRetired = migration.SettingsFilesRetired
 
 
 @dataclass
@@ -76,15 +79,25 @@ def with_directory(run):
     return wrapped
 
 
+def check_unpaired():
+    """Check only retirement before planning a retry. Full validation stays in read."""
+    if _snapshot.get() is None:
+        try:
+            migration.paired(backend.default_config_path().absolute().parent)
+        except OSError:
+            # The normal reader handles an inaccessible directory.
+            pass
+
+
 def read(path=None):
     """None means both new files were absent. All other failures are terminal."""
     try:
         if path is None and _snapshot.get() is not None:
             return _snapshot.get()
         root = (backend.default_config_path() if path is None else Path(path)).absolute().parent
-        if not any(migration._present(root / name) for name in migration.NEW):
+        view = migration.read_new_settings(root, optional=True)
+        if view is None:
             return None
-        view = migration.read_new_settings(root)
         names = view.setting.tests.exact_head
         if not names:
             raise ValueError
@@ -101,6 +114,8 @@ def read(path=None):
         kind = {'ssh': backend.BACKEND_EC2, 'ci': backend.BACKEND_GITHUB_HOSTED,
                 'local': backend.BACKEND_LOCAL}[view.places[names[0]]['kind']]
         return Selection(names, kind, view.aliases, hosts)
+    except SettingsFilesRetired:
+        raise
     except Exception:
         raise backend.SelfdevTestBackendError() from None
 
@@ -122,6 +137,8 @@ def display(name):
         return name
     try:
         choice = read()
+    except SettingsFilesRetired:
+        raise
     except backend.SelfdevTestBackendError:
         return name
     return choice.canonical(name) if choice else name

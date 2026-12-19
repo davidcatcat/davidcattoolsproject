@@ -59,7 +59,7 @@ class _TempDirCase(unittest.TestCase):
         box = {}
 
         def target():
-            box['result'] = rrs.read_route_setting(path)
+            box['result'] = rrs.read_legacy_route_setting(path)
 
         worker = threading.Thread(target=target, daemon=True)
         worker.start()
@@ -70,21 +70,21 @@ class _TempDirCase(unittest.TestCase):
 
 class MacDefaultTest(_TempDirCase):
     def test_absent_setting_reports_mac(self):
-        result = rrs.read_route_setting(self.path)
+        result = rrs.read_legacy_route_setting(self.path)
         self.assertEqual(result, {
             'ok': True, 'code': rrs.ROUTE_SETTING_MAC, 'route': rrs.ROUTE_MAC, 'host_entry': None,
         })
 
     def test_absent_setting_as_str_path_reports_mac(self):
-        result = rrs.read_route_setting(str(self.path))
+        result = rrs.read_legacy_route_setting(str(self.path))
         self.assertEqual(result['code'], rrs.ROUTE_SETTING_MAC)
 
     def test_absent_parent_directory_reports_mac(self):
-        result = rrs.read_route_setting(self.root / 'missing' / 'route-setting.json')
+        result = rrs.read_legacy_route_setting(self.root / 'missing' / 'route-setting.json')
         self.assertEqual(result['code'], rrs.ROUTE_SETTING_MAC)
 
     def test_explicit_mac_selection_reports_mac(self):
-        result = rrs.read_route_setting(self.write_json({'route': 'mac'}))
+        result = rrs.read_legacy_route_setting(self.write_json({'route': 'mac'}))
         self.assertEqual(result, {
             'ok': True, 'code': rrs.ROUTE_SETTING_MAC, 'route': rrs.ROUTE_MAC, 'host_entry': None,
         })
@@ -92,37 +92,37 @@ class MacDefaultTest(_TempDirCase):
     def test_reader_writes_nothing(self):
         self.write_json({'route': 'mac'})
         before = sorted(p.name for p in self.root.iterdir())
-        rrs.read_route_setting(self.path)
-        rrs.read_route_setting(self.root / 'absent.json')
+        rrs.read_legacy_route_setting(self.path)
+        rrs.read_legacy_route_setting(self.root / 'absent.json')
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), before)
 
 
 class RemoteSelectionTest(_TempDirCase):
     def test_valid_host_entry_is_returned(self):
         entry = _host_entry()
-        result = rrs.read_route_setting(self.write_json({'route': 'remote', 'host_entry': entry}))
+        result = rrs.read_legacy_route_setting(self.write_json({'route': 'remote', 'host_entry': entry}))
         self.assertTrue(result['ok'])
         self.assertEqual(result['code'], rrs.ROUTE_SETTING_REMOTE)
         self.assertEqual(result['route'], rrs.ROUTE_REMOTE)
         self.assertEqual(result['host_entry'], entry)
 
     def test_returned_entry_passes_the_merged_remote_run_check(self):
-        result = rrs.read_route_setting(self.write_json({'route': 'remote', 'host_entry': _host_entry()}))
+        result = rrs.read_legacy_route_setting(self.write_json({'route': 'remote', 'host_entry': _host_entry()}))
         validated = rdr._validate_host_entry(result['host_entry'])
         self.assertEqual(validated['host'], 'build-host.example')
 
     def test_optional_keys_the_remote_run_accepts_are_kept(self):
         entry = _host_entry(base='/var/tmp', port=None)
-        result = rrs.read_route_setting(self.write_json({'route': 'remote', 'host_entry': entry}))
+        result = rrs.read_legacy_route_setting(self.write_json({'route': 'remote', 'host_entry': entry}))
         self.assertEqual(result['code'], rrs.ROUTE_SETTING_REMOTE)
         self.assertEqual(result['host_entry'], entry)
         rdr._validate_host_entry(result['host_entry'])
 
     def test_returned_entry_is_a_fresh_copy(self):
         self.write_json({'route': 'remote', 'host_entry': _host_entry()})
-        first = rrs.read_route_setting(self.path)
+        first = rrs.read_legacy_route_setting(self.path)
         first['host_entry']['config_dirs']['acct-gamma'] = '/srv/claude/gamma'
-        second = rrs.read_route_setting(self.path)
+        second = rrs.read_legacy_route_setting(self.path)
         self.assertNotIn('acct-gamma', second['host_entry']['config_dirs'])
 
 
@@ -130,7 +130,7 @@ class MalformedSettingTest(_TempDirCase):
     def test_mac_with_extra_key_is_refused(self):
         for extra in ({'host_entry': _host_entry()}, {'note': 'x'}, {'host_entry': None}):
             with self.subTest(extra=sorted(extra)):
-                result = rrs.read_route_setting(self.write_json({'route': 'mac', **extra}))
+                result = rrs.read_legacy_route_setting(self.write_json({'route': 'mac', **extra}))
                 self.assertRefused(result, rrs.ROUTE_SETTING_SHAPE_INVALID)
 
     def test_remote_with_extra_or_missing_key_is_refused(self):
@@ -140,7 +140,7 @@ class MalformedSettingTest(_TempDirCase):
                 {'route': 'remote', 'host': 'build-host.example'},
         ):
             with self.subTest(setting=sorted(setting)):
-                result = rrs.read_route_setting(self.write_json(setting))
+                result = rrs.read_legacy_route_setting(self.write_json(setting))
                 self.assertRefused(result, rrs.ROUTE_SETTING_SHAPE_INVALID)
 
     def test_unknown_or_mistyped_route_is_refused(self):
@@ -154,13 +154,13 @@ class MalformedSettingTest(_TempDirCase):
                 {'host_entry': _host_entry()},
         ):
             with self.subTest(setting=setting):
-                result = rrs.read_route_setting(self.write_json(setting))
+                result = rrs.read_legacy_route_setting(self.write_json(setting))
                 self.assertRefused(result, rrs.ROUTE_SETTING_SHAPE_INVALID)
 
     def test_non_object_top_level_is_refused(self):
         for value in ('mac', ['mac'], None, 1, True):
             with self.subTest(value=value):
-                result = rrs.read_route_setting(self.write_json(value))
+                result = rrs.read_legacy_route_setting(self.write_json(value))
                 self.assertRefused(result, rrs.ROUTE_SETTING_SHAPE_INVALID)
 
     def test_invalid_host_entry_is_refused(self):
@@ -180,7 +180,7 @@ class MalformedSettingTest(_TempDirCase):
                 None,
         ):
             with self.subTest(bad=bad):
-                result = rrs.read_route_setting(self.write_json({'route': 'remote', 'host_entry': bad}))
+                result = rrs.read_legacy_route_setting(self.write_json({'route': 'remote', 'host_entry': bad}))
                 self.assertRefused(result, rrs.ROUTE_SETTING_HOST_ENTRY_INVALID)
 
     def test_invalid_json_is_refused(self):
@@ -196,7 +196,7 @@ class MalformedSettingTest(_TempDirCase):
                 b'[' * 30000 + b']' * 30000,
         ):
             with self.subTest(raw=raw[:40]):
-                result = rrs.read_route_setting(self.write_raw(raw))
+                result = rrs.read_legacy_route_setting(self.write_raw(raw))
                 self.assertRefused(result, rrs.ROUTE_SETTING_JSON_INVALID)
 
     def test_nesting_past_the_depth_bound_is_json_invalid(self):
@@ -208,28 +208,28 @@ class MalformedSettingTest(_TempDirCase):
                 b'{' * depth,
         ):
             with self.subTest(raw=raw[:40]):
-                result = rrs.read_route_setting(self.write_raw(raw))
+                result = rrs.read_legacy_route_setting(self.write_raw(raw))
                 self.assertRefused(result, rrs.ROUTE_SETTING_JSON_INVALID)
 
     def test_nesting_at_the_depth_bound_reaches_the_shape_check(self):
         depth = rrs.MAX_JSON_DEPTH
-        result = rrs.read_route_setting(self.write_raw(b'[' * depth + b']' * depth))
+        result = rrs.read_legacy_route_setting(self.write_raw(b'[' * depth + b']' * depth))
         self.assertRefused(result, rrs.ROUTE_SETTING_SHAPE_INVALID)
 
     def test_brackets_inside_strings_do_not_count_toward_depth(self):
         text = '[' * (rrs.MAX_JSON_DEPTH * 2) + '\\"'
-        result = rrs.read_route_setting(self.write_json({'route': 'mac', 'note': text}))
+        result = rrs.read_legacy_route_setting(self.write_json({'route': 'mac', 'note': text}))
         self.assertRefused(result, rrs.ROUTE_SETTING_SHAPE_INVALID)
 
     def test_oversized_file_is_refused(self):
         filler = 'x' * (rrs.MAX_SETTING_BYTES + 1)
-        result = rrs.read_route_setting(self.write_json({'route': 'mac', 'pad': filler}))
+        result = rrs.read_legacy_route_setting(self.write_json({'route': 'mac', 'pad': filler}))
         self.assertRefused(result, rrs.ROUTE_SETTING_TOO_LARGE)
 
     def test_invalid_path_argument_is_refused(self):
         for bad in ('', 'relative/route-setting.json', None, 7, b'/tmp/x', '/tmp/a\x00b'):
             with self.subTest(bad=bad):
-                self.assertRefused(rrs.read_route_setting(bad), rrs.ROUTE_SETTING_PATH_INVALID)
+                self.assertRefused(rrs.read_legacy_route_setting(bad), rrs.ROUTE_SETTING_PATH_INVALID)
 
 
 class NonRegularPathTest(_TempDirCase):
@@ -288,30 +288,30 @@ class UnreadableSettingTest(_TempDirCase):
     def test_open_failure_is_refused_not_mac(self):
         self.write_json({'route': 'mac'})
         with mock.patch.object(rrs.os, 'open', side_effect=PermissionError()):
-            result = rrs.read_route_setting(self.path)
+            result = rrs.read_legacy_route_setting(self.path)
         self.assertRefused(result, rrs.ROUTE_SETTING_UNREADABLE)
 
     def test_file_vanishing_after_lstat_is_refused_not_mac(self):
         self.write_json({'route': 'mac'})
         with mock.patch.object(rrs.os, 'open', side_effect=FileNotFoundError()):
-            result = rrs.read_route_setting(self.path)
+            result = rrs.read_legacy_route_setting(self.path)
         self.assertRefused(result, rrs.ROUTE_SETTING_UNREADABLE)
 
     def test_lstat_failure_other_than_absent_is_refused(self):
         with mock.patch.object(rrs.os, 'lstat', side_effect=PermissionError()):
-            result = rrs.read_route_setting(self.path)
+            result = rrs.read_legacy_route_setting(self.path)
         self.assertRefused(result, rrs.ROUTE_SETTING_UNREADABLE)
 
     def test_parent_that_is_a_file_is_refused(self):
         parent = self.root / 'not-a-dir'
         parent.write_text('x', encoding='utf-8')
-        result = rrs.read_route_setting(parent / 'route-setting.json')
+        result = rrs.read_legacy_route_setting(parent / 'route-setting.json')
         self.assertRefused(result, rrs.ROUTE_SETTING_UNREADABLE)
 
     def test_read_failure_is_refused(self):
         self.write_json({'route': 'mac'})
         with mock.patch.object(rrs.os, 'read', side_effect=OSError()):
-            result = rrs.read_route_setting(self.path)
+            result = rrs.read_legacy_route_setting(self.path)
         self.assertRefused(result, rrs.ROUTE_SETTING_UNREADABLE)
 
     def test_file_swapped_after_lstat_is_refused(self):
@@ -320,14 +320,14 @@ class UnreadableSettingTest(_TempDirCase):
         self.write_json({'route': 'mac'})
         other_info = os.lstat(other)
         with mock.patch.object(rrs.os, 'lstat', return_value=other_info):
-            result = rrs.read_route_setting(self.path)
+            result = rrs.read_legacy_route_setting(self.path)
         self.assertRefused(result, rrs.ROUTE_SETTING_CHANGED)
 
     def test_file_owned_by_another_user_is_refused(self):
         self.write_json({'route': 'mac'})
         owner = os.lstat(self.path).st_uid
         with mock.patch.object(rrs.os, 'getuid', return_value=owner + 1):
-            result = rrs.read_route_setting(self.path)
+            result = rrs.read_legacy_route_setting(self.path)
         self.assertRefused(result, rrs.ROUTE_SETTING_NOT_OWNED)
 
 

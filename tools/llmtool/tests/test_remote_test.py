@@ -82,12 +82,12 @@ class RemoteTestTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.config = Path(self.temp.name) / 'remote-test.json'
-        self.config.write_text(json.dumps({
+        from test_settings_migration import write_hosts
+        self.config = Path(self.temp.name) / 'places.json'
+        write_hosts(self.config, {
             'host': 'ec2.example.org', 'user': 'runner',
             'repo_path': '/home/runner/project', 'python': '/usr/bin/python3',
-        }))
-        self.config.chmod(0o600)
+        })
         self.store = Store()
         self.calls = []
 

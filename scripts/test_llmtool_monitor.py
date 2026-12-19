@@ -6232,7 +6232,7 @@ class OfficeViewTests(unittest.TestCase):
 
     def test_ec2_worker_never_follows_a_linked_task_file_to_the_config(self):
         home = Path(tempfile.mkdtemp(dir=self.tmp.name))
-        config = home / "remote-test.json"
+        config = home / "places.json"
         # shaped like a task record, so it would be shown if it were ever read
         config.write_text(json.dumps({
             "host": "example-host", "user": "ec2-user", "repo_path": "/srv/repo",
@@ -6260,9 +6260,14 @@ class OfficeViewTests(unittest.TestCase):
     def test_ec2_worker_without_records_never_reads_the_remote_config(self):
         home = Path(tempfile.mkdtemp(dir=self.tmp.name))
         (home / ".config" / "llmtool").mkdir(parents=True)
-        (home / ".config" / "llmtool" / "remote-test.json").write_text(json.dumps(
-            {"host": "example-host", "user": "ec2-user", "repo_path": "/srv/repo",
-             "python": "/usr/bin/python3"}), encoding="utf-8")
+        root = home / ".config" / "llmtool"
+        host = {"host": "example-host", "user": "ec2-user", "repo_path": "/srv/repo",
+                "python": "/usr/bin/python3", "id": "ec2-1", "kind": "ssh", "capacity": 1,
+                "routes": {"claude": {"executable": "/dev/null", "signin": "/dev/null"}}}
+        for name, data in (("places.json", {"places": [host]}),
+                           ("deployment.json", {"roles": {}, "tests": {"exact_head": ["ec2-1"]}})):
+            (root / name).write_text(json.dumps(data), encoding="utf-8")
+            (root / name).chmod(0o600)
         tasks = self._remote_tasks(("plain", {"task_id": self.TASK, "state": "WAITING_PM"}, 60))
         with patch.dict(os.environ, {"HOME": str(home)}):
             row, text = self._ec2(tasks=tasks)

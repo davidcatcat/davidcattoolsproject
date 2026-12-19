@@ -59,6 +59,26 @@ class ExactHeadTests(unittest.TestCase):
                 ref='refs/pull/425/head', modules=('test_remote_test',),
                 store=self.store, transport=self.transport, **options)
 
+    def test_unpaired_old_settings_stop_every_test_backend_before_launch(self):
+        from llmtool import task_submission_cli
+        for name in settings_migration.RETIRED:
+            with self.subTest(name=name), patch.object(remote_test, '_run_local') as local_run, \
+                    patch.object(remote_test, '_run_hosted') as hosted_run:
+                path = self.root / name
+                path.symlink_to(self.root / 'absent')
+                for options in ({}, {'hosted': True}, {'local': True}):
+                    result = self.attempt(**options)
+                    self.assertEqual(result['code'], 'SETTINGS_FILES_RETIRED')
+                    self.assertFalse(result['persisted'])
+                refusal = task_submission_cli._remote_test_host_refusal('task', 'ec2-1')
+                self.assertEqual(refusal['codes'], ['SETTINGS_FILES_RETIRED'])
+                abandoned = task_submission_cli._abandon_hosted_start(SimpleNamespace(), None)
+                self.assertEqual(abandoned['code'], 'SETTINGS_FILES_RETIRED')
+                local_run.assert_not_called()
+                hosted_run.assert_not_called()
+                self.transport.assert_not_called()
+                path.unlink()
+
     def test_first_and_next_ssh_follow_exact_head_and_write_only_ids(self):
         order = ['test-4', 'west', 'test-1']
         self.pair([place('test-1', **machine('one')), place('test-4', **machine('four')),
@@ -82,10 +102,9 @@ class ExactHeadTests(unittest.TestCase):
             self.assertNotIn(private, json.dumps([first, second, summary, self.store.task]))
 
     def test_old_attempt_and_alias_are_one_place_on_repeat(self):
-        self.write('remote-test.json', machine('one'))
+        self.pair([place('ec2-1', **machine('one'))], ['ec2-1'])
         self.transport.side_effect = OSError('offline')
         self.assertEqual(self.attempt()['outcome']['host'], 'ec2-1')
-        (self.root / 'remote-test.json').unlink()
         self.pair([place('test-1', **machine('one')), place('test-2', **machine('two'))],
                   ['test-1', 'test-2'])
         old = self.store.task['remote_test_outcomes'][0]
@@ -101,9 +120,12 @@ class ExactHeadTests(unittest.TestCase):
                                                dict(machine('four'), name='ec2-4')]},
                  ['ec2-1', 'ec2-4'], 'ec2-4')):
             self.write('remote-test.json', config)
-            self.assertEqual(backend.read_backend(), 'ec2')
-            name, hosts = remote_test._hosts_config()
+            name, hosts = task_store.read_legacy_remote_test_hosts(self.root / 'remote-test.json')
             self.assertEqual((name, list(hosts)), (default, order))
+            (self.root / 'remote-test.json').unlink()
+            self.pair([place(key, **entry) for key, entry in hosts.items()],
+                      [default] + [key for key in order if key != default])
+            self.assertEqual(backend.read_backend(), 'ec2')
             self.assertEqual(self.attempt()['host'], default)
         task_store._validate_remote_test_receipts(self.store.task)
 
