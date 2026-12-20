@@ -107,9 +107,16 @@ jobs:
           ai_loop=false
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             paths="$RUNNER_TEMP/changed-paths"
-            git diff --no-ext-diff --no-renames --name-only -z "$BASE_SHA" "$EXPECTED_SHA" -- > "$paths"
-            flags=$(python3 -I -B tools/llmtool/scripts/ci_path_classes.py --linux-flags "$paths")
-            read -r code docs gateway ai_loop <<< "$flags"
+            if python3 -I -B tools/llmtool/scripts/ci_changed_paths.py --base "$BASE_SHA" --head "$EXPECTED_SHA" --format nul > "$paths"; then
+              flags=$(python3 -I -B tools/llmtool/scripts/ci_path_classes.py --linux-flags "$paths")
+              read -r code docs gateway ai_loop <<< "$flags"
+            else
+              echo "::notice::changed paths were unavailable; running the full set"
+              code=true
+              docs=true
+              if [ -d tools/api-agent-gateway ]; then gateway=true; fi
+              if [ -d tools/ai-loop ]; then ai_loop=true; fi
+            fi
           else
             code=true
             docs=true

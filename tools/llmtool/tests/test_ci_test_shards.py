@@ -427,7 +427,20 @@ class CiTestShardsTests(unittest.TestCase):
             bin_dir = temp / "bin"
             bin_dir.mkdir()
             git_stub = bin_dir / "git"
-            git_stub.write_text("#!/bin/sh\ncat \"$CLASSIFY_PATHS\"\n", encoding="utf-8")
+            fake_sha = "0123456789abcdef0123456789abcdef01234567"
+            git_stub.write_text(
+                "#!/bin/sh\n"
+                'case "$1" in\n'
+                f'  rev-parse) echo "{fake_sha}" ;;\n'
+                f'  merge-base) echo "{fake_sha}" ;;\n'
+                "  diff)\n"
+                '    if [ -n "${CLASSIFY_GIT_FAIL:-}" ]; then exit 1; fi\n'
+                '    cat "$CLASSIFY_PATHS"\n'
+                "    ;;\n"
+                "  *) exit 1 ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
             git_stub.chmod(0o755)
             for paths, expected in cases:
                 with self.subTest(paths=paths):
@@ -442,8 +455,8 @@ class CiTestShardsTests(unittest.TestCase):
                             "GITHUB_OUTPUT": str(output_file),
                             "RUNNER_TEMP": directory,
                             "CLASSIFY_PATHS": str(paths_file),
-                            "BASE_SHA": "base",
-                            "EXPECTED_SHA": "head",
+                            "BASE_SHA": fake_sha,
+                            "EXPECTED_SHA": fake_sha,
                         }
                     )
                     subprocess.run(
@@ -459,6 +472,47 @@ class CiTestShardsTests(unittest.TestCase):
                         for line in output_file.read_text(encoding="utf-8").splitlines()
                     )
                     self.assertEqual((result["code"] == "true", result["docs"] == "true"), expected)
+            with self.subTest(changed_paths_unavailable=True):
+                paths_file = temp / "input-paths"
+                paths_file.write_bytes(b"tools/llmtool/README.md\0")
+                output_file = temp / "github-output"
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "PATH": f"{bin_dir}{os.pathsep}{env['PATH']}",
+                        "GITHUB_EVENT_NAME": "pull_request",
+                        "GITHUB_OUTPUT": str(output_file),
+                        "RUNNER_TEMP": directory,
+                        "CLASSIFY_PATHS": str(paths_file),
+                        "BASE_SHA": fake_sha,
+                        "EXPECTED_SHA": fake_sha,
+                        "CLASSIFY_GIT_FAIL": "1",
+                    }
+                )
+                completed = subprocess.run(
+                    ["bash", "-c", classify_script],
+                    cwd=TOOLS_ROOT.parent.parent,
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                result = dict(
+                    line.split("=", 1)
+                    for line in output_file.read_text(encoding="utf-8").splitlines()
+                )
+                self.assertEqual(
+                    (
+                        result["code"],
+                        result["docs"],
+                        result["gateway"],
+                        result["ai_loop"],
+                    ),
+                    ("true", "true", "true", "true"),
+                )
+                self.assertEqual(completed.stdout.count("::notice::"), 1)
+                self.assertIn("changed paths were unavailable", completed.stdout)
+                self.assertIn("full set", completed.stdout)
         self.assertIn(
             'unittest discover -s tools/llmtool/tests -p "$module" < /dev/null',
             workflow,
