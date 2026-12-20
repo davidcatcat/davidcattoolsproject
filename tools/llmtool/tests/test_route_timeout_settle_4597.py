@@ -63,8 +63,17 @@ class _TimeoutSettleCases:
     TIMEOUT_CODE = None
 
     _git = codex_fixture.CodexDelegateTests._git
-    _completion_git = staticmethod(codex_fixture.CodexDelegateTests._completion_git)
     _registered_worktree = codex_fixture.CodexDelegateTests._registered_worktree
+
+    @staticmethod
+    def _completion_git(root, args, *, limit=1024 * 1024, allow_exit_1=False,
+                        return_exit_code=False):
+        try:
+            return codex_fixture.CodexDelegateTests._completion_git(
+                root, args, limit=limit, allow_exit_1=allow_exit_1,
+                return_exit_code=return_exit_code)
+        except AssertionError as exc:
+            raise LLMToolError(str(exc)) from None
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='timeout-settle-4597-')
@@ -105,9 +114,7 @@ class _TimeoutSettleCases:
                                partial_work_override=None):
         def timeout_runner(*_args):
             if move_head:
-                (self.root / 'moved.txt').write_text('committed during the run\n')
-                self._git('add', 'moved.txt')
-                self._git('commit', '-m', 'moved during the run')
+                self._git('commit', '--allow-empty', '-m', 'moved during the run')
             if edit_mode in ('inside', 'outside'):
                 (self.root / 'src.py').write_text(EDITED)
             if edit_mode == 'outside':
