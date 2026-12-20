@@ -24,6 +24,7 @@ AGY is a PM-selected llmtool direct Developer route: `llmtool task delegate --pr
 Put these in the prompt. AGY also reads this skill and the repository `AGENTS.md`.
 
 - Edit only the files the Task lists. Do not run any Git command that writes (commit, add, stash, checkout, branch, tag, reset, rebase, push, config); reading with `git diff`, `git log` or `git status` is fine.
+- On the Mac an AGY run has no working command tool because the sandbox refuses the terminal it needs (issue 4691), so AGY must not plan on running commands, read-only Git included, must read files directly, and must report as `UNKNOWN` anything only a command could show.
 - Do not delete, merge or skip tests. Do not loosen assertions. Do not mock or replace the production behavior a test exists to check. One real check per behavior must remain.
 - Do not edit credentials, provider configuration, `worker-dispatch.json` or files outside the D6.
 - On a permission denial, report it; do not broaden permissions, change modes or ask for an uncontained retry.

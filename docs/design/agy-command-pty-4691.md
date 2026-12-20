@@ -137,3 +137,30 @@ Leave both `AgyRoute.build_argv` (`--sandbox`) and `SandboxExecBoundary._profile
   - Unit test `SandboxExecBoundary.verify` with a fake runner when `allow_pty=True` (verifying the PTY probe is executed and affects `verified`).
   - Unit test `AgyRoute.configure_boundary` (verifying `allow_pty=True` on `SandboxExecBoundary` without mutating the input instance, and pass-through for `UnsupportedBoundary`).
   - Real-Mac acceptance run (per `write_boundary.py` docstring) confirming `SandboxExecBoundary.verify` passes with `allow_pty=True` and AGY `run_command` succeeds in a D6 worktree.
+
+---
+
+## 6. Probe result and ruling
+
+The Section 3 read-only probe ran on the real Mac on 2026-12-21, on `main` at `1b5948da`.
+
+### Part A — `SandboxExecBoundary._profile` under `sandbox-exec`
+
+The Python `pty.openpty()` check ran directly under `sandbox-exec` with `stdin` closed/null, against the real profile from `tools/llmtool/llmtool/developer_routes/write_boundary.py` `SandboxExecBoundary._profile`:
+
+| Profile variant | Result |
+| --- | --- |
+| No sandbox | Opened a PTY. |
+| Base `SandboxExecBoundary._profile` | Failed with `OSError: out of pty devices`. |
+| Base profile + the three Option (1) rules (`(allow pseudo-tty)`, `(allow file-write* (literal "/dev/ptmx"))`, `(allow file-ioctl (literal "/dev/ptmx"))`) | Failed the same way: `OSError: out of pty devices`. |
+| Base profile + the three Option (1) rules + a `/dev/ttys*` write wildcard | Opened a PTY. |
+
+The Python start check passed under every profile variant.
+
+### Part B — AGY `--sandbox` outside `sandbox-exec`
+
+Inconclusive. AGY stopped with status `ERROR` before any `run_command`, and its log said the auth mode was unspecified, so the probe never observed AGY's own sandbox open or refuse a PTY.
+
+### Ruling: Option (3)
+
+Option (1) works only with a `/dev/ttys*` write wildcard, which Section 4 says would expose other sessions' terminals. Part B cannot change that outcome, because if AGY's own sandbox also blocked PTYs, Option (1) would not be enough either. Ruling: **Option (3)** — no change; AGY runs are told they have no command tool (file edits only, with the PM/workflow running commands and tests). A controlled wrapper that allocates the PTY outside the sandbox stays a possible later design and is not part of this ruling.
