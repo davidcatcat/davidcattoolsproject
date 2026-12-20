@@ -532,7 +532,14 @@ class ClaudeFailureEvidenceTests(unittest.TestCase):
         self.assertEqual(status, 1)
         developer = store.get(_TASK_ID)['developer']
         self.assertEqual(developer['error_code'], 'CLAUDE_TIMEOUT')
-        self.assertIsNone(developer['execution'])
+        execution = developer['execution']
+        self.assertIsInstance(execution, dict)
+        self.assertEqual(execution['status'], 'BLOCKED')
+        self.assertEqual(execution['cleanup_status'], 'CONFIRMED')
+        self.assertIsNone(execution['process_exit_code'])
+        self.assertIsNone(execution['stdout_sha256'])
+        self.assertIsInstance(execution['elapsed_ms'], int)
+        self.assertGreaterEqual(execution['elapsed_ms'], 0)
         self.assertNotIn(_EVIDENCE, developer)
 
     def test_successful_run_is_unchanged(self):
