@@ -79,3 +79,15 @@ gh run view <RUN_ID> --log-failed
 - 只保留在 head 失敗、在 base 通過的模組；在兩者都失敗的模組視為環境或既有問題。
 - 列出完全被 skip 的模組及其 skip 原因。
 - 通過之後，檢查測試機的實際 home 是否有測試留下的檔案，只移除那些檔案。
+
+## 9. 新增測試模組讓 `test_fixture_check` 在一個 Linux offline 分片失敗
+
+**症狀：** 加入含看起來像 credential 或 token 的字串常數（例如 password、API key、token）的新測試模組的 pull request，會讓 Linux CI 的 Offline 測試分片在 `test_fixture_check` 中有一個分片失敗，並指出新模組與其所在的行。2026-12-20 有 PR #4666 以此方式失敗，當時的修正是規格更正：把新模組列入 `SCREEN_TOOL_TEST_MODULES`，並在每個 sample 正上方放上 label。
+
+**曾經原因：** `test_fixture_check` 的測試 `test_repository_check_passes_against_real_baseline` 會解析（但不匯入）每個測試模組，逐一模組統計「合併後」看起來像 credential 或 token 的字串常數；當某模組的數目超過 `tools/llmtool/tests/fixture_check_baseline.json` 中它的項目就失敗（沒有項目的模組以 0 計）。測試螢幕本身的模組列在 `tools/llmtool/scripts/fixture_check.py` 的 `SCREEN_TOOL_TEST_MODULES` 中（例如 `test_test_output_excerpts`、`test_high_debug`）；在被列出的模組中，若 sample 正上一行是 `fixture_check.py` 定義為 `LABEL` 的 label comment，該 sample 就不計入，但 label 在未被列出的模組中沒有效果。baseline 檔案記錄的是舊債，方向是縮小，不該調高。
+
+**處理：**
+- 若該模組測試螢幕：把它加入 `scripts/fixture_check.py` 的 `SCREEN_TOOL_TEST_MODULES`（`scripts/fixture_check.py` 需在 Task 的 write list 中），並在每個 sample 正上方放一列 label。
+- 不要調高 `tools/llmtool/tests/fixture_check_baseline.json` 中該模組的數目。
+- 不要只在執行期建立 sample 以規避檢查。
+- 不測試螢幕的模組根本不應持有這樣的 sample。
