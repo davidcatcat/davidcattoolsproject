@@ -13645,6 +13645,12 @@ def _direct_recovery_binding(args, record, developer, identity):
         registration, snapshot = _delegate_d6_binding(args, **_binding_project(record))
     except Exception as exc:
         _reraise_project_refusal(exc)
+        # #4708: a D6 holding uncommitted edits (the unclean-tree code of
+        # _d6_binding_refusal_code) has its own refusal, so an interrupted run
+        # that edited files is not shown as a binding fault. Like the generic
+        # refusal it comes before any Task or D6 write; nothing is settled.
+        if _d6_binding_refusal_code(exc) == _D6_TREE_NOT_CLEAN:
+            raise LLMToolError('DIRECT_CHILD_D6_TREE_NOT_CLEAN') from None
         raise LLMToolError('DIRECT_CHILD_D6_BINDING_UNVERIFIED') from None
     completion = record.get('completion') or {}
     executor = developer.get('executor_task_id') or completion.get('executor_task_id')
