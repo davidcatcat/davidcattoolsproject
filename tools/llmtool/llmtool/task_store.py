@@ -6271,11 +6271,15 @@ class TaskStore:
 
     @staticmethod
     def _unique_pairs(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                _fail()
-            result[key] = value
+        # #4380: one C-level dict build, then a size check. dict() keeps the
+        # first-seen key order, so with no repeated key the result is the same
+        # dict, in the same order, as the old per-key loop; any repeated key
+        # (equal value or not) makes the dict smaller and is refused as before.
+        if type(pairs) is not list:
+            pairs = list(pairs)
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            _fail()
         return result
 
     @staticmethod
