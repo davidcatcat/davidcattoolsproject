@@ -80,6 +80,11 @@ def _sensitive_jwt(text):
     # segment, never the remaining source from every overlapping eyJ start.
     # _JWT_START enforces the header boundary; the fallback tail boundary
     # requires an adjacent non-ASCII word character at the final segment end.
+    # Exact pre-check (#4380): a True answer needs a dot after a segment and a
+    # _JWT_START hit inside a segment. That bounded search sees the same
+    # lookbehind as an unbounded search, so no hit anywhere means False.
+    if '.' not in text or _JWT_START.search(text) is None:
+        return False
     previous_end, first, second = None, False, False
     for segment in _JWT_SEGMENT.finditer(text):
         start, end = segment.span()
@@ -100,6 +105,9 @@ def _sensitive_url(text):
     # Authorities end at whitespace or '/', so these additional scans cannot
     # overlap beyond the ':' of a subsequent URL delimiter. Keep arbitrary
     # scheme/userinfo lengths and the original conservative credential check.
+    # Exact pre-check (#4380): a True answer needs '://' after a scheme run.
+    if '://' not in text:
+        return False
     for scheme in _URL_SCHEME.finditer(text):
         start = scheme.end()
         if not text.startswith('://', start):
@@ -121,6 +129,9 @@ def _emitted_sensitive(text):
     # The CLI prints ensure_ascii JSON. Its backslash escape of a non-ASCII word
     # character can add a word boundary that the Unicode-aware string lacks.
     # Escape only non-ASCII here: escaping LF/TAB would merge separate tokens.
+    # ASCII text escapes to itself, so its second pass cannot differ (#4380).
+    if text.isascii():
+        return _sensitive(text)
     return _sensitive(text) or _sensitive(text.encode('ascii', 'backslashreplace').decode('ascii'))
 
 

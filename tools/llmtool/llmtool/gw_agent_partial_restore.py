@@ -33,6 +33,10 @@ report them.
 #4353: the same step settles a Codex Developer run that ended BLOCKED with
 edits in its write paths (``settle_codex_blocked``), saving them to their own
 private directory, so the D6 is clean for the next dispatch.
+
+#4597: a Claude, AGY or OpenCode run stopped by a Developer card marker with
+edits in its write paths is settled the same way (``settle_marker_blocked``),
+each route with its own private directory and cause codes.
 """
 
 import hashlib
@@ -269,7 +273,8 @@ def partial_state_path(store, task_id, assignment_id, *, directory_name=PARTIAL_
     """The private file a Task run's saved partial diff is kept in."""
     if (type(task_id) is not str or _ID.fullmatch(task_id) is None or
             type(assignment_id) is not str or _ID.fullmatch(assignment_id) is None or
-            directory_name not in (PARTIAL_DIR_NAME, CODEX_BLOCKED_DIR_NAME)):
+            directory_name not in (PARTIAL_DIR_NAME, CODEX_BLOCKED_DIR_NAME,
+                                   *_MARKER_BLOCKED_DIR_NAMES)):
         raise _Refused('SETTLE_INPUT_INVALID')
     root = getattr(store, 'root', None)
     if root is None:
@@ -471,14 +476,79 @@ def settle_codex_blocked(store, *, task_id, assignment_id, root, start_head,
     be sensitive, a save that failed) leaves every file as the run left it.
     Paths outside ``write_paths`` are never read or written here. Never raises.
     """
+    return _settle_blocked(
+        store, CODEX_BLOCKED_DIR_NAME, CODEX_BLOCKED_EDITS_SAVED, CODEX_BLOCKED_D6_DIRTY,
+        task_id=task_id, assignment_id=assignment_id, root=root, start_head=start_head,
+        write_paths=write_paths, run_ended=run_ended)
+
+
+def _settle_blocked(store, directory_name, saved_cause, dirty_cause, *, task_id,
+                    assignment_id, root, start_head, write_paths, run_ended):
+    """The blocked-run settle shared by Codex (#4353) and the marker stops (#4597)."""
     outcome, detail = _settle(
         store, task_id=task_id, assignment_id=assignment_id, root=root,
         start_head=start_head, write_paths=write_paths, restore=run_ended is True,
-        directory_name=CODEX_BLOCKED_DIR_NAME)
+        directory_name=directory_name)
     if outcome == 'CLEAN':
         return None
     if outcome == 'SETTLED':
-        return CODEX_BLOCKED_EDITS_SAVED, detail[1]
+        return saved_cause, detail[1]
     if outcome == 'KEPT':
-        return CODEX_BLOCKED_D6_DIRTY, CODEX_RUN_END_UNCONFIRMED
-    return CODEX_BLOCKED_D6_DIRTY, detail
+        return dirty_cause, CODEX_RUN_END_UNCONFIRMED
+    return dirty_cause, detail
+
+
+# #4597: a Claude, AGY or OpenCode run whose final reply starts with a Developer
+# card marker (BLOCKED: or SPEC_MISMATCH:) and that left edits in its write
+# paths is settled as a blocked Codex run is: under the same conditions its
+# edits are saved, each route in its own private directory beside the Task
+# store, and the D6 is put back to the commit the run started from; otherwise
+# the D6 is left as the run left it and the route's D6_DIRTY cause is recorded.
+CLAUDE_BLOCKED_DIR_NAME = 'claude-blocked-diffs'
+AGY_BLOCKED_DIR_NAME = 'agy-blocked-diffs'
+OPENCODE_BLOCKED_DIR_NAME = 'opencode-blocked-diffs'
+CLAUDE_BLOCKED_EDITS_SAVED = 'CLAUDE_BLOCKED_EDITS_SAVED'
+CLAUDE_BLOCKED_D6_DIRTY = 'CLAUDE_BLOCKED_D6_DIRTY'
+AGY_BLOCKED_EDITS_SAVED = 'AGY_BLOCKED_EDITS_SAVED'
+AGY_BLOCKED_D6_DIRTY = 'AGY_BLOCKED_D6_DIRTY'
+OPENCODE_BLOCKED_EDITS_SAVED = 'OPENCODE_BLOCKED_EDITS_SAVED'
+OPENCODE_BLOCKED_D6_DIRTY = 'OPENCODE_BLOCKED_D6_DIRTY'
+# Route profile: (save directory, edits-saved cause, D6-dirty cause).
+MARKER_BLOCKED_ROUTES = {
+    'claude': (CLAUDE_BLOCKED_DIR_NAME, CLAUDE_BLOCKED_EDITS_SAVED, CLAUDE_BLOCKED_D6_DIRTY),
+    'agy': (AGY_BLOCKED_DIR_NAME, AGY_BLOCKED_EDITS_SAVED, AGY_BLOCKED_D6_DIRTY),
+    'opencode': (OPENCODE_BLOCKED_DIR_NAME, OPENCODE_BLOCKED_EDITS_SAVED,
+                 OPENCODE_BLOCKED_D6_DIRTY),
+}
+_MARKER_BLOCKED_DIR_NAMES = tuple(entry[0] for entry in MARKER_BLOCKED_ROUTES.values())
+
+
+def marker_blocked_state_path(store, route, task_id, assignment_id):
+    """The private file a marker-stopped run's saved edits are kept in (#4597)."""
+    if route not in MARKER_BLOCKED_ROUTES:
+        raise _Refused('SETTLE_INPUT_INVALID')
+    return partial_state_path(store, task_id, assignment_id,
+                              directory_name=MARKER_BLOCKED_ROUTES[route][0])
+
+
+def settle_marker_blocked(store, *, route, task_id, assignment_id, root, start_head,
+                          write_paths, run_ended):
+    """#4597: save and put back a marker-stopped run's edits in its write paths.
+
+    ``route`` is 'claude', 'agy' or 'opencode'. Returns None when no write path
+    holds an edit (the record stays as on main), (the route's EDITS_SAVED
+    cause, diff sha256) when the edits were saved to
+    marker_blocked_state_path and the write paths are back at ``start_head``,
+    or (the route's D6_DIRTY cause, reason) when the settle was not done.
+    The conditions are settle_codex_blocked's: only ``run_ended`` exactly True
+    lets anything be touched, a moved HEAD is never put back, and paths
+    outside ``write_paths`` are never read or written. Never raises.
+    """
+    entry = MARKER_BLOCKED_ROUTES.get(route) if type(route) is str else None
+    if entry is None:
+        return None
+    directory_name, saved_cause, dirty_cause = entry
+    return _settle_blocked(
+        store, directory_name, saved_cause, dirty_cause, task_id=task_id,
+        assignment_id=assignment_id, root=root, start_head=start_head,
+        write_paths=write_paths, run_ended=run_ended)
