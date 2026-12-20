@@ -104,3 +104,13 @@ gh run view <RUN_ID> --log-failed
 - 在新的 head 上重新執行 CI；若變更觸及 sensitive path，在新的 head 上重新執行需要的 security review。
 - 重跑（rerun）只對不存在於 head 的失敗有效，例如 runner capacity；對頭上有壞檔案的情況，不要在上面花任何修復功夫。
 - `gh pr update-branch` 同時讓落後 main 的純文件 pull request 停止執行 Linux code shards：classify step 比較 pull request head 與 main 的 tip（[Issue #4680](https://github.com/davidcatcat/davidcattoolsproject/issues/4680)）。
+
+## 11. Linux 通過，Mac CI 在 setUp 以 `TASK_STORE_UNAVAILABLE` 出錯
+
+**症狀：** 在未解析臨時目錄路徑之下建立 `TaskStore`（`tools/llmtool/task_store.py` 的 `TaskStore`）的測試，會 Linux 通過、在 Mac CI 以 `TASK_STORE_UNAVAILABLE` 於 setUp 出錯。2026-12-20 的 [PR #4696](https://github.com/davidcatcat/davidcattoolsproject/pull/4696)（`tools/llmtool/tests/test_usage_export_4139.py`）四個測試都在 Mac CI 的 setUp 出錯；先前 [PR #4684](https://github.com/davidcatcat/davidcattoolsproject/pull/4684)（commit [7f2988ab](https://github.com/davidcatcat/davidcattoolsproject/commit/7f2988ab)）修正的 `tools/llmtool/tests/test_completion_evidence_cap_4648.py` 是同一案例。
+
+**曾經原因：** `tools/llmtool/task_store.py` 的 `TaskStore` 開啟 store root 時以 `O_NOFOLLOW` 一次開啟一個 path component，root 路徑若經過符號連結就會失敗為 `TASK_STORE_UNAVAILABLE`。macOS 的預設臨時目錄在 `/var` 之下，而 `/var` 是指向 `/private/var` 的符號連結；Linux 上不是，所以同一測試在 Linux CI 通過、在 Mac CI 出錯。
+
+**處理：**
+- 建立 store path 之前先解析臨時目錄路徑，如同 `tools/llmtool/tests/test_completion_evidence_cap_4648.py` 的 `setUp` 所做的。
+- 檢查同一模組中其他以臨時目錄建立 store 的路徑。
