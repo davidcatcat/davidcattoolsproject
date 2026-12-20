@@ -93,6 +93,7 @@ TREEGUARD_ANSWER_LIMIT = 64 * 1024
 TREEGUARD_TIMEOUT_SECONDS = 600
 TREEGUARD_CREATED_FIELD = "treeguard_created"
 TREEGUARD_CREATE_REFUSED = "D6_TREEGUARD_CREATE_REFUSED"
+TREEGUARD_REFUSAL_CODE_RE = re.compile(r"[A-Z0-9_]{1,64}\Z")
 TREEGUARD_CREATE_UNTRUSTED = "D6_TREEGUARD_CREATE_UNTRUSTED"
 TREEGUARD_CREATE_TIMEOUT = "D6_TREEGUARD_CREATE_TIMEOUT"
 TREEGUARD_CREATE_UNAVAILABLE = "D6_TREEGUARD_CREATE_UNAVAILABLE"
@@ -136,13 +137,14 @@ PROJECT_PROGRAM_CONFIG_RE = re.compile(
 class LifecycleError(Exception):
     """Stable, sanitized D6 lifecycle rejection."""
 
-    def __init__(self, code):
+    def __init__(self, code, detail=None):
         super().__init__(code)
         self.code = code
+        self.detail = detail
 
 
-def _stop(code):
-    raise LifecycleError(code)
+def _stop(code, detail=None):
+    raise LifecycleError(code, detail)
 
 
 class TrustError(Exception):
@@ -564,7 +566,11 @@ def _treeguard_create(canonical_root, task_id, root, branch, base_sha, treeguard
     if classified.verdict == answer.DONE:
         return
     if classified.verdict == answer.REFUSED:
-        _stop(TREEGUARD_CREATE_REFUSED)
+        refusal_code = classified.code
+        detail = (refusal_code
+                  if type(refusal_code) is str and
+                  TREEGUARD_REFUSAL_CODE_RE.fullmatch(refusal_code) else None)
+        _stop(TREEGUARD_CREATE_REFUSED, detail)
     _stop(TREEGUARD_CREATE_UNTRUSTED)
 
 
@@ -4374,6 +4380,8 @@ def _main(argv=None):
         return 0
     except LifecycleError as exc:
         print("STOP: D6 lifecycle rejected (" + exc.code + ")", file=sys.stderr)
+        if exc.detail is not None:
+            print("TreeGuard refusal code: " + exc.detail, file=sys.stderr)
         return 1
     except TrustError as exc:
         print("STOP: D6 lifecycle rejected (" + exc.code + ")", file=sys.stderr)
