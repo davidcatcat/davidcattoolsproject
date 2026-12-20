@@ -52,6 +52,32 @@ blocking findings on a continuation when the previous Task and the current
 formal review provide matching evidence. An unconfirmed diagnosis or changed
 findings require fresh evidence. Uncertain launches count toward the budget.
 
+### Test repair with no change stops for the PM (issue #3268)
+
+When an exact-head test repair claim's Developer run ends `BLOCKED` with no
+change, `task advance` stops for the PM with `TEST_REPAIR_NO_CHANGE_STOP`.
+The post-remote-test-failure action is chosen by `_remote_fail_action` in
+task_advance.py, which returns `TEST_REPAIR_NO_CHANGE_STOP` for that claim,
+and the stop is taken by `_advance_step` in the same file. It makes no new
+counted claim and is never retried automatically.
+
+No retry option exists for that claim. `task advance` with the test-repair
+guidance option is refused `ADVANCE_GUIDANCE_NOT_TEST_REPAIR` because no
+test-repair call is due (`advance` in task_advance.py), and `task repair`
+with guidance is refused `REVIEW_FAIL_EVENT_MISSING` because that path needs
+a formal review FAIL (`repair_review` in review_repair.py).
+
+The PM's legal next steps are a continuation Task recorded with
+`task record-pm` and its `continues` option, carrying the corrected facts in
+its goal, or a `task high-debug` run on the Task. A continuation runs in the
+same D6, and each Developer route checks the D6 registration's trusted
+agent: `run_task_claude_delegate` in task_submission_cli.py refuses a D6 not
+registered to `claude-developer` with `D6_CLAUDE_AGENT_REQUIRED`, and
+`run_task_agy_delegate` and `run_task_opencode_delegate` check their own
+agent the same way. So a continuation keeps the route of its D6; running the
+work on another route needs a new Task in a new D6, which supersedes the old
+pull request.
+
 ### Work lineage drop and replace
 
 Without `--final`, `llmtool task drop` is refused with
