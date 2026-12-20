@@ -147,10 +147,12 @@ class _TimeoutSettleCases:
             os.chdir(original_cwd)
 
     def _assert_timeout_record(self, developer):
-        self.assertEqual(developer['state'], 'BLOCKED')
-        self.assertEqual(developer['error_code'], self.TIMEOUT_CODE)
-        self.assertIsNone(developer['artifact'])
-        self.assertIsNone(developer['artifact_sha256'])
+        detail = (f"error_cause={developer.get('error_cause')!r} "
+                  f"error_cause_detail={developer.get('error_cause_detail')!r}")
+        self.assertEqual(developer['state'], 'BLOCKED', detail)
+        self.assertEqual(developer['error_code'], self.TIMEOUT_CODE, detail)
+        self.assertIsNone(developer['artifact'], detail)
+        self.assertIsNone(developer['artifact_sha256'], detail)
 
     def test_timeout_edits_inside_write_paths_with_confirmed_cleanup_are_saved(self):
         status, developer = self._run_timeout(cleanup='CONFIRMED', edit_mode='inside')
