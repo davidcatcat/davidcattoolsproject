@@ -85,8 +85,10 @@ class ClaudeLaunchRecordTests(unittest.TestCase):
     def _claude(self, boundary):
         """A claude developer in DEVELOPER_DISPATCHING at ``boundary`` (None, PREPARED, STARTING)."""
         task = self._task()
+        # Each call names its own D6: a live claude developer still holds its
+        # D6, so a second Task in one test must not reuse that executor id.
         registration = SimpleNamespace(
-            task_id='executor-claude', root='/registered/root', common_dir='/repo/.git',
+            task_id='executor-claude-' + new_id()[:12], root='/registered/root', common_dir='/repo/.git',
             branch='task-branch', result_sha='a' * 40, trusted_agent_id='claude-developer',
             session_ref='session-ref', native_session_id=None)
         pending = self._pending('claude')
