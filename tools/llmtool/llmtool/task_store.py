@@ -247,6 +247,13 @@ MAX_ARTIFACT_BYTES = 5 * 1024 * 1024
 # read path) has the same bound. Same value as
 # task_submission_cli.DEVELOPER_TASK_MAX_PATHS.
 DEVELOPER_TASK_MAX_PATHS = 1024
+# Completion and direct-result evidence of a remote-receipt route holds one
+# deferred test entry per test path (about 330 bytes each), so a Task near the
+# path bound above needs far more than the earlier 64 KiB (PR 4648: 257 test
+# paths, 86,924 bytes, refused at every task complete). Same value as
+# task_submission_cli.ACTIVE_PM_PACKET_MAX_BYTES, the bound a live-runtime PM's
+# completion packet is screened at.
+MAX_EVIDENCE_BYTES = 1024 * 1024
 MAX_TASK_ISSUE = 2 ** 31 - 1
 TASK_ID =re.compile(r'[0-9a-f]{32}')
 D6_TASK_ID = re.compile(r'[a-z0-9][a-z0-9-]{0,95}')
@@ -5515,7 +5522,8 @@ def _validate(record, *, strict=True, repository_pattern=None):
                             for item in missing) or missing != sorted(set(missing))):
                     _fail()
                 evidence = callback['evidence']
-                if (type(evidence) is not dict or len(_json_bytes(evidence)) > 64 * 1024 or
+                if (type(evidence) is not dict or
+                        len(_json_bytes(evidence)) > MAX_EVIDENCE_BYTES or
                         _emitted_sensitive(_json_bytes(evidence).decode('utf-8')) or
                         evidence.get('task_id') != record['task_id'] or
                         evidence.get('run_id') != record['run_id'] or
@@ -5755,7 +5763,8 @@ def _validate(record, *, strict=True, repository_pattern=None):
                     encoded = _json_bytes(evidence)
                 except Exception:
                     _fail()
-                if len(encoded) > 64 * 1024 or _emitted_sensitive(encoded.decode('utf-8')):
+                if (len(encoded) > MAX_EVIDENCE_BYTES or
+                        _emitted_sensitive(encoded.decode('utf-8'))):
                     _fail()
                 if ('execution_mode' in evidence and
                         evidence['execution_mode'] not in ('DIRECT_D6', 'HOST_WORKER')):
