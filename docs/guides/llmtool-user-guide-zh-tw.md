@@ -19,7 +19,7 @@ chmod +x scripts/install-skills.sh
 
 ## 2. 設定 PM 帳戶
 
-帳戶只能放在使用者設定檔 `~/.config/llmtool/config.yaml`，不可放在專案的 `.llmtool.yaml`。每個帳戶必須且只能有 `kind` 與 `config_dir` 兩個欄位：
+帳戶只能放在使用者設定檔 `~/.config/llmtool/config.yaml`（預設位置；設定絕對的 `XDG_CONFIG_HOME` 時，此檔為該目錄下的 `llmtool/config.yaml`；`llmtool config path` 顯示目前使用中的路徑。），不可放在專案的 `.llmtool.yaml`。每個帳戶必須且只能有 `kind` 與 `config_dir` 兩個欄位：
 
 - `kind` 為 `claude` 或 `codex`。
 - `config_dir` 必須是絕對路徑，指向已存在、由目前使用者擁有、且群組與其他使用者皆不可寫入的真實資料夾；若可被群組或其他使用者寫入，會顯示 `folder not private` 且設定被拒絕。
