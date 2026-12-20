@@ -142,7 +142,22 @@ class ClaudeRunPlaceTests(_TmpCase):
                 self.assertNotIn('run_place', refused.developer)
         ran = _Run(self.tmp, name='launched', setting=mac_setting, route_runner=launched,
                    dir_transport=_never, process_transport=_never)
-        self.assertEqual(ran.run(), 0)
+        # #4597 item 2, piece B: on_child also records the launch. 4321 has no
+        # live process behind it, so the start-time and process-group reads are
+        # replaced here, and the fake store gets the launch step (it keeps the
+        # record as it is).
+        launches = []
+
+        def record_claude_launch(task_id, *, assignment_id, pid, start_time, pgid):
+            launches.append((pid, start_time, pgid))
+            return ran.store.get(task_id)
+
+        ran.store.record_claude_launch = record_claude_launch
+        with mock.patch.object(submission_cli.codex_direct_developer, 'process_start_time',
+                               return_value='1'), \
+                mock.patch.object(submission_cli.os, 'getpgid', return_value=4321):
+            self.assertEqual(ran.run(), 0)
+        self.assertEqual(launches, [(4321, '1', 4321)])
         self.assertEqual(len(requests), 1)
         self.assertEqual(ran.developer['run_place'], MAC)
 
