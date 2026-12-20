@@ -38,9 +38,16 @@ def _integer(value, maximum=MAX_INTEGER, minimum=0):
     return value
 
 
+_ASCII_CONTROL_RE = re.compile(r'[\x00-\x1f\x7f]')
+
+
 def _text(value, limit=MAX_PATH_BYTES):
     if type(value) is not str or not value or len(value) > limit:
         _invalid()
+    if value.isascii():
+        if _ASCII_CONTROL_RE.search(value) is not None:
+            _invalid()
+        return value
     try:
         if len(value.encode('utf-8')) > limit:
             _invalid()
