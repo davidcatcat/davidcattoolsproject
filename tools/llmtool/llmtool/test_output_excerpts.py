@@ -122,7 +122,21 @@ def _sensitive_url(text):
 
 
 def _sensitive(text):
-    return bool(_SENSITIVE.search(text) or _sensitive_jwt(text) or _sensitive_url(text))
+    # Exact pre-check (#4380): every _SENSITIVE match holds one of these
+    # literal starts, compared case-insensitively. For ASCII text lower()
+    # is exactly that comparison, so no start means no match. Non-ASCII text
+    # always gets the full search: under IGNORECASE some non-ASCII letters
+    # (K, ſ, ı, İ) match ASCII letters of the pattern. The literals stay in
+    # this body: claude_run_commands.host_screen_source copies it by name.
+    keyword = True
+    if text.isascii():
+        lowered = text.lower()
+        keyword = any(start in lowered for start in (
+            '-----begin ', 'akia', 'asia', 'sk-', 'ghp_', 'gho_', 'ghu_', 'ghs_',
+            'ghr_', 'github_pat_', 'xox', 'bearer', 'basic', 'api_key', 'api-key',
+            'apikey', 'password', 'passwd', 'token', 'secret'))
+    return bool((keyword and _SENSITIVE.search(text)) or _sensitive_jwt(text)
+                or _sensitive_url(text))
 
 
 def _emitted_sensitive(text):
@@ -140,8 +154,18 @@ def _emitted_json_sensitive(text):
     # TAB escape turns TAB + "oken = value" into a token assignment. Apply only
     # the keyword/credential patterns here: the URL and JWT heuristics would
     # treat escaped LF/TAB as joining separate tokens.
-    return (_emitted_sensitive(text)
-            or _SENSITIVE_JSON.search(json.dumps(text, ensure_ascii=True)[1:-1]) is not None)
+    if _emitted_sensitive(text):
+        return True
+    payload = json.dumps(text, ensure_ascii=True)[1:-1]
+    # Exact pre-check (#4380), the same literal starts as in _sensitive: the
+    # ensure_ascii payload is ASCII, where lower() is the IGNORECASE match.
+    lowered = payload.lower()
+    if payload.isascii() and not any(start in lowered for start in (
+            '-----begin ', 'akia', 'asia', 'sk-', 'ghp_', 'gho_', 'ghu_', 'ghs_',
+            'ghr_', 'github_pat_', 'xox', 'bearer', 'basic', 'api_key', 'api-key',
+            'apikey', 'password', 'passwd', 'token', 'secret')):
+        return False
+    return _SENSITIVE_JSON.search(payload) is not None
 
 
 def _error(category):

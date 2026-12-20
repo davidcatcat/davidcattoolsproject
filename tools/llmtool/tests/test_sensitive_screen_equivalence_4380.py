@@ -2,7 +2,9 @@
 
 test_output_excerpts._emitted_sensitive skips the escaped second pass for ASCII
 text, and test_output_excerpts._sensitive_jwt / _sensitive_url pre-check
-cheaply. This module pins their answers against a verbatim copy of the
+cheaply, and test_output_excerpts._sensitive / _emitted_json_sensitive skip
+the credential pattern search for ASCII text holding no literal start of an
+alternative. This module pins their answers against a verbatim copy of the
 main-line functions as they were before #4380 over a corpus of positive and
 negative cases, plus explicit expected answers. No timing assertion.
 
@@ -132,6 +134,72 @@ NEGATIVE = (
 SIDES = ('', ' ', 'x', '_', '-', '.', ':', '@', '/', '\t', '\n',
          '\u6e2c', '\u00e9', '\u0130', '\u0131', '\u017f', '\u212a')
 
+# One main-line match per literal start of the credential pattern alternatives
+# (test_output_excerpts._sensitive pre-check). Synthetic fixtures only.
+# synthetic-fixture: screen-tool test
+START_MATCHES = (
+    '-----BEGIN ' + 'PRIVATE' + ' KEY-----',
+    'AK' + 'IA' + 'SYNTHETIC0TEST16',
+    'AS' + 'IA' + 'SYNTHETIC0TEST16',
+    'sk' + '-' + 'b' * 16,
+    'gh' + 'p_' + 'b' * 20,
+    'gh' + 'o_' + 'b' * 20,
+    'gh' + 'u_' + 'b' * 20,
+    'gh' + 's_' + 'b' * 20,
+    'gh' + 'r_' + 'b' * 20,
+    'github' + '_pat_' + 'b' * 20,
+    'xox' + 'p-' + 'b' * 20,
+    'bear' + 'er' + ' ' + 'SYNTHETICVALUE',
+    'bas' + 'ic' + ' ' + 'SYNTHETICVALUE',
+    'api' + '_key' + '=' + 'SYNTHETICVALUE',
+    'api' + '-key' + '=' + 'SYNTHETICVALUE',
+    'api' + 'key' + '=' + 'SYNTHETICVALUE',
+    'pass' + 'word' + '=' + 'SYNTHETICVALUE',
+    'pass' + 'wd' + '=' + 'SYNTHETICVALUE',
+    'to' + 'ken' + '=' + 'SYNTHETICVALUE',
+    'sec' + 'ret' + '=' + 'SYNTHETICVALUE',
+    'access' + '_token' + '=' + 'SYNTHETICVALUE',
+    'client' + '-secret' + '=' + 'SYNTHETICVALUE',
+    'aws_secret' + '_access_key' + '=' + 'SYNTHETICVALUE',
+)
+# Text holding a start word with no credential match: False on main.
+# synthetic-fixture: screen-tool test
+START_WORDS_ONLY = (
+    '-----BEGIN ' + 'CERTIFICATE-----',
+    'akia',
+    'asia minor',
+    'sk' + '-short',
+    'ghp' + '_short',
+    'github' + '_pat_short',
+    'xox' + 'b-short',
+    'bearer',
+    'basic',
+    'api_key is documented',
+    'pass' + 'word = None',
+    'to' + 'ken: null',
+    'the secret garden',
+    'set the passwd later',
+    'x' + 'to' + 'ken=1',
+)
+# Non-ASCII text whose letters fold to a start word under IGNORECASE
+# (K to k, \u017f to s, \u0131 and \u0130 to i): True on main.
+# synthetic-fixture: screen-tool test
+FOLDED_STARTS = (
+    'to' + '\u212a' + 'en' + '=' + 'SYNTHETICVALUE',
+    'pa' + '\u017f\u017f' + 'word' + ': ' + 'SYNTHETICVALUE',
+    'ap' + '\u0131' + '_key' + '=' + 'SYNTHETICVALUE',
+    'bas' + '\u0130' + 'c' + ' ' + 'SYNTHETICVALUE',
+    'A' + '\u212a' + 'IA' + 'SYNTHETIC0TEST16',
+    '\u017f' + 'k-' + 'b' * 16,
+)
+# Only the JSON twin finds this one: the TAB escape spells the start word.
+# synthetic-fixture: screen-tool test
+JSON_ONLY = '\t' + 'oken' + '=' + 'SYNTHETICVALUE'
+
+
+def _mixed(text):
+    return ''.join(c.upper() if i % 2 else c.lower() for i, c in enumerate(text))
+
 SCREENS = (
     ('_sensitive_jwt', _main_sensitive_jwt),
     ('_sensitive_url', _main_sensitive_url),
@@ -174,6 +242,38 @@ class SensitiveScreenEquivalenceTest(unittest.TestCase):
                     self.assertFalse(text.isascii())
                     self.assertIs(excerpts._emitted_sensitive(text),
                                   _main_emitted_sensitive(text))
+
+    def test_literal_starts_match_main_in_every_case(self):
+        for item in START_MATCHES:
+            for text in (item, item.upper(), item.lower(), _mixed(item)):
+                with self.subTest(text=ascii(text[:40])):
+                    self.assertTrue(text.isascii())
+                    for name, main in SCREENS[2:]:
+                        self.assertIs(main(text), True, name)
+                        self.assertIs(getattr(excerpts, name)(text), True, name)
+
+    def test_start_words_without_match_match_main(self):
+        for item in START_WORDS_ONLY:
+            for text in (item, item.upper(), _mixed(item), ' ' + item + '\n'):
+                with self.subTest(text=ascii(text[:40])):
+                    for name, main in SCREENS:
+                        self.assertIs(main(text), False, name)
+                        self.assertIs(getattr(excerpts, name)(text), False, name)
+
+    def test_non_ascii_folded_starts_keep_full_search(self):
+        for item in FOLDED_STARTS:
+            for text in (item, ' ' + item + '\n', item + '\u00e9'):
+                with self.subTest(text=ascii(text[:40])):
+                    self.assertFalse(text.isascii())
+                    for name, main in SCREENS[2:]:
+                        self.assertIs(main(text), True, name)
+                        self.assertIs(getattr(excerpts, name)(text), True, name)
+
+    def test_json_twin_pre_check_reads_the_escaped_payload(self):
+        self.assertIs(_main_emitted_sensitive(JSON_ONLY), False)
+        self.assertIs(excerpts._emitted_sensitive(JSON_ONLY), False)
+        self.assertIs(_main_emitted_json_sensitive(JSON_ONLY), True)
+        self.assertIs(excerpts._emitted_json_sensitive(JSON_ONLY), True)
 
 
 if __name__ == '__main__':
