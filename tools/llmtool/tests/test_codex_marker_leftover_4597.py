@@ -217,6 +217,50 @@ class CodexMarkerLeftoverTests(unittest.TestCase):
                 self.assertEqual((self.root / 'src.py').read_text(), EDITED)
                 self.assertFalse(self._saved_file(task, developer).exists())
 
+    def test_marker_stop_with_edits_outside_the_write_list_keeps_the_rejection_in_both_branches(self):
+        for label, recovery in (('returned result', False),
+                                ('final-message recovery', True)):
+            with self.subTest(label=label):
+                self.store = TaskStore(
+                    self.base / ('marker-outside-' + str(recovery)))
+                (self.root / 'src.py').write_text(ORIGINAL)
+                task = self._task()
+                if recovery:
+                    def codex(**_kwargs):
+                        (self.root / 'src.py').write_text(EDITED)
+                        (self.root / 'private.py').write_text(EDITED)
+                        raise DirectCodexError(
+                            'CODEX_FINAL_JSON_INVALID', attempted=True,
+                            process_exit_code=0, stdout_sha256='a' * 64,
+                            native_session_id=str(uuid4()),
+                            cleanup_status='CONFIRMED',
+                            final_message='BLOCKED: Need another file.')
+                else:
+                    def codex(**_kwargs):
+                        (self.root / 'src.py').write_text(EDITED)
+                        (self.root / 'private.py').write_text(EDITED)
+                        return DirectResult(
+                            status='DONE',
+                            summary='BLOCKED: Need another file.', tests=(),
+                            self_review='checked', blocked_reason=None,
+                            exit_code=0, thread_id=str(uuid4()),
+                            stdout_sha256='a' * 64, elapsed_ms=1,
+                            cleanup_status='CONFIRMED', usage=None)
+                with redirect_stdout(io.StringIO()):
+                    code, saved, callback = self._dispatch(task, codex_error=codex)
+                developer = saved['developer']
+                self.assertEqual(code, 1)
+                callback.assert_not_called()
+                self.assertEqual(developer['state'], 'DEVELOPER_OUTPUT_REJECTED')
+                self.assertEqual(developer['error_code'],
+                                 'DEVELOPER_OUTPUT_OUT_OF_SCOPE')
+                self.assertNotIn('error_cause', developer)
+                self.assertNotIn('error_cause_detail', developer)
+                self.assertEqual((self.root / 'src.py').read_text(), EDITED)
+                self.assertEqual((self.root / 'private.py').read_text(), EDITED)
+                self.assertFalse(self._saved_file(task, developer).exists())
+                (self.root / 'private.py').unlink()
+
     def test_a_moved_head_is_refused_before_the_marker_stop_and_is_never_settled(self):
         task = self._task()
 
