@@ -313,7 +313,7 @@ class AgyRouteTimeoutSettleTests(_TimeoutSettleCases, unittest.TestCase):
             stack.enter_context(self._settle_on_d6())
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             status, task, _events, _ = agy_wiring.AgyRouteWiringTests._run_agy_delegate(
-                self, store=store, decisions=(decision,) * 4)
+                self, store=store, decisions=(decision,) * 5)
         self.assertEqual(task, TaskStore(store_root).get(self.TASK_ID))
         return status, task['developer']
 
