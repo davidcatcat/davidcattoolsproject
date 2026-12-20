@@ -6,7 +6,7 @@
 
 | 文件 | 什麼情況下閱讀 |
 | --- | --- |
-| [Troubleshooting](troubleshooting.md) | Actions 被預算限制、重複觸發、驗證失敗或等待 CI 卡住；exact HEAD 的遠端測試模組變慢或停住；shard 提前停掉時取得全部失敗模組清單 |
+| [Troubleshooting](troubleshooting.md) | Actions 被預算限制、重複觸發、驗證失敗或等待 CI 卡住；exact HEAD 的遠端測試模組變慢或停住；shard 提前停掉時取得全部失敗模組清單；新測試模組使 test_fixture_check 在 Linux offline shard 失敗；main 上壞掉的測試使該合併之後開出的 PR 全部失敗，同一 HEAD 重跑不會通過，須用 `gh pr update-branch` 讓 HEAD 取得修復 |
 | [Billing and Cost](billing-and-cost.md) | Runner 分鐘計費、預算、節費實測／估算、成本追蹤 |
 | [GitHub Actions Guide](github-actions-guide.md) | PR HEAD、Merge Ref、main、Matrix、`wait_ci` 與安全門檻 |
 | [Lessons Learned](lessons-learned.md) | Issue #99 起有編號的 CI 教訓（L01 起），各含症狀、證據、處理與教訓 |
