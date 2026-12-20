@@ -34,6 +34,22 @@
       "paths": [
         ".github/workflows/llmtool-linux-ci.yml"
       ]
+    },
+    {
+      "issue": 4680,
+      "owner_record_url": "https://github.com/davidcatcat/davidcattoolsproject/issues/4680#issuecomment-7885329345",
+      "mode": "read",
+      "paths": [
+        ".github/workflows/llmtool-linux-ci.yml"
+      ]
+    },
+    {
+      "issue": 4680,
+      "owner_record_url": "https://github.com/davidcatcat/davidcattoolsproject/issues/4680#issuecomment-7885329345",
+      "mode": "write",
+      "paths": [
+        ".github/workflows/llmtool-linux-ci.yml"
+      ]
     }
   ]
 }
