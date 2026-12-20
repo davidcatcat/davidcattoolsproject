@@ -9847,10 +9847,18 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
         _print(_task_view(saved))
         return 1
     rejection = None
+    head_moved_marker = {}
     try:
         after = task_completion.collect_git_snapshot(registration.root)
         if (after.root != registration.root or after.common_dir != registration.common_dir or
                 after.branch != registration.branch or after.head != snapshot.head):
+            # #4597 review F1: a marker stop that moved HEAD records the
+            # route's D6_DIRTY cause; the evidence refusal below stays.
+            final = getattr(result, 'final_reply', None)
+            _record_marker_head_moved(
+                'opencode', head_moved_marker, registration, snapshot.head,
+                getattr(result, 'text', None) if final is None else final, after=after,
+                check_registration=False)
             raise LLMToolError('OpenCode changed the registered Git identity')
         changed_paths, artifact_raw = task_completion._worktree_diff(
             registration.root, snapshot.head)
@@ -9898,8 +9906,13 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
                 usage=result.usage, error_code=None, execution=execution)
             if changed_paths and artifact:
                 final = getattr(result, 'final_reply', None)
-                _stop_on_developer_marker(
-                    developer, getattr(result, 'text', None) if final is None else final)
+                if _stop_on_developer_marker(
+                        developer, getattr(result, 'text', None) if final is None else final):
+                    # #4597: settle the stopped run's edits as a blocked Codex
+                    # run's (the D6 is still at the start commit: checked above).
+                    _settle_marker_stop('opencode', store, task, developer,
+                                        registration.root, snapshot.head, write_paths,
+                                        changed_paths, result.cleanup_status)
     except BaseException as exc:
         if isinstance(exc, (KeyboardInterrupt, CLIHostTermination)):
             saved = _persist_opencode_interruption(
@@ -9914,6 +9927,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
             error_code='OPENCODE_RESULT_EVIDENCE_UNKNOWN',
             error_cause=_error_cause(exc),
             execution=_direct_execution(result, status='UNKNOWN', evidence=True))
+        developer.update(head_moved_marker)
         _attach_opencode_run_place(developer, result, place_open)
         if not isinstance(exc, Exception):
             try:
@@ -10596,6 +10610,12 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         if (after_registration != registration or after.root != registration.root or
                 after.common_dir != registration.common_dir or after.branch != registration.branch or
                 after.head != snapshot.head):
+            # #4597 review F1: a marker stop that moved HEAD records the
+            # route's D6_DIRTY cause; the binding refusal stays.
+            if after_registration == registration:
+                _record_marker_head_moved('agy', developer, registration, snapshot.head,
+                                          getattr(result, 'summary', None), after=after,
+                                          check_registration=False)
             raise RouteError('AGY_D6_BINDING_CHANGED')
         changed_paths, raw = task_completion._worktree_diff(registration.root, snapshot.head)
         # #1815: the route cap from developer-routes.json (max_diff_bytes).
@@ -10642,6 +10662,12 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         # missing read paths), whether or not the worktree changed.
         if not (changed_paths and raw and _stop_on_developer_marker(developer, summary)):
             _attach_developer_reply(developer, summary)
+        elif developer.get('error_code') == DEVELOPER_MARKER_CODES['agy']:
+            # #4597: settle the stopped run's edits as a blocked Codex run's
+            # (the D6 is still at the start commit: checked above).
+            _settle_marker_stop('agy', store, task, developer, registration.root,
+                                snapshot.head, write_paths, changed_paths,
+                                result.cleanup_status)
         _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
         if (type(result.session_id) is str and
                 AGY_CONVERSATION.fullmatch(result.session_id)):
@@ -12173,6 +12199,12 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         check_code, changed_paths, raw = _claude_d6_post_apply_check(
             registration, snapshot, write_paths, config, diff_limit=local_diff_limit)
         if check_code == 'CLAUDE_D6_BINDING_CHANGED':
+            # #4597 review F1: a marker stop that moved HEAD records the
+            # route's D6_DIRTY cause; the binding refusal stays.
+            parsed_reply = getattr(route, 'parsed_cli_result', None)
+            _record_marker_head_moved(
+                'claude', developer, registration, snapshot.head,
+                parsed_reply.get('result') if type(parsed_reply) is dict else None)
             raise RouteError(check_code)
         if not changed_paths or not raw:
             carry = _claude_committed_carry(task, store, registration, snapshot, developer,
@@ -12203,10 +12235,14 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         if check_code is not None:
             raise RouteError(check_code)
         # #4144: only a leading Developer card marker stops an otherwise
-        # deliverable diff. Leave the edits in D6 for the PM.
+        # deliverable diff. #4597: its edits are settled as a blocked Codex
+        # run's are (the D6 is still at the start commit: checked above).
         parsed_reply = getattr(route, 'parsed_cli_result', None)
         reply = parsed_reply.get('result') if type(parsed_reply) is dict else None
         if type(reply) is str and reply.lstrip().startswith(('BLOCKED:', 'SPEC_MISMATCH:')):
+            _settle_marker_stop('claude', store, task, developer, registration.root,
+                                snapshot.head, write_paths, changed_paths,
+                                getattr(result, 'cleanup_status', None))
             raise RouteError(CLAUDE_BLOCKED_RESULT)
         artifact = raw.decode('utf-8', 'strict')
         usage = _normalize_agy_usage(result.usage)
@@ -13853,6 +13889,99 @@ def _settle_codex_blocked(store, task, developer, root, start_head, write_paths,
         code = 'CODEX_SETTLE_' + (detail if type(detail) is str else 'SETTLE_REFUSED')
         if _ERROR_CAUSE_CODE.fullmatch(code):
             developer['error_cause_detail'] = code
+
+
+# #4597: the prefix of a marker-stopped route's settle reason in error_cause_detail.
+_MARKER_SETTLE_DETAIL_PREFIX = {'claude': 'CLAUDE_SETTLE_', 'agy': 'AGY_SETTLE_',
+                                'opencode': 'OPENCODE_SETTLE_'}
+
+
+def _settle_marker_stop(route, store, task, developer, root, start_head, write_paths,
+                        changed_paths, cleanup_status):
+    """#4597: settle a Claude, AGY or OpenCode run stopped by a Developer marker.
+
+    Called only after the route's marker stop, once its post-run checks found
+    the D6 still at ``start_head`` (the commit the run started from) and a
+    nonempty diff. Settled as _settle_codex_blocked settles a blocked Codex
+    run: only a confirmed process cleanup lets the step touch the D6, and only
+    paths inside ``write_paths`` are saved or put back (a change outside them
+    leaves the D6 as it is). When the edits are saved and put back, the
+    record's ``error_cause`` is the route's EDITS_SAVED cause and the saved
+    file is gw_agent_partial_restore.marker_blocked_state_path(store, route,
+    Task id, assignment id), holding the diff with its digest. Otherwise the
+    D6 is left as the run left it and the record carries the route's D6_DIRTY
+    cause with the fixed reason in ``error_cause_detail``. A run with no edits
+    keeps its record as on main. Never raises.
+    """
+    try:
+        entry = gw_agent_partial_restore.MARKER_BLOCKED_ROUTES[route]
+        prefix = _MARKER_SETTLE_DETAIL_PREFIX[route]
+    except Exception:
+        return
+    dirty_cause = entry[2]
+    try:
+        if not changed_paths:
+            return
+        if any(path not in write_paths for path in changed_paths):
+            settled = (dirty_cause, 'PATH_OUTSIDE_WRITE_PATHS')
+        else:
+            settled = gw_agent_partial_restore.settle_marker_blocked(
+                store, route=route, task_id=task.get('task_id'),
+                assignment_id=developer.get('assignment_id'), root=root,
+                start_head=start_head, write_paths=list(write_paths),
+                run_ended=cleanup_status == 'CONFIRMED')
+    except Exception:
+        settled = (dirty_cause, 'SETTLE_REFUSED')
+    if settled is None:
+        return
+    cause, detail = settled
+    developer['error_cause'] = cause
+    developer.pop('error_cause_detail', None)
+    if cause == dirty_cause:
+        code = prefix + (detail if type(detail) is str else 'SETTLE_REFUSED')
+        if _ERROR_CAUSE_CODE.fullmatch(code):
+            developer['error_cause_detail'] = code
+
+
+def _record_marker_head_moved(route, developer, registration, start_head, reply, after=None,
+                              check_registration=True):
+    """#4597 review F1: a marker stop whose run moved the D6's HEAD.
+
+    Called by the Claude, AGY and OpenCode delegates just before their
+    post-run binding refusal (<ROUTE>_D6_BINDING_CHANGED, or OpenCode's result
+    evidence refusal), which stays as it is. When ``reply`` starts with a
+    Developer card marker, the D6 registration, root, common dir and branch are
+    unchanged but its HEAD is no longer ``start_head``, and the D6 differs from
+    ``start_head``, the record carries the route's D6_DIRTY cause with
+    <ROUTE>_SETTLE_D6_HEAD_MOVED in ``error_cause_detail``. Nothing is saved or
+    put back: this only reads the D6. ``after`` is the delegate's own post-run
+    Git snapshot when it has one; ``check_registration`` False means the caller
+    has already compared the registration or, as OpenCode's post-run check
+    does, compares the Git identity only. Any other case leaves the record as
+    it is.
+    Never raises.
+    """
+    try:
+        if (type(reply) is not str or
+                not reply.lstrip().startswith(('BLOCKED:', 'SPEC_MISMATCH:'))):
+            return
+        dirty_cause = gw_agent_partial_restore.MARKER_BLOCKED_ROUTES[route][2]
+        detail = _MARKER_SETTLE_DETAIL_PREFIX[route] + 'D6_HEAD_MOVED'
+        if check_registration and task_completion.read_d6_registration(
+                registration.task_id, registration.common_dir) != registration:
+            return
+        if after is None:
+            after = task_completion.collect_git_snapshot(registration.root)
+        if (after.root != registration.root or after.common_dir != registration.common_dir or
+                after.branch != registration.branch or after.head == start_head):
+            return
+        changed_paths, _raw = task_completion._worktree_diff(registration.root, start_head)
+        if not changed_paths:
+            return
+    except Exception:
+        return
+    developer['error_cause'] = dirty_cause
+    developer['error_cause_detail'] = detail
 
 
 def run_task_codex_delegate(args, *, store, d6_binding=None):
