@@ -104,7 +104,8 @@ class CompletionEvidenceCapTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.store = TaskStore(Path(self.temp.name) / 'tasks')
+        # The store refuses a symlinked path component; macOS temp dirs sit under /var.
+        self.store = TaskStore(Path(self.temp.name).resolve() / 'tasks')
         self.task_id = _create_task(self.store)
 
     def test_bound_is_the_live_pm_packet_bound(self):
