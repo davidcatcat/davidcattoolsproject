@@ -61,6 +61,28 @@ _SENSITIVE = re.compile(
 _SENSITIVE_JSON = re.compile(
     _SENSITIVE_PREFIX + r'(?!(?:\s|\\[nrt])*(?:none|null|true|false)(?: |\\t)*(?:\\r\\n|\\n|$))',
     re.IGNORECASE)
+# Exact pre-check (#4380) for _SENSITIVE and _SENSITIVE_JSON. Every alternative
+# of _SENSITIVE_PREFIX begins with a lookbehind, so the engine has no literal
+# start and tries each alternative at every position. Any match must contain
+# one of these lowercase literals (the start of its alternative, case-folded).
+# For ASCII text IGNORECASE folds only ASCII letters, so text.lower() holds a
+# literal whenever a match exists. Non-ASCII text always gets the full search:
+# there some letters (e.g. ſ, ı, İ, K) match ASCII letters of the pattern.
+_SENSITIVE_STARTS = (
+    '-----begin ', 'akia', 'asia', 'sk-',
+    'ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'github_pat_', 'xox',
+    'bearer', 'basic',
+    'api', 'password', 'passwd', 'token', 'secret')
+
+
+def _may_match_sensitive(text):
+    # 'token' covers access token; 'secret' covers client and AWS secret keys.
+    if not text.isascii():
+        return True
+    lowered = text.lower()
+    return any(start in lowered for start in _SENSITIVE_STARTS)
+
+
 # Stdlib logging's default `LEVEL:logger:message` form, plus pytest's
 # captured-log `LEVEL    logger:file:line message` form; never failure headers.
 _LOG_ERROR = re.compile(r'ERROR:[\w.-]+:')
@@ -122,7 +144,8 @@ def _sensitive_url(text):
 
 
 def _sensitive(text):
-    return bool(_SENSITIVE.search(text) or _sensitive_jwt(text) or _sensitive_url(text))
+    return bool((_may_match_sensitive(text) and _SENSITIVE.search(text))
+                or _sensitive_jwt(text) or _sensitive_url(text))
 
 
 def _emitted_sensitive(text):
@@ -139,9 +162,12 @@ def _emitted_json_sensitive(text):
     # Final gate only: also screen the exact JSON payload the CLI prints. Its
     # TAB escape turns TAB + "oken = value" into a token assignment. Apply only
     # the keyword/credential patterns here: the URL and JWT heuristics would
-    # treat escaped LF/TAB as joining separate tokens.
-    return (_emitted_sensitive(text)
-            or _SENSITIVE_JSON.search(json.dumps(text, ensure_ascii=True)[1:-1]) is not None)
+    # treat escaped LF/TAB as joining separate tokens. The payload is always
+    # ASCII, so the pre-check runs on exactly the string that is searched.
+    if _emitted_sensitive(text):
+        return True
+    payload = json.dumps(text, ensure_ascii=True)[1:-1]
+    return _may_match_sensitive(payload) and _SENSITIVE_JSON.search(payload) is not None
 
 
 def _error(category):

@@ -2,7 +2,10 @@
 
 test_output_excerpts._emitted_sensitive skips the escaped second pass for ASCII
 text, and test_output_excerpts._sensitive_jwt / _sensitive_url pre-check
-cheaply. This module pins their answers against a verbatim copy of the
+cheaply. test_output_excerpts._sensitive and _emitted_json_sensitive skip the
+credential pattern search for ASCII text without any literal start of an
+alternative (test_output_excerpts._may_match_sensitive); non-ASCII text keeps
+the full search. This module pins their answers against a verbatim copy of the
 main-line functions as they were before #4380 over a corpus of positive and
 negative cases, plus explicit expected answers. No timing assertion.
 
@@ -140,6 +143,79 @@ SCREENS = (
     ('_emitted_json_sensitive', _main_emitted_json_sensitive),
 )
 
+# One credential-pattern match per literal start of an alternative; each is
+# True on main in upper, lower and mixed case. Synthetic fixtures only.
+# synthetic-fixture: screen-tool test
+START_MATCHES = (
+    '-----BEGIN ' + 'PRIVATE' + ' KEY-----',
+    'AK' + 'IA' + 'SYNTHETIC0TEST16',
+    'AS' + 'IA' + 'SYNTHETIC0TEST16',
+    'sk' + '-' + 'a' * 24,
+    'gh' + 'p_' + 'a' * 24,
+    'gh' + 'o_' + 'a' * 24,
+    'gh' + 'u_' + 'a' * 24,
+    'gh' + 's_' + 'a' * 24,
+    'gh' + 'r_' + 'a' * 24,
+    'github' + '_pat_' + 'a' * 24,
+    'xox' + 'a-' + 'a' * 20,
+    'xox' + 'b-' + 'a' * 20,
+    'xox' + 'p-' + 'a' * 20,
+    'xox' + 'r-' + 'a' * 20,
+    'xox' + 's-' + 'a' * 20,
+    'bear' + 'er' + ' ' + 'SYNTHETICVALUE',
+    'bas' + 'ic' + ' ' + 'SYNTHETICVALUE',
+    'api' + '_key' + '=' + 'SYNTHETICVALUE',
+    'api' + '-key' + '=' + 'SYNTHETICVALUE',
+    'api' + 'key' + '=' + 'SYNTHETICVALUE',
+    'pass' + 'word' + '=' + 'SYNTHETICVALUE',
+    'pass' + 'wd' + '=' + 'SYNTHETICVALUE',
+    'to' + 'ken' + '=' + 'SYNTHETICVALUE',
+    'sec' + 'ret' + '=' + 'SYNTHETICVALUE',
+    'access' + '_token' + '=' + 'SYNTHETICVALUE',
+    'client' + '-secret' + '=' + 'SYNTHETICVALUE',
+    'aws_secret' + '_access_key' + '=' + 'SYNTHETICVALUE',
+    '"' + 'to' + 'ken' + '": ' + '"SYNTHETICVALUE"',
+)
+# ASCII texts holding a start word but no match: False on main in every case.
+# synthetic-fixture: screen-tool test
+START_NEAR_MISSES = (
+    '-----BEGIN ' + 'CERTIFICATE-----',
+    'akia',
+    'asia trip',
+    'sk' + '-short',
+    'gh' + 'p_short',
+    'github' + '_pat_x',
+    'xox' + 'b-short',
+    'bearer',
+    'basically fine',
+    'api docs',
+    'passwd file',
+    'the token was refreshed',
+    'secret\tgarden',
+    'client secret rotation',
+)
+# Non-ASCII letters that IGNORECASE folds onto a start word (ſ to s, ı and İ
+# to i, K to k): the raw credential search on main is True for each.
+# synthetic-fixture: screen-tool test
+FOLDED_MATCHES = (
+    'ſk' + '-' + 'a' * 24,
+    'AKıA' + 'SYNTHETIC0TEST16',
+    'AKİA' + 'SYNTHETIC0TEST16',
+    'baſic' + ' ' + 'SYNTHETICVALUE',
+    'paſſword' + ': ' + 'SYNTHETICVALUE',
+    'ſecret' + '=' + 'SYNTHETICVALUE',
+    'toKen' + '=' + 'SYNTHETICVALUE',
+    'apı' + '_key' + '=' + 'SYNTHETICVALUE',
+)
+
+
+def _mixed(text):
+    return ''.join(c.upper() if i % 2 else c.lower() for i, c in enumerate(text))
+
+
+def _cases(text):
+    return (text.upper(), text.lower(), _mixed(text))
+
 
 class SensitiveScreenEquivalenceTest(unittest.TestCase):
     def test_corpus_answers_match_expected(self):
@@ -174,6 +250,52 @@ class SensitiveScreenEquivalenceTest(unittest.TestCase):
                     self.assertFalse(text.isascii())
                     self.assertIs(excerpts._emitted_sensitive(text),
                                   _main_emitted_sensitive(text))
+
+    def _assert_screens_match_main(self, text):
+        for name, main in SCREENS:
+            self.assertIs(getattr(excerpts, name)(text), main(text), name)
+
+    def test_each_literal_start_in_every_case_matches_main(self):
+        for item in START_MATCHES:
+            for text in _cases(item):
+                with self.subTest(text=ascii(text[:40])):
+                    self.assertTrue(text.isascii())
+                    self.assertIs(_main_sensitive(text), True)
+                    self.assertIs(excerpts._sensitive(text), True)
+                    self.assertIs(excerpts._emitted_json_sensitive(text), True)
+                    for side in SIDES:
+                        self._assert_screens_match_main(side + text)
+                        self._assert_screens_match_main(text + side)
+
+    def test_start_word_without_match_matches_main(self):
+        for item in START_NEAR_MISSES:
+            for text in _cases(item):
+                with self.subTest(text=ascii(text[:40])):
+                    self.assertTrue(text.isascii())
+                    self.assertIs(_main_emitted_json_sensitive(text), False)
+                    self.assertIs(excerpts._emitted_json_sensitive(text), False)
+                    self._assert_screens_match_main(text)
+
+    def test_json_payload_start_is_prechecked_on_the_searched_text(self):
+        # The raw text holds no start word; its JSON TAB escape creates one.
+        # synthetic-fixture: screen-tool test
+        text = '\t' + 'oken = ' + 'SYNTHETICVALUE'
+        self.assertIs(_main_emitted_sensitive(text), False)
+        self.assertIs(_main_emitted_json_sensitive(text), True)
+        self.assertIs(excerpts._emitted_sensitive(text), False)
+        self.assertIs(excerpts._emitted_json_sensitive(text), True)
+
+    def test_non_ascii_letters_folding_to_start_word_keep_full_search(self):
+        # Case variants are not used: str.upper() maps ſ and ı to ASCII.
+        for text in FOLDED_MATCHES:
+            with self.subTest(text=ascii(text[:40])):
+                self.assertFalse(text.isascii())
+                self.assertIs(_main_sensitive(text), True)
+                self.assertIs(excerpts._sensitive(text), True)
+                self._assert_screens_match_main(text)
+                for side in SIDES:
+                    self._assert_screens_match_main(side + text)
+                    self._assert_screens_match_main(text + side)
 
 
 if __name__ == '__main__':
