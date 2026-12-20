@@ -11732,6 +11732,13 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     the run expects that stored post-launch record, and no write carries the
     child launch facts. A call without a process id, and a remote run, record
     no launch.
+
+    #4597 item 2, piece C: a later call that is neither a retry nor a
+    reassignment and finds such a launched claude record still in
+    DEVELOPER_DISPATCHING at STARTING (_claude_launched_dispatching) goes to
+    _recover_direct_child_dispatch with expected_agent ``claude-developer``,
+    as the AGY delegate does. Every other Claude DISPATCHING record keeps the
+    ambiguity refusal, except the #4378 PREPARED retry.
     """
     retry = expected_failed_developer is not None
     owner_ref = getattr(args, 'owner_ref', None)
@@ -11749,6 +11756,12 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     timeout = _delegate_timeout(args, 'claude')
     task = store.get(args.task_id)
     previous = task.get('developer')
+    if (not retry and getattr(args, 'reassign_from', None) is None and
+            _claude_launched_dispatching(previous)):
+        # #4597 item 2, piece C: a local launch recorded at STARTING is settled
+        # as an AGY record is (_recover_direct_child_dispatch).
+        return _recover_direct_child_dispatch(
+            args, task, previous, store, expected_agent='claude-developer')
     if (type(previous) is dict and previous.get('provider_profile') == 'claude' and
             previous.get('state') == 'DEVELOPER_DISPATCHING' and
             not (retry and start_failure.is_claude_prepared_dispatching(previous))):
@@ -13657,8 +13670,33 @@ def _same_direct_response(fresh, previous, args):
             type(completion) is dict and completion.get('executor_task_id') == args.executor_task)
 
 
+# #4597 item 2, piece C: the identities _recover_direct_child_dispatch may
+# settle. direct_reassignment.AGENTS also lists the routes a reassignment may
+# hand work to, so Claude is added here only and AGENTS stays unchanged.
+_DIRECT_RECOVERY_AGENTS = {**direct_reassignment.AGENTS, 'claude': 'claude-developer'}
+
+
+def _claude_launched_dispatching(developer):
+    """Whether ``developer`` is a Claude dispatch launched locally (#4597 item 2, piece C).
+
+    True only for a claude developer in DEVELOPER_DISPATCHING at the STARTING
+    boundary whose execution holds the child launch facts that
+    TaskStore.record_claude_launch writes. Any other Claude DISPATCHING record
+    (no boundary, PREPARED, or STARTING with no launch facts, as a remote run
+    or a runner without the child callback leaves it) keeps the ambiguity
+    refusal of run_task_claude_delegate.
+    """
+    if (type(developer) is not dict or developer.get('provider_profile') != 'claude' or
+            developer.get('state') != 'DEVELOPER_DISPATCHING' or
+            developer.get('dispatch_boundary') != 'STARTING'):
+        return False
+    execution = developer.get('execution')
+    return (type(execution) is dict and
+            {'child_pid', 'child_start_time', 'child_pgid'}.issubset(execution))
+
+
 def _recover_direct_child_dispatch(args, task, developer, store, *, expected_agent):
-    identity = direct_reassignment.AGENTS.get(developer.get('provider_profile'))
+    identity = _DIRECT_RECOVERY_AGENTS.get(developer.get('provider_profile'))
     if (identity is None or identity != expected_agent or
             developer.get('state') != 'DEVELOPER_DISPATCHING'):
         raise LLMToolError('DIRECT_CHILD_LIVENESS_UNKNOWN') from None
