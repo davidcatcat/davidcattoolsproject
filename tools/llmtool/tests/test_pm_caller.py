@@ -61,6 +61,8 @@ class PMCallerStoreTests(unittest.TestCase):
         home = patch.dict(os.environ, {'HOME': str(self.home)})
         home.start()
         self.addCleanup(home.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         self.store = TaskStore(self.home / 'tasks')
 
     def _task(self, native):

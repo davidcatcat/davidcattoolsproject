@@ -175,6 +175,7 @@ class OpenCodeModelValidatorTests(unittest.TestCase):
             'XDG_CONFIG_HOME': str(Path(temp.name).resolve() / '.config')})
         environment.start()
         self.addCleanup(environment.stop)
+        os.environ.pop('XDG_STATE_HOME', None)
         self.config = load_route_config()
 
     def assert_admitted(self, models):
@@ -272,6 +273,7 @@ class OpenCodeModelPersistenceTests(unittest.TestCase):
             'XDG_CONFIG_HOME': str(Path(self.temp.name).resolve() / '.config')})
         environment.start()
         self.addCleanup(environment.stop)
+        os.environ.pop('XDG_STATE_HOME', None)
         self.store = TaskStore(Path(self.temp.name).resolve() / 'tasks')
         # #1692: the shared all-ALLOWED test policy, never the live file.
         self.policy_path = worker_policy_fixture.install(self)
@@ -375,6 +377,7 @@ class OpenCodeDeveloperProfileModelTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.home = Path(self.temp.name).resolve() / 'home'
@@ -394,6 +397,8 @@ class OpenCodeDeveloperProfileModelTests(unittest.TestCase):
             with self.subTest(model=model):
                 self._write_opencode_developer_model(model, steps=24)
                 with patch.dict(os.environ, {'HOME': str(self.home)}):
+                    os.environ.pop('XDG_CONFIG_HOME', None)
+                    os.environ.pop('XDG_STATE_HOME', None)
                     self.assertEqual(submission_cli._opencode_developer_profile(),
                                      (model, 24))
 
@@ -407,6 +412,8 @@ class OpenCodeDeveloperProfileModelTests(unittest.TestCase):
             with self.subTest(model=model):
                 self._write_opencode_developer_model(model)
                 with patch.dict(os.environ, {'HOME': str(self.home)}):
+                    os.environ.pop('XDG_CONFIG_HOME', None)
+                    os.environ.pop('XDG_STATE_HOME', None)
                     with self.assertRaises(LLMToolError) as caught:
                         submission_cli._opencode_developer_profile()
                 self.assertEqual(getattr(caught.exception, 'direct_opencode_code', None),
@@ -421,6 +428,8 @@ class OpenCodeDeveloperProfileModelTests(unittest.TestCase):
             with self.subTest(model=model):
                 self._write_opencode_developer_model(json.dumps(model))
                 with patch.dict(os.environ, {'HOME': str(self.home)}):
+                    os.environ.pop('XDG_CONFIG_HOME', None)
+                    os.environ.pop('XDG_STATE_HOME', None)
                     with self.assertRaises(LLMToolError) as caught:
                         submission_cli._opencode_developer_profile()
                 self.assertEqual(getattr(caught.exception, 'direct_opencode_code', None),
@@ -430,6 +439,8 @@ class OpenCodeDeveloperProfileModelTests(unittest.TestCase):
         # The model-invalid code is not applied to a refusal unrelated to the model.
         self._write_opencode_developer_model('opencode/paid-model', steps=2)
         with patch.dict(os.environ, {'HOME': str(self.home)}):
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             with self.assertRaises(LLMToolError) as caught:
                 submission_cli._opencode_developer_profile()
         self.assertIsNone(getattr(caught.exception, 'direct_opencode_code', None))
@@ -440,6 +451,8 @@ class OpenCodeDeveloperProfileModelTests(unittest.TestCase):
         with patch.dict(os.environ, {'HOME': str(self.home)}), \
                 patch.object(submission_cli.opencode_direct_developer, 'validate_model',
                              wraps=validate_model) as checked:
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             with self.assertRaises(LLMToolError):
                 submission_cli._opencode_developer_profile()
         self.assertTrue(checked.call_args_list)

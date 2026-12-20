@@ -611,6 +611,8 @@ class OpenCodeDelegateRefusalTests(unittest.TestCase):
                 patch('llmtool.task_submission_cli.opencode_direct_developer.run',
                       side_effect=exc), \
                 redirect_stdout(io.StringIO()):
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             code = submission_cli.run_task_delegate(self._opencode_delegate_args(task))
         self.assertEqual(code, 1)
         store = TaskStore(Path(self.home) / '.local/state/llmtool/tasks')

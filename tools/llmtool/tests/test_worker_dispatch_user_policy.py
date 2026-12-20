@@ -46,6 +46,7 @@ class _LayoutTestCase(unittest.TestCase):
         self.addCleanup(environment.stop)
         # patch.dict restores an inherited value when it stops.
         os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
 
         self.site = self.root / 'site-packages'
         self.prefix = self.root / 'installed-prefix'
@@ -532,6 +533,7 @@ class UserPolicyImportSelectionTests(unittest.TestCase):
                 user, worker_policy_fixture.policy({WORKER: 'PAUSED'}))
             with patch.dict(os.environ, {'HOME': str(home)}):
                 os.environ.pop('XDG_CONFIG_HOME', None)
+                os.environ.pop('XDG_STATE_HOME', None)
                 spec = importlib.util.spec_from_file_location(name, real_module)
                 probe = importlib.util.module_from_spec(spec)
                 sys.modules[name] = probe

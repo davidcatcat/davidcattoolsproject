@@ -865,6 +865,8 @@ class MergeTrainCliTest(unittest.TestCase):
         setUp does, holding one caller-owned Task record per id."""
         home = Path(self.base).resolve()
         os.environ['HOME'] = str(home)
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         store = TaskStore(home / 'tasks')
         request = 'Bounded non-sensitive merge train build task.'
         for index, task_id in enumerate(task_ids):

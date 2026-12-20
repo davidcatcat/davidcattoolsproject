@@ -293,9 +293,13 @@ class SkillManifestTests(unittest.TestCase):
                             stderr=subprocess.PIPE, check=True,
                         )
                     previous_home = os.environ.get('HOME')
+                    previous_config = os.environ.get('XDG_CONFIG_HOME')
+                    previous_state = os.environ.get('XDG_STATE_HOME')
                     try:
                         if home is not None:
                             os.environ['HOME'] = home
+                            os.environ.pop('XDG_CONFIG_HOME', None)
+                            os.environ.pop('XDG_STATE_HOME', None)
                             subprocess.run(
                                 ['git', 'config', '--unset-all', 'core.useReplaceRefs'],
                                 cwd=self.repo, env=os.environ.copy(),
@@ -308,6 +312,15 @@ class SkillManifestTests(unittest.TestCase):
                             os.environ.pop('HOME', None)
                         else:
                             os.environ['HOME'] = previous_home
+                        if home is not None:
+                            if previous_config is None:
+                                os.environ.pop('XDG_CONFIG_HOME', None)
+                            else:
+                                os.environ['XDG_CONFIG_HOME'] = previous_config
+                            if previous_state is None:
+                                os.environ.pop('XDG_STATE_HOME', None)
+                            else:
+                                os.environ['XDG_STATE_HOME'] = previous_state
 
                     for original, replacement in (
                         (blob, replacement_blob_oid),
@@ -315,9 +328,13 @@ class SkillManifestTests(unittest.TestCase):
                     ):
                         self._git('replace', original, replacement)
                         previous_home = os.environ.get('HOME')
+                        previous_config = os.environ.get('XDG_CONFIG_HOME')
+                        previous_state = os.environ.get('XDG_STATE_HOME')
                         try:
                             if home is not None:
                                 os.environ['HOME'] = home
+                                os.environ.pop('XDG_CONFIG_HOME', None)
+                                os.environ.pop('XDG_STATE_HOME', None)
                                 subprocess.run(
                                     ['git', 'config', '--unset-all', 'core.useReplaceRefs'],
                                     cwd=self.repo, env=os.environ.copy(),
@@ -330,6 +347,15 @@ class SkillManifestTests(unittest.TestCase):
                                 os.environ.pop('HOME', None)
                             else:
                                 os.environ['HOME'] = previous_home
+                            if home is not None:
+                                if previous_config is None:
+                                    os.environ.pop('XDG_CONFIG_HOME', None)
+                                else:
+                                    os.environ['XDG_CONFIG_HOME'] = previous_config
+                                if previous_state is None:
+                                    os.environ.pop('XDG_STATE_HOME', None)
+                                else:
+                                    os.environ['XDG_STATE_HOME'] = previous_state
                             self._git('replace', '-d', original)
         finally:
             isolated_home.cleanup()
