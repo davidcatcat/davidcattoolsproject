@@ -17,6 +17,7 @@ LLMTOOL_ROOT = REPO_ROOT / "tools" / "llmtool"
 SCRIPT_PATH = LLMTOOL_ROOT / "scripts" / "ci_changed_paths.py"
 CI_MAC_MODULES_PATH = LLMTOOL_ROOT / "scripts" / "ci_mac_modules.py"
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "llmtool-mac-ci.yml"
+LINUX_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "llmtool-linux-ci.yml"
 SENSITIVE_PATHS = LLMTOOL_ROOT / "sensitive-paths.json"
 
 sys.path.insert(0, str(LLMTOOL_ROOT))
@@ -527,6 +528,34 @@ class WorkflowCoverageModeTests(unittest.TestCase):
         mode_full_idx = run_text.index("mode=full")
         if_idx = run_text.index(expected_if)
         self.assertLess(mode_full_idx, if_idx)
+
+
+class LinuxClassifyChangedPathsTests(unittest.TestCase):
+    def test_linux_classify_step_reads_changed_paths_only_through_ci_changed_paths(self) -> None:
+        data = yaml.safe_load(LINUX_WORKFLOW_PATH.read_text(encoding="utf-8"))
+        classify_step = next(
+            step
+            for step in data["jobs"]["changes"]["steps"]
+            if step.get("id") == "classify"
+        )
+        run_text = classify_step["run"]
+
+        # No two-dot diff from the base SHA to the head SHA remains.
+        self.assertIsNone(
+            re.search(
+                r'git\s+diff\b[^\n]*"\$BASE_SHA"[^\n]*"\$EXPECTED_SHA"', run_text
+            ),
+            "Linux classify step still runs a two-dot git diff from base to head",
+        )
+        self.assertNotIn("git diff", run_text)
+
+        # The changed-path list is written only by ci_changed_paths.py.
+        self.assertEqual(run_text.count('> "$paths"'), 1)
+        self.assertIn(
+            'python3 -I -B tools/llmtool/scripts/ci_changed_paths.py '
+            '--base "$BASE_SHA" --head "$EXPECTED_SHA" --format nul > "$paths"',
+            run_text,
+        )
 
 
 class SensitivePathsConfigurationTests(unittest.TestCase):
