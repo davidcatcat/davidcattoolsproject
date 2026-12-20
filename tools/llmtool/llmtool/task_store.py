@@ -2346,9 +2346,16 @@ def _check_audit_append_only(stored, proposed):
         _fail(AUDIT_NOT_APPEND_ONLY)
 
 
+_REPORTED_TEXT_DISALLOWED_ASCII = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+
+
 def _valid_reported_text(value, limit):
     if type(value) is not str or not value.strip():
         return False
+    if value.isascii():
+        if len(value) > limit or _REPORTED_TEXT_DISALLOWED_ASCII.search(value) is not None:
+            return False
+        return not _emitted_sensitive(value)
     try:
         if len(value.encode('utf-8')) > limit:
             return False
@@ -3642,8 +3649,11 @@ SCOPE_ADVICE_MAX_ITEMS = 64
 
 
 def _scope_advice_text(value, limit):
-    return (type(value) is str and 1 <= len(value) <= limit and value == value.strip() and
-            all(char.isprintable() for char in value) and
+    if type(value) is not str or not 1 <= len(value) <= limit or value != value.strip():
+        return False
+    if value.isascii():
+        return value.isprintable() and not _emitted_sensitive(value)
+    return (all(char.isprintable() for char in value) and
             not any(unicodedata.category(char) == 'Cf' for char in value) and
             not _emitted_sensitive(value))
 
