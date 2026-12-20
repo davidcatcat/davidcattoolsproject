@@ -5204,7 +5204,8 @@ def _validate(record, *, strict=True, repository_pattern=None):
                                 _DIRECT_EXECUTION_LAUNCH_FIELDS,
                                 *_DEVELOPER_EXECUTION_DIFF_SHAPES) or
                             (set(execution) == _DIRECT_EXECUTION_LAUNCH_FIELDS and
-                             (developer['provider_profile'] not in ('codex', 'opencode', 'agy') or
+                             (developer['provider_profile'] not in (
+                                 'codex', 'opencode', 'agy', 'claude') or
                               execution['status'] != 'RUNNING' or
                               type(execution['child_pid']) is not int or
                               execution['child_pid'] <= 0 or
@@ -6271,11 +6272,15 @@ class TaskStore:
 
     @staticmethod
     def _unique_pairs(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                _fail()
-            result[key] = value
+        # #4380: one C-level dict build, then a size check. dict() keeps the
+        # first-seen key order, so with no repeated key the result is the same
+        # dict, in the same order, as the old per-key loop; any repeated key
+        # (equal value or not) makes the dict smaller and is refused as before.
+        if type(pairs) is not list:
+            pairs = list(pairs)
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            _fail()
         return result
 
     @staticmethod
@@ -7046,6 +7051,17 @@ class TaskStore:
         return self._record_direct_launch(
             task_id, assignment_id=assignment_id, pid=pid, start_time=start_time,
             pgid=pgid, provider_profile='agy', trusted_flag='trusted_agy_launch')
+
+    def record_claude_launch(self, task_id, *, assignment_id, pid, start_time, pgid):
+        """Record Claude's actual provider launch, only after the STARTING boundary.
+
+        #4597 item 2, piece A (option 1 of
+        docs/design/claude-launched-interruption-4597.md): a local Claude launch
+        record. No caller uses it yet.
+        """
+        return self._record_direct_launch(
+            task_id, assignment_id=assignment_id, pid=pid, start_time=start_time,
+            pgid=pgid, provider_profile='claude', trusted_flag='trusted_claude_launch')
 
     def commit_card_delivery(self, task_id, prepared_id=None, *, expected_developer=None):
         """Move one PREPARED card delivery binding to DELIVERED by compare-and-set.
@@ -9134,7 +9150,8 @@ class TaskStore:
                        trusted_completion_events=False, trusted_abandonment=False,
                        abandonment_pm_session_id=None, trusted_pm_session_adoption=False,
                        trusted_codex_launch=False, trusted_opencode_launch=False,
-                       trusted_agy_launch=False, trusted_card_delivery=False,
+                       trusted_agy_launch=False, trusted_claude_launch=False,
+                       trusted_card_delivery=False,
                        trusted_split=None, split_child_max=None, high_debug_finalize=None,
                        trusted_file_ops_evidence=False, trusted_file_ops_reservation=False,
                        d6_unchanged=None, direct_dispatch_boundary=None,
@@ -9176,7 +9193,8 @@ class TaskStore:
             _fail('TASK_LINEAGE_TRANSITION_INVALID')
         trusted_launch_profile = ('codex' if trusted_codex_launch else
                                   'opencode' if trusted_opencode_launch else
-                                  'agy' if trusted_agy_launch else None)
+                                  'agy' if trusted_agy_launch else
+                                  'claude' if trusted_claude_launch else None)
         if ('developer' in changes and type(changes['developer']) is dict and
                 'execution' in changes['developer'] and
                 type(changes['developer'].get('execution')) is dict and
@@ -9434,7 +9452,8 @@ class TaskStore:
                 if not valid:
                     _fail('DIRECT_DISPATCH_BOUNDARY_FORBIDDEN')
                 if (before == 'PREPARED' and trusted_launch_profile is not None or
-                        trusted_agy_launch and before != 'STARTING'):
+                        (trusted_agy_launch or trusted_claude_launch) and
+                        before != 'STARTING'):
                     _fail('DIRECT_DISPATCH_SPAWN_NOT_AUTHORIZED')
             if trusted_launch_profile is not None:
                 proposed = changes.get('developer')

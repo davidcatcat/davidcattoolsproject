@@ -14369,6 +14369,12 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
                 # as an unverified delivery.
                 stopped = dict(developer, execution=execution, usage=exc.usage)
                 if artifact and _stop_on_developer_marker(stopped, exc.final_message):
+                    reported = stopped.get('reported')
+                    if (type(reported) is dict and
+                            reported.get('summary') != CLAUDE_REPLY_WITHHELD):
+                        _settle_codex_blocked(store, task, stopped, registration.root,
+                                              snapshot.head, write_paths,
+                                              exc.cleanup_status)
                     saved = store.update(task['task_id'], developer=stopped)
                     _print(_task_view(saved))
                     return 1
@@ -14527,6 +14533,11 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
             rejection_persisted = True
         elif artifact and _stop_on_developer_marker(developer, getattr(result, 'summary', None)):
             developer.update(usage=result.usage)
+            reported = developer.get('reported')
+            if (not text_refused and type(reported) is dict and
+                    reported.get('summary') != CLAUDE_REPLY_WITHHELD):
+                _settle_codex_blocked(store, task, developer, registration.root,
+                                      snapshot.head, write_paths, result.cleanup_status)
         elif result.status != 'DONE':
             developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', error_code='CODEX_BLOCKED',
                              execution=execution, usage=result.usage)
