@@ -1494,12 +1494,11 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
         if execute is _default_runner:
             runner_kwargs.update(stream_caps)
         code, stdout, stderr = execute(*runner_args, **runner_kwargs)
-    except TimeoutError:
+    except (TimeoutError, subprocess.TimeoutExpired):
         shutil.rmtree(private_tmp, ignore_errors=True)
-        raise RouteError(_route_code(route, 'TIMEOUT')) from None
-    except subprocess.TimeoutExpired:
-        shutil.rmtree(private_tmp, ignore_errors=True)
-        raise RouteError(_route_code(route, 'TIMEOUT')) from None
+        exc = RouteError(_route_code(route, 'TIMEOUT'))
+        exc.execution_facts = _post_run_execution_facts(None, None, started, execute)
+        raise exc from None
     except RouteError as exc:
         shutil.rmtree(private_tmp, ignore_errors=True)
         if exc.code == 'ROUTE_OUTPUT_TOO_LARGE':
