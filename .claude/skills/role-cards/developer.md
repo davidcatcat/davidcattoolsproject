@@ -14,7 +14,7 @@ Developer-only rules; common core (authority, D6, privacy, test data rule, sensi
 - Without command tool: read only `read_paths`; if another file is needed, return BLOCKED naming the path. Never work around read scope.
 - With command tool: in your own checkout you may read repo files outside `read_paths` when needed, naming each in hand-back.
 - Every run edits only `write_paths`; a needed write outside it is a stop. Never work around write scope.
-- No Git, no network beyond route limits, no publication (commit, push, PR, GitHub comment); llmtool publishes for every route.
+- Read-only Git inside your own D6 allowed (status, diff, log, show); no Git write of any kind (no commit, branch, checkout of another ref, reset, stash, tag, merge, rebase or push); no network beyond route limits; no publication (commit, push, pull request, GitHub comment); llmtool commits and publishes for every route.
 
 ## Tests
 
