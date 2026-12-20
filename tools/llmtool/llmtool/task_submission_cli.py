@@ -10231,7 +10231,8 @@ def _optional_agy_owner_ref(args):
 
 
 def _persist_agy_route_refusal(store, task_id, developer, exc, *, model, result,
-                               owner_gate_denied, expected_developer):
+                               owner_gate_denied, expected_developer,
+                               timeout_settle=None):
     """The AGY delegate's failure writer for a route refusal (RouteError).
 
     #3347: moved unchanged out of run_task_agy_delegate, which calls only
@@ -10261,6 +10262,12 @@ def _persist_agy_route_refusal(store, task_id, developer, exc, *, model, result,
     _attach_partial_work(developer, exc, error_code)
     # #3347: the refusal's fixed snapshot facts, when it carries them.
     _attach_snapshot_failure_cause(developer, exc)
+    if timeout_settle is not None:
+        task, root, start_head, write_paths = timeout_settle
+        _settle_route_timeout(
+            'agy', store, task, developer, exc, root=root,
+            start_head=start_head, write_paths=write_paths,
+            error_code=error_code)
     store.compare_and_update(task_id, expected={'developer': expected_developer},
                              developer=developer)
 
@@ -10684,9 +10691,11 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
                     evidence['executor_native_session_id'] = registration.native_session_id
                     evidence['executor_native_session'] = 'VERIFIED'
     except RouteError as exc:
-        _persist_agy_route_refusal(store, task['task_id'], developer, exc, model=model,
-                                   result=result, owner_gate_denied=owner_gate_denied,
-                                   expected_developer=expected_developer)
+        _persist_agy_route_refusal(
+            store, task['task_id'], developer, exc, model=model,
+            result=result, owner_gate_denied=owner_gate_denied,
+            expected_developer=expected_developer,
+            timeout_settle=(task, registration.root, snapshot.head, write_paths))
         _print(_task_view(store.get(task['task_id'])))
         return 1
     except Exception:
@@ -11440,7 +11449,7 @@ def _claude_route_refusal_record(developer, exc, error_code, *, model, result,
 
 
 def _persist_claude_route_refusal(store, task_id, developer, exc, error_code, *, route,
-                                  result, owner_gate_denied):
+                                  result, owner_gate_denied, timeout_settle=None):
     """Last part of the Claude delegate's route refusal record, and its one write.
 
     #3347: moved unchanged out of run_task_claude_delegate, plus the snapshot
@@ -11459,6 +11468,12 @@ def _persist_claude_route_refusal(store, task_id, developer, exc, error_code, *,
     _attach_partial_work(developer, exc, error_code)
     # #3347: the refusal's fixed snapshot facts, when it carries them.
     _attach_snapshot_failure_cause(developer, exc)
+    if timeout_settle is not None:
+        task, root, start_head, write_paths = timeout_settle
+        _settle_route_timeout(
+            'claude', store, task, developer, exc, root=root,
+            start_head=start_head, write_paths=write_paths,
+            error_code=error_code)
     store.update(task_id, developer=developer)
 
 
@@ -11973,6 +11988,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     owner_gate_denied = False
     # Bound before the try: every failure handler asks whether a result returned.
     result = None
+    remote_run = None
     try:
         def validate_binding():
             current = store.get(task['task_id'])
@@ -12303,9 +12319,11 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             _attach_developer_reply(developer, parsed_cli_result.get('result'))
         _attach_claude_run_place(developer, run_place)
         _record_run_place(developer, place_record)
-        _persist_claude_route_refusal(store, task['task_id'], developer, exc, error_code,
-                                      route=route, result=result,
-                                      owner_gate_denied=owner_gate_denied)
+        _persist_claude_route_refusal(
+            store, task['task_id'], developer, exc, error_code,
+            route=route, result=result, owner_gate_denied=owner_gate_denied,
+            timeout_settle=(None if remote_run is not None else (
+                task, registration.root, snapshot.head, write_paths)))
         _print(_task_view(store.get(task['task_id'])))
         return 1
     except Exception as exc:
@@ -13982,6 +14000,29 @@ def _record_marker_head_moved(route, developer, registration, start_head, reply,
         return
     developer['error_cause'] = dirty_cause
     developer['error_cause_detail'] = detail
+
+
+def _settle_route_timeout(route, store, task, developer, exc, *, root, start_head,
+                          write_paths, error_code):
+    """#4597: settle a local Claude or AGY run that ended in its route TIMEOUT.
+
+    Only a route TIMEOUT whose partial-work facts report ``d6_partial_work``
+    True reaches ``_settle_marker_stop``; False, UNKNOWN or any other refusal
+    code leaves the record and the D6 as on main.
+    """
+    if error_code != route.upper() + '_TIMEOUT':
+        return
+    facts = getattr(exc, 'observed_facts', None)
+    if not isinstance(facts, dict):
+        facts = getattr(exc, 'facts', None)
+    if not isinstance(facts, dict) or facts.get('d6_partial_work') is not True:
+        return
+    exec_facts = getattr(exc, 'execution_facts', None)
+    cleanup_status = (exec_facts.get('cleanup_status')
+                      if isinstance(exec_facts, dict) else None)
+    _settle_marker_stop(
+        route, store, task, developer, root, start_head, write_paths,
+        facts.get('changed_files'), cleanup_status)
 
 
 def run_task_codex_delegate(args, *, store, d6_binding=None):

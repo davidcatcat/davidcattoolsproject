@@ -1497,6 +1497,9 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
     except (TimeoutError, subprocess.TimeoutExpired):
         shutil.rmtree(private_tmp, ignore_errors=True)
         exc = RouteError(_route_code(route, 'TIMEOUT'))
+        exc.observed_facts.update(
+            _partial_work_facts(value['root'], snapshot, before, before_status_paths,
+                                route, worktree_check))
         exc.execution_facts = _post_run_execution_facts(None, None, started, execute)
         raise exc from None
     except RouteError as exc:
