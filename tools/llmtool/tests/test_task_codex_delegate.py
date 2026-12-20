@@ -481,6 +481,7 @@ class CodexDelegateTests(unittest.TestCase):
         developer = saved['developer']
         self.assertEqual(developer['state'], 'BLOCKED')
         self.assertEqual(developer['error_code'], 'CODEX_BLOCKED_RESULT')
+        self.assertEqual(developer['error_cause'], 'CODEX_BLOCKED_EDITS_SAVED')
         self.assertIsNone(developer['artifact'])
         self.assertIsNone(developer['artifact_sha256'])
         outside = Mock(side_effect=AssertionError('unexpected external action'))
@@ -493,7 +494,7 @@ class CodexDelegateTests(unittest.TestCase):
         task_submission_cli._attach_advance_no_change_reply(result, self.store, task['task_id'])
         self.assertEqual(result['developer_reported']['summary'], reply)
         self.assertEqual(result['developer_error_code'], 'CODEX_BLOCKED_RESULT')
-        self.assertEqual((self.root / 'src.py').read_text(), 'VALUE = 2\n')
+        self.assertEqual((self.root / 'src.py').read_text(), 'VALUE = 1\n')
 
     def test_plain_marker_is_not_recovered_as_invalid_json_delivery(self):
         task = self._task()
