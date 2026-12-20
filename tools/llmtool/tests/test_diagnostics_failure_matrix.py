@@ -39,6 +39,10 @@ class Response(io.BytesIO):
 @unittest.skipUnless(persistence_supported(), 'requires POSIX diagnostics backend')
 class FailureMatrixTests(unittest.TestCase):
     def setUp(self):
+        environment = patch.dict(os.environ, {})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name).resolve()

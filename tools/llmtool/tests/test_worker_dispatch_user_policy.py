@@ -191,11 +191,12 @@ class SourceLayoutUserPolicyTests(_LayoutTestCase):
 
     def test_absolute_xdg_config_home_names_the_user_file(self):
         config_home = self.root / 'xdg'
-        selected = config_home / 'worker-dispatch.json'
+        selected = config_home / 'llmtool' / 'worker-dispatch.json'
         self._write(self.source)
         self._write(selected)
         self._write(self.user, 'PAUSED')
-        # user_config_dir returns an absolute XDG_CONFIG_HOME value unchanged.
+        # user_config_dir uses the llmtool subdirectory of an absolute
+        # XDG_CONFIG_HOME value.
         os.environ['XDG_CONFIG_HOME'] = str(config_home)
         self.assertEqual(self._select(), selected)
         self.assertEqual(worker_dispatch._policy_candidates(), [selected, self.source])
@@ -346,7 +347,7 @@ class InstalledLayoutUserPolicyTests(_LayoutTestCase):
 
     def test_absolute_xdg_config_home_names_the_user_file(self):
         config_home = self.root / 'xdg'
-        selected = config_home / 'worker-dispatch.json'
+        selected = config_home / 'llmtool' / 'worker-dispatch.json'
         self._write(selected)
         self._write(self.user, 'PAUSED')
         os.environ['XDG_CONFIG_HOME'] = str(config_home)

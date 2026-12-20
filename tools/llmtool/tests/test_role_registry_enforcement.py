@@ -10,9 +10,11 @@ Nothing here opens a network connection.
 """
 
 import copy
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 
@@ -45,6 +47,12 @@ def same_family(role):
 
 class SharedCheckTests(unittest.TestCase):
     def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        environment = patch.dict(os.environ, {
+            'XDG_CONFIG_HOME': str(Path(temp.name).resolve() / '.config')})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.config = load_route_config()
 
     def assert_refused(self, config, role, model):
@@ -145,6 +153,10 @@ class SharedCheckTests(unittest.TestCase):
 
 class ResolverEnforcementTests(unittest.TestCase):
     def setUp(self):
+        environment = patch.dict(os.environ, {})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name) / 'home'
@@ -266,6 +278,12 @@ class ConsumerAdmissionTests(unittest.TestCase):
     """
 
     def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        environment = patch.dict(os.environ, {
+            'XDG_CONFIG_HOME': str(Path(temp.name).resolve() / '.config')})
+        environment.start()
+        self.addCleanup(environment.stop)
         from llmtool import high_debug, review_authority, review_dispatch
         self.config = load_route_config()
         bg = _bg_dispatch_module()

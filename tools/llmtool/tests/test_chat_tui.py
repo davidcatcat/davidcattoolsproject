@@ -161,6 +161,8 @@ def lone_escape(ui):
 
 class Base(unittest.TestCase):
     def setUp(self):
+        patch.dict(os.environ, {}).start()
+        os.environ.pop('XDG_CONFIG_HOME', None)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.temp_root = Path(temp.name)
@@ -1756,6 +1758,7 @@ class TaskModeTests(Base):
         super().setUp()
         # Resolved: TaskStore refuses a root reached through a symlink (/var on macOS).
         patch.dict(os.environ, {'HOME': str(self.temp_root.resolve())}).start()
+        os.environ.pop('XDG_CONFIG_HOME', None)
         self.pm = Mock()
         self.pm.complete.return_value = Reply('PM plan: 先寫測試', {
             'prompt_tokens': 1, 'completion_tokens': 2, 'total_tokens': 3})
@@ -2400,6 +2403,7 @@ class W57ChatTests(Base):
             home = self.temp_root
             with patch.dict(os.environ, {'HOME': str(home)}), \
                     patch('llmtool.cli.Path.home', return_value=home):
+                os.environ.pop('XDG_CONFIG_HOME', None)
                 self.assertEqual(cli.main(['chat', '--tui', '--dev', '--no-history']), 0)
         self.assertTrue(run.call_args.kwargs['dev'])
 
@@ -2810,6 +2814,7 @@ class TaskListTests(Base):
     def setUp(self):
         super().setUp()
         patch.dict(os.environ, {'HOME': str(self.temp_root.resolve())}).start()
+        os.environ.pop('XDG_CONFIG_HOME', None)
         self.pm = Mock()
         self.pm.complete.return_value = Reply('PM plan', {})
         self.pm_factory = patch('llmtool.task_submission_cli.create_client',
@@ -3683,6 +3688,7 @@ class TaskEventsPaneTests(Base):
     def setUp(self):
         super().setUp()
         patch.dict(os.environ, {'HOME': str(self.temp_root.resolve())}).start()
+        os.environ.pop('XDG_CONFIG_HOME', None)
         self.pm = Mock()
         self.pm.complete.return_value = Reply('PM plan', {})
         patch('llmtool.task_submission_cli.create_client', return_value=self.pm).start()
@@ -6697,6 +6703,7 @@ class PMConversationTests(BoundedPMTest):
         with patch('pathlib.Path.home', return_value=fixed_home), \
                 patch('os.path.expanduser', side_effect=fake_expanduser), \
                 patch.dict(os.environ, {'HOME': str(fixed_home)}):
+            os.environ.pop('XDG_CONFIG_HOME', None)
             self.drive([self.connect(), self.connected, check])
 
     def test_status_row_permission_labels_for_claude_and_codex(self):
@@ -9536,6 +9543,12 @@ class TaskGroupListUiTests(Base):
 
 class CodexThreadTaskReadTests(unittest.TestCase):
     """WP-1162b: background, attention and auto-resume reads include Codex thread Tasks."""
+
+    def setUp(self):
+        environment = patch.dict(os.environ, {})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
 
     NATIVE_ID = '11111111-1111-4111-8111-111111111111'
     THREAD_ID = '22222222-2222-4222-8222-222222222222'

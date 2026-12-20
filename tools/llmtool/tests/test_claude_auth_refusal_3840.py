@@ -27,6 +27,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -241,6 +242,12 @@ class _Harness(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name).resolve()
+        environment = patch.dict(os.environ, {
+            'HOME': str(self.base / 'home'),
+            'XDG_CONFIG_HOME': str(self.base / 'home' / '.config'),
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
         self.d6s = {}
         self.use_store('tasks')
 
@@ -1056,6 +1063,18 @@ class AuthRefusalRetryAllowanceTests(unittest.TestCase):
 
 class AuthRefusalRetryStartTests(wired.TaskRetryStartTests):
     """The real retry-start command on a Task whose run ended CLAUDE_AUTH_REFUSED."""
+
+    def setUp(self):
+        super().setUp()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        home = Path(temp.name).resolve() / 'home'
+        environment = patch.dict(os.environ, {
+            'HOME': str(home),
+            'XDG_CONFIG_HOME': str(home / '.config'),
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
 
     def auth_refused(self, record):
         failed = dict(record['developer'], error_code=_AUTH,

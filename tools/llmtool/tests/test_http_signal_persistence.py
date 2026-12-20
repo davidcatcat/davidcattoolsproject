@@ -83,6 +83,7 @@ class HttpSignalPersistenceTests(unittest.TestCase):
             '    model: synthetic-model\n    timeout_seconds: 10\n'
             'active_provider: default\n' + SETTINGS)
         self.env = dict(os.environ)
+        self.env.pop('XDG_CONFIG_HOME', None)
         self.env.update({'HOME': str(self.home), 'LLMTOOL_HOME': str(self.state),
                          'PYTHONPATH': os.pathsep.join((str(Path(__file__).resolve().parents[1]),
                                                       str(Path(yaml.__file__).resolve().parent.parent)))})

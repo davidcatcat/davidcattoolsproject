@@ -38,6 +38,10 @@ class ConfigTests(unittest.TestCase):
         self.home = Path(self.temp.name) / "home"
         self.cwd = Path(self.temp.name) / "project"
         self.cwd.mkdir()
+        environment = patch.dict(os.environ, {})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
         self.user = user_config_path(self.home)
         self.user.parent.mkdir(parents=True)
         self.project = self.cwd / ".llmtool.yaml"

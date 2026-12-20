@@ -81,7 +81,15 @@ def yaml_module():
 
 
 def user_config_path(home=None):
-    return (Path(home) if home is not None else Path.home()) / ".config/llmtool/config.yaml"
+    from .user_config_paths import UserConfigDirError, user_config_dir
+    home_path = Path.home() if home is None else Path(home)
+    try:
+        directory = user_config_dir(os.environ, os.fspath(home_path))
+    except UserConfigDirError as exc:
+        error = LLMToolError(exc.code)
+        error.code = exc.code
+        raise error from None
+    return Path(directory) / "config.yaml"
 
 
 def _read_yaml(path, label):

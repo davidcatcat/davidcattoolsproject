@@ -70,8 +70,9 @@ class LifecycleInventoryTests(unittest.TestCase):
 
     def test_xdg_config_home_override_is_used_and_relative_is_refused(self):
         xdg_dir = self.tmp / 'custom-xdg'
-        xdg_dir.mkdir()
-        (xdg_dir / li.POLICY_FILE).write_text(
+        config_dir = xdg_dir / 'llmtool'
+        config_dir.mkdir(parents=True)
+        (config_dir / li.POLICY_FILE).write_text(
             json.dumps({'schema_version': 2, 'note': 'synthetic'}),
             encoding='utf-8',
         )
@@ -80,7 +81,7 @@ class LifecycleInventoryTests(unittest.TestCase):
             str(self.home),
         )
         by_name = {entry.name: entry for entry in entries}
-        self.assertEqual(by_name[li.POLICY_FILE].path, str(xdg_dir / li.POLICY_FILE))
+        self.assertEqual(by_name[li.POLICY_FILE].path, str(config_dir / li.POLICY_FILE))
         self.assertEqual(by_name[li.POLICY_FILE].state, li.STATE_VERSIONED)
         self.assertEqual(by_name[li.POLICY_FILE].schema_version, 2)
         self.assertEqual(by_name[li.CONFIG_FILE].state, li.STATE_ABSENT)

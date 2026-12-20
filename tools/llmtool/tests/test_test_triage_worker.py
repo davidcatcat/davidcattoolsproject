@@ -56,6 +56,10 @@ def reply_body(classifications, *, usage=None, finish='stop', extra=None):
 class _WorkerFixture:
     # Shared setup/helpers only; test classes below add the TestCase base.
     def setUp(self):
+        environment = patch.dict(os.environ, {})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()

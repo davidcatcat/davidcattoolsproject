@@ -126,6 +126,10 @@ class FakeClient:
 
 class TaskSubmissionCLITests(unittest.TestCase):
     def setUp(self):
+        environment = patch.dict(os.environ, {})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
         cap_patch = patch.object(submission_cli, '_check_delegate_repair_cap',
                                  lambda args, store, d6_binding=None: None)
         cap_patch.start()
@@ -5121,6 +5125,14 @@ class ModeMetadataRejectionTests(unittest.TestCase):
 
 
 class CodexChildLivenessTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        environment = patch.dict(os.environ, {
+            'XDG_CONFIG_HOME': str(Path(temp.name).resolve() / '.config')})
+        environment.start()
+        self.addCleanup(environment.stop)
+
     def _delegate(self, developer, *, kill_result=None, start='123456', pgid=321):
         task = {'task_id': 'a' * 32, 'state': 'PM_RESPONDED', 'response': 'response',
                 'schema_version': 2, 'developer': developer}
@@ -5700,6 +5712,10 @@ class DelegateRepairCapTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        environment = patch.dict(os.environ, {
+            'XDG_CONFIG_HOME': str(Path(self.temp.name).resolve() / '.config')})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.store = TaskStore(Path(self.temp.name).resolve() / 'tasks')
         # TaskStore still validates and persists each real record. Keep the
         # dispatch authorization seam deterministic because policy differs by

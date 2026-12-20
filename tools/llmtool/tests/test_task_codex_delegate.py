@@ -45,6 +45,14 @@ class CodexDelegateTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='task-codex-delegate-')
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name).resolve()
+        self.home = self.base / 'home'
+        self.home.mkdir()
+        environment = patch.dict(os.environ, {
+            'HOME': str(self.home),
+            'XDG_CONFIG_HOME': str(self.home / '.config'),
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
         self.repo = self.base / 'repo'
         self.workspace_root = self.base / 'workspaces'
         self.workspace_root.mkdir()
@@ -1456,7 +1464,10 @@ class CodexDelegateTests(unittest.TestCase):
                              side_effect=load_test_trust), \
                 patch.object(task_submission_cli.subprocess, 'run',
                              side_effect=capture_helper), \
-                patch.dict(os.environ, {'HOME': str(trust_home)}):
+                patch.dict(os.environ, {
+                    'HOME': str(trust_home),
+                    'XDG_CONFIG_HOME': str(trust_home / '.config'),
+                }):
             # HOME also points at the temp trust home, so nothing reads the
             # runner's real home even if a code path bypasses the loader seam.
             # Any Codex launch raises, so reaching Codex cannot look like a pass.

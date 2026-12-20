@@ -26,6 +26,10 @@ class DoctorComponentsTests(unittest.TestCase):
         config_path = self.user / '.config/llmtool/config.yaml'
         config_path.parent.mkdir(parents=True)
         config_path.write_text('providers:\n  default:\n    type: codex-cli\n', encoding='utf-8')
+        environment = patch.dict(os.environ, {
+            'XDG_CONFIG_HOME': str(self.user / '.config')})
+        environment.start()
+        self.addCleanup(environment.stop)
 
     def invoke(self, argv=('doctor', '--json')):
         out = io.StringIO()

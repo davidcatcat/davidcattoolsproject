@@ -209,18 +209,19 @@ class LifecycleRestoreTests(unittest.TestCase):
 
     def test_uses_xdg_config_home_and_rejects_relative_xdg(self):
         xdg_dir = self.tmp / 'xdg-cfg'
-        xdg_dir.mkdir()
+        config_dir = xdg_dir / 'llmtool'
+        config_dir.mkdir(parents=True)
         orig_policy = json.dumps({'schema_version': 1, 'v': 'xdg-orig'}).encode('utf-8')
-        (xdg_dir / li.POLICY_FILE).write_bytes(orig_policy)
+        (config_dir / li.POLICY_FILE).write_bytes(orig_policy)
         env = {XDG_CONFIG_HOME_ENV: str(xdg_dir)}
 
         orig_backup = lb.create_backup_set(env, str(self.home))
-        (xdg_dir / li.POLICY_FILE).write_bytes(b'{"schema_version": 2}')
+        (config_dir / li.POLICY_FILE).write_bytes(b'{"schema_version": 2}')
 
         pre_restore = lr.restore_backup_set(env, str(self.home), orig_backup)
-        self.assertEqual(Path(pre_restore).parent, xdg_dir / lb.BACKUPS_DIR_NAME)
-        self.assertEqual((xdg_dir / li.POLICY_FILE).read_bytes(), orig_policy)
-        self.assertEqual(stat.S_IMODE((xdg_dir / li.POLICY_FILE).stat().st_mode), 0o600)
+        self.assertEqual(Path(pre_restore).parent, config_dir / lb.BACKUPS_DIR_NAME)
+        self.assertEqual((config_dir / li.POLICY_FILE).read_bytes(), orig_policy)
+        self.assertEqual(stat.S_IMODE((config_dir / li.POLICY_FILE).stat().st_mode), 0o600)
 
         with self.assertRaises(UserConfigDirError) as caught:
             lr.restore_backup_set({XDG_CONFIG_HOME_ENV: 'relative/path'}, str(self.home), orig_backup)

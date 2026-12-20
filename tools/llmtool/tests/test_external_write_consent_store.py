@@ -202,7 +202,7 @@ class ConsentStoreTest(unittest.TestCase):
         config.mkdir()
         env = {'XDG_CONFIG_HOME': str(config)}
         store.save(env, self.home, make_record())
-        expected = config / store.CONSENT_DIRECTORY / (PROJECT + '.json')
+        expected = config / 'llmtool' / store.CONSENT_DIRECTORY / (PROJECT + '.json')
         self.assertTrue(expected.is_file())
         self.assertEqual(store.load(env, self.home, PROJECT), make_record())
 

@@ -1,6 +1,7 @@
 import copy
 import io
 import json
+import os
 import socket
 import tempfile
 import unittest
@@ -436,7 +437,11 @@ class ProviderTests(unittest.TestCase):
 
     def test_explicit_company_example_user_config_and_thinking_payload(self):
         example = Path(__file__).resolve().parents[1] / "config.example.company-qwen.yaml"
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {
+                    'HOME': directory,
+                    'XDG_CONFIG_HOME': str(Path(directory) / '.config'),
+                }):
             user = user_config_path(directory)
             user.parent.mkdir(parents=True)
             user.write_bytes(example.read_bytes())

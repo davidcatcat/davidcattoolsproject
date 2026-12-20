@@ -73,7 +73,7 @@ class SetupDataDirsTests(unittest.TestCase):
         plan = setup_data_dirs.plan_data_directories(home=self.home, environ=env)
         self.assertTrue(plan.appliable)
         by_name = {entry.name: entry for entry in plan.entries}
-        self.assertEqual(by_name['config'].path, xdg_config)
+        self.assertEqual(by_name['config'].path, xdg_config / 'llmtool')
         self.assertEqual(
             by_name['project_registry'].path,
             self.home / '.config' / 'llmtool',

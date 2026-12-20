@@ -72,6 +72,7 @@ class FakeGhTests(unittest.TestCase):
     def test_reads_fixed_repository_path_without_ambient_credentials(self):
         home = str(self.base / 'home')
         with patch.dict(os.environ, {'HOME': home}):
+            os.environ.pop('XDG_CONFIG_HOME', None)
             value = self._get('pulls/10', self._fake_gh('{"number": 10}'))
         self.assertEqual(value, {'number': 10})
         logged = self.log.read_text()
@@ -124,6 +125,10 @@ class ClaudeReviewerVerdictTests(unittest.TestCase):
         self.f = fixtures.TaskCompletionTests('test_failed_test_subprocess_is_recorded_with_nonzero_status')
         self.f.setUp()
         self.addCleanup(self.f.doCleanups)
+        environment = patch.dict(os.environ, {
+            'XDG_CONFIG_HOME': str(self.f.base / '.config')})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.result_sha, _ = self.f._make_result()
         self.reviewer_root = self.f.base / 'reviewer'
         self.f._git('worktree', 'add', '-b', 'review/branch', str(self.reviewer_root),

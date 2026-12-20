@@ -103,8 +103,9 @@ class LifecycleBackupTests(unittest.TestCase):
 
     def test_create_backup_set_preserves_earlier_sets_and_uses_xdg_dir(self):
         xdg_dir = self.tmp / 'xdg-cfg'
-        xdg_dir.mkdir()
-        (xdg_dir / li.POLICY_FILE).write_text(
+        config_dir = xdg_dir / 'llmtool'
+        config_dir.mkdir(parents=True)
+        (config_dir / li.POLICY_FILE).write_text(
             json.dumps({'schema_version': 1}),
             encoding='utf-8',
         )
@@ -115,7 +116,7 @@ class LifecycleBackupTests(unittest.TestCase):
         self.assertNotEqual(first, second)
         self.assertTrue(Path(first).is_dir())
         self.assertTrue(Path(second).is_dir())
-        self.assertEqual(Path(first).parent, xdg_dir / lb.BACKUPS_DIR_NAME)
+        self.assertEqual(Path(first).parent, config_dir / lb.BACKUPS_DIR_NAME)
         self.assertEqual(lb.check_backup_set(first), lb.CHECK_OK)
         self.assertEqual(lb.check_backup_set(second), lb.CHECK_OK)
 

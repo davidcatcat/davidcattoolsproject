@@ -31,6 +31,10 @@ CAPABILITIES = {
 
 class ClaudeCLIProviderTests(unittest.TestCase):
     def setUp(self):
+        environment = patch.dict(os.environ, {})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -278,6 +282,10 @@ else:
 
 class ClaudeCLIConfigTests(unittest.TestCase):
     def setUp(self):
+        environment = patch.dict(os.environ, {})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -327,6 +335,18 @@ class ClaudeCLIConfigTests(unittest.TestCase):
 
 
 class WorkerEnvelopeTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        home = Path(temp.name).resolve() / 'home'
+        home.mkdir()
+        environment = patch.dict(os.environ, {
+            'HOME': str(home),
+            'XDG_CONFIG_HOME': str(home / '.config'),
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+
     def envelope(self, **changes):
         v=dict(type='result',subtype='success',is_error=False,
                session_id='aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',result='{}')

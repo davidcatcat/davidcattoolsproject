@@ -61,7 +61,9 @@ class ConfigOverrideTest(unittest.TestCase):
             home.mkdir()
             xdg_dir = root / 'custom-xdg'
             xdg_dir.mkdir()
-            override = xdg_dir / self.RESOURCE
+            override_dir = xdg_dir / 'llmtool'
+            override_dir.mkdir()
+            override = override_dir / self.RESOURCE
             override.write_text('{"synthetic": "xdg-override"}\n', encoding='utf-8')
 
             shipped = root / 'shipped'
