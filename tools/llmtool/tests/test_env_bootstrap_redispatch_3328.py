@@ -59,6 +59,8 @@ class EnvBootstrapRedispatchTests(unittest.TestCase):
         output = io.StringIO()
         with ExitStack() as stack:
             stack.enter_context(patch.dict(os.environ, {'HOME': str(self.home)}))
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             stack.enter_context(patch(
                 'llmtool.task_submission_cli.opencode_direct_developer.run', run))
             if bootstrap_error is not None:

@@ -131,6 +131,8 @@ class SameRouteDelegateTests(unittest.TestCase):
                 patch.object(submission_cli.shutil, 'which', return_value='/usr/bin/fake-cli'), \
                 patch.object(submission_cli, 'run_task_direct_result_event', return_value=0), \
                 quota, redirect_stdout(io.StringIO()):
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             launches.oc, launches.agy = oc_run, agy_run
             try:
                 launches.code = run_task_delegate_checked(args, store=self.store)
@@ -230,6 +232,8 @@ class SameRouteDelegateTests(unittest.TestCase):
             with self.subTest(mode=mode, other=other):
                 worker_policy_fixture.update(self.policy_path, 'opencode-developer', other)
                 with _mode(mode), patch.dict(os.environ, {'HOME': str(self.home)}):
+                    os.environ.pop('XDG_CONFIG_HOME', None)
+                    os.environ.pop('XDG_STATE_HOME', None)
                     with self.assertRaises(LLMToolError) as ctx:
                         self._store_write(task)
                 self.assertEqual(getattr(ctx.exception, 'task_store_error_code', None),
@@ -238,6 +242,8 @@ class SameRouteDelegateTests(unittest.TestCase):
                                  old['assignment_id'])
         worker_policy_fixture.update(self.policy_path, 'opencode-developer', 'PAUSED')
         with _mode(True), patch.dict(os.environ, {'HOME': str(self.home)}):
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             saved = self._store_write(task)
         handoff = saved['developer']['direct_handoffs'][-1]
         self.assertEqual((handoff['old_profile'], handoff['new_profile']), ('agy', 'agy'))

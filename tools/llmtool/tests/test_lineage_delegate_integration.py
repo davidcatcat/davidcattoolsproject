@@ -79,6 +79,8 @@ class LineageDelegateIntegrationTests(unittest.TestCase):
         for patcher in patchers:
             patcher.start()
             self.addCleanup(patcher.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         self.store = TaskStore(self.base / 'tasks')
 
     def record_pm(self, continues=None):

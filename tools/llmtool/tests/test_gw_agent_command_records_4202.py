@@ -296,6 +296,8 @@ class DelegateCommandRecordTests(unittest.TestCase):
         for patcher in patches:
             patcher.start()
         try:
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             status = task_submission_cli.run_task_gw_agent_delegate(
                 args, store=store, route_runner=run_route)
         finally:

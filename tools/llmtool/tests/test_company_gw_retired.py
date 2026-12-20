@@ -8,6 +8,8 @@ from unittest.mock import patch
 _MODULE_HOME = tempfile.TemporaryDirectory()
 _IMPORT_HOME_PATCH = patch.dict(os.environ, {'HOME': _MODULE_HOME.name})
 _IMPORT_HOME_PATCH.start()
+os.environ.pop('XDG_CONFIG_HOME', None)
+os.environ.pop('XDG_STATE_HOME', None)
 from llmtool import worker_dispatch
 try:
     from review_trust_fixture import start_module as _start_trust_fixture
@@ -24,6 +26,8 @@ def setUpModule():
     global _MODULE_HOME_PATCH
     _MODULE_HOME_PATCH = patch.dict(os.environ, {'HOME': _MODULE_HOME.name})
     _MODULE_HOME_PATCH.start()
+    os.environ.pop('XDG_CONFIG_HOME', None)
+    os.environ.pop('XDG_STATE_HOME', None)
     user_config = Path(_MODULE_HOME.name) / '.config' / 'llmtool' / 'config.yaml'
     user_config.parent.mkdir(parents=True)
     user_config.write_text('generation: {}\n', encoding='utf-8')

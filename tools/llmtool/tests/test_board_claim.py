@@ -31,6 +31,8 @@ class BoardClaimTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
         self.orig_home = os.environ.get('HOME')
+        self.orig_xdg_config_home = os.environ.pop('XDG_CONFIG_HOME', None)
+        self.orig_xdg_state_home = os.environ.pop('XDG_STATE_HOME', None)
         os.environ['HOME'] = str(self.home)
 
         self.state_dir = self.home / '.local' / 'state' / 'llmtool'
@@ -65,6 +67,14 @@ class BoardClaimTests(unittest.TestCase):
             os.environ['HOME'] = self.orig_home
         else:
             os.environ.pop('HOME', None)
+        if self.orig_xdg_config_home is not None:
+            os.environ['XDG_CONFIG_HOME'] = self.orig_xdg_config_home
+        else:
+            os.environ.pop('XDG_CONFIG_HOME', None)
+        if self.orig_xdg_state_home is not None:
+            os.environ['XDG_STATE_HOME'] = self.orig_xdg_state_home
+        else:
+            os.environ.pop('XDG_STATE_HOME', None)
         self.tmp.cleanup()
 
     def _create_task(self, task_id, run_id, state='PM_PENDING'):

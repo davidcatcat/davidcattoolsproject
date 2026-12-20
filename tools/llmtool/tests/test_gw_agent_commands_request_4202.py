@@ -66,6 +66,8 @@ class CommandsRequestTests(unittest.TestCase):
         home = mock.patch.dict(os.environ, {'HOME': str(self.base)})
         home.start()
         self.addCleanup(home.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         for patch in (mock.patch.object(gw_agent, '_gateway_credential_config', return_value={}),
                       mock.patch.object(gw_agent.llm_config, 'api_' + 'key', return_value=None)):
             patch.start()

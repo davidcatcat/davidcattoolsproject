@@ -41,6 +41,8 @@ class InputFormatAdviceTest(unittest.TestCase):
                                             'GIT_CONFIG_NOSYSTEM': '1'})
         home.start()
         self.addCleanup(home.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         files = {
             MODULE: 'def build(value):\n    return value\n',
             INPUT_FORMAT: 'def parse(text):\n    return text\n',

@@ -59,6 +59,8 @@ class SetupDataDirsTests(unittest.TestCase):
                 environ=self.env, home=str(self.home)),
         )
         with patch.dict(os.environ, {'HOME': str(self.home)}):
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             expected_tasks = Path(task_store.default_root())
         self.assertEqual(by_name['task_store'].path, expected_tasks)
 

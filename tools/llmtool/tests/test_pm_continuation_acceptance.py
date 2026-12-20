@@ -77,6 +77,8 @@ class PMContinuationAcceptanceTests(unittest.TestCase):
                 patch('llmtool.task_submission_cli.resolve_profile_config',
                       return_value=self._config(port)), \
                 redirect_stdout(out):
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             code = run_task_submit(Namespace(provider='company-gw', request=words), store=self.store)
         return code, json.loads(out.getvalue())
 

@@ -22,6 +22,8 @@ _MODULE_HOME = tempfile.TemporaryDirectory()
 _MODULE_HOME_PATCH = None
 _IMPORT_HOME_PATCH = patch.dict(os.environ, {'HOME': _MODULE_HOME.name})
 _IMPORT_HOME_PATCH.start()
+os.environ.pop('XDG_CONFIG_HOME', None)
+os.environ.pop('XDG_STATE_HOME', None)
 from llmtool import high_debug, lineage_counts, start_failure, task_submission_cli, worker_dispatch
 from llmtool.task_store import TaskStore, new_id, record_lineage
 from llmtool.task_submission_cli import _record
@@ -43,6 +45,8 @@ def setUpModule():
     global _MODULE_HOME_PATCH
     _MODULE_HOME_PATCH = patch.dict(os.environ, {'HOME': _MODULE_HOME.name})
     _MODULE_HOME_PATCH.start()
+    os.environ.pop('XDG_CONFIG_HOME', None)
+    os.environ.pop('XDG_STATE_HOME', None)
     user_config = Path(_MODULE_HOME.name) / '.config' / 'llmtool' / 'config.yaml'
     user_config.parent.mkdir(parents=True, exist_ok=True)
     user_config.write_text('generation: {}\n', encoding='utf-8')

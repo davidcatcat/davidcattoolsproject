@@ -49,6 +49,8 @@ class OpenCodeEmptyReply2736Tests(unittest.TestCase):
                       return_value=result), \
                 patch('llmtool.task_submission_cli.run_task_direct_result_event',
                       return_value=0):
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             code = run_task_delegate(args)
         return code, self._store().get(task['task_id'])
 
@@ -90,6 +92,8 @@ class OpenCodeEmptyReply2736Tests(unittest.TestCase):
                       side_effect=execute), \
                 patch('llmtool.task_submission_cli.run_task_direct_result_event',
                       return_value=0):
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             code = run_task_delegate(args)
         developer = self._store().get(task['task_id'])['developer']
         self.assertEqual(code, 1)
