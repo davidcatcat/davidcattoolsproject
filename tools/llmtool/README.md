@@ -482,7 +482,7 @@ before that boundary remains a platform limitation; it is not controlled by llmt
 
 ```sh
 llmtool configure                  # 互動式設定精靈，不需要手動找 config path
-llmtool config path                 # ~/.config/llmtool/config.yaml
+llmtool config path                 # 印出 user config 路徑（預設 ~/.config/llmtool/config.yaml）
 llmtool config init                 # 新檔權限 0600，既有檔案不覆蓋
 llmtool config init --force         # 明確要求才取代既有檔案；拒絕 symlink
 llmtool config show                 # resolved YAML，API key 遮罩
@@ -508,7 +508,7 @@ endpoint 或 llmtool API credential。之後再執行 `ask` 等模型命令。
 之前失敗，訊息指出所選 provider 缺少必要的 endpoint、model 或 authentication 設定。
 未選用的 profile 可保持 null，不影響已完整設定的 active provider。
 
-User config 固定是 `~/.config/llmtool/config.yaml`（依 HOME；不使用 XDG_CONFIG_HOME）。
+User config 為使用者設定目錄下的 `config.yaml`：預設為 `~/.config/llmtool/config.yaml`，若設定絕對路徑的 `XDG_CONFIG_HOME` 則為該值下的 `llmtool` 子目錄；相對路徑或空值會以固定錯誤碼 `xdg-config-home-not-absolute` 拒絕；`llmtool config path` 會印出目前使用的路徑。
 Project config 為**目前工作目錄**的 `.llmtool.yaml`；不搜尋父目錄、不讀 Git metadata。
 兩者皆非必需。各來源只對允許的欄位套用優先順序：
 
