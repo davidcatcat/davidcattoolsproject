@@ -205,7 +205,7 @@ class UsageExportTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name) / 'tasks'
+        self.root = Path(tmp.name).resolve() / 'tasks'
         self.root.mkdir(mode=0o700)
 
     def seed(self, *records):
