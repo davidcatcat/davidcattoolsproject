@@ -22,4 +22,4 @@ A related fault was found while this was traced and is fixed, in pull request 44
 
 ## What this does not do
 
-It gives no counted repair back, and it does not recover a run that was launched.
+It gives no counted repair back, and it does not recover a run that was launched. Recovering a run that was interrupted after launch is traced in the note [claude-launched-interruption-4597.md](claude-launched-interruption-4597.md) in this folder.
