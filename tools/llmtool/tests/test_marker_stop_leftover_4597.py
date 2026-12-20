@@ -13,7 +13,9 @@ Each route runs through its own delegate with its wiring fixture (provider
 and route Git reads faked). The fixtures name a placeholder D6 root and start
 commit; the settle step is checked to receive exactly those, and is then run
 for real on a registered Git D6 (the #4353 fixture) and its real start
-commit. Test data rule (Owner #763 A): no value here looks like a credential.
+commit. A run that moved HEAD is checked through the delegate's own post-run
+binding check, which then sees the real D6's moved HEAD (review F1).
+Test data rule (Owner #763 A): no value here looks like a credential.
 """
 
 import contextlib
@@ -27,6 +29,7 @@ import tempfile
 import unittest
 from argparse import Namespace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from llmtool import gw_agent_partial_restore as partial_restore
@@ -68,6 +71,8 @@ class _MarkerStopCases:
     ROUTE = None
     MARKER_CODE = None
     NO_EDIT_OUTCOME = None  # (state, error_code) as on main
+    # The error_code of the route's post-run binding refusal, as on main.
+    BINDING_REFUSAL_CODE = None
     # (state, error_code) of a marker stop whose cleanup is not confirmed, when
     # the store refuses the marker record for it as on main; None: the stop.
     UNCONFIRMED_OUTCOME = None
@@ -113,13 +118,21 @@ class _MarkerStopCases:
         return patch.object(task_submission_cli.gw_agent_partial_restore,
                             'settle_marker_blocked', side_effect=settle)
 
-    def _edit(self, move_head=False):
-        """The run's own work in the D6: optionally a commit, then an edit in src.py."""
+    def _edit(self, move_head=False, report_head=False):
+        """The run's own work in the D6: optionally a commit, then an edit in src.py.
+
+        With ``report_head`` the delegate's own post-run Git snapshot (the
+        wiring fixture's stand-in) then reports the real D6's moved HEAD.
+        """
         if move_head:
             (self.root / 'moved.txt').write_text('committed during the run\n')
             self._git('add', 'moved.txt')
             self._git('commit', '-m', 'moved during the run')
         (self.root / 'src.py').write_text(EDITED)
+        if report_head:
+            fake = task_completion.collect_git_snapshot
+            fake.return_value = SimpleNamespace(
+                **dict(vars(fake.return_value), head=self._git('rev-parse', 'HEAD')))
 
     def _status(self):
         return self._git('status', '--porcelain', '--untracked-files=all')
@@ -180,7 +193,9 @@ class _MarkerStopCases:
     def test_unconfirmed_end_or_moved_head_gives_the_dirty_cause_and_keeps_the_tree(self):
         for label, cleanup, move_head, detail in (
                 ('run end not confirmed', 'UNKNOWN', False, 'RUN_END_UNCONFIRMED'),
-                ('D6 moved', 'CONFIRMED', True, 'D6_HEAD_MOVED')):
+                # The HEAD moves after the delegate's post-run check passed;
+                # the settle's own HEAD check still refuses to put it back.
+                ('D6 moved after the post-run check', 'CONFIRMED', True, 'D6_HEAD_MOVED')):
             with self.subTest(label=label):
                 self.settle_calls.clear()
                 (self.root / 'src.py').write_text(ORIGINAL)
@@ -206,6 +221,29 @@ class _MarkerStopCases:
                         task_submission_cli._d6_binding_refusal_code(refused.exception),
                         'D6_TREE_NOT_CLEAN')
 
+    def test_a_moved_head_keeps_the_binding_refusal_and_a_marker_gets_the_dirty_cause(self):
+        """Review F1: the delegate's own post-run binding check sees the moved HEAD."""
+        for reply, marked in (('BLOCKED: stopped here.', True),
+                              ('Finished the item.', False)):
+            with self.subTest(marked=marked):
+                self.settle_calls.clear()
+                self._git('reset', '--hard', self.source_sha)
+                status, developer = self._run_stop(reply, move_head=True, report_head=True)
+                self.assertEqual(status, 1)
+                # The binding refusal stays; nothing is saved or put back.
+                self.assertEqual(developer['error_code'], self.BINDING_REFUSAL_CODE)
+                self.assertEqual(self.settle_calls, [])
+                if marked:
+                    self.assertEqual(developer['error_cause'], self.dirty_cause)
+                    self.assertEqual(developer['error_cause_detail'],
+                                     self.detail_prefix + 'D6_HEAD_MOVED')
+                else:
+                    self.assertNotEqual(developer.get('error_cause'), self.dirty_cause)
+                    self.assertNotIn('error_cause_detail', developer)
+                self.assertNotEqual(self._git('rev-parse', 'HEAD'), self.source_sha)
+                self.assertEqual((self.root / 'src.py').read_text(), EDITED)
+                self.assertFalse(self.private.exists())
+
     def test_a_run_with_no_edits_keeps_its_record_as_on_main(self):
         status, developer = self._run_stop('BLOCKED: nothing to change.', changed=False)
         self.assertEqual(self.settle_calls, [])
@@ -227,9 +265,11 @@ class ClaudeMarkerStopTests(_MarkerStopCases, unittest.TestCase):
     ROUTE = 'claude'
     MARKER_CODE = task_submission_cli.CLAUDE_BLOCKED_RESULT
     NO_EDIT_OUTCOME = ('BLOCKED', 'CLAUDE_NO_CHANGES')
+    BINDING_REFUSAL_CODE = 'CLAUDE_D6_BINDING_CHANGED'
     TASK_ID = 'a' * 32
 
-    def _run_stop(self, reply, *, cleanup='CONFIRMED', move_head=False, changed=True):
+    def _run_stop(self, reply, *, cleanup='CONFIRMED', move_head=False, changed=True,
+                  report_head=False):
         cli, store, args, _reg, _ev, _pr, _rq, patches, runner = (
             claude_wiring.ClaudeRouteWiringTests._setup(
                 self, **({} if changed else {'changed_paths': (), 'raw': b''})))
@@ -238,7 +278,7 @@ class ClaudeMarkerStopTests(_MarkerStopCases, unittest.TestCase):
             result = runner(route, request, **kwargs)
             result.cleanup_status = cleanup
             if changed:
-                self._edit(move_head)
+                self._edit(move_head, report_head)
             route.parsed_cli_result = {'type': 'result', 'result': reply}
             return result
 
@@ -274,23 +314,28 @@ class AgyMarkerStopTests(_MarkerStopCases, unittest.TestCase):
     # The store keeps a marker code only with a confirmed cleanup (as on main);
     # the persistence refusal record still carries the dirty cause.
     UNCONFIRMED_OUTCOME = ('DEVELOPER_OUTCOME_UNKNOWN', 'AGY_RESULT_PERSISTENCE_REJECTED')
+    BINDING_REFUSAL_CODE = 'AGY_D6_BINDING_CHANGED'
     TASK_ID = 'a' * 32
 
-    def _run_stop(self, reply, *, cleanup='CONFIRMED', move_head=False, changed=True):
+    def _run_stop(self, reply, *, cleanup='CONFIRMED', move_head=False, changed=True,
+                  report_head=False):
         real_run = task_submission_cli._run_local_developer_route
 
         def run_local(*args, **kwargs):
             result = real_run(*args, **kwargs)
             result.cleanup_status = cleanup
             if changed:
-                self._edit(move_head)
+                self._edit(move_head, report_head)
             return result
 
         decision = worker_dispatch.PolicyDecision(
             worker_key='agy', allowed=True, reason_code='OWNER_POLICY_ALLOWED',
             policy_sha256='f' * 64)
-        store_root = Path(tempfile.mkdtemp(prefix='agy-store-', dir=self.base)) / 'tasks'
-        store = TaskStore(store_root)
+        # A moved-HEAD run uses the wiring fixture's own store, as its other
+        # post-run binding refusal tests do; every other case a real TaskStore.
+        store_root = (None if report_head else
+                      Path(tempfile.mkdtemp(prefix='agy-store-', dir=self.base)) / 'tasks')
+        store = None if store_root is None else TaskStore(store_root)
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch.object(task_submission_cli, '_agy_developer_profile',
                                              return_value=('gemini-test', 'high')))
@@ -302,8 +347,9 @@ class AgyMarkerStopTests(_MarkerStopCases, unittest.TestCase):
             status, task, _events, _ = agy_wiring.AgyRouteWiringTests._run_agy_delegate(
                 self, store=store, decisions=(decision,) * 4, summary=reply,
                 **({} if changed else {'diff_bytes': b'', 'changed_paths': []}))
-        # The record the delegate returned is the one the real store holds.
-        self.assertEqual(task, TaskStore(store_root).get(self.TASK_ID))
+        if store_root is not None:
+            # The record the delegate returned is the one the real store holds.
+            self.assertEqual(task, TaskStore(store_root).get(self.TASK_ID))
         return status, task['developer']
 
 
@@ -312,18 +358,21 @@ class OpenCodeMarkerStopTests(_MarkerStopCases, unittest.TestCase):
     MARKER_CODE = 'OPENCODE_BLOCKED_RESULT'
     # An unchanged worktree with a reply is a responded run with no artifact.
     NO_EDIT_OUTCOME = ('DEVELOPER_RESPONDED', None)
+    # OpenCode's post-run Git identity check records a result evidence refusal.
+    BINDING_REFUSAL_CODE = 'OPENCODE_RESULT_EVIDENCE_UNKNOWN'
     TASK_ID = opencode_wiring._TASK_ID
 
     _task = opencode_wiring.OpenCodeRouteWiringTests._task
     _text_result = opencode_wiring.OpenCodeRouteWiringTests._text_result
 
-    def _run_stop(self, reply, *, cleanup='CONFIRMED', move_head=False, changed=True):
+    def _run_stop(self, reply, *, cleanup='CONFIRMED', move_head=False, changed=True,
+                  report_head=False):
         outcome = dataclasses.replace(self._text_result('Working.\n' + reply),
                                       final_reply=reply, cleanup_status=cleanup)
 
         def provider_run(**_kwargs):
             if changed:
-                self._edit(move_head)
+                self._edit(move_head, report_head)
             return outcome
 
         extra = {'provider': patch.object(task_submission_cli.opencode_direct_developer,
