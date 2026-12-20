@@ -91,3 +91,16 @@ gh run view <RUN_ID> --log-failed
 - 不要調高 `tools/llmtool/tests/fixture_check_baseline.json` 中該模組的數目。
 - 不要只在執行期建立 sample 以規避檢查。
 - 不測試螢幕的模組根本不應持有這樣的 sample。
+
+## 10. 同一個測試在 main 與多個不相干的開放 pull request 同時失敗
+
+**症狀：** 同一個測試（例如 `tools/llmtool/tests/test_lifecycle_trust_listed_2793.py` 中 pin legacy trust 檔案位置的測試）在 main 上失敗，也在多個互不相干的開放 pull request 上失敗；stepper 常把這些失敗回報為超出該 pull request 範圍，或列為 required CI 失敗。2026-12-20 的 [PR #4661](https://github.com/davidcatcat/davidcattoolsproject/pull/4661) 在 `tools/llmtool/tests/test_lifecycle_trust_listed_2793.py` 中把 legacy trust 檔案 pin 在 `XDG_CONFIG_HOME` 絕對路徑的正下方，稍後合併的 [PR #4621](https://github.com/davidcatcat/davidcattoolsproject/pull/4621)（commit [3dfccc24](https://github.com/davidcatcat/davidcattoolsproject/commit/3dfccc24)）把 per-user 設定目錄移到該值下的 `llmtool` 子目錄，main 的 Linux shard 1 隨即失敗，而在 3dfccc24 之後切出 head、該 shard 跑到此測試的每個開放 pull request 也都失敗。
+
+**曾經原因：** `llmtool-linux-ci.yml` 檢查出 pull request 的 head commit 並直接測試那個 head 本身，不是它與 main 的 merge。因此在破壞性合併（3dfccc24）之後切出的 head 仍持有舊的 `tools/llmtool/tests/test_lifecycle_trust_listed_2793.py`，CI 在任何重跑中測到的都是 head 上那個已壞的檔案。
+
+**處理：**
+- 先修好 main（測試修正在 [PR #4676](https://github.com/davidcatcat/davidcattoolsproject/pull/4676) 合併為 [ef1202fa](https://github.com/davidcatcat/davidcattoolsproject/commit/ef1202fa)）。
+- 在重跑任何失敗 job 之前，先比較失敗檔案在 head 與 main 的修正版：若 head 持有舊版，用 `gh pr update-branch` 讓該 pull request 取得 main 上的修正，產生新的 head；執行前先確認該 pull request 沒有進行中的 Mac CI run。
+- 在新的 head 上重新執行 CI；若變更觸及 sensitive path，在新的 head 上重新執行需要的 security review。
+- 重跑（rerun）只對不存在於 head 的失敗有效，例如 runner capacity；對頭上有壞檔案的情況，不要在上面花任何修復功夫。
+- `gh pr update-branch` 同時讓落後 main 的純文件 pull request 停止執行 Linux code shards：classify step 比較 pull request head 與 main 的 tip（[Issue #4680](https://github.com/davidcatcat/davidcattoolsproject/issues/4680)）。
