@@ -1759,6 +1759,7 @@ class TaskModeTests(Base):
         # Resolved: TaskStore refuses a root reached through a symlink (/var on macOS).
         patch.dict(os.environ, {'HOME': str(self.temp_root.resolve())}).start()
         os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         self.pm = Mock()
         self.pm.complete.return_value = Reply('PM plan: 先寫測試', {
             'prompt_tokens': 1, 'completion_tokens': 2, 'total_tokens': 3})
@@ -2404,6 +2405,7 @@ class W57ChatTests(Base):
             with patch.dict(os.environ, {'HOME': str(home)}), \
                     patch('llmtool.cli.Path.home', return_value=home):
                 os.environ.pop('XDG_CONFIG_HOME', None)
+                os.environ.pop('XDG_STATE_HOME', None)
                 self.assertEqual(cli.main(['chat', '--tui', '--dev', '--no-history']), 0)
         self.assertTrue(run.call_args.kwargs['dev'])
 
@@ -2815,6 +2817,7 @@ class TaskListTests(Base):
         super().setUp()
         patch.dict(os.environ, {'HOME': str(self.temp_root.resolve())}).start()
         os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         self.pm = Mock()
         self.pm.complete.return_value = Reply('PM plan', {})
         self.pm_factory = patch('llmtool.task_submission_cli.create_client',
@@ -3689,6 +3692,7 @@ class TaskEventsPaneTests(Base):
         super().setUp()
         patch.dict(os.environ, {'HOME': str(self.temp_root.resolve())}).start()
         os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         self.pm = Mock()
         self.pm.complete.return_value = Reply('PM plan', {})
         patch('llmtool.task_submission_cli.create_client', return_value=self.pm).start()
@@ -6704,6 +6708,7 @@ class PMConversationTests(BoundedPMTest):
                 patch('os.path.expanduser', side_effect=fake_expanduser), \
                 patch.dict(os.environ, {'HOME': str(fixed_home)}):
             os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             self.drive([self.connect(), self.connected, check])
 
     def test_status_row_permission_labels_for_claude_and_codex(self):

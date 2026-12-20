@@ -78,6 +78,34 @@ def _patch_both_trust_readers(loaded):
         yield
 
 
+class _TempHome:
+    """#4629: set HOME to a temporary home and remove both XDG folder values.
+
+    patch.dict restores the whole environment on stop, so XDG_CONFIG_HOME and
+    XDG_STATE_HOME come back exactly as before when the HOME change is undone.
+    Other values in extra are set with HOME for the same scope.
+    """
+
+    def __init__(self, home, extra=None):
+        self._patch = patch.dict(os.environ, {**(extra or {}), 'HOME': str(home)})
+
+    def start(self):
+        self._patch.start()
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
+
+    def stop(self):
+        self._patch.stop()
+
+    def __enter__(self):
+        self.start()
+        return os.environ
+
+    def __exit__(self, *exc_info):
+        self.stop()
+        return False
+
+
 def config(provider_type='codex-cli', model='gpt-6-luna'):
     return {'active_provider': 'selected', 'providers': {
         'selected': {'type': provider_type, 'model': model,
@@ -245,7 +273,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         client = FakeClient(Reply('PM received the request; next I will shape a bounded task.',
                                   {'prompt_tokens': 10, 'completion_tokens': 8,
                                    'total_tokens': 18})) if client is None else client
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config', side_effect=resolver) as resolve, \
                 patch('llmtool.task_submission_cli.api_key', return_value=key), \
                 patch('llmtool.task_submission_cli.create_client', return_value=client), \
@@ -618,7 +646,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         show_output = io.StringIO()
         process_stdout = io.StringIO()
         client = FakeClient(Reply('PM intake recorded.', {}))
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config',
                       return_value=config()), \
                 patch('llmtool.task_submission_cli.api_key', return_value=None), \
@@ -636,7 +664,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         task_output = io.StringIO()
         process_stdout = io.StringIO()
         client = FakeClient(Reply('Bearer abcdefghijklmnop', {}))
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config',
                       return_value=config()), \
                 patch('llmtool.task_submission_cli.api_key', return_value=None), \
@@ -706,7 +734,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         self.assertEqual(saved['response'], text)
 
     def test_later_cli_process_retrieves_original_task_and_response(self):
-        with patch.dict(os.environ, {'HOME': str(self.home)}):
+        with _TempHome(self.home):
             code, result, _, _ = self.invoke()
         self.assertEqual(code, 0)
         package_root = Path(__file__).resolve().parents[1]
@@ -740,7 +768,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
 
     def test_authentication_failure_is_persisted_without_credential_or_message(self):
         auth_error = coded_error('secret auth body', 'AUTH_CREDENTIAL_MISSING', 'config.auth')
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config', return_value=config()), \
                 patch('llmtool.task_submission_cli.api_key', side_effect=auth_error), \
                 patch('llmtool.task_submission_cli.create_client') as create, \
@@ -790,7 +818,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
 
     def test_show_rejects_malformed_and_unknown_task_ids(self):
         out = io.StringIO()
-        with patch.dict(os.environ, {'HOME': str(self.home)}):
+        with _TempHome(self.home):
             for task_id in ('../outside', '0' * 32):
                 with self.subTest(task_id=task_id), redirect_stdout(out), \
                         self.assertRaises(LLMToolError):
@@ -851,7 +879,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
                       side_effect=AssertionError('credentials must not be read')), \
                 patch('llmtool.task_submission_cli.create_client',
                       side_effect=AssertionError('provider client must not be created')), \
-                patch.dict(os.environ, {'HOME': str(self.home)}), \
+                _TempHome(self.home), \
                 patch('sys.stdin', io.StringIO(envelope)), \
                 redirect_stdout(output):
             code = main(['task', 'record-pm', '--stdin-json'])
@@ -893,7 +921,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         self.assertEqual((claude_binding.action, claude_binding.executor_task),
                          ('claude-bind', 'executor-task-1'))
         output = io.StringIO()
-        with patch.dict(os.environ, {'HOME': str(self.home)}), redirect_stdout(output):
+        with _TempHome(self.home), redirect_stdout(output):
             self.assertEqual(main(['task', 'show', saved['task_id']]), 0)
         self.assertEqual(json.loads(output.getvalue())['pm_provenance'], saved['pm_provenance'])
 
@@ -922,7 +950,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         response = json.dumps({'schema_version': 1, 'summary': 'A bounded plan.',
             'developer_assignment': {'route': 'codex', 'risk': 'LOW',
                 'goal': 'Add a focused test.', 'acceptance': ['The test passes.']}})
-        with patch.dict(os.environ, env):
+        with _TempHome(self.home, env):
             task = run_task_record_pm(
                 Namespace(stdin_json=True, pm_session_id=old_native,
                           pm_runtime='claude-code', pm_cwd=str(pm_cwd)),
@@ -935,7 +963,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         self.assertEqual(parser_for_cli().parse_args([
             'task', 'adopt', '--from-pm-session', old_native,
             '--to-pm-session', 'pm-' + new_native]).action, 'adopt')
-        with patch.dict(os.environ, env), \
+        with _TempHome(self.home, env), \
                 patch('llmtool.task_submission_cli.os.getcwd', return_value=str(pm_cwd)), \
                 patch('llmtool.task_submission_cli.TaskStore', return_value=store), \
                 patch('llmtool.pm_session_liveness._list_processes',
@@ -975,7 +1003,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         response = json.dumps({'schema_version': 1, 'summary': 'A bounded plan.',
             'developer_assignment': {'route': 'codex', 'risk': 'LOW',
                 'goal': 'Add a focused test.', 'acceptance': ['The test passes.']}})
-        with patch.dict(os.environ, env):
+        with _TempHome(self.home, env):
             task = run_task_record_pm(
                 Namespace(stdin_json=True, pm_session_id=old_native,
                           pm_runtime='claude-code', pm_cwd=str(pm_cwd)),
@@ -989,7 +1017,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
             (old_native, old_native, 'PM_SESSION_ADOPTION_KEYS_EQUAL'),
             ('malformed-key', new_native, 'PM_SESSION_ADOPTION_KEY_INVALID'),
         )
-        with patch.dict(os.environ, env), \
+        with _TempHome(self.home, env), \
                 patch('llmtool.task_submission_cli.os.getcwd', return_value=str(pm_cwd)), \
                 patch('llmtool.task_submission_cli.TaskStore', return_value=store), \
                 patch('llmtool.pm_session_liveness._list_processes',
@@ -1114,7 +1142,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
                       '--- a/sample.py\n+++ b/sample.py\n@@ -1 +1 @@\n'
                       '-VALUE = 1\n+VALUE = 2\n')
         output = io.StringIO()
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config',
                       return_value=codex_developer_config()), \
                 patch.object(CodexCLIProvider, 'complete', autospec=True,
@@ -1671,7 +1699,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         if repair:
             root = self._pm_task_with_opencode_assignment()
 
-        with patch.dict(os.environ, {'HOME': str(self.home)}):
+        with _TempHome(self.home):
             if repair:
                 root_completion = copy.deepcopy(completion)
                 root_completion['evidence'].update(
@@ -1782,7 +1810,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
                                     side_effect=_REAL_DIRECT_BIND)
                        if repair else patch.object(submission_cli, '_bind_direct_native_session',
                                                   return_value=False))
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
              patch.object(submission_cli.opencode_direct_developer, 'run',
                           side_effect=launch_opencode) as opencode_launch, \
              patch.object(submission_cli, 'run_route', side_effect=launch_agy) as agy_launch, \
@@ -1888,7 +1916,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         registration['trusted_agent_id'] = 'claude-developer'
         registry_path.write_text(json.dumps(registration), encoding='utf-8')
         registry_path.chmod(0o600)
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 self.assertRaisesRegex(LLMToolError, 'D6_CLAUDE_RESERVED'):
             run_task_delegate(self._opencode_delegate_args(task))
         saved = TaskStore(self.home / '.local' / 'state' / 'llmtool' / 'tasks').get(
@@ -1903,7 +1931,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         registration['trusted_agent_id'] = 'claude-developer'
         registry_path.write_text(json.dumps(registration), encoding='utf-8')
         registry_path.chmod(0o600)
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.create_client') as provider_call, \
                 self.assertRaisesRegex(LLMToolError, 'COMPANY_GW_DIRECT_RETIRED'):
             run_task_delegate(self._delegate_args(task))
@@ -1929,7 +1957,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
                 'CLI_REPORTED', 'a' * 64, 1234, 'CONFIRMED', 'opencode v2.0.32',
                 10, 1, 'b' * 64)
 
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.opencode_direct_developer.run',
                       side_effect=execute) as invoke, \
                 redirect_stdout(output):
@@ -2089,7 +2117,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
             raise DirectOpenCodeError('OPENCODE_RUNTIME_UNAVAILABLE')
 
         changes = {} if requested is None else {'timeout': requested}
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.opencode_direct_developer.run',
                       side_effect=execute), \
                 redirect_stdout(io.StringIO()):
@@ -2172,7 +2200,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
                     'common_dir': self.executor_common_dir,
                     'branch': 'feat/test-executor',
                 })()
-                with patch.dict(os.environ, {'HOME': str(self.home)}), \
+                with _TempHome(self.home), \
                         patch.object(submission_cli.task_completion, 'collect_git_snapshot',
                                      return_value=snapshot), \
                         patch.object(submission_cli.task_completion, 'bind_executor_task',
@@ -2225,7 +2253,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
             'root': str(self.executor_root), 'common_dir': self.executor_common_dir,
             'branch': 'feat/test-executor',
         })()
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch.object(submission_cli.task_completion, 'collect_git_snapshot',
                              return_value=snapshot), \
                 patch.object(submission_cli.task_completion, 'bind_executor_task',
@@ -2254,7 +2282,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
                               'CLI_REPORTED', 'a' * 64, 12, 'CONFIRMED',
                               'opencode v2.0.32', 10, 1, 'b' * 64)
         output = io.StringIO()
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch.object(submission_cli.os, 'getcwd', return_value=str(self.home)), \
                 patch('llmtool.task_submission_cli.opencode_direct_developer.run',
                       return_value=result) as invoke, redirect_stdout(output):
@@ -2326,7 +2354,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         run = {'calls': calls, 'store': store, 'task_id': task['task_id'],
                'code': None, 'error': None}
         with ExitStack() as stack:
-            stack.enter_context(patch.dict(os.environ, {'HOME': str(self.home)}))
+            stack.enter_context(_TempHome(self.home))
             if real_bind:
                 def mutating_bind(registration, developer, completion, session_format,
                                   **kwargs):
@@ -2598,7 +2626,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
 
         args = Namespace(task_id=run['task_id'], executor_task='executor-task-1',
                          reviewer_task='reviewer-task-1', pr=10)
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.task_completion.collect_executor_result',
                       return_value=git_evidence) as collect, \
                 patch('llmtool.task_submission_cli.task_completion._github_get',
@@ -2660,7 +2688,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
 
                 args = self._opencode_delegate_args(
                     task, read_path=paths, write_path=paths)
-                with patch.dict(os.environ, {'HOME': str(self.home)}), \
+                with _TempHome(self.home), \
                         patch('llmtool.task_submission_cli.opencode_direct_developer.run',
                               side_effect=execute), redirect_stdout(output):
                     code = run_task_delegate(args)
@@ -2715,7 +2743,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
 
                 args = self._opencode_delegate_args(
                     task, read_path=list(reversed(paths)), write_path=list(paths))
-                with patch.dict(os.environ, {'HOME': str(self.home)}), \
+                with _TempHome(self.home), \
                         patch('llmtool.task_submission_cli.opencode_direct_developer.run',
                               side_effect=execute), redirect_stdout(output):
                     run_task_delegate(args)
@@ -2746,7 +2774,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
                                [f'notes-{i:04d}.md' for i in range(1024)])
                 args = self._opencode_delegate_args(
                     task, read_path=names[:reads], write_path=names[:writes])
-                with patch.dict(os.environ, {'HOME': str(self.home)}), \
+                with _TempHome(self.home), \
                         patch('llmtool.task_submission_cli.opencode_direct_developer.run',
                               side_effect=AssertionError('OpenCode run')), \
                         self.assertRaisesRegex(LLMToolError, 'PATH_LIMIT_EXCEEDED'):
@@ -2776,7 +2804,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
                 'UNKNOWN', 'a' * 64, 1234, 'CONFIRMED', 'opencode v2.1.4',
                 10, 1, 'b' * 64)
 
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.opencode_direct_developer.run',
                       side_effect=execute) as invoke, \
                 redirect_stdout(output):
@@ -2786,7 +2814,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         self.assertEqual(developer['model'], 'opencode/other-model-free')
 
     def test_opencode_developer_profile_steps_default_configured_and_invalid(self):
-        with patch.dict(os.environ, {'HOME': str(self.home)}):
+        with _TempHome(self.home):
             self._write_opencode_developer_model('opencode/other-model-free')
             # #289 Owner decision: the production default is 1000 agent steps.
             self.assertEqual(submission_cli._opencode_developer_profile(),
@@ -2809,7 +2837,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         self._write_opencode_developer_model('opencode/profile-model-free#high', steps=24)
         role = {'model': 'opencode/role-model-free', 'effort': 'low',
                 'account': None}
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch.object(submission_cli.role_config, 'resolve_role',
                              return_value=role) as resolve:
             self.assertEqual(submission_cli._opencode_developer_profile(),
@@ -2819,7 +2847,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
     def test_opencode_developer_role_account_is_typed_refusal_before_claim(self):
         task = self._pm_task_with_opencode_assignment()
         role = {'model': None, 'effort': None, 'account': 'named-account'}
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch.object(submission_cli.role_config, 'resolve_role',
                              return_value=role), \
                 patch('llmtool.task_submission_cli.opencode_direct_developer.run') as invoke:
@@ -2845,7 +2873,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
                 'UNKNOWN', 'a' * 64, 1234, 'CONFIRMED', 'opencode v2.1.4',
                 10, 1, 'b' * 64)
 
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch.object(submission_cli.role_config, 'resolve_role',
                              return_value=role), \
                 patch('llmtool.task_submission_cli.opencode_direct_developer.run',
@@ -2859,7 +2887,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
 
         malformed_task = self._pm_task_with_opencode_assignment()
         malformed_role = {'model': 'opencode/a/b', 'effort': 'high', 'account': None}
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch.object(submission_cli.role_config, 'resolve_role',
                              return_value=malformed_role), \
                 patch('llmtool.task_submission_cli.opencode_direct_developer.run') as invoke:
@@ -2926,7 +2954,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
                         'UNKNOWN', 'a' * 64, 1234, 'CONFIRMED', 'opencode v2.1.4',
                         10, 1, 'b' * 64)
 
-                with patch.dict(os.environ, {'HOME': str(self.home)}), \
+                with _TempHome(self.home), \
                         patch('llmtool.task_submission_cli.opencode_direct_developer.run',
                               side_effect=execute) as invoke, \
                         redirect_stdout(output):
@@ -2944,7 +2972,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
             with self.subTest(malformed_model=model):
                 task = self._pm_task_with_opencode_assignment()
                 self._write_opencode_developer_model(json.dumps(model))
-                with patch.dict(os.environ, {'HOME': str(self.home)}), \
+                with _TempHome(self.home), \
                         patch('llmtool.task_submission_cli.opencode_direct_developer.run') as invoke:
                     with self.assertRaises(LLMToolError) as caught:
                         run_task_delegate(self._opencode_delegate_args(task))
@@ -2971,7 +2999,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
             provider_process_started = True
             self.fail('Provider process must not start after D6/Git drift')
 
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.opencode_direct_developer.run',
                       side_effect=simulate_prelaunch) as invoke, redirect_stdout(output):
             code = run_task_delegate(self._opencode_delegate_args(task))
@@ -3000,7 +3028,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
             return result
 
         output = io.StringIO()
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli._bootstrap_registered_d6',
                       side_effect=bootstrap), \
                 patch('llmtool.task_submission_cli.opencode_direct_developer.run',
@@ -3051,7 +3079,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
             return result
 
         output = io.StringIO()
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli._bootstrap_registered_d6',
                       side_effect=bootstrap), \
                 patch('llmtool.task_submission_cli.opencode_direct_developer.run',
@@ -3073,7 +3101,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
                             'synthetic bootstrap drift'], cwd=self.executor_root,
                            check=True, capture_output=True)
 
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli._bootstrap_registered_d6',
                       side_effect=bootstrap), \
                 patch('llmtool.task_submission_cli.opencode_direct_developer.run') as launch, \
@@ -3134,7 +3162,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
             'PYTHONHOME': '/tmp/other-python', 'GNUMAKEFLAGS': '--eval=bad',
             'MFLAGS': '-f attacker.mk',
         }
-        with patch.dict(os.environ, injected), \
+        with _TempHome(self.home, injected), \
                 patch('llmtool.task_submission_cli._trusted_d6_helper_source',
                       return_value=(self.executor_root, b'raise SystemExit(0)')), \
                 patch('llmtool.task_submission_cli._load_bootstrap_trust_sha256',
@@ -3182,7 +3210,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
                                     source_manifest_sha256='b' * 64,
                                     native_session_id='ses_Abc123')
         args = self._opencode_delegate_args(task)
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.opencode_direct_developer.run',
                       side_effect=error) as invoke, redirect_stdout(output):
             code = run_task_delegate(args)
@@ -3198,7 +3226,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         self.assertEqual(result['developer']['execution']['source_file_count'], 1)
         self.assertEqual(result['developer']['execution']['source_manifest_sha256'], 'b' * 64)
         self.assertEqual(result['developer']['execution']['native_session_id'], 'ses_Abc123')
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.opencode_direct_developer.run') as second, \
                 self.assertRaises(LLMToolError):
             run_task_delegate(args)
@@ -3237,7 +3265,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
                         if evidence is not None:
                             interruption._llmtool_direct_opencode_execution = evidence
                         output = io.StringIO()
-                        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+                        with _TempHome(self.home), \
                                 patch('llmtool.task_submission_cli.opencode_direct_developer.run',
                                       side_effect=interruption), redirect_stdout(output), \
                                 self.assertRaises(type(interruption)) as caught:
@@ -3310,7 +3338,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
 
         wrapped = InterruptOnTerminalWrite(backing)
         output = io.StringIO()
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.opencode_direct_developer.run',
                       return_value=result) as invoke, \
                 patch('llmtool.task_submission_cli._developer_output_rejection',
@@ -3328,7 +3356,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
     def test_opencode_interrupt_survives_output_failure(self):
         task = self._pm_task_with_opencode_assignment()
         interruption = KeyboardInterrupt()
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.opencode_direct_developer.run',
                       side_effect=interruption), \
                 patch('llmtool.task_submission_cli._print', side_effect=BrokenPipeError()), \
@@ -3349,7 +3377,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
             return result
 
         output = io.StringIO()
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.opencode_direct_developer.run',
                       side_effect=execute), \
                 patch('llmtool.task_submission_cli._developer_output_rejection',
@@ -3374,7 +3402,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         args = self._opencode_delegate_args(task)
         out = io.StringIO()
         store = TaskStore(Path(self.home) / '.local/state/llmtool/tasks')
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.opencode_direct_developer.run') as invoke, \
                 redirect_stdout(out):
             with self.assertRaises(worker_dispatch.WorkerDispatchDenied):
@@ -3388,7 +3416,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         policy['workers']['opencode-developer']['dispatch'] = 'ALLOWED'
         policy['workers']['opencode-developer']['reason'] = 'test resume'
         self.policy_path.write_text(json.dumps(policy), encoding='utf-8')
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.opencode_direct_developer.run',
                       return_value=DirectResult(0, 'ses_Abc123', 'ok', None,
                           'CLI_REPORTED', 'a' * 64, 1, 'CONFIRMED',
@@ -3433,7 +3461,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         output = io.StringIO()
         args = self._codex_delegate_args(task)
         bind_executor_task = submission_cli.task_completion.bind_executor_task
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config',
                       return_value=codex_config) as resolve, \
                 patch('llmtool.task_submission_cli.api_key',
@@ -3507,7 +3535,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         output = io.StringIO()
         args = self._codex_delegate_args(task)
         gw_args = self._delegate_args(gw_task)
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config',
                       return_value=codex_config) as resolve, \
                 patch('llmtool.task_submission_cli.api_key',
@@ -3650,7 +3678,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
             session_ref='Executor Session 1', native_session_id=None,
             root=str(self.executor_root), common_dir=self.executor_common_dir,
             branch='feat/test-executor')
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch.object(submission_cli.task_completion, 'collect_git_snapshot',
                              return_value=snapshot), \
                 patch.object(submission_cli.task_completion, 'bind_executor_task',
@@ -3681,7 +3709,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
             raise LLMToolError('simulated D6 registry drift')
 
         output = io.StringIO()
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config',
                       return_value=codex_developer_config()), \
                 patch('llmtool.task_submission_cli.api_key',
@@ -3712,7 +3740,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
                 task = self._pm_task_with_codex_assignment()
                 client = FakeClient(Reply(proposal, {'elapsed_seconds': 0.1}))
                 output = io.StringIO()
-                with patch.dict(os.environ, {'HOME': str(self.home)}), \
+                with _TempHome(self.home), \
                         patch('llmtool.task_submission_cli.resolve_profile_config',
                               return_value=codex_developer_config()), \
                         patch('llmtool.task_submission_cli.api_key',
@@ -3742,7 +3770,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
                 self.policy_path.write_text(json.dumps(policy), encoding='utf-8')
                 client = FakeClient(Reply('must not be returned', {}))
                 args = self._codex_delegate_args(task)
-                with patch.dict(os.environ, {'HOME': str(self.home)}), \
+                with _TempHome(self.home), \
                         patch('llmtool.task_submission_cli.resolve_profile_config',
                               return_value=config('codex-cli')), \
                         patch('llmtool.task_submission_cli.create_client',
@@ -3762,7 +3790,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         record['head_sha'] = '0' * 40
         registry.write_text(json.dumps(record))
         client = FakeClient(Reply('unused', {}))
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config',
                       return_value=config('codex-cli')), \
                 patch('llmtool.task_submission_cli.create_client',
@@ -3773,7 +3801,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
 
         task = self._pm_task_with_codex_assignment()
         client = FakeClient(error=RuntimeError('simulated provider failure'))
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config',
                       return_value=config('codex-cli')), \
                 patch('llmtool.task_submission_cli.create_client', return_value=client), \
@@ -3797,7 +3825,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
             'served_model': 'qwen3.8-27b',
         }))
         store = TaskStore(Path(self.home) / '.local/state/llmtool/tasks')
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config',
                       return_value=config()), \
                 patch('llmtool.task_submission_cli.api_key', return_value='not-persisted'), \
@@ -4050,7 +4078,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
             },
         })
         store = TaskStore(Path(self.home) / '.local/state/llmtool/tasks')
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 redirect_stdout(io.StringIO()):
             self.assertEqual(run_task_record_pm(
                 Namespace(stdin_json=True), store=store,
@@ -4069,7 +4097,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         }))
         args = self._delegate_args(task, read_path=[target], write_path=[target],
                                    context='VALUE = 1\n')
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config',
                       return_value=config('openai-compatible', 'gw')), \
                 patch('llmtool.task_submission_cli.api_key', return_value='not-persisted'), \
@@ -4086,7 +4114,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
             'diff --git a/sample.py b/sample.py\n--- a/sample.py\n+++ b/sample.py\n'
             '@@ -1 +1 @@\n-VALUE = 1\n+VALUE = 2\n', {}))
         output = io.StringIO()
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config',
                       return_value=config()), \
                 patch('llmtool.task_submission_cli.api_key', return_value=None), \
@@ -4110,7 +4138,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         TaskStore(Path(self.home) / '.local/state/llmtool/tasks').update(
             task['task_id'], pm_assignment=stored['pm_assignment'])
         args = self._delegate_args(task)
-        with patch.dict(os.environ, {'HOME': str(self.home)}):
+        with _TempHome(self.home):
             with self.assertRaises(LLMToolError):
                 run_task_delegate(args)
 
@@ -4139,7 +4167,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
             args = self._codex_delegate_args(task)
             client = FakeClient(Reply(response, {}))
             output = io.StringIO()
-            with patch.dict(os.environ, {'HOME': str(self.home)}), \
+            with _TempHome(self.home), \
                     patch('llmtool.task_submission_cli.resolve_profile_config',
                           return_value=config()), \
                     patch('llmtool.task_submission_cli.api_key', return_value=None), \
@@ -4170,7 +4198,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
             'artifact': patch_text,
             'artifact_sha256': hashlib.sha256(patch_text.encode('utf-8')).hexdigest(),
         }
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config',
                       return_value=config()), \
                 patch('llmtool.task_submission_cli.api_key', return_value=None), \
@@ -4204,7 +4232,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
             'prompt_tokens': 20, 'completion_tokens': 25, 'total_tokens': 45,
         }))
         output = io.StringIO()
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config',
                       return_value=config()), \
                 patch('llmtool.task_submission_cli.api_key', return_value=None), \
@@ -4259,7 +4287,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
                     'prompt_tokens': 20, 'completion_tokens': 25, 'total_tokens': 45,
                 }))
                 output = io.StringIO()
-                with patch.dict(os.environ, {'HOME': str(self.home)}), \
+                with _TempHome(self.home), \
                         patch('llmtool.task_submission_cli.resolve_profile_config',
                               return_value=config()), \
                         patch('llmtool.task_submission_cli.api_key', return_value=None), \
@@ -4297,7 +4325,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
             'prompt_tokens': 20, 'completion_tokens': 25, 'total_tokens': 45,
         }))
         output = io.StringIO()
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config',
                       return_value=config()), \
                 patch('llmtool.task_submission_cli.api_key', return_value=None), \
@@ -4336,7 +4364,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
                 'CLI_REPORTED', 'a' * 64, 1234, 'CONFIRMED', 'opencode v2.0.32',
                 10, 1, 'b' * 64)
 
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.opencode_direct_developer.run',
                       side_effect=execute), \
                 redirect_stdout(output):
@@ -4361,7 +4389,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         output = io.StringIO()
         def unavailable(profile, require_configured):
             raise LLMToolError('private configuration detail')
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config', side_effect=unavailable), \
                 patch('llmtool.task_submission_cli.create_client') as create, \
                 redirect_stdout(output):
@@ -4376,7 +4404,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
     def test_scope_overflow_and_out_of_scope_patch_fail_closed(self):
         task = self._pm_task_with_codex_assignment()
         args = self._codex_delegate_args(task, write_path=['tools/llmtool/tests/other.py'])
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 self.assertRaises(LLMToolError):
             run_task_delegate(args)
         target = 'tools/llmtool/tests/outside.py'
@@ -4385,7 +4413,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
             '@@ -1 +1 @@\n-old\n+new\n', {}))
         args = self._codex_delegate_args(task)
         output = io.StringIO()
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config',
                       return_value=config()), \
                 patch('llmtool.task_submission_cli.api_key', return_value=None), \
@@ -4403,7 +4431,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         client = FakeClient(error=coded_error('private timeout', 'PROVIDER_TIMEOUT', 'provider.test'))
         args = self._codex_delegate_args(task)
         output = io.StringIO()
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config',
                       return_value=config()), \
                 patch('llmtool.task_submission_cli.api_key', return_value=None), \
@@ -4413,7 +4441,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(output.getvalue())['developer']['state'],
                          'DEVELOPER_OUTCOME_UNKNOWN')
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 self.assertRaises(LLMToolError):
             run_task_delegate(args)
         self.assertEqual(len(client.calls), 1)
@@ -4468,7 +4496,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
             except Exception as exc:
                 outcomes.append(exc)
 
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config',
                       return_value=config()), \
                 patch('llmtool.task_submission_cli.api_key', return_value=None), \
@@ -4520,7 +4548,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
 
         args = self._codex_delegate_args(task)
         client = FakeClient(Reply('unused', {}))
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch('llmtool.task_submission_cli.resolve_profile_config',
                       return_value=config()), \
                 patch('llmtool.task_submission_cli.api_key', return_value=None), \
@@ -4570,7 +4598,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
                 task = self._pm_task_with_codex_assignment()
                 client = FakeClient(Reply(artifact, {}))
                 output = io.StringIO()
-                with patch.dict(os.environ, {'HOME': str(self.home)}), \
+                with _TempHome(self.home), \
                         patch('llmtool.task_submission_cli.resolve_profile_config',
                               return_value=config()), \
                         patch('llmtool.task_submission_cli.api_key', return_value=None), \
@@ -4716,7 +4744,7 @@ class TaskSubmissionCLITests(unittest.TestCase):
         store = TaskStore(self.home / '.local' / 'state' / 'llmtool' / 'tasks')
         args = self._opencode_delegate_args(task, read_path=list(write_paths),
                                             write_path=list(write_paths))
-        with patch.dict(os.environ, {'HOME': str(self.home)}), \
+        with _TempHome(self.home), \
                 patch.object(submission_cli, '_refresh_d6_binding_after_bootstrap',
                              wraps=submission_cli._refresh_d6_binding_after_bootstrap) as refresh, \
                 patch.object(submission_cli.task_completion, 'validate_env2_pass_marker',

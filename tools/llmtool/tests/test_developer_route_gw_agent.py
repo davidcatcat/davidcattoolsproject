@@ -43,7 +43,11 @@ class GwAgentRouteTests(unittest.TestCase):
         home = mock.patch.dict(os.environ, {'HOME': self.temp.name})
         home.start()
         self.addCleanup(home.stop)
-        gateway = mock.patch.object(gw_agent, '_gateway_credential_config', return_value={})
+        # #4629: both XDG folders resolve under the temporary HOME; home.stop
+        # restores them.
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
+        gateway =mock.patch.object(gw_agent, '_gateway_credential_config', return_value={})
         gateway.start()
         self.addCleanup(gateway.stop)
         self.root = Path(self.temp.name) / 'repo'
@@ -419,6 +423,8 @@ class GwAgentRouteTests(unittest.TestCase):
         gateway.mkdir(parents=True)
         config = dict(self.route.config, package_path='~/.local/lib/api-agent-gateway')
         with mock.patch.dict('os.environ', {'HOME': str(home)}):
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             route = GwAgentRoute(config)
         self.assertEqual(route.package_path, str(package.resolve()))
 
@@ -816,6 +822,9 @@ class GwAgentRouteTests(unittest.TestCase):
                     mock.patch('llmtool.developer_routes.base.tempfile.mkdtemp',
                                side_effect=record_mkdtemp), \
                     ExitStack() as setup:
+                # #4629: the HOME patch above restores both XDG values on exit.
+                os.environ.pop('XDG_CONFIG_HOME', None)
+                os.environ.pop('XDG_STATE_HOME', None)
                 if method in ('build_env', 'build_argv'):
                     setup.enter_context(mock.patch.object(
                         self.route, 'prepare_files', return_value=None))
