@@ -73,6 +73,7 @@ class FakeGhTests(unittest.TestCase):
         home = str(self.base / 'home')
         with patch.dict(os.environ, {'HOME': home}):
             os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             value = self._get('pulls/10', self._fake_gh('{"number": 10}'))
         self.assertEqual(value, {'number': 10})
         logged = self.log.read_text()
@@ -129,6 +130,7 @@ class ClaudeReviewerVerdictTests(unittest.TestCase):
             'XDG_CONFIG_HOME': str(self.f.base / '.config')})
         environment.start()
         self.addCleanup(environment.stop)
+        os.environ.pop('XDG_STATE_HOME', None)
         self.result_sha, _ = self.f._make_result()
         self.reviewer_root = self.f.base / 'reviewer'
         self.f._git('worktree', 'add', '-b', 'review/branch', str(self.reviewer_root),

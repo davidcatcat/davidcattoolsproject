@@ -45,6 +45,8 @@ class SourceFreshnessTests(unittest.TestCase):
         self.allow_patch = patch.dict(os.environ, {'HOME': str(self.home)}, clear=False)
         self.allow_patch.start()
         self.addCleanup(self.allow_patch.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         os.environ.pop('LLMTOOL_ALLOW_STALE_SOURCE', None)
 
     def _git(self, *argv):
@@ -423,6 +425,8 @@ class SourceFreshnessTests(unittest.TestCase):
                 self.addCleanup(home_temp.cleanup)
                 self.home = Path(home_temp.name)
                 with patch.dict(os.environ, {'HOME': str(self.home)}, clear=False):
+                    os.environ.pop('XDG_CONFIG_HOME', None)
+                    os.environ.pop('XDG_STATE_HOME', None)
                     path = self._pin_path()
                     make_invalid(path)
                     self.assertEqual(freshness.source_freshness(), 'UNKNOWN')

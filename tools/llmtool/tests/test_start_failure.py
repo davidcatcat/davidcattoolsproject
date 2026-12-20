@@ -358,12 +358,16 @@ class RunRouteConfirmsPreSpawnCodesTests(unittest.TestCase):
         with patch.object(developer_routes, 'load_route_config',
                           return_value=shipped) as load, \
                 patch.dict(os.environ, {'HOME': 'relative-home'}):
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             self.assertEqual(self._run(config), 'CLAUDE_ENV_INVALID')
         load.assert_called_once_with()
 
     def test_relative_home_with_default_loader_is_refused_before_the_runner(self):
         # #2793: the real default loader refuses, with no fallback.
         with patch.dict(os.environ, {'HOME': 'relative-home'}):
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             self.assertEqual(self._run({'executable': '/usr/bin/true'}),
                              'ROUTE_CONFIG_UNAVAILABLE')
 

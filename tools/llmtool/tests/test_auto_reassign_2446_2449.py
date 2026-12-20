@@ -47,6 +47,7 @@ class AutoReassign2446And2449Tests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         cap_patch = patch.object(
             submission_cli, '_check_delegate_repair_cap',
             lambda args, store, d6_binding=None: None)
@@ -302,6 +303,8 @@ class AutoReassign2446And2449Tests(unittest.TestCase):
                         patch.object(submission_cli, 'run_task_direct_result_event',
                                      return_value=0), \
                         redirect_stdout(io.StringIO()):
+                    os.environ.pop('XDG_CONFIG_HOME', None)
+                    os.environ.pop('XDG_STATE_HOME', None)
                     self.assertEqual(run_task_delegate_checked(args, store=self.store), 0)
 
                 (oc_run if target == 'opencode' else agy_run).assert_called_once()
@@ -321,6 +324,8 @@ class AutoReassign2446And2449Tests(unittest.TestCase):
             with self.subTest(runner=runner.__name__):
                 with patch.dict(os.environ, {'HOME': str(self.home)}), \
                         patch('llmtool.pm_caller.check_caller', return_value=None):
+                    os.environ.pop('XDG_CONFIG_HOME', None)
+                    os.environ.pop('XDG_STATE_HOME', None)
                     with self.assertRaisesRegex(LLMToolError, 'DIRECT_REASSIGN_ROUTE_REFUSED'):
                         runner(manual_args, store=self.store)
 
@@ -343,6 +348,8 @@ class AutoReassign2446And2449Tests(unittest.TestCase):
                                      return_value=('gemini-test', 'high')), \
                         patch.object(submission_cli.shutil, 'which',
                                      return_value='/usr/bin/fake-cli'):
+                    os.environ.pop('XDG_CONFIG_HOME', None)
+                    os.environ.pop('XDG_STATE_HOME', None)
                     with self.assertRaisesRegex(LLMToolError, 'DIRECT_REASSIGN_SCOPE_MISMATCH'):
                         run_task_delegate_checked(args, store=self.store)
                 self.assertEqual(
@@ -370,6 +377,8 @@ class AutoReassign2446And2449Tests(unittest.TestCase):
                         patch.object(submission_cli, 'run_task_direct_result_event',
                                      return_value=0), \
                         redirect_stdout(io.StringIO()):
+                    os.environ.pop('XDG_CONFIG_HOME', None)
+                    os.environ.pop('XDG_STATE_HOME', None)
                     self.assertEqual(run_task_delegate_checked(args, store=self.store), 0)
 
                 oc_run.assert_called_once()
@@ -386,6 +395,8 @@ class AutoReassign2446And2449Tests(unittest.TestCase):
         with patch.dict(os.environ, {'HOME': str(self.home)}), \
                 patch('llmtool.pm_caller.check_caller', return_value=None), \
                 patch.object(submission_cli.opencode_direct_developer, 'run') as oc_run:
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             with self.assertRaises(LLMToolError) as caught:
                 run_task_delegate_checked(args, store=self.store)
         self.assertEqual(getattr(caught.exception, 'direct_opencode_code', None),
@@ -400,6 +411,8 @@ class AutoReassign2446And2449Tests(unittest.TestCase):
         with patch.dict(os.environ, {'HOME': str(self.home)}), \
                 patch('llmtool.pm_caller.check_caller', return_value=None), \
                 patch.object(submission_cli.opencode_direct_developer, 'run') as oc_run:
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             with self.assertRaisesRegex(LLMToolError, 'DIRECT_REASSIGN_NO_AUTHORIZED_ALTERNATE'):
                 run_task_delegate_checked(args, store=self.store)
         oc_run.assert_not_called()
@@ -412,6 +425,8 @@ class AutoReassign2446And2449Tests(unittest.TestCase):
                              side_effect=lambda _s, w, **_k: (
                                  'WORKER_QUOTA_UNAVAILABLE' if w == 'opencode-developer' else None)), \
                 patch.object(submission_cli.opencode_direct_developer, 'run') as oc_run:
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             with self.assertRaisesRegex(LLMToolError, 'DIRECT_REASSIGN_ALTERNATE_UNAVAILABLE'):
                 run_task_delegate_checked(args, store=self.store)
         oc_run.assert_not_called()

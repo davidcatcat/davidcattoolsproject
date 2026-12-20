@@ -144,6 +144,8 @@ class MainIncidentCliTests(unittest.TestCase):
         home = mock.patch.dict(os.environ, {'HOME': self.tmp.name})
         home.start()
         self.addCleanup(home.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         fence = mock.patch.object(pm_caller, 'fence_refusal_code', return_value=None)
         self.fence = fence.start()
         self.addCleanup(fence.stop)

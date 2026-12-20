@@ -31,6 +31,7 @@ class CodexCLIProviderTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -285,6 +286,8 @@ else:
                                      "CODEX_REMOTE": "PRIVATE_REMOTE",
                                      "GIT_WORK_TREE": "PRIVATE_REPOSITORY",
                                      "LLMTOOL_MODEL": "PRIVATE_MODEL"}):
+            os.environ.pop("XDG_CONFIG_HOME", None)
+            os.environ.pop("XDG_STATE_HOME", None)
             self.complete()
         environment = self.captured()["env"]
         self.assertEqual(environment["HOME"], str(self.root / "auth-home"))
@@ -427,6 +430,7 @@ class CodexCLIConfigTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
