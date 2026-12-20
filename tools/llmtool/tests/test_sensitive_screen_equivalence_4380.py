@@ -3,7 +3,7 @@
 test_output_excerpts._emitted_sensitive skips the escaped second pass for ASCII
 text, and test_output_excerpts._sensitive_jwt / _sensitive_url pre-check
 cheaply. This module pins their answers against a verbatim copy of the
-main-line functions (source_sha fb2f1daac0c2) over a corpus of positive and
+main-line functions as they were before #4380 over a corpus of positive and
 negative cases, plus explicit expected answers. No timing assertion.
 
 Every credential-shaped value below is a labelled synthetic screen-tool fixture
