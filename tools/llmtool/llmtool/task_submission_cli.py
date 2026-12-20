@@ -11724,6 +11724,14 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     only once the Mac process was started (run_route's ``on_child``, after
     ``Popen`` returned); a refusal before it, or a failed process creation,
     names no place.
+
+    #4597 item 2, piece B: a local run whose child callback receives the real
+    process id also records the launch (process id, start time, process group)
+    through TaskStore.record_claude_launch, from the STARTING boundary, as the
+    AGY delegate does. Every later binding check and compare-and-set write of
+    the run expects that stored post-launch record, and no write carries the
+    child launch facts. A call without a process id, and a remote run, record
+    no launch.
     """
     retry = expected_failed_developer is not None
     owner_ref = getattr(args, 'owner_ref', None)
@@ -11966,16 +11974,23 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     prepared = store.prepare_direct_dispatch(
         task['task_id'], expected_developer=developer, developer=dispatching)
     developer = copy.deepcopy(prepared['developer'])
+    # #4597 item 2, piece B: the developer as the store holds it. It differs
+    # from ``developer`` only once a local launch was recorded (the child
+    # launch facts, mark_mac_started below); every binding check and
+    # compare-and-set write of this run expects it, while every write stores
+    # ``developer``, which never carries the child launch facts.
+    expected_developer = copy.deepcopy(developer)
     spawn_refusal = None
 
     def authorize_claude_spawn():
-        nonlocal developer, spawn_refusal
+        nonlocal developer, expected_developer, spawn_refusal
         # One assignment can try several hosts and then the Mac.
         if developer['dispatch_boundary'] == 'STARTING':
             return
         try:
             saved = store.authorize_direct_spawn(task['task_id'], expected_developer=developer)
             developer = copy.deepcopy(saved['developer'])
+            expected_developer = copy.deepcopy(saved['developer'])
         except Exception:
             # Executors may translate this exception into an outcome. Never
             # persist that outcome over the record that refused the CAS.
@@ -11992,7 +12007,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     try:
         def validate_binding():
             current = store.get(task['task_id'])
-            if (current.get('developer') != developer or current.get('task_binding') != binding or
+            if (current.get('developer') != expected_developer or
+                    current.get('task_binding') != binding or
                     current.get('state') != 'PM_RESPONDED'):
                 raise LLMToolError('Claude Task binding changed before provider invocation')
             current_registration, current_snapshot = task_completion.bind_executor_task(
@@ -12141,13 +12157,25 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 route_request[claude_run_commands.REQUEST_KEY] = True
             execute = run_route if route_runner is None else route_runner
 
-            def mark_mac_started(_pid):
+            def mark_mac_started(pid):
                 # run_route passes this to its default runner as on_child, which
                 # calls it only once Popen returned and the lifecycle owns the
                 # process (security v94 F1): a refusal before it, or a failed
                 # process creation (<ROUTE>_RUNNER_FAILED), names no place.
-                nonlocal place_record
+                nonlocal place_record, expected_developer
                 place_record = developer_run_place.mac()
+                if pid is None:
+                    # An injected runner without the child callback: no child
+                    # process id, so no launch is recorded.
+                    return
+                # #4597 item 2, piece B: record the launched child (from the
+                # STARTING boundary) as run_task_agy_delegate's record_agy_child
+                # does. A refused record write raises into the runner, as AGY's.
+                saved = store.record_claude_launch(
+                    task['task_id'], assignment_id=developer['assignment_id'], pid=pid,
+                    start_time=codex_direct_developer.process_start_time(pid),
+                    pgid=os.getpgid(pid))
+                expected_developer = copy.deepcopy(saved['developer'])
 
             if _route_runner_takes_keyword(execute, 'on_child'):
                 launch_kwargs = {'on_child': mark_mac_started}
@@ -12242,7 +12270,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             _attach_claude_run_place(carry[0], run_place)
             _record_run_place(carry[0], place_record)
             try:
-                store.compare_and_update(task['task_id'], expected={'developer': developer},
+                store.compare_and_update(task['task_id'],
+                                         expected={'developer': expected_developer},
                                          developer=carry[0], completion=carry[1])
             except Exception:
                 raise RouteError('CLAUDE_NO_CHANGES') from None
