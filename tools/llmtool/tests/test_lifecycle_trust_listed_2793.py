@@ -115,8 +115,9 @@ class LifecycleTrustListedTests(unittest.TestCase):
 
     def test_inventory_trust_file_respects_xdg_and_refuses_relative_xdg(self):
         xdg_dir = self.tmp / 'xdg-cfg'
-        xdg_dir.mkdir()
-        (xdg_dir / li.TRUST_FILE).write_text(
+        config_dir = xdg_dir / 'llmtool'
+        config_dir.mkdir(parents=True)
+        (config_dir / li.TRUST_FILE).write_text(
             json.dumps({'schema_version': 2, 'note': 'synthetic'}),
             encoding='utf-8',
         )
@@ -124,7 +125,7 @@ class LifecycleTrustListedTests(unittest.TestCase):
             {XDG_CONFIG_HOME_ENV: str(xdg_dir)},
             str(self.home),
         )
-        self.assertEqual(status.path, str(xdg_dir / li.TRUST_FILE))
+        self.assertEqual(status.path, str(config_dir / li.TRUST_FILE))
         self.assertEqual(status.state, li.STATE_VERSIONED)
         self.assertEqual(status.schema_version, 2)
 
