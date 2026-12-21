@@ -113,8 +113,8 @@ class DoctorRemoteClaudeProofTests(unittest.TestCase):
              _deployment(), 'DEPLOYMENT_ROUTE_UNAVAILABLE'),
             ('rule refusal no proof can change', [_place('run-1', HOST1, confinement=None)],
              _deployment(), 'PLACE_CANNOT_CONFINE_COMMANDS'),
-            ('old files conflict', [_place('run-1', HOST1)],
-             _deployment(), 'SETTINGS_LEGACY_CONFLICT'),
+            ('old files retired', [_place('run-1', HOST1)],
+             _deployment(), 'SETTINGS_FILES_RETIRED'),
         )
         for name, places, deployment, expected in cases:
             with self.subTest(case=name), tempfile.TemporaryDirectory() as temp:
@@ -124,13 +124,12 @@ class DoctorRemoteClaudeProofTests(unittest.TestCase):
                 else:
                     path = root / 'claude-route.json'
                     _write_json(root / 'places.json', {'places': [_place('run-1', HOST1)]})
-                if name == 'old files conflict':
+                if name == 'old files retired':
                     _write_json(path, {'route': 'mac'})
                 transport = _Transport()
                 line = self._line(path, transport)
                 self.assertEqual(transport.calls, [])
-                self.assertEqual(line, 'remote_claude_cli=unknown version=unknown '
-                                       'signed_in=unknown code=' + expected)
+                self.assertEqual(line, doctor._remote_line(expected))
                 self.assertNotIn(PROOF_WORDS, line)
 
     def test_converted_settings_and_paired_without_commands_are_as_main(self):

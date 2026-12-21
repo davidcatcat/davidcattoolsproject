@@ -96,11 +96,9 @@ class RefusedValueTests(_TmpCase):
                     self.tmp, name=name, setting=_one_host(value), route_runner=_never,
                     dir_transport=_DirTransport(), process_transport=_CommandTransport()),
                     'on')
-                self.assertEqual(run.run(), 1)
-                developer = run.developer
-                self.assertEqual(developer['state'], 'DEVELOPER_UNAVAILABLE')
-                self.assertEqual(developer['error_code'], rrs.ROUTE_SETTING_SHAPE_INVALID)
-                self.assertIsNone(developer['execution'])
+                with self.assertRaises(settings_migration.SettingsFilesRetired):
+                    run.run()
+                self.assertIsNone(run.developer)
                 self.assertEqual(run.dir_transport.ops, [])
                 self.assertEqual(run.process_transport.runs, [])
                 self.assertNotIn(mock.call('claude'), run.which.call_args_list)

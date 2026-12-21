@@ -76,18 +76,18 @@ class SettingTests(_TempCase):
             for entries in ((good, bad), (bad, good)):
                 with self.subTest(entries=entries):
                     self.assertEqual(self._refusal(_several(*entries)),
-                                     rrs.ROUTE_SETTING_HOST_ENTRY_INVALID)
+                                     rrs.SETTINGS_FILES_RETIRED)
 
     def test_a_malformed_list_is_refused(self):
         for value in (_several(), {'route': 'remote', 'host_entries': _entry(_FIRST)},
                       {**_several(_entry(_FIRST)), 'host_entry': _entry(_SECOND)}):
             with self.subTest(value=value):
-                self.assertEqual(self._refusal(value), rrs.ROUTE_SETTING_SHAPE_INVALID)
+                self.assertEqual(self._refusal(value), rrs.SETTINGS_FILES_RETIRED)
 
     def test_the_same_host_named_twice_is_refused(self):
         self.assertEqual(
             self._refusal(_several(_entry(_FIRST), _entry(_FIRST.upper(), user='other'))),
-            rrs.ROUTE_SETTING_HOST_REPEATED)
+            rrs.SETTINGS_FILES_RETIRED)
 
     def test_the_claude_route_still_refuses_several_hosts(self):
         from test_settings_migration import write_routes

@@ -458,30 +458,25 @@ class SettingRefusalTests(_TmpCase):
     def _assert_refused(self, setting, code):
         run = _Run(self.tmp, setting=setting, route_runner=_never,
                    dir_transport=_never, process_transport=_never)
-        self.assertEqual(run.run(), 1)
-        developer = run.developer
-        self.assertEqual(developer['state'], 'DEVELOPER_UNAVAILABLE')
-        self.assertEqual(developer['error_code'], code)
-        self.assertEqual(developer['provider_type'], 'claude-cli')
-        self.assertIsNone(developer['artifact'])
-        self.assertIsNone(developer['execution'])
-        # Refused before any run: nothing could reach the D6, no check cause.
-        self.assertNotIn('error_cause', developer)
+        with self.assertRaises(cli.developer_place_selection.SettingsFilesRetired) as ctx:
+            run.run()
+        self.assertEqual(ctx.exception.code, code)
+        self.assertIsNone(run.developer)
         # No provider call and no local run: no Claude lookup, no local boundary.
         self.assertNotIn(mock.call('claude'), run.which.call_args_list)
         run.for_platform.assert_not_called()
 
     def test_a_malformed_setting_is_stored_unavailable_under_its_own_code(self):
-        self._assert_refused(b'{"route": ', 'ROUTE_SETTING_JSON_INVALID')
+        self._assert_refused(b'{"route": ', 'SETTINGS_FILES_RETIRED')
 
     def test_an_invalid_host_entry_is_stored_unavailable_under_its_own_code(self):
         setting = json.dumps({'route': 'remote',
                               'host_entry': _host_entry(user='root')}).encode('utf-8')
-        self._assert_refused(setting, 'ROUTE_SETTING_HOST_ENTRY_INVALID')
+        self._assert_refused(setting, 'SETTINGS_FILES_RETIRED')
 
     def test_a_mac_setting_with_an_extra_key_is_refused_not_run_on_the_mac(self):
         self._assert_refused(b'{"route": "mac", "fallback": true}',
-                             'ROUTE_SETTING_SHAPE_INVALID')
+                             'SETTINGS_FILES_RETIRED')
 
 
 class RemoteRunTests(_TmpCase):

@@ -63,16 +63,17 @@ class PairCheckTests(unittest.TestCase):
     def test_absent_and_incomplete_never_fall_back(self):
         self.put('claude-route.json', {'route': 'mac'})
         self.check('SETTINGS_PAIR_ABSENT')
+        (self.root / 'claude-route.json').unlink()
         self.put('deployment.json', {'roles': {}})
         self.check('SETTINGS_PAIR_INCOMPLETE')
 
-    def test_legacy_agreement_required(self):
+    def test_retired_old_file_beside_pair_refused(self):
         from test_settings_migration import write_routes
         write_routes(self.root, claude={'route': 'mac'})
         self.put('claude-route.json', {'route': 'mac'})
-        self.check('OK', status=0)
+        self.check('SETTINGS_FILES_RETIRED')
         self.pair()
-        self.check('SETTINGS_LEGACY_CONFLICT')
+        self.check('SETTINGS_FILES_RETIRED')
 
     def test_shape_refusals(self):
         self.pair()

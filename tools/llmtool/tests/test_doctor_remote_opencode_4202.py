@@ -286,8 +286,8 @@ class PairedSettingsTests(DoctorRemoteOpenCodeFixture):
              _deployment(), 'DEPLOYMENT_ROUTE_UNAVAILABLE'),
             ('rule refusal no proof can change', [_place('run-1', HOST1, confinement=None)],
              _deployment(commands=('run-1',)), 'PLACE_CANNOT_CONFINE_COMMANDS'),
-            ('old files conflict', [_place('run-1', HOST1)],
-             _deployment(), 'SETTINGS_LEGACY_CONFLICT'),
+            ('old files retired', [_place('run-1', HOST1)],
+             _deployment(), 'SETTINGS_FILES_RETIRED'),
         )
         for name, places, deployment, expected in cases:
             with self.subTest(case=name), tempfile.TemporaryDirectory() as temp:
@@ -298,13 +298,10 @@ class PairedSettingsTests(DoctorRemoteOpenCodeFixture):
                     _write_json(root / 'deployment.json', deployment)
                 else:
                     _write_json(root / 'places.json', {'places': [_place('run-1', HOST1)]})
-                if name == 'old files conflict':
+                if name == 'old files retired':
                     _write_json(path, {'route': 'mac'})
                 line = doctor.remote_opencode_line(path, transport=_never_transport)
-                self.assertEqual(
-                    line,
-                    'remote_opencode_cli=unknown version=unknown signed_in=not_checked '
-                    'code=' + expected)
+                self.assertEqual(line, doctor._remote_opencode_line(expected))
                 self.assertNotIn(PROOF_WORDS, line)
 
 
@@ -408,10 +405,7 @@ class PrivacyAndScriptTests(DoctorRemoteOpenCodeFixture):
         for transport, expected in cases:
             with self.subTest(expected=expected):
                 line = doctor.remote_opencode_line(self.setting, transport=transport)
-                self.assertEqual(
-                    line,
-                    'remote_opencode_cli=unknown version=unknown signed_in=not_checked '
-                    'code=' + expected)
+                self.assertEqual(line, doctor._remote_opencode_line(expected))
                 self.assertNotIn(HOST_TEXT, line)
 
 

@@ -20,6 +20,7 @@ from test_settings_migration import write_routes
 from llmtool import doctor
 from llmtool import remote_developer_run as rdr
 from llmtool import remote_route_setting as rrs
+from llmtool import settings_migration
 from llmtool.developer_routes import claude as claude_route
 
 from test_remote_claude_route_wiring_3718 import (
@@ -199,23 +200,18 @@ class UncertainOutcomeTests(_TmpCase):
 class RefusedSettingTests(_TmpCase):
     def test_a_refused_setting_starts_the_run_nowhere(self):
         cases = (
-            ('a', _setting(_first(), _host_entry(host=SECOND, user='root'), full_to_mac='on'),
-             rrs.ROUTE_SETTING_HOST_ENTRY_INVALID),
-            ('b', _setting(_first(), _host_entry(host=FIRST.upper()), full_to_mac='on'),
-             rrs.ROUTE_SETTING_HOST_REPEATED),
-            ('c', _setting(full_to_mac='on'), rrs.ROUTE_SETTING_SHAPE_INVALID),
-            ('d', _setting(_first(), _second(), full_to_mac='yes'),
-             rrs.ROUTE_SETTING_SHAPE_INVALID),
+            ('a', _setting(_first(), _host_entry(host=SECOND, user='root'), full_to_mac='on')),
+            ('b', _setting(_first(), _host_entry(host=FIRST.upper()), full_to_mac='on')),
+            ('c', _setting(full_to_mac='on')),
+            ('d', _setting(_first(), _second(), full_to_mac='yes')),
         )
-        for name, setting, code in cases:
-            with self.subTest(code=code, name=name):
+        for name, setting in cases:
+            with self.subTest(name=name):
                 run = _Run(self.tmp, name=name, setting=setting, route_runner=_never,
                            dir_transport=_never, process_transport=_never)
-                self.assertEqual(run.run(), 1)
-                developer = run.developer
-                self.assertEqual(developer['state'], 'DEVELOPER_UNAVAILABLE')
-                self.assertEqual(developer['error_code'], code)
-                self.assertIsNone(developer['execution'])
+                with self.assertRaises(settings_migration.SettingsFilesRetired):
+                    run.run()
+                self.assertIsNone(run.developer)
                 self.assertNotIn(mock.call('claude'), run.which.call_args_list)
                 run.for_platform.assert_not_called()
 

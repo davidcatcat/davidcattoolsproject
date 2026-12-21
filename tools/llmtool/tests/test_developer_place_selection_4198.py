@@ -291,7 +291,15 @@ class AdmissionTests(_AdmissionCase):
                 run = self._run(route, name)
                 _put(run.setting_path.with_name(route + '-route.json'), dict(route='mac'))
                 _deploy(run, route)
-                self._refused(run, route, settings_migration.CONFLICT)
+                with self.assertRaises(settings_migration.SettingsFilesRetired):
+                    run.dispatch()
+                self.assertIsNone(run.store.task['developer'])
+                if route == 'claude':
+                    self.assertEqual(run.dir_transport.ops, [])
+                    self.assertEqual(run.process_transport.runs, [])
+                    run.for_platform.assert_not_called()
+                else:
+                    self.assertEqual(run.runs, [])
 
 
 class TestPlaceTests(claude._TmpCase):

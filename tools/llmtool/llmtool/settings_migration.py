@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-import json
 from pathlib import Path
 import re
 import sys
@@ -106,36 +105,6 @@ def _check_history(root, view):
         task_store.bind_remote_test_host_names(root / REMOTE, hosts, record=False)
 
 
-def _preview_hosts(path):
-    """Mirror the outer envelope only. The normal multi-host read writes history."""
-    raw = catalogue._read_bytes(str(path))
-    if raw is None or len(raw) > 4096 or path.lstat().st_nlink != 1:
-        raise MigrationError(INVALID)
-    doc = json.loads(raw.decode())
-    keys = task_store.REMOTE_TEST_HOST_KEYS
-    if type(doc) is dict and set(doc) == keys:
-        task_store.check_remote_test_host(doc, keys)
-        name = task_store.REMOTE_TEST_DEFAULT_HOST
-        return name, {name: doc}
-    if (type(doc) is not dict or set(doc) != {'default', 'hosts'} or
-            type(doc['hosts']) is not list or not 1 <= len(doc['hosts']) <= 16):
-        raise MigrationError(INVALID)
-    hosts = {}
-    last = 0
-    for item in doc['hosts']:
-        task_store.check_remote_test_host(item, keys | {'name'})
-        name = item.pop('name')
-        if (not task_store._valid_host_name(name) or int(name[4:]) <= last or
-                any(task_store._host_endpoint(other) == task_store._host_endpoint(item)
-                    for other in hosts.values())):
-            raise MigrationError(INVALID)
-        last = int(name[4:])
-        hosts[name] = item
-    if doc['default'] not in hosts:
-        raise MigrationError(INVALID)
-    return doc['default'], hosts
-
-
 def _route_spec(entry):
     # Keep the auxiliary directories distinct from account directories for
     # rollback. Reserve these map labels only in the converter's own format.
@@ -205,25 +174,6 @@ def _build(selections, default, hosts, test_setting, config):
                      NEW[1]: {'roles': roles, 'tests': tests}})
 
 
-def _legacy(root, *, preview):
-    selections = {}
-    for route in ROUTES:
-        result = remote_route_setting.read_legacy_route_setting(
-            root / (route + '-route.json'), several_hosts=True,
-            full_to_mac=True, remote_commands=True)
-        if not result['ok']:
-            raise MigrationError(result['code'])
-        selections[route] = result
-    test_setting = backend.read_legacy_setting(root / BACKEND)
-    default, hosts = None, {}
-    if _present(root / REMOTE):
-        reader = _preview_hosts if preview else task_store.read_legacy_remote_test_hosts
-        default, hosts = reader(root / REMOTE)
-    config_path = Path(__file__).resolve().parents[1] / 'developer-routes.json'
-    config = json.loads(config_path.read_text(encoding='utf-8'))
-    return _build(selections, default, hosts, test_setting, config)
-
-
 def _new(root):
     files = {}
     for name in NEW:
@@ -234,16 +184,11 @@ def _new(root):
     return _checked(files)
 
 
-def _agree(left, right):
-    if left.setting != right.setting or left.places != right.places:
-        raise MigrationError(CONFLICT)
-
-
 def _read_pair(root):
     """Validate the installed pair and both histories without recording bindings."""
-    view = _new(root)
     if any(_present(root / name) for name in OLD):
-        _agree(view, _legacy(root, preview=True))
+        raise SettingsFilesRetired()
+    view = _new(root)
     _check_history(root, view)
     return view
 
@@ -265,7 +210,7 @@ def _check_pair():
         if not any(_present(root / name) for name in NEW):
             raise MigrationError('SETTINGS_PAIR_ABSENT')
         view = _read_pair(root)
-    except (catalogue._Refused, remote_route_setting._Refused) as exc:
+    except (SettingsFilesRetired, catalogue._Refused, remote_route_setting._Refused) as exc:
         code = exc.code
     except (MigrationError, deployment._Invalid) as exc:
         code = str(exc)

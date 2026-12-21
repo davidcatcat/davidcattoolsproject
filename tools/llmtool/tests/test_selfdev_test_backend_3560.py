@@ -480,19 +480,16 @@ class OldFileRetiredTests(unittest.TestCase):
                     self.assertNotIn(OLD_FILE_NAME, text)
         self.assertFalse(hasattr(selfdev_test_backend, 'switch_to_ec2_instruction'))
 
-    def test_pair_validation_still_reads_the_old_file(self):
+    def test_pair_validation_refuses_retired_old_file_without_reading_it(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            write_place_setting(root, 'github-hosted')
             path = root / OLD_FILE_NAME
             path.write_text('{"backend": "github-hosted"}', encoding='utf-8')
-            pair = settings_migration._legacy(root, preview=True)
-            _write_owned_json(root / 'places.json', pair.files['places.json'])
-            _write_owned_json(root / 'deployment.json', pair.files['deployment.json'])
             with patch.object(selfdev_test_backend, 'read_legacy_setting',
-                              wraps=selfdev_test_backend.read_legacy_setting) as legacy:
-                view = settings_migration.read_new_settings(root)
-            legacy.assert_called_once_with(path)
-            self.assertEqual(view.setting.tests.exact_head, ('suite',))
+                              side_effect=AssertionError('old file must not be read')):
+                with self.assertRaises(settings_migration.SettingsFilesRetired):
+                    settings_migration.read_new_settings(root)
 
 
 class TaskAdvanceBackendSelectionTests(unittest.TestCase):
