@@ -40,7 +40,7 @@ def _host_entry(host=HOST1, **overrides):
         'repo_path': '/srv/repo',
         'executable': EXECUTABLE,
         'config_dirs': dict(CONFIG_DIRS),
-        'opencode_data_dir': OPENCODE_DATA_DIR,
+        'signin_dir': OPENCODE_DATA_DIR,
     }
     entry.update(overrides)
     return entry
@@ -312,7 +312,7 @@ class PrivacyAndScriptTests(DoctorRemoteOpenCodeFixture):
             'route': 'remote',
             'host_entry': _host_entry(
                 config_dirs={hostile_account: '/srv/claude/' + hostile_account},
-                opencode_data_dir=OPENCODE_DATA_DIR,
+                signin_dir=OPENCODE_DATA_DIR,
             ),
         })
         transport = FakeTransport(stdout=_reply())
@@ -331,7 +331,7 @@ class PrivacyAndScriptTests(DoctorRemoteOpenCodeFixture):
         })
         self.assertNotIn('CLAUDE_CONFIG_DIR', script)
         self.assertNotIn('XDG_DATA_HOME', script)
-        self.assertNotIn('opencode_data_dir', script)
+        self.assertNotIn('signin_dir', script)
 
     def test_host_script_runs_version_only_and_writes_nothing(self):
         cli_path = self.base / 'bin' / 'opencode'

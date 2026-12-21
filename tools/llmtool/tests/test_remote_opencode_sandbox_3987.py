@@ -440,26 +440,26 @@ class RefusalTests(unittest.TestCase):
         cases = (
             (_host_entry(), {'cli': 'opencode', 'opencode_settings': self.settings,
                              'prompt': 'hi'}, rdr.REMOTE_HOST_ENTRY_INVALID),
-            (_host_entry(opencode_data_dir='relative/data'), {
+            (_host_entry(signin_dir='relative/data'), {
                 'cli': 'opencode', 'opencode_settings': self.settings, 'prompt': 'hi',
             }, rdr.REMOTE_HOST_ENTRY_INVALID),
-            (_host_entry(opencode_data_dir='/'), {
+            (_host_entry(signin_dir='/'), {
                 'cli': 'opencode', 'opencode_settings': self.settings, 'prompt': 'hi',
             }, rdr.REMOTE_HOST_ENTRY_INVALID),
             # The sign-in directory is OpenCode's `opencode` child; naming a
             # wider data home would export unrelated data.
-            (_host_entry(opencode_data_dir='/srv/data'), {
+            (_host_entry(signin_dir='/srv/data'), {
                 'cli': 'opencode', 'opencode_settings': self.settings, 'prompt': 'hi',
             }, rdr.REMOTE_HOST_ENTRY_INVALID),
         )
         for entry, kwargs, code in cases:
-            with self.subTest(code=code, entry=entry.get('opencode_data_dir')):
+            with self.subTest(code=code, entry=entry.get('signin_dir')):
                 result = self._run(host_entry=entry, **kwargs)
                 self.assertFalse(result['ok'])
                 self.assertEqual(result['code'], code)
 
     def test_wrong_or_incomplete_request_refused_before_connection(self):
-        entry = _host_entry(opencode_data_dir='/srv/opencode')
+        entry = _host_entry(signin_dir='/srv/opencode')
         cases = (
             ({'cli': 'opencode', 'prompt': 'hi'}, rdr.REMOTE_ARGUMENT_INVALID),
             ({'cli': 'opencode', 'opencode_settings': {}, 'prompt': 'hi'},
@@ -524,7 +524,7 @@ class RemoteDeveloperWiringTests(unittest.TestCase):
             result = rdr.run_remote_developer(
                 host_entry=_host_entry(
                     host='opencode-wiring.example',
-                    opencode_data_dir='/srv/opencode'),
+                    signin_dir='/srv/opencode'),
                 d6_root=d6,
                 head_sha=SHA,
                 ref=REF,
