@@ -2817,7 +2817,7 @@ class TaskListTests(Base):
         os.environ.pop('XDG_CONFIG_HOME', None)
         self.pm = Mock()
         self.pm.complete.return_value = Reply('PM plan', {})
-        self.pm_factory =patch('llmtool.task_submission_cli.create_client',
+        self.pm_factory = patch('llmtool.task_submission_cli.create_client',
                                 return_value=self.pm).start()
 
     @staticmethod
