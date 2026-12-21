@@ -110,9 +110,12 @@ class CommandTests(GatewayCase):
             "sh -c 'make test'",
             'python3 \\\n-m unittest',  # backslash-newline continuation, as the shell reads it
             'make -C tools/llmtool -j 4', 'make -sj 4',  # job count is not a target: default target
+            'cd . # select directory\npython3 -m unittest',  # a comment ends at the line end
+            "python3 -c 'import os\nimport unittest'",  # a quoted newline stays in its word
         ]
         allowed = ['grep -n import tests/test_app.py', 'cat tests/test_app.py', 'ls tests',
-                   'grep -rn import tests', 'grep -n import \\\ntests/test_app.py']
+                   'grep -rn import tests', 'grep -n import \\\ntests/test_app.py',
+                   'ls tests # python3 -m unittest']
         # Split into replies that stay within the gateway's per-reply tool call cap.
         batches = [refused[:9], refused[9:], allowed]
         self.server.script = [reply(*(tool_call('run_command', command=c) for c in batch))

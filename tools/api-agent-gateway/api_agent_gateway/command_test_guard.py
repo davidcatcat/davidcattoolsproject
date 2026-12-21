@@ -35,18 +35,63 @@ _TEST_IMPORT = re.compile(
 _SHELLS = frozenset(('sh', 'bash', 'dash', 'zsh', 'ksh', 'ash'))
 _KEYWORDS = frozenset(('!', 'if', 'then', 'else', 'elif', 'do', 'while', 'until', 'time', '{', '}'))
 _ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=.*', re.S)
-_CONTINUATION = re.compile(r'(?<!\\)((?:\\\\)*)\\\n')
+_WORD_BREAK = frozenset(' \t;&|()<>')
 _MAX_DEPTH = 4
 
 
+def _shell_lines(command: str) -> str:
+    """Read the text line by line as the shell does and join the lines with ; .
+
+    A backslash-newline continues the line (outside single quotes); a # at the start of
+    a word outside quotes starts a comment that ends at the line end; a newline outside
+    quotes ends the command like ; does; a newline inside quotes stays in its word.
+    """
+    out: list[str] = []
+    quote = ''
+    word_start = True
+    i, n = 0, len(command)
+    while i < n:
+        c = command[i]
+        if quote == "'":
+            out.append(c)
+            quote = '' if c == "'" else quote
+            i += 1
+            continue
+        if c == '\\' and i + 1 < n:
+            if command[i + 1] != '\n':
+                out.append(command[i:i + 2])
+                word_start = False
+            i += 2  # an escaped character, or a continued line
+            continue
+        if quote == '"':
+            out.append(c)
+            quote = '' if c == '"' else quote
+            i += 1
+            continue
+        if c == '#' and word_start:
+            end = command.find('\n', i)
+            i = n if end < 0 else end  # the newline itself still ends the command
+            continue
+        if c == '\n':
+            out.append(' ; ')
+            word_start = True
+            i += 1
+            continue
+        if c in '\'"':
+            quote = c
+        out.append(c)
+        word_start = c in _WORD_BREAK
+        i += 1
+    return ''.join(out)
+
+
 def _tokens(command: str) -> list[str]:
-    # A backslash-newline continues the line, as the shell reads it (an even run of
-    # backslashes before it is escaped backslashes, so that newline still ends the command).
-    text = _CONTINUATION.sub(r'\1', command)
-    # Newlines and backticks end a command like ; does. Punctuation is split off.
-    text = text.replace('\n', ' ; ').replace('`', ' ; ')
+    # Comments and line ends are handled line by line first; backticks end a command
+    # like ; does. Punctuation is split off.
+    text = _shell_lines(command).replace('`', ' ; ')
     lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
+    lexer.commenters = ''  # comments are already removed, as the shell reads them
     try:
         return list(lexer)
     except ValueError:  # unbalanced quotes: fall back to a plain split
