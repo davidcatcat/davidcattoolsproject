@@ -47,6 +47,7 @@ from .role_config import _NAME
 from .task_verification import parse_task_contract
 from .test_output_excerpts import _emitted_sensitive
 from .task_completion import validate_host_worker_receipt
+from . import validated_read_cache, validated_read_digest
 
 
 def _added_diff_content(value):
@@ -2023,6 +2024,23 @@ TASK_READ_ATTEMPTS = 3
 # a record with an owner_assignment_ref could validate differently. The set is
 # in memory only, per instance and never persisted.
 TASK_READ_MEMO_MAX = 50000
+# #4380 piece 4b (Owner-accepted option 1, PM-relayed record on #4380): a
+# persistent cache of record reads that already passed the read-time
+# validation, on only when the user setting of validated_read_cache says so.
+# The document and its own lock live in the store root; a leading dot keeps
+# both names out of the Task listing. Any doubt about the document is an empty
+# cache, never a refusal; a failed write is skipped.
+VALIDATED_READ_CACHE_NAME = '.validated-read-cache.json'
+VALIDATED_READ_CACHE_LOCK_NAME = '.validated-read-cache.lock'
+_VALIDATED_READ_CACHE_CODE = 'VALIDATED_READ_CACHE'
+# The rule value that follows a bound read from the policy data file at import.
+_VALIDATED_READ_RULE_NAME = 'REPAIR_CLAIMS_PER_FAMILY_MAX'
+# The place history file the remote test host check reads: owner-only, one
+# link, at most this many bytes; anything else is not read safely here and
+# the read is validated in full.
+_PLACE_HISTORY_READ_MAX_BYTES = 64 * 1024
+_PLACE_HISTORY_MEMO_MAX = 16
+_PLACE_HISTORY_DOUBT = object()
 _TASK_STORE_CONTENTION_ERRNOS = frozenset(
     value for value in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EBUSY, errno.EINTR,
                         errno.ENOLCK)
@@ -6014,6 +6032,87 @@ def _identity(info):
             info.st_gid, info.st_size, info.st_mtime_ns, info.st_nlink)
 
 
+class _ValidatedReadCache:
+    """#4380 piece 4b: one store instance's view of the validated-read cache."""
+
+    __slots__ = ('digest', 'stored', 'added', 'history')
+
+    def __init__(self, digest):
+        self.digest = digest
+        self.stored = None      # entry keys read from the document, once
+        self.added = set()      # entry keys of reads validated by this instance
+        self.history = {}       # path text -> (file identity, content digest)
+
+
+def _place_history_identity(info):
+    return _identity(info) + (info.st_ctime_ns,)
+
+
+def _place_history_safe(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
+            stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1 and
+            info.st_size <= _PLACE_HISTORY_READ_MAX_BYTES)
+
+
+def _place_history_digest(cache):
+    """The place history input of this read's cache entry key.
+
+    None when there is no such file (a value distinct from every digest), the
+    SHA-256 of its bytes when it is read safely, else _PLACE_HISTORY_DOUBT. A
+    digest is reused inside one instance only while the file's identity and
+    metadata are unchanged. Raises nothing.
+    """
+    try:
+        # Loaded on use only, as for the remote test host check itself.
+        from . import test_place_selection
+        path = os.fspath(test_place_selection.place_history_path())
+        try:
+            info = os.stat(path, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        known = cache.history.get(path)
+        if known is not None and known[0] == _place_history_identity(info):
+            return known[1]
+        if not _place_history_safe(info):
+            return _PLACE_HISTORY_DOUBT
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK |
+                     getattr(os, 'O_CLOEXEC', 0))
+        try:
+            before = os.fstat(fd)
+            raw = b''
+            while len(raw) <= _PLACE_HISTORY_READ_MAX_BYTES:
+                chunk = os.read(fd, _PLACE_HISTORY_READ_MAX_BYTES + 1 - len(raw))
+                if not chunk:
+                    break
+                raw += chunk
+            after = os.fstat(fd)
+        finally:
+            os.close(fd)
+        identity = _place_history_identity(info)
+        if (not _place_history_safe(before) or len(raw) > _PLACE_HISTORY_READ_MAX_BYTES or
+                _place_history_identity(before) != identity or
+                _place_history_identity(after) != identity or
+                len(raw) != info.st_size):
+            return _PLACE_HISTORY_DOUBT
+        value = hashlib.sha256(raw).hexdigest()
+        if len(cache.history) >= _PLACE_HISTORY_MEMO_MAX:
+            cache.history.clear()
+        cache.history[path] = (identity, value)
+        return value
+    except Exception:
+        return _PLACE_HISTORY_DOUBT
+
+
+def _validated_read_entry_key(cache, raw_digest, token):
+    """The cache entry key of one read, or None when it may not be looked up or added."""
+    history = _place_history_digest(cache)
+    if history is _PLACE_HISTORY_DOUBT:
+        return None
+    if token is not None and type(token) is not str:
+        return None
+    return validated_read_cache.entry_key(raw_digest, cache.digest, token, history)
+
+
 class TaskStore:
     """Owner-only, per-task JSON files with stable reads and atomic updates."""
 
@@ -6025,6 +6124,8 @@ class TaskStore:
         self.root = Path(default_root() if root is None else root).absolute()
         # #2602 item (r): validation reuse is per instance, never persisted.
         self._validated_reads = set()
+        # #4380 piece 4b: None until the first read that needs the setting.
+        self._validated_read_cache_state = None
 
     @staticmethod
     def _selected_trust():
@@ -6257,9 +6358,21 @@ class TaskStore:
         """The final _validate step of _read_at for one parsed record and its bytes."""
         record = _read_current_worker_ids(value)
         token, pattern = _repository_read_input(record)
-        memo_key = (hashlib.sha256(raw).hexdigest(), token)
+        raw_digest = hashlib.sha256(raw).hexdigest()
+        memo_key = (raw_digest, token)
         if memo_key in self._validated_reads:
             return record
+        cache = entry = None
+        if token is not _REPOSITORY_CONFIG_UNREADABLE:
+            # #4380 piece 4b: after a memo miss, the persistent cache.
+            cache = self._validated_read_cache()
+            if cache is not None:
+                entry = _validated_read_entry_key(cache, raw_digest, token)
+                if entry is not None and entry in self._validated_read_entries(cache):
+                    if len(self._validated_reads) >= TASK_READ_MEMO_MAX:
+                        self._validated_reads.clear()
+                    self._validated_reads.add(memo_key)
+                    return record
         validated = (_validate(record, strict=False)
                      if pattern is None else
                      _validate(record, strict=False,
@@ -6268,7 +6381,104 @@ class TaskStore:
             if len(self._validated_reads) >= TASK_READ_MEMO_MAX:
                 self._validated_reads.clear()
             self._validated_reads.add(memo_key)
+        if entry is not None:
+            self._validated_read_cache_add(cache, raw_digest, token, entry)
         return validated
+
+    def _validated_read_cache(self):
+        """#4380 piece 4b: this instance's cache view, or None when the cache is off.
+
+        The setting is asked at most once per instance, at the first read that
+        needs it; with it off (or no validator digest) nothing is read or made.
+        """
+        state = self.__dict__.get('_validated_read_cache_state')
+        if state is None:
+            state = False
+            try:
+                if validated_read_cache.enabled():
+                    digest = validated_read_digest.validator_digest(rule_values={
+                        _VALIDATED_READ_RULE_NAME: str(REPAIR_CLAIMS_PER_FAMILY_MAX)})
+                    if digest is not validated_read_digest.NO_DIGEST and type(digest) is str:
+                        state = _ValidatedReadCache(digest)
+            except Exception:
+                state = False
+            self.__dict__['_validated_read_cache_state'] = state
+        return state or None
+
+    def _validated_read_entries(self, cache):
+        """The stored entry keys, read at most once per instance; empty on any doubt."""
+        if cache.stored is None:
+            cache.stored = frozenset()
+            directory = None
+            try:
+                directory = self._dirfd(create=False)
+                if directory is not None:
+                    cache.stored = self._read_validated_read_document(directory, cache.digest)
+            except Exception:
+                pass
+            finally:
+                if directory is not None:
+                    os.close(directory)
+        return cache.stored
+
+    def _read_validated_read_document(self, directory, digest):
+        """The entry keys of the stored document for ``digest``; empty on any doubt."""
+        try:
+            value = self._read_sidecar_at(directory, VALIDATED_READ_CACHE_NAME,
+                                          max_bytes=validated_read_cache.MAX_DOCUMENT_BYTES,
+                                          code=_VALIDATED_READ_CACHE_CODE)
+            if value is None:
+                return frozenset()
+            raw = json.dumps(value, separators=(',', ':'), ensure_ascii=True,
+                             allow_nan=False).encode('ascii')
+            return validated_read_cache.decode_document(raw, digest)
+        except Exception:
+            return frozenset()
+
+    @staticmethod
+    def _validated_read_cache_add(cache, raw_digest, token, entry):
+        """Keep a passed read's key only when its inputs still give the same key."""
+        try:
+            if _validated_read_entry_key(cache, raw_digest, token) != entry:
+                return
+            if len(cache.added) >= validated_read_cache.MAX_ENTRIES:
+                cache.added.clear()
+            cache.added.add(entry)
+        except Exception:
+            pass
+
+    def _write_validated_read_cache(self, directory):
+        """Join this instance's new entries with the stored document; best effort.
+
+        Runs at the end of scan_records under the cache's own lock, taken only
+        if it is free at once. Any failure skips the step silently. Uses the
+        already opened store folder, so it never creates that folder.
+        """
+        cache = self.__dict__.get('_validated_read_cache_state')
+        if not cache or not cache.added:
+            return
+        lock_fd = None
+        try:
+            lock_fd = self._lock_sidecar(directory, VALIDATED_READ_CACHE_LOCK_NAME,
+                                         exclusive=True, code=_VALIDATED_READ_CACHE_CODE,
+                                         timeout=0)
+            stored = self._read_validated_read_document(directory, cache.digest)
+            merged = validated_read_cache.merge_entries(stored, cache.added)
+            raw = validated_read_cache.encode_document(cache.digest, merged)
+            if raw is None:
+                return
+            self._write_sidecar_at(directory, VALIDATED_READ_CACHE_NAME, raw,
+                                   code=_VALIDATED_READ_CACHE_CODE)
+            cache.stored = merged
+            cache.added.clear()
+        except Exception:
+            pass
+        finally:
+            if lock_fd is not None:
+                try:
+                    self._unlock_sidecar(lock_fd)
+                except Exception:
+                    pass
 
     @staticmethod
     def _unique_pairs(pairs):
@@ -6574,7 +6784,11 @@ class TaskStore:
                     return None
             return entries
         finally:
-            os.close(directory)
+            try:
+                # #4380 piece 4b: best effort; never changes the result.
+                self._write_validated_read_cache(directory)
+            finally:
+                os.close(directory)
 
     def completion_d6_task_ids(self, executor_task_id):
         """Return sorted IDs of Tasks whose stored completion names this D6.

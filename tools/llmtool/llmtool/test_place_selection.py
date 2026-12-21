@@ -131,6 +131,16 @@ def recorded_kind(name):
         return None
 
 
+def place_history_path():
+    """#4380: the place history file ``recorded_kind`` would read now.
+
+    The same folder rule as ``recorded_kind``: an injected run's history
+    folder, else the default user settings folder. Reads no file.
+    """
+    root = _directory.get() or backend.default_config_path().parent
+    return Path(root) / migration.catalogue.PLACE_HISTORY_NAME
+
+
 def display(name):
     """Translate historical aliases for messages without modifying signed data."""
     if not task_store._valid_host_name(name):
