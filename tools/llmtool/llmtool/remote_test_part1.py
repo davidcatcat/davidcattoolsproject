@@ -401,7 +401,7 @@ def _select_host(path=None, name=None):
     """#3920: ``(name, entry)`` for name (None: the default) before any SSH call."""
     choice = _places.read(path)
     if choice is not None:
-        if choice.kind != _backend.BACKEND_EC2:
+        if choice.kind != _backend.BACKEND_SSH:
             raise RemoteHostUnknown(REMOTE_HOST_NOT_EC2)
         try:
             return choice.host(name)

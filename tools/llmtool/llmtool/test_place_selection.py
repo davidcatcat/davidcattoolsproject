@@ -111,7 +111,7 @@ def read(path=None):
                 hosts[name] = entry
             elif place['kind'] == 'ci' and place['workflow'] != migration.WORKFLOW:
                 raise ValueError
-        kind = {'ssh': backend.BACKEND_EC2, 'ci': backend.BACKEND_GITHUB_HOSTED,
+        kind = {'ssh': backend.BACKEND_SSH, 'ci': backend.BACKEND_CI,
                 'local': backend.BACKEND_LOCAL}[view.places[names[0]]['kind']]
         return Selection(names, kind, view.aliases, hosts)
     except SettingsFilesRetired:

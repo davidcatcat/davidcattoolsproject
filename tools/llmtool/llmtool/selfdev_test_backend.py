@@ -31,8 +31,8 @@ from .errors import LLMToolError
 
 __all__ = (
     'ALLOWED_KEYS',
-    'BACKEND_EC2',
-    'BACKEND_GITHUB_HOSTED',
+    'BACKEND_SSH',
+    'BACKEND_CI',
     'BACKEND_LOCAL',
     'DEFAULT_BACKEND',
     'HOSTED_UNAVAILABLE_CODES',
@@ -59,14 +59,14 @@ __all__ = (
     'switch_to_ssh_instruction',
 )
 
-BACKEND_EC2 = 'ec2'
-BACKEND_GITHUB_HOSTED = 'github-hosted'
+BACKEND_SSH = 'ec2'
+BACKEND_CI = 'github-hosted'
 # #3560 slice S2 (R5): the same value as selfdev_local_check.BACKEND_LOCAL.
 BACKEND_LOCAL = 'local'
-DEFAULT_BACKEND = BACKEND_EC2
-KNOWN_BACKENDS = frozenset((BACKEND_EC2, BACKEND_GITHUB_HOSTED, BACKEND_LOCAL))
+DEFAULT_BACKEND = BACKEND_SSH
+KNOWN_BACKENDS = frozenset((BACKEND_SSH, BACKEND_CI, BACKEND_LOCAL))
 # attempt_backend takes an explicit "backend" key only for these two, as in S1.
-_ATTEMPT_NAMED_BACKENDS = frozenset((BACKEND_EC2, BACKEND_GITHUB_HOSTED))
+_ATTEMPT_NAMED_BACKENDS = frozenset((BACKEND_SSH, BACKEND_CI))
 # #3560 slice S2 (R5): the explicit acknowledgement of the local risk. Only the
 # JSON value true next to "backend": "local" is accepted.
 LOCAL_RISK_KEY = 'local_risk_acknowledged'
@@ -131,7 +131,7 @@ def default_config_path():
 
 def is_hosted_backend(backend):
     """Return True when ``backend`` selects the GitHub-hosted runner."""
-    return type(backend) is str and backend == BACKEND_GITHUB_HOSTED
+    return type(backend) is str and backend == BACKEND_CI
 
 
 def is_local_backend(backend):
@@ -181,7 +181,7 @@ def attempt_backend(attempt):
     names the backend; it never decides whether a receipt or outcome is valid.
     """
     if type(attempt) is not dict:
-        return BACKEND_EC2
+        return BACKEND_SSH
     named = attempt.get('backend')
     if type(named) is str and named in _ATTEMPT_NAMED_BACKENDS:
         return named
@@ -189,15 +189,15 @@ def attempt_backend(attempt):
     if type(actions) is dict:
         run_id = actions.get('run_id')
         if type(run_id) is int and run_id > 0:
-            return BACKEND_GITHUB_HOSTED
+            return BACKEND_CI
     code = attempt.get('code')
     if type(code) is str and code.startswith('HOSTED_'):
-        return BACKEND_GITHUB_HOSTED
+        return BACKEND_CI
     if type(code) is str and code.startswith(LOCAL_OUTCOME_CODE_PREFIX):
         return BACKEND_LOCAL
     if actions is None and _local_receipt_digest(attempt):
         return BACKEND_LOCAL
-    return BACKEND_EC2
+    return BACKEND_SSH
 
 
 def _local_receipt_digest(receipt):

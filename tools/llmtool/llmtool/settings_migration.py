@@ -204,9 +204,9 @@ def _build(selections, default, hosts, test_setting, config):
         for name in ids:
             places.append(dict(hosts['ec2-' + name[5:]], id=name, kind='ssh',
                                capacity=1, routes={'claude': UNAVAILABLE}))
-        if test_setting['backend'] == backend.BACKEND_EC2:
+        if test_setting['backend'] == backend.BACKEND_SSH:
             tests['exact_head'] = ids
-    if test_setting['backend'] == backend.BACKEND_GITHUB_HOSTED:
+    if test_setting['backend'] == backend.BACKEND_CI:
         places.append({'id': 'suite', 'kind': 'ci', 'workflow': WORKFLOW})
         tests['exact_head'] = ['suite']
     if test_setting['backend'] == backend.BACKEND_LOCAL:
@@ -365,9 +365,9 @@ def _reverse(root, view):
     if exact == ('local',):
         test_setting = {'backend': backend.BACKEND_LOCAL, backend.LOCAL_RISK_KEY: True}
     elif exact == ('suite',):
-        test_setting = {'backend': backend.BACKEND_GITHUB_HOSTED}
+        test_setting = {'backend': backend.BACKEND_CI}
     else:
-        test_setting = {'backend': backend.BACKEND_EC2}
+        test_setting = {'backend': backend.BACKEND_SSH}
         if exact:
             default = 'ec2-' + exact[0][5:]
     if hosts:
