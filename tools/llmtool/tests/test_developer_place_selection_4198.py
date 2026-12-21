@@ -137,7 +137,8 @@ class AdmissionTests(_AdmissionCase):
         elif isinstance(run, _OpenCodeDispatch):
             self.assertIs(BASH in run.requests[0]['opencode_settings']['permissions'], enabled)
         else:
-            self.assertEqual(run.runs[0].get('remote_commands', False), enabled)
+            # The delegate hands the run its selection, whose decision decides.
+            self.assertIs(run.runs[0]['selection'].decide(0).enabled, enabled)
         record = self._record(run)
         self.assertIs(record['command_tool'], enabled)
         return record

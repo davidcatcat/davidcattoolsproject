@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from llmtool import opencode_direct_developer as odd
 
-from test_opencode_host_commands_4139 import BASH
+from test_opencode_host_commands_4139 import BASH, commands_on
 from test_opencode_several_hosts_4028 import _DONE, _RunCase
 
 
@@ -81,25 +81,21 @@ class HostRunTests(_RunCase):
             head_sha=self.head, read_paths=['notes.txt', 'src.py'], **more)
 
     def test_a_converted_checkout_gives_the_host_the_command_tool(self):
-        result = self._run(remote_commands=True)
+        result = self._run(**commands_on())
         self.assertEqual(result.commands, [])
         self.assertIsNone(result.commands_code)
         self.assertIn(BASH, self.settings[0]['permissions'])
 
     def test_a_real_local_change_withholds_the_tool_and_sets_the_code(self):
         (self.root / 'src.py').write_text('VALUE = 2\n', encoding='utf-8')
-        result = self._run(remote_commands=True)
+        result = self._run(**commands_on())
         self.assertIsNone(result.commands)
         self.assertEqual(result.commands_code, odd.COMMANDS_WITHHELD_CODE)
         self.assertNotIn(BASH, self.settings[0]['permissions'])
 
-    def test_a_mac_run_or_the_setting_off_is_unchanged(self):
+    def test_a_run_with_no_selection_or_proof_is_unchanged(self):
         with patch.object(odd, '_command_sources_ok', return_value=False) as screen:
-            with self.assertRaises(odd.DirectOpenCodeError) as caught:
-                self._run(host_entry=None, remote_commands=True)
-            self.assertEqual(caught.exception.direct_opencode_code, 'MAC_REACHED')
-            self.assertIsNone(caught.exception.commands_code)
-            off = self._run(remote_commands=False)
+            off = self._run()
         self.assertIsNone(off.commands)
         self.assertIsNone(off.commands_code)
         self.assertNotIn(BASH, self.settings[-1]['permissions'])

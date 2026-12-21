@@ -17,7 +17,7 @@ from llmtool import opencode_run_commands as commands
 from llmtool import remote_run_process as rrp
 
 from test_opencode_command_screen_4139 import _commit
-from test_opencode_host_commands_4139 import BASH
+from test_opencode_host_commands_4139 import BASH, commands_on
 from test_opencode_several_hosts_4028 import _DONE, _RunCase
 import test_remote_opencode_sandbox_3987 as sandbox
 
@@ -67,7 +67,7 @@ class SettingsRuleTests(_RunCase):
             head_sha=self.head, read_paths=['notes.txt', 'src.py'], **more)
 
     def test_the_given_tool_adds_only_the_documented_rule(self):
-        self._run(remote_commands=True)
+        self._run(**commands_on())
         rules = self.settings[0]['permissions']
         self.assertEqual(rules[0], DENY_ALL)
         self.assertEqual(rules[-1], BASH)
@@ -77,16 +77,14 @@ class SettingsRuleTests(_RunCase):
             self.settings[0]['agents'][odd.AGENT]['permissions'], rules)
 
     def test_without_the_tool_no_command_rule_is_added(self):
-        for name, more in (('absent', {}), ('off', {'remote_commands': False})):
-            with self.subTest(setting=name):
-                result = self._run(**more)
-                self.assertIsNone(result.commands)
-                rules = self.settings[-1]['permissions']
-                self.assertEqual(rules[0], DENY_ALL)
-                self.assertFalse([rule for rule in rules
-                                  if rule.get('action') == commands.COMMAND_ACTION])
-                self.assertNotIn(BASH, rules)
-                self.assertNotIn(EARLIER_RULE, rules)
+        result = self._run()
+        self.assertIsNone(result.commands)
+        rules = self.settings[-1]['permissions']
+        self.assertEqual(rules[0], DENY_ALL)
+        self.assertFalse([rule for rule in rules
+                          if rule.get('action') == commands.COMMAND_ACTION])
+        self.assertNotIn(BASH, rules)
+        self.assertNotIn(EARLIER_RULE, rules)
 
 
 class CollectorTests(unittest.TestCase):

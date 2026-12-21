@@ -100,7 +100,7 @@ class _Case(claude._TmpCase):
             self.assertEqual(_tools(args), COMMAND_TOOL_ARGS if commands_on else FILE_TOOLS_ARGS)
             return args[-1]
         self.assertEqual(run.dispatch(), 0)
-        self.assertEqual(run.runs[0].get('remote_commands', False), commands_on)
+        self.assertIs(run.runs[0]['selection'].decide(0).enabled, commands_on)
         return run.prompts[0]
 
     def _deployed_prompt(self, route, name, **settings):

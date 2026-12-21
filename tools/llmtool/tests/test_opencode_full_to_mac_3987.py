@@ -17,6 +17,7 @@ from llmtool import opencode_direct_developer as odd
 from llmtool import remote_developer_run as rdr
 
 from test_opencode_remote_route_3987 import _Dispatch
+from test_opencode_host_commands_4139 import commands_on
 from test_opencode_route_wiring import _result
 from test_opencode_several_hosts_4028 import (
     _DONE, _FIRST, _SECOND, _UNREACHABLE, _RunCase, _TempCase, _entry, _several)
@@ -61,7 +62,7 @@ class RunTests(_RunCase):
                 self.spawn.reset_mock()
                 with patch.object(odd, '_command_sources_ok', return_value=True), \
                         patch.object(odd, '_safe_environment', side_effect=capture_config):
-                    result = self._run_on_mac(remote_commands=True, **more)
+                    result = self._run_on_mac(**commands_on(), **more)
                 self.assertIsNone(result.commands)
                 self.assertEqual(configs.pop(), odd.configuration(
                     read_paths=['src.py'], write_paths=['src.py']))

@@ -176,7 +176,8 @@ class MacSelectionTests(unittest.TestCase):
         for name, setting in (('absent', {}), ('on', {'remote_commands': 'on'})):
             run = _Dispatch(self.tmp, name=name, setting=_setting({'route': 'mac', **setting}))
             self._assert_local(run)
-            self.assertNotIn('remote_commands', run.runs[0])
+            # The delegate hands the run its selection; the Mac's decision is off.
+            self.assertFalse(run.runs[0]['selection'].decide(0).enabled)
 
 
 class RemoteSelectionTests(unittest.TestCase):
