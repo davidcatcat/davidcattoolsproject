@@ -434,7 +434,9 @@ class RemoteRunHostTests(line_fixtures.LineCase):
                     result = self.run_task(line_fixtures.Store(), transport, host='ec2-2',
                                            **backend)
                     self.assertEqual((result['result'], result['code']),
-                                     ('ADMISSION_DENIED', remote_test.REMOTE_HOST_NOT_EC2))
+                                     ('ADMISSION_DENIED', remote_test.REMOTE_HOST_NOT_SSH))
+                    if 'hosted' in backend:
+                        self.assertEqual(result['code'], 'REMOTE_HOST_NOT_SSH')
                     self.assertEqual(transport.sent, [])
 
     def test_an_invalid_config_is_refused_before_ssh(self):

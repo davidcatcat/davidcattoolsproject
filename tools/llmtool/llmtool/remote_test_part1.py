@@ -380,7 +380,7 @@ def _now():
 
 
 REMOTE_HOST_UNKNOWN = 'REMOTE_HOST_UNKNOWN'
-REMOTE_HOST_NOT_EC2 = 'REMOTE_HOST_NOT_EC2'
+REMOTE_HOST_NOT_SSH = 'REMOTE_HOST_NOT_SSH'
 
 
 class RemoteHostUnknown(LLMToolError):
@@ -402,7 +402,7 @@ def _select_host(path=None, name=None):
     choice = _places.read(path)
     if choice is not None:
         if choice.kind != _backend.BACKEND_SSH:
-            raise RemoteHostUnknown(REMOTE_HOST_NOT_EC2)
+            raise RemoteHostUnknown(REMOTE_HOST_NOT_SSH)
         try:
             return choice.host(name)
         except KeyError:
