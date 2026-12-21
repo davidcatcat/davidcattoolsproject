@@ -110,20 +110,23 @@ class MachineServiceTests(unittest.TestCase):
     ACTIVE = {LINUX: "active", MAC: "active"}
 
     def test_all_in_service(self):
-        self.assertEqual(board.machine_service("ec2", (100.0, ""), self.ACTIVE, "true"), [])
+        for backend in ("ec2", "ssh"):
+            self.assertEqual(board.machine_service(backend, (100.0, ""), self.ACTIVE, "true"), [])
         self.assertEqual(board.machine_service(None, None, None, None), [])
 
     def test_ec2_unreachable_on_its_newest_run(self):
-        got = board.machine_service("ec2", (0.0, "SSH_FAILED"), self.ACTIVE, "true")
-        self.assertEqual(keys(got), [("machine", "ec2", "down")])
-        self.assertEqual(got[0]["until"], "1970-01-01T00:00:00Z")
-        # busy is not out of service
-        self.assertEqual(board.machine_service("ec2", (0.0, "REMOTE_BUSY"), self.ACTIVE, "true"), [])
+        for backend in ("ec2", "ssh"):
+            got = board.machine_service(backend, (0.0, "SSH_FAILED"), self.ACTIVE, "true")
+            self.assertEqual(keys(got), [("machine", "ec2", "down")])
+            self.assertEqual(got[0]["until"], "1970-01-01T00:00:00Z")
+            # busy is not out of service
+            self.assertEqual(board.machine_service(backend, (0.0, "REMOTE_BUSY"), self.ACTIVE, "true"), [])
 
     def test_ec2_not_in_use_when_tests_go_elsewhere(self):
-        got = board.machine_service("github-hosted", (0.0, "SSH_FAILED"), self.ACTIVE, "true")
-        self.assertEqual(keys(got), [("machine", "ec2", "stopped")])
-        self.assertEqual(got[0]["text"], "沒在用：測試改走 GitHub")
+        for backend in ("github-hosted", "ci"):
+            got = board.machine_service(backend, (0.0, "SSH_FAILED"), self.ACTIVE, "true")
+            self.assertEqual(keys(got), [("machine", "ec2", "stopped")])
+            self.assertEqual(got[0]["text"], "沒在用：測試改走 GitHub")
 
     def test_ci_switch_off_or_workflow_disabled(self):
         self.assertEqual(keys(board.machine_service(None, None, self.ACTIVE, "false")),
@@ -167,17 +170,22 @@ class Ec2LastTests(unittest.TestCase):
     def backend(entry):
         return "github-hosted" if entry.get("actions") else "ec2"
 
+    @staticmethod
+    def neutral_backend(entry):
+        return "ci" if entry.get("actions") else "ssh"
+
     def test_newest_ec2_attempt_of_a_record(self):
-        record = {"remote_test_outcomes": [
-            {"at": "2026-12-09T01:00:00Z", "result": "UNAVAILABLE", "code": "SSH_FAILED"},
-            {"at": "2026-12-09T03:00:00Z", "result": "UNAVAILABLE", "code": "HOSTED_PENDING",
-             "actions": {"run_id": 1}}],
-            "remote_test_receipts": [{"ended_at": "2026-12-09T00:00:00Z"}]}
-        at, code = board._ec2_last(record, self.backend)
-        self.assertEqual(code, "SSH_FAILED")
-        record["remote_test_receipts"].append({"ended_at": "2026-12-09T02:00:00Z"})
-        self.assertEqual(board._ec2_last(record, self.backend)[1], "")
-        self.assertIsNone(board._ec2_last({}, self.backend))
+        for backend_of in (self.backend, self.neutral_backend):
+            record = {"remote_test_outcomes": [
+                {"at": "2026-12-09T01:00:00Z", "result": "UNAVAILABLE", "code": "SSH_FAILED"},
+                {"at": "2026-12-09T03:00:00Z", "result": "UNAVAILABLE", "code": "HOSTED_PENDING",
+                 "actions": {"run_id": 1}}],
+                "remote_test_receipts": [{"ended_at": "2026-12-09T00:00:00Z"}]}
+            at, code = board._ec2_last(record, backend_of)
+            self.assertEqual(code, "SSH_FAILED")
+            record["remote_test_receipts"].append({"ended_at": "2026-12-09T02:00:00Z"})
+            self.assertEqual(board._ec2_last(record, backend_of)[1], "")
+            self.assertIsNone(board._ec2_last({}, backend_of))
         self.assertIsNone(board._ec2_last(record, None))
 
     def test_newest_across_records(self):

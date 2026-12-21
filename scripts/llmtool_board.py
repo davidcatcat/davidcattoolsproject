@@ -1234,7 +1234,11 @@ GW_HELD_SAY = {
     "WORKER_GW_AGENT_SECURITY_HOLD": ("paused", "安全暫停"),
     "WORKER_GW_AGENT_HOLD_UNRECORDED": ("down", "失敗後暫停中"),
 }
-BACKEND_SAY = {"github-hosted": "沒在用：測試改走 GitHub", "local": "沒在用：測試改走本機"}
+BACKEND_SAY = {
+    "github-hosted": "沒在用：測試改走 GitHub",
+    "ci": "沒在用：測試改走 GitHub",
+    "local": "沒在用：測試改走本機",
+}
 
 
 def _service(kind: str, key: str, why: str, text: str, until=None) -> dict:
@@ -1308,7 +1312,7 @@ def machine_service(backend, ec2_last, workflows, ci_switch) -> list:
     Mac CI: the hosted CI switch is not "true", or the workflow is not active
     (``workflows``: path -> state). None means not read; nothing is shown."""
     out = []
-    if type(backend) is str and backend != "ec2":
+    if type(backend) is str and backend not in ("ec2", "ssh"):
         out.append(_service("machine", "ec2", "stopped", BACKEND_SAY.get(backend, "沒在用")))
     elif ec2_last and ec2_last[1] in EC2_UNREACHABLE:
         out.append(_service("machine", "ec2", "down", "連不上（最近一次測試）",
@@ -1340,7 +1344,7 @@ def _ec2_last(record: dict, backend_of) -> list | None:
         for entry in _list(record, key):
             at = _ts(entry.get(stamp))
             try:
-                ec2 = backend_of(entry) == "ec2"
+                ec2 = backend_of(entry) in ("ec2", "ssh")
             except Exception:
                 ec2 = False
             if at is None or not ec2 or (newest is not None and at < newest[0]):
