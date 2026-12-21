@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from llmtool import start_failure, task_advance, task_status, worker_availability
+import test_agy_route_wiring as agy_wiring
 import test_claude_route_wiring as wiring
 
 
@@ -68,3 +69,54 @@ class ClaudeBlockedResultTests(unittest.TestCase):
         self.assertEqual(developer['state'], 'DEVELOPER_RESPONDED')
         self.assertTrue(developer['artifact'])
         self.assertEqual(developer['reported'], {'summary': reply})
+
+    def _run_route_with_reply(self, route, reply):
+        if route == 'claude':
+            _, status, developer = wiring.ClaudeRouteWiringTests()._run_with_reply(reply)
+            return status, developer
+        status, record, _, _ = agy_wiring.AgyRouteWiringTests()._run_agy_delegate(summary=reply)
+        return status, record['developer']
+
+    def test_marker_with_none_reason_delivers_for_claude_and_agy(self):
+        replies = (
+            'BLOCKED: none. Changed src.py.',
+            'SPEC_MISMATCH: NONE, Changed src.py.',
+            '  BLOCKED:  None ; Changed src.py.',
+            'SPEC_MISMATCH: none\nChanged src.py.',
+            'BLOCKED: none',
+        )
+        for route in ('claude', 'agy'):
+            for reply in replies:
+                with self.subTest(route=route, reply=reply):
+                    status, developer = self._run_route_with_reply(route, reply)
+                    self.assertEqual(status, 0)
+                    self.assertEqual(developer['state'], 'DEVELOPER_RESPONDED')
+                    self.assertIsNone(developer['error_code'])
+                    self.assertTrue(developer['artifact'])
+                    self.assertEqual(developer['reported'], {'summary': reply.strip()})
+
+    def test_marker_with_real_empty_or_prefix_reason_still_stops(self):
+        replies = (
+            'BLOCKED: Item two needs another file.',
+            'SPEC_MISMATCH: Item two needs another file.',
+            'BLOCKED:',
+            'SPEC_MISMATCH:   ',
+            'BLOCKED:\nChanged src.py.',
+            'BLOCKED: nonetheless, item two failed.',
+            'SPEC_MISMATCH: none-existent file.',
+            'BLOCKED: none of the files matched.',
+        )
+        expected_codes = {
+            'claude': 'CLAUDE_BLOCKED_RESULT',
+            'agy': 'AGY_BLOCKED_RESULT',
+        }
+        for route, expected_code in expected_codes.items():
+            for reply in replies:
+                with self.subTest(route=route, reply=reply):
+                    status, developer = self._run_route_with_reply(route, reply)
+                    self.assertEqual(status, 1)
+                    self.assertEqual(developer['state'], 'BLOCKED')
+                    self.assertEqual(developer['error_code'], expected_code)
+                    self.assertIsNone(developer['artifact'])
+                    self.assertIsNone(developer['artifact_sha256'])
+                    self.assertEqual(developer['reported'], {'summary': reply.strip()})

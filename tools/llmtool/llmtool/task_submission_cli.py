@@ -11057,9 +11057,31 @@ def _stored_developer_reply_summary(record):
     return summary
 
 
+_STOP_MARKER_NONE_RE = re.compile(
+    r'(?:BLOCKED|SPEC_MISMATCH):[ \t]*none[ \t]*(?:[.,;\r\n]|\Z)',
+    re.ASCII | re.IGNORECASE)
+
+
+def _is_stop_marker_reply(reply):
+    """True when ``reply`` starts with a Developer stop marker and a real reason.
+
+    A leading ``BLOCKED:`` or ``SPEC_MISMATCH:`` whose whole stated reason is
+    the word ``none`` (any letter case, with or without spaces around it,
+    ending at ``.``, ``,``, ``;``, a line end or the end of the reply) is not
+    a stop marker; an empty reason or a longer word starting with ``none``
+    still counts as a stop.
+    """
+    if type(reply) is not str:
+        return False
+    stripped = reply.lstrip()
+    if not stripped.startswith(('BLOCKED:', 'SPEC_MISMATCH:')):
+        return False
+    return _STOP_MARKER_NONE_RE.match(stripped) is None
+
+
 def _stop_on_developer_marker(developer, reply):
     """Only call for a checked, nonempty diff, before recording its result."""
-    if type(reply) is not str or not reply.lstrip().startswith(('BLOCKED:', 'SPEC_MISMATCH:')):
+    if not _is_stop_marker_reply(reply):
         return False
     developer.update(state='BLOCKED', artifact=None, artifact_sha256=None,
                      error_code=DEVELOPER_MARKER_CODES[developer['provider_profile']])
@@ -11323,8 +11345,7 @@ def _route_committed_carry(profile, task, store, registration, snapshot, develop
                 developer.get('provider_profile') != profile or
                 developer.get('state') != 'DEVELOPER_RESPONDED' or
                 developer.get('artifact') != '' or developer.get('error_code') is not None or
-                (type(reply) is str and
-                 reply.lstrip().startswith(('BLOCKED:', 'SPEC_MISMATCH:')))):
+                _is_stop_marker_reply(reply)):
             return None
         if not _route_carry_spec_correction_original(store, task['task_id']):
             return None
@@ -12299,7 +12320,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         # run's are (the D6 is still at the start commit: checked above).
         parsed_reply = getattr(route, 'parsed_cli_result', None)
         reply = parsed_reply.get('result') if type(parsed_reply) is dict else None
-        if type(reply) is str and reply.lstrip().startswith(('BLOCKED:', 'SPEC_MISMATCH:')):
+        if _is_stop_marker_reply(reply):
             _settle_marker_stop('claude', store, task, developer, registration.root,
                                 snapshot.head, write_paths, changed_paths,
                                 getattr(result, 'cleanup_status', None))
@@ -14061,8 +14082,7 @@ def _record_marker_head_moved(route, developer, registration, start_head, reply,
     Never raises.
     """
     try:
-        if (type(reply) is not str or
-                not reply.lstrip().startswith(('BLOCKED:', 'SPEC_MISMATCH:'))):
+        if not _is_stop_marker_reply(reply):
             return
         dirty_cause = gw_agent_partial_restore.MARKER_BLOCKED_ROUTES[route][2]
         detail = _MARKER_SETTLE_DETAIL_PREFIX[route] + 'D6_HEAD_MOVED'
