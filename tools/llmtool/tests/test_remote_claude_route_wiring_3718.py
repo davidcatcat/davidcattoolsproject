@@ -472,16 +472,16 @@ class SettingRefusalTests(_TmpCase):
         run.for_platform.assert_not_called()
 
     def test_a_malformed_setting_is_stored_unavailable_under_its_own_code(self):
-        self._assert_refused(b'{"route": ', 'ROUTE_SETTING_JSON_INVALID')
+        self._assert_refused(b'{"route": ', 'SETTINGS_FILES_RETIRED')
 
     def test_an_invalid_host_entry_is_stored_unavailable_under_its_own_code(self):
         setting = json.dumps({'route': 'remote',
                               'host_entry': _host_entry(user='root')}).encode('utf-8')
-        self._assert_refused(setting, 'ROUTE_SETTING_HOST_ENTRY_INVALID')
+        self._assert_refused(setting, 'SETTINGS_FILES_RETIRED')
 
     def test_a_mac_setting_with_an_extra_key_is_refused_not_run_on_the_mac(self):
         self._assert_refused(b'{"route": "mac", "fallback": true}',
-                             'ROUTE_SETTING_SHAPE_INVALID')
+                             'SETTINGS_FILES_RETIRED')
 
 
 class RemoteRunTests(_TmpCase):

@@ -209,18 +209,17 @@ class RemoteSelectionTests(unittest.TestCase):
         self.assertEqual(run.runs[0]['host_entry'], entry)
 
     def test_a_wrong_setting_refuses_before_any_provider_run(self):
-        for setting, code in (
-                (b'{"route": ', 'ROUTE_SETTING_JSON_INVALID'),
-                (_setting({'route': 'remote',
-                           'host_entry': {**_host_entry(), 'user': 'root'}}),
-                 'ROUTE_SETTING_HOST_ENTRY_INVALID')):
-            with self.subTest(code=code):
-                run = _Dispatch(self.tmp, setting=setting, name=code)
+        for name, setting in (
+                ('json', b'{"route": '),
+                ('entry', _setting({'route': 'remote',
+                                    'host_entry': {**_host_entry(), 'user': 'root'}}))):
+            with self.subTest(name=name):
+                run = _Dispatch(self.tmp, setting=setting, name=name)
                 self.assertEqual(run.dispatch(), 1)
                 self.assertEqual(run.runs, [])
                 developer = run.store.task['developer']
                 self.assertEqual(developer['state'], 'DEVELOPER_UNAVAILABLE')
-                self.assertEqual(developer['error_code'], code)
+                self.assertEqual(developer['error_code'], 'SETTINGS_FILES_RETIRED')
 
     def test_an_unreadable_setting_refuses_before_any_provider_run(self):
         run = _Dispatch(self.tmp, setting=_setting({'route': 'mac'}),

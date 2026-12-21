@@ -95,25 +95,6 @@ class MigrationTests(unittest.TestCase):
         path.write_text(json.dumps(data), encoding='utf-8')
         path.chmod(0o600)
 
-    def check_readers(self):
-        view = migration._legacy(self.root, preview=False)
-        write_pair(self.root, view.files)
-        self.assertEqual(place_catalogue.read_place_catalogue()['places'], view.places)
-        self.assertEqual(deployment_setting.read_deployment_setting()['setting'], view.setting)
-        self.assertEqual(migration.read_new_settings(self.root).setting, view.setting)
-        return view
-
-    def route(self, route):
-        return remote_route_setting.read_legacy_route_setting(
-            self.root / (route + '-route.json'), several_hosts=True,
-            full_to_mac=True, remote_commands=True)
-
-    def pool(self):
-        self.put('remote-test.json', {
-            'default': 'ec2-4',
-            'hosts': [dict(_test_host('first.example'), name='ec2-1'),
-                      dict(_test_host('second.example'), name='ec2-4', connect_timeout=20)]})
-
     def test_unconfigured_defaults_and_unpaired_retirement(self):
         from llmtool import developer_place_selection, doctor
         path = self.root / 'deployment.json'
@@ -148,74 +129,11 @@ class MigrationTests(unittest.TestCase):
                 transport.assert_not_called()
                 old.rmdir()
 
-    def test_default_and_explicit_mac_never_gain_remote_commands(self):
-        self.put('opencode-route.json', {'route': 'mac', 'remote_commands': 'on'})
-        view = self.check_readers()
-        for route in ('claude', 'opencode'):
-            self.assertEqual(self.route(route)['route'], 'mac')
-            self.assertEqual(view.setting.assignment(route + '-developer'),
-                             deployment_setting.Assignment(('local',), None, frozenset()))
-        self.assertEqual(view.setting.tests.exact_head, ())
-
-    def test_one_host_default_commands_and_single_test_alias(self):
-        self.put('claude-route.json', {'route': 'remote', 'host_entry': developer('one.example')})
-        self.put('remote-test.json', _test_host('unit.example'))
-        view = self.check_readers()
-        role = view.setting.assignment('claude-developer')
-        self.assertEqual(role, deployment_setting.Assignment(('run-1',), None, frozenset()))
-        self.assertEqual(view.places['run-1']['host'], self.route('claude')['host_entry']['host'])
-        self.assertEqual(view.setting.tests.exact_head, ('test-1',))
-        self.assertEqual(set(view.places), {'local', 'run-1', 'test-1'})
-        name, hosts = task_store.read_remote_test_hosts()
-        self.assertEqual(view.resolve(name)['id'], 'test-1')
-        self.assertEqual(view.resolve(name)['host'], hosts[name]['host'])
-
-    def test_shared_hosts_order_overflow_and_independent_commands(self):
-        entries = [developer('north.example'), developer('south.example')]
-        self.put('claude-route.json', dict(route='remote', host_entries=entries,
-                                           full_to_mac='on', remote_commands='off'))
-        self.put('opencode-route.json', dict(route='remote', host_entries=entries[::-1],
-                                             remote_commands='on'))
-        self.pool()
-        view = self.check_readers()
-        for route in ('claude', 'opencode'):
-            old = self.route(route)
-            role = view.setting.assignment(route + '-developer')
-            self.assertEqual([view.places[p]['host'] for p in role.places],
-                             [entry['host'] for entry in old['host_entries']])
-            self.assertEqual(role.overflow, 'local' if old.get('full_to_mac') else None)
-            self.assertEqual(role.commands, set(role.places) if old['remote_commands'] else set())
-        self.assertEqual(view.setting.tests.in_run, ('run-1', 'run-2'))
-        default, hosts = task_store.read_remote_test_hosts()
-        self.assertEqual(view.setting.tests.exact_head, ('test-4', 'test-1'))
-        self.assertEqual(view.resolve(default)['id'], 'test-4')
-        for name, entry in hosts.items():
-            self.assertEqual({k: view.resolve(name)[k] for k in entry}, entry)
-
-    def test_hosted(self):
-        self.put('selfdev-test-backend.json', {'backend': 'github-hosted'})
-        self.assertTrue(selfdev_test_backend.is_hosted_backend(
-            selfdev_test_backend.read_legacy_setting(self.root / migration.BACKEND)['backend']))
-        view = self.check_readers()
-        place, = view.setting.tests.exact_head
-        self.assertEqual(view.places[place]['kind'], 'ci')
-        self.assertFalse(view.setting.tests.local_risk_acknowledged)
-
-    def test_local_requires_checked_acknowledgement(self):
-        self.put('selfdev-test-backend.json', {'backend': 'local'})
-        with self.assertRaises(selfdev_test_backend.SelfdevTestBackendError):
-            migration._legacy(self.root, preview=True)
-        self.put('selfdev-test-backend.json', {'backend': 'local', 'local_risk_acknowledged': True})
-        view = self.check_readers()
-        self.assertEqual(view.setting.tests.exact_head, ('local',))
-        self.assertEqual(view.setting.tests.local_risk_acknowledged,
-                         selfdev_test_backend.read_legacy_setting(
-                             self.root / migration.BACKEND)['local_risk_acknowledged'])
-
     def test_converter_modes_and_attributes_are_retired(self):
-        for name in ('convert', 'read_settings', '_write', '_reverse', '_encode'):
+        for name in ('convert', 'read_settings', '_write', '_reverse', '_encode',
+                     '_legacy', '_preview_hosts', '_agree'):
             self.assertFalse(hasattr(migration, name))
-        self.pool()
+        self.put('remote-test.json', _test_host('one.example'))
         self.put('selfdev-test-backend.json', {'backend': 'ec2'})
         self.put('claude-route.json', dict(route='remote', remote_commands='on',
                                            host_entry=developer('one.example'), full_to_mac='on'))
@@ -230,12 +148,58 @@ class MigrationTests(unittest.TestCase):
                 self.assertNotEqual(ctx.exception.code, 0)
                 self.assertEqual(before, {p: p.read_bytes() for p in self.root.iterdir()})
 
-    def test_agreement_and_conflict(self):
-        doc = dict(route='remote', host_entry=developer('one.example'), remote_commands='on')
-        self.put('claude-route.json', doc)
-        self.check_readers()
-        for changed in (dict(doc, remote_commands='off'),
-                        dict(doc, host_entry=developer('other.example'))):
-            self.put('claude-route.json', changed)
-            with self.assertRaisesRegex(migration.MigrationError, '^SETTINGS_LEGACY_CONFLICT$'):
+    def test_paired_settings_refuse_every_old_file_for_every_reader(self):
+        from llmtool import developer_place_selection, doctor, test_place_selection
+        write_routes(self.root, claude={'route': 'mac'}, opencode={'route': 'mac'})
+        path = self.root / 'deployment.json'
+        code = 'SETTINGS_FILES_RETIRED'
+        for name in migration.OLD:
+            with self.subTest(name=name):
+                old = self.root / name
+                old.write_text('{not-json', encoding='utf-8')
+                with self.assertRaises(migration.SettingsFilesRetired):
+                    migration.read_new_settings(self.root)
+                with self.assertRaises(migration.SettingsFilesRetired):
+                    test_place_selection.read(path)
+                for route in ('claude', 'opencode', 'gw-agent'):
+                    choice = developer_place_selection.select(
+                        route, path, commands_only=route == 'gw-agent')
+                    self.assertEqual(choice.error, code)
+                transport = mock.Mock()
+                for line in (doctor.remote_claude_line, doctor.remote_opencode_line):
+                    self.assertIn(code, line(path, transport=transport))
+                transport.assert_not_called()
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    status = migration.main(['--check'])
+                self.assertEqual((status, out.getvalue(), err.getvalue()),
+                                 (1, '', code + '\n'))
+                old.unlink()
+
+    def test_old_file_is_not_opened_and_new_files_are_not_validated(self):
+        (self.root / 'places.json').write_text('{not-json', encoding='utf-8')
+        old = self.root / 'claude-route.json'
+        old.write_bytes(b'{not-json')
+        old.chmod(0o000)
+        self.addCleanup(lambda: old.chmod(0o600) if old.exists() else None)
+        with mock.patch('os.open', wraps=os.open) as mock_open, \
+                mock.patch.object(remote_route_setting, 'read_legacy_route_setting',
+                                  side_effect=AssertionError('old route reader called')), \
+                mock.patch.object(selfdev_test_backend, 'read_legacy_setting',
+                                  side_effect=AssertionError('old backend reader called')), \
+                mock.patch.object(task_store, 'read_legacy_remote_test_hosts',
+                                  side_effect=AssertionError('old test host reader called')):
+            with self.assertRaises(migration.SettingsFilesRetired):
                 migration.read_new_settings(self.root)
+        self.assertFalse(any(call.args[0] in (old, str(old))
+                             for call in mock_open.call_args_list))
+
+    def test_test_place_alias_conflict_still_uses_settings_legacy_conflict(self):
+        entry = dict(_test_host('one.example'), kind='ssh', capacity=1,
+                     routes={'claude': migration.UNAVAILABLE})
+        write_pair(self.root, {
+            'places.json': {'places': [dict(entry, id='test-1'), dict(entry, id='ec2-1')]},
+            'deployment.json': {'roles': {}},
+        })
+        with self.assertRaisesRegex(migration.MigrationError, '^SETTINGS_LEGACY_CONFLICT$'):
+            migration.read_new_settings(self.root)

@@ -99,7 +99,7 @@ class RefusedValueTests(_TmpCase):
                 self.assertEqual(run.run(), 1)
                 developer = run.developer
                 self.assertEqual(developer['state'], 'DEVELOPER_UNAVAILABLE')
-                self.assertEqual(developer['error_code'], rrs.ROUTE_SETTING_SHAPE_INVALID)
+                self.assertEqual(developer['error_code'], rrs.SETTINGS_FILES_RETIRED)
                 self.assertIsNone(developer['execution'])
                 self.assertEqual(run.dir_transport.ops, [])
                 self.assertEqual(run.process_transport.runs, [])

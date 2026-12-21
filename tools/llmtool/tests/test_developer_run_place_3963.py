@@ -165,7 +165,7 @@ class ClaudeRunPlaceTests(_TmpCase):
         run = _Run(self.tmp, setting=_setting(full_to_mac='on'), route_runner=_never,
                    dir_transport=_never, process_transport=_never)
         self.assertEqual(run.run(), 1)
-        self.assertEqual(run.developer['error_code'], rrs.ROUTE_SETTING_SHAPE_INVALID)
+        self.assertEqual(run.developer['error_code'], rrs.SETTINGS_FILES_RETIRED)
         self.assertNotIn('run_place', run.developer)
 
 

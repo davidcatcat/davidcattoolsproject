@@ -296,18 +296,19 @@ class FixedCodeTests(RemoteDoctorFixture):
             opencode_route_setting_path=self.project / 'deployment.json',
             remote_account_resolver=lambda: 'main')
         self.assertTrue(output.endswith(
-            'remote_claude_cli=unknown version=unknown signed_in=unknown code=' + code + '\n'),
+            'remote_claude_cli=unknown version=unknown signed_in=unknown code=' + code +
+            doctor._settings_hint(code) + '\n'),
             output)
         self.assertNotIn(HOST_TEXT, output)
         return output
 
     def test_malformed_setting(self):
         self.write_setting('{"route": "remote", ' + HOST_TEXT)
-        self._assert_code(_never_transport, 'ROUTE_SETTING_JSON_INVALID')
+        self._assert_code(_never_transport, 'SETTINGS_FILES_RETIRED')
 
     def test_setting_with_an_unknown_route(self):
         self.write_setting({'route': HOST_TEXT})
-        self._assert_code(_never_transport, 'ROUTE_SETTING_SHAPE_INVALID')
+        self._assert_code(_never_transport, 'SETTINGS_FILES_RETIRED')
 
     def test_unavailable_host(self):
         self.write_remote()
@@ -430,8 +431,7 @@ class HostCallShapeTests(RemoteDoctorFixture):
         self.write_remote(host=HOST + ';id')
         line = doctor.remote_claude_line(self.setting, transport=_never_transport,
                                          account_resolver=lambda: 'main')
-        self.assertEqual(line, 'remote_claude_cli=unknown version=unknown signed_in=unknown '
-                               'code=ROUTE_SETTING_HOST_ENTRY_INVALID')
+        self.assertEqual(line, doctor._remote_line('SETTINGS_FILES_RETIRED'))
 
     def test_signed_in_state_uses_the_selected_account_config_dir(self):
         self.write_remote()
@@ -555,8 +555,7 @@ class HostCallShapeTests(RemoteDoctorFixture):
                 self.write_remote(**overrides)
                 line = doctor.remote_claude_line(self.setting, transport=_never_transport,
                                                  account_resolver=lambda: 'main')
-                self.assertEqual(line, 'remote_claude_cli=unknown version=unknown '
-                                       'signed_in=unknown code=ROUTE_SETTING_HOST_ENTRY_INVALID')
+                self.assertEqual(line, doctor._remote_line('SETTINGS_FILES_RETIRED'))
 
     def test_doctor_keeps_the_r3_module_boundary(self):
         text = Path(doctor.__file__).read_text(encoding='utf-8')

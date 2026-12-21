@@ -291,7 +291,7 @@ class AdmissionTests(_AdmissionCase):
                 run = self._run(route, name)
                 _put(run.setting_path.with_name(route + '-route.json'), dict(route='mac'))
                 _deploy(run, route)
-                self._refused(run, route, settings_migration.CONFLICT)
+                self._refused(run, route, settings_migration.SettingsFilesRetired.CODE)
 
 
 class TestPlaceTests(claude._TmpCase):

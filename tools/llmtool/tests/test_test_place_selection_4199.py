@@ -164,10 +164,10 @@ class ExactHeadTests(unittest.TestCase):
             for ack in (None, False, True):
                 if ack is not None:
                     self.pair([place('desk')], ['desk'], local_risk_acknowledged=ack)
-                with self.assertRaises(backend.SelfdevTestBackendError):
+                with self.assertRaises(settings_migration.SettingsFilesRetired):
                     backend.read_setting()
                 result = self.attempt()
-                self.assertEqual(result['code'], backend.SELFDEV_TEST_BACKEND_INVALID)
+                self.assertEqual(result['code'], 'SETTINGS_FILES_RETIRED')
                 self.assertNotIn('one.example', json.dumps(result))
             run_local.assert_not_called()
             run_hosted.assert_not_called()
