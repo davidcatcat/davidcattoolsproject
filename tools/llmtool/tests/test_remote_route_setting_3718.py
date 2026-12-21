@@ -9,6 +9,7 @@ No SSH, no network and no host access.
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 from llmtool import remote_route_setting as rrs
 
@@ -35,6 +36,28 @@ class PathCheckTest(unittest.TestCase):
                 self.assertEqual(rrs.read_route_setting(bad), {
                     'ok': False, 'code': rrs.ROUTE_SETTING_PATH_INVALID,
                     'route': None, 'host_entry': None})
+
+
+class CompatibilityAnswerTest(unittest.TestCase):
+    def test_remote_answer_has_no_old_keys_and_old_options_are_refused(self):
+        choice = mock.Mock()
+        choice.error = None
+        choice.first.refusal = None
+        choice.first.enabled = True
+        choice.entries = [_host_entry()]
+        choice.several = False
+        choice.overflow_to_local = False
+        with mock.patch('llmtool.developer_place_selection.select', return_value=choice):
+            answer = rrs.read_route_setting('/tmp/deployment.json')
+        self.assertEqual(answer, {
+            'ok': True, 'code': rrs.ROUTE_SETTING_REMOTE,
+            'route': rrs.ROUTE_REMOTE, 'host_entry': _host_entry()})
+        self.assertNotIn('full_to_mac', answer)
+        self.assertNotIn('remote_commands', answer)
+        for option in ('full_to_mac', 'remote_commands'):
+            with self.subTest(option=option):
+                with self.assertRaises(TypeError):
+                    rrs.read_route_setting('/tmp/deployment.json', **{option: True})
 
 
 class HostEntryCheckTest(unittest.TestCase):

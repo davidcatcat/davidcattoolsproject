@@ -7,8 +7,7 @@ Actions and never on the Owner's Mac, and the PM is told what was run.
 * The route configuration reader refuses the former ``remote_commands`` key
   on the Claude route like any other unknown key. Runtime command permissions
   come from deployment.json and the proof for the selected place in
-  places.json; the settings converter reads only the old route file's own
-  stated value.
+  places.json; the settings converter is retired.
 * Only a run that executes on a named remote host gets the command tool. The
   remote run sets REQUEST_KEY on the request it hands to run_route, from
   inside its own run step, so a run on the Mac (also one that a full host
