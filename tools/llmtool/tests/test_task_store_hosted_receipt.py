@@ -137,8 +137,11 @@ class HostedReceiptTests(unittest.TestCase):
             'run_id', 'run_attempt', 'job_id', 'check_run_id', 'workflow_path',
             'workflow_sha', 'labels', 'runner_group', 'nonce')))
         self.assertEqual(task_store_module._COMPLETION_SOURCES, frozenset((
-            'DIRECT_D6_DEVELOPER', 'HOST_WORKER', 'REVIEWER', 'EC2_REMOTE_TEST',
-            'GITHUB', 'HIGH_DEBUG', 'GITHUB_REMOTE_TEST')))
+            'DIRECT_D6_DEVELOPER', 'HOST_WORKER', 'REVIEWER', 'SSH_REMOTE_TEST',
+            'EC2_REMOTE_TEST', 'GITHUB', 'HIGH_DEBUG', 'GITHUB_REMOTE_TEST')))
+        # #4203: the earlier stored name reads as SSH_REMOTE_TEST only.
+        self.assertEqual(task_store_module._EARLIER_COMPLETION_SOURCE_NAMES,
+                         {'EC2_REMOTE_TEST': 'SSH_REMOTE_TEST'})
 
     def test_legacy_ec2_receipt_stays_valid(self):
         self.assertEqual(self.saved['remote_test_receipts'], [self.legacy])

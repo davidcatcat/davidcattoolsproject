@@ -32,6 +32,7 @@ from .errors import LLMToolError
 from .providers import create_client
 from .providers.cli_lifecycle import CLIHostTermination
 from .task_store import (TaskStore, TaskStoreConflict, new_id, _json_bytes,
+                         SSH_REMOTE_TEST, completion_source,
                          DEVELOPER_MARKER_CODES,
                          _DIRECT_EXECUTION_FIELDS, _NO_CHANGES_MAX_TURNS,
                          _NO_CHANGES_REASON_MAX_CHARS, valid_provider_evidence,
@@ -15255,7 +15256,8 @@ def _formal_reviewed_heads(records):
     and new versions of one head count once.
 
     The count is used only when the D6 also carries test evidence (an
-    EC2_REMOTE_TEST completion event): then a run that no formal review
+    SSH_REMOTE_TEST completion event, under its current or earlier stored
+    name): then a run that no formal review
     answered is known to be a test repair. Without test evidence, or with
     anything malformed, it returns None, which keeps the root-cause
     requirement (fail closed).
@@ -15285,7 +15287,7 @@ def _formal_reviewed_heads(records):
         for event in events:
             if type(event) is not dict:
                 return None
-            if event.get('source') == 'EC2_REMOTE_TEST':
+            if completion_source(event.get('source')) == SSH_REMOTE_TEST:
                 tested = True
             if (event.get('source') != 'REVIEWER' or
                     review_classify.classify_review_kind(event) != review_classify.KIND_FORMAL):

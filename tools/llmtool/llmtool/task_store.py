@@ -713,9 +713,22 @@ _COMPLETION_INTENT_FIELDS = frozenset((
     'intent_id', 'intent_sha256', 'state', 'persisted_at',
     'receipt_sha256', 'confirmed_at',
 ))
+# #4203 option B: the source of an SSH exact-head test run.
+SSH_REMOTE_TEST = 'SSH_REMOTE_TEST'
+# #4203: earlier stored name -> current name. Stored records are never
+# rewritten; every reader treats an earlier name as its current source.
+_EARLIER_COMPLETION_SOURCE_NAMES = {'EC2_REMOTE_TEST': SSH_REMOTE_TEST}
 _COMPLETION_SOURCES = frozenset(('DIRECT_D6_DEVELOPER', 'HOST_WORKER', 'REVIEWER',
-                                 'EC2_REMOTE_TEST', 'GITHUB', 'HIGH_DEBUG',
-                                 'GITHUB_REMOTE_TEST'))
+                                 SSH_REMOTE_TEST, 'GITHUB', 'HIGH_DEBUG',
+                                 'GITHUB_REMOTE_TEST')) | frozenset(
+                                     _EARLIER_COMPLETION_SOURCE_NAMES)
+
+
+def completion_source(source):
+    """The current name of a stored completion source (#4203); else unchanged."""
+    if type(source) is str:
+        return _EARLIER_COMPLETION_SOURCE_NAMES.get(source, source)
+    return source
 _REMOTE_TEST_RECEIPT_FIELDS = frozenset((
     'result', 'exit_code', 'source_sha', 'tree', 'fetch_head', 'modules',
     'identity', 'started_at', 'ended_at', 'elapsed_s', 'ran_total', 'final',
@@ -2560,11 +2573,12 @@ def _validate_completion_events(record):
                  re.fullmatch(r'[0-9a-f]{40}', event['merge_sha']) is None)):
             _fail('COMPLETION_EVENT_INVALID')
         ids.add(event['event_id'])
-        sequence_key = (event['source'], event['session_id'], event['sequence'])
+        sequence_key = (completion_source(event['source']), event['session_id'],
+                        event['sequence'])
         if sequence_key in sequences:
             _fail('COMPLETION_EVENT_INVALID')
         sequences.add(sequence_key)
-        stream = (event['source'], event['session_id'])
+        stream = (completion_source(event['source']), event['session_id'])
         if event['sequence'] <= last_sequence.get(stream, -1):
             _fail('COMPLETION_EVENT_INVALID')
         last_sequence[stream] = event['sequence']
@@ -2623,7 +2637,7 @@ def _validate_completion_tombstones(record):
             ('completion_event_tombstones' in record and not tombstones)):
         _fail('COMPLETION_EVENT_INVALID')
     live = {event['event_id'] for event in record['completion_events']}
-    positions = {(event['source'], event['session_id'], event['sequence'])
+    positions = {(completion_source(event['source']), event['session_id'], event['sequence'])
                  for event in record['completion_events']}
     for tombstone in tombstones:
         if (type(tombstone) is not dict or
@@ -2642,7 +2656,8 @@ def _validate_completion_tombstones(record):
                 not 0 <= tombstone['sequence'] <= 10**9):
             _fail('COMPLETION_EVENT_INVALID')
         _completion_timestamp(tombstone['acked_at'])
-        position = (tombstone['source'], tombstone['session_id'], tombstone['sequence'])
+        position = (completion_source(tombstone['source']), tombstone['session_id'],
+                    tombstone['sequence'])
         if position in positions:
             _fail('COMPLETION_EVENT_INVALID')
         live.add(tombstone['event_id'])
@@ -7640,7 +7655,7 @@ class TaskStore:
             for tombstone in tombstones:
                 if tombstone['event_id'] == event_id:
                     # Already delivered, acknowledged and compacted: never recreate.
-                    if (tombstone['source'] != source or
+                    if (completion_source(tombstone['source']) != completion_source(source) or
                             tombstone['session_id'] != session_id):
                         _fail('COMPLETION_EVENT_CONFLICT')
                     if review_text_sha256 is not None:
@@ -7654,19 +7669,21 @@ class TaskStore:
                     if existing.get('source') == 'REVIEWER' or source == 'REVIEWER':
                         if review_classify.recorded_kind(existing) != review_classify.recorded_kind(binding):
                             _fail('COMPLETION_EVENT_CONFLICT')
-                    if any(existing.get(key) != value for key, value in binding.items()
-                           if key != 'review_kind'):
+                    if any((completion_source(existing.get(key)) != completion_source(value)
+                            if key == 'source' else existing.get(key) != value)
+                           for key, value in binding.items() if key != 'review_kind'):
                         _fail('COMPLETION_EVENT_CONFLICT')
                     if review_text_sha256 is not None:
                         existing = self._bind_review_text(
                             task_id, event_id, review_text_sha256)
                     return self._completion_result(existing, False)
             for existing in events + tombstones:
-                if (existing['source'] == source and
+                same_stream = completion_source(existing['source']) == completion_source(source)
+                if (same_stream and
                         existing['session_id'] == session_id and
                         existing['sequence'] == sequence):
                     _fail('COMPLETION_EVENT_CONFLICT')
-                if (existing['source'] == source and
+                if (same_stream and
                         existing['session_id'] == session_id and
                         existing['sequence'] > sequence):
                     _fail('COMPLETION_EVENT_SEQUENCE_INVALID')

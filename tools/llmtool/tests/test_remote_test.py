@@ -141,7 +141,7 @@ class RemoteTestTests(unittest.TestCase):
         self.assertEqual(result['result'], 'PASS')
         self.assertEqual(len(self.store.task['remote_test_receipts']), 1)
         self.assertEqual(len(self.store.task['completion_events']), 1)
-        self.assertEqual(self.store.task['completion_events'][0]['source'], 'EC2_REMOTE_TEST')
+        self.assertEqual(self.store.task['completion_events'][0]['source'], 'SSH_REMOTE_TEST')
 
     def test_non_ascii_final_line_receipt_digest_matches_store_encoding(self):
         result = self.run_it(self.receipt(final=('é OK',)))
@@ -292,7 +292,7 @@ class RemoteTestTests(unittest.TestCase):
                          ['SSH_TIMEOUT', 'SSH_UNAVAILABLE', 'RECEIPT_INVALID',
                           'RECEIPT_INVALID'])
         self.assertEqual(len(self.store.task['completion_events']), 4)
-        self.assertTrue(all(event['source'] == 'EC2_REMOTE_TEST'
+        self.assertTrue(all(event['source'] == 'SSH_REMOTE_TEST'
                             for event in self.store.task['completion_events']))
 
     def test_admission_denials_are_persisted_and_have_events(self):
