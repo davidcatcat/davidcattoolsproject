@@ -60,7 +60,11 @@ class SettingTests(_TempCase):
         return self.tmp / 'deployment.json'
 
     def _refusal(self, value):
-        route, entry, code = submission_cli.select_opencode_route(self._write(value))
+        """Leave the old route file beside a pair whose OpenCode route is local."""
+        from test_settings_migration import put_old_route
+        path = self._write({'route': 'mac'})
+        put_old_route(self.tmp, 'opencode', value)
+        route, entry, code = submission_cli.select_opencode_route(path)
         self.assertEqual((route, entry), (submission_cli.OPENCODE_ROUTE_REFUSED, None))
         return code
 
@@ -70,24 +74,11 @@ class SettingTests(_TempCase):
             submission_cli.select_opencode_route(self._write(_several(*entries))),
             (submission_cli.OPENCODE_ROUTE_REMOTE, entries, None))
 
-    def test_one_bad_entry_refuses_the_whole_setting(self):
-        good = _entry(_FIRST)
-        for bad in (_entry(_SECOND, user='root'), _entry(_SECOND, places=0), None):
-            for entries in ((good, bad), (bad, good)):
-                with self.subTest(entries=entries):
-                    self.assertEqual(self._refusal(_several(*entries)),
-                                     rrs.SETTINGS_FILES_RETIRED)
-
     def test_a_malformed_list_is_refused(self):
         for value in (_several(), {'route': 'remote', 'host_entries': _entry(_FIRST)},
                       {**_several(_entry(_FIRST)), 'host_entry': _entry(_SECOND)}):
             with self.subTest(value=value):
                 self.assertEqual(self._refusal(value), rrs.SETTINGS_FILES_RETIRED)
-
-    def test_the_same_host_named_twice_is_refused(self):
-        self.assertEqual(
-            self._refusal(_several(_entry(_FIRST), _entry(_FIRST.upper(), user='other'))),
-            rrs.SETTINGS_FILES_RETIRED)
 
     def test_the_claude_route_still_refuses_several_hosts(self):
         from test_settings_migration import write_routes

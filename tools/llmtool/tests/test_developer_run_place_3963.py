@@ -163,8 +163,10 @@ class ClaudeRunPlaceTests(_TmpCase):
         self.assertEqual(ran.developer['run_place'], MAC)
 
     def test_a_refused_setting_sends_the_run_nowhere(self):
-        run = _Run(self.tmp, setting=_setting(full_to_mac='on'), route_runner=_never,
+        from test_settings_migration import put_old_route
+        run = _Run(self.tmp, setting={'route': 'mac'}, route_runner=_never,
                    dir_transport=_never, process_transport=_never)
+        put_old_route(run.setting_path.parent, 'claude', _setting(full_to_mac='on'))
         with self.assertRaises(settings_migration.SettingsFilesRetired):
             run.run()
         self.assertIsNone(run.developer)

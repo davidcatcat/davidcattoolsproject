@@ -30,6 +30,9 @@ from llmtool import task_submission_cli
 from llmtool.task_store import _json_bytes, external_action_refusal
 
 
+# A route reference that cannot launch a CLI, as the catalogue requires one.
+UNAVAILABLE = {'executable': '/dev/null', 'signin': '/dev/null'}
+
 TASK = '1' * 32
 RUN = '2' * 32
 HEAD = 'a' * 40
@@ -64,7 +67,7 @@ def write_place_setting(directory, backend):
         tests = {'exact_head': [HOSTED_PLACE]}
     elif backend == selfdev_test_backend.BACKEND_LOCAL:
         places = [{'id': 'local', 'kind': 'local', 'capacity': 1,
-                   'routes': {'claude': settings_migration.UNAVAILABLE}}]
+                   'routes': {'claude': UNAVAILABLE}}]
         tests = {'exact_head': ['local'], 'local_risk_acknowledged': True}
     elif backend == selfdev_test_backend.BACKEND_SSH:
         return root / OLD_FILE_NAME

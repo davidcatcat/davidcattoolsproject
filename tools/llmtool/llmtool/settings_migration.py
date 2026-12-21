@@ -1,4 +1,4 @@
-"""Installed settings-pair check and runtime legacy compatibility validation (#4197, #4203).
+"""Installed settings-pair check and runtime compatibility answers (#4197, #4203).
 
 Run with --check to validate the installed pair without writing; it reports
 only codes and role counts. The conversion and write modes (--dry-run,
@@ -23,17 +23,12 @@ from .errors import LLMToolError
 
 CONFLICT = 'SETTINGS_LEGACY_CONFLICT'
 INVALID = 'SETTINGS_MIGRATION_INVALID'
-UNSUPPORTED = 'SETTINGS_NOT_REPRESENTABLE'
-ROUTES = ('claude', 'opencode')
 REMOTE = 'remote-test.json'
 BACKEND = 'selfdev-test-backend.json'
 RETIRED = ('claude-route.json', 'opencode-route.json', REMOTE)
 OLD = (*RETIRED, BACKEND)
 NEW = ('places.json', 'deployment.json')
 WORKFLOW = ci_profile.HOSTED_TEST_WORKFLOW_PATH
-# The catalogue requires a nonempty route even for a test-only SSH place.
-# These references cannot launch a CLI and declare no confinement.
-UNAVAILABLE = {'executable': '/dev/null', 'signin': '/dev/null'}
 EXTRA_PATHS = ('base', 'opencode_data_dir', 'agy_data_dir')
 
 
@@ -105,73 +100,10 @@ def _check_history(root, view):
         task_store.bind_remote_test_host_names(root / REMOTE, hosts, record=False)
 
 
-def _route_spec(entry):
-    # Keep the auxiliary directories distinct from account directories for
-    # rollback. Reserve these map labels only in the converter's own format.
-    signin = dict(entry['config_dirs'])
-    for key in EXTRA_PATHS:
-        label = '@legacy-' + key
-        if label in signin:
-            raise MigrationError(UNSUPPORTED)
-        if entry.get(key) is not None:
-            signin[label] = entry[key]
-    return {'executable': entry['executable'], 'signin': signin, 'confinement': 'place'}
-
-
 def legacy_commands(route, selection, config):
     if selection['route'] != 'remote':
         return False
     return selection.get('remote_commands') is True
-
-
-def _build(selections, default, hosts, test_setting, config):
-    local = {'id': 'local', 'kind': 'local', 'capacity': 1,
-             'routes': {route: UNAVAILABLE for route in ROUTES}}
-    places = [local]
-    runs = {}
-    roles = {}
-    for route, selection in selections.items():
-        assignment = roles[route + '-developer'] = {'places': []}
-        if selection['route'] == 'mac':
-            assignment['places'].append('local')
-            continue
-        enabled = legacy_commands(route, selection, config)
-        for entry in selection.get('host_entries', [selection['host_entry']]):
-            connection = {k: entry[k] for k in ('host', 'user', 'repo_path')}
-            connection.update(ssh_config=entry.get('ssh_config', False),
-                              capacity=entry.get('places', 1))
-            key = tuple(connection.values())
-            if key not in runs:
-                place = dict(connection, id=f'run-{len(runs) + 1}', kind='ssh',
-                             python='/usr/bin/python3', routes={})
-                runs[key] = place
-                places.append(place)
-            place = runs[key]
-            place['routes'][route] = _route_spec(entry)
-            assignment['places'].append(place['id'])
-            if enabled:
-                assignment.setdefault('commands', {})[place['id']] = 'on'
-        if selection.get('full_to_mac'):
-            assignment['overflow'] = 'local'
-
-    tests = {'in_run': [place['id'] for place in runs.values()]}
-    # Keep the default first even when another backend is active, so rollback
-    # can recover it. Legacy list order is increasing by name number.
-    if hosts:
-        ordered = [default] + [name for name in hosts if name != default]
-        ids = ['test-' + name[4:] for name in ordered]
-        for name in ids:
-            places.append(dict(hosts['ec2-' + name[5:]], id=name, kind='ssh',
-                               capacity=1, routes={'claude': UNAVAILABLE}))
-        if test_setting['backend'] == backend.BACKEND_SSH:
-            tests['exact_head'] = ids
-    if test_setting['backend'] == backend.BACKEND_CI:
-        places.append({'id': 'suite', 'kind': 'ci', 'workflow': WORKFLOW})
-        tests['exact_head'] = ['suite']
-    if test_setting['backend'] == backend.BACKEND_LOCAL:
-        tests.update(exact_head=['local'], local_risk_acknowledged=test_setting[backend.LOCAL_RISK_KEY])
-    return _checked({NEW[0]: {'places': places},
-                     NEW[1]: {'roles': roles, 'tests': tests}})
 
 
 def _new(root):

@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from test_settings_migration import write_routes
+from test_settings_migration import put_old_route, write_routes
 from llmtool import doctor
 from llmtool import remote_developer_run as rdr
 from llmtool import remote_route_setting as rrs
@@ -207,8 +207,10 @@ class RefusedSettingTests(_TmpCase):
         )
         for name, setting in cases:
             with self.subTest(name=name):
-                run = _Run(self.tmp, name=name, setting=setting, route_runner=_never,
+                # The old route file beside the pair is refused, never read.
+                run = _Run(self.tmp, name=name, setting={'route': 'mac'}, route_runner=_never,
                            dir_transport=_never, process_transport=_never)
+                put_old_route(run.setting_path.parent, 'claude', setting)
                 with self.assertRaises(settings_migration.SettingsFilesRetired):
                     run.run()
                 self.assertIsNone(run.developer)

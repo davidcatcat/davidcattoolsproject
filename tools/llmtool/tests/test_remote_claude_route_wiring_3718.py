@@ -456,8 +456,11 @@ class MacRouteTests(_TmpCase):
 
 class SettingRefusalTests(_TmpCase):
     def _assert_refused(self, setting, code):
-        run = _Run(self.tmp, setting=setting, route_runner=_never,
+        """Leave the old route file beside a pair whose Claude route is the Mac."""
+        from test_settings_migration import put_old_route
+        run = _Run(self.tmp, setting={'route': 'mac'}, route_runner=_never,
                    dir_transport=_never, process_transport=_never)
+        put_old_route(run.setting_path.parent, 'claude', setting)
         with self.assertRaises(cli.developer_place_selection.SettingsFilesRetired) as ctx:
             run.run()
         self.assertEqual(ctx.exception.code, code)
