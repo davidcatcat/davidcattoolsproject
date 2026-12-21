@@ -1,8 +1,12 @@
 """Explicit backend selection for pre-review self-development exact-head tests.
 
 Issue #3560 section 4, slice S1 (ruling R1): task advance reads at most one
-validated setting naming either the existing EC2 SSH backend (default when no
-setting file is present) or the existing GitHub-hosted backend.
+validated setting naming either the existing ``ssh`` backend (default when no
+setting file is present) or the existing ``ci`` backend.
+
+#4203 decision B: the backend values are the place kinds ``ssh``, ``ci`` and
+``local``. An attempt recorded under an old value is named with the matching
+new value by ``attempt_backend``; nothing else reads an old value.
 
 Slice S2 (ruling R5): a third backend, ``local``, runs the exact-head tests on
 the user's own machine. It is accepted only when the same setting also holds
@@ -10,8 +14,8 @@ the user's own machine. It is accepted only when the same setting also holds
 with any other value, or the acknowledgement next to any other backend is the
 existing invalid-setting refusal. Nothing selects ``local`` by itself.
 
-#3657: the setting has no EC2 busy limit any more. An EC2 test that finds EC2
-busy waits its turn, so a busy outcome never stops a head. A file that still
+#3657: the setting has no SSH busy limit any more. An SSH test that finds its
+place busy waits its turn, so a busy outcome never stops a head. A file that still
 carries the former ``ec2_busy_limit`` key is accepted and the key is ignored.
 
 #4203: the old file no longer chooses the exact-head test place. The
@@ -50,13 +54,17 @@ __all__ = (
     'switch_to_ssh_instruction',
 )
 
-BACKEND_SSH = 'ec2'
-BACKEND_CI = 'github-hosted'
+BACKEND_SSH = 'ssh'
+BACKEND_CI = 'ci'
 # #3560 slice S2 (R5): the same value as selfdev_local_check.BACKEND_LOCAL.
 BACKEND_LOCAL = 'local'
 DEFAULT_BACKEND = BACKEND_SSH
 # attempt_backend takes an explicit "backend" key only for these two, as in S1.
 _ATTEMPT_NAMED_BACKENDS = frozenset((BACKEND_SSH, BACKEND_CI))
+# #4203 decision B: an attempt recorded before the neutral values may still
+# name an old value; it is answered with the matching new value. Only
+# attempt_backend reads these.
+_OLD_ATTEMPT_BACKENDS = {'ec2': BACKEND_SSH, 'github-hosted': BACKEND_CI}
 # #3560 slice S2 (R5): the explicit acknowledgement of the local risk. Only the
 # JSON value true next to "backend": "local" is accepted.
 LOCAL_RISK_KEY = 'local_risk_acknowledged'
@@ -64,7 +72,7 @@ LOCAL_RISK_KEY = 'local_risk_acknowledged'
 # selfdev_local_check and those remote_test adds for local attempts).
 LOCAL_OUTCOME_CODE_PREFIX = 'SELFDEV_LOCAL_'
 # #3560 slice S1 (R3): hosted outcomes meaning the run could not be confirmed as
-# started or stayed pending. Like an unreachable EC2 runner, the first one is
+# started or stayed pending. Like an unreachable SSH place, the first one is
 # rerun on the same commit and the second waits with an Owner notice.
 HOSTED_UNAVAILABLE_CODES = frozenset((
     'HOSTED_DISPATCH_UNCONFIRMED',
@@ -116,7 +124,7 @@ def default_config_path():
 
 
 def is_hosted_backend(backend):
-    """Return True when ``backend`` selects the GitHub-hosted runner."""
+    """Return True when ``backend`` selects the ``ci`` place."""
     return type(backend) is str and backend == BACKEND_CI
 
 
@@ -154,23 +162,27 @@ def attempt_backend(attempt):
     """Name the backend that ran one recorded exact-head test attempt.
 
     ``attempt`` is a remote-test receipt or outcome. An explicit ``backend``
-    value of EC2 or GitHub-hosted is used as is; a stored attempt never
-    carries the key, so a local attempt is named only by its own marks below. Otherwise the attempt is GitHub-hosted only
-    when it carries a hosted mark: a receipt ``actions`` block with a positive
-    integer ``run_id`` (the same rule the PR comment uses) or an outcome code
-    starting with ``HOSTED_``. It is local (#3560 slice S2) when it is an
-    outcome whose code starts with ``LOCAL_OUTCOME_CODE_PREFIX``, or a receipt
-    without an ``actions`` block whose ``command_digest`` is the local command
-    digest of its own ``source_sha`` and ``modules``
-    (``remote_test.local_command_digest``). Anything else, including every
-    attempt recorded before backends were named, is reported as EC2. This only
-    names the backend; it never decides whether a receipt or outcome is valid.
+    value of ``ssh`` or ``ci`` is used as is, and an old value (#4203) is
+    answered with the matching new one; a stored attempt never carries the
+    key, so a local attempt is named only by its own marks below. Otherwise
+    the attempt is ``ci`` only when it carries a hosted mark: a receipt
+    ``actions`` block with a positive integer ``run_id`` (the same rule the PR
+    comment uses) or an outcome code starting with ``HOSTED_``. It is local
+    (#3560 slice S2) when it is an outcome whose code starts with
+    ``LOCAL_OUTCOME_CODE_PREFIX``, or a receipt without an ``actions`` block
+    whose ``command_digest`` is the local command digest of its own
+    ``source_sha`` and ``modules`` (``remote_test.local_command_digest``).
+    Anything else, including every attempt recorded before backends were
+    named, is reported as ``ssh``. This only names the backend; it never
+    decides whether a receipt or outcome is valid.
     """
     if type(attempt) is not dict:
         return BACKEND_SSH
     named = attempt.get('backend')
     if type(named) is str and named in _ATTEMPT_NAMED_BACKENDS:
         return named
+    if type(named) is str and named in _OLD_ATTEMPT_BACKENDS:
+        return _OLD_ATTEMPT_BACKENDS[named]
     actions = attempt.get('actions')
     if type(actions) is dict:
         run_id = actions.get('run_id')
@@ -236,7 +248,7 @@ def read_unpaired_setting(config_path=None):
 
 
 def read_backend(config_path=None):
-    """Return the configured backend or default EC2; refuse invalid settings.
+    """Return the configured backend or default ``ssh``; refuse invalid settings.
 
     For any input, returns a known backend name or raises
     :class:`SelfdevTestBackendError` with code ``SELFDEV_TEST_BACKEND_INVALID``

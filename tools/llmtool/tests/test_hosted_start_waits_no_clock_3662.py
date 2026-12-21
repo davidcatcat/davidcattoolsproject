@@ -84,8 +84,8 @@ def _base_record(outcomes=()):
     }
 
 
-def _write_config(tmp, backend='github-hosted'):
-    """#4203: the place in the deployment setting (EC2: the default), in a new
+def _write_config(tmp, backend='ci'):
+    """#4203: the place in the deployment setting (SSH: the default), in a new
     directory under tmp; the old test backend file is not written."""
     return write_place_setting(tempfile.mkdtemp(dir=tmp), backend)
 
@@ -285,7 +285,7 @@ class NoClockWaitTests(unittest.TestCase):
         store = self._store('tasks-refused-place')
         store.append_remote_test_dispatch(TASK_ID, _waiting_entry())
         out = io.StringIO()
-        ec2_cfg = _write_config(self.temp_dir.name, 'ec2')
+        ec2_cfg = _write_config(self.temp_dir.name, 'ssh')
         with patch.object(selfdev_test_backend, 'default_config_path',
                           return_value=ec2_cfg):
             task_submission_cli.run_task_remote_test(
@@ -301,7 +301,7 @@ class NoClockWaitTests(unittest.TestCase):
         # code; an invalid setting keeps SELFDEV_TEST_BACKEND_INVALID.
         old_dir = Path(tempfile.mkdtemp(dir=self.temp_dir.name))
         old_cfg = old_dir / 'selfdev-test-backend.json'
-        old_cfg.write_text('{"backend": "github-hosted"}', encoding='utf-8')
+        old_cfg.write_text('{"backend": "ci"}', encoding='utf-8')
         bad_dir = Path(tempfile.mkdtemp(dir=self.temp_dir.name))
         (bad_dir / 'deployment.json').write_text('{}', encoding='utf-8')
         for label, cfg, code in (

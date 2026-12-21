@@ -286,8 +286,8 @@ class LocalSettingTests(unittest.TestCase):
     def test_ec2_default_and_existing_settings_read_as_before(self):
         with tempfile.TemporaryDirectory() as tmp:
             absent = Path(tmp) / 'absent.json'
-            self.assertEqual(selfdev_test_backend.read_setting(absent), {'backend': 'ec2'})
-            for backend in ('ec2', 'github-hosted'):
+            self.assertEqual(selfdev_test_backend.read_setting(absent), {'backend': 'ssh'})
+            for backend in ('ssh', 'ci'):
                 with self.subTest(backend=backend):
                     directory = Path(tmp) / backend
                     directory.mkdir()
@@ -368,7 +368,7 @@ class LocalAdvanceTests(unittest.TestCase):
             return task_advance._remote_test_status(record, _d6())[0]
 
         ec2 = as_ec2(local)
-        self.assertEqual(selfdev_test_backend.attempt_backend(ec2), 'ec2')
+        self.assertEqual(selfdev_test_backend.attempt_backend(ec2), 'ssh')
         self.assertEqual(status(local), status(ec2))
         self.assertEqual(status(local), 'PASS')
         # Content that does not cover the required module is refused for both.
@@ -600,18 +600,18 @@ class Ec2DefaultUnchangedTests(unittest.TestCase):
 
     def test_receipts_without_the_local_digest_stay_ec2(self):
         receipt = {'source_sha': HEAD, 'modules': [MODULE], 'command_digest': '9' * 64}
-        self.assertEqual(selfdev_test_backend.attempt_backend(receipt), 'ec2')
+        self.assertEqual(selfdev_test_backend.attempt_backend(receipt), 'ssh')
         digest = remote_test.local_command_digest(HEAD, [MODULE])
         self.assertEqual(selfdev_test_backend.attempt_backend(
             dict(receipt, command_digest=digest)), 'local')
         # The digest belongs to its own commit and modules only.
         self.assertEqual(selfdev_test_backend.attempt_backend(
-            dict(receipt, command_digest=digest, source_sha='b' * 40)), 'ec2')
+            dict(receipt, command_digest=digest, source_sha='b' * 40)), 'ssh')
         self.assertIsNone(remote_test.local_command_digest('x', [MODULE]))
         self.assertIsNone(remote_test.local_command_digest(HEAD, []))
         self.assertEqual(task_advance._remote_test_waiting_result(
             TASK, PR_NUMBER, _d6(), 'UNREACHABLE', backend='local',
-            attempt_backend='ec2')[1].get('instruction'), None)
+            attempt_backend='ssh')[1].get('instruction'), None)
 
 
 @unittest.skipIf(shutil.which('git', path=_GIT_PATH) is None, 'git is not installed')

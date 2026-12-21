@@ -155,7 +155,7 @@ class GuidanceConflictTests(unittest.TestCase):
         d6 = {'result_head': head, 'recorded_result_head': head, 'dirty': False}
         pr = {'number': 17, 'head': {'sha': head}, 'state': 'open', 'merged': False}
         with patch.object(advance.selfdev_test_backend, 'read_setting',
-                          return_value={'backend': 'ec2'}):
+                          return_value={'backend': 'ssh'}):
             self.assertEqual(advance.decide(record, d6, pr, {}), 'RUN_REMOTE_TEST')
             self.assertEqual(advance.decide(record, d6, pr, {}, docs_only=True),
                              'DISPATCH_REVIEW')

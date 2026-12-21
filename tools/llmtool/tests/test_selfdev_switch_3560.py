@@ -361,7 +361,7 @@ class SelfdevSwitch3560Tests(unittest.TestCase):
             absent = Path(tmp) / 'absent.json'
             # #4203: EC2 is the default place; no old file chooses it.
             (Path(tmp) / 'ec2').mkdir()
-            explicit = write_place_setting(Path(tmp) / 'ec2', 'ec2')
+            explicit = write_place_setting(Path(tmp) / 'ec2', 'ssh')
 
             def run_with(result_value):
                 calls = []
@@ -425,7 +425,7 @@ class SelfdevSwitch3560Tests(unittest.TestCase):
         # #3657: the planning step never plans a busy stop either.
         with tempfile.TemporaryDirectory() as tmp:
             # #4203: the default place; the old file is not read.
-            cfg_path = write_place_setting(tmp, 'ec2')
+            cfg_path = write_place_setting(tmp, 'ssh')
             runner = lambda _root, _args: SimpleNamespace(returncode=0, stdout=b'')
 
             def plan(record):
@@ -460,7 +460,7 @@ class SelfdevSwitch3560Tests(unittest.TestCase):
         # manual command in between.
         with tempfile.TemporaryDirectory() as tmp:
             # #4203: the default place; the old file is not read.
-            cfg_path = write_place_setting(tmp, 'ec2')
+            cfg_path = write_place_setting(tmp, 'ssh')
             store = _FakeStore(_base_record(remote_test_outcomes=[
                 _outcome('REMOTE_BUSY'), _outcome('REMOTE_BUSY'), _outcome('REMOTE_BUSY')]))
             calls = []
@@ -481,7 +481,7 @@ class SelfdevSwitch3560Tests(unittest.TestCase):
     def test_head_change_and_mixed_outcomes_run_the_test(self):
         with tempfile.TemporaryDirectory() as tmp:
             # #4203: the default place; the old file is not read.
-            cfg_path = write_place_setting(tmp, 'ec2')
+            cfg_path = write_place_setting(tmp, 'ssh')
 
             # HEAD has 2 consecutive busy outcomes, OTHER_HEAD has 0 -> runs test for OTHER_HEAD
             record_other_head = _base_record(
@@ -523,7 +523,7 @@ class SelfdevSwitch3560Tests(unittest.TestCase):
     def test_github_hosted_keeps_existing_handling_and_no_automatic_failover(self):
         with tempfile.TemporaryDirectory() as tmp:
             # #4203: hosted is chosen in the deployment setting.
-            cfg_path = write_place_setting(tmp, 'github-hosted')
+            cfg_path = write_place_setting(tmp, 'ci')
 
             # Even with prior busy outcomes, hosted backend runs hosted with no stop
             store = _FakeStore(_base_record(remote_test_outcomes=[

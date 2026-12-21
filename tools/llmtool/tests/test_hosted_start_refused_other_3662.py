@@ -143,7 +143,7 @@ class HostedStartRefusedOtherTests(unittest.TestCase):
                 get = _workflow_only_get(get_paths)
 
                 with tempfile.TemporaryDirectory() as tmp:
-                    cfg = disabled_fixtures._write_config(tmp, 'github-hosted')
+                    cfg = disabled_fixtures._write_config(tmp, 'ci')
                     adv_store = disabled_fixtures._FakeStore(
                         disabled_fixtures._base_advance_record())
 
