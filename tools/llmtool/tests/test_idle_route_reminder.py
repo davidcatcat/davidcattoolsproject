@@ -777,15 +777,15 @@ class FailClosedTests(_Case):
         head = 'd' * 40
         base = 'a' * 40
         for _ in range(2):
-            task_id, developer = self._pending_task('agy')
-            self._write_developer(task_id, dict(developer, state='DEVELOPER_RESPONDED'))
-            with patch.object(worker_dispatch, 'authorize_task_store_change',
-                              return_value=None):
-                self.store.update(
-                    task_id,
-                    published_pr={'pr': 17, 'head_sha': head},
-                    completion={'executor_task_id': 'executor-1',
-                                'evidence': {'common_dir': str(common_dir)}})
+            developer = dict(self._developer('agy'), state='DEVELOPER_RESPONDED')
+            path = self._raw_record(developer)
+            record = json.loads(path.read_text(encoding='utf-8'))
+            record['published_pr'] = {'pr': 17, 'head_sha': head}
+            record['completion'] = {
+                'executor_task_id': 'executor-1',
+                'evidence': {'common_dir': str(common_dir)},
+            }
+            path.write_text(json.dumps(record), encoding='utf-8')
 
         calls = []
 

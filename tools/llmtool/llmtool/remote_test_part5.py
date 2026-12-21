@@ -200,9 +200,9 @@ def _pinned_module_names(task, profile):
     except Exception:
         # A D6 that exists but cannot be read leaves the pinned set unknown.
         return None
-    if code is not None:
+    if code is not None or modules is None:
         return None
-    return tuple(modules or ())
+    return tuple(modules)
 
 
 def _removed_module_names(task, profile):
