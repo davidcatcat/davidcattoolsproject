@@ -510,7 +510,23 @@ class RealStoreTests(_HomeRetryBase):
         record = self.started_task()
         self.hold = 'GW_AGENT_PAUSED'
         error = self.assert_refused(record['task_id'], 'GW_AGENT_PAUSED')
-        self.assertIn('gw-agent dispatch is held', str(error))
+        self.assertEqual(str(error), 'GW_AGENT_PAUSED: gw-agent dispatch is held; '
+                                     'no Task or D6 write was made')
+        self.assertEqual(self.quota_reads, [])
+
+    def test_unrecorded_hold_refusal_explains_the_probe_and_recovery(self):
+        record = self.started_task()
+        self.hold = 'WORKER_GW_AGENT_HOLD_UNRECORDED'
+        error = self.assert_refused(
+            record['task_id'], 'WORKER_GW_AGENT_HOLD_UNRECORDED')
+        self.assertEqual(
+            str(error),
+            'WORKER_GW_AGENT_HOLD_UNRECORDED: gw-agent dispatch is held; '
+            'no Task or D6 write was made. An earlier home LLM run ended with '
+            'a failure that is not yet resolved. A passing probe counts for 30 '
+            'minutes only; run the probe command llmtool task gw-agent-probe '
+            'once and delegate again within that time, and after one successful '
+            'home LLM run the hold no longer applies.')
         self.assertEqual(self.quota_reads, [])
 
     def test_paused_home_llm_policy_refuses_before_any_write(self):
