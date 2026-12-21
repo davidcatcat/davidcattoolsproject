@@ -249,6 +249,8 @@ class StandaloneTests(unittest.TestCase):
                 os.path.join(llmtool, 'tests', 'test_gw_agent_session_resume_2602.py'),
                 # This only creates an empty package dir for the budget probe.
                 os.path.join(llmtool, 'tests', 'test_gw_probe_budget_1019.py'),
+                # This only creates an empty package dir in a temporary tree for the probe test.
+                os.path.join(llmtool, 'tests', 'test_gw_probe_ff_lock_4705.py'),
                 # This only imports the gateway agent loop and tool executor for the finish probe.
                 os.path.join(llmtool, 'tests', 'test_gw_probe_finish_1019.py'),
                 # This only creates an empty package dir in a temporary tree.
