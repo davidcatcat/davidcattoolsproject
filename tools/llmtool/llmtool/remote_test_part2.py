@@ -358,7 +358,7 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
     if host is not None and not valid_host_name(host):
         return denied(REMOTE_HOST_UNKNOWN)
     if host is not None and (hosted or local):
-        return denied(REMOTE_HOST_NOT_EC2)
+        return denied(REMOTE_HOST_NOT_SSH)
     evidence =task.get('completion', {}).get('evidence', {}) if type(task.get('completion')) is dict else {}
     callback = task.get('developer', {}).get('direct_result_callback') if type(task.get('developer')) is dict else None
     callback_evidence = callback.get('evidence') if type(callback) is dict else None

@@ -916,7 +916,7 @@ def read_remote_test_hosts(path=None):
     if choice is None:
         raise LLMToolError(_REMOTE_TEST_CONFIG_BAD)
     if choice.names[0] not in choice.hosts:
-        raise LLMToolError('REMOTE_HOST_NOT_EC2')
+        raise LLMToolError('REMOTE_HOST_NOT_SSH')
     return choice.names[0], choice.hosts
 
 
