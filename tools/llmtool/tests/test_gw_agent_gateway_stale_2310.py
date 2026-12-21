@@ -70,6 +70,8 @@ class InstalledGatewayStaleTests(unittest.TestCase):
 
     def test_tilde_path_expands_from_home(self):
         with patch.dict(os.environ, {'HOME': str(self.base)}):
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             self.assertFalse(self._stale('~/install'))
             (self.install / PKG / 'cli.py').write_text('# old\n')
             self.assertTrue(self._stale('~/install'))

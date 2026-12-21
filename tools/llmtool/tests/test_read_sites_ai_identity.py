@@ -26,6 +26,8 @@ class ReadSitesAiIdentityTests(unittest.TestCase):
         with patch.dict(os.environ, {'HOME': self.home, 'GH_CONFIG_DIR': '/other'}, clear=False), \
                 patch.object(review_dispatch.shutil, 'which', return_value='/bin/gh'), \
                 patch.object(review_dispatch.subprocess, 'run', return_value=result) as run_mock:
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             resolved = review_dispatch._resolve_github_login()
         self.assertEqual(resolved, self.ai_login)
         env = run_mock.call_args.kwargs['env']
@@ -47,6 +49,8 @@ class ReadSitesAiIdentityTests(unittest.TestCase):
                 patch.object(task_completion.shutil, 'which', return_value='/bin/gh'), \
                 patch.object(task_completion, '_trusted_slug', return_value='org/repo'), \
                 patch.object(task_completion.subprocess, 'Popen', return_value=fake_proc) as popen_mock:
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             data = task_completion._github_get('pulls/1')
 
         self.assertEqual(data, {'id': 1})
@@ -59,6 +63,8 @@ class ReadSitesAiIdentityTests(unittest.TestCase):
         with patch.dict(os.environ, {'HOME': self.home}, clear=False), \
                 patch.object(review_dispatch.shutil, 'which', return_value='/bin/gh'), \
                 patch.object(review_dispatch.subprocess, 'run', return_value=result):
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             with self.assertRaises(LLMToolError) as caught:
                 review_dispatch._resolve_github_login()
         self.assertEqual(caught.exception.review_dispatch_code,
@@ -69,6 +75,8 @@ class ReadSitesAiIdentityTests(unittest.TestCase):
         with patch.dict(os.environ, {'HOME': self.home}, clear=False), \
                 patch.object(review_dispatch.shutil, 'which', return_value='/bin/gh'), \
                 patch.object(review_dispatch.subprocess, 'run', return_value=result):
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             self.assertEqual(review_dispatch._resolve_github_login(), self.ai_login)
 
     def test_fetch_origin_main_isolates_env_and_configures_credential_helper(self):
@@ -82,6 +90,8 @@ class ReadSitesAiIdentityTests(unittest.TestCase):
                 'GH_CONFIG_DIR': '/other',
         }, clear=False), \
                 patch.object(source_freshness.subprocess, 'Popen', return_value=fake_proc) as popen_mock:
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             source_freshness._fetch_origin_main(Path('/fake/repo'))
 
         popen_mock.assert_called_once()

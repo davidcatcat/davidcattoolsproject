@@ -41,6 +41,8 @@ class StoreTests(unittest.TestCase):
         home = mock.patch.dict(os.environ, {'HOME': self.tmp.name})
         home.start()
         self.addCleanup(home.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         self.root = Path(self.tmp.name) / 'state' / 'tasks'
         self.directory = self.root.parent / store.DIRECTORY_NAME
 

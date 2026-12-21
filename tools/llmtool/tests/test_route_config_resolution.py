@@ -38,6 +38,7 @@ class _TempHomeCase(unittest.TestCase):
         environ.start()
         self.addCleanup(environ.stop)
         os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         self.config_dir = self.home / '.config' / 'llmtool'
         self.user_file = self.config_dir / FILE_NAME
         self.shipped = json.loads(SOURCE_FILE.read_text(encoding='utf-8'))

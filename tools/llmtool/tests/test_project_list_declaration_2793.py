@@ -105,6 +105,8 @@ class ProjectListDeclarationTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HOME": str(self.home)}), \
                 contextlib.redirect_stdout(out), \
                 contextlib.redirect_stderr(err):
+            os.environ.pop("XDG_CONFIG_HOME", None)
+            os.environ.pop("XDG_STATE_HOME", None)
             status = project_cli.run_project_list(
                 argparse.Namespace(json=as_json))
         self.assertEqual((status, err.getvalue()), (0, ""))

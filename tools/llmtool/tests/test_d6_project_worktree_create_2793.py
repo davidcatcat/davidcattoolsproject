@@ -76,6 +76,8 @@ class ProjectWorktreeTests(TrustFixture, unittest.TestCase):
                 patch.object(lifecycle, "_live_pids", return_value=[])):
             patcher.start()
             self.addCleanup(patcher.stop)
+        os.environ.pop("XDG_CONFIG_HOME", None)
+        os.environ.pop("XDG_STATE_HOME", None)
         os.environ.pop("LLMTOOL_D6_TESTING", None)
         os.environ.pop("LLMTOOL_PROJECT", None)
 

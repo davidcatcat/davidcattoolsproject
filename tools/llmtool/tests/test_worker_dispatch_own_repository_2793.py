@@ -63,6 +63,7 @@ class DispatchOwnRepositoryTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         os.environ.pop(trust.PROJECT_ENV, None)
         policy = self.root / 'worker-dispatch.json'
         policy.write_text(json.dumps(_policy()), encoding='utf-8')
