@@ -113,8 +113,10 @@ class CommandTests(GatewayCase):
         ]
         allowed = ['grep -n import tests/test_app.py', 'cat tests/test_app.py', 'ls tests',
                    'grep -rn import tests', 'grep -n import \\\ntests/test_app.py']
-        self.server.script = [reply(*(tool_call('run_command', command=c) for c in refused)),
-                              reply(*(tool_call('run_command', command=c) for c in allowed))]
+        # Split into replies that stay within the gateway's per-reply tool call cap.
+        batches = [refused[:9], refused[9:], allowed]
+        self.server.script = [reply(*(tool_call('run_command', command=c) for c in batch))
+                              for batch in batches]
         with patch('api_agent_gateway.agent.subprocess.Popen', wraps=subprocess.Popen) as popen:
             code, result, audit = self.run_task(self.task(allow_commands=True))
         self.assertEqual(code, 0)
