@@ -182,13 +182,7 @@ class MigrationTests(unittest.TestCase):
         old.write_bytes(b'{not-json')
         old.chmod(0o000)
         self.addCleanup(lambda: old.chmod(0o600) if old.exists() else None)
-        with mock.patch('os.open', wraps=os.open) as mock_open, \
-                mock.patch.object(remote_route_setting, 'read_legacy_route_setting',
-                                  side_effect=AssertionError('old route reader called')), \
-                mock.patch.object(selfdev_test_backend, 'read_legacy_setting',
-                                  side_effect=AssertionError('old backend reader called')), \
-                mock.patch.object(task_store, 'read_legacy_remote_test_hosts',
-                                  side_effect=AssertionError('old test host reader called')):
+        with mock.patch('os.open', wraps=os.open) as mock_open:
             with self.assertRaises(migration.SettingsFilesRetired):
                 migration.read_new_settings(self.root)
         self.assertFalse(any(call.args[0] in (old, str(old))

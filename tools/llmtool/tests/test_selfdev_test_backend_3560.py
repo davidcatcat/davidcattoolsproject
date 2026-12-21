@@ -2,8 +2,8 @@
 
 #4203: outside the settings converter the exact-head test place comes from the
 deployment setting (or the default place), never from the old test backend
-file. ``write_place_setting`` writes the deployment setting the tests use; the
-old file's own validation is tested through the converter's legacy reader.
+file. ``write_place_setting`` writes the deployment setting the tests use; a
+present old file is refused unopened.
 """
 
 import contextlib
@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 from llmtool import active_pm_inbox
 from llmtool import merge_train_store
+from llmtool import place_catalogue
 from llmtool import remote_test
 from llmtool import selfdev_test_backend
 from llmtool import settings_migration
@@ -217,22 +218,6 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
             setting = selfdev_test_backend.read_setting(missing_file)
             self.assertEqual(setting, {'backend': selfdev_test_backend.BACKEND_SSH})
 
-    def test_valid_backends_are_accepted(self):
-        # #4203: the old file's own validation, through the converter's reader.
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'selfdev-test-backend.json'
-            for value, expected_hosted in (
-                (selfdev_test_backend.BACKEND_SSH, False),
-                (selfdev_test_backend.BACKEND_CI, True),
-            ):
-                with self.subTest(backend=value):
-                    path.write_text(json.dumps({'backend': value}), encoding='utf-8')
-                    setting = selfdev_test_backend.read_legacy_setting(path)
-                    got = setting['backend']
-                    self.assertEqual(got, value)
-                    self.assertIs(selfdev_test_backend.is_hosted_backend(got), expected_hosted)
-                    self.assertEqual(setting, {'backend': value})
-
     def test_setting_has_no_busy_limit_value(self):
         # Issue #3657: the busy limit is gone from the setting and the module.
         self.assertFalse(hasattr(selfdev_test_backend, 'DEFAULT_EC2_BUSY_LIMIT'))
@@ -249,28 +234,9 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
             self.assertNotIn(name, selfdev_test_backend.__all__)
             self.assertFalse(hasattr(selfdev_test_backend, name))
 
-    def test_former_busy_limit_key_is_accepted_and_has_no_effect(self):
-        # Issue #3657: a file written before still carries "ec2_busy_limit".
-        # It is accepted with any value, never returned, and the selected
-        # backend in the same file is honoured.
-        values = (1, 5, 0, -1, None, '3', 2.5, True, [3], {'n': 3})
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'selfdev-test-backend.json'
-            for backend in (selfdev_test_backend.BACKEND_SSH,
-                            selfdev_test_backend.BACKEND_CI):
-                for value in values:
-                    with self.subTest(backend=backend, value=value):
-                        path.write_text(
-                            json.dumps({'backend': backend, 'ec2_busy_limit': value}),
-                            encoding='utf-8')
-                        # #4203: read through the converter's legacy reader.
-                        self.assertEqual(selfdev_test_backend.read_legacy_setting(path),
-                                         {'backend': backend})
-
     def test_former_busy_limit_key_file_honours_backend_in_advance(self):
-        # Issue #3657: advance runs the selected backend. #4203: the old file
-        # (and its former busy key) is read only by the converter, so the
-        # place is chosen in the deployment setting or is the default.
+        # Issue #3657: advance runs the selected backend. #4203: the place is
+        # chosen in the deployment setting; the old file is never read.
         captured = []
 
         def fake_run(args, *, store):
@@ -289,7 +255,8 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
                 self.assertEqual(captured, [expected_hosted])
 
     def test_invalid_inputs_refuse_with_fixed_code_and_start_no_test(self):
-        oversized = '{"backend":"' + ('a' * (selfdev_test_backend.MAX_CONFIG_BYTES + 64)) + '"}'
+        oversized = '{"backend":"' + (
+            'a' * (place_catalogue.MAX_CATALOGUE_BYTES + 64)) + '"}'
         cases = [
             ('missing_key', '{}'),
             ('null_value', '{"backend": null}'),
@@ -313,21 +280,11 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             for name, raw_text in cases:
                 with self.subTest(case=name):
-                    path = Path(tmp) / f'{name}.json'
-                    path.write_text(raw_text, encoding='utf-8')
-                    # #4203: the old file's own validation, through the
-                    # converter's legacy reader.
-                    with self.assertRaises(selfdev_test_backend.SelfdevTestBackendError) as ctx:
-                        selfdev_test_backend.read_legacy_setting(path)
-                    self.assertEqual(
-                        ctx.exception.code,
-                        selfdev_test_backend.SELFDEV_TEST_BACKEND_INVALID,
-                    )
-
                     # #4203: advance reads the deployment setting; the same
-                    # text there is an invalid setting too.
+                    # text there is an invalid setting.
                     setting_dir = Path(tmp) / name
                     setting_dir.mkdir()
+                    write_place_setting(setting_dir, 'local')
                     (setting_dir / 'deployment.json').write_text(raw_text, encoding='utf-8')
                     path = setting_dir / OLD_FILE_NAME
                     store = _FakeStore(_base_record())
@@ -345,37 +302,6 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
                     )
                     self.assertEqual(store.record['remote_test_outcomes'], [])
                     self.assertEqual(store.record['remote_test_receipts'], [])
-
-    def test_non_regular_or_unowned_file_refuses_with_fixed_code(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            target = root / 'target.json'
-            target.write_text('{"backend": "ec2"}', encoding='utf-8')
-            symlink_path = root / 'symlink.json'
-            symlink_path.symlink_to(target)
-            # #4203: the old file's own checks, through the converter's reader.
-            with self.assertRaises(selfdev_test_backend.SelfdevTestBackendError) as ctx:
-                selfdev_test_backend.read_legacy_setting(symlink_path)
-            self.assertEqual(ctx.exception.code, selfdev_test_backend.SELFDEV_TEST_BACKEND_INVALID)
-
-            dir_path = root / 'dir.json'
-            dir_path.mkdir()
-            with self.assertRaises(selfdev_test_backend.SelfdevTestBackendError) as ctx:
-                selfdev_test_backend.read_legacy_setting(dir_path)
-            self.assertEqual(ctx.exception.code, selfdev_test_backend.SELFDEV_TEST_BACKEND_INVALID)
-
-            fake_stat = SimpleNamespace(
-                st_mode=0o100600,
-                st_uid=os.getuid() + 1,
-                st_size=18,
-            )
-            with patch.object(Path, 'lstat', return_value=fake_stat):
-                with self.assertRaises(selfdev_test_backend.SelfdevTestBackendError) as ctx:
-                    selfdev_test_backend.read_legacy_setting(target)
-                self.assertEqual(
-                    ctx.exception.code,
-                    selfdev_test_backend.SELFDEV_TEST_BACKEND_INVALID,
-                )
 
 
 class OldFileRetiredTests(unittest.TestCase):
@@ -486,10 +412,11 @@ class OldFileRetiredTests(unittest.TestCase):
             write_place_setting(root, 'github-hosted')
             path = root / OLD_FILE_NAME
             path.write_text('{"backend": "github-hosted"}', encoding='utf-8')
-            with patch.object(selfdev_test_backend, 'read_legacy_setting',
-                              side_effect=AssertionError('old file must not be read')):
+            with patch('os.open', wraps=os.open) as mock_open:
                 with self.assertRaises(settings_migration.SettingsFilesRetired):
                     settings_migration.read_new_settings(root)
+            self.assertFalse(any(call.args[0] in (path, str(path))
+                                 for call in mock_open.call_args_list))
 
 
 class TaskAdvanceBackendSelectionTests(unittest.TestCase):

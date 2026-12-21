@@ -115,15 +115,10 @@ class ExactHeadTests(unittest.TestCase):
         self.assertEqual(old['host'], 'ec2-1')
 
     def test_legacy_single_and_multiple_keep_default_order_and_receipts(self):
-        for config, order, default in (
-                (machine('one'), ['ec2-1'], 'ec2-1'),
-                ({'default': 'ec2-4', 'hosts': [dict(machine('one'), name='ec2-1'),
-                                               dict(machine('four'), name='ec2-4')]},
+        for hosts, order, default in (
+                ({'ec2-1': machine('one')}, ['ec2-1'], 'ec2-1'),
+                ({'ec2-1': machine('one'), 'ec2-4': machine('four')},
                  ['ec2-1', 'ec2-4'], 'ec2-4')):
-            self.write('remote-test.json', config)
-            name, hosts = task_store.read_legacy_remote_test_hosts(self.root / 'remote-test.json')
-            self.assertEqual((name, list(hosts)), (default, order))
-            (self.root / 'remote-test.json').unlink()
             self.pair([place(key, **entry) for key, entry in hosts.items()],
                       [default] + [key for key in order if key != default])
             self.assertEqual(backend.read_backend(), 'ec2')
