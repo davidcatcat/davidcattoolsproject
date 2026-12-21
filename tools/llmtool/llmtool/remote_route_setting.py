@@ -96,9 +96,8 @@ def _checked_entries(value: Any) -> list[dict[str, Any]]:
     return entries
 
 
-def read_route_setting(path: str | Path, *, several_hosts: bool = False,
-                       full_to_mac: bool = False,
-                       remote_commands: bool = False) -> dict[str, Any]:
+def read_route_setting(path: str | Path, *,
+                       several_hosts: bool = False) -> dict[str, Any]:
     """Compatibility answer for callers that ask for one route by path."""
     from . import developer_place_selection
     try:
@@ -115,14 +114,10 @@ def read_route_setting(path: str | Path, *, several_hosts: bool = False,
         return result
     if not choice.entries:
         return _mac()
-    if (choice.several and not several_hosts) or (choice.overflow_to_local and not full_to_mac):
+    if (choice.several and not several_hosts) or choice.overflow_to_local:
         return _refusal(ROUTE_SETTING_SHAPE_INVALID)
     result = dict(ok=True, code=ROUTE_SETTING_REMOTE, route=ROUTE_REMOTE,
                   host_entry=choice.entries[0])
     if choice.several:
         result['host_entries'] = list(choice.entries)
-    if choice.overflow_to_local:
-        result['full_to_mac'] = True
-    if remote_commands:
-        result['remote_commands'] = choice.first.enabled
     return result

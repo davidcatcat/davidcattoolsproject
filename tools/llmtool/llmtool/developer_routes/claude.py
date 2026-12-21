@@ -655,10 +655,12 @@ class ClaudeRoute(DeveloperRoute):
 
 # #3718 R-4: where a Claude Developer run executes.
 #
-# The explicit user setting (read by remote_route_setting) answers the Mac, the
-# named remote host entries in order, or a fixed refusal. No setting file means
-# the Mac. A refusal ends the run under its own code and never leads to the Mac.
-# Only "full_to_mac": "on" lets a run go to the Mac, and only when every named
+# Runtime selection comes from the paired settings through
+# developer_place_selection; remote_route_setting is a compatibility answer.
+# The answer names the Mac, the named remote host entries in order, or a fixed
+# refusal. No setting file means the Mac. A refusal ends the run under its own
+# code and never leads to the Mac. A Mac fallback is controlled by
+# overflow_to_local from the deployment's overflow, and only when every named
 # host refused it for want of a free place before anything started there.
 CLAUDE_ROUTE_SETTING_RELATIVE = '.config/llmtool/deployment.json'
 CLAUDE_ROUTE_MAC = 'MAC'
@@ -691,9 +693,10 @@ def select_claude_route(path):
     CLAUDE_ROUTE_REFUSED (``refusal_code`` is the reader's fixed code). The
     reader writes nothing and starts no process or connection.
 
-    This is the one-host reader: it refuses the several-host form and the
-    full_to_mac value. A Claude Developer run and the doctor read the setting
-    through select_claude_hosts, which accepts both.
+    This is the one-host reader: it refuses the several-host form and an
+    overflow_to_local selection; the old route-file key is not read. A Claude
+    Developer run and the doctor read the setting through select_claude_hosts,
+    which accepts both the several-host form and an overflow selection.
     """
     from .. import remote_route_setting
     try:
@@ -726,13 +729,14 @@ def select_claude_hosts(path):
     of validated host entries in order: one for ``host_entry``, every named
     one for ``host_entries``) or CLAUDE_ROUTE_REFUSED (``refusal_code`` is the
     reader's fixed code; a malformed setting, one bad entry or a host named
-    twice refuses the whole setting). ``overflow_to_local`` is True only for a
-    remote selection whose setting carries ``"full_to_mac": "on"``. One read
-    gives every part. A deployment may also specify the ordered hosts and
-    overflow. The paired reader binds catalogue ids without contacting a host.
+    twice refuses the whole setting). ``overflow_to_local`` comes from the
+    deployment's overflow in the paired settings. One read gives every part. A
+    deployment may also specify the ordered hosts and overflow. The paired
+    reader binds catalogue ids without contacting a host.
 
-    The setting may also carry the #4159 ``remote_commands`` value
-    (select_claude_hosts_and_commands); this answer leaves it out.
+    The fourth value is the selection's overflow answer and the omitted fifth
+    value is the deployment's ``commands`` decision; the old keys are refused,
+    not read.
 
     select_claude_route keeps its one-host answer for its existing callers.
     """
@@ -942,11 +946,12 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
     own launch state, else None). No local launch observation is made: only
     the remote result says whether the host started the CLI.
 
-    #4139: with ``command_tool`` True (the route's remote_commands setting is
-    on) the request handed to run_route from inside the remote run's own run
-    step carries claude_run_commands.REQUEST_KEY, so only the CLI started in
-    the remote run's confined directory gets the command tool. The request
-    the caller holds is never changed, so a later Mac run never carries it.
+    #4139: with ``command_tool`` True (this run's deployment command decision
+    or host proof allows the command tool) the request handed to run_route
+    from inside the remote run's own run step carries
+    claude_run_commands.REQUEST_KEY, so only the CLI started in the remote
+    run's confined directory gets the command tool. The request the caller
+    holds is never changed, so a later Mac run never carries it.
 
     #4139: ``sandbox_evidence`` is the remote result's own evidence
     (remote_developer_run.SANDBOX_EVIDENCE_KEY), else None; it is also set on
