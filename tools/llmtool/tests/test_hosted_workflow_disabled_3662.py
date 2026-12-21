@@ -225,7 +225,7 @@ class _FakeStore:
 
 
 def _write_config(tmp, backend):
-    """#4203: the place in the deployment setting (EC2: the default), in a new
+    """#4203: the place in the deployment setting (SSH: the default), in a new
     directory under tmp; the old test backend file is not written."""
     return write_place_setting(tempfile.mkdtemp(dir=tmp), backend)
 
@@ -403,7 +403,7 @@ class HostedWorkflowDisabledAdvanceTests(unittest.TestCase):
 
     def test_advance_stops_at_first_occurrence_with_workflow_and_owner_message(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = _write_config(tmp, 'github-hosted')
+            cfg = _write_config(tmp, 'ci')
             store = _FakeStore(_base_advance_record())
 
             def fake_remote_test(args, *, store):
@@ -414,7 +414,7 @@ class HostedWorkflowDisabledAdvanceTests(unittest.TestCase):
             res1 = _run_advance(store, config_path=cfg, remote_test_fn=fake_remote_test)
             self.assertEqual(res1['step'], 'RUN_REMOTE_TEST')
             self.assertEqual(res1['codes'], [remote_test.HOSTED_WORKFLOW_DISABLED])
-            self.assertEqual(res1['result']['backend'], 'github-hosted')
+            self.assertEqual(res1['result']['backend'], 'ci')
             self.assert_disabled_message(res1['result'].get('message'))
             self.assertEqual(res1['next'], res1['result']['message'])
 
@@ -427,15 +427,15 @@ class HostedWorkflowDisabledAdvanceTests(unittest.TestCase):
                 'pr': PR_NUMBER,
                 'head': SHA,
                 'reason': remote_test.HOSTED_WORKFLOW_DISABLED,
-                'backend': 'github-hosted',
+                'backend': 'ci',
             })
-            self.assertEqual(res2['result']['backend'], 'github-hosted')
+            self.assertEqual(res2['result']['backend'], 'ci')
             self.assert_disabled_message(res2['result'].get('message'))
             self.assertEqual(res2['next'], res2['result']['message'])
 
     def test_disabled_outcome_does_not_count_toward_hosted_unavailable_limit(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = _write_config(tmp, 'github-hosted')
+            cfg = _write_config(tmp, 'ci')
             pr = {'number': PR_NUMBER, 'head': {'sha': SHA}, 'state': 'open', 'merged': False}
             with patch.object(selfdev_test_backend, 'default_config_path', return_value=cfg):
                 after_disabled = _base_advance_record(remote_test_outcomes=[
@@ -468,7 +468,7 @@ class HostedWorkflowDisabledAdvanceTests(unittest.TestCase):
 
     def test_disabled_after_timeout_receipt_stops_and_ec2_ignores_disabled(self):
         with tempfile.TemporaryDirectory() as tmp:
-            hosted_cfg = _write_config(tmp, 'github-hosted')
+            hosted_cfg = _write_config(tmp, 'ci')
             receipt = _receipt('TIMEOUT', actions={'run_id': 5},
                                started_at='2026-12-08T04:00:00Z',
                                ended_at='2026-12-08T04:30:00Z')
@@ -484,7 +484,7 @@ class HostedWorkflowDisabledAdvanceTests(unittest.TestCase):
             self.assert_disabled_message(res['result'].get('message'))
 
             # Switching back to EC2 runs EC2 without being held by the hosted disabled outcome.
-            ec2_cfg = _write_config(tmp, 'ec2')
+            ec2_cfg = _write_config(tmp, 'ssh')
             ec2_store = _FakeStore(_base_advance_record(
                 remote_test_outcomes=[_outcome(remote_test.HOSTED_WORKFLOW_DISABLED)],
             ))
@@ -500,7 +500,7 @@ class HostedWorkflowDisabledAdvanceTests(unittest.TestCase):
 
     def test_disabled_after_pass_or_fail_receipt_stops_at_once(self):
         with tempfile.TemporaryDirectory() as tmp:
-            hosted_cfg = _write_config(tmp, 'github-hosted')
+            hosted_cfg = _write_config(tmp, 'ci')
             for receipt_result in ('PASS', 'FAIL'):
                 with self.subTest(receipt_result=receipt_result):
                     receipt = _receipt(
@@ -552,7 +552,7 @@ class HostedWorkflowDisabledAdvanceTests(unittest.TestCase):
     def test_plan_advance_preserves_disabled_workflow_message(self):
         runner = lambda _root, _args: SimpleNamespace(returncode=0, stdout=b'')
         with tempfile.TemporaryDirectory() as tmp:
-            hosted_cfg = _write_config(tmp, 'github-hosted')
+            hosted_cfg = _write_config(tmp, 'ci')
             store = _FakeStore(_base_advance_record(remote_test_outcomes=[
                 _outcome(remote_test.HOSTED_WORKFLOW_DISABLED),
             ]))

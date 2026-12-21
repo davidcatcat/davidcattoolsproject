@@ -279,7 +279,7 @@ class HostedUnavailableTests(unittest.TestCase):
                               ('HOSTED_PENDING', 'HOSTED_PENDING')):
             with self.subTest(first=first, second=second), \
                     tempfile.TemporaryDirectory() as tmp:
-                cfg = _write_config(tmp, 'github-hosted')
+                cfg = _write_config(tmp, 'ci')
                 store = _FakeStore(_base_record())
                 calls = []
 
@@ -288,7 +288,7 @@ class HostedUnavailableTests(unittest.TestCase):
                                     remote_test=_recording_run(calls, _outcome(first)))
                 self.assertEqual(res1['step'], 'RUN_REMOTE_TEST')
                 self.assertEqual(res1['codes'], [first])
-                self.assertEqual(res1['result']['backend'], 'github-hosted')
+                self.assertEqual(res1['result']['backend'], 'ci')
                 self.assert_no_instruction(res1)
 
                 # The one rerun on the same commit; the second such attempt names
@@ -297,7 +297,7 @@ class HostedUnavailableTests(unittest.TestCase):
                                     remote_test=_recording_run(calls, _outcome(second)))
                 self.assertEqual(res2['step'], 'RUN_REMOTE_TEST')
                 self.assertEqual(res2['codes'], [second])
-                self.assertEqual(res2['result']['backend'], 'github-hosted')
+                self.assertEqual(res2['result']['backend'], 'ci')
                 self.assert_ec2_instruction(res2, cfg)
 
                 # Then advance waits: no third run, an Owner notice and the instruction.
@@ -308,18 +308,18 @@ class HostedUnavailableTests(unittest.TestCase):
                 self.assertEqual(res3['result']['owner_notice'], {
                     'task_id': TASK, 'pr': PR_NUMBER, 'head': HEAD,
                     'reason': task_advance.REMOTE_TEST_HOSTED_UNAVAILABLE,
-                    'backend': 'github-hosted',
+                    'backend': 'ci',
                 })
-                self.assertEqual(res3['result']['backend'], 'github-hosted')
+                self.assertEqual(res3['result']['backend'], 'ci')
                 self.assert_ec2_instruction(res3, cfg)
 
                 # Nothing switched by itself: both runs were hosted, the setting is unchanged.
                 self.assertEqual(calls, [True, True])
-                self.assertEqual(selfdev_test_backend.read_backend(cfg), 'github-hosted')
+                self.assertEqual(selfdev_test_backend.read_backend(cfg), 'ci')
 
     def test_hosted_wait_decision_from_stored_outcomes(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = _write_config(tmp, 'github-hosted')
+            cfg = _write_config(tmp, 'ci')
             pr = {'number': PR_NUMBER, 'head': {'sha': HEAD}, 'state': 'open', 'merged': False}
             with patch.object(selfdev_test_backend, 'default_config_path', return_value=cfg):
                 once = _base_record(remote_test_outcomes=[_outcome('HOSTED_PENDING')])
@@ -341,7 +341,7 @@ class HostedUnavailableTests(unittest.TestCase):
         # Review finding F1: an older timeout on the head must not keep advance
         # rerunning once two later hosted attempts could not start or stayed pending.
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = _write_config(tmp, 'github-hosted')
+            cfg = _write_config(tmp, 'ci')
             store = _FakeStore(_base_record(remote_test_outcomes=[
                 _outcome('HOSTED_TIMEOUT', result='TIMEOUT')]))
             calls = []
@@ -351,7 +351,7 @@ class HostedUnavailableTests(unittest.TestCase):
                                 remote_test=_recording_run(calls, _outcome('HOSTED_PENDING')))
             self.assertEqual(res1['step'], 'RUN_REMOTE_TEST')
             self.assertEqual(res1['codes'], ['HOSTED_PENDING'])
-            self.assertEqual(res1['result']['backend'], 'github-hosted')
+            self.assertEqual(res1['result']['backend'], 'ci')
             self.assert_no_instruction(res1)
 
             # The one hosted rerun; the second pending attempt names the EC2 switch.
@@ -368,15 +368,15 @@ class HostedUnavailableTests(unittest.TestCase):
                              [task_advance.REMOTE_TEST_HOSTED_UNAVAILABLE, 'OWNER_NOTICE'])
             self.assertEqual(res3['result']['owner_notice']['reason'],
                              task_advance.REMOTE_TEST_HOSTED_UNAVAILABLE)
-            self.assertEqual(res3['result']['owner_notice']['backend'], 'github-hosted')
+            self.assertEqual(res3['result']['owner_notice']['backend'], 'ci')
             self.assert_ec2_instruction(res3, cfg)
             self.assertEqual(calls, [True, True])
-            self.assertEqual(selfdev_test_backend.read_backend(cfg), 'github-hosted')
+            self.assertEqual(selfdev_test_backend.read_backend(cfg), 'ci')
 
     def test_older_unreachable_or_timeout_does_not_hide_hosted_wait(self):
         pr = {'number': PR_NUMBER, 'head': {'sha': HEAD}, 'state': 'open', 'merged': False}
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = _write_config(tmp, 'github-hosted')
+            cfg = _write_config(tmp, 'ci')
             with patch.object(selfdev_test_backend, 'default_config_path', return_value=cfg):
                 for older in (_outcome('SSH_UNAVAILABLE'),
                               _outcome('HOSTED_TIMEOUT', result='TIMEOUT')):
@@ -402,7 +402,7 @@ class HostedUnavailableTests(unittest.TestCase):
             return dict(_outcome('HOSTED_PENDING'), at=at)
 
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = _write_config(tmp, 'github-hosted')
+            cfg = _write_config(tmp, 'ci')
             with patch.object(selfdev_test_backend, 'default_config_path', return_value=cfg):
                 # Both pending attempts ended after the timeout receipt: wait.
                 later = _base_record(remote_test_receipts=[receipt], remote_test_outcomes=[
@@ -434,7 +434,7 @@ class HostedUnavailableTests(unittest.TestCase):
                               ('HOSTED_DISPATCH_UNCONFIRMED', 'HOSTED_PENDING')):
             with self.subTest(first=first, second=second), \
                     tempfile.TemporaryDirectory() as tmp:
-                cfg = _write_config(tmp, 'github-hosted')
+                cfg = _write_config(tmp, 'ci')
                 store = _FakeStore(_base_record(remote_test_receipts=[receipt]))
                 calls = []
 
@@ -443,7 +443,7 @@ class HostedUnavailableTests(unittest.TestCase):
                     calls, unavailable(first, '2026-12-06T11:00:00Z')))
                 self.assertEqual(res1['step'], 'RUN_REMOTE_TEST')
                 self.assertEqual(res1['codes'], [first])
-                self.assertEqual(res1['result']['backend'], 'github-hosted')
+                self.assertEqual(res1['result']['backend'], 'ci')
                 self.assertNotIn('remote_test', res1['result'])
                 self.assert_no_instruction(res1)
 
@@ -453,7 +453,7 @@ class HostedUnavailableTests(unittest.TestCase):
                     calls, unavailable(second, '2026-12-06T11:10:00Z')))
                 self.assertEqual(res2['step'], 'RUN_REMOTE_TEST')
                 self.assertEqual(res2['codes'], [second])
-                self.assertEqual(res2['result']['backend'], 'github-hosted')
+                self.assertEqual(res2['result']['backend'], 'ci')
                 self.assertNotIn('remote_test', res2['result'])
                 self.assert_ec2_instruction(res2, cfg)
 
@@ -464,12 +464,12 @@ class HostedUnavailableTests(unittest.TestCase):
                                  [task_advance.REMOTE_TEST_HOSTED_UNAVAILABLE, 'OWNER_NOTICE'])
                 self.assert_ec2_instruction(res3, cfg)
                 self.assertEqual(calls, [True, True])
-                self.assertEqual(selfdev_test_backend.read_backend(cfg), 'github-hosted')
+                self.assertEqual(selfdev_test_backend.read_backend(cfg), 'ci')
 
     def test_ec2_selected_after_hosted_wait_runs_ec2_without_waiting(self):
         # After the explicit switch back to EC2, stored hosted attempts do not hold the Task.
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = _write_config(tmp, 'ec2')
+            cfg = _write_config(tmp, 'ssh')
             store = _FakeStore(_base_record(remote_test_outcomes=[
                 _outcome('HOSTED_PENDING'), _outcome('HOSTED_PENDING')]))
             calls = []
@@ -482,24 +482,24 @@ class HostedUnavailableTests(unittest.TestCase):
 
     def test_no_ec2_instruction_for_hosted_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = _write_config(tmp, 'github-hosted')
+            cfg = _write_config(tmp, 'ci')
             store = _FakeStore(_base_record(remote_test_outcomes=[_outcome('HOSTED_PENDING')]))
             receipt = _receipt('FAIL', failure_excerpt='AssertionError', actions={'run_id': 41})
             res = _run_advance(store, config_path=cfg, remote_test=_recording_run(
                 [], receipt=receipt, reply={'result': 'FAIL', 'code': 1}))
             self.assertEqual(res['step'], 'RUN_REMOTE_TEST')
-            self.assertEqual(res['result']['backend'], 'github-hosted')
+            self.assertEqual(res['result']['backend'], 'ci')
             self.assertEqual(res['result']['remote_test']['hosted_run_id'], 41)
             self.assert_no_instruction(res)
 
     def test_no_ec2_instruction_for_hosted_timeout(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = _write_config(tmp, 'github-hosted')
+            cfg = _write_config(tmp, 'ci')
             store = _FakeStore(_base_record(remote_test_outcomes=[_outcome('HOSTED_PENDING')]))
             res = _run_advance(store, config_path=cfg, remote_test=_recording_run(
                 [], _outcome('HOSTED_TIMEOUT', result='TIMEOUT')))
             self.assertEqual(res['codes'], ['HOSTED_TIMEOUT'])
-            self.assertEqual(res['result']['backend'], 'github-hosted')
+            self.assertEqual(res['result']['backend'], 'ci')
             self.assert_no_instruction(res)
 
             # Repeated hosted timeouts keep the existing timeout wait, naming the backend.
@@ -512,14 +512,14 @@ class HostedUnavailableTests(unittest.TestCase):
             self.assertEqual(waited['step'], 'WAITING_OWNER')
             self.assertEqual(waited['codes'], ['REMOTE_TEST_TIMEOUT', 'OWNER_NOTICE'])
             self.assertEqual(waited['result']['owner_notice']['reason'], 'REMOTE_TEST_TIMEOUT')
-            self.assertEqual(waited['result']['owner_notice']['backend'], 'github-hosted')
+            self.assertEqual(waited['result']['owner_notice']['backend'], 'ci')
             self.assert_no_instruction(waited)
 
     def test_no_ec2_instruction_for_unknown_or_untrusted_hosted_run(self):
         for code in ('HOSTED_RUN_UNKNOWN', 'HOSTED_RUNNER_UNTRUSTED',
                      'HOSTED_RUN_AMBIGUOUS', 'HOSTED_RUN_UNTRUSTED_MATCH'):
             with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
-                cfg = _write_config(tmp, 'github-hosted')
+                cfg = _write_config(tmp, 'ci')
                 # Two earlier pending attempts are followed by an unknown/untrusted run,
                 # so the latest attempt is not an unavailable one.
                 store = _FakeStore(_base_record(remote_test_outcomes=[
@@ -531,12 +531,12 @@ class HostedUnavailableTests(unittest.TestCase):
                 self.assertEqual(calls, [True])
                 self.assertEqual(res['step'], 'RUN_REMOTE_TEST')
                 self.assertEqual(res['codes'], [code])
-                self.assertEqual(res['result']['backend'], 'github-hosted')
+                self.assertEqual(res['result']['backend'], 'ci')
                 self.assert_no_instruction(res)
 
     def test_no_ec2_instruction_for_head_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = _write_config(tmp, 'github-hosted')
+            cfg = _write_config(tmp, 'ci')
             store = _FakeStore(_base_record(
                 remote_test_receipts=[_receipt('SHA_MISMATCH', actions={'run_id': 9})],
                 remote_test_outcomes=[_outcome('HOSTED_PENDING'), _outcome('HOSTED_PENDING')]))
@@ -550,28 +550,28 @@ class AttemptBackendNameTests(unittest.TestCase):
     def test_attempt_backend_names(self):
         name = selfdev_test_backend.attempt_backend
         # Attempts recorded before this change carry no backend: reported as EC2.
-        self.assertEqual(name(_outcome('SSH_UNAVAILABLE')), 'ec2')
-        self.assertEqual(name(_outcome('REMOTE_BUSY')), 'ec2')
-        self.assertEqual(name(_receipt('PASS')), 'ec2')
-        self.assertEqual(name(None), 'ec2')
-        self.assertEqual(name('not-a-dict'), 'ec2')
+        self.assertEqual(name(_outcome('SSH_UNAVAILABLE')), 'ssh')
+        self.assertEqual(name(_outcome('REMOTE_BUSY')), 'ssh')
+        self.assertEqual(name(_receipt('PASS')), 'ssh')
+        self.assertEqual(name(None), 'ssh')
+        self.assertEqual(name('not-a-dict'), 'ssh')
         # Hosted marks.
-        self.assertEqual(name(_outcome('HOSTED_PENDING')), 'github-hosted')
-        self.assertEqual(name(_receipt('PASS', actions={'run_id': 7})), 'github-hosted')
+        self.assertEqual(name(_outcome('HOSTED_PENDING')), 'ci')
+        self.assertEqual(name(_receipt('PASS', actions={'run_id': 7})), 'ci')
         for bad in ('x', {}, {'run_id': 0}, {'run_id': -1}, {'run_id': True},
                     {'run_id': '7'}, {'run_id': 3.5}):
             with self.subTest(actions=bad):
-                self.assertEqual(name(_receipt('PASS', actions=bad)), 'ec2')
+                self.assertEqual(name(_receipt('PASS', actions=bad)), 'ssh')
         # An explicit known backend is used; an unknown one is ignored.
-        self.assertEqual(name({'backend': 'github-hosted'}), 'github-hosted')
-        self.assertEqual(name({'backend': 'ec2', 'code': 'HOSTED_PENDING'}), 'ec2')
-        self.assertEqual(name({'backend': 'local'}), 'ec2')
+        self.assertEqual(name({'backend': 'ci'}), 'ci')
+        self.assertEqual(name({'backend': 'ssh', 'code': 'HOSTED_PENDING'}), 'ssh')
+        self.assertEqual(name({'backend': 'local'}), 'ssh')
 
     def test_ec2_busy_outcome_reruns_on_ec2_without_a_stop(self):
         # #3657: the busy stop is removed; a file still carrying the former
         # busy-limit key runs the EC2 test again with no switch instruction.
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = _write_config(tmp, 'ec2', ec2_busy_limit=1)
+            cfg = _write_config(tmp, 'ssh', ec2_busy_limit=1)
             store = _FakeStore(_base_record(remote_test_outcomes=[_outcome('REMOTE_BUSY')]))
             calls = []
             res = _run_advance(store, config_path=cfg, remote_test=_recording_run(
@@ -581,7 +581,7 @@ class AttemptBackendNameTests(unittest.TestCase):
             self.assertNotIn('REMOTE_TEST_BUSY_LIMIT', res['codes'])
             self.assertNotIn('instruction', res['result'])
             self.assertEqual(selfdev_test_backend.attempt_backend(_outcome('REMOTE_BUSY')),
-                             'ec2')
+                             'ssh')
 
     def test_default_ec2_run_and_wait_results_keep_their_keys(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -605,7 +605,7 @@ class AttemptBackendNameTests(unittest.TestCase):
         # Legacy EC2 attempts carry no backend: judged as before (unreachable wait,
         # no instruction) and reported as EC2 because the hosted backend is selected.
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = _write_config(tmp, 'github-hosted')
+            cfg = _write_config(tmp, 'ci')
             store = _FakeStore(_base_record(remote_test_outcomes=[
                 _outcome('SSH_UNAVAILABLE'), _outcome('SSH_UNAVAILABLE')]))
             res = _run_advance(store, config_path=cfg)
@@ -613,8 +613,8 @@ class AttemptBackendNameTests(unittest.TestCase):
             self.assertEqual(res['codes'], ['REMOTE_TEST_UNREACHABLE', 'OWNER_NOTICE'])
             self.assertEqual(res['result']['owner_notice'], {
                 'task_id': TASK, 'pr': PR_NUMBER, 'head': HEAD,
-                'reason': 'REMOTE_TEST_UNREACHABLE', 'backend': 'ec2'})
-            self.assertEqual(res['result']['backend'], 'ec2')
+                'reason': 'REMOTE_TEST_UNREACHABLE', 'backend': 'ssh'})
+            self.assertEqual(res['result']['backend'], 'ssh')
             self.assertNotIn('instruction', res['result'])
 
     def test_hosted_repair_limit_failure_stop_names_backend(self):
@@ -623,17 +623,17 @@ class AttemptBackendNameTests(unittest.TestCase):
         for family_used_up in (False, True):
             with self.subTest(family_used_up=family_used_up), \
                     tempfile.TemporaryDirectory() as tmp:
-                cfg = _write_config(tmp, 'github-hosted')
+                cfg = _write_config(tmp, 'ci')
                 hosted = _FakeStore(_base_record(remote_test_receipts=[
                     _receipt('FAIL', failure_excerpt='AssertionError', actions={'run_id': 41})]))
                 res = _run_repair_advance(hosted, config_path=cfg,
                                           family_used_up=family_used_up)
                 self.assertEqual(res['step'], 'STOPPED')
                 self.assertEqual(res['codes'], ['TEST_FAIL_LIMIT_REACHED'])
-                self.assertEqual(res['result']['backend'], 'github-hosted')
+                self.assertEqual(res['result']['backend'], 'ci')
                 self.assertNotIn('instruction', res['result'])
 
-                ec2_cfg = _write_config(tmp, 'ec2')
+                ec2_cfg = _write_config(tmp, 'ssh')
                 ec2 = _FakeStore(_base_record(remote_test_receipts=[
                     _receipt('FAIL', failure_excerpt='AssertionError')]))
                 res_ec2 = _run_repair_advance(ec2, config_path=ec2_cfg,
@@ -649,16 +649,16 @@ class AttemptBackendNameTests(unittest.TestCase):
         legacy = _receipt('FAIL')
         self.assertIsNone(add(None, legacy))
         self.assertEqual(add({'a': 1}, legacy), {'a': 1})
-        self.assertEqual(add(None, hosted), {'backend': 'github-hosted'})
-        self.assertEqual(add({'a': 1}, hosted), {'a': 1, 'backend': 'github-hosted'})
+        self.assertEqual(add(None, hosted), {'backend': 'ci'})
+        self.assertEqual(add({'a': 1}, hosted), {'a': 1, 'backend': 'ci'})
 
     def test_hosted_attempt_named_even_with_ec2_selected(self):
         codes, result = task_advance._remote_test_waiting_result(
-            TASK, PR_NUMBER, _d6(), 'TIMEOUT', backend='ec2',
-            attempt_backend='github-hosted')
+            TASK, PR_NUMBER, _d6(), 'TIMEOUT', backend='ssh',
+            attempt_backend='ci')
         self.assertEqual(codes, ['REMOTE_TEST_TIMEOUT', 'OWNER_NOTICE'])
-        self.assertEqual(result['owner_notice']['backend'], 'github-hosted')
-        self.assertEqual(result['backend'], 'github-hosted')
+        self.assertEqual(result['owner_notice']['backend'], 'ci')
+        self.assertEqual(result['backend'], 'ci')
         self.assertNotIn('instruction', result)
 
 

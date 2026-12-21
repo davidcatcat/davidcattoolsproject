@@ -83,9 +83,9 @@ def _base_record(outcomes=(), receipts=()):
 
 
 def _write_config(tmp):
-    """#4203: the place in the deployment setting (EC2: the default), in a new
+    """#4203: the place in the deployment setting (SSH: the default), in a new
     directory under tmp; the old test backend file is not written."""
-    return write_place_setting(tempfile.mkdtemp(dir=tmp), 'github-hosted')
+    return write_place_setting(tempfile.mkdtemp(dir=tmp), 'ci')
 
 
 def _pre_review_action(record, cfg):

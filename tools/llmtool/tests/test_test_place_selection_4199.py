@@ -125,13 +125,13 @@ class ExactHeadTests(unittest.TestCase):
                  ['ec2-1', 'ec2-4'], 'ec2-4')):
             self.pair([place(key, **entry) for key, entry in hosts.items()],
                       [default] + [key for key in order if key != default])
-            self.assertEqual(backend.read_backend(), 'ec2')
+            self.assertEqual(backend.read_backend(), 'ssh')
             self.assertEqual(self.attempt()['host'], default)
         task_store._validate_remote_test_receipts(self.store.task)
 
     def test_hosted_pending_repeats_once_then_waits(self):
         self.pair([dict(id='suite', kind='ci', workflow=settings_migration.WORKFLOW)], ['suite'])
-        self.assertEqual(backend.read_backend(), 'github-hosted')
+        self.assertEqual(backend.read_backend(), 'ci')
         with patch.object(remote_test, '_hosted_start',
                           return_value=('OUTCOME', 'UNAVAILABLE', 'HOSTED_PENDING')):
             for step in ('RUN_REMOTE_TEST', 'WAITING_OWNER'):

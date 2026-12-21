@@ -164,7 +164,7 @@ class MigrationTests(unittest.TestCase):
         path = self.root / 'deployment.json'
         self.assertEqual(remote_route_setting.read_route_setting(path)['route'], 'mac')
         self.assertIsNone(migration.read_new_settings(self.root, optional=True))
-        self.assertEqual(selfdev_test_backend.read_backend(), 'ec2')
+        self.assertEqual(selfdev_test_backend.read_backend(), 'ssh')
         with self.assertRaisesRegex(task_store.LLMToolError, 'missing or invalid'):
             task_store.read_remote_test_hosts()
         code = 'SETTINGS_FILES_RETIRED'
@@ -198,7 +198,7 @@ class MigrationTests(unittest.TestCase):
                      '_legacy', '_preview_hosts', '_agree'):
             self.assertFalse(hasattr(migration, name))
         self.put('remote-test.json', _test_host('one.example'))
-        self.put('selfdev-test-backend.json', {'backend': 'ec2'})
+        self.put('selfdev-test-backend.json', {'backend': 'ssh'})
         self.put('claude-route.json', dict(route='remote', remote_commands='on',
                                            host_entry=developer('one.example'), full_to_mac='on'))
         before = {p: p.read_bytes() for p in self.root.iterdir()}

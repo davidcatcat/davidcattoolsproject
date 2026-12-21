@@ -244,7 +244,7 @@ class HostedRefusedStartTests(unittest.TestCase):
         )
         self.assertEqual(self._unavailable_count(run_store), 0)
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = disabled_fixtures._write_config(tmp, 'github-hosted')
+            cfg = disabled_fixtures._write_config(tmp, 'ci')
             advance_store = disabled_fixtures._FakeStore(
                 disabled_fixtures._base_advance_record(
                     remote_test_outcomes=[
@@ -276,7 +276,7 @@ class HostedRefusedAdvanceTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 message = FIXED_MESSAGES[code]
                 with tempfile.TemporaryDirectory() as tmp:
-                    cfg = disabled_fixtures._write_config(tmp, 'github-hosted')
+                    cfg = disabled_fixtures._write_config(tmp, 'ci')
                     store = disabled_fixtures._FakeStore(
                         disabled_fixtures._base_advance_record())
 
@@ -291,7 +291,7 @@ class HostedRefusedAdvanceTests(unittest.TestCase):
                         remote_test_fn=fake_remote_test)
                     self.assertEqual(res1['step'], 'RUN_REMOTE_TEST')
                     self.assertEqual(res1['codes'], [code])
-                    self.assertEqual(res1['result']['backend'], 'github-hosted')
+                    self.assertEqual(res1['result']['backend'], 'ci')
                     self.assertEqual(res1['result'].get('message'), message)
                     self.assertEqual(res1['next'], message)
                     self.assertNotIn('instruction', res1['result'])
@@ -306,10 +306,10 @@ class HostedRefusedAdvanceTests(unittest.TestCase):
                         'pr': PR_NUMBER,
                         'head': SHA,
                         'reason': code,
-                        'backend': 'github-hosted',
+                        'backend': 'ci',
                     })
                     self.assertEqual(
-                        res2['result']['backend'], 'github-hosted')
+                        res2['result']['backend'], 'ci')
                     self.assertEqual(res2['result'].get('message'), message)
                     self.assertEqual(res2['next'], message)
                     self.assertNotIn('instruction', res2['result'])
@@ -353,7 +353,7 @@ class HostedRefusedAdvanceTests(unittest.TestCase):
         for index, (reason, code) in enumerate(NAMED_REFUSALS):
             with self.subTest(reason=reason):
                 with tempfile.TemporaryDirectory() as tmp:
-                    cfg = disabled_fixtures._write_config(tmp, 'github-hosted')
+                    cfg = disabled_fixtures._write_config(tmp, 'ci')
                     with patch.object(
                             selfdev_test_backend, 'default_config_path',
                             return_value=cfg):
@@ -408,7 +408,7 @@ class HostedRefusedAdvanceTests(unittest.TestCase):
 
     def test_other_refusal_unconfirmed_still_reaches_unavailable_wait(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = disabled_fixtures._write_config(tmp, 'github-hosted')
+            cfg = disabled_fixtures._write_config(tmp, 'ci')
             record = disabled_fixtures._base_advance_record(
                 remote_test_outcomes=[
                     disabled_fixtures._outcome(

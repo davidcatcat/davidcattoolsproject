@@ -55,9 +55,9 @@ def _write_owned_json(path, data):
 def write_place_setting(directory, backend):
     """#4203: choose the exact-head place in the deployment setting in directory.
 
-    ``github-hosted`` writes the hosted workflow place and ``local`` the local
-    place with its acknowledgement, as the settings converter writes them. EC2
-    is the default place, so ``ec2`` writes nothing. Returns the path of the
+    ``ci`` writes the hosted workflow place and ``local`` the local
+    place with its acknowledgement, as the settings converter writes them. SSH
+    is the default place, so ``ssh`` writes nothing. Returns the path of the
     old file in directory, which is never written: tests patch it in as
     ``default_config_path`` so the deployment setting is read from directory.
     """
@@ -230,12 +230,27 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
         self.assertFalse(hasattr(task_advance, '_remote_test_busy_stop_result'))
 
     def test_old_backend_names_are_gone(self):
-        # #4203 piece N2: names only; the values stay as on main.
-        self.assertEqual(selfdev_test_backend.BACKEND_SSH, 'ec2')
-        self.assertEqual(selfdev_test_backend.BACKEND_CI, 'github-hosted')
+        # #4203 piece N2 removed the old names; piece N3 gives the constants
+        # the neutral values, the same words as the place kinds.
+        self.assertEqual(selfdev_test_backend.BACKEND_SSH, 'ssh')
+        self.assertEqual(selfdev_test_backend.BACKEND_CI, 'ci')
         for name in ('BACKEND_EC2', 'BACKEND_GITHUB_HOSTED'):
             self.assertNotIn(name, selfdev_test_backend.__all__)
             self.assertFalse(hasattr(selfdev_test_backend, name))
+
+    def test_attempt_naming_an_old_value_is_answered_with_the_new_value(self):
+        # #4203 piece N3: an attempt recorded under an old value is named with
+        # the matching new value; new values and attempts without the key are
+        # answered as before.
+        name = selfdev_test_backend.attempt_backend
+        self.assertEqual(name({'backend': 'ec2'}), 'ssh')
+        self.assertEqual(name({'backend': 'github-hosted'}), 'ci')
+        self.assertEqual(name({'backend': 'ec2', 'code': 'HOSTED_PENDING'}), 'ssh')
+        self.assertEqual(name({'backend': 'github-hosted', 'code': 'REMOTE_BUSY'}), 'ci')
+        self.assertEqual(name({'backend': 'ssh'}), 'ssh')
+        self.assertEqual(name({'backend': 'ci'}), 'ci')
+        self.assertEqual(name({'code': 'REMOTE_BUSY'}), 'ssh')
+        self.assertEqual(name({'code': 'HOSTED_PENDING'}), 'ci')
 
     def test_former_busy_limit_key_file_honours_backend_in_advance(self):
         # Issue #3657: advance runs the selected backend. #4203: the place is
@@ -246,7 +261,7 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
             captured.append(bool(getattr(args, 'hosted', False)))
             return {'result': 'PASS', 'code': 0}
 
-        for backend, expected_hosted in (('ec2', False), ('github-hosted', True)):
+        for backend, expected_hosted in (('ssh', False), ('ci', True)):
             with self.subTest(backend=backend), tempfile.TemporaryDirectory() as tmp:
                 path = write_place_setting(tmp, backend)
                 captured.clear()
@@ -264,19 +279,19 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
             ('missing_key', '{}'),
             ('null_value', '{"backend": null}'),
             ('wrong_type_int', '{"backend": 123}'),
-            ('wrong_type_list', '{"backend": ["ec2"]}'),
-            ('wrong_type_top_array', '["ec2"]'),
+            ('wrong_type_list', '{"backend": ["ssh"]}'),
+            ('wrong_type_top_array', '["ssh"]'),
             # Issue #3560 slice S2 (R5): "local" is now a known backend, but
             # without the local-risk acknowledgement it still refuses.
             ('local_without_acknowledgement', '{"backend": "local"}'),
             ('unknown_value', '{"backend": "remote"}'),
-            ('unknown_case', '{"backend": "EC2"}'),
+            ('unknown_case', '{"backend": "SSH"}'),
             ('boolean_true', '{"backend": true}'),
             ('boolean_false', '{"backend": false}'),
             ('malformed_json', '{not-json'),
-            ('duplicate_key', '{"backend": "ec2", "backend": "ec2"}'),
+            ('duplicate_key', '{"backend": "ssh", "backend": "ssh"}'),
             ('nan_constant', '{"backend": NaN}'),
-            ('extra_key', '{"backend": "ec2", "extra": 1}'),
+            ('extra_key', '{"backend": "ssh", "extra": 1}'),
             ('oversized_input', oversized),
         ]
 
@@ -313,8 +328,8 @@ class OldFileRetiredTests(unittest.TestCase):
     def _old_file_shapes(self, root):
         """The old file present in several shapes, each next to no deployment setting."""
         shapes = {}
-        for name, text in (('ec2', '{"backend": "ec2"}'),
-                           ('hosted', '{"backend": "github-hosted"}'),
+        for name, text in (('ec2', '{"backend": "ssh"}'),
+                           ('hosted', '{"backend": "ci"}'),
                            ('local', '{"backend": "local", "local_risk_acknowledged": true}'),
                            ('invalid', '{not-json')):
                 (root / name).mkdir()
@@ -400,7 +415,7 @@ class OldFileRetiredTests(unittest.TestCase):
                     directory = Path(tmp) / ('paired' if paired else 'unpaired')
                     directory.mkdir()
                     if paired:
-                        config_path = write_place_setting(directory, 'github-hosted')
+                        config_path = write_place_setting(directory, 'ci')
                     else:
                         config_path = directory / OLD_FILE_NAME
                     text = selfdev_test_backend.switch_to_ssh_instruction(config_path)
@@ -412,9 +427,9 @@ class OldFileRetiredTests(unittest.TestCase):
     def test_pair_validation_refuses_retired_old_file_without_reading_it(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            write_place_setting(root, 'github-hosted')
+            write_place_setting(root, 'ci')
             path = root / OLD_FILE_NAME
-            path.write_text('{"backend": "github-hosted"}', encoding='utf-8')
+            path.write_text('{"backend": "ci"}', encoding='utf-8')
             with patch('os.open', wraps=os.open) as mock_open:
                 with self.assertRaises(settings_migration.SettingsFilesRetired):
                     settings_migration.read_new_settings(root)
@@ -426,12 +441,12 @@ class TaskAdvanceBackendSelectionTests(unittest.TestCase):
     def test_advance_routes_default_ec2_and_hosted_with_same_head_ref_pr(self):
         with tempfile.TemporaryDirectory() as tmp:
             absent_path = Path(tmp) / 'absent.json'
-            # #4203: EC2 is the default place; hosted is chosen in the
+            # #4203: SSH is the default place; hosted is chosen in the
             # deployment setting.
             (Path(tmp) / 'ec2').mkdir()
             (Path(tmp) / 'hosted').mkdir()
-            ec2_path = write_place_setting(Path(tmp) / 'ec2', 'ec2')
-            hosted_path = write_place_setting(Path(tmp) / 'hosted', 'github-hosted')
+            ec2_path = write_place_setting(Path(tmp) / 'ec2', 'ssh')
+            hosted_path = write_place_setting(Path(tmp) / 'hosted', 'ci')
 
             captured_calls = []
 
@@ -477,7 +492,7 @@ class TaskAdvanceBackendSelectionTests(unittest.TestCase):
 
     def test_advance_hosted_setting_reaches_hosted_runner_and_records_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
-            hosted_path = write_place_setting(tmp, 'github-hosted')
+            hosted_path = write_place_setting(tmp, 'ci')
 
             store = _FakeStore(_base_record())
             hosted_calls = []
