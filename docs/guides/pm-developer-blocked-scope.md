@@ -40,12 +40,18 @@ shows a D6_DIRTY cause of any route. The correction never
 widens the scope beyond what the goal needs: it gives the files the answer names and
 the correction it asks for, and nothing more.
 
-A finished run recorded as stopped: when a run finished its work but its record says
-it stopped, the saved file the settle step left beside the Task store is a record
-only: no llmtool command gives the saved edits back to a run, and nobody applies them
-to a worktree by hand. The Advisor rules such a case; in the recorded one the work
-was dispatched again with one limit added, that the final reply begins with the stop
-marker only when the work is really stopped.
+A finished run recorded as stopped: since pull request 4739 (issue 4728), a reply
+that begins with the stop marker and whose stated reason is the single word none is
+handled as a normal result for the Claude, AGY and OpenCode routes, so the recorded
+case no longer loses a run; every other reply that begins with a marker still counts
+as stopped. The limit did not help: a spec's limits are not sent to the Developer,
+so the report form belongs in the goal; a second finished run was lost the same day
+with the limit in place, and what worked was a sentence in the goal that says how
+the final reply begins. What stays true for another reason: the saved file the
+settle step left beside the Task store is a record only; no llmtool command gives
+the saved edits back to a run; nobody applies them to a worktree by hand; the
+Advisor rules the case; and the work is dispatched again as a spec correction of the
+same Task.
 
 The source is the Developer packet builders in tools/llmtool/llmtool/task_submission_cli.py
 (`_codex_direct_prompt`, `run_task_agy_delegate`, `run_task_claude_delegate`) and the
