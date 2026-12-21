@@ -52,6 +52,8 @@ class ActivePMInboxWaitTests(unittest.TestCase):
         })
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         # #1019 idle routes read the dispatch policy: fixed here, never the live
         # file. All routes PAUSED, so no route can change these inbox results.
         gate = patch('llmtool.worker_dispatch.evaluate',

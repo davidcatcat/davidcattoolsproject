@@ -201,6 +201,8 @@ else:
             "HOME": str(self.root / "isolated-llmtool-home"),
             "LLMTOOL_CLAUDE_CLI_HOME": str(self.root / "claude-auth-home"),
         }):
+            os.environ.pop("XDG_CONFIG_HOME", None)
+            os.environ.pop("XDG_STATE_HOME", None)
             self.client().complete([{"role": "user", "content": "hello"}])
         self.assertEqual(self.home_file.read_text(encoding="utf-8"),
                          str(self.root / "claude-auth-home") + "\n")
@@ -346,6 +348,7 @@ class WorkerEnvelopeTests(unittest.TestCase):
         })
         environment.start()
         self.addCleanup(environment.stop)
+        os.environ.pop('XDG_STATE_HOME', None)
 
     def envelope(self, **changes):
         v=dict(type='result',subtype='success',is_error=False,

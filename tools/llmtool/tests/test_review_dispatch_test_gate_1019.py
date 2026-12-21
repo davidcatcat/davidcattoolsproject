@@ -313,6 +313,8 @@ class CommandLineTests(unittest.TestCase):
             'CLAUDE_CODE_SESSION_ID': '', 'CODEX_THREAD_ID': ''})
         environment.start()
         self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
 
     def _run(self, record, get, *extra, session=OWNER):
         args = parser_for_cli().parse_args([

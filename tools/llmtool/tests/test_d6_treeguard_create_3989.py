@@ -80,6 +80,7 @@ class TreeGuardFixture:
                 "HOME": str(home),
                 "XDG_CONFIG_HOME": str(home / ".config"),
             }):
+                os.environ.pop("XDG_STATE_HOME", None)
                 yield
         finally:
             for relative in LEFTOVER_SETTINGS:

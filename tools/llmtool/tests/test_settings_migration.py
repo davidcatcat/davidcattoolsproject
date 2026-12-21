@@ -86,6 +86,8 @@ class MigrationTests(unittest.TestCase):
         environment = mock.patch.dict(os.environ, HOME=home.name)
         environment.start()
         self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         self.root = Path(home.name) / '.config' / 'llmtool'
         self.root.mkdir(parents=True)
 
