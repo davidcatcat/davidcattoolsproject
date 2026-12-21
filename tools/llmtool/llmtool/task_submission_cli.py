@@ -13068,6 +13068,22 @@ def _gw_agent_command_decision(store, task, developer):
     return callback
 
 
+_GW_AGENT_HOLD_MESSAGE = (
+    '{refusal}: gw-agent dispatch is held; no Task or D6 write was made')
+_GW_AGENT_UNRECORDED_HOLD_EXPLANATION = (
+    '. An earlier home LLM run ended with a failure that is not yet resolved. '
+    'A passing probe counts for 30 minutes only; run the probe command '
+    'llmtool task gw-agent-probe once and delegate again within that time, '
+    'and after one successful home LLM run the hold no longer applies.')
+
+
+def _gw_agent_hold_message(refusal):
+    message = _GW_AGENT_HOLD_MESSAGE.format(refusal=refusal)
+    if refusal == worker_availability.GW_AGENT_REFUSALS['unrecorded']:
+        message += _GW_AGENT_UNRECORDED_HOLD_EXPLANATION
+    return message
+
+
 def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                                expected_failed_developer=None, d6_unchanged=None):
     """Run the company Gw Agent Gateway route against its registered D6 task.
@@ -13092,7 +13108,7 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     # or an active infrastructure pause refuses before any Task or D6 write.
     refusal = worker_availability.gw_agent_refusal(store)
     if refusal is not None:
-        raise LLMToolError(f'{refusal}: gw-agent dispatch is held; no Task or D6 write was made')
+        raise LLMToolError(_gw_agent_hold_message(refusal))
     if getattr(args, 'mode', None) != 'direct':
         raise LLMToolError('--provider gw-agent requires --mode direct')
     if getattr(args, 'context_stdin', False):
@@ -16520,8 +16536,7 @@ def run_task_delegate_checked(args, *, store=None):
     if getattr(args, 'provider', None) == 'gw-agent':
         refusal = worker_availability.gw_agent_refusal(store)
         if refusal is not None:
-            raise LLMToolError(
-                f'{refusal}: gw-agent dispatch is held; no Task or D6 write was made')
+            raise LLMToolError(_gw_agent_hold_message(refusal))
     # #1816: a fresh quota FAIL refuses before any Task or D6 write. An Owner
     # policy refusal comes first (quota_refusal then defers to the route).
     worker = worker_dispatch.worker_key_for(getattr(args, 'provider', None))
@@ -16929,8 +16944,7 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
             # admission before the Owner policy and quota checks.
             refusal = worker_availability.gw_agent_refusal(store)
             if refusal is not None:
-                raise LLMToolError(
-                    f'{refusal}: gw-agent dispatch is held; no Task or D6 write was made')
+                raise LLMToolError(_gw_agent_hold_message(refusal))
         decision = worker_dispatch.evaluate(worker, owner_ref, policy_task)
         if not decision.allowed:
             raise worker_dispatch.WorkerDispatchDenied(decision.reason_code)

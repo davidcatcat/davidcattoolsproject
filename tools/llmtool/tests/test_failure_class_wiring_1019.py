@@ -4,8 +4,10 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from llmtool.errors import LLMToolError
 from llmtool.gw_agent_callsite import SessionCallSite
 from llmtool.gw_agent_wiring import (
     WiringRefused,
@@ -15,6 +17,7 @@ from llmtool.gw_agent_wiring import (
     plan_run,
 )
 from llmtool.task_store import TaskStore
+from llmtool import task_submission_cli as cli
 from llmtool import worker_availability as wa
 from llmtool import worker_dispatch
 
@@ -231,6 +234,40 @@ class RealOutageTests(_Base):
         store = _ScanStore(self.root, self.store, developer)
         self.assertEqual(wa.gw_agent_refusal(store, now=self.now),
                          'WORKER_GW_AGENT_HOLD_UNRECORDED')
+
+    def test_delegate_message_explains_the_unrecorded_hold_only(self):
+        developer = {
+            'provider_profile': 'gw-agent', 'state': 'DEVELOPER_UNAVAILABLE',
+            'error_code': 'DEVELOPER_GW_AGENT_UNAVAILABLE',
+            'created_at': wa._stamp(self.now - timedelta(minutes=1))}
+        unrecorded = _ScanStore(self.root, self.store, developer)
+        self.assertEqual(wa.gw_agent_refusal(unrecorded, now=self.now),
+                         'WORKER_GW_AGENT_HOLD_UNRECORDED')
+        paused = TaskStore(self.root.parent / 'tasks-other-hold')
+        wa.record_gw_agent_failure(
+            paused, error_code='GW_AGENT_TIMEOUT', now=self.now)
+        self.assertEqual(wa.gw_agent_refusal(paused, now=self.now),
+                         'WORKER_GW_AGENT_UNAVAILABLE')
+        with patch.object(cli.developer_place_selection, 'check_unpaired',
+                          return_value=None), \
+                patch('llmtool.gw_agent_sessions.sweep_quietly',
+                      return_value=None):
+            with self.assertRaises(LLMToolError) as caught:
+                cli.run_task_gw_agent_delegate(SimpleNamespace(), store=unrecorded)
+            with self.assertRaises(LLMToolError) as other:
+                cli.run_task_gw_agent_delegate(SimpleNamespace(), store=paused)
+        self.assertEqual(
+            str(caught.exception),
+            'WORKER_GW_AGENT_HOLD_UNRECORDED: gw-agent dispatch is held; '
+            'no Task or D6 write was made. An earlier home LLM run ended with '
+            'a failure that is not yet resolved. A passing probe counts for 30 '
+            'minutes only; run the probe command llmtool task gw-agent-probe '
+            'once and delegate again within that time, and after one successful '
+            'home LLM run the hold no longer applies.')
+        self.assertEqual(
+            str(other.exception),
+            'WORKER_GW_AGENT_UNAVAILABLE: gw-agent dispatch is held; '
+            'no Task or D6 write was made')
 
 
 if __name__ == '__main__':
