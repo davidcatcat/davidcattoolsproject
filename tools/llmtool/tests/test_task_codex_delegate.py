@@ -47,12 +47,13 @@ class CodexDelegateTests(unittest.TestCase):
         self.base = Path(self.temp.name).resolve()
         self.home = self.base / 'home'
         self.home.mkdir()
-        environment = patch.dict(os.environ, {
-            'HOME': str(self.home),
-            'XDG_CONFIG_HOME': str(self.home / '.config'),
-        })
+        environment = patch.dict(os.environ, {'HOME': str(self.home)})
         environment.start()
         self.addCleanup(environment.stop)
+        # #4629: both XDG folders resolve under the temporary HOME, as on a
+        # machine where neither is set; environment.stop restores them.
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         self.repo = self.base / 'repo'
         self.workspace_root = self.base / 'workspaces'
         self.workspace_root.mkdir()
@@ -1465,10 +1466,10 @@ class CodexDelegateTests(unittest.TestCase):
                              side_effect=load_test_trust), \
                 patch.object(task_submission_cli.subprocess, 'run',
                              side_effect=capture_helper), \
-                patch.dict(os.environ, {
-                    'HOME': str(trust_home),
-                    'XDG_CONFIG_HOME': str(trust_home / '.config'),
-                }):
+                patch.dict(os.environ, {'HOME': str(trust_home)}):
+            # #4629: patch.dict restores both XDG values on exit.
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             # HOME also points at the temp trust home, so nothing reads the
             # runner's real home even if a code path bypasses the loader seam.
             # Any Codex launch raises, so reaching Codex cannot look like a pass.

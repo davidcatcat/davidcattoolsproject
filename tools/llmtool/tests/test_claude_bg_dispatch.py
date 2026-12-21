@@ -186,7 +186,8 @@ class ClaudeBgDispatchTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop('XDG_CONFIG_HOME', None)
-        gate = patch.object(dispatch_tool.worker_dispatch, 'evaluate',
+        os.environ.pop('XDG_STATE_HOME', None)
+        gate =patch.object(dispatch_tool.worker_dispatch, 'evaluate',
                             return_value=dispatch_tool.worker_dispatch.PolicyDecision(
                                 'claude-developer', True, 'OWNER_POLICY_ALLOWED', 'a' * 64))
         gate.start()
@@ -465,6 +466,9 @@ class ClaudeBgDispatchTests(unittest.TestCase):
                           side_effect=lambda role: REAL_RESOLVE_ROLE(role, home=str(user_home))), \
                 patch.dict(os.environ, {'HOME': str(user_home), 'TMPDIR': str(temp_dir),
                                         'CLAUDE_CONFIG_DIR': '', 'ANTHROPIC_MODEL': ''}):
+            # #4629: patch.dict restores both XDG values on exit.
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             code, receipt = self.dispatch(name='claude-reviewer')
         self.assertEqual(code, 1, receipt)
         self.assertEqual(receipt['reason'], 'SESSION_DONE')
@@ -473,6 +477,8 @@ class ClaudeBgDispatchTests(unittest.TestCase):
 
     def test_reviewer_without_account_refuses_before_cli(self):
         with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': '', 'HOME': str(self.home)}):
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             with patch.object(dispatch_tool.role_config, 'resolve_role',
                               return_value={'provider': 'claude', 'config_dir': None}):
                 code, receipt = self.dispatch(name='claude-reviewer')
@@ -1194,7 +1200,8 @@ class CrossAccountDeliveryReceiptTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop('XDG_CONFIG_HOME', None)
-        store = patch.object(dispatch_tool, 'TaskStore', lambda: self.fx.store)
+        os.environ.pop('XDG_STATE_HOME', None)
+        store =patch.object(dispatch_tool, 'TaskStore', lambda: self.fx.store)
         store.start()
         self.addCleanup(store.stop)
 

@@ -268,6 +268,9 @@ class GwAgentRouteWiringTests(unittest.TestCase):
             package = home / '.local' / 'lib' / 'api-agent-gateway'
             (package / 'api_agent_gateway').mkdir(parents=True)
             with patch.dict(os.environ, {'HOME': str(home)}):
+                # #4629: patch.dict restores both XDG values on exit.
+                os.environ.pop('XDG_CONFIG_HOME', None)
+                os.environ.pop('XDG_STATE_HOME', None)
                 config = load_route_config()['routes']['gw-agent']
                 self.assertEqual(config['package_path'], '~/.local/lib/api-agent-gateway')
                 config['profile']['base_url'] = 'https://authorized.example/v1'
@@ -624,6 +627,9 @@ class GwAgentRouteWiringTests(unittest.TestCase):
                  'base_url': 'https://authorized.example'}, {'max_tokens': 4096})), \
              patch.object(task_submission_cli, 'GwAgentRoute') as constructor, \
              patch.object(task_submission_cli, 'run_route') as runner:
+            # #4629: the HOME patch above restores both XDG values on exit.
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             with self.assertRaises(LLMToolError) as caught:
                 task_submission_cli.run_task_gw_agent_delegate(
                     args, store=Store(), route_runner=runner)
@@ -1078,6 +1084,9 @@ class GwAgentRouteWiringTests(unittest.TestCase):
              patch.object(task_completion, '_worktree_diff', return_value=(['src.py'], b'diff')), \
              patch.object(task_submission_cli, 'run_task_direct_result_event', return_value=0), \
              patch.object(task_submission_cli, '_task_view', return_value={}):
+            # #4629: the HOME patch above restores both XDG values on exit.
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
             status = task_submission_cli.run_task_gw_agent_delegate(
                 args, store=store, route_runner=run_route)
 
@@ -1401,6 +1410,9 @@ class GwAgentShippedServedModelTests(unittest.TestCase):
         env = patch.dict(os.environ, {'HOME': home.name})
         env.start()
         self.addCleanup(env.stop)
+        # #4629: env.stop restores both XDG values.
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         self.route_config = load_route_config()['routes']['gw-agent']
 
     def test_shipped_route_lists_served_model_gw(self):
@@ -1552,7 +1564,10 @@ class GwAgentRealStoreTests(unittest.TestCase):
                         patch.object(tempfile, 'tempdir', str(scratch))):
             patcher.start()
             self.addCleanup(patcher.stop)
-        gateway_tests = Path(__file__).resolve().parents[2] / 'api-agent-gateway' / 'tests'
+        # #4629: the HOME patcher's stop restores both XDG values.
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
+        gateway_tests =Path(__file__).resolve().parents[2] / 'api-agent-gateway' / 'tests'
         sys.path.insert(0, str(gateway_tests))
         try:
             from helpers import FakeServer, reply, tool_call

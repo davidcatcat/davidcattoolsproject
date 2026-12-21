@@ -16,8 +16,9 @@ _MODULE_HOME = tempfile.TemporaryDirectory()
 _IMPORT_HOME_PATCH = patch.dict(os.environ, {'HOME': _MODULE_HOME.name})
 _IMPORT_HOME_PATCH.start()
 # #2793: an inherited XDG_CONFIG_HOME would name a per-user policy outside the
-# temporary HOME. patch.dict restores it on stop.
+# temporary HOME. patch.dict restores it on stop. #4629: XDG_STATE_HOME too.
 os.environ.pop('XDG_CONFIG_HOME', None)
+os.environ.pop('XDG_STATE_HOME', None)
 from llmtool import worker_dispatch
 from llmtool.errors import LLMToolError
 from llmtool.task_store import TaskStore, new_id
@@ -34,6 +35,7 @@ def setUpModule():
     _MODULE_HOME_PATCH = patch.dict(os.environ, {'HOME': _MODULE_HOME.name})
     _MODULE_HOME_PATCH.start()
     os.environ.pop('XDG_CONFIG_HOME', None)
+    os.environ.pop('XDG_STATE_HOME', None)
     user_config =Path(_MODULE_HOME.name) / '.config' / 'llmtool' / 'config.yaml'
     user_config.parent.mkdir(parents=True)
     user_config.write_text('generation: {}\n', encoding='utf-8')

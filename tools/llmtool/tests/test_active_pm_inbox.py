@@ -76,6 +76,10 @@ class ActivePMInboxTests(unittest.TestCase):
                                       'HOME': str(self.base / 'home')})
         env.start()
         self.addCleanup(env.stop)
+        # #4629: both XDG folders resolve under the temporary HOME; env.stop
+        # restores them.
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         # #1692: the shared all-ALLOWED test policy, never the live file.
         self.policy_path = worker_policy_fixture.install(self)
         self.session = self._claude_session()
