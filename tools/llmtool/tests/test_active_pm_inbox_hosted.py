@@ -121,19 +121,19 @@ class ActivePMInboxHostedReceiptTests(unittest.TestCase):
         self.assertEqual(remote_events[0]['task_id'], task['task_id'])
         self.assertEqual(remote_events[0]['source_sha'], hosted_receipt['source_sha'])
 
-    def test_ec2_receipt_event_keeps_ec2_remote_test_source(self):
+    def test_ssh_receipt_event_has_ssh_remote_test_source(self):
         task = self._ready_task()
         ec2_receipt = receipt(task, remote_log_path=LEGACY_LOG_PATH, executor_task=self.task_id)
         self.assertNotIn('actions', ec2_receipt)
         self.store.append_remote_test_receipt(task['task_id'], ec2_receipt)
         event = active_pm_inbox.record_remote_test_event(self.store, task['task_id'], ec2_receipt)
-        self.assertEqual(event['source'], 'EC2_REMOTE_TEST')
+        self.assertEqual(event['source'], 'SSH_REMOTE_TEST')
         self.assertEqual(event['task_id'], task['task_id'])
         self.assertEqual(event['source_sha'], ec2_receipt['source_sha'])
         self.assertEqual(event['sequence'], 0)
 
         events = self._inbox()['events']
-        remote_events = [e for e in events if e['source'] == 'EC2_REMOTE_TEST']
+        remote_events = [e for e in events if e['source'] == 'SSH_REMOTE_TEST']
         self.assertEqual(len(remote_events), 1)
         self.assertEqual(remote_events[0]['event_id'], event['event_id'])
         self.assertEqual(remote_events[0]['task_id'], task['task_id'])
@@ -160,7 +160,7 @@ class ActivePMInboxHostedReceiptTests(unittest.TestCase):
         ec2_receipt = receipt(task, remote_log_path=LEGACY_LOG_PATH, executor_task=self.task_id)
         self.store.append_remote_test_receipt(task['task_id'], ec2_receipt)
         ec2_event = active_pm_inbox.record_remote_test_event(self.store, task['task_id'], ec2_receipt)
-        self.assertEqual(ec2_event['source'], 'EC2_REMOTE_TEST')
+        self.assertEqual(ec2_event['source'], 'SSH_REMOTE_TEST')
         self.assertEqual(ec2_event['sequence'], 0)
 
         hosted_receipt = receipt(task, actions=actions_block(), executor_task=self.task_id)
@@ -172,4 +172,4 @@ class ActivePMInboxHostedReceiptTests(unittest.TestCase):
         events = self._inbox()['events']
         self.assertEqual(len(events), 2)
         sources = {e['source'] for e in events}
-        self.assertEqual(sources, {'EC2_REMOTE_TEST', 'GITHUB_REMOTE_TEST'})
+        self.assertEqual(sources, {'SSH_REMOTE_TEST', 'GITHUB_REMOTE_TEST'})

@@ -37,7 +37,8 @@ from . import dispute_arbiter
 from . import formal_review_setting
 from .ai_github_exec import AiIdentityError, verified_ai_env
 from .errors import LLMToolError
-from .task_store import TASK_ID, TaskStore, _json_bytes, external_action_refusal, valid_merged_into
+from .task_store import (TASK_ID, TaskStore, _json_bytes, external_action_refusal, valid_merged_into,
+                         SSH_REMOTE_TEST, completion_source)
 
 # PR #1794 v91 F1 (I4 allowlist): the merge refusal for each lineage refusal.
 _MERGE_LINEAGE_CODES = {'TASK_LINEAGE_PENDING': 'TASK_LINEAGE_PENDING',
@@ -9783,7 +9784,8 @@ def _dirty_bound_pr(pr, number, d6, record):
             published.get('head_sha') == head)
 
 
-_REMOTE_TEST_EVENT_SOURCES = ('EC2_REMOTE_TEST', 'GITHUB_REMOTE_TEST')
+# #4203: compare completion_source(event source), so an earlier stored name counts.
+_REMOTE_TEST_EVENT_SOURCES = (SSH_REMOTE_TEST, 'GITHUB_REMOTE_TEST')
 # #1019: steps that say this call refused or failed, so it handled no outcome.
 _ADVANCE_REFUSAL_STEPS = frozenset((
     'REFUSED', 'MERGE_REFUSED', 'D6_BINDING_UNAVAILABLE', 'REVIEWER_UNAVAILABLE',
@@ -9902,14 +9904,14 @@ def _failed_head_superseded(record, store, receipt):
 def _remote_receipt_handled(event, record, store, receipt):
     """PASS: a formal claim on its head. Any other result: supersession only."""
     source = ('GITHUB_REMOTE_TEST' if type(receipt.get('actions')) is dict
-              else 'EC2_REMOTE_TEST')
+              else SSH_REMOTE_TEST)
     head, executor_task = receipt.get('source_sha'), receipt.get('executor_task')
     unsigned = dict(receipt)
     claimed = unsigned.pop('receipt_digest', None)
     if (receipt.get('task_id') != record.get('task_id') or
             receipt.get('run_id') != record.get('run_id') or
             type(head) is not str or _HEX40.fullmatch(head) is None or
-            event.get('source_sha') != head or event.get('source') != source or
+            event.get('source_sha') != head or completion_source(event.get('source')) != source or
             type(executor_task) is not str or
             event.get('session_id') != 'remote-test-' + executor_task or
             claimed != hashlib.sha256(_json_bytes(unsigned)).hexdigest()):
@@ -9927,7 +9929,7 @@ def _remote_outcome_handled(event, outcome, normal, read_outcomes):
     if not (result in _NO_COMMIT_OUTCOMES or
             (result == 'UNKNOWN' and outcome.get('sha') is None)):
         return False
-    return (normal and event.get('source') == 'EC2_REMOTE_TEST' and
+    return (normal and completion_source(event.get('source')) == SSH_REMOTE_TEST and
             event.get('session_id') ==
             'remote-test-' + (outcome.get('executor_task') or 'unknown') and
             event.get('payload_sha256') in read_outcomes)
@@ -9962,7 +9964,7 @@ def _ack_remote_test_events(result, store, task_id, context):
     skipped = False
     for event in events:
         if (type(event) is not dict or event.get('state') == 'ACKED' or
-                event.get('source') not in _REMOTE_TEST_EVENT_SOURCES or
+                completion_source(event.get('source')) not in _REMOTE_TEST_EVENT_SOURCES or
                 event.get('pm_session_id') != session_id or
                 event.get('task_id') != task_id or
                 event.get('run_id') != record.get('run_id')):
@@ -10523,7 +10525,7 @@ def _ack_lineage_events(result, store, task_id, context):
             member = store.get(member_id)
             if (type(member) is not dict or member.get('task_id') != member_id or
                     member.get('pm_session_id') != session_id or
-                    not (any(event.get('source') in _REMOTE_TEST_EVENT_SOURCES or
+                    not (any(completion_source(event.get('source')) in _REMOTE_TEST_EVENT_SOURCES or
                              (event.get('source') == 'REVIEWER' and
                               event.get('event_id') in start['review_events'])
                              for event in _own_unacked_events(member, session_id)) or
@@ -10723,7 +10725,7 @@ def _ack_consumed_events(result, record, store, result_head):
         for event in events:
             if (type(event) is not dict or event.get('state') == 'ACKED' or
                     event.get('source') == 'REVIEWER' or
-                    event.get('source') in _REMOTE_TEST_EVENT_SOURCES):
+                    completion_source(event.get('source')) in _REMOTE_TEST_EVENT_SOURCES):
                 continue
             source_sha = event.get('source_sha')
             eligible = closed or (

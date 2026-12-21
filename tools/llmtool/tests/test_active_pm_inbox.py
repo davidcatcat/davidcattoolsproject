@@ -626,7 +626,7 @@ class ActivePMInboxTests(unittest.TestCase):
         }
         active_pm_inbox.record_remote_test_event(self.store, task['task_id'], receipt)
         events = self._inbox()['events']
-        remote_events = [event for event in events if event['source'] == 'EC2_REMOTE_TEST']
+        remote_events = [event for event in events if event['source'] == 'SSH_REMOTE_TEST']
         self.assertEqual(len(remote_events), 1)
         self.assertEqual(remote_events[0]['task_id'], task['task_id'])
         self.assertEqual(remote_events[0]['source_sha'], receipt['source_sha'])
@@ -644,10 +644,72 @@ class ActivePMInboxTests(unittest.TestCase):
         self.assertEqual(first['event_id'], replay['event_id'])
         later = TaskStore(self.store.root)
         events = self._inbox(store=later)['events']
-        remote = [event for event in events if event['source'] == 'EC2_REMOTE_TEST']
+        remote = [event for event in events if event['source'] == 'SSH_REMOTE_TEST']
         self.assertEqual(len(remote), 1)
         self.assertEqual(remote[0]['event_id'], first['event_id'])
         self.assertNotEqual(outcome['result'], 'PASS')
+
+    def test_earlier_stored_source_name_is_one_source_with_ssh_remote_test(self):
+        """#4203: a stored EC2_REMOTE_TEST event reads as SSH_REMOTE_TEST; nothing is rewritten."""
+        from llmtool import task_advance, task_submission_cli
+
+        task = self._ready_task()
+        outcome = {'result': 'ADMISSION_DENIED', 'code': 'MODULE_NOT_ADMITTED',
+                   'executor_task': self.task_id, 'sha': 'a' * 40,
+                   'modules': ['test_remote_test'], 'at': '2026-10-27T00:00:00Z'}
+        saved = self.store.append_remote_test_outcome(task['task_id'], outcome)
+        session_id = 'remote-test-' + self.task_id
+        earlier_digest = task_advance._event_payload_digest(saved['outcome'])
+        # Stands for an event stored on main under the earlier name.
+        earlier = self.store.record_completion_event(
+            task['task_id'], event_id='e' * 32, run_id=task['run_id'],
+            session_id=session_id, source='EC2_REMOTE_TEST', source_sha='a' * 40,
+            sequence=0, payload_sha256=earlier_digest)['event']
+        later = active_pm_inbox.record_remote_test_outcome_event(
+            self.store, task['task_id'], saved['outcome'], saved['counter'])
+        self.assertEqual(later['source'], 'SSH_REMOTE_TEST')
+        self.assertEqual(later['sequence'], 1)
+        # A repeat under the new name is the stored event, not a second one.
+        replay = self.store.record_completion_event(
+            task['task_id'], event_id='e' * 32, run_id=task['run_id'],
+            session_id=session_id, source='SSH_REMOTE_TEST', source_sha='a' * 40,
+            sequence=0, payload_sha256=earlier_digest)
+        self.assertEqual(replay['event']['event_id'], earlier['event_id'])
+        for sequence in (0, 1):
+            with self.assertRaises(LLMToolError) as caught:
+                self.store.record_completion_event(
+                    task['task_id'], event_id='f' * 32, run_id=task['run_id'],
+                    session_id=session_id, source='EC2_REMOTE_TEST',
+                    source_sha='a' * 40, sequence=sequence, payload_sha256='b' * 64)
+            self.assertEqual(caught.exception.task_store_error_code,
+                             'COMPLETION_EVENT_CONFLICT')
+        record = TaskStore(self.store.root).get(task['task_id'])
+        stored = {event['event_id']: event['source'] for event in record['completion_events']}
+        self.assertEqual(stored, {'e' * 32: 'EC2_REMOTE_TEST',
+                                  later['event_id']: 'SSH_REMOTE_TEST'})
+        # Order and position checks see one source across both names.
+        backward = dict(record, completion_events=list(reversed(record['completion_events'])))
+        with self.assertRaises(LLMToolError):
+            task_store_module._validate_completion_events(backward)
+        tombstone = {key: record['completion_events'][0][key]
+                     for key in task_store_module._COMPLETION_TOMBSTONE_FIELDS}
+        tombstone.update(event_id='c' * 32, acked_at='2026-10-27T00:00:00Z')
+        with self.assertRaises(LLMToolError):
+            task_store_module._validate_completion_tombstones(dict(
+                record, completion_events=[later],
+                completion_event_tombstones=[dict(tombstone, sequence=1)]))
+        task_store_module._validate_completion_tombstones(dict(
+            record, completion_events=[later], completion_event_tombstones=[tombstone]))
+        # Handled check and test evidence count accept the earlier name.
+        stored_earlier = record['completion_events'][0]
+        self.assertTrue(task_advance._remote_outcome_handled(
+            stored_earlier, saved['outcome'], True, {earlier_digest}))
+        self.assertTrue(task_advance._remote_outcome_handled(
+            later, saved['outcome'], True, {later['payload_sha256']}))
+        self.assertEqual(task_submission_cli._formal_reviewed_heads(
+            [{'completion_events': [stored_earlier]}]), 0)
+        self.assertEqual(task_submission_cli._formal_reviewed_heads(
+            [{'completion_events': [later]}]), 0)
 
     def test_crash_between_ready_state_and_event_is_reconciled_by_inbox(self):
         task = self._ready_task()
