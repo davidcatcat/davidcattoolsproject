@@ -112,12 +112,21 @@ class CommandTests(GatewayCase):
             'make -C tools/llmtool -j 4', 'make -sj 4',  # job count is not a target: default target
             'cd . # select directory\npython3 -m unittest',  # a comment ends at the line end
             "python3 -c 'import os\nimport unittest'",  # a quoted newline stays in its word
+            # Command text nested in a word, run by the shell (security review v93 F1):
+            'output="$(python3 -m unittest 2>&1)"',  # quoted substitution in an assignment
+            'echo "result: $(pytest -q)"',  # $( ) inside double quotes in an argument
+            'echo "ran `make check`"',  # backtick form inside double quotes
+            'cat <(python3 -m pytest)',  # process substitution
+            'eval "python3 -m unittest"',  # command string handed to eval
+            "bash <<< 'python3 -m unittest'",  # command string handed to a shell as input
+            "echo 'pytest -q' | sh",
+            "python3 <<< 'import unittest'",  # program text on the command line, as input
         ]
         allowed = ['grep -n import tests/test_app.py', 'cat tests/test_app.py', 'ls tests',
                    'grep -rn import tests', 'grep -n import \\\ntests/test_app.py',
-                   'ls tests # python3 -m unittest']
+                   'ls tests # python3 -m unittest', 'head -n 1 "$(ls tests/test_app.py)"']
         # Split into replies that stay within the gateway's per-reply tool call cap.
-        batches = [refused[:9], refused[9:], allowed]
+        batches = [refused[:9], refused[9:19], refused[19:], allowed]
         self.server.script = [reply(*(tool_call('run_command', command=c) for c in batch))
                               for batch in batches]
         with patch('api_agent_gateway.agent.subprocess.Popen', wraps=subprocess.Popen) as popen:

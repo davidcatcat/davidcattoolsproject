@@ -97,7 +97,7 @@ Tests are not run in a gateway run; they run elsewhere after the work is
 handed in. Before starting any process, `run_command` refuses command text that
 starts a test runner (`python -m unittest`, `pytest`, a test or check `make`
 target, a test file or `-c` text that imports the test runner, also inside a
-longer shell line) with `COMMAND_TEST_RUN_REFUSED`; the refusal is audited as a
+longer shell line, a command substitution or text handed to a shell or `eval`) with `COMMAND_TEST_RUN_REFUSED`; the refusal is audited as a
 failed tool call, is not listed in `commands`, and the run continues. This is a
 check of the command text for a model that follows instructions, not a
 boundary: a run that writes and starts its own program is not stopped by it.

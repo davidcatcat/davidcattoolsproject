@@ -98,9 +98,75 @@ def _tokens(command: str) -> list[str]:
         return re.sub(r'([;&|()<>])', r' \1 ', text).replace('"', ' ').replace("'", ' ').split()
 
 
-def _simple_commands(command: str) -> list[list[str]]:
-    """Split a shell line into the argument lists of its simple commands."""
-    out: list[list[str]] = [[]]
+def _closing_paren(text: str, i: int) -> int:
+    """Index of the ) that closes a ( opened just before i, or len(text)."""
+    depth, quote, n = 1, '', len(text)
+    while i < n:
+        c = text[i]
+        if quote == "'":
+            quote = '' if c == "'" else quote
+        elif c == '\\':
+            i += 1
+        elif quote == '"':
+            quote = '' if c == '"' else quote
+        elif c in '\'"':
+            quote = c
+        elif c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return n
+
+
+def _substitutions(command: str) -> list[str]:
+    """The command texts the shell runs from inside words of the line.
+
+    These are $( ... ) and ` ... ` (also inside double quotes, in an assignment or an
+    argument) and the process substitutions <( ... ) and >( ... ). Single quotes keep
+    their text literal.
+    """
+    text = _shell_lines(command)
+    bodies: list[str] = []
+    quote = ''
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if quote == "'":
+            quote = '' if c == "'" else quote
+            i += 1
+            continue
+        if c == '\\':
+            i += 2
+            continue
+        if c == '`':
+            end = i + 1
+            while end < n and text[end] != '`':
+                end += 2 if text[end] == '\\' else 1
+            bodies.append(re.sub(r'\\([\\`$"])', r'\1', text[i + 1:end]))
+            i = end + 1
+            continue
+        if (c == '$' or (c in '<>' and not quote)) and text[i + 1:i + 2] == '(':
+            end = _closing_paren(text, i + 2)
+            bodies.append(text[i + 2:end])
+            i = end + 1
+            continue
+        if c == '"':
+            quote = '' if quote else '"'
+        elif c == "'" and not quote:
+            quote = "'"
+        i += 1
+    return bodies
+
+
+def _simple_commands(command: str) -> list[tuple[list[str], list[str], str]]:
+    """Split a shell line into its simple commands.
+
+    Each is (argument list, here-string words, the operator before it).
+    """
+    out: list[tuple[list[str], list[str], str]] = [([], [], '')]
     tokens = _tokens(command)
     skip = False
     for i, tok in enumerate(tokens):
@@ -110,15 +176,29 @@ def _simple_commands(command: str) -> list[list[str]]:
         if tok and all(c in '();<>|&' for c in tok):
             if '<' in tok or '>' in tok:
                 skip = True  # a redirection and its target
-                if out[-1] and out[-1][-1].isdigit():
-                    out[-1].pop()  # the file descriptor number before it
+                argv = out[-1][0]
+                if argv and argv[-1].isdigit():
+                    argv.pop()  # the file descriptor number before it
+                if tok == '<<<' and i + 1 < len(tokens):
+                    out[-1][1].append(tokens[i + 1])
             else:
-                out.append([])
+                out.append(([], [], tok))
             continue
         if tok.startswith('$') and i + 1 < len(tokens) and tokens[i + 1] == '(':
             continue  # the $ of $( ... )
-        out[-1].append(tok)
-    return [argv for argv in out if argv]
+        out[-1][0].append(tok)
+    return [cmd for cmd in out if cmd[0]]
+
+
+def _piped_text(argv: list[str]) -> list[str]:
+    """The text an echo or printf command writes, as the next command's input."""
+    argv = _strip_prefix(argv)
+    if not argv or os.path.basename(argv[0]) not in ('echo', 'printf'):
+        return []
+    args = argv[1:]
+    while os.path.basename(argv[0]) == 'echo' and args and args[0].startswith('-'):
+        args = args[1:]
+    return [' '.join(args)]
 
 
 def _strip_prefix(argv: list[str]) -> list[str]:
@@ -171,13 +251,15 @@ def _is_test_file(path: str) -> bool:
     return 'tests' in parts[:-1] or 'test' in parts[:-1] or _TEST_FILE.fullmatch(parts[-1]) is not None
 
 
-def _interpreter_starts_tests(args: list[str]) -> bool:
+def _interpreter_starts_tests(args: list[str], stdin: list[str]) -> bool:
+    # Program text read from input (a here-string or echo piped in) counts like -c text.
+    reads_input = any(_TEST_IMPORT.search(s) is not None for s in stdin)
     i = 0
     while i < len(args):
         arg = args[i]
         if arg == '--' or arg == '-' or not arg.startswith('-'):
             script = args[i + 1] if arg == '--' and i + 1 < len(args) else arg
-            return arg != '-' and _is_test_file(script)
+            return reads_input if script == '-' else _is_test_file(script)
         if arg.startswith('--'):
             i += 1
             continue
@@ -192,7 +274,7 @@ def _interpreter_starts_tests(args: list[str]) -> bool:
                     return _TEST_IMPORT.search(value) is not None
                 break
         i += 1
-    return False
+    return reads_input
 
 
 def _make_starts_tests(args: list[str]) -> bool:
@@ -223,14 +305,14 @@ def _make_starts_tests(args: list[str]) -> bool:
     return not targets or any(t in _MAKE_TEST_TARGETS for t in targets)
 
 
-def _argv_starts_tests(argv: list[str], depth: int) -> bool:
+def _argv_starts_tests(argv: list[str], depth: int, stdin: list[str]) -> bool:
     argv = _strip_prefix(argv)
     if not argv:
         return False
     prog = os.path.basename(argv[0])
     args = argv[1:]
     if _INTERPRETER.fullmatch(prog):
-        return _interpreter_starts_tests(args)
+        return _interpreter_starts_tests(args, stdin)
     if _PYTEST_PROGRAM.fullmatch(prog):
         return True
     if prog in ('make', 'gmake'):
@@ -239,6 +321,10 @@ def _argv_starts_tests(argv: list[str], depth: int) -> bool:
         for i, arg in enumerate(args):
             if arg.startswith('-') and not arg.startswith('--') and 'c' in arg[1:] and i + 1 < len(args):
                 return starts_test_runner(args[i + 1], depth + 1)
+        # Without a script file (or with -s) the shell runs the text on its input.
+        options = [a for a in args if a.startswith('-')]
+        if len(options) == len(args) or any('s' in a[1:] for a in options if not a.startswith('--')):
+            return any(starts_test_runner(text, depth + 1) for text in stdin)
         return False
     if prog == 'eval':
         return starts_test_runner(' '.join(args), depth + 1)
@@ -246,7 +332,16 @@ def _argv_starts_tests(argv: list[str], depth: int) -> bool:
 
 
 def starts_test_runner(command: str, depth: int = 0) -> bool:
-    """True when any simple command in the shell line starts a test runner."""
+    """True when the shell line, or command text nested in it, starts a test runner."""
     if depth > _MAX_DEPTH:
         return False
-    return any(_argv_starts_tests(argv, depth) for argv in _simple_commands(command))
+    if any(starts_test_runner(body, depth + 1) for body in _substitutions(command)):
+        return True
+    commands = _simple_commands(command)
+    for k, (argv, here_strings, before) in enumerate(commands):
+        stdin = list(here_strings)
+        if k > 0 and before.endswith('|') and not before.endswith('||'):
+            stdin += _piped_text(commands[k - 1][0])
+        if _argv_starts_tests(argv, depth, stdin):
+            return True
+    return False
