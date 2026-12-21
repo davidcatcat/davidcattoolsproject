@@ -4,13 +4,11 @@ Owner 2026-12-12 (#4139, relay c7648178479, decision 2): Developers may run
 commands and tests themselves, tests only on a remote host (EC2) or GitHub
 Actions and never on the Owner's Mac, and the PM is told what was run.
 
-* The Claude route's ``remote_commands`` setting in developer-routes.json is
-  the plain word ``"on"`` or ``"off"``; the route configuration reader
-  refuses any other value. Absent, off, or a configuration that cannot be
-  read means the file tools of main (remote_commands_on).
-* The settings converter uses command_tool_wanted for the former per-user
-  override. Runtime command permissions come from deployment.json and the
-  proof for the selected place in places.json.
+* The route configuration reader refuses the former ``remote_commands`` key
+  on the Claude route like any other unknown key. Runtime command permissions
+  come from deployment.json and the proof for the selected place in
+  places.json; the settings converter reads only the old route file's own
+  stated value.
 * Only a run that executes on a named remote host gets the command tool. The
   remote run sets REQUEST_KEY on the request it hands to run_route, from
   inside its own run step, so a run on the Mac (also one that a full host
@@ -32,9 +30,6 @@ from __future__ import annotations
 import json
 
 SETTING_KEY = 'remote_commands'
-SETTING_ON = 'on'
-SETTING_OFF = 'off'
-SETTING_VALUES = (SETTING_ON, SETTING_OFF)
 
 # The Claude CLI's command tool, added to the file tools of main.
 COMMAND_TOOL = 'Bash'
@@ -57,39 +52,6 @@ END_ENDED = 'ENDED'              # tool_result without an is_error flag
 END_NO_RESULT = 'NO_RESULT'      # no tool_result in the stream
 ENDS = (END_SUCCEEDED, END_FAILED, END_ENDED, END_NO_RESULT)
 COMMANDS_INVALID = 'DEVELOPER_COMMANDS_INVALID'
-
-
-def setting_value_ok(value):
-    """True only for the plain words ``"on"`` and ``"off"``."""
-    return type(value) is str and value in SETTING_VALUES
-
-
-def remote_commands_on(config):
-    """True only when a loaded route configuration says ``"on"`` for Claude.
-
-    ``config`` is a load_route_config() result. Anything else (None, a
-    malformed mapping, a missing route, a missing or other value) is False,
-    so the run keeps the file tools of main. Never raises.
-    """
-    try:
-        routes = config.get('routes') if type(config) is dict else None
-        claude = routes.get('claude') if type(routes) is dict else None
-        return type(claude) is dict and claude.get(SETTING_KEY) == SETTING_ON
-    except Exception:
-        return False
-
-
-def command_tool_wanted(stated, config):
-    """Whether the user's setting or, failing it, the route configuration says on.
-
-    ``stated`` is the user route setting's own remote_commands value
-    (select_claude_hosts_and_commands): True or False decides; anything else
-    (None: not stated) leaves the decision to remote_commands_on(config).
-    Only a run sent to a named host may use the answer. Never raises.
-    """
-    if type(stated) is bool:
-        return stated
-    return remote_commands_on(config)
 
 
 def bounded_command(value):

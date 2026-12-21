@@ -19,7 +19,7 @@ import sys
 import tempfile
 
 from . import ci_profile
-from . import claude_run_commands, remote_route_setting, selfdev_test_backend as backend
+from . import remote_route_setting, selfdev_test_backend as backend
 from . import deployment_setting as deployment
 from . import place_catalogue as catalogue
 from . import task_store
@@ -159,10 +159,7 @@ def _route_spec(entry):
 def legacy_commands(route, selection, config):
     if selection['route'] != 'remote':
         return False
-    stated = selection.get('remote_commands')
-    if route == 'claude':
-        return claude_run_commands.command_tool_wanted(stated, config)
-    return stated is True
+    return selection.get('remote_commands') is True
 
 
 def _build(selections, default, hosts, test_setting, config):
