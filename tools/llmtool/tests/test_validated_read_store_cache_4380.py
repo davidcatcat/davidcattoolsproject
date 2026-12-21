@@ -40,6 +40,9 @@ class StoreValidatedReadCacheTests(unittest.TestCase):
         environment = patch.dict(os.environ, {'HOME': str(self.home)})
         environment.start()
         self.addCleanup(environment.stop)
+        # #4629: a hosted runner may set these; keep user folders under self.home.
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         os.environ.pop(task_store.trust.PROJECT_ENV, None)
         self.root = self.base / 'state' / 'tasks'
         self.root.mkdir(parents=True, mode=0o700)
