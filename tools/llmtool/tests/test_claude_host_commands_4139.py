@@ -27,6 +27,7 @@ from unittest import mock
 
 from llmtool import claude_run_commands as commands
 from llmtool import remote_run_process as rrp
+from llmtool import settings_migration
 from llmtool import task_store
 from llmtool import task_submission_cli as cli
 from llmtool import test_output_excerpts
@@ -67,6 +68,16 @@ def _config(value):
 def _with_config(run, value):
     # Entered after the harness's own configuration patch, so this one applies.
     run.patches.append(mock.patch.object(cli, 'load_route_config', return_value=_config(value)))
+    real = settings_migration.legacy_commands
+
+    def legacy(route, selection, config):
+        if (route == 'claude' and selection.get('route') == 'remote' and
+                selection.get('remote_commands') is None):
+            return value == 'on'
+        return real(route, selection, config)
+
+    run.patches.append(mock.patch.object(
+        settings_migration, 'legacy_commands', side_effect=legacy))
     return run
 
 
@@ -141,8 +152,11 @@ class HostRunToolTests(_TmpCase):
         run = _Run(self.tmp, name=name,
                    dir_transport=_DirTransport(),
                    process_transport=transport or _CommandTransport())
-        run.setting_path.write_bytes(_remote_setting())
-        return _with_config(run, value)
+        setting = json.loads(_remote_setting())
+        if value in ('on', 'off'):
+            setting[commands.SETTING_KEY] = value
+        run.setting_path.write_bytes(json.dumps(setting).encode('utf-8'))
+        return _with_config(run, None)
 
     def test_setting_on_gives_a_host_run_the_command_tool(self):
         run = self._host_run('on')
@@ -268,29 +282,42 @@ class MacRunToolTests(_TmpCase):
 
 
 class SettingReaderTests(_TmpCase):
-    def _write(self, value):
+    def _write(self, value=None, *, present=False):
         routes = load_route_config()['routes']
-        claude = dict(routes['claude'], **{commands.SETTING_KEY: value})
+        claude = dict(routes['claude'])
+        if present:
+            claude[commands.SETTING_KEY] = value
         path = self.tmp / 'routes.json'
         path.write_text(json.dumps({'schema_version': 1,
                                     'routes': {'agy': routes['agy'], 'claude': claude}}))
         return path
 
-    def test_the_reader_accepts_only_a_plain_on_or_off(self):
-        self.assertTrue(commands.remote_commands_on(load_route_config(self._write('on'))))
-        self.assertFalse(commands.remote_commands_on(load_route_config(self._write('off'))))
-        for value in ('yes', 'ON', ' on', '', True, 1, None, ['on']):
+    def test_the_reader_refuses_the_old_command_key_for_on_and_off(self):
+        for value in ('on', 'off'):
             with self.subTest(value=value):
                 with self.assertRaises(RouteError) as caught:
-                    load_route_config(self._write(value))
+                    load_route_config(self._write(value, present=True))
                 self.assertEqual(caught.exception.code, 'ROUTE_CONFIG_INVALID')
 
-    def test_the_shipped_or_a_malformed_loaded_configuration_gives_the_file_tools_only(self):
-        self.assertFalse(commands.remote_commands_on(load_route_config()))
-        for config in (None, {}, {'routes': None}, {'routes': {'claude': None}},
-                       {'routes': {'claude': {commands.SETTING_KEY: True}}}):
-            with self.subTest(config=config):
-                self.assertFalse(commands.remote_commands_on(config))
+    def test_a_configuration_without_the_old_key_loads_as_before(self):
+        loaded = load_route_config(self._write())
+        shipped = load_route_config()['routes']
+        self.assertEqual(loaded['routes']['agy'], shipped['agy'])
+        self.assertEqual(loaded['routes']['claude'], shipped['claude'])
+
+    def test_the_converter_reads_only_the_stated_claude_command_value(self):
+        config = {'routes': {'claude': {commands.SETTING_KEY: 'on'}}}
+        for selection, expected in (
+                ({'route': 'remote', 'remote_commands': True}, True),
+                ({'route': 'remote', 'remote_commands': False}, False),
+                ({'route': 'remote'}, False)):
+            with self.subTest(selection=selection):
+                self.assertIs(settings_migration.legacy_commands('claude', selection, config),
+                              expected)
+
+    def test_the_configuration_fallback_helpers_are_gone(self):
+        for name in ('remote_commands_on', 'command_tool_wanted', 'setting_value_ok'):
+            self.assertFalse(hasattr(commands, name))
 
 
 class CommandRecordTests(unittest.TestCase):
