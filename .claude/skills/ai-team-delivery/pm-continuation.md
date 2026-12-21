@@ -150,6 +150,7 @@ Carried Owner acceptance ([Owner standing rule](https://github.com/davidcatcat/d
 
 **TUI test-only changes (Owner O3, #1943).** `task advance` asks for Owner product acceptance (`MERGE_OWNER_ACCEPTANCE_MANUAL`) when a PR changes TUI product code (`tools/llmtool/llmtool/chat_tui*.py`, `tools/llmtool/llmtool/tui_*.py`) or the PTY driver `tools/llmtool/tests/tui_pty_driver.py`.
 A PR that changes only TUI test files (`tools/llmtool/tests/test_chat_tui*`, `tools/llmtool/tests/test_tui_*`) needs no Owner acceptance. Formal review, CI and security gates still apply ([Owner O3, relayed](https://github.com/davidcatcat/davidcattoolsproject/issues/1943#issuecomment-6879415056)).
+A PR that mixes TUI test files with any other file needs Owner acceptance like product TUI code, so the PM keeps TUI test modules in a change of their own.
 
 For the required remediation after an AI misses something, see [closing process gaps](pm-continuation-reference.md#closing-process-gaps).
 
