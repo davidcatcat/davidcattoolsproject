@@ -108,9 +108,11 @@ class CommandTests(GatewayCase):
             'echo start; pytest tests 2>&1 | tail -n 5',
             'ls || env A=1 timeout 60 python3 -m unittest',
             "sh -c 'make test'",
+            'python3 \\\n-m unittest',  # backslash-newline continuation, as the shell reads it
+            'make -C tools/llmtool -j 4', 'make -sj 4',  # job count is not a target: default target
         ]
         allowed = ['grep -n import tests/test_app.py', 'cat tests/test_app.py', 'ls tests',
-                   'grep -rn import tests']
+                   'grep -rn import tests', 'grep -n import \\\ntests/test_app.py']
         self.server.script = [reply(*(tool_call('run_command', command=c) for c in refused)),
                               reply(*(tool_call('run_command', command=c) for c in allowed))]
         with patch('api_agent_gateway.agent.subprocess.Popen', wraps=subprocess.Popen) as popen:

@@ -22,6 +22,10 @@ _TEST_MODULES = frozenset(('unittest', 'pytest', '_pytest'))
 _MAKE_TEST_TARGETS = frozenset(('check', 'test', 'test-impact', 'syntax', 'vet', 'fmt-check'))
 _MAKE_ARG_OPTIONS = frozenset(('-C', '-f', '-I', '-o', '-W', '--directory', '--file', '--makefile',
                                '--include-dir', '--old-file', '--what-if', '--assume-old', '--assume-new'))
+_MAKE_ARG_FLAGS = frozenset('CfIoW')  # short options whose argument is required
+_MAKE_NUMBER_OPTIONS = frozenset(('-j', '-l', '--jobs', '--load-average', '--max-load'))
+_MAKE_NUMBER_FLAGS = frozenset('jl')  # short options with an optional number argument
+_NUMBER = re.compile(r'\d+(\.\d+)?')
 _INTERPRETER = re.compile(r'(python|pypy)(\d+(\.\d+)*)?[dmu]?(\.exe)?')
 _PYTEST_PROGRAM = re.compile(r'(py\.test|pytest)(-?\d+(\.\d+)*)?')
 _TEST_FILE = re.compile(r'(test_[^/]*|[^/]*_test|tests?)\.py')
@@ -31,12 +35,16 @@ _TEST_IMPORT = re.compile(
 _SHELLS = frozenset(('sh', 'bash', 'dash', 'zsh', 'ksh', 'ash'))
 _KEYWORDS = frozenset(('!', 'if', 'then', 'else', 'elif', 'do', 'while', 'until', 'time', '{', '}'))
 _ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=.*', re.S)
+_CONTINUATION = re.compile(r'(?<!\\)((?:\\\\)*)\\\n')
 _MAX_DEPTH = 4
 
 
 def _tokens(command: str) -> list[str]:
+    # A backslash-newline continues the line, as the shell reads it (an even run of
+    # backslashes before it is escaped backslashes, so that newline still ends the command).
+    text = _CONTINUATION.sub(r'\1', command)
     # Newlines and backticks end a command like ; does. Punctuation is split off.
-    text = command.replace('\n', ' ; ').replace('`', ' ; ')
+    text = text.replace('\n', ' ; ').replace('`', ' ; ')
     lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     try:
@@ -147,8 +155,22 @@ def _make_starts_tests(args: list[str]) -> bool:
     i = 0
     while i < len(args):
         arg = args[i]
+        nxt = args[i + 1] if i + 1 < len(args) else ''
         if arg in _MAKE_ARG_OPTIONS:
             i += 2
+            continue
+        if arg in _MAKE_NUMBER_OPTIONS:
+            # -j and -l take an optional number; a number after them is theirs, not a target.
+            i += 2 if _NUMBER.fullmatch(nxt) else 1
+            continue
+        if arg.startswith('-') and not arg.startswith('--'):
+            # A cluster of short options: the first that takes an argument ends it.
+            for pos, flag in enumerate(arg[1:], start=1):
+                if flag in _MAKE_ARG_FLAGS or flag in _MAKE_NUMBER_FLAGS:
+                    if not arg[pos + 1:] and (flag in _MAKE_ARG_FLAGS or _NUMBER.fullmatch(nxt)):
+                        i += 1
+                    break
+            i += 1
             continue
         if not arg.startswith('-') and not _ASSIGNMENT.fullmatch(arg):
             targets.append(arg)
