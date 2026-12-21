@@ -1,6 +1,6 @@
-"""Developer route compatibility answers and converter-only validation.
+"""Developer route compatibility answers and legacy-format validation.
 
-Runtime selection uses places.json and deployment.json. The converter calls
+Runtime selection uses places.json and deployment.json. Pair validation calls
 read_legacy_route_setting for the old per-route formats, including the
 single-host, several-host, overflow and command options. Its bounded reader
 checks type and ownership before opening and never follows a symlink.
@@ -34,8 +34,9 @@ ROUTE_SETTING_HOST_ENTRY_INVALID = 'ROUTE_SETTING_HOST_ENTRY_INVALID'
 ROUTE_SETTING_HOST_REPEATED = 'ROUTE_SETTING_HOST_REPEATED'
 SETTINGS_FILES_RETIRED = 'SETTINGS_FILES_RETIRED'
 RETIRED_MESSAGE = (
-    "Use llmtool's settings converter to create places.json and deployment.json "
-    "from the old route and test host settings before retrying.")
+    'The old route and test host settings files are no longer read; '
+    'places.json and deployment.json are needed (see '
+    'docs/guides/settings-pair-move-procedure.md) before retrying.')
 
 REFUSAL_CODES = frozenset((
     SETTINGS_FILES_RETIRED,

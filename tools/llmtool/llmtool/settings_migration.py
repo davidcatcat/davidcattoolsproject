@@ -1,8 +1,8 @@
-"""Offline legacy view and two-way settings converter (#4197).
+"""Installed settings-pair check and runtime legacy compatibility validation (#4197, #4203).
 
-Run with --dry-run, --write, --to-legacy or --check. Only --overwrite permits replacement.
---check validates the installed pair without writing and reports only codes and role counts.
-The preview contains private configuration and is intended for the user only.
+Run with --check to validate the installed pair without writing; it reports
+only codes and role counts. The conversion and write modes (--dry-run,
+--write, --to-legacy and --overwrite) are retired.
 No place in this view is authority to launch a process.
 """
 
@@ -11,12 +11,9 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
-import os
 from pathlib import Path
 import re
-import stat
 import sys
-import tempfile
 
 from . import ci_profile
 from . import remote_route_setting, selfdev_test_backend as backend
@@ -82,10 +79,6 @@ def paired(root):
     if any(_present(root / name) for name in RETIRED):
         raise SettingsFilesRetired()
     return False
-
-
-def _encode(doc):
-    return json.dumps(doc, separators=(',', ':'), ensure_ascii=False).encode() + b'\n'
 
 
 def _checked(files):
@@ -246,17 +239,6 @@ def _agree(left, right):
         raise MigrationError(CONFLICT)
 
 
-def read_settings(directory=None):
-    """Return checked values, refusing a partial pair or conflicting sources."""
-    root = catalogue.default_path().parent if directory is None else Path(directory).absolute()
-    view = read_new_settings(root, optional=True)
-    if view is None:
-        defaults = {route: remote_route_setting._mac() for route in ROUTES}
-        view = _build(defaults, None, {}, backend.read_legacy_setting(root / BACKEND), {})
-        _check_history(root, view)
-    return view
-
-
 def _read_pair(root):
     """Validate the installed pair and both histories without recording bindings."""
     view = _new(root)
@@ -331,119 +313,11 @@ def _entry(place, route):
     return entry
 
 
-def _reverse(root, view):
-    """Only emit settings whose checked forward projection is lossless."""
-    files = {}
-    selections = {}
-    for route in ROUTES:
-        assignment = view.setting.assignment(route + '-developer')
-        if assignment.places == ('local',):
-            doc = {'route': 'mac'}
-        else:
-            entries = [_entry(view.places[name], route) for name in assignment.places]
-            doc = {'route': 'remote', 'remote_commands': 'on' if assignment.commands else 'off'}
-            if len(entries) == 1:
-                doc['host_entry'] = entries[0]
-            else:
-                doc['host_entries'] = entries
-            if assignment.overflow:
-                doc['full_to_mac'] = 'on'
-        selections[route] = remote_route_setting._selection(doc, True, True, True)
-        files[route + '-route.json'] = doc
-
-    hosts = {}
-    for alias, name in view.aliases.items():
-        place = view.places[name]
-        keys = task_store.REMOTE_TEST_HOST_KEYS | set(task_store.REMOTE_TEST_HOST_OPTIONS)
-        hosts[alias] = {k: place[k] for k in keys if place.get(k) is not None}
-        task_store.check_remote_test_host(hosts[alias], task_store.REMOTE_TEST_HOST_KEYS)
-    exact = view.setting.tests.exact_head
-    default = next(iter(hosts), None)
-    if exact == ('local',):
-        test_setting = {'backend': backend.BACKEND_LOCAL, backend.LOCAL_RISK_KEY: True}
-    elif exact == ('suite',):
-        test_setting = {'backend': backend.BACKEND_CI}
-    else:
-        test_setting = {'backend': backend.BACKEND_SSH}
-        if exact:
-            default = 'ec2-' + exact[0][5:]
-    if hosts:
-        if default not in hosts or len(hosts) > 16:
-            raise MigrationError(UNSUPPORTED)
-        ordered = sorted(hosts, key=lambda name: int(name[4:]))
-        hosts = {name: hosts[name] for name in ordered}
-        files[REMOTE] = {'default': default, 'hosts': [
-            dict(entry, name=name) for name, entry in hosts.items()]}
-        if (len(hosts) == 1 and default == 'ec2-1' and
-                set(hosts[default]) == task_store.REMOTE_TEST_HOST_KEYS):
-            files[REMOTE] = hosts[default]
-    elif _present(root / REMOTE):
-        # Restoring this view would require deleting an existing setting.
-        raise MigrationError(CONFLICT)
-    files[BACKEND] = test_setting
-    _agree(view, _build(selections, default, hosts, test_setting, {}))
-    return files
-
-
-def _write(root, files, overwrite):
-    data = {root / name: _encode(doc) for name, doc in files.items()}
-    for path, raw in data.items():
-        if len(raw) > (4096 if path.name in (REMOTE, BACKEND) else catalogue.MAX_CATALOGUE_BYTES):
-            raise MigrationError(UNSUPPORTED)
-        if _present(path):
-            if not overwrite:
-                raise MigrationError('SETTINGS_FILE_EXISTS')
-            if not stat.S_ISREG(path.lstat().st_mode):
-                raise MigrationError(INVALID)
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for path, raw in data.items():
-        with tempfile.NamedTemporaryFile(dir=root, delete=False) as stream:
-            temporary = Path(stream.name)
-            try:
-                os.fchmod(stream.fileno(), 0o600)
-                stream.write(raw)
-                stream.flush()
-                os.fsync(stream.fileno())
-                if overwrite:
-                    os.replace(temporary, path)
-                else:
-                    os.link(temporary, path)
-            finally:
-                temporary.unlink(missing_ok=True)
-
-
-def convert(directory=None, *, write=False, to_legacy=False, overwrite=False):
-    """Return the output documents. With no flags, create no files or history."""
-    root = catalogue.default_path().parent if directory is None else Path(directory).absolute()
-    view = _new(root) if to_legacy else _legacy(root, preview=True)
-    _check_history(root, view)
-    files = _reverse(root, view) if to_legacy else view.files
-    if write or to_legacy:
-        _write(root, files, overwrite)
-    return files
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    group = parser.add_mutually_exclusive_group(required=True)
-    for flag in ('--dry-run', '--write', '--to-legacy', '--check'):
-        group.add_argument(flag, action='store_true')
-    parser.add_argument('--overwrite', action='store_true')
-    args = parser.parse_args(argv)
-    if args.check:
-        return _check_pair()
-    try:
-        files = convert(write=args.write, to_legacy=args.to_legacy, overwrite=args.overwrite)
-        if args.dry_run:
-            print(json.dumps(files, indent=2))
-    except MigrationError as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
-    except (OSError, ValueError, TypeError, KeyError, RecursionError, task_store.LLMToolError,
-            catalogue._Refused, deployment._Invalid, remote_route_setting._Refused):
-        print(INVALID, file=sys.stderr)
-        return 1
-    return 0
+    parser.add_argument('--check', action='store_true', required=True)
+    parser.parse_args(argv)
+    return _check_pair()
 
 
 if __name__ == '__main__':
