@@ -55,8 +55,8 @@ __all__ = (
     'read_legacy_setting',
     'read_setting',
     'read_unpaired_setting',
-    'switch_to_ec2_instruction',
     'switch_to_hosted_instruction',
+    'switch_to_ssh_instruction',
 )
 
 BACKEND_EC2 = 'ec2'
@@ -154,16 +154,14 @@ def switch_to_hosted_instruction(config_path=None):
             'tests.exact_head and run task advance again.')
 
 
-def switch_to_ec2_instruction(config_path=None):
-    """Return the user instruction for explicitly selecting the EC2 backend."""
-    if _paired(config_path):
-        return ('Select an SSH place first in deployment.json tests.exact_head '
-                'and run task advance again.')
-    path = default_config_path() if config_path is None else Path(config_path)
-    return (
-        f'To switch exact-head tests to the EC2 backend, set '
-        f'{{"backend": "{BACKEND_EC2}"}} in {path} and run task advance again.'
-    )
+def switch_to_ssh_instruction(config_path=None):
+    """Return the user instruction for explicitly selecting the SSH backend.
+
+    #4203: the deployment setting is named in every case, never the old file.
+    ``config_path`` is accepted for existing callers and is not read.
+    """
+    return ('Select an SSH place first in deployment.json tests.exact_head '
+            'and run task advance again.')
 
 
 def attempt_backend(attempt):

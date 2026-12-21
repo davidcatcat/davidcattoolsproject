@@ -256,7 +256,7 @@ class HostedUnavailableTests(unittest.TestCase):
         # #4203: hosted is chosen in the deployment setting, so the instruction
         # names it and never the old file.
         self.assertEqual(instruction,
-                         selfdev_test_backend.switch_to_ec2_instruction(config_path))
+                         selfdev_test_backend.switch_to_ssh_instruction(config_path))
         self.assertIn('deployment.json tests.exact_head', instruction)
         self.assertNotIn(str(config_path), instruction)
         self.assertNotIn('github-hosted', instruction)
