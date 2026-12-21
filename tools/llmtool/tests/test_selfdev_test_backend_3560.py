@@ -422,10 +422,12 @@ class OldFileRetiredTests(unittest.TestCase):
                             ctx.exception.code,
                             selfdev_test_backend.SELFDEV_TEST_BACKEND_FILE_RETIRED)
 
-    def test_message_names_the_deployment_setting_and_the_converter(self):
+    def test_message_names_the_new_files_and_the_guide_without_converter(self):
         message = selfdev_test_backend.SelfdevTestBackendFileRetired().message
         self.assertIn('deployment.json tests.exact_head', message)
-        self.assertIn("llmtool's settings converter", message)
+        self.assertIn('places.json', message)
+        self.assertIn('docs/guides/settings-pair-move-procedure.md', message)
+        self.assertNotIn('converter', message.lower())
         self.assertNotIn('settings_migration', message)
         self.assertNotIn(OLD_FILE_NAME, message)
 
@@ -478,13 +480,17 @@ class OldFileRetiredTests(unittest.TestCase):
                     self.assertNotIn(OLD_FILE_NAME, text)
         self.assertFalse(hasattr(selfdev_test_backend, 'switch_to_ec2_instruction'))
 
-    def test_converter_still_reads_the_old_file(self):
+    def test_pair_validation_still_reads_the_old_file(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / OLD_FILE_NAME
+            root = Path(tmp)
+            path = root / OLD_FILE_NAME
             path.write_text('{"backend": "github-hosted"}', encoding='utf-8')
+            pair = settings_migration._legacy(root, preview=True)
+            _write_owned_json(root / 'places.json', pair.files['places.json'])
+            _write_owned_json(root / 'deployment.json', pair.files['deployment.json'])
             with patch.object(selfdev_test_backend, 'read_legacy_setting',
                               wraps=selfdev_test_backend.read_legacy_setting) as legacy:
-                view = settings_migration.read_settings(tmp)
+                view = settings_migration.read_new_settings(root)
             legacy.assert_called_once_with(path)
             self.assertEqual(view.setting.tests.exact_head, ('suite',))
 

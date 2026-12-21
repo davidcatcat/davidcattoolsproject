@@ -67,8 +67,9 @@ class PairCheckTests(unittest.TestCase):
         self.check('SETTINGS_PAIR_INCOMPLETE')
 
     def test_legacy_agreement_required(self):
+        from test_settings_migration import write_routes
+        write_routes(self.root, claude={'route': 'mac'})
         self.put('claude-route.json', {'route': 'mac'})
-        migration.convert(write=True)
         self.check('OK', status=0)
         self.pair()
         self.check('SETTINGS_LEGACY_CONFLICT')

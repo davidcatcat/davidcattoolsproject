@@ -1,11 +1,10 @@
-"""Legacy selections, converter and refusal boundaries (#4197)."""
+"""Legacy selections, retired converter and refusal boundaries (#4197, #4203)."""
 
 import contextlib
 import io
 import json
 import os
 from pathlib import Path
-import stat
 import tempfile
 import unittest
 from unittest import mock
@@ -98,10 +97,10 @@ class MigrationTests(unittest.TestCase):
 
     def check_readers(self):
         view = migration._legacy(self.root, preview=False)
-        migration.convert(write=True)
+        write_pair(self.root, view.files)
         self.assertEqual(place_catalogue.read_place_catalogue()['places'], view.places)
         self.assertEqual(deployment_setting.read_deployment_setting()['setting'], view.setting)
-        self.assertEqual(migration.read_settings().setting, view.setting)
+        self.assertEqual(migration.read_new_settings(self.root).setting, view.setting)
         return view
 
     def route(self, route):
@@ -119,7 +118,7 @@ class MigrationTests(unittest.TestCase):
         from llmtool import developer_place_selection, doctor
         path = self.root / 'deployment.json'
         self.assertEqual(remote_route_setting.read_route_setting(path)['route'], 'mac')
-        self.assertEqual(migration.read_settings().setting.tests.exact_head, ())
+        self.assertIsNone(migration.read_new_settings(self.root, optional=True))
         self.assertEqual(selfdev_test_backend.read_backend(), 'ec2')
         with self.assertRaisesRegex(task_store.LLMToolError, 'missing or invalid'):
             task_store.read_remote_test_hosts()
@@ -129,13 +128,15 @@ class MigrationTests(unittest.TestCase):
                 old = self.root / name
                 old.mkdir()
                 with self.assertRaises(migration.SettingsFilesRetired):
-                    migration.read_settings()
+                    migration.read_new_settings(self.root)
                 with self.assertRaises(migration.SettingsFilesRetired):
                     task_store.read_remote_test_hosts()
                 answer = remote_route_setting.read_route_setting(path)
                 self.assertEqual(answer['code'], code)
-                for text in ('places.json', 'deployment.json', "llmtool's settings converter"):
+                for text in ('places.json', 'deployment.json', 'no longer read',
+                             'docs/guides/settings-pair-move-procedure.md'):
                     self.assertIn(text, answer['message'])
+                self.assertNotIn('converter', answer['message'].lower())
                 self.assertNotIn('settings_migration', answer['message'])
                 for route in ('claude', 'opencode', 'gw-agent'):
                     choice = developer_place_selection.select(
@@ -203,7 +204,7 @@ class MigrationTests(unittest.TestCase):
     def test_local_requires_checked_acknowledgement(self):
         self.put('selfdev-test-backend.json', {'backend': 'local'})
         with self.assertRaises(selfdev_test_backend.SelfdevTestBackendError):
-            migration.read_settings()
+            migration._legacy(self.root, preview=True)
         self.put('selfdev-test-backend.json', {'backend': 'local', 'local_risk_acknowledged': True})
         view = self.check_readers()
         self.assertEqual(view.setting.tests.exact_head, ('local',))
@@ -211,39 +212,23 @@ class MigrationTests(unittest.TestCase):
                          selfdev_test_backend.read_legacy_setting(
                              self.root / migration.BACKEND)['local_risk_acknowledged'])
 
-    def test_preview_write_and_restore_from_new_files_alone(self):
+    def test_converter_modes_and_attributes_are_retired(self):
+        for name in ('convert', 'read_settings', '_write', '_reverse', '_encode'):
+            self.assertFalse(hasattr(migration, name))
         self.pool()
         self.put('selfdev-test-backend.json', {'backend': 'ec2'})
         self.put('claude-route.json', dict(route='remote', remote_commands='on',
                                            host_entry=developer('one.example'), full_to_mac='on'))
-        entry = dict(developer('two.example'), opencode_data_dir='/srv/opencode',
-                     base='/srv/work', ssh_config=True)
-        self.put('opencode-route.json', dict(route='remote', remote_commands='off', host_entry=entry))
         before = {p: p.read_bytes() for p in self.root.iterdir()}
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            self.assertEqual(migration.main(['--dry-run']), 0)
-        self.assertEqual(before, {p: p.read_bytes() for p in self.root.iterdir()})
-        self.assertEqual(migration.main(['--write']), 0)
-        for name in ('places.json', 'deployment.json'):
-            path = self.root / name
-            self.assertEqual(json.loads(path.read_bytes()), json.loads(output.getvalue())[name])
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-        with self.assertRaisesRegex(migration.MigrationError, 'SETTINGS_FILE_EXISTS'):
-            migration.convert(write=True)
-        self.assertEqual(migration.main(['--write', '--overwrite']), 0)
-        with self.assertRaisesRegex(migration.MigrationError, 'SETTINGS_FILE_EXISTS'):
-            migration.convert(to_legacy=True)
-        old = self.route('claude'), self.route('opencode'), task_store.read_legacy_remote_test_hosts()
-        for path in before:
-            path.unlink()
-        self.assertEqual(migration.read_settings().resolve('ec2-4')['id'], 'test-4')
-        self.assertEqual(migration.main(['--to-legacy']), 0)
-        self.assertEqual(old, (self.route('claude'), self.route('opencode'),
-                               task_store.read_legacy_remote_test_hosts()))
-        self.assertEqual(selfdev_test_backend.read_backend(), 'ec2')
-        for path in before:
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        for argv in (['--dry-run'], ['--write'], ['--to-legacy'], ['--overwrite'],
+                     ['--check', '--overwrite'], []):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as ctx:
+                        migration.main(argv)
+                self.assertNotEqual(ctx.exception.code, 0)
+                self.assertEqual(before, {p: p.read_bytes() for p in self.root.iterdir()})
 
     def test_agreement_and_conflict(self):
         doc = dict(route='remote', host_entry=developer('one.example'), remote_commands='on')
@@ -253,4 +238,4 @@ class MigrationTests(unittest.TestCase):
                         dict(doc, host_entry=developer('other.example'))):
             self.put('claude-route.json', changed)
             with self.assertRaisesRegex(migration.MigrationError, '^SETTINGS_LEGACY_CONFLICT$'):
-                migration.read_settings()
+                migration.read_new_settings(self.root)

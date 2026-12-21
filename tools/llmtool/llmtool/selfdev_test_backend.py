@@ -14,12 +14,12 @@ existing invalid-setting refusal. Nothing selects ``local`` by itself.
 busy waits its turn, so a busy outcome never stops a head. A file that still
 carries the former ``ec2_busy_limit`` key is accepted and the key is ignored.
 
-#4203: outside llmtool's settings converter the old file no longer chooses the
+#4203: outside pair validation the old file no longer chooses the
 exact-head test place. The deployment setting (deployment.json
 ``tests.exact_head``) chooses it. When that setting gives no choice, the
 default place is used if the old file is absent; if the old file is present, in
 any shape, ``read_setting`` refuses with ``SELFDEV_TEST_BACKEND_FILE_RETIRED``.
-Only the converter still reads the old file, through ``read_legacy_setting``.
+Only pair validation still reads the old file, through ``read_legacy_setting``.
 """
 
 import json
@@ -93,10 +93,11 @@ SELFDEV_TEST_BACKEND_INVALID = 'SELFDEV_TEST_BACKEND_INVALID'
 # #4203: the old file is present while the deployment setting gives no choice.
 SELFDEV_TEST_BACKEND_FILE_RETIRED = 'SELFDEV_TEST_BACKEND_FILE_RETIRED'
 RETIRED_FILE_MESSAGE = (
-    'The old test backend file no longer chooses the exact-head test place. '
-    'Choose it in the deployment setting (deployment.json tests.exact_head, '
-    'with the place in places.json); llmtool\'s settings converter writes both '
-    'from the old file. Then run task advance again.')
+    'The old test backend file is no longer read and does not choose the '
+    'exact-head test place. places.json and deployment.json are needed: choose '
+    'it in deployment.json tests.exact_head, with the place in places.json '
+    '(see docs/guides/settings-pair-move-procedure.md). Then run task advance '
+    'again.')
 
 
 class SelfdevTestBackendError(LLMToolError):
@@ -298,7 +299,7 @@ def read_unpaired_setting(config_path=None):
 def read_legacy_setting(config_path=None):
     """Return the validated setting dict or raise SelfdevTestBackendError.
 
-    #4203: only llmtool's settings converter reads the old file, through this
+    #4203: only pair validation still reads the old file, through this
     function; nothing else takes the exact-head test place from it.
 
     Single entry validation step for ``selfdev-test-backend.json``. Returns
