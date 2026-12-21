@@ -123,6 +123,8 @@ One prevention line each.
 - **Route switch after a Claude quota stop (#1817):** plan a fresh D6 and a new High Debug, since the moved repair loses the original binding ([#1817 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/1817#issuecomment-6932763555)).
 - **Reviewer choice (#2223):** check [worker-dispatch.json](worker-dispatch.json) and choose an authorized, independent formal Reviewer under the [AGENTS.md Formal Reviewer](../../AGENTS.md#current-authority-restructured-per-owner-decision-010-step-2) pairing rule instead of hardcoding `codex-reviewer` ([PR #2223](https://github.com/davidcatcat/davidcattoolsproject/pull/2223)).
 - **Read scope misses touched test modules:** dispatch a read-only Developer investigation to find every test module that patches or asserts a symbol the change touches ([PR #2232](https://github.com/davidcatcat/davidcattoolsproject/pull/2232), [PR #2240](https://github.com/davidcatcat/davidcattoolsproject/pull/2240)).
+- **Mixed TUI test PR (`MERGE_OWNER_ACCEPTANCE_MANUAL`):** keep TUI test modules (`test_chat_tui*`, `test_tui_*`) in a separate PR of their own, because mixing them with any other file triggers Owner product acceptance like product TUI code ([PR #4707](https://github.com/davidcatcat/davidcattoolsproject/pull/4707)).
+- **Spec asks for a file as on `main`:** list each difference from `main` explicitly in the spec rather than only saying "as on `main`", since a Developer route may have no Git to compare ([PR #4709](https://github.com/davidcatcat/davidcattoolsproject/pull/4709)).
 
 ## Verified repair and High Debug rules
 
