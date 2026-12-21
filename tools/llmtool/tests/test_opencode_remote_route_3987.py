@@ -38,7 +38,8 @@ def _host_entry():
         'user': 'runner',
         'repo_path': '/srv/repo',
         'executable': _REMOTE_EXECUTABLE,
-        'config_dirs': {'acct-alpha': '/srv/claude/alpha'},
+        # The pair reads OpenCode's one sign-in directory as its data directory.
+        'config_dirs': {'acct-alpha': _REMOTE_SIGNIN_DIR},
         'opencode_data_dir': _REMOTE_SIGNIN_DIR,
     }
 
@@ -143,9 +144,7 @@ class _Dispatch:
         return self.outcome
 
     def dispatch(self, **kwargs):
-        from test_settings_migration import legacy_route_view
         with contextlib.ExitStack() as stack:
-            stack.enter_context(legacy_route_view(self.setting_path))
             for item in self.patches:
                 stack.enter_context(item)
             return submission_cli.run_task_opencode_delegate(

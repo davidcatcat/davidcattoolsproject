@@ -16,6 +16,7 @@ outputs are fixed, non-secret words only (Owner #763 A).
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import shutil
 import subprocess
@@ -27,20 +28,19 @@ from unittest import mock
 
 from llmtool import claude_run_commands as commands
 from llmtool import remote_run_process as rrp
-from llmtool import settings_migration
 from llmtool import task_store
 from llmtool import task_submission_cli as cli
 from llmtool import test_output_excerpts
-from llmtool.developer_routes import RouteError, load_route_config, resolve_route_max_diff_bytes
+from llmtool.developer_routes import RouteError, load_route_config
 from llmtool.developer_routes.base import MAX_STDOUT_BYTES
 from llmtool.developer_routes.claude import ClaudeRoute, _ClaudeStdoutCollector
 from llmtool.errors import LLMToolError
 
-from test_claude_several_hosts_3718 import FIRST, SECOND, _first, _run_with_full, _second, _setting
+from test_claude_several_hosts_3718 import FIRST, SECOND, _first, _run_with_full, _second
 from test_remote_claude_route_wiring_3718 import (
     EFFORT, LOCAL_EXECUTABLE, MODEL, SESSION, STARTED, _DirTransport, _ProcessTransport, _Run,
-    _TmpCase, _expected_args, _local_runner, _never, _payload, _remote_setting, setUpModule,
-    tearDownModule)
+    _TmpCase, _expected_args, _host_entry, _local_runner, _never, _payload, _remote_setting,
+    setUpModule, tearDownModule)
 from test_remote_run_process_3718 import (
     _STANDIN_SANDBOX_BODY, _local_script_transport, _make_standin_executable)
 
@@ -53,32 +53,6 @@ BUILD_COMMAND = 'make build'
 LIST_COMMAND = 'ls -la'
 TEST_OUTPUT = 'Ran 3 tests in 0.1s OK'
 BUILD_OUTPUT = 'make: no rule to make target build'
-
-
-def _config(value):
-    """The harness route configuration, with ``remote_commands`` set or absent."""
-    claude = {'default_model': MODEL, 'allowed_models': [MODEL], 'default_effort': EFFORT,
-              'denied_dirs': ['.claude'],
-              'max_diff_bytes': resolve_route_max_diff_bytes('claude')}
-    if value is not None:
-        claude[commands.SETTING_KEY] = value
-    return {'routes': {'claude': claude}}
-
-
-def _with_config(run, value):
-    # Entered after the harness's own configuration patch, so this one applies.
-    run.patches.append(mock.patch.object(cli, 'load_route_config', return_value=_config(value)))
-    real = settings_migration.legacy_commands
-
-    def legacy(route, selection, config):
-        if (route == 'claude' and selection.get('route') == 'remote' and
-                selection.get('remote_commands') is None):
-            return value == 'on'
-        return real(route, selection, config)
-
-    run.patches.append(mock.patch.object(
-        settings_migration, 'legacy_commands', side_effect=legacy))
-    return run
 
 
 def _bash(tool_id, command):
@@ -131,6 +105,63 @@ class _CommandTransport(_ProcessTransport):
         return subprocess.CompletedProcess(argv, 0, frames, b'')
 
 
+DIGEST = hashlib.sha256(b'complete boundary for this run').hexdigest()
+
+
+class _ProofTransport(_CommandTransport):
+    """Report the probe before either refusing or starting the scripted CLI.
+
+    ``plain`` starts the harness's own scripted run (no command events)
+    in place of _command_stream().
+    """
+
+    def __init__(self, *, network=True, plain=False, on_run=None):
+        super().__init__(on_run=on_run)
+        self.evidence = dict(writes=True, reads=True, git=True, network=network, digest=DIGEST)
+        self.probes = []
+        self.plain = plain
+
+    def _started(self, argv, script, timeout):
+        if self.plain:
+            return _ProcessTransport.__call__(self, argv, script, timeout)
+        return super().__call__(argv, script, timeout)
+
+    def __call__(self, argv, script, timeout):
+        if argv[-1] == '-':
+            payload = _payload(script)
+            if 'required_points' in payload:
+                self.probes.append(payload)
+                raw = json.dumps(self.evidence).encode()
+                frame = b'P %d\n' % len(raw) + raw
+                if not all(self.evidence[key] for key in payload['required_points']):
+                    return subprocess.CompletedProcess(
+                        argv, 0, STARTED + b'B boot-1\n' + frame +
+                        b'R BOUNDARY_UNPROVED\n', b'')
+                result = self._started(argv, script, timeout)
+                result.stdout = result.stdout.replace(b'S\n', frame + b'S\n', 1)
+                return result
+        return self._started(argv, script, timeout)
+
+
+def _with_records(run, root):
+    """Exercise the real atomic writer alongside the injected Task store."""
+    files = task_store.TaskStore(root)
+    run.store._dirfd = files._dirfd
+    run.store._write_sidecar_at = files._write_sidecar_at
+    run.records = files.root
+    return run
+
+
+def _remote(*entries, commands_on=False, full_to_mac=False):
+    """The pair for remote Claude places, with commands on at each or at none."""
+    value = {'route': 'remote', 'host_entries': list(entries or [_host_entry()])}
+    if commands_on:
+        value['remote_commands'] = 'on'
+    if full_to_mac:
+        value['full_to_mac'] = 'on'
+    return value
+
+
 def _tools(args):
     index = args.index('--tools')
     return args[index:args.index('--permission-mode')]
@@ -148,36 +179,32 @@ EXPECTED_COMMANDS = [{'command': TEST_COMMAND, 'end': commands.END_SUCCEEDED},
 
 
 class HostRunToolTests(_TmpCase):
-    def _host_run(self, value, *, name='a', transport=None):
-        run = _Run(self.tmp, name=name,
-                   dir_transport=_DirTransport(),
-                   process_transport=transport or _CommandTransport())
-        setting = json.loads(_remote_setting())
-        if value in ('on', 'off'):
-            setting[commands.SETTING_KEY] = value
-        run.setting_path.write_bytes(json.dumps(setting).encode('utf-8'))
-        return _with_config(run, None)
+    def _host_run(self, commands_on, *, name='a', transport=None):
+        """A host run of the pair: commands on with the host's complete proof, or off."""
+        if transport is None:
+            transport = _ProofTransport() if commands_on else _CommandTransport()
+        run = _Run(self.tmp, name=name, setting=_remote(commands_on=commands_on),
+                   dir_transport=_DirTransport(), process_transport=transport)
+        return _with_records(run, self.tmp / ('records-' + name))
 
-    def test_setting_on_gives_a_host_run_the_command_tool(self):
-        run = self._host_run('on')
+    def test_commands_on_with_the_proof_give_a_host_run_the_command_tool(self):
+        run = self._host_run(True)
         self.assertEqual(run.run(), 0)
         args = run.process_transport.runs[0]['args']
         self.assertEqual(_tools(args), COMMAND_TOOL_ARGS)
         self.assertEqual(args, _command_args(args[-1]))
         self.assertEqual(run.developer['state'], 'DEVELOPER_RESPONDED')
 
-    def test_setting_off_absent_or_not_plain_gives_the_file_tools_of_main(self):
-        for name, value in (('a', None), ('b', 'off'), ('c', 'yes'), ('d', True)):
-            with self.subTest(value=value):
-                run = self._host_run(value, name=name)
-                self.assertEqual(run.run(), 0)
-                args = run.process_transport.runs[0]['args']
-                self.assertEqual(_tools(args), FILE_TOOLS_ARGS)
-                self.assertEqual(args, _expected_args(args[-1]))
-                self.assertNotIn(commands.FIELD, run.developer)
+    def test_commands_off_give_the_file_tools_of_main(self):
+        run = self._host_run(False)
+        self.assertEqual(run.run(), 0)
+        args = run.process_transport.runs[0]['args']
+        self.assertEqual(_tools(args), FILE_TOOLS_ARGS)
+        self.assertEqual(args, _expected_args(args[-1]))
+        self.assertNotIn(commands.FIELD, run.developer)
 
     def test_the_record_lists_each_command_and_its_end_without_output(self):
-        run = self._host_run('on')
+        run = self._host_run(True)
         self.assertEqual(run.run(), 0)
         developer = run.developer
         self.assertEqual(developer[commands.FIELD], EXPECTED_COMMANDS)
@@ -188,7 +215,7 @@ class HostRunToolTests(_TmpCase):
         task_store._check_developer_commands(developer)
 
     def test_a_run_that_started_no_command_records_an_empty_list(self):
-        run = self._host_run('on', transport=_ProcessTransport())
+        run = self._host_run(True, transport=_ProofTransport(plain=True))
         self.assertEqual(run.run(), 0)
         self.assertEqual(run.developer[commands.FIELD], [])
 
@@ -197,7 +224,7 @@ class HostRunToolTests(_TmpCase):
 
         def stray():
             (runs[0].d6 / 'stray.txt').write_bytes(b'stray\n')
-        run = self._host_run('on', transport=_CommandTransport(on_run=stray))
+        run = self._host_run(True, transport=_ProofTransport(on_run=stray))
         runs.append(run)
         self.assertEqual(run.run(), 1)
         self.assertEqual(_tools(run.process_transport.runs[0]['args']), COMMAND_TOOL_ARGS)
@@ -254,28 +281,26 @@ class MacRunToolTests(_TmpCase):
         self.assertEqual(_tools(args), FILE_TOOLS_ARGS)
         self.assertEqual(args, _expected_args(request['prompt']))
 
-    def test_a_mac_run_has_the_file_tools_with_the_setting_on_or_off(self):
-        for name, value in (('a', 'on'), ('b', 'off')):
-            with self.subTest(value=value):
-                requests = []
-                run = _with_config(_Run(
-                    self.tmp, name=name, setting=json.dumps({'route': 'mac'}).encode('utf-8'),
-                    route_runner=_local_runner(requests), dir_transport=_never,
-                    process_transport=_never), value)
-                self.assertEqual(run.run(), 0)
-                self._assert_file_tools(requests)
-                self.assertNotIn(commands.FIELD, run.developer)
-                self.assertNotIn('stopped_run', run.developer)
+    def test_a_mac_run_has_the_file_tools(self):
+        requests = []
+        run = _Run(self.tmp, setting=json.dumps({'route': 'mac'}).encode('utf-8'),
+                   route_runner=_local_runner(requests), dir_transport=_never,
+                   process_transport=_never)
+        self.assertEqual(run.run(), 0)
+        self._assert_file_tools(requests)
+        self.assertNotIn(commands.FIELD, run.developer)
+        self.assertNotIn('stopped_run', run.developer)
 
     def test_a_run_sent_to_the_mac_by_full_hosts_has_the_file_tools(self):
-        for name, value in (('a', 'on'), ('b', 'off')):
-            with self.subTest(value=value):
+        # Commands on at both hosts or at none: the local place has none.
+        for name, value in (('a', True), ('b', False)):
+            with self.subTest(commands_on=value):
                 requests = []
-                run = _with_config(_Run(
+                run = _Run(
                     self.tmp, name=name,
-                    setting=_setting(_first(), _second(), full_to_mac='on'),
+                    setting=_remote(_first(), _second(), commands_on=value, full_to_mac=True),
                     route_runner=_local_runner(requests), dir_transport=_DirTransport(),
-                    process_transport=_ProcessTransport()), value)
+                    process_transport=_ProcessTransport())
                 self.assertEqual(_run_with_full(run, FIRST, SECOND), 0)
                 self._assert_file_tools(requests)
                 self.assertNotIn(commands.FIELD, run.developer)
@@ -304,16 +329,6 @@ class SettingReaderTests(_TmpCase):
         shipped = load_route_config()['routes']
         self.assertEqual(loaded['routes']['agy'], shipped['agy'])
         self.assertEqual(loaded['routes']['claude'], shipped['claude'])
-
-    def test_the_converter_reads_only_the_stated_claude_command_value(self):
-        config = {'routes': {'claude': {commands.SETTING_KEY: 'on'}}}
-        for selection, expected in (
-                ({'route': 'remote', 'remote_commands': True}, True),
-                ({'route': 'remote', 'remote_commands': False}, False),
-                ({'route': 'remote'}, False)):
-            with self.subTest(selection=selection):
-                self.assertIs(settings_migration.legacy_commands('claude', selection, config),
-                              expected)
 
     def test_the_configuration_fallback_helpers_are_gone(self):
         for name in ('remote_commands_on', 'command_tool_wanted', 'setting_value_ok'):

@@ -114,21 +114,17 @@ class Selection:
     error: str | None = None
     view: migration.View | None = None
     names: tuple = ()
-    stated: bool | None = None
-    legacy_enabled: bool = False
     several: bool = False
     first: Decision | None = None
 
     def decide(self, position):
         if position == 0 and self.first is not None:
             return self.first
-        remote = position < len(self.entries)
         if self.view is None:
-            name = f'run-{position + 1}' if remote else 'local'
-            spec = {'confinement': 'place'} if remote or self.route == 'claude' else {}
-            evidence = probe_boundary(self.route, name, spec)
-            enabled = remote and self.legacy_enabled
-            return Decision('legacy', evidence, deployment.Ability('on' if enabled else 'off'))
+            # The default local answer of a machine without the settings pair.
+            spec = {'confinement': 'place'} if self.route == 'claude' else {}
+            evidence = probe_boundary(self.route, 'local', spec)
+            return Decision('legacy', evidence, deployment.Ability('off'))
         name = self.names[position]
         spec = self.view.places[name]['routes'][self.route]
         evidence = probe_boundary(self.route, name, spec)
@@ -388,7 +384,7 @@ class Selection:
         claude = self.route == 'claude'
         if code:
             return 'REFUSED', None, code, False, None if claude else False
-        commands = self.stated if claude and self.view is None else self.first.enabled
+        commands = None if claude and self.view is None else self.first.enabled
         if not self.entries:
             return 'MAC', None, None, False, commands
         entries = self.entries
@@ -397,24 +393,15 @@ class Selection:
         return 'REMOTE', entries, None, self.overflow_to_local, commands
 
 
-def _legacy_selection(route, setting, config):
+def _default_selection(route, setting):
+    """The selection of a machine without the settings pair: the local default only."""
     if type(setting) is not dict:
         raise migration.MigrationError(legacy.ROUTE_SETTING_UNREADABLE)
     if setting.get('ok') is not True:
         raise migration.MigrationError(setting.get('code'))
-    entries = ()
-    if (setting.get('route'), setting.get('code')) == ('remote', legacy.ROUTE_SETTING_REMOTE):
-        entries = setting.get('host_entries', [setting['host_entry']])
-        if (type(setting['host_entry']) is not dict or type(entries) is not list or not entries or
-                any(type(entry) is not dict for entry in entries)):
-            raise migration.MigrationError(legacy.ROUTE_SETTING_UNREADABLE)
-    elif (setting.get('route'), setting.get('code')) != ('mac', legacy.ROUTE_SETTING_MAC):
+    if (setting.get('route'), setting.get('code')) != ('mac', legacy.ROUTE_SETTING_MAC):
         raise migration.MigrationError(legacy.ROUTE_SETTING_UNREADABLE)
-    stated = setting.get('remote_commands')
-    return Selection(route, tuple(entries), bool(entries) and setting.get('full_to_mac') is True,
-                     stated=stated if type(stated) is bool else None,
-                     legacy_enabled=migration.legacy_commands(route, setting, config),
-                     several='host_entries' in setting)
+    return Selection(route)
 
 
 def _host(place, route, account):
@@ -422,7 +409,7 @@ def _host(place, route, account):
     signin = spec['signin']
     if isinstance(signin, dict):
         entry = migration._entry(place, route)
-        if route == 'opencode' and 'opencode_data_dir' not in entry:
+        if route == 'opencode':
             dirs = entry['config_dirs']
             if len(dirs) == 1:
                 entry['opencode_data_dir'] = next(iter(dirs.values()))
@@ -470,7 +457,7 @@ def check_unpaired(path):
 def select(route, path, *, config=None, account=None, commands_only=False):
     """In commands_only mode return None when no deployment commands are requested.
 
-    The local gateway has no legacy place selector. Even a migrated catalogue
+    ``config`` is accepted for callers and not read. The local gateway has no legacy place selector. Even a migrated catalogue
     can omit its route entirely when it has no command assignment.
     """
     try:
@@ -483,7 +470,7 @@ def select(route, path, *, config=None, account=None, commands_only=False):
         if isinstance(view, migration.View):
             selection = _deployment_selection(route, view, account)
         else:
-            selection = _legacy_selection(route, view, config)
+            selection = _default_selection(route, view)
         selection.first = selection.decide(0)
         return selection
     except (SettingsFilesRetired, legacy._Refused, place_catalogue._Refused) as exc:

@@ -41,6 +41,18 @@ def _stopped_stream(kind, events, *, last, confirmed=True):
     return transport
 
 
+def _proved(transport):
+    """Report the host's complete proof before the launch, as a host with commands on does."""
+    def proved(argv, script, timeout):
+        result = transport(argv, script, timeout)
+        if argv[-1] == '-' and 'required_points' in claude._payload(script):
+            raw = json.dumps(dict(writes=True, reads=True, git=True, network=True,
+                                  digest=claude.DIGEST)).encode()
+            result.stdout = result.stdout.replace(b'S\n', b'P %d\n' % len(raw) + raw + b'S\n', 1)
+        return result
+    return proved
+
+
 def _facts(events, age):
     return {'launch_state': 'LAUNCHED', 'stop_confirmed': True,
             'event_count': events, 'last_event_age_ms': age,
@@ -53,10 +65,10 @@ class ClaudeStopTests(claude._TmpCase):
         # filter omits it from the command stream.
         events = b'\n'.join(claude._command_stream().splitlines()[:-1]) + b'\n'
         run = claude._Run(
-            self.tmp, dir_transport=_Counts(),
-            process_transport=_stopped_stream('_ClaudeStreamFilter', events, last=100))
-        run.setting_path.write_bytes(claude._remote_setting())
-        claude._with_config(run, 'on')
+            self.tmp, setting=claude._remote(commands_on=True), dir_transport=_Counts(),
+            process_transport=_proved(
+                _stopped_stream('_ClaudeStreamFilter', events, last=100)))
+        claude._with_records(run, self.tmp / 'records')
         self.assertEqual(run.run(), 1)
         record = run.developer
         self.assertEqual((record['state'], record['error_code']), ('BLOCKED', 'CLAUDE_TIMEOUT'))
@@ -98,9 +110,8 @@ class OpenCodeStopTests(fallback._Case):
         route = opencode.route
         dispatch = self.tmp / 'dispatch'
         dispatch.mkdir()
-        run = route._Dispatch(dispatch, outcome=caught.exception)
-        run.setting_path.write_bytes(route._setting({
-            'route': 'remote', 'host_entry': self.entry, 'remote_commands': 'on'}))
+        run = route._Dispatch(dispatch, outcome=caught.exception, setting={
+            'route': 'remote', 'host_entry': self.entry, 'remote_commands': 'on'})
         self.assertEqual(run.dispatch(), 1)
         record = run.store.task['developer']
         self.assertEqual((record['state'], record['error_code']),

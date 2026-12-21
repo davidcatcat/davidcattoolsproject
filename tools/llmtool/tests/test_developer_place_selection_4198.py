@@ -1,50 +1,23 @@
 """Developer command admission with temporary settings and injected providers."""
 
 from dataclasses import asdict, replace
-import hashlib
 import json
-import subprocess
 from unittest.mock import patch
 
 from llmtool import deployment_setting, developer_place_selection as selection
-from llmtool import settings_migration, task_store, task_completion, test_request
+from llmtool import settings_migration, task_completion, test_request
 
 import test_opencode_remote_route_3987 as opencode
 import test_opencode_several_hosts_4028 as hosts
 import test_remote_claude_route_wiring_3718 as claude
 from test_opencode_host_commands_4139 import BASH, _tree
 from test_claude_host_commands_4139 import (
-    COMMAND_TOOL_ARGS, FILE_TOOLS_ARGS, _CommandTransport, _tools, _with_config)
+    COMMAND_TOOL_ARGS, DIGEST, FILE_TOOLS_ARGS, _CommandTransport, _ProofTransport, _tools,
+    _with_records)
 from test_claude_several_hosts_3718 import FIRST, _run_with_full
 
 setUpModule = claude.setUpModule
 tearDownModule = claude.tearDownModule
-DIGEST = hashlib.sha256(b'complete boundary for this run').hexdigest()
-
-
-class _ProofTransport(_CommandTransport):
-    """Report the probe before either refusing or starting the scripted CLI."""
-
-    def __init__(self, *, network=True):
-        super().__init__()
-        self.evidence = dict(writes=True, reads=True, git=True, network=network, digest=DIGEST)
-        self.probes = []
-
-    def __call__(self, argv, script, timeout):
-        if argv[-1] == '-':
-            payload = claude._payload(script)
-            if 'required_points' in payload:
-                self.probes.append(payload)
-                raw = json.dumps(self.evidence).encode()
-                frame = b'P %d\n' % len(raw) + raw
-                if not all(self.evidence[key] for key in payload['required_points']):
-                    return subprocess.CompletedProcess(
-                        argv, 0, claude.STARTED + b'B boot-1\n' + frame +
-                        b'R BOUNDARY_UNPROVED\n', b'')
-                result = super().__call__(argv, script, timeout)
-                result.stdout = result.stdout.replace(b'S\n', frame + b'S\n', 1)
-                return result
-        return super().__call__(argv, script, timeout)
 
 
 def _complete(route, place, spec):
@@ -56,26 +29,6 @@ def _complete(route, place, spec):
 def _put(path, data):
     path.write_text(json.dumps(data), encoding='utf-8')
     path.chmod(0o600)
-
-
-def _legacy_remote(run, route, value):
-    """Inject the converter's route answer without installing an old runtime file."""
-    if route == 'claude':
-        _with_config(run, value)
-        entry = claude._host_entry()
-    else:
-        entry = opencode._host_entry()
-    path = run.setting_path.parent / 'converter-input.json'
-    data = dict(route='remote', host_entry=entry)
-    if route == 'opencode':
-        data['remote_commands'] = value
-    _put(path, data)
-    return _legacy_view(path)
-
-
-def _legacy_view(path):
-    from test_settings_migration import legacy_route_view
-    return legacy_route_view(path)
 
 
 def _deploy(run, route, *, commands=(), order=('first',), overflow=None):
@@ -107,15 +60,6 @@ def _deploy_tests(run, route, *, commands=('first',), order=('first', 'second'),
         tests['local_risk_acknowledged'] = True
     data['tests'] = tests
     _put(path, data)
-
-
-def _with_records(run, root):
-    """Exercise the real atomic writer alongside the injected Task store."""
-    files = task_store.TaskStore(root)
-    run.store._dirfd = files._dirfd
-    run.store._write_sidecar_at = files._write_sidecar_at
-    run.records = files.root
-    return run
 
 
 class _OpenCodeDispatch(opencode._Dispatch):
@@ -197,21 +141,6 @@ class AdmissionTests(_AdmissionCase):
         record = self._record(run)
         self.assertIs(record['command_tool'], enabled)
         return record
-
-    def test_legacy_on_has_no_unproved_confinement_claims(self):
-        for route, name in (('claude', 'a'), ('opencode', 'b')):
-            with self.subTest(route=route):
-                run = self._run(route, name)
-                with _legacy_remote(run, route, 'on'), patch.object(
-                        deployment_setting, 'command_ability',
-                        side_effect=AssertionError('legacy must decide independently')):
-                    record = self._tool(run, route, True)
-                self.assertEqual(record['source'], 'legacy')
-                for key in ('writes_confined', 'reads_confined', 'git_protected',
-                            'network_confined', 'probe_verified'):
-                    self.assertIs(record['evidence'][key], False)
-                self.assertIsNone(record['ability']['boundary'])
-                self.assertIsNone(record['ability']['digest'])
 
     def test_local_and_first_host_refuse_without_launch_or_fallback(self):
         for route, name in (('claude', 'a'), ('opencode', 'b')):
@@ -300,6 +229,39 @@ class AdmissionTests(_AdmissionCase):
                     run.for_platform.assert_not_called()
                 else:
                     self.assertEqual(run.runs, [])
+
+
+class DefaultLocalAnswerTests(claude._TmpCase):
+    """A machine without the settings pair: the one default local answer."""
+
+    def test_the_answer_and_decision_of_main_for_every_route(self):
+        path = self.tmp / 'deployment.json'
+        for route, commands in (('claude', None), ('opencode', False)):
+            with self.subTest(route=route):
+                plan = selection.select(route, path)
+                self.assertEqual(plan.result(), ('MAC', None, None, False, commands))
+                self.assertEqual(plan.first.source, 'legacy')
+                self.assertEqual(plan.first.ability, deployment_setting.Ability('off'))
+                self.assertEqual(asdict(plan.first.evidence), asdict(
+                    deployment_setting.BoundaryEvidence(
+                        'local', route, 'place' if route == 'claude' else 'none', '',
+                        writes_confined=False, reads_confined=False, git_protected=False,
+                        network_confined=False, probe_verified=False)))
+        self.assertIsNone(selection.select('gw-agent', path, commands_only=True))
+
+    def test_an_unreadable_refused_or_other_answer_is_refused(self):
+        path = self.tmp / 'deployment.json'
+        unreadable = selection.legacy.ROUTE_SETTING_UNREADABLE
+        for answer, code in (
+                (None, unreadable),
+                (dict(ok=False, code='ROUTE_SETTING_PATH_INVALID'), 'ROUTE_SETTING_PATH_INVALID'),
+                (dict(ok=True, code='ROUTE_SETTING_REMOTE', route='remote', host_entry={}),
+                 unreadable)):
+            with self.subTest(answer=answer), patch.object(
+                    settings_migration, 'developer_view', return_value=answer):
+                plan = selection.select('opencode', path)
+                self.assertEqual(plan.error, code)
+                self.assertEqual(plan.result()[:3], ('REFUSED', None, code))
 
 
 class TestPlaceTests(claude._TmpCase):
