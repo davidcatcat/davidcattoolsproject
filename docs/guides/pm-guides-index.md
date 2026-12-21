@@ -15,6 +15,7 @@ This is an index of the PM guides in this folder.
 
 ## Tests and checks
 
+- [A test repair was refused: the failing test file is in neither the Task's lists](pm-test-repair-scope-missing.md)
 - [CI failure outside the pull request scope](pm-ci-failure-outside-pr-scope.md)
 - [The hosted test start is waiting: its run is not listed](pm-hosted-test-start-waiting.md)
 - [The Mac check ends without a result: no Mac runner](pm-mac-capacity-cancel.md)
