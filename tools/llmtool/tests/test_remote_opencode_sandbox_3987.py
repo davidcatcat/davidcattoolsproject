@@ -155,7 +155,7 @@ class _OpenCodeCase(unittest.TestCase):
             'remote_executable': str(self.cli),
             'remote_dir': str(self.run_dir),
             'expected_executable': '/local/opencode',
-            'opencode_data_dir': str(self.signin_dir),
+            'signin_dir': str(self.signin_dir),
             'opencode_settings': self.settings,
             'prompt': 'do the task\n',
             'sandbox_executable': str(self.tool),
@@ -247,7 +247,7 @@ class VisiblePathsTests(_OpenCodeCase):
             sbx._run_host_script_locally, pw_dir=str(home), env_home=str(home))
 
         _runner, code, out, _err, calls = self._run(
-            opencode_data_dir=str(signin), transport=transport)
+            signin_dir=str(signin), transport=transport)
 
         self.assertEqual((code, out), (0, b'{"ok":true}\n'))
         options, binds, _command = sbx._split_sandbox_argv(calls[-1]['argv'])
@@ -401,7 +401,7 @@ class ClaudeUnchangedTests(unittest.TestCase):
             'claude_stream', 'launch_record_path',
         })
         self.assertIs(payload['claude_stream'], True)
-        self.assertNotIn('opencode_data_dir', payload)
+        self.assertNotIn('signin_dir', payload)
         self.assertNotIn('opencode_settings_b64', payload)
         self.assertNotIn('stdin_b64', payload)
 
@@ -487,15 +487,15 @@ class RefusalTests(unittest.TestCase):
             'expected_executable': '/local/opencode',
         }
         cases = (
-            {'opencode_data_dir': '/srv/opencode'},
+            {'signin_dir': '/srv/opencode'},
             {'opencode_settings': self.settings, 'prompt': 'hi'},
-            {'opencode_data_dir': '/srv/opencode',
+            {'signin_dir': '/srv/opencode',
              'opencode_settings': self.settings},
-            {'opencode_data_dir': '/srv/opencode', 'prompt': 'hi'},
-            {'opencode_data_dir': '/srv/opencode',
+            {'signin_dir': '/srv/opencode', 'prompt': 'hi'},
+            {'signin_dir': '/srv/opencode',
              'opencode_settings': self.settings, 'prompt': 'hi',
              'config_dir': '/srv/claude'},
-            {'opencode_data_dir': '/srv/data',
+            {'signin_dir': '/srv/data',
              'opencode_settings': self.settings, 'prompt': 'hi'},
         )
         for kwargs in cases:
@@ -544,7 +544,7 @@ class RemoteDeveloperWiringTests(unittest.TestCase):
         self.assertEqual(dir_t.ops, ['prepare', 'collect', 'remove'])
         self.assertEqual(len(captured), 1)
         payload = _payload(captured[0])
-        self.assertEqual(payload['opencode_data_dir'], '/srv/opencode')
+        self.assertEqual(payload['signin_dir'], '/srv/opencode')
         self.assertNotIn('config_dir', payload)
         self.assertEqual(
             base64.b64decode(payload['opencode_settings_b64']),

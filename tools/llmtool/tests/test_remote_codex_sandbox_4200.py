@@ -89,7 +89,7 @@ class _CodexCase(unittest.TestCase):
             'remote_executable': str(self.cli),
             'remote_dir': str(self.run_dir),
             'expected_executable': '/local/codex',
-            'codex_home': str(self.codex_home),
+            'bound_state_dir': str(self.codex_home),
             'prompt': CODEX_PROMPT,
             'sandbox_executable': str(self.tool),
             'transport': self._transport,
@@ -118,15 +118,15 @@ class CodexRunTests(_CodexCase):
         # Host payload: the Codex home as named, the prompt for the input,
         # the caller's own stream bounds, and no other kind's values.
         payload = _payload(self.scripts[0])
-        self.assertEqual(payload['codex_home'], str(self.codex_home))
+        self.assertEqual(payload['bound_state_dir'], str(self.codex_home))
         self.assertEqual(base64.b64decode(payload['stdin_b64']),
                          CODEX_PROMPT.encode('utf-8'))
         self.assertEqual(payload['args'], CODEX_ARGS)
         self.assertEqual(
             (payload['max_stdout_bytes'], payload['max_stderr_bytes']),
             (4096, 2048))
-        for name in ('config_dir', 'claude_stream', 'opencode_data_dir',
-                     'opencode_settings_b64', 'agy_data_dir', 'agy_log_path',
+        for name in ('config_dir', 'claude_stream', 'signin_dir',
+                     'opencode_settings_b64', 'writable_state_dir', 'agy_log_path',
                      'max_log_bytes'):
             self.assertNotIn(name, payload)
 
@@ -162,11 +162,11 @@ class CodexExclusiveTests(_CodexCase):
         other = self.tmp / 'other'
         cases = (
             {'config_dir': str(other)},
-            {'opencode_data_dir': str(other / 'opencode')},
+            {'signin_dir': str(other / 'opencode')},
             {'opencode_settings': {'model': 'opencode/test-free'}},
-            {'opencode_data_dir': str(other / 'opencode'),
+            {'signin_dir': str(other / 'opencode'),
              'opencode_settings': {'model': 'opencode/test-free'}},
-            {'agy_data_dir': str(other)},
+            {'writable_state_dir': str(other)},
             {'prompt': None},
         )
         for overrides in cases:
@@ -186,7 +186,7 @@ class CodexUnsafeHomeTests(_CodexCase):
         for value in ('relative/codex', '/srv/co\ndex', '/', '/srv/codex/'):
             with self.subTest(value=value):
                 with self.assertRaises(RouteError) as ctx:
-                    self._runner(codex_home=value, transport=_Recorder())
+                    self._runner(bound_state_dir=value, transport=_Recorder())
                 self.assertEqual(ctx.exception.code, rrp.REMOTE_TARGET_INVALID)
 
     def test_home_in_the_run_directory_is_refused_by_the_host_plan(self):
@@ -197,7 +197,7 @@ class CodexUnsafeHomeTests(_CodexCase):
         holds_run = self.tmp / 'host'
         for value in (inside, named_inside, holds_run):
             with self.subTest(value=value.name):
-                runner = self._runner(codex_home=str(value))
+                runner = self._runner(bound_state_dir=str(value))
                 with self.assertRaises(RouteError) as ctx:
                     runner(['/local/codex', *CODEX_ARGS], '/local/d6', {}, 30)
                 self.assertEqual(ctx.exception.code, rrp.REMOTE_SANDBOX_REFUSED)

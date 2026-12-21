@@ -110,7 +110,7 @@ class AgyStartAndLogTests(unittest.TestCase):
             remote_executable=str(self.cli),
             remote_dir=str(self.run_dir),
             expected_executable='/local/agy',
-            agy_data_dir=str(self.agy_dir),
+            writable_state_dir=str(self.agy_dir),
             sandbox_executable=str(self.tool),
             transport=sbx._run_host_script_locally,
         )
@@ -169,11 +169,11 @@ class AgyStartAndLogTests(unittest.TestCase):
         self.assertTrue(result['ok'], result)
         self.assertEqual(result['result'][:2], (0, b'ok'))
         payload = _payload(captured[0])
-        self.assertEqual(payload['agy_data_dir'], '/srv/agy')
+        self.assertEqual(payload['writable_state_dir'], '/srv/agy')
         self.assertEqual(payload['agy_log_path'], 'agy.log')
         self.assertEqual(payload['args'], AGY_ARGS)
         self.assertNotIn('config_dir', payload)
-        self.assertNotIn('opencode_data_dir', payload)
+        self.assertNotIn('signin_dir', payload)
         self.assertNotIn('opencode_settings_b64', payload)
         self.assertNotIn('stdin_b64', payload)
 
@@ -251,7 +251,7 @@ class AgyStartAndLogTests(unittest.TestCase):
             remote_executable='/usr/local/bin/agy',
             remote_dir=str(self.run_dir),
             expected_executable='/local/agy',
-            agy_data_dir=str(self.agy_dir),
+            writable_state_dir=str(self.agy_dir),
             sandbox_executable=str(self.tool),
             transport=calls,
         )
@@ -303,7 +303,7 @@ class AgyVisiblePathsTests(unittest.TestCase):
             remote_executable=str(self.cli),
             remote_dir=str(self.run_dir),
             expected_executable='/local/agy',
-            agy_data_dir=str(self.agy_dir),
+            writable_state_dir=str(self.agy_dir),
             sandbox_executable=str(self.tool),
             transport=transport,
         )
@@ -374,7 +374,7 @@ class OtherRoutesUnchangedTests(unittest.TestCase):
             else:
                 signin = root / 'opencode'
                 signin.mkdir()
-                kwargs['opencode_data_dir'] = str(signin)
+                kwargs['signin_dir'] = str(signin)
                 kwargs['opencode_settings'] = {'model': 'opencode/test-free'}
                 kwargs['prompt'] = 'do the task'
             runner = rrp.build_remote_runner(**kwargs)
@@ -493,17 +493,17 @@ class AgyRefusalTests(unittest.TestCase):
             'expected_executable': '/local/agy',
         }
         cases = (
-            ({'agy_data_dir': '/srv/agy', 'config_dir': '/srv/claude'},
+            ({'writable_state_dir': '/srv/agy', 'config_dir': '/srv/claude'},
              rrp.REMOTE_RUN_INVALID),
-            ({'agy_data_dir': '/srv/agy', 'opencode_data_dir': '/srv/opencode',
+            ({'writable_state_dir': '/srv/agy', 'signin_dir': '/srv/opencode',
               'opencode_settings': {}, 'prompt': 'do the task'},
              rrp.REMOTE_RUN_INVALID),
-            ({'agy_data_dir': '/srv/agy', 'opencode_settings': {},
+            ({'writable_state_dir': '/srv/agy', 'opencode_settings': {},
               'prompt': 'do the task'}, rrp.REMOTE_RUN_INVALID),
-            ({'agy_data_dir': '/srv/agy', 'prompt': 'do the task'},
+            ({'writable_state_dir': '/srv/agy', 'prompt': 'do the task'},
              rrp.REMOTE_RUN_INVALID),
-            ({'agy_data_dir': 'relative/agy'}, rrp.REMOTE_TARGET_INVALID),
-            ({'agy_data_dir': '/'}, rrp.REMOTE_TARGET_INVALID),
+            ({'writable_state_dir': 'relative/agy'}, rrp.REMOTE_TARGET_INVALID),
+            ({'writable_state_dir': '/'}, rrp.REMOTE_TARGET_INVALID),
         )
         for kwargs, code in cases:
             with self.subTest(kwargs=sorted(kwargs)):

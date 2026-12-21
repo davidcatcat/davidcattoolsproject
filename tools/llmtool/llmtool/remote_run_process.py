@@ -638,16 +638,23 @@ def _config_protection(cfg_real, run_real, exposes_protected):
     return args
 
 
-def _sandbox_plan(remote_dir, config_dir, executable, opencode_data_dir=None,
-                  opencode_settings=None, agy_data_dir=None, codex_home=None):
+def _sandbox_plan(remote_dir, config_dir, executable, signin_dir=None,
+                  opencode_settings=None, writable_state_dir=None,
+                  bound_state_dir=None):
     home = _login_home()
     if home is None:
         return None
     run_real = os.path.realpath(remote_dir)
     cfg_real = os.path.realpath(config_dir) if config_dir is not None else None
-    oc_real = os.path.realpath(opencode_data_dir) if opencode_data_dir is not None else None
-    agy_real = os.path.realpath(agy_data_dir) if agy_data_dir is not None else None
-    codex_real = os.path.realpath(codex_home) if codex_home is not None else None
+    oc_real = os.path.realpath(signin_dir) if signin_dir is not None else None
+    agy_real = (
+        os.path.realpath(writable_state_dir)
+        if writable_state_dir is not None else None
+    )
+    codex_real = (
+        os.path.realpath(bound_state_dir)
+        if bound_state_dir is not None else None
+    )
     cli_real = os.path.realpath(executable)
     try:
         cli_info = os.stat(cli_real)
@@ -754,7 +761,7 @@ def _sandbox_plan(remote_dir, config_dir, executable, opencode_data_dir=None,
         # As for the config directory, the Codex home as named must not lie
         # in the writable run directory either (a name there could be
         # replaced from inside the sandbox).
-        named = os.path.normpath(os.path.abspath(codex_home))
+        named = os.path.normpath(os.path.abspath(bound_state_dir))
         for top in (run_real, os.path.normpath(os.path.abspath(remote_dir))):
             if _within(named, top) or _within(top, named):
                 return None
@@ -1717,11 +1724,11 @@ def _main():
     executable = payload['executable']
     remote_dir = payload['dir']
     config_dir = payload.get('config_dir')
-    opencode_data_dir = payload.get('opencode_data_dir')
+    signin_dir = payload.get('signin_dir')
     opencode_settings_b64 = payload.get('opencode_settings_b64')
-    agy_data_dir = payload.get('agy_data_dir')
+    writable_state_dir = payload.get('writable_state_dir')
     agy_log_path = payload.get('agy_log_path')
-    codex_home = payload.get('codex_home')
+    bound_state_dir = payload.get('bound_state_dir')
     max_log_bytes = payload.get('max_log_bytes')
     stdin_b64 = payload.get('stdin_b64')
     launch_record_path = payload.get('launch_record_path')
@@ -1786,8 +1793,8 @@ def _main():
         _write_frame(b'R SANDBOX_UNAVAILABLE\n')
         return 0
     plan = _sandbox_plan(
-        remote_dir, config_dir, executable, opencode_data_dir, opencode_settings,
-        agy_data_dir, codex_home)
+        remote_dir, config_dir, executable, signin_dir, opencode_settings,
+        writable_state_dir, bound_state_dir)
     if plan is None:
         _write_frame(b'R SANDBOX_REFUSED\n')
         return 0
@@ -1803,7 +1810,7 @@ def _main():
         # The CLI gets the resolved config path, the one the plan binds and
         # protects, never the name as given (#3915 F1).
         host_env['CLAUDE_CONFIG_DIR'] = cfg_real
-    if opencode_data_dir is not None:
+    if signin_dir is not None:
         # OpenCode reads its sign-in from $XDG_DATA_HOME/opencode, which the
         # plan binds to the host entry's directory, and its Task settings from
         # the read-only file; project and host settings are disabled so only
@@ -1818,11 +1825,11 @@ def _main():
         host_env['OPENCODE_FILEWATCHER_DISABLE'] = '1'
         host_env['NO_COLOR'] = '1'
         host_env['TERM'] = 'dumb'
-    if agy_data_dir is not None:
+    if writable_state_dir is not None:
         # AGY keeps its sign-in and its own state under AGY_HOME. It is given
         # the resolved directory the plan bounds, never the login home.
-        host_env['AGY_HOME'] = os.path.realpath(agy_data_dir)
-    if codex_home is not None:
+        host_env['AGY_HOME'] = os.path.realpath(writable_state_dir)
+    if bound_state_dir is not None:
         # Codex keeps its sign-in and state under CODEX_HOME, which names the
         # fixed sandbox path the plan binds the caller's Codex home to.
         host_env['CODEX_HOME'] = SANDBOX_CODEX_HOME
@@ -2138,7 +2145,7 @@ def _main():
         if agy_log_path is not None:
             log_data = _read_agy_log(
                 agy_log_path, os.path.realpath(remote_dir),
-                os.path.realpath(agy_data_dir) if agy_data_dir is not None else None,
+                os.path.realpath(writable_state_dir) if writable_state_dir is not None else None,
                 max_log_bytes if type(max_log_bytes) is int else 0)
             if log_data is not None:
                 _write_frame(f'G {len(log_data)}\n'.encode('ascii') + log_data)
@@ -2337,7 +2344,7 @@ def _agy_prompt_bytes(argv: Sequence[str]) -> bytes | None:
     return None
 
 
-def _validate_agy_log_path(value: Any, remote_dir: str, agy_data_dir: str) -> tuple[str, str | None]:
+def _validate_agy_log_path(value: Any, remote_dir: str, writable_state_dir: str) -> tuple[str, str | None]:
     """Refuse a log path that is not a safe file in the run or AGY directory.
 
     Returns the path as given and, when it names a file inside the run
@@ -2348,7 +2355,7 @@ def _validate_agy_log_path(value: Any, remote_dir: str, agy_data_dir: str) -> tu
             any(ord(ch) < 32 or ord(ch) == 127 for ch in value)):
         raise RouteError(REMOTE_RUN_INVALID)
     run_real = os.path.realpath(remote_dir)
-    agy_real = os.path.realpath(agy_data_dir)
+    agy_real = os.path.realpath(writable_state_dir)
     if os.path.isabs(value):
         resolved = os.path.realpath(os.path.normpath(value))
         if _path_within(resolved, agy_real):
@@ -3080,10 +3087,10 @@ def build_remote_runner(
     remote_dir: str,
     expected_executable: str,
     config_dir: str | None = None,
-    opencode_data_dir: str | None = None,
+    signin_dir: str | None = None,
     opencode_settings: Mapping[str, Any] | None = None,
-    agy_data_dir: str | None = None,
-    codex_home: str | None = None,
+    writable_state_dir: str | None = None,
+    bound_state_dir: str | None = None,
     prompt: str | bytes | None = None,
     port: int | None = None,
     max_stdout_bytes: int = MAX_STDOUT_BYTES,
@@ -3119,7 +3126,7 @@ def build_remote_runner(
     unconfined fallback. After each call ``runner.last_launch_state`` names
     the launch state.
 
-    An OpenCode run is requested by giving ``opencode_data_dir`` (the
+    An OpenCode run is requested by giving ``signin_dir`` (the
     account's sign-in directory on the host; its basename must be
     ``opencode``), ``opencode_settings`` (the Task's settings) and
     ``prompt`` together; ``config_dir`` must then be omitted. Its sandbox
@@ -3134,11 +3141,11 @@ def build_remote_runner(
     names that settings directory and disables project and host OpenCode
     settings.
 
-    An AGY run is requested by giving ``agy_data_dir``, the one directory the
-    caller's host entry names, and by omitting ``config_dir`` and every
-    OpenCode value. Its sandbox binds that directory writable in place, so the
-    CLI's sign-in and state stay in it, and the host environment sets
-    ``AGY_HOME`` to the resolved directory. The CLI's own arguments (its
+    An AGY run is requested by giving ``writable_state_dir``, the one
+    directory the caller's host entry names, and by omitting ``config_dir``
+    and every OpenCode value. Its sandbox binds that directory writable in
+    place, so the CLI's sign-in and state stay in it, and the host environment
+    sets ``AGY_HOME`` to the resolved directory. The CLI's own arguments (its
     prompt and ``--log-file`` among them) are passed through unchanged, and it
     still gets no input. The ``--log-file`` path must be a relative file under
     the run directory or an absolute file in the AGY directory. After the CLI
@@ -3146,11 +3153,12 @@ def build_remote_runner(
     (``runner.last_log``); a log written in the run directory is removed there
     so it is not collected as Developer work.
 
-    A Codex run is requested by giving ``codex_home`` (the account's Codex
-    home on the host) and ``prompt``, and by omitting ``config_dir``, every
-    OpenCode value and ``agy_data_dir`` (#4200). Its sandbox binds that
-    directory writable at the one fixed path ``SANDBOX_CODEX_HOME``, never at
-    its host path, and the host environment sets ``CODEX_HOME`` to that path.
+    A Codex run is requested by giving ``bound_state_dir`` (the account's
+    Codex home on the host) and ``prompt``, and by omitting ``config_dir``,
+    every OpenCode value and ``writable_state_dir`` (#4200). Its sandbox binds
+    that directory writable at the one fixed path ``SANDBOX_CODEX_HOME``,
+    never at its host path, and the host environment sets ``CODEX_HOME`` to
+    that path.
     The CLI gets the prompt on its input through the same private prompt file
     an OpenCode run uses. The directory is only bound: nothing in llmtool
     opens, reads, copies or logs its content. The stream bounds are the
@@ -3206,45 +3214,45 @@ def build_remote_runner(
         _validate_remote_path(config_dir, allow_slash_only=False)
         if config_dir is not None else None
     )
-    valid_opencode_data_dir = (
-        _validate_remote_path(opencode_data_dir, allow_slash_only=False)
-        if opencode_data_dir is not None else None
+    valid_signin_dir = (
+        _validate_remote_path(signin_dir, allow_slash_only=False)
+        if signin_dir is not None else None
     )
-    if (valid_opencode_data_dir is not None and
-            valid_opencode_data_dir.rsplit('/', 1)[-1] != OPENCODE_SIGNIN_DIR_NAME):
+    if (valid_signin_dir is not None and
+            valid_signin_dir.rsplit('/', 1)[-1] != OPENCODE_SIGNIN_DIR_NAME):
         # OpenCode's sign-in is always the `opencode` child of its data home;
         # a parent directory would export unrelated data (#3987 F1/F2).
         raise RouteError(REMOTE_RUN_INVALID)
-    valid_agy_data_dir = (
-        _validate_remote_path(agy_data_dir, allow_slash_only=False)
-        if agy_data_dir is not None else None
+    valid_writable_state_dir = (
+        _validate_remote_path(writable_state_dir, allow_slash_only=False)
+        if writable_state_dir is not None else None
     )
-    valid_codex_home = (
-        _validate_remote_path(codex_home, allow_slash_only=False)
-        if codex_home is not None else None
+    valid_bound_state_dir = (
+        _validate_remote_path(bound_state_dir, allow_slash_only=False)
+        if bound_state_dir is not None else None
     )
     # A Codex run names only its own home and carries the prompt (#4200).
     codex_requested = remote_run_codex_kind.check_codex_request(
-        codex_home=valid_codex_home,
+        bound_state_dir=valid_bound_state_dir,
         config_dir=valid_config_dir,
-        opencode_data_dir=valid_opencode_data_dir,
+        signin_dir=valid_signin_dir,
         opencode_settings=opencode_settings,
-        agy_data_dir=valid_agy_data_dir,
+        writable_state_dir=valid_writable_state_dir,
         prompt=prompt,
     )
     opencode_requested = (
-        valid_opencode_data_dir is not None or
+        valid_signin_dir is not None or
         opencode_settings is not None or
         (prompt is not None and not codex_requested)
     )
-    agy_requested = valid_agy_data_dir is not None
+    agy_requested = valid_writable_state_dir is not None
     if agy_requested and (valid_config_dir is not None or opencode_requested):
         # An AGY run names its own one directory and no other CLI's state.
         raise RouteError(REMOTE_RUN_INVALID)
     opencode_settings_bytes = None
     prompt_bytes = None
     if opencode_requested:
-        if valid_opencode_data_dir is None or valid_config_dir is not None:
+        if valid_signin_dir is None or valid_config_dir is not None:
             raise RouteError(REMOTE_RUN_INVALID)
         opencode_settings_bytes = _encode_opencode_settings(opencode_settings)
         prompt_bytes = _validate_prompt(prompt)
@@ -3317,7 +3325,7 @@ def build_remote_runner(
             # before any connection, and must stay inside the run or AGY
             # directory the host entry names.
             valid_agy_log_path, valid_agy_log_relative = _validate_agy_log_path(
-                _agy_log_argument(list(argv)), valid_dir, valid_agy_data_dir)
+                _agy_log_argument(list(argv)), valid_dir, valid_writable_state_dir)
             agy_prompt_bytes = _agy_prompt_bytes(list(argv))
             runner.last_log_path = valid_agy_log_path
             runner.last_log_relative = valid_agy_log_relative
@@ -3363,8 +3371,8 @@ def build_remote_runner(
             payload['claude_commands'] = True
         if valid_config_dir is not None:
             payload['config_dir'] = valid_config_dir
-        if valid_opencode_data_dir is not None:
-            payload['opencode_data_dir'] = valid_opencode_data_dir
+        if valid_signin_dir is not None:
+            payload['signin_dir'] = valid_signin_dir
             if _opencode_commands_allowed(json.loads(opencode_settings_bytes)):
                 # Only the Task's own command allow rule, after the deny-all
                 # rule, makes the host keep command evidence.
@@ -3372,19 +3380,19 @@ def build_remote_runner(
             payload['opencode_settings_b64'] = base64.b64encode(
                 opencode_settings_bytes).decode('ascii')
             payload['stdin_b64'] = base64.b64encode(prompt_bytes).decode('ascii')
-        if valid_agy_data_dir is not None:
+        if valid_writable_state_dir is not None:
             # The prompt of an AGY run travels in the caller's own arguments,
             # never in a hold record, refusal or result llmtool writes.
-            payload['agy_data_dir'] = valid_agy_data_dir
+            payload['writable_state_dir'] = valid_writable_state_dir
         if valid_agy_log_path is not None:
             # The host reads the bounded log after the CLI exits and returns
             # it in its own frame; the log is not collected as Developer work.
             payload['agy_log_path'] = valid_agy_log_path
             payload['max_log_bytes'] = MAX_AGY_LOG_BYTES
-        if valid_codex_home is not None:
+        if valid_bound_state_dir is not None:
             # The host binds this path at the fixed sandbox path; the prompt
             # reaches the CLI on its input through the private prompt file.
-            payload['codex_home'] = valid_codex_home
+            payload['bound_state_dir'] = valid_bound_state_dir
             payload['stdin_b64'] = base64.b64encode(prompt_bytes).decode('ascii')
         if valid_launch_record_path is not None:
             payload['launch_record_path'] = valid_launch_record_path

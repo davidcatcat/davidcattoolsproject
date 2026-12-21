@@ -197,7 +197,7 @@ class RemoteSuccessTests(_RemoteCase):
 
         payload = proc_t.runs[0]
         self.assertEqual(payload['executable'], REMOTE_EXECUTABLE)
-        self.assertEqual(payload['opencode_data_dir'], REMOTE_SIGNIN_DIR)
+        self.assertEqual(payload['signin_dir'], REMOTE_SIGNIN_DIR)
         self.assertNotIn('config_dir', payload)
         self.assertEqual(payload['args'], [
             'run', '--standalone', '--model', MODEL, '--agent', AGENT,
