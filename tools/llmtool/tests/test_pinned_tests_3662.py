@@ -8,13 +8,15 @@ no Git, network, EC2 or Reviewer process runs.
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from llmtool import pinned_tests, remote_test, task_advance
+from llmtool import pinned_scan_once, pinned_tests, remote_test, task_advance
+from llmtool.test_profile import TestProfile
 from llmtool.task_store import _json_bytes
 
 BASE = 'a' * 40
@@ -632,6 +634,128 @@ class PendingCompletionPinnedTests(unittest.TestCase):
         self.assertEqual(result['result'], 'ADMISSION_DENIED')
         self.assertEqual(result['code'], 'MODULE_NOT_ADMITTED')
         self.assertEqual(sent, [])
+
+
+class PinnedScanOnceTests(unittest.TestCase):
+    """Per-scan reuse of complete pinned searches via remote_required_modules."""
+
+    def _task_with_common(self, common_dir, *, task_id='1' * 32, executor='executor-1'):
+        value = record()
+        value['task_id'] = task_id
+        value['completion'] = {
+            'executor_task_id': executor,
+            'evidence': {'common_dir': common_dir},
+        }
+        return value
+
+    def _reg(self, root='/repo/task', base=BASE, head=HEAD):
+        return SimpleNamespace(root=root, source_sha=base, result_sha=head)
+
+    def test_same_root_base_head_and_profile_searches_once_per_scan(self):
+        with tempfile.TemporaryDirectory() as common_dir:
+            task1 = self._task_with_common(common_dir, task_id='1' * 32)
+            task2 = self._task_with_common(common_dir, task_id='2' * 32)
+            other_head = 'c' * 40
+            profile1 = TestProfile((
+                (re.compile(r'tools/llmtool/tests/test_[A-Za-z0-9_]+\.py\Z'), 'unittest'),
+            ))
+            profile2 = TestProfile((
+                (re.compile(r'tools/llmtool/tests/test_other_[A-Za-z0-9_]+\.py\Z'), 'unittest'),
+            ))
+            calls = []
+
+            def search(root, base, head, *, profile=None):
+                calls.append((root, base, head, profile))
+                return (PINNED,), None
+
+            with mock.patch.object(remote_test, 'read_d6_registration',
+                                   return_value=self._reg()), \
+                    mock.patch.object(task_advance, '_pinned_test_modules_for_repo',
+                                      side_effect=search), \
+                    mock.patch.object(remote_test, '_remote_test_profile',
+                                      return_value=profile1):
+                with pinned_scan_once.scan():
+                    first = remote_test.remote_required_modules(task1)
+                    second = remote_test.remote_required_modules(task2)
+                    self.assertEqual(first, second)
+                    self.assertEqual(first, (DECLARED, PINNED))
+                    self.assertEqual(len(calls), 1)
+
+                    # A different head or profile in the same scan searches again.
+                    with mock.patch.object(remote_test, 'read_d6_registration',
+                                           return_value=self._reg(head=other_head)):
+                        remote_test.remote_required_modules(task1)
+                    self.assertEqual(len(calls), 2)
+
+                    with mock.patch.object(remote_test, '_remote_test_profile',
+                                           return_value=profile2):
+                        remote_test.remote_required_modules(task1)
+                    self.assertEqual(len(calls), 3)
+
+    def test_incomplete_and_unknown_answers_are_never_kept(self):
+        with tempfile.TemporaryDirectory() as common_dir:
+            task = self._task_with_common(common_dir)
+            answers = iter([
+                (None, task_advance.PINNED_TESTS_INCOMPLETE),
+                (None, None),
+                ((PINNED,), None),
+            ])
+            calls = []
+
+            def search(root, base, head, *, profile=None):
+                calls.append((root, base, head))
+                return next(answers)
+
+            with mock.patch.object(remote_test, 'read_d6_registration',
+                                   return_value=self._reg()), \
+                    mock.patch.object(task_advance, '_pinned_test_modules_for_repo',
+                                      side_effect=search):
+                with pinned_scan_once.scan():
+                    self.assertIsNone(remote_test.remote_required_modules(task))
+                    self.assertIsNone(remote_test.remote_required_modules(task))
+                    self.assertEqual(remote_test.remote_required_modules(task),
+                                     (DECLARED, PINNED))
+                    self.assertEqual(remote_test.remote_required_modules(task),
+                                     (DECLARED, PINNED))
+            self.assertEqual(len(calls), 3)
+
+    def test_nothing_kept_outside_scan_or_after_scan_ends(self):
+        with tempfile.TemporaryDirectory() as common_dir:
+            task = self._task_with_common(common_dir)
+            calls = []
+
+            def search(root, base, head, *, profile=None):
+                calls.append((root, base, head))
+                return (PINNED,), None
+
+            with mock.patch.object(remote_test, 'read_d6_registration',
+                                   return_value=self._reg()), \
+                    mock.patch.object(task_advance, '_pinned_test_modules_for_repo',
+                                      side_effect=search):
+                # Outside any scan, every call searches.
+                remote_test.remote_required_modules(task)
+                remote_test.remote_required_modules(task)
+                self.assertEqual(len(calls), 2)
+
+                # Inside a scan, the second call reuses the first.
+                with pinned_scan_once.scan():
+                    remote_test.remote_required_modules(task)
+                    remote_test.remote_required_modules(task)
+                self.assertEqual(len(calls), 3)
+
+                # After the scan ends normally, the next call searches again.
+                remote_test.remote_required_modules(task)
+                self.assertEqual(len(calls), 4)
+
+                # After a scan ends by an error, nothing is kept either.
+                with self.assertRaises(RuntimeError):
+                    with pinned_scan_once.scan():
+                        remote_test.remote_required_modules(task)
+                        raise RuntimeError('synthetic scan error')
+                self.assertEqual(len(calls), 5)
+
+                remote_test.remote_required_modules(task)
+                self.assertEqual(len(calls), 6)
 
 
 if __name__ == '__main__':

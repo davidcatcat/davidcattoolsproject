@@ -78,7 +78,7 @@ import os
 import re
 from datetime import datetime, timedelta, timezone
 
-from . import worker_availability, worker_dispatch
+from . import pinned_scan_once, worker_availability, worker_dispatch
 from .task_index import record_key
 from .task_store import _developer_timeout_max_seconds, valid_merged_into
 
@@ -583,10 +583,11 @@ def _scan_records(store, memo):
     final check, so a summary of a replaced record is never used. Raises when
     no pass is stable.
     """
-    for _ in range(_SCAN_ATTEMPTS):
-        keys, busy, gw_agent, finished, running, needs, unreadable = _scan_pass(store, memo)
-        if _unchanged(store, keys):
-            return busy, gw_agent, _route_runs(finished), running, needs, unreadable
+    with pinned_scan_once.scan():
+        for _ in range(_SCAN_ATTEMPTS):
+            keys, busy, gw_agent, finished, running, needs, unreadable = _scan_pass(store, memo)
+            if _unchanged(store, keys):
+                return busy, gw_agent, _route_runs(finished), running, needs, unreadable
     raise OSError('Task records kept changing')
 
 
