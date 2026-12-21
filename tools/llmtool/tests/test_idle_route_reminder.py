@@ -89,6 +89,8 @@ class _Case(unittest.TestCase):
                                       'HOME': str(self.base / 'home')})
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         # Route -> refusal code; a route that is not listed is ALLOWED.
         self.policy = {}
         gate = patch('llmtool.worker_dispatch.evaluate', side_effect=self._evaluate)

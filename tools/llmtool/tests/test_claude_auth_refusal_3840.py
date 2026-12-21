@@ -248,6 +248,7 @@ class _Harness(unittest.TestCase):
         })
         environment.start()
         self.addCleanup(environment.stop)
+        os.environ.pop('XDG_STATE_HOME', None)
         self.d6s = {}
         self.use_store('tasks')
 
@@ -1075,6 +1076,7 @@ class AuthRefusalRetryStartTests(wired.TaskRetryStartTests):
         })
         environment.start()
         self.addCleanup(environment.stop)
+        os.environ.pop('XDG_STATE_HOME', None)
 
     def auth_refused(self, record):
         failed = dict(record['developer'], error_code=_AUTH,

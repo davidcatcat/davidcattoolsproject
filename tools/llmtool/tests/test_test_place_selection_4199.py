@@ -36,6 +36,7 @@ class ExactHeadTests(unittest.TestCase):
         env = patch.dict(os.environ, HOME=temp.name, XDG_STATE_HOME=str(Path(temp.name) / 'state'))
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
         self.root = backend.default_config_path().parent
         self.root.mkdir(parents=True)
         self.store = line.Store()

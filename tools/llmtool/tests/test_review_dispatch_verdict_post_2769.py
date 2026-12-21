@@ -45,6 +45,8 @@ class ReviewDispatchVerdictPostTests(unittest.TestCase):
         })
         env_patch.start()
         self.addCleanup(env_patch.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         worker_policy_fixture.install(self)
         self.store = TaskStore(self.home / 'tasks')
         self.post_dir = self.home / 'posts'

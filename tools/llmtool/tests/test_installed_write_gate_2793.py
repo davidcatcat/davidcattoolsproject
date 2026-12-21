@@ -86,6 +86,7 @@ class InstalledWriteGateTests(unittest.TestCase):
                             'XDG_CONFIG_HOME': str(self.home / '.config'),
                             'LLMTOOL_ALLOW_STALE_SOURCE': '1',
                         }):
+                    os.environ.pop('XDG_STATE_HOME', None)
                     code, out, err = self._call(argv, refusal)
                 self.assertEqual(code, 1)
                 self.assertEqual(out, '')

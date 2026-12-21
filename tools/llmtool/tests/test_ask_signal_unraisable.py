@@ -88,6 +88,7 @@ class AskSignalUnraisableTests(unittest.TestCase):
             env = dict(os.environ, HOME=str(home), LLMTOOL_HOME=str(temp / 'state'),
                        PYTHONPATH=os.pathsep.join((str(TOOL), str(Path(yaml.__file__).resolve().parent.parent))))
             env.pop('XDG_CONFIG_HOME', None)
+            env.pop('XDG_STATE_HOME', None)
             return subprocess.run([sys.executable, '-B', '-c', SCRIPT, mode], cwd=str(TOOL), env=env,
                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
 

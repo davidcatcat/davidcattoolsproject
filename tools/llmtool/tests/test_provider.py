@@ -442,6 +442,7 @@ class ProviderTests(unittest.TestCase):
                     'HOME': directory,
                     'XDG_CONFIG_HOME': str(Path(directory) / '.config'),
                 }):
+            os.environ.pop('XDG_STATE_HOME', None)
             user = user_config_path(directory)
             user.parent.mkdir(parents=True)
             user.write_bytes(example.read_bytes())
