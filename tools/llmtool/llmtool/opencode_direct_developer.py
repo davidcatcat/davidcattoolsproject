@@ -1431,7 +1431,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
         workflow_grant_base_commit=None, workflow_grant_issue=None,
         host_entry=None, head_sha=None, ref=None, account_name=None,
         dir_transport=None, process_transport=None, more_host_entries=(),
-        overflow_to_local=False, remote_commands=False, selection=None, record_decision=None):
+        overflow_to_local=False, selection=None, record_decision=None):
     """Invoke one bounded OpenCode run in the existing D6 task worktree.
 
     timeout_seconds None uses the opencode route default_timeout; a given value
@@ -1468,8 +1468,10 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
     raising that refusal. The proof is unchanged: any attempt that launched or
     may have launched ends the call.
 
-    Legacy remote_commands applies to hosts only. Each deployment host must
-    prove its own command request. Both paths keep the source screen.
+    The command tool on a host comes from the selection's decision or the
+    host's proof points; each deployment host must prove its own command
+    request. Without either, commands stay off. Both paths keep the source
+    screen.
 
     delivered_callback (optional, no arguments) is called once at the delivery
     boundary (#1502 WP-F design section 2.2 step 5): after os.write has
@@ -1513,8 +1515,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
         if decision is not None and decision.refusal:
             record_decision(decision)
             _reject(decision.refusal)
-        wanted = (decision.enabled if decision is not None else
-                  bool(points) or (position < len(hosts) and remote_commands is True))
+        wanted = decision.enabled if decision is not None else bool(points)
         if wanted and sources_ok is None:
             sources_ok = _command_sources_ok(root, head_sha)
         withheld = COMMANDS_WITHHELD_CODE if wanted and not sources_ok else None

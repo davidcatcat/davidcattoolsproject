@@ -9,6 +9,8 @@ import unittest
 from unittest.mock import patch
 
 from llmtool import claude_run_commands as bounds
+from llmtool import deployment_setting
+from llmtool import developer_place_selection as place_selection
 from llmtool import opencode_run_commands as commands
 from llmtool import remote_developer_run, remote_run_result, task_completion, task_store
 from llmtool.developer_place_selection import NEEDS_PROOF
@@ -23,6 +25,26 @@ import test_remote_run_dir_3718 as directory
 # #4139: the permission action the installed CLI's version 2 settings know for
 # running a command. The stream events below still use the earlier tool name.
 BASH = {'action': 'shell', 'resource': '*', 'effect': 'allow'}
+# A fixed, non-secret stand-in for the digest of a complete boundary probe.
+_PROBE_DIGEST = hashlib.sha256(b'complete opencode boundary').hexdigest()
+
+
+def commands_on(decisions=None):
+    """Run keywords that turn commands on the way the product does.
+
+    A selection whose own decision for the first named host is on, as after a
+    complete boundary probe there; every other position keeps the default off
+    answer. ``decisions`` (optional) collects what the run records.
+    """
+    evidence = deployment_setting.BoundaryEvidence(
+        'first', 'opencode', 'place', _PROBE_DIGEST, writes_confined=True,
+        reads_confined=True, git_protected=True, network_confined=True,
+        probe_verified=True)
+    decision = place_selection.Decision(
+        'deployment', evidence, deployment_setting.Ability('on', 'place', _PROBE_DIGEST))
+    recorded = [] if decisions is None else decisions
+    return dict(selection=place_selection.Selection('opencode', first=decision),
+                record_decision=lambda item, withheld=None: recorded.append((item, withheld)))
 
 
 def _event(command, status='completed', code=0, call='first'):
@@ -55,7 +77,7 @@ class HostTests(remote._RemoteCase):
                   _line(_event('make build', code=2, call='next')) + remote._events())
         with patch.object(task_completion, '_git', return_value=tree) as listing, \
                 patch.object(remote, '_events', return_value=events):
-            result, _, proc = self._run(remote_commands=True)
+            result, _, proc = self._run(**commands_on())
             listing.assert_called_once_with(
                 self.root, ('ls-tree', '-r', '-z', '--full-tree', remote.HEAD))
         expected = json.loads(remote._encoded_settings())
@@ -81,17 +103,22 @@ class HostTests(remote._RemoteCase):
             task_store._check_developer_commands(dict(developer, provider_profile='agy'))
         self.assertEqual(caught.exception.task_store_error_code, 'DEVELOPER_COMMANDS_INVALID')
 
-    def test_no_tool_for_absent_off_or_refused_commit_file(self):
+    def test_no_tool_for_absent_or_refused_commit_file(self):
         extra = self.root / 'extra.txt'
         extra.write_text('committed text')
         tree = _tree(self.root, 'source.py', 'extra.txt')
         os.link(extra, self.root / 'another')
-        for opts in ({}, {'remote_commands': False}, {'remote_commands': True}):
+        for opts in ({}, commands_on()):
             with self.subTest(opts=opts), patch.object(task_completion, '_git', return_value=tree):
                 result, _, proc = self._run(**opts)
                 self.assertIsNone(result.commands)
                 self.assertEqual(base64.b64decode(proc.runs[0]['opencode_settings_b64']),
                                  remote._encoded_settings())
+
+    def test_the_old_option_is_refused_as_unknown(self):
+        with self.assertRaises(TypeError) as caught:
+            self._run(remote_commands=True)
+        self.assertIn('remote_commands', str(caught.exception))
 
     def test_launched_failure_keeps_screened_command_without_output(self):
         tree = _tree(self.root, 'source.py')
@@ -99,7 +126,7 @@ class HostTests(remote._RemoteCase):
                 patch.object(remote, '_events', return_value=_line(_event('make test'))), \
                 patch.object(bounds, 'command_withheld', return_value=True), \
                 self.assertRaises(remote.DirectOpenCodeError) as caught:
-            self._run(remote_commands=True, process_transport=remote._ProcessTransport('failed'))
+            self._run(**commands_on(), process_transport=remote._ProcessTransport('failed'))
         self.assertEqual(caught.exception.commands,
                          [{'command': bounds.WITHHELD, 'end': 'SUCCEEDED'}])
 

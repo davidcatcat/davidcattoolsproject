@@ -8025,10 +8025,10 @@ def _refuse_project_remote_claude(task, route_setting_path=None):
     Reads only the route configuration and the Claude route setting, as the
     Claude delegate does, and starts no program. A Task of no project returns
     at once, so own-repository Tasks go on exactly as on main. A setting that
-    names any remote host (tried before the Mac, ``full_to_mac`` or not)
-    refuses PROJECT_DEVELOPER_ROUTE_UNSUPPORTED. A configuration the delegate
-    would refuse is left to its own later refusal; a refused setting runs
-    nothing either way.
+    names any remote host (tried before the Mac, whether ``overflow_to_local``
+    is on or off) refuses PROJECT_DEVELOPER_ROUTE_UNSUPPORTED. A configuration
+    the delegate would refuse is left to its own later refusal; a refused
+    setting runs nothing either way.
     """
     if type(task) is not dict or task.get('project_id') is None:
         return
@@ -9323,8 +9323,8 @@ def _attach_opencode_run_place(developer, outcome, place_open):
     the name is the first line of ``developer.stderr_excerpt`` (the run's own
     runtime text), above any CLI stderr. ``outcome`` is the run's result or
     error; one that names no place (nothing ran) changes nothing. Without
-    ``place_open`` (a setting that names one host without full_to_mac on,
-    #3987, or the Mac) nothing changes either. Never raises.
+    ``place_open`` (a setting that names one host without overflow_to_local
+    on, #3987, or the Mac) nothing changes either. Never raises.
     """
     if not place_open:
         return
@@ -9445,7 +9445,8 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
     code before any provider run; a remote result is stored under the remote
     run's own code. opencode_direct_developer.run decides the only fallbacks:
     to the next named host (#4028), and to the Mac when every named host is
-    proven unreachable or, with the setting's full_to_mac on, full. A
+    proven unreachable or, with overflow_to_local on from the deployment's
+    overflow, when every named host is full. A
     deployment allows overflow only on full, never on connection failure.
     """
     timeout = _delegate_timeout(args, 'opencode')
@@ -9458,9 +9459,11 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
                    selection.command_need(0) == developer_place_selection.NEEDS_PROOF)
     if defer_first:
         opencode_route, remote_entry = OPENCODE_ROUTE_REMOTE, list(selection.entries)
-        setting_refusal, overflow_to_local, remote_commands = None, selection.overflow_to_local, False
+        setting_refusal, overflow_to_local = None, selection.overflow_to_local
     else:
-        opencode_route, remote_entry, setting_refusal, overflow_to_local, remote_commands = selection.result()
+        # The run decides commands from ``selection`` itself, so the
+        # selection's commands answer is not kept here.
+        opencode_route, remote_entry, setting_refusal, overflow_to_local, _ = selection.result()
     more_entries = []
     if type(remote_entry) is list:
         remote_entry, *more_entries = remote_entry
@@ -9757,7 +9760,6 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
             process_transport=remote_process_transport,
             **({'more_host_entries': tuple(more_entries)} if more_entries else {}),
             selection=selection, record_decision=record_decision,
-            **({'remote_commands': True} if remote_commands else {}),
             **({'overflow_to_local': True} if overflow_to_local else {}))
         run_place.returned(result)
         _attach_run_commands(developer, result)
@@ -11623,8 +11625,9 @@ def _route_runner_takes_keyword(runner, keyword):
 
 
 # #4139: the tool limits of a Claude Developer prompt when the run is sent to a
-# named host with the remote_commands setting on. The same prompt goes to the
-# Mac when every host is full; that run has no command tool and is told so.
+# named host with the run's command decision on from the deployment and proof.
+# The same prompt goes to the Mac when every host is full; that run has no
+# command tool and is told so.
 _CLAUDE_COMMAND_TOOL_LIMITS = (
     'Use your file tools. If a command tool is offered (only on a remote host), you may '
     'use it to build what you need and run the project\'s tests inside your run '
@@ -11729,8 +11732,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     place with nothing launched (remote_no_free_place); any other outcome ends
     the run on that host, and the dispatch gate is re-checked before every
     host call. When every named host has no free place, the run ends as on
-    main under the first host's code, unless the setting carries
-    ``"full_to_mac": "on"`` (#3987 form): then the same request runs on the
+    main under the first host's code, unless ``overflow_to_local`` is on for
+    the selected deployment (#3987): then the same request runs on the
     Mac, as the OpenCode route does: each host was only asked for a free place
     (a host under a hold counts as having none, and checking a hold starts no
     run), so this run started nothing on any named host. A refused setting

@@ -102,7 +102,7 @@ class OpenCodeStopTests(fallback._Case):
         tree = opencode._tree(self.root, 'source.py')
         with patch.object(task_completion, '_git', return_value=tree), \
                 self.assertRaises(opencode.remote.DirectOpenCodeError) as caught:
-            self._run(dir_transport=dirs, remote_commands=True,
+            self._run(dir_transport=dirs, **opencode.commands_on(),
                       process_transport=_stopped_stream('_OpenCodeStreamFilter', events, last=3))
         self.assertEqual(dirs.ops, ['prepare', 'counts', 'remove'])
         self.assertEqual(list(self.root.iterdir()), [self.root / 'source.py'])
