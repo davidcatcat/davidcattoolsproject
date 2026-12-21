@@ -482,11 +482,15 @@ class OldFileRetiredTests(unittest.TestCase):
 
     def test_pair_validation_still_reads_the_old_file(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = write_place_setting(tmp, 'github-hosted')
+            root = Path(tmp)
+            path = root / OLD_FILE_NAME
             path.write_text('{"backend": "github-hosted"}', encoding='utf-8')
+            pair = settings_migration._legacy(root, preview=True)
+            _write_owned_json(root / 'places.json', pair.files['places.json'])
+            _write_owned_json(root / 'deployment.json', pair.files['deployment.json'])
             with patch.object(selfdev_test_backend, 'read_legacy_setting',
                               wraps=selfdev_test_backend.read_legacy_setting) as legacy:
-                view = settings_migration.read_new_settings(Path(tmp))
+                view = settings_migration.read_new_settings(root)
             legacy.assert_called_once_with(path)
             self.assertEqual(view.setting.tests.exact_head, ('suite',))
 
