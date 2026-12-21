@@ -34,7 +34,7 @@ def _put(path, data):
 def _deploy(run, route, *, commands=(), order=('first',), overflow=None):
     root = run.setting_path.parent
     entry = claude._host_entry() if route == 'claude' else opencode._host_entry()
-    signin = entry['config_dirs'] if route == 'claude' else entry['opencode_data_dir']
+    signin = entry['config_dirs'] if route == 'claude' else entry['signin_dir']
     common = dict(capacity=1, routes={route: dict(
         executable=entry['executable'], signin=signin, confinement='place')})
     places = [dict(common, id='local', kind='local')]

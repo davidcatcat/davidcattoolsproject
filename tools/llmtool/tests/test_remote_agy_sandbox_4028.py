@@ -152,7 +152,7 @@ class AgyStartAndLogTests(unittest.TestCase):
             d6 = Path(tmp) / 'd6'
             d6.mkdir()
             result = rdr.run_remote_developer(
-                host_entry=_host_entry(agy_data_dir='/srv/agy'),
+                host_entry=_host_entry(writable_state_dir='/srv/agy'),
                 d6_root=d6,
                 head_sha=SHA,
                 ref=REF,
@@ -216,7 +216,7 @@ class AgyStartAndLogTests(unittest.TestCase):
             dir_t = _LogDirTransport()
             result = rdr.run_remote_developer(
                 host_entry=_host_entry(
-                    host='agy-log-host.example', agy_data_dir='/srv/agy'),
+                    host='agy-log-host.example', writable_state_dir='/srv/agy'),
                 d6_root=d6,
                 head_sha=SHA,
                 ref=REF,
@@ -434,15 +434,20 @@ class AgyRefusalTests(unittest.TestCase):
         return result
 
     def test_bad_host_entry_or_request_is_refused_before_connection(self):
-        valid_entry = _host_entry(agy_data_dir='/srv/agy')
+        valid_entry = _host_entry(writable_state_dir='/srv/agy')
         cases = (
             (_host_entry(), {'cli': 'agy', 'prompt': AGY_PROMPT},
              rdr.REMOTE_HOST_ENTRY_INVALID),
-            (_host_entry(agy_data_dir='relative/agy'),
+            (_host_entry(writable_state_dir='relative/agy'),
              {'cli': 'agy', 'prompt': AGY_PROMPT},
              rdr.REMOTE_HOST_ENTRY_INVALID),
-            (_host_entry(agy_data_dir='/'), {'cli': 'agy', 'prompt': AGY_PROMPT},
+            (_host_entry(writable_state_dir='/'), {'cli': 'agy', 'prompt': AGY_PROMPT},
              rdr.REMOTE_HOST_ENTRY_INVALID),
+            # An old key name is an unknown key, even beside the new one.
+            (dict(valid_entry, agy_data_dir='/srv/agy'),
+             {'cli': 'agy', 'prompt': AGY_PROMPT}, rdr.REMOTE_HOST_ENTRY_INVALID),
+            (dict(valid_entry, opencode_data_dir='/srv/opencode'),
+             {'cli': 'agy', 'prompt': AGY_PROMPT}, rdr.REMOTE_HOST_ENTRY_INVALID),
             (valid_entry, {'cli': 'agy'}, rdr.REMOTE_ARGUMENT_INVALID),
             (valid_entry, {'cli': 'agy', 'prompt': ''},
              rdr.REMOTE_ARGUMENT_INVALID),
@@ -467,7 +472,7 @@ class AgyRefusalTests(unittest.TestCase):
             d6.mkdir()
             result = rdr.run_remote_developer(
                 host_entry=_host_entry(
-                    host='agy-no-log-host.example', agy_data_dir='/srv/agy'),
+                    host='agy-no-log-host.example', writable_state_dir='/srv/agy'),
                 d6_root=d6,
                 head_sha=SHA,
                 ref=REF,
@@ -536,7 +541,7 @@ class AgyPromptSecrecyTests(unittest.TestCase):
             d6 = Path(tmp) / 'd6'
             d6.mkdir()
             result = rdr.run_remote_developer(
-                host_entry=_host_entry(host=host, agy_data_dir='/srv/agy'),
+                host_entry=_host_entry(host=host, writable_state_dir='/srv/agy'),
                 d6_root=d6,
                 head_sha=SHA,
                 ref=REF,
@@ -606,7 +611,7 @@ class AgyPromptSecrecyTests(unittest.TestCase):
 
             result = rdr.run_remote_developer(
                 host_entry=_host_entry(
-                    host='agy-redact-host.example', agy_data_dir='/srv/agy'),
+                    host='agy-redact-host.example', writable_state_dir='/srv/agy'),
                 d6_root=d6,
                 head_sha=SHA,
                 ref=REF,
@@ -639,7 +644,7 @@ class AgyPromptSecrecyTests(unittest.TestCase):
             d6 = Path(tmp) / 'd6'
             d6.mkdir()
             result = rdr.run_remote_developer(
-                host_entry=_host_entry(host=host, agy_data_dir='/srv/agy'),
+                host_entry=_host_entry(host=host, writable_state_dir='/srv/agy'),
                 d6_root=d6,
                 head_sha=SHA,
                 ref=REF,

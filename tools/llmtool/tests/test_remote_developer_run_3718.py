@@ -2641,7 +2641,7 @@ class ExplicitBoundTests(unittest.TestCase):
         res = self._run('bounds-prompt.example', cli='agy', prompt='hello',
                         max_prompt_bytes=4,
                         host_entry=_host_entry(host='bounds-prompt.example',
-                                               agy_data_dir='/srv/agy'),
+                                               writable_state_dir='/srv/agy'),
                         dir_transport=dir_transport, process_transport=process_transport)
         self.assertEqual(res['code'], rdr.REMOTE_ARGUMENT_INVALID)
         self.assertEqual(res['launch_state'], rdr.LAUNCH_STATE_NOT_LAUNCHED)

@@ -40,7 +40,7 @@ def _host_entry():
         'executable': _REMOTE_EXECUTABLE,
         # The pair reads OpenCode's one sign-in directory as its data directory.
         'config_dirs': {'acct-alpha': _REMOTE_SIGNIN_DIR},
-        'opencode_data_dir': _REMOTE_SIGNIN_DIR,
+        'signin_dir': _REMOTE_SIGNIN_DIR,
     }
 
 

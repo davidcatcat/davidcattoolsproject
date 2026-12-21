@@ -278,7 +278,7 @@ sys.stdout.flush()
 
 _REQUIRED_HOST_KEYS = frozenset(('host', 'user', 'repo_path', 'executable', 'config_dirs'))
 _ALLOWED_HOST_KEYS = _REQUIRED_HOST_KEYS | frozenset(
-    ('port', 'base', 'ssh_config', 'opencode_data_dir', 'agy_data_dir', 'places'))
+    ('port', 'base', 'ssh_config', 'signin_dir', 'writable_state_dir', 'places'))
 _DEFAULT_HOST_PLACES = 1
 _DEFAULT_TIMEOUT_SECONDS = 600
 _DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024
@@ -562,28 +562,28 @@ def _validate_host_entry(host_entry: Any) -> dict[str, Any]:
             raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID) from None
         validated_dirs[acct] = validated_dir
 
-    opencode_data_dir = host_entry.get('opencode_data_dir')
-    valid_opencode_data_dir = None
-    if opencode_data_dir is not None:
+    signin_dir = host_entry.get('signin_dir')
+    valid_signin_dir = None
+    if signin_dir is not None:
         try:
-            valid_opencode_data_dir = remote_run_process._validate_remote_path(
-                opencode_data_dir, allow_slash_only=False
+            valid_signin_dir = remote_run_process._validate_remote_path(
+                signin_dir, allow_slash_only=False
             )
         except RouteError:
             raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID) from None
-        if not remote_run_dir._absolute(valid_opencode_data_dir):
+        if not remote_run_dir._absolute(valid_signin_dir):
             raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID)
 
-    agy_data_dir = host_entry.get('agy_data_dir')
-    valid_agy_data_dir = None
-    if agy_data_dir is not None:
+    writable_state_dir = host_entry.get('writable_state_dir')
+    valid_writable_state_dir = None
+    if writable_state_dir is not None:
         try:
-            valid_agy_data_dir = remote_run_process._validate_remote_path(
-                agy_data_dir, allow_slash_only=False
+            valid_writable_state_dir = remote_run_process._validate_remote_path(
+                writable_state_dir, allow_slash_only=False
             )
         except RouteError:
             raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID) from None
-        if not remote_run_dir._absolute(valid_agy_data_dir):
+        if not remote_run_dir._absolute(valid_writable_state_dir):
             raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID)
 
     return {
@@ -592,8 +592,8 @@ def _validate_host_entry(host_entry: Any) -> dict[str, Any]:
         'repo_path': valid_repo_path,
         'executable': valid_executable,
         'config_dirs': validated_dirs,
-        'opencode_data_dir': valid_opencode_data_dir,
-        'agy_data_dir': valid_agy_data_dir,
+        'signin_dir': valid_signin_dir,
+        'writable_state_dir': valid_writable_state_dir,
         'port': valid_port,
         'base': valid_base,
         'ssh_config': ssh_config,
@@ -1188,17 +1188,17 @@ def run_remote_developer(
 
     ``cli='opencode'`` asks for an OpenCode run: the caller gives the Task's
     settings (``opencode_settings``) and the ``prompt``, and the host entry
-    must name ``opencode_data_dir``, the account's sign-in directory on that
+    must name ``signin_dir``, the account's sign-in directory on that
     host (the `opencode` child of its data home). The sandbox binds that
     directory at a fixed sandbox path instead of a Claude configuration
     directory, the Task's settings are a read-only directory outside the
     writable run directory, and the CLI receives the prompt on its input. The
     caller's ``run_fn`` starts the OpenCode CLI through the same runner.
 
-    ``cli='agy'`` asks for an AGY run: the host entry must name ``agy_data_dir``,
-    the one directory of the login home where AGY keeps its sign-in and state,
-    and the caller gives the prompt (the same value it puts in the CLI's
-    arguments). The sandbox binds that directory writable in place and sets
+    ``cli='agy'`` asks for an AGY run: the host entry must name
+    ``writable_state_dir``, the one directory of the login home where AGY
+    keeps its sign-in and state, and the caller gives the prompt (the same
+    value it puts in the CLI's arguments). The sandbox binds that directory writable in place and sets
     ``AGY_HOME`` to it; the CLI's own arguments (including the prompt and its
     ``--log-file``) are passed through unchanged. The host returns the bounded
     log content; an AGY result carries it as ``log``, and the log file itself
@@ -1245,29 +1245,29 @@ def run_remote_developer(
         return {'ok': False, 'code': REMOTE_ACCOUNT_MISSING, 'removal': None, 'removal_confirmed': True,
                 'launch_state': not_launched}
     account_config_dir = entry['config_dirs'][account_name]
-    remote_agy_data_dir = None
+    remote_writable_state_dir = None
     if cli == 'opencode':
-        opencode_data_dir = entry.get('opencode_data_dir')
-        if (opencode_data_dir is None or
-                opencode_data_dir.rsplit('/', 1)[-1] !=
+        signin_dir = entry.get('signin_dir')
+        if (signin_dir is None or
+                signin_dir.rsplit('/', 1)[-1] !=
                 remote_run_process.OPENCODE_SIGNIN_DIR_NAME):
             # OpenCode's sign-in is the `opencode` child of its data home; a
             # parent directory would export unrelated data (#3987 F1/F2).
             return {'ok': False, 'code': REMOTE_HOST_ENTRY_INVALID, 'removal': None,
                     'removal_confirmed': True, 'launch_state': not_launched}
         remote_config_dir = None
-        remote_opencode_data_dir = opencode_data_dir
+        remote_signin_dir = signin_dir
     elif cli == 'agy':
-        remote_agy_data_dir = entry.get('agy_data_dir')
-        if remote_agy_data_dir is None:
+        remote_writable_state_dir = entry.get('writable_state_dir')
+        if remote_writable_state_dir is None:
             # An AGY run needs the one directory it keeps its state in.
             return {'ok': False, 'code': REMOTE_HOST_ENTRY_INVALID, 'removal': None,
                     'removal_confirmed': True, 'launch_state': not_launched}
         remote_config_dir = None
-        remote_opencode_data_dir = None
+        remote_signin_dir = None
     else:
         remote_config_dir = account_config_dir
-        remote_opencode_data_dir = None
+        remote_signin_dir = None
 
     effective_base = base if base is not None else (entry['base'] or remote_run_dir._DEFAULT_BASE)
     effective_port = port if port is not None else entry['port']
@@ -1455,9 +1455,9 @@ def run_remote_developer(
                 remote_dir=remote_dir,
                 expected_executable=effective_expected_exe,
                 config_dir=remote_config_dir,
-                signin_dir=remote_opencode_data_dir,
+                signin_dir=remote_signin_dir,
                 opencode_settings=(opencode_settings if cli == 'opencode' else None),
-                writable_state_dir=remote_agy_data_dir,
+                writable_state_dir=remote_writable_state_dir,
                 prompt=(prompt if cli == 'opencode' else None),
                 port=effective_port,
                 max_stdout_bytes=max_stdout_bytes,

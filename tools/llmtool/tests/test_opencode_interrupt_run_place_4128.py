@@ -31,7 +31,7 @@ def _host_entry(host, *, ssh_config=False):
         'repo_path': '/srv/repo',
         'executable': '/usr/local/bin/opencode',
         'config_dirs': {'acct-alpha': '/srv/claude/alpha'},
-        'opencode_data_dir': '/srv/opencode',
+        'signin_dir': '/srv/opencode',
     }
     if ssh_config:
         entry['ssh_config'] = True

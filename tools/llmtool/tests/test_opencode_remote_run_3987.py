@@ -65,7 +65,7 @@ def _host_entry():
         'repo_path': '/srv/repo',
         'executable': REMOTE_EXECUTABLE,
         'config_dirs': {'acct-alpha': '/srv/claude/alpha'},
-        'opencode_data_dir': REMOTE_SIGNIN_DIR,
+        'signin_dir': REMOTE_SIGNIN_DIR,
     }
 
 

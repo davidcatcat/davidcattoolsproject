@@ -55,11 +55,11 @@ def _route_spec(route, entry):
     OpenCode entry's data directory is that route's one sign-in directory.
     """
     signin = dict(entry['config_dirs'])
-    if route == 'opencode' and entry.get('opencode_data_dir') is not None:
+    if route == 'opencode' and entry.get('signin_dir') is not None:
         if len(signin) != 1:
             raise ValueError('an OpenCode sign-in with a data directory names one account')
-        signin = {label: entry['opencode_data_dir'] for label in signin}
-    if any(entry.get(key) is not None for key in ('base', 'agy_data_dir')):
+        signin = {label: entry['signin_dir'] for label in signin}
+    if any(entry.get(key) is not None for key in ('base', 'writable_state_dir')):
         raise ValueError('the settings pair has no place for this key')
     return {'executable': entry['executable'], 'signin': signin, 'confinement': 'place'}
 

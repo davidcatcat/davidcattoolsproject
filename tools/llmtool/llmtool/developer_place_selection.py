@@ -412,13 +412,13 @@ def _host(place, route, account):
         if route == 'opencode':
             dirs = entry['config_dirs']
             if len(dirs) == 1:
-                entry['opencode_data_dir'] = next(iter(dirs.values()))
+                entry['signin_dir'] = next(iter(dirs.values()))
     else:
         entry = {key: place[key] for key in ('host', 'user', 'repo_path', 'ssh_config')}
         entry.update(executable=spec['executable'], places=place['capacity'],
                      config_dirs={account or route: signin})
         if route == 'opencode':
-            entry['opencode_data_dir'] = signin
+            entry['signin_dir'] = signin
     return entry
 
 

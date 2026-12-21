@@ -39,7 +39,7 @@ def _entry(host, **overrides):
         'executable': '/usr/local/bin/opencode',
         # The pair reads OpenCode's one sign-in directory as its data directory.
         'config_dirs': {'acct-alpha': '/srv/opencode'},
-        'opencode_data_dir': '/srv/opencode', **overrides,
+        'signin_dir': '/srv/opencode', **overrides,
     }
 
 
