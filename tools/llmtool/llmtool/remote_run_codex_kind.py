@@ -22,25 +22,25 @@ REMOTE_RUN_INVALID = 'REMOTE_RUN_INVALID'
 
 def check_codex_request(
     *,
-    codex_home: str | None,
+    bound_state_dir: str | None,
     config_dir: str | None,
-    opencode_data_dir: str | None,
+    signin_dir: str | None,
     opencode_settings: Any,
-    agy_data_dir: str | None,
+    writable_state_dir: str | None,
     prompt: Any,
 ) -> bool:
     """Return True when the request is a Codex run; refuse a mixed one.
 
-    ``codex_home`` is the already validated host path (or None). A Codex run
+    ``bound_state_dir`` is the already validated host path (or None). A Codex run
     names no other kind's state (no Claude configuration directory, no
     OpenCode sign-in directory or settings, no AGY directory) and must carry
     its prompt, which the host gives the CLI on standard input. Any other
     combination raises ``RouteError(REMOTE_RUN_INVALID)`` before a connection.
     """
-    if codex_home is None:
+    if bound_state_dir is None:
         return False
-    if (config_dir is not None or opencode_data_dir is not None or
-            opencode_settings is not None or agy_data_dir is not None):
+    if (config_dir is not None or signin_dir is not None or
+            opencode_settings is not None or writable_state_dir is not None):
         raise RouteError(REMOTE_RUN_INVALID)
     if prompt is None:
         raise RouteError(REMOTE_RUN_INVALID)
