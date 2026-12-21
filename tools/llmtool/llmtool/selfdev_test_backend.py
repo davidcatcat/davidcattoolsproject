@@ -14,34 +14,26 @@ existing invalid-setting refusal. Nothing selects ``local`` by itself.
 busy waits its turn, so a busy outcome never stops a head. A file that still
 carries the former ``ec2_busy_limit`` key is accepted and the key is ignored.
 
-#4203: outside pair validation the old file no longer chooses the
-exact-head test place. The deployment setting (deployment.json
-``tests.exact_head``) chooses it. When that setting gives no choice, the
-default place is used if the old file is absent; if the old file is present, in
-any shape, ``read_setting`` refuses with ``SELFDEV_TEST_BACKEND_FILE_RETIRED``.
-Only pair validation still reads the old file, through ``read_legacy_setting``.
+#4203: the old file no longer chooses the exact-head test place. The
+deployment setting (deployment.json ``tests.exact_head``) chooses it. When
+that setting gives no choice, the default place is used if the old file is
+absent; if the old file is present, in any shape, ``read_setting`` refuses
+with ``SELFDEV_TEST_BACKEND_FILE_RETIRED``.
 """
 
-import json
-import os
 from pathlib import Path
-import stat
 
 from .errors import LLMToolError
 
 __all__ = (
-    'ALLOWED_KEYS',
     'BACKEND_SSH',
     'BACKEND_CI',
     'BACKEND_LOCAL',
     'DEFAULT_BACKEND',
     'HOSTED_UNAVAILABLE_CODES',
     'HOSTED_UNAVAILABLE_LIMIT',
-    'IGNORED_KEYS',
-    'KNOWN_BACKENDS',
     'LOCAL_OUTCOME_CODE_PREFIX',
     'LOCAL_RISK_KEY',
-    'MAX_CONFIG_BYTES',
     'RETIRED_FILE_MESSAGE',
     'SELFDEV_TEST_BACKEND_FILE_RETIRED',
     'SELFDEV_TEST_BACKEND_INVALID',
@@ -52,7 +44,6 @@ __all__ = (
     'is_hosted_backend',
     'is_local_backend',
     'read_backend',
-    'read_legacy_setting',
     'read_setting',
     'read_unpaired_setting',
     'switch_to_hosted_instruction',
@@ -64,16 +55,11 @@ BACKEND_CI = 'github-hosted'
 # #3560 slice S2 (R5): the same value as selfdev_local_check.BACKEND_LOCAL.
 BACKEND_LOCAL = 'local'
 DEFAULT_BACKEND = BACKEND_SSH
-KNOWN_BACKENDS = frozenset((BACKEND_SSH, BACKEND_CI, BACKEND_LOCAL))
 # attempt_backend takes an explicit "backend" key only for these two, as in S1.
 _ATTEMPT_NAMED_BACKENDS = frozenset((BACKEND_SSH, BACKEND_CI))
 # #3560 slice S2 (R5): the explicit acknowledgement of the local risk. Only the
 # JSON value true next to "backend": "local" is accepted.
 LOCAL_RISK_KEY = 'local_risk_acknowledged'
-# #3657: keys a file written before may still carry. They are accepted, whatever
-# their value, and have no effect; read_setting never returns them.
-IGNORED_KEYS = frozenset(('ec2_busy_limit',))
-ALLOWED_KEYS = frozenset(('backend', LOCAL_RISK_KEY)) | IGNORED_KEYS
 # Every outcome code of a local attempt starts with this prefix (the codes of
 # selfdev_local_check and those remote_test adds for local attempts).
 LOCAL_OUTCOME_CODE_PREFIX = 'SELFDEV_LOCAL_'
@@ -88,7 +74,6 @@ HOSTED_UNAVAILABLE_CODES = frozenset((
 ))
 HOSTED_UNAVAILABLE_LIMIT = 2
 
-MAX_CONFIG_BYTES = 4096
 SELFDEV_TEST_BACKEND_INVALID = 'SELFDEV_TEST_BACKEND_INVALID'
 # #4203: the old file is present while the deployment setting gives no choice.
 SELFDEV_TEST_BACKEND_FILE_RETIRED = 'SELFDEV_TEST_BACKEND_FILE_RETIRED'
@@ -216,52 +201,6 @@ def _local_receipt_digest(receipt):
     return expected is not None and expected == digest
 
 
-def _reject_constant(_token):
-    raise ValueError('non-standard JSON constant')
-
-
-def _unique_object_pairs(pairs):
-    obj = {}
-    for key, value in pairs:
-        if key in obj:
-            raise ValueError('duplicate JSON key')
-        obj[key] = value
-    return obj
-
-
-def _read_bounded_regular_file(path):
-    """Read at most MAX_CONFIG_BYTES from a regular file owned by the user."""
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return None
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
-            info.st_size > MAX_CONFIG_BYTES):
-        raise SelfdevTestBackendError()
-
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
-    fd = os.open(path, flags)
-    try:
-        finfo = os.fstat(fd)
-        if (not stat.S_ISREG(finfo.st_mode) or finfo.st_uid != os.getuid() or
-                finfo.st_dev != info.st_dev or finfo.st_ino != info.st_ino or
-                finfo.st_size > MAX_CONFIG_BYTES):
-            raise SelfdevTestBackendError()
-        chunks = []
-        total = 0
-        while True:
-            chunk = os.read(fd, MAX_CONFIG_BYTES + 1 - total)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_CONFIG_BYTES:
-                raise SelfdevTestBackendError()
-            chunks.append(chunk)
-        return b''.join(chunks)
-    finally:
-        os.close(fd)
-
-
 def read_setting(config_path=None):
     """Use the checked exact-head choice, including the deployment's local consent.
 
@@ -296,57 +235,10 @@ def read_unpaired_setting(config_path=None):
     raise SelfdevTestBackendFileRetired()
 
 
-def read_legacy_setting(config_path=None):
-    """Return the validated setting dict or raise SelfdevTestBackendError.
-
-    #4203: only pair validation still reads the old file, through this
-    function; nothing else takes the exact-head test place from it.
-
-    Single entry validation step for ``selfdev-test-backend.json``. Returns
-    ``{'backend': <str>}`` using ``DEFAULT_BACKEND`` (EC2) when the file is
-    absent. A key in ``IGNORED_KEYS`` (the former ``ec2_busy_limit``, #3657)
-    is accepted with any value and has no effect. ``"backend": "local"`` is
-    accepted only together with ``"local_risk_acknowledged": true`` and then
-    adds that key, set to True, to the returned dict; the key is refused with
-    any other value or backend. For any other input, raises
-    :class:`SelfdevTestBackendError` with code
-    ``SELFDEV_TEST_BACKEND_INVALID``. No other exception leaves this function.
-    """
-    try:
-        path = default_config_path() if config_path is None else Path(config_path)
-        raw = _read_bounded_regular_file(path)
-        if raw is None:
-            return {'backend': DEFAULT_BACKEND}
-        text = raw.decode('utf-8', 'strict')
-        doc = json.loads(
-            text,
-            object_pairs_hook=_unique_object_pairs,
-            parse_constant=_reject_constant,
-        )
-        if type(doc) is not dict or 'backend' not in doc or not (set(doc) <= ALLOWED_KEYS):
-            raise SelfdevTestBackendError()
-        backend = doc['backend']
-        if type(backend) is not str or backend not in KNOWN_BACKENDS:
-            raise SelfdevTestBackendError()
-        # #3560 slice S2 (R5): local needs the acknowledgement in this same
-        # setting, and the acknowledgement belongs to local alone.
-        if backend == BACKEND_LOCAL:
-            if doc.get(LOCAL_RISK_KEY, None) is not True:
-                raise SelfdevTestBackendError()
-            return {'backend': backend, LOCAL_RISK_KEY: True}
-        if LOCAL_RISK_KEY in doc:
-            raise SelfdevTestBackendError()
-        return {'backend': backend}
-    except SelfdevTestBackendError:
-        raise
-    except Exception:
-        raise SelfdevTestBackendError() from None
-
-
 def read_backend(config_path=None):
     """Return the configured backend or default EC2; refuse invalid settings.
 
-    For any input, returns a member of ``KNOWN_BACKENDS`` or raises
+    For any input, returns a known backend name or raises
     :class:`SelfdevTestBackendError` with code ``SELFDEV_TEST_BACKEND_INVALID``
     or, for a present old file without a deployment choice (#4203),
     ``SELFDEV_TEST_BACKEND_FILE_RETIRED``. No other exception leaves this function.

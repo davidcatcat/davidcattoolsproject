@@ -920,49 +920,6 @@ def read_remote_test_hosts(path=None):
     return choice.names[0], choice.hosts
 
 
-def read_legacy_remote_test_hosts(path=None):
-    """#3920: ``(default name, {name: entry})`` from the remote-test config file.
-
-    Hosts are named ec2-<n>, numbers rising in list order and never reused
-    (enforced across config edits by the name history below); names, not
-    addresses, reach output. The single-host file is host ec2-1.
-    """
-    path = Path(path or Path.home() / '.config/llmtool/remote-test.json')
-    try:
-        info = path.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
-                stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or
-                info.st_size > 4096):
-            raise ValueError
-        value = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError, json.JSONDecodeError):
-        raise LLMToolError(_REMOTE_TEST_CONFIG_BAD) from None
-    if type(value) is dict and set(value) == REMOTE_TEST_HOST_KEYS:
-        check_remote_test_host(value, REMOTE_TEST_HOST_KEYS)
-        hosts = {REMOTE_TEST_DEFAULT_HOST: value}
-        # The unedited single-host file creates no history; once a multi-host
-        # file has bound ec2-1, the single-host file must name that machine.
-        bind_remote_test_host_names(path, hosts, record=False)
-        return REMOTE_TEST_DEFAULT_HOST, hosts
-    if (type(value) is not dict or set(value) != {'hosts', 'default'} or
-            type(value['hosts']) is not list or not 1 <= len(value['hosts']) <= 16):
-        raise LLMToolError(_REMOTE_TEST_CONFIG_BAD)
-    hosts, last = {}, 0
-    for item in value['hosts']:
-        check_remote_test_host(item, REMOTE_TEST_HOST_KEYS | {'name'})
-        name = item['name']
-        if (not _valid_host_name(name) or int(name[4:]) <= last or
-                any((e['user'], e['host']) == (item['user'], item['host'])
-                    for e in hosts.values())):
-            raise LLMToolError('ADMISSION_DENIED: remote test config is invalid')
-        last = int(name[4:])
-        hosts[name] = {key: item[key] for key in item if key != 'name'}
-    if type(value['default']) is not str or value['default'] not in hosts:
-        raise LLMToolError('ADMISSION_DENIED: remote test config is invalid')
-    bind_remote_test_host_names(path, hosts, record=True)
-    return value['default'], hosts
-
-
 REMOTE_TEST_HOST_HISTORY_NAME = 'remote-test-host-names.json'
 _HOST_HISTORY_LIMIT = 16384
 _HOST_HISTORY_MAX_NAMES = 999

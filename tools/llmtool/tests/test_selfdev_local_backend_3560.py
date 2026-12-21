@@ -7,7 +7,7 @@ the real local driver run only in TemporaryRepositoryTests, on temporary
 repositories built by the test. No network is used.
 
 #4203: advance takes the local place from the deployment setting; the old test
-backend file's own validation is tested through the converter's legacy reader.
+backend file is never read.
 """
 
 import contextlib
@@ -55,7 +55,6 @@ REF = f'refs/pull/{PR_NUMBER}/head'
 EXECUTOR_TASK = 'executor-1'
 D6_ROOT = '/repo/task'
 MODULE = 'test_selfdev_local_backend_3560'
-LOCAL_SETTING = {'backend': 'local', 'local_risk_acknowledged': True}
 _GIT_PATH = os.pathsep.join(('/usr/bin', '/bin', '/usr/sbin', '/sbin'))
 
 
@@ -169,13 +168,6 @@ class _FakeStore:
         return {'event': saved, 'created': True}
 
 
-def _write_setting(directory, payload):
-    path = Path(directory) / 'selfdev-test-backend.json'
-    text = payload if type(payload) is str else json.dumps(payload)
-    path.write_text(text, encoding='utf-8')
-    return path
-
-
 def _outcome(status=local_check_runner.STATUS_EXITED, exit_code=0):
     digest = local_check_runner.StreamDigest(
         sha256='0' * 64, bytes_seen=0, bytes_read=0, bytes_truncated=0)
@@ -260,28 +252,9 @@ def _run_advance(store, *, config_path, check, comments=None):
 
 
 class LocalSettingTests(unittest.TestCase):
-    def test_local_without_acknowledgement_refuses(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = _write_setting(tmp, {'backend': 'local'})
-            with self.assertRaises(selfdev_test_backend.SelfdevTestBackendError) as ctx:
-                selfdev_test_backend.read_legacy_setting(path)
-            self.assertEqual(ctx.exception.code,
-                             selfdev_test_backend.SELFDEV_TEST_BACKEND_INVALID)
-
     def test_local_with_acknowledgement_is_accepted(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = _write_setting(tmp, LOCAL_SETTING)
-            self.assertEqual(selfdev_test_backend.read_legacy_setting(path), {
-                'backend': 'local',
-                'local_risk_acknowledged': True,
-            })
-            # #3657: the former busy-limit key has no effect next to local.
-            legacy = _write_setting(tmp, dict(LOCAL_SETTING, ec2_busy_limit=2))
-            self.assertEqual(selfdev_test_backend.read_legacy_setting(legacy), {
-                'backend': 'local',
-                'local_risk_acknowledged': True,
-            })
-            # #4203: outside the converter, local is chosen in the deployment setting.
+            # #4203: local is chosen in the deployment setting.
             (Path(tmp) / 'paired').mkdir()
             paired = write_place_setting(Path(tmp) / 'paired', 'local')
             self.assertEqual(selfdev_test_backend.read_setting(paired), {
@@ -291,28 +264,6 @@ class LocalSettingTests(unittest.TestCase):
             self.assertEqual(selfdev_test_backend.read_backend(paired), 'local')
             self.assertTrue(selfdev_test_backend.is_local_backend('local'))
             self.assertFalse(selfdev_test_backend.is_hosted_backend('local'))
-
-    def test_acknowledgement_with_any_other_value_refuses(self):
-        cases = (
-            ('false', '{"backend": "local", "local_risk_acknowledged": false}'),
-            ('string', '{"backend": "local", "local_risk_acknowledged": "true"}'),
-            ('one', '{"backend": "local", "local_risk_acknowledged": 1}'),
-            ('null', '{"backend": "local", "local_risk_acknowledged": null}'),
-            ('list', '{"backend": "local", "local_risk_acknowledged": [true]}'),
-            ('with_ec2', '{"backend": "ec2", "local_risk_acknowledged": true}'),
-            ('with_hosted',
-             '{"backend": "github-hosted", "local_risk_acknowledged": true}'),
-            ('duplicate', '{"backend": "local", "local_risk_acknowledged": true, '
-                          '"local_risk_acknowledged": true}'),
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            for name, text in cases:
-                with self.subTest(case=name):
-                    path = _write_setting(tmp, text)
-                    with self.assertRaises(selfdev_test_backend.SelfdevTestBackendError) as ctx:
-                        selfdev_test_backend.read_legacy_setting(path)
-                    self.assertEqual(ctx.exception.code,
-                                     selfdev_test_backend.SELFDEV_TEST_BACKEND_INVALID)
 
     def test_wrong_acknowledgement_refuses_advance_and_runs_nothing(self):
         calls = []
@@ -336,15 +287,13 @@ class LocalSettingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             absent = Path(tmp) / 'absent.json'
             self.assertEqual(selfdev_test_backend.read_setting(absent), {'backend': 'ec2'})
-            # #3657: a file with the former busy-limit key reads as its backend alone.
-            for payload in ({'backend': 'ec2'}, {'backend': 'github-hosted'},
-                            {'backend': 'ec2', 'ec2_busy_limit': 5}):
-                with self.subTest(payload=payload):
-                    path = _write_setting(tmp, payload)
-                    # #4203: the old file reads as before in the converter's reader.
-                    self.assertEqual(selfdev_test_backend.read_legacy_setting(path), {
-                        'backend': payload['backend'],
-                    })
+            for backend in ('ec2', 'github-hosted'):
+                with self.subTest(backend=backend):
+                    directory = Path(tmp) / backend
+                    directory.mkdir()
+                    path = write_place_setting(directory, backend)
+                    self.assertEqual(selfdev_test_backend.read_setting(path),
+                                     {'backend': backend})
 
 
 class LocalAdvanceTests(unittest.TestCase):
