@@ -1,6 +1,6 @@
 # Status of the Task store scan work on Issue 4380
 
-Status: the merged pieces (pull requests 4447, 4666, 4665, 4688, 4674, and 4614 with 4619) are on main; the Owner accepted option 1 of the revalidation note on 2026-12-21; pieces 4a and 4b (both parts) are merged, and only the measurement 4c remains.
+Status: the merged pieces (pull requests 4447, 4666, 4665, 4688, 4674, and 4614 with 4619) are on main; the Owner accepted option 1 of the revalidation note on 2026-12-21; pieces 4a, 4b and the measurement 4c are done, and the cache is on on the Owner's Mac; the open point is the scan of the idle note.
 
 The design notes in this folder are [task-store-scan-cost-4380.md](task-store-scan-cost-4380.md) (pull request 4611, where the whole-store scans happen) and [store-scan-revalidation-4380.md](store-scan-revalidation-4380.md) (pull request 4701, the cost of re-validating every record and the four options).
 
@@ -26,10 +26,14 @@ Every merged piece keeps every answer the same:
 
 Measured by the Advisor, read-only, one full scan of the Mac store of about 8,360 records: 231 s before piece 1, 166 s with pieces 1 and 2, and 80 to 125 s (depending on machine load) with pieces 1, 2, 3a and 3b, of which about 85 percent is still record validation.
 
+On 2026-12-21 the Advisor repeated the measurement on main 42a51a7d, read-only, with one whole-store read by the validated full scan in fresh processes of one run: the store listed 8,428 records, of which 1,547 are refused at read. The first read, with an empty cache, took 55.6 s and wrote the cache document of about 461 KB with about 6,880 entries, one per record that passes. The next two reads took 21.6 s and 22.9 s. The cache does not shorten the validation of the 1,547 refused records, because a refusal is never cached, so they are validated again at every scan, and it does not remove the reading and parsing of every record file.
+
 ## Not merged yet
 
-- Piece 4c: a repeat of the measurement, cold and warm; it is the only piece left; it is done by the Advisor after the setting is turned on on the Owner's Mac, and it is not a code change.
+- The scan the idle note and the inbox reminder use to find the Tasks that need the PM is the open point: measured the same day in fresh processes, it took 147 s and 191 s. It reads records without the validation step and then works out each Task's next step, so a cache of validation verdicts cannot help it, and its own memory of unchanged records lasts only for one process. The earlier note task-store-scan-cost-4380.md describes this call as call C and lists options for it, and no piece is cut yet.
 
 The Advisor reads the cache as off unless the user of the machine turns it on with a user-level settings file, and with it off everything is exactly as before piece 4b was merged. The reason is that many existing tests pin that a read of the Task store leaves no new file in the store folder, and the switch is also the way to turn the cache off at once. The key of a cached verdict also carries the repository token of the read and the content of the place history file that the remote test host check reads, which the revalidation note did not list.
 
 Until the setting is turned on on a machine, every llmtool call there still validates every record it reads.
+
+On 2026-12-21 the cache was turned on on the Owner's Mac on the Owner's word with the user-level settings file, and removing that file turns it off again.
