@@ -1,6 +1,6 @@
 # Status of the Task store scan work on Issue 4380
 
-Status: the merged pieces (pull requests 4447, 4666, 4665, 4688, 4674, and 4614 with 4619) are on main; the Owner accepted option 1 of the revalidation note on 2026-12-21; pieces 4a, 4b and 4c are not merged yet.
+Status: the merged pieces (pull requests 4447, 4666, 4665, 4688, 4674, and 4614 with 4619) are on main; the Owner accepted option 1 of the revalidation note on 2026-12-21; piece 4a is merged; pieces 4b (in two parts) and 4c are not merged yet.
 
 The design notes in this folder are [task-store-scan-cost-4380.md](task-store-scan-cost-4380.md) (pull request 4611, where the whole-store scans happen) and [store-scan-revalidation-4380.md](store-scan-revalidation-4380.md) (pull request 4701, the cost of re-validating every record and the four options).
 
@@ -18,6 +18,7 @@ Every merged piece keeps every answer the same:
 - Pull request 4688 (piece 3a): an exact literal pre-check for ASCII text before the keyword search.
 - Pull request 4674 (piece 3b): the duplicate-key check builds each JSON object in one step.
 - Pull requests 4614 and 4619: an idle note that is refused because the store could not be read also prints why, with a short PM guide.
+- Pull request 4723 (piece 4a): a new module gives one validator digest over the package's Python sources, the caller's rule values, the Python version, the Unicode data version and a format number, and gives no digest (cache off) when the source cannot be read; it changes no answer and nothing uses it yet.
 
 ## Measured
 
@@ -25,8 +26,10 @@ Measured by the Advisor, read-only, one full scan of the Mac store of about 8,36
 
 ## Not merged yet
 
-- Piece 4a: a validator digest that changes whenever the rules that judge a record could change.
-- Piece 4b: the persistent validated-read cache, which depends on 4a.
-- Piece 4c: a repeat of the measurement, cold and warm.
+- Piece 4b, part 1: a stand-alone module with the on/off user setting, the key of one cached verdict and the cache document format; it does not touch the Task store.
+- Piece 4b, part 2: makes the Task store consult and write the cache, and needs a security review.
+- Piece 4c: a repeat of the measurement, cold and warm; it comes after part 2 of piece 4b and after the setting is turned on on the Owner's Mac, which needs the Owner's word.
 
-Until piece 4b is merged, every llmtool call still validates every record it reads.
+The Advisor reads the cache as off unless the user of the machine turns it on with a user-level settings file, and with it off everything is exactly as on main before piece 4b. The reason is that many existing tests pin that a read of the Task store leaves no new file in the store folder, and the switch is also the way to turn the cache off at once. The key of a cached verdict also carries the repository token of the read and the content of the place history file that the remote test host check reads, which the revalidation note did not list.
+
+Until part 2 of piece 4b is merged and the setting is turned on, every llmtool call still validates every record it reads.
