@@ -12486,58 +12486,64 @@ def _gw_agent_probe_call():
     except Exception:
         effort = 'low'
         root = os.getcwd()
-    snapshot = task_completion.collect_git_snapshot(root)
-    profile = route_config['profile']
-    profile['model'] = model
-    profile['base_url'] = base_url.rstrip('/') + '/v1'
-    profile.pop('http_allow_hosts', None)
-    if urlsplit(base_url).scheme == 'http':
-        host = urlsplit(base_url).hostname
-        if host:
-            profile['http_allow_hosts'] = [host]
-    route_config['profile'] = profile
-    route_config['default_model'] = model
-    route_config['expected_served_model'] = None
-    route = GwAgentRoute(route_config)
-    route.validate_profile(model, effort)
-    instruction = ('Call the finish tool once with status "done" and summary "OK". '
-                   'Call no other tool.')
-    task_input = {
-        'schema_version': 1, 'task_id': 'probe-' + new_id(),
-        'source_sha': snapshot.head,
-        'goal': instruction,
-        'acceptance': ['The finish tool is called once with status done and summary OK.'],
-        'read_paths': ['README.md'], 'write_paths': [],
-        'budgets': {'max_turns': 1, 'max_wall_seconds': 120,
-                    **{field: route_budgets.get(field) for field in (
-                        'max_input_tokens', 'max_output_tokens',
-                        'max_tool_result_bytes', 'max_sent_bytes')}},
-        'egress_basis': 'Synthetic gateway availability probe; no repository content is sent.',
-        'data_class': 'synthetic', 'findings': [],
-    }
-    prompt = ('You are the gw-agent availability probe. ' + instruction +
-              '\nTASK_JSON=' + json.dumps(
-                  task_input, ensure_ascii=True, sort_keys=True, separators=(',', ':')))
-    try:
-        result = run_route(route, {
-            'root': snapshot.root, 'model': model, 'effort': effort,
-            'expected_branch': snapshot.branch, 'expected_head': snapshot.head,
+    from . import task_advance
+    with contextlib.ExitStack() as lock_stack:
+        try:
+            lock_stack.enter_context(task_advance._ff_writer_lock(root))
+        except task_advance._FastForwardRefused:
+            pass
+        snapshot = task_completion.collect_git_snapshot(root)
+        profile = route_config['profile']
+        profile['model'] = model
+        profile['base_url'] = base_url.rstrip('/') + '/v1'
+        profile.pop('http_allow_hosts', None)
+        if urlsplit(base_url).scheme == 'http':
+            host = urlsplit(base_url).hostname
+            if host:
+                profile['http_allow_hosts'] = [host]
+        route_config['profile'] = profile
+        route_config['default_model'] = model
+        route_config['expected_served_model'] = None
+        route = GwAgentRoute(route_config)
+        route.validate_profile(model, effort)
+        instruction = ('Call the finish tool once with status "done" and summary "OK". '
+                       'Call no other tool.')
+        task_input = {
+            'schema_version': 1, 'task_id': 'probe-' + new_id(),
+            'source_sha': snapshot.head,
+            'goal': instruction,
+            'acceptance': ['The finish tool is called once with status done and summary OK.'],
             'read_paths': ['README.md'], 'write_paths': [],
-            'executable': sys.executable, 'prompt': prompt,
-            'task': task_input, 'timeout': 120, 'state_dirs': (),
-        }, gate=lambda: worker_dispatch.evaluate('gw-agent'),
-            boundary=for_platform(), snapshot=capture_snapshot)
-    finally:
-        cleanup_audit_copies()
-    if result.status == 'BUDGET_EXCEEDED':
-        raise RouteError('GW_AGENT_BUDGET_EXCEEDED')
-    if result.status != 'DONE':
-        # #1019: gateway_status names the reason in the probe report. It is not
-        # ``code``, so the failure classification does not read it.
-        refusal = RuntimeError('GW_AGENT_' + result.status)
-        refusal.gateway_status = 'GW_AGENT_' + result.status
-        raise refusal
-    return {'tcp': 'PASS', 'auth': 'PASS', 'inference': 'PASS'}
+            'budgets': {'max_turns': 1, 'max_wall_seconds': 120,
+                        **{field: route_budgets.get(field) for field in (
+                            'max_input_tokens', 'max_output_tokens',
+                            'max_tool_result_bytes', 'max_sent_bytes')}},
+            'egress_basis': 'Synthetic gateway availability probe; no repository content is sent.',
+            'data_class': 'synthetic', 'findings': [],
+        }
+        prompt = ('You are the gw-agent availability probe. ' + instruction +
+                  '\nTASK_JSON=' + json.dumps(
+                      task_input, ensure_ascii=True, sort_keys=True, separators=(',', ':')))
+        try:
+            result = run_route(route, {
+                'root': snapshot.root, 'model': model, 'effort': effort,
+                'expected_branch': snapshot.branch, 'expected_head': snapshot.head,
+                'read_paths': ['README.md'], 'write_paths': [],
+                'executable': sys.executable, 'prompt': prompt,
+                'task': task_input, 'timeout': 120, 'state_dirs': (),
+            }, gate=lambda: worker_dispatch.evaluate('gw-agent'),
+                boundary=for_platform(), snapshot=capture_snapshot)
+        finally:
+            cleanup_audit_copies()
+        if result.status == 'BUDGET_EXCEEDED':
+            raise RouteError('GW_AGENT_BUDGET_EXCEEDED')
+        if result.status != 'DONE':
+            # #1019: gateway_status names the reason in the probe report. It is not
+            # ``code``, so the failure classification does not read it.
+            refusal = RuntimeError('GW_AGENT_' + result.status)
+            refusal.gateway_status = 'GW_AGENT_' + result.status
+            raise refusal
+        return {'tcp': 'PASS', 'auth': 'PASS', 'inference': 'PASS'}
 
 
 def run_task_gw_agent_probe(args, *, store=None, stdout=None, probe_call=None):
