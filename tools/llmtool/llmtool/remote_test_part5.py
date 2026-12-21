@@ -192,9 +192,11 @@ def _pinned_module_names(task, profile):
         if not all(type(value) is str and value for value in (root, base, head)):
             # A registration without its required result SHA cannot be compared.
             return None
-        from . import task_advance
-        modules, code = task_advance._pinned_test_modules_for_repo(
-            root, base, head, profile=profile)
+        from . import pinned_scan_once, task_advance
+        modules, code = pinned_scan_once.pinned_modules(
+            root, base, head, profile,
+            lambda: task_advance._pinned_test_modules_for_repo(
+                root, base, head, profile=profile))
     except Exception:
         # A D6 that exists but cannot be read leaves the pinned set unknown.
         return None

@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from llmtool import active_pm_inbox, developer_assignment_inbox, idle_route_notes
-from llmtool import idle_route_reminder
+from llmtool import idle_route_reminder, pinned_scan_once, remote_test, task_advance
 from llmtool import task_store as task_store_module
 from llmtool import task_submission_cli, worker_availability, worker_dispatch
 from llmtool.errors import LLMToolError
@@ -769,6 +769,45 @@ class FailClosedTests(_Case):
                 self.assertEqual(inbox['developer_routes'], {
                     'idle': [], 'excused': [], 'unknown': ROUTES,
                     'error_code': POLICY_CODE})
+
+
+    def test_scan_marks_pinned_scan_once_extent(self):
+        common_dir = self.base / 'shared-d6.git'
+        common_dir.mkdir()
+        head = 'd' * 40
+        base = 'a' * 40
+        for _ in range(2):
+            task_id, developer = self._pending_task('agy')
+            self._write_developer(task_id, dict(developer, state='DEVELOPER_RESPONDED'))
+            with patch.object(worker_dispatch, 'authorize_task_store_change',
+                              return_value=None):
+                self.store.update(
+                    task_id,
+                    published_pr={'pr': 17, 'head_sha': head},
+                    completion={'executor_task_id': 'executor-1',
+                                'evidence': {'common_dir': str(common_dir)}})
+
+        calls = []
+
+        def search(root, src_base, src_head, *, profile=None):
+            calls.append((root, src_base, src_head))
+            return ('test_idle_route_reminder',), None
+
+        reg = SimpleNamespace(root=str(self.base / 'wt'),
+                              source_sha=base, result_sha=head)
+        with patch.object(remote_test, 'read_d6_registration', return_value=reg), \
+                patch.object(task_advance, '_pinned_test_modules_for_repo',
+                             side_effect=search):
+            needed = idle_route_reminder.pm_needed(self.store, rescan=True)
+        self.assertIsNotNone(needed)
+        self.assertEqual(len(calls), 1)
+        self.assertIsNone(pinned_scan_once._ACTIVE_SCAN.get())
+
+        # An error during the scan also clears the extent.
+        with patch.object(idle_route_reminder, '_scan_pass',
+                          side_effect=RuntimeError('synthetic pass error')):
+            self.assertIsNone(idle_route_reminder.pm_needed(self.store, rescan=True))
+        self.assertIsNone(pinned_scan_once._ACTIVE_SCAN.get())
 
 
 if __name__ == '__main__':
