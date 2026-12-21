@@ -214,7 +214,9 @@ class RemoteSelectionTests(unittest.TestCase):
                 ('entry', _setting({'route': 'remote',
                                     'host_entry': {**_host_entry(), 'user': 'root'}}))):
             with self.subTest(name=name):
-                run = _Dispatch(self.tmp, setting=setting, name=name)
+                run = _Dispatch(self.tmp, setting=_setting({'route': 'mac'}), name=name)
+                # The old route file with the wrong setting sits beside the pair.
+                (run.setting_path.parent / 'opencode-route.json').write_bytes(setting)
                 with self.assertRaises(settings_migration.SettingsFilesRetired):
                     run.dispatch()
                 self.assertEqual(run.runs, [])

@@ -15,10 +15,6 @@ from unittest.mock import patch
 
 from llmtool import opencode_direct_developer as odd
 from llmtool import remote_developer_run as rdr
-from llmtool import remote_route_setting as rrs
-from llmtool import settings_migration
-from llmtool import task_submission_cli as submission_cli
-from llmtool.developer_routes import claude as claude_route
 
 from test_opencode_remote_route_3987 import _Dispatch
 from test_opencode_route_wiring import _result
@@ -32,49 +28,6 @@ _EVENTS = (
     {'type': 'step_finish', 'sessionID': 'ses_Abc123',
      'part': {'tokens': {'input': 1, 'output': 1}}},
 )
-
-
-class SettingTests(_TempCase):
-    def setUp(self):
-        super().setUp()
-        self.enterContext(patch.object(
-            settings_migration, 'developer_view',
-            side_effect=lambda path: rrs.read_legacy_route_setting(
-                path, several_hosts=True, full_to_mac=True, remote_commands=True)))
-
-    def _path(self, value):
-        path = self.tmp / 'route.json'
-        path.write_text(json.dumps(value), encoding='utf-8')
-        return path
-
-    def test_on_and_off_are_accepted_in_both_forms(self):
-        for form in _FORMS:
-            for word, on in (('on', True), ('off', False)):
-                with self.subTest(form=sorted(form), word=word):
-                    route, _, refusal, overflow_to_local = submission_cli._opencode_route_selection(
-                        self._path({**form, 'full_to_mac': word}))
-                    self.assertEqual((route, refusal, overflow_to_local),
-                                     (submission_cli.OPENCODE_ROUTE_REMOTE, None, on))
-
-    def test_any_other_value_refuses_the_whole_setting(self):
-        for form in _FORMS:
-            for bad in (True, False, None, 1, 'ON', 'yes', '', ['on'], {'on': 'on'}):
-                with self.subTest(form=sorted(form), bad=bad):
-                    self.assertEqual(
-                        submission_cli.select_opencode_route(
-                            self._path({**form, 'full_to_mac': bad})),
-                        (submission_cli.OPENCODE_ROUTE_REFUSED, None,
-                         rrs.ROUTE_SETTING_SHAPE_INVALID))
-
-    @patch.object(rrs, 'read_route_setting', rrs.read_legacy_route_setting)
-    def test_the_claude_route_refuses_the_value(self):
-        for word in ('on', 'off'):
-            with self.subTest(word=word):
-                self.assertEqual(
-                    claude_route.select_claude_route(
-                        self._path({**_ONE, 'full_to_mac': word})),
-                    (claude_route.CLAUDE_ROUTE_REFUSED, None,
-                     rrs.ROUTE_SETTING_SHAPE_INVALID))
 
 
 class RunTests(_RunCase):

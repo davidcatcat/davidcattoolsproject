@@ -18,8 +18,6 @@ from unittest import mock
 
 from llmtool import remote_sandbox_evidence, settings_migration
 from llmtool import claude_run_commands as commands
-from llmtool import remote_route_setting as rrs
-from llmtool import task_submission_cli as cli
 from llmtool.developer_routes import ClaudeRoute
 
 from test_claude_host_commands_4139 import (
@@ -93,9 +91,11 @@ class RefusedValueTests(_TmpCase):
         for name, value in (('a', 'yes'), ('b', 'ON'), ('c', True), ('d', None)):
             with self.subTest(value=value):
                 run = _with_config(_Run(
-                    self.tmp, name=name, setting=_one_host(value), route_runner=_never,
+                    self.tmp, name=name, setting=_one_host('on'), route_runner=_never,
                     dir_transport=_DirTransport(), process_transport=_CommandTransport()),
                     'on')
+                # The old file with the value sits beside the pair.
+                (run.setting_path.parent / 'claude-route.json').write_bytes(_one_host(value))
                 with self.assertRaises(settings_migration.SettingsFilesRetired):
                     run.run()
                 self.assertIsNone(run.developer)
@@ -140,33 +140,6 @@ class MacRunTests(_TmpCase):
                 self.assertEqual(_run_with_full(run, FIRST, SECOND), 0)
                 self._assert_file_tools(requests)
                 self.assertNotIn(commands.FIELD, run.developer)
-
-
-class OpenCodeSettingTests(_TmpCase):
-    def test_opencode_uses_the_same_two_words_and_only_on_a_host(self):
-        path = self.tmp / 'opencode-route.json'
-        for setting, route, enabled in (
-                (_one_host('on'), cli.OPENCODE_ROUTE_REMOTE, True),
-                (_one_host('off'), cli.OPENCODE_ROUTE_REMOTE, False),
-                (_mac('on'), cli.OPENCODE_ROUTE_MAC, False)):
-            path.write_bytes(setting)
-            value = rrs.read_legacy_route_setting(path, remote_commands=True)
-            selected = value['route'].upper()
-            refusal = None if value['ok'] else value['code']
-            tool = settings_migration.legacy_commands('opencode', value, {})
-            self.assertEqual((selected, refusal, tool), (route, None, enabled))
-        for setting in (_one_host('yes'), _one_host(True), _mac('ON'), _mac(None)):
-            with self.subTest(setting=setting):
-                path.write_bytes(setting)
-                self.assert_invalid(path)
-        # An unknown key is refused the same way on main.
-        path.write_bytes(json.dumps({'route': 'mac', 'other': 'on'}).encode('utf-8'))
-        self.assert_invalid(path)
-
-    def assert_invalid(self, path):
-        value = rrs.read_legacy_route_setting(path, remote_commands=True)
-        self.assertEqual((value['ok'], value['route'], value['code']),
-                         (False, None, rrs.ROUTE_SETTING_SHAPE_INVALID))
 
 
 if __name__ == '__main__':

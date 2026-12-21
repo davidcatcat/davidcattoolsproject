@@ -207,8 +207,10 @@ class RefusedSettingTests(_TmpCase):
         )
         for name, setting in cases:
             with self.subTest(name=name):
-                run = _Run(self.tmp, name=name, setting=setting, route_runner=_never,
-                           dir_transport=_never, process_transport=_never)
+                run = _Run(self.tmp, name=name, setting=_setting(_first(), _second()),
+                           route_runner=_never, dir_transport=_never, process_transport=_never)
+                # The old route file with the refused setting sits beside the pair.
+                (run.setting_path.parent / 'claude-route.json').write_bytes(setting)
                 with self.assertRaises(settings_migration.SettingsFilesRetired):
                     run.run()
                 self.assertIsNone(run.developer)

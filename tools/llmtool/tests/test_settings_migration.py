@@ -20,6 +20,47 @@ def write_pair(root, files):
         path.chmod(0o600)
 
 
+ROUTES = ('claude', 'opencode')
+_SWITCHES = {'on': True, 'off': False}
+
+
+def _switch(value):
+    if type(value) is not str or value not in _SWITCHES:
+        raise ValueError('route fixture switch must be on or off')
+    return _SWITCHES[value]
+
+
+def _route_answer(value):
+    """Return the route answer for one well-formed old-form description."""
+    data = dict(json.loads(value) if isinstance(value, bytes) else value)
+    stated = {}
+    if 'remote_commands' in data:
+        stated['remote_commands'] = _switch(data.pop('remote_commands'))
+    if data.get('route') == 'remote' and 'full_to_mac' in data:
+        if _switch(data.pop('full_to_mac')):
+            stated['full_to_mac'] = True
+    if data == {'route': 'mac'}:
+        return {**remote_route_setting._mac(), **stated}
+    if data.get('route') == 'remote' and set(data) == {'route', 'host_entry'}:
+        entries = [remote_route_setting._checked_entry(data['host_entry'])]
+        answer = {'host_entry': entries[0]}
+    elif data.get('route') == 'remote' and set(data) == {'route', 'host_entries'}:
+        entries = remote_route_setting._checked_entries(data['host_entries'])
+        answer = {'host_entry': entries[0], 'host_entries': entries}
+    else:
+        raise ValueError('route fixture needs a well-formed description')
+    return {'ok': True, 'code': remote_route_setting.ROUTE_SETTING_REMOTE,
+            'route': 'remote', **answer, **stated}
+
+
+def _route_spec(entry):
+    signin = dict(entry['config_dirs'])
+    for key in migration.EXTRA_PATHS:
+        if entry.get(key) is not None:
+            signin['@legacy-' + key] = entry[key]
+    return {'executable': entry['executable'], 'signin': signin, 'confinement': 'place'}
+
+
 def write_hosts(path, config):
     """Use the familiar receipt IDs as SSH place IDs in runtime fixtures."""
     hosts = config.get('hosts', [dict(config, name='ec2-1')])
@@ -32,41 +73,57 @@ def write_hosts(path, config):
                            routes={'claude': migration.UNAVAILABLE}))
     order = [first] + [p['id'] for p in places if p['id'] != first]
     places.append(dict(id='local', kind='local', capacity=1,
-                       routes={route: migration.UNAVAILABLE for route in migration.ROUTES}))
+                       routes={route: migration.UNAVAILABLE for route in ROUTES}))
     write_pair(path.parent, {'places.json': {'places': places},
                              'deployment.json': {'roles': {}, 'tests': {'exact_head': order}}})
     return path
 
 
 def legacy_route_view(path):
-    """Use the converter only for callers supplying a standalone route fixture."""
+    """Answer a standalone well-formed route description as the old view did."""
     if not path.exists():
         return contextlib.nullcontext()
-    answer = remote_route_setting.read_legacy_route_setting(
-        path, several_hosts=True, full_to_mac=True, remote_commands=True)
+    answer = _route_answer(path.read_bytes())
     return mock.patch.object(migration, 'developer_view', return_value=answer)
 
 
 def write_routes(root, **routes):
-    """Build paired fixtures with the converter's field mapping.
+    """Write the pair for well-formed route descriptions with the old field mapping.
 
-    Malformed inputs exercise the installed pair's legacy validation, which
-    preserves the original validation code before either route can run.
+    A route not named stays on the local place. A malformed description is a
+    fixture error; a case that needs an old file beside the pair writes it.
     """
-    selections = {route: remote_route_setting._mac() for route in migration.ROUTES}
-    for route, value in routes.items():
-        path = root / (route + '-route.json')
-        raw = value if isinstance(value, bytes) else json.dumps(value).encode()
-        try:
-            selections[route] = remote_route_setting._selection(
-                remote_route_setting._parse(raw), True, True, True)
-        except remote_route_setting._Refused:
-            path.write_bytes(raw)
-            path.chmod(0o600)
-        else:
-            path.unlink(missing_ok=True)
-    view = migration._build(selections, None, {}, {'backend': 'ec2'}, {})
-    write_pair(root, view.files)
+    places = [{'id': 'local', 'kind': 'local', 'capacity': 1,
+               'routes': {route: migration.UNAVAILABLE for route in ROUTES}}]
+    runs = {}
+    roles = {}
+    for route in ROUTES:
+        selection = _route_answer(routes.get(route, {'route': 'mac'}))
+        if route in routes:
+            (root / (route + '-route.json')).unlink(missing_ok=True)
+        assignment = roles[route + '-developer'] = {'places': []}
+        if selection['route'] == 'mac':
+            assignment['places'].append('local')
+            continue
+        for entry in selection.get('host_entries', [selection['host_entry']]):
+            connection = {k: entry[k] for k in ('host', 'user', 'repo_path')}
+            connection.update(ssh_config=entry.get('ssh_config', False),
+                              capacity=entry.get('places', 1))
+            key = tuple(connection.values())
+            if key not in runs:
+                runs[key] = dict(connection, id=f'run-{len(runs) + 1}', kind='ssh',
+                                 python='/usr/bin/python3', routes={})
+                places.append(runs[key])
+            place = runs[key]
+            place['routes'][route] = _route_spec(entry)
+            assignment['places'].append(place['id'])
+            if selection.get('remote_commands') is True:
+                assignment.setdefault('commands', {})[place['id']] = 'on'
+        if selection.get('full_to_mac'):
+            assignment['overflow'] = 'local'
+    tests = {'in_run': [place['id'] for place in runs.values()]}
+    write_pair(root, {'places.json': {'places': places},
+                      'deployment.json': {'roles': roles, 'tests': tests}})
 
 
 def developer(host):
@@ -183,7 +240,7 @@ class MigrationTests(unittest.TestCase):
         old.chmod(0o000)
         self.addCleanup(lambda: old.chmod(0o600) if old.exists() else None)
         with mock.patch('os.open', wraps=os.open) as mock_open, \
-                mock.patch.object(remote_route_setting, 'read_legacy_route_setting',
+                mock.patch.object(remote_route_setting, 'read_legacy_route_setting', create=True,
                                   side_effect=AssertionError('old route reader called')), \
                 mock.patch.object(selfdev_test_backend, 'read_legacy_setting',
                                   side_effect=AssertionError('old backend reader called')), \

@@ -455,9 +455,11 @@ class MacRouteTests(_TmpCase):
 
 
 class SettingRefusalTests(_TmpCase):
-    def _assert_refused(self, setting, code):
-        run = _Run(self.tmp, setting=setting, route_runner=_never,
+    def _assert_refused(self, raw, code):
+        run = _Run(self.tmp, setting=b'{"route": "mac"}', route_runner=_never,
                    dir_transport=_never, process_transport=_never)
+        # The old route file sits beside the pair.
+        (run.setting_path.parent / 'claude-route.json').write_bytes(raw)
         with self.assertRaises(cli.developer_place_selection.SettingsFilesRetired) as ctx:
             run.run()
         self.assertEqual(ctx.exception.code, code)
@@ -468,15 +470,6 @@ class SettingRefusalTests(_TmpCase):
 
     def test_a_malformed_setting_is_stored_unavailable_under_its_own_code(self):
         self._assert_refused(b'{"route": ', 'SETTINGS_FILES_RETIRED')
-
-    def test_an_invalid_host_entry_is_stored_unavailable_under_its_own_code(self):
-        setting = json.dumps({'route': 'remote',
-                              'host_entry': _host_entry(user='root')}).encode('utf-8')
-        self._assert_refused(setting, 'SETTINGS_FILES_RETIRED')
-
-    def test_a_mac_setting_with_an_extra_key_is_refused_not_run_on_the_mac(self):
-        self._assert_refused(b'{"route": "mac", "fallback": true}',
-                             'SETTINGS_FILES_RETIRED')
 
 
 class RemoteRunTests(_TmpCase):

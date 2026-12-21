@@ -163,8 +163,10 @@ class ClaudeRunPlaceTests(_TmpCase):
         self.assertEqual(ran.developer['run_place'], MAC)
 
     def test_a_refused_setting_sends_the_run_nowhere(self):
-        run = _Run(self.tmp, setting=_setting(full_to_mac='on'), route_runner=_never,
+        run = _Run(self.tmp, setting=_setting(_first(), _second()), route_runner=_never,
                    dir_transport=_never, process_transport=_never)
+        # The old route file with a refused setting sits beside the pair.
+        (run.setting_path.parent / 'claude-route.json').write_bytes(_setting(full_to_mac='on'))
         with self.assertRaises(settings_migration.SettingsFilesRetired):
             run.run()
         self.assertIsNone(run.developer)

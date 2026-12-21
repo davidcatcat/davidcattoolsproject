@@ -182,7 +182,7 @@ class RemoteDoctorFixture(unittest.TestCase):
 
     def write_setting(self, data):
         from test_settings_migration import write_routes
-        write_routes(self.config_dir, claude=data.encode() if isinstance(data, str) else data)
+        write_routes(self.config_dir, claude=data)
 
     def write_remote(self, **overrides):
         self.write_setting({'route': 'remote', 'host_entry': _host_entry(**overrides)})
@@ -303,11 +303,10 @@ class FixedCodeTests(RemoteDoctorFixture):
         return output
 
     def test_malformed_setting(self):
-        self.write_setting('{"route": "remote", ' + HOST_TEXT)
-        self._assert_code(_never_transport, 'SETTINGS_FILES_RETIRED')
-
-    def test_setting_with_an_unknown_route(self):
-        self.write_setting({'route': HOST_TEXT})
+        self.write_setting({'route': 'mac'})
+        # The old route file sits beside the pair.
+        (self.config_dir / 'claude-route.json').write_text(
+            '{"route": "remote", ' + HOST_TEXT, encoding='utf-8')
         self._assert_code(_never_transport, 'SETTINGS_FILES_RETIRED')
 
     def test_unavailable_host(self):
@@ -427,12 +426,6 @@ class HostCallShapeTests(RemoteDoctorFixture):
             self.assertNotIn(value, script)
         self.assertEqual(_payload(script)['config_dir'], '/srv/claude-config/hostile')
 
-    def test_hostile_host_value_is_refused_before_any_host_call(self):
-        self.write_remote(host=HOST + ';id')
-        line = doctor.remote_claude_line(self.setting, transport=_never_transport,
-                                         account_resolver=lambda: 'main')
-        self.assertEqual(line, doctor._remote_line('SETTINGS_FILES_RETIRED'))
-
     def test_signed_in_state_uses_the_selected_account_config_dir(self):
         self.write_remote()
         transport = FakeTransport(stdout=_reply())
@@ -547,15 +540,6 @@ class HostCallShapeTests(RemoteDoctorFixture):
         self.assertEqual(
             line, 'remote_claude_cli=present version=2.1.3 signed_in=yes code=REMOTE_CLI_PRESENT')
         self.assertEqual(len(transport.calls), 1)
-
-    def test_host_entry_is_refused_exactly_as_the_merged_run_refuses_it(self):
-        for overrides in ({'port': 2222}, {'user': 'root'}, {'executable': 'claude'},
-                          {'config_dirs': {'main': 'relative/dir'}}):
-            with self.subTest(overrides=overrides):
-                self.write_remote(**overrides)
-                line = doctor.remote_claude_line(self.setting, transport=_never_transport,
-                                                 account_resolver=lambda: 'main')
-                self.assertEqual(line, doctor._remote_line('SETTINGS_FILES_RETIRED'))
 
     def test_doctor_keeps_the_r3_module_boundary(self):
         text = Path(doctor.__file__).read_text(encoding='utf-8')

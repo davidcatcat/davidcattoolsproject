@@ -18,7 +18,6 @@ import unittest
 from pathlib import Path
 
 from llmtool import remote_developer_run as rdr
-from llmtool import remote_route_setting as rrs
 
 SHA = 'a' * 40
 REF = 'refs/heads/task-3987'
@@ -422,19 +421,6 @@ class InvalidPlacesTest(unittest.TestCase):
                     self.assertEqual(result['code'], rdr.REMOTE_HOST_ENTRY_INVALID)
                     self.assertEqual(dir_t.calls, [])
                     self.assertEqual(proc_t.calls, [])
-
-    def test_invalid_places_are_also_refused_through_the_route_setting(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'route-setting.json'
-            for bad in (0, -1, 2.0, '2', True, False, None, []):
-                with self.subTest(places=bad):
-                    path.write_text(json.dumps({
-                        'route': 'remote',
-                        'host_entry': _host_entry(places=bad),
-                    }), encoding='utf-8')
-                    result = rrs.read_legacy_route_setting(path)
-                    self.assertFalse(result['ok'])
-                    self.assertEqual(result['code'], rrs.ROUTE_SETTING_HOST_ENTRY_INVALID)
 
 
 class ConcurrentResourcesTest(unittest.TestCase):
