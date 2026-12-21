@@ -452,6 +452,24 @@ class OldFileRetiredTests(unittest.TestCase):
                     self.assertNotIn(OLD_FILE_NAME, text)
                     self.assertNotIn(tmp, text)
 
+    def test_ssh_switch_instruction_always_names_the_deployment_setting(self):
+        expected = ('Select an SSH place first in deployment.json tests.exact_head '
+                    'and run task advance again.')
+        with tempfile.TemporaryDirectory() as tmp:
+            for paired in (False, True):
+                with self.subTest(paired=paired):
+                    directory = Path(tmp) / ('paired' if paired else 'unpaired')
+                    directory.mkdir()
+                    if paired:
+                        config_path = write_place_setting(directory, 'github-hosted')
+                    else:
+                        config_path = directory / OLD_FILE_NAME
+                    text = selfdev_test_backend.switch_to_ssh_instruction(config_path)
+                    self.assertEqual(text, expected)
+                    self.assertIn('deployment.json tests.exact_head', text)
+                    self.assertNotIn(OLD_FILE_NAME, text)
+        self.assertFalse(hasattr(selfdev_test_backend, 'switch_to_ec2_instruction'))
+
     def test_converter_still_reads_the_old_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / OLD_FILE_NAME

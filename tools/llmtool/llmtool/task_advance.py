@@ -9079,7 +9079,7 @@ def _remote_test_waiting_result(task_id, number, d6, remote_status, *, backend=N
     elif (remote_status == _HOSTED_UNAVAILABLE_STATUS and
             selfdev_test_backend.is_hosted_backend(selected)):
         # No automatic failover: the wait only names the explicit setting change.
-        result['instruction'] = selfdev_test_backend.switch_to_ec2_instruction()
+        result['instruction'] = selfdev_test_backend.switch_to_ssh_instruction()
     elif (remote_status in _HOSTED_REFUSAL_CODES and
             selfdev_test_backend.is_hosted_backend(selected)):
         result['message'] = _hosted_refusal_message(remote_status)
@@ -13681,7 +13681,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         # #3560 slice S1 (R3): the second hosted could-not-start or
                         # pending attempt names the explicit switch back to EC2; the
                         # next advance waits. Nothing switches by itself.
-                        instruction = selfdev_test_backend.switch_to_ec2_instruction()
+                        instruction = selfdev_test_backend.switch_to_ssh_instruction()
                         result['instruction'] = instruction
                         review_unknown_next = instruction
                 elif hosted_refused:

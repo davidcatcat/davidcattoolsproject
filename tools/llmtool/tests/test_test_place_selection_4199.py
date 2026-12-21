@@ -141,7 +141,7 @@ class ExactHeadTests(unittest.TestCase):
                     self.store.task, {'result_head': line.SHA}, {}, {}, line.SHA), step)
         self.transport.assert_not_called()
         task_store._validate_remote_test_outcomes(self.store.task)
-        self.assertIn('tests.exact_head', backend.switch_to_ec2_instruction())
+        self.assertIn('tests.exact_head', backend.switch_to_ssh_instruction())
 
     def test_acknowledged_local_advance_records_checked_id(self):
         self.pair([place('desk')], ['desk'], local_risk_acknowledged=True)

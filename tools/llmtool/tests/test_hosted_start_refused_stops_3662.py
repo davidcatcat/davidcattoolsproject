@@ -433,7 +433,7 @@ class HostedRefusedAdvanceTests(unittest.TestCase):
                 )
                 res = disabled_fixtures._run_advance(store, config_path=cfg)
                 expected_instruction = (
-                    selfdev_test_backend.switch_to_ec2_instruction())
+                    selfdev_test_backend.switch_to_ssh_instruction())
             self.assertEqual(res['step'], 'WAITING_OWNER')
             self.assertEqual(
                 res['codes'],
