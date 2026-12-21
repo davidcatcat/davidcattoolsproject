@@ -26,6 +26,7 @@ from llmtool import developer_run_place as place
 from llmtool import opencode_direct_developer
 from llmtool import remote_developer_run as rdr
 from llmtool import remote_route_setting as rrs
+from llmtool import settings_migration
 from llmtool import task_store
 from llmtool import task_submission_cli as submission_cli
 from llmtool.developer_routes.base import RouteError
@@ -164,9 +165,9 @@ class ClaudeRunPlaceTests(_TmpCase):
     def test_a_refused_setting_sends_the_run_nowhere(self):
         run = _Run(self.tmp, setting=_setting(full_to_mac='on'), route_runner=_never,
                    dir_transport=_never, process_transport=_never)
-        self.assertEqual(run.run(), 1)
-        self.assertEqual(run.developer['error_code'], rrs.SETTINGS_FILES_RETIRED)
-        self.assertNotIn('run_place', run.developer)
+        with self.assertRaises(settings_migration.SettingsFilesRetired):
+            run.run()
+        self.assertIsNone(run.developer)
 
 
 class HostNameRuleTests(unittest.TestCase):

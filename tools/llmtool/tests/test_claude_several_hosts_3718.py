@@ -20,6 +20,7 @@ from test_settings_migration import write_routes
 from llmtool import doctor
 from llmtool import remote_developer_run as rdr
 from llmtool import remote_route_setting as rrs
+from llmtool import settings_migration
 from llmtool.developer_routes import claude as claude_route
 
 from test_remote_claude_route_wiring_3718 import (
@@ -208,11 +209,9 @@ class RefusedSettingTests(_TmpCase):
             with self.subTest(name=name):
                 run = _Run(self.tmp, name=name, setting=setting, route_runner=_never,
                            dir_transport=_never, process_transport=_never)
-                self.assertEqual(run.run(), 1)
-                developer = run.developer
-                self.assertEqual(developer['state'], 'DEVELOPER_UNAVAILABLE')
-                self.assertEqual(developer['error_code'], rrs.SETTINGS_FILES_RETIRED)
-                self.assertIsNone(developer['execution'])
+                with self.assertRaises(settings_migration.SettingsFilesRetired):
+                    run.run()
+                self.assertIsNone(run.developer)
                 self.assertNotIn(mock.call('claude'), run.which.call_args_list)
                 run.for_platform.assert_not_called()
 

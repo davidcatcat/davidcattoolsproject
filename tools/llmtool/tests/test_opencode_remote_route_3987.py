@@ -215,11 +215,10 @@ class RemoteSelectionTests(unittest.TestCase):
                                     'host_entry': {**_host_entry(), 'user': 'root'}}))):
             with self.subTest(name=name):
                 run = _Dispatch(self.tmp, setting=setting, name=name)
-                self.assertEqual(run.dispatch(), 1)
+                with self.assertRaises(settings_migration.SettingsFilesRetired):
+                    run.dispatch()
                 self.assertEqual(run.runs, [])
-                developer = run.store.task['developer']
-                self.assertEqual(developer['state'], 'DEVELOPER_UNAVAILABLE')
-                self.assertEqual(developer['error_code'], 'SETTINGS_FILES_RETIRED')
+                self.assertIsNone(run.store.task['developer'])
 
     def test_an_unreadable_setting_refuses_before_any_provider_run(self):
         run = _Dispatch(self.tmp, setting=_setting({'route': 'mac'}),

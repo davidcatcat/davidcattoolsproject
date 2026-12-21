@@ -95,7 +95,7 @@ class SettingTests(_TempCase):
         path = self.tmp / 'deployment.json'
         self.assertEqual(claude_route.select_claude_route(path),
                          (claude_route.CLAUDE_ROUTE_REFUSED, None,
-                          rrs.SETTINGS_FILES_RETIRED))
+                          rrs.ROUTE_SETTING_SHAPE_INVALID))
 
 
 class _RunCase(_TempCase):

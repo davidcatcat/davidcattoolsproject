@@ -63,6 +63,7 @@ class PairCheckTests(unittest.TestCase):
     def test_absent_and_incomplete_never_fall_back(self):
         self.put('claude-route.json', {'route': 'mac'})
         self.check('SETTINGS_PAIR_ABSENT')
+        (self.root / 'claude-route.json').unlink()
         self.put('deployment.json', {'roles': {}})
         self.check('SETTINGS_PAIR_INCOMPLETE')
 
