@@ -1,4 +1,4 @@
-"""Legacy selections, retired converter and refusal boundaries (#4197, #4203)."""
+"""Settings-pair fixtures, retired converter and refusal boundaries (#4197, #4203)."""
 
 import contextlib
 import io
@@ -48,42 +48,19 @@ def _description(value):
     return json.loads(value) if isinstance(value, bytes) else value
 
 
-def _copied(entry):
-    return dict(entry, config_dirs=dict(entry['config_dirs']))
+def _route_spec(route, entry):
+    """The route of a place, said in the form the product reads.
 
-
-def _route_answer(value):
-    """The route answer for one well-formed old-form route description."""
-    if value['route'] == 'mac':
-        answer = remote_route_setting._mac()
-    else:
-        entries = [_copied(entry) for entry in
-                   value.get('host_entries', [value.get('host_entry')])]
-        answer = {'ok': True, 'code': remote_route_setting.ROUTE_SETTING_REMOTE,
-                  'route': remote_route_setting.ROUTE_REMOTE, 'host_entry': entries[0]}
-        if 'host_entries' in value:
-            answer['host_entries'] = entries
-        if value.get('full_to_mac') == 'on':
-            answer['full_to_mac'] = True
-    if 'remote_commands' in value:
-        answer['remote_commands'] = value['remote_commands'] == 'on'
-    return answer
-
-
-def legacy_route_view(path):
-    """Give the route answer for a well-formed standalone route fixture."""
-    if not path.exists():
-        return contextlib.nullcontext()
-    answer = _route_answer(_description(path.read_bytes()))
-    return mock.patch.object(migration, 'developer_view', return_value=answer)
-
-
-def _route_spec(entry):
-    # Keep the auxiliary directories distinct from account directories.
+    A sign-in map is read as written: every key is an account label. An old
+    OpenCode entry's data directory is that route's one sign-in directory.
+    """
     signin = dict(entry['config_dirs'])
-    for key in migration.EXTRA_PATHS:
-        if entry.get(key) is not None:
-            signin['@legacy-' + key] = entry[key]
+    if route == 'opencode' and entry.get('opencode_data_dir') is not None:
+        if len(signin) != 1:
+            raise ValueError('an OpenCode sign-in with a data directory names one account')
+        signin = {label: entry['opencode_data_dir'] for label in signin}
+    if any(entry.get(key) is not None for key in ('base', 'agy_data_dir')):
+        raise ValueError('the settings pair has no place for this key')
     return {'executable': entry['executable'], 'signin': signin, 'confinement': 'place'}
 
 
@@ -114,7 +91,7 @@ def write_routes(root, **routes):
                                  python='/usr/bin/python3', routes={})
                 places.append(runs[key])
             place = runs[key]
-            place['routes'][route] = _route_spec(entry)
+            place['routes'][route] = _route_spec(route, entry)
             assignment['places'].append(place['id'])
             if value.get('remote_commands') == 'on':
                 assignment.setdefault('commands', {})[place['id']] = 'on'

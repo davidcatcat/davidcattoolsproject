@@ -21,8 +21,7 @@ from llmtool import claude_run_commands as commands
 from llmtool.developer_routes import ClaudeRoute
 
 from test_claude_host_commands_4139 import (
-    COMMAND_TOOL_ARGS, FILE_TOOLS_ARGS, _CommandTransport, _command_args, _tools,
-    _with_config)
+    COMMAND_TOOL_ARGS, FILE_TOOLS_ARGS, _CommandTransport, _command_args, _tools)
 from test_claude_several_hosts_3718 import FIRST, SECOND, _first, _run_with_full, _second
 from test_remote_claude_route_wiring_3718 import (
     LOCAL_EXECUTABLE, _DirTransport, _ProcessTransport, _Run, _TmpCase, _expected_args,
@@ -62,23 +61,23 @@ class ProvedTransport(_ProcessTransport):
 
 
 class HostRunTests(_TmpCase):
-    def _host_run(self, setting_value, config_value, name):
+    def _host_run(self, setting_value, name):
         run = _Run(self.tmp, name=name, setting=_one_host(setting_value),
                    dir_transport=_DirTransport(), process_transport=ProvedTransport())
         run.store._dirfd = lambda: os.open(self.tmp, os.O_RDONLY)
         run.store._write_sidecar_at = mock.Mock()
-        return _with_config(run, config_value)
+        return run
 
-    def test_the_user_setting_on_gives_the_command_tool_without_the_configuration(self):
-        run = self._host_run('on', None, 'a')
+    def test_commands_on_in_the_pair_give_the_command_tool_after_the_proof(self):
+        run = self._host_run('on', 'a')
         self.assertEqual(run.run(), 0)
         args = run.process_transport.runs[0]['args']
         self.assertEqual(_tools(args), COMMAND_TOOL_ARGS)
         self.assertEqual(args, _command_args(args[-1]))
         self.assertEqual(run.developer['state'], 'DEVELOPER_RESPONDED')
 
-    def test_the_user_setting_off_wins_over_the_configuration_on(self):
-        run = self._host_run('off', 'on', 'a')
+    def test_commands_off_in_the_pair_give_the_file_tools(self):
+        run = self._host_run('off', 'a')
         self.assertEqual(run.run(), 0)
         args = run.process_transport.runs[0]['args']
         self.assertEqual(_tools(args), FILE_TOOLS_ARGS)
@@ -92,10 +91,9 @@ class RefusedValueTests(_TmpCase):
         # whatever its value, meets the retired refusal before any run.
         for name, value in (('a', 'yes'), ('b', 'ON'), ('c', True), ('d', None)):
             with self.subTest(value=value):
-                run = _with_config(_Run(
+                run = _Run(
                     self.tmp, name=name, setting={'route': 'mac'}, route_runner=_never,
-                    dir_transport=_DirTransport(), process_transport=_CommandTransport()),
-                    'on')
+                    dir_transport=_DirTransport(), process_transport=_CommandTransport())
                 old = run.setting_path.parent / 'claude-route.json'
                 old.write_bytes(_one_host(value))
                 old.chmod(0o600)
@@ -119,27 +117,25 @@ class MacRunTests(_TmpCase):
         self.assertEqual(args, _expected_args(request['prompt']))
 
     def test_a_setting_with_the_value_and_no_remote_hosts_gives_no_command_tool(self):
-        for name, setting_value, config_value in (('a', 'on', None), ('b', 'on', 'on'),
-                                                  ('c', 'off', 'on')):
-            with self.subTest(setting=setting_value, config=config_value):
+        for name, setting_value in (('a', 'on'), ('b', 'off')):
+            with self.subTest(setting=setting_value):
                 requests = []
-                run = _with_config(_Run(
+                run = _Run(
                     self.tmp, name=name, setting=_mac(setting_value),
                     route_runner=_local_runner(requests), dir_transport=_never,
-                    process_transport=_never), config_value)
+                    process_transport=_never)
                 self.assertEqual(run.run(), 0)
                 self._assert_file_tools(requests)
                 self.assertNotIn(commands.FIELD, run.developer)
 
     def test_a_run_full_hosts_send_to_the_mac_has_the_file_tools(self):
-        for name, setting_value, config_value in (('a', 'on', None), ('b', 'on', 'on'),
-                                                  ('c', 'off', 'on')):
-            with self.subTest(setting=setting_value, config=config_value):
+        for name, setting_value in (('a', 'on'), ('b', 'off')):
+            with self.subTest(setting=setting_value):
                 requests = []
-                run = _with_config(_Run(
+                run = _Run(
                     self.tmp, name=name, setting=_two_hosts_full_to_mac(setting_value),
                     route_runner=_local_runner(requests), dir_transport=_DirTransport(),
-                    process_transport=_ProcessTransport()), config_value)
+                    process_transport=_ProcessTransport())
                 self.assertEqual(_run_with_full(run, FIRST, SECOND), 0)
                 self._assert_file_tools(requests)
                 self.assertNotIn(commands.FIELD, run.developer)

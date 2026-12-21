@@ -22,9 +22,9 @@ from llmtool import test_request
 import test_opencode_remote_route_3987 as opencode
 import test_remote_claude_route_wiring_3718 as claude
 from test_claude_host_commands_4139 import (
-    COMMAND_TOOL_ARGS, FILE_TOOLS_ARGS, _CommandTransport, _tools, _with_config)
-from test_developer_place_selection_4198 import (
-    _OpenCodeDispatch, _ProofTransport, _deploy, _legacy_remote, _put, _with_records)
+    COMMAND_TOOL_ARGS, FILE_TOOLS_ARGS, _CommandTransport, _ProofTransport, _tools,
+    _with_records)
+from test_developer_place_selection_4198 import _OpenCodeDispatch, _deploy, _put
 from test_opencode_host_commands_4139 import BASH
 
 setUpModule = claude.setUpModule
@@ -201,19 +201,16 @@ class NewSettingsTests(_Case):
 
 
 class OldSettingsTests(_Case):
-    def test_both_prompts_equal_main_with_commands_on_and_off(self):
-        for route, name in (('claude', 'a'), ('opencode', 'b')):
-            for value in ('on', 'off'):
-                with self.subTest(route=route, commands=value):
-                    run = self._run(route, name + value)
-                    with _legacy_remote(run, route, value):
-                        prompt = self._prompt(run, route, value == 'on')
-                    if route == 'claude':
-                        limits = MAIN_CLAUDE_COMMANDS if value == 'on' else MAIN_CLAUDE_FILES
-                        self.assertTrue(prompt.startswith(
-                            MAIN_CLAUDE_HEAD + limits + MAIN_CLAUDE_TAIL + cli.TEST_DATA_RULE))
-                    else:
-                        self.assertTrue(prompt.startswith(MAIN_OPENCODE + cli.TEST_DATA_RULE))
+    def test_both_prompts_equal_main_without_the_settings_pair(self):
+        # The default local answer: a local run with the file tools only.
+        requests = []
+        run = claude._Run(self.tmp, name='a', route_runner=claude._local_runner(requests),
+                          dir_transport=claude._never, process_transport=claude._never)
+        self.assertEqual(run.run(), 0)
+        self.assertTrue(requests[0][0]['prompt'].startswith(
+            MAIN_CLAUDE_HEAD + MAIN_CLAUDE_FILES + MAIN_CLAUDE_TAIL + cli.TEST_DATA_RULE))
+        prompt = self._prompt(opencode._Dispatch(self.tmp, name='b'), 'opencode', False)
+        self.assertTrue(prompt.startswith(MAIN_OPENCODE + cli.TEST_DATA_RULE))
 
 
 class DecisionSourceTests(_Case):

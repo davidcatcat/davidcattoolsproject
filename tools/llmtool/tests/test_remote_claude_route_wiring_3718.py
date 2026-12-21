@@ -357,10 +357,8 @@ class _Run:
 
     @contextlib.contextmanager
     def active(self):
-        from test_settings_migration import legacy_route_view
         (self.tmp / 'tmp').mkdir(exist_ok=True)
         with contextlib.ExitStack() as stack:
-            stack.enter_context(legacy_route_view(self.setting_path))
             for item in self.patches:
                 stack.enter_context(item)
             yield

@@ -11,10 +11,8 @@ from llmtool import test_request_commands, test_request_offer, test_request_reco
 import test_opencode_remote_route_3987 as opencode
 import test_remote_claude_route_wiring_3718 as claude
 from test_developer_place_selection_4198 import (
-    DIGEST, _ProofTransport, _deploy_tests, _put, _with_records)
-from test_in_run_prompt_4199 import (
-    MAIN_CLAUDE_COMMANDS, MAIN_OPENCODE, NO_TESTS, OPENCODE_OVERRIDE, _CommandTransport,
-    _with_config)
+    DIGEST, _ProofTransport, _deploy_tests, _with_records)
+from test_in_run_prompt_4199 import MAIN_CLAUDE_COMMANDS, MAIN_OPENCODE, NO_TESTS, OPENCODE_OVERRIDE
 
 setUpModule = claude.setUpModule
 tearDownModule = claude.tearDownModule
@@ -29,7 +27,7 @@ REQUEST = ('Do not run tests inside the run directory. If a command tool is avai
 
 
 class OfferTests(claude._TmpCase):
-    def _dispatch(self, route, name, *, failed=False, listed=True, legacy=False,
+    def _dispatch(self, route, name, *, failed=False, listed=True,
                   pairs=PAIRS, busy=False, refuse=False, **settings):
         calls = []
         original = remote_developer_run.run_remote_developer
@@ -68,16 +66,10 @@ class OfferTests(claude._TmpCase):
 
         if route == 'claude':
             run = claude._Run(self.tmp, name=name, dir_transport=claude._DirTransport(),
-                              process_transport=_CommandTransport() if legacy else _ProofTransport())
-            if legacy:
-                _with_config(run, 'on')
-                run.setting_path.write_bytes(claude._remote_setting())
+                              process_transport=_ProofTransport())
             dispatch = run.run
         else:
             run = opencode._Dispatch(self.tmp, name=name)
-            if legacy:
-                _put(run.setting_path, dict(route='remote', host_entry=opencode._host_entry(),
-                                            remote_commands='on'))
             # Keep the delegate's fake registry and use the actual adapter on
             # a temporary source tree, with a matching committed blob.
             root = run.setting_path.parent / 'work'
@@ -100,9 +92,8 @@ class OfferTests(claude._TmpCase):
                 patch.object(cli, '_remote_receipt_test_policy', return_value='LOCAL'),
             ])
             dispatch = run.dispatch
-        if not legacy:
-            _with_records(run, self.tmp / ('records-' + name))
-            _deploy_tests(run, route, **settings)
+        _with_records(run, self.tmp / ('records-' + name))
+        _deploy_tests(run, route, **settings)
         run.patches.append(patch.object(cli, '_assignment_paths',
                                         return_value=(READ if listed else WRITE, WRITE)))
         with patch.object(remote_developer_run, 'run_remote_developer', side_effect=host):
@@ -149,17 +140,17 @@ class OfferTests(claude._TmpCase):
                                      test_request_record.build_test_request_record(PAIRS))
                     task_store._check_developer_test_requests(developer)
 
-    def test_old_settings_in_run_and_no_listed_module(self):
+    def test_in_run_no_listed_module_and_no_exact_head_offer_nothing(self):
         for route, name in [('claude', 'c'), ('opencode', 'd')]:
-            for index, settings in enumerate([dict(legacy=True), dict(in_run=('first',)),
-                                              dict(listed=False), dict(exact_head=None)]):
+            for index, settings in enumerate([dict(in_run=('first',)), dict(listed=False),
+                                              dict(exact_head=None)]):
                 with self.subTest(route=route, settings=settings):
                     calls, developer, prompt = self._dispatch(route, name + str(index), **settings)
                     self.assertNotIn('request_tests', calls[0])
                     self.assertNotIn('test_requests', developer)
                     self.assertNotIn('/tmp/llmtool-tests/request-tests', prompt)
                     expected = MAIN_CLAUDE_COMMANDS if route == 'claude' else MAIN_OPENCODE
-                    self.assertIn(expected if index < 2 else NO_TESTS, prompt)
+                    self.assertIn(expected if index < 1 else NO_TESTS, prompt)
 
     def test_only_second_host_offers_and_no_requests_leaves_field_absent(self):
         for route, name in [('claude', 'e'), ('opencode', 'f')]:

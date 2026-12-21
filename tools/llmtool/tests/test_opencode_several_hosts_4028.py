@@ -37,7 +37,8 @@ def _entry(host, **overrides):
     return {
         'host': host, 'user': 'runner', 'repo_path': '/srv/repo',
         'executable': '/usr/local/bin/opencode',
-        'config_dirs': {'acct-alpha': '/srv/claude/alpha'},
+        # The pair reads OpenCode's one sign-in directory as its data directory.
+        'config_dirs': {'acct-alpha': '/srv/opencode'},
         'opencode_data_dir': '/srv/opencode', **overrides,
     }
 

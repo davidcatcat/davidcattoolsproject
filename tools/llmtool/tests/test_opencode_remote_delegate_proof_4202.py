@@ -72,19 +72,10 @@ class RemoteProofTests(admission._AdmissionCase):
         self.assertIsNone(developer['artifact'])
         self.assertFalse(self._record(run)['command_tool'])
 
-    def test_legacy_and_unrequested_commands_send_no_points(self):
-        for name, legacy, enabled in [('a', True, True), ('b', True, False), ('c', False, False)]:
-            with self.subTest(legacy=legacy, enabled=enabled):
-                if legacy:
-                    run = self._opencode(name)
-                    setting = dict(route='remote', host_entry=admission.opencode._host_entry())
-                    if enabled:
-                        setting['remote_commands'] = 'on'
-                    admission._put(run.setting_path, setting)
-                else:
-                    run = self._paired(name, commands=())
-                self.assertEqual(run.dispatch(), 0)
-                [request] = run.requests
-                self.assertNotIn('required_points', request)
-                self.assertIs(BASH in request['opencode_settings']['permissions'], enabled)
-                self.assertIs(self._record(run)['command_tool'], enabled)
+    def test_unrequested_commands_send_no_points(self):
+        run = self._paired('c', commands=())
+        self.assertEqual(run.dispatch(), 0)
+        [request] = run.requests
+        self.assertNotIn('required_points', request)
+        self.assertNotIn(BASH, request['opencode_settings']['permissions'])
+        self.assertFalse(self._record(run)['command_tool'])

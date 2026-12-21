@@ -29,7 +29,6 @@ RETIRED = ('claude-route.json', 'opencode-route.json', REMOTE)
 OLD = (*RETIRED, BACKEND)
 NEW = ('places.json', 'deployment.json')
 WORKFLOW = ci_profile.HOSTED_TEST_WORKFLOW_PATH
-EXTRA_PATHS = ('base', 'opencode_data_dir', 'agy_data_dir')
 
 
 class SettingsFilesRetired(backend.SelfdevTestBackendError):
@@ -98,12 +97,6 @@ def _check_history(root, view):
         if len({tuple(task_store._host_endpoint(p)) for p in hosts.values()}) != len(hosts):
             raise MigrationError(INVALID)
         task_store.bind_remote_test_host_names(root / REMOTE, hosts, record=False)
-
-
-def legacy_commands(route, selection, config):
-    if selection['route'] != 'remote':
-        return False
-    return selection.get('remote_commands') is True
 
 
 def _new(root):
@@ -175,6 +168,7 @@ def developer_view(path):
 
 
 def _entry(place, route):
+    """The host entry of a place whose route signs in by a map of account labels."""
     spec = place['routes'][route]
     signin = dict(spec['signin'])
     entry = {k: place[k] for k in ('host', 'user', 'repo_path')}
@@ -183,10 +177,6 @@ def _entry(place, route):
         entry['places'] = place['capacity']
     if place['ssh_config']:
         entry['ssh_config'] = True
-    for key in EXTRA_PATHS:
-        label = '@legacy-' + key
-        if label in signin:
-            entry[key] = signin.pop(label)
     return entry
 
 

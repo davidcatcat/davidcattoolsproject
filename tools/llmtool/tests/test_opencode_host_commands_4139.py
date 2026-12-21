@@ -11,6 +11,7 @@ from unittest.mock import patch
 from llmtool import claude_run_commands as bounds
 from llmtool import opencode_run_commands as commands
 from llmtool import remote_developer_run, remote_run_result, task_completion, task_store
+from llmtool.developer_place_selection import NEEDS_PROOF
 from llmtool.errors import LLMToolError
 
 import test_opencode_remote_route_3987 as route
@@ -68,11 +69,11 @@ class HostTests(remote._RemoteCase):
         self.assertEqual(result.executed_host, self.entry['host'])
         outcome = dataclasses.replace(route._result(), executed_on='HOST',
                                       executed_host=self.entry['host'], commands=result.commands)
-        run = route._Dispatch(self.tmp, outcome=outcome)
-        run.setting_path.write_bytes(route._setting({
-            'route': 'remote', 'host_entry': self.entry, 'remote_commands': 'on'}))
+        # Commands on at the place of the pair: only this run's host proof decides.
+        run = route._Dispatch(self.tmp, outcome=outcome, setting={
+            'route': 'remote', 'host_entry': self.entry, 'remote_commands': 'on'})
         self.assertEqual(run.dispatch(), 0)
-        self.assertTrue(run.runs[0]['remote_commands'])
+        self.assertEqual(run.runs[0]['selection'].command_need(0), NEEDS_PROOF)
         developer = run.store.task['developer']
         self.assertEqual(developer['commands'], result.commands)
         task_store._check_developer_commands(developer)
