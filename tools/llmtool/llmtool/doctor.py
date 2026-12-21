@@ -799,7 +799,7 @@ def remote_claude_line(route_setting_path=None, *, transport=None, account_resol
     try:
         path = (claude_route.claude_route_setting_path() if route_setting_path is None
                 else route_setting_path)
-        (route, host_entries, refusal, _full_to_mac, needs_proof) = (
+        (route, host_entries, refusal, _overflow_to_local, needs_proof) = (
             claude_route.select_claude_hosts_for_doctor(path))
     except Exception:
         return _remote_line(claude_route.CLAUDE_ROUTE_SETTING_UNREADABLE)

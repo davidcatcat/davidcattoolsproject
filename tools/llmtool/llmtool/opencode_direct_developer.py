@@ -84,7 +84,7 @@ _REMOTE_UNREACHABLE_REMOVALS = frozenset(
 _REMOTE_UNREACHABLE_FALLBACK = 'HOST_UNREACHABLE'
 # #4028: the remote run's own refusals for a host with no free place. With
 # several named hosts the run moves on to the next one; to the Mac only when
-# the caller's full_to_mac is on (#3987).
+# the caller's overflow_to_local is on (#3987).
 _REMOTE_NO_FREE_PLACE_CODES = frozenset(('REMOTE_HOST_BUSY', 'REMOTE_HOST_HELD'))
 # #3987: why such a run went to the Mac: every named host was full, or some
 # were full and each other one was proven unreachable.
@@ -1431,7 +1431,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
         workflow_grant_base_commit=None, workflow_grant_issue=None,
         host_entry=None, head_sha=None, ref=None, account_name=None,
         dir_transport=None, process_transport=None, more_host_entries=(),
-        full_to_mac=False, remote_commands=False, selection=None, record_decision=None):
+        overflow_to_local=False, remote_commands=False, selection=None, record_decision=None):
     """Invoke one bounded OpenCode run in the existing D6 task worktree.
 
     timeout_seconds None uses the opencode route default_timeout; a given value
@@ -1463,7 +1463,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
     proven unreachable; when any of them was full, the first such refusal is
     raised instead. All attempts share the one dispatch authorization.
 
-    full_to_mac (optional, #3987) True lets the Mac take the run when every
+    overflow_to_local (optional, #3987) True lets the Mac take the run when every
     named host either has no free place or is proven unreachable, instead of
     raising that refusal. The proof is unchanged: any attempt that launched or
     may have launched ends the call.
@@ -1564,7 +1564,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
             # process there, so the Mac run keeps that one authorization.
             # #4028: a host with no free place also lets the next named host
             # try, under the same one authorization, but the Mac only when
-            # full_to_mac is on (below).
+            # overflow_to_local is on (below).
             if _no_free_place(exc.launch_state, exc.direct_opencode_code):
                 if no_free_place is None:
                     no_free_place = exc
@@ -1574,7 +1574,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                 fallback_reason = exc.fallback_reason
             fallback_run_id = exc.run_id
     if no_free_place is not None:
-        if full_to_mac is not True:
+        if overflow_to_local is not True:
             raise no_free_place
         fallback_reason = (_REMOTE_FULL_FALLBACK if fallback_reason is None
                            else _REMOTE_FULL_OR_UNREACHABLE_FALLBACK)

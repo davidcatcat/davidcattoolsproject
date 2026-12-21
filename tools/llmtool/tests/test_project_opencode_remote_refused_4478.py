@@ -75,16 +75,16 @@ def task(*, project=True):
     return record
 
 
-def selection(entries, *, full_to_mac=False):
-    return SimpleNamespace(entries=tuple(entries), full_to_mac=full_to_mac, error=None)
+def selection(entries, *, overflow_to_local=False):
+    return SimpleNamespace(entries=tuple(entries), overflow_to_local=overflow_to_local, error=None)
 
 
 # The remote selections: one host tried before the Mac, one host with
 # overflow to the Mac, and several hosts with overflow to the Mac.
 REMOTE_SELECTIONS = (
     ('remote-only', lambda: selection([HOST_ONE])),
-    ('overflow-to-mac', lambda: selection([HOST_ONE], full_to_mac=True)),
-    ('several-hosts', lambda: selection([HOST_ONE, HOST_TWO], full_to_mac=True)),
+    ('overflow-to-mac', lambda: selection([HOST_ONE], overflow_to_local=True)),
+    ('several-hosts', lambda: selection([HOST_ONE, HOST_TWO], overflow_to_local=True)),
 )
 
 
@@ -191,7 +191,7 @@ class ProjectOpenCodeRemoteRefusedTests(unittest.TestCase):
 
     def test_unreadable_selection_is_left_to_the_delegate(self):
         self.select.return_value = SimpleNamespace(
-            entries=(), full_to_mac=False, error='ROUTE_SETTING_UNREADABLE')
+            entries=(), overflow_to_local=False, error='ROUTE_SETTING_UNREADABLE')
         store = _ReadOnlyStore(task())
         with self.assertRaises(_GuardPassed):
             cli.run_task_delegate(self.args(), store=store)

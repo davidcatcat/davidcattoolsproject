@@ -51,9 +51,9 @@ class SettingTests(_TempCase):
         for form in _FORMS:
             for word, on in (('on', True), ('off', False)):
                 with self.subTest(form=sorted(form), word=word):
-                    route, _, refusal, full_to_mac = submission_cli._opencode_route_selection(
+                    route, _, refusal, overflow_to_local = submission_cli._opencode_route_selection(
                         self._path({**form, 'full_to_mac': word}))
-                    self.assertEqual((route, refusal, full_to_mac),
+                    self.assertEqual((route, refusal, overflow_to_local),
                                      (submission_cli.OPENCODE_ROUTE_REMOTE, None, on))
 
     def test_any_other_value_refuses_the_whole_setting(self):
@@ -89,7 +89,7 @@ class RunTests(_RunCase):
 
     def _run_on_mac(self, exit_code=0, **more):
         with patch.object(odd, '_version', return_value='opencode v2.0.32'):
-            return self._run(full_to_mac=True, executable=self._mac_cli(exit_code), **more)
+            return self._run(overflow_to_local=True, executable=self._mac_cli(exit_code), **more)
 
     def test_every_host_full_runs_on_the_mac_and_says_why(self):
         self._fill(_FIRST)
@@ -136,7 +136,7 @@ class RunTests(_RunCase):
     def test_a_host_with_a_free_place_is_used_first(self):
         self._fill(_FIRST)
         self.answers = {_SECOND: _DONE}
-        result = self._run(full_to_mac=True)
+        result = self._run(overflow_to_local=True)
         self.assertEqual((result.executed_on, result.executed_host), ('HOST', _SECOND))
 
     def test_a_launch_that_may_have_happened_never_goes_to_the_mac(self):
@@ -147,7 +147,7 @@ class RunTests(_RunCase):
                     self.calls.clear()
                     self.answers = {
                         _SECOND: {'ok': False, 'code': code, 'launch_state': state}}
-                    self._assert_error(code, [_FIRST, _SECOND], full_to_mac=True)
+                    self._assert_error(code, [_FIRST, _SECOND], overflow_to_local=True)
 
 
 class RecordTests(_TempCase):
@@ -173,7 +173,7 @@ class RecordTests(_TempCase):
                     self.tmp, name=str(index), outcome=outcome,
                     setting=json.dumps({**form, 'full_to_mac': 'on'}).encode('utf-8'))
                 run.dispatch()
-                self.assertIs(run.runs[0]['full_to_mac'], True)
+                self.assertIs(run.runs[0]['overflow_to_local'], True)
                 developer = run.store.task['developer']
                 self.assertEqual((developer['state'], developer['stderr_excerpt']),
                                  (state, line))
