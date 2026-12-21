@@ -9,6 +9,7 @@ This is an index of the PM guides in this folder.
 - [A first run whose output was rejected](pm-first-run-output-rejected.md)
 - [A home LLM delegate is refused with WORKER_GW_AGENT_HOLD_UNRECORDED](pm-gw-agent-hold-unrecorded.md)
 - [A home LLM run ended with a budget reason](pm-gw-agent-budget-exceeded.md)
+- [A pull request conflicts with main and the advance stops with MERGE_PR_CONFLICT](pm-pr-conflicts-with-main.md)
 - [An OpenCode Developer run failed and did no work](pm-opencode-run-failed-no-work.md)
 - [An idle note was refused: the PM-needed check could not be read](pm-idle-note-unreadable.md)
 - [Recovering an interrupted Claude repair start](pm-recover-interrupted-claude-repair-start.md)
