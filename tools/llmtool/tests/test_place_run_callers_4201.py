@@ -81,7 +81,7 @@ class HostCallerTests(opencode._RemoteCase):
             self.assertEqual(task.developer['error_code'], place_run.PLACE_RUN_BOUND_MISSING)
             self.assertNotIn('run_place', task.developer)
             with self.assertRaises(opencode.DirectOpenCodeError) as caught:
-                self._run(prelaunch_validate=places.wrap(lambda: True), full_to_mac=True,
+                self._run(prelaunch_validate=places.wrap(lambda: True), overflow_to_local=True,
                           more_host_entries=(dict(self.entry, host='second.example'),))
             error = caught.exception
             self.assertEqual(error.direct_opencode_code, place_run.PLACE_RUN_BOUND_MISSING)

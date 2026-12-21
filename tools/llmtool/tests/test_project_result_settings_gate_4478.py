@@ -664,7 +664,7 @@ class AfterRunTests(_DeveloperCase):
                 0, 'ses_Abc123', 'Updated.', None, 'UNKNOWN', 'a' * 64, 10,
                 'CONFIRMED', 'opencode v2.0.32', 10, 1, 'b' * 64)
         selection = SimpleNamespace(
-            error=None, entries=(), full_to_mac=False, first=None,
+            error=None, entries=(), overflow_to_local=False, first=None,
             result=lambda: (cli.OPENCODE_ROUTE_MAC, None, None, False, False),
             in_run_tests=lambda: False)
         self.patch(cli.developer_place_selection, 'select', return_value=selection)

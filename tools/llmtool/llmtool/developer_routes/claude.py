@@ -718,7 +718,7 @@ def select_claude_route(path):
 
 
 def select_claude_hosts(path):
-    """Return ``(route, host_entries, refusal_code, full_to_mac)`` from ``path``.
+    """Return ``(route, host_entries, refusal_code, overflow_to_local)`` from ``path``.
 
     The Claude Developer run's selection (#3718, with the OpenCode route's
     #4028 and #3987 forms). ``route`` is CLAUDE_ROUTE_MAC (no file, or an
@@ -726,7 +726,7 @@ def select_claude_hosts(path):
     of validated host entries in order: one for ``host_entry``, every named
     one for ``host_entries``) or CLAUDE_ROUTE_REFUSED (``refusal_code`` is the
     reader's fixed code; a malformed setting, one bad entry or a host named
-    twice refuses the whole setting). ``full_to_mac`` is True only for a
+    twice refuses the whole setting). ``overflow_to_local`` is True only for a
     remote selection whose setting carries ``"full_to_mac": "on"``. One read
     gives every part. A deployment may also specify the ordered hosts and
     overflow. The paired reader binds catalogue ids without contacting a host.
@@ -755,13 +755,13 @@ def select_claude_hosts_for_doctor(path):
     """
     from .. import developer_place_selection
     selection = developer_place_selection.select('claude', path)
-    route, host_entries, refusal, full_to_mac = selection.result()[:4]
+    route, host_entries, refusal, overflow_to_local = selection.result()[:4]
     deferred = (not selection.error and bool(selection.entries) and
                 selection.command_need(0) == developer_place_selection.NEEDS_PROOF)
     if deferred:
         return (CLAUDE_ROUTE_REMOTE, selection.entries, None,
-                selection.full_to_mac, True)
-    return route, host_entries, refusal, full_to_mac, False
+                selection.overflow_to_local, True)
+    return route, host_entries, refusal, overflow_to_local, False
 
 
 def remote_no_free_place(outcome):
@@ -770,7 +770,7 @@ def remote_no_free_place(outcome):
     The remote run's own result must say the host is busy or held and that
     nothing was launched (REMOTE_OUTCOME_UNAVAILABLE, ``NOT_LAUNCHED``). Only
     such an outcome lets the run try the next named host, or the Mac with
-    full_to_mac on; every other outcome (a launch, an uncertain launch, any
+    overflow_to_local on; every other outcome (a launch, an uncertain launch, any
     other refusal) ends the run there.
     """
     from .. import remote_developer_run as remote_run

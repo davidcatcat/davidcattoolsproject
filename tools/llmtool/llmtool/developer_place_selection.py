@@ -110,7 +110,7 @@ class Decision:
 class Selection:
     route: str
     entries: tuple = ()
-    full_to_mac: bool = False
+    overflow_to_local: bool = False
     error: str | None = None
     view: migration.View | None = None
     names: tuple = ()
@@ -394,7 +394,7 @@ class Selection:
         entries = self.entries
         if not claude:
             entries = list(entries) if self.several else entries[0]
-        return 'REMOTE', entries, None, self.full_to_mac, commands
+        return 'REMOTE', entries, None, self.overflow_to_local, commands
 
 
 def _legacy_selection(route, setting, config):

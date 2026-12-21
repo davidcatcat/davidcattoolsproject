@@ -9457,13 +9457,13 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
                    selection.command_need(0) == developer_place_selection.NEEDS_PROOF)
     if defer_first:
         opencode_route, remote_entry = OPENCODE_ROUTE_REMOTE, list(selection.entries)
-        setting_refusal, full_to_mac, remote_commands = None, selection.full_to_mac, False
+        setting_refusal, overflow_to_local, remote_commands = None, selection.overflow_to_local, False
     else:
-        opencode_route, remote_entry, setting_refusal, full_to_mac, remote_commands = selection.result()
+        opencode_route, remote_entry, setting_refusal, overflow_to_local, remote_commands = selection.result()
     more_entries = []
     if type(remote_entry) is list:
         remote_entry, *more_entries = remote_entry
-    place_open = bool(more_entries) or full_to_mac
+    place_open = bool(more_entries) or overflow_to_local
     # #3963: the one source of developer.run_place for every end of this
     # call, over the named hosts in setting order (none for the Mac).
     run_place = _OpenCodeRunPlace(
@@ -9757,7 +9757,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
             **({'more_host_entries': tuple(more_entries)} if more_entries else {}),
             selection=selection, record_decision=record_decision,
             **({'remote_commands': True} if remote_commands else {}),
-            **({'full_to_mac': True} if full_to_mac else {}))
+            **({'overflow_to_local': True} if overflow_to_local else {}))
         run_place.returned(result)
         _attach_run_commands(developer, result)
         _attach_sandbox_evidence(developer, result)
@@ -11642,7 +11642,7 @@ def _attach_claude_run_place(developer, place):
     """Say that a Claude Developer run went to the Mac, and why, for the PM.
 
     ``place`` is _claude_mac_place only for a run that went to the Mac with
-    full_to_mac on because no named host had a free place; None (every other
+    overflow_to_local on because no named host had a free place; None (every other
     run) changes nothing. A run on a named host is not named. The line is the
     first line of ``developer.stderr_excerpt``, as the OpenCode route writes
     it (_attach_opencode_run_place). Never raises.
@@ -11837,9 +11837,9 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                    selection.command_need(0) == developer_place_selection.NEEDS_PROOF)
     if defer_first:
         claude_route, remote_entries = CLAUDE_ROUTE_REMOTE, selection.entries
-        setting_refusal, full_to_mac = None, selection.full_to_mac
+        setting_refusal, overflow_to_local = None, selection.overflow_to_local
     else:
-        claude_route, remote_entries, setting_refusal, full_to_mac, _ = selection.result()
+        claude_route, remote_entries, setting_refusal, overflow_to_local, _ = selection.result()
     if project_worktree and selection.entries:
         # #4478: the setting read again after the binding; a remote host named
         # since the first read still refuses before any remote run or Task write.
@@ -12136,11 +12136,11 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     first_full_place = place_record
             else:
                 # Every named host had no free place and nothing started on
-                # any of them. Without full_to_mac the run ends as on main,
+                # any of them. Without overflow_to_local the run ends as on main,
                 # under the first host's refusal.
                 remote_run = first_full
                 place_record = first_full_place
-                if full_to_mac:
+                if overflow_to_local:
                     remote_run = None
         if remote_run is None:
             local = selection.decide(len(selection.entries))
@@ -12150,7 +12150,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     return _record_claude_remote_outcome(
                         store, task['task_id'], developer, model,
                         'DEVELOPER_UNAVAILABLE', local.refusal)
-                # #3987: full_to_mac is on and every named host answered with no
+                # #3987: overflow_to_local is on and every named host answered with no
                 # free place (busy or held) and NOT_LAUNCHED: this run started
                 # nothing on any host, so the same request runs on the Mac.
                 run_place = _claude_mac_place()
