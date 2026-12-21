@@ -300,7 +300,7 @@ class HostedWorkflowDisabledDispatchTests(unittest.TestCase):
                 self.assertEqual(outcomes[0]['result'], 'UNAVAILABLE')
                 self.assertEqual(
                     selfdev_test_backend.attempt_backend(outcomes[0]),
-                    selfdev_test_backend.BACKEND_GITHUB_HOSTED,
+                    selfdev_test_backend.BACKEND_CI,
                 )
 
     def test_later_attempt_after_workflow_active_dispatches_normally(self):

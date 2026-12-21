@@ -58,14 +58,14 @@ def write_place_setting(directory, backend):
     ``default_config_path`` so the deployment setting is read from directory.
     """
     root = Path(directory)
-    if backend == selfdev_test_backend.BACKEND_GITHUB_HOSTED:
+    if backend == selfdev_test_backend.BACKEND_CI:
         places = [{'id': HOSTED_PLACE, 'kind': 'ci', 'workflow': settings_migration.WORKFLOW}]
         tests = {'exact_head': [HOSTED_PLACE]}
     elif backend == selfdev_test_backend.BACKEND_LOCAL:
         places = [{'id': 'local', 'kind': 'local', 'capacity': 1,
                    'routes': {'claude': settings_migration.UNAVAILABLE}}]
         tests = {'exact_head': ['local'], 'local_risk_acknowledged': True}
-    elif backend == selfdev_test_backend.BACKEND_EC2:
+    elif backend == selfdev_test_backend.BACKEND_SSH:
         return root / OLD_FILE_NAME
     else:
         raise ValueError(backend)
@@ -212,18 +212,18 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             missing_file = Path(tmp) / 'selfdev-test-backend.json'
             backend = selfdev_test_backend.read_backend(missing_file)
-            self.assertEqual(backend, selfdev_test_backend.BACKEND_EC2)
+            self.assertEqual(backend, selfdev_test_backend.BACKEND_SSH)
             self.assertFalse(selfdev_test_backend.is_hosted_backend(backend))
             setting = selfdev_test_backend.read_setting(missing_file)
-            self.assertEqual(setting, {'backend': selfdev_test_backend.BACKEND_EC2})
+            self.assertEqual(setting, {'backend': selfdev_test_backend.BACKEND_SSH})
 
     def test_valid_backends_are_accepted(self):
         # #4203: the old file's own validation, through the converter's reader.
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'selfdev-test-backend.json'
             for value, expected_hosted in (
-                (selfdev_test_backend.BACKEND_EC2, False),
-                (selfdev_test_backend.BACKEND_GITHUB_HOSTED, True),
+                (selfdev_test_backend.BACKEND_SSH, False),
+                (selfdev_test_backend.BACKEND_CI, True),
             ):
                 with self.subTest(backend=value):
                     path.write_text(json.dumps({'backend': value}), encoding='utf-8')
@@ -241,6 +241,14 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
         self.assertFalse(hasattr(task_advance, '_remote_test_busy_count'))
         self.assertFalse(hasattr(task_advance, '_remote_test_busy_stop_result'))
 
+    def test_old_backend_names_are_gone(self):
+        # #4203 piece N2: names only; the values stay as on main.
+        self.assertEqual(selfdev_test_backend.BACKEND_SSH, 'ec2')
+        self.assertEqual(selfdev_test_backend.BACKEND_CI, 'github-hosted')
+        for name in ('BACKEND_EC2', 'BACKEND_GITHUB_HOSTED'):
+            self.assertNotIn(name, selfdev_test_backend.__all__)
+            self.assertFalse(hasattr(selfdev_test_backend, name))
+
     def test_former_busy_limit_key_is_accepted_and_has_no_effect(self):
         # Issue #3657: a file written before still carries "ec2_busy_limit".
         # It is accepted with any value, never returned, and the selected
@@ -248,8 +256,8 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
         values = (1, 5, 0, -1, None, '3', 2.5, True, [3], {'n': 3})
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'selfdev-test-backend.json'
-            for backend in (selfdev_test_backend.BACKEND_EC2,
-                            selfdev_test_backend.BACKEND_GITHUB_HOSTED):
+            for backend in (selfdev_test_backend.BACKEND_SSH,
+                            selfdev_test_backend.BACKEND_CI):
                 for value in values:
                     with self.subTest(backend=backend, value=value):
                         path.write_text(

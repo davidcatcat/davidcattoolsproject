@@ -7981,7 +7981,7 @@ def _waiting_attempt_backend(record, d6, remote_status, status_receipt):
         if (remote_status == 'UNREACHABLE' and outcome.get('result') == 'UNAVAILABLE' and
                 outcome.get('code') in _UNREACHABLE_OUTCOME_CODES):
             return selfdev_test_backend.attempt_backend(outcome)
-    return selfdev_test_backend.BACKEND_EC2
+    return selfdev_test_backend.BACKEND_SSH
 
 
 def _remote_test_unreachable_count(record, d6):
@@ -8058,7 +8058,7 @@ def _unfinished_timeout_modules(receipt):
     and may never have started. Require a completed peer in this same run.
     """
     modules, finals = receipt['modules'], receipt.get('final')
-    if (selfdev_test_backend.attempt_backend(receipt) != selfdev_test_backend.BACKEND_EC2 or
+    if (selfdev_test_backend.attempt_backend(receipt) != selfdev_test_backend.BACKEND_SSH or
             type(finals) is not list or len(finals) > len(modules) or
             any(type(name) is not str or not remote_test._MODULE.fullmatch(name)
                 for name in modules) or len(set(modules)) != len(modules) or
@@ -9063,7 +9063,7 @@ def _remote_test_waiting_result(task_id, number, d6, remote_status, *, backend=N
     else:
         reason = 'REMOTE_TEST_TIMEOUT'
     selected = selfdev_test_backend.DEFAULT_BACKEND if backend is None else backend
-    ran_on = (selfdev_test_backend.BACKEND_EC2 if attempt_backend is None
+    ran_on = (selfdev_test_backend.BACKEND_SSH if attempt_backend is None
               else attempt_backend)
     head = d6.get('result_head') if type(d6) is dict else None
     owner_notice = {'task_id': task_id, 'pr': number, 'head': head, 'reason': reason}
@@ -9074,7 +9074,7 @@ def _remote_test_waiting_result(task_id, number, d6, remote_status, *, backend=N
     # #3560 slice S2 (R5): only the EC2 selection names a switch; a local
     # selection gets no instruction to switch backends.
     if (remote_status == 'UNREACHABLE' and
-            selected == selfdev_test_backend.BACKEND_EC2):
+            selected == selfdev_test_backend.BACKEND_SSH):
         result['instruction'] = selfdev_test_backend.switch_to_hosted_instruction()
     elif (remote_status == _HOSTED_UNAVAILABLE_STATUS and
             selfdev_test_backend.is_hosted_backend(selected)):
@@ -13663,7 +13663,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         except Exception:
                             ack_context['failed'] = True
                             codes.append('REMOTE_TEST_COMMENT_FAILED')
-                elif backend == selfdev_test_backend.BACKEND_EC2:
+                elif backend == selfdev_test_backend.BACKEND_SSH:
                     # A local outcome gets no instruction to switch backends.
                     if code in _UNREACHABLE_OUTCOME_CODES:
                         instruction = selfdev_test_backend.switch_to_hosted_instruction()
@@ -14314,12 +14314,12 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         if (refusal_outcome is not None and
                 _hosted_refusal_wait(record, d6, backend, remote_status, status_receipt)):
             remote_status = refusal_outcome.get('code')
-            ran_on = selfdev_test_backend.BACKEND_GITHUB_HOSTED
+            ran_on = selfdev_test_backend.BACKEND_CI
         elif _hosted_unavailable_wait(record, d6, backend, remote_status, status_receipt):
             # #3560 slice S1 (R3): the hosted run could not start or stayed pending,
             # also when an older timeout or unreachable attempt is on the head.
             remote_status = _HOSTED_UNAVAILABLE_STATUS
-            ran_on = selfdev_test_backend.BACKEND_GITHUB_HOSTED
+            ran_on = selfdev_test_backend.BACKEND_CI
         else:
             ran_on = _waiting_attempt_backend(record, d6, remote_status, status_receipt)
         waiting_codes, result = _remote_test_waiting_result(

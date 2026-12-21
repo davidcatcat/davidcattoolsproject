@@ -776,7 +776,7 @@ def _remote_test_receipt_stamp(receipt):
         return _remote_test_local_stamp(receipt.get('recorded_at'))
     # Loaded on use only: it lazily loads remote_test, which imports this module.
     from . import selfdev_test_backend
-    if selfdev_test_backend.attempt_backend(receipt) == selfdev_test_backend.BACKEND_EC2:
+    if selfdev_test_backend.attempt_backend(receipt) == selfdev_test_backend.BACKEND_SSH:
         return None
     ended = receipt.get('ended_at')
     if type(ended) is not str or not ended.endswith('Z'):
