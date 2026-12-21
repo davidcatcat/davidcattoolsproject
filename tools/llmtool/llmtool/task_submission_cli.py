@@ -12292,6 +12292,12 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                                             completion, result, write_paths, test_policy)
             if carry is None:
                 raise RouteError('CLAUDE_NO_CHANGES')
+            parsed_reply = getattr(route, 'parsed_cli_result', None)
+            if _is_stop_marker_reply(
+                    parsed_reply.get('result') if type(parsed_reply) is dict else None):
+                # #4144: a stop marker at an unchanged head is a stop, never a
+                # carry of the lineage's committed work.
+                raise RouteError(CLAUDE_BLOCKED_RESULT)
             # #2302: the carried record names the model the provider reported. It
             # is a new dict, so the stored record the write below compares with
             # stays as it was.
