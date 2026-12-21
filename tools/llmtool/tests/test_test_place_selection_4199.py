@@ -19,6 +19,10 @@ except ImportError:
     import test_selfdev_local_backend_3560 as local
 
 
+# A route reference that cannot launch a CLI, as the catalogue requires one.
+UNAVAILABLE = {'executable': '/dev/null', 'signin': '/dev/null'}
+
+
 def machine(label):
     return dict(host=label + '.example', user='testrunner',
                 repo_path='/srv/build', python='/usr/bin/python3')
@@ -26,7 +30,7 @@ def machine(label):
 
 def place(name, **values):
     return dict(id=name, kind='ssh' if values else 'local', capacity=1,
-                routes={'claude': settings_migration.UNAVAILABLE}, **values)
+                routes={'claude': UNAVAILABLE}, **values)
 
 
 class ExactHeadTests(unittest.TestCase):

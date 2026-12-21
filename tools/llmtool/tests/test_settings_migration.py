@@ -13,6 +13,12 @@ from llmtool import deployment_setting, place_catalogue, remote_route_setting
 from llmtool import selfdev_test_backend, settings_migration as migration, task_store
 
 
+# The catalogue requires a nonempty route even for a test-only SSH place.
+# These references cannot launch a CLI and declare no confinement.
+UNAVAILABLE = {'executable': '/dev/null', 'signin': '/dev/null'}
+ROUTES = ('claude', 'opencode')
+
+
 def write_pair(root, files):
     for name, doc in files.items():
         path = root / name
@@ -29,44 +35,102 @@ def write_hosts(path, config):
         entry = dict(host)
         name = entry.pop('name')
         places.append(dict(entry, id=name, kind='ssh', capacity=1,
-                           routes={'claude': migration.UNAVAILABLE}))
+                           routes={'claude': UNAVAILABLE}))
     order = [first] + [p['id'] for p in places if p['id'] != first]
     places.append(dict(id='local', kind='local', capacity=1,
-                       routes={route: migration.UNAVAILABLE for route in migration.ROUTES}))
+                       routes={route: UNAVAILABLE for route in ROUTES}))
     write_pair(path.parent, {'places.json': {'places': places},
                              'deployment.json': {'roles': {}, 'tests': {'exact_head': order}}})
     return path
 
 
+def _description(value):
+    return json.loads(value) if isinstance(value, bytes) else value
+
+
+def _copied(entry):
+    return dict(entry, config_dirs=dict(entry['config_dirs']))
+
+
+def _route_answer(value):
+    """The route answer for one well-formed old-form route description."""
+    if value['route'] == 'mac':
+        answer = remote_route_setting._mac()
+    else:
+        entries = [_copied(entry) for entry in
+                   value.get('host_entries', [value.get('host_entry')])]
+        answer = {'ok': True, 'code': remote_route_setting.ROUTE_SETTING_REMOTE,
+                  'route': remote_route_setting.ROUTE_REMOTE, 'host_entry': entries[0]}
+        if 'host_entries' in value:
+            answer['host_entries'] = entries
+        if value.get('full_to_mac') == 'on':
+            answer['full_to_mac'] = True
+    if 'remote_commands' in value:
+        answer['remote_commands'] = value['remote_commands'] == 'on'
+    return answer
+
+
 def legacy_route_view(path):
-    """Use the converter only for callers supplying a standalone route fixture."""
+    """Give the route answer for a well-formed standalone route fixture."""
     if not path.exists():
         return contextlib.nullcontext()
-    answer = remote_route_setting.read_legacy_route_setting(
-        path, several_hosts=True, full_to_mac=True, remote_commands=True)
+    answer = _route_answer(_description(path.read_bytes()))
     return mock.patch.object(migration, 'developer_view', return_value=answer)
 
 
-def write_routes(root, **routes):
-    """Build paired fixtures with the converter's field mapping.
+def _route_spec(entry):
+    # Keep the auxiliary directories distinct from account directories.
+    signin = dict(entry['config_dirs'])
+    for key in migration.EXTRA_PATHS:
+        if entry.get(key) is not None:
+            signin['@legacy-' + key] = entry[key]
+    return {'executable': entry['executable'], 'signin': signin, 'confinement': 'place'}
 
-    Malformed inputs exercise the installed pair's legacy validation, which
-    preserves the original validation code before either route can run.
+
+def write_routes(root, **routes):
+    """Write the pair for well-formed old-form route descriptions.
+
+    A route not named is the local route. An old route file of a named route
+    is removed; put_old_route leaves one beside the pair.
     """
-    selections = {route: remote_route_setting._mac() for route in migration.ROUTES}
-    for route, value in routes.items():
-        path = root / (route + '-route.json')
-        raw = value if isinstance(value, bytes) else json.dumps(value).encode()
-        try:
-            selections[route] = remote_route_setting._selection(
-                remote_route_setting._parse(raw), True, True, True)
-        except remote_route_setting._Refused:
-            path.write_bytes(raw)
-            path.chmod(0o600)
-        else:
-            path.unlink(missing_ok=True)
-    view = migration._build(selections, None, {}, {'backend': 'ec2'}, {})
-    write_pair(root, view.files)
+    places = [dict(id='local', kind='local', capacity=1,
+                   routes={route: UNAVAILABLE for route in ROUTES})]
+    runs, roles = {}, {}
+    for route in ROUTES:
+        value = _description(routes.get(route, {'route': 'mac'}))
+        if route in routes:
+            (root / (route + '-route.json')).unlink(missing_ok=True)
+        assignment = roles[route + '-developer'] = {'places': []}
+        if value['route'] == 'mac':
+            assignment['places'].append('local')
+            continue
+        for entry in value.get('host_entries', [value.get('host_entry')]):
+            connection = {k: entry[k] for k in ('host', 'user', 'repo_path')}
+            connection.update(ssh_config=entry.get('ssh_config', False),
+                              capacity=entry.get('places', 1))
+            key = tuple(connection.values())
+            if key not in runs:
+                runs[key] = dict(connection, id=f'run-{len(runs) + 1}', kind='ssh',
+                                 python='/usr/bin/python3', routes={})
+                places.append(runs[key])
+            place = runs[key]
+            place['routes'][route] = _route_spec(entry)
+            assignment['places'].append(place['id'])
+            if value.get('remote_commands') == 'on':
+                assignment.setdefault('commands', {})[place['id']] = 'on'
+        if value.get('full_to_mac') == 'on':
+            assignment['overflow'] = 'local'
+    tests = {'in_run': [place['id'] for place in runs.values()]}
+    write_pair(root, {'places.json': {'places': places},
+                      'deployment.json': {'roles': roles, 'tests': tests}})
+
+
+def put_old_route(root, route, value):
+    """Leave an old route file beside the pair; it is never read, only refused."""
+    path = root / (route + '-route.json')
+    path.write_bytes(value if isinstance(value, bytes) else json.dumps(value).encode())
+    path.chmod(0o600)
+    return path
 
 
 def developer(host):
@@ -190,7 +254,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_test_place_alias_conflict_still_uses_settings_legacy_conflict(self):
         entry = dict(_test_host('one.example'), kind='ssh', capacity=1,
-                     routes={'claude': migration.UNAVAILABLE})
+                     routes={'claude': UNAVAILABLE})
         write_pair(self.root, {
             'places.json': {'places': [dict(entry, id='test-1'), dict(entry, id='ec2-1')]},
             'deployment.json': {'roles': {}},
