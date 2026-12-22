@@ -7,6 +7,7 @@ import io
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -28,6 +29,49 @@ def _load_build_tree():
 
 
 build_tree_mod = _load_build_tree()
+
+_BUILT_TREE_CHILD = (
+    'import importlib.util\n'
+    'import os\n'
+    'from pathlib import Path\n'
+    'import subprocess\n'
+    'import sys\n'
+    'python_dir = Path(sys.argv[1]).resolve()\n'
+    'work_dir = Path(sys.argv[2]).resolve()\n'
+    'sys.path[0:0] = [str(python_dir)]\n'
+    'script = (python_dir / "llmtool" / "scripts" /\n'
+    '          "d6_worktree_lifecycle.py")\n'
+    'spec = importlib.util.spec_from_file_location(\n'
+    '    "packed_lifecycle", script)\n'
+    'lifecycle = importlib.util.module_from_spec(spec)\n'
+    'spec.loader.exec_module(lifecycle)\n'
+    'root = Path(lifecycle.OWN_TREEGUARD_ROOT).resolve()\n'
+    'if root != (python_dir / "treeguard").resolve():\n'
+    '    raise SystemExit(f"unexpected OWN_TREEGUARD_ROOT: {root}")\n'
+    'if not (root / "treeguard" / "__init__.py").is_file():\n'
+    '    raise SystemExit("TreeGuard __init__.py missing")\n'
+    'if not (root / "treeguard" / "__main__.py").is_file():\n'
+    '    raise SystemExit("TreeGuard __main__.py missing")\n'
+    'runner = (\n'
+    '    "import sys\\n"\n'
+    '    "sys.path[0:0] = [sys.argv[1]]\\n"\n'
+    '    "sys.argv = [\'treeguard\', \'--help\']\\n"\n'
+    '    "from treeguard.cli import main\\n"\n'
+    '    "raise SystemExit(main())\\n"\n'
+    ')\n'
+    'env = {key: value for key, value in os.environ.items()\n'
+    '       if key != "PYTHONPATH"}\n'
+    'proc = subprocess.run(\n'
+    '    [sys.executable, "-I", "-S", "-c", runner, str(root)],\n'
+    '    cwd=str(work_dir), env=env, capture_output=True, text=True,\n'
+    '    check=False,\n'
+    ')\n'
+    'if proc.returncode != 0 or "usage: treeguard" not in proc.stdout.lower():\n'
+    '    print(proc.stdout)\n'
+    '    print(proc.stderr, file=sys.stderr)\n'
+    '    raise SystemExit(1)\n'
+    'print(root)\n'
+)
 
 
 def _write_file(path, content, mode=0o644):
@@ -61,6 +105,26 @@ def _create_synthetic_tree(root):
     _write_file(root / 'pyproject.toml', '[project]\nname = "llmtool"\nversion = "0.1.0"\n')
     _write_file(root / 'other.json', '{}\n')
     _write_file(root / 'README.md', '# readme\n')
+
+    treeguard_root = root.parent / 'treeguard'
+    treeguard_package = treeguard_root / 'treeguard'
+    _write_file(treeguard_package / '__init__.py', '"""Synthetic TreeGuard."""\n')
+    _write_file(
+        treeguard_package / '__main__.py',
+        'import sys\nsys.exit(0)\n',
+    )
+    _write_file(treeguard_package / 'helper.py', 'VALUE = 1\n')
+    _write_file(treeguard_package / 'notes.txt', 'ignore me\n')
+    _write_file(
+        treeguard_package / '__pycache__' / 'helper.cpython-311.pyc',
+        'compiled',
+    )
+    _write_file(treeguard_root / 'tests' / 'test_treeguard.py', 'assert True\n')
+    _write_file(treeguard_root / 'README.md', '# TreeGuard\n')
+    _write_file(
+        treeguard_root / 'pyproject.toml',
+        '[project]\nname = "treeguard"\nversion = "0.1.0"\n',
+    )
 
 
 def _run_git(repo, *args, input_bytes=None):
@@ -149,6 +213,9 @@ class BuildTreeTests(unittest.TestCase):
                 'python/llmtool/subpkg/helper.py',
                 'python/policy.json',
                 'python/pyproject.toml',
+                'python/treeguard/treeguard/__init__.py',
+                'python/treeguard/treeguard/__main__.py',
+                'python/treeguard/treeguard/helper.py',
             ]
             self.assertEqual(written, expected)
 
@@ -474,6 +541,172 @@ class BuildTreeTests(unittest.TestCase):
             reported = proc.stdout.strip()
             self.assertNotEqual(reported, 'unknown')
             self.assertEqual(reported, expected_version)
+
+    def test_packs_treeguard_package_only_python_files_at_packed_place(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            src = tmp_path / 'src_llmtool'
+            out = tmp_path / 'out'
+            _create_synthetic_tree(src)
+
+            written = build_tree_mod.build_tree(src, out)
+
+            treeguard_files = [
+                rel for rel in written if rel.startswith('python/treeguard/')
+            ]
+            self.assertEqual(
+                treeguard_files,
+                [
+                    'python/treeguard/treeguard/__init__.py',
+                    'python/treeguard/treeguard/__main__.py',
+                    'python/treeguard/treeguard/helper.py',
+                ],
+            )
+            snapshot = _snapshot_tree(out)
+            for rel in treeguard_files:
+                self.assertEqual(snapshot[rel][1], 0o644, rel)
+
+    def test_commit_build_takes_treeguard_from_that_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            repo, src, commit_one = _create_git_repo(tmp_path)
+            baseline_out = tmp_path / 'baseline'
+            written_baseline = build_tree_mod.build_tree(
+                src, baseline_out, commit=commit_one
+            )
+            baseline = _snapshot_tree(baseline_out)
+            self.assertIn('python/treeguard/treeguard/helper.py', written_baseline)
+
+            treeguard_package = src.parent / 'treeguard' / 'treeguard'
+            _write_file(treeguard_package / 'helper.py', 'VALUE = 2\n')
+            _write_file(treeguard_package / 'extra.py', 'EXTRA = 1\n')
+            work_out = tmp_path / 'work'
+            written_work = build_tree_mod.build_tree(src, work_out)
+            work_snapshot = _snapshot_tree(work_out)
+            self.assertNotEqual(work_snapshot, baseline)
+            self.assertIn('python/treeguard/treeguard/extra.py', written_work)
+            self.assertEqual(
+                (work_out / 'python' / 'treeguard' / 'treeguard' /
+                 'helper.py').read_text(encoding='utf-8'),
+                'VALUE = 2\n',
+            )
+
+            first_out = tmp_path / 'first'
+            build_tree_mod.build_tree(src, first_out, commit=commit_one)
+            self.assertEqual(_snapshot_tree(first_out), baseline)
+            self.assertEqual(
+                (first_out / 'python' / 'treeguard' / 'treeguard' /
+                 'helper.py').read_text(encoding='utf-8'),
+                'VALUE = 1\n',
+            )
+            self.assertFalse(
+                (first_out / 'python' / 'treeguard' / 'treeguard' /
+                 'extra.py').exists()
+            )
+
+            _run_git(repo, 'add', '-A')
+            _commit(repo, 'change treeguard')
+            commit_two = _run_git(
+                repo, 'rev-parse', 'HEAD'
+            ).decode('ascii').strip()
+            self.assertNotEqual(commit_one, commit_two)
+            second_out = tmp_path / 'second'
+            build_tree_mod.build_tree(src, second_out, commit=commit_two)
+            self.assertEqual(_snapshot_tree(second_out), work_snapshot)
+
+    def test_missing_treeguard_or_required_files_refuse_before_write(self):
+        for name in ('missing_dir', 'missing_init', 'missing_main'):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp).resolve()
+                src = tmp_path / 'src_llmtool'
+                out = tmp_path / 'out'
+                _create_synthetic_tree(src)
+                treeguard_root = src.parent / 'treeguard'
+                if name == 'missing_dir':
+                    shutil.rmtree(treeguard_root)
+                elif name == 'missing_init':
+                    (treeguard_root / 'treeguard' / '__init__.py').unlink()
+                else:
+                    (treeguard_root / 'treeguard' / '__main__.py').unlink()
+                with self.assertRaises(build_tree_mod.BuildTreeError):
+                    build_tree_mod.build_tree(src, out)
+                self.assertFalse(out.exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            repo, src, _ = _create_git_repo(tmp_path)
+            shutil.rmtree(src.parent / 'treeguard')
+            _run_git(repo, 'add', '-A')
+            _commit(repo, 'remove treeguard')
+            removed_commit = _run_git(
+                repo, 'rev-parse', 'HEAD'
+            ).decode('ascii').strip()
+            out = tmp_path / 'commit_out'
+            with self.assertRaises(build_tree_mod.BuildTreeError):
+                build_tree_mod.build_tree(src, out, commit=removed_commit)
+            self.assertFalse(out.exists())
+
+    def test_refuses_treeguard_symlink_before_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            src = tmp_path / 'case' / 'llmtool'
+            out = tmp_path / 'out'
+            _create_synthetic_tree(src)
+            target = tmp_path / 'target.py'
+            _write_file(target, 'X = 1\n')
+            link = src.parent / 'treeguard' / 'treeguard' / 'linked.py'
+            link.symlink_to(target)
+
+            with self.assertRaises(build_tree_mod.BuildTreeError):
+                build_tree_mod.build_tree(src, out)
+            self.assertFalse(out.exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            repo, src, _ = _create_git_repo(tmp_path)
+            link = src.parent / 'treeguard' / 'treeguard' / 'linked.py'
+            link.symlink_to('helper.py')
+            _run_git(repo, 'add', '-A')
+            _commit(repo, 'add treeguard symlink')
+            link_commit = _run_git(
+                repo, 'rev-parse', 'HEAD'
+            ).decode('ascii').strip()
+            out = tmp_path / 'commit_out'
+            with self.assertRaises(build_tree_mod.CommitBuildError):
+                build_tree_mod.build_tree(src, out, commit=link_commit)
+            self.assertFalse(out.exists())
+
+    def test_real_repository_treeguard_help_runs_from_built_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            out = tmp_path / 'tree'
+            home = tmp_path / 'home'
+            home.mkdir()
+            work = tmp_path / 'work'
+            work.mkdir()
+
+            build_tree_mod.build_tree(TOOLS, out)
+
+            env = os.environ.copy()
+            env['HOME'] = str(home)
+            env.pop('XDG_CONFIG_HOME', None)
+            env.pop('XDG_STATE_HOME', None)
+            env.pop('PYTHONPATH', None)
+            proc = subprocess.run(
+                [sys.executable, '-I', '-S', '-c', _BUILT_TREE_CHILD,
+                 str(out / 'python'), str(work)],
+                cwd=str(work),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=300,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(
+                Path(proc.stdout.strip()).resolve(),
+                (out / 'python' / 'treeguard').resolve(),
+            )
 
 
 if __name__ == '__main__':

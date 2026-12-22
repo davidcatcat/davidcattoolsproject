@@ -1,9 +1,10 @@
 """#369 PR-10a guard: production Python gains no new Owner-specific literal.
 
 Scans every ``.py`` file under ``tools/llmtool/llmtool``,
-``tools/llmtool/scripts`` and ``tools/llmtool/npm`` plus
-``tools/llmtool/llmtool.py``, the skill files packed by
-``npm/build_tree.py``, ``npm/bin/llmtool.js`` and ``npm/package.json``.
+``tools/llmtool/scripts``, ``tools/llmtool/npm`` and
+``tools/treeguard/treeguard`` plus ``tools/llmtool/llmtool.py``, the skill
+files packed by ``npm/build_tree.py``, ``npm/bin/llmtool.js`` and
+``npm/package.json``.
 ``tests/``, ``eval/`` and ``build/`` are not scanned. Files are located from
 this test file, never from the cwd or HOME. The test reads no trust.json,
 starts no subprocess and uses no network. Only the separate fingerprint
@@ -31,6 +32,7 @@ _LOGIN_FINGERPRINTS = (
 
 _LLMTOOL_ROOT = Path(__file__).resolve().parent.parent
 _REPO_PREFIX = 'tools/llmtool/'
+_TREEGUARD_REPO_PREFIX = 'tools/treeguard/treeguard/'
 _SCAN_DIRS = ('llmtool', 'scripts')
 _NPM_PYTHON_DIR = 'npm'
 _SCAN_FILES = ('llmtool.py',)
@@ -155,6 +157,13 @@ def production_files(root=_LLMTOOL_ROOT):
             if _SKIP_PARTS.intersection(relative.parts) or not path.is_file():
                 continue
             found.append((_REPO_PREFIX + relative.as_posix(), path))
+    treeguard_dir = root.parent / 'treeguard' / 'treeguard'
+    if treeguard_dir.is_dir():
+        for path in treeguard_dir.rglob('*.py'):
+            relative = path.relative_to(treeguard_dir)
+            if _SKIP_PARTS.intersection(relative.parts) or not path.is_file():
+                continue
+            found.append((_TREEGUARD_REPO_PREFIX + relative.as_posix(), path))
     for path in root.glob(_PACKED_SKILL_GLOB):
         if path.is_file():
             relative = path.relative_to(root)
@@ -173,6 +182,8 @@ class OwnerLiteralGuardTest(unittest.TestCase):
         self.assertIn('tools/llmtool/llmtool.py', scanned)
         self.assertIn(_GITHUB_IDENTITY, scanned)
         self.assertIn(_D6_LIFECYCLE, scanned)
+        self.assertIn('tools/treeguard/treeguard/__init__.py', scanned)
+        self.assertIn('tools/treeguard/treeguard/__main__.py', scanned)
         for rel in scanned:
             self.assertFalse(rel.startswith(('tools/llmtool/tests/',
                                              'tools/llmtool/eval/',
