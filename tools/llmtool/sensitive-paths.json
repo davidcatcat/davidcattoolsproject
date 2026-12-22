@@ -31,6 +31,7 @@
     "tools/llmtool/llmtool/project_publish.py",
     "tools/llmtool/llmtool/project_register_commit.py",
     "tools/llmtool/llmtool/project_settings_update.py",
+    "tools/llmtool/llmtool/project_unregister.py",
     "tools/llmtool/llmtool/task_store.py",
     "tools/llmtool/llmtool/task_submission_cli.py",
     "tools/llmtool/llmtool/developer_diff_screen.py",

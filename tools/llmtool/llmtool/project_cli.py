@@ -1,4 +1,4 @@
-"""CLI handlers for ``project list``, ``register`` and ``update``.
+"""CLI handlers for ``project list``, ``register``, ``update``, ``unregister``.
 
 For ``list``, the registry and each project's trust bytes come only from
 ``project_files_read``; the rows come only from
@@ -17,6 +17,9 @@ needs a terminal.
 
 ``project update`` has the same two forms for a change of a registered
 project's settings; both delegate to ``project_settings_update``.
+
+``project unregister`` has them too, without ``--config``, to take a project
+off the registry; both delegate to ``project_unregister``.
 """
 
 from __future__ import annotations
@@ -27,7 +30,7 @@ import sys
 
 from llmtool import project_files_read, project_listing
 from llmtool.project_github_user import ProjectGitHubUserError
-from llmtool.project_key import ProjectKeyError
+from llmtool.project_key import ProjectKeyError, check_key
 from llmtool.project_root_stat import ProjectRootStatError
 from llmtool.trust import TrustError
 
@@ -46,8 +49,8 @@ _MALFORMED_SENTINEL = b"\xff"
 _TOO_LARGE_SENTINEL = b"\x00" * (project_files_read.MAX_FILE_BYTES + 1)
 
 
-def _add_plan_and_apply_forms(parser, config_help):
-    """Add the key and the options that ``register`` and ``update`` share."""
+def _add_plan_and_apply_forms(parser, config_help=None):
+    """Add the key and the shared options; ``--config`` only with its help."""
     parser.add_argument("key", nargs="?", help="project key")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
@@ -55,16 +58,17 @@ def _add_plan_and_apply_forms(parser, config_help):
     mode.add_argument(
         "--apply", action="store_true",
         help="apply the plan confirmed by --plan-digest")
-    parser.add_argument("--config", help=config_help)
+    if config_help is not None:
+        parser.add_argument("--config", help=config_help)
     parser.add_argument(
         "--plan-digest",
         help="digest of the plan confirmed by --apply")
 
 
 def add_project_parser(subparsers):
-    """Add the ``project`` group: ``list``, ``register`` and ``update``."""
+    """Add the ``project`` group and its actions."""
     parser = subparsers.add_parser(
-        "project", help="List, register and update projects")
+        "project", help="List, register, update and unregister projects")
     actions = parser.add_subparsers(dest="action", required=True)
     listing = actions.add_parser(
         "list", help="List registered projects offline and read-only")
@@ -76,6 +80,10 @@ def add_project_parser(subparsers):
     update = actions.add_parser(
         "update", help="Plan or apply a change of a project's settings")
     _add_plan_and_apply_forms(update, "file with the new settings values")
+    unregister = actions.add_parser(
+        "unregister",
+        help="Plan or apply taking a project off the registry")
+    _add_plan_and_apply_forms(unregister)
     return parser
 
 
@@ -177,11 +185,17 @@ def run_project_list(args):
 
 
 def _refusal(error):
-    """Print one refusal line: the fixed code and, if any, the fixed probe."""
+    """Print one refusal line: the fixed code and, if any, its fixed detail.
+
+    The detail is the probe, or the number of unfinished Tasks.
+    """
     line = "llmtool: " + error.code
     probe = getattr(error, "probe", None)
     if probe:
         line += " probe=" + probe
+    unfinished = getattr(error, "unfinished_tasks", None)
+    if unfinished is not None:
+        line += " unfinished_tasks=" + str(unfinished)
     print(line, file=sys.stderr)
     return 1
 
@@ -299,6 +313,89 @@ def run_project_update(args, *, home=None):
     return 0
 
 
+def _unregister_scan(key):
+    """Return the ``scan_records`` function ``project_unregister`` needs.
+
+    It answers as ``TaskStore.scan_records`` of the default Task folder, with
+    the records that name ``key`` and every record that cannot be read or
+    whose project cannot be told.  No project is selected for the reading,
+    whatever the environment says, and nothing is written.
+    """
+    from . import task_store
+
+    class ProjectRecords(task_store.TaskStore):
+        @staticmethod
+        def _selected_trust():
+            # The project's settings may be missing or edited by hand.
+            return None
+
+        def _validated_read_cache(self):
+            # Off: a scan would write it into the Task folder.
+            return None
+
+        def _matches_project(self, record):
+            """False only when the record surely is not a Task of ``key``.
+
+            A record that stays in is validated by the scan, so one with a
+            malformed or damaged binding is reported with its error.
+            """
+            if "project_id" in record:
+                try:
+                    return check_key(record["project_id"]) == key
+                except ProjectKeyError:
+                    return True
+            # It names no project.  That is believed only when the record is
+            # as the store wrote it: its own digest matches, and no other
+            # part of a project binding is left in it.
+            return (bool(task_store.PROJECT_BINDING_FIELDS & set(record)) or
+                    record.get("record_sha256") != task_store._digest(record))
+
+    return lambda: ProjectRecords().scan_records()
+
+
+def run_project_unregister(args):
+    """Run ``project unregister``; the plan and apply forms never prompt.
+
+    ``--plan`` prints the plan and writes nothing.  ``--apply --plan-digest``
+    builds the plan again and commits it with the supplied digest as the
+    confirmed one.  Results and exit codes are those of
+    ``run_project_update``; the refusal for unfinished Tasks also gives their
+    number.
+    """
+    if args.plan:
+        if args.plan_digest is not None:
+            return _usage_error()
+    elif args.apply:
+        if args.plan_digest is None:
+            return _usage_error()
+    elif args.plan_digest is not None:
+        return _usage_error()
+    else:
+        return _refusal(TrustError(PROJECT_INPUT_REQUIRED))
+
+    # Imported here so that ``project list`` does not load the library.
+    from . import project_unregister
+
+    home = os.path.expanduser("~")
+    scan_records = _unregister_scan(args.key)
+    try:
+        plan = project_unregister.build_unregister_plan(
+            args.key, home=home, scan_records=scan_records)
+        if args.plan:
+            print(plan.text)
+            return 0
+        result = project_unregister.commit_unregister_plan(
+            plan, args.plan_digest, home=home, scan_records=scan_records)
+    except project_unregister.UnregisterError as error:
+        return _refusal(error)
+    line = "project " + result.project_id + " unregistered"
+    if result.durability != project_unregister.DURABILITY_CONFIRMED:
+        line += "; durability could not be confirmed"
+    print(line)
+    return 0
+
+
 __all__ = ["PROJECT_INPUT_REQUIRED", "PROJECT_OPERATION_UNSUPPORTED",
            "PROJECT_REGISTRY_MISSING", "add_project_parser",
-           "run_project_list", "run_project_register", "run_project_update"]
+           "run_project_list", "run_project_register",
+           "run_project_unregister", "run_project_update"]

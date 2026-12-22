@@ -21,9 +21,11 @@ from unittest import mock
 
 from llmtool import (cli, project_atomic_write, project_cli,
                      project_register_commit, project_register_plan,
-                     project_settings_update)
+                     project_settings_update, project_unregister)
 from llmtool.project_active_selection import load_selected
-from llmtool.trust import TrustError
+from llmtool.task_store import TaskStore, default_root, new_id
+from llmtool.trust import PROJECT_ENV, TrustError
+from test_store_scan_one_pass_3353 import _record as _task_record
 from test_trust import TrustFixture
 
 ENTRYPOINT = Path(__file__).resolve().parents[1] / "llmtool.py"
@@ -589,6 +591,204 @@ class ProjectUpdateTests(TrustFixture, unittest.TestCase):
                     2, "",
                     "llmtool: invalid command or options; use --help\n"))
         self.assertEqual(self.run_update("demo"),
+                         (1, "", "llmtool: PROJECT_INPUT_REQUIRED\n"))
+        self.assertEqual(_snapshot(self.home), before)
+
+
+class ProjectUnregisterTests(TrustFixture, unittest.TestCase):
+    """``project unregister`` through ``cli.main`` with a throwaway HOME."""
+
+    def setUp(self):
+        super().setUp()
+        environ = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        environ.start()
+        self.addCleanup(environ.stop)
+        for name in ("XDG_CONFIG_HOME", "XDG_STATE_HOME", PROJECT_ENV):
+            os.environ.pop(name, None)
+
+        (self.trust_dir / "projects").mkdir(mode=0o700)
+        entries = {}
+        for key in ("demo", "other"):
+            document = _trust(key, "example/" + key, "main")
+            document.update(
+                canonical_root=str(self.canonical),
+                workspace_root=str(self.workspace),
+                tasks_root=str(self.tasks))
+            raw = _raw(document)
+            self.settings(key).parent.mkdir(mode=0o700)
+            self.write(self.settings(key), raw)
+            entries[key] = _entry(raw)
+        self.write(self.trust_dir / "registry.json", _raw(_registry(entries)))
+
+    def settings(self, key):
+        return self.trust_dir / "projects" / key / "trust.json"
+
+    def write(self, path, raw):
+        path.write_bytes(raw)
+        path.chmod(0o600)
+
+    def add_task(self, project, *, ended):
+        """Store one real Task record of ``project`` (None: names none)."""
+        store = TaskStore(default_root())
+        record = _task_record("pm-" + new_id())
+        if project is not None:
+            record.update(project_id=project, trust_binding_sha256="1" * 64,
+                          trust_sha256="2" * 64)
+        record = store.create(record)
+        if ended:
+            store.abandon(record["task_id"], reason="Synthetic end",
+                          pm_session_id=record["pm_session_id"])
+        return default_root() / (record["task_id"] + ".json")
+
+    def damage(self, path, **changes):
+        """Change the stored record without the store; None drops a field."""
+        record = {**json.loads(path.read_bytes()), **changes}
+        self.write(path, _raw({name: value for name, value in record.items()
+                               if name not in changes or value is not None}))
+
+    def run_unregister(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["project", "unregister", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def plan(self):
+        """Run the plan form, which writes nothing; return its digest."""
+        before = _snapshot(self.home)
+        code, out, err = self.run_unregister("demo", "--plan")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(_snapshot(self.home), before)
+        name, _, digest = out.splitlines()[-1].partition("=")
+        self.assertEqual(name, "plan_digest")
+        return digest
+
+    def apply(self, digest):
+        return self.run_unregister("demo", "--apply", "--plan-digest", digest)
+
+    def assert_both_forms_refused(self, digest, line):
+        """Plan and apply print only ``line`` and write no project data."""
+        before = _snapshot(self.home)
+        expected = (1, "", "llmtool: " + line + "\n")
+        self.assertEqual(self.run_unregister("demo", "--plan"), expected)
+        self.assertEqual(self.apply(digest), expected)
+        self.assertEqual(_snapshot(self.home), before)
+
+    def assert_taken_off(self, digest):
+        """Apply removes the registry entry and changes nothing else."""
+        before = _snapshot(self.home)
+        self.assertEqual(self.apply(digest),
+                         (0, "project demo unregistered\n", ""))
+        after = _snapshot(self.home)
+        registry = ".config/llmtool/registry.json"
+        old, new = (json.loads(found.pop(registry)[2])
+                    for found in (before, after))
+        after.pop(".config/llmtool/registry.lock")
+        self.assertEqual(after, before)
+        del old["projects"]["demo"]
+        self.assertEqual(new, old)
+        with self.assertRaises(TrustError):
+            load_selected("demo", str(self.home), os.geteuid())
+
+    def test_plan_prints_the_library_text(self):
+        # No Task folder exists yet: that means no Tasks.
+        expected = project_unregister.build_unregister_plan(
+            "demo", home=str(self.home), scan_records=lambda: [])
+        self.assertEqual(self.run_unregister("demo", "--plan"),
+                         (0, expected.text + "\n", ""))
+        self.assertEqual(self.plan(), expected.plan_digest)
+
+    def test_apply_commits_the_confirmed_plan_and_keeps_the_rest(self):
+        self.add_task("demo", ended=True)
+        self.assertIn("ended_tasks=1\n",
+                      self.run_unregister("demo", "--plan")[1])
+        self.assert_taken_off(self.plan())
+
+    def test_another_digest_is_refused_and_nothing_is_written(self):
+        before = _snapshot(self.home)
+        self.assertEqual(self.apply("0" * 64),
+                         (1, "", "llmtool: PROJECT_INPUT_REQUIRED\n"))
+        self.assertEqual(_snapshot(self.home), before)
+
+    def test_missing_settings_and_any_selection_do_not_matter(self):
+        self.add_task("demo", ended=True)
+        self.settings("demo").unlink()
+        digest = self.plan()
+        for selected in ("other", "demo", "absent"):
+            with self.subTest(selected=selected), mock.patch.dict(
+                    os.environ, {PROJECT_ENV: selected}):
+                self.assertEqual(self.plan(), digest)
+        with mock.patch.dict(os.environ, {PROJECT_ENV: "other"}):
+            self.assert_taken_off(digest)
+
+    def test_settings_edited_by_hand_do_not_matter(self):
+        self.write(self.settings("demo"), b"edited by hand")
+        self.assert_taken_off(self.plan())
+
+    def test_unfinished_and_unreadable_records_are_refused_with_the_number(self):
+        digest = self.plan()
+        self.add_task("demo", ended=False)
+        self.assert_both_forms_refused(
+            digest, "PROJECT_TASKS_UNFINISHED unfinished_tasks=1")
+        self.write(default_root() / (new_id() + ".json"), b"{")
+        # Records whose project cannot be told.
+        self.damage(self.add_task("demo", ended=True), project_id="Not a key")
+        self.damage(self.add_task("demo", ended=True), project_id=None)
+        self.damage(self.add_task("demo", ended=True), project_id=None,
+                    trust_binding_sha256=None, trust_sha256=None)
+        for selected in (None, "other"):
+            with self.subTest(selected=selected), mock.patch.dict(
+                    os.environ,
+                    {} if selected is None else {PROJECT_ENV: selected}):
+                self.assert_both_forms_refused(
+                    digest, "PROJECT_TASKS_UNFINISHED unfinished_tasks=5")
+
+    def test_records_of_another_project_or_of_none_do_not_block(self):
+        digest = self.plan()
+        self.add_task("other", ended=False)
+        self.add_task(None, ended=False)
+        self.assertEqual(self.plan(), digest)
+        self.assert_taken_off(digest)
+
+    def test_a_task_folder_that_cannot_be_listed_is_refused(self):
+        digest = self.plan()
+        self.add_task("demo", ended=True)
+        default_root().chmod(0o755)  # the store refuses such a folder
+        self.assert_both_forms_refused(digest, "PROJECT_TASKS_UNREADABLE")
+
+    def test_an_unconfirmed_sync_is_a_result_not_a_refusal(self):
+        digest = self.plan()
+        real = project_unregister.write_project_file
+
+        def write(path, raw):
+            real(path, raw)
+            raise project_atomic_write.ProjectWriteError(
+                "PROJECT_WRITE_FAILED", replaced=True)
+
+        with mock.patch.object(project_unregister, "write_project_file",
+                               side_effect=write):
+            result = self.apply(digest)
+        self.assertEqual(result, (
+            0,
+            "project demo unregistered; durability could not be confirmed\n",
+            ""))
+        with self.assertRaises(TrustError):
+            load_selected("demo", str(self.home), os.geteuid())
+
+    def test_other_option_combinations_are_refused(self):
+        digest = ("--plan-digest", DIGEST)
+        usage = "llmtool: invalid command or options; use --help\n"
+        before = _snapshot(self.home)
+        for argv in (("--plan", *digest), ("--apply",), digest):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.run_unregister("demo", *argv),
+                                 (2, "", usage))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), \
+                self.assertRaises(SystemExit) as caught:
+            cli.main(["project", "unregister", "demo", "--plan",
+                      "--config", "x"])
+        self.assertEqual((caught.exception.code, err.getvalue()), (2, usage))
+        self.assertEqual(self.run_unregister("demo"),
                          (1, "", "llmtool: PROJECT_INPUT_REQUIRED\n"))
         self.assertEqual(_snapshot(self.home), before)
 
