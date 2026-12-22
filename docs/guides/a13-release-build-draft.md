@@ -12,6 +12,20 @@ Source inspection basis: [A13.4 packaging resources design](../design/a13-4-pack
 - Public npm publication requires explicit Owner release GO and a separate package-name availability check (alongside dist-tag, provenance, and release-security requirements in A13.4 and A13.6).
 - Strict production checks remain required: nothing here disables, bypasses, or weakens source freshness, worker dispatch policy, developer route configuration, D6, or Review refusals.
 
+## What is on main, 2026-12-22
+
+The steps below were written while the work was in flight; as of 2026-12-22 the steps are on main, and this lists what is there.
+
+1. Step 1: `build_tree.py` in `tools/llmtool/npm` builds the Python tree from an exact commit into an empty folder outside the repository; its function is `build_tree`.
+2. Step 2: `vendor_yaml.py` in the same folder copies PyYAML from an archive that the operator supplies, after a check of the given digest, into the vendor folder inside the python folder of the tree.
+3. The files `package.json`, `python_bootstrap.py` and the folder `bin` are copied by hand before the manifest is written, so step 4 of this guide comes before step 3; this settles the open question about the order.
+4. Step 3: `pack_manifest.py` writes `artifact-manifest.json` and `python/install-metadata.json` and prints the digest. The manifest leaves out itself and the install metadata; this settles the open question about the manifest covering itself.
+5. Step 5: `npm pack` makes the archive from the finished folder.
+6. Step 6: the page `a13-4-clean-machine-check.md` in the same folder has the exact commands for these steps and for a local install, and the page `a13-4-setup-status.md` in `docs/design` says what was run on a clean machine.
+7. Step 7: nothing is published; `package.json` still has a placeholder name and version and is marked private, and the publication waits for the Owner's release decision.
+
+Where it differs from the steps below, the section applies.
+
 ## Ordered release build steps
 
 ### 1. Build the packed Python tree with the tree builder into an output directory outside the repository
