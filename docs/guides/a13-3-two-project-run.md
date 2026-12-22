@@ -44,24 +44,73 @@ variable set to that project's key (from
 LLMTOOL_PROJECT=<project-key> ...
 ```
 
-Exact `task` subcommand arguments and flags are `UNKNOWN` here (they are not
-defined in `pm-two-projects-at-once.md`, `project_cli.py`, or `cli.py`, though
-`cli.py` lists `claim`, `delegate`, `show`, `status`, and `advance` in
-`TASK_ACTIONS`).
+Starting a Task takes four steps, the same for both projects. The real runs
+used `agy` and `gw-agent`, because a project Task runs on the Owner's Mac only.
+
+1. **Record the Task** in a process with `LLMTOOL_PROJECT` set to the
+   project's key:
+
+   ```sh
+   LLMTOOL_PROJECT=<project-key> llmtool task record-pm --stdin-json --issue <issue-number> --pm-session-id <pm-session-id> < <spec-file>
+   ```
+
+   Its answer gives the Task number. The `--issue` option keeps the Issue
+   number on the Task; the earlier runs did not use it, and this run needs it
+   to show equal numbers.
+
+2. **Fetch the project's main branch**, because the next step does not fetch
+   and answers `D6_BASE_UNAVAILABLE` when the commit is missing:
+
+   ```sh
+   git -C <project-checkout> fetch origin main
+   ```
+
+3. **Create the worktree**, from the checkout of llmtool:
+
+   ```sh
+   python3 tools/llmtool/scripts/d6_worktree_lifecycle.py --project <project-key> --task-id <worktree-name> --agent-id <developer-route> --session-ref <worktree-name> --lease-ref <worktree-name> --branch <branch-name> --base-sha <main-commit-of-the-project>
+   ```
+
+   The answer to wait for is `D6_PROJECT_WORKTREE_READY`.
+
+4. **Start the Developer** from inside the new project worktree, not from the
+   checkout of llmtool:
+
+   ```sh
+   LLMTOOL_PROJECT=<project-key> llmtool task delegate <task-number> --provider <developer-route> --mode direct --pm-session <pm-session-id> --selection-source PM --executor-task <worktree-name> --read-path <path> --write-path <path> --acceptance <text> --egress-basis <text>
+   ```
+
+   The options for paths and acceptance are repeated as needed, and the home
+   LLM also needs `--data-class=PUBLIC_REPO`. The answer to wait for is
+   `DEVELOPER_RESPONDED`.
 
 1. **Start the first Task:** in a process with `LLMTOOL_PROJECT` set to the
-   first project's key, start a Task for the open Issue (`UNKNOWN` exact
-   command/flags).
+   first project's key, run the four steps for the open Issue; the answer to
+   record-pm gives the first Task number.
 2. **Start the second Task while the first is open:** in a second process with
-   `LLMTOOL_PROJECT` set to the second project's key, start a Task with the
-   same Issue number, the same branch name, and a different worktree name
-   (`UNKNOWN` exact command/flags).
+   `LLMTOOL_PROJECT` set to the second project's key, run the same four steps
+   with the same Issue number, the same branch name, and a different worktree
+   name.
 3. **Check the cross-project refusal while both are open:** run a command that
    only shows a plan on the first Task while `LLMTOOL_PROJECT` is set to the
-   second project's key (`UNKNOWN` exact command/flags). Confirm that it
-   refuses with `PROJECT_CONTEXT_MISMATCH` and leaves the record unchanged.
-4. **Take each Task to its merge:** complete and merge each Task in its own
-   process with its own `LLMTOOL_PROJECT` (`UNKNOWN` exact command/flags).
+   second project's key. Confirm that it refuses with
+   `PROJECT_CONTEXT_MISMATCH` and leaves the record unchanged:
+
+   ```sh
+   LLMTOOL_PROJECT=<second-project-key> llmtool task advance <first-task-number> --plan
+   ```
+
+4. **Take each Task to its merge:** in a process with `LLMTOOL_PROJECT` set to
+   the project's key, call the advance command again after each step:
+
+   ```sh
+   LLMTOOL_PROJECT=<project-key> llmtool task advance <task-number>
+   ```
+
+   In the real runs one call opened the pull request. Then the same command
+   with `--plan` showed the step `PROJECT_MERGED` and changed nothing. The
+   next call without `--plan` merged, and its answer has the step
+   `PROJECT_MERGED` and, as what comes next, `PROJECT_MERGE_DONE`.
 
 ## What to record
 
