@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
+import hashlib
 import io
 import json
 import os
@@ -10,9 +11,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from llmtool import trust
 from llmtool.developer_routes.gw_agent import (
     GwAgentSessionLock,
     open_session_home,
@@ -25,6 +28,8 @@ from llmtool.gw_agent_sessions import (
     sweep,
     sweep_quietly,
 )
+from llmtool.task_store import TaskStore as RealTaskStore, new_id
+from llmtool.task_verification import AcceptanceCriterion, CriterionKind, TaskContract
 
 try:
     from llmtool.task_store import TaskStore as _BaseTaskStore
@@ -641,6 +646,208 @@ class GwAgentSessionsTests(unittest.TestCase):
         with patch('llmtool.gw_agent_sessions.sweep', side_effect=SystemExit(1)):
             with self.assertRaises(SystemExit):
                 sweep_quietly(self.store)
+
+
+class ProjectAwareSessionSweepTests(unittest.TestCase):
+    PROJECT = 'session-project-a'
+    OTHER_PROJECT = 'session-project-b'
+    FIXED_NOW = 2_000_000.0
+    VALID_SESSION_ID = '0123456789abcdef0123456789abcdef'
+    VALID_SCOPE_DIGEST = 'a' * 64
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        store_parent = self.base / 'store'
+        store_parent.mkdir(mode=0o700)
+        self.root = store_parent / 'task-store'
+        self.root.mkdir(mode=0o700)
+        self.sessions_dir = store_parent / 'gw-agent-sessions'
+        self.sessions_dir.mkdir(mode=0o700)
+        self.session = 'pm-' + new_id()
+        self.selected = self.PROJECT
+
+        env = patch.dict(os.environ, {trust.PROJECT_ENV: self.PROJECT})
+        env.start()
+        self.addCleanup(env.stop)
+        selected = patch.object(
+            RealTaskStore,
+            '_selected_trust',
+            staticmethod(self._selected_trust),
+        )
+        selected.start()
+        self.addCleanup(selected.stop)
+
+    def _selected_trust(self):
+        if self.selected is None:
+            return None
+        return SimpleNamespace(
+            project_id=self.selected,
+            binding_sha256='1' * 64,
+            sha256='2' * 64,
+        )
+
+    def _record(self):
+        task_id = new_id()
+        run_id = new_id()
+        request = 'Synthetic project session sweep request'
+        request_sha = hashlib.sha256(request.encode()).hexdigest()
+        contract = TaskContract(
+            schema_version=1,
+            task_id=task_id,
+            contract_version=1,
+            previous_digest=None,
+            goal='PM intake request sha256:' + request_sha,
+            authorized_scope=('pm-planning',),
+            forbidden_scope=(),
+            criteria=(
+                AcceptanceCriterion(
+                    'pm_response',
+                    CriterionKind.ARTIFACT,
+                    'Record the PM reply or unavailable status.',
+                ),
+            ),
+        )
+        return {
+            'schema_version': 1,
+            'task_id': task_id,
+            'run_id': run_id,
+            'pm_session_id': self.session,
+            'pm_provider_profile': 'pm',
+            'pm_provider_type': 'codex-cli',
+            'pm_model': 'gpt-6-luna',
+            'backend_session_semantics': 'EPHEMERAL_SINGLE_CALL',
+            'native_session_id': None,
+            'state': 'PM_PENDING',
+            'created_at': '2026-10-21T00:00:00Z',
+            'updated_at': '2026-10-21T00:00:00Z',
+            'task_contract': contract.to_dict(),
+            'task_binding': contract.binding(run_id).to_dict(),
+            'request': request,
+            'request_sha256': request_sha,
+            'response': None,
+            'usage': None,
+            'error_code': None,
+            'record_sha256': None,
+        }
+
+    def _create_task(self, project, *, ended=False):
+        previous = self.selected
+        self.selected = project
+        try:
+            writer = RealTaskStore(self.root)
+            created = writer.create(self._record())
+            tid = created['task_id']
+            if ended:
+                writer.abandon(
+                    tid,
+                    pm_session_id=self.session,
+                    reason='synthetic-abandonment',
+                )
+            return tid
+        finally:
+            self.selected = previous
+
+    def _create_home(self, executor_id, root_id, *, age_days=None):
+        home = open_session_home(self.root, executor_id)
+        write_session_binding(
+            home,
+            root_task_id=root_id,
+            executor_task_id=executor_id,
+            session_id=self.VALID_SESSION_ID,
+            data_class='synthetic',
+            scope_digest=self.VALID_SCOPE_DIGEST,
+        )
+        if age_days is not None:
+            mtime = self.FIXED_NOW - age_days * 86400
+            for child in home.iterdir():
+                os.utime(child, (mtime, mtime))
+            os.utime(home, (mtime, mtime))
+        return home
+
+    @staticmethod
+    def _fake_runner(cmd, env=None, stdin=None, timeout=None):
+        return subprocess.CompletedProcess(cmd, returncode=0)
+
+    def _command_store(self, project):
+        self.selected = project
+        return RealTaskStore(self.root).for_command()
+
+    def test_selected_project_keeps_other_projects_open_old_session(self):
+        other_tid = self._create_task(self.OTHER_PROJECT, ended=False)
+        open_tid = self._create_task(self.PROJECT, ended=False)
+        ended_tid = self._create_task(self.PROJECT, ended=True)
+        home_other = self._create_home('task-exec-other-open-01', other_tid, age_days=30)
+        home_open = self._create_home('task-exec-own-open-01', open_tid, age_days=30)
+        home_ended = self._create_home('task-exec-own-ended-01', ended_tid)
+
+        results = sweep(
+            self._command_store(self.PROJECT),
+            now=self.FIXED_NOW,
+            runner=self._fake_runner,
+        )
+
+        outcomes = {item['executor_task_id']: item['outcome'] for item in results}
+        self.assertEqual(outcomes, {
+            'task-exec-other-open-01': 'SKIPPED_OPEN',
+            'task-exec-own-open-01': 'SKIPPED_OPEN',
+            'task-exec-own-ended-01': 'ENDED',
+        })
+        self.assertTrue(home_other.exists())
+        self.assertTrue(home_open.exists())
+        self.assertFalse(home_ended.exists())
+
+    def test_no_project_selected_keeps_project_open_old_session(self):
+        project_tid = self._create_task(self.PROJECT, ended=False)
+        home_project = self._create_home('task-exec-project-open-02', project_tid, age_days=30)
+
+        results = sweep(
+            self._command_store(None),
+            now=self.FIXED_NOW,
+            runner=self._fake_runner,
+        )
+
+        outcomes = {item['executor_task_id']: item['outcome'] for item in results}
+        self.assertEqual(outcomes, {'task-exec-project-open-02': 'SKIPPED_OPEN'})
+        self.assertTrue(home_project.exists())
+
+    def test_old_session_without_task_record_is_still_removed(self):
+        home_missing = self._create_home('task-exec-missing-root-03', new_id(), age_days=8)
+
+        results = sweep(
+            self._command_store(self.PROJECT),
+            now=self.FIXED_NOW,
+            runner=self._fake_runner,
+        )
+
+        outcomes = {item['executor_task_id']: item['outcome'] for item in results}
+        self.assertEqual(outcomes, {'task-exec-missing-root-03': 'ORPHAN_REMOVED'})
+        self.assertFalse(home_missing.exists())
+
+    def test_listing_failure_keeps_unlisted_old_sessions(self):
+        other_tid = self._create_task(self.OTHER_PROJECT, ended=False)
+        home_other = self._create_home('task-exec-listing-other-04', other_tid, age_days=8)
+        home_missing = self._create_home('task-exec-listing-missing-04', new_id(), age_days=8)
+
+        with patch.object(
+            RealTaskStore,
+            '_all_task_ids',
+            side_effect=OSError('synthetic listing failure'),
+        ):
+            results = sweep(
+                self._command_store(self.PROJECT),
+                now=self.FIXED_NOW,
+                runner=self._fake_runner,
+            )
+
+        outcomes = {item['executor_task_id']: item['outcome'] for item in results}
+        self.assertEqual(outcomes, {
+            'task-exec-listing-other-04': 'SKIPPED_OPEN',
+            'task-exec-listing-missing-04': 'SKIPPED_OPEN',
+        })
+        self.assertTrue(home_other.exists())
+        self.assertTrue(home_missing.exists())
 
 
 
