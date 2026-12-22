@@ -252,6 +252,16 @@ class RealTrustLocalSettingTests(unittest.TestCase):
         self._write({WORKER: _row()})
         self.assertEqual(self._decide(), (False, 'WORKER_REPOSITORY_CONFIG_INVALID'))
 
+    def test_unsafe_trust_dir_with_trust_file_refuses_every_worker(self):
+        config_dir = self.home / '.config' / 'llmtool'
+        config_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(config_dir, 0o755)
+        trust_path = config_dir / 'trust.json'
+        trust_path.write_text('{}', encoding='utf-8')
+        os.chmod(trust_path, 0o600)
+        self._write({WORKER: _row()})
+        self.assertEqual(self._decide(), (False, 'WORKER_REPOSITORY_CONFIG_INVALID'))
+
     def test_source_checkout_without_trust_file_refuses_every_worker(self):
         self._use_layout('source')
         self._write({})

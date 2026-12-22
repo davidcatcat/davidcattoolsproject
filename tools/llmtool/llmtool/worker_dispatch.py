@@ -349,6 +349,50 @@ def _is_local_setting_row(key, worker):
             (key != 'gw-agent' or worker.get('dispatch') == 'PAUSED'))
 
 
+def _own_trust_file_missing(home=None):
+    """True when llmtool's own trust.json is absent in a non-group/world-writable dir.
+
+    trust._read_trust_bytes checks that <home>/.config/llmtool is mode 0o700
+    before opening trust.json, so a normal 0o755 user config directory without
+    trust.json raises TRUST_DIRECTORY_NOT_PRIVATE instead of TRUST_MISSING.
+    An existing trust.json (or symlink) or a group/world-writable directory
+    still refuses.
+    """
+    if (os.name != 'posix' or not hasattr(os, 'geteuid') or
+            not hasattr(os, 'O_DIRECTORY') or not hasattr(os, 'O_NOFOLLOW')):
+        return False
+    uid = os.geteuid()
+    if home is None:
+        try:
+            home = trust.pwd.getpwuid(uid).pw_dir
+        except (KeyError, OSError):
+            return False
+    if type(home) is not str or not os.path.isabs(home):
+        return False
+    config_dir = os.path.join(home, '.config', 'llmtool')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        fd = os.open(config_dir, flags)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or
+                (stat.S_IMODE(info.st_mode) & 0o022)):
+            return False
+        try:
+            os.stat('trust.json', dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        return False
+    finally:
+        os.close(fd)
+
+
 def _reference_patterns_for_layout(home=None, installed=None):
     """Return reference patterns from llmtool's trust, or None if missing in an installed copy."""
     if installed is None:
@@ -357,7 +401,9 @@ def _reference_patterns_for_layout(home=None, installed=None):
         repository = _dispatch_repository() if home is None else _dispatch_repository(home)
         return _build_reference_patterns(repository)
     except RepositoryConfigError as error:
-        if installed and error.code == 'TRUST_MISSING':
+        if installed and (error.code == 'TRUST_MISSING' or
+                          (error.code == 'TRUST_DIRECTORY_NOT_PRIVATE' and
+                           _own_trust_file_missing(home))):
             return None
         raise
 
