@@ -628,6 +628,117 @@ class DoctorComponentsTests(unittest.TestCase):
             self.assertNotIn('gh auth status', entry['remediation'])
             self.assertNotIn('llmtool doctor', entry['remediation'])
 
+    def test_cli_doctor_json_roles_report_resolved_unresolved_and_unavailable(self):
+        fake_components = [
+            doctor._component('runtime', 'RUNTIME_OK', 'PASS'),
+            doctor._component('install_mode', 'INSTALL_MODE_SOURCE', 'PASS'),
+            doctor._component('platform', 'PLATFORM_TARGETED', 'PASS'),
+            doctor._component('git', 'GIT_AVAILABLE', 'PASS'),
+            doctor._component('gh', 'GH_CLI_MISSING', 'SKIPPED'),
+            doctor._component('agent_clis', 'AGENT_CLIS_ALL_AVAILABLE', 'PASS'),
+            doctor._component('developer_routes', 'DEVELOPER_ROUTES_OK', 'PASS'),
+            doctor._component('dispatch_policy', 'DISPATCH_POLICY_OK', 'PASS'),
+            doctor._check_provider_probe(),
+            doctor._component('project_registry', 'PROJECT_REGISTRY_ABSENT', 'SKIPPED'),
+            doctor._component('github_identity', 'GITHUB_IDENTITY_OK', 'PASS', {
+                'owner_anchors': 'OK',
+                'ai_gh_config_dir_state': 'PRESENT',
+                'ai_gh_config_dir_code': 'OK',
+            }),
+        ]
+        expected_summary = {'pass': 8, 'fail': 0, 'not_run': 1, 'skipped': 2}
+        expected_names = {item['name'] for item in fake_components}
+
+        # 1. Resolved roles report in a throwaway home.
+        roles_status, roles_out, roles_err = self.invoke(('roles',))
+        self.assertEqual((roles_status, roles_err), (0, ''))
+        expected_lines = roles_out.splitlines()
+
+        with patch('llmtool.doctor.shutil.which', return_value='/usr/bin/codex'), \
+                patch('llmtool.doctor.collect_doctor_components', return_value=fake_components):
+            status, out, err = self.invoke(('doctor', '--json'))
+            strict_status, strict_out, strict_err = self.invoke(('doctor', '--json', '--strict'))
+            text_status, text_out, text_err = self.invoke(('doctor',))
+
+        self.assertEqual((status, err), (0, ''))
+        self.assertEqual((strict_status, strict_err), (0, ''))
+        self.assertEqual((text_status, text_err), (0, ''))
+        self.assertNotIn('roles_report', text_out)
+        for raw in (out, strict_out):
+            payload = json.loads(raw)
+            self.assertEqual(payload['overall'], 'ready')
+            self.assertFalse(payload['degraded'])
+            self.assertEqual(payload['summary'], expected_summary)
+            self.assertEqual({item['name'] for item in payload['components']}, expected_names)
+            self.assertEqual(payload['roles_report'], {
+                'state': 'ok',
+                'lines': expected_lines,
+            })
+
+        # 2. Unresolved role in the throwaway home leaves overall/summary/components/exit unchanged.
+        config_path = self.user / '.config/llmtool/config.yaml'
+        missing_dir = self.base / 'missing-account-dir'
+        config_path.write_text(
+            'providers:\n'
+            '  default:\n'
+            '    type: codex-cli\n'
+            'accounts:\n'
+            '  acct:\n'
+            '    kind: codex\n'
+            f'    config_dir: {missing_dir}\n'
+            'roles:\n'
+            '  codex-developer:\n'
+            '    account: acct\n',
+            encoding='utf-8',
+        )
+        unresolved_roles_status, unresolved_roles_out, unresolved_roles_err = self.invoke(('roles',))
+        self.assertEqual((unresolved_roles_status, unresolved_roles_err), (1, ''))
+        unresolved_lines = unresolved_roles_out.splitlines()
+        self.assertIn('codex-developer\tERROR\tROLE_ACCOUNT_DIR_INVALID', unresolved_lines)
+
+        with patch('llmtool.doctor.shutil.which', return_value='/usr/bin/codex'), \
+                patch('llmtool.doctor.collect_doctor_components', return_value=fake_components):
+            status, out, err = self.invoke(('doctor', '--json'))
+            strict_status, strict_out, strict_err = self.invoke(('doctor', '--json', '--strict'))
+
+        self.assertEqual((status, err), (0, ''))
+        self.assertEqual((strict_status, strict_err), (0, ''))
+        for raw in (out, strict_out):
+            self.assertNotIn(str(self.base), raw)
+            payload = json.loads(raw)
+            self.assertEqual(payload['overall'], 'ready')
+            self.assertFalse(payload['degraded'])
+            self.assertEqual(payload['summary'], expected_summary)
+            self.assertEqual({item['name'] for item in payload['components']}, expected_names)
+            self.assertEqual(payload['roles_report'], {
+                'state': 'failed',
+                'lines': unresolved_lines,
+            })
+
+        # 3. Unavailable roles report carries one fixed code and no lines, leaving doctor results unchanged.
+        with patch('llmtool.doctor.shutil.which', return_value='/usr/bin/codex'), \
+                patch('llmtool.doctor.collect_doctor_components', return_value=fake_components), \
+                patch('llmtool.doctor.roles_cli.role_lines',
+                      side_effect=RuntimeError('synthetic failure ' + str(self.user))):
+            status, out, err = self.invoke(('doctor', '--json'))
+            strict_status, strict_out, strict_err = self.invoke(('doctor', '--json', '--strict'))
+
+        self.assertEqual((status, err), (0, ''))
+        self.assertEqual((strict_status, strict_err), (0, ''))
+        for raw in (out, strict_out):
+            self.assertNotIn('synthetic failure', raw)
+            self.assertNotIn(str(self.base), raw)
+            payload = json.loads(raw)
+            self.assertEqual(payload['overall'], 'ready')
+            self.assertFalse(payload['degraded'])
+            self.assertEqual(payload['summary'], expected_summary)
+            self.assertEqual({item['name'] for item in payload['components']}, expected_names)
+            self.assertEqual(payload['roles_report'], {
+                'state': 'unavailable',
+                'lines': [],
+                'refusal': doctor.DOCTOR_ROLES_REPORT_FAILED,
+            })
+
 
 if __name__ == '__main__':
     unittest.main()

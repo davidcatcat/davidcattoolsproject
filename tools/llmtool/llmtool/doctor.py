@@ -16,11 +16,17 @@ import threading
 import time
 from typing import Mapping, NamedTuple
 
+from . import roles_cli
 from .config import inspect_config
 from .diagnostics_reader import DiagnosticsReader, ReaderError
 from .diagnostics_settings import resolve_diagnostics_home
 from .diagnostics_store import persistence_supported
 from .errors import LLMToolError
+
+ROLES_OK = 'ok'
+ROLES_FAILED = 'failed'
+ROLES_UNAVAILABLE = 'unavailable'
+DOCTOR_ROLES_REPORT_FAILED = 'DOCTOR_ROLES_REPORT_FAILED'
 
 COMPONENT_STATUSES = frozenset(('PASS', 'FAIL', 'NOT_RUN', 'SKIPPED'))
 COMPONENT_REQUIREDNESS = frozenset(('required', 'optional'))
@@ -1530,6 +1536,33 @@ def readiness(*, home=None, environ=None):
     return Readiness(tuple(components), degraded, overall)
 
 
+def _roles_report_json(*, env=None, home=None):
+    """Build the information-only roles_report for ``doctor --json``.
+
+    Uses ``roles_cli.role_lines`` so the lines and state words match
+    ``llmtool roles`` and ``setup --plan --json``. When ``role_lines`` raises
+    or returns invalid lines, returns ``unavailable`` with one fixed code and
+    no lines.
+    """
+    try:
+        lines, failed = roles_cli.role_lines(environ=env, home=home)
+        lines = list(lines)
+        if (type(failed) is not bool or
+                any(type(line) is not str or '\n' in line or '\r' in line
+                    for line in lines)):
+            raise ValueError('roles report line is invalid')
+    except Exception:
+        return {
+            'state': ROLES_UNAVAILABLE,
+            'lines': [],
+            'refusal': DOCTOR_ROLES_REPORT_FAILED,
+        }
+    return {
+        'state': ROLES_FAILED if failed else ROLES_OK,
+        'lines': lines,
+    }
+
+
 def _doctor_json_report():
     """Build the JSON readiness report and return (json_text, degraded, overall, any_fail, store_error)."""
     result = readiness()
@@ -1546,6 +1579,7 @@ def _doctor_json_report():
             'not_run': sum(1 for item in components if item['status'] == 'NOT_RUN'),
             'skipped': sum(1 for item in components if item['status'] == 'SKIPPED'),
         },
+        'roles_report': _roles_report_json(),
     }
     return (json.dumps(report, ensure_ascii=True, indent=2) + '\n', result.degraded,
             result.overall, result.any_fail, result.store_error)
