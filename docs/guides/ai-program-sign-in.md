@@ -1,0 +1,126 @@
+# AI program sign-in
+
+`llmtool` uses the sign-in that each AI program already has.
+
+- **You sign in to each program yourself**, using that program directly, on each machine where it runs.
+- **`llmtool` never asks for your sign-in, never copies it, and never moves it to another machine.**
+- **A setting may name the place (folder) of a sign-in, never its content** (never a password, token, or key).
+
+---
+
+## How each AI program finds its sign-in
+
+### `claude`
+
+- **Where `llmtool` looks on your own machine when nothing is set:**
+  `llmtool` passes your `HOME` environment variable to `claude` and does not set `CLAUDE_CONFIG_DIR`. `claude` uses its own default location under `HOME` (the exact folder inside `HOME` that `claude` reads is not described here).
+- **Which setting names another place:**
+  In `<home>/.config/llmtool/config.yaml` (or `$XDG_CONFIG_HOME/llmtool/config.yaml` when `XDG_CONFIG_HOME` is an absolute path), define an account under `accounts` with `kind: claude` and `config_dir` set to an existing, non-symlink directory owned by you and not writable by group or others (for example `chmod 700`), and bind it to a role under `roles`:
+
+  ```yaml
+  accounts:
+    example-claude:
+      kind: claude
+      config_dir: /path/to/private/claude-config
+  roles:
+    claude-developer:
+      account: example-claude
+  ```
+
+  You can also select an account for one run with the environment variable `LLMTOOL_ROLE_<ROLE>_ACCOUNT` (for example `LLMTOOL_ROLE_CLAUDE_DEVELOPER_ACCOUNT`) or on the command line. When a `config_dir` is resolved, `llmtool` sets `CLAUDE_CONFIG_DIR` to that folder. (For the `pm` role, the legacy `pm_runtime.claude_config_dir` setting also sets `CLAUDE_CONFIG_DIR` when no `account` is set.)
+- **Remote host in the present version and place catalogue (`places.json`):**
+  Yes, `claude` can run on a remote `ssh` host configured in `places.json` and `deployment.json`. In `places.json`, under `places[].routes.claude`, the `signin` field names the folder on that host—either as a single directory path or as a map from account names to directory paths:
+
+  ```json
+  "claude": {
+    "executable": "/usr/local/bin/claude",
+    "signin": {
+      "example-claude": "/srv/example/claude-config"
+    },
+    "confinement": "place"
+  }
+  ```
+
+- **What `llmtool` shows when nobody is signed in:**
+  When `claude` returns a structured API authentication or authorization error (`401` or `403`), `llmtool` stops the run with `CLAUDE_AUTH_REFUSED` and holds the worker until a recovery is recorded. (A separate standalone probe module defines `CLAUDE_ACCOUNT_SIGNIN_FAILED` and `CLAUDE_ACCOUNT_PROBE_UNKNOWN`, but running that probe is not wired into dispatch in the read files.)
+
+---
+
+### `codex`
+
+- **Where `llmtool` looks on your own machine when nothing is set:**
+  `llmtool` passes `HOME` and, if already set in your environment as an absolute path, `CODEX_HOME`. When neither `CODEX_HOME` nor a role account is set, `codex` uses its own default location under `HOME` (the exact folder inside `HOME` that `codex` reads is not described here).
+- **Which setting names another place:**
+  In `config.yaml`, define an account under `accounts` with `kind: codex` and `config_dir` set to an existing, non-symlink private directory owned by you, and bind it to a Codex role (such as `codex-developer`, `codex-reviewer`, or `codex-debug`):
+
+  ```yaml
+  accounts:
+    example-codex:
+      kind: codex
+      config_dir: /path/to/private/codex-config
+  roles:
+    codex-developer:
+      account: example-codex
+  ```
+
+  You can also select a configured account with `LLMTOOL_ROLE_<ROLE>_ACCOUNT` or on the command line, or set `CODEX_HOME` in your environment.
+- **Remote host in the present version and place catalogue (`places.json`):**
+  In `places.json`, `codex` is an accepted route name under `places[].routes.codex` (with `executable`, `signin` as a directory path or account-to-directory map, and optional `confinement`). However, in the present version the remote Developer runner only accepts `claude`, `opencode`, and `agy` (and refuses other CLIs with `REMOTE_ARGUMENT_INVALID`), so remote execution for `codex` is not supported through that runner.
+- **What `llmtool` shows when nobody is signed in:**
+  No separate code for a missing sign-in is defined for `codex` in the read files. A non-zero exit from `codex` that is not a rate-limit exhaustion (`CODEX_QUOTA_EXHAUSTED`) or signal interruption (`CODEX_INTERRUPTED`) fails with `CODEX_EXIT_NONZERO`.
+
+---
+
+### `opencode`
+
+- **Where `llmtool` looks on your own machine when nothing is set:**
+  `llmtool` passes `HOME` and, if set in your environment as an absolute path, `XDG_DATA_HOME`. `opencode` reads its own sign-in from its normal data/auth location under `HOME` or `XDG_DATA_HOME` (specifically the `opencode` child folder of its data home; the temporary `OPENCODE_CONFIG` and `OPENCODE_CONFIG_DIR` created for a run hold only the run's task permissions).
+- **Which setting names another place:**
+  `accounts` in `config.yaml` only supports `claude` and `codex`, not `opencode`. On your own machine, setting `XDG_DATA_HOME` to an absolute path points `opencode` to that data/auth location. (How `config.yaml` `providers.opencode-developer` settings interact with the direct `opencode` runner is not described in the read files.)
+- **Remote host in the present version and place catalogue (`places.json`):**
+  Yes, `opencode` can run on a remote `ssh` host configured in `places.json` and `deployment.json`. In `places.json`, under `places[].routes.opencode`, `signin` names the folder on that host (either a single directory path or a single-entry account-to-directory map). The folder name must end with `opencode` (the `opencode` child of its data home); otherwise the remote run refuses with `REMOTE_HOST_ENTRY_INVALID`.
+
+  ```json
+  "opencode": {
+    "executable": "/usr/local/bin/opencode",
+    "signin": "/srv/example/data/opencode",
+    "confinement": "place"
+  }
+  ```
+
+- **What `llmtool` shows when nobody is signed in:**
+  When `opencode` reports a structured `provider.auth` error event, `llmtool` stops the run with `OPENCODE_AUTH_REQUIRED`.
+
+---
+
+### `agy`
+
+- **Where `llmtool` looks on your own machine when nothing is set:**
+  `llmtool` passes `HOME` and, if already set in your environment as an absolute path, `AGY_HOME`. When `AGY_HOME` is not set, `agy` uses its own default location under `HOME` (how `agy` authenticates or which exact folder inside `HOME` it reads is not described here).
+- **Which setting names another place:**
+  `accounts` in `config.yaml` only supports `claude` and `codex`, not `agy`. On your own machine, setting `AGY_HOME` in your environment to an absolute path passes that path to `agy` (an invalid or non-absolute `AGY_HOME` fails with `AGY_ENV_INVALID`).
+- **Remote host in the present version and place catalogue (`places.json`):**
+  In `places.json`, `agy` is an accepted route name under `places[].routes.agy` (with `executable`, `signin` as a directory path or account-to-directory map, and optional `confinement`), and the remote Developer runner supports `cli='agy'` when the host entry provides `writable_state_dir` (bound as `AGY_HOME`). Whether a remote `agy` caller is wired in the `agy` route itself is not described in the read files.
+- **What `llmtool` shows when nobody is signed in:**
+  No separate code for a missing sign-in is found in the code for `agy`.
+
+---
+
+## What `setup` and `doctor` tell
+
+- **`llmtool setup`** (both `--plan`/`--apply` and guided setup) never asks for, writes, or checks any AI program sign-in, credential, or token. Adding a route or role during setup only writes configuration; you still sign in to each program yourself.
+- **`llmtool doctor`** runs offline checks on your machine. **Finding a program on `PATH` is not proof that it is signed in:**
+  - The `agent_clis` component (`AGENT_CLIS_ALL_AVAILABLE`, `AGENT_CLIS_PARTIAL`, `AGENT_CLIS_NONE_AVAILABLE`) and the `executable=available` field only check whether `claude`, `codex`, `agy`, and `opencode` exist on `PATH` without running them.
+  - The `provider_probe` component reports `PROVIDER_PROBE_NOT_RUN`, and the text report states `Offline checks only; authentication and inference unverified.`
+- **Which `doctor` lines do check a sign-in:**
+  - **`gh` component (GitHub CLI):** runs `gh auth status` on the local machine (unless running scoped readiness for another home, which reports `GH_AUTH_NOT_RUN`) and reports `GH_AUTH_OK`, `GH_AUTH_UNAUTHENTICATED`, `GH_AUTH_TIMEOUT`, `GH_AUTH_ERROR`, or `GH_CLI_MISSING`. (The separate `github_identity` component only checks that `owner-anchors.json` and `<home>/.config/gh-ai` exist with private permissions; it does not prove that the AI GitHub account is signed in.)
+  - **`remote_claude_cli=...` line:** shown in `llmtool doctor` text output only when `deployment.json` selects a remote host for `claude`. It runs a read-only check on that host using `claude auth status` with the configured `CLAUDE_CONFIG_DIR` and reports `signed_in=yes` (exit `0` and `loggedIn: true`), `signed_in=no` (exit `0` and `loggedIn: false`), or `signed_in=unknown` (non-zero exit or non-boolean answer), along with a status code such as `REMOTE_CLI_PRESENT`, `REMOTE_CLI_ABSENT`, or `REMOTE_ACCOUNT_MISSING`.
+  - **`remote_opencode_cli=...` line:** shown in `llmtool doctor` text output when `deployment.json` selects a remote host for `opencode`. It checks executable presence and `--version` only, and reports `signed_in=not_checked`.
+  - `doctor` does not check sign-in for `codex`, `agy`, local `claude`, or local `opencode`.
+
+---
+
+## What to do when a run stops for a missing sign-in
+
+1. **Sign in yourself with that AI program on the machine where the run was**—on your own machine if the run was local, or on the remote host if the run was remote. If you configured a separate folder (such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`), sign in with that folder set.
+2. **Start again as the message says**—for example, follow any recovery step named in the refusal message if a worker was held, then re-run your command.
