@@ -3,7 +3,7 @@
 **Plan only.** This page allows no run, install, external repository write or
 publication by itself. Recorded evidence holds no secrets, tokens,
 credentials, real account names, real host names or private paths (replace
-home paths with `<home>`). The earlier fifteen-scenario draft is in the Git
+home paths with `<home>`; follow [the run evidence check guide](../guides/a13-run-evidence-check.md)). The earlier fifteen-scenario draft is in the Git
 history.
 
 This plan covers runs R1, R2 and R3 of the
