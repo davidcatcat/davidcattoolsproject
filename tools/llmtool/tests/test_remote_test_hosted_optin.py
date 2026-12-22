@@ -343,11 +343,12 @@ class RemoteTestHostedOptinTests(unittest.TestCase):
         remote_test_parser = actions.choices['remote-test']
         sub_help = remote_test_parser.format_help()
         self.assertIn('--hosted', sub_help)
-        self.assertIn('run on the GitHub-hosted workflow instead of EC2', sub_help)
+        self.assertIn('run on the GitHub-hosted workflow instead of a remote test host',
+                      ' '.join(sub_help.split()))
 
         hosted_action = next((a for a in remote_test_parser._actions if '--hosted' in a.option_strings), None)
         self.assertIsNotNone(hosted_action)
-        self.assertEqual(hosted_action.help, 'run on the GitHub-hosted workflow instead of EC2')
+        self.assertEqual(hosted_action.help, 'run on the GitHub-hosted workflow instead of a remote test host')
 
     def test_cli_remote_test_with_hosted_flag_reaches_run_remote_test_with_hosted_true(self):
         parser = argparse.ArgumentParser()
