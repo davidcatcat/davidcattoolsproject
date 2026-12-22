@@ -167,7 +167,12 @@ Where it differs from the text above and from the questions below, this section 
 1. Pull request 4843, merge a7ac51c7: the test triage command checks its permission link against the repository in the trust settings, and its module test_triage_worker.py holds no Owner literal any more and has left the list of the literal guard test.
 2. Pull request 4839, merge 0f95b041: the two options of the worktree script that need an Owner approval link accept the repository of the trust settings, so the fixed link to llmtool's own repository is gone; the one line of the script that the guard test still lists takes the repository from the trust settings.
 3. What is left of piece 3 is worker_dispatch.py: four lines there hold links to llmtool's own repository for the policy of the home LLM.
-4. Question 3 below is answered by point 4 of the section before and needs no answer of the Owner; of the questions below, the name and visibility of the public repository, the name of the package with the right to publish and the release itself, and the scope of consents and backup stay open.
+4. Question 3 below is answered by point 4 of the section before and needs no answer of the Owner; of the questions below, the name and visibility of the public repository, the name of the package with the right to publish and the release itself stay open.
+5. Question 4 below is answered by the Advisor and needs no answer of the Owner. The record that counts for a consent is the one file for each project in the folder consents, and for a human acceptance the one file for each project and commit in the folder acceptances.
+6. For the first release a backup keeps none of the three: not the trust file of a project, not a consent, not an acceptance; the twelve files stay as they are. Reasons: a consent and an acceptance that were taken back leave no trace, so an old copy could bring them back; and an old trust file could make a project trusted that the user has not registered.
+7. A restore never writes one of the three. When the restored list names a project whose folder is missing, llmtool refuses this one project and the others go on; when all its Tasks have ended, the user takes it off the list with project unregister and registers it again. A lapsed consent is given again by the user.
+8. The design note a13-6-backup-projects-2793.md of task 8431be25 proposes to keep a copy of the trust file in a backup, or to refuse a restore when the list does not fit the trust files; this ruling applies instead: the restore stays as it is, because leaving the list out would also lose the projects that do fit.
+9. One code piece follows and is not merged: the uninstall report also names the folders of projects, consents and acceptances.
 
 Where it differs from the text above and from the questions below, this section applies.
 
@@ -185,4 +190,4 @@ Where it differs from the text above and from the questions below, this section 
 4. **Consents and backup scope:** Which per-user record is authoritative for
    user consents and human acceptances, and should `lifecycle backup` and
    `restore` cover `consents/` or `projects/<key>/trust.json` beyond the 12
-   files in `PER_USER_FILES`?
+   files in `PER_USER_FILES`? Answered in the section State on main, 2026-12-23.
