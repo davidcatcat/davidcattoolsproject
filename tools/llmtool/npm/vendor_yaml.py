@@ -3,7 +3,7 @@
 
 The release operator supplies a PyYAML source archive (``.tar.gz``) or wheel
 (``.whl``) and its expected sha256. Only the ``.py`` files of the ``yaml``
-package, plus the archive license file when present, are written under the
+package, plus the required archive license file, are written under the
 output package's ``python/_vendor`` directory.
 
 Standard library only. No network, no pip, and nothing from the archive is
@@ -153,6 +153,8 @@ def _select(names, files, is_wheel):
         if name in files:
             selected['yaml/LICENSE'] = files[name]
             break
+    else:
+        raise VendorRefused('LICENSE_MISSING')
     return selected
 
 
