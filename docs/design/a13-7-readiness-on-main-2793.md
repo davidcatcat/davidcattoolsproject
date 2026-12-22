@@ -188,15 +188,21 @@ is named by that page and its item number only.
    stop of R3, the source is the page `a13-6-gap-on-main-2793.md`: there is no
    update or rollback command of llmtool; the user installs the other version
    with npm, and a backup and a restore of the user files go with it. The
-   guide has no section on this yet.
+   install guide has sections on a backup, on an update and on going back to
+   an earlier version since pull request 4823, merge `836f16e4`.
 2. The page `a13-2-check-flow.md` describes main of early December 2026. Its
    list of missing glue is out of date, since the project check step and the
    project merge decision are used by the advance command now. So the stops
    of the three runs that name this list, and row 7 of the table of the older
-   draft, are not confirmed; a new page on A13.2 is in work and counts when
-   it is merged.
+   draft, are not confirmed; the page `a13-2-gap-on-main-2793.md` is merged by
+   pull request 4822 and counts now.
 3. Pull request 4812 is merged, merge `f4651af5`: one test module shows two
    registered projects side by side.
+4. Five real runs in the Owner's test repository were made on 2026-12-18,
+   each from a pull request to a merge by the advance command, with local
+   checks. The page `a13-2-gap-on-main-2793.md` records them. That page does
+   not show them with an installed npm package, so they do not replace the
+   run R1 of this page.
 
 Where it differs from the text above, this section applies.
 
