@@ -65,6 +65,13 @@ MAX_TIMEOUT_CONTINUATIONS_PER_TASK = 1  # default; policy.json timeout_continuat
 # SHA-256 of an empty diff: the recorded no-write evidence of a role timeout.
 _EMPTY_DIFF_SHA256 = hashlib.sha256(b'').hexdigest()
 MAX_COMMITTED_CARRIES = 1  # per Developer assignment (#1148)
+# #2793 (Owner, 2026-12-23): in an installed copy a row may say that the user
+# decided it on this machine. Both values together, or the row is invalid.
+LOCAL_SETTING_DECIDED_BY = 'User'
+LOCAL_SETTING_EVIDENCE = 'local-setting'
+_LOCAL_SETTING_STATES = ('PAUSED', 'ALLOWED')
+
+
 def _user_policy_path(environ=None, home=None):
     """Return the per-user policy location, or None when there is none to name.
 
@@ -323,9 +330,39 @@ def _unique_pairs(pairs):
     return result
 
 
+def _is_local_setting_row(key, worker):
+    """True for a row the user decided on this machine; installed copies only.
+
+    OWNER_ASSIGNMENT_ONLY is never a local setting, and gw-agent (the home LLM)
+    may only be paused by one. The caller still checks date, reason and any
+    assignment rows, and decides the layout.
+    """
+    return (type(worker) is dict and
+            worker.get('decided_by') == LOCAL_SETTING_DECIDED_BY and
+            worker.get('evidence') == LOCAL_SETTING_EVIDENCE and
+            worker.get('dispatch') in _LOCAL_SETTING_STATES and
+            (key != 'gw-agent' or worker.get('dispatch') == 'PAUSED'))
+
+
 def _parse_policy(raw, patterns=None):
+    """Return the policy in ``raw``; any invalid row refuses the whole file.
+
+    Who may decide a row depends on the layout, as _installed_layout() finds it:
+
+    - Source checkout, and any layout that cannot be decided: the Owner only,
+      with a link to the trusted repository's policy evidence, plus the fixed
+      gw-agent rows. A local-setting row is invalid, so the checkout's policy
+      file stays the only authority there.
+    - Installed copy: the same linked rows, and also the user of this machine.
+      Such a row has decided_by ``User`` and evidence ``local-setting``, both
+      together, and is PAUSED or ALLOWED. OWNER_ASSIGNMENT_ONLY and every
+      assignment row still need their links. gw-agent (the home LLM) may only
+      be paused: a local ALLOWED row for it is invalid here, and evaluate_for
+      refuses the fixed linked ALLOWED row, which stays readable.
+    """
     if patterns is None:
         patterns = _build_reference_patterns()
+    installed = _installed_layout()
     owner_comment_ref, policy_evidence_ref = patterns
     value = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_pairs,
                        parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
@@ -339,6 +376,7 @@ def _parse_policy(raw, patterns=None):
         # Keep the current Owner-authored v1 file shape. The Owner label is
         # provenance only; dispatch authority comes from the exact switch and,
         # where required, an exact task/ref row.
+        is_local_setting = installed and _is_local_setting_row(key, worker)
         assignments = worker.get('owner_assignments') if type(worker) is dict else None
         if type(worker) is dict and 'owner_assignments' not in worker:
             assignments = []
@@ -348,7 +386,7 @@ def _parse_policy(raw, patterns=None):
                     {'dispatch', 'decided_by', 'decided_at', 'reason', 'evidence',
                      'owner_assignments'},
                 ) or
-                (worker.get('decided_by') != 'Owner' and not (
+                (worker.get('decided_by') != 'Owner' and not is_local_setting and not (
                     key == 'gw-agent' and worker.get('decided_by') == 'PM' and
                     worker.get('dispatch') == 'PAUSED' and
                     worker.get('evidence') ==
@@ -358,7 +396,8 @@ def _parse_policy(raw, patterns=None):
                 type(worker.get('reason')) is not str or
                 not worker['reason'] or len(worker['reason']) > 512 or
                 type(worker.get('evidence')) is not str or
-                (policy_evidence_ref.fullmatch(worker['evidence']) is None and not (
+                (policy_evidence_ref.fullmatch(worker['evidence']) is None and
+                 not is_local_setting and not (
                     key == 'gw-agent' and (
                         (worker.get('dispatch') == 'PAUSED' and
                          worker.get('decided_by') == 'PM' and
@@ -390,7 +429,8 @@ def _parse_policy(raw, patterns=None):
             is_owner_allowed = (worker.get('dispatch') == 'ALLOWED' and
                                 worker.get('decided_by') == 'Owner' and
                                 worker.get('evidence') == _GW_AGENT_OWNER_REF)
-            if not (is_pm_paused or is_repository_paused or is_owner_allowed):
+            if not (is_pm_paused or is_repository_paused or is_owner_allowed or
+                    is_local_setting):
                 raise ValueError('gw-agent requires the exact paused or Owner-authorized entry')
         if date.fromisoformat(worker['decided_at']).isoformat() != worker['decided_at']:
             raise ValueError('invalid decision date')
@@ -499,6 +539,10 @@ def evaluate_for(worker_key, owner_assignment_ref=None, task_id=None, *, home, e
     if worker_key not in policy['workers']:
         return PolicyDecision(worker_key, False, 'WORKER_POLICY_ENTRY_MISSING', digest)
     state = policy['workers'][worker_key]['dispatch']
+    if state == 'ALLOWED' and worker_key == 'gw-agent' and _installed_layout():
+        # #2793: the home LLM is not offered in an installed copy. Its row is
+        # refused whatever it cites; the other rows of the file still decide.
+        return PolicyDecision(worker_key, False, 'WORKER_POLICY_INVALID', digest)
     if state == 'ALLOWED':
         return PolicyDecision(worker_key, True, 'OWNER_POLICY_ALLOWED', digest)
     if state == 'OWNER_ASSIGNMENT_ONLY':
