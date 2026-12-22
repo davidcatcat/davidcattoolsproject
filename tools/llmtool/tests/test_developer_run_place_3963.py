@@ -1,27 +1,35 @@
-"""#3963: the Developer record says where a Claude or OpenCode run went.
+"""#3963: the Developer record says where a Developer run went.
 
 ``developer.run_place`` is the Mac, or a named host by its SSH alias (an entry
 that uses the user's SSH settings and whose host value is a plain alias) or
 else by its position in the route setting; never an address, a user name or a
-path.
+path. A Codex, AGY or home LLM run has only the Mac, once its program started.
 
-No SSH, network, host access or provider process: the Claude runs go through
-the injected transports and route runner of test_remote_claude_route_wiring_3718
-(as test_claude_several_hosts_3718 does), and the OpenCode choice is checked on
-the adapter's own result and error objects and, through the delegate's writer
-steps, in the stored Developer record. Host values are documentation
-addresses and plain labels; fixed, non-secret values only (Owner #763 A).
+No SSH, host access or real provider: the Codex, AGY and home LLM runs go through
+their delegates with the fakes of test_task_codex_delegate,
+test_retry_start_agy_3495_b2r and test_gw_agent_route_wiring (a stand-in codex
+program, an injected route runner, the gateway with a fake local model). The
+Claude runs go through the injected transports and route runner of
+test_remote_claude_route_wiring_3718 (as test_claude_several_hosts_3718 does),
+and the OpenCode choice is checked on the adapter's own result and error objects
+and, through the delegate's writer steps, in the stored Developer record. Host
+values are documentation addresses and plain labels; fixed, non-secret values
+only (Owner #763 A).
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
+import io
 import json
+import os
 import tempfile
 import unittest
 from unittest import mock
 
+from llmtool import codex_direct_developer
 from llmtool import developer_run_place as place
 from llmtool import opencode_direct_developer
 from llmtool import remote_developer_run as rdr
@@ -29,10 +37,14 @@ from llmtool import remote_route_setting as rrs
 from llmtool import settings_migration
 from llmtool import task_store
 from llmtool import task_submission_cli as submission_cli
+from llmtool import worker_dispatch
 from llmtool.developer_routes.base import RouteError
 from llmtool.errors import LLMToolError
 from llmtool.opencode_direct_developer import DirectOpenCodeError, DirectResult
 
+import test_gw_agent_route_wiring as gw_fakes
+import test_retry_start_agy_3495_b2r as agy_fakes
+import test_task_codex_delegate as codex_fakes
 from test_claude_several_hosts_3718 import (
     FIRST, SECOND, _first, _names_no_place, _run_with_full, _second, _setting)
 from test_remote_claude_route_wiring_3718 import (
@@ -660,6 +672,156 @@ class OpenCodeStoredPlaceTests(unittest.TestCase):
                 self.assertEqual(developer['run_place'], expected)
 
 
+class LocalRouteRunPlaceTests(unittest.TestCase):
+    """A Codex, AGY or home LLM record says the local machine once the route's
+    program was started, however the run ended, and has no place before that.
+    """
+
+    @contextlib.contextmanager
+    def _fixture(self, case):
+        # Each run's fixture is undone before the next one starts. The trust
+        # fixture those modules use is already this module's own.
+        fixture = case()
+        try:
+            fixture.setUp()
+            yield fixture
+        finally:
+            fixture.doCleanups()
+
+    def _check(self, developer, state, code, expected):
+        self.assertEqual((developer['state'], developer['error_code']), (state, code))
+        self.assertEqual(developer.get('run_place'), expected)
+        self.assertEqual('run_place' in developer, expected is not None)
+
+    def _codex(self, **changes):
+        with self._fixture(codex_fakes.CodexDelegateTests) as case:
+            task = case._task()
+            with contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    case._dispatch(task, **changes)
+                except KeyboardInterrupt:
+                    pass
+            return case.store.get(task['task_id'])['developer']
+
+    def test_codex(self):
+        def after_start(error):
+            def run(**kwargs):
+                kwargs['launch_callback'](os.getpid(), '1', os.getpgid(0))
+                raise error
+            return run
+
+        failed = codex_direct_developer.DirectCodexError
+        for name, changes, state, code, expected in (
+                ('result', {}, 'DEVELOPER_RESPONDED', None, MAC),
+                ('rejected output', {'empty_diff': True}, 'DEVELOPER_OUTPUT_REJECTED',
+                 'DEVELOPER_OUTPUT_INVALID_ENVELOPE', MAC),
+                ('failed', {'codex_error': after_start(
+                    failed('CODEX_EXIT_NONZERO', attempted=True))},
+                 'DEVELOPER_OUTCOME_UNKNOWN', 'CODEX_EXIT_NONZERO', MAC),
+                ('interrupted', {'codex_error': after_start(KeyboardInterrupt())},
+                 'DEVELOPER_OUTCOME_UNKNOWN', 'CODEX_INTERRUPTED', MAC),
+                ('refused', {'codex_error': failed('CODEX_D6_BINDING_CHANGED')},
+                 'DEVELOPER_UNAVAILABLE', 'CODEX_D6_BINDING_CHANGED', None)):
+            with self.subTest(name=name):
+                self._check(self._codex(**changes), state, code, expected)
+
+    def _agy(self, runner):
+        with self._fixture(agy_fakes.AgyRetryStartTests) as case:
+            case.store.record_agy_launch = lambda task_id, **facts: case.store.get(task_id)
+            task = case.store.add(agy_fakes.task_record())
+            submission_cli.run_task_agy_delegate(
+                case.agy_args(task['task_id']), store=case.store, route_runner=runner)
+            return case.store.get(task['task_id'])['developer']
+
+    def test_agy(self):
+        def launched(code, *, child):
+            def run(route, request, *, gate, on_launch, on_child, **kwargs):
+                gate()
+                on_launch()
+                if child:
+                    on_child(os.getpid())
+                raise RouteError(code)
+            return run
+
+        for name, runner, state, code, expected in (
+                ('result', agy_fakes.AgyRunner(), 'DEVELOPER_RESPONDED', None, MAC),
+                ('failed', launched('AGY_TIMEOUT', child=True), 'BLOCKED', 'AGY_TIMEOUT', MAC),
+                ('refused', agy_fakes.AgyRunner(error='AGY_CONFIG_INVALID'), 'BLOCKED',
+                 'AGY_CONFIG_INVALID', None),
+                # The last step before the start ran, but no process was made.
+                ('not created', launched('AGY_RUNNER_FAILED', child=False), 'BLOCKED',
+                 'AGY_RUNNER_FAILED', None)):
+            with self.subTest(name=name):
+                self._check(self._agy(runner), state, code, expected)
+
+    def _gw_agent(self, **changes):
+        with self._fixture(gw_fakes.GwAgentRealStoreTests) as case:
+            return case._delegate('gw-agent-run-place.md', **changes)[1]['developer']
+
+    def test_gw_agent(self):
+        denied = mock.Mock(side_effect=worker_dispatch.WorkerDispatchDenied('OWNER_PAUSED'))
+        self._check(self._gw_agent(), 'DEVELOPER_RESPONDED', None, MAC)
+        # A refusal without process facts, after the gateway's program ran.
+        with mock.patch.object(submission_cli.GwAgentRoute, 'collect',
+                               side_effect=RouteError('GW_AGENT_COLLECT_FAILED')):
+            self._check(self._gw_agent(), 'DEVELOPER_UNAVAILABLE',
+                        'DEVELOPER_GW_AGENT_COLLECT_FAILED', MAC)
+        self._check(self._gw_agent(authorize=denied), 'DEVELOPER_UNAVAILABLE',
+                    'DEVELOPER_OWNER_PAUSED', None)
+
+        # The last step before the start ran, but no process was made.
+        def not_created(*args, **kwargs):
+            raise OSError('no process')
+        with mock.patch.object(submission_cli, '_gw_agent_invocation_runner',
+                               return_value=not_created):
+            self._check(self._gw_agent(), 'DEVELOPER_UNAVAILABLE',
+                        'DEVELOPER_GW_AGENT_RUNNER_FAILED', None)
+
+    def test_a_recovered_dead_run_says_the_mac_for_a_local_route_only(self):
+        # The saved child launch facts prove the start; a Claude or OpenCode
+        # recovery record stays as it was.
+        for profile, expected in (('agy', MAC), ('claude', None), ('opencode', None)):
+            with self.subTest(profile=profile):
+                task = {'developer': {'provider_profile': profile,
+                                      'state': 'DEVELOPER_DISPATCHING', 'error_code': None}}
+                store = mock.Mock()
+                store.get.return_value = task
+                with mock.patch.object(submission_cli, '_direct_recovery_binding'), \
+                        mock.patch.object(submission_cli, '_direct_child_liveness',
+                                          return_value='DEAD'), \
+                        self.assertRaisesRegex(LLMToolError, 'DIRECT_CHILD_OUTCOME_UNKNOWN'):
+                    submission_cli._recover_direct_child_dispatch(
+                        mock.Mock(), task, task['developer'], store,
+                        expected_agent=submission_cli._DIRECT_RECOVERY_AGENTS[profile])
+                self._check(store.compare_and_update.call_args.kwargs['developer'],
+                            'DEVELOPER_OUTCOME_UNKNOWN', 'DIRECT_CHILD_NOT_RUNNING', expected)
+
+    def test_every_gw_agent_failure_record_keeps_the_place(self):
+        # The writer starts from the saved record and falls back to barer ones
+        # when the store refuses a write; the last one, without the usage, too.
+        saved = {'provider_profile': 'gw-agent', 'state': 'DEVELOPER_DISPATCHING',
+                 'model': 'gw', 'usage': None, 'execution': None}
+        tried = []
+
+        class Store:
+            def get(self, task_id):
+                return {'developer': tried[-1] if tried[-1]['usage'] is None else saved}
+
+            def compare_and_update(self, task_id, *, expected, developer):
+                tried.append(developer)
+                raise LLMToolError('refused')
+
+        with mock.patch.object(submission_cli.worker_availability, 'record_gw_agent_failure'), \
+                mock.patch.object(submission_cli, '_task_view', return_value={}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            submission_cli._persist_gw_agent_failure(
+                Store(), {'task_id': 'task-1'}, dict(saved), saved, 'DEVELOPER_FAILED',
+                usage={'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2},
+                budget=True, run_place=dict(MAC))
+        self.assertGreater(len(tried), 1)
+        self.assertEqual([record['run_place'] for record in tried], [MAC] * len(tried))
+
+
 class StoreFieldTests(unittest.TestCase):
     def _developer(self, **changes):
         developer = {'provider_profile': 'claude'}
@@ -673,6 +835,11 @@ class StoreFieldTests(unittest.TestCase):
                 with self.subTest(value=value, profile=profile):
                     task_store._check_developer_run_place(
                         self._developer(provider_profile=profile, run_place=value))
+        for profile in ('codex', 'agy', 'gw-agent'):
+            with self.subTest(profile=profile):
+                task_store._check_developer_run_place(self._developer(provider_profile=profile))
+                task_store._check_developer_run_place(
+                    self._developer(provider_profile=profile, run_place=MAC))
         self.assertIn('run_place', task_store._DEVELOPER_OPTIONAL_FIELDS)
 
     def test_the_store_refuses_any_other_form_with_a_fixed_code(self):
@@ -685,7 +852,11 @@ class StoreFieldTests(unittest.TestCase):
                {'where': 'HOST', 'alias': '/srv/build'},
                {'where': 'HOST', 'alias': 'buildbox', 'position': 1})
         cases = [self._developer(run_place=value) for value in bad]
-        cases.append(self._developer(provider_profile='agy', run_place=MAC))
+        cases.append(self._developer(provider_profile='company-gw', run_place=MAC))
+        # A Codex, AGY or home LLM run never goes to a host.
+        cases.extend(self._developer(provider_profile=profile, run_place=value)
+                     for profile in ('codex', 'agy', 'gw-agent')
+                     for value in (_position(1), {'where': 'HOST', 'alias': 'buildbox'}))
         for developer in cases:
             with self.subTest(developer=developer):
                 with self.assertRaises(LLMToolError) as caught:

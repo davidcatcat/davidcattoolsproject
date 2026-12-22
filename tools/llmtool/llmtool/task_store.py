@@ -1335,8 +1335,9 @@ QUOTA_BASIS_UNKNOWN_REASON = 'QUOTA_GATE_READ_UNAVAILABLE'
 _DEVELOPER_OUTSIDE_READS_FIELDS = frozenset(('outside_reads',))
 # #3484: whether the D6 worktree holds partial work after ROUTE_OUTPUT_TOO_LARGE.
 _DEVELOPER_PARTIAL_WORK_FIELDS = frozenset(('d6_partial_work',))
-# #3963: where a Claude or OpenCode Developer run went, the Mac or a named host
-# (developer_run_place). Optional; a record written before it omits it.
+# #3963: where a Developer run went, the Mac or a named host; a Codex, AGY or
+# home LLM record only the Mac (developer_run_place). Optional; a record
+# written before it omits it.
 _DEVELOPER_RUN_PLACE_FIELDS = frozenset((developer_run_place.FIELD,))
 # #4139: the commands a Claude or OpenCode host run started and how each ended
 # (claude_run_commands). Optional; a record written before it omits it.
@@ -1423,15 +1424,15 @@ def valid_outside_reads(value):
 def _check_developer_run_place(developer):
     """#3963: refuse developer.run_place in any but its exact forms.
 
-    A record without the field (any record written before it) passes. The
-    field is accepted only on a Claude or OpenCode record and only in one of
-    the forms developer_run_place.valid accepts; anything else refuses with
-    the fixed developer_run_place.RUN_PLACE_INVALID.
+    A record without the field (any record written before it) passes. A Claude
+    or OpenCode record may carry any form developer_run_place.valid accepts, a
+    Codex, AGY or home LLM record only the local form; anything else refuses
+    with the fixed developer_run_place.RUN_PLACE_INVALID.
     """
     if developer_run_place.FIELD not in developer:
         return
-    if (developer.get('provider_profile') not in developer_run_place.PROFILES or
-            not developer_run_place.valid(developer[developer_run_place.FIELD])):
+    if not developer_run_place.allowed(developer.get('provider_profile'),
+                                       developer[developer_run_place.FIELD]):
         _fail(developer_run_place.RUN_PLACE_INVALID)
 
 
