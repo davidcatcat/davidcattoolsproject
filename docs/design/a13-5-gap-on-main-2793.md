@@ -194,12 +194,21 @@ recommended (recorded on issue 2793, comment 7958670100):
    Worker in the local settings without a link to GitHub, while a source
    checkout refuses such a row; in an installed copy the home LLM can only be
    paused. The two fixed references for the home LLM stay in the code, because
-   they serve llmtool's own repository.
+   they serve llmtool's own repository. This does not work yet for a user who
+   has only an installed copy: the dispatch check reads llmtool's own trust
+   file first, and only a source checkout has it, so every Worker is refused
+   there. The change that removes this is in work under issue 2793 and is not
+   merged on the main that this section describes.
 2. Of piece 4, the setup part is merged by pull request 4853, merge
    e6cf242d: the setup input can write the routes `agy`, `claude` and
    `opencode` and the model and the time limit of the three Reviewer roles and
    the two Debug roles. Setup has no input for a `codex-developer` route.
-3. Piece 5 is in work and not merged on the main that this section describes.
+3. Piece 5 is merged by pull request 4854, merge 4eb88d65: the record of a
+   Codex, AGY or home LLM run says that it ran on the user's own machine once
+   the provider's program was started, and a run refused before the start has
+   no record. For these three routes the named host is refused, because they
+   always run on the user's machine; the records of Claude and OpenCode are as
+   they were, and an older record without the place is still valid.
 4. Piece 6, the run for the exit evidence, is not made; it comes last.
 5. Automatic tests show points 1 and 2; no real run of an allowed Worker in an
    installed copy is recorded.
