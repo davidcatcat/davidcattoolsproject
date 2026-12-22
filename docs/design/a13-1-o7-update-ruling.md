@@ -4,7 +4,7 @@ Status: **Advisor ruling of 2026-12-22** on the options page
 [a13-1-o7-options.md](a13-1-o7-options.md) in the same folder. It changes no
 code.
 
-This ruling rules on the operation update only. Re-validate, unregister and
+This page rules on the operations update and unregister; re-validate and
 rollback stay open and refused.
 
 ## Answers to the questions of section 7 of the options page
@@ -38,5 +38,20 @@ rollback stay open and refused.
 A Task's binding covers the roots and the repository only, in `trust.py`, so
 an update does not unbind Tasks or worktrees.
 
-The library step is in work and the command follows; neither is merged as of
-this date.
+For update, the library step is merged by pull request 4814, merge 2fd692d9,
+and the command project update by pull request 4826, merge dd812b44.
+
+## Unregister, ruling of 2026-12-22
+
+- Option B of section 5 of the options page is chosen, so only the
+  project's entry leaves the registry.
+- Nothing is deleted; the project's folder, its Task records, its worktrees
+  and its repository stay.
+- The key cannot be registered again while its folder is there.
+- A registry without any project is kept as a valid file.
+- The project that the migration marker names is refused.
+- A project with an unfinished Task, or with a Task record that cannot be
+  read, is refused.
+- The user confirms the digest of the plan.
+- The library step is merged by pull request 4819, merge 85cda46b, and its
+  command is not merged as of this date.
