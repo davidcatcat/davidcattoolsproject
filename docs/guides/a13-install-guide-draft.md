@@ -1,6 +1,7 @@
 # A13 version 1 install and first-run guide
 
 **Status: DRAFT. Not published. Nothing in this note is released.**
+For the fixed refusal codes a user meets while setting up and using an own project, see [Project refusal codes](./a13-project-refusals.md).
 
 This is a first draft only. It describes the version 1 pieces that are on main
 (the npm package files under `tools/llmtool/npm`, setup with its plan, apply,
