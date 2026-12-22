@@ -603,6 +603,8 @@ When a role cannot be resolved, it prints `role	ERROR	<CODE>` and exits `1`. The
 
 ## Set up your GitHub logins and AI sign-in
 
+For how each AI program (`claude`, `codex`, `opencode`, `agy`) uses its own sign-in, see [AI program sign-in](./ai-program-sign-in.md).
+
 Before registering a project in Step 6, configure your two GitHub logins in
 `owner-anchors.json` and sign in the AI account in its own `gh` configuration
 folder.
