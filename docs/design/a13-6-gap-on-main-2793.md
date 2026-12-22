@@ -145,6 +145,17 @@ source export and npm publication each require explicit Owner release approval.
 | 7 | A one-way export helper writes a clean-history snapshot from an exact commit using Pieces 3–5, and a publication preflight verifies the clean export, `package.json` metadata, `artifact-manifest.json`, and checksums without publishing. | Export and preflight script(s) under `tools/llmtool/npm/` or `scripts/`, tests | Pieces 3–5; Owner questions 1–3 |
 | 8 | On a clean supported Mac or Linux machine, build a verified artifact from the target revision and record one run each of install, update, rollback, interrupted upgrade, `uninstall-report` + `npm uninstall`, clean export, and publication preflight. Public publication waits for explicit Owner release approval (`GO`). | Run evidence record only (no code) | Pieces 1–7; Owner questions 1–3 and explicit release `GO` |
 
+## State and rulings, 2026-12-22
+
+1. Piece 1 is merged by pull request 4809, merge 8723d806: a restore keeps the present project list.
+2. Piece 2 is merged by pull request 4823, merge 836f16e4: the install guide has the steps for a backup, an update and going back to an earlier version.
+3. Of piece 3, the check of the packed files that are not product Python is merged by pull request 4821, merge 228ff262. The Owner literals in the three allowlisted files that the literal guard test names, and the question what the packed policy.json should hold, are open.
+4. TreeGuard's pinned version is settled by the Advisor, so question 3 below needs no answer of the Owner: TreeGuard is part of this repository, in tools/treeguard, so the packed TreeGuard is the one of the same exact commit that the build reads, and the manifest of the package covers its files.
+5. Piece 5 does not wait for issue 3989, which is closed. In the packed tree, d6_worktree_lifecycle.py looks for TreeGuard in the folder python/treeguard, by the same rule as in the repository, so only the build has to put it there.
+6. Piece 6 waits until a file format gets its second version; the licence list of piece 4 can be written now, while the choice of llmtool's own licence stays with the Owner.
+
+Where it differs from the text above and from the questions below, this section applies.
+
 ## Questions only the Owner can answer
 
 1. **Public repository (#3182):** What are the clean-history public
