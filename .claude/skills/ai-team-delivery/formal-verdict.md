@@ -60,9 +60,9 @@ FORMAL SECURITY/FUNCTIONAL/QA ACCEPT
 - A Claude PASS passes `task_completion.is_formal_claude_pass`: marker with `actor=Claude`
   and `status=PASS` first, then `Verdict: PASS | Version: vN | HEAD: <result HEAD>`, and the
   exact ACCEPT and binding lines present.
-- Security verdicts (`v91` and later) are not dispatchable: `review_dispatch.dispatch_review`
-  and `review_result.record_review_result` accept only `kind='formal'` and refuse others
-  with `REVIEW_KIND_UNSUPPORTED`.
+- `review_dispatch.dispatch_review` and `review_result.record_review_result`
+  accept `kind='formal'`, `kind='security'`; no kind: below `v91` formal,
+  `v91`-`v9999` security; else refused `REVIEW_KIND_UNSUPPORTED`.
 
 ## Late security verdicts and split children (#2542)
 
