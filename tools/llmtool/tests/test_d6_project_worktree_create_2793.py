@@ -22,12 +22,15 @@ from unittest.mock import patch
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import d6_worktree_lifecycle as lifecycle  # noqa: E402
+from llmtool import worker_dispatch  # noqa: E402
 from test_trust import TrustFixture  # noqa: E402
 
 PROJECT_ORIGIN = "https://github.com/example/alpha.git"
 OTHER_ORIGIN = "https://github.com/example/other.git"
 # Run when a TreeGuard copy inside the project's repository is imported.
 DECOY = "import pathlib\npathlib.Path({!r}).touch()\n"
+# The real reader of llmtool's own trust file; setUp replaces it.
+READ_OWN_TRUST = lifecycle._load_trust
 
 
 def _git(cwd, *args):
@@ -326,6 +329,91 @@ class ProjectWorktreeTests(TrustFixture, unittest.TestCase):
         # Control: the status the plan would have run does start the filter.
         lifecycle._task_git(root, "status", "--porcelain=v1", "-z", "--untracked-files=no")
         self.assertTrue(mark.exists())
+
+    def use_real_own_trust(self):
+        """Read llmtool's own trust file from the temporary home, which has none."""
+        patcher = patch.object(lifecycle, "_load_trust", READ_OWN_TRUST)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.assertFalse((self.trust_dir / "trust.json").exists())
+
+    @contextlib.contextmanager
+    def installed_copy(self):
+        """worker_dispatch's own rule finds the running llmtool installed: its
+        package folder lies directly under the interpreter's purelib."""
+        packages = Path(worker_dispatch.__file__).resolve().parents[1]
+        with patch.object(worker_dispatch, "sysconfig",
+                          SimpleNamespace(get_path=lambda _name: str(packages))), \
+                patch.object(lifecycle, "__file__",
+                             str(packages / "scripts" / "d6_worktree_lifecycle.py")):
+            yield
+
+    def assert_refused(self, code, *argv):
+        with patch.object(lifecycle, "_treeguard_run") as treeguard:
+            result = self.main(*argv)
+        self.assertEqual(result, (1, "", "STOP: D6 lifecycle rejected (" + code + ")\n"))
+        treeguard.assert_not_called()
+        self.assertEqual(list(self.project_tasks.iterdir()), [])
+        self.assertFalse((self.repo / ".git" / "llmtool-worktrees").exists())
+
+    def test_installed_copy_without_own_trust_file_runs_every_project_mode(self):
+        self.use_real_own_trust()
+        task_id = "project-installed"
+        root = self.project_tasks / task_id
+        _git(self.repo, "update-ref", "refs/remotes/origin/main", self.head)
+        with self.installed_copy():
+            self.create(task_id)
+            self.assertTrue(root.is_dir())
+            for argv in (("--bind-native-session-task-id", task_id,
+                          "--native-session-id", "ses_ProjectRun1"),
+                         ("--record-result-task-id", task_id),
+                         ("--retire-task-id", task_id, "--execute-approved-retire")):
+                with self.subTest(mode=argv[0]):
+                    code, out, err = self.main("--project", "alpha", *argv)
+                    self.assertEqual((code, err), (0, ""), out)
+        self.assertFalse(root.exists())
+        record = self.record(task_id)
+        self.assertEqual((record["state"], record["native_session_id"]),
+                         ("REMOVED", "ses_ProjectRun1"))
+
+    def test_installed_copy_refusals(self):
+        self.use_real_own_trust()
+        argv = self.create_argv("refused")
+        with self.installed_copy():
+            with self.subTest(refusal="project inside the running llmtool's folder"), \
+                    patch.object(lifecycle, "OWN_CHECKOUT_ROOT", self.base):
+                self.assert_refused(lifecycle.D6_PROJECT_IS_OWN_REPOSITORY, *argv)
+            with self.subTest(refusal="no project named"):
+                self.assert_refused("TRUST_MISSING", *argv[2:])
+            with self.subTest(refusal="caller saw a trust file that is gone"):
+                self.assert_refused("TRUST_CHANGED_DURING_RUN", *argv,
+                                    "--trust-sha256", "a" * 64)
+            for label, written, code in (
+                    ("malformed", {"raw": b"{"}, "TRUST_MALFORMED"),
+                    ("unsafe", {"mode": 0o644}, "TRUST_FILE_NOT_PRIVATE")):
+                with self.subTest(refusal=label):
+                    self._write(**written)
+                    self.assert_refused(code, *argv)
+
+    def test_source_checkout_without_own_trust_file_refuses(self):
+        self.use_real_own_trust()
+        argv = self.create_argv("refused")
+        with self.subTest(layout="source checkout"):
+            self.assert_refused("TRUST_MISSING", *argv)
+        with self.subTest(layout="undecidable"), self.installed_copy(), \
+                patch.object(worker_dispatch.sysconfig, "get_path", side_effect=OSError):
+            self.assert_refused("TRUST_MISSING", *argv)
+        # The checkout's script may import an llmtool installed elsewhere.
+        installed = self.base / "site-packages" / "llmtool"
+        installed.mkdir(parents=True)
+        (installed / "worker_dispatch.py").touch()
+        with self.subTest(layout="source checkout beside an installed llmtool"), \
+                patch.object(worker_dispatch, "__file__",
+                             str(installed / "worker_dispatch.py")), \
+                patch.object(worker_dispatch, "sysconfig",
+                             SimpleNamespace(get_path=lambda _name: str(installed.parent))):
+            self.assertTrue(worker_dispatch._installed_layout())
+            self.assert_refused("TRUST_MISSING", *argv)
 
 
 if __name__ == "__main__":
