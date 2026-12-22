@@ -30,8 +30,9 @@ def _read_card(name):
 
 
 def _extract_example(card_text, heading):
+    route, outcome = heading.split(' ', 1)
     pattern = re.compile(
-        rf'^### `{re.escape(heading)}`[^\n]*\n+```(?:text|json)\n(.*?)\n```',
+        rf'^### `{re.escape(route)}` {re.escape(outcome)}[^\n]*\n+```(?:text|json)\n(.*?)\n```',
         re.M | re.S,
     )
     match = pattern.search(card_text)
