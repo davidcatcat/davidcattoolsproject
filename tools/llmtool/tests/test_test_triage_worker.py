@@ -60,6 +60,7 @@ class _WorkerFixture:
         environment.start()
         self.addCleanup(environment.stop)
         os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
@@ -518,6 +519,29 @@ class Phase0GrantTests(_WorkerFixture, unittest.TestCase):
         self.grant_path.unlink()
         self.assert_live_blocked(raw, 'phase0 grant invalid', pin=pin)
 
+    def test_grant_authorizer_ref_follows_trust_repository(self):
+        raw = self.two_failures()
+        synthetic = 'synthetic-owner/synthetic-repo'
+        synthetic_ref = f'https://github.com/{synthetic}/issues/77#issuecomment-123'
+        owner_ref = f'https://github.com/{review_trust_fixture.OWNER_SLUG}/issues/120#issuecomment-1'
+        with review_trust_fixture.use_trust(review_trust_fixture.make_trust(slug=synthetic)):
+            result, fake = self.live(raw, self.valid_reply(raw),
+                                     grant=self.grant_fields(raw, authorizer_ref=synthetic_ref))
+            self.assertEqual((result['route'], fake.open.call_count), ('PHASE0_GRANT', 1))
+            self.assert_live_blocked(raw, 'phase0 grant invalid',
+                                     grant=self.grant_fields(raw, authorizer_ref=owner_ref))
+
+    def test_grant_authorizer_ref_present_settings_and_shape(self):
+        raw = self.two_failures()
+        owner = f'https://github.com/{review_trust_fixture.OWNER_SLUG}'
+        result, fake = self.live(raw, self.valid_reply(raw),
+                                 grant=self.grant_fields(raw, authorizer_ref=owner + '/issues/121#issuecomment-9'))
+        self.assertEqual(fake.open.call_count, 1)
+        for bad in (owner + '/pull/121', owner + '/issues/121', 'https://example.invalid/grant'):
+            with self.subTest(ref=bad):
+                self.assert_live_blocked(raw, 'phase0 grant invalid',
+                                         grant=self.grant_fields(raw, authorizer_ref=bad))
+
     def test_grant_schema_is_strict(self):
         raw = self.two_failures()
         bad = [b'not json', b'{"schema_version": 1, "schema_version": 1}', b'[]',
@@ -687,8 +711,10 @@ class Phase0GrantTests(_WorkerFixture, unittest.TestCase):
     def test_missing_trust_blocks_grant_before_any_request(self):
         from llmtool import trust
         raw = self.two_failures()
-        with patch.object(trust, 'load_trust', side_effect=trust.TrustError('TRUST_MISSING')):
-            self.assert_live_blocked(raw, 'phase0 grant invalid')
+        for code in ('TRUST_MISSING', 'TRUST_SCHEMA_INVALID'):
+            with self.subTest(code=code):
+                with patch.object(trust, 'load_trust', side_effect=trust.TrustError(code)):
+                    self.assert_live_blocked(raw, 'phase0 grant invalid')
 
     def test_full_wire_actual_64k_boundary_and_identical_bytes_object(self):
         from llmtool.providers.openai_compatible import OpenAICompatibleClient
