@@ -9129,13 +9129,19 @@ class ScrollSelectTests(Base):
 
     def test_ctrl_c_with_a_selection_copies_and_clears_instead_of_exiting(self):
         async def selected(ui):
-            await self.settle(ui)
+            await self.until(ui, lambda ui: ui.view.selected_range(), 'selection')
+            await self.until(ui, lambda ui: len(self.copies) == 1, 'first copy')
             self.assertTrue(ui.view.selected_range())
             self.assertTrue(ui.view.wait_copy())
             self.assertEqual(len(self.copies), 1)
 
         async def after_ctrl_c(ui):
-            await self.settle(ui)
+            await self.until(ui, lambda ui: ui.view.selected_range() is None,
+                             'selection cleared by Ctrl-C')
+            await self.until(ui, lambda ui: len(self.copies) == 2, 'copy by Ctrl-C')
+            await self.until(ui, lambda ui: ('已複製 ' in ui.status_text()
+                                             and '再按 Ctrl-C 中斷' in ui.status_text()),
+                             'Ctrl-C copy status')
             self.assertTrue(ui.view.wait_copy())
             self.assertIsNone(ui.view.selected_range())
             self.assertIn('已複製 ', ui.status_text())
@@ -9152,13 +9158,20 @@ class ScrollSelectTests(Base):
         # Codex review v4: with F2/F3/F4 open, a hidden selection kept capturing Ctrl-C, and a
         # pending edge auto-scroll timer could keep scrolling and extending it.
         async def dragging_at_edge(ui):
-            await self.settle(ui)
+            await self.until(ui, lambda ui: (ui.view.dragging
+                                             and ui._autoscroll_handle is not None
+                                             and ui.view.selected_range()), 'edge drag selection')
             self.assertTrue(ui.view.dragging)
             self.assertIsNotNone(ui._autoscroll_handle)
             self.assertTrue(ui.view.selected_range())
 
         async def events_pane(ui):
-            await self.settle(ui)
+            await self.until(ui, lambda ui: (ui.show_events
+                                             and not ui.conversation_visible()
+                                             and ui._autoscroll_handle is None
+                                             and not ui.view.dragging
+                                             and ui.view.selected_range() is None),
+                             'events pane shown')
             self.assertTrue(ui.show_events)
             self.assertFalse(ui.conversation_visible())
             self.assertIsNone(ui._autoscroll_handle)
@@ -9166,17 +9179,22 @@ class ScrollSelectTests(Base):
             self.assertIsNone(ui.view.selected_range())
 
         async def selected_then_list(ui):
-            await self.settle(ui)
+            await self.until(ui, lambda ui: (ui.view.selected_range()
+                                             and self.copies
+                                             and self.copies[-1] == ui.view.selected_text()),
+                             'selection copy')
             self.assertTrue(ui.view.selected_range())
             self.assertEqual(self.copies[-1], ui.view.selected_text())
             copies['before'] = len(self.copies)
             ui.toggle_list(True)
-            await self.settle(ui)
+            await self.until(ui, lambda ui: (ui.view.selected_range() is None
+                                             and not ui.conversation_visible()),
+                             'list pane shown')
             self.assertIsNone(ui.view.selected_range())
             self.assertFalse(ui.conversation_visible())
 
         async def exited(ui):
-            await self.settle(ui)
+            await self.until(ui, lambda ui: not ui.app.is_running, 'app exited')
             self.assertFalse(ui.app.is_running)              # Ctrl-C in the list pane exited
 
         copies = {}
