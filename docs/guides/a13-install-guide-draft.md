@@ -461,6 +461,100 @@ roles:
 
 `roles_cli.py` `run_roles` (via `role_lines`) is read-only: it writes no configuration and never prints `config_dir` paths, credentials, or other account data. It resolves every role in `KNOWN_ROLES` plus any roles named in the user config and prints one tab-separated line per role (`role`, `provider`, `account`, `model`, `effort`, `source`, `model_source`, with `-` for unset fields), or `role`, `ERROR`, `<CODE>` when a role fails. It exits `0` when every role resolves and `1` when any role fails.
 
+## Set up your GitHub logins and AI sign-in
+
+Before registering a project in Step 6, configure your two GitHub logins in
+`owner-anchors.json` and sign in the AI account in its own `gh` configuration
+folder.
+
+**Write `owner-anchors.json` by hand:** `setup` does not write this file
+(`a13-4-github-identity.md`). Create `<home>/.config/llmtool/owner-anchors.json`
+yourself with two required fields:
+
+- `schema_version` — integer `1`.
+- `github_logins` — object with `owner` (your GitHub login) and `ai` (the AI
+  account's GitHub login). Both must be valid GitHub logins, and the two logins
+  must differ (`owner_anchors.py`).
+
+The optional fields `gw_agent_policy` and `retain_release_issues` are not
+needed.
+
+Complete example with made-up logins:
+
+```json
+{
+  "schema_version": 1,
+  "github_logins": {
+    "owner": "example-owner",
+    "ai": "example-ai"
+  }
+}
+```
+
+The folder `<home>/.config/llmtool` must be a real directory (not a symlink),
+owned by you, with permissions `0700`, and no ancestor directory may contain
+`.git` or be group- or world-writable (`owner_anchors.py`). The file
+`owner-anchors.json` must be a regular file (not a symlink and with link count
+`1`), owned by you, with permissions `0600` (`owner_anchors.py`).
+
+**Sign in the AI account with `gh`:** sign in the AI account into its own
+configuration folder `<home>/.config/gh-ai` so that your other `gh` sign-in on
+the machine stays as it is (`github_identity.py`):
+
+```sh
+GH_CONFIG_DIR="$HOME/.config/gh-ai" gh auth login
+```
+
+You run this sign-in alone; `llmtool` never asks for it (`a13-4-github-identity.md`).
+During project registration, `llmtool` checks the signed-in login of
+`<home>/.config/gh-ai` against the `ai` login in `owner-anchors.json`
+(`ai_github_exec.py` `verified_ai_env`, `project_observers.py`), so
+`github_identity` in the project's config file must be that same AI account.
+
+**Where the home folder comes from:** the login check reads `owner-anchors.json`
+from the home folder that the operating system records for your account
+(`owner_anchors.py`), while `<home>/.config/gh-ai` and `doctor` follow the
+variable `HOME` (`ai_github_exec.py`, `doctor.py`). For almost every user both
+are the same; anyone who sets `HOME` to another folder needs
+`owner-anchors.json` in both.
+
+**Check with `doctor`:** `<LLMTOOL_CLI> doctor` (or `--json`) shows the
+optional component `github_identity` with fixed codes and never a login
+(`doctor.py`, `github_identity_readiness.py`):
+
+- `GITHUB_IDENTITY_OK` — `owner-anchors.json` and `<home>/.config/gh-ai` both
+  pass local checks.
+- `OWNER_ANCHORS_MISSING` — create `<home>/.config/llmtool/owner-anchors.json`
+  (`0700` folder, `0600` file).
+- `OWNER_ANCHORS_DIRECTORY_NOT_PRIVATE` — make `<home>/.config/llmtool` a real
+  directory owned by you with permissions `0700`.
+- `OWNER_ANCHORS_FILE_NOT_PRIVATE` — make `owner-anchors.json` a regular file
+  (no symlink or extra hard link) owned by you with permissions `0600`.
+- `OWNER_ANCHORS_MALFORMED`, `OWNER_ANCHORS_SCHEMA_INVALID`, or
+  `OWNER_ANCHORS_SCHEMA_VERSION_UNSUPPORTED` — fix the UTF-8 JSON syntax,
+  `schema_version` (`1`), or required fields in `owner-anchors.json`.
+- `GITHUB_IDENTITY_INVALID` — set two distinct, valid GitHub logins for `owner`
+  and `ai` in `owner-anchors.json`.
+- `AI_GH_CONFIG_MISSING` — create `<home>/.config/gh-ai` and sign in there with
+  `GH_CONFIG_DIR="$HOME/.config/gh-ai" gh auth login`.
+- `AI_GH_CONFIG_SYMLINK`, `AI_GH_CONFIG_NOT_DIRECTORY`,
+  `AI_GH_CONFIG_NOT_OWNED`, or `AI_GH_CONFIG_UNREADABLE` — replace
+  `<home>/.config/gh-ai` with a real, non-symlink directory owned by you and
+  readable by you.
+
+The `github_identity` component does not prove that the sign-in works
+(`github_identity_readiness.py`); running project registration (Step 6) does.
+
+**Sign out:** run `gh auth logout` with the same variable:
+
+```sh
+GH_CONFIG_DIR="$HOME/.config/gh-ai" gh auth logout
+```
+
+This removes the sign-in from `<home>/.config/gh-ai` only and takes nothing
+back at GitHub. Whether a user with one GitHub account is supported is open
+(`a13-4-github-identity.md`).
+
 ## Step 6: Register a project
 
 **Commands (unresolved template):**
@@ -477,7 +571,12 @@ As in Step 4, `<LLMTOOL_CLI>` is the invocation left UNKNOWN in Step 2. Neither 
 - The primary checkout (`canonical_root`) with its `origin` remote URL matching `repository.allowed_origins` (`project_observers.py`, `project_mutation_preflight.py`).
 - The workspace folder (`workspace_root`) as an existing, non-symlink, owner-only (not group- or world-writable) directory that does not overlap `canonical_root`, your home directory, or `<home>/.config/llmtool` (`trust.py` `_validate_roots`).
 - The tasks folder (`tasks_root`) inside `workspace_root` (a strict child of `workspace_root`) as an existing, non-symlink, owner-only directory (`trust.py` `_validate_roots`).
-- The GitHub sign-in of the machine (`gh` authenticated as the user matching `github_identity`; `project_observers.py`). For `--apply`, `<home>/.config/llmtool` must also exist as an owner-only (`0700`) directory so the registry lock can be acquired (`project_register_commit.py`).
+- The AI account's GitHub sign-in in `<home>/.config/gh-ai` (`gh` authenticated
+  as the `ai` login in `owner-anchors.json`, matching `github_identity` in the
+  project's config file; see "Set up your GitHub logins and AI sign-in" above,
+  `project_observers.py`). For `--apply`, `<home>/.config/llmtool` must also
+  exist as an owner-only (`0700`) directory so the registry lock can be acquired
+  (`project_register_commit.py`).
 
 **Config file fields and location (`project_register_plan.py`, `project_trust_schema.py`):**
 
@@ -562,8 +661,14 @@ Apart from the three folders (`canonical_root`, `workspace_root`, `tasks_root`),
 - `PLAN_CONFIG_INVALID` — `--config <file>` is missing, unreadable, not a private regular file, not strict JSON, inside `canonical_root` or `workspace_root`, has unknown or observed-only fields, or gives only one of `data_class` and `allowed_providers`. Fix the file path, permissions, location, or fields.
 - `TRUST_PATH_INVALID` — one of `canonical_root`, `workspace_root`, or `tasks_root` is missing, a symlink, not a directory, not owned by you, or group-/world-writable. Create or fix the directory and its permissions.
 - `TRUST_PATHS_OVERLAP` — `canonical_root` and `workspace_root` overlap, `tasks_root` is not a strict child of `workspace_root`, or a root equals home or overlaps `<home>/.config/llmtool`. Separate the directories and place `tasks_root` inside `workspace_root`.
-- `PROJECT_IDENTITY_UNVERIFIED` — GitHub could not be queried or returned an invalid repository or user response. Check `gh` sign-in, `tools.gh_path`, and repository access.
-- `PROJECT_GITHUB_IDENTITY_MISMATCH` — the authenticated GitHub user does not match `github_identity` in the config file. Sign in as the matching user or update `github_identity`.
+- `PROJECT_IDENTITY_UNVERIFIED` — GitHub could not be queried or returned an
+  invalid repository or user response. Check the AI account's `gh` sign-in in
+  `<home>/.config/gh-ai` (see "Set up your GitHub logins and AI sign-in" above),
+  `tools.gh_path`, and repository access.
+- `PROJECT_GITHUB_IDENTITY_MISMATCH` — the authenticated AI GitHub user in
+  `<home>/.config/gh-ai` does not match `github_identity` in the config file.
+  Sign in as the matching AI account (see "Set up your GitHub logins and AI
+  sign-in" above) or update `github_identity`.
 - `PROJECT_IDENTITY_COLLISION` — the repository (`repository_id` or `slug`) or a root directory (including by device/inode alias) is already registered to another project. Do not register the same repository or roots twice.
 - `TRUST_CHANGED_DURING_RUN` — an input, the registry, or an observed value changed between `--plan` and `--apply`. Re-run `--plan` and `--apply` with the new `plan_digest`.
 
