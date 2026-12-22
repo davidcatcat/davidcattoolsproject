@@ -122,6 +122,24 @@ class ProjectTaskMergeTest(unittest.TestCase):
             **self.keys, decision=store.DECISION_FAILED)
         self.assert_record_refused()
 
+    def test_empty_list_is_refused_by_the_gate_with_and_without_review(self):
+        empty = validate_project_checks([])
+        forbidden = 'NOT_TESTED_AUTO_MERGE_FORBIDDEN'
+
+        def check(code, required, review=None):
+            with patch.object(decision, 'decide_project_merge',
+                              wraps=decision.decide_project_merge) as join:
+                result = self.decide(checks_result=empty, formal_pass=review)
+            join.assert_called_once()
+            self.assertEqual(join.call_args.kwargs['scope'], decision.NO_CHECKS_SCOPE)
+            self.assertEqual(join.call_args.kwargs['reason'], decision.NO_CHECKS_REASON)
+            self.assertEqual(result, decision.ProjectMergeDecision(False, code, required))
+
+        check('FORMAL_PASS_MISSING', True)
+        check(forbidden, True, FormalPass(True, HEAD))
+        self.review_off()
+        check(forbidden, False)
+
     def test_other_keys_and_changed_declaration_stop_before_join(self):
         self.passed()
         for changes in (

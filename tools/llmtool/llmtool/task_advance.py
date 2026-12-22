@@ -5936,6 +5936,8 @@ PROJECT_STEP_UNSUPPORTED = 'PROJECT_STEP_UNSUPPORTED'
 PROJECT_REPAIR_CHAIN_UNSUPPORTED = 'PROJECT_REPAIR_CHAIN_UNSUPPORTED'
 PROJECT_GUIDANCE_UNSUPPORTED = 'PROJECT_GUIDANCE_UNSUPPORTED'
 PROJECT_GITHUB_CLI_UNSUPPORTED = 'PROJECT_GITHUB_CLI_UNSUPPORTED'
+# The merge gate's refusal for a project that declares no checks.
+NOT_TESTED_AUTO_MERGE_FORBIDDEN = 'NOT_TESTED_AUTO_MERGE_FORBIDDEN'
 # The fixed identity of llmtool's own internal commits
 # (task_completion_part3._private_git_repository); never a setting or account.
 PROJECT_COMMIT_NAME = 'llmtool'
@@ -5966,7 +5968,7 @@ class ProjectMode:
 
 
 def _declared_checks(document):
-    """Keep NOT_TESTED distinct from a refusal until publish."""
+    """Keep the valid empty list (NOT_TESTED) distinct from a refusal (None)."""
     from .project_checks import ProjectChecksError, validate_project_checks
     try:
         result = validate_project_checks(document.get('checks'), document.get('ci_trust'))
@@ -6016,8 +6018,9 @@ def _require_project_checks(project, task_id, head, d6):
     declared = project.declared_checks
     if declared is None:
         raise _PublishRefusal(PROJECT_DECLARED_CHECKS_REFUSED, details=details)
-    if declared.status == project_checks.NOT_TESTED:
-        raise _PublishRefusal(project_checks.NOT_TESTED, details=details)
+    if declared.status == project_checks.NOT_TESTED and not declared.checks:
+        # Nothing to run or record; the merge gate refuses the automatic merge.
+        return
     try:
         target = _project_target(project, d6['root'], d6['common_dir'], d6['branch'])
         decision, name = project_check_step.publish_checks(
@@ -6345,7 +6348,12 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch, repair
             return step
         decision = project_merge_decision.decide_project_task_merge(**inputs, formal_pass=passed)
     if not decision.allowed:
-        return _advance_refused(task_id, decision.code)
+        refused = _advance_refused(task_id, decision.code)
+        if decision.code == NOT_TESTED_AUTO_MERGE_FORBIDDEN:
+            refused['message'] = (
+                f'This project has no checks, so llmtool does not merge pull request '
+                f'#{number}. You can merge it on GitHub.')
+        return refused
 
     executor = (record.get('completion') or {}).get('executor_task_id')
     if type(executor) is not str:
@@ -12710,7 +12718,8 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                 type(result.get('next')) is str):
             # #3270, #3280: the stop names its next step, as the real advance does.
             planned['next'] = result['next']
-        if ('MERGE_PR_CONFLICT' in planned['codes'] and
+        if (('MERGE_PR_CONFLICT' in planned['codes'] or
+                NOT_TESTED_AUTO_MERGE_FORBIDDEN in planned['codes']) and
                 type(result.get('message')) is str):
             planned['message'] = result['message']
         if ((SAME_OUT_OF_WRITE_FAILURE in planned['codes'] or

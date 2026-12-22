@@ -17,11 +17,15 @@ from .project_check_store import (
     ProjectCheckStoreError,
     load_project_check_record,
 )
+from .project_checks import NOT_TESTED
 from .project_git_runner import _base_env
 # Use the existing A13.2 join binding without invoking the worktree runner.
 from .project_head_decision import decide_project_merge
 
 PROJECT_MERGE_RECORD_INVALID = 'PROJECT_MERGE_RECORD_INVALID'
+# The fixed statement the merge gate gets for a project with no checks.
+NO_CHECKS_SCOPE = 'All automated checks of this project'
+NO_CHECKS_REASON = 'The project is registered with an empty list of checks.'
 _SAFE_PROGRAM = re.compile(r'/[A-Za-z0-9._/+-]{1,1023}\Z')
 
 
@@ -96,9 +100,18 @@ def decide_project_task_merge(*, project, task, head, trust_digest, repository,
     """Use validated trust inputs and the record for exactly these four keys.
 
     The machine setting is read afresh. Project paths do not belong to
-    llmtool's sensitive-path policy.
+    llmtool's sensitive-path policy. A valid empty check list has no record;
+    the merge gate itself refuses its automatic merge.
     """
     required = formal_review_setting.required()
+    if checks_result.status == NOT_TESTED and not checks_result.checks:
+        decision = decide_project_merge(
+            checks_result=checks_result, ci_trust=ci_trust, repository=repository,
+            head=head, merge_kind=MERGE_KIND_AUTOMATIC, read=_refuse_read,
+            formal_review_required=required,
+            formal_pass=formal_pass if required else None,
+            scope=NO_CHECKS_SCOPE, reason=NO_CHECKS_REASON)
+        return ProjectMergeDecision(decision.allowed, decision.code, required)
     refused = ProjectMergeDecision(False, PROJECT_MERGE_RECORD_INVALID, required)
     try:
         record = load_project_check_record(
