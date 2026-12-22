@@ -170,6 +170,23 @@ pieces is merged as of 2026-12-22.
 
 Where it differs from the text above, this section applies.
 
+## Answers of the Owner, 2026-12-23
+
+On 2026-12-23 the Owner answered the questions in one sentence, all as
+recommended (recorded on issue 2793, comment 7958670100):
+
+1. **Question 1 — Answered:** a user with one AI may let the same AI do the
+   security review of rule files in an own project, marked as same-AI, while
+   llmtool's own repository keeps a different AI.
+2. **Question 2 — Answered:** other users may allow their own Workers in local
+   settings without a link, and all starts paused.
+3. **Question 3 — Partly answered, partly open:** the home LLM (`gw-agent`) is
+   not offered to others in version 1 and stays paused. **Still open:** the
+   source of the sign-in settings for `opencode` and `agy`, which is a
+   technical point of the Advisor.
+4. **Question 4 — Settled without a new answer:** remote hosts are shown for
+   one CLI, by the A13.5 row of the Roadmap.
+
 ## Questions only the Owner can answer
 
 1. In single-AI mode, may a same-family Reviewer also perform the security
