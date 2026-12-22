@@ -523,6 +523,44 @@ llmtool lifecycle restore <backup_dir>
 
 Nothing is deleted by these actions: earlier backup sets and per-user files outside the manifest are never removed. No file content is printed (only the integer `schema_version` in `inventory`). In an installed tree that is not verified, `backup` and `restore` are gated by `installed_write_gate.py` `require_fresh_install` and refuse before writing with an `LLMTOOL_ARTIFACT_*` code and a non-zero exit status; `inventory` and `check` remain available.
 
+**Which files are in a backup:** a backup holds the per-user settings files that `lifecycle_inventory.py` `PER_USER_FILES` lists: `config.yaml`, `worker-dispatch.json`, `developer-routes.json`, `single-ai-mode.json`, `places.json`, `deployment.json`, `registry.json`, `owner-anchors.json`, `reviewers.json`, `formal-review.json`, `validated-read-cache.json`, and `gateway-profiles.json`. A backup that does not contain the last four (`reviewers.json`, `formal-review.json`, `validated-read-cache.json`, `gateway-profiles.json`) still checks and restores, and leaves those four files as they are.
+
+**What a backup does not hold:** a backup does not hold the settings of each registered project in the `projects` folder, the Task records, or the other files of the state folder. Those files stay in their place and are not changed by a backup or a restore.
+
+**The list of projects on restore:** when the user configuration directory is the home default, the present `registry.json` can be read, names at least one project, and differs from the one in the backup, `llmtool lifecycle restore` keeps the present `registry.json` unchanged, so a project registered after the backup stays registered. In that case the command prints one more line, `the list of projects was kept` (`lifecycle_restore.py` `_keeps_present_registry`; `lifecycle_cli.py` `PROJECTS_LIST_KEPT_LINE`).
+
+## Updating and going back to an earlier version
+
+There is no update or rollback command of `llmtool` itself. An update or a return to an earlier version uses npm and the lifecycle commands (`a13-6-gap-on-main-2793.md`, section 2; `a13-6-npm-lifecycle-effects.md`).
+
+**To update:**
+
+1. Make a backup with `llmtool lifecycle backup` and note the backup folder path it prints.
+2. Install the wanted version with npm, for example:
+
+   ```sh
+   npm install '<PACKAGE_NAME>@<new-version>'
+   ```
+
+   npm changes only the package tree and its command link; it runs no package scripts and leaves per-user files untouched. The exact install scope is UNKNOWN, as in Step 2, and `<PACKAGE_NAME>` is still a placeholder.
+3. Run `llmtool doctor` and `llmtool lifecycle inventory` to check the state.
+
+**To go back to an earlier version:**
+
+1. Install the earlier version with npm:
+
+   ```sh
+   npm install '<PACKAGE_NAME>@<earlier-version>'
+   ```
+
+   npm has no separate rollback command; installing the earlier version is the way back.
+2. Check the backup with `llmtool lifecycle check <backup_dir>`.
+3. Restore it with `llmtool lifecycle restore <backup_dir>`. Restore first makes another backup of the current per-user files (a pre-restore backup set) and prints its folder path; the list-of-projects rule above still applies.
+
+**After an interrupted install:** the commands that write user files refuse with an `LLMTOOL_ARTIFACT_*` code until the package is installed again completely, while the reading commands still answer. Reinstall the complete package with npm, then check the state with `llmtool doctor` and `llmtool lifecycle inventory`. npm's own partial-tree state after an interruption is UNKNOWN.
+
+**Not shown yet:** none of these steps has been shown on a clean machine yet, and no non-placeholder package exists to test an interrupted npm upgrade end to end (`a13-6-gap-on-main-2793.md`, section 2).
+
 ## Uninstalling
 
 Before uninstalling, run `llmtool uninstall-report` (pull request 4584, on
