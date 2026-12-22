@@ -158,3 +158,66 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(ds.command_ability(setting, 'agy', 'agy', 'pool',
                                             evidence=replace(declaration, route='agy')),
                          ds.Ability('PLACE_CANNOT_CONFINE_COMMANDS'))
+
+    def test_reviewer_and_debug_roles_require_local_places(self):
+        read_only_roles = (
+            'claude-reviewer',
+            'codex-reviewer',
+            'agy-reviewer',
+            'codex-debug',
+            'claude-debug',
+        )
+        for role in read_only_roles:
+            for non_local in ('pool', 'suite'):
+                with self.subTest(role=role, place=non_local):
+                    self.data = {'roles': {role: {'places': [non_local]}}}
+                    self.write()
+                    self.refused('DEPLOYMENT_READ_ONLY_LOCAL_ONLY')
+                with self.subTest(role=role, overflow=non_local):
+                    self.data = {'roles': {role: {'places': ['desk'], 'overflow': non_local}}}
+                    self.write()
+                    self.refused('DEPLOYMENT_READ_ONLY_LOCAL_ONLY')
+            with self.subTest(role=role, local='desk'):
+                self.data = {'roles': {role: {'places': ['desk']}}}
+                setting = self.checked()
+                self.assertEqual(setting.assignment(role).places, ('desk',))
+
+        # Earlier refusal codes come first for Reviewer and Debug roles.
+        for entry, code in (
+            ({'places': ['missing']}, 'DEPLOYMENT_UNKNOWN_PLACE'),
+            ({'places': ['pool', 'pool']}, 'DEPLOYMENT_DUPLICATE_PLACE'),
+            ({'places': ['pool'], 'overflow': 'pool'}, 'DEPLOYMENT_DUPLICATE_PLACE'),
+            ({'places': ['pool'], 'commands': {'pool': 'on'}},
+             'DEPLOYMENT_READ_ONLY_COMMANDS'),
+            ({'places': ['desk'], 'overflow': 'pool', 'commands': {'pool': 'on'}},
+             'DEPLOYMENT_READ_ONLY_COMMANDS'),
+        ):
+            with self.subTest(entry=entry, code=code):
+                self.data = {'roles': {'codex-reviewer': entry}}
+                self.write()
+                self.refused(code)
+
+        # Local overflow is accepted for Reviewer and Debug roles, and PM / Developer
+        # roles on non-local places still read as before.
+        places_path = self.path.with_name('places.json')
+        places_data = json.loads(places_path.read_text(encoding='utf-8'))
+        places_data['places'].append({
+            'id': 'desk-2',
+            'kind': 'local',
+            'capacity': 1,
+            'routes': places_data['places'][0]['routes'],
+        })
+        places_path.write_text(json.dumps(places_data), encoding='utf-8')
+        self.data = {
+            'roles': {
+                'claude-reviewer': {'places': ['desk'], 'overflow': 'desk-2'},
+                'claude-debug': {'places': ['desk'], 'overflow': 'desk-2'},
+                'pm': {'places': ['pool']},
+                'claude-developer': {'places': ['pool']},
+            },
+        }
+        setting = self.checked()
+        self.assertEqual(setting.assignment('claude-reviewer').overflow, 'desk-2')
+        self.assertEqual(setting.assignment('claude-debug').overflow, 'desk-2')
+        self.assertEqual(setting.assignment('pm').places, ('pool',))
+        self.assertEqual(setting.assignment('claude-developer').places, ('pool',))
