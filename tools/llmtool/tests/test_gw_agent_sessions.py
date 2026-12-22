@@ -84,7 +84,7 @@ class GwAgentSessionsTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
-        self.base = Path(self.temp_dir.name)
+        self.base = Path(self.temp_dir.name).resolve()
         self.store_root = self.base / 'store' / 'task-store'
         self.store_root.mkdir(parents=True, mode=0o700)
         self.store = TaskStore(self.store_root)
