@@ -15,6 +15,7 @@ This is an index of the PM guides in this folder.
 - [An OpenCode Developer run failed and did no work](pm-opencode-run-failed-no-work.md)
 - [An idle note was refused: the PM-needed check could not be read](pm-idle-note-unreadable.md)
 - [Recovering an interrupted Claude repair start](pm-recover-interrupted-claude-repair-start.md)
+- [Working on two projects at once](pm-two-projects-at-once.md)
 
 ## Tests and checks
 
