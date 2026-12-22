@@ -53,5 +53,6 @@ and the command project update by pull request 4826, merge dd812b44.
 - A project with an unfinished Task, or with a Task record that cannot be
   read, is refused.
 - The user confirms the digest of the plan.
-- The library step is merged by pull request 4819, merge 85cda46b, and its
-  command is not merged as of this date.
+- The library step is merged by pull request 4819, merge 85cda46b, and the
+  command project unregister by pull request 4834, merge 67a8dd41, with a
+  form that only shows the plan and a form that applies the confirmed plan.
