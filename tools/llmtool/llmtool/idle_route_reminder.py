@@ -45,6 +45,14 @@ dispatched again, and no timestamps are ordered or compared to build it (a creat
 only for the age limit above). A route with a finished run that cannot be
 identified has no entry.
 
+The Workers are shared by all projects, so in a command the scan covers every
+stored record, not only those ``TaskStore.task_ids`` lists for the selected
+project. A Task of another project counts only for the route it holds: the view
+shows its route and its Task ID, and it is in no PM-needed list, no finished-run
+identity and no gw-agent failure fact (the dispatch gate reads those for the
+selected project only). Such a record that cannot be judged makes the view
+doubtful like any other. A store used without the command rule has no such Task.
+
 Task records are parsed without full validation; the inbox passes
 ``unreadable_records`` from its own validated scan. Each TaskStore instance
 keeps a per-record summary in memory, reused only while the record file's
@@ -456,6 +464,12 @@ def _developer_route(record):
         return None
 
 
+def _summarize_other(record):
+    """``_summarize`` of another project's Task, reduced to the run holding a route."""
+    route, _facts, _finished_runs, age = _summarize(record)
+    return route, None, (), age
+
+
 def _pm_need(store, directory, record):
     """(route or None, whether the Task needs the PM, {repair Task ID: record key}).
 
@@ -499,19 +513,25 @@ def _scan_pass(store, memo):
     A record that cannot be read or summarized is listed in the last set and,
     unless finished, among the Tasks that need the PM; it ends no pass. A Task
     named by a readable record's ``continues`` is left out of the PM-needed
-    map, also when that newer record appeared after the previous scan."""
+    map, also when that newer record appeared after the previous scan. A Task of
+    another project is only in the busy, running and unreadable parts."""
     keys, busy, gw_agent, finished, running, needs = {}, {}, {}, {}, {}, {}
     continued = set()
     unreadable = set()
     directory = None
     try:
-        for task_id in store.task_ids():
+        # Every stored Task, listed before the selected project's Tasks, so a Task
+        # created between the two lists is never taken for one of another project.
+        stored = store._all_task_ids()
+        own = set(store.task_ids())
+        for task_id in stored:
+            other = task_id not in own
             key = keys[task_id] = record_key(store, task_id)
             cached = memo.get(task_id)
             if (key is not None and cached is not None and cached[0] == key and
-                    _children_unchanged(store, cached[2][2])):
+                    cached[4] == other and _children_unchanged(store, cached[2][2])):
                 summary, need = cached[1], cached[2]
-                continues = cached[3] if len(cached) > 3 else None
+                continues = cached[3]
             else:
                 if directory is None:
                     directory = store._dirfd(create=False)
@@ -519,30 +539,39 @@ def _scan_pass(store, memo):
                         raise OSError('Task store root is gone')
                 memo.pop(task_id, None)
                 try:
-                    record = store._read_at(directory, task_id, validate=False)
+                    record = (store._read_raw_at(directory, task_id)[0] if other else
+                              store._read_at(directory, task_id, validate=False))
                 except Exception:
                     # An unreadable record is kept out of the route view, but it
                     # never hides the other Tasks: it is shown as needing attention.
                     unreadable.add(task_id)
-                    needs.setdefault(UNATTRIBUTED, set()).add(task_id)
+                    if not other:
+                        needs.setdefault(UNATTRIBUTED, set()).add(task_id)
                     continue
-                need = _pm_need(store, directory, record)
-                continues = _continues(record)
+                need = (None, False, {}) if other else _pm_need(store, directory, record)
+                continues = None if other else _continues(record)
                 if continues is not None:
                     continued.add(continues)
                 try:
-                    summary = _summarize(record)
+                    summary = _summarize_other(record) if other else _summarize(record)
                 except Exception:
                     # The route view cannot be trusted; the PM-needed view still
                     # shows it (under its route, else unattributed) unless finished.
                     unreadable.add(task_id)
+                    if other:
+                        # Never a PM-needed Task here. An idle note reads the view
+                        # past unreadable records, so its route is held as doubtful.
+                        route = _developer_route(record)
+                        if route is not None:
+                            running[task_id] = (route, ())
+                        continue
                     if not _is_finished(record) and not _ended_lineage(record):
                         needs.setdefault(
                             UNATTRIBUTED if need[0] is None else need[0], set()).add(task_id)
                     continue
                 # Keep the summary only if the file did not change around the read.
                 if key is not None and record_key(store, task_id) == key:
-                    memo[task_id] = (key, summary, need, continues)
+                    memo[task_id] = (key, summary, need, continues, other)
             if continues is not None:
                 continued.add(continues)
             route, facts, runs, age = summary
@@ -569,7 +598,7 @@ def _scan_pass(store, memo):
 
 def _unchanged(store, keys):
     """True when the store still holds exactly these records, each with the same key."""
-    return (store.task_ids() == list(keys) and
+    return (store._all_task_ids() == list(keys) and
             all(key is not None and record_key(store, task_id) == key
                 for task_id, key in keys.items()))
 

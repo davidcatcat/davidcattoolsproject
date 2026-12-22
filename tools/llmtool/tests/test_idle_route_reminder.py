@@ -24,7 +24,7 @@ from unittest.mock import patch
 from llmtool import active_pm_inbox, developer_assignment_inbox, idle_route_notes
 from llmtool import idle_route_reminder, pinned_scan_once, remote_test, task_advance
 from llmtool import task_store as task_store_module
-from llmtool import task_submission_cli, worker_availability, worker_dispatch
+from llmtool import task_submission_cli, trust, worker_availability, worker_dispatch
 from llmtool.errors import LLMToolError
 from llmtool.store_fingerprint import fingerprint_directory
 from llmtool.task_store import TaskStore
@@ -808,6 +808,115 @@ class FailClosedTests(_Case):
                           side_effect=RuntimeError('synthetic pass error')):
             self.assertIsNone(idle_route_reminder.pm_needed(self.store, rescan=True))
         self.assertIsNone(pinned_scan_once._ACTIVE_SCAN.get())
+
+
+class OtherProjectTests(_Case):
+    """The Workers are shared: a run of any project holds its route in every view."""
+
+    def setUp(self):
+        super().setUp()
+        env = patch.dict(os.environ, {trust.PROJECT_ENV: 'alpha'})
+        env.start()
+        self.addCleanup(env.stop)
+        selected = patch.object(TaskStore, '_selected_trust', staticmethod(
+            lambda: None if trust.PROJECT_ENV not in os.environ else SimpleNamespace(
+                project_id=os.environ[trust.PROJECT_ENV],
+                binding_sha256='1' * 64, sha256='2' * 64)))
+        selected.start()
+        self.addCleanup(selected.stop)
+        self.store.for_command()
+
+    def _put(self, project, state='DEVELOPER_PENDING', *, profile='codex', age=0, **extra):
+        path = self._raw_record({
+            'provider_profile': profile, 'state': state, 'timeout_seconds': 600,
+            'assignment_id': uuid.uuid4().hex,
+            'created_at': _stamp(_now() - timedelta(seconds=age)), **extra})
+        if project is not None:
+            record = json.loads(path.read_text(encoding='utf-8'))
+            record.update(project_id=project, trust_binding_sha256='1' * 64,
+                          trust_sha256='2' * 64)
+            path.write_text(json.dumps(record), encoding='utf-8')
+        return path.stem
+
+    def _busy(self, *task_ids):
+        return {'idle': _without('codex-developer'),
+                'busy': [{'worker': 'codex-developer', 'reason': 'RUNNING',
+                          'task_ids': sorted(task_ids)}],
+                'excused': [], 'unknown': []}
+
+    def _needed(self):
+        return idle_route_reminder.pm_needed(self.store, rescan=True)
+
+    def test_a_pending_run_of_another_project_makes_its_route_busy(self):
+        # Selected project alpha sees beta's Task and one that names no project.
+        tasks = [self._put('beta'), self._put(None)]
+        self.assertEqual(self.store.task_ids(), [])
+        self.assertEqual(self._view(), self._busy(*tasks))
+        self.assertEqual(self._needed(), {})
+        with self.assertRaises(idle_route_notes.IdleNoteRefused) as caught:
+            idle_route_notes.record(self.store, route='codex-developer', kind='NO_ELIGIBLE_WORK',
+                                    reason='Synthetic reason')
+        self.assertEqual(caught.exception.idle_note_code, 'IDLE_NOTE_ROUTE_NOT_IDLE')
+        # With no project selected the view is the same.
+        del os.environ[trust.PROJECT_ENV]
+        self.store.for_command()
+        self.assertEqual(self._view(), self._busy(*tasks))
+
+    def test_a_stale_run_of_another_project_is_named_as_stale(self):
+        task_id = self._put('beta', age=1201)
+        self.assertEqual(self._view(), {
+            'idle': _without('codex-developer'), 'excused': [],
+            'unknown': ['codex-developer'],
+            'stale_runs': [{'worker': 'codex-developer', 'code': 'IDLE_ROUTES_STALE_RUN',
+                            'task_ids': [task_id]}]})
+        self.assertEqual(self._needed(), {})
+
+    def test_a_finished_run_of_another_project_is_no_news_and_needs_no_pm(self):
+        own = self._put('alpha', 'BLOCKED')
+        before = idle_route_reminder.observe_runs(self.store)
+        self.assertEqual(self._needed(), {'codex-developer': [own]})
+        self._put('beta', 'BLOCKED')
+        self._put('beta', 'DEVELOPER_UNAVAILABLE', profile='gw-agent',
+                  error_code='DEVELOPER_GW_AGENT_TIMEOUT')
+        self.assertEqual(idle_route_reminder.observe_runs(self.store), before)
+        self.assertEqual(self._needed(), {'codex-developer': [own]})
+        # The records read for one project are not reused for the other.
+        os.environ[trust.PROJECT_ENV] = 'beta'
+        self.store.for_command()
+        self.assertNotIn(own, sum(self._needed().values(), []))
+
+    def test_a_record_of_another_project_that_cannot_be_judged_is_doubt(self):
+        self._put('beta', 'SYNTHETIC_STATE')
+        self.assertEqual(self._view(), {'idle': [], 'excused': [], 'unknown': ROUTES,
+                                        'error_code': STORE_CODE})
+        self.assertEqual(self._needed(), {})
+        with self.assertRaises(idle_route_notes.IdleNoteRefused) as caught:
+            idle_route_notes.record(self.store, route='codex-developer', kind='NO_ELIGIBLE_WORK',
+                                    reason='Synthetic reason')
+        self.assertEqual(caught.exception.idle_note_code, 'IDLE_NOTE_ROUTE_NOT_IDLE')
+
+    def test_one_project_gives_the_view_of_a_store_without_the_command_rule(self):
+        self._put('alpha')
+        self._put('alpha', 'BLOCKED', profile='agy')
+        with patch.dict(os.environ):
+            del os.environ[trust.PROJECT_ENV]
+            plain = TaskStore(self.store.root)
+        self.assertEqual(idle_route_reminder.observe_runs(self.store),
+                         idle_route_reminder.observe_runs(plain))
+        self.assertEqual(self._needed(), idle_route_reminder.pm_needed(plain, rescan=True))
+        self.assertEqual(list(self._needed()), ['agy'])
+
+    def test_the_scan_writes_nothing_and_parses_unchanged_records_once(self):
+        own = self._put('alpha')
+        self._put('beta')
+        before = fingerprint_directory(self.store.root)
+        # The listing of the project's Tasks reads by itself; only the scan counts.
+        with patch.object(self.store, 'task_ids', return_value=[own]), \
+                patch.object(self.store, '_read_raw_at',
+                             wraps=self.store._read_raw_at) as reads:
+            self.assertEqual(self._view(), self._view())
+        self.assertEqual(reads.call_count, 2)
+        self.assertEqual(fingerprint_directory(self.store.root), before)
 
 
 if __name__ == '__main__':
