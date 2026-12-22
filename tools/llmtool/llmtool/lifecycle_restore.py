@@ -24,12 +24,14 @@ from typing import Mapping
 
 from . import lifecycle_backup as lb
 from . import lifecycle_inventory as li
+from . import project_files_read
 from .user_config_paths import user_config_dir
 
 __all__ = (
     'CODE_RESTORE_SOURCE_INVALID',
     'LifecycleRestoreError',
     'restore_backup_set',
+    'restore_backup_set_with_report',
 )
 
 CODE_RESTORE_SOURCE_INVALID = 'RESTORE_SOURCE_INVALID'
@@ -69,6 +71,40 @@ def restore_backup_set(
 ) -> str:
     """Restore per-user llmtool files from a verified backup set.
 
+    Returns the path of the pre-restore backup set.  See
+    ``restore_backup_set_with_report`` for the full contract.
+    """
+    return restore_backup_set_with_report(env, home, backup_dir)[0]
+
+
+def _keeps_present_registry(home_str: str, config_dir: str,
+                            set_registry_raw: bytes | None) -> bool:
+    """Return whether the present registry list must stay as it is."""
+    if set_registry_raw is None:
+        return False
+    home_config_dir = posix_normpath(
+        posix_join(home_str, '.config', 'llmtool')
+    )
+    if posix_normpath(config_dir) != home_config_dir:
+        return False
+    try:
+        present = project_files_read.read_registry(home_str)
+    except Exception:
+        return False
+    if present is None:
+        return False
+    if not present.document['projects']:
+        return False
+    return present.raw != set_registry_raw
+
+
+def restore_backup_set_with_report(
+    env: Mapping[str, str],
+    home: str | os.PathLike[str],
+    backup_dir: str | os.PathLike[str],
+) -> tuple[str, bool]:
+    """Restore per-user llmtool files from a verified backup set.
+
     Resolves the per-user configuration directory via
     ``user_config_paths.user_config_dir`` and requires ``backup_dir`` to be
     a direct child of ``<config_dir>/lifecycle-backups`` for which
@@ -82,8 +118,14 @@ def restore_backup_set(
     if that backup fails, nothing is changed and its error code is kept.
     Each listed file is written to a temporary file in ``config_dir`` with
     mode ``0600``, flushed, and atomically moved over the target file.
-    Per-user files not listed in the manifest and existing backup sets are
-    never deleted.  Returns the path of the pre-restore backup set.
+    When the user configuration directory is the home default and the
+    present ``registry.json`` is readable by
+    ``project_files_read.read_registry``, names at least one project, and
+    differs from the backup set's bytes, the present registry is kept
+    unchanged and reported as kept.  Per-user files not listed in the
+    manifest and existing backup sets are never deleted.  Returns the path
+    of the pre-restore backup set and whether the present project list was
+    kept.
     """
     home_str = os.fspath(home)
     config_dir = user_config_dir(env, home_str)
@@ -142,8 +184,18 @@ def restore_backup_set(
 
     pre_restore_backup = lb.create_backup_set(env, home_str)
 
+    set_registry_raw = next(
+        (raw for name, raw in restored_payloads if name == li.REGISTRY_FILE),
+        None,
+    )
+    kept_registry = _keeps_present_registry(
+        home_str, config_dir, set_registry_raw
+    )
+
     try:
         for name, raw in restored_payloads:
+            if name == li.REGISTRY_FILE and kept_registry:
+                continue
             target_path = posix_join(config_dir, name)
             if os.path.lexists(target_path):
                 info = os.lstat(target_path)
@@ -160,4 +212,4 @@ def restore_backup_set(
     except OSError as exc:
         raise LifecycleRestoreError(CODE_RESTORE_SOURCE_INVALID) from exc
 
-    return pre_restore_backup
+    return pre_restore_backup, kept_registry

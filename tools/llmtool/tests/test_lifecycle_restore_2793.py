@@ -227,6 +227,120 @@ class LifecycleRestoreTests(unittest.TestCase):
             lr.restore_backup_set({XDG_CONFIG_HOME_ENV: 'relative/path'}, str(self.home), orig_backup)
         self.assertEqual(caught.exception.code, CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE)
 
+    def _registry_bytes(self, projects):
+        return json.dumps(
+            {
+                'schema_version': 1,
+                'projects': {
+                    key: {'trust_sha256': digest}
+                    for key, digest in projects.items()
+                },
+                'legacy_migration': None,
+            }
+        ).encode('utf-8')
+
+    def test_restore_keeps_present_registry_with_projects_and_restores_other_files(self):
+        self.home.chmod(0o700)
+        digest_before = hashlib.sha256(
+            b'synthetic-project-trust-before'
+        ).hexdigest()
+        digest_after = hashlib.sha256(
+            b'synthetic-project-trust-after'
+        ).hexdigest()
+        old_registry = self._registry_bytes({'proj-before': digest_before})
+        new_registry = self._registry_bytes({'proj-after': digest_after})
+        old_policy = json.dumps({'schema_version': 1}).encode('utf-8')
+        new_policy = json.dumps({'schema_version': 2}).encode('utf-8')
+        self._write_cfg_file(li.REGISTRY_FILE, old_registry)
+        self._write_cfg_file(li.POLICY_FILE, old_policy)
+        self.cfg_dir.parent.chmod(0o700)
+        self.cfg_dir.chmod(0o700)
+        backup = Path(lb.create_backup_set({}, str(self.home)))
+
+        self._write_cfg_file(li.REGISTRY_FILE, new_registry)
+        self._write_cfg_file(li.POLICY_FILE, new_policy)
+        self.cfg_dir.parent.chmod(0o700)
+        self.cfg_dir.chmod(0o700)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            pre_restore = lr.restore_backup_set({}, str(self.home), backup)
+        self.assertEqual(stdout.getvalue(), '')
+        self.assertEqual(stderr.getvalue(), '')
+
+        self.assertEqual(
+            (self.cfg_dir / li.REGISTRY_FILE).read_bytes(), new_registry
+        )
+        self.assertEqual((self.cfg_dir / li.POLICY_FILE).read_bytes(), old_policy)
+        self.assertEqual(
+            stat.S_IMODE((self.cfg_dir / li.POLICY_FILE).stat().st_mode), 0o600
+        )
+        pre_restore_path = Path(pre_restore)
+        self.assertEqual(lb.check_backup_set(pre_restore_path), lb.CHECK_OK)
+        self.assertEqual(
+            (pre_restore_path / li.REGISTRY_FILE).read_bytes(), new_registry
+        )
+
+    def test_restore_replaces_absent_empty_and_unreadable_present_registry(self):
+        digest = hashlib.sha256(b'synthetic-project-trust').hexdigest()
+        old_registry = self._registry_bytes({'proj-one': digest})
+        for case_name, present_bytes in (
+            ('absent', None),
+            ('empty', self._registry_bytes({})),
+            ('unreadable', b'{"schema_version": 1}'),
+        ):
+            with self.subTest(case=case_name):
+                home = self.tmp / ('case-' + case_name)
+                cfg_dir = home / '.config' / 'llmtool'
+                cfg_dir.mkdir(parents=True)
+                home.chmod(0o700)
+                cfg_dir.parent.chmod(0o700)
+                cfg_dir.chmod(0o700)
+                registry_path = cfg_dir / li.REGISTRY_FILE
+                registry_path.write_bytes(old_registry)
+                registry_path.chmod(0o600)
+                backup = lb.create_backup_set({}, str(home))
+                if present_bytes is None:
+                    registry_path.unlink()
+                else:
+                    registry_path.write_bytes(present_bytes)
+                    registry_path.chmod(0o600)
+
+                lr.restore_backup_set({}, str(home), backup)
+
+                self.assertEqual(registry_path.read_bytes(), old_registry)
+                self.assertEqual(
+                    stat.S_IMODE(registry_path.stat().st_mode), 0o600
+                )
+
+    def test_restore_uses_main_behaviour_when_config_dir_is_not_home_default(self):
+        self.home.chmod(0o700)
+        xdg_dir = self.tmp / 'xdg-restore'
+        xdg_config = xdg_dir / 'llmtool'
+        xdg_config.mkdir(parents=True)
+        xdg_dir.chmod(0o700)
+        xdg_config.chmod(0o700)
+        digest = hashlib.sha256(b'synthetic-project-trust').hexdigest()
+        old_registry = self._registry_bytes({'proj-old': digest})
+        new_registry = self._registry_bytes({'proj-new': digest})
+        (xdg_config / li.REGISTRY_FILE).write_bytes(old_registry)
+        env = {XDG_CONFIG_HOME_ENV: str(xdg_dir)}
+        backup = lb.create_backup_set(env, str(self.home))
+        (xdg_config / li.REGISTRY_FILE).write_bytes(new_registry)
+
+        # A readable non-empty registry at the home default must not cause
+        # the XDG registry to be kept.
+        self._write_cfg_file(li.REGISTRY_FILE, old_registry)
+        self.cfg_dir.parent.chmod(0o700)
+        self.cfg_dir.chmod(0o700)
+
+        _, kept = lr.restore_backup_set_with_report(env, str(self.home), backup)
+
+        self.assertFalse(kept)
+        self.assertEqual(
+            (xdg_config / li.REGISTRY_FILE).read_bytes(), old_registry
+        )
+
     def test_mocked_pre_restore_backup_failure_preserves_code(self):
         orig_policy = json.dumps({'schema_version': 1, 'v': 'orig'}).encode('utf-8')
         self._write_cfg_file(li.POLICY_FILE, orig_policy)

@@ -39,6 +39,7 @@ from .user_config_paths import UserConfigDirError, user_config_dir
 
 COMMAND = 'lifecycle'
 LIFECYCLE_FAILED = 'LLMTOOL_LIFECYCLE_FAILED'
+PROJECTS_LIST_KEPT_LINE = 'the list of projects was kept'
 
 _ACTIONS = ('inventory', 'backup', 'check', 'restore')
 
@@ -142,10 +143,15 @@ def _run_action(args, *, home, environ):
         status = 0 if code == lifecycle_backup.CHECK_OK else 1
         return [_printable(code)], status
 
-    pre_restore_backup = lifecycle_restore.restore_backup_set(
-        environ, home, backup_dir
+    pre_restore_backup, kept_registry = (
+        lifecycle_restore.restore_backup_set_with_report(
+            environ, home, backup_dir
+        )
     )
-    return [_printable(os.fspath(pre_restore_backup))], 0
+    lines = [_printable(os.fspath(pre_restore_backup))]
+    if kept_registry:
+        lines.append(PROJECTS_LIST_KEPT_LINE)
+    return lines, 0
 
 
 def run_lifecycle(args=None, *, home=None, environ=None):
@@ -179,6 +185,7 @@ def run_lifecycle(args=None, *, home=None, environ=None):
 __all__ = (
     'COMMAND',
     'LIFECYCLE_FAILED',
+    'PROJECTS_LIST_KEPT_LINE',
     'add_lifecycle_parser',
     'run_lifecycle',
 )
