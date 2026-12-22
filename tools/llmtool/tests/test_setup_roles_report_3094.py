@@ -239,7 +239,7 @@ class SetupRolesReportTests(unittest.TestCase):
                              _role_config_double(fail_writer=True)):
             code = setup_guided.run_guided_setup(
                 env=self.env, home=self.home,
-                stdin=FakeInput(['', '', '', 'no']), stdout=stdout,
+                stdin=FakeInput(['', '', '', '', 'no']), stdout=stdout,
                 stderr=stderr)
         popen.assert_not_called()
         self.assertEqual(code, 1)
