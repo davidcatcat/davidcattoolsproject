@@ -25,6 +25,8 @@ class PublishChecksTests(base._Base):
         (self.fx.worktree / 'notes.txt').write_text('plain notes\n', encoding='utf-8')
         self.events = []
         self.mode = 'pass'
+        # In mode 'move': the event after which, and the HEAD read at which, it moves.
+        self.move_at = ('lint', 2)  # Movement inside the push adapter.
         self.pull = None
 
     def store(self, record):
@@ -57,7 +59,8 @@ class PublishChecksTests(base._Base):
     def push(self, root, common, slug, origins, head, branch):
         record = decisions.load_project_check_record(
             base.KEY, base.TASK_ID, head, self.project.trust_digest)
-        self.events.append(('push', head, record.decision, record.checks))
+        self.events.append(('push', head, record.decision, record.checks)
+                           if record else ('push', head, None, ()))
         self.remote[branch] = head
 
     def gh(self, root, args):
@@ -78,10 +81,10 @@ class PublishChecksTests(base._Base):
 
         def git(root, common, args, **kwargs):
             nonlocal reads
-            if (self.mode == 'move' and self.events and self.events[-1][0] == 'lint'
+            if (self.mode == 'move' and self.events and self.events[-1][0] == self.move_at[0]
                     and args == ['rev-parse', '--verify', 'HEAD']):
                 reads += 1
-                if reads == 2:  # Movement inside the push adapter.
+                if reads == self.move_at[1]:
                     return base.runner.ProjectGitResult((self.fx.start + '\n').encode(), 0)
             return original(root, common, args, **kwargs)
 
@@ -134,10 +137,39 @@ class PublishChecksTests(base._Base):
         self.assertEqual(self.resume()['codes'], first['codes'])
         self.assertEqual([event[0] for event in self.events], ['record', 'unit', 'lint'])
 
-    def test_empty_invalid_and_github_only(self):
+    def test_empty_list_publishes_without_a_check_record(self):
+        self.project.declared_checks = task_advance._declared_checks({'checks': []})
+        first = self.advance(self.task())
+        head = self.fx.registered_head()
+        self.assertEqual((first['codes'], first['pr'], first['head']), ([], 17, head))
+        self.assertEqual(self.events, [
+            ('record', head), ('push', head, None, ()), ('pr', 'GET'), ('pr', 'POST')])
+        self.assert_nothing_unprotected()
+
+    def test_empty_list_keeps_the_trust_check(self):
+        self.project.declared_checks = task_advance._declared_checks({'checks': []})
+        original = task_advance._require_project_checks
+
+        def change_trust(*args):
+            original(*args)
+            self.project = copy.copy(self.project)
+            self.project.trust_digest = 'b' * 64
+
+        with mock.patch.object(task_advance, '_require_project_checks',
+                               side_effect=change_trust):
+            self.assertEqual(self.advance(self.task())['codes'],
+                             ['PROJECT_DECLARED_CHECKS_REFUSED'])
+        self.assertEqual([event[0] for event in self.events], ['record'])
+
+    def test_empty_list_keeps_the_head_check(self):
+        self.project.declared_checks = task_advance._declared_checks({'checks': []})
+        self.mode, self.move_at = 'move', ('record', 1)
+        self.assertEqual(self.advance(self.task())['codes'], ['PUBLISH_HEAD_MOVED'])
+        self.assertEqual([event[0] for event in self.events], ['record'])
+
+    def test_invalid_and_github_only(self):
         github = project_checks.ProjectCheck('ci', 'github', github_check='ci')
         for declared, code in (
-                (task_advance._declared_checks({'checks': []}), 'NOT_TESTED'),
                 (None, 'PROJECT_DECLARED_CHECKS_REFUSED'),
                 (project_checks.ProjectChecksResult(project_checks.CONFIGURED, (github,)),
                  'PROJECT_DECLARED_CHECKS_REFUSED')):

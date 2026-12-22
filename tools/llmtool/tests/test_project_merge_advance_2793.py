@@ -1,5 +1,6 @@
 """Plain project advance with a private check store and simulated GitHub."""
 
+import contextlib
 from unittest import mock
 
 from llmtool import formal_review_setting, project_check_store as checks
@@ -85,7 +86,8 @@ class ProjectMergeAdvanceTests(base._Base):
         self.assertEqual(self.states, [])
 
     def formal(self, head=None, word='PASS'):
-        self.passed()
+        if self.project.declared_checks.checks:
+            self.passed()
         self.review.return_value = True
         self.project.permissions['pull_request_write'] = True
         if head is None:
@@ -139,13 +141,52 @@ class ProjectMergeAdvanceTests(base._Base):
         self.api.assert_not_called()
         self.assertEqual(self.states, [])
 
+    @contextlib.contextmanager
+    def posted(self, text):
+        with mock.patch.object(review_dispatch, '_resolve_github_login', return_value='reviewer'), \
+                mock.patch.object(task_advance._ProjectReview, 'get', return_value=[
+                    dict(id=7, body=text, user=dict(login='reviewer'))]):
+            yield
+
+    def assert_not_tested_refusal(self):
+        """The same answer twice, with no claim, merge request or second pull request."""
+        with mock.patch.object(task_advance, '_publish_task') as publish:
+            first = self.run_step()
+            self.assertEqual(self.run_step(), first)
+            publish.assert_not_called()
+        self.assertEqual((first['step'], first['codes']),
+                         ('REFUSED', ['NOT_TESTED_AUTO_MERGE_FORBIDDEN']))
+        self.assertEqual(first['message'], (
+            'This project has no checks, so llmtool does not merge pull request #17. '
+            'You can merge it on GitHub.'))
+        self.api.assert_not_called()
+        self.assertEqual(self.states, [])
+        self.assertNotIn('merge_attempt', self.record)
+        return first
+
+    def test_no_checks_refused_with_review_off(self):
+        self.project.declared_checks = task_advance._declared_checks({'checks': []})
+        first = self.assert_not_tested_refusal()
+        planned = task_advance.plan_advance(task_id=base.TASK_ID, store=self.store_double)
+        self.assertEqual((planned['codes'], planned['message']),
+                         (first['codes'], first['message']))
+
+    def test_no_checks_reviewed_first_and_refused_after_pass(self):
+        self.project.declared_checks = task_advance._declared_checks({'checks': []})
+        self.review.return_value = True
+        self.project.permissions['pull_request_write'] = True
+        with mock.patch.object(review_dispatch, 'dispatch_review',
+                               return_value={'state': 'COMPLETED'}) as dispatch:
+            self.assertEqual(self.run_step()['step'], 'DISPATCH_REVIEW')
+            dispatch.assert_called_once()
+        with self.posted(self.formal(self.fx.start)):
+            self.assert_not_tested_refusal()
+
     def test_posted_formal_pass_merges_published_head(self):
         text = self.formal(self.fx.start)
         self.api.side_effect = [self.pull(self.fx.start),
                                 (0, {'merged': True, 'sha': self.fx.main_head})]
-        with mock.patch.object(review_dispatch, '_resolve_github_login', return_value='reviewer'), \
-                mock.patch.object(task_advance._ProjectReview, 'get', return_value=[
-                    dict(id=7, body=text, user=dict(login='reviewer'))]):
+        with self.posted(text):
             self.assertEqual(self.run_step()['step'], 'PROJECT_MERGED')
         self.assertEqual(self.states, ['CLAIMED', 'MERGED'])
         self.assertEqual(self.api.call_args.args[0][-1], 'sha=' + self.fx.start)
