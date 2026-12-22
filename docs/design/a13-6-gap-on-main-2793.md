@@ -149,13 +149,14 @@ source export and npm publication each require explicit Owner release approval.
 
 1. Piece 1 is merged by pull request 4809, merge 8723d806: a restore keeps the present project list.
 2. Piece 2 is merged by pull request 4823, merge 836f16e4: the install guide has the steps for a backup, an update and going back to an earlier version.
-3. Of piece 3, the check of the packed files that are not product Python is merged by pull request 4821, merge 228ff262. The Owner literals in the three allowlisted files that the literal guard test names, and the question what the packed policy.json should hold, are open.
+3. Of piece 3, the check of the packed files that are not product Python is merged by pull request 4821, merge 228ff262. The Owner literals in the three allowlisted files that the literal guard test names are open; the question what the packed policy.json should hold is settled by point 10.
 4. TreeGuard's pinned version is settled by the Advisor, so question 3 below needs no answer of the Owner: TreeGuard is part of this repository, in tools/treeguard, so the packed TreeGuard is the one of the same exact commit that the build reads, and the manifest of the package covers its files.
 5. Piece 5 is merged by pull request 4828, merge 024e11cc; the npm build packs TreeGuard from the same commit into the folder python/treeguard, where the packed worktree script looks for it; no installed package has shown it on a clean machine yet.
 6. Piece 6 waits until a file format gets its second version; the licence list of piece 4 is written, see point 7, while the choice of llmtool's own licence stays with the Owner.
 7. The list of piece 4 is written: the page a13-6-core-and-licences.md in the same folder, merged by pull request 4837, merge a8e882cf, says which files belong to the core of the product, which are optional and which serve only the development of llmtool itself, and names the licence of each part from others.
 8. Pull request 4840, merge f04af106: vendor_yaml.py in tools/llmtool/npm refuses an archive of PyYAML that has no licence text, so a package cannot be built with a copy of PyYAML without its licence.
 9. Of piece 7, a check that only lists what still stops a release is being written; it publishes nothing. The export of a clean snapshot waits for the answers of the Owner to questions 1 and 2 below.
+10. By a ruling of the Advisor the package keeps policy.json. The file was read on main 3a331283: it holds only numbers for repairs, tests, waiting times and merges, and the order of the formal Reviewer routes. It holds no person, no account, no address, no path and no key. An installed llmtool reads these limits when it starts, so they are the defaults of the product. The part of piece 3 in the table above that asks to stop packing the file is not done for this reason.
 
 Where it differs from the text above and from the questions below, this section applies.
 
