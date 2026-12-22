@@ -153,7 +153,7 @@ class CorrectArchiveTests(_Case):
         files[WHEEL_INFO + '/licenses/LICENSE'] = files.pop(WHEEL_INFO + '/LICENSE')
         self.assertVendored(self.make_wheel(files))
 
-    def test_license_is_optional(self):
+    def test_missing_license_is_refused(self):
         sdist = sdist_files()
         del sdist[SDIST_ROOT + '/LICENSE']
         wheel = wheel_files()
@@ -161,8 +161,7 @@ class CorrectArchiveTests(_Case):
         for make, files in ((self.make_sdist, sdist), (self.make_wheel, wheel)):
             with self.subTest(make=make.__name__):
                 self.vendor = self.root / make.__name__ / '_vendor'
-                self.assertEqual(self.run_vendor(make(files)), EXPECTED[1:])
-                self.assertEqual(self.written(), EXPECTED[1:])
+                self.assertRefusedWithoutOutput('LICENSE_MISSING', make(files))
 
     def test_existing_empty_vendor_directory_and_uppercase_digest(self):
         self.vendor.mkdir(parents=True)
@@ -292,6 +291,7 @@ class ContentTests(_Case):
         root = SDIST_ROOT + '/'
         files = {
             root + 'PKG-INFO': metadata(),
+            root + 'LICENSE': LICENSE,
             root + 'lib/yaml/_yaml.c': b'/* synthetic */\n',
             root + 'lib/yaml/_yaml.cpython-39.so': b'synthetic binary\n',
             root + 'lib/_yaml/__init__.py': INIT,
@@ -305,9 +305,25 @@ class ContentTests(_Case):
             'yaml/_yaml.pyd': b'synthetic binary\n',
             '_yaml/__init__.py': INIT,
             WHEEL_INFO + '/METADATA': metadata(),
+            WHEEL_INFO + '/LICENSE': LICENSE,
         }
         self.assertRefusedWithoutOutput(
             'NO_PURE_PYTHON_PACKAGE', self.make_wheel(files))
+
+    def test_no_pure_python_package_without_license(self):
+        root = SDIST_ROOT + '/'
+        sdist = {
+            root + 'PKG-INFO': metadata(),
+            root + 'lib/yaml/_yaml.c': b'/* synthetic */\n',
+        }
+        wheel = {
+            'yaml/_yaml.cpython-39.so': b'synthetic binary\n',
+            WHEEL_INFO + '/METADATA': metadata(),
+        }
+        for make, files in ((self.make_sdist, sdist), (self.make_wheel, wheel)):
+            with self.subTest(make=make.__name__):
+                self.assertRefusedWithoutOutput(
+                    'NO_PURE_PYTHON_PACKAGE', make(files))
 
     def test_out_of_range_version(self):
         for version in ('5.4.1', '7', '7.0', '7.0rc1', '6.0b1', '60.0', '',
