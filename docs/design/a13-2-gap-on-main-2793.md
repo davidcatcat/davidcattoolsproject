@@ -153,7 +153,9 @@ checks.
 4. Piece 2 is not needed for this row: the row asks that the automatic merge
    without tests is rejected, and the user can still merge on GitHub by hand.
    So question 2 below is answered by the row.
-5. Piece 3 can go now. Piece 4 waits, since the row asks for local checks
+5. Piece 3 is merged by pull request 4824, merge 1a883704; when llmtool decides
+   the merge of a project's pull request, it reads the project's GitHub checks
+   at the exact head. Piece 4 waits, since the row asks for local checks
    first and no user has asked for remote checks of a project.
 
 Where it differs from the text above and from the questions below, this
