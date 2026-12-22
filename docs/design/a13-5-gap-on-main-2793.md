@@ -157,6 +157,19 @@ File lists cover the modules read; each code piece also writes its own tests.
 These points are rulings and readings on main `f2959fdf`; none of the
 pieces is merged as of 2026-12-22.
 
+## State on main, 2026-12-22
+
+1. Piece 3 is merged by pull request 4806, merge 2a1aebcc: the plan and the
+   apply step of the user configuration can set the user's choice of
+   Reviewers in `reviewers.json`.
+2. Piece 1 is not done, by ruling 1 above.
+3. Piece 5 is not started: it follows after pull request 4810, because both
+   change the same module.
+4. Pieces 2 and 4 wait for the answers of the Owner to the questions below,
+   and piece 6, the run for the exit evidence, comes last.
+
+Where it differs from the text above, this section applies.
+
 ## Questions only the Owner can answer
 
 1. In single-AI mode, may a same-family Reviewer also perform the security
