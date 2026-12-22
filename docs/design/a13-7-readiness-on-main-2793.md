@@ -180,6 +180,26 @@ is named by that page and its item number only.
 5. **Earlier run:** none named by inventory section 4 for R3; whether update
    or rollback requires an artifact from another run is UNKNOWN.
 
+## Corrections, 2026-12-22
+
+1. The ruling page `a13-1-o7-update-ruling.md` is about changing the settings
+   of a registered project. It has nothing to do with an update or a rollback
+   of the installed npm package. For run R3, steps 3, 4 and 6, and the first
+   stop of R3, the source is the page `a13-6-gap-on-main-2793.md`: there is no
+   update or rollback command of llmtool; the user installs the other version
+   with npm, and a backup and a restore of the user files go with it. The
+   guide has no section on this yet.
+2. The page `a13-2-check-flow.md` describes main of early December 2026. Its
+   list of missing glue is out of date, since the project check step and the
+   project merge decision are used by the advance command now. So the stops
+   of the three runs that name this list, and row 7 of the table of the older
+   draft, are not confirmed; a new page on A13.2 is in work and counts when
+   it is merged.
+3. Pull request 4812 is merged, merge `f4651af5`: one test module shows two
+   registered projects side by side.
+
+Where it differs from the text above, this section applies.
+
 ## Questions only the Owner can answer
 
 Nothing here is decided on the Owner's behalf.
