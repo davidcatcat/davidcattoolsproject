@@ -298,6 +298,11 @@ def owner_comment_ref():
 
 
 _TASK_ID = re.compile(r'[0-9a-f]{32}\Z')
+_GITHUB_POLICY_LINK = re.compile(
+    r'https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100})'
+    r'/(?:issues|pull)/[1-9][0-9]*(?:#issuecomment-[1-9][0-9]*)?\Z'
+)
+_UNSET = object()
 _GW_AGENT_PAUSED_REF = (
     'https://github.com/davidcatcat/davidcattoolsproject/issues/120')
 _GW_AGENT_OWNER_REF = (
@@ -344,7 +349,37 @@ def _is_local_setting_row(key, worker):
             (key != 'gw-agent' or worker.get('dispatch') == 'PAUSED'))
 
 
-def _parse_policy(raw, patterns=None):
+def _reference_patterns_for_layout(home=None, installed=None):
+    """Return reference patterns from llmtool's trust, or None if missing in an installed copy."""
+    if installed is None:
+        installed = _installed_layout()
+    try:
+        repository = _dispatch_repository() if home is None else _dispatch_repository(home)
+        return _build_reference_patterns(repository)
+    except RepositoryConfigError as error:
+        if installed and error.code == 'TRUST_MISSING':
+            return None
+        raise
+
+
+def _paused_evidence_matches(evidence, policy_evidence_ref):
+    """True when evidence is a valid policy link for a PAUSED row.
+
+    When ``policy_evidence_ref`` is present, the link must match the trusted
+    repository's exact policy evidence pattern. When llmtool's own trust file
+    is missing in an installed copy (``policy_evidence_ref`` is None), a
+    well-formed GitHub issue or pull-request link is accepted for PAUSED rows
+    so that setup's paused template stays valid.
+    """
+    if type(evidence) is not str:
+        return False
+    if policy_evidence_ref is not None:
+        return policy_evidence_ref.fullmatch(evidence) is not None
+    match = _GITHUB_POLICY_LINK.fullmatch(evidence)
+    return match is not None and match.group(1).split('/', 1)[1] not in ('.', '..')
+
+
+def _parse_policy(raw, patterns=_UNSET):
     """Return the policy in ``raw``; any invalid row refuses the whole file.
 
     Who may decide a row depends on the layout, as _installed_layout() finds it:
@@ -359,11 +394,22 @@ def _parse_policy(raw, patterns=None):
       assignment row still need their links. gw-agent (the home LLM) may only
       be paused: a local ALLOWED row for it is invalid here, and evaluate_for
       refuses the fixed linked ALLOWED row, which stays readable.
+    - Installed copy with no trust file of llmtool (TRUST_MISSING): the gate
+      decides without the trust file. A local-setting row counts as above, and
+      a row that cites a link may only pause (the paused rows that setup
+      writes stay valid with their link); any row with a link that allows a
+      Worker or needs an assignment, including gw-agent, is invalid and refuses
+      the whole file, because nobody can check the link. Only a missing trust
+      file counts: an unreadable, malformed, unsafe or legacy trust config still
+      refuses.
     """
-    if patterns is None:
-        patterns = _build_reference_patterns()
     installed = _installed_layout()
-    owner_comment_ref, policy_evidence_ref = patterns
+    if patterns is _UNSET:
+        patterns = _reference_patterns_for_layout(installed=installed)
+    if patterns is None and not installed:
+        raise ValueError('trust patterns required')
+    owner_comment_ref, policy_evidence_ref = (
+        patterns if patterns is not None else (None, None))
     value = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_pairs,
                        parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
     if (type(value) is not dict or set(value) != {'schema_version', 'workers'} or
@@ -392,17 +438,20 @@ def _parse_policy(raw, patterns=None):
                     worker.get('evidence') ==
                     'https://github.com/davidcatcat/davidcattoolsproject/issues/120')) or
                 worker.get('dispatch') not in DISPATCH_STATES or
+                (patterns is None and not is_local_setting and
+                 worker.get('dispatch') != 'PAUSED') or
                 type(worker.get('decided_at')) is not str or
                 type(worker.get('reason')) is not str or
                 not worker['reason'] or len(worker['reason']) > 512 or
                 type(worker.get('evidence')) is not str or
-                (policy_evidence_ref.fullmatch(worker['evidence']) is None and
+                (not _paused_evidence_matches(worker['evidence'], policy_evidence_ref) and
                  not is_local_setting and not (
                     key == 'gw-agent' and (
                         (worker.get('dispatch') == 'PAUSED' and
                          worker.get('decided_by') == 'PM' and
                          worker['evidence'] == _GW_AGENT_PAUSED_REF) or
-                        (worker.get('dispatch') == 'ALLOWED' and
+                        (policy_evidence_ref is not None and
+                         worker.get('dispatch') == 'ALLOWED' and
                          worker.get('decided_by') == 'Owner' and
                          worker['evidence'] == _GW_AGENT_OWNER_REF)))) or
                 type(assignments) is not list or
@@ -411,6 +460,7 @@ def _parse_policy(raw, patterns=None):
                     type(assignment.get('task_id')) is not str or
                     _TASK_ID.fullmatch(assignment['task_id']) is None or
                     type(assignment.get('owner_assignment_ref')) is not str or
+                    owner_comment_ref is None or
                     owner_comment_ref.fullmatch(assignment['owner_assignment_ref']) is None
                     for assignment in assignments) or
                 len({(assignment['task_id'], assignment['owner_assignment_ref'])
@@ -425,8 +475,9 @@ def _parse_policy(raw, patterns=None):
             is_repository_paused = (
                 worker.get('dispatch') == 'PAUSED' and
                 worker.get('decided_by') == 'Owner' and
-                policy_evidence_ref.fullmatch(worker.get('evidence')) is not None)
-            is_owner_allowed = (worker.get('dispatch') == 'ALLOWED' and
+                _paused_evidence_matches(worker.get('evidence'), policy_evidence_ref))
+            is_owner_allowed = (policy_evidence_ref is not None and
+                                worker.get('dispatch') == 'ALLOWED' and
                                 worker.get('decided_by') == 'Owner' and
                                 worker.get('evidence') == _GW_AGENT_OWNER_REF)
             if not (is_pm_paused or is_repository_paused or is_owner_allowed or
@@ -491,8 +542,7 @@ def evaluate_for(worker_key, owner_assignment_ref=None, task_id=None, *, home, e
     if not own_process:
         home = os.fspath(home)
     try:
-        patterns = _build_reference_patterns(
-            _dispatch_repository() if own_process else _dispatch_repository(home))
+        patterns = _reference_patterns_for_layout(None if own_process else home)
     except LLMToolError:
         key = worker_key if type(worker_key) is str else 'unknown'
         return PolicyDecision(key, False, 'WORKER_REPOSITORY_CONFIG_INVALID', None)
