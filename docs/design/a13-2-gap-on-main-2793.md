@@ -161,6 +161,28 @@ checks.
 Where it differs from the text above and from the questions below, this
 section applies.
 
+## State on main, 2026-12-23
+
+1. Piece 1 is merged by pull request 4849, merge 1136af74. A project
+   registered with an empty list of checks can publish its pull request; no
+   check record is written, and nothing says that a check passed.
+2. The automatic merge of such a pull request is refused at the merge gate
+   with `NOT_TESTED_AUTO_MERGE_FORBIDDEN`, and the answer says that the
+   project has no checks and that the user can merge the pull request on
+   GitHub. Where the machine requires a formal review, the review comes first
+   and the refusal follows its PASS. So the row on the automatic merge of a
+   `NOT_TESTED` revision in the table of the four rejections no longer stops
+   early.
+3. Automatic tests cover this; no real run of a project without checks is
+   recorded.
+4. When the user merges such a pull request on GitHub by hand, llmtool does
+   not notice it yet: the next advance gives the same refusal and the Task
+   stays unfinished. This is the one piece found new; it is not merged.
+5. A guide that tells a user how a project uses its own GitHub checks is
+   merged by pull request 4865, merge 50a3a072.
+
+Where it differs from the text above, this section applies.
+
 ## Questions only the Owner can answer
 
 1. For project `remote` checks ([a13-2-remote-mode-options.md](a13-2-remote-mode-options.md)): which runner option(s) should A13.2 support (user-owned SSH host, self-hosted CI runner, or user-hosted daemon), and what trust/verification bar is required?
