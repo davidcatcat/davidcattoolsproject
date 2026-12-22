@@ -16,6 +16,7 @@ from unittest import mock
 
 from llmtool import lifecycle_backup as lb
 from llmtool import lifecycle_inventory as li
+from llmtool import lifecycle_restore as lr
 from llmtool.user_config_paths import (
     CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE,
     XDG_CONFIG_HOME_ENV,
@@ -236,6 +237,128 @@ class LifecycleBackupTests(unittest.TestCase):
         self.assertEqual(lb.check_backup_set(backup_path), lb.CHECK_MANIFEST_MISSING)
         manifest_path.write_bytes(manifest_bytes)
         self.assertEqual(lb.check_backup_set(backup_path), lb.CHECK_OK)
+
+    def test_added_settings_files_are_listed_backed_up_and_restored_byte_for_byte(self):
+        raw = {
+            li.REVIEWERS_FILE: json.dumps(
+                {'schema_version': 1, 'label': 'synthetic-reviewers'}
+            ).encode('utf-8'),
+            li.FORMAL_REVIEW_FILE: json.dumps(
+                {'formal_review': 'not_required'}
+            ).encode('utf-8'),
+            li.VALIDATED_READ_CACHE_FILE: json.dumps(
+                {'validated_read_cache': 'on'}
+            ).encode('utf-8'),
+            li.GATEWAY_PROFILES_FILE: json.dumps(
+                {'schema_version': 1, 'label': 'synthetic-gateway'}
+            ).encode('utf-8'),
+        }
+        for name, data in raw.items():
+            self._write_cfg_file(name, data)
+
+        entries = li.inventory_per_user_files({}, str(self.home))
+        self.assertEqual(tuple(entry.name for entry in entries), li.PER_USER_FILES)
+
+        backup_path = Path(lb.create_backup_set({}, str(self.home)))
+        manifest = json.loads(
+            (backup_path / lb.MANIFEST_FILE).read_text(encoding='utf-8'))
+        self.assertEqual(
+            [item['name'] for item in manifest['files']], list(raw))
+        for name, data in raw.items():
+            copied = backup_path / name
+            self.assertEqual(copied.read_bytes(), data, name)
+            self.assertEqual(stat.S_IMODE(copied.stat().st_mode), 0o600, name)
+        self.assertEqual(lb.check_backup_set(backup_path), lb.CHECK_OK)
+
+        updated = {
+            name: json.dumps(
+                {'schema_version': 9, 'label': 'synthetic-updated'}
+            ).encode('utf-8')
+            for name in raw
+        }
+        for name, data in updated.items():
+            self._write_cfg_file(name, data)
+        (self.cfg_dir / li.REVIEWERS_FILE).unlink()
+
+        pre_restore = Path(
+            lr.restore_backup_set({}, str(self.home), backup_path))
+        self.assertEqual(lb.check_backup_set(pre_restore), lb.CHECK_OK)
+        self.assertEqual(
+            (pre_restore / li.VALIDATED_READ_CACHE_FILE).read_bytes(),
+            updated[li.VALIDATED_READ_CACHE_FILE],
+        )
+        self.assertFalse((pre_restore / li.REVIEWERS_FILE).exists())
+        for name, data in raw.items():
+            target = self.cfg_dir / name
+            self.assertTrue(target.is_file(), name)
+            self.assertEqual(target.read_bytes(), data, name)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600, name)
+
+    def test_older_backup_set_without_added_files_checks_and_restores_without_touching_them(self):
+        old_policy = json.dumps(
+            {'schema_version': 1, 'label': 'synthetic-old-policy'}
+        ).encode('utf-8')
+        current_policy = json.dumps(
+            {'schema_version': 2, 'label': 'synthetic-current-policy'}
+        ).encode('utf-8')
+        live = {
+            li.REVIEWERS_FILE: json.dumps(
+                {'schema_version': 1, 'label': 'synthetic-live-reviewers'}
+            ).encode('utf-8'),
+            li.FORMAL_REVIEW_FILE: json.dumps(
+                {'formal_review': 'not_required'}
+            ).encode('utf-8'),
+            li.VALIDATED_READ_CACHE_FILE: json.dumps(
+                {'validated_read_cache': 'on'}
+            ).encode('utf-8'),
+            li.GATEWAY_PROFILES_FILE: json.dumps(
+                {'schema_version': 1, 'label': 'synthetic-live-gateway'}
+            ).encode('utf-8'),
+        }
+        self._write_cfg_file(li.POLICY_FILE, current_policy)
+        for name, data in live.items():
+            self._write_cfg_file(name, data)
+        live_modes = {
+            name: stat.S_IMODE((self.cfg_dir / name).stat().st_mode)
+            for name in live
+        }
+
+        backups_root = self.cfg_dir / lb.BACKUPS_DIR_NAME
+        backups_root.mkdir(mode=0o700)
+        backups_root.chmod(0o700)
+        old_backup = backups_root / 'older-short-list'
+        old_backup.mkdir(mode=0o700)
+        old_backup.chmod(0o700)
+        old_file = old_backup / li.POLICY_FILE
+        old_file.write_bytes(old_policy)
+        old_file.chmod(0o600)
+        manifest = {
+            'schema_version': lb.MANIFEST_SCHEMA_VERSION,
+            'files': [{
+                'name': li.POLICY_FILE,
+                'state': li.STATE_VERSIONED,
+                'schema_version': 1,
+                'size': len(old_policy),
+                'sha256': hashlib.sha256(old_policy).hexdigest(),
+            }],
+        }
+        manifest_path = old_backup / lb.MANIFEST_FILE
+        manifest_path.write_text(
+            json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+        manifest_path.chmod(0o600)
+
+        self.assertEqual(lb.check_backup_set(old_backup), lb.CHECK_OK)
+        pre_restore = Path(
+            lr.restore_backup_set({}, str(self.home), old_backup))
+        self.assertEqual(lb.check_backup_set(old_backup), lb.CHECK_OK)
+        self.assertEqual(lb.check_backup_set(pre_restore), lb.CHECK_OK)
+        self.assertEqual(
+            (self.cfg_dir / li.POLICY_FILE).read_bytes(), old_policy)
+        for name, data in live.items():
+            target = self.cfg_dir / name
+            self.assertEqual(target.read_bytes(), data, name)
+            self.assertEqual(
+                stat.S_IMODE(target.stat().st_mode), live_modes[name], name)
 
 
 if __name__ == '__main__':
