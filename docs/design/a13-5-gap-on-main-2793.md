@@ -135,6 +135,28 @@ File lists cover the modules read; each code piece also writes its own tests.
 | 5 | `developer.run_place` (`developer_run_place.py`) and `place_run._record` record the run's place for every Developer route, not only `claude` and `opencode`. | `developer_run_place.py`, `place_run.py` | Confirming `task_submission_cli.py` route wiring |
 | 6 | The real A13.5 exit-evidence run: independent identity, single-AI and multi-AI loops in an external project, remote Developer run with >1 place and a second host, full/unreachable/cut-link outcomes and usage export. | Run record; no code | Pieces 1 to 5; Owner questions 1 to 4 |
 
+## Advisor rulings, 2026-12-22
+
+1. Piece 1 is not an A13.5 piece: the hosted test workflow and the check
+   names in `ci_profile.py` serve llmtool's own exact-head test and its own
+   CI. A registered project does not use them; its checks are the ones it
+   declares, by the A13.2 work. It is left as it is.
+2. Piece 2 is narrowed: a home LLM entry that is allowed needs one exact
+   reference to llmtool's own repository, in `worker_dispatch.py`, so a user
+   of another repository can never allow that Worker. For llmtool's own
+   repository the exact reference stays, because it records one Owner
+   decision; for another repository the entry follows the same rule as every
+   other Worker. It waits for the Owner's answer whether the home LLM is in
+   scope for other users.
+3. Piece 3 can go: `review_dispatch.py` reads the Reviewer setting through
+   `reviewer_setting.py` for the security and the formal review.
+4. Piece 5 can go after the pieces that change `task_submission_cli.py`
+   now: the Codex, AGY and home LLM routes run on the user's own machine and
+   record no place.
+
+These points are rulings and readings on main `f2959fdf`; none of the
+pieces is merged as of 2026-12-22.
+
 ## Questions only the Owner can answer
 
 1. In single-AI mode, may a same-family Reviewer also perform the security
