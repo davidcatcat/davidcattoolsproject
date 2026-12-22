@@ -63,3 +63,9 @@ Every option below obeys these invariants:
 * **Smallest first code piece:** In `doctor.readiness` (called by `setup_plan.py`, `build_setup_plan`), add a read-only, non-secret GitHub identity readiness check that:
   1. calls `owner_anchors.preflight` (or `owner_anchors.load_owner_anchors`, catching `OwnerAnchorsError`) for `home` without printing any login values, surfacing `OWNER_ANCHORS_MISSING` or `GITHUB_IDENTITY_INVALID` on failure; and
   2. checks that `github_identity.ai_gh_config_dir(home)` exists as a directory, surfacing `AI_GH_CONFIG_MISSING` when absent, without reading any token or sign-in file inside it and without falling back to `_GITHUB_LOGINS`.
+
+---
+
+## State on main, 2026-12-22
+
+Option 3, the recommended one, is what was built. The read-only check is in `github_identity_readiness.py` since pull request 4576, and doctor shows it as the optional component `github_identity` since pull request 4787, and the setup preview shows it too, because it is built from the same readiness report. It gives fixed codes only and never a login name or sign-in content, and as an optional component it does not block setup. Signing in stays the user's own step, and the tables and the reading notes above describe the time before these pull requests.
