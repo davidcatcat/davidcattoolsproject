@@ -246,8 +246,9 @@ requested steps `not_attempted`).
   `_plan_policy` calls `policy_template.py` `build_all_paused_policy` to create
   a per-user policy with every Worker (`WORKERS | DEBUG_WORKERS`, including
   `gw-agent`) set to `PAUSED`. A new user starts with every Worker paused and
-  enables one only by their own explicit policy change; an existing
-  `worker-dispatch.json` is kept unchanged.
+  enables one only by their own explicit policy change (see
+  [worker-dispatch.json](./optional-user-settings.md#worker-dispatchjson-which-workers-may-run));
+  an existing `worker-dispatch.json` is kept unchanged.
 - `developer_routes` (required object) — plans `developer-routes.json`
   (`user_config_plan.py` `_plan_routes` and `_apply_routes`). When
   `developer-routes.json` is absent, it creates the file with the required
@@ -304,7 +305,9 @@ requested steps `not_attempted`).
 Naming a route in `developer_routes` or a role in `roles` starts no AI and
 allows no Worker: for a new user, `user_config_plan.py` `_plan_policy` creates
 `worker-dispatch.json` with every Worker paused until the user explicitly
-allows it, and an existing `worker-dispatch.json` is kept unchanged. A real run
+allows it (see
+[worker-dispatch.json](./optional-user-settings.md#worker-dispatchjson-which-workers-may-run)),
+and an existing `worker-dispatch.json` is kept unchanged. A real run
 of `llmtool setup` with the `claude`, `opencode`, and `roles` input fields is
 not recorded yet.
 
@@ -432,7 +435,7 @@ Through `--user-config` in `llmtool setup` (Step 5), you can configure `agy`, `c
 
 When `developer-routes.json` already exists, `setup` updates only the fields declared in your input file; any existing routes (such as `gw-agent`), unmentioned roles, and untouched keys (such as `remote_test_timeout`, `allowed_models`, or unknown keys) keep their values (`user_config_plan.py` `_apply_routes`).
 
-Naming a route or a role in `developer-routes.json` starts no AI and allows no Worker: every Worker of a new user stays `PAUSED` in `worker-dispatch.json` (`user_config_plan.py` `_plan_policy`, `policy_template.py` `build_all_paused_policy`) until the user explicitly allows it, and an existing `worker-dispatch.json` is kept unchanged. A real run of `llmtool setup` with the `claude`, `opencode`, and `roles` input fields is not recorded yet.
+Naming a route or a role in `developer-routes.json` starts no AI and allows no Worker: every Worker of a new user stays `PAUSED` in `worker-dispatch.json` (`user_config_plan.py` `_plan_policy`, `policy_template.py` `build_all_paused_policy`) until the user explicitly allows it (see [worker-dispatch.json](./optional-user-settings.md#worker-dispatchjson-which-workers-may-run)), and an existing `worker-dispatch.json` is kept unchanged. A real run of `llmtool setup` with the `claude`, `opencode`, and `roles` input fields is not recorded yet.
 
 What `setup` **cannot** write—and what stays by hand—is:
 
