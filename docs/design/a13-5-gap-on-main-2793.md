@@ -212,6 +212,9 @@ recommended (recorded on issue 2793, comment 7958670100):
 4. Piece 6, the run for the exit evidence, is not made; it comes last.
 5. Automatic tests show points 1 and 2; no real run of an allowed Worker in an
    installed copy is recorded.
+6. The open part of question 3 (the source of the sign-in settings for `opencode`
+   and `agy`) is settled by the Advisor; see
+   [a13-5-signin-sources-2793.md](a13-5-signin-sources-2793.md).
 
 Where it differs from the text above, this section applies.
 
