@@ -1,11 +1,15 @@
 """Project Task merge decisions with a private temporary store and setting."""
 
+import io
+import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from llmtool import formal_review_setting, project_check_store as store
+from llmtool import ai_github_exec, formal_review_setting
+from llmtool import project_check_store as store
 from llmtool import project_merge_decision as decision
 from llmtool.merge_gate_decision import MERGE_ALLOWED, FormalPass
 from llmtool.project_checks import validate_project_checks
@@ -23,6 +27,29 @@ CI = {
         'code_check': 'build', 'docs_check': None,
     }],
 }
+
+
+class _GhProcess:
+    def __init__(self, returncode, stdout, stderr=b''):
+        self.stdout = io.BytesIO(stdout)
+        self.stderr = io.BytesIO(stderr)
+        self._returncode = returncode
+
+    def wait(self, timeout=None):
+        return self._returncode
+
+    def kill(self):
+        pass
+
+
+class _FakeGh:
+    def __init__(self, answer):
+        self._answer = answer
+        self.calls = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append((list(argv), kwargs))
+        return _GhProcess(*self._answer(argv[-1]))
 
 
 class ProjectTaskMergeTest(unittest.TestCase):
@@ -105,14 +132,122 @@ class ProjectTaskMergeTest(unittest.TestCase):
             with self.subTest(changes=changes):
                 self.assert_record_refused(**changes)
 
-    def test_planned_github_check_refuses_even_with_review_off(self):
+    def _gh_setup(self):
+        gh_bin = Path(self.keys['home']) / 'bin'
+        gh_bin.mkdir()
+        gh_program = gh_bin / 'gh'
+        gh_program.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
+        gh_program.chmod(0o755)
+        gh_config = str(Path(self.keys['home']) / 'gh-ai')
+        return str(gh_bin), os.path.realpath(gh_program), gh_config
+
+    def _gh_answers(self, check_runs=None, workflow_runs=None):
+        if check_runs is None:
+            check_runs = [{
+                'id': 7, 'name': 'build', 'head_sha': HEAD,
+                'status': 'completed', 'conclusion': 'success',
+                'app': {'id': 15368}, 'check_suite': {'id': 9001},
+            }]
+        if workflow_runs is None:
+            workflow_runs = [{
+                'id': 501, 'check_suite_id': 9001, 'head_sha': HEAD,
+                'event': 'push', 'path': '.github/workflows/example.yml',
+                'repository': {'full_name': 'example/sample'},
+                'head_repository': {'full_name': 'example/sample'},
+            }]
+
+        def answer(path):
+            if 'check-runs' in path:
+                payload = {'total_count': len(check_runs), 'check_runs': check_runs}
+            else:
+                payload = {'total_count': len(workflow_runs), 'workflow_runs': workflow_runs}
+            return 0, json.dumps(payload).encode('utf-8'), b''
+
+        return answer
+
+    def test_github_check_passes_with_signed_in_program_and_closed_env(self):
         self.passed()
         self.review_off()
+        gh_bin, gh_program, gh_config = self._gh_setup()
         github = {'name': 'ci', 'mode': 'github', 'github_check': 'build'}
         checks = validate_project_checks([LOCAL, github], ci_trust=CI)
-        with patch.object(decision, '_refuse_read',
-                          wraps=decision._refuse_read) as read:
+        gh = _FakeGh(self._gh_answers())
+        with patch.object(ai_github_exec, 'verified_ai_env',
+                          return_value={'GH_CONFIG_DIR': gh_config, 'PATH': gh_bin}), \
+                patch.dict(os.environ, {'LLMTOOL_SYNTHETIC_PROCESS_ONLY': 'process-val'}), \
+                patch.object(decision.subprocess, 'Popen', side_effect=gh):
             result = self.decide(checks_result=checks)
-            read.assert_called()
-        self.assertFalse(result.allowed)
-        self.assertTrue(result.code.startswith('REQUIRED_CHECK_'))
+        self.assertTrue(result.allowed)
+        self.assertEqual(result.code, MERGE_ALLOWED)
+        self.assertEqual(len(gh.calls), 2)
+        for argv, kwargs in gh.calls:
+            self.assertEqual(argv[0], gh_program)
+            self.assertEqual(argv[1:4], ['api', '--method', 'GET'])
+            self.assertIs(kwargs['shell'], False)
+            self.assertEqual(kwargs['env']['GH_CONFIG_DIR'], gh_config)
+            self.assertEqual(kwargs['env']['PATH'], '/usr/bin:/bin')
+            self.assertNotIn('LLMTOOL_SYNTHETIC_PROCESS_ONLY', kwargs['env'])
+
+    def test_github_check_refusals_and_later_advance_rereads(self):
+        self.passed()
+        self.review_off()
+        gh_bin, _, gh_config = self._gh_setup()
+        github = {'name': 'ci', 'mode': 'github', 'github_check': 'build'}
+        checks = validate_project_checks([LOCAL, github], ci_trust=CI)
+        cases = (
+            ('failed', self._gh_answers(check_runs=[{
+                'id': 7, 'name': 'build', 'head_sha': HEAD,
+                'status': 'completed', 'conclusion': 'failure',
+                'app': {'id': 15368}, 'check_suite': {'id': 9001},
+            }]), 'REQUIRED_CHECK_FAILED'),
+            ('running', self._gh_answers(check_runs=[{
+                'id': 7, 'name': 'build', 'head_sha': HEAD,
+                'status': 'in_progress', 'conclusion': None,
+                'app': {'id': 15368}, 'check_suite': {'id': 9001},
+            }]), 'REQUIRED_CHECK_PENDING'),
+            ('missing', self._gh_answers(check_runs=[]), 'REQUIRED_CHECK_MISSING'),
+            ('foreign head', self._gh_answers(check_runs=[{
+                'id': 7, 'name': 'build', 'head_sha': OTHER_HEAD,
+                'status': 'completed', 'conclusion': 'success',
+                'app': {'id': 15368}, 'check_suite': {'id': 9001},
+            }]), 'REQUIRED_CHECK_MISSING'),
+            ('untrusted workflow', self._gh_answers(workflow_runs=[{
+                'id': 501, 'check_suite_id': 9001, 'head_sha': HEAD,
+                'event': 'push', 'path': '.github/workflows/untrusted.yml',
+                'repository': {'full_name': 'example/sample'},
+                'head_repository': {'full_name': 'example/sample'},
+            }]), 'REQUIRED_CHECK_UNKNOWN'),
+            ('unreadable', lambda _path: (
+                1, b'', b'X-Synthetic-Header: synthetic-header\ngh: synthetic-account\n'),
+             'REQUIRED_CHECK_UNKNOWN'),
+        )
+        for label, answer, code in cases:
+            with self.subTest(case=label), \
+                    patch.object(ai_github_exec, 'verified_ai_env',
+                                 return_value={'GH_CONFIG_DIR': gh_config, 'PATH': gh_bin}), \
+                    patch.object(decision.subprocess, 'Popen', side_effect=_FakeGh(answer)):
+                result = self.decide(checks_result=checks)
+            self.assertFalse(result.allowed)
+            self.assertEqual(result.code, code)
+            for marker in ('synthetic-header', 'synthetic-account', gh_config):
+                self.assertNotIn(marker, repr(result))
+
+        # A later advance reads again and allows once the check passes.
+        with patch.object(ai_github_exec, 'verified_ai_env',
+                          return_value={'GH_CONFIG_DIR': gh_config, 'PATH': gh_bin}), \
+                patch.object(decision.subprocess, 'Popen',
+                             side_effect=_FakeGh(self._gh_answers())):
+            result = self.decide(checks_result=checks)
+        self.assertTrue(result.allowed)
+        self.assertEqual(result.code, MERGE_ALLOWED)
+
+    def test_local_checks_only_makes_no_github_reading(self):
+        self.passed()
+        self.review_off()
+        with patch.object(ai_github_exec, 'verified_ai_env',
+                          side_effect=AssertionError('no sign-in read')), \
+                patch.object(decision.subprocess, 'Popen',
+                             side_effect=AssertionError('no gh start')):
+            result = self.decide()
+        self.assertTrue(result.allowed)
+        self.assertEqual(result.code, MERGE_ALLOWED)

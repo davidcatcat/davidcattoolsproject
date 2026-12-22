@@ -1,9 +1,15 @@
 """Automatic project Task merge decision from the private check record (#2793)."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
+import os
+import re
+import shutil
+import subprocess
 
-from . import formal_review_setting
+from . import ai_github_exec, formal_review_setting
+from .github_check_fetch import GithubCheckFetchError, github_check_read
 from .local_check_runner import STATUS_EXITED, LocalCheckResult, StreamDigest
 from .merge_gate_decision import MERGE_KIND_AUTOMATIC, MergeGateDecision
 from .project_check_store import (
@@ -11,10 +17,12 @@ from .project_check_store import (
     ProjectCheckStoreError,
     load_project_check_record,
 )
+from .project_git_runner import _base_env
 # Use the existing A13.2 join binding without invoking the worktree runner.
 from .project_head_decision import decide_project_merge
 
 PROJECT_MERGE_RECORD_INVALID = 'PROJECT_MERGE_RECORD_INVALID'
+_SAFE_PROGRAM = re.compile(r'/[A-Za-z0-9._/+-]{1,1023}\Z')
 
 
 @dataclass(frozen=True)
@@ -26,6 +34,48 @@ class ProjectMergeDecision(MergeGateDecision):
 
 def _refuse_read(path, max_bytes=None):
     raise OSError
+
+
+def _signed_in_gh():
+    """Return (GH_CONFIG_DIR, verified gh path) or None when unavailable."""
+    verified = ai_github_exec.verified_ai_env()
+    if not isinstance(verified, Mapping):
+        return None
+    config_dir = verified.get('GH_CONFIG_DIR')
+    search = verified.get('PATH')
+    if (type(config_dir) is not str or not os.path.isabs(config_dir) or
+            '\0' in config_dir or '\n' in config_dir):
+        return None
+    program = shutil.which('gh', path=search) if type(search) is str else None
+    if program is None:
+        return None
+    program = os.path.realpath(program)
+    if (_SAFE_PROGRAM.fullmatch(program) is None or not os.path.isfile(program) or
+            not os.access(program, os.X_OK)):
+        return None
+    return config_dir, program
+
+
+def _github_read():
+    """Build the read function for GitHub checks with the closed AI environment."""
+    try:
+        signed_in = _signed_in_gh()
+    except (ai_github_exec.AiIdentityError, OSError):
+        return _refuse_read
+    if signed_in is None:
+        return _refuse_read
+    config, program = signed_in
+    gh_env = _base_env()
+    gh_env.update(GH_CONFIG_DIR=config)
+
+    def popen(argv, **kwargs):
+        command = [program, *argv[1:]] if argv and argv[0] == 'gh' else list(argv)
+        return subprocess.Popen(command, **kwargs)
+
+    try:
+        return github_check_read(gh_env, popen=popen)
+    except GithubCheckFetchError:
+        return _refuse_read
 
 
 def _stored_pass():
@@ -65,9 +115,12 @@ def decide_project_task_merge(*, project, task, head, trust_digest, repository,
     if record.checks != local_names:
         return refused
 
+    read = (_github_read()
+            if any(check.mode == 'github' for check in checks_result.checks)
+            else _refuse_read)
     decision = decide_project_merge(
         checks_result=checks_result, ci_trust=ci_trust, repository=repository,
-        head=head, merge_kind=MERGE_KIND_AUTOMATIC, read=_refuse_read,
+        head=head, merge_kind=MERGE_KIND_AUTOMATIC, read=read,
         formal_review_required=required,
         formal_pass=formal_pass if required else None,
         local_results={entry.check: _stored_pass() for entry in record.entries})

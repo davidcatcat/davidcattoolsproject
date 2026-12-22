@@ -256,7 +256,8 @@ class ModuleBoundaryTest(unittest.TestCase):
                 if any(name.split('.')[-1] == 'github_check_fetch'
                        for name in names):
                     importers.add(path.name)
-        self.assertEqual(importers, {'project_head_decision.py'})
+        self.assertEqual(importers, {
+            'project_head_decision.py', 'project_merge_decision.py'})
 
     def test_module_reads_no_process_environment_and_prints_nothing(self):
         tree = ast.parse(Path(fetch.__file__).read_text(encoding='utf-8'))
