@@ -1,0 +1,220 @@
+# A13.7 readiness on main: the three real runs (#2793)
+
+Readiness note for row A13.7 of the [Roadmap](../../tools/llmtool/ROADMAP.md),
+on main `bbe337ac`. It answers the three questions of the Task in the form of
+[A13.3 on main](a13-3-gap-on-main-2793.md). File names without a folder are in
+`tools/llmtool/llmtool/`. **UNKNOWN** means the deciding code or page was not in
+the read set. This page changes no code, no setting and no other page, and
+decides nothing for the Owner.
+
+State sources for the step tables below are the page named in the command
+column and the stops in section 3; a `ready` state rests on the command and
+page existing and no stop being known.
+
+The three runs are those of the
+[2026-12-12 inventory](a13-requirements-inventory-20261212.md), section 4:
+R1, R2 and R3. R4 exists only if the Owner puts a Codex-only loop in the first
+release. Each run is one real Issue to merged PR in an authorized repository
+with the installed artifact, a different user home and GitHub identity; negative
+gate cases are taken once, where they arise naturally (inventory, section 4).
+The page does not plan beyond that and claims no result for any run not made.
+Where a status page is pinned to an older main than `bbe337ac`, the difference
+was not examined. The status and gap pages read are:
+[A13.4 setup status](a13-4-setup-status.md),
+[A13.3 gap](a13-3-gap-on-main-2793.md) (with its 2026-12-22 state),
+[A13.5 gap](a13-5-gap-on-main-2793.md) (with its 2026-12-22 state),
+[A13.2 check flow](a13-2-check-flow.md),
+[A13.1 O7 update ruling](a13-1-o7-update-ruling.md),
+[A13.6 lifecycle inventory](a13-6-lifecycle-inventory.md),
+[the older A13.7 draft](a13-7-acceptance-plan-draft.md) and
+[the guides](../../docs/guides/a13-4-clean-machine-check.md) named below.
+
+State words in section 1 describe readiness on main, not results:
+
+- **ready**: the command and page exist on main and no stop in section 3 is
+  known for that step in that run.
+- **partly**: some of the step is merged or recorded, but a stop in section 3
+  or an UNKNOWN remains.
+- **stopped**: the step cannot be completed until a stop in section 3 is
+  cleared.
+
+## 1. The three runs, step by step
+
+Install and first-run commands are those of the
+[clean-machine check guide](../guides/a13-4-clean-machine-check.md) Steps 1 to
+7 and the [install guide draft](../guides/a13-install-guide-draft.md). The
+inventory gives only the shape of the real Issue-to-merge work; the read set
+names no end-to-end commands for it. `cli.py` (`parser_for_cli`, `main`,
+`TASK_ACTIONS`) has the `task` command and its actions, but the exact
+Issue-to-merge sequence is UNKNOWN here.
+
+### R1 — Claude only, own machine, local checks, clean install
+
+Inventory section 4 assigns R1: Claude only; own machine only, no remote host
+and no GitHub Actions; local test back end; npm install on a clean machine.
+
+| # | Step | Command or page a user follows | State |
+| --- | --- | --- | --- |
+| 1 | Pack the npm artifact locally | Clean-machine check guide Step 1a: `python3 tools/llmtool/npm/build_tree.py ...`, copy package and launcher files, `python3 tools/llmtool/npm/vendor_yaml.py ...`, `python3 tools/llmtool/npm/pack_manifest.py <tree>`, `npm pack <tree>`; `build_tree.py` `build_tree`, `pack_manifest.py` `write_manifest` named in the A13.4 status merged rows | ready |
+| 2 | Install the packed artifact and start the CLI | Clean-machine check guide Step 1b: `npm install --global --prefix <home>/<prefix> <tarball>`, `llmtool --help`; install guide draft Steps 1 to 3 | partly |
+| 3 | Run first-run setup for Claude only, own machine and local tests | `llmtool setup --plan --user-config <file>`, `llmtool setup --apply --plan-digest <digest> --user-config <file>`, or guided `llmtool setup` (clean-machine check guide Steps 2 to 3); `setup_cli.py` `add_setup_parser`, `run_setup`, `_apply_plan`; optional settings pages in [optional user settings](../guides/optional-user-settings.md) | partly |
+| 4 | Register the project and give consent | Clean-machine check guide Step 4: `llmtool setup --plan --project <key> --project-config <file>`, then `llmtool setup --apply --plan-digest <digest> --project <key> --project-config <file>`; or `llmtool project register <key> --plan --config <file>`, then `--apply --config <file> --plan-digest <hex>` (`project_cli.py` `add_project_parser`, `run_project_register`) | partly |
+| 5 | Check readiness and roles | Clean-machine check guide Step 5: `llmtool doctor`, `llmtool roles`; `cli.py` `main`; `setup_cli.py` `_roles_report`; `roles_cli.py` `role_lines`, `run_roles` named in the A13.4 status | ready |
+| 6 | Configure an independent user's dispatch and Reviewer settings | [Optional user settings](../guides/optional-user-settings.md); install guide draft, "Choose models and roles after setup" and "Where per-user role and account settings live"; `worker_dispatch.py` `_parse_policy`, `user_config_plan.py` `_plan_routes`, `role_config.py` `validate_role_config` named in the A13.5 gap | stopped |
+| 7 | Run one real Issue to merged PR with local checks and the negative gate case that arises | Inventory section 4; page for the end-to-end Task flow not in the read set (commands UNKNOWN); `cli.py` `TASK_ACTIONS`, `main` | stopped |
+| 8 | Uninstall at the end of the lifecycle | Inventory section 4 assigns update, rollback and uninstall to R3, not R1. Path shown by clean-machine check guide Step 7 (`llmtool uninstall-report`) and install guide draft, "Uninstalling" (`npm uninstall '<PACKAGE_NAME>'`); `uninstall_report.py` `run_uninstall_report`, `build_report` | partly |
+
+### R2 — several AIs, remote Developer host, GitHub checks, second project
+
+Inventory section 4 assigns R2: several AIs; Developer on a remote host with
+several hosts and places and the full-host setting; GitHub test back end; a
+second project, isolation and equal Issue numbers, with R1's project.
+
+| # | Step | Command or page a user follows | State |
+| --- | --- | --- | --- |
+| 1 | Pack and install the artifact in a clean home with a different GitHub identity | Clean-machine check guide Steps 1a and 1b; inventory section 4 | partly |
+| 2 | Set up several AIs, hosts and places, and the GitHub test back end | `llmtool setup --plan --user-config <file>` and `llmtool setup --apply --plan-digest <digest> --user-config <file>` (clean-machine check guide Steps 2 to 3; install guide draft Step 5); `user_config_places_plan.py` `plan_extra_files`, `place_catalogue.py` `check_planned_catalogue`, `developer_place_selection.py` `select`, `test_place_selection.py` `read` named in the A13.5 gap | partly |
+| 3 | Register both projects and view them side by side | `llmtool project list` (`project_cli.py` `run_project_list`); `llmtool setup --project ...` or `llmtool project register ...` (clean-machine check guide Step 4; `project_cli.py` `run_project_register`, `setup_cli.py` `_apply_step`); guide [Working on two projects at once](../guides/pm-two-projects-at-once.md) | partly |
+| 4 | Run the real Issue-to-merge work with both projects, several AIs, a remote Developer host with several places and the second host, and GitHub checks | Inventory section 4; [Working on two projects at once](../guides/pm-two-projects-at-once.md); exact end-to-end commands UNKNOWN; `remote_developer_run.py` `run_remote_developer`, `developer_place_selection.py` `select`, `place_run.py` `run`, `test_place_selection.py` `read` named in the A13.5 gap; `cli.py` `TASK_ACTIONS` | stopped |
+| 5 | Take the negative gate cases that arise, including cross-project evidence and wrong selection, and merge | Inventory section 4; A13.2 check flow, "Missing glue"; `merge_gate_decision.py` `decide_merge_gate`; A13.3 gap, "Evidence and credentials of another project are rejected" | stopped |
+| 6 | Uninstall at the end of the lifecycle | Inventory section 4 assigns update, rollback and uninstall to R3, not R2; clean-machine check guide Step 7 and install guide draft, "Uninstalling" | partly |
+
+### R3 — remote test back end, update, rollback and uninstall
+
+Inventory section 4 assigns R3: remote test back end; npm update, rollback and
+uninstall.
+
+| # | Step | Command or page a user follows | State |
+| --- | --- | --- | --- |
+| 1 | Pack and install the artifact in a clean home with a different GitHub identity | Clean-machine check guide Steps 1a and 1b; inventory section 4 | partly |
+| 2 | Set up the remote test back end | `llmtool setup --plan --user-config <file>` and `llmtool setup --apply --plan-digest <digest> --user-config <file>` (clean-machine check guide Steps 2 to 3; install guide draft Step 5); `test_place_selection.py` `read`, `developer_place_selection.py` `select` named in the A13.5 gap | stopped |
+| 3 | Update the installed artifact to a new locally packed version | Command UNKNOWN: `lifecycle_cli.py` `add_lifecycle_parser` offers only `inventory`, `backup`, `check`, `restore` and `_run_action` accepts no other action; A13.1 O7 update ruling, "Reading on main" | stopped |
+| 4 | Roll back to the previous packaged version | Command UNKNOWN; A13.1 O7 update ruling states rollback stays open and refused | stopped |
+| 5 | Run one real Issue to merged PR with the remote test back end and the negative gate case that arises | Inventory section 4; A13.2 check flow, "Missing glue"; exact end-to-end commands UNKNOWN; `cli.py` `TASK_ACTIONS` | stopped |
+| 6 | Interrupt an upgrade and check recovery | Command UNKNOWN; A13.6 row in the Roadmap and A13.6 lifecycle inventory; A13.1 O7 update ruling, "Reading on main" | stopped |
+| 7 | Uninstall and check preserved data | Clean-machine check guide Step 7: `llmtool uninstall-report`; install guide draft, "Uninstalling": `npm uninstall '<PACKAGE_NAME>'`; `lifecycle_cli.py` `add_lifecycle_parser`, `run_lifecycle`; `uninstall_report.py` `run_uninstall_report`, `build_report` | partly |
+
+## 2. The older draft's list of missing pieces, now
+
+Each row is one item of the draft's "Missing pieces before the plan can run"
+([A13.7 acceptance plan draft](a13-7-acceptance-plan-draft.md)).
+
+| # | Draft item | Now on main | Page or function that shows it |
+| --- | --- | --- | --- |
+| 1 | Installable artifact provider | **merged** for the provider code and local pack/install path; clean-machine evidence is Linux only and public npm publication is still missing | [A13.4 setup status](a13-4-setup-status.md), scope and exit-evidence rows (pull requests 4578, 4579, 4581, 4588, 4617; `build_tree.py` `build_tree`, `pack_manifest.py` `write_manifest`, `source_freshness.py` `require_fresh_source`, `install_mode.py` `decide_install_mode`, `artifact_identity.py` `check_artifact_identity`, `artifact_freshness.py` `decide_artifact_freshness`) |
+| 2 | Resolved artifact identity | **merged** for install metadata, manifest and identity checks; public npm integrity and provenance remain UNKNOWN until publication | A13.4 setup status, exit-evidence and "Merged design notes" (pull requests 4579 and 4581; functions named there); [A13 release build draft](../guides/a13-release-build-draft.md), Step 3 |
+| 3 | Setup provider and wizard review | **merged** for the setup command and its guided and non-interactive forms; provider, model and role onboarding is still missing; a setup-wizard review is not named in the read set (UNKNOWN) | A13.4 setup status, scope rows (pull request 4561; `setup_cli.py` `run_setup`, `_apply_plan`, `add_setup_parser`; `setup_guided.py` `run_guided_setup` named there); A13.5 gap, section 1 and section 3 pieces 2 and 4 |
+| 4 | Doctor provider | **merged** | A13.4 setup status, doctor, GitHub identity and roles rows (pull requests 4787 and 4797; `setup_plan.py` `build_setup_plan`; `doctor.py` `_check_github_identity`, `_check_agent_clis`, `_roles_report_json`, `_doctor_json_report` named there; `cli.py` `main`); install guide draft, Step 4 |
+| 5 | Registration and consent provider | **merged** for project registration plan/apply and project listing; the interactive form is not built and refuses; consent record and migration command are not shown in the read set (UNKNOWN) | `project_cli.py` `add_project_parser`, `run_project_register`, `run_project_list`; `setup_cli.py` `_apply_step`, `_apply_plan`; A13.4 setup status, project registration row (pull request 4651, merge `ae919230`; `setup_plan.py` `_project_register_step` named there); `cli.py` `main` registers the consent command, whose module was not read |
+| 6 | Interruption and rerun provider | **still missing**; clean-machine showing and full resumable recovery remain missing or UNKNOWN; tests are merged | A13.4 setup status, interruption recovery rows (pull request 4568; `tests/test_setup_interrupt_recovery_3094.py` `SetupInterruptRecoveryTests`; `setup_cli.py` `_apply_plan`, `run_setup`); clean-machine check guide Step 6b |
+| 7 | `NOT_TESTED` enforcement | **still missing** in the merge path: the pure modules are merged, but they are not wired into a caller | A13.2 check flow, sections 5 and 6 and "Missing glue" items 6 and 7 (`not_tested_record.py` `build_not_tested_record`, `not_tested_gate.py` `build_not_tested_status`, `merge_gate_decision.py` `decide_merge_gate`); open question 5 there |
+| 8 | Second-project isolation provider | **still missing** as a whole; pieces 1 to 3 are merged and pieces 4 and 6 are in work; the Task brief states that pull request 4812 shows two registered projects side by side in a test, but that test was not read (function UNKNOWN) | A13.3 gap, "State on main, 2026-12-22" (pull requests 4794, 4807, 4795, 4810 and 4812; pieces 1 to 7) and section 2; [Working on two projects at once](../guides/pm-two-projects-at-once.md), "What is not shown yet" |
+| 9 | Lifecycle provider | **still missing** for update and rollback; lifecycle inventory, backup, check, restore and the uninstall report are merged | [A13.6 lifecycle inventory](a13-6-lifecycle-inventory.md), "Later state, 2026-12-22" (pull requests 4589, 4596, 4600, 4604, 4609, 4584, 4599 and 4661); `lifecycle_cli.py` `add_lifecycle_parser`, `_run_action`, `run_lifecycle`; `uninstall_report.py` `build_report`, `run_uninstall_report`; [A13.1 O7 update ruling](a13-1-o7-update-ruling.md), opening and "Reading on main" |
+| 10 | Credential-leak screening procedure | **still missing**; no screening method, detector, allowed exception or evidence format is named in the read pages | A13.4 clean-machine check guide, "Rules before you start" (privacy and redaction); `uninstall_report.py` `build_report` reads only names, paths, presence and schema versions and no credential content; A13.5 gap, section 1, GitHub sign-in row (`github_identity_readiness.py` `github_identity_readiness` named there); release build draft, "Non-authorization and release gates" |
+| 11 | Platform evidence | **still missing**; runs 1 to 5 are recorded on fresh Linux ARM64 machines only, macOS is not verified and Linux x86_64 is not named | A13.4 setup status, install and setup exit-evidence rows (run 5 on main `4f978ab2`, issue 3094; supported platforms row `missing`) and "What is still missing before exit evidence" |
+| 12 | Provider status records | **no longer needed** as a missing product piece: the draft recorded a limit of its old read set; current status and gap pages give pull request numbers and merged or in-work states | A13.4 setup status; A13.3 gap, "State on main, 2026-12-22"; A13.5 gap, "State on main, 2026-12-22"; A13.6 lifecycle inventory, "Later state, 2026-12-22"; A13.1 O7 update ruling, "Reading on main" |
+
+## 3. What still stops each run, in order
+
+Tags: **Code** is a code piece or its wiring; **Owner** is an Owner answer;
+**Provide** is an account, repository or machine somebody has to provide;
+**Earlier run** is a run that has to come first. A piece that a gap page lists
+is named by that page and its item number only.
+
+### R1
+
+1. **Code:** A13.2 check-flow note, "Missing glue" items 1 to 7, for wiring
+   project checks to merge evidence (items 1, 3, 5, 6 and 7 serve the local
+   path; item 4 is the remote runner).
+2. **Code:** A13.5 gap, section 3 pieces 2 and 4 (both wait for the Owner).
+3. **Owner:** A13.5 gap, "Questions only the Owner can answer", questions 2
+   and 3; question 1 if a rule-file or sign-in change arises in single-AI mode.
+4. **Provide:** a clean supported machine and a different user home; an
+   authorized repository and its GitHub sign-in; the user's AI CLI and account
+   (A13.4 clean-machine check guide, "Rules before you start" and "Before you
+   start"; inventory section 4). Run 6, with the GitHub sign-in, waits for the
+   Owner (A13.4 setup status, "What is still missing before exit evidence";
+   Task brief).
+5. **Earlier run:** none; R1 is first in inventory section 4.
+
+### R2
+
+1. **Code:** A13.3 gap, section 3 pieces 4, 5 and 6 (piece 4 is in pull
+   request 4810 and piece 6 in pull request 4812, without its sign-in part, as
+   of the A13.3 state; piece 5 waits for the Owner); A13.3 gap, piece 7 comes
+   after those.
+2. **Code:** A13.5 gap, section 3 pieces 2, 4, 5 and 6 (piece 5 follows pull
+   request 4810 and piece 6 is last, per the A13.5 state).
+3. **Code:** A13.2 check-flow note, "Missing glue" items 1 to 7 and "Open
+   questions" 1 to 5, for the GitHub check path and the merge decision.
+4. **Owner:** A13.3 gap, "Questions only the Owner can answer", questions 1 to
+   4; A13.5 gap, questions 2, 3 and 4, and question 1 if a rule-file or
+   sign-in change arises.
+5. **Provide:** a second authorized repository and GitHub account or sign-in;
+   a second clean home on a supported machine; remote Developer hosts with
+   several places and a second host; the AI CLIs and accounts for several AIs
+   (inventory section 4; A13.5 gap, section 1; A13.4 setup status, "What is
+   still missing before exit evidence"). Run 6 and the second repository wait
+   for the Owner (Task brief; A13.4 setup status).
+6. **Earlier run:** R1 must come first, because R2 uses R1's project
+   (inventory section 4).
+
+### R3
+
+1. **Code:** update is not merged: the A13.1 O7 update ruling says the library
+   step is in work and the command follows, neither merged, and rules on
+   update only; rollback stays open and refused there. `lifecycle_cli.py`
+   `add_lifecycle_parser` and `_run_action` have no update or rollback action.
+2. **Code:** A13.2 check-flow note, "Missing glue" item 4 (remote runner and
+   glue), and items 1 to 7 for the merge decision; "Open questions" 4.
+3. **Owner:** release decisions of issue #3182 (names, visibility, licence,
+   publishing rights and GO) before a published npm package is used
+   (inventory section 6 question 4; A13.4 setup status, public npm publication
+   row; A13 release build draft, Step 7). The A13.1 O7 ruling already covers
+   update only; rollback remains open and refused.
+4. **Provide:** a clean supported machine and different user home; an
+   authorized repository and GitHub sign-in; user-owned remote test settings
+   and their backend (inventory section 4; A13.5 gap, section 1, test back end
+   row; A13.4 setup status). The exact remote test provider is UNKNOWN in the
+   read files. Run 6 waits for the Owner (Task brief).
+5. **Earlier run:** none named by inventory section 4 for R3; whether update
+   or rollback requires an artifact from another run is UNKNOWN.
+
+## Questions only the Owner can answer
+
+Nothing here is decided on the Owner's behalf.
+
+1. In single-AI mode, may a same-family Reviewer also perform the security
+   review of rule files, or must rule-file security review stay cross-family?
+   (A13.5 gap, question 1; inventory section 6, question 1)
+2. Must an independent user's local `worker-dispatch.json` keep the Owner as
+   policy decider and the repository issue and pull request evidence URLs, or
+   may a user-owned dispatch format be accepted? (A13.5 gap, question 2)
+3. Which source is authoritative for a new user's `opencode` and `agy`
+   credentials, and is `gw-agent` in scope for independent users or paused by
+   default? (A13.5 gap, question 3)
+4. For A13.5 exit evidence, must a remote-host run with more than one place
+   and a second host be shown for every Developer CLI, or is one CLI enough?
+   (A13.5 gap, question 4)
+5. Which repository is the second one for R2, and are registering it,
+   publishing to it and merging in it allowed? Must both be registered
+   outside repositories, or may llmtool's own repository count as one of the
+   two? (A13.3 gap, questions 1 and 2)
+6. Will both projects use the same GitHub account? If so, is refusing an
+   account that is not the registered one enough for credentials to count as
+   rejected, or must each project have its own sign-in? (A13.3 gap, question
+   3)
+7. Does the Roadmap word "budgets" ask for a spending or token limit for each
+   project, or are the present repair limits and usage on each Task enough?
+   (A13.3 gap, question 4)
+8. Is a Codex-only loop in the first release, which would add the fourth run
+   R4? (inventory section 6, question 2; section 4)
+9. Must Android and iOS stay exit conditions, or may they remain not
+   verified? (inventory section 6, question 3)
+10. What are the release decisions of issue #3182: names, visibility, licence,
+    publishing rights and GO? (inventory section 6, question 4; A13.4 setup
+    status, public npm publication row; A13 release build draft, Step 7)
+11. Which repositories and external mutations are authorized for R1 to R3,
+    and who provides the clean machine, repository and GitHub sign-in that
+    run 6 waits for? (Roadmap A13.1 and A13.7 rows; A13.4 setup status; Task
+    brief; A13.3 gap, question 1)
