@@ -317,7 +317,9 @@ Proposed:
   Manual acceptance is never a check entry, but a separate record per project
   and head. An empty `checks` list means `NOT_TESTED` per head and automatic
   merge is prohibited.
-- An existing project's file is not changed by any designed operation (O7).
+- An existing project's file is changed only by the update of the
+  [O7 ruling](./a13-1-o7-update-ruling.md), and in it only the checks, the
+  declared kind of data (`data_class`) and the allowed providers (O7).
 
 ## 5. Legacy self-development migration
 
@@ -502,7 +504,7 @@ deletion.
 | N17 | Real external write without a valid, unrevoked local authorization record matching the project ID, current trust-record digest and operation class (or, for this repository, the PM-relayed Owner record) (O5 decided) | `PROJECT_EXTERNAL_WRITE_UNAUTHORIZED` (P) |
 | N18 | Pull request base or merge target differs from `target_branch` | `PROJECT_TARGET_BRANCH_MISMATCH` (P) |
 | N19 | Operation needs an approval reference or CI evidence that is not configured, or a validation policy that is not designed | `PROJECT_POLICY_UNCONFIGURED` (P) |
-| N20 | Request to update, re-validate or unregister a project, or to roll back a migration (O7) | `PROJECT_OPERATION_UNSUPPORTED` (P) |
+| N20 | Request to re-validate a project or to roll back a migration (O7) | `PROJECT_OPERATION_UNSUPPORTED` (P) |
 
 ### 6.3 Repository identity
 
@@ -542,7 +544,7 @@ refusal.
 | O4 | Which local Git settings can redirect transport despite matching URLs, and how are they excluded? | External writes stay refused |
 | O5 | **Decided** (section 1): a per-user local authorization record, created only by an explicit interactive confirmation from the human user, bound to one project ID, the digest of that project trust record and named operation classes (branch push, PR write, issue write and merge as separate classes); it lapses when the project trust record changes or the user revokes it, with no fixed time limit; for this repository the PM-relayed Owner record stays the Owner channel. Ruling: [issuecomment-7273924781](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7273924781) | Missing, revoked or stale authorization record refuses (N17) |
 | O6 | **Decided** (sections 4.2, 4.3): each project has a `checks` list, which may be empty; every entry is required in v1 (no optional checks); each entry has a unique `name` and a `mode` (`local`, `github` or `remote`) and exactly one of a `command` (an argument list, no shell, for `local` or `remote`) or a GitHub check-run name (for `github`); `ci_trust` is required only when a `github` check exists and must name a trusted workflow for each such check; the rule of at least one code check and one docs check stays for the legacy self-development project only; manual acceptance is never a check entry but a separate record per project and head; an empty list means `NOT_TESTED` per head and automatic merge is prohibited; for a `github` check the test selection is exactly one unit, the check run itself, named by its check name, its single outcome is the run conclusion (`PASS` to passed, `FAIL` to failed; `PENDING` and `NOT_RUN` give no passed outcome), llmtool makes no claim about tests inside the run, any other selection refuses with the gate selection-mismatch state, and `local` and `remote` checks keep per-test selections. Ruling: [issuecomment-7276861852](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-7276861852), [issuecomment-7288972440](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-7288972440) | Missing required `ci_trust` or unconfigured policy refuses (N19); empty `checks` list yields `NOT_TESTED` per head and prohibits automatic merge |
-| O7 | Design of trust update and re-validation, unregistration, key reuse and migration rollback | Refused (N20); stale or mismatched projects stay refused |
+| O7 | **Decided in part**: update and unregister are ruled on [a13-1-o7-update-ruling.md](./a13-1-o7-update-ruling.md), and their commands are merged by pull requests 4826 and 4834; a key cannot be registered again while the project's folder is there. Re-validation and the rollback of a migration stay **open** | Re-validation and the rollback of a migration are refused (N20); stale or mismatched projects stay refused |
 | O8 | **Answered** (section 5.1): inventory of `trust.load_trust` callers, embedded `_load_trust` copies and allowlisted built-in anchors (`tools/safe-git` is outside `test_owner_literal_guard.py`) | Registration and migration refused (N33) |
 | O9 | **Decided** (section 5.3): no bulk rewrite; a record without a project binding counts as bound to the migrated legacy project only when the three conditions stated in section 5.3 hold, otherwise it refuses `PROJECT_RECORD_UNBOUND` (N34); records created after migration carry the `project_id` explicitly; legacy digest stamps are never recomputed. Ruling: [issuecomment-7276861852](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-7276861852) | Unbound records refuse (N34) |
 | O10 | Do the marker and the legacy separation check need a second anchor against older builds or removal of the registry? | Downgrade or removal is unsupported; no claim that either prevents it |
