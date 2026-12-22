@@ -1289,12 +1289,17 @@ class HighDebugRunBindingTests(unittest.TestCase):
                 self._refuses(_diagnosis([_entry(model_observed=model)]))
 
     def test_claude_model_with_matching_request_passes(self):
-        self._passes(_diagnosis([_entry(model_requested='claude-opus-5-5',
-                                        model_observed='claude-opus-5-5')]))
+        # claude-opus-5-5 entries were stored before Opus 5.6 and stay usable.
+        for model in ('claude-opus-5-5', 'claude-opus-5-6'):
+            with self.subTest(model=model):
+                self._passes(_diagnosis([_entry(model_requested=model,
+                                                model_observed=model)]))
 
     def test_mixed_or_unknown_models_refuse(self):
         for requested, observed in (('gpt-6.1-sol', 'claude-opus-5-5'),
-                                    ('claude-opus-5-5', 'gpt-6.1-sol')):
+                                    ('claude-opus-5-5', 'gpt-6.1-sol'),
+                                    ('claude-opus-5-5', 'claude-opus-5-6'),
+                                    ('claude-opus-5-6', 'claude-opus-5-5')):
             with self.subTest(requested=requested, observed=observed):
                 self._refuses(_diagnosis([_entry(
                     model_requested=requested, model_observed=observed)]))

@@ -14966,7 +14966,8 @@ def _collect_ec2_repair_task_ids(record, new_ids, legacy_ids):
         (new_ids if kind == 'NEW' else legacy_ids).add(repair_task_id)
 
 
-_HIGH_DEBUG_MODELS = frozenset(('gpt-6.1-sol', 'claude-opus-5-5'))
+# claude-opus-5-5 stays for the entries stored before Opus 5.6 (#289).
+_HIGH_DEBUG_MODELS = frozenset(('gpt-6.1-sol', 'claude-opus-5-5', 'claude-opus-5-6'))
 
 
 def _require_bound_high_debug_run(diagnosis_task, high_debug_task, entry,

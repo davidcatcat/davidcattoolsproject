@@ -1741,7 +1741,7 @@ class HighDebugTests(unittest.TestCase):
                              ('UNKNOWN', 'UNKNOWN'))
 
     @staticmethod
-    def _claude_completed(report, *, model='claude-opus-5-5', is_error=False,
+    def _claude_completed(report, *, model='claude-opus-5-6', is_error=False,
                           subtype='success', returncode=0, stderr=b'',
                           api_error_status=None, usage=None):
         payload = {
@@ -1849,8 +1849,8 @@ class HighDebugTests(unittest.TestCase):
         self.assertEqual(len(store.entries), 1)
         entry = store.entries[0]
         self.assertEqual(entry['status'], 'RCA_CONFIRMED')
-        self.assertEqual(entry['model_requested'], 'claude-opus-5-5')
-        self.assertEqual(entry['model_observed'], 'claude-opus-5-5')
+        self.assertEqual(entry['model_requested'], 'claude-opus-5-6')
+        self.assertEqual(entry['model_observed'], 'claude-opus-5-6')
         self.assertEqual(entry['effort_observed'], 'UNKNOWN')
         self.assertEqual(entry['usage'], {'input': 100, 'cached': 20, 'output': 50, 'reasoning': 0})
         self.assertEqual(len(store.events), 1)
@@ -1905,7 +1905,7 @@ class HighDebugTests(unittest.TestCase):
         self.assertEqual(entry['status'], 'RUN_FAILED')
         self.assertEqual(entry['report'], 'HIGH_DEBUG_MODEL_UNVERIFIED')
         self.assertEqual(entry['model_observed'], 'claude-sonnet-4-4')
-        self.assertEqual(entry['model_requested'], 'claude-opus-5-5')
+        self.assertEqual(entry['model_requested'], 'claude-opus-5-6')
         self.assertEqual(entry['usage'], {'input': 100, 'cached': 20, 'output': 50, 'reasoning': 0})
         body = self._poster.call_args.args[1]
         self.assertIn('Refusal code: HIGH_DEBUG_MODEL_UNVERIFIED', body)
@@ -1922,7 +1922,7 @@ class HighDebugTests(unittest.TestCase):
         entry = store.entries[0]
         self.assertEqual(entry['status'], 'RUN_FAILED')
         self.assertEqual(entry['report'], 'HIGH_DEBUG_QUOTA_EXHAUSTED')
-        self.assertEqual(entry['model_requested'], 'claude-opus-5-5')
+        self.assertEqual(entry['model_requested'], 'claude-opus-5-6')
         body = self._poster.call_args.args[1]
         self.assertIn('Refusal code: HIGH_DEBUG_QUOTA_EXHAUSTED', body)
 
