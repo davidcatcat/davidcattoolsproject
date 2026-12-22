@@ -249,12 +249,26 @@ requested steps `not_attempted`).
   enables one only by their own explicit policy change; an existing
   `worker-dispatch.json` is kept unchanged.
 - `developer_routes` (required object) — plans `developer-routes.json`
-  (`user_config_plan.py` `_plan_routes`, creating the minimal `agy` route when
-  absent or updating declared fields when present without adding routes):
+  (`user_config_plan.py` `_plan_routes` and `_apply_routes`). When
+  `developer-routes.json` is absent, it creates the file with the required
+  `agy` route plus any optional `claude` or `opencode` route named in the
+  input; when `developer-routes.json` is present, it updates declared fields
+  and adds `claude` or `opencode` if absent, while keeping every other route
+  and untouched key:
   - `agy` (required object): `default_model` (string), `default_effort`
     (string), and optional `limits` (object with optional integer keys
     `default_timeout`, `max_timeout`, `max_diff_bytes`, `max_task_paths`,
     `max_prompt_bytes`).
+  - `claude` (optional object): `default_model` (string), `default_effort`
+    (string), and optional `limits` (same optional integer keys as `agy`).
+    When `claude` is not yet in `developer-routes.json`, `setup` adds it with
+    `executable: "claude"`, `denied_dirs: [".claude"]`, and
+    `state_dirs: {"policy": "private-temp-only"}` (`user_config_plan.py`
+    `_new_route_entry`).
+  - `opencode` (optional object): `default_model` (string), `default_effort`
+    (string), and optional `limits` (same optional integer keys as `agy`).
+    When `opencode` is not yet in `developer-routes.json`, `setup` adds it
+    with `executable: "opencode"` (`user_config_plan.py` `_new_route_entry`).
   - `gw-agent` (optional object): `profile` (object with `auth_env` [nullable
     string], `adapter` [string], `base_url` [string], `context_cap_tokens`
     [integer], `max_output_tokens` [integer], `allowed_data_classes` [string
@@ -262,6 +276,18 @@ requested steps `not_attempted`).
     `SYNTHETIC` and `PUBLIC_REPO` strings]). Planned only when
     `developer-routes.json` already has a `gw-agent` route; otherwise refuses
     with `USER_CONFIG_PLAN_ROUTE_ABSENT`.
+- `roles` (optional object) — plans the `roles` registry in
+  `developer-routes.json` for the five Reviewer and Debug roles
+  (`codex-reviewer`, `claude-reviewer`, `agy-reviewer`, `codex-debug`,
+  `claude-debug`) (`user_config_plan.py` `ROLE_MODELS_DECLARATION` and
+  `_apply_routes`). Each named role object has required `default_model`
+  (string) and optional `timeout` (integer). When `developer-routes.json` is
+  absent or has no `roles` section yet, the input `roles` object must name
+  all five roles together (otherwise `setup` refuses with
+  `USER_CONFIG_PLAN_INPUT_INVALID`). When `developer-routes.json` already has
+  a `roles` section, naming even a single role is enough: only the named
+  roles' `default_model` (and `timeout`, if given) change, and the other roles
+  and keys stay as they are.
 - `single_ai_mode` (optional boolean) — when present, requires the resolved
   configuration directory to be `<home>/.config/llmtool` (otherwise refuses with
   `USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH`) and plans
@@ -275,7 +301,14 @@ requested steps `not_attempted`).
   `places.json` catalogue, and plans `deployment.json` in
   `user_config_places_plan.py` `plan_extra_files`.
 
-**Example user-config input document (synthetic values only):**
+Naming a route in `developer_routes` or a role in `roles` starts no AI and
+allows no Worker: for a new user, `user_config_plan.py` `_plan_policy` creates
+`worker-dispatch.json` with every Worker paused until the user explicitly
+allows it, and an existing `worker-dispatch.json` is kept unchanged. A real run
+of `llmtool setup` with the `claude`, `opencode`, and `roles` input fields is
+not recorded yet.
+
+**Smallest user-config input document (synthetic values only):**
 
 ```json
 {
@@ -299,6 +332,60 @@ requested steps `not_attempted`).
 }
 ```
 
+**Complete user-config input document with `agy`, `claude`, `opencode`, and all five roles (synthetic values only):**
+
+```json
+{
+  "schema_version": 1,
+  "repository": {
+    "slug": "example-org/example-repo",
+    "dispatch_issue": 1,
+    "dispatch_evidence_pr": 2
+  },
+  "policy": {
+    "evidence_ref": "https://github.com/example-org/example-repo/issues/1#issuecomment-1",
+    "decided_at": "2026-01-01"
+  },
+  "developer_routes": {
+    "agy": {
+      "default_model": "gemini-example",
+      "default_effort": "medium"
+    },
+    "claude": {
+      "default_model": "claude-example",
+      "default_effort": "high"
+    },
+    "opencode": {
+      "default_model": "example-provider/claude-example",
+      "default_effort": "medium"
+    }
+  },
+  "roles": {
+    "codex-reviewer": {
+      "default_model": "gpt-example",
+      "timeout": 10800
+    },
+    "claude-reviewer": {
+      "default_model": "claude-example",
+      "timeout": 10800
+    },
+    "agy-reviewer": {
+      "default_model": "claude-example",
+      "timeout": 10800
+    },
+    "codex-debug": {
+      "default_model": "gpt-example",
+      "timeout": 10800
+    },
+    "claude-debug": {
+      "default_model": "claude-example",
+      "timeout": 10800
+    }
+  },
+  "single_ai_mode": false
+}
+```
+
 **Refusals:**
 
 - `LLMTOOL_CORE_MISSING` — `Reinstall the llmtool package.`
@@ -309,16 +396,49 @@ requested steps `not_attempted`).
   or `doctor` readiness reported required failures (`setup_cli.py` `run_setup`).
 - `SETUP_CLI_PLAN_DIGEST_MISMATCH` — `--plan-digest` does not match the rebuilt
   plan (`setup_cli.py` `run_setup`).
-- Step-level plan or apply refusals (such as `USER_CONFIG_PLAN_INPUT_INVALID`,
-  `USER_CONFIG_PLAN_ROUTE_ABSENT`, `USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH`,
-  `USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH`, or
-  `SETUP_PLAN_READER_NOT_SCOPED`) are reported on the failing step.
+- Step-level plan or apply refusals are reported on the failing step. For
+  wrong values in the `developer_routes` or `roles` input fields, `setup`
+  answers with:
+  - `USER_CONFIG_PLAN_INPUT_INVALID` (`user_config_plan.py` `_check_value`,
+    `_apply_routes`) — wrong type, missing required key, unknown key, unknown
+    role name, or fewer than all five roles when `developer-routes.json` has
+    no `roles` section yet. Fix the input JSON structure or include all five
+    roles, then re-run `llmtool setup --plan`.
+  - `ROUTE_CONFIG_INVALID` (`developer_routes/__init__.py` `load_route_config`,
+    called from `user_config_plan.py` `_route_loader_check`) — a model ID,
+    `default_effort`, `limits`, or `timeout` value is not accepted for that
+    route or role family (or an existing `developer-routes.json` has invalid
+    structure). Fix the model ID, effort, limits, or timeout to match the
+    route or role family rules below, then re-run `llmtool setup --plan`.
+  - `USER_CONFIG_PLAN_ROUTE_ABSENT` (`user_config_plan.py` `_apply_routes`) —
+    `developer_routes.gw-agent` was given when `developer-routes.json` does not
+    already have a `gw-agent` route. Remove `gw-agent` from the input or add
+    the full `gw-agent` route by hand first.
+  - `USER_OVERRIDE_INVALID` (`user_config_plan.py` `_check_routes_size`,
+    `_read_routes`) — adding routes or roles makes `developer-routes.json`
+    exceed `resource_locator.MAX_RESOURCE_BYTES`, or the existing file is not a
+    private regular file. Shorten `developer-routes.json` or fix its file type
+    and permissions, then re-run `llmtool setup --plan`.
+  - Other step-level refusals include
+    `USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH`,
+    `USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH`, and
+    `SETUP_PLAN_READER_NOT_SCOPED`.
 
 ## Choose models and roles after setup
 
-### What setup writes and what stays open
+### What setup writes and what stays by hand
 
-When you finish `llmtool setup --apply`, it creates or updates `developer-routes.json` with only the `agy` route (and updates an existing `gw-agent` profile if one is already there). It does not add `claude`, `gw-agent`, or `opencode`, does not write the `roles` section for Reviewer and Debug roles, and does not create `config.yaml` for per-user role or account overrides.
+Through `--user-config` in `llmtool setup` (Step 5), you can configure `agy`, `claude`, and `opencode` in `developer-routes.json` and set `default_model` and `timeout` for the five Reviewer and Debug roles (`codex-reviewer`, `claude-reviewer`, `agy-reviewer`, `codex-debug`, `claude-debug`), as well as update the `profile` of a `gw-agent` route that is already in `developer-routes.json` (`user_config_plan.py` `_apply_routes`).
+
+When `developer-routes.json` already exists, `setup` updates only the fields declared in your input file; any existing routes (such as `gw-agent`), unmentioned roles, and untouched keys (such as `remote_test_timeout`, `allowed_models`, or unknown keys) keep their values (`user_config_plan.py` `_apply_routes`).
+
+Naming a route or a role in `developer-routes.json` starts no AI and allows no Worker: every Worker of a new user stays `PAUSED` in `worker-dispatch.json` (`user_config_plan.py` `_plan_policy`, `policy_template.py` `build_all_paused_policy`) until the user explicitly allows it, and an existing `worker-dispatch.json` is kept unchanged. A real run of `llmtool setup` with the `claude`, `opencode`, and `roles` input fields is not recorded yet.
+
+What `setup` **cannot** write—and what stays by hand—is:
+
+- Adding a new `gw-agent` route when `developer-routes.json` does not already have one (`user_config_plan.py` `_apply_routes` refuses with `USER_CONFIG_PLAN_ROUTE_ABSENT`).
+- Setting `allowed_models` on any route or role, or setting `remote_test_timeout` in `developer-routes.json`.
+- Creating or editing `config.yaml` for `accounts` and per-role `roles.<role>` overrides (such as `account`, `provider`, `provider_profile`, `model`, or `effort`, including `codex-developer`).
 
 Run `llmtool roles` to see what is already resolved and what is still open:
 
@@ -326,7 +446,7 @@ Run `llmtool roles` to see what is already resolved and what is still open:
 llmtool roles
 ```
 
-After a minimal setup, `llmtool roles` exits `1` and prints `ERROR` lines for the roles whose route or registry entry is not configured yet (such as `claude-developer`, the Reviewer roles, and the Debug roles).
+After a minimal setup with only `agy` in `developer-routes.json`, `llmtool roles` exits `1` and prints `ERROR` lines for the roles whose route or registry entry is not configured yet (such as `claude-developer`, the Reviewer roles, and the Debug roles). After a setup whose `--user-config` input also includes `claude`, `opencode`, and all five `roles`, those routes and the five Reviewer and Debug roles are present in `developer-routes.json`.
 
 ### The two configuration files and where they live
 
@@ -337,7 +457,7 @@ Both files live in your user configuration folder:
 
 The two files are:
 
-1. **`developer-routes.json`** — defines Developer routes (`agy`, `claude`, `gw-agent`, `opencode`) and the `roles` registry for Reviewer and Debug roles. `llmtool setup` writes only the `agy` route (and updates an existing `gw-agent` profile); you edit this file yourself to add other routes or the `roles` section. A valid `developer-routes.json` in your user configuration folder overrides any shipped default, and an invalid file refuses fail-closed without falling back.
+1. **`developer-routes.json`** — defines Developer routes (`agy`, `claude`, `gw-agent`, `opencode`) and the `roles` registry for Reviewer and Debug roles. `llmtool setup` can create and update `agy`, `claude`, `opencode`, `roles`, and an existing `gw-agent` profile; you edit this file by hand for a new `gw-agent` route, `allowed_models`, or `remote_test_timeout`. A valid `developer-routes.json` in your user configuration folder overrides any shipped default, and an invalid file refuses fail-closed without falling back.
 2. **`config.yaml`** — optional per-user YAML file (at most 64 KiB, strict YAML with no aliases or duplicate keys) for `accounts` and per-role overrides under `roles`. `llmtool setup` never writes `config.yaml`; you create and edit it yourself.
 
 Both files must be regular files (not symlinks) inside a real, non-symlink user configuration directory owned by you.
@@ -346,7 +466,7 @@ Both files must be regular files (not symlinks) inside a real, non-symlink user 
 
 ### Add a Developer route
 
-In `developer-routes.json`, the top-level object requires `schema_version` (`1`) and `routes`, and optionally accepts `roles` and `remote_test_timeout` (integer `1` to `3600`, default `1800`). `routes` must contain `agy` and may also contain `claude`, `gw-agent`, and `opencode`:
+You can add `agy`, `claude`, and `opencode` (and update an existing `gw-agent` profile) through `llmtool setup` (Step 5), or edit `developer-routes.json` by hand for a new `gw-agent` route, `allowed_models`, or `remote_test_timeout`. In `developer-routes.json`, the top-level object requires `schema_version` (`1`) and `routes`, and optionally accepts `roles` and `remote_test_timeout` (integer `1` to `3600`, default `1800`). `routes` must contain `agy` and may also contain `claude`, `gw-agent`, and `opencode`:
 
 | Route | Required fields | Allowed values | Program required |
 |---|---|---|---|
@@ -366,7 +486,7 @@ Do not add `remote_commands` to the `claude` route; that key is retired and refu
 
 ### Choose models for the five Reviewer and Debug roles
 
-To configure the Reviewer and Debug roles, add a top-level `roles` object in `developer-routes.json`. When `roles` is present, it must include **all five** canonical roles:
+You can set `default_model` and `timeout` for the Reviewer and Debug roles through `llmtool setup --user-config` (Step 5), or add and edit the top-level `roles` object in `developer-routes.json` by hand (including `allowed_models`). When `roles` is present in `developer-routes.json`, it must include **all five** canonical roles:
 
 - **`codex-reviewer`** and **`codex-debug`**: Codex/GPT family (`gpt-...` or `codex-...`, lower-case, no provider prefix, and no `claude` or `anthropic` marker).
 - **`claude-reviewer`**, **`agy-reviewer`**, and **`claude-debug`**: Claude family (`claude-...`, lower-case, no provider prefix, and no `gpt`, `codex`, or `openai` marker).
