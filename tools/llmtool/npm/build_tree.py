@@ -12,6 +12,7 @@ import sys
 
 ALLOWLIST_PATTERNS = (
     'llmtool/**/*.py',
+    'llmtool/project_cards/*.md',
     'llmtool/skills/*/SKILL.md',
     'scripts/claude_bg_dispatch.py',
     'scripts/d6_worktree_lifecycle.py',
@@ -30,6 +31,8 @@ _EXCLUDED_DIR_NAMES = frozenset(('__pycache__', 'tests', 'build', 'dist'))
 _EXCLUDED_DIR_SUFFIXES = ('.egg-info',)
 _REQUIRED_FILES = (
     'llmtool/__init__.py',
+    'llmtool/project_cards/common-core.md',
+    'llmtool/project_cards/developer.md',
     'scripts/claude_bg_dispatch.py',
     'scripts/d6_worktree_lifecycle.py',
     'treeguard/treeguard/__init__.py',

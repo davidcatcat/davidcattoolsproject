@@ -85,6 +85,10 @@ def _create_synthetic_tree(root):
     _write_file(root / 'llmtool' / 'core.py', 'VALUE = 1\n')
     _write_file(root / 'llmtool' / 'subpkg' / '__init__.py', '')
     _write_file(root / 'llmtool' / 'subpkg' / 'helper.py', 'def ping():\n    return "ok"\n')
+    _write_file(root / 'llmtool' / 'project_cards' / 'common-core.md', '# Common core\n')
+    _write_file(root / 'llmtool' / 'project_cards' / 'developer.md', '# Developer\n')
+    _write_file(root / 'llmtool' / 'project_cards' / 'notes.txt', 'ignore me\n')
+    _write_file(root / 'llmtool' / 'project_cards' / 'nested' / 'extra.md', '# Nested\n')
     _write_file(root / 'llmtool' / 'skills' / 'alpha' / 'SKILL.md', '# Alpha\n')
     _write_file(root / 'llmtool' / 'skills' / 'alpha' / 'notes.txt', 'ignore me\n')
     _write_file(root / 'llmtool' / 'skills' / 'nested' / 'deep' / 'SKILL.md', '# Too deep\n')
@@ -206,6 +210,8 @@ class BuildTreeTests(unittest.TestCase):
             expected = [
                 'python/llmtool/__init__.py',
                 'python/llmtool/core.py',
+                'python/llmtool/project_cards/common-core.md',
+                'python/llmtool/project_cards/developer.md',
                 'python/llmtool/scripts/claude_bg_dispatch.py',
                 'python/llmtool/scripts/d6_worktree_lifecycle.py',
                 'python/llmtool/skills/alpha/SKILL.md',
@@ -247,6 +253,8 @@ class BuildTreeTests(unittest.TestCase):
             self.assertEqual(written_a, written_b)
             self.assertEqual(written_a, sorted(written_a))
             self.assertIn('python/llmtool/__init__.py', written_a)
+            self.assertIn('python/llmtool/project_cards/common-core.md', written_a)
+            self.assertIn('python/llmtool/project_cards/developer.md', written_a)
             self.assertIn('python/llmtool/scripts/d6_worktree_lifecycle.py', written_a)
             self.assertIn('python/llmtool/scripts/claude_bg_dispatch.py', written_a)
             self.assertIn('python/policy.json', written_a)
@@ -707,6 +715,32 @@ class BuildTreeTests(unittest.TestCase):
                 Path(proc.stdout.strip()).resolve(),
                 (out / 'python' / 'treeguard').resolve(),
             )
+
+    def test_missing_project_card_refuses_before_write(self):
+        for card_name in ('common-core.md', 'developer.md'):
+            with self.subTest(card=card_name), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp).resolve()
+                src = tmp_path / 'src_llmtool'
+                out = tmp_path / 'out'
+                _create_synthetic_tree(src)
+                (src / 'llmtool' / 'project_cards' / card_name).unlink()
+                with self.assertRaises(build_tree_mod.BuildTreeError):
+                    build_tree_mod.build_tree(src, out)
+                self.assertFalse(out.exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            repo, src, _ = _create_git_repo(tmp_path)
+            (src / 'llmtool' / 'project_cards' / 'developer.md').unlink()
+            _run_git(repo, 'add', '-A')
+            _commit(repo, 'remove developer project card')
+            removed_commit = _run_git(
+                repo, 'rev-parse', 'HEAD'
+            ).decode('ascii').strip()
+            out = tmp_path / 'commit_out'
+            with self.assertRaises(build_tree_mod.BuildTreeError):
+                build_tree_mod.build_tree(src, out, commit=removed_commit)
+            self.assertFalse(out.exists())
 
 
 if __name__ == '__main__':

@@ -37,8 +37,9 @@ _SCAN_DIRS = ('llmtool', 'scripts')
 _NPM_PYTHON_DIR = 'npm'
 _SCAN_FILES = ('llmtool.py',)
 _SKIP_PARTS = frozenset(('__pycache__',))
-# Packed skill files use the same pattern as npm/build_tree.py, not a name list.
+# Packed skill and project-card files use the same patterns as npm/build_tree.py, not a name list.
 _PACKED_SKILL_GLOB = 'llmtool/skills/*/SKILL.md'
+_PACKED_PROJECT_CARD_GLOB = 'llmtool/project_cards/*.md'
 # Other files packed into the npm package. policy.json is also packed by
 # npm/build_tree.py, but another guard covers it, so it is left out here.
 _NPM_FILES = ('npm/bin/llmtool.js', 'npm/package.json')
@@ -154,10 +155,11 @@ def production_files(root=_LLMTOOL_ROOT):
             if _SKIP_PARTS.intersection(relative.parts) or not path.is_file():
                 continue
             found.append((_TREEGUARD_REPO_PREFIX + relative.as_posix(), path))
-    for path in root.glob(_PACKED_SKILL_GLOB):
-        if path.is_file():
-            relative = path.relative_to(root)
-            found.append((_REPO_PREFIX + relative.as_posix(), path))
+    for glob_pattern in (_PACKED_SKILL_GLOB, _PACKED_PROJECT_CARD_GLOB):
+        for path in root.glob(glob_pattern):
+            if path.is_file():
+                relative = path.relative_to(root)
+                found.append((_REPO_PREFIX + relative.as_posix(), path))
     for name in (*_SCAN_FILES, *_NPM_FILES):
         path = root / name
         if path.is_file():
@@ -174,6 +176,8 @@ class OwnerLiteralGuardTest(unittest.TestCase):
         self.assertIn(_D6_LIFECYCLE, scanned)
         self.assertIn('tools/treeguard/treeguard/__init__.py', scanned)
         self.assertIn('tools/treeguard/treeguard/__main__.py', scanned)
+        self.assertIn('tools/llmtool/llmtool/project_cards/common-core.md', scanned)
+        self.assertIn('tools/llmtool/llmtool/project_cards/developer.md', scanned)
         for rel in scanned:
             self.assertFalse(rel.startswith(('tools/llmtool/tests/',
                                              'tools/llmtool/eval/',
@@ -221,6 +225,15 @@ class OwnerLiteralGuardTest(unittest.TestCase):
                 'verify-legacy',
                 text,
                 f'{rel} contains a verify-legacy subcommand reference')
+
+    def test_project_cards_exist_and_fit_within_10_kib(self):
+        cards_dir = _LLMTOOL_ROOT / 'llmtool' / 'project_cards'
+        common_core = cards_dir / 'common-core.md'
+        developer = cards_dir / 'developer.md'
+        self.assertTrue(common_core.is_file(), common_core)
+        self.assertTrue(developer.is_file(), developer)
+        total_bytes = len(common_core.read_bytes()) + len(developer.read_bytes())
+        self.assertLessEqual(total_bytes, 10 * 1024)
 
 
 class FindHitsTest(unittest.TestCase):
