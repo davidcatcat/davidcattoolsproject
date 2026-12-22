@@ -255,6 +255,8 @@ class PackageMetadataTests(unittest.TestCase):
         self.assertEqual(package['name'], 'llmtool-placeholder')
         self.assertEqual(package['version'], '0.0.0-placeholder')
         self.assertIs(package['private'], True)
+        self.assertEqual(package['engines'], {'node': '>=20'})
+        self.assertEqual(package['os'], ['darwin', 'linux'])
         self.assertEqual(package['bin'], {'llmtool': 'bin/llmtool.js'})
         self.assertEqual(package['files'], ['bin', 'python_bootstrap.py', 'python',
                                             'artifact-manifest.json'])
