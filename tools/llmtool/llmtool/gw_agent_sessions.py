@@ -148,16 +148,17 @@ def _classify_single_home(
                 try:
                     listed = store.task_listed(root_task_id)
                 except Exception:
-                    existence_unknown = True
+                    return 'OPEN'
                 else:
                     if listed:
                         task_exists = True
                     else:
                         all_ids = _cached_all_task_ids(store, all_task_ids_cache)
                         if all_ids is None:
-                            existence_unknown = True
+                            return 'OPEN'
                         elif root_task_id in all_ids:
-                            task_exists = True
+                            # Stored for another project: open here, not an orphan.
+                            return 'OPEN'
                         else:
                             is_orphan = True
             else:
@@ -171,9 +172,10 @@ def _classify_single_home(
             elif root_task_id not in task_ids:
                 all_ids = _cached_all_task_ids(store, all_task_ids_cache)
                 if all_ids is None:
-                    existence_unknown = True
+                    return 'OPEN'
                 elif root_task_id in all_ids:
-                    task_exists = True
+                    # Stored for another project: open here, not an orphan.
+                    return 'OPEN'
                 else:
                     is_orphan = True
             else:
