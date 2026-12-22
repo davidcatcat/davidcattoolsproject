@@ -15,6 +15,7 @@ ALLOWLIST_PATTERNS = (
     'llmtool/skills/*/SKILL.md',
     'scripts/claude_bg_dispatch.py',
     'scripts/d6_worktree_lifecycle.py',
+    'treeguard/treeguard/**/*.py',
     'policy.json',
     'pyproject.toml',
 )
@@ -31,9 +32,12 @@ _REQUIRED_FILES = (
     'llmtool/__init__.py',
     'scripts/claude_bg_dispatch.py',
     'scripts/d6_worktree_lifecycle.py',
+    'treeguard/treeguard/__init__.py',
+    'treeguard/treeguard/__main__.py',
     'policy.json',
     'pyproject.toml',
 )
+_TREEGUARD_PACKAGE_DIR = 'treeguard/treeguard'
 _FILE_MODE = 0o644
 _DIR_MODE = 0o755
 
@@ -135,12 +139,11 @@ def _is_excluded_dir(name):
     return name in _EXCLUDED_DIR_NAMES or name.endswith(_EXCLUDED_DIR_SUFFIXES)
 
 
-def _collect_tree_files(root_dir, subdir_name):
-    base = root_dir / subdir_name
-    _require_real_dir(base, f'source {subdir_name} directory')
+def _collect_tree_files(base, logical_prefix):
+    _require_real_dir(base, f'source {logical_prefix} directory')
 
     collected = []
-    stack = [(base, (subdir_name,))]
+    stack = [(base, tuple(PurePosixPath(logical_prefix).parts))]
     while stack:
         current_dir, rel_parts = stack.pop()
         with os.scandir(current_dir) as entries:
@@ -288,6 +291,15 @@ def _require_commit_directory(repo_root, commit, rel_path, name):
         )
 
 
+def _treeguard_commit_base(prefix):
+    if not prefix:
+        return _TREEGUARD_PACKAGE_DIR
+    parent = PurePosixPath(prefix).parent
+    if parent == PurePosixPath('.'):
+        return _TREEGUARD_PACKAGE_DIR
+    return (parent / _TREEGUARD_PACKAGE_DIR).as_posix()
+
+
 def _collect_commit_files(repo_root, source_resolved, commit):
     commit = _require_exact_commit(repo_root, commit)
     prefix = _commit_source_prefix(repo_root, source_resolved)
@@ -298,6 +310,10 @@ def _collect_commit_files(repo_root, source_resolved, commit):
     ]
     for name, git_base in zip(source_bases, git_bases):
         _require_commit_directory(repo_root, commit, git_base, name)
+    treeguard_git_base = _treeguard_commit_base(prefix)
+    _require_commit_directory(
+        repo_root, commit, treeguard_git_base, _TREEGUARD_PACKAGE_DIR
+    )
     git_top_level = [
         f'{prefix}/{name}' if prefix else name
         for name in _TOP_LEVEL_FILES
@@ -306,16 +322,22 @@ def _collect_commit_files(repo_root, source_resolved, commit):
     proc = _run_git(
         repo_root,
         ['ls-tree', '-r', '-t', '-z', '--full-tree', commit, '--',
-         *git_bases, *git_top_level],
+         *git_bases, treeguard_git_base, *git_top_level],
     )
     if proc.returncode != 0:
         raise CommitBuildError('cannot read the commit tree')
 
     raw_entries = _parse_git_tree(proc.stdout)
     prefix_token = f'{prefix}/' if prefix else ''
+    treeguard_token = f'{treeguard_git_base}/'
     entries = {}
     for path, entry in raw_entries.items():
-        if prefix_token:
+        if path.startswith(treeguard_token):
+            rel_path = (
+                f'{_TREEGUARD_PACKAGE_DIR}/'
+                f'{path[len(treeguard_token):]}'
+            )
+        elif prefix_token:
             if path == prefix:
                 continue
             if not path.startswith(prefix_token):
@@ -336,7 +358,7 @@ def _collect_commit_files(repo_root, source_resolved, commit):
         children.setdefault(parent, []).append((parts[-1], path, mode, kind, oid))
 
     collected = []
-    stack = list(source_bases)
+    stack = [*source_bases, _TREEGUARD_PACKAGE_DIR]
     while stack:
         current = stack.pop()
         for name, rel_path, mode, kind, oid in sorted(
@@ -412,9 +434,16 @@ def build_tree(source_dir, output_dir, commit=None):
         source_resolved = source_path.resolve()
         _validate_output_dir(output_path, source_resolved)
 
+        treeguard_root = source_path.parent / 'treeguard'
+        _require_real_dir(treeguard_root, 'source treeguard directory')
         matched = []
-        matched.extend(_collect_tree_files(source_path, 'llmtool'))
-        matched.extend(_collect_tree_files(source_path, 'scripts'))
+        matched.extend(_collect_tree_files(source_path / 'llmtool', 'llmtool'))
+        matched.extend(_collect_tree_files(source_path / 'scripts', 'scripts'))
+        matched.extend(
+            _collect_tree_files(
+                treeguard_root / 'treeguard', _TREEGUARD_PACKAGE_DIR
+            )
+        )
         matched.extend(_collect_top_level_files(source_path))
         matched_by_src = {src_rel: src_file for src_rel, src_file in matched}
     else:
