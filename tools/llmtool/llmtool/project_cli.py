@@ -1,4 +1,4 @@
-"""CLI handlers for ``project list`` and ``project register``.
+"""CLI handlers for ``project list``, ``register`` and ``update``.
 
 For ``list``, the registry and each project's trust bytes come only from
 ``project_files_read``; the rows come only from
@@ -14,6 +14,9 @@ delegates to ``project_register_plan`` and writes nothing.  The apply form
 current inputs and commits it through ``project_register_commit``, passing
 the given digest as the explicit confirmation.  Neither form prompts or
 needs a terminal.
+
+``project update`` has the same two forms for a change of a registered
+project's settings; both delegate to ``project_settings_update``.
 """
 
 from __future__ import annotations
@@ -32,6 +35,10 @@ PROJECT_REGISTRY_MISSING = "PROJECT_REGISTRY_MISSING"
 PROJECT_OPERATION_UNSUPPORTED = "PROJECT_OPERATION_UNSUPPORTED"
 PROJECT_INPUT_REQUIRED = "PROJECT_INPUT_REQUIRED"
 
+_UPDATE_INCOMPLETE_HINT = (
+    "llmtool: plan and confirm the same update again; every command refuses "
+    "this project until then")
+
 # A malformed or oversized trust file is refused by the reader before its
 # bytes are returned.  These synthetic byte strings let the listing report
 # the same fixed code in that key's row without reading the file again.
@@ -39,10 +46,25 @@ _MALFORMED_SENTINEL = b"\xff"
 _TOO_LARGE_SENTINEL = b"\x00" * (project_files_read.MAX_FILE_BYTES + 1)
 
 
+def _add_plan_and_apply_forms(parser, config_help):
+    """Add the key and the options that ``register`` and ``update`` share."""
+    parser.add_argument("key", nargs="?", help="project key")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--plan", action="store_true", help="print the plan; write nothing")
+    mode.add_argument(
+        "--apply", action="store_true",
+        help="apply the plan confirmed by --plan-digest")
+    parser.add_argument("--config", help=config_help)
+    parser.add_argument(
+        "--plan-digest",
+        help="digest of the plan confirmed by --apply")
+
+
 def add_project_parser(subparsers):
-    """Add the ``project`` group with its read-only ``list`` action."""
+    """Add the ``project`` group: ``list``, ``register`` and ``update``."""
     parser = subparsers.add_parser(
-        "project", help="Inspect registered projects offline")
+        "project", help="List, register and update projects")
     actions = parser.add_subparsers(dest="action", required=True)
     listing = actions.add_parser(
         "list", help="List registered projects offline and read-only")
@@ -50,17 +72,10 @@ def add_project_parser(subparsers):
         "--json", action="store_true", help="output version-1 JSON")
     register = actions.add_parser(
         "register", help="Plan or apply a project registration")
-    register.add_argument("key", nargs="?", help="project key")
-    mode = register.add_mutually_exclusive_group()
-    mode.add_argument(
-        "--plan", action="store_true", help="print the plan; write nothing")
-    mode.add_argument(
-        "--apply", action="store_true",
-        help="apply the plan confirmed by --plan-digest")
-    register.add_argument("--config", help="explicit trust values file")
-    register.add_argument(
-        "--plan-digest",
-        help="digest of the plan confirmed by --apply")
+    _add_plan_and_apply_forms(register, "explicit trust values file")
+    update = actions.add_parser(
+        "update", help="Plan or apply a change of a project's settings")
+    _add_plan_and_apply_forms(update, "file with the new settings values")
     return parser
 
 
@@ -237,6 +252,53 @@ def run_project_register(args, *, home=None, **seams):
     return _refusal(TrustError(PROJECT_INPUT_REQUIRED))
 
 
+def run_project_update(args, *, home=None):
+    """Run ``project update``; the plan and apply forms never prompt.
+
+    ``--plan --config`` prints the plan and writes nothing.  ``--apply
+    --config --plan-digest`` builds the plan from the current inputs and
+    commits it with the supplied digest as the confirmed one.  Results and
+    exit codes are those of ``run_project_register``; the refusal for an
+    incomplete update has a second fixed line that says how to complete it.
+    ``home`` is a keyword argument for tests.
+    """
+    if args.plan:
+        if args.config is None or args.plan_digest is not None:
+            return _usage_error()
+    elif args.apply:
+        if args.config is None or args.plan_digest is None:
+            return _usage_error()
+    elif args.config is not None or args.plan_digest is not None:
+        return _usage_error()
+    else:
+        return _refusal(TrustError(PROJECT_INPUT_REQUIRED))
+
+    # Imported here so that ``project list`` does not load the library.
+    from . import project_settings_update
+
+    if home is None:
+        home = os.path.expanduser("~")
+    try:
+        plan = project_settings_update.build_settings_update_plan(
+            args.key, args.config, home=home)
+        if args.plan:
+            print(plan.text)
+            return 0
+        result = project_settings_update.commit_settings_update_plan(
+            plan, args.plan_digest, args.config, home=home)
+    except project_settings_update.SettingsUpdateError as error:
+        status = _refusal(error)
+        if (error.code ==
+                project_settings_update.PROJECT_SETTINGS_UPDATE_INCOMPLETE):
+            print(_UPDATE_INCOMPLETE_HINT, file=sys.stderr)
+        return status
+    line = "project " + result.project_id + " updated"
+    if result.durability != project_settings_update.DURABILITY_CONFIRMED:
+        line += "; durability could not be confirmed"
+    print(line)
+    return 0
+
+
 __all__ = ["PROJECT_INPUT_REQUIRED", "PROJECT_OPERATION_UNSUPPORTED",
            "PROJECT_REGISTRY_MISSING", "add_project_parser",
-           "run_project_list", "run_project_register"]
+           "run_project_list", "run_project_register", "run_project_update"]
