@@ -11,6 +11,7 @@ This is an index of the PM guides in this folder.
 - [A home LLM run ended with a budget reason](pm-gw-agent-budget-exceeded.md)
 - [A pull request conflicts with main and the advance stops with MERGE_PR_CONFLICT](pm-pr-conflicts-with-main.md)
 - [An idle note or an inbox reminder takes minutes: old worktrees slow the scan](pm-slow-idle-note-old-worktrees.md)
+- [A work package recorded as two Tasks for one worktree](pm-package-recorded-twice.md)
 - [A leftover Task that looks unfinished needs no command](pm-leftover-task-needs-no-command.md)
 - [An OpenCode Developer run failed and did no work](pm-opencode-run-failed-no-work.md)
 - [An idle note was refused: the PM-needed check could not be read](pm-idle-note-unreadable.md)
