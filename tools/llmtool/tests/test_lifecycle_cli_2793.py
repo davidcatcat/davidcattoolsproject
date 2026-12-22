@@ -27,7 +27,7 @@ from llmtool.user_config_paths import (
 
 class LifecycleCliTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix='llmtool-lccli-test-'))
+        self.tmp = Path(tempfile.mkdtemp(prefix='llmtool-lccli-test-')).resolve()
         self.addCleanup(shutil.rmtree, str(self.tmp), True)
         self.home = self.tmp / 'home'
         self.home.mkdir()
