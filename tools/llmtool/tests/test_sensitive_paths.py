@@ -25,6 +25,7 @@ class SensitivePathsTests(unittest.TestCase):
             'tools/llmtool/sensitive-paths.json',
             'tools/llmtool/llmtool/task_store.py',
             'tools/llmtool/llmtool/task_submission_cli.py',
+            'tools/llmtool/llmtool/project_merge_decision.py',
             'tools/llmtool/llmtool/authorization_ledger.py',
             'tools/llmtool/llmtool/run_budget.py',
             'tools/llmtool/llmtool/high_debug.py',

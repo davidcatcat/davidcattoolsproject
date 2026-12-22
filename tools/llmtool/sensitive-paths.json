@@ -25,6 +25,7 @@
     "tools/llmtool/llmtool/task_completion_part3.py",
     "tools/llmtool/llmtool/task_completion_part4.py",
     "tools/llmtool/llmtool/task_completion_part5.py",
+    "tools/llmtool/llmtool/project_merge_decision.py",
     "tools/llmtool/llmtool/project_git_runner.py",
     "tools/llmtool/llmtool/project_git_network.py",
     "tools/llmtool/llmtool/project_publish.py",

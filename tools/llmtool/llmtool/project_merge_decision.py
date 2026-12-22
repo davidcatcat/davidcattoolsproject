@@ -60,7 +60,7 @@ def _github_read():
     """Build the read function for GitHub checks with the closed AI environment."""
     try:
         signed_in = _signed_in_gh()
-    except ai_github_exec.AiIdentityError:
+    except (ai_github_exec.AiIdentityError, OSError):
         return _refuse_read
     if signed_in is None:
         return _refuse_read
