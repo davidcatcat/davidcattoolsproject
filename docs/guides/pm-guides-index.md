@@ -29,3 +29,4 @@ This is an index of the PM guides in this folder.
 
 - [How a remote Claude place gets a sign-in for an account](pm-remote-claude-account.md)
 - [Moving a machine to the paired settings files: procedure](settings-pair-move-procedure.md)
+- [Optional user settings files for a machine that runs llmtool](optional-user-settings.md)
