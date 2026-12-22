@@ -12,8 +12,16 @@ import tempfile
 import unittest
 from unittest import mock
 
-from llmtool import lifecycle_inventory as li
-from llmtool import user_config_places_plan, user_config_plan
+from llmtool import (
+    formal_review_setting,
+    gateway_profiles,
+    lifecycle_inventory as li,
+    reviewer_setting,
+    uninstall_report,
+    user_config_places_plan,
+    user_config_plan,
+    validated_read_cache,
+)
 from llmtool.user_config_paths import (
     CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE,
     XDG_CONFIG_HOME_ENV,
@@ -50,6 +58,10 @@ class LifecycleInventoryTests(unittest.TestCase):
                 user_config_places_plan.DEPLOYMENT_FILE,
                 'registry.json',
                 'owner-anchors.json',
+                reviewer_setting.setting_path().name,
+                Path(formal_review_setting.SETTING_RELATIVE).name,
+                Path(validated_read_cache.SETTING_RELATIVE).name,
+                gateway_profiles.default_path().name,
             ),
         )
 
@@ -177,6 +189,13 @@ class LifecycleInventoryTests(unittest.TestCase):
         self._write_cfg_file(li.REGISTRY_FILE, b'\xef\xbb\xbf{"schema_version": 1}')
         # Invalid UTF-8 is unreadable.
         self._write_cfg_file(li.OWNER_ANCHORS_FILE, b'\xff\xfe')
+        for name in (
+            li.REVIEWERS_FILE,
+            li.FORMAL_REVIEW_FILE,
+            li.VALIDATED_READ_CACHE_FILE,
+            li.GATEWAY_PROFILES_FILE,
+        ):
+            self._write_cfg_file(name, b'\xff\xfe')
 
         entries = li.inventory_per_user_files({}, str(self.home))
         by_name = {entry.name: entry for entry in entries}
@@ -241,6 +260,92 @@ class LifecycleInventoryTests(unittest.TestCase):
         self.cfg_dir.write_text('not a directory', encoding='utf-8')
         entries = li.inventory_per_user_files({}, str(self.home))
         self.assertTrue(all(entry.state == li.STATE_REFUSED for entry in entries))
+
+    def test_added_settings_files_follow_existing_rules_without_content(self):
+        marker = 'synthetic-added-settings-marker'
+        expected = (
+            (li.REVIEWERS_FILE, {'schema_version': 1, 'label': marker},
+             li.STATE_VERSIONED, 1),
+            (li.FORMAL_REVIEW_FILE,
+             {'formal_review': 'not_required', 'label': marker},
+             li.STATE_UNVERSIONED, None),
+            (li.VALIDATED_READ_CACHE_FILE,
+             {'validated_read_cache': 'on', 'label': marker},
+             li.STATE_UNVERSIONED, None),
+            (li.GATEWAY_PROFILES_FILE, {'schema_version': 1, 'label': marker},
+             li.STATE_VERSIONED, 1),
+        )
+        for name, payload, _state, _version in expected:
+            self._write_cfg_file(name, json.dumps(payload))
+
+        entries = li.inventory_per_user_files({}, str(self.home))
+        self.assertEqual(tuple(entry.name for entry in entries), li.PER_USER_FILES)
+        by_name = {entry.name: entry for entry in entries}
+        for name, _payload, state, version in expected:
+            self.assertEqual(by_name[name].state, state, name)
+            self.assertEqual(by_name[name].schema_version, version, name)
+            self.assertEqual(by_name[name].path, str(self.cfg_dir / name), name)
+
+        serialized = repr(entries)
+        self.assertNotIn(marker, serialized)
+        self.assertNotIn('not_required', serialized)
+        self.assertNotIn('validated_read_cache', serialized)
+
+    def test_added_file_at_own_reader_size_limit_is_not_refused_for_size(self):
+        limits = (
+            (li.REVIEWERS_FILE, reviewer_setting.MAX_BYTES,
+             {'schema_version': 1}, li.STATE_VERSIONED, 1),
+            (li.FORMAL_REVIEW_FILE, formal_review_setting.MAX_SETTING_BYTES,
+             {'formal_review': 'not_required'}, li.STATE_UNVERSIONED, None),
+            (li.VALIDATED_READ_CACHE_FILE,
+             validated_read_cache.MAX_SETTING_BYTES,
+             {'validated_read_cache': 'on'}, li.STATE_UNVERSIONED, None),
+            (li.GATEWAY_PROFILES_FILE, gateway_profiles.FILE_LIMIT,
+             {'schema_version': 1}, li.STATE_VERSIONED, 1),
+        )
+        for name, size, payload, state, version in limits:
+            with self.subTest(name=name):
+                raw = json.dumps(payload).encode('ascii')
+                self.assertLessEqual(len(raw), size)
+                target = self._write_cfg_file(name, raw + b' ' * (size - len(raw)))
+                self.assertEqual(target.stat().st_size, size)
+
+                entries = li.inventory_per_user_files({}, str(self.home))
+                entry = {item.name: item for item in entries}[name]
+                self.assertEqual(entry.state, state)
+                self.assertEqual(entry.schema_version, version)
+
+    def test_uninstall_report_names_added_settings_files_without_content(self):
+        marker = 'synthetic-uninstall-report-marker'
+        payloads = (
+            (li.REVIEWERS_FILE, {'schema_version': 1, 'label': marker},
+             'versioned, schema version 1'),
+            (li.FORMAL_REVIEW_FILE,
+             {'formal_review': 'not_required', 'label': marker}, 'unversioned'),
+            (li.VALIDATED_READ_CACHE_FILE,
+             {'validated_read_cache': 'on', 'label': marker}, 'unversioned'),
+            (li.GATEWAY_PROFILES_FILE, {'schema_version': 1, 'label': marker},
+             'versioned, schema version 1'),
+        )
+        for name, payload, _state in payloads:
+            self._write_cfg_file(name, json.dumps(payload))
+
+        lines = uninstall_report.build_report(
+            home=str(self.home), environ={'HOME': str(self.home)})
+        reported_names = [
+            line[5:].split(':', 1)[0]
+            for line in lines
+            if line.startswith('file ')
+        ]
+        self.assertEqual(reported_names, [*li.PER_USER_FILES, li.TRUST_FILE])
+        for name, _payload, state in payloads:
+            expected = 'file %s: %s (%s)' % (
+                name, self.cfg_dir / name, state)
+            self.assertIn(expected, lines)
+
+        text = '\n'.join(lines)
+        self.assertNotIn(marker, text)
+        self.assertNotIn('not_required', text)
 
 
 if __name__ == '__main__':

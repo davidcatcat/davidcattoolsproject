@@ -24,12 +24,15 @@ from .user_config_paths import user_config_dir
 __all__ = (
     'CONFIG_FILE',
     'DEPLOYMENT_FILE',
+    'FORMAL_REVIEW_FILE',
+    'GATEWAY_PROFILES_FILE',
     'MAX_FILE_BYTES',
     'OWNER_ANCHORS_FILE',
     'PER_USER_FILES',
     'PLACES_FILE',
     'POLICY_FILE',
     'REGISTRY_FILE',
+    'REVIEWERS_FILE',
     'ROUTES_FILE',
     'SINGLE_AI_MODE_FILE',
     'STATE_ABSENT',
@@ -38,6 +41,7 @@ __all__ = (
     'STATE_UNVERSIONED',
     'STATE_VERSIONED',
     'TRUST_FILE',
+    'VALIDATED_READ_CACHE_FILE',
     'PerUserFileStatus',
     'inventory_per_user_files',
     'inventory_trust_file',
@@ -51,6 +55,10 @@ PLACES_FILE = user_config_places_plan.PLACES_FILE
 DEPLOYMENT_FILE = user_config_places_plan.DEPLOYMENT_FILE
 REGISTRY_FILE = 'registry.json'
 OWNER_ANCHORS_FILE = 'owner-anchors.json'
+REVIEWERS_FILE = 'reviewers.json'
+FORMAL_REVIEW_FILE = 'formal-review.json'
+VALIDATED_READ_CACHE_FILE = 'validated-read-cache.json'
+GATEWAY_PROFILES_FILE = 'gateway-profiles.json'
 TRUST_FILE = 'trust.json'
 
 PER_USER_FILES = (
@@ -62,6 +70,10 @@ PER_USER_FILES = (
     DEPLOYMENT_FILE,
     REGISTRY_FILE,
     OWNER_ANCHORS_FILE,
+    REVIEWERS_FILE,
+    FORMAL_REVIEW_FILE,
+    VALIDATED_READ_CACHE_FILE,
+    GATEWAY_PROFILES_FILE,
 )
 
 STATE_ABSENT = 'absent'

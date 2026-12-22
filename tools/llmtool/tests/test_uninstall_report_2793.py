@@ -170,14 +170,16 @@ class UninstallReportTests(unittest.TestCase):
         lines = out.splitlines()
         self.assertEqual(lines[2:6], self._expected_directory_lines(
             present_paths=(config_dir,)))
-        self.assertEqual(lines[6:15], self._expected_file_lines({
+        expected_file_lines = self._expected_file_lines({
             li.CONFIG_FILE: 'unversioned',
             li.POLICY_FILE: 'versioned, schema version 2',
             li.ROUTES_FILE: 'unreadable',
             li.SINGLE_AI_MODE_FILE: 'refused',
-        }))
-        self.assertTrue(lines[15].startswith('install metadata: '))
-        self.assertEqual(lines[16:], [uninstall_report.CLOSING_LINE])
+        })
+        file_end = 6 + len(expected_file_lines)
+        self.assertEqual(lines[6:file_end], expected_file_lines)
+        self.assertTrue(lines[file_end].startswith('install metadata: '))
+        self.assertEqual(lines[file_end + 1:], [uninstall_report.CLOSING_LINE])
         # No file content and no value other than the integer version is printed.
         self.assertNotIn(marker, out)
         self.assertNotIn('schema version 7', out)
