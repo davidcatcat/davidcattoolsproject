@@ -50,7 +50,9 @@ run. While any job of the newest Mac run is queued or running, advance answers
 that it waits for CI, and the code may be CI_WORKFLOW_JOBS_INVALID. Then wait and
 change nothing: add no label, push nothing and start no rerun, because a label or
 a push cancels the queued run and a rerun is possible only after the run has
-ended. A queued job is not a hung job, however long it waits. When the run has
+ended. A queued job is not a hung job, however long it waits. If no ordinary runner
+starts at all, the section When no ordinary runner starts at all is the
+exception, and it says what may be added in that case. When the run has
 ended, read the answer of advance again and follow the section What you do.
 
 ## What you do
@@ -60,10 +62,31 @@ ended, read the answer of advance again and follow the section What you do.
 - After a second capacity cancel on the same head, add the `mac-ci-intel` label so
   the new run goes to an Intel runner. Adding the label starts a new run and is not a
   rerun, so add it only when no Mac run is in progress on the pull request, and
-  remove it after that run has ended.
+  remove it after that run has ended. When no ordinary runner starts at all, the
+  section When no ordinary runner starts at all is the exception.
 - To go back from an Intel run to an ordinary runner, do not rerun the earlier run:
   with no Mac run in progress on the pull request, remove the `mac-ci` label and add
   it again, which starts a fresh run with the newest number.
+
+## When no ordinary runner starts at all
+
+When several pull requests wait at once and no ordinary Mac runner has started a
+job for about fifteen minutes, the second cancel is the practice and not a gate,
+because the same Mac job runs at the same head on the other kind of runner:
+
+1. The `mac-ci-intel` label may be added after the first capacity cancel, and the
+   rerun is left out, when no Mac run is in progress on the pull request.
+2. A run whose select job was cancelled can no longer pass, also when its check job
+   still shows as queued, so the label loses nothing there.
+3. A run whose select job is still queued or has a runner is left alone until that
+   job is cancelled.
+4. Move two pull requests at a time: Intel runners are few too, and a job there can
+   also be cancelled after about fifteen minutes. A pull request whose select job
+   reports the mode full starts three Intel jobs, and then no further one is added
+   until they run.
+5. While the Intel run is going, add no other label and push nothing.
+6. A test that fails on the Intel runner is a real failure and not a capacity
+   matter.
 
 ## What cancels a Mac run by accident
 
