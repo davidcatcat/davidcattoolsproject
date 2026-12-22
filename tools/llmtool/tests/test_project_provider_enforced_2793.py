@@ -255,12 +255,16 @@ class DeveloperProviderTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return mocked
 
-    def _task(self, *, project=True, failed_profile=None):
+    def _task(self, *, project=True, failed_profile=None, route='agy'):
         record = {
             'schema_version': 2, 'task_id': self.TASK_ID, 'run_id': self.RUN_ID,
             'state': 'PM_RESPONDED', 'response': 'PM response', 'request': 'request',
-            'task_binding': {'contract_digest': self.CONTRACT},
-            'pm_assignment': {'route': failed_profile or 'agy', 'risk': 'LOW',
+            'task_binding': {
+                'task_id': self.TASK_ID,
+                'run_id': self.RUN_ID,
+                'contract_digest': self.CONTRACT,
+            },
+            'pm_assignment': {'route': failed_profile or route, 'risk': 'LOW',
                               'goal': 'goal', 'acceptance': ['a.txt is changed']},
             'developer': None, 'completion': None,
         }
@@ -316,15 +320,27 @@ class DeveloperProviderTests(unittest.TestCase):
                     self.assertIs(error.prelaunch_refusal, True)
                     self._assert_nothing_started(store)
 
+    def _assert_route_reaches_own_start(self, route, mode, *, project=True):
+        store = _ReadOnlyDeveloperStore(self._task(project=project, route=route))
+        if route == 'codex' and mode == 'proposal':
+            class _ReachedProposalStart(Exception):
+                pass
+            with patch.object(cli, '_delegate_d6_binding',
+                              side_effect=_ReachedProposalStart) as d6_bind:
+                with self.assertRaises(_ReachedProposalStart):
+                    cli.run_task_delegate(self._args(route, mode), store=store)
+            d6_bind.assert_called_once()
+            return
+        self.delegates[route].reset_mock()
+        self.assertEqual(
+            cli.run_task_delegate(self._args(route, mode), store=store), 0)
+        self.delegates[route].assert_called_once()
+
     def test_allowed_route_goes_on_to_its_own_start(self):
         for route, mode in self.ROUTES:
             with self.subTest(route=route, mode=mode):
-                self.delegates[route].reset_mock()
                 self.load_trust.return_value = _setting((route,))
-                store = _ReadOnlyDeveloperStore(self._task())
-                self.assertEqual(
-                    cli.run_task_delegate(self._args(route, mode), store=store), 0)
-                self.delegates[route].assert_called_once()
+                self._assert_route_reaches_own_start(route, mode, project=True)
 
     def test_unreadable_project_selection_is_refused(self):
         self.load_trust.side_effect = trust.TrustError('TRUST_MISSING')
@@ -343,11 +359,7 @@ class DeveloperProviderTests(unittest.TestCase):
         with patch.object(project_provider_allowance, 'config_provider_allowance', decide):
             for route, mode in self.ROUTES:
                 with self.subTest(route=route, mode=mode):
-                    self.delegates[route].reset_mock()
-                    store = _ReadOnlyDeveloperStore(self._task(project=False))
-                    self.assertEqual(
-                        cli.run_task_delegate(self._args(route, mode), store=store), 0)
-                    self.delegates[route].assert_called_once()
+                    self._assert_route_reaches_own_start(route, mode, project=False)
         decide.assert_not_called()
         self.load_trust.assert_not_called()
 
