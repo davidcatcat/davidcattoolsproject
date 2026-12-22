@@ -21,7 +21,8 @@ R1, R2 and R3 of A13.7, laid out in section 4 of the
 [2026-12-12 inventory](a13-requirements-inventory-20261212.md). None of them
 is recorded yet. The first version was made only from the status pages, gap
 pages and guides linked below. For this version these test modules in
-`tools/llmtool/tests` were read too, on main `e6cf242d`:
+`tools/llmtool/tests` were read too, on main `e6cf242d` (and on merge
+`1136af74` for the three modules of a project without checks):
 
 - projects: `test_project_cli.py`, `test_project_register_commit.py`,
   `test_project_settings_update_2793.py`, `test_project_unregister_2793.py`,
@@ -104,7 +105,7 @@ Three records are named more than once:
 | Place of the tests | Remote host | **Not verified** | Remote checks of a project are refused; this piece waits ([A13.2 gap page](a13-2-gap-on-main-2793.md)). |
 | Place of the tests | GitHub | **Tested only, in part** | `test_project_merge_decision_2793.py`, reading merged by [pull request 4824](https://github.com/davidcatcat/davidcattoolsproject/pull/4824) ([A13.2 gap page](a13-2-gap-on-main-2793.md)): at the merge decision a passed GitHub check of the exact head allows the merge, and a failed, running, missing or unreadable one refuses it. `test_github_check_flow_3560.py`: how the answers of GitHub are judged. GitHub's answers are stand-ins, and the project has a local check as well; `test_project_checks_publish_2793.py` shows that a project with GitHub checks only is refused before the push. No run is recorded. |
 | Projects | Two projects at once | **Tested only** | `test_two_projects_one_store_2793.py`: two projects in turn in one Task store, each to its own merge, with stand-ins for Git, GitHub and the check command; [pull request 4812](https://github.com/davidcatcat/davidcattoolsproject/pull/4812), merge `f4651af5`; the check of the GitHub sign-in is not part of it ([A13.3 gap page](a13-3-gap-on-main-2793.md)). |
-| Projects | A project without checks | **Not verified** | The [A13.2 gap page](a13-2-gap-on-main-2793.md) says llmtool stops it with `NOT_TESTED` before the pull request; the change is ruled but not recorded as merged. `test_project_checks_publish_2793.py` shows only that stop. |
+| Projects | A project without checks | **Tested only** | [Pull request 4849](https://github.com/davidcatcat/davidcattoolsproject/pull/4849), merge `1136af74`, with stand-ins for Git and GitHub and no real run recorded. `test_project_checks_publish_2793.py`: an empty `checks` list publishes the pull request without running a check or writing a check record, while keeping the trust and head checks. `test_project_merge_decision_2793.py`: the merge gate refuses automatic merge with `NOT_TESTED_AUTO_MERGE_FORBIDDEN` (requiring formal review first when the machine requires it). `test_project_merge_advance_2793.py`: `task_advance` asks for formal review first when required, and after PASS (or with review off) refuses with `NOT_TESTED_AUTO_MERGE_FORBIDDEN` and the message that the project has no checks so llmtool does not merge and the user can merge it on GitHub. |
 | Target platform | Android | **Not verified** | No build was run; listed so by the [Roadmap](../../tools/llmtool/ROADMAP.md). |
 | Target platform | iOS | **Not verified** | As for Android. |
 
@@ -126,7 +127,7 @@ are tested only, some in part, until their run is recorded.
 - **By the machine chosen for each run**: the row of its system. The pages do
   not say yet which systems these are.
 - **By none of the three as laid out**: Windows, Android and iOS; the home LLM;
-  Codex as Developer; a project without checks; install from the public npm
-  registry, which waits for the release; and the change and the removal of a
+  Codex as Developer; install from the public npm registry, which waits for the
+  release; and a project without checks, and the change and the removal of a
   project, which are tested only. They stay as they are until another run or
   test is recorded.
