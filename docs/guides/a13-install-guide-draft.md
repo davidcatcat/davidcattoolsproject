@@ -763,6 +763,38 @@ Every other field of the registered trust file stays as it was registered. A con
 2. Because `trust.previous.json` still holds the registered digest, the new plan starts from that kept registered copy and says so in its text (`base=projects/<key>/trust.previous.json (an earlier update was not completed; the present trust.json is replaced)`).
 3. `trust.previous.json` is not overwritten during recovery, and `trust.json` is replaced—so any edit made by hand to `trust.json` in the meantime is overwritten.
 
+## Taking a project off the list
+
+```sh
+llmtool project unregister <key> --plan
+llmtool project unregister <key> --apply --plan-digest <digest>
+```
+
+Neither form prompts or needs a terminal, and neither takes `--config` (`project_cli.py` `run_project_unregister`). Running `project unregister` without `--plan` or `--apply` (and without `--plan-digest`) writes nothing and refuses with `PROJECT_INPUT_REQUIRED`; any other option combination exits with usage error `2`.
+
+**Two-step flow (`project_unregister.py`):**
+
+1. **Plan (read-only):** `--plan` takes no lock and writes nothing. It checks the key, reads `registry.json` and the project's Task records, and prints the plan (`project_id=<key>`, `registry=remove this project's entry`, `projects_left=<count>`, `ended_tasks=<count>`, `write=registry.json`, what stays on disk, and `plan_digest=<digest>`). Note the `plan_digest` value—the `--apply` command needs it.
+2. **Apply:** `--apply --plan-digest <digest>` acquires the exclusive registry lock, builds the plan again from the current registry and Task records, confirms that `--plan-digest` matches `plan_digest`, and replaces `registry.json` with the project's entry removed.
+
+**What goes and what stays:** only the project's entry in `registry.json` goes. Every other project entry and the migration marker stay as they are, and a registry with no projects left is kept as a valid `registry.json` file. Nothing is deleted: the project's folder (`projects/<key>/`) with its settings, the Task records, the worktrees, and the repository all stay on disk. Because the settings file is not read, a project whose settings are missing or were edited by hand can still be taken off the list. The same `<key>` cannot be registered again while `projects/<key>/` is still there, so a new registration takes another key.
+
+**Answers after success (exit `0`):**
+
+- `project <key> unregistered` — the entry was removed from `registry.json` and directory sync was confirmed.
+- `project <key> unregistered; durability could not be confirmed` — the entry was removed from `registry.json`, but directory sync could not be confirmed (nothing is replayed or rolled back).
+
+**Refusals (`project_unregister.py`, `project_cli.py`):** nothing is written when `project unregister` refuses (exit `1`).
+
+- `PROJECT_NOT_REGISTERED` — `<key>` is not on the list (`registry.json` is missing or does not name it). Run `llmtool project list` to check the registered keys; if the key is already absent, nothing more is needed.
+- `PROJECT_TASKS_UNFINISHED` — the project still has unfinished Tasks (or Task records that could not be read or judged as ended, which count as unfinished); the answer includes `unfinished_tasks=<N>`. Finish or end those Tasks first, then run `--plan` again.
+- `PROJECT_TASKS_UNREADABLE` — the Task records could not be listed at all, so no count can be given. Check that the Task folder exists and is readable by you, then run `--plan` again.
+- `PROJECT_LEGACY_MIGRATED` — the project came from the move of the old settings (it is named by the migration marker in `registry.json`). Rollback is a separate operation not provided here; leave this project registered.
+- `TRUST_CHANGED_DURING_RUN` — `registry.json` or the project's Task records changed between `--plan` and `--apply`. Run `--plan` again and pass the new `plan_digest` to `--apply`.
+- `PROJECT_INPUT_REQUIRED` — `--apply` was given an invalid or non-matching `--plan-digest` (or neither `--plan` nor `--apply` was given). Run `--plan` to get the current `plan_digest` and pass it to `--apply --plan-digest <digest>`.
+- `PROJECT_KEY_INVALID` — `<key>` is not a valid project key. Use a valid key from `llmtool project list`.
+- `PROJECT_REGISTRY_LOCKED` or `PROJECT_WRITE_FAILED` — the registry lock could not be acquired in time or `registry.json` could not be replaced before the commit point. Wait for any other `llmtool` command to finish, check permissions on `<home>/.config/llmtool`, and retry.
+
 ## Backing up and restoring your settings
 
 The `llmtool lifecycle` command (`lifecycle_cli.py` `add_lifecycle_parser` and `run_lifecycle`) provides four actions for inspecting, backing up, verifying, and restoring per-user configuration files:
