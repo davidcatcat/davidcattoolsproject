@@ -38,6 +38,25 @@ def _list_task_ids(store) -> set[str] | None:
         return None
 
 
+def _list_all_task_ids(store) -> set[str] | None:
+    """Return all stored Task ids without the project rule, or None on failure."""
+    lister = getattr(store, '_all_task_ids', None)
+    if not callable(lister):
+        return None
+    try:
+        return set(lister())
+    except Exception:
+        return None
+
+
+def _cached_all_task_ids(store, cache) -> set[str] | None:
+    if cache is None:
+        return _list_all_task_ids(store)
+    if not cache:
+        cache.append(_list_all_task_ids(store))
+    return cache[0]
+
+
 def _orphan_newest_mtime(home: Path, home_mtime: float | None = None) -> float:
     """Return the newest mtime among home and its files without following symlinks."""
     if home_mtime is not None:
@@ -80,6 +99,7 @@ def _classify_single_home(
     check_lock: bool = True,
     pre_lock_home_mtime: float | None = None,
     known_task_ids: set[str] | frozenset[str] | None | object = _USE_STORE_LISTING,
+    all_task_ids_cache: list | None = None,
 ) -> str:
     """Classify a single session home directory."""
     executor_task_id = entry.name
@@ -119,27 +139,45 @@ def _classify_single_home(
     if not is_orphan and binding is not None:
         root_task_id = binding.get('root_task_id')
         task_exists = False
+        existence_unknown = False
+        used_single_check = False
 
         if known_task_ids is _USE_STORE_LISTING:
             if scans_in_one_pass(store) and hasattr(store, 'task_listed'):
+                used_single_check = True
                 try:
                     listed = store.task_listed(root_task_id)
                 except Exception:
-                    task_ids = None
+                    return 'OPEN'
                 else:
                     if listed:
                         task_exists = True
                     else:
-                        is_orphan = True
-                    task_ids = None
+                        all_ids = _cached_all_task_ids(store, all_task_ids_cache)
+                        if all_ids is None:
+                            return 'OPEN'
+                        elif root_task_id in all_ids:
+                            # Stored for another project: open here, not an orphan.
+                            return 'OPEN'
+                        else:
+                            is_orphan = True
             else:
                 task_ids = _list_task_ids(store)
         else:
             task_ids = known_task_ids
 
-        if task_ids is not None:
-            if root_task_id not in task_ids:
-                is_orphan = True
+        if not used_single_check:
+            if task_ids is None:
+                existence_unknown = True
+            elif root_task_id not in task_ids:
+                all_ids = _cached_all_task_ids(store, all_task_ids_cache)
+                if all_ids is None:
+                    return 'OPEN'
+                elif root_task_id in all_ids:
+                    # Stored for another project: open here, not an orphan.
+                    return 'OPEN'
+                else:
+                    is_orphan = True
             else:
                 task_exists = True
 
@@ -147,12 +185,15 @@ def _classify_single_home(
             try:
                 task_record = store.get(root_task_id)
                 if task_record is None:
-                    if not task_exists:
-                        is_orphan = True
-                    else:
+                    if task_exists or existence_unknown:
                         read_error = True
+                    else:
+                        is_orphan = True
             except (KeyError, FileNotFoundError):
-                is_orphan = True
+                if existence_unknown:
+                    read_error = True
+                else:
+                    is_orphan = True
             except Exception:
                 read_error = True
 
@@ -194,7 +235,11 @@ def _classify_homes_with_listing(store, now=None):
         if not entries:
             return [], None
 
+        # Snapshot all stored names before the visible listing so a Task
+        # recorded during that listing is seen by the fresh under-lock recheck.
+        shared_all_task_ids = _list_all_task_ids(store)
         shared_task_ids = _list_task_ids(store)
+        all_task_ids_cache = [shared_all_task_ids]
         results = []
         effective_now = (
             datetime.now(timezone.utc).timestamp()
@@ -211,6 +256,7 @@ def _classify_homes_with_listing(store, now=None):
                     effective_now,
                     check_lock=True,
                     known_task_ids=shared_task_ids,
+                    all_task_ids_cache=all_task_ids_cache,
                 )
                 results.append({'executor_task_id': executor_task_id, 'state': state})
             except Exception:

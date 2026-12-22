@@ -246,22 +246,22 @@ class GwSessionRecheckOneRecordTests(unittest.TestCase):
                 'task-exec-ended-01': 'ENDED',
                 'task-exec-absent-01': 'ORPHAN_REMOVED',
                 'task-exec-absent-02': 'ORPHAN_REMOVED',
-                'task-exec-other-01': 'ORPHAN_REMOVED',
+                'task-exec-other-01': 'SKIPPED_OPEN',
             },
         )
         self.assertTrue(home_open.exists())
         self.assertFalse(home_ended.exists())
         self.assertFalse(home_absent_1.exists())
         self.assertFalse(home_absent_2.exists())
-        self.assertFalse(home_other.exists())
+        self.assertTrue(home_other.exists())
 
         # Unrelated store records are read only once (for the initial shared listing).
         self.assertEqual(counts.get(extra_1), 1)
         self.assertEqual(counts.get(extra_2), 1)
-        # Unlisted absent roots cost 0 raw reads; other-project root costs 1 in recheck (+1 initial).
+        # Unlisted absent roots cost 0 raw reads; other-project root costs 1 in the initial listing only.
         self.assertEqual(counts.get(absent_1, 0), 0)
         self.assertEqual(counts.get(absent_2, 0), 0)
-        self.assertEqual(counts.get(other_tid), 2)
+        self.assertEqual(counts.get(other_tid), 1)
 
     def test_sweep_outcomes_match_main_for_all_root_kinds(self):
         def run_scenario(*, main_path):
@@ -295,7 +295,7 @@ class GwSessionRecheckOneRecordTests(unittest.TestCase):
                 'task-exec-ended-10': 'ENDED',
                 'task-exec-absent-exp-10': 'ORPHAN_REMOVED',
                 'task-exec-absent-rec-10': 'SKIPPED_OPEN',
-                'task-exec-other-exp-10': 'ORPHAN_REMOVED',
+                'task-exec-other-exp-10': 'SKIPPED_OPEN',
                 'task-exec-unreadable-10': 'SKIPPED_OPEN',
             },
         )
