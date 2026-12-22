@@ -4,6 +4,13 @@ Status: **inventory only. Proposes no code change and no file format.**
 Tracking: [#2793](https://github.com/davidcatcat/davidcattoolsproject/issues/2793).
 Sources: [ROADMAP](../../tools/llmtool/ROADMAP.md) (milestone A13.3), [A13.1 registration and trust design](./a13-1-registration-trust-design.md), and the 12 `tools/llmtool/llmtool/` modules listed below. Facts come only from those read files; anything not established there is marked `UNKNOWN`.
 
+## Later state, 2026-12-22
+
+- **Snapshot date:** this page describes the code of 2026-11-30; most project code came later.
+- **Later page:** the [`a13-3-gap-on-main-2793.md`](./a13-3-gap-on-main-2793.md) page in this folder describes main of 2026-12-22 and applies where the two differ.
+- **Main change since then:** the one Task store stays shared, and each Task record carries the project it belongs to: a command sees only the Tasks of the selected project, through `task_ids` and `get` of `TaskStore` in `task_store.py` and the rule in `task_project_binding.py`.
+- **Entries below:** the entries below that call the Task store global are still right about the place of the files, and no longer about who can read them.
+
 ## Scope and reading rules
 
 - **Scope:** every place `llmtool` keeps or reads per-user state outside a repository that the read modules show.
