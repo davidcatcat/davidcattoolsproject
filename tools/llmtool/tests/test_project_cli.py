@@ -1,4 +1,4 @@
-"""Tests for the offline, read-only ``llmtool project list`` command.
+"""Tests for the offline ``llmtool project`` commands.
 
 Every test uses a temporary HOME only; no test reads the real home, prompts,
 uses the network or needs Git.  All fixture values are synthetic.
@@ -19,9 +19,12 @@ import tempfile
 import unittest
 from unittest import mock
 
-from llmtool import (cli, project_cli, project_register_commit,
-                     project_register_plan)
+from llmtool import (cli, project_atomic_write, project_cli,
+                     project_register_commit, project_register_plan,
+                     project_settings_update)
+from llmtool.project_active_selection import load_selected
 from llmtool.trust import TrustError
+from test_trust import TrustFixture
 
 ENTRYPOINT = Path(__file__).resolve().parents[1] / "llmtool.py"
 DIGEST = "a" * 64
@@ -420,6 +423,150 @@ class ProjectRegisterApplyTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
         self.assertEqual(err, "llmtool: PROJECT_INPUT_REQUIRED\n")
+
+
+class ProjectUpdateTests(TrustFixture, unittest.TestCase):
+    """``project update`` through ``cli.main`` with a throwaway HOME."""
+
+    CHANGES = {
+        "checks": [{"name": "unit", "mode": "local",
+                    "command": ["make", "test"]}],
+        "data_class": "PUBLIC",
+        "allowed_providers": ["claude", "codex"],
+    }
+
+    def setUp(self):
+        super().setUp()
+        environ = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        environ.start()
+        self.addCleanup(environ.stop)
+        os.environ.pop("XDG_CONFIG_HOME", None)
+        os.environ.pop("XDG_STATE_HOME", None)
+
+        document = _trust("demo", "example/demo", "main")
+        document.update(
+            canonical_root=str(self.canonical),
+            workspace_root=str(self.workspace), tasks_root=str(self.tasks),
+            data_class="INTERNAL", allowed_providers=["claude"])
+        raw = _raw(document)
+        folder = self.trust_dir / "projects" / "demo"
+        folder.parent.mkdir(mode=0o700)
+        folder.mkdir(mode=0o700)
+        self.write(folder / "trust.json", raw)
+        self.write(self.trust_dir / "registry.json",
+                   _raw(_registry({"demo": _entry(raw)})))
+        self.config_file = self.home / "update.json"
+        self.write(self.config_file, _raw(self.CHANGES))
+
+    def write(self, path, raw):
+        path.write_bytes(raw)
+        path.chmod(0o600)
+
+    def run_update(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["project", "update", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def plan(self):
+        """Run the plan form; return the digest it printed."""
+        code, out, err = self.run_update(
+            "demo", "--plan", "--config", str(self.config_file))
+        self.assertEqual((code, err), (0, ""))
+        name, _, digest = out.splitlines()[-1].partition("=")
+        self.assertEqual(name, "plan_digest")
+        return digest
+
+    def apply(self, digest):
+        return self.run_update("demo", "--apply", "--config",
+                               str(self.config_file), "--plan-digest", digest)
+
+    def select(self):
+        return load_selected("demo", str(self.home), os.geteuid())
+
+    def fail_registry_write(self, *, replaced):
+        real = project_settings_update.write_project_file
+
+        def write(path, raw):
+            if Path(path).name != "registry.json":
+                return real(path, raw)
+            if replaced:
+                real(path, raw)
+            raise project_atomic_write.ProjectWriteError(
+                "PROJECT_WRITE_FAILED", replaced=replaced)
+
+        return mock.patch.object(project_settings_update,
+                                 "write_project_file", side_effect=write)
+
+    def test_plan_prints_the_library_text_and_writes_nothing(self):
+        before = _snapshot(self.home)
+        expected = project_settings_update.build_settings_update_plan(
+            "demo", str(self.config_file), home=str(self.home))
+        code, out, err = self.run_update(
+            "demo", "--plan", "--config", str(self.config_file))
+        self.assertEqual((code, out, err), (0, expected.text + "\n", ""))
+        self.assertEqual(_snapshot(self.home), before)
+
+    def test_apply_commits_the_confirmed_plan(self):
+        self.assertEqual(self.apply(self.plan()),
+                         (0, "project demo updated\n", ""))
+        selected = self.select()
+        self.assertEqual(selected.checks[0]["command"], ("make", "test"))
+        self.assertEqual(selected.data_class, "PUBLIC")
+        self.assertEqual(selected.allowed_providers, ("claude", "codex"))
+
+    def test_another_digest_is_refused_and_nothing_is_written(self):
+        before = _snapshot(self.home)
+        self.assertEqual(self.apply("0" * 64),
+                         (1, "", "llmtool: PROJECT_INPUT_REQUIRED\n"))
+        self.assertEqual(_snapshot(self.home), before)
+
+    def test_a_refused_value_is_not_printed(self):
+        self.write(self.config_file, _raw({"data_class": "SYNTHETIC-VALUE"}))
+        self.assertEqual(
+            self.run_update("demo", "--plan", "--config",
+                            str(self.config_file)),
+            (1, "", "llmtool: TRUST_SCHEMA_INVALID\n"))
+
+    def test_an_incomplete_update_says_how_to_complete_it(self):
+        digest = self.plan()
+        with self.fail_registry_write(replaced=False):
+            result = self.apply(digest)
+        self.assertEqual(result, (
+            1, "",
+            "llmtool: PROJECT_SETTINGS_UPDATE_INCOMPLETE\n"
+            "llmtool: plan and confirm the same update again; every command "
+            "refuses this project until then\n"))
+        with self.assertRaises(TrustError):
+            self.select()
+        # The advice works: the same update, confirmed again, completes it.
+        self.assertEqual(self.apply(self.plan())[0], 0)
+        self.assertEqual(self.select().data_class, "PUBLIC")
+
+    def test_an_unconfirmed_sync_is_a_result_not_a_refusal(self):
+        digest = self.plan()
+        with self.fail_registry_write(replaced=True):
+            result = self.apply(digest)
+        self.assertEqual(result, (
+            0, "project demo updated; durability could not be confirmed\n",
+            ""))
+        self.assertEqual(self.select().data_class, "PUBLIC")
+
+    def test_other_option_combinations_are_refused(self):
+        config = ("--config", str(self.config_file))
+        digest = ("--plan-digest", DIGEST)
+        before = _snapshot(self.home)
+        for argv in (("--plan",), ("--plan", *config, *digest),
+                     ("--plan", *digest), ("--apply",), ("--apply", *config),
+                     ("--apply", *digest), config, digest,
+                     (*config, *digest)):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.run_update("demo", *argv), (
+                    2, "",
+                    "llmtool: invalid command or options; use --help\n"))
+        self.assertEqual(self.run_update("demo"),
+                         (1, "", "llmtool: PROJECT_INPUT_REQUIRED\n"))
+        self.assertEqual(_snapshot(self.home), before)
 
 
 if __name__ == "__main__":

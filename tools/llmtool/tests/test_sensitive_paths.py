@@ -61,6 +61,15 @@ class SensitivePathsTests(unittest.TestCase):
         self.assertTrue(sensitive_paths.is_sensitive(
             'tools/llmtool/llmtool/developer_diff_screen.py'))
 
+    def test_project_registration_and_update_modules_are_sensitive(self):
+        # #2793: these change who may receive a project's code.
+        rules = json.loads(sensitive_paths._list_path().read_text(encoding='utf-8'))
+        for path in ('tools/llmtool/llmtool/project_register_commit.py',
+                     'tools/llmtool/llmtool/project_settings_update.py'):
+            with self.subTest(path=path):
+                self.assertIn(path, rules['exact'])
+                self.assertTrue(sensitive_paths.is_sensitive(path))
+
     def test_remote_developer_modules_are_sensitive(self):
         # #3921: the EC2 sandbox boundary and the remote Developer run.
         for path in (
