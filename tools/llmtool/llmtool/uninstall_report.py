@@ -6,23 +6,37 @@ directory from ``setup_data_dirs.plan_data_directories`` with its name, path
 and presence, one line per per-user llmtool file from
 ``lifecycle_inventory.inventory_per_user_files`` and
 ``lifecycle_inventory.inventory_trust_file`` with its name, path and
-state (and its integer schema version when versioned), where the install
-metadata file is looked for and whether it is present, and a closing line.
+state (and its integer schema version when versioned), one line in order
+for each of the ``projects``, ``consents`` and ``acceptances`` records
+folders with its name, path and state (absent, present with the number of
+its direct entries, or refused), where the install metadata file is looked
+for and whether it is present, and a closing line.
 
 It writes, moves and deletes nothing, starts no process, prints no file
-contents or values other than the integer schema version, and reads no
-credential, token or sign-in content. Any unexpected failure prints only
+contents, entry names, project keys or values other than the integer schema
+version and the count of direct entries in those three folders, follows no
+link, opens no file in those folders, and reads no credential, token or
+sign-in content. Any unexpected failure prints only
 ``LLMTOOL_UNINSTALL_REPORT_FAILED`` and exits nonzero.
 """
 
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 
 import llmtool
 
-from . import lifecycle_inventory, setup_data_dirs, source_freshness
+from . import (
+    external_write_consent_store,
+    lifecycle_inventory,
+    manual_acceptance_store,
+    project_paths,
+    setup_data_dirs,
+    source_freshness,
+    user_config_paths,
+)
 
 COMMAND = 'uninstall-report'
 UNINSTALL_REPORT_FAILED = 'LLMTOOL_UNINSTALL_REPORT_FAILED'
@@ -94,6 +108,60 @@ def _per_user_file_lines(home, environ):
     return lines
 
 
+def _records_state(path):
+    """Return absent, present with a direct-entry count, or refused."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return 'absent'
+    except OSError:
+        return 'refused'
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return 'refused'
+    if hasattr(os, 'geteuid') and info.st_uid != os.geteuid():
+        return 'refused'
+    flags = (os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) |
+             getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0) |
+             getattr(os, 'O_NONBLOCK', 0))
+    try:
+        descriptor = os.open(path, flags)
+    except FileNotFoundError:
+        return 'absent'
+    except OSError:
+        return 'refused'
+    try:
+        opened = os.fstat(descriptor)
+        if (not stat.S_ISDIR(opened.st_mode) or
+                (hasattr(os, 'geteuid') and opened.st_uid != os.geteuid())):
+            return 'refused'
+        count = 0
+        with os.scandir(descriptor) as entries:
+            for _entry in entries:
+                count += 1
+    except OSError:
+        return 'refused'
+    finally:
+        os.close(descriptor)
+    return 'present, %d %s' % (count, 'entry' if count == 1 else 'entries')
+
+
+def _record_lines(home, environ):
+    # Raises (for example UserConfigDirError) are left to run_uninstall_report.
+    home_text = os.fspath(home)
+    config_dir = Path(user_config_paths.user_config_dir(environ, home_text))
+    projects = project_paths.registry_paths(home_text, 'default')[1].parent / 'projects'
+    folders = (
+        ('projects', projects),
+        ('consents', config_dir / external_write_consent_store.CONSENT_DIRECTORY),
+        ('acceptances', config_dir / manual_acceptance_store.ACCEPTANCES_DIRNAME),
+    )
+    return [
+        'records %s: %s (%s)' % (
+            name, _printable(os.fspath(path)), _records_state(path))
+        for name, path in folders
+    ]
+
+
 def _metadata_line():
     # The two places source_freshness._artifact_status looks, in its order.
     package_dir = Path(llmtool.__file__).resolve().parent
@@ -115,6 +183,7 @@ def build_report(*, home, environ):
              _install_state_line()]
     lines.extend(_directory_lines(home, environ))
     lines.extend(_per_user_file_lines(home, environ))
+    lines.extend(_record_lines(home, environ))
     lines.append(_metadata_line())
     lines.append(CLOSING_LINE)
     return lines
