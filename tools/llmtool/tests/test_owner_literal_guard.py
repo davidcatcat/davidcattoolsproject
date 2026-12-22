@@ -1,11 +1,13 @@
 """#369 PR-10a guard: production Python gains no new Owner-specific literal.
 
-Scans every ``.py`` file under ``tools/llmtool/llmtool`` and
-``tools/llmtool/scripts`` plus ``tools/llmtool/llmtool.py``. ``tests/``,
-``eval/`` and ``build/`` are not scanned. Files are located from this test
-file, never from the cwd or HOME. The test reads no trust.json, starts no
-subprocess and uses no network. Only the separate fingerprint cross-check
-reads owner anchors through the reader.
+Scans every ``.py`` file under ``tools/llmtool/llmtool``,
+``tools/llmtool/scripts`` and ``tools/llmtool/npm`` plus
+``tools/llmtool/llmtool.py``, the skill files packed by
+``npm/build_tree.py``, ``npm/bin/llmtool.js`` and ``npm/package.json``.
+``tests/``, ``eval/`` and ``build/`` are not scanned. Files are located from
+this test file, never from the cwd or HOME. The test reads no trust.json,
+starts no subprocess and uses no network. Only the separate fingerprint
+cross-check reads owner anchors through the reader.
 
 Today's hits sit on an exact, labelled allowlist. A new hit fails, and so does
 an allowlist entry that no longer matches any line, so the list can only
@@ -30,8 +32,14 @@ _LOGIN_FINGERPRINTS = (
 _LLMTOOL_ROOT = Path(__file__).resolve().parent.parent
 _REPO_PREFIX = 'tools/llmtool/'
 _SCAN_DIRS = ('llmtool', 'scripts')
+_NPM_PYTHON_DIR = 'npm'
 _SCAN_FILES = ('llmtool.py',)
 _SKIP_PARTS = frozenset(('__pycache__',))
+# Packed skill files use the same pattern as npm/build_tree.py, not a name list.
+_PACKED_SKILL_GLOB = 'llmtool/skills/*/SKILL.md'
+# Other files packed into the npm package. policy.json is also packed by
+# npm/build_tree.py, but another guard covers it, so it is left out here.
+_NPM_FILES = ('npm/bin/llmtool.js', 'npm/package.json')
 
 # Hit rules. Each matches a concrete Owner-specific literal on one line.
 _STATIC_RULES = (
@@ -141,13 +149,17 @@ def format_violation(violation):
 def production_files(root=_LLMTOOL_ROOT):
     """Return ``[(repository-relative path, Path)]`` for the scanned files."""
     found = []
-    for name in _SCAN_DIRS:
+    for name in (*_SCAN_DIRS, _NPM_PYTHON_DIR):
         for path in (root / name).rglob('*.py'):
             relative = path.relative_to(root)
             if _SKIP_PARTS.intersection(relative.parts) or not path.is_file():
                 continue
             found.append((_REPO_PREFIX + relative.as_posix(), path))
-    for name in _SCAN_FILES:
+    for path in root.glob(_PACKED_SKILL_GLOB):
+        if path.is_file():
+            relative = path.relative_to(root)
+            found.append((_REPO_PREFIX + relative.as_posix(), path))
+    for name in (*_SCAN_FILES, *_NPM_FILES):
         path = root / name
         if path.is_file():
             found.append((_REPO_PREFIX + name, path))
@@ -298,6 +310,17 @@ class FindViolationsTest(unittest.TestCase):
         self.assertEqual(violations, [])
         self.assertEqual(stale_entries(allowlist, matched),
                          [(self.REL, "OLD = '/Users/someone/gone'")])
+
+    def test_npm_file_finding_is_reported_with_its_path(self):
+        for rel in ('tools/llmtool/npm/bin/llmtool.js',
+                    'tools/llmtool/npm/package.json',
+                    'tools/llmtool/npm/bootstrap.py',
+                    'tools/llmtool/llmtool/skills/example/SKILL.md'):
+            text = "x = 1\nROOT = '/Users/someone/project'\n"
+            violations, _ = find_violations(rel, text, self.FINGERPRINTS, {})
+            self.assertEqual(violations, [(rel, 2, "ROOT = '/Users/someone/project'")])
+            self.assertEqual(format_violation(violations[0]),
+                             f"{rel}:2: ROOT = '/Users/someone/project'")
 
 
 if __name__ == '__main__':
