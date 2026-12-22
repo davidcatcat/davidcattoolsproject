@@ -1,0 +1,198 @@
+# A13.4 Own-Checkout Needs for a Project Task (#2793)
+
+Status: design note for Advisor piece-cutting. Docs only; nothing here is implemented or decided beyond the Advisor ruling.
+Source inspection basis: Task source SHA `b471c753d4fe524f6928a981ae8fb254de85a988`; tracking #2793.
+Related: [A13.4 Packaging Resources Design](a13-4-packaging-resources-design.md).
+
+## 1. Own-checkout, Git, GitHub, and trust reads in one project Task
+
+This section traces one project Task (`LLMTOOL_PROJECT` set) in order. Every read of llmtool's own checkout, its Git history, its GitHub repository, or its own trust file (`<home>/.config/llmtool/trust.json`) is listed with file, function, what is read, refusal code when missing/unusable, and whether the step can continue. Reads that run only for llmtool's own Tasks (no `LLMTOOL_PROJECT` / no `--project`) are noted as own-Task-only and omitted from the project list. Items not in the inspected files are marked `UNKNOWN`.
+
+(Note: `source_freshness.py` · `require_fresh_source()` already has an installed-artifact gate via `_artifact_status()` reading `install-metadata.json`, `package.json`, and `artifact-manifest.json`; whether a top-level CLI dispatcher calls it before each subcommand is `UNKNOWN` from the inspected files.)
+
+### 1.1 Record (`task record-pm`)
+
+- `task_submission_cli.py` · `run_task_record_pm()`: **none**. Reads only the TaskStore, PM session transcript (when `--pm-session-id` is given), and stdin JSON.
+
+### 1.2 Worktree (`scripts/d6_worktree_lifecycle.py --project KEY`)
+
+- `scripts/d6_worktree_lifecycle.py` · `_selected_project()` → `_refuse_own_repository()` → `_load_trust()`:
+  - **What is read**: `<home>/.config/llmtool/trust.json` (used to verify the selected project does not overlap llmtool's own repository/checkout).
+  - **When missing/unusable**: raises `TrustError` (`TRUST_MISSING`, `TRUST_DIRECTORY_NOT_PRIVATE`, `TRUST_FILE_NOT_PRIVATE`, `TRUST_MALFORMED`, `TRUST_SCHEMA_INVALID`, etc.).
+  - **Can step go on?**: No; stops.
+- `scripts/d6_worktree_lifecycle.py` · `_treeguard_create()` → `_own_treeguard_root()` and `_treeguard_run(..., treeguard_root=...)`:
+  - **What is read**: `OWN_TREEGUARD_ROOT / "treeguard" / "__main__.py"` (`tools/treeguard/treeguard/__main__.py` in llmtool's own checkout), executed with `PYTHONPATH=OWN_TREEGUARD_ROOT`.
+  - **When missing/unusable**: stops with `D6_TREEGUARD_CREATE_UNAVAILABLE` (or `D6_TREEGUARD_CREATE_REFUSED` / `D6_TREEGUARD_CREATE_UNTRUSTED`).
+  - **Can step go on?**: No; stops.
+- `scripts/d6_worktree_lifecycle.py` · `_treeguard_modules()` → `_llmtool_modules()`:
+  - **What is read**: imports `llmtool.treeguard_command` and `llmtool.treeguard_answer` (installed `llmtool` first, then `tools/llmtool` beside the script).
+  - **When missing/unusable**: stops with `D6_TREEGUARD_CREATE_UNAVAILABLE`.
+  - **Can step go on?**: No; stops.
+- *Own-Task-only (omitted)*: `_treeguard_environment()` using `canonical_root / "tools" / "treeguard"` and ENV-2 bootstrap (`d6_worktree_env.py`).
+
+### 1.3 Start of the Developer (`claude`, `opencode`, `agy`)
+
+Common reads across `run_task_delegate_checked` / `run_task_delegate` and all three routes (`run_task_claude_delegate`, `run_task_opencode_delegate`, `run_task_agy_delegate`):
+
+1. **Dispatch policy gate** — `worker_dispatch.py` · `evaluate()` → `evaluate_for()` → `_dispatch_repository()` → `_own_repository_config()` → `own_repository_trust.py` · `load_own_repository_trust()`:
+   - **What is read**: `<home>/.config/llmtool/trust.json` (for llmtool's own repository slug and approval refs).
+   - **When missing/unusable**: `_own_repository_config()` raises `RepositoryConfigError`; `evaluate_for()` returns `PolicyDecision(..., False, 'WORKER_REPOSITORY_CONFIG_INVALID', None)`; caller refuses (`WorkerDispatchDenied` / route gate denial).
+   - **Can step go on?**: No; stops.
+   - *(Also in `worker_dispatch.py` · `evaluate_for()`: `_installed_layout()` checks `purelib`/`platlib` or `artifact-manifest.json`; when not positively an installed layout, `_checkout_policy_path()` requires `tools/llmtool/worker-dispatch.json` and refuses `WORKER_POLICY_MISSING` if absent.)*
+2. **Start-binding fallback** — `task_submission_cli.py` · `_project_start_check()`:
+   - **What is read**: when `task_project` is known on the Task, `trust.json` is not read. Only if `task_project is _PROJECT_FROM_RECORD` and reading the D6 registration fails does `_root_in_own_repository()` call `load_own_repository_trust().canonical_root`.
+   - **When missing/unusable**: `_root_in_own_repository()` returns `False`, and `_project_start_check()` refuses `D6_SOURCE_BINDING_MISMATCH`.
+   - **Can step go on?**: No; stops.
+3. **Developer role-card pin** — `task_submission_cli.py` · `_developer_card_prefix()` → `skill_ledger.py` · `pin_dispatch()` → `own_repository_cards.py` · `read_card_main_sha()`:
+   - **What is read**:
+     - `own_repository_cards.py` · `_verified_own_trust()` reads `<home>/.config/llmtool/trust.json` (`load_own_repository_trust()`) and verifies llmtool's own checkout (`trust.verify_repository()`).
+     - `own_repository_rules.py` · `_read_own_main_sha()` calls `task_completion._github_get('git/ref/heads/main', _slug=...)` on llmtool's own GitHub repository.
+   - **When missing/unusable**: `pin_dispatch()` raises `SkillLedgerError('MAIN_REF_PIN_INVALID')`; `_developer_card_prefix()` raises `<PROVIDER>_SKILL_PIN_FAILED` (`CLAUDE_SKILL_PIN_FAILED`, `OPENCODE_SKILL_PIN_FAILED`, `AGY_SKILL_PIN_FAILED`).
+   - **Can step go on?**: No; stops.
+4. **Developer role-card checkout & Git reads** — `task_submission_cli.py` · `_developer_card_prefix()` → `own_repository_cards.py` · `resolve_card_root()`, `task_completion.ensure_main_commit()`, `skill_manifest.py` · `build_role_cards()`, `source_freshness.py` · `_fetch_origin_main()`:
+   - **What is read**:
+     - `resolve_card_root()` calls `_verified_own_trust()` (`trust.json` + `trust.verify_repository()` on llmtool's own checkout).
+     - `ensure_main_commit()` and `_fetch_origin_main()` check/fetch `origin/main` in llmtool's own checkout from llmtool's GitHub repository.
+     - `build_role_cards()` reads `.claude/skills/role-cards/common-core.md` and `.claude/skills/role-cards/developer.md` from Git objects at the pinned commit in llmtool's own checkout, and checks ancestry against `refs/remotes/origin/main`.
+   - **When missing/unusable**:
+     - `resolve_card_root()` raises `TrustError` (`TRUST_MISSING`, `TRUST_CANONICAL_ROOT_INVALID`, etc.) uncaught.
+     - `build_role_cards()` / `_developer_card_prefix()` refuses: `<PROVIDER>_ROLE_CARD_MISSING` (for `SKILL_MANIFEST_PATH_MISSING`), `SKILL_MANIFEST_FETCH_FAILED` (when fetch fails and commit stays unconfirmed), `SKILL_MANIFEST_COMMIT_NOT_ON_MAIN`, or the underlying `SKILL_MANIFEST_*` code (`SKILL_MANIFEST_COMMIT_INVALID`, `SKILL_MANIFEST_MAIN_REF_INVALID`, `SKILL_MANIFEST_NOT_FILE`, `SKILL_MANIFEST_NOT_UTF8`, `SKILL_MANIFEST_TOO_LARGE`, `SKILL_MANIFEST_PREFIX_TOO_LARGE`).
+   - **Can step go on?**: No; stops.
+5. **Skill-delivery receipt** — `task_submission_cli.py` · `_record_skill_delivery()` → `own_repository_cards.resolve_card_root()` and `skill_ledger.py` · `record_card_delivery()`:
+   - **What is read**: `<home>/.config/llmtool/trust.json`, llmtool's own checkout verification, and Git objects + `refs/remotes/origin/main` in llmtool's own checkout via `skill_manifest.build_role_cards()`.
+   - **When missing/unusable**: `_record_skill_delivery()` catches `Exception` and logs `<PROVIDER>_SKILL_LEDGER_OUTCOME_UNKNOWN: <code>` to stderr.
+   - **Can step go on?**: The delegate continues to persist the run result; however, whether the downstream completion gate (`skill_gate.check_completion` in `run_task_direct_result_event`) blocks without a `CONTROLLER_DELIVERED` receipt is `UNKNOWN` (not in `read_paths`).
+
+Route-specific notes:
+
+- **`claude`** (`run_task_claude_delegate`): no additional own-checkout/Git/GitHub/trust reads beyond items 1–5.
+- **`opencode`** (`run_task_opencode_delegate`):
+  - `_bootstrap_registered_d6()` is skipped when `project_worktree` is `True`.
+  - After a `DEVELOPER_RESPONDED` run with a valid session ID, `_bind_direct_native_session()` calls `_bind_codex_native_session()` (see below). If binding fails, `_bind_direct_native_session()` raises `_D6SessionRefused(bind_code)`, recording `DEVELOPER_OUTCOME_UNKNOWN` / `OPENCODE_D6_SESSION_REFUSED` (cannot go on).
+- **`agy`** (`run_task_agy_delegate`) and **`opencode`** (native-session bind):
+  - `task_submission_cli.py` · `_bind_codex_native_session()` → `_trusted_d6_helper_source(registration, source_rel='tools/llmtool/scripts/d6_worktree_lifecycle.py')` → `_dispatcher_trust_anchor()`:
+    - **What is read**:
+      - `<home>/.config/llmtool/trust.json` via `load_own_repository_trust()`.
+      - Checks `Path(__file__).resolve() == dispatcher_root / 'tools/llmtool/llmtool/task_submission_cli.py'`.
+      - Runs `git -C <dispatcher_root>` (`rev-parse --show-toplevel`, `remote get-url origin`, `status --porcelain=v1`, `rev-parse HEAD`, `show HEAD:tools/llmtool/scripts/d6_worktree_env.py`, `show HEAD:tools/llmtool/llmtool/task_submission_cli.py`, `show HEAD:tools/llmtool/scripts/d6_worktree_lifecycle.py`) and compares on-disk bytes against `HEAD`.
+      - Executes `<dispatcher_root>/tools/llmtool/scripts/d6_worktree_lifecycle.py --project <project> --bind-native-session-task-id ...` (which also runs `_load_trust()`).
+    - **When missing/unusable**:
+      - `TrustError` returns `exc.code` (e.g. `TRUST_MISSING`).
+      - Missing/dirty/mismatched checkout or `git` failure returns `'D6_BIND_NATIVE_SESSION_HELPER_UNTRUSTED'`.
+      - `OSError` / `TimeoutExpired` returns `'D6_BIND_NATIVE_SESSION_HELPER_UNAVAILABLE'`.
+    - **Can step go on?**: For `agy`, yes (native session stays `UNKNOWN`, run result is still recorded). For `opencode`, no (`OPENCODE_D6_SESSION_REFUSED`).
+- *Own-Task-only (omitted)*: `_bootstrap_registered_d6()` calling `_trusted_d6_helper_source()` for `d6_worktree_env.py` and `_load_bootstrap_trust_sha256()`.
+
+### 1.4 Publish (`task advance` → `_publish_task(..., project=project)`)
+
+- `task_advance.py` · `_advance_step()` / `_publish_task()`: **none**.
+  - When `project is not None`, `_find_published_pr()`, `_adopt_remote_main_merge()`, and `task_completion.ensure_main_commit()` are skipped; `_repair_chain_refusal(..., project=project)` does not call `read_authenticated_main_sha()`.
+- *Own-Task-only (omitted)*: `_find_published_pr()`, `_adopt_remote_main_merge()`, and `ensure_main_commit()` on `recorded_main`.
+
+### 1.5 Formal Review (`task advance` → `_advance_project_review()` → `review_dispatch.dispatch_review()`)
+
+1. **Reviewer rules** — `review_dispatch.py` · `_review_rules()` → `own_repository_rules.py` · `resolve_rules_main()` + `skill_manifest.py` · `build_review_cards()`:
+   - **What is read**:
+     - `<home>/.config/llmtool/trust.json` (`load_own_repository_trust()`) and llmtool's own checkout (`trust.verify_repository()`).
+     - `git/ref/heads/main` from llmtool's GitHub repository (`_read_own_main_sha()`).
+     - `task_completion.ensure_main_commit(own_root, main_sha)` in llmtool's own checkout (fetches `origin/main` from llmtool's GitHub repository if needed).
+     - Git objects in llmtool's own checkout at `main_sha` for `.claude/skills/role-cards/common-core.md`, `.claude/skills/role-cards/reviewer.md`, `.claude/skills/review-change/SKILL.md`, and `.claude/skills/ai-team-delivery/formal-verdict.md`, plus `refs/remotes/origin/main` ancestry check.
+   - **When missing/unusable**: refuses `REVIEW_RULES_MAIN_UNREADABLE`, `REVIEW_RULES_CARD_MISSING`, `REVIEW_RULES_NOT_UTF8`, or `REVIEW_RULES_TOO_LARGE`.
+   - **Can step go on?**: No; stops.
+2. **Reviewer dispatch policy** — `review_dispatch.py` · `_policy()` → `worker_dispatch.evaluate()`:
+   - **What is read**: `<home>/.config/llmtool/trust.json` via `load_own_repository_trust()`.
+   - **When missing/unusable**: `PolicyDecision(..., False, 'WORKER_REPOSITORY_CONFIG_INVALID', None)` → `_select_reviewer()` refuses `REVIEWER_NOT_ALLOWED`.
+   - **Can step go on?**: No; stops.
+3. **Reviewer D6 creation (and Claude Reviewer dispatch)** — `review_dispatch.py` · `_create_d6()` (and `_dispatch()` for `claude-reviewer`):
+   - **What is read**:
+     - `_helper_script('d6_worktree_lifecycle.py', 'REVIEWER_D6_CREATE_FAILED')` via `resource_locator.locate_resource()` (`script_candidate_dirs()`: source `scripts/` first, package data `llmtool/scripts/` second).
+     - Running `d6_worktree_lifecycle.py --project <project>` reads `<home>/.config/llmtool/trust.json` (`_load_trust()`) and `OWN_TREEGUARD_ROOT` (`tools/treeguard`).
+     - `_dispatch()` (for `claude-reviewer`) locates `claude_bg_dispatch.py` via `_helper_script()` (exact refusal code in `_dispatch()` is `UNKNOWN` beyond `review_dispatch.py` line 800).
+   - **When missing/unusable**: `REVIEWER_D6_CREATE_FAILED` (or `RESOURCE_AMBIGUOUS` / `D6_TREEGUARD_CREATE_UNAVAILABLE` / `TRUST_*`).
+   - **Can step go on?**: No; stops.
+
+### 1.6 Repair (`task advance` → `_advance_project_repair()`, plus `high_debug.py` when Debug runs)
+
+- **Review repair dispatch**: `task_advance.py` · `_advance_project_repair()` / `_project_repair_step()` do not read llmtool's own checkout or `trust.json` directly (`review_repair.py` is outside `read_paths`, so its internal reads are `UNKNOWN`). When `review_repair` delegates the repair Developer run through `task_submission_cli.run_task_delegate`, all Developer-start reads in §1.3 apply.
+- **AI Debug (`high_debug.py`)**, when invoked:
+  1. `high_debug.py` · `_debug_rules()` → `own_repository_rules.resolve_rules_main()` + `skill_manifest.build_debug_cards()`:
+     - **What is read**: `<home>/.config/llmtool/trust.json`, llmtool's own checkout (`trust.verify_repository()`), `git/ref/heads/main` on llmtool's GitHub repository, `ensure_main_commit()`, and Git objects at `main_sha` for `.claude/skills/role-cards/common-core.md`, `.claude/skills/role-cards/debug.md`, and `.claude/skills/ai-team-delivery/high-debug-report.md` (+ `refs/remotes/origin/main` ancestry).
+     - **When missing/unusable**: refuses `HIGH_DEBUG_RULES_MAIN_UNREADABLE`, `HIGH_DEBUG_RULES_CARD_MISSING`, `HIGH_DEBUG_RULES_NOT_UTF8`, or `HIGH_DEBUG_RULES_TOO_LARGE`.
+     - **Can step go on?**: No; stops.
+  2. `high_debug.py` · `worker_dispatch.evaluate()`: reads `<home>/.config/llmtool/trust.json` (`WORKER_REPOSITORY_CONFIG_INVALID`). Stops.
+  3. `high_debug.py` · `_create_d6()`: locates `d6_worktree_lifecycle.py` via `locate_resource()` (`script_candidate_dirs()`) and runs it with `--project`, which reads `<home>/.config/llmtool/trust.json` and `OWN_TREEGUARD_ROOT`. Stops on failure.
+
+### 1.7 Merge (`task advance` → `_advance_project_merge()`)
+
+- `task_advance.py` · `_advance_project_merge()`: **none** directly.
+  - Project merge skips `_fast_forward_after_merge()` and returns before `_ended_task_worktrees()`. (If `_advance_project_merge()` triggers `_advance_project_review()` or `_advance_project_repair()`, those sub-steps have the reads in §1.5 and §1.6.)
+
+### 1.8 End of the Task with its worktree (`task_end_worktrees.py` / `d6_worktree_lifecycle.py`)
+
+- `task_end_worktrees.py` · `_lifecycle_remove(..., project=project)`:
+  - **What is read**: locates `d6_worktree_lifecycle.py` via `locate_resource(LIFECYCLE_SCRIPT, script_candidate_dirs(...), 'D6_LIFECYCLE_UNAVAILABLE')` (source `scripts/` first, package data `llmtool/scripts/` second).
+  - **When missing/unusable**: returns `{}` (or `LIFECYCLE_MISSING_CODE` on `OSError`); `_handle()` records `WorktreeOutcome(..., KEPT, REASON_REMOVE_REJECTED)`.
+  - **Can step go on?**: The Task end stands; the worktree is kept.
+- `scripts/d6_worktree_lifecycle.py` (retire mode with `--project`):
+  - **What is read**: `<home>/.config/llmtool/trust.json` (`_selected_project()` → `_load_trust()`) and `OWN_TREEGUARD_ROOT` (`_own_treeguard_root()` / `_treeguard_modules()`).
+  - **When missing/unusable**: `TRUST_*` or `D6_TREEGUARD_RETIRE_UNAVAILABLE` (`_lifecycle_remove` gets non-zero / no REMOVED result); worktree is kept (`KEPT`).
+  - **Can step go on?**: The Task end stands; the worktree is kept.
+
+---
+
+## 2. Proposed pieces (smallest first)
+
+All pieces follow the Advisor ruling:
+- In an installed copy, the source of cards, rules, and helper scripts is the installed package itself, after its manifest (`artifact-manifest.json`) is checked.
+- The delivery receipt names the version and digest of the package where a checkout names a commit.
+- Nothing is fetched from llmtool's GitHub repository.
+- A source checkout keeps its present way, and any copy that is not surely an installed one counts as a checkout.
+- A missing card or script refuses and is never skipped.
+
+| Order | Piece & outcome | Files written | Waits for | In `sensitive-paths.json`? |
+| --- | --- | --- | --- | --- |
+| 1 | **Pack role cards, Reviewer/Debug skill files, and helper scripts into the installed tree.** Add `.claude/skills/role-cards/*.md`, `.claude/skills/review-change/SKILL.md`, `.claude/skills/ai-team-delivery/formal-verdict.md`, and `.claude/skills/ai-team-delivery/high-debug-report.md` to the packed tree (alongside `scripts/d6_worktree_lifecycle.py`, `scripts/claude_bg_dispatch.py`, and `treeguard/`), and require them in `_REQUIRED_FILES`. | `tools/llmtool/npm/build_tree.py` *(and `tools/llmtool/pyproject.toml` if wheel data is also updated; `pyproject.toml` is not in `read_paths`)* | Nothing | No (`build_tree.py` is not in `sensitive-paths.json`) |
+| 2 | **Shared installed-package detector and manifest-verified identity helper.** Expose a single fail-closed check that positively identifies an installed copy only after verifying `artifact-manifest.json` (and `install-metadata.json` / `package.json`), returning `(package_root, version, package_digest)`, or `None` (treat as source checkout) on any doubt. | New small helper module (e.g. `tools/llmtool/llmtool/installed_package.py`) or `tools/llmtool/llmtool/resource_locator.py` | Piece 1 | No (`resource_locator.py` and a new non-sensitive helper are not in `sensitive-paths.json`) |
+| 3 | **Installed-package Developer role cards.** In a verified installed copy, `own_repository_cards` and `skill_manifest` read `common-core.md` and `developer.md` from the installed package without reading `trust.json`, a checkout, or GitHub; missing cards refuse (`SKILL_MANIFEST_PATH_MISSING` / `<PROVIDER>_ROLE_CARD_MISSING`). Source checkouts keep their present path. | `tools/llmtool/llmtool/own_repository_cards.py`, `tools/llmtool/llmtool/skill_manifest.py` | Pieces 1, 2 | No (neither file is in `sensitive-paths.json`) |
+| 4 | **Installed-package delivery pin and receipt.** In a verified installed copy, `skill_ledger.pin_dispatch` and `skill_ledger.record_card_delivery` (and `task_submission_cli._developer_card_prefix` / `_record_skill_delivery`) pin and record the installed package's version and package digest instead of a Git `main` commit SHA, without calling `ensure_main_commit` or `_fetch_origin_main`. | `tools/llmtool/llmtool/skill_ledger.py`, `tools/llmtool/llmtool/task_submission_cli.py` | Pieces 2, 3 | Partial: `skill_ledger.py` No; `task_submission_cli.py` **Yes** (exact) |
+| 5 | **Installed-package Reviewer and Debug rule cards.** In a verified installed copy, `own_repository_rules` + `skill_manifest.build_review_cards` / `build_debug_cards` read the Reviewer/Debug cards and skills from the verified installed package without `trust.json`, GitHub `git/ref/heads/main`, or `ensure_main_commit`. Missing cards refuse (`REVIEW_RULES_CARD_MISSING` / `HIGH_DEBUG_RULES_CARD_MISSING`). | `tools/llmtool/llmtool/own_repository_rules.py`, `tools/llmtool/llmtool/skill_manifest.py`, `tools/llmtool/llmtool/review_dispatch.py`, `tools/llmtool/llmtool/high_debug.py` | Pieces 1, 2 | Partial: `own_repository_rules.py`, `skill_manifest.py` No; `review_dispatch.py`, `high_debug.py` **Yes** (exact) |
+| 6 | **Installed-package native-session bind and lifecycle/TreeGuard lookup.** In a verified installed copy: (a) `task_submission_cli._bind_codex_native_session` locates `d6_worktree_lifecycle.py` from the manifest-verified installed package via `resource_locator` instead of `_trusted_d6_helper_source()` (`trust.json` + `git show HEAD:...`); (b) `d6_worktree_lifecycle.py` uses the installed `treeguard` module instead of `OWN_TREEGUARD_ROOT`, and skips reading `<home>/.config/llmtool/trust.json` when checking `--project` in an installed copy (refusing missing script/module). | `tools/llmtool/llmtool/task_submission_cli.py`, `tools/llmtool/scripts/d6_worktree_lifecycle.py` | Pieces 1, 2 (and any in-flight worktree script package) | **Yes**: both `task_submission_cli.py` and `d6_worktree_lifecycle.py` are in `sensitive-paths.json` (exact) |
+
+---
+
+## 3. Card text that does not fit another user's project
+
+The following text in the four role cards speaks of this repository (`davidcattoolsproject`), its Owner, or its specific routes/infrastructure and does not fit another user's project:
+
+1. **`.claude/skills/role-cards/common-core.md`**
+   - Header: links `AGENTS.md`, `CLAUDE.md`, and repo issues `#1502`, `#1822`, `#1878`.
+   - `1. Authority`: names `Owner → ChatGPT Coordinator → Claude Integrator/PM → sub-agent PMs, Developers and Reviewers` and `AGENTS.md`.
+   - `2. D6`: names `EC2` (`including on EC2`) and `AGENTS.md`.
+   - `4. Test data rule (Owner #763 A)`: names `Owner #763 A`, `#763/#981`, and `ai-team-delivery/SKILL.md`.
+   - `5. Sensitive-screen refusal`: cites `Owner 2026-11-05 #981`.
+   - `6. Evidence honesty`: names `Owner notification` and `AGENTS.md`.
+   - `7. Owner channel`: `Never ask the Owner to act on GitHub. Owner decisions come in PM chat; the PM records them as a relayed comment (actor=PM), never as an Owner-authored event.`
+   - `8. Git`: cites `Owner S4, #1019` and `AGENTS.md`.
+   - `9. Precedence`: `If this card differs from the rule file on main, the rule file wins: CLAUDE.md for Claude, AGENTS.md for other routes.` (Assumes `main` and this repository's `CLAUDE.md`/`AGENTS.md`.)
+
+2. **`.claude/skills/role-cards/developer.md`**
+   - Header: cites `#1502`, `#2423`, `#1822`, `#1878`, `AGENTS.md`, `CLAUDE.md`, and this repo's routes (`Claude Developer, OpenCode, AGY, gw-agent`).
+   - `Tests`: `On this deployment, never run tests on the machine that runs llmtool.` (Specific to the Owner's Mac deployment.)
+   - `Output format`: names internal `llmtool` modules (`developer_routes/claude.py`, `developer_routes/agy.py`, `developer_routes/gw_agent.py`, `opencode_direct_developer.py`, `task_submission_cli._attach_developer_reply`, `task_completion._worktree_snapshot`).
+   - `Route appendix`: `OpenCode` references `Paid opencode-go subscription; pay-per-use needs Owner spend approval. No paid fallback.`; `AGY`, `gw-agent`, and `Claude Developer` name repo-specific routes and skills.
+
+3. **`.claude/skills/role-cards/reviewer.md`**
+   - Header: cites `#1502`, `#2423`, `#1877`, `AGENTS.md`, `CLAUDE.md`, and `claude-reviewer`, `codex-reviewer`, `agy-reviewer`.
+   - `Context and scope`: `no local test runs on the Mac`; `This card and the common core from main win over them.`
+   - `Inputs`: `Test evidence is only EC2 remote-test receipts and exact-head CI.`
+   - `Output`: `Exact-head Mac CI starts only after a formal PASS, when the PM adds mac-ci`.
+   - `Severity`: cites `Owner 2026-12-10` (`AGENTS.md#efficiency-first`).
+   - `Consultation reports`: cites `#1943 D rules` and `O3/E10 arbiter`.
+   - `AGY Reviewer appendix`: names `agy-reviewer`, `formal_reviewer_order (#2938)`, `claude-sonnet-5-5-medium`, `actor=AGY`, and `DISPUTE_ARBITER_UNAVAILABLE`.
+   - `Codex Reviewer appendix`: names `Codex Reviewer` and `COMPLETED` review dispatch claim.
+
+4. **`.claude/skills/role-cards/debug.md`**
+   - Header: cites `#1502`, `#1877`, `AGENTS.md`, `CLAUDE.md`, and `Codex Debug and Claude Debug`.
+   - `Mode`: `test evidence comes only from EC2 remote-test or hosted CI records in the evidence block (Owner 2026-11-15).`
+   - `Working tree`: `This card and the common core from main win over them.`
+   - `Consultation`: cites `#1943 D rules`, `Owner O6`, `codex-debug`, `claude-debug`, `Owner route`, `O6` weekly cap (`at most 10 per week`), and `arbiter`.
