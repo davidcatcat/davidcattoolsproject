@@ -249,7 +249,9 @@ recommended (recorded on issue 2793, comment 7958670100):
 The steps of the three runs are now those of
 [A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), which pull request
 4866 (merge `963178cb`) turned into the plan of R1, R2 and R3. Section 2 of
-this page compares with the earlier form of that plan.
+this page compares with the earlier form of that plan. Item 10 of section 2
+is now [the run evidence check guide](../guides/a13-run-evidence-check.md),
+and no run has used it yet.
 
 Recent merges on `main` recorded here or in the read pages:
 
