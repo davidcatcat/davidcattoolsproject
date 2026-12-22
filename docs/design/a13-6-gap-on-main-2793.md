@@ -157,14 +157,15 @@ source export and npm publication each require explicit Owner release approval.
 8. Pull request 4840, merge f04af106: vendor_yaml.py in tools/llmtool/npm refuses an archive of PyYAML that has no licence text, so a package cannot be built with a copy of PyYAML without its licence.
 9. Of piece 7, a check that only lists what still stops a release is being written; it publishes nothing. The export of a clean snapshot waits for the answers of the Owner to questions 1 and 2 below.
 10. By a ruling of the Advisor the package keeps policy.json. The file was read on main 3a331283: it holds only numbers for repairs, tests, waiting times and merges, and the order of the formal Reviewer routes. It holds no person, no account, no address, no path and no key. An installed llmtool reads these limits when it starts, so they are the defaults of the product. The part of piece 3 in the table above that asks to stop packing the file is not done for this reason.
+11. The Owner chose the MIT licence for llmtool on 2026-12-23, and the PM recorded the answer on issue 2793, comment 7958670100. The choice publishes nothing. By a ruling of the Advisor the file with the licence text and the licence field of package.json are added in the release step and not now, because this repository is public and a licence text in it would count at once.
 
 Where it differs from the text above and from the questions below, this section applies.
 
 ## Questions only the Owner can answer
 
 1. **Public repository (#3182):** What are the clean-history public
-   repository's name, visibility, and licence, and is exporting a snapshot to
-   it authorized?
+   repository's name and visibility, and is exporting a snapshot to it
+   authorized? The licence is answered, see point 11.
 2. **npm package identity and publication (#3182):** What are the npm package
    name and initial release version (replacing `llmtool-placeholder`,
    `0.0.0-placeholder`, and `"private": true` in `tools/llmtool/npm/package.json`),
