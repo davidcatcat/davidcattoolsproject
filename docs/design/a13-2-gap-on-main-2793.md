@@ -134,6 +134,31 @@ checks.
 | 4 | Project `remote` checks (apart from `local` and `github` checks): implement the `remote` runner and evidence adapter using `evidence_binding_status`, and wire them into `check_evidence_assembly.py`, `project_check_step.py`, `project_merge_decision.py`, and `task_advance.py`. | New `remote` runner and gate modules, `check_evidence_assembly.py`, `project_check_step.py`, `project_merge_decision.py`, `task_advance.py`, and tests | Owner question 1 |
 | 5 | Confirm unread dispatch/review/repair modules (`task_submission_cli.py`, `review_dispatch.py`, `review_repair.py`) and verdict posting in `_advance_project_review`, then complete the real A13.2 runs (positive target and named rejections) and record the evidence. | Only if a defect is found in those modules; otherwise a run record (no code) | Pieces 1–3 (or Piece 1 for local/no-CI only); Owner question 3 |
 
+## Runs made and rulings, 2026-12-22
+
+1. Real runs in the Owner's test repository `llmtool-dryrun-game` were made on
+   2026-12-18, with local checks and without GitHub Actions or a remote test
+   host: five project pull requests, numbers 1 to 5, went through llmtool, each
+   to a merge by the advance command; the third ran from dispatch to merge on
+   one Task. The records are comments on issue 2793. The table of pieces above
+   did not know these runs.
+2. By the Owner's word of 2026-12-19, relayed on the same issue, a project
+   pull request follows the machine's formal review setting, and in that test
+   repository passed checks are enough; so no further run there is needed to
+   show a review or a repair, and question 3 below is answered for that
+   repository.
+3. Piece 1 can go, after the open changes to the advance command. A project
+   without checks may publish its pull request, and the automatic merge is
+   refused.
+4. Piece 2 is not needed for this row: the row asks that the automatic merge
+   without tests is rejected, and the user can still merge on GitHub by hand.
+   So question 2 below is answered by the row.
+5. Piece 3 can go now. Piece 4 waits, since the row asks for local checks
+   first and no user has asked for remote checks of a project.
+
+Where it differs from the text above and from the questions below, this
+section applies.
+
 ## Questions only the Owner can answer
 
 1. For project `remote` checks ([a13-2-remote-mode-options.md](a13-2-remote-mode-options.md)): which runner option(s) should A13.2 support (user-owned SSH host, self-hosted CI runner, or user-hosted daemon), and what trust/verification bar is required?
