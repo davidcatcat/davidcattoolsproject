@@ -113,6 +113,34 @@ class OwnerAnchorsTests(unittest.TestCase):
         self.assertIsNone(loaded.gw_agent_policy.comment_id)
         self.assertIsNone(loaded.retain_release_issues)
 
+    def test_file_with_logins_only_accepted_by_loader_and_preflight(self):
+        self._write_json({
+            "schema_version": 1,
+            "github_logins": {
+                "owner": "example-owner",
+                "ai": "example-ai-bot",
+            },
+        })
+        loaded = owner_anchors.load_owner_anchors(home=self.home)
+        self.assertEqual(loaded.schema_version, 1)
+        self.assertEqual(loaded.github_logins, owner_anchors.GitHubLogins("example-owner", "example-ai-bot"))
+        self.assertIsNone(loaded.gw_agent_policy)
+        self.assertIsNone(loaded.retain_release_issues)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = owner_anchors.main(["--home", self.home])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), "OK\n")
+        self.assertEqual(err.getvalue(), "")
+
+    def test_gw_agent_policy_issue_accepts_whole_number_range(self):
+        for issue in (1, 119, 120, 121, 10**9):
+            with self.subTest(issue=issue):
+                self._write_json(_valid_payload(gw_agent_policy={"issue": issue}))
+                loaded = owner_anchors.load_owner_anchors(home=self.home)
+                self.assertEqual(loaded.gw_agent_policy.issue, issue)
+                self.assertIsNone(loaded.gw_agent_policy.comment_id)
+
     # -- Hardening rules -------------------------------------------------
 
     def test_hardening_directory_mode_and_ancestor_mode(self):
@@ -220,7 +248,7 @@ class OwnerAnchorsTests(unittest.TestCase):
                 self._assert_error("OWNER_ANCHORS_SCHEMA_INVALID")
 
     def test_missing_required_keys_refused(self):
-        for key in ("schema_version", "github_logins", "gw_agent_policy"):
+        for key in ("schema_version", "github_logins"):
             with self.subTest(missing=key):
                 payload = _valid_payload()
                 del payload[key]
@@ -278,9 +306,14 @@ class OwnerAnchorsTests(unittest.TestCase):
                 self._write_json(_valid_payload(retain_release_issues=bad_issues))
                 self._assert_error("OWNER_ANCHORS_SCHEMA_INVALID")
 
-        for bad_issue in (0, -1, 1, 119, 121, True, "120", 10**9 + 1, None):
+        for bad_issue in (0, -1, 10**9 + 1, True, "120", 120.5, None):
             with self.subTest(issue=bad_issue):
                 self._write_json(_valid_payload(gw_agent_policy={"issue": bad_issue}))
+                self._assert_error("OWNER_ANCHORS_SCHEMA_INVALID")
+
+        for bad_policy in (None, [], "issue", {"comment_id": 1}):
+            with self.subTest(gw_agent_policy=bad_policy):
+                self._write_json(_valid_payload(gw_agent_policy=bad_policy))
                 self._assert_error("OWNER_ANCHORS_SCHEMA_INVALID")
 
         for bad_comment in (0, -1, True, "120", 10**15 + 1, None):
