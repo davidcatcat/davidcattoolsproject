@@ -59,12 +59,9 @@ _STATIC_RULES = (
 
 RETAIN_RELEASE_REFS = 'RETAIN_RELEASE_REFS'
 GW_AGENT_POLICY_REFS = 'GW_AGENT_POLICY_REFS'
-TRIAGE_AUTHORIZER = 'TRIAGE_AUTHORIZER'
-LABELS = frozenset((RETAIN_RELEASE_REFS, GW_AGENT_POLICY_REFS,
-                    TRIAGE_AUTHORIZER))
+LABELS = frozenset((RETAIN_RELEASE_REFS, GW_AGENT_POLICY_REFS))
 
 # Exact (repository-relative path, stripped line text) -> label.
-_TRIAGE_WORKER = 'tools/llmtool/llmtool/test_triage_worker.py'
 _WORKER_DISPATCH = 'tools/llmtool/llmtool/worker_dispatch.py'
 _GITHUB_IDENTITY = 'tools/llmtool/llmtool/github_identity.py'
 _D6_LIFECYCLE = 'tools/llmtool/scripts/d6_worktree_lifecycle.py'
@@ -88,10 +85,6 @@ ALLOWLIST = {
     (_WORKER_DISPATCH,
      "'https://github.com/davidcatcat/davidcattoolsproject/issues/120')) or"):
         GW_AGENT_POLICY_REFS,
-    (_TRIAGE_WORKER,
-     r"r'https://github\.com/davidcatcat/davidcattoolsproject/issues/120"
-     r"#issuecomment-[0-9]{1,20}')"):
-        TRIAGE_AUTHORIZER,
 }
 
 

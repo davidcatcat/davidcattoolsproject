@@ -56,8 +56,6 @@ _MODEL = re.compile(r'[A-Za-z0-9_./:-]{1,128}')
 _SHA256 = re.compile(r'[0-9a-f]{64}')
 _UTC = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z')
 _ORIGIN = re.compile(r'https?://[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?')
-_AUTHORIZER = re.compile(
-    r'https://github\.com/davidcatcat/davidcattoolsproject/issues/120#issuecomment-[0-9]{1,20}')
 GENERATION = {'temperature': 0, 'max_tokens': 4096}
 _FIXTURE = object()
 
@@ -141,12 +139,20 @@ def _match(pattern, value):
     return value
 
 
+def _authorizer_ref(value, slug):
+    if type(slug) is not str or not slug:
+        raise ValueError('repository invalid')
+    pattern = re.compile(r'https://github\.com/' + re.escape(slug)
+                         + r'/issues/[0-9]{1,20}#issuecomment-[0-9]{1,20}')
+    return _match(pattern, value)
+
+
 def _utc(value):
     return datetime.datetime.strptime(_match(_UTC, value), '%Y-%m-%dT%H:%M:%SZ').replace(
         tzinfo=datetime.timezone.utc)
 
 
-def _grant(value, digest):
+def _grant(value, digest, repository):
     if type(value) is not dict or set(value) != GRANT_FIELDS:
         raise ValueError('grant schema invalid')
     if _int(value['schema_version'], 1, 1) != 1 or value['kind'] != GRANT_KIND:
@@ -162,7 +168,7 @@ def _grant(value, digest):
         capture_sha256=tuple(_match(_SHA256, item) for item in captures),
         max_calls=_int(value['max_calls'], 1, MAX_GRANT_CAPTURES),
         not_before=_utc(value['not_before']), not_after=_utc(value['not_after']),
-        authorizer_ref=_match(_AUTHORIZER, value['authorizer_ref']), sha256=digest)
+        authorizer_ref=_authorizer_ref(value['authorizer_ref'], repository), sha256=digest)
     if grant.not_before >= grant.not_after:
         raise ValueError('grant window invalid')
     if _emitted_sensitive(_json_bytes({'policy_id': grant.policy_id, 'version': grant.version,
@@ -179,6 +185,12 @@ def _grant_outside_worktree(path):
         config = trust.load_trust()
     except trust.TrustError:
         raise ValueError('grant trust unavailable') from None
+    try:
+        slug = config.repository['slug']
+    except (AttributeError, KeyError, TypeError):
+        raise ValueError('grant trust unavailable') from None
+    if type(slug) is not str or not slug:
+        raise ValueError('grant trust unavailable')
     known = (config.canonical_root, config.workspace_root)
     if any(path == root or path.startswith(root + os.sep) for root in known):
         raise ValueError('grant in worktree')
@@ -196,7 +208,7 @@ def _grant_outside_worktree(path):
             raise ValueError('grant in worktree')
         following = os.path.dirname(parent)
         if following == parent:
-            return
+            return slug
         parent = following
     raise ValueError('grant ancestor limit')
 
@@ -237,14 +249,14 @@ def load_phase0_grant(path, pin):
             named = os.lstat(os.path.dirname(path))
             if (parent.st_dev, parent.st_ino, parent.st_mode, parent.st_uid) != (named.st_dev, named.st_ino, named.st_mode, named.st_uid):
                 raise ValueError('grant directory changed')
-            _grant_outside_worktree(path)
+            repository = _grant_outside_worktree(path)
         finally:
             os.close(dir_fd)
         if len(raw) > MAX_GRANT_BYTES or hashlib.sha256(raw).hexdigest() != pin:
             raise ValueError('grant pin mismatch')
         value = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_object,
                            parse_constant=_reject_constant)
-        return _grant(value, pin)
+        return _grant(value, pin, repository)
     except (OSError, ValueError, TypeError, UnicodeError, RecursionError, KeyError):
         raise _error('phase0 grant invalid') from None
 
