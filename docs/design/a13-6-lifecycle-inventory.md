@@ -4,6 +4,16 @@ Status: **inventory only. Proposes no code change and no file format.**
 Tracking: [#2793](https://github.com/davidcatcat/davidcattoolsproject/issues/2793).
 Sources: [ROADMAP](../../tools/llmtool/ROADMAP.md) (milestone A13.6), [A13.3 state inventory](./a13-3-state-inventory.md), [A13.4 packaging resources design](./a13-4-packaging-resources-design.md), `tools/llmtool/llmtool/config.py`, `tools/llmtool/llmtool/config_override.py`, `tools/llmtool/llmtool/project_paths.py`, `tools/llmtool/llmtool/project_trust_schema.py`, and `tools/llmtool/llmtool/user_config_paths.py`. Facts come only from those read files; anything not established there is marked `UNKNOWN`. Code references name file and function only, without line anchors.
 
+## Later state, 2026-12-22
+
+- This page lists what existed before the lifecycle commands were built; the commands below came on 2026-12-19 and 2026-12-20.
+- `llmtool lifecycle` (`lifecycle_cli.py`) has four actions: `inventory` lists the user settings files with state and schema version, `backup` makes a set of copies with a manifest, `check` tests such a set, and `restore` puts one back after it has made a new backup of the present files (pull requests 4589, 4596, 4600, 4604 and 4609).
+- `llmtool uninstall-report` (`uninstall_report.py`) lists the standard folders and the user settings files and deletes nothing (pull requests 4584, 4599 and 4661).
+- The schema version of the user settings files, `UNKNOWN` in the tables and in the open questions below, is now shown by the inventory for each file that has one.
+- A backup set holds the user settings files only: it holds no Task records, no other files of the state folder and no project's own settings folder, so a restore does not bring those back.
+
+Where it differs from the text below, the section applies.
+
 ## 1. Installed artifact vs. per-user data
 
 Per [A13.4 packaging resources design](./a13-4-packaging-resources-design.md) and [ROADMAP](../../tools/llmtool/ROADMAP.md) (A13.4, A13.6), the Python core (`llmtool*` packages) is retained for the npm distribution. The exact npm package file layout, launcher wrapper files, and checksum/provenance artifact paths are `UNKNOWN` from the read files.
