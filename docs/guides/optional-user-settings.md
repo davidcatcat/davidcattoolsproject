@@ -1,6 +1,6 @@
 # Optional user settings files
 
-The four files below are optional. llmtool works without any of them. They all belong in the `.config/llmtool` folder of your home folder. Each is a small JSON file, and each is read again whenever its setting is needed, so a change takes effect without a restart.
+The first four files below (`reviewers.json`, `formal-review.json`, `single-ai-mode.json`, and `validated-read-cache.json`) are optional; llmtool works without any of them. The fifth file, `worker-dispatch.json`, is required to allow any Worker to run: without it, every Worker is refused. They all belong in the `.config/llmtool` folder of your home folder (`worker-dispatch.json` also follows `XDG_CONFIG_HOME` when set to an absolute path). Each is a small JSON file, and each is read again whenever its setting is needed, so a change takes effect without a restart.
 
 None of the files holds sign-in data.
 
@@ -60,6 +60,43 @@ Example:
 
 Without the file, or with any other content, the cache is off.
 
+## worker-dispatch.json: which Workers may run
+
+This file controls which Workers may be dispatched. It lives at `<home>/.config/llmtool/worker-dispatch.json` (or `$XDG_CONFIG_HOME/llmtool/worker-dispatch.json` when `XDG_CONFIG_HOME` is set to an absolute path). When the file is absent, `llmtool setup` creates it with every Worker paused (including `gw-agent`); when it already exists, `setup` keeps it unchanged. You edit this file by hand.
+
+The file has `schema_version` (`1`) and a `workers` object mapping each Worker name to its row. For a decision you make on this machine in an installed copy of `llmtool`, a Worker's row has five required fields:
+
+- `dispatch` — `"ALLOWED"` or `"PAUSED"`. Such a row can pause or allow the Worker and nothing else (`OWNER_ASSIGNMENT_ONLY` is never accepted as a local decision).
+- `decided_by` — `"User"`.
+- `decided_at` — the decision date in ISO `YYYY-MM-DD` format (required).
+- `reason` — a non-empty string of up to 512 characters (required).
+- `evidence` — `"local-setting"`.
+
+`decided_by` (`"User"`) and `evidence` (`"local-setting"`) belong together, and no other mix is accepted: `"User"` with a GitHub link, `"Owner"` or `"PM"` with `"local-setting"`, or `"local-setting"` with extra whitespace is refused.
+
+To allow one Worker (for example `claude-developer`), replace only that Worker's paused row in `workers` with a row like this synthetic example, while all the other rows in `workers` stay as they are:
+
+```json
+"claude-developer": {
+  "dispatch": "ALLOWED",
+  "decided_by": "User",
+  "decided_at": "2026-12-23",
+  "reason": "Allow claude-developer on this machine",
+  "evidence": "local-setting"
+}
+```
+
+What goes wrong:
+
+- One invalid row refuses every Worker of the file (`WORKER_POLICY_INVALID`).
+- A missing file (`WORKER_POLICY_MISSING`) or an unreadable, non-regular, or symlinked file (`WORKER_POLICY_INVALID`) refuses every Worker too.
+- In an installed copy, the home LLM (`gw-agent`) can only be `PAUSED`; an `ALLOWED` row for `gw-agent` is refused.
+- When `llmtool` runs from a source checkout (or when the install layout cannot be determined), a local-setting row (`"decided_by": "User"`, `"evidence": "local-setting"`) is refused and refuses every Worker of the file.
+
+Allowing a Worker here is only the permission: it signs in to no AI, names no route or model, and starts nothing, and all other checks still apply.
+
+To pause the Worker again, edit that Worker's row back to `"dispatch": "PAUSED"` (keeping `"decided_by": "User"`, `"evidence": "local-setting"`, a valid `decided_at` date, and a non-empty `reason`).
+
 ## How to undo a setting
 
-Put the earlier value back, or remove the file. Because each file is read again whenever its setting is needed, the undo takes effect without a restart.
+For the four optional files, put the earlier value back, or remove the file. Do not remove `worker-dispatch.json`: without it, every Worker is refused. Instead, edit the Worker's row back to `"dispatch": "PAUSED"`. Because each file is read again whenever its setting is needed, the undo takes effect without a restart.
