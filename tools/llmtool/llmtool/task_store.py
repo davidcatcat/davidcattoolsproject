@@ -7006,6 +7006,27 @@ class TaskStore:
                     ids.add(value)
         return ids
 
+    def _d6_candidate(self, task_id):
+        """Read one possible D6 holder, validated as get() does, in any project.
+
+        Only the two holder checks of a D6 bind may call this: a D6 name is
+        unique among the live Tasks of all projects. get() and every other
+        read keep refusing a record of another project.
+        """
+        try:
+            return self.get(task_id)
+        except LLMToolError as exc:
+            if (getattr(exc, 'task_store_error_code', None) !=
+                    BindingCode.OTHER_PROJECT.code):
+                raise
+        directory = self._dirfd(create=False)
+        if directory is None:
+            raise _TaskNotFound('task not found')
+        try:
+            return dict(self._validated_read(*self._read_raw_at(directory, task_id)))
+        finally:
+            os.close(directory)
+
     def _d6_scan_holders(self, task_id, claims, holds):
         """Return the other Tasks holding a claimed D6. Runs without the lock.
 
@@ -7015,8 +7036,8 @@ class TaskStore:
         name, still fails closed with TASK_D6_BINDING_SCAN_FAILED. A parsed
         record that would fail full validation no longer blocks a D6 claim
         unless it is a candidate holder (names one of ``claims``); only
-        candidates are read through full validation (get()) and evaluated with
-        ``holds``.
+        candidates are read through full validation (_d6_candidate()) and
+        evaluated with ``holds``.
         """
         holders = set()
         try:
@@ -7034,7 +7055,7 @@ class TaskStore:
                     light, _ = self._read_raw_at(directory, other_id)
                     if not (claims & self._d6_named_ids(light)):
                         continue
-                    other = self.get(other_id)
+                    other = self._d6_candidate(other_id)
                     if any(holds(other, claim) for claim in claims):
                         holders.add(other_id)
             finally:
@@ -7058,7 +7079,7 @@ class TaskStore:
         recheck.discard(task_id)
         for other_id in sorted(recheck):
             try:
-                other = self.get(other_id)
+                other = self._d6_candidate(other_id)
             except _TaskNotFound:
                 if other_id in holders:
                     _fail('TASK_D6_BINDING_SCAN_FAILED')
