@@ -294,6 +294,17 @@ Recent merges on `main` recorded here or in the read pages:
   preflight by pull request 4847 (merge `efccca10`), and Node.js/OS engines
   in `package.json` by pull request 4851 (merge `9d3ac523`)
   ([A13.6 gap](a13-6-gap-on-main-2793.md)).
+- **A13.2 `NOT_TESTED` (`checks: []`) publishing and merge-gate refusal (section 3, R1 item 1):**
+  a project without checks (`checks: []`) can publish its pull request and
+  automatic merge is refused with `NOT_TESTED_AUTO_MERGE_FORBIDDEN`, merged by
+  pull request 4849 (merge `1136af74`). No separate validation command exists
+  or is needed.
+- **Project removal from `registry.json` (R2 step 6):**
+  `llmtool project unregister <key> --plan` and `--apply --plan-digest <digest>`
+  (leaving the project's folder and Task records on disk, and refusing
+  unfinished Tasks with `PROJECT_TASKS_UNFINISHED`) is merged by pull request
+  4834 (merge `67a8dd41`), with the section "Taking a project off the list" in
+  [Install guide draft](../guides/a13-install-guide-draft.md).
 - **Owner questions answered or settled (section 3, R1 item 3, R2 item 4, R3
   item 3):** A13.5 questions 1, 2 and 4, A13.3 questions 1 to 4, A13.7
   questions 8 and 9, and the MIT licence in question 10 are answered or settled
@@ -304,14 +315,22 @@ Recent merges on `main` recorded here or in the read pages:
 
 ### R1
 
-1. **Code:** `NOT_TESTED` (`checks: []`) wiring in `task_advance.py` and
-   `project_merge_decision.py` so a zero-check project can publish its PR and
-   reach `NOT_TESTED_AUTO_MERGE_FORBIDDEN` at the merge gate
-   ([A13.2 gap](a13-2-gap-on-main-2793.md), section 3 item 1;
-   [A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R1 step 5). A
-   separate `NOT_TESTED` validation-run command name (if any) and a dedicated
-   single-project installed-tree end-to-end guide remain **UNKNOWN** / open
-   ([A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R1 steps 5 and 7).
+1. **Code:** three code pieces stand before R1 (none is merged on `main` as of
+   this update):
+   - `task advance` (`task_advance.py`) does not notice a pull request that the
+     user merged on GitHub by hand, which is what a project without checks
+     (`checks: []`) asks for (not merged on `main`).
+   - An installed `llmtool` has no command to create the worktree of a project
+     Task (`cli.py`, not merged on `main`). A dedicated guide for one project
+     from an Issue to a merge with an installed `llmtool` remains **open** and
+     follows this piece
+     ([A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R1 step 7).
+   - An installed `llmtool` without `llmtool`'s own trust file—which
+     `trust init` makes only from a checkout of `llmtool`—refuses every Worker
+     (`worker_dispatch.py` `_dispatch_repository` / `load_own_repository_trust`)
+     and every project worktree (found on 2026-12-23 by a check of a packed
+     tree with an empty home for the Workers, and by reading the script for the
+     worktree; not merged on `main`).
 2. **Provide:** a clean supported machine (macOS and Linux `x86_64`
    verification are still missing; Linux ARM64 is shown in Runs 5 and 6A), a
    different user home, an authorized external repository with GitHub sign-in,
@@ -335,19 +354,16 @@ Recent merges on `main` recorded here or in the read pages:
    `place_run._record` for all Developer routes, not started)
    ([A13.5 gap](a13-5-gap-on-main-2793.md), section 3 and "State on main,
    2026-12-22"; [A13.4 setup status](a13-4-setup-status.md)).
-3. **Code:** removing a registered project from `registry.json` has no command
-   or guide section in the read pages (**UNKNOWN** / open;
-   [A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R2 step 6).
-4. **Owner:** confirm the second private repository's name, place, and
+3. **Owner:** confirm the second private repository's name, place, and
    push/merge rights before anything is created (Answers of the Owner,
    2026-12-23, item 11;
    [A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R2).
-5. **Provide:** the second private repository, a clean home on a supported
+4. **Provide:** the second private repository, a clean home on a supported
    machine, the shared GitHub sign-in, remote Developer hosts with several
    places and a second host, and AI CLIs and accounts for several AIs
    ([A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R2;
    [A13.4 setup status](a13-4-setup-status.md)).
-6. **Earlier run:** **R1** must complete first, because R2 runs alongside
+5. **Earlier run:** **R1** must complete first, because R2 runs alongside
    R1's registered project
    ([A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R2).
 

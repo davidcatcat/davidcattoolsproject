@@ -45,7 +45,7 @@ the setup, consent, local-check and `NOT_TESTED` refusals (tried once here).
 | 2 | Run first-run setup (guided and non-interactive) and check readiness and roles | [Clean-machine check guide](../guides/a13-4-clean-machine-check.md), Steps 2, 3 and 5; [Install guide draft](../guides/a13-install-guide-draft.md), "Step 4: Run `llmtool doctor`", "Step 5: Run `llmtool setup`", "Choose models and roles after setup" | Both `--plan`/`--apply` and guided `llmtool setup` exit `0` and print `result=applied`; all Workers start `PAUSED`; `llmtool doctor` and `llmtool roles` report expected readiness and role lines with no secrets or `config_dir` paths. |
 | 3 | Try setup and paused-dispatch refusals once | [Clean-machine check guide](../guides/a13-4-clean-machine-check.md), "Step 6: Check paused dispatch, blocked readiness, and interruption behavior" (6a and 6b) | Workers default to `PAUSED`; missing input, non-appliable plan, digest mismatch and non-TTY guided run exit `1` with their named refusal codes (`SETUP_CLI_INPUT_INVALID`, `SETUP_CLI_PLAN_NOT_APPLIABLE`, `SETUP_CLI_PLAN_DIGEST_MISMATCH`, `SETUP_GUIDED_TTY_REQUIRED`) and write nothing. |
 | 4 | Configure GitHub logins, register the project and grant consent | [Install guide draft](../guides/a13-install-guide-draft.md), "Set up your GitHub logins and AI sign-in", "Step 6: Register a project", "Step 7: Grant consent interactively" | `llmtool doctor` reports `GITHUB_IDENTITY_OK`; `project register --plan/--apply` exits `0`; `consent grant` records consent after typing `yes <key>`. |
-| 5 | Try **a project without checks (`NOT_TESTED`)** and its automatic-merge refusal once | [Install guide draft](../guides/a13-install-guide-draft.md), "First run when no checks are configured (NOT_TESTED)"; [A13.2 gap](a13-2-gap-on-main-2793.md), "The four named rejections" and "Runs made and rulings, 2026-12-22" | With `checks: []`, the PR publishes (`NOT_TESTED` recorded with scope and reason, never `PASS`); automatic merge is refused with `NOT_TESTED_AUTO_MERGE_FORBIDDEN`. *(Validation-run command name if separate from `task advance` is **open**.)* |
+| 5 | Try **a project without checks (`NOT_TESTED`)** and its automatic-merge refusal once | [Install guide draft](../guides/a13-install-guide-draft.md), "First run when no checks are configured (NOT_TESTED)"; [A13.2 gap](a13-2-gap-on-main-2793.md), "The four named rejections" and "Runs made and rulings, 2026-12-22" | With `checks: []`, the PR publishes (`NOT_TESTED` recorded with scope and reason, never `PASS`); automatic merge is refused with `NOT_TESTED_AUTO_MERGE_FORBIDDEN` (no separate validation command exists or is needed). |
 | 6 | Try **a change of a project's settings** and consent lapse once | [Install guide draft](../guides/a13-install-guide-draft.md), "Changing a registered project's settings" and "Step 7: Grant consent interactively" | `project update --plan/--apply` updates `checks` (adding local checks), `data_class` or `allowed_providers` and writes `trust.previous.json`; `consent show` reports consent `lapsed (the project trust file changed)`; `consent grant` re-grants consent. |
 | 7 | Run one real Issue to merged PR with local checks and one failed-check refusal | [Running two projects at once](../guides/a13-3-two-project-run.md), "The run" (Task record, fetch, worktree, delegate, advance); [A13.2 gap](a13-2-gap-on-main-2793.md), section 2 | A deliberately failing local check refuses with `PROJECT_CHECK_FAILED` / `DECISION_FAILED`. With local checks passing, one real Issue advances through PR to `PROJECT_MERGED` / `PROJECT_MERGE_DONE` using only local checks (same-AI review marked as such where required). *(Single-project installed-tree end-to-end guide page is **open**.)* |
 
@@ -89,7 +89,7 @@ project from the list**, plus cross-project, full-host and review refusals
 | 3 | Start Tasks on both projects concurrently with equal Issue and branch numbers | [Running two projects at once](../guides/a13-3-two-project-run.md), "The run" (steps 1 and 2) | Second Task starts before the first Task merges; identical Issue and branch numbers do not collide; Developer runs on a configured remote host/place. |
 | 4 | Try cross-project, full-host and missing-review refusals once | [Running two projects at once](../guides/a13-3-two-project-run.md), "The run" (step 3); [A13.2 gap](a13-2-gap-on-main-2793.md), section 2; [2026-12-12 inventory](a13-requirements-inventory-20261212.md), section 1.1 | `task advance` with mismatched `LLMTOOL_PROJECT` refuses `PROJECT_CONTEXT_MISMATCH` and changes nothing; a full/unreachable host follows the explicit host setting with no silent fallback; missing formal review (when enabled) refuses `FORMAL_PASS_MISSING` / `PROJECT_REVIEW_POST_UNVERIFIED`. |
 | 5 | Complete both PRs to merge with GitHub checks | [Running two projects at once](../guides/a13-3-two-project-run.md), "The run" (step 4) and "When it counts"; [A13.2 gap](a13-2-gap-on-main-2793.md), "Runs made and rulings, 2026-12-22" (item 5) | Exact-head GitHub checks are read and pass; both PRs merge cleanly with nothing from one project appearing in the other. |
-| 6 | **Remove the second project from the list** | **Open** — no command or page for removing a registered project from `registry.json` is shown in the read pages. | **Open** — expected behaviour and refusal codes are not guessed; record as open until designed/merged. |
+| 6 | **Remove the second project from the list** | [Install guide draft](../guides/a13-install-guide-draft.md), "Taking a project off the list" | `llmtool project unregister <key> --plan` prints the removal plan and `plan_digest=<digest>` without writing; `--apply --plan-digest <digest>` removes only the project's entry from `registry.json` (`project <key> unregistered`, merged by pull request 4834, merge `67a8dd41`), while the project's folder (`projects/<key>/`), Task records, worktrees and repository stay on disk; a project with unfinished Tasks is refused with `PROJECT_TASKS_UNFINISHED` (`unfinished_tasks=<N>`). |
 
 ### Evidence to record for R2
 
@@ -142,15 +142,27 @@ answers on the [readiness page](a13-7-readiness-on-main-2793.md), [A13.2 gap](a1
 
 ### R1
 
-1. **Code:** `NOT_TESTED` (`checks: []`) wiring in `task_advance.py` and
-   `project_merge_decision.py` ([A13.2 gap](a13-2-gap-on-main-2793.md), section 3
-   item 1) so a zero-check project can publish its PR and hit
-   `NOT_TESTED_AUTO_MERGE_FORBIDDEN` at the merge gate.
+1. **Code:** three code pieces stand before R1 (none is merged on `main` as of
+   this update; `NOT_TESTED` (`checks: []`) PR publishing and
+   `NOT_TESTED_AUTO_MERGE_FORBIDDEN` are merged by pull request 4849, merge
+   `1136af74`, and no separate validation command exists or is needed):
+   - `task advance` does not notice a pull request that the user merged on
+     GitHub by hand, which is what a project without checks (`checks: []`) asks
+     for (not merged on `main`).
+   - An installed `llmtool` has no command to create the worktree of a project
+     Task (not merged on `main`). The dedicated guide for one project from an
+     Issue to a merge with an installed `llmtool` stays **open** and follows
+     this piece.
+   - An installed `llmtool` without `llmtool`'s own trust file (which
+     `trust init` makes only from a checkout of `llmtool`) refuses every Worker
+     and every project worktree (found on 2026-12-23 by a check of a packed
+     tree with an empty home for the Workers, and by reading the script for the
+     worktree; not merged on `main`).
 2. **Code:** A13.5 gap pieces 2 and 4 ([readiness page](a13-7-readiness-on-main-2793.md),
    section 3); `opencode` and `agy` sign-in settings source remains **open**
    with the Advisor (Owner 2026-12-23 answer 3; `gw-agent` stays paused in v1).
-   A dedicated single-project installed-tree end-to-end guide and any separate
-   `NOT_TESTED` validation-run command remain **open**.
+   The dedicated single-project installed-tree end-to-end guide remains
+   **open** and follows the worktree-creation command above.
 3. **Provide:** a clean supported machine (macOS verification is still open),
    different user home, authorized repository, GitHub sign-in, and the user's
    `claude` CLI and account.
@@ -163,13 +175,11 @@ answers on the [readiness page](a13-7-readiness-on-main-2793.md), [A13.2 gap](a1
    projects in a test; account check of piece 5 and full multi-project
    isolation remain open) and A13.5 gap pieces 2, 4, 5 and 6 (remote Developer
    host with several places and second host, several AIs).
-2. **Code:** project removal from the registered list (`registry.json`) has no
-   command or guide section in the read pages (**open**).
-3. **Owner / Provide:** PM confirms the second private repository's name, place
+2. **Owner / Provide:** PM confirms the second private repository's name, place
    and push/merge rights with the Owner before creation (Owner 2026-12-23
    answer 11); clean home, GitHub sign-in, remote Developer hosts with several
    places and a second host, and AI CLIs/accounts for several AIs.
-4. **Earlier run:** **R1** must complete first, because R2 runs alongside R1's
+3. **Earlier run:** **R1** must complete first, because R2 runs alongside R1's
    project.
 
 ### R3
