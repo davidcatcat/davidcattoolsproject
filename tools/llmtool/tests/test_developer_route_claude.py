@@ -396,7 +396,7 @@ class ClaudeRouteTests(unittest.TestCase):
 
     def test_route_config_accepts_optional_claude_and_rejects_bad_entries(self):
         config = load_route_config()
-        self.assertEqual(config['routes']['claude']['default_model'], 'claude-opus-5-5')
+        self.assertEqual(config['routes']['claude']['default_model'], 'claude-opus-5-6')
         self.assertEqual(config['routes']['claude']['default_effort'], 'high')
         routes = config['routes']
         for changes in ({'executable': '/usr/bin/claude'}, {'extra': True},

@@ -51,7 +51,7 @@ SHIPPED_ROLES = {
     # #1019: the AGY Reviewer route runs a Claude-family model.
     'agy-reviewer': {'allowed_models': ['claude-sonnet-5-5-medium']},
     'codex-debug': {'allowed_models': ['gpt-6.1-sol']},
-    'claude-debug': {'allowed_models': ['claude-opus-5-5']},
+    'claude-debug': {'allowed_models': ['claude-opus-5-6']},
 }
 
 
@@ -84,7 +84,7 @@ class AllowedModelsConfigTests(unittest.TestCase):
         config = load_route_config()
         self.assertEqual(config['routes']['agy']['allowed_models'],
                          ['gemini-4-hydrogen-medium'])
-        self.assertEqual(config['routes']['claude']['allowed_models'], ['claude-opus-5-5'])
+        self.assertEqual(config['routes']['claude']['allowed_models'], ['claude-opus-5-6'])
         # #1502 WP-E: gw-agent lists today's actual served default model.
         self.assertEqual(config['routes']['gw-agent']['allowed_models'], ['gw'])
         self.assertEqual(config['routes']['gw-agent']['default_model'], 'gw')

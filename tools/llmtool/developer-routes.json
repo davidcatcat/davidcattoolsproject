@@ -16,8 +16,8 @@
     },
     "claude": {
       "executable": "claude",
-      "default_model": "claude-opus-5-5",
-      "allowed_models": ["claude-opus-5-5"],
+      "default_model": "claude-opus-5-6",
+      "allowed_models": ["claude-opus-5-6"],
       "default_effort": "high",
       "denied_dirs": [".claude"],
       "state_dirs": {"policy": "private-temp-only"},
@@ -71,6 +71,6 @@
     "claude-reviewer": {"allowed_models": ["claude-sonnet-5-5"]},
     "agy-reviewer": {"allowed_models": ["claude-sonnet-5-5-medium"]},
     "codex-debug": {"allowed_models": ["gpt-6.1-sol"]},
-    "claude-debug": {"allowed_models": ["claude-opus-5-5"]}
+    "claude-debug": {"allowed_models": ["claude-opus-5-6"]}
   }
 }
