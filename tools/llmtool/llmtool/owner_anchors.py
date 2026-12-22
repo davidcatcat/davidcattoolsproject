@@ -25,8 +25,8 @@ _HAS_DIR_FD_SUPPORT = (
     hasattr(os, "O_NOFOLLOW")
 )
 _GITHUB_LOGIN_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
-_TOP_LEVEL_REQUIRED = frozenset({"schema_version", "github_logins", "gw_agent_policy"})
-_TOP_LEVEL_ALLOWED = _TOP_LEVEL_REQUIRED | frozenset({"retain_release_issues"})
+_TOP_LEVEL_REQUIRED = frozenset({"schema_version", "github_logins"})
+_TOP_LEVEL_ALLOWED = _TOP_LEVEL_REQUIRED | frozenset({"gw_agent_policy", "retain_release_issues"})
 _GW_AGENT_POLICY_ALLOWED = frozenset({"issue", "comment_id"})
 
 
@@ -85,7 +85,7 @@ class OwnerAnchors(_FrozenRecord):
         self,
         schema_version: int,
         github_logins: GitHubLogins,
-        gw_agent_policy: GwAgentPolicy,
+        gw_agent_policy: Optional[GwAgentPolicy],
         retain_release_issues: Optional[tuple[int, ...]] = None,
         sha256: str = "",
     ):
@@ -280,20 +280,23 @@ def _validate_schema(value) -> OwnerAnchors:
             _GITHUB_LOGIN_PATTERN.fullmatch(ai) is None):
         _fail("GITHUB_IDENTITY_INVALID")
 
-    policy = value["gw_agent_policy"]
-    if type(policy) is not dict:
-        _fail("OWNER_ANCHORS_SCHEMA_INVALID")
-    policy_keys = set(policy)
-    if "issue" not in policy_keys or not (policy_keys <= _GW_AGENT_POLICY_ALLOWED):
-        _fail("OWNER_ANCHORS_SCHEMA_INVALID")
-    issue = policy["issue"]
-    if type(issue) is not int or issue != 120:
-        _fail("OWNER_ANCHORS_SCHEMA_INVALID")
-    comment_id = None
-    if "comment_id" in policy:
-        comment_id = policy["comment_id"]
-        if type(comment_id) is not int or not 1 <= comment_id <= 10**15:
+    policy = None
+    if "gw_agent_policy" in value:
+        raw_policy = value["gw_agent_policy"]
+        if type(raw_policy) is not dict:
             _fail("OWNER_ANCHORS_SCHEMA_INVALID")
+        policy_keys = set(raw_policy)
+        if "issue" not in policy_keys or not (policy_keys <= _GW_AGENT_POLICY_ALLOWED):
+            _fail("OWNER_ANCHORS_SCHEMA_INVALID")
+        issue = raw_policy["issue"]
+        if type(issue) is not int or not 1 <= issue <= 10**9:
+            _fail("OWNER_ANCHORS_SCHEMA_INVALID")
+        comment_id = None
+        if "comment_id" in raw_policy:
+            comment_id = raw_policy["comment_id"]
+            if type(comment_id) is not int or not 1 <= comment_id <= 10**15:
+                _fail("OWNER_ANCHORS_SCHEMA_INVALID")
+        policy = GwAgentPolicy(issue=issue, comment_id=comment_id)
 
     retain_release = None
     if "retain_release_issues" in value:
@@ -305,7 +308,7 @@ def _validate_schema(value) -> OwnerAnchors:
     return OwnerAnchors(
         schema_version=1,
         github_logins=GitHubLogins(owner=owner, ai=ai),
-        gw_agent_policy=GwAgentPolicy(issue=issue, comment_id=comment_id),
+        gw_agent_policy=policy,
         retain_release_issues=retain_release,
     )
 
