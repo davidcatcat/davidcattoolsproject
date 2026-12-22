@@ -16125,6 +16125,48 @@ def _refuse_other_route_session_for_dispatch(args, route, store=None):
     _refuse_other_route_d6_session(registration, route)
 
 
+def _enforce_project_developer_provider(route):
+    """Refuse a Developer start whose service is not on the selected project's list (#2793).
+
+    Only active when a project is selected for the process (``LLMTOOL_PROJECT``);
+    when none is selected, nothing is read or asked. An unreadable project
+    selection refuses PROJECT_SELECTION_UNAVAILABLE. A disallowed or undeclared
+    route refuses with ``config_provider_allowance``'s own code as a pre-launch
+    refusal, before any Git, program start, write or service call.
+    """
+    selected_project = os.environ.get(trust.PROJECT_ENV)
+    if selected_project is None:
+        return
+    if route not in ('claude', 'codex', 'opencode', 'agy', 'gw-agent'):
+        return
+    try:
+        config = trust.load_trust()
+    except Exception:
+        error = _prelaunch_error(
+            f'{PROJECT_SELECTION_UNAVAILABLE}: the selected project\'s settings '
+            'could not be read; no Git was started',
+            PROJECT_SELECTION_UNAVAILABLE)
+        error.completion_code = PROJECT_SELECTION_UNAVAILABLE
+        raise error from None
+    if not selected_project or getattr(config, 'project_id', None) != selected_project:
+        error = _prelaunch_error(
+            f'{PROJECT_SELECTION_UNAVAILABLE}: the selected project\'s settings '
+            'could not be read; no Git was started',
+            PROJECT_SELECTION_UNAVAILABLE)
+        error.completion_code = PROJECT_SELECTION_UNAVAILABLE
+        raise error
+    from .project_provider_allowance import config_provider_allowance
+    decision = config_provider_allowance(config, route)
+    if decision.allowed is not True:
+        code = decision.code or 'PROJECT_PROVIDER_NOT_ALLOWED'
+        error = _prelaunch_error(
+            f'{code}: route {route} is not allowed for the selected project; '
+            'no Git was started',
+            code)
+        error.completion_code = code
+        raise error
+
+
 def run_task_delegate(args, *, store=None):
     store = _command_store(store, getattr(args, 'task_id', None))
     if getattr(args, 'provider', None) == 'company-gw':
@@ -16157,6 +16199,7 @@ def run_task_delegate(args, *, store=None):
             'Claude, OpenCode, AGY, gw-agent and Codex Developer routes',
             'TIMEOUT_ROUTE_UNSUPPORTED')
     args = _auto_direct_replacement(args, store)
+    _enforce_project_developer_provider(getattr(args, 'provider', None))
     if getattr(args, 'background', False):
         provider = getattr(args, 'provider', None)
         if provider == 'codex' and getattr(args, 'mode', 'proposal') != 'direct':
@@ -16941,6 +16984,7 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
         # by its D6, AGY and gw-agent by the llmtool Task (run_task_agy_delegate,
         # run_task_gw_agent_delegate and run_task_delegate_checked).
         provider = 'agy' if agy else 'gw-agent' if gw_agent else 'claude'
+        _enforce_project_developer_provider(provider)
         worker = worker_dispatch.worker_key_for(provider)
         policy_task = executor_task if provider == 'claude' else task_id
         if gw_agent:
