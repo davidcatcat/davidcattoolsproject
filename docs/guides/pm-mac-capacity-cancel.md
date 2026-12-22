@@ -77,9 +77,17 @@ Mac job runs at the same head on the other kind of runner. In that situation:
    cancel, and the rerun is left out.
 2. This holds only when the older run has ended. A run whose select job was cancelled
    can no longer pass, but its check job may still be queued, and that job is made to
-   run also after a cancel. Then the new Intel run stays pending and has no job until
-   the older run has ended; an ordinary cancel of the older run did not end it on
-   2026-12-23. So a label on such a pull request does not bring its test forward.
+   run also after a cancel. When the select job of the older run was cancelled and its
+   check job is still queued, the PM sends one ordinary cancel for that run, waits
+   until the run reads as completed, and only then adds the label. On 2026-12-23,
+   three such runs did end as cancelled after an ordinary cancel, but late — between
+   about seven and about twenty minutes after it, which is what was seen on that day
+   and no promise — and the new Intel run of each pull request then started by itself.
+   During the wait the run still reads as queued; that is no sign that the cancel
+   failed, and it is not sent again and again. A forced cancel is not used, because
+   the repository's rules allow no force operations, and it was not needed. A label
+   that was added too early does no harm beyond the wait: the new run stays pending
+   until the older one has ended.
 3. A run whose select job is still queued is left alone for the same reason.
 4. Move two pull requests at a time, because Intel runners are few too and a job
    there can also be cancelled after about fifteen minutes; a pull request whose
