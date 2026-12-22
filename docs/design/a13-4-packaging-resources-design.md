@@ -1,6 +1,6 @@
 # A13.4 Packaging Resources Design
 
-Status: proposed design note for the A13.4 packaging resources. Docs only. Nothing in this note is implemented, and no wheel, npm package, install, scan, or publication was run.
+Status: proposed design note for the A13.4 packaging resources. Docs only. Parts of this note are implemented on main; see the final section, State on main, 2026-12-23. No wheel, npm package, install, scan, or publication was run.
 Source inspection basis: Task source SHA `a2b8b865cca408dbb8285713ff686acf6cdb8724`; tracking #2793.
 Scope: the data files and script files that llmtool reads from the source tree today, and the proposed portable rules for reading them from an installed wheel or npm artifact. Code references name file and function only, without line anchors. This note sets no byte limit.
 Related: [A13.1 platform assumptions](a13-platform-assumptions.md), [A13.1 registration and packaging crosswalk](a13-osr-registration-packaging-crosswalk.md), [A13.1 privacy and distribution crosswalk](a13-osr-privacy-packaging-crosswalk.md), and the [llmtool ROADMAP](../../tools/llmtool/ROADMAP.md) A13.4 row. Those notes and the ROADMAP are linked, not restated here.
@@ -155,3 +155,13 @@ Open questions:
 
 - Exact-head documentation check.
 - Formal review by a Reviewer of another model family.
+
+## 10. State on main, 2026-12-23
+
+Read on main 3ed4b6fb. These points come from reading the code and one packed tree, not from a run on a clean machine. Where this section differs from the text above, it applies.
+
+1. Dispatch policy: `worker_dispatch.py` looks first for the user's own file and then for the other places; `policy_template.py` builds a policy with every Worker paused, and setup writes it when the user has none; the npm package does not hold the policy file of this repository.
+2. Developer routes: `load_route_config` uses the user's own file when no path is given; the npm package holds no routes file, and without a file `llmtool roles` shows a refusal for the roles that need one.
+3. Helper scripts: `build_tree.py` packs `d6_worktree_lifecycle.py` and `claude_bg_dispatch.py`, and `resource_locator.py` finds them in the source layout first and in the package second.
+4. Freshness: an installed copy is recognised by its install metadata in `install_mode.py`, its files are checked against the manifest, and writing commands in a damaged copy are refused through `installed_write_gate.py`; a source checkout keeps its Git checks.
+5. Not solved: the role cards that a Developer, a Reviewer or Debug gets are not in the package and are read from llmtool's own checkout, and some steps need llmtool's own trust file, which only a checkout has; this is in work under issue 2793.
