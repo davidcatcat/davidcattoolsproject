@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -26,7 +27,7 @@ from llmtool.user_config_paths import (
 
 class LifecycleCliTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix='llmtool-lccli-test-'))
+        self.tmp = Path(tempfile.mkdtemp(prefix='llmtool-lccli-test-')).resolve()
         self.addCleanup(shutil.rmtree, str(self.tmp), True)
         self.home = self.tmp / 'home'
         self.home.mkdir()
@@ -209,6 +210,84 @@ class LifecycleCliTests(unittest.TestCase):
             (Path(pre_restore_path) / li.POLICY_FILE).read_bytes(),
             new_policy,
         )
+
+    def _registry_bytes(self, projects):
+        return json.dumps(
+            {
+                'schema_version': 1,
+                'projects': {
+                    key: {'trust_sha256': digest}
+                    for key, digest in projects.items()
+                },
+                'legacy_migration': None,
+            }
+        ).encode('utf-8')
+
+    def test_restore_prints_projects_list_kept_line_only_when_kept(self):
+        self.home.chmod(0o700)
+        digest_old = hashlib.sha256(
+            b'synthetic-cli-project-old'
+        ).hexdigest()
+        digest_new = hashlib.sha256(
+            b'synthetic-cli-project-new'
+        ).hexdigest()
+        old_registry = self._registry_bytes({'proj-old': digest_old})
+        new_registry = self._registry_bytes({'proj-new': digest_new})
+        old_policy = json.dumps({'schema_version': 1}).encode('utf-8')
+        new_policy = json.dumps({'schema_version': 2}).encode('utf-8')
+        self._write_cfg_file(li.REGISTRY_FILE, old_registry).chmod(0o600)
+        self._write_cfg_file(li.POLICY_FILE, old_policy)
+        self.cfg_dir.parent.chmod(0o700)
+        self.cfg_dir.chmod(0o700)
+        parser = self._new_parser()
+
+        code, stdout, stderr = self._run(parser.parse_args(['lifecycle', 'backup']))
+        self.assertEqual((code, stderr), (0, ''))
+        backup_path = stdout.strip()
+
+        self._write_cfg_file(li.REGISTRY_FILE, new_registry).chmod(0o600)
+        self._write_cfg_file(li.POLICY_FILE, new_policy)
+        self.cfg_dir.parent.chmod(0o700)
+        self.cfg_dir.chmod(0o700)
+        code, stdout, stderr = self._run(
+            parser.parse_args(['lifecycle', 'restore', backup_path])
+        )
+        self.assertEqual((code, stderr), (0, ''))
+        lines = stdout.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(Path(lines[0]).parent, self.cfg_dir / lb.BACKUPS_DIR_NAME)
+        self.assertEqual(lines[1], lc.PROJECTS_LIST_KEPT_LINE)
+        self.assertIn('kept', lines[1])
+        self.assertNotIn('proj-new', stdout)
+        self.assertNotIn(digest_new, stdout)
+        self.assertEqual(
+            (self.cfg_dir / li.REGISTRY_FILE).read_bytes(), new_registry
+        )
+        self.assertEqual((self.cfg_dir / li.POLICY_FILE).read_bytes(), old_policy)
+
+        # An empty present list is replaced from the set, with no kept line.
+        self._write_cfg_file(
+            li.REGISTRY_FILE, self._registry_bytes({})
+        ).chmod(0o600)
+        self.cfg_dir.parent.chmod(0o700)
+        self.cfg_dir.chmod(0o700)
+        code, stdout, stderr = self._run(
+            parser.parse_args(['lifecycle', 'restore', backup_path])
+        )
+        self.assertEqual((code, stderr), (0, ''))
+        lines = stdout.splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(Path(lines[0]).parent, self.cfg_dir / lb.BACKUPS_DIR_NAME)
+        self.assertEqual(
+            (self.cfg_dir / li.REGISTRY_FILE).read_bytes(), old_registry
+        )
+
+        # Identical bytes in the set and present file are not reported as kept.
+        code, stdout, stderr = self._run(
+            parser.parse_args(['lifecycle', 'restore', backup_path])
+        )
+        self.assertEqual((code, stderr), (0, ''))
+        self.assertEqual(len(stdout.splitlines()), 1)
 
     def test_printable_filter_replaces_non_printable_characters(self):
         parser = self._new_parser()
