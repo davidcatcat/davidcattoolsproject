@@ -503,6 +503,144 @@ def build_review_cards(repo_root, base_commit, git_runner=subprocess.run,
                               MAX_REVIEW_PREFIX_SIZE, git_runner, main_ref)
 
 
+# Packaged role cards (#2793): an installed llmtool has no own Git repository,
+# so card texts come from Markdown files packed beside the package modules.
+PACKAGED_CARD_ROOT = 'python/llmtool/project_cards'
+_PACKAGED_CARD_TABLE = {
+    'developer': (
+        PACKAGED_CARD_ROOT + '/common-core.md',
+        PACKAGED_CARD_ROOT + '/developer.md',
+    ),
+    'review': (
+        PACKAGED_CARD_ROOT + '/common-core.md',
+        PACKAGED_CARD_ROOT + '/reviewer.md',
+        PACKAGED_CARD_ROOT + '/formal-verdict.md',
+    ),
+    'debug': (
+        PACKAGED_CARD_ROOT + '/common-core.md',
+        PACKAGED_CARD_ROOT + '/debug.md',
+        PACKAGED_CARD_ROOT + '/debug-report.md',
+    ),
+}
+_PACKAGED_CARD_CAPS = {
+    'developer': MAX_DEVELOPER_PREFIX_SIZE,
+    'review': MAX_REVIEW_PREFIX_SIZE,
+    'debug': MAX_DEBUG_PREFIX_SIZE,
+}
+SKILL_MANIFEST_PACKAGE_INVALID = 'SKILL_MANIFEST_PACKAGE_INVALID'
+_PACKAGE_DIGEST_RE = re.compile(r'^[0-9a-f]{64}$')
+
+
+def _validated_package(package):
+    if type(package) is not dict:
+        _raise(SKILL_MANIFEST_PACKAGE_INVALID)
+    if set(package) != {'name', 'version', 'manifest_sha256'}:
+        _raise(SKILL_MANIFEST_PACKAGE_INVALID)
+    name = package['name']
+    version = package['version']
+    digest = package['manifest_sha256']
+    if (type(name) is not str or not name or
+            type(version) is not str or not version or
+            type(digest) is not str or
+            _PACKAGE_DIGEST_RE.fullmatch(digest) is None):
+        _raise(SKILL_MANIFEST_PACKAGE_INVALID)
+    return {
+        'name': name,
+        'version': version,
+        'manifest_sha256': digest,
+    }
+
+
+def _read_packaged_card(read_file, path):
+    """Read one packed card through the caller's reader, without touching files."""
+    if not callable(read_file):
+        _raise(SKILL_MANIFEST_PATH_MISSING)
+    try:
+        content = read_file(path, MAX_SKILL_FILE_SIZE)
+    except Exception:
+        _raise(SKILL_MANIFEST_PATH_MISSING)
+    if type(content) is not bytes or not content:
+        _raise(SKILL_MANIFEST_PATH_MISSING)
+    if len(content) > MAX_SKILL_FILE_SIZE:
+        _raise(SKILL_MANIFEST_TOO_LARGE)
+    try:
+        content.decode('utf-8')
+    except UnicodeDecodeError:
+        _raise(SKILL_MANIFEST_NOT_UTF8)
+    return content
+
+
+def build_packaged_cards(kind, route, package, read_file):
+    """Return cards read through ``read_file`` from an installed package.
+
+    ``kind`` names a developer, review (or reviewer) or debug run. ``route``
+    selects a Developer route from the role-card table; review and debug have
+    one route each. ``package`` is the exact identity mapping with non-empty
+    ``name`` and ``version`` and a 64-character lower-case hexadecimal
+    ``manifest_sha256``. ``read_file(path, largest_size)`` returns the checked
+    bytes of one packed file. The builder opens no file, starts no program and
+    reads no package state itself. The answer has the same shape as the Git
+    card builders, with ``package`` in place of ``commit``.
+    """
+    if type(kind) is not str:
+        _raise(SKILL_MANIFEST_ROLE_INVALID)
+    normalized_kind = 'review' if kind == 'reviewer' else kind
+    if normalized_kind not in _PACKAGED_CARD_TABLE:
+        _raise(SKILL_MANIFEST_ROLE_INVALID)
+    if normalized_kind == 'developer':
+        if type(route) is not str or route not in _ROLE_CARD_TABLE:
+            _raise(SKILL_MANIFEST_ROUTE_INVALID)
+        role = 'developer'
+        route_value = route
+    else:
+        accepted_routes = (None, normalized_kind)
+        if normalized_kind == 'review':
+            accepted_routes = (None, 'review', 'reviewer')
+        if route not in accepted_routes:
+            _raise(SKILL_MANIFEST_ROUTE_INVALID)
+        role = normalized_kind
+        route_value = normalized_kind
+
+    identity = _validated_package(package)
+    cap = _PACKAGED_CARD_CAPS[normalized_kind]
+    cards = []
+    total = 0
+    for path in _PACKAGED_CARD_TABLE[normalized_kind]:
+        content = _read_packaged_card(read_file, path)
+        total += len(content)
+        if total > cap:
+            _raise(SKILL_MANIFEST_PREFIX_TOO_LARGE)
+        cards.append({
+            'path': path,
+            'sha256': hashlib.sha256(content).hexdigest(),
+            'size': len(content),
+            'text': content.decode('utf-8'),
+        })
+
+    digest_input = {
+        'schema_version': 1,
+        'package': identity,
+        'role': role,
+        'route': route_value,
+        'cards': [
+            {key: card[key] for key in ('path', 'sha256', 'size')}
+            for card in cards
+        ],
+    }
+    canonical = json.dumps(
+        digest_input, sort_keys=True, separators=(',', ':'), ensure_ascii=True,
+    ).encode('utf-8')
+    return {
+        'schema_version': 1,
+        'package': identity,
+        'role': role,
+        'route': route_value,
+        'cards': cards,
+        'prefix_size': total,
+        'cards_sha256': hashlib.sha256(canonical).hexdigest(),
+    }
+
+
 def role_card_prefix(built):
     """Return the exact prompt prefix for cards from a card builder.
 
