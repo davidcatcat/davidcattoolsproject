@@ -13,11 +13,17 @@ Sources read:
 - `tools/llmtool/npm/pack_manifest.py`
 - `tools/llmtool/npm/python_bootstrap.py`
 - `tools/llmtool/npm/vendor_yaml.py`
+- `tools/llmtool/llmtool/developer_routes/__init__.py`
+- `tools/llmtool/llmtool/developer_routes/base.py`
+- `tools/llmtool/llmtool/doctor.py`
+- `tools/llmtool/llmtool/role_config.py`
+- `tools/llmtool/llmtool/roles_cli.py`
 - `tools/llmtool/llmtool/setup_cli.py`
 - `tools/llmtool/llmtool/setup_guided.py`
-- `tools/llmtool/llmtool/roles_cli.py`
+- `tools/llmtool/llmtool/setup_plan.py`
 - `tools/llmtool/llmtool/source_freshness.py`
 - `tools/llmtool/llmtool/uninstall_report.py`
+- `tools/llmtool/llmtool/user_config_plan.py`
 
 Facts come only from those read files; anything not settled there is marked `UNKNOWN`. Code references name file and function only, with no line anchors.
 
@@ -84,7 +90,7 @@ export PATH="<home>/<prefix>/bin:$PATH"
 llmtool --help
 ```
 
-- **Success answer:** `npm install --global` with `--prefix` installs into the per-user prefix inside the clean account's home without administrator rights and exits `0` (exact `npm` output text and whether an install record file is written by this launcher are `UNKNOWN` in the read files). The prefix's `bin` directory is on `PATH`, and `llmtool --help` exits `0` and prints CLI help without any launcher refusal from `tools/llmtool/npm/bin/llmtool.js` (`main`, `choosePython`, `run`): `LLMTOOL_CORE_MISSING`, `LLMTOOL_PYTHON_NOT_FOUND`, `LLMTOOL_PYTHON_INVALID`, or `LLMTOOL_LAUNCH_FAILED`.
+- **Success answer:** `npm install --global` with `--prefix` installs into the per-user prefix inside the clean account's home without administrator rights and exits `0` (exact `npm` output text is `UNKNOWN` in the read files; per [Step 2 of the install guide](./a13-install-guide-draft.md#step-2-install-the-npm-package), `python/install-metadata.json` and `artifact-manifest.json` are part of the package itself rather than a separate per-user record file). The prefix's `bin` directory is on `PATH`, and `llmtool --help` exits `0` and prints CLI help without any launcher refusal from `tools/llmtool/npm/bin/llmtool.js` (`main`, `choosePython`, `run`): `LLMTOOL_CORE_MISSING`, `LLMTOOL_PYTHON_NOT_FOUND`, `LLMTOOL_PYTHON_INVALID`, or `LLMTOOL_LAUNCH_FAILED`.
 - **What to record:** All commands, their exit statuses, and the non-secret output lines (with any home or install path redacted).
 
 ---
@@ -142,6 +148,72 @@ llmtool setup --apply --plan-digest <digest> --user-config user-config.json
 - **Success answer:** From `tools/llmtool/llmtool/setup_cli.py` (`run_setup`, `_apply_confirmed_plan`, `_apply_plan`, `_apply_step`, `_format_apply_text`): exits `0` and prints `step=... result=applied` for each requested step (`user_config`, and `data_directories` if requested), with no `result=refused` or `not_attempted`. When `worker-dispatch.json` was absent, `user_config_plan.py` (`_plan_policy`) via `policy_template.py` (`build_all_paused_policy`) creates a per-user policy with all Workers set to `PAUSED`.
 - **What to record:** Command (with synthetic filename), exit status, and the non-secret `step=... result=...` lines.
 
+### 2c. Add `claude`, `opencode`, and the five Reviewer and Debug roles (`--plan` then `--apply`)
+
+**Part 2c has not been run on a clean machine yet.** Run this part after Step 2b using the same `user-config.json` file with the `claude` and `opencode` routes and all five Reviewer and Debug roles added (synthetic model IDs only; no real account, address, host, or key, and no model recommendation). `tools/llmtool/llmtool/user_config_plan.py` (`INPUT_DECLARATION`, `_apply_routes`, `_route_loader_check`) and `tools/llmtool/llmtool/developer_routes/__init__.py` (`load_route_config`, `_developer_model_ok`, `_opencode_model_ok`, `_role_models`) accept this input:
+
+```json
+{
+  "schema_version": 1,
+  "repository": {
+    "slug": "example-org/example-repo",
+    "dispatch_issue": 1,
+    "dispatch_evidence_pr": 1
+  },
+  "policy": {
+    "evidence_ref": "https://github.com/example-org/example-repo/issues/1",
+    "decided_at": "2026-12-19"
+  },
+  "developer_routes": {
+    "agy": {
+      "default_model": "gemini-2.5-pro",
+      "default_effort": "low"
+    },
+    "claude": {
+      "default_model": "claude-example",
+      "default_effort": "medium"
+    },
+    "opencode": {
+      "default_model": "example-provider/claude-example",
+      "default_effort": "medium"
+    }
+  },
+  "roles": {
+    "codex-reviewer": {
+      "default_model": "gpt-example"
+    },
+    "claude-reviewer": {
+      "default_model": "claude-example"
+    },
+    "agy-reviewer": {
+      "default_model": "claude-example"
+    },
+    "codex-debug": {
+      "default_model": "gpt-example"
+    },
+    "claude-debug": {
+      "default_model": "claude-example"
+    }
+  }
+}
+```
+
+First preview the update plan (`--plan`), then apply it with the printed `plan_digest` (`--apply --plan-digest <digest>`):
+
+```sh
+llmtool setup --plan --user-config user-config.json
+llmtool setup --apply --plan-digest <digest> --user-config user-config.json
+```
+
+- **Success answer:**
+  - `--plan` (`tools/llmtool/llmtool/setup_cli.py` `run_setup`, `_format_text`, `_roles_report`; `tools/llmtool/llmtool/user_config_plan.py` `_plan_policy`, `_plan_routes`, `_apply_routes`): exits `0`, writes nothing, and prints `step=data_directories state=...`, `step=user_config state=planned digest=<step_digest>`, `step=project_register state=not_requested`, `roles_report=failed` with the pre-apply `role=...` lines, `readiness=<overall> degraded=<yes|no> required_failures=none`, `appliable=yes`, and `plan_digest=<digest>`.
+  - `--apply --plan-digest <digest>` (`tools/llmtool/llmtool/setup_cli.py` `run_setup`, `_apply_confirmed_plan`, `_apply_plan`, `_apply_step`, `_format_apply_text`): exits `0` and prints `step=user_config result=applied` (and `step=data_directories result=applied` if requested), with no `result=refused` or `not_attempted`.
+- **What must stay as it was:**
+  - `worker-dispatch.json` stays unchanged (`user_config_plan.py` `_plan_policy` plans `state=present action=keep`), so every Worker remains `PAUSED`.
+  - Existing fields in `developer-routes.json` (including `routes.agy` and any untouched keys) keep their values (`user_config_plan.py` `_apply_routes`).
+  - No AI is started, no sign-in or credential is requested, and `config.yaml` is not created or modified.
+- **What to record:** Both commands (with synthetic filename), exit statuses, and the non-secret `step=...`, `readiness=...`, `appliable=...`, `plan_digest=...`, and `step=... result=...` lines.
+
 ---
 
 ## Step 3: Run the guided human `setup` form once
@@ -163,7 +235,7 @@ Answer the prompts with synthetic/test values (for example, `example/project`, `
 
 ## Step 4: Register a test project
 
-Prepare a synthetic `project-config.json` file and choose a synthetic project key (e.g., `test-project`, matching `[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?` per [A13 install guide draft](./a13-install-guide-draft.md)). The exact schema fields of `project-config.json` are `UNKNOWN` in the read files.
+Prepare a synthetic `project-config.json` file and choose a synthetic project key (e.g., `test-project`, matching `[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?` per [Step 6: Register a project](./a13-install-guide-draft.md#step-6-register-a-project) in the install guide). Per that section, `project-config.json` is a strict JSON regular file (`1` to `16 KiB`, owned by you, not group- or world-writable, not a symlink, and outside `canonical_root` and `workspace_root`) with 10 required fields (`canonical_root`, `workspace_root`, `tasks_root`, `repository`, `target_branch`, `github_identity`, `permissions`, `ci_trust`, `checks`, `tools`), optional `data_class` and `allowed_providers` (given together or both omitted), and no `project_id`, `schema_version`, `repository_identity`, `root_identity`, or unknown fields.
 
 ```sh
 llmtool setup --plan --project test-project --project-config project-config.json
@@ -185,7 +257,7 @@ llmtool setup --apply --plan-digest <digest> --project test-project --project-co
 llmtool doctor
 ```
 
-- **Success answer:** `UNKNOWN` for the standalone `llmtool doctor` command's exact output format and exit-status details (`doctor.py` is not in the read files; `setup_plan.py` `build_setup_plan` calls `doctor.readiness` and `setup_cli.py` `_format_text` reports `readiness=<overall> degraded=<yes|no> required_failures=<list|none>`).
+- **Success answer:** From `tools/llmtool/llmtool/doctor.py` (`run_doctor`, `doctor_output`, `_doctor_json_report`) and [Step 4: Run `llmtool doctor`](./a13-install-guide-draft.md#step-4-run-llmtool-doctor) in the install guide: `llmtool doctor` changes nothing and prints the offline header (`Offline checks only; authentication and inference unverified.`), `persistence_supported=...`, `persist_metadata=...`, metadata limits (`max_runs`, `max_total_bytes`, `max_age_days`, `max_run_bytes`), `provider_type=... readiness=... executable=... credential=...`, `overall=<ready|not-ready>`, `store=...`, `staging_count=... capacity=<ok|blocked>`, `metadata=<ok|degraded> damaged_count=...`, a metadata validation summary line, and (when a remote Claude or OpenCode route is configured) `remote_claude_cli=...` or `remote_opencode_cli=...`. With `--json`, it prints version-1 JSON containing `schema_version`, `offline_only`, `overall`, `degraded`, `components`, `summary`, and `roles_report`. It exits `0` when diagnostics metadata is not degraded and no store error occurs (or, with `--strict`, only when `overall` is `ready` and no component failed in `--json`), and exits `1` otherwise.
 - **What to record:** Command, exit status, and non-secret diagnostic lines (redacting any home path).
 
 ### 5b. Run `llmtool roles`
@@ -194,7 +266,10 @@ llmtool doctor
 llmtool roles
 ```
 
-- **Success answer:** From `tools/llmtool/llmtool/roles_cli.py` (`role_lines`, `run_roles`): after the minimal setup of Step 2 (`tools/llmtool/llmtool/user_config_plan.py` `build_user_config_plan` can set only the `agy` route and optionally a `gw-agent` profile), `llmtool roles` exits `1`, the `claude-developer` and `gw-agent-developer` lines report `ERROR	ROUTE_CONFIG_INVALID`, and the reviewer and debug lines report `ERROR	ROLE_MODEL_NOT_ALLOWED` (it exits `0` only when all roles resolve without error). The check is that every role prints one tab-separated line (`role`, `provider`, `account`, `model`, `effort`, `source`, `model_source`, using `-` for empty fields, or `<role>	ERROR	<CODE>`) and no line shows a `config_dir` path, credential, or account secret.
+- **Success answer:** From `tools/llmtool/llmtool/roles_cli.py` (`role_lines`, `run_roles`) and `tools/llmtool/llmtool/role_config.py` (`resolve_role`, `KNOWN_ROLES`, `ROUTE_ROLES`, `registry_role`):
+  - **After Step 2b alone** (`developer-routes.json` has only `routes.agy` and no `roles` section): `llmtool roles` exits `1`; `agy-developer` resolves (`agy`, `repo_default`); `codex-developer`, `opencode-developer`, and `pm` print `-` for provider, account, model, effort, and model_source with `source=builtin`; `claude-developer` and `gw-agent-developer` print `ERROR	ROUTE_CONFIG_INVALID`; and the five Reviewer and Debug roles (`agy-reviewer`, `claude-debug`, `claude-reviewer`, `codex-debug`, `codex-reviewer`) print `ERROR	ROLE_MODEL_NOT_ALLOWED`.
+  - **After Part 2c** (`developer-routes.json` has `routes.agy`, `routes.claude`, `routes.opencode`, and all five `roles`): `agy-developer` and `claude-developer` resolve with `repo_default`; all five Reviewer and Debug roles resolve with their configured `default_model` (`provider=-`, `account=-`, `effort=-`, `source=builtin`, `model_source=repo_default`); `codex-developer`, `opencode-developer` (not in `role_config.py` `ROUTE_ROLES`), and `pm` print `-` fields with `source=builtin`; and `gw-agent-developer` still prints `ERROR	ROUTE_CONFIG_INVALID` (since `setup` does not add a `gw-agent` route), so `llmtool roles` still exits `1` (it exits `0` only when all roles resolve without error).
+  - In both cases, every role prints one tab-separated line (`role`, `provider`, `account`, `model`, `effort`, `source`, `model_source`, using `-` for empty fields, or `<role>	ERROR	<CODE>`) and no line shows a `config_dir` path, credential, or account secret.
 - **What to record:** Command, exit status, and the non-secret tab-separated role lines (omit or redact any real account name if present).
 
 ---
@@ -250,8 +325,8 @@ llmtool uninstall-report
 
 | Exit evidence item ([A13.4 setup status](../design/a13-4-setup-status.md)) | Status on status page | Steps in this guide | Command(s) | Success answer (or `UNKNOWN`) | What to record |
 | --- | --- | --- | --- | --- | --- |
-| Install from a locally packed npm artifact on a clean supported machine | `missing` | Step 1a, Step 1b | `python3 tools/llmtool/npm/build_tree.py ...`; `python3 tools/llmtool/npm/vendor_yaml.py ...`; `python3 tools/llmtool/npm/pack_manifest.py <tree>`; `npm pack <tree>`; `npm install --global --prefix <home>/<prefix> ./llmtool-placeholder-0.0.0-placeholder.tgz`; `llmtool --help` | All Step 1a steps exit `0`; `pack_manifest.py` prints the artifact digest (recorded); `npm pack` exits `0`; `npm install --global --prefix` exits `0` into a per-user prefix without administrator rights (exact install text and install record `UNKNOWN`); `llmtool --help` exits `0` with no launcher refusal (`choosePython`, `main` in `tools/llmtool/npm/bin/llmtool.js`) | Commands, exit statuses, non-secret output lines including artifact digest (no home/install path) |
-| Setup, preview/apply, registration, and doctor work with no original repo, no Owner-specific path, and no internal file edits | `in work` | Step 2a, Step 2b, Step 4, Step 5a, Step 5b | `llmtool setup --plan ...`; `llmtool setup --apply --plan-digest <digest> ...`; `llmtool doctor`; `llmtool roles` | `setup --plan` exits `0` (`appliable=yes`, `setup_cli.py` `run_setup`); `setup --apply` exits `0` (`result=applied`); after the minimal Step 2 setup `llmtool roles` exits `1` with `ROUTE_CONFIG_INVALID` on `claude-developer`/`gw-agent-developer` and `ROLE_MODEL_NOT_ALLOWED` on reviewer/debug lines, printing one line per role with no path, credential, or account secret (`roles_cli.py` `role_lines`, `run_roles`); standalone `llmtool doctor` output format `UNKNOWN` | Commands, exit statuses, non-secret plan/apply/diagnostic/role lines (no home path or real account) |
+| Install from a locally packed npm artifact on a clean supported machine | `missing` | Step 1a, Step 1b | `python3 tools/llmtool/npm/build_tree.py ...`; `python3 tools/llmtool/npm/vendor_yaml.py ...`; `python3 tools/llmtool/npm/pack_manifest.py <tree>`; `npm pack <tree>`; `npm install --global --prefix <home>/<prefix> ./llmtool-placeholder-0.0.0-placeholder.tgz`; `llmtool --help` | All Step 1a steps exit `0`; `pack_manifest.py` prints the artifact digest (recorded); `npm pack` exits `0`; `npm install --global --prefix` exits `0` into a per-user prefix without administrator rights (exact `npm` output text `UNKNOWN`; `install-metadata.json` and `artifact-manifest.json` are inside the package per [Step 2 of the install guide](./a13-install-guide-draft.md#step-2-install-the-npm-package)); `llmtool --help` exits `0` with no launcher refusal (`choosePython`, `main` in `tools/llmtool/npm/bin/llmtool.js`) | Commands, exit statuses, non-secret output lines including artifact digest (no home/install path) |
+| Setup, preview/apply, registration, and doctor work with no original repo, no Owner-specific path, and no internal file edits | `in work` | Step 2a, Step 2b, Step 2c, Step 4, Step 5a, Step 5b | `llmtool setup --plan ...`; `llmtool setup --apply --plan-digest <digest> ...`; `llmtool doctor`; `llmtool roles` | `setup --plan` exits `0` (`appliable=yes`, `setup_cli.py` `run_setup`); `setup --apply` exits `0` (`result=applied`; in Part 2c `worker-dispatch.json` stays `PAUSED` and existing keys stay unchanged, not yet run on a clean machine); `llmtool doctor` prints the offline readiness report and exits `0` unless metadata is degraded, a store error occurs, or `--strict` sees `not-ready` (`doctor.py` `run_doctor`, `doctor_output`); `llmtool roles` exits `1` after Step 2b (`ROUTE_CONFIG_INVALID` on `claude-developer`/`gw-agent-developer`, `ROLE_MODEL_NOT_ALLOWED` on reviewer/debug) and after Part 2c (`gw-agent-developer` still `ROUTE_CONFIG_INVALID`, while `claude-developer` and the five reviewer/debug roles resolve), printing one line per role with no path, credential, or account secret (`roles_cli.py` `role_lines`, `run_roles`; `role_config.py` `resolve_role`) | Commands, exit statuses, non-secret plan/apply/diagnostic/role lines (no home path or real account) |
 | Interruption recovery | `missing` | Step 6b | `llmtool setup --apply --plan-digest <digest> ...` (mid-plan refusal), then `llmtool setup --plan ...` | `setup_cli.py` (`_apply_plan`) halts at first refusal and marks later steps `not_attempted`; full cross-run interruption recovery `UNKNOWN` | Commands, exit statuses, non-secret `step=... result=...` lines |
 | Human and noninteractive paths each shown once | `in work` | Step 2a, Step 2b, Step 3 | `llmtool setup --plan --user-config user-config.json`; `llmtool setup --apply --plan-digest <digest> --user-config user-config.json`; `llmtool setup` | Both paths exit `0` and print `step=... result=applied` (`setup_cli.py` `run_setup`; `setup_guided.py` `run_guided_setup`) | Commands, exit statuses, non-secret prompt/plan/result lines |
 | Paused/blocked readiness where authorization or prerequisites are missing | `in work` | Step 6a | `llmtool setup --plan --user-config missing-file.json`; `llmtool setup --apply --plan-digest <digest> ...`; `llmtool setup run < /dev/null` | All Workers default to `PAUSED`; refusals exit `1` with `SETUP_CLI_INPUT_INVALID`, `SETUP_CLI_PLAN_NOT_APPLIABLE`, `SETUP_CLI_PLAN_DIGEST_MISMATCH`, or `SETUP_GUIDED_TTY_REQUIRED` (bare `llmtool setup` without a terminal exits `2` with the usage error, `setup_cli.py` `run_setup`) and write nothing | Commands, exit statuses, non-secret refusal code lines |
