@@ -1472,7 +1472,7 @@ def add_task_submission_parsers(actions):
                                'and only a failed completion test it routes to a '
                                'repair uses the text, else it stops with that code'))
     advance.add_argument('--remote-test-host', metavar='NAME',
-                         help=('configured EC2 host name for a remote-test step (e.g. '
+                         help=('configured name of a remote test host for a remote-test step (e.g. '
                                'ec2-2); default: the configured default host'))
     advance.add_argument('--pm-session',
                          help=('caller PM session (native UUID or pm- ID); default: '
@@ -1496,7 +1496,7 @@ def add_task_submission_parsers(actions):
     drive.add_argument('--reviewer-session-done', action='store_true',
                        help='record REVIEW_BLOCKED when the dispatched Reviewer has ended without a verdict')
     drive.add_argument('--remote-test-host', metavar='NAME',
-                       help=('configured EC2 host name for every remote-test step (e.g. '
+                       help=('configured name of a remote test host for every remote-test step (e.g. '
                              'ec2-2); default: the configured default host'))
     drive.add_argument('--pm-session',
                        help=('caller PM session (native UUID or pm- ID); default: '
@@ -1634,7 +1634,7 @@ def add_task_submission_parsers(actions):
     repair.add_argument('--auto-review', action='store_true',
                         help='dispatch the next formal review after a successful repair')
     repair.add_argument('--from-hosted-linux', action='store_true',
-                        help='Repair an exact-head hosted Linux failure after repeated EC2 timeouts')
+                        help='Repair an exact-head hosted Linux failure after repeated timeouts on a remote test host')
     repair.add_argument('--recover-claim', metavar='REPAIR_TASK_ID',
                         help=('#1928/#2475: recover this UNKNOWN repair claim after its '
                               'evidence checks; an EC2/CI claim returns to CLAIMED so the '
@@ -1656,7 +1656,7 @@ def add_task_submission_parsers(actions):
                               'the Task; default: CLAUDE_CODE_SESSION_ID or '
                               'CODEX_THREAD_ID'))
     remote_test = actions.add_parser(
-        'remote-test', help=('Run admitted Task tests once on EC2 unless --hosted is given '
+        'remote-test', help=('Run admitted Task tests once on a remote test host unless --hosted is given '
                              'or deployment.json selects another place in tests.exact_head'))
     remote_test.add_argument('task_id', help='existing durable Task ID')
     remote_test.add_argument('--executor-task', required=True, help='registered D6 Executor task')
@@ -1666,7 +1666,7 @@ def add_task_submission_parsers(actions):
                              help='admitted test module; repeat to select more than one')
     remote_test.add_argument('--pr', type=int, help='PR whose recorded head is the expected SHA')
     remote_test.add_argument('--hosted', action='store_true',
-                             help='run on the GitHub-hosted workflow instead of EC2')
+                             help='run on the GitHub-hosted workflow instead of a remote test host')
     remote_test.add_argument('--abandon-start', '--abandon-waiting-start',
                              '--abandon-hosted-start', '--give-up-start',
                              dest='abandon_start', action='store_true',
@@ -10124,7 +10124,7 @@ def _codex_direct_prompt(task, *, source_sha, read_paths, write_paths,
     if test_policy == 'REMOTE_RECEIPT':
         instructions = instructions.replace(
             'Run only listed test_commands; if none, report that and invent none. ',
-            'Do not run unittest in the sandbox. EC2 runs admitted modules after commit '
+            'Do not run unittest in the sandbox. A remote test host runs admitted modules after commit '
             'via llmtool task remote-test. Only python3 -m py_compile on changed files '
             'is allowed locally; tests[] lists commands actually run. ')
     if repair_packet is not None:
