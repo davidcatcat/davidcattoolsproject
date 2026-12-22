@@ -183,6 +183,13 @@ section applies.
 
 Where it differs from the text above, this section applies.
 
+## Remote mode ruling, 2026-12-23
+
+1. Piece 4 in section 3 (`remote` runner and glue) no longer waits.
+2. Question 1 in "Questions only the Owner can answer" below is answered by the Advisor ruling in [a13-2-remote-mode-options.md](a13-2-remote-mode-options.md#5-advisor-ruling-2026-12-23), which selects a user-owned SSH host as the first and only `remote` runner, classifies self-hosted GitHub Actions runners as `github`, and sets out the trust, per-check outcome, per-user `ssh` place setting, fresh-directory cleanup, and no-fallback refusal rules along with the ordered plan of code pieces (where Piece 1, `remote_check_runner.py`, is in work as a Task of its own).
+
+Where it differs from the text above and from question 1 below, this section applies.
+
 ## Questions only the Owner can answer
 
 1. For project `remote` checks ([a13-2-remote-mode-options.md](a13-2-remote-mode-options.md)): which runner option(s) should A13.2 support (user-owned SSH host, self-hosted CI runner, or user-hosted daemon), and what trust/verification bar is required?
