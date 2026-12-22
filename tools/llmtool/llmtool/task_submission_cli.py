@@ -9358,7 +9358,7 @@ def _attach_opencode_run_place(developer, outcome, place_open):
 
 
 def _record_run_place(developer, place):
-    """#3963: keep where a Claude or OpenCode run went as developer.run_place.
+    """#3963: keep where a Developer run went as developer.run_place.
 
     ``place`` is a developer_run_place value. None (nothing was sent anywhere,
     or the place is not known) leaves no field, so a field from an earlier
@@ -10538,6 +10538,8 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
     owner_gate_denied = False
     sensitive_refused = False
     result = None
+    # #3963: True once AGY's program was started (its child callback).
+    child_started = False
     expected_developer = copy.deepcopy(store.get(task['task_id'])['developer'])
     try:
         developer.update(state='DEVELOPER_DISPATCHING', provider_type='agy-cli', model=model,
@@ -10555,7 +10557,8 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
             developer['dispatch_boundary'] = 'STARTING'
 
         def record_agy_child(pid):
-            nonlocal expected_developer
+            nonlocal expected_developer, child_started
+            child_started = True
             saved = store.record_agy_launch(
                 task['task_id'], assignment_id=developer['assignment_id'], pid=pid,
                 start_time=codex_direct_developer.process_start_time(pid), pgid=os.getpgid(pid))
@@ -10613,6 +10616,8 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         }, prompt_limit=agy_max_prompt_bytes, diff_limit=diff_limit, config=config,
            run_route=execute, gate=route_gate, boundary=GatedBoundary(),
            on_launch=authorize_agy_spawn, on_child=record_agy_child)
+        child_started = True
+        _record_run_place(developer, developer_run_place.local(started=True))
         _record_skill_delivery(task, registration, snapshot, 'agy', result.model,
                                card_prefix_sha256, result)
         _record_provider_model(developer, getattr(result, 'model', None))
@@ -10696,6 +10701,7 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
                     evidence['executor_native_session_id'] = registration.native_session_id
                     evidence['executor_native_session'] = 'VERIFIED'
     except RouteError as exc:
+        _record_run_place(developer, developer_run_place.local(exc, started=child_started))
         _persist_agy_route_refusal(
             store, task['task_id'], developer, exc, model=model,
             result=result, owner_gate_denied=owner_gate_denied,
@@ -10703,11 +10709,12 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
             timeout_settle=(task, registration.root, snapshot.head, write_paths))
         _print(_task_view(store.get(task['task_id'])))
         return 1
-    except Exception:
+    except Exception as exc:
         if sensitive_refused:
             # The sensitive refusal itself could not be saved: keep the
             # outcome-unknown record but never its provider-derived text.
             _strip_sensitive_provider_text(developer)
+        _record_run_place(developer, developer_run_place.local(exc, started=child_started))
         developer.update(state='BLOCKED', provider_type='agy-cli', model=model,
                          error_code='AGY_RESULT_UNKNOWN', artifact=None,
                          artifact_sha256=None)
@@ -12771,6 +12778,21 @@ def _gw_agent_runner_reset_cleanup(runner):
         pass
 
 
+def _gw_agent_runner_on_child(runner, callback):
+    """#3963: have this invocation's runner call ``callback(pid)`` once its
+    process started.
+
+    run_route refuses its own ``on_child`` beside a given runner, so the
+    callback becomes the default of the runner's own ``on_child``. Set at the
+    launch boundary, it never sees a boundary probe. A runner that takes no
+    ``on_child`` (the fallback of _gw_agent_invocation_runner) ignores it.
+    """
+    try:
+        runner.__kwdefaults__ = {**(runner.__kwdefaults__ or {}), 'on_child': callback}
+    except Exception:
+        pass
+
+
 def _gw_agent_runner_cleanup(runner):
     """#3781: 'CONFIRMED' only when this invocation's runner confirmed its cleanup."""
     value = getattr(runner, 'last_cleanup_status', None)
@@ -12840,7 +12862,7 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
                               interrupted=False, stderr=None, error_cause=None,
                               retry_after=None, usage=None, budget=False,
                               partial_restore=None, cleanup_status=None,
-                              result_recorded=None):
+                              result_recorded=None, run_place=None):
     """The gw-agent delegate's failure writer (its ``persist_failure``).
 
     #3347: moved unchanged out of run_task_gw_agent_delegate, whose local
@@ -12863,6 +12885,9 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
     stated (_gw_agent_run_ended decides).
     The dirty-after-failure cause wins over any other cause, a rejected result
     write's store code included (security review v92 F2).
+
+    #3963: ``run_place`` is the run's developer_run_place value, None when the
+    gateway's program was not started; every record tried below keeps it.
     """
     # #2367: file the failure class in the existing availability record
     # before the Developer failure write, so a later admission sees the
@@ -12909,6 +12934,7 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
     # one the store gate lets a failure state keep. A claim refused before
     # DISPATCHING therefore stays unbound, with no provider type or model.
     failed = {**expected_developer, 'state': state, 'error_code': error_code[:64]}
+    _record_run_place(failed, run_place)
     if type(error_cause) is str and _ERROR_CAUSE_CODE.fullmatch(error_cause):
         # #2532 follow-up: the fixed code behind a refused result write
         # (e.g. TASK_STORE_ARTIFACT_SENSITIVE); never the refused content.
@@ -12979,6 +13005,7 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
         # the served-model fields that were added only for the usage.
         without_usage = {**expected_developer, 'state': state,
                          'error_code': error_code[:64], 'usage': None}
+        _record_run_place(without_usage, run_place)
         if type(failed.get('execution')) is dict:
             without_usage['execution'] = {
                 **failed['execution'], 'usage_source': 'UNKNOWN'}
@@ -12998,7 +13025,8 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
 
 def _persist_gw_agent_route_refusal(store, task, developer, expected_developer, exc, *,
                                     owner_gate_denied, route, partial_restore=None,
-                                    cleanup_status=None, result_recorded=None):
+                                    cleanup_status=None, result_recorded=None,
+                                    run_place=None):
     """The gw-agent delegate's failure write for a route refusal (RouteError).
 
     #3347: moved unchanged out of run_task_gw_agent_delegate, which calls only
@@ -13011,7 +13039,7 @@ def _persist_gw_agent_route_refusal(store, task, developer, expected_developer, 
     False from the delegate (no refusal is raised after its result write, so
     the result is known not to be recorded), None from a caller that states
     nothing; the writer passes it to _gw_agent_run_ended, the one place that
-    decides.
+    decides. ``run_place`` (#3963) is passed on unchanged.
     """
     cleanup_status = _gw_agent_cleanup_status(exc, cleanup_status)
     code = 'DEVELOPER_' + (exc.code if not owner_gate_denied else 'DISPATCH_DENIED')
@@ -13039,7 +13067,7 @@ def _persist_gw_agent_route_refusal(store, task, developer, expected_developer, 
         # A partial-usage mark set by the writer still wins.
         error_cause=_snapshot_failure_cause(exc),
         partial_restore=partial_restore, cleanup_status=cleanup_status,
-        result_recorded=result_recorded)
+        result_recorded=result_recorded, run_place=run_place)
 
 
 def _gw_agent_command_decision(store, task, developer):
@@ -13403,6 +13431,13 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     # #3781 security review v91 (HEAD 463b7565) F1: the process runner this
     # invocation alone owns, so its cleanup proof is never another run's.
     process_runner = _gw_agent_invocation_runner()
+    # #3963: where the run went (developer.run_place): set once the gateway's
+    # program was started, never before; read at call time by persist_failure.
+    run_place = None
+
+    def record_child(_pid):
+        nonlocal run_place
+        run_place = developer_run_place.mac()
 
     def persist_failure(error_code, **kwargs):
         # #3347: the writer itself is _persist_gw_agent_failure; this reads the
@@ -13410,6 +13445,7 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
         kwargs.setdefault('partial_restore', partial_hook)
         kwargs.setdefault('cleanup_status', run_cleanup)
         kwargs.setdefault('result_recorded', no_result_recorded)
+        kwargs.setdefault('run_place', run_place)
         return _persist_gw_agent_failure(store, task, developer, expected_developer,
                                          error_code, **kwargs)
 
@@ -13506,6 +13542,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                     registration, task.get('project_id'))) if project_worktree else None))
             # Only this run's own runner may now confirm its cleanup.
             _gw_agent_runner_reset_cleanup(process_runner)
+            # #3963: and only the gateway's own start may name the place.
+            _gw_agent_runner_on_child(process_runner, record_child)
             # #1502 WP-F: gw-agent receives no role cards. run_route records
             # that once per launched run.
             _record_gw_agent_skill_not_delivered(task)
@@ -13526,7 +13564,10 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                 boundary=(for_platform(common_dir=registration.common_dir)
                           if project_worktree else for_platform()),
                 **route_kwargs, on_launch=on_launch)
-        except BaseException:
+        except BaseException as exc:
+            # #3963: an injected runner reports no child; the refusal's own
+            # process facts then show that the program ran.
+            run_place = run_place or developer_run_place.local(exc)
             # #3781: a refusal raised after the launch without execution facts
             # (a timeout, a collect failure) or an unexpected fault raised
             # inside run_route (908d9931 F1) is judged by this invocation's
@@ -13537,6 +13578,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
         finally:
             cleanup_audit_copies()
         run_cleanup = getattr(result, 'cleanup_status', None)
+        run_place = developer_run_place.local(started=True)
+        _record_run_place(developer, run_place)
         after_registration =task_completion.read_d6_registration(
             registration.task_id, registration.common_dir)
         after = task_completion.collect_git_snapshot(registration.root)
@@ -13609,7 +13652,7 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
             store, task, developer, expected_developer, exc,
             owner_gate_denied=owner_gate_denied, route=route,
             cleanup_status=run_cleanup,
-            result_recorded=no_result_recorded,
+            result_recorded=no_result_recorded, run_place=run_place,
             partial_restore=partial_hook)
     except Exception:
         # An unexpected fault, inside run_route or after it returned: the same
@@ -13796,6 +13839,9 @@ def _recover_direct_child_dispatch(args, task, developer, store, *, expected_age
     }
     outcome.update(state='DEVELOPER_OUTCOME_UNKNOWN',
                    error_code='DIRECT_CHILD_NOT_RUNNING', execution=execution)
+    if developer.get('provider_profile') in developer_run_place.LOCAL_PROFILES:
+        # #3963: the saved child launch facts prove that the program was started.
+        _record_run_place(outcome, developer_run_place.mac())
     try:
         store.compare_and_update(args.task_id,
                                  expected={'record_sha256': task.get('record_sha256'),
@@ -14185,6 +14231,8 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
                     'elapsed_ms': None, 'cleanup_status': 'UNKNOWN',
                     'usage_source': 'UNKNOWN', 'source_bytes': None,
                     'source_file_count': None, 'source_manifest_sha256': None})
+            # #3963: the saved child launch facts prove that Codex was started.
+            _record_run_place(outcome, developer_run_place.mac())
             try:
                 store.compare_and_update(args.task_id,
                     expected={'developer': previous_developer}, developer=outcome)
@@ -14333,6 +14381,8 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
         detail = ('Codex timeout continuation denied' if recovering_timeout else
                   'Codex dispatch denied')
         raise LLMToolError(detail + ' (' + exc.dispatch_code + ')') from None
+    # #3963: True once Codex's program was started (its launch callback).
+    child_started = False
     try:
         if not recovering_timeout:
             developer.update(state='DEVELOPER_DISPATCHING', provider_type='codex-cli',
@@ -14400,6 +14450,8 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
             limits.pop('stdout_bytes')
 
             def on_launch(pid, started_at, pgid):
+                nonlocal child_started
+                child_started = True
                 launched()
                 record_launch(pid, started_at, pgid)
 
@@ -14442,6 +14494,7 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
         _print(_task_view(saved))
         return 1
     except codex_direct_developer.DirectCodexError as exc:
+        _record_run_place(developer, developer_run_place.local(exc, started=child_started))
         # #4478 F2: after a launched run, a project worktree is checked before
         # the recovery read and the timeout diff; a refusal records its code
         # and starts no further Git in the worktree.
@@ -14553,6 +14606,7 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
         observed = getattr(exc, '_llmtool_direct_codex_execution', {})
         if type(observed) is not dict:
             observed = {}
+        _record_run_place(developer, developer_run_place.local(exc, started=child_started))
         developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', provider_type='codex-cli',
             model=provider['model'], error_code='CODEX_INTERRUPTED',
             execution={'status': 'UNKNOWN',
@@ -14574,6 +14628,7 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
         # code naming what failed instead of one opaque adapter UNKNOWN.
         developer.pop('blocked_reason', None)
         developer.pop('progress', None)
+        _record_run_place(developer, developer_run_place.local(exc, started=child_started))
         developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', provider_type='codex-cli',
             model=provider['model'],
             error_code=codex_direct_developer.adapter_error_code(exc),
@@ -14588,6 +14643,7 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
             raise LLMToolError('Codex outcome is ambiguous and could not be persisted') from None
         _print(_task_view(saved))
         return 1
+    _record_run_place(developer, developer_run_place.local(started=True))
     execution = {'status': 'DONE' if result.status == 'DONE' else 'BLOCKED',
         'native_session_id': result.thread_id, 'process_exit_code': result.exit_code,
         'stdout_sha256': result.stdout_sha256, 'elapsed_ms': result.elapsed_ms,

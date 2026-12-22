@@ -1,4 +1,4 @@
-"""Where a Claude or OpenCode Developer run went: the Mac or a named host (#3963).
+"""Where a Developer run went: the Mac or a named host (#3963).
 
 The Developer record keeps it as ``developer.run_place``, a field of its own,
 in exactly one of three forms:
@@ -17,6 +17,10 @@ holds. An alias is therefore only a short label of letters, digits, ``-`` and
 address and no DNS name), no ``@`` and no ``/``. An entry whose host value is
 anything else, or equals the entry's user name, gives its position.
 
+A Codex, AGY or home LLM (gw-agent) run always goes to the user's own machine,
+so its record has only the first form, and only once the provider's program was
+started (``local``).
+
 This module imports nothing from the package and never raises from its
 builders: a value it cannot place gives ``None`` (no field).
 """
@@ -33,8 +37,11 @@ WHERE_MAC = 'MAC'
 WHERE_HOST = 'HOST'
 # The store's fixed refusal code for the field in any other form.
 RUN_PLACE_INVALID = 'DEVELOPER_RUN_PLACE_INVALID'
-# The provider profiles whose records may carry the field.
+# The provider profiles whose records may carry the field in any form.
 PROFILES = frozenset(('claude', 'opencode'))
+# The provider profiles that always run on the user's own machine: their
+# records may carry the field only in the local form (``mac``).
+LOCAL_PROFILES = frozenset(('codex', 'agy', 'gw-agent'))
 
 MAX_POSITION = 1024
 _ALIAS = re.compile(r'[A-Za-z][A-Za-z0-9_-]{0,62}\Z')
@@ -116,6 +123,35 @@ def valid(value: Any) -> bool:
         position = value['position']
         return type(position) is int and 1 <= position <= MAX_POSITION
     return False
+
+
+def allowed(profile: Any, value: Any) -> bool:
+    """True when a record of ``profile`` may carry ``value`` as the field."""
+    if profile in LOCAL_PROFILES:
+        return valid(value) and value['where'] == WHERE_MAC
+    return profile in PROFILES and valid(value)
+
+
+def local(error: Any = None, *, started: bool = False) -> dict[str, str] | None:
+    """The field for the end of one Codex, AGY or home LLM run.
+
+    ``started`` is True once the route reported its started program (its launch
+    callback) or returned a result. Otherwise only a process fact that
+    ``error`` carries shows a start: ``attempted`` (the Codex adapter sets it
+    from the process it holds) or an observed exit status. The error's code is
+    never read. ``None`` when nothing shows that the program was started. Never
+    raises.
+    """
+    try:
+        if started is True or getattr(error, 'attempted', None) is True:
+            return mac()
+        for name in ('execution_facts', '_llmtool_direct_codex_execution'):
+            facts = getattr(error, name, None)
+            if isinstance(facts, Mapping) and type(facts.get('process_exit_code')) is int:
+                return mac()
+    except Exception:
+        pass
+    return None
 
 
 class AttemptCounter:
