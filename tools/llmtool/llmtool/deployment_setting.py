@@ -162,8 +162,12 @@ def _assignment(role: str, entry: Any, places: dict) -> Assignment:
         _place_id(name, places)
         if value != 'on' or (name not in ordered and name != overflow):
             raise _Invalid(_INVALID)
-    if commands and (role in DEBUG_WORKERS or role.endswith('-reviewer')):
+    is_read_only = role in DEBUG_WORKERS or role.endswith('-reviewer')
+    if commands and is_read_only:
         raise _Invalid('DEPLOYMENT_READ_ONLY_COMMANDS')
+    assigned_places = ordered if overflow is None else ordered + (overflow,)
+    if is_read_only and any(places[name]['kind'] != 'local' for name in assigned_places):
+        raise _Invalid('DEPLOYMENT_READ_ONLY_LOCAL_ONLY')
     return Assignment(ordered, overflow, frozenset(commands),
                       _network_accepted(role, entry, commands, places))
 
