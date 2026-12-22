@@ -35,6 +35,7 @@ _COMPONENT_REQUIREDNESS = {
     'dispatch_policy': 'required',
     'provider_probe': 'optional',
     'project_registry': 'optional',
+    'github_identity': 'optional',
     'config': 'required',
     'diagnostics_store': 'required',
 }
@@ -76,6 +77,66 @@ _COMPONENT_REMEDIATIONS = {
     ('project_registry', 'PROJECT_REGISTRY_ABSENT'): 'Register a project if project-scoped operations are needed.',
     ('project_registry', 'PROJECT_REGISTRY_MISSING'): 'Repair or recreate the missing project registry file.',
     ('project_registry', 'PROJECT_REGISTRY_PROJECTS_INVALID'): 'Fix or re-register invalid project trust files.',
+    ('github_identity', 'OWNER_ANCHORS_MISSING'): (
+        'Create the private owner anchors file with the owner and AI GitHub logins.'
+    ),
+    ('github_identity', 'OWNER_ANCHORS_DIRECTORY_NOT_PRIVATE'): (
+        'Make the owner anchors directory private and owned by you.'
+    ),
+    ('github_identity', 'OWNER_ANCHORS_UNSUPPORTED_PLATFORM'): (
+        'Run llmtool on a supported POSIX platform for owner anchors.'
+    ),
+    ('github_identity', 'OWNER_ANCHORS_ANCESTOR_INVALID'): (
+        'Fix ownership and permissions of the directories leading to the owner anchors file.'
+    ),
+    ('github_identity', 'OWNER_ANCHORS_INSIDE_WORKTREE'): (
+        'Keep the owner anchors directory outside a git worktree.'
+    ),
+    ('github_identity', 'OWNER_ANCHORS_FILE_NOT_PRIVATE'): (
+        'Make the owner anchors file private, owned by you, and a regular file.'
+    ),
+    ('github_identity', 'OWNER_ANCHORS_TOO_LARGE'): (
+        'Replace the owner anchors file with a small valid document.'
+    ),
+    ('github_identity', 'OWNER_ANCHORS_CHANGED_DURING_READ'): (
+        'Keep the owner anchors file unchanged while it is read, then retry.'
+    ),
+    ('github_identity', 'OWNER_ANCHORS_SCHEMA_INVALID'): (
+        'Fix the owner anchors file schema and required fields.'
+    ),
+    ('github_identity', 'OWNER_ANCHORS_SCHEMA_VERSION_UNSUPPORTED'): (
+        'Set the owner anchors schema version to a supported value.'
+    ),
+    ('github_identity', 'OWNER_ANCHORS_IDENTITY_INVALID'): (
+        'Run the owner anchors check as the owning user without privilege escalation.'
+    ),
+    ('github_identity', 'OWNER_ANCHORS_HOME_INVALID'): (
+        'Use a canonical absolute home directory for owner anchors.'
+    ),
+    ('github_identity', 'OWNER_ANCHORS_MALFORMED'): (
+        'Fix the owner anchors file JSON syntax and encoding.'
+    ),
+    ('github_identity', 'GITHUB_IDENTITY_INVALID'): (
+        'Set distinct valid owner and AI GitHub logins in the owner anchors file.'
+    ),
+    ('github_identity', 'AI_GH_CONFIG_MISSING'): (
+        'Create the private AI GitHub configuration directory and sign in there manually.'
+    ),
+    ('github_identity', 'AI_GH_CONFIG_SYMLINK'): (
+        'Replace the AI GitHub configuration symlink with a private real directory owned by you.'
+    ),
+    ('github_identity', 'AI_GH_CONFIG_NOT_DIRECTORY'): (
+        'Replace the AI GitHub configuration path with a private real directory owned by you.'
+    ),
+    ('github_identity', 'AI_GH_CONFIG_NOT_OWNED'): (
+        'Make the AI GitHub configuration directory owned by you.'
+    ),
+    ('github_identity', 'AI_GH_CONFIG_UNREADABLE'): (
+        'Fix permissions so the AI GitHub configuration directory can be inspected.'
+    ),
+    ('github_identity', 'GITHUB_IDENTITY_CHECK_FAILED'): (
+        'Resolve the GitHub identity readiness check error and retry.'
+    ),
     ('config', 'CONFIG_INVALID'): 'Fix the llmtool configuration file syntax and required fields.',
     ('diagnostics_store', 'STORE_UNSAFE'): 'Fix diagnostics store directory permissions or ownership.',
     ('diagnostics_store', 'STORE_UNAVAILABLE'): 'Ensure the diagnostics store directory is accessible and valid.',
@@ -84,6 +145,7 @@ _COMPONENT_DEFAULT_REMEDIATIONS = {
     'install_mode': 'Verify source checkout or installed package metadata.',
     'dispatch_policy': 'Check worker-dispatch.json and repository configuration.',
     'project_registry': 'Check project registry and trust file permissions, JSON syntax, and schema.',
+    'github_identity': 'Check the owner anchors file and AI GitHub configuration directory permissions and ownership.',
     'diagnostics_store': 'Check diagnostics store accessibility and permissions.',
 }
 _AGENT_CLI_NAMES = ('claude', 'codex', 'agy', 'opencode')
@@ -1325,6 +1387,51 @@ def _check_project_registry(scope=None):
     )
 
 
+def _check_github_identity(scope=None):
+    """Report read-only GitHub identity readiness with fixed codes only."""
+    from . import github_identity_readiness as gir
+
+    home = str(Path.home()) if scope is None else str(scope.home)
+    environ = os.environ if scope is None else scope.environ
+    try:
+        record = gir.github_identity_readiness(home, environ)
+        anchors_code = record.owner_anchors
+        gh_state = record.ai_gh_config_dir_state
+        gh_code = record.ai_gh_config_dir_code
+        ready = record.ready
+        values = (anchors_code, gh_state, gh_code)
+        if (type(ready) is not bool or
+                any(type(value) is not str or _FIXED_LINE_CODE.fullmatch(value) is None
+                    for value in values)):
+            raise ValueError('invalid github identity readiness record')
+    except Exception:
+        return _component(
+            'github_identity',
+            'GITHUB_IDENTITY_CHECK_FAILED',
+            'FAIL',
+        )
+    details = {
+        'owner_anchors': anchors_code,
+        'ai_gh_config_dir_state': gh_state,
+        'ai_gh_config_dir_code': gh_code,
+    }
+    if ready:
+        return _component('github_identity', 'GITHUB_IDENTITY_OK', 'PASS', details)
+    anchors_absent = anchors_code == 'OWNER_ANCHORS_MISSING'
+    anchors_refused = anchors_code != gir.OWNER_ANCHORS_OK and not anchors_absent
+    gh_absent = gh_state == gir.AI_GH_CONFIG_MISSING_STATE
+    gh_refused = gh_state == gir.AI_GH_CONFIG_REFUSED
+    if anchors_refused:
+        return _component('github_identity', anchors_code, 'FAIL', details)
+    if gh_refused:
+        return _component('github_identity', gh_code, 'FAIL', details)
+    if anchors_absent:
+        return _component('github_identity', anchors_code, 'SKIPPED', details)
+    if gh_absent:
+        return _component('github_identity', gh_code, 'SKIPPED', details)
+    return _component('github_identity', 'GITHUB_IDENTITY_CHECK_FAILED', 'FAIL', details)
+
+
 def collect_doctor_components(scope=None):
     """Collect read-only readiness checks for all doctor components."""
     scoped = () if scope is None else (scope,)
@@ -1339,6 +1446,7 @@ def collect_doctor_components(scope=None):
         _check_dispatch_policy(*scoped),
         _check_provider_probe(),
         _check_project_registry(*scoped),
+        _check_github_identity(*scoped),
     ]
 
 

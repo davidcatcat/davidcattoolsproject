@@ -23,6 +23,7 @@ class ReadinessTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name).resolve()
@@ -56,6 +57,19 @@ class ReadinessTests(unittest.TestCase):
         path.parent.chmod(0o700)
 
     @staticmethod
+    def make_identity_ready(home):
+        path = home / '.config/llmtool/owner-anchors.json'
+        path.write_text(json.dumps({
+            'schema_version': 1,
+            'github_logins': {'owner': 'example-owner', 'ai': 'example-ai-bot'},
+            'gw_agent_policy': {'issue': 120},
+        }), encoding='utf-8')
+        path.chmod(0o600)
+        gh_dir = home / '.config/gh-ai'
+        gh_dir.mkdir(mode=0o700)
+        gh_dir.chmod(0o700)
+
+    @staticmethod
     def component(result, name):
         found = [item for item in result.components if item['name'] == name]
         return found[0] if found else None
@@ -71,6 +85,50 @@ class ReadinessTests(unittest.TestCase):
             self.assertEqual(self.component(
                 doctor.readiness(home=other, environ=env), 'project_registry')['code'],
                 'PROJECT_REGISTRY_ABSENT')
+
+    def test_github_identity_checks_supplied_home_and_absent_is_no_required_failure(self):
+        ready_home = self.make_home('ready')
+        absent_home = self.make_home('absent')
+        other = self.make_home('other')
+        self.make_identity_ready(ready_home)
+        env = dict(self.make_env('bin'), HOME=str(absent_home))
+        env.pop('XDG_CONFIG_HOME', None)
+        env.pop('XDG_STATE_HOME', None)
+        with patch('llmtool.doctor.Path.home', return_value=other):
+            ready_result = doctor.readiness(home=ready_home, environ=env)
+            absent_result = doctor.readiness(home=absent_home, environ=env)
+        ready = self.component(ready_result, 'github_identity')
+        self.assertEqual((ready['code'], ready['status']),
+                         ('GITHUB_IDENTITY_OK', 'PASS'))
+        self.assertEqual(ready['details'], {
+            'owner_anchors': 'OK',
+            'ai_gh_config_dir_state': 'PRESENT',
+            'ai_gh_config_dir_code': 'OK',
+        })
+        absent = self.component(absent_result, 'github_identity')
+        self.assertEqual((absent['code'], absent['status']),
+                         ('OWNER_ANCHORS_MISSING', 'SKIPPED'))
+        self.assertEqual(absent['requiredness'], 'optional')
+        self.assertNotIn('github_identity', absent_result.required_failures)
+        others = [item for item in absent_result.components
+                  if item['name'] != 'github_identity']
+        with patch.object(doctor, 'collect_doctor_components', return_value=others):
+            baseline = doctor.readiness(home=absent_home, environ=env)
+        self.assertEqual(absent_result.overall, baseline.overall)
+        self.assertEqual(absent_result.required_failures, baseline.required_failures)
+
+    def test_github_identity_unexpected_error_does_not_stop_readiness(self):
+        home = self.make_home('home')
+        env = dict(self.make_env('bin'), HOME=str(home))
+        env.pop('XDG_CONFIG_HOME', None)
+        env.pop('XDG_STATE_HOME', None)
+        with patch('llmtool.github_identity_readiness.github_identity_readiness',
+                   side_effect=RuntimeError('synthetic failure')):
+            result = doctor.readiness(home=home, environ=env)
+        component = self.component(result, 'github_identity')
+        self.assertEqual((component['code'], component['status']),
+                         ('GITHUB_IDENTITY_CHECK_FAILED', 'FAIL'))
+        self.assertNotIn('synthetic failure', json.dumps(component))
 
     def test_failing_config_is_not_ready(self):
         home, env = self.make_home('home'), self.make_env('bin')
