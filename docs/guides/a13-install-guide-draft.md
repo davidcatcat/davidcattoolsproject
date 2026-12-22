@@ -463,47 +463,137 @@ roles:
 
 ## Step 6: Register a project
 
-**Command (unresolved template):**
+**Commands (unresolved template):**
 
 ```sh
-<LLMTOOL_CLI> project register <key>
+<LLMTOOL_CLI> project register <key> --plan --config <file>
+<LLMTOOL_CLI> project register <key> --apply --config <file> --plan-digest <digest>
 ```
 
-As in Step 4, `<LLMTOOL_CLI>` is the invocation left UNKNOWN in Step 2. The
-command name `project register` is itself proposed by the design (A13.1 design
-§2.4); it is not a released command.
+As in Step 4, `<LLMTOOL_CLI>` is the invocation left UNKNOWN in Step 2. Neither form prompts or needs a terminal (`project_cli.py` `run_project_register`). Running `project register` without `--plan` or `--apply` (and without `--config` or `--plan-digest`) writes nothing and refuses with `PROJECT_INPUT_REQUIRED`; any other option combination exits with usage error `2`. `<LLMTOOL_CLI> setup` (Step 5) can also run this registration as its `project_register` step when given `--project <key>` and `--project-config <file>` (`setup_cli.py` `run_setup`).
 
-**What you see:** prompts for explicit trust values, then the proposed trust
-file, then a requirement for explicit confirmation (A13.1 design §2.4). A
-project key must fully match `[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?` and the
-raw input is never trimmed or rewritten (A13.1 design §2.1). Registration
-writes only under `<home>/.config/llmtool`; the three roots must already exist
-(A13.1 design §2.4). Read-only discovery may suggest a value, but repository
-content cannot set or approve one (A13.1 design §2.4).
+**What must be there before:**
 
-**Refusals:** registration has its own proposed codes in A13.1 design §6.1–6.4,
-including `PROJECT_KEY_INVALID` (the key fails the project-key syntax),
-`PROJECT_INPUT_REQUIRED` (a required value or the confirmation is absent), and
-`PROJECT_LEGACY_MIGRATION_REQUIRED` (ordinary registration targets or overlaps
-the unmigrated legacy repository). The four startup names in Step 4 still apply
-if the launcher cannot start the core.
+- The primary checkout (`canonical_root`) with its `origin` remote URL matching `repository.allowed_origins` (`project_observers.py`, `project_mutation_preflight.py`).
+- The workspace folder (`workspace_root`) as an existing, non-symlink, owner-only (not group- or world-writable) directory that does not overlap `canonical_root`, your home directory, or `<home>/.config/llmtool` (`trust.py` `_validate_roots`).
+- The tasks folder (`tasks_root`) inside `workspace_root` (a strict child of `workspace_root`) as an existing, non-symlink, owner-only directory (`trust.py` `_validate_roots`).
+- The GitHub sign-in of the machine (`gh` authenticated as the user matching `github_identity`; `project_observers.py`). For `--apply`, `<home>/.config/llmtool` must also exist as an owner-only (`0700`) directory so the registry lock can be acquired (`project_register_commit.py`).
+
+**Config file fields and location (`project_register_plan.py`, `project_trust_schema.py`):**
+
+Put the registration settings in a strict JSON regular file (no BOM, no duplicate keys, no non-finite constants, size `1` to `16 KiB`), owned by you and not group- or world-writable, not a symlink. The config file must **not** lie inside `canonical_root` or `workspace_root` (`_config_outside_roots`).
+
+Required fields (10 base fields):
+
+- `canonical_root`, `workspace_root`, `tasks_root` — absolute normalized ASCII directory paths.
+- `repository` — object with `slug` (`"owner/repo"`), `allowed_origins` (1 or 2 URLs from `git@github.com:<slug>.git` and `https://github.com/<slug>.git`), and optional `approval_refs`.
+- `target_branch` — branch name accepted by `git check-ref-format --branch`.
+- `github_identity` — object with `login` and integer `user_id` (>= 1).
+- `permissions` — object with exact boolean keys `worktree_write`, `branch_push`, `pull_request_write`, `issue_write`, and `merge`.
+- `ci_trust` — either `null` or a CI trust object (`mode`, `github_actions_app_id`, `workflows`, `not_run_checks`).
+- `checks` — list of validation check objects (`name`, `mode`, `command` or `github_check`, optional `required: true`), or `[]` for `NOT_TESTED`.
+- `tools` — object with exact keys `git`, `gh_path`, and `lsof` (each `null` or an absolute normalized path / colon-separated directory list for `gh_path`).
+
+Optional declaration pair (both must appear together or both be omitted):
+
+- `data_class` (`"PUBLIC"`, `"INTERNAL"`, `"RESTRICTED"`, or `"LOCAL_ONLY"`) and `allowed_providers` (non-empty list of unique names from `"claude"`, `"codex"`, `"opencode"`, `"agy"`, `"gw-agent"`). Supplying only one is refused with `PLAN_CONFIG_INVALID`.
+
+Observed by `llmtool` and refused in the file: `llmtool` supplies `project_id` from `<key>` and `schema_version` (`1`), observes `repository_identity` from GitHub (`repos/<slug>`) and `root_identity` from the filesystem (`canonical_root` and `.git` device/inode), and refuses any of these fields—or any unknown field—in the config file with `PLAN_CONFIG_INVALID`.
+
+**Complete synthetic example:**
+
+Apart from the three folders (`canonical_root`, `workspace_root`, `tasks_root`), which must exist on disk, the assembled document from this config is accepted by `project_trust_schema.py` `validate_project_trust`:
+
+```json
+{
+  "canonical_root": "/path/to/example-repo",
+  "workspace_root": "/path/to/example-workspace",
+  "tasks_root": "/path/to/example-workspace/tasks",
+  "repository": {
+    "slug": "example-org/example-repo",
+    "allowed_origins": [
+      "git@github.com:example-org/example-repo.git",
+      "https://github.com/example-org/example-repo.git"
+    ]
+  },
+  "target_branch": "main",
+  "github_identity": {
+    "login": "example-user",
+    "user_id": 123456
+  },
+  "permissions": {
+    "worktree_write": false,
+    "branch_push": false,
+    "pull_request_write": false,
+    "issue_write": false,
+    "merge": false
+  },
+  "ci_trust": null,
+  "checks": [
+    {
+      "name": "example-check",
+      "mode": "local",
+      "command": ["echo", "ok"]
+    }
+  ],
+  "tools": {
+    "git": null,
+    "gh_path": null,
+    "lsof": null
+  },
+  "data_class": "INTERNAL",
+  "allowed_providers": ["claude", "codex"]
+}
+```
+
+**Two-step flow:**
+
+1. **Plan (read-only):** `--plan --config <file>` validates the key, config, paths, uniqueness, legacy separation, and mutation preflight. It takes no lock, writes nothing, and makes only read-only Git queries and read-only GitHub `GET` requests (`repos/<slug>` and `user`; no permission probe or write). It prints `project_id=<key>`, `registry=create` or `registry=update`, the files to be written (`projects/<key>/trust.json` and `registry.json`), `trust_file=...`, and `plan_digest=<digest>`.
+2. **Apply:** `--apply --config <file> --plan-digest <digest>` acquires the exclusive registry lock, rebuilds the plan from the current inputs, confirms `--plan-digest` matches `plan_digest`, and writes:
+   - `projects/<key>/trust.json` — the project's trust file;
+   - `registry.json` — updated (or created) with the project's `trust_sha256` (the commit point).
+
+   On success it prints `project <key> registered` (or `project <key> registered; durability could not be confirmed` if directory sync could not be confirmed).
+
+**Most likely refusals:**
+
+- `PROJECT_KEY_INVALID` — `<key>` fails `[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?` (1–64 lowercase ASCII letters, digits, or hyphens, no leading/trailing hyphen). Use a valid project key.
+- `PROJECT_KEY_COLLISION` — `<key>` collides (after ASCII case folding) with a registered key or an existing entry (including an orphan directory) under `projects/`. Choose a different key.
+- `PLAN_CONFIG_INVALID` — `--config <file>` is missing, unreadable, not a private regular file, not strict JSON, inside `canonical_root` or `workspace_root`, has unknown or observed-only fields, or gives only one of `data_class` and `allowed_providers`. Fix the file path, permissions, location, or fields.
+- `TRUST_PATH_INVALID` — one of `canonical_root`, `workspace_root`, or `tasks_root` is missing, a symlink, not a directory, not owned by you, or group-/world-writable. Create or fix the directory and its permissions.
+- `TRUST_PATHS_OVERLAP` — `canonical_root` and `workspace_root` overlap, `tasks_root` is not a strict child of `workspace_root`, or a root equals home or overlaps `<home>/.config/llmtool`. Separate the directories and place `tasks_root` inside `workspace_root`.
+- `PROJECT_IDENTITY_UNVERIFIED` — GitHub could not be queried or returned an invalid repository or user response. Check `gh` sign-in, `tools.gh_path`, and repository access.
+- `PROJECT_GITHUB_IDENTITY_MISMATCH` — the authenticated GitHub user does not match `github_identity` in the config file. Sign in as the matching user or update `github_identity`.
+- `PROJECT_IDENTITY_COLLISION` — the repository (`repository_id` or `slug`) or a root directory (including by device/inode alias) is already registered to another project. Do not register the same repository or roots twice.
+- `TRUST_CHANGED_DURING_RUN` — an input, the registry, or an observed value changed between `--plan` and `--apply`. Re-run `--plan` and `--apply` with the new `plan_digest`.
+
+The four startup names in Step 4 still apply if the launcher cannot start the core.
 
 ## Step 7: Grant consent interactively
 
-**Command:** the confirmation prompt from the Step 6 template
-(`<LLMTOOL_CLI> project register <key>`); there is no separate design-defined
-consent command. The invocation form remains the unresolved template from
-Step 2.
+**Commands (unresolved template):**
 
-**What you see:** the proposed trust file, including the requested
-`permissions`, followed by a prompt that requires explicit confirmation
-(A13.1 design §2.4, step 4; §4.2). The design's example shows each permission
-as `false` as a placeholder; only `true` permits that class of operation, and
-permissions are an upper bound rather than authorization for an external write
-(A13.1 design §4.2, §4.3, §1).
+```sh
+<LLMTOOL_CLI> consent grant <key> --operation <operation> [--operation <operation> ...]
+<LLMTOOL_CLI> consent show <key>
+<LLMTOOL_CLI> consent revoke <key>
+```
 
-**Refusal:** `PROJECT_INPUT_REQUIRED` — a required new value or the
-confirmation is absent (A13.1 design §6.4).
+As in Step 4, `<LLMTOOL_CLI>` is the invocation left UNKNOWN in Step 2.
+
+**Three actions (`consent_cli.py` `add_consent_parser`, `run_consent`):**
+
+- **`grant`:** prompts to record external-write consent for `<key>` covering one or more `--operation` values.
+- **`show`:** prints the recorded consent for `<key>` (`project`, `repository`, `operations`, and `state`: `in force` or `lapsed (the project trust file changed)`), or `No external-write consent is recorded for this project.`.
+- **`revoke`:** displays the recorded consent on the terminal and prompts to remove it.
+
+**Terminal required:** all three actions are interactive only. Both standard input and standard error must be terminals, and `/dev/tty` must be writable for the prompt; otherwise they write nothing to stdout and refuse with `INTERACTIVE_TERMINAL_REQUIRED` (`consent_cli.py`).
+
+**What you are asked to type (`consent_prompt.py` `prompt_external_write_consent`):** for `grant` and `revoke`, `llmtool` prints the project key, repository slug, and requested operations to `/dev/tty` and asks you to type `yes <key>` exactly (with no extra characters). Any other answer, end of input, or interrupt declines without saving or revoking (`CONFIRMATION_DECLINED`, or exit `130` with `llmtool: interrupted`).
+
+**Operations and project `permissions`:** `--operation` accepts `branch_push`, `pull_request_write`, `issue_write`, and `merge` (`external_write_authorization.py` `ALLOWED_OPERATIONS`). `permissions` in the project's trust settings (Step 6) sets the project-level boolean flags (which also include `worktree_write`), whereas `consent` records the human's per-project, per-operation confirmation bound to the current trust digest (`trust_sha256`). Registration or a `permissions` flag alone never authorizes an external write, and whether `consent grant` checks the project's `permissions` flags before prompting is not enforced in `consent_cli.py` (exact runtime enforcement beyond `check_external_write` is UNKNOWN from the read files).
+
+**Settings changes make consent lapse:** every consent record is bound to the project's registered `trust_sha256`. When the project's settings change (for example via `project update`), that digest changes, so the consent lapses (`state: lapsed (the project trust file changed)` in `consent show`, `refuse_trust_mismatch` in `external_write_authorization.py`) and must be granted again with `consent grant`.
 
 ## Changing a registered project's settings
 
