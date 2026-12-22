@@ -151,7 +151,7 @@ source export and npm publication each require explicit Owner release approval.
 2. Piece 2 is merged by pull request 4823, merge 836f16e4: the install guide has the steps for a backup, an update and going back to an earlier version.
 3. Of piece 3, the check of the packed files that are not product Python is merged by pull request 4821, merge 228ff262. The Owner literals in the three allowlisted files that the literal guard test names, and the question what the packed policy.json should hold, are open.
 4. TreeGuard's pinned version is settled by the Advisor, so question 3 below needs no answer of the Owner: TreeGuard is part of this repository, in tools/treeguard, so the packed TreeGuard is the one of the same exact commit that the build reads, and the manifest of the package covers its files.
-5. Piece 5 does not wait for issue 3989, which is closed. In the packed tree, d6_worktree_lifecycle.py looks for TreeGuard in the folder python/treeguard, by the same rule as in the repository, so only the build has to put it there.
+5. Piece 5 is merged by pull request 4828, merge 024e11cc; the npm build packs TreeGuard from the same commit into the folder python/treeguard, where the packed worktree script looks for it; no installed package has shown it on a clean machine yet.
 6. Piece 6 waits until a file format gets its second version; the licence list of piece 4 can be written now, while the choice of llmtool's own licence stays with the Owner.
 
 Where it differs from the text above and from the questions below, this section applies.
