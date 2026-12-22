@@ -996,25 +996,34 @@ uninstall addendum of pull request 4577.
 ## First run when no checks are configured (NOT_TESTED)
 
 This is an outcome, not a separate numbered command step. A project may be
-configured with an empty `checks` list (A13.1 design §4.2, §4.3; A13.0
-test-execution-modes note, "Execution modes" and "Manual acceptance, no-test
-path, and merge gates"). The read designs record `NOT_TESTED` as the outcome of
-a validation run for such a project; they do not define a separate command that
-produces it, and the validation-run command name is not fixed by the read
-design set (A13.1 design §4.2, §4.3; A13.0 test-execution-modes note, "No-test
-path"). A validation run is still required to record that outcome; the read
-designs do not define its command name or invocation, so that command is
-UNKNOWN. There is no separate `llmtool` subcommand for this path in the read
-design set, and this guide does not claim that no validation run is needed.
+configured with an empty `checks` list (`"checks": []`; A13.1 design §4.2,
+§4.3).
 
-**What you see:** a `NOT_TESTED` record with scope and reason, never an
-automated `PASS` (A13.0 test-execution-modes note, "No-test path"). Automatic
-merge of a `NOT_TESTED` revision is prohibited; a manual merge through llmtool
-needs separately recorded explicit authorized human acceptance for that exact
-project and head, independent formal PASS, and all applicable mandatory checks
-(A13.0 test-execution-modes note, "Merging `NOT_TESTED`"; A13.1 design §4.3).
+**What `llmtool task advance` does:** when a project has no configured checks,
+`llmtool task advance` publishes the pull request without running a check, and
+no check record is written. Where the machine requires a formal review, the
+review is asked for first, and the refusal follows its `PASS`.
 
-This is a gate, not a refusal: empty checks do not mean the revision passed.
+**Why it does not merge:** automatic merge is refused with
+`NOT_TESTED_AUTO_MERGE_FORBIDDEN` (A13.0 test-execution-modes note, "No-test
+path"; A13.1 design §4.3), and the answer says that the project has no checks
+and that you can merge the pull request on GitHub. No check does not mean that
+the change passed.
+
+**Two ways forward:**
+
+1. **Merge on GitHub yourself:** you can merge the pull request by hand on
+   GitHub. Note that `llmtool` does not notice yet when you merge by hand:
+   running `llmtool task advance` again gives the same refusal and the Task
+   stays unfinished.
+2. **Let `llmtool` merge instead:** add at least one check to the project with
+   `llmtool project update` (see
+   [Changing a registered project's settings](#changing-a-registered-projects-settings)),
+   and grant external-write consent again with `llmtool consent grant` (see
+   [Step 7: Grant consent interactively](#step-7-grant-consent-interactively)),
+   because updating the project's settings makes earlier consent lapse.
+
+This is a gate, not a bug: empty checks do not mean the revision passed.
 
 ## If an upgrade was interrupted
 
@@ -1066,8 +1075,5 @@ These are the four fixed refusal names printed by
   (npm launcher design §7; ROADMAP, A13.4 milestone row).
 - Clean-machine verification on macOS (Intel and ARM): not yet verified
   ([A13.4 setup status](../design/a13-4-setup-status.md)).
-- The validation-run command that records `NOT_TESTED` for an empty `checks`
-  list: UNKNOWN (A13.1 design §4.2, §4.3; A13.0 test-execution-modes note,
-  "No-test path").
 - Native Windows support, bundled Python, and an installer: not supported in
   version 1 (npm launcher design §1, §3, §7; ROADMAP, A13.4 milestone row).
