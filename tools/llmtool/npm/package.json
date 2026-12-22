@@ -3,6 +3,13 @@
   "version": "0.0.0-placeholder",
   "description": "npm launcher for the llmtool Python core. Name and version are placeholders until the Owner release decision.",
   "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "os": [
+    "darwin",
+    "linux"
+  ],
   "bin": {
     "llmtool": "bin/llmtool.js"
   },
