@@ -23,7 +23,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from llmtool import developer_routes, policy_template, user_config_plan as ucp
+from llmtool import developer_routes, policy_template, user_config_apply as uca
+from llmtool import user_config_plan as ucp
 from llmtool import config_override, resource_locator, worker_dispatch
 from llmtool.config_override import ConfigOverrideError
 from llmtool.developer_routes import RouteError, gw_agent, load_route_config
@@ -36,6 +37,18 @@ EVIDENCE = 'https://github.com/example/synthetic/issues/7'
 DECIDED_AT = '2026-01-01'
 AGY_MODEL = 'gemini-synthetic-model'
 AGY_MODEL_NEW = 'gemini-synthetic-newer'
+CLAUDE_MODEL = 'claude-synthetic-model'
+CLAUDE_MODEL_NEW = 'claude-synthetic-newer'
+OPENCODE_MODEL = 'synthetic/opencode-model'
+OPENCODE_MODEL_NEW = 'synthetic/opencode-newer'
+ROLE_MODELS = {
+    'codex-reviewer': 'gpt-synthetic-reviewer',
+    'claude-reviewer': 'claude-synthetic-reviewer',
+    'agy-reviewer': 'claude-synthetic-agy-reviewer',
+    'codex-debug': 'gpt-synthetic-debug',
+    'claude-debug': 'claude-synthetic-debug',
+}
+ROLE_TIMEOUT = 10800
 GW_MODEL = 'qwen-synthetic'
 BASE_URL = 'https://gateway.example.invalid/v1'
 BASE_URL_NEW = 'https://gateway-two.example.invalid/v1'
@@ -72,24 +85,60 @@ def gw_profile(**changes):
     return profile
 
 
-def plan_input(agy_model=AGY_MODEL, effort='low', limits=None, gw=None):
+def claude_input(default_model=CLAUDE_MODEL, default_effort='high', limits=None):
+    entry = {'default_model': default_model, 'default_effort': default_effort}
+    if limits is not None:
+        entry['limits'] = dict(limits)
+    return entry
+
+
+def opencode_input(default_model=OPENCODE_MODEL, default_effort='medium',
+                   limits=None):
+    entry = {'default_model': default_model, 'default_effort': default_effort}
+    if limits is not None:
+        entry['limits'] = dict(limits)
+    return entry
+
+
+def roles_input(timeout=ROLE_TIMEOUT):
+    roles = {}
+    for role, model in ROLE_MODELS.items():
+        entry = {'default_model': model}
+        if timeout is not None:
+            entry['timeout'] = timeout
+        roles[role] = entry
+    return roles
+
+
+def plan_input(agy_model=AGY_MODEL, effort='low', limits=None, gw=None,
+               claude=None, opencode=None, roles=None):
     agy = {'default_model': agy_model, 'default_effort': effort}
     if limits is not None:
         agy['limits'] = dict(limits)
     routes = {'agy': agy}
     if gw is not None:
         routes['gw-agent'] = {'profile': gw}
-    return {
+    if claude is not None:
+        routes['claude'] = claude
+    if opencode is not None:
+        routes['opencode'] = opencode
+    document = {
         'schema_version': 1,
         'repository': dict(REPOSITORY),
         'policy': {'evidence_ref': EVIDENCE, 'decided_at': DECIDED_AT},
         'developer_routes': routes,
     }
+    if roles is not None:
+        document['roles'] = roles
+    return document
 
 
 def full_input():
     """An input holding every declared key at every level."""
     return plan_input(limits=LIMITS,
+                      claude=claude_input(limits=LIMITS),
+                      opencode=opencode_input(limits=LIMITS),
+                      roles=roles_input(),
                       gw=gw_profile(data_class_map=dict(DATA_CLASS_MAP)))
 
 
@@ -562,6 +611,159 @@ class PlanContentTest(PlanTestBase):
         document = plan_input(agy_model=AGY_MODEL_NEW, limits=LIMITS)
         first, second = self.plan(document), self.plan(document)
         self.assertEqual(first, second)
+
+
+# -- added routes and role models ------------------------------------------------
+
+class NewRoutesAndRolesTest(PlanTestBase):
+    def test_new_file_can_add_claude_route(self):
+        routes = self.plan(plan_input(claude=claude_input(
+            limits={'max_diff_bytes': 4096}))).files[1]
+        self.assertEqual((routes.state, routes.action), ('absent', 'create'))
+        planned = json.loads(routes.planned_bytes.decode('utf-8'))
+        self.assertEqual(set(planned['routes']), {'agy', 'claude'})
+        self.assertNotIn('opencode', planned['routes'])
+        self.assertNotIn('roles', planned)
+        entry = self.load_routes(routes.planned_bytes)['routes']['claude']
+        self.assertEqual(entry['executable'], 'claude')
+        self.assertEqual(entry['default_model'], CLAUDE_MODEL)
+        self.assertEqual(entry['default_effort'], 'high')
+        self.assertEqual(entry['denied_dirs'], ['.claude'])
+        self.assertEqual(entry['state_dirs'], {'policy': 'private-temp-only'})
+        self.assertEqual(entry['max_diff_bytes'], 4096)
+
+    def test_new_file_can_add_opencode_route(self):
+        routes = self.plan(plan_input(opencode=opencode_input())).files[1]
+        self.assertEqual((routes.state, routes.action), ('absent', 'create'))
+        planned = json.loads(routes.planned_bytes.decode('utf-8'))
+        self.assertEqual(set(planned['routes']), {'agy', 'opencode'})
+        entry = self.load_routes(routes.planned_bytes)['routes']['opencode']
+        self.assertEqual(entry, {
+            'executable': 'opencode',
+            'default_model': OPENCODE_MODEL,
+            'default_effort': 'medium',
+        })
+
+    def test_new_file_with_all_five_roles_is_accepted(self):
+        routes = self.plan(plan_input(roles=roles_input())).files[1]
+        self.assertEqual((routes.state, routes.action), ('absent', 'create'))
+        planned = json.loads(routes.planned_bytes.decode('utf-8'))
+        self.assertEqual(set(planned['roles']), set(ROLE_MODELS))
+        config = self.load_routes(routes.planned_bytes)
+        self.assertEqual(config['roles'], {
+            role: {'default_model': model, 'timeout': ROLE_TIMEOUT}
+            for role, model in ROLE_MODELS.items()
+        })
+
+    def test_existing_file_updates_one_field_and_keeps_unknown_keys(self):
+        document = routes_document()
+        document['routes']['claude']['allowed_models'] = ['claude-synthetic-1']
+        document['roles'] = {
+            role: {'allowed_models': [model]}
+            for role, model in ROLE_MODELS.items()
+        }
+        self.write_routes(document)
+        routes = self.plan(plan_input(
+            claude=claude_input(default_model=CLAUDE_MODEL_NEW),
+            roles={'claude-reviewer': {'default_model': CLAUDE_MODEL_NEW}}))
+        routes = routes.files[1]
+        self.assertEqual((routes.state, routes.action), ('present', 'update'))
+        self.assertEqual(routes.changed_fields,
+                         ('roles.claude-reviewer.default_model',
+                          'routes.claude.default_model'))
+        planned = json.loads(routes.planned_bytes.decode('utf-8'))
+        self.assertEqual(planned['remote_test_timeout'], 1800)
+        self.assertEqual(
+            planned['routes']['gw-agent']['profile']['extra_setting'],
+            'kept-value')
+        self.assertEqual(planned['routes']['claude']['allowed_models'],
+                         ['claude-synthetic-1'])
+        self.assertEqual(planned['routes']['claude']['default_effort'], 'high')
+        self.assertEqual(planned['routes']['claude']['default_model'],
+                         CLAUDE_MODEL_NEW)
+        for role, entry in planned['roles'].items():
+            expected = {'allowed_models': [ROLE_MODELS[role]]}
+            if role == 'claude-reviewer':
+                expected['default_model'] = CLAUDE_MODEL_NEW
+            self.assertEqual(entry, expected, role)
+        self.load_routes(routes.planned_bytes)
+
+    def test_roles_need_all_five_only_when_file_has_none(self):
+        too_few = {'claude-reviewer': {'default_model': CLAUDE_MODEL}}
+        self.assertRefused(ucp.USER_CONFIG_PLAN_INPUT_INVALID,
+                           document=plan_input(roles=too_few))
+        self.write_routes()
+        self.assertRefused(ucp.USER_CONFIG_PLAN_INPUT_INVALID,
+                           document=plan_input(roles=too_few))
+        routes = self.plan(plan_input(roles=roles_input(timeout=None))).files[1]
+        self.assertEqual((routes.state, routes.action), ('present', 'update'))
+        planned = json.loads(routes.planned_bytes.decode('utf-8'))
+        self.assertEqual(planned['roles'], {
+            role: {'default_model': model}
+            for role, model in ROLE_MODELS.items()
+        })
+        self.load_routes(routes.planned_bytes)
+
+    def test_models_the_loader_refuses_give_no_plan(self):
+        cases = (
+            ('claude', plan_input(
+                claude=claude_input(default_model='Claude-Not-Lower'))),
+            ('opencode', plan_input(
+                opencode=opencode_input(default_model='not-a-valid-id'))),
+            ('role', plan_input(roles={
+                **roles_input(),
+                'claude-reviewer': {'default_model': 'gpt-synthetic-reviewer'},
+            })),
+        )
+        for name, document in cases:
+            with self.subTest(name):
+                self.assertRefused('ROUTE_CONFIG_INVALID', document=document)
+
+    def test_unknown_key_in_new_part_is_refused(self):
+        documents = []
+        claude = plan_input(claude=claude_input())
+        claude['developer_routes']['claude']['other'] = 'x'
+        documents.append(claude)
+        opencode = plan_input(opencode=opencode_input())
+        opencode['developer_routes']['opencode']['other'] = 'x'
+        documents.append(opencode)
+        roles = plan_input(roles={'unknown-role': {'default_model': CLAUDE_MODEL}})
+        documents.append(roles)
+        role_entry = plan_input(roles=roles_input())
+        role_entry['roles']['claude-reviewer']['other'] = 'x'
+        documents.append(role_entry)
+        for document in documents:
+            with self.subTest(document=document):
+                self.assertRefused(ucp.USER_CONFIG_PLAN_INPUT_INVALID,
+                                   document=document)
+
+    def test_plan_and_apply_with_new_parts_read_back_by_loader(self):
+        document = plan_input(claude=claude_input(),
+                              opencode=opencode_input(),
+                              roles=roles_input())
+        plan = self.plan(document)
+        result = uca.apply_user_config_plan(
+            encode(document), plan.plan_digest, env={}, home=str(self.home))
+        self.assertEqual(tuple(item.name for item in result.files),
+                         ucp.PLANNED_FILES)
+        self.assertEqual(tuple(item.action for item in result.files),
+                         ('created', 'created'))
+        self.assertEqual((self.config_dir / ucp.ROUTES_FILE).read_bytes(),
+                         plan.files[1].planned_bytes)
+        with mock.patch.dict(os.environ, {'HOME': str(self.home)},
+                             clear=False):
+            os.environ.pop('XDG_CONFIG_HOME', None)
+            os.environ.pop('XDG_STATE_HOME', None)
+            config = load_route_config()
+        self.assertEqual(set(config['routes']), {'agy', 'claude', 'opencode'})
+        self.assertEqual(config['roles'], {
+            role: {'default_model': model, 'timeout': ROLE_TIMEOUT}
+            for role, model in ROLE_MODELS.items()
+        })
+        policy = parse_policy(
+            (self.config_dir / ucp.POLICY_FILE).read_bytes())
+        self.assertEqual({entry['dispatch']
+                          for entry in policy['workers'].values()}, {'PAUSED'})
 
 
 # -- existing files judged by their real loaders ---------------------------------

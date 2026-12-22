@@ -21,9 +21,13 @@ directory the setting reader uses), or the plan refuses with
 * ``developer-routes.json``, the per-user developer-routes override.  When
   it is absent the plan creates the smallest document the route loader
   accepts (the ``agy`` route the loader requires).  When it is present the
-  declared fields are set; every other key keeps its value.  No route is
-  added: a ``gw-agent`` profile is only planned for a file that already has
-  a ``gw-agent`` route.
+  declared fields are set; every other key keeps its value.  The ``claude``
+  and ``opencode`` routes are added when the input asks for them, with the
+  fixed values the route loader requires; a ``gw-agent`` profile is still
+  only planned for a file that already has a ``gw-agent`` route.  The
+  optional ``roles`` input sets role defaults and timeouts; when the file
+  has no ``roles`` part the input names all five roles, and when it has one
+  only the named roles change.
 * ``single-ai-mode.json``, only when ``single_ai_mode`` is present in the
   input: the exact JSON object holding that boolean.  Existing bytes equal
   to the planned bytes are kept; any other present file is replaced.
@@ -242,6 +246,19 @@ GW_AGENT_PROFILE_DECLARATION = MappingProxyType({
     }, required=False),
 })
 
+#: The five role names the route loader requires together when it has a
+#: ``roles`` part.  Each role entry carries a required default model and an
+#: optional timeout; the loader judges the model family and timeout range.
+ROLE_MODELS_DECLARATION = MappingProxyType({
+    role: _object({
+        'default_model': Field(STRING),
+        'timeout': Field(INTEGER, required=False),
+    }, required=False)
+    for role in ('codex-reviewer', 'claude-reviewer', 'agy-reviewer',
+                 'codex-debug', 'claude-debug')
+})
+_ROLE_NAMES = tuple(ROLE_MODELS_DECLARATION)
+
 #: The whole input document, declared once; validation reads only this.
 INPUT_DECLARATION = _object({
     'schema_version': Field(INTEGER, allowed=(INPUT_SCHEMA_VERSION,)),
@@ -260,10 +277,21 @@ INPUT_DECLARATION = _object({
             'default_effort': Field(STRING),
             'limits': _object(ROUTE_LIMITS_DECLARATION, required=False),
         }),
+        'claude': _object({
+            'default_model': Field(STRING),
+            'default_effort': Field(STRING),
+            'limits': _object(ROUTE_LIMITS_DECLARATION, required=False),
+        }, required=False),
+        'opencode': _object({
+            'default_model': Field(STRING),
+            'default_effort': Field(STRING),
+            'limits': _object(ROUTE_LIMITS_DECLARATION, required=False),
+        }, required=False),
         'gw-agent': _object({
             'profile': _object(GW_AGENT_PROFILE_DECLARATION),
         }, required=False),
     }),
+    'roles': _object(ROLE_MODELS_DECLARATION, required=False),
 })
 
 
@@ -637,13 +665,21 @@ def _new_routes_document():
     }
 
 
+def _new_route_entry(name):
+    """Return the fixed values the route loader requires of a new route."""
+    if name == 'claude':
+        return {'executable': 'claude', 'denied_dirs': ['.claude'],
+                'state_dirs': {'policy': 'private-temp-only'}}
+    return {'executable': 'opencode'}
+
+
 def _set(target, name, value, path, changes):
     if name not in target or not _same(target[name], value):
         target[name] = copy.deepcopy(value)
         changes.append(path)
 
 
-def _apply_routes(current, routes_input):
+def _apply_routes(current, routes_input, roles_input=None):
     """Return the planned document and the sorted changed field names."""
     document = (copy.deepcopy(current) if current is not None
                 else _new_routes_document())
@@ -664,20 +700,56 @@ def _apply_routes(current, routes_input):
         for name, value in gw_input['profile'].items():
             _set(gw['profile'], name, value,
                  'routes.gw-agent.profile.' + name, changes)
+    for name in ('claude', 'opencode'):
+        route_input = routes_input.get(name)
+        if route_input is None:
+            continue
+        route = routes.get(name)
+        if route is None:
+            route = _new_route_entry(name)
+            routes[name] = route
+        elif type(route) is not dict:
+            raise RouteError(ROUTE_CONFIG_INVALID)
+        for field in ('default_model', 'default_effort'):
+            _set(route, field, route_input[field],
+                 'routes.' + name + '.' + field, changes)
+        for field, value in route_input.get('limits', {}).items():
+            _set(route, field, value, 'routes.' + name + '.' + field, changes)
+    if roles_input is not None:
+        roles = document.get('roles')
+        if roles is None:
+            if set(roles_input) != set(_ROLE_NAMES):
+                raise UserConfigPlanError(USER_CONFIG_PLAN_INPUT_INVALID)
+            roles = {}
+            document['roles'] = roles
+        elif type(roles) is not dict:
+            raise RouteError(ROUTE_CONFIG_INVALID)
+        for role, role_input in roles_input.items():
+            entry = roles.get(role)
+            if entry is None:
+                entry = {}
+                roles[role] = entry
+            elif type(entry) is not dict:
+                raise RouteError(ROUTE_CONFIG_INVALID)
+            _set(entry, 'default_model', role_input['default_model'],
+                 'roles.' + role + '.default_model', changes)
+            if 'timeout' in role_input:
+                _set(entry, 'timeout', role_input['timeout'],
+                     'roles.' + role + '.timeout', changes)
     return document, tuple(sorted(changes))
 
 
-def _plan_routes(directory, routes_input):
+def _plan_routes(directory, routes_input, roles_input=None):
     existing = _read_routes(directory)
     if existing is None:
-        document, _changes = _apply_routes(None, routes_input)
+        document, _changes = _apply_routes(None, routes_input, roles_input)
         planned = _planner_bytes(document)
         _check_routes_size(planned)
         _route_loader_check(planned)
         return PlannedFile(ROUTES_FILE, 'absent', 'create', None,
                            _sha256(planned), planned)
     raw, current = existing
-    document, changes = _apply_routes(current, routes_input)
+    document, changes = _apply_routes(current, routes_input, roles_input)
     if not changes:
         digest = _sha256(raw)
         return PlannedFile(ROUTES_FILE, 'present', 'keep', digest, digest, raw)
@@ -830,7 +902,8 @@ def _build_plan(input_bytes, document, env, home):
         raise UserConfigPlanError(
             USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH)
     policy = _plan_policy(directory, document['policy'], document['repository'])
-    routes = _plan_routes(directory, document['developer_routes'])
+    routes = _plan_routes(directory, document['developer_routes'],
+                          document.get('roles'))
     files = [policy, routes]
     if has_single_ai_mode:
         files.append(_plan_single_ai_mode(
@@ -902,6 +975,7 @@ __all__ = [
     'PLAN_FORMAT_VERSION',
     'PLANNED_FILES',
     'PlannedFile',
+    'ROLE_MODELS_DECLARATION',
     'ROUTE_LIMITS_DECLARATION',
     'REVIEWERS_FILE',
     'REVIEWERS_KEY',
