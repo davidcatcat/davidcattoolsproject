@@ -16125,20 +16125,17 @@ def _refuse_other_route_session_for_dispatch(args, route, store=None):
     _refuse_other_route_d6_session(registration, route)
 
 
-def _enforce_project_developer_provider(route):
-    """Refuse a Developer start whose service is not on the selected project's list (#2793).
+def _selected_project_trust():
+    """Return the selected project's trust config, or None when no project is selected.
 
-    Only active when a project is selected for the process (``LLMTOOL_PROJECT``);
-    when none is selected, nothing is read or asked. An unreadable project
-    selection refuses PROJECT_SELECTION_UNAVAILABLE. A disallowed or undeclared
-    route refuses with ``config_provider_allowance``'s own code as a pre-launch
-    refusal, before any Git, program start, write or service call.
+    When ``LLMTOOL_PROJECT`` is set and its settings cannot be read (or do not
+    match the selected project), refuse with ``PROJECT_SELECTION_UNAVAILABLE``
+    as a pre-launch refusal before any TaskStore open, Git, program start or
+    write.
     """
     selected_project = os.environ.get(trust.PROJECT_ENV)
     if selected_project is None:
-        return
-    if route not in ('claude', 'codex', 'opencode', 'agy', 'gw-agent'):
-        return
+        return None
     try:
         config = trust.load_trust()
     except Exception:
@@ -16155,6 +16152,23 @@ def _enforce_project_developer_provider(route):
             PROJECT_SELECTION_UNAVAILABLE)
         error.completion_code = PROJECT_SELECTION_UNAVAILABLE
         raise error
+    return config
+
+
+def _enforce_project_developer_provider(route):
+    """Refuse a Developer start whose service is not on the selected project's list (#2793).
+
+    Only active when a project is selected for the process (``LLMTOOL_PROJECT``);
+    when none is selected, nothing is read or asked. An unreadable project
+    selection refuses PROJECT_SELECTION_UNAVAILABLE. A disallowed or undeclared
+    route refuses with ``config_provider_allowance``'s own code as a pre-launch
+    refusal, before any Git, program start, write or service call.
+    """
+    config = _selected_project_trust()
+    if config is None:
+        return
+    if route not in ('claude', 'codex', 'opencode', 'agy', 'gw-agent'):
+        return
     from .project_provider_allowance import config_provider_allowance
     decision = config_provider_allowance(config, route)
     if decision.allowed is not True:
@@ -16168,6 +16182,7 @@ def _enforce_project_developer_provider(route):
 
 
 def run_task_delegate(args, *, store=None):
+    _selected_project_trust()
     store = _command_store(store, getattr(args, 'task_id', None))
     if getattr(args, 'provider', None) == 'company-gw':
         raise _prelaunch_error(
@@ -16566,6 +16581,7 @@ def run_task_delegate_checked(args, *, store=None):
     directly, so that call is not checked here.
     """
     from . import pm_caller
+    _selected_project_trust()
     store = _command_store(store, getattr(args, 'task_id', None))
     try:
         pm_caller.check_caller(store, args.task_id, getattr(args, 'pm_session', None))
@@ -16946,6 +16962,7 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
     scope field, the limit and every refusal stay as above.
     """
     from . import pm_caller
+    _selected_project_trust()
     store = _command_store(store, getattr(args, 'task_id', None))
     task_id = args.task_id
     try:

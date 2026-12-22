@@ -6,7 +6,9 @@ existing project worktree tests supply every other seam. No provider runs.
 
 import copy
 import os
+from pathlib import Path
 import subprocess
+import tempfile
 from argparse import Namespace
 from types import SimpleNamespace
 import unittest
@@ -20,6 +22,7 @@ from llmtool import (developer_place_selection, high_debug, pm_caller,
                      start_failure, task_completion, task_submission_cli as cli,
                      trust)
 from llmtool.errors import LLMToolError
+from llmtool.task_store import TaskStore
 
 UNDECLARED = 'PROJECT_PROVIDER_UNDECLARED'
 NOT_ALLOWED = 'PROJECT_PROVIDER_NOT_ALLOWED'
@@ -352,6 +355,44 @@ class DeveloperProviderTests(unittest.TestCase):
         self.assertEqual(error.completion_code, cli.PROJECT_SELECTION_UNAVAILABLE)
         self.assertIs(error.prelaunch_refusal, True)
         self._assert_nothing_started(store)
+
+    def test_unreadable_project_selection_refused_with_real_task_store(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        tasks_dir = Path(temporary.name).resolve() / 'tasks'
+        tasks_dir.mkdir(mode=0o700)
+        real_store = TaskStore(tasks_dir)
+        self.load_trust.side_effect = trust.TrustError('TRUST_MISSING')
+        self._patch(pm_caller, 'check_caller',
+                    side_effect=AssertionError('pm_caller.check_caller was called'))
+        retry_args = Namespace(task_id=self.TASK_ID, executor_task=self.EXECUTOR,
+                               pm_session='pm-session')
+        entries = (
+            ('run_task_delegate_checked',
+             lambda: cli.run_task_delegate_checked(self._args('agy', 'direct'),
+                                                   store=real_store)),
+            ('run_task_delegate',
+             lambda: cli.run_task_delegate(self._args('agy', 'direct'),
+                                           store=real_store)),
+            ('run_task_retry_start',
+             lambda: cli.run_task_retry_start(retry_args, store=real_store)),
+        )
+        for name, call in entries:
+            with self.subTest(entry=name):
+                with self.assertRaises(LLMToolError) as caught:
+                    call()
+                error = caught.exception
+                self.assertEqual(error.code, cli.PROJECT_SELECTION_UNAVAILABLE)
+                self.assertEqual(error.completion_code, cli.PROJECT_SELECTION_UNAVAILABLE)
+                self.assertIs(error.prelaunch_refusal, True)
+                self.assertEqual(list(tasks_dir.iterdir()), [])
+                self.git.assert_not_called()
+                self.popen.assert_not_called()
+                self.run_proc.assert_not_called()
+                self.fork.assert_not_called()
+                self.repair_cap.assert_not_called()
+                for delegate in self.delegates.values():
+                    delegate.assert_not_called()
 
     def test_own_repository_is_not_judged(self):
         os.environ.pop(trust.PROJECT_ENV)
