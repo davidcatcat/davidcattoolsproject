@@ -5,7 +5,8 @@ on main `bbe337ac`. It answers the three questions of the Task in the form of
 [A13.3 on main](a13-3-gap-on-main-2793.md). File names without a folder are in
 `tools/llmtool/llmtool/`. **UNKNOWN** means the deciding code or page was not in
 the read set. This page changes no code, no setting and no other page, and
-decides nothing for the Owner.
+decides nothing for the Owner. For the current state of what still stops R1,
+R2 and R3, see [State on main, 2026-12-23](#state-on-main-2026-12-23).
 
 State sources for the step tables below are the page named in the command
 column and the stops in section 3; a `ready` state rests on the command and
@@ -242,6 +243,144 @@ recommended (recorded on issue 2793, comment 7958670100):
     clean-machine/GitHub sign-in provisioning for R1 to R3 (and for R2, the
     PM confirms the second repository's name, place, and push/merge rights
     with the Owner before anything is created).
+
+## State on main, 2026-12-23
+
+The steps of the three runs are now those of
+[A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), which pull request
+4866 (merge `963178cb`) turned into the plan of R1, R2 and R3. Section 2 of
+this page compares with the earlier form of that plan.
+
+Recent merges on `main` recorded here or in the read pages:
+
+- Pull request 4853 (merge `e6cf242d`): setup can write the routes `agy`,
+  `claude` and `opencode` and the models of the Reviewer and Debug roles
+  ([A13.4 setup status](a13-4-setup-status.md); non-interactive input only,
+  guided form and broader coverage remain open).
+- Pull request 4857 (merge `8c2738d5`): a user of an installed llmtool may
+  allow an own Worker in the local settings without a link.
+- Pull request 4865 (merge `50a3a072`): the guide
+  [a13-github-checks.md](../guides/a13-github-checks.md) for a project's own
+  GitHub checks.
+
+### Stops from section 3 that are gone
+
+- **A13.2 local and GitHub check glue (section 3, R1 item 1, R2 item 3, R3
+  item 2):** local check wiring is merged (PR 4822,
+  [A13.2 gap](a13-2-gap-on-main-2793.md) and Corrections, 2026-12-22); reading
+  a project's exact-head GitHub checks at merge is merged by pull request 4824
+  (merge `1a883704`, [A13.2 gap](a13-2-gap-on-main-2793.md) and
+  [a13-github-checks.md](../guides/a13-github-checks.md)); the GitHub-checks
+  guide is merged by pull request 4865 (merge `50a3a072`).
+- **A13.3 provider check and two-project test (section 3, R2 item 1):**
+  Developer start refusing a disallowed provider (A13.3 piece 4) is merged by
+  pull request 4810 (merge `66462b87`), and the two-project store test (A13.3
+  piece 6, without its sign-in part) is merged by pull request 4812 (merge
+  `f4651af5`, [A13.3 gap](a13-3-gap-on-main-2793.md)).
+- **A13.5 local Worker allowance and route setup input (section 3, R1 item 2,
+  R2 item 2):** allowing an own Worker in local settings without a link (A13.5
+  piece 2) is merged by pull request 4857 (merge `8c2738d5`), and
+  non-interactive setup input for `agy`, `claude` and `opencode` routes and
+  Reviewer/Debug models (part of A13.5 piece 4) is merged by pull request 4853
+  (merge `e6cf242d`, [A13.4 setup status](a13-4-setup-status.md)).
+- **A13.6 lifecycle restore, install-guide update/rollback, and TreeGuard
+  packing (section 3, R3 item 1):** keeping the current project list on
+  `lifecycle restore` is merged by pull request 4809 (merge `8723d806`),
+  update/rollback sections in the install guide by pull request 4823 (merge
+  `836f16e4`), non-Python owner-literal checks by pull request 4821 (merge
+  `228ff262`), TreeGuard packing by pull request 4828 (merge `024e11cc`),
+  the core-and-licences list by pull request 4837 (merge `a8e882cf`), PyYAML
+  licence verification by pull request 4840 (merge `f04af106`), release
+  preflight by pull request 4847 (merge `efccca10`), and Node.js/OS engines
+  in `package.json` by pull request 4851 (merge `9d3ac523`)
+  ([A13.6 gap](a13-6-gap-on-main-2793.md)).
+- **Owner questions answered or settled (section 3, R1 item 3, R2 item 4, R3
+  item 3):** A13.5 questions 1, 2 and 4, A13.3 questions 1 to 4, A13.7
+  questions 8 and 9, and the MIT licence in question 10 are answered or settled
+  (Answers of the Owner, 2026-12-23; [A13.3 gap](a13-3-gap-on-main-2793.md);
+  [A13.5 gap](a13-5-gap-on-main-2793.md);
+  [A13.6 gap](a13-6-gap-on-main-2793.md)). `gw-agent` stays paused in version
+  1 (A13.5 question 3).
+
+### R1
+
+1. **Code:** `NOT_TESTED` (`checks: []`) wiring in `task_advance.py` and
+   `project_merge_decision.py` so a zero-check project can publish its PR and
+   reach `NOT_TESTED_AUTO_MERGE_FORBIDDEN` at the merge gate
+   ([A13.2 gap](a13-2-gap-on-main-2793.md), section 3 item 1;
+   [A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R1 step 5). A
+   separate `NOT_TESTED` validation-run command name (if any) and a dedicated
+   single-project installed-tree end-to-end guide remain **UNKNOWN** / open
+   ([A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R1 steps 5 and 7).
+2. **Provide:** a clean supported machine (macOS and Linux `x86_64`
+   verification are still missing; Linux ARM64 is shown in Runs 5 and 6A), a
+   different user home, an authorized external repository with GitHub sign-in,
+   and the user's `claude` CLI and account
+   ([A13.4 setup status](a13-4-setup-status.md);
+   [A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R1).
+3. **Earlier run:** none
+   ([A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R1).
+
+### R2
+
+1. **Code:** A13.3 piece 5 (checking that the signed-in GitHub account matches
+   the project's registered account before push, pull request, review comment
+   or merge) and the sign-in part of piece 6
+   ([A13.3 gap](a13-3-gap-on-main-2793.md), "State on main, 2026-12-22" items 4
+   and 5).
+2. **Code:** the remainder of A13.5 piece 4 (`user_config_plan.py` and
+   `role_config.py` support beyond pull request 4853, including `codex-developer`
+   and guided prompts, after the Advisor settles the `opencode` and `agy`
+   sign-in settings source) and A13.5 piece 5 (`developer.run_place` and
+   `place_run._record` for all Developer routes, not started)
+   ([A13.5 gap](a13-5-gap-on-main-2793.md), section 3 and "State on main,
+   2026-12-22"; [A13.4 setup status](a13-4-setup-status.md)).
+3. **Code:** removing a registered project from `registry.json` has no command
+   or guide section in the read pages (**UNKNOWN** / open;
+   [A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R2 step 6).
+4. **Owner:** confirm the second private repository's name, place, and
+   push/merge rights before anything is created (Answers of the Owner,
+   2026-12-23, item 11;
+   [A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R2).
+5. **Provide:** the second private repository, a clean home on a supported
+   machine, the shared GitHub sign-in, remote Developer hosts with several
+   places and a second host, and AI CLIs and accounts for several AIs
+   ([A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R2;
+   [A13.4 setup status](a13-4-setup-status.md)).
+6. **Earlier run:** **R1** must complete first, because R2 runs alongside
+   R1's registered project
+   ([A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R2).
+
+### R3
+
+1. **Owner:** A13.2 question 1 (`remote` runner option and trust/verification
+   bar, before implementing the `remote` runner;
+   [A13.2 gap](a13-2-gap-on-main-2793.md), section 3 item 4 and question 1),
+   issue #3182 release decisions (clean-history public repository name and
+   visibility, export authorization, npm package name and initial release
+   version, publishing rights and release `GO` if testing with published
+   packages), and A13.6 question 4 (backup scope for consents and
+   `projects/<key>/trust.json`)
+   ([A13.6 gap](a13-6-gap-on-main-2793.md), questions 1, 2 and 4;
+   [A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R3).
+2. **Code:** `remote` test back end runner and merge-gate adapter (currently
+   refused by `task_advance.py`, `project_check_step.py` and
+   `check_evidence_assembly.py`; [A13.2 gap](a13-2-gap-on-main-2793.md),
+   section 3 item 4; [A13.7 acceptance plan](a13-7-acceptance-plan-draft.md),
+   R3 step 2).
+3. **Code:** remaining Owner literals in the allowlisted files, the clean
+   one-way export helper, and non-placeholder `package.json` metadata (with
+   compatible schema migration waiting for the first `schema_version: 2`
+   change; [A13.6 gap](a13-6-gap-on-main-2793.md), section 3 items 3, 6 and 7
+   and "State and rulings, 2026-12-22" items 3, 6 and 9).
+4. **Provide:** a clean supported machine, a different user home, an
+   authorized repository, GitHub sign-in, and user-owned remote test
+   host/backend settings (the exact remote test provider is **UNKNOWN** in the
+   read pages; [A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R3).
+5. **Earlier run:** none named by the inventory for R3
+   ([A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R3).
+
+Where it differs from the text above, this section applies.
 
 ## Questions only the Owner can answer
 
