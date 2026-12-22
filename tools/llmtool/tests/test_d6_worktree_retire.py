@@ -998,6 +998,8 @@ class D6RetireTests(unittest.TestCase):
 
         # Under the synthetic second repository's trust, its own URLs are accepted
         # and the first repository's URLs are refused.
+        _git(self.source, "remote", "set-url", "origin",
+             f"git@github.com:{second_slug}.git")
         self._edit_trust(lambda value: value["repository"].update(
             slug=second_slug,
             allowed_origins=[f"git@github.com:{second_slug}.git"],
