@@ -1,0 +1,255 @@
+# GitHub checks for a registered project
+
+This page explains how a registered project names checks that run on GitHub
+instead of running a command locally on your machine. It describes the two
+parts of a project's registration settings that work together: `ci_trust` and
+the entries in `checks` whose `mode` is `"github"`. Put both parts in the
+project config file described in the [install guide](./a13-install-guide-draft.md)
+(Step 6, "Register a project").
+
+**Not yet shown in a real run.** Reading a project's GitHub checks at merge
+time is merged on main by pull request 4824 (merge `1a883704`), but no real run
+of that path is recorded. The rules below are what the code on main does; they
+are not a report of an observed end-to-end run.
+
+## When GitHub checks fit, and when a local check is simpler
+
+Use a GitHub check when the check already runs in GitHub Actions on the pull
+request and you want llmtool to judge the result GitHub reports for that exact
+head commit. llmtool does not run the check itself: it reads the result through
+`gh` when it decides the merge. A GitHub check needs a workflow in your
+repository, a `ci_trust` entry that names that workflow, and a `checks` entry
+whose `github_check` names a check that the workflow covers.
+
+Use a local check (`"mode": "local"` with a `"command"` list) when a short
+command can run on your own machine with no GitHub Actions workflow. Local
+checks need no `ci_trust` entry, run during the publish step, and are stored
+in the project's check record. A GitHub check is only worth the extra setup
+when the command already runs in CI or you specifically need GitHub's check
+result for the pull request head.
+
+## What to look up on GitHub first
+
+Before writing the settings, open the repository and the pull request on
+GitHub and note:
+
+1. **The workflow file path.** It must be a file under
+   `.github/workflows/` in the repository, for example
+   `.github/workflows/ci.yml` (or `.yaml`). This is the `path` of a workflow
+   entry in `ci_trust`.
+2. **The exact check name GitHub displays.** On the pull request's Checks tab
+   (or an Actions run), copy the check-run or job name exactly, for example
+   `unit-tests`. The same string goes into a workflow's `code_check` or
+   `docs_check` and into a check entry's `github_check`.
+3. **The runner.** Decide whether the workflow runs on GitHub-hosted runners
+   (for example `ubuntu-latest`) or self-hosted runners, and copy the runner
+   labels or runner names the workflow uses. The runner fields you may write
+   depend on `mode`.
+4. **The app id.** GitHub Actions runs as app id `15368`. The validator only
+   accepts that value for `github_actions_app_id`; check runs from another
+   app are ignored.
+
+## The `ci_trust` field
+
+`ci_trust` is either `null` (no GitHub checks) or an object with exactly these
+four fields:
+
+- `mode` — `"github-hosted"` or `"self-hosted"`. It says which runner fields
+  the workflow entries must use.
+- `github_actions_app_id` — the integer `15368`. No other value is accepted.
+- `workflows` — a list of 1 to 4 trusted workflow objects. Each object has
+  exactly these six fields:
+  - `path` — the workflow file path, `.github/workflows/<name>.yml` or
+    `.yaml`. It must match
+    `.github/workflows/[A-Za-z0-9._-]{1,100}.ya?ml` and be unique in the list.
+  - `name` — a short label for the workflow, from 1 to 100 characters, with
+    no control characters.
+  - `runner_names` — for `"github-hosted"`, must be `null`. For
+    `"self-hosted"`, a list of 1 to 16 unique runner names, each matching
+    `[A-Za-z0-9._-]{1,64}`.
+  - `runner_labels` — for `"github-hosted"`, either one list of 1 to 8 unique
+    labels, or a list of 1 to 4 alternative lists each holding 1 to 8 unique
+    labels. Each label matches `[A-Za-z0-9._-]{1,64}` and must not be
+    `self-hosted`. For `"self-hosted"`, either `null` or a list of 1 to 8
+    unique runner names using the same pattern.
+  - `code_check` — either `null` or the exact name of one GitHub check this
+    workflow covers.
+  - `docs_check` — either `null` or the exact name of one GitHub check this
+    workflow covers. A `code_check`/`docs_check` name is also a short text of
+    1 to 100 characters with no control characters, and the same name may
+    appear only once across all workflows' `code_check` and `docs_check`
+    fields.
+- `not_run_checks` — a list of 0 to 8 unique short check names (1 to 100
+  characters, no control characters). In the code read for this page it is
+  shape-checked only and is not used by the GitHub check reader.
+
+If `ci_trust` does not satisfy these rules, the coverage check treats it as
+covering no GitHub check, so any `"mode": "github"` check is refused with
+`PROJECT_CHECK_GITHUB_UNTRUSTED`.
+
+## A check with `mode` `"github"`
+
+Each entry in `checks` has:
+
+- `name` — required. A unique, non-empty text name for this configured check,
+  with no control characters. Use it exactly as written, with no leading or
+  trailing spaces; the merge-time planner refuses a name with surrounding
+  whitespace (`GITHUB_CHECK_PLAN_NAME_UNUSABLE`) and duplicate GitHub-mode
+  names (`GITHUB_CHECK_PLAN_NAME_UNUSABLE`). It labels the check in llmtool;
+  it does not have to equal the GitHub check-run name.
+- `mode` — required. For a GitHub check, `"github"`.
+- `github_check` — required for `"mode": "github"`. The exact GitHub check
+  name you copied from GitHub. It must be covered by a workflow in `ci_trust`
+  (see the next section). Do not also give `command`.
+- `required` — optional, and only the literal `true` is accepted. Omit it or
+  write `"required": true`; `"required": false` is refused.
+
+No other fields are accepted on a check entry. In particular, a `"mode":
+"github"` entry cannot have `"command"`, and `"mode": "local"` or `"remote"`
+cannot have `"github_check"`.
+
+## How the two parts belong together
+
+A GitHub check entry is covered when its `github_check` value equals one of
+the `code_check` or `docs_check` values declared in a workflow under
+`ci_trust.workflows`. That declaration ties the named check to the named
+workflow file:
+
+- The check entry's `github_check` must match the covered name exactly.
+- The workflow's `path` is then the expected workflow path for that check.
+- At merge time, llmtool reads the check run for that name at the exact head
+  commit and verifies that the run behind a passing result belongs to that
+  workflow path, that head commit, the repository and app id `15368`. A
+  passing check run whose workflow binding is not confirmed is treated as
+  `unknown`, never as passed.
+- Every covered `code_check`/`docs_check` name must be unique across the
+  `workflows` list, and every `github_check` must be covered. A name that is
+  not covered is refused with `PROJECT_CHECK_GITHUB_UNTRUSTED`.
+
+When only local or remote checks are configured, `ci_trust` may be `null` and
+is not consulted.
+
+## Complete made-up example
+
+The following two fields are made up and pass
+`project_checks.validate_project_checks`. Put them in the registration config
+file next to the other required fields from the install guide; the folder
+paths and other registration fields are not repeated here.
+
+```json
+{
+  "ci_trust": {
+    "mode": "github-hosted",
+    "github_actions_app_id": 15368,
+    "workflows": [
+      {
+        "path": ".github/workflows/ci.yml",
+        "name": "Example CI",
+        "runner_names": null,
+        "runner_labels": ["ubuntu-latest"],
+        "code_check": "unit-tests",
+        "docs_check": "docs-link-check"
+      }
+    ],
+    "not_run_checks": []
+  },
+  "checks": [
+    {
+      "name": "unit",
+      "mode": "github",
+      "github_check": "unit-tests",
+      "required": true
+    },
+    {
+      "name": "docs",
+      "mode": "github",
+      "github_check": "docs-link-check"
+    }
+  ]
+}
+```
+
+Here `unit-tests` and `docs-link-check` are the names GitHub displays; the one
+trusted workflow `.github/workflows/ci.yml` covers both, and each `checks`
+entry points at one of them.
+
+## Answers from the validator and what to do
+
+The same `checks` and `ci_trust` validation runs during `project register` and
+`project update`. Each refusal is one fixed code; fix the named field and plan
+again.
+
+| Answer | What went wrong | What to do |
+|---|---|---|
+| `PROJECT_CHECKS_INVALID` | `checks` is not a list. | Make `checks` a JSON array, or `[]` for `NOT_TESTED`. |
+| `PROJECT_CHECK_INVALID` | A check entry is not an object, or it has a field other than `name`, `mode`, `command`, `github_check`, `required`. | Use an object with only the allowed fields for the mode. |
+| `PROJECT_CHECK_NAME_MISSING` | `name` is absent, `null`, empty or only whitespace. | Give the check a non-empty name. |
+| `PROJECT_CHECK_NAME_INVALID` | `name` is not a string or contains a control character. | Use printable text for `name`. |
+| `PROJECT_CHECK_NAME_DUPLICATE` | Two checks have the same `name`. | Give each check a unique `name`. |
+| `PROJECT_CHECK_REQUIRED_ONLY` | `required` is present with a value other than `true`. | Omit `required` or set it to `true`. |
+| `PROJECT_CHECK_TARGET_MISSING` | The entry has neither `command` nor `github_check`. | Add `github_check` for a GitHub check (or `command` for a local/remote check). |
+| `PROJECT_CHECK_CONFLICTING_TARGET` | The entry has both `command` and `github_check`. | Keep only `github_check` for a GitHub check, or only `command` for a local/remote check. |
+| `PROJECT_CHECK_FIELD_MODE_MISMATCH` | A `"github"` check has `command`, or a local/remote check has `github_check`. | Match the target field to the mode: `github_check` with `"github"`, `command` with `"local"` or `"remote"`. |
+| `PROJECT_CHECK_COMMAND_INVALID` | `command` is not a non-empty list of non-empty text strings. | For a local/remote check, give every argument as a non-empty string; for a GitHub check remove `command`. |
+| `PROJECT_CHECK_GITHUB_CHECK_INVALID` | `github_check` is not non-empty text (for example empty, whitespace, a non-string, or contains a control character). | Put the exact GitHub check name as a non-empty string. |
+| `PROJECT_CHECK_GITHUB_UNTRUSTED` | `github_check` is not covered by any workflow in `ci_trust`, or `ci_trust` did not pass the coverage rules (for example wrong app id, wrong runner fields for the mode, or an invalid workflow). | Check the spelling against GitHub and the workflow's `code_check`/`docs_check`; make sure `github_actions_app_id` is `15368`, `mode` is `"github-hosted"` or `"self-hosted"`, and every workflow field and runner list follows the rules above. |
+| `EXECUTION_MODE_MISSING` | `mode` is absent. | Add `"mode": "github"` (or the mode your check uses). |
+| `EXECUTION_MODE_MULTIPLE` | More than one execution mode was supplied. | Give exactly one `mode`. |
+| `EXECUTION_MODE_INVALID` | `mode` is not an accepted mode value. | Use `"github"`, `"local"` or `"remote"`. |
+
+## When llmtool reads GitHub checks on the way to merge
+
+Registration and `project update --plan` validate the settings only; they do
+not read check results from GitHub. When you publish a Task's pull request,
+the project's local checks run and their results are stored. At the merge
+decision (`project_merge_decision.decide_project_task_merge`), llmtool first
+requires a stored check record that is `PASSED` and covers exactly the
+project's local checks. If the project has any `"mode": "github"` checks, it
+then builds a read function through the AI account's verified `gh` sign-in
+and asks the merge decision to judge the GitHub checks at the pull request's
+exact head commit.
+
+For each GitHub check, the planner resolves the trusted app id and the
+workflow path from `ci_trust`; the reader fetches the check-runs listing for
+the exact head and check name, selects the newest matching run for that name,
+head and app id `15368`, and reads the workflow runs for its check suite to
+bind the run to the configured workflow path. The result is then mapped as
+follows:
+
+- **Passed:** GitHub reports the run completed with conclusion `success`, and
+  the workflow run is bound to the configured workflow path, repository, head
+  and app id. Only then is the check evidence `passed`.
+- **Failed:** GitHub reports the run completed with conclusion `failure` or
+  `timed_out`. The check evidence is `failed`, never passed.
+- **Still running:** GitHub reports the run status as `queued`,
+  `in_progress`, `waiting`, `requested` or `pending`. The check evidence is
+  `pending`, never passed.
+- **Missing or not run:** there is no matching check run for that name, head
+  and app id, or the run completed with conclusion `skipped`, `neutral`,
+  `cancelled`, `stale` or `action_required`. The check evidence is `missing`,
+  never passed.
+- **Unknown:** a passing check run whose workflow binding is not confirmed, a
+  malformed or incomplete listing, a read failure, a rate-limit or permission
+  refusal, an oversized answer, or an unavailable `gh` sign-in all fail
+  closed as `unknown`, never passed.
+
+A check that is `failed`, `pending`, `missing` or `unknown` is not a passed
+required check, so the automatic merge is not allowed. After a failed check,
+fix the code and let GitHub run it again on the new head; while a check is
+still running, wait for it to finish and run the advance again; for a missing
+check, confirm the workflow actually runs on that head and that the configured
+`github_check` name, workflow path, runner and app id match it; for an unknown
+result, check the AI account's `gh` sign-in and access to the repository, then
+try the advance again.
+
+## What cannot be changed later with `project update`
+
+`llmtool project update` can change only `checks`, `data_class` and
+`allowed_providers` (`project_settings_update.UPDATE_FIELDS`). It cannot
+change `ci_trust`: a config file that names `ci_trust` is refused with
+`PLAN_CONFIG_INVALID`. If you see that refusal, remove `ci_trust` from the
+update config and keep only `checks`, `data_class` or `allowed_providers`.
+Therefore `ci_trust` (the mode, app id, trusted workflow paths, workflow covers
+and runner settings) has to be right at registration; only the `checks` list
+can be changed later by an update. Any update also makes existing
+external-write consent lapse, so consent must be granted again after it.
