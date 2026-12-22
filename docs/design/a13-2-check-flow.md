@@ -1,6 +1,9 @@
 # A13.2 Check Flow: Configuration to Merge Decision
 
 Status: **inventory and trace on `main`** (updated 2026-12-05; tracking [#2793](https://github.com/davidcatcat/davidcattoolsproject/issues/2793)).
+
+This page is kept as the record of its date and is not brought up to date. The project check step and the project merge decision are used by the advance command now, so the words `not wired in` and `missing` in the table and in `Missing glue` no longer hold for local and GitHub checks; checks on a remote host are still refused for a project. The page [a13-2-gap-on-main-2793.md](a13-2-gap-on-main-2793.md) in the same folder counts for the present state.
+
 This note traces how one configured required check travels from project configuration to the llmtool merge-gate decision on `main`, and records what is merged, in flight, or missing. Facts come only from the inspected design notes and `main` modules; any uninspected detail is marked `UNKNOWN`. No code change or new format is proposed here.
 
 ## Summary of hops
