@@ -505,6 +505,61 @@ permissions are an upper bound rather than authorization for an external write
 **Refusal:** `PROJECT_INPUT_REQUIRED` — a required new value or the
 confirmation is absent (A13.1 design §6.4).
 
+## Changing a registered project's settings
+
+**Commands (unresolved template):**
+
+```sh
+<LLMTOOL_CLI> project update <key> --plan --config <file>
+<LLMTOOL_CLI> project update <key> --apply --config <file> --plan-digest <digest>
+```
+
+As in Step 4, `<LLMTOOL_CLI>` is the invocation left UNKNOWN in Step 2. Neither form prompts or needs a terminal (`project_cli.py` `run_project_update`). Running `project update` without `--plan` or `--apply` writes nothing and refuses with `PROJECT_INPUT_REQUIRED`.
+
+**What can change:** an update can change only three fields of a registered project's settings (`project_settings_update.py` `UPDATE_FIELDS`):
+
+- `checks` — the list of configured validation checks (or `[]` for `NOT_TESTED`).
+- `data_class` — the declared kind of data (`"PUBLIC"`, `"INTERNAL"`, `"RESTRICTED"`, or `"LOCAL_ONLY"`).
+- `allowed_providers` — a non-empty list of unique allowed provider names (`"claude"`, `"codex"`, `"opencode"`, `"agy"`, or `"gw-agent"`).
+
+Every other field of the registered trust file stays as it was registered. A config file that names any other field is refused with `PLAN_CONFIG_INVALID`; a config file whose values do not change any of the three fields compared to the registered settings is refused with `PROJECT_SETTINGS_UNCHANGED`.
+
+**Config file and synthetic example:** put one or more of the three fields in a strict JSON regular file owned by you, outside the project's repository and workspace (`project_settings_update.py` `build_settings_update_plan`):
+
+```json
+{
+  "checks": [
+    {
+      "name": "example-check",
+      "mode": "local",
+      "command": ["echo", "ok"]
+    }
+  ],
+  "data_class": "INTERNAL",
+  "allowed_providers": ["claude", "codex"]
+}
+```
+
+**Two-step flow:**
+
+1. **Plan (read-only):** `--plan --config <file>` reads the registered settings, checks the proposed document against `validate_project_trust`, and writes nothing and takes no lock. It prints each changed field's `before` and `after` values, the files to be written, a notice that existing external-write consent lapses, and `plan_digest=<digest>`.
+2. **Apply:** `--apply --config <file> --plan-digest <digest>` acquires the exclusive registry lock, rebuilds the plan from the current inputs, and refuses if anything changed (`TRUST_CHANGED_DURING_RUN`) or if `--plan-digest` does not match `plan_digest` (`PROJECT_INPUT_REQUIRED`). It then writes:
+   - `projects/<key>/trust.previous.json` — one earlier version of the settings kept beside the present one;
+   - `projects/<key>/trust.json` — the new settings;
+   - `registry.json` — updated with the new `trust_sha256` (the commit point).
+
+   On success it prints `project <key> updated` (or `project <key> updated; durability could not be confirmed` if directory sync could not be confirmed).
+
+**Consent lapses:** any existing consent for external writes of this project is bound to the old trust digest, lapses with the update, and must be given again (`project_settings_update.py`).
+
+**Hand-edited settings files are refused:** `project update` requires `projects/<key>/trust.json` (or, during recovery of an incomplete update, `projects/<key>/trust.previous.json`) to match the digest recorded in `registry.json`. If neither file has the registered digest, the update is refused with `PROJECT_TRUST_DIGEST_MISMATCH`; a settings file edited by hand is never adopted.
+
+**If the command answers `PROJECT_SETTINGS_UPDATE_INCOMPLETE`:** an update interrupted between replacing `trust.json` and updating `registry.json` leaves `trust.json` without the registered digest, so every command refuses the project until the update is finished. `project update` prints `PROJECT_SETTINGS_UPDATE_INCOMPLETE` and `llmtool: plan and confirm the same update again; every command refuses this project until then` (`project_cli.py` `run_project_update`). To recover:
+
+1. Run `--plan --config <file>` and `--apply --config <file> --plan-digest <digest>` for the same update again.
+2. Because `trust.previous.json` still holds the registered digest, the new plan starts from that kept registered copy and says so in its text (`base=projects/<key>/trust.previous.json (an earlier update was not completed; the present trust.json is replaced)`).
+3. `trust.previous.json` is not overwritten during recovery, and `trust.json` is replaced—so any edit made by hand to `trust.json` in the meantime is overwritten.
+
 ## Backing up and restoring your settings
 
 The `llmtool lifecycle` command (`lifecycle_cli.py` `add_lifecycle_parser` and `run_lifecycle`) provides four actions for inspecting, backing up, verifying, and restoring per-user configuration files:
@@ -616,6 +671,7 @@ Refused before writing:
 
 - `trust init`
 - `project register`
+- `project update`
 - `user-config --apply`
 - `setup` without `--plan` — both the `--apply` form and the guided form
 - `consent grant`
