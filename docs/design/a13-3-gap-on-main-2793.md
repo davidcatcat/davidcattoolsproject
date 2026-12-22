@@ -134,6 +134,25 @@ Piece 7 could run earlier with different worktree names, but it would then not
 show the equal-name part. A project column in logs and a spending limit for each
 project are left out: no exit evidence sentence asks for them (Owner question 4).
 
+## Advisor rulings, 2026-12-22
+
+1. **Piece 1 is narrowed.** A worktree name stays unique among the live Tasks
+   of all projects, because the session folders and the other per-user state
+   are named by it. Only an ended Task of another project no longer blocks the
+   name. Two live Tasks sharing a name are not built. The test of piece 6 uses
+   equal Issue numbers and equal branch names, not equal worktree names.
+2. **Registration is already the guard.** `project_register_plan.py` refuses
+   two projects with the same repository or with overlapping roots.
+3. **Piece 3 is settled by reading `gw_agent_sessions.py`.** The cleanup of
+   the home LLM sessions takes the session of an open Task of another project
+   for an abandoned one and removes it after seven still days. It is a
+   defect, and it gets its own correction.
+4. **Piece 2 needs no change of the Task store**, because the store already
+   has a listing and a raw read without the project rule.
+
+These points are the rulings and the readings. None of the three pieces is
+merged as of the date of this section.
+
 ## Questions only the Owner can answer
 
 1. Which repository is the second one, and are registering it, publishing to it
