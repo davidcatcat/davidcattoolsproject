@@ -162,6 +162,15 @@ source export and npm publication each require explicit Owner release approval.
 
 Where it differs from the text above and from the questions below, this section applies.
 
+## State on main, 2026-12-23
+
+1. Pull request 4843, merge a7ac51c7: the test triage command checks its permission link against the repository in the trust settings, and its module test_triage_worker.py holds no Owner literal any more and has left the list of the literal guard test.
+2. Pull request 4839, merge 0f95b041: the two options of the worktree script that need an Owner approval link accept the repository of the trust settings, so the fixed link to llmtool's own repository is gone; the one line of the script that the guard test still lists takes the repository from the trust settings.
+3. What is left of piece 3 is worker_dispatch.py: four lines there hold links to llmtool's own repository for the policy of the home LLM.
+4. Question 3 below is answered by point 4 of the section before and needs no answer of the Owner; of the questions below, the name and visibility of the public repository, the name of the package with the right to publish and the release itself, and the scope of consents and backup stay open.
+
+Where it differs from the text above and from the questions below, this section applies.
+
 ## Questions only the Owner can answer
 
 1. **Public repository (#3182):** What are the clean-history public
