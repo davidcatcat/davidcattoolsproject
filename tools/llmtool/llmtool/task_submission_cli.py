@@ -1469,8 +1469,10 @@ def add_task_submission_parsers(actions):
                                'opens or retries; any other step refuses '
                                'ADVANCE_GUIDANCE_NOT_TEST_REPAIR and takes no step; a '
                                'completion step with no repair claim on the head runs, '
-                               'and only a failed completion test it routes to a '
-                               'repair uses the text, else it stops with that code'))
+                               'and a failed completion test or required check it '
+                               'routes to a repair uses the text; when no repair is '
+                               'opened, the answer has that code and says the text was '
+                               'not used'))
     advance.add_argument('--remote-test-host', metavar='NAME',
                          help=('configured name of a remote test host for a remote-test step (e.g. '
                                'ec2-2); default: the configured default host'))
