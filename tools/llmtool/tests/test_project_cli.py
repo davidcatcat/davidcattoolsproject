@@ -528,6 +528,30 @@ class ProjectUpdateTests(TrustFixture, unittest.TestCase):
                             str(self.config_file)),
             (1, "", "llmtool: TRUST_SCHEMA_INVALID\n"))
 
+    def assert_both_forms_refused(self, digest, code):
+        """Plan and apply print only ``code`` and write nothing."""
+        before = _snapshot(self.home)
+        expected = (1, "", "llmtool: " + code + "\n")
+        self.assertEqual(
+            self.run_update("demo", "--plan", "--config",
+                            str(self.config_file)), expected)
+        self.assertEqual(self.apply(digest), expected)
+        self.assertEqual(_snapshot(self.home), before)
+
+    def test_a_config_that_names_another_field_is_refused(self):
+        digest = self.plan()
+        self.write(self.config_file,
+                   _raw({**self.CHANGES, "target_branch": "other"}))
+        self.assert_both_forms_refused(digest, "PLAN_CONFIG_INVALID")
+
+    def test_a_settings_file_edited_by_hand_is_refused(self):
+        digest = self.plan()
+        settings = self.trust_dir / "projects" / "demo" / "trust.json"
+        self.write(settings, _raw({**json.loads(settings.read_bytes()),
+                                   "data_class": "PUBLIC"}))
+        self.assert_both_forms_refused(
+            digest, "PROJECT_TRUST_DIGEST_MISMATCH")
+
     def test_an_incomplete_update_says_how_to_complete_it(self):
         digest = self.plan()
         with self.fail_registry_write(replaced=False):
