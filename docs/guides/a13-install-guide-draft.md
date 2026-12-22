@@ -6,11 +6,13 @@ This is a first draft only. It describes the version 1 pieces that are on main
 (the npm package files under `tools/llmtool/npm`, setup with its plan, apply,
 and guided form, and the fresh source check that admits a verified installed
 tree) together with the proposed behaviour from the design notes below. No npm
-package has been published and no install has been run on a clean machine; the
-read design notes do not establish that every command in this guide exists
-yet. The npm package name is shown only as `<PACKAGE_NAME>`; the real name is
-an Owner release decision. `llmtool` below is the CLI command name used by the
-proposed design, not the npm package name.
+package has been published; clean-machine testing of a locally packed artifact
+has run on Linux arm64 with Python 3.9, while macOS is not yet verified
+([A13.4 setup status](../design/a13-4-setup-status.md)). The read design notes
+do not establish that every command in this guide exists yet. The npm package
+name is shown only as `<PACKAGE_NAME>`; the real name is an Owner release
+decision. `llmtool` below is the CLI command name declared by
+`tools/llmtool/npm/package.json`, not the npm package name.
 
 Sources read for this draft:
 
@@ -49,13 +51,15 @@ UNKNOWN instead of guessing.
 ## Before you start
 
 Planned design targets are macOS (Intel and ARM) and Linux x86_64 and ARM64;
-Windows is deferred (ROADMAP, A13.4 milestone row). This guide makes no
-support claim for an untested platform, and macOS filesystem and ACL
-behaviour is unverified (A13.1 design O12).
+Windows is deferred (ROADMAP, A13.4 milestone row). Clean-machine evidence for
+a locally packed artifact so far covers Linux arm64 with Python 3.9 only; macOS
+is not verified ([A13.4 setup status](../design/a13-4-setup-status.md)), and
+macOS filesystem and ACL behaviour is unverified (A13.1 design O12).
 
 You need:
 
-- Python 3.9 or newer, available to the launcher (npm launcher design §3).
+- Python 3.9 or newer, available to the launcher (`python3` or `python` on
+  `PATH`, or `LLMTOOL_PYTHON` set to an absolute path; `tools/llmtool/npm/bin/llmtool.js`).
 - npm, because npm install is the only install step (npm launcher design §1,
   §3, §5).
 - A GitHub identity and repository you are authorized to register
@@ -67,58 +71,58 @@ You need:
 python3 --version
 ```
 
-**What you see:** a version line such as `Python 3.9.x` or newer. The launcher
-qualifies a candidate only when a probe reports major version 3 and minor
-version at least 9; the first qualifying candidate is used (npm launcher design
-§3).
+**What you see:** a version line such as `Python 3.9.x` or newer. In
+`tools/llmtool/npm/bin/llmtool.js` (`choosePython`, `findOnPath`, `qualifies`),
+when `LLMTOOL_PYTHON` is set it is used if it is an absolute path to Python 3.9
+or newer, or refused with `LLMTOOL_PYTHON_INVALID` and nothing else is tried.
+When `LLMTOOL_PYTHON` is not set, the launcher searches `PATH` for `python3` and
+then `python`, skipping empty and relative `PATH` entries, and uses the first
+candidate that reports Python 3.9 or newer.
 
-**Refusals:** these names come from the launcher, not from `python3 --version`
-itself.
+**Refusals:** these names come from the launcher (`tools/llmtool/npm/bin/llmtool.js`),
+not from `python3 --version` itself.
 
-- `LLMTOOL_PYTHON_NOT_FOUND` — install Python 3.9 or newer and make `python3`
-  available on `PATH`. The launcher refuses when no candidate qualifies and
-  does not install or upgrade Python (npm launcher design §3).
-- `LLMTOOL_PYTHON_INVALID` — `LLMTOOL_PYTHON` is set but is not an absolute
-  path to a usable Python 3.9 or newer; fix it or unset it. The design calls
-  for an explicit user override without naming the variable; this draft uses
-  the name `LLMTOOL_PYTHON` from the Task's fixed refusal set, and the exact
-  candidate order is open there (npm launcher design §3).
+- `LLMTOOL_PYTHON_NOT_FOUND` — `Install Python 3.9 or newer.` Make `python3` or
+  `python` available on an absolute `PATH` entry, or set `LLMTOOL_PYTHON`. The
+  launcher refuses when no candidate qualifies and does not install or upgrade
+  Python.
+- `LLMTOOL_PYTHON_INVALID` — `Set LLMTOOL_PYTHON to the absolute path of Python 3.9 or newer, or unset it.`
 
 ## Step 2: Install the npm package
 
+Install for one user into a folder in your own home directory, with no
+administrator rights, and add its `bin` folder to `PATH`
+([A13.4 clean-machine check](./a13-4-clean-machine-check.md)):
+
 ```sh
-npm install '<PACKAGE_NAME>'
+npm install --global --prefix <home>/<prefix> '<PACKAGE_NAME>'
+export PATH="<home>/<prefix>/bin:$PATH"
 ```
 
-**Before you run this:** this is a template, not a command to run unchanged.
-Replace `<PACKAGE_NAME>` with the published package name; that name is UNKNOWN
-until an Owner release decision, so the command cannot be used literally as
-written now (npm launcher design §7; ROADMAP, A13.4 milestone row). The install
-scope is also UNKNOWN: the design proposes npm's own package install as the only
-install step and a launcher entry point under the package `bin`, but it does not
-say whether that install is global or project-local (npm launcher design §2, §5,
-§7). Because of that, the command that starts the CLI after install is UNKNOWN
-too. This guide therefore writes the CLI invocation as the unresolved template
-`<LLMTOOL_CLI>` in later steps; a bare `llmtool` command is not established by
-the read design set (npm launcher design §2, §5).
+**Before you run this:** replace `<PACKAGE_NAME>` with the published package
+name, and `<home>/<prefix>` with a directory inside your home directory.
+`<PACKAGE_NAME>` is UNKNOWN until an Owner release decision and no package has
+been published yet, so the command cannot be used literally as written now
+(npm launcher design §7; ROADMAP, A13.4 milestone row). Once installed with
+`<home>/<prefix>/bin` on `PATH`, `tools/llmtool/npm/package.json` provides the
+`llmtool` command (`"bin": { "llmtool": "bin/llmtool.js" }`). Pure-Python
+PyYAML is vendored inside the package (`python/_vendor`, added to `sys.path` by
+`tools/llmtool/npm/python_bootstrap.py`), so you do not need to install any
+Python library for the commands in this guide.
 
-**What you see:** npm's own install output; the design does not define its exact
-text (UNKNOWN). The npm install is expected to write one per-user record that
-identifies the installed artifact; the exact filename is UNKNOWN, and installed
-mode is not selected by a missing `.git` directory or a path guess (npm
-launcher design §4).
+**What you see:** npm's own install output. The record that identifies the
+installed package (`python/install-metadata.json` and `artifact-manifest.json`,
+written by `tools/llmtool/npm/pack_manifest.py` `write_manifest`) is part of
+the package itself, not a separate per-user file. Installed mode is selected
+only from `install-metadata.json` (`install_mode.py` `decide_install_mode`),
+never by a missing `.git` directory or a path guess.
 
-**Refusals** (from the proposed install record, npm launcher design §4):
-
-- `ARTIFACT_RECORD_MISSING` — the per-user install record is missing.
-- `ARTIFACT_RECORD_UNREADABLE` — the record cannot be read.
-- `ARTIFACT_IDENTITY_MISMATCH` — the recorded identity does not match the
-  running artifact.
-
-A missing record, unreadable record, or mismatch fails closed and is never
-treated as fresh, approved, or equivalent to a source checkout (npm launcher
-design §4). How the observed identity is supplied for a running package is
-UNKNOWN (npm launcher design §4).
+**Refusals:** when the installed package's metadata or manifest is missing,
+unreadable, or does not match the unpacked files on disk, `source_freshness.py`
+(`_artifact_status`, `require_fresh_source`) fails closed with an
+`LLMTOOL_ARTIFACT_*` code (listed in [If an upgrade was interrupted](#if-an-upgrade-was-interrupted)
+and reported by `llmtool uninstall-report`). A refusal is never treated as
+fresh, approved, or equivalent to a source checkout.
 
 ## Step 3: Set `LLMTOOL_PYTHON` when needed
 
@@ -128,31 +132,26 @@ Use an absolute path to a Python 3.9 or newer interpreter:
 export LLMTOOL_PYTHON=/absolute/path/to/python3
 ```
 
-**What you see:** setting the variable produces no launcher output. The design
-describes candidates from an explicit user override and the usual `PATH` names,
-but leaves the exact candidate order and whether the override outranks every
-`PATH` entry open (npm launcher design §3). The launcher prints no interpreter
-path or environment dump, only a fixed refusal name (npm launcher design §2).
+**What you see:** setting the variable produces no launcher output. When
+`LLMTOOL_PYTHON` is set, `tools/llmtool/npm/bin/llmtool.js` (`choosePython`)
+uses it if it is an absolute path to a Python 3.9 or newer interpreter, or
+refuses immediately with `LLMTOOL_PYTHON_INVALID` without trying `PATH`. When
+`LLMTOOL_PYTHON` is not set, it searches `PATH` for `python3` and then `python`
+(skipping empty and relative entries). The launcher prints no interpreter path
+or environment dump, only a fixed refusal name.
 
 **Refusals:**
 
-- `LLMTOOL_PYTHON_INVALID` — `LLMTOOL_PYTHON` is not an absolute path to a
-  usable Python 3.9 or newer; fix or unset it.
-- `LLMTOOL_PYTHON_NOT_FOUND` — install Python 3.9 or newer and make `python3`
-  available on `PATH`.
+- `LLMTOOL_PYTHON_INVALID` — `Set LLMTOOL_PYTHON to the absolute path of Python 3.9 or newer, or unset it.`
+- `LLMTOOL_PYTHON_NOT_FOUND` — `Install Python 3.9 or newer.` (when
+  `LLMTOOL_PYTHON` is unset and neither `python3` nor `python` on `PATH`
+  qualifies).
 
 ## Step 4: Run `llmtool doctor`
 
-**Command (unresolved template):**
-
 ```sh
-<LLMTOOL_CLI> doctor
+llmtool doctor
 ```
-
-`<LLMTOOL_CLI>` stands for the CLI invocation left UNKNOWN in Step 2; the
-design does not establish that a bare `llmtool` command is available on `PATH`
-after install (npm launcher design §2, §5). Treat this step as a template until
-the install scope and invocation are decided.
 
 **What you see:** the command changes nothing. Without options it prints one
 short text report: whether metadata is stored and its limits, the provider type
@@ -168,33 +167,24 @@ cannot be read; with the option `--strict` it is also `1` when the readiness
 is not ready. A ready report proves neither a sign-in nor that a model
 answers. No package is published yet.
 
-**Refusals:**
+**Refusals** (`tools/llmtool/npm/bin/llmtool.js` `REFUSALS`):
 
-- `LLMTOOL_PYTHON_INVALID` — `LLMTOOL_PYTHON` is not an absolute path to a
-  usable Python 3.9 or newer; fix or unset it.
-- `LLMTOOL_PYTHON_NOT_FOUND` — install Python 3.9 or newer and make `python3`
-  available on `PATH`.
-- `LLMTOOL_CORE_MISSING` — the installed package is incomplete; reinstall.
-  The launcher refuses when the packed Python core is missing rather than
-  falling back to a different package copy (npm launcher design §2).
-- `LLMTOOL_PYTHON_DEPENDENCY_MISSING` — the bundled dependency could not be
-  loaded; reinstall. The design requires a missing required dependency to fail
-  closed with a fixed refusal name and forbids working around it by bundling a
-  different interpreter or environment (npm launcher design §5); the exact
-  name and the dependency-provisioning mechanism are UNKNOWN in the read
-  design set.
+- `LLMTOOL_PYTHON_INVALID` — `Set LLMTOOL_PYTHON to the absolute path of Python 3.9 or newer, or unset it.`
+- `LLMTOOL_PYTHON_NOT_FOUND` — `Install Python 3.9 or newer.`
+- `LLMTOOL_CORE_MISSING` — `Reinstall the llmtool package.` The launcher
+  refuses when `python/`, `python_bootstrap.py`, `python/llmtool/__init__.py`,
+  or `python/llmtool/entrypoint.py` is missing, rather than falling back to a
+  different package copy.
+- `LLMTOOL_LAUNCH_FAILED` — `The llmtool core could not be started.`
 
 ## Step 5: Run `llmtool setup`, or use the separate steps
 
-**Commands (unresolved template):**
-
 ```sh
-<LLMTOOL_CLI> setup --plan [--user-config <file>] [--project <key> --project-config <file>] [--json]
-<LLMTOOL_CLI> setup --apply --plan-digest <digest> [--user-config <file>] [--project <key> --project-config <file>] [--json]
+llmtool setup --plan [--user-config <file>] [--project <key> --project-config <file>] [--json]
+llmtool setup --apply --plan-digest <digest> [--user-config <file>] [--project <key> --project-config <file>] [--json]
 ```
 
-As in Step 4, `<LLMTOOL_CLI>` is the invocation left UNKNOWN in Step 2. Both
-forms shown above are non-interactive (`setup_cli.py` `run_setup` and
+Both forms shown above are non-interactive (`setup_cli.py` `run_setup` and
 `add_setup_parser`). If `setup` is unavailable, use the separate steps in this
 guide instead (Step 6 onward).
 
@@ -311,9 +301,8 @@ requested steps `not_attempted`).
 
 **Refusals:**
 
-- `LLMTOOL_CORE_MISSING` — the installed package is incomplete; reinstall.
-- `LLMTOOL_PYTHON_DEPENDENCY_MISSING` — the bundled dependency could not be
-  loaded; reinstall.
+- `LLMTOOL_CORE_MISSING` — `Reinstall the llmtool package.`
+- `LLMTOOL_LAUNCH_FAILED` — `The llmtool core could not be started.`
 - `SETUP_CLI_INPUT_INVALID` — `--user-config` is missing, unreadable, or not a
   regular file (`setup_cli.py` `_read_user_config_file`).
 - `SETUP_CLI_PLAN_NOT_APPLIABLE` — `--apply` was requested when a step refused
@@ -327,7 +316,7 @@ requested steps `not_attempted`).
 
 ## Choose models and roles after setup
 
-Per [A13.4 providers, models, and roles](../design/a13-4-providers-models-roles.md) (Option C), `setup` does not plan provider, model, or role choices beyond `agy` (and optionally updating an existing `gw-agent` profile). After a minimal setup, `<LLMTOOL_CLI> roles` exits `1` until the remaining Developer routes (`claude` and `gw-agent`) and the `roles` registry are configured.
+Per [A13.4 providers, models, and roles](../design/a13-4-providers-models-roles.md) (Option C), `setup` does not plan provider, model, or role choices beyond `agy` (and optionally updating an existing `gw-agent` profile). After a minimal setup, `llmtool roles` exits `1` until the remaining Developer routes (`claude` and `gw-agent`) and the `roles` registry are configured.
 
 ### Where Developer routes and the roles registry live
 
@@ -453,10 +442,8 @@ roles:
 
 ### Check the result with `llmtool roles`
 
-**Command (unresolved template):**
-
 ```sh
-<LLMTOOL_CLI> roles
+llmtool roles
 ```
 
 `roles_cli.py` `run_roles` (via `role_lines`) is read-only: it writes no configuration and never prints `config_dir` paths, credentials, or other account data. It resolves every role in `KNOWN_ROLES` plus any roles named in the user config and prints one tab-separated line per role (`role`, `provider`, `account`, `model`, `effort`, `source`, `model_source`, with `-` for unset fields), or `role`, `ERROR`, `<CODE>` when a role fails. It exits `0` when every role resolves and `1` when any role fails.
@@ -518,7 +505,7 @@ variable `HOME` (`ai_github_exec.py`, `doctor.py`). For almost every user both
 are the same; anyone who sets `HOME` to another folder needs
 `owner-anchors.json` in both.
 
-**Check with `doctor`:** `<LLMTOOL_CLI> doctor` (or `--json`) shows the
+**Check with `doctor`:** `llmtool doctor` (or `--json`) shows the
 optional component `github_identity` with fixed codes and never a login
 (`doctor.py`, `github_identity_readiness.py`):
 
@@ -557,14 +544,12 @@ back at GitHub. Whether a user with one GitHub account is supported is open
 
 ## Step 6: Register a project
 
-**Commands (unresolved template):**
-
 ```sh
-<LLMTOOL_CLI> project register <key> --plan --config <file>
-<LLMTOOL_CLI> project register <key> --apply --config <file> --plan-digest <digest>
+llmtool project register <key> --plan --config <file>
+llmtool project register <key> --apply --config <file> --plan-digest <digest>
 ```
 
-As in Step 4, `<LLMTOOL_CLI>` is the invocation left UNKNOWN in Step 2. Neither form prompts or needs a terminal (`project_cli.py` `run_project_register`). Running `project register` without `--plan` or `--apply` (and without `--config` or `--plan-digest`) writes nothing and refuses with `PROJECT_INPUT_REQUIRED`; any other option combination exits with usage error `2`. `<LLMTOOL_CLI> setup` (Step 5) can also run this registration as its `project_register` step when given `--project <key>` and `--project-config <file>` (`setup_cli.py` `run_setup`).
+Neither form prompts or needs a terminal (`project_cli.py` `run_project_register`). Running `project register` without `--plan` or `--apply` (and without `--config` or `--plan-digest`) writes nothing and refuses with `PROJECT_INPUT_REQUIRED`; any other option combination exits with usage error `2`. `llmtool setup` (Step 5) can also run this registration as its `project_register` step when given `--project <key>` and `--project-config <file>` (`setup_cli.py` `run_setup`).
 
 **What must be there before:**
 
@@ -676,15 +661,11 @@ The four startup names in Step 4 still apply if the launcher cannot start the co
 
 ## Step 7: Grant consent interactively
 
-**Commands (unresolved template):**
-
 ```sh
-<LLMTOOL_CLI> consent grant <key> --operation <operation> [--operation <operation> ...]
-<LLMTOOL_CLI> consent show <key>
-<LLMTOOL_CLI> consent revoke <key>
+llmtool consent grant <key> --operation <operation> [--operation <operation> ...]
+llmtool consent show <key>
+llmtool consent revoke <key>
 ```
-
-As in Step 4, `<LLMTOOL_CLI>` is the invocation left UNKNOWN in Step 2.
 
 **Three actions (`consent_cli.py` `add_consent_parser`, `run_consent`):**
 
@@ -702,14 +683,12 @@ As in Step 4, `<LLMTOOL_CLI>` is the invocation left UNKNOWN in Step 2.
 
 ## Changing a registered project's settings
 
-**Commands (unresolved template):**
-
 ```sh
-<LLMTOOL_CLI> project update <key> --plan --config <file>
-<LLMTOOL_CLI> project update <key> --apply --config <file> --plan-digest <digest>
+llmtool project update <key> --plan --config <file>
+llmtool project update <key> --apply --config <file> --plan-digest <digest>
 ```
 
-As in Step 4, `<LLMTOOL_CLI>` is the invocation left UNKNOWN in Step 2. Neither form prompts or needs a terminal (`project_cli.py` `run_project_update`). Running `project update` without `--plan` or `--apply` writes nothing and refuses with `PROJECT_INPUT_REQUIRED`.
+Neither form prompts or needs a terminal (`project_cli.py` `run_project_update`). Running `project update` without `--plan` or `--apply` writes nothing and refuses with `PROJECT_INPUT_REQUIRED`.
 
 **What can change:** an update can change only three fields of a registered project's settings (`project_settings_update.py` `UPDATE_FIELDS`):
 
@@ -887,34 +866,24 @@ command again. Per-user data is kept by the reinstall.
 
 ## The four fixed refusal names
 
-These are the four fixed names this draft must use. The read design notes
-require fixed refusal names and define the refusal conditions, but they do not
-print these four strings; the exact wording is therefore UNKNOWN in the read
-design set and is recorded here from the Task's fixed set.
+These are the four fixed refusal names printed by
+`tools/llmtool/npm/bin/llmtool.js` (`REFUSALS`):
 
 | Name | Meaning | Where it can appear |
 |---|---|---|
-| `LLMTOOL_PYTHON_INVALID` | `LLMTOOL_PYTHON` is not an absolute path to a usable Python 3.9 or newer; fix or unset it. | Steps 1, 3, 4 |
-| `LLMTOOL_PYTHON_NOT_FOUND` | Install Python 3.9 or newer and make `python3` available on `PATH`. | Steps 1, 3, 4 |
-| `LLMTOOL_CORE_MISSING` | The installed package is incomplete; reinstall. | Steps 4, 5 |
-| `LLMTOOL_PYTHON_DEPENDENCY_MISSING` | The bundled dependency could not be loaded; reinstall. | Steps 4, 5 |
+| `LLMTOOL_PYTHON_INVALID` | `Set LLMTOOL_PYTHON to the absolute path of Python 3.9 or newer, or unset it.` | Steps 1, 3, 4 |
+| `LLMTOOL_PYTHON_NOT_FOUND` | `Install Python 3.9 or newer.` | Steps 1, 3, 4 |
+| `LLMTOOL_CORE_MISSING` | `Reinstall the llmtool package.` | Steps 4, 5 |
+| `LLMTOOL_LAUNCH_FAILED` | `The llmtool core could not be started.` | Steps 4, 5 |
 
 ## UNKNOWN and open items
 
 - `<PACKAGE_NAME>`: the npm package name is an Owner release decision
   (npm launcher design §7; ROADMAP, A13.4 milestone row).
-- The exact `npm install` scope (global or project-local), the resulting CLI
-  invocation, and the install record filename: UNKNOWN (npm launcher design
-  §2, §4, §5); Steps 4–7 use `<LLMTOOL_CLI>` as an unresolved template for that
-  invocation.
-- The source of the observed artifact identity for a running package: UNKNOWN
-  (npm launcher design §4).
-- The exact `LLMTOOL_PYTHON` override precedence and candidate order: open
-  (npm launcher design §3).
+- Clean-machine verification on macOS (Intel and ARM): not yet verified
+  ([A13.4 setup status](../design/a13-4-setup-status.md)).
 - The validation-run command that records `NOT_TESTED` for an empty `checks`
   list: UNKNOWN (A13.1 design §4.2, §4.3; A13.0 test-execution-modes note,
   "No-test path").
-- How a clean user Python obtains the core's declared runtime dependencies,
-  and the fixed dependency-refusal name: open (npm launcher design §5).
 - Native Windows support, bundled Python, and an installer: not supported in
   version 1 (npm launcher design §1, §3, §7; ROADMAP, A13.4 milestone row).
