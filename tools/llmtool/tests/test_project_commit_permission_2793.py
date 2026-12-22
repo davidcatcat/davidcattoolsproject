@@ -99,6 +99,7 @@ class RegisteredTrustTests(unittest.TestCase):
     """_load_project takes the permissions from the digest-checked trust bytes."""
 
     def load(self, document, *, digest_matches=True):
+        document = {'github_identity': {'login': 'fixture-ai', 'user_id': 1}, **document}
         raw = json.dumps(document).encode('utf-8')
         digest = hashlib.sha256(raw).hexdigest()
         config = types.SimpleNamespace(
@@ -107,6 +108,8 @@ class RegisteredTrustTests(unittest.TestCase):
             canonical_root=tempfile.gettempdir())
         with mock.patch.dict(os.environ, {PROJECT_ENV: base.KEY}), \
                 mock.patch.object(trust, 'load_trust', return_value=config), \
+                mock.patch.object(task_advance.github_identity, 'ai_login',
+                                  return_value='fixture-ai'), \
                 mock.patch.object(project_files_read, 'read_project_trust',
                                   return_value=project_files_read.ProjectTrustRead(raw, digest)):
             return task_advance._load_project(base.KEY)

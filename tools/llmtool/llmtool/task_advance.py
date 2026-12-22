@@ -37,6 +37,8 @@ from . import dispute_arbiter
 from . import formal_review_setting
 from .ai_github_exec import AiIdentityError, verified_ai_env
 from .errors import LLMToolError
+from .project_github_user import (PROJECT_GITHUB_IDENTITY_MISMATCH,
+                                  PROJECT_IDENTITY_UNVERIFIED)
 from .task_store import (TASK_ID, TaskStore, _json_bytes, external_action_refusal, valid_merged_into,
                          SSH_REMOTE_TEST, completion_source)
 
@@ -5931,6 +5933,8 @@ def _record_d6_result(*, task_id, canonical_root, root, write_paths=None, projec
 # against; it rests on one writer per worktree.
 PROJECT_MODE_MISMATCH = 'PROJECT_MODE_MISMATCH'
 PROJECT_SELECTION_UNAVAILABLE = 'PROJECT_SELECTION_UNAVAILABLE'
+PROJECT_ACCOUNT_MISMATCH_MESSAGE = (
+    'The project is registered for another GitHub account.')
 PROJECT_DECLARED_CHECKS_REFUSED = 'PROJECT_DECLARED_CHECKS_REFUSED'
 PROJECT_STEP_UNSUPPORTED = 'PROJECT_STEP_UNSUPPORTED'
 PROJECT_REPAIR_CHAIN_UNSUPPORTED = 'PROJECT_REPAIR_CHAIN_UNSUPPORTED'
@@ -6004,6 +6008,17 @@ def _load_project(key):
     document = trust._parse_document(source.raw)
     if type(document) is not dict:
         document = {}
+    identity = document.get('github_identity')
+    login = identity.get('login') if type(identity) is dict else None
+    try:
+        ai_login = github_identity.ai_login()
+    except Exception:
+        ai_login = None
+    if (type(login) is not str or not login
+            or type(ai_login) is not str or not ai_login):
+        raise _ProjectModeRefused(PROJECT_IDENTITY_UNVERIFIED)
+    if login.lower() != ai_login.lower():
+        raise _ProjectModeRefused(PROJECT_GITHUB_IDENTITY_MISMATCH)
     repository = config.repository
     return ProjectMode(key, repository['slug'], repository['allowed_origins'],
                        os.path.realpath(config.canonical_root),
@@ -11815,6 +11830,10 @@ def _advance_refused(task_id, code):
     if code == test_place_selection.SettingsFilesRetired.code:
         return {'task_id': task_id, 'step': 'REFUSED', 'next': 'REFUSED',
                 'result': {'message': test_place_selection.SettingsFilesRetired.message},
+                'codes': [code], 'acked': []}
+    if code == PROJECT_GITHUB_IDENTITY_MISMATCH:
+        return {'task_id': task_id, 'step': 'REFUSED', 'next': 'REFUSED',
+                'result': {'message': PROJECT_ACCOUNT_MISMATCH_MESSAGE},
                 'codes': [code], 'acked': []}
     return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
             'next': 'REFUSED', 'codes': [code], 'acked': []}
