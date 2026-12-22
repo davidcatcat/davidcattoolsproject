@@ -1,109 +1,192 @@
-# A13.7 Acceptance Evidence Plan — DRAFT
+# A13.7 Acceptance Plan: Runs R1, R2 and R3 (#2793)
 
-**Status: DRAFT. Plan only. No run is authorized by this note.** This note
-does not authorize an install, a setup, a registration, a provider call, an
-external repository write, a publication, or any test execution. It is a
-scenario and evidence plan only.
+**Plan only.** This page allows no run, install, external repository write or
+publication by itself. Recorded evidence holds no secrets, tokens,
+credentials, real account names, real host names or private paths (replace
+home paths with `<home>`). The earlier fifteen-scenario draft is in the Git
+history.
 
-Tracking: [#2793](https://github.com/davidcatcat/davidcattoolsproject/issues/2793).
-Docs only. No command was run and no code was written for this note.
+This plan covers runs R1, R2 and R3 of the
+[2026-12-12 inventory](a13-requirements-inventory-20261212.md) (section 4), in
+the form of [Running two projects at once](../guides/a13-3-two-project-run.md).
+R4 (Codex-only loop) is out of scope for version 1 per the Owner's 2026-12-23
+answers on the [readiness page](a13-7-readiness-on-main-2793.md), and Android
+and iOS remain not verified. Commands are not repeated here; each step links
+the page and section that holds its commands. What the read pages do not show
+is marked **open** and not guessed.
 
-## Basis and limits
+---
 
-Read for this note:
+## R1 — Claude only, own machine, local checks, clean install
 
-- [A13.1 registration and trust design](a13-1-registration-trust-design.md)
-- [A13.4 packaging resources design](a13-4-packaging-resources-design.md)
-- [A13 npm launcher design](a13-npm-launcher-design.md)
-- [A13.0 test execution modes](a13-test-execution-modes.md)
-- [llmtool ROADMAP](../../tools/llmtool/ROADMAP.md), A13.4 and A13.7 rows.
+Covers: Claude only; own machine only (no remote host, no GitHub Actions);
+local test back end; npm install on a clean machine. Also includes **a project
+without checks (`NOT_TESTED`)** and **a change of a project's settings**, plus
+the setup, consent, local-check and `NOT_TESTED` refusals (tried once here).
 
-Limits:
+### What must be there before
 
-- Every provider status below is **missing** unless a source says otherwise.
-  No PR number for a providing behaviour appears in the read set, so no row
-  is marked in flight. The design notes linked above state that their own
-  proposals are not implemented, so a design is not evidence of a merged
-  provider.
-- The setup-wizard review named in the Task goal was not in the read set.
-  Setup expectations below come only from the ROADMAP A13.4 onboarding text
-  and the A13.1 registration confirmation rules. Wizard-specific behaviour
-  is marked UNKNOWN.
-- Platform devices and inodes, macOS ACLs and case behaviour are recorded as
-  UNKNOWN in the A13.1 design. A row does not claim platform support until a
-  run records it.
-- "What is run" describes a scenario in prose, not a command. It grants no
-  authorization and is not executable.
-- Evidence keeps only non-secret values: artifact name, version, integrity
-  and digest, platform, project key, exact commit, refusal code, and outputs
-  after screening. Credential values are never captured.
+- A clean user account on a supported platform (macOS Intel/ARM or Linux
+  `x86_64`/ARM64; macOS is not yet verified) with no original repository
+  checkout and no Owner-specific paths, plus Python 3.9+, Node.js/npm and the
+  `claude` CLI on `PATH` ([Clean-machine check guide](../guides/a13-4-clean-machine-check.md), "Rules before you start").
+- An authorized external repository and GitHub sign-in for the user and AI
+  account ([Install guide draft](../guides/a13-install-guide-draft.md), "Set up your GitHub logins and AI sign-in").
+- Owner 2026-12-23 answers (given on the [readiness page](a13-7-readiness-on-main-2793.md)):
+  a single-AI user may use the same AI for rule-file security review in an own
+  project (marked same-AI); local Workers may be enabled without an issue/PR
+  link, starting `PAUSED`; no per-project money or token limit in version 1.
 
-## Platform set
+### Steps in order
 
-Each row covers all four target platforms: **Linux x86_64**, **Linux ARM64**,
-**macOS Intel**, and **macOS ARM**. A per-platform result is UNKNOWN until an
-authorized run records it. The A13.1 design marks macOS filesystem and ACL
-behaviour UNKNOWN, so macOS rows can only prove what they observe.
+| # | Step | Page and section with commands | What must be seen to count |
+| --- | --- | --- | --- |
+| 1 | Pack the npm artifact and install it in a clean user home | [Clean-machine check guide](../guides/a13-4-clean-machine-check.md), "Step 1: Pack the npm package locally and install from that file" (1a and 1b) | Local pack exits `0` with artifact digest; `npm install --global --prefix` installs without administrator rights; `llmtool --help` exits `0` with no launcher refusal. |
+| 2 | Run first-run setup (guided and non-interactive) and check readiness and roles | [Clean-machine check guide](../guides/a13-4-clean-machine-check.md), Steps 2, 3 and 5; [Install guide draft](../guides/a13-install-guide-draft.md), "Step 4: Run `llmtool doctor`", "Step 5: Run `llmtool setup`", "Choose models and roles after setup" | Both `--plan`/`--apply` and guided `llmtool setup` exit `0` and print `result=applied`; all Workers start `PAUSED`; `llmtool doctor` and `llmtool roles` report expected readiness and role lines with no secrets or `config_dir` paths. |
+| 3 | Try setup and paused-dispatch refusals once | [Clean-machine check guide](../guides/a13-4-clean-machine-check.md), "Step 6: Check paused dispatch, blocked readiness, and interruption behavior" (6a and 6b) | Workers default to `PAUSED`; missing input, non-appliable plan, digest mismatch and non-TTY guided run exit `1` with their named refusal codes (`SETUP_CLI_INPUT_INVALID`, `SETUP_CLI_PLAN_NOT_APPLIABLE`, `SETUP_CLI_PLAN_DIGEST_MISMATCH`, `SETUP_GUIDED_TTY_REQUIRED`) and write nothing. |
+| 4 | Configure GitHub logins, register the project and grant consent | [Install guide draft](../guides/a13-install-guide-draft.md), "Set up your GitHub logins and AI sign-in", "Step 6: Register a project", "Step 7: Grant consent interactively" | `llmtool doctor` reports `GITHUB_IDENTITY_OK`; `project register --plan/--apply` exits `0`; `consent grant` records consent after typing `yes <key>`. |
+| 5 | Try **a project without checks (`NOT_TESTED`)** and its automatic-merge refusal once | [Install guide draft](../guides/a13-install-guide-draft.md), "First run when no checks are configured (NOT_TESTED)"; [A13.2 gap](a13-2-gap-on-main-2793.md), "The four named rejections" and "Runs made and rulings, 2026-12-22" | With `checks: []`, the PR publishes (`NOT_TESTED` recorded with scope and reason, never `PASS`); automatic merge is refused with `NOT_TESTED_AUTO_MERGE_FORBIDDEN`. *(Validation-run command name if separate from `task advance` is **open**.)* |
+| 6 | Try **a change of a project's settings** and consent lapse once | [Install guide draft](../guides/a13-install-guide-draft.md), "Changing a registered project's settings" and "Step 7: Grant consent interactively" | `project update --plan/--apply` updates `checks` (adding local checks), `data_class` or `allowed_providers` and writes `trust.previous.json`; `consent show` reports consent `lapsed (the project trust file changed)`; `consent grant` re-grants consent. |
+| 7 | Run one real Issue to merged PR with local checks and one failed-check refusal | [Running two projects at once](../guides/a13-3-two-project-run.md), "The run" (Task record, fetch, worktree, delegate, advance); [A13.2 gap](a13-2-gap-on-main-2793.md), section 2 | A deliberately failing local check refuses with `PROJECT_CHECK_FAILED` / `DECISION_FAILED`. With local checks passing, one real Issue advances through PR to `PROJECT_MERGED` / `PROJECT_MERGE_DONE` using only local checks (same-AI review marked as such where required). *(Single-project installed-tree end-to-end guide page is **open**.)* |
 
-## Evidence matrix
+### Evidence to record for R1
 
-| # | Scenario | Platform | What is run | Expected result and refusal codes | Evidence to keep | Provider (merged / in flight / missing) |
-|---|---|---|---|---|---|---|
-| 1 | Install from a locally packed artifact | Linux x86_64; Linux ARM64; macOS Intel; macOS ARM | On a clean user account with no original repository checkout and no Owner paths, install the locally packed npm artifact and start the installed CLI. | Install completes; the launcher finds a user Python 3.9 or newer; installed mode is selected only from the installation metadata record; the CLI starts. Refusals: `ARTIFACT_RECORD_MISSING`, `ARTIFACT_RECORD_UNREADABLE`, `ARTIFACT_IDENTITY_MISMATCH`; missing route data `ROUTE_CONFIG_UNAVAILABLE`; source-mode codes `LLMTOOL_SOURCE_STALE`, `LLMTOOL_SOURCE_UNAPPROVED`, `LLMTOOL_SOURCE_DIRTY`, `LLMTOOL_SOURCE_UNKNOWN`. Missing-Python and missing-runtime-dependency refusal names are UNKNOWN. Whether the observed artifact integrity can be checked is UNKNOWN; the launcher design records no source for it. | Artifact package name, version, npm integrity value and artifact digest; platform; install transcript with no secrets; every refusal code observed; whether installed mode or source mode was selected. | Missing. No PR number in the read set. A13.4 and the npm launcher design are proposals. `install_mode.py` `decide_install_mode()` and `artifact_identity.py` `check_artifact_identity()` are referenced as existing but are not the missing pack, install hook, or artifact record. |
-| 2 | Interactive setup | Linux x86_64; Linux ARM64; macOS Intel; macOS ARM | Run interactive onboarding that discovers candidate providers, build/test commands, and CI checks in read-only mode, then presents the proposed configuration for explicit confirmation. | The user sees the proposed configuration and must confirm it; repository content cannot authorize a value. Discovery writes nothing before confirmation. An absent required value or confirmation refuses `PROJECT_INPUT_REQUIRED`. Wizard prompt order and any setup-specific refusal names are UNKNOWN. | Setup transcript with secrets removed; summary of prompts and confirmation; resulting configuration in non-secret form; refusal codes; artifact version and integrity; platform. | Missing. No PR number in the read set. ROADMAP A13.4 onboarding is direction only; the A13.1 registration confirmation is proposed. No setup-wizard review was in the read set. |
-| 3 | Non-interactive setup | Linux x86_64; Linux ARM64; macOS Intel; macOS ARM | Run setup and registration with every required value supplied without interactive prompts, using an input mechanism that the read set does not define. | UNKNOWN. The read set does not define a non-interactive path. It must not bypass consent or validation; a missing required value or confirmation is expected to refuse `PROJECT_INPUT_REQUIRED`, and an unsupported path is expected to refuse `PROJECT_OPERATION_UNSUPPORTED`, but neither is confirmed. No silent default is acceptable. | Invocation description in prose; exit status; refusal code; confirmation or authorization record; artifact version and integrity; platform; no secrets. | Missing. No PR number in the read set. Non-interactive setup is not designed in any read file. |
-| 4 | Doctor diagnostics | Linux x86_64; Linux ARM64; macOS Intel; macOS ARM | Run the installed product's doctor diagnostics after a clean install, both with a complete configuration and with a deliberately incomplete one. | Doctor reports product version, configuration, project registration state, and diagnostics without an original repository, owner-specific path, or source checkout. Broken or missing configuration fails closed. Doctor refusal codes are UNKNOWN; none is named in the read set. | Doctor output after screening, with artifact version and integrity, platform, configuration state, and refusal codes. | Missing. No PR number in the read set. ROADMAP A13.4 names version, configuration, project registration, and doctor diagnostics, but no read file names a doctor module or function. |
-| 5 | Project registration | Linux x86_64; Linux ARM64; macOS Intel; macOS ARM | Register an authorized external repository with an explicit project key and user-supplied trust values, including repository identity, roots, target branch, identity, and permissions. | The key is checked before any path is derived: `PROJECT_KEY_INVALID`, `PROJECT_KEY_COLLISION`. Repository identity is verified: `TRUST_REPOSITORY_INVALID`, `PROJECT_IDENTITY_UNVERIFIED`, `PROJECT_GITHUB_IDENTITY_MISMATCH`, `PROJECT_IDENTITY_STALE`, `PROJECT_ROOT_STALE`, `PROJECT_IDENTITY_COLLISION`, `PROJECT_UNIQUENESS_UNVERIFIED`. Missing key `PROJECT_SELECTION_REQUIRED`; no record `PROJECT_NOT_REGISTERED`; missing registry `PROJECT_REGISTRY_MISSING`; bad registry `PROJECT_REGISTRY_INVALID`; lock failure `PROJECT_REGISTRY_LOCKED`; wrong project `PROJECT_CONTEXT_MISMATCH`. Registry and trust are committed atomically. macOS ACL and case behaviour is UNKNOWN. | Project key; artifact version and integrity; platform; confirmation record; repository identity and digests in non-secret form; refusal codes; registry and trust digest values. | Missing. No PR number in the read set. A13.1 is a proposed design. Existing foundations named there are `trust.py` `verify_repository` and `load_trust`, and `project_context.py` `_validate_project_id`; the registry, project loader, and registration command are missing. |
-| 6 | Consent before write | Linux x86_64; Linux ARM64; macOS Intel; macOS ARM | At setup and registration, show the proposed trust file and require explicit confirmation; repeat with the user declining, and with confirmation supplied only after the values change. | Declining writes nothing and commits nothing. Changed values require the checks to repeat before write. An absent required value or confirmation refuses `PROJECT_INPUT_REQUIRED`. Repository content cannot approve or set a value. The exact consent record format is UNKNOWN. | Prompt and response classification; resulting presence or absence of state; refusal codes; digest of any written file; no secrets. | Missing. No PR number in the read set. A13.1 registration steps are proposed only. |
-| 7 | No manual JSON editing | Linux x86_64; Linux ARM64; macOS Intel; macOS ARM | Complete install, setup, registration, and diagnostics using only the documented user-facing flow, with no hand editing of the registry, project trust file, route configuration, or worker policy. | The flow completes without hand editing. A deliberately malformed or manually changed file is detected and refused: `PROJECT_REGISTRY_INVALID`, `PROJECT_TRUST_DIGEST_MISMATCH`, `TRUST_SCHEMA_INVALID`, `TRUST_SCHEMA_VERSION_UNSUPPORTED`, `ROUTE_CONFIG_INVALID`, `ROUTE_CONFIG_UNAVAILABLE`, `WORKER_POLICY_AMBIGUOUS`. No refusal code is defined specifically for this scenario. | Full flow transcript; before-and-after file digests; refusal codes for the malformed-file sub-case; artifact version and integrity; platform; no secrets. | Missing. No PR number in the read set. The no-manual-editing property follows from proposed onboarding and parsing, not a merged provider. |
-| 8 | Safe rerun after success and after failure | Linux x86_64; Linux ARM64; macOS Intel; macOS ARM | Repeat a completed registration, then repeat a registration after a failed or interrupted attempt. | A completed key cannot be registered again: `PROJECT_KEY_COLLISION`. Lock contention: `PROJECT_REGISTRY_LOCKED`. An interrupted write leaves only the orphan or temporary file the design permits; llmtool neither adopts nor deletes an orphan, and another key remains possible. Whether a rerun of the same key after interruption can ever complete is UNKNOWN. A malformed registry refuses `PROJECT_REGISTRY_INVALID`. | Registry state and directory entries before and after each attempt; refusal codes; orphan or temporary file presence; artifact version and integrity; platform. | Missing. No PR number in the read set. A13.1 writing rules are proposed. |
-| 9 | Interruption recovery | Linux x86_64; Linux ARM64; macOS Intel; macOS ARM | Interrupt install, setup, registration, and legacy migration at points before the commit and during the write, then restart the product and inspect state. | No partial state is committed. Only the permitted orphan or temporary file remains. A partial or malformed registry refuses `PROJECT_REGISTRY_INVALID`; trust change during the run refuses `TRUST_CHANGED_DURING_RUN`. A migration interrupted before commit leaves the marker unset. A worktree or Task record without a binding is accepted only when `legacy_migration` names the project and the record digest equals the recorded legacy digest; otherwise it refuses `PROJECT_RECORD_UNBOUND`. The concrete interruption points and restart behaviour are UNKNOWN. | State snapshots before and after restart; marker value; registry and trust digests; refusal codes; artifact version and integrity; platform. | Missing. No PR number in the read set. A13.1 interruption rules and the A13.3 interruption/recovery exit evidence are proposed; no recovery implementation is in the read set. |
-| 10 | NOT_TESTED behaviour | Linux x86_64; Linux ARM64; macOS Intel; macOS ARM | Configure a project with zero automated checks, run development, attempt automatic merge, then attempt manual merge with and without recorded authorized human acceptance and independent formal PASS. | The project records `NOT_TESTED` with scope and reason, never an automated PASS. Automatic merge is prohibited. Manual merge requires separately recorded explicit authorized human acceptance for that exact project and head, independent formal PASS, and all applicable mandatory checks, and is allowed only when no required automated check is outstanding. A different or missing head is refused. The refusal code for a prohibited automatic NOT_TESTED merge is UNKNOWN. | `NOT_TESTED` record with scope and reason; exact head; merge decision; authorization record; independent review record; refusal codes; artifact version and integrity; platform. | Missing. No PR number in the read set. The policy is in the A13.0 execution-modes note and the ROADMAP; A13.2 implementation is not present in the read set. |
-| 11 | No credential leakage | Linux x86_64; Linux ARM64; macOS Intel; macOS ARM | Exercise install, setup, registration, doctor, the refusals in rows 1 to 9, and the NOT_TESTED case while capturing all output, logs, and evidence; confirm that no credential value appears. | Output, logs, packaged artifacts, and evidence contain no password, API-key, token, or other credential value. The launcher prints no interpreter path, environment dump, or raw launch diagnostics. Refusals report a code without paths or values. Evidence keeps only screened, non-secret values. The screening procedure and any detector-specific exception are UNKNOWN. | Screened outputs and logs; the screening result; artifact version and integrity; platform; refusal codes; confirmation that evidence fields are non-secret. | Missing. No PR number in the read set. Launcher and design constraints are proposed; no implementation is in the read set. |
-| 12 | Second project | Linux x86_64; Linux ARM64; macOS Intel; macOS ARM | Register a second distinct authorized repository under a second key, select it explicitly, run isolated work, and attempt a cross-project path, repository, Task, and evidence access. | The second key is accepted without a default or inference from the current directory, origin URL, slug, or environment. Selecting without a key refuses `PROJECT_SELECTION_REQUIRED`; an unknown key refuses `PROJECT_NOT_REGISTERED`. Cross-project access refuses `PROJECT_CONTEXT_MISMATCH`, `PROJECT_IDENTITY_COLLISION`, `PROJECT_UNIQUENESS_UNVERIFIED`, or `PROJECT_PERMISSION_DENIED` as applicable. Identical issue and branch numbers do not collide. | Two project keys; registry and trust digests; isolation transcript; refusal codes; artifact version and integrity; platform; no secrets. | Missing. No PR number in the read set. A13.3 and A13.7 describe the requirement; no multi-project implementation is in the read set. |
-| 13 | Update | Linux x86_64; Linux ARM64; macOS Intel; macOS ARM | Update an installed artifact to a new locally packed version, then check the artifact identity and state migration. | The new artifact identity is checked; compatible state migrates; an identity mismatch, missing record, or unreadable record fails closed. A trust update is refused `PROJECT_OPERATION_UNSUPPORTED` until designed. The update mechanism, state-migration rules, and unavailability refusal names are UNKNOWN. | Old and new artifact version, integrity, and digest; platform; migration result; state digests; refusal codes; no secrets. | Missing. No PR number in the read set. Only the A13.6 and A13.7 ROADMAP rows describe update and lifecycle; no implementation is in the read set. |
-| 14 | Rollback | Linux x86_64; Linux ARM64; macOS Intel; macOS ARM | After an update, roll the installed artifact back to the previous packaged version and verify the state. | Project and user data are preserved by default. Incompatible state or a missing artifact record fails closed. Rollback of a committed legacy migration is refused `PROJECT_OPERATION_UNSUPPORTED`. The exact rollback behaviour and its refusal names are UNKNOWN. | Rolled-back version, integrity, and digest; platform; preserved-data inventory in non-secret form; refusal codes. | Missing. No PR number in the read set. A13.6 lists rollback in its exit evidence only; A13.1 leaves migration rollback open (`O7`). |
-| 15 | Uninstall | Linux x86_64; Linux ARM64; macOS Intel; macOS ARM | Uninstall the artifact and inspect the remaining project, trust, and user state. | Project and user data are preserved by default. The exact behaviour, any partial-removal rule, and the refusal names are UNKNOWN. No credential or Owner-specific value is left in a shared or world-readable location. | Artifact version and integrity; platform; before-and-after inventory of preserved data in non-secret form; refusal codes. | Missing. No PR number in the read set. A13.6 lists uninstall in its exit evidence only; no implementation is in the read set. |
+- Platform, `main` commit at start, artifact version and digest, and non-secret
+  command transcripts (exit statuses and output/refusal lines) for Steps 1–7.
+- Project key, Task number, PR, merge commit, start and end times, and
+  confirmation that `NOT_TESTED_AUTO_MERGE_FORBIDDEN`, consent lapse after
+  `project update`, and `PROJECT_CHECK_FAILED` were observed once.
 
-## Missing pieces before the plan can run
+---
 
-Until these pieces exist and a separate run is authorized, this matrix is a
-planning artifact only and proves nothing about the product.
+## R2 — Several AIs, remote Developer host, GitHub checks, second project
 
-1. **Installable artifact provider.** No npm package, locally packed artifact,
-   launcher, install hook, or installation metadata record exists in the read
-   set. A13.4 and the npm launcher note are proposed only.
-2. **Resolved artifact identity.** The source of the observed npm integrity
-   value is open, so a verified artifact-identity match cannot yet be planned
-   as a pass condition. Artifact version and integrity can be recorded, but
-   the binding to the running artifact is UNKNOWN.
-3. **Setup provider and wizard review.** No interactive setup implementation
-   or setup-wizard review is in the read set. A non-interactive setup path is
-   not defined at all.
-4. **Doctor provider.** No doctor module, function, output contract, or
-   refusal vocabulary is named in the read set.
-5. **Registration and consent provider.** The registry, project loader,
-   registration command, consent record, and migration command are proposed
-   in A13.1 only. Existing `trust.py` and `project_context.py` foundations do
-   not supply them.
-6. **Interruption and rerun provider.** No implementation or concrete
-   interruption-point list exists. Adoption of an orphan and rerun of the
-   same key after interruption are undefined.
-7. **NOT_TESTED enforcement.** No merge-gate implementation, record format,
-   or refusal code for a prohibited automatic NOT_TESTED merge is in the read
-   set.
-8. **Second-project isolation provider.** No multi-project implementation or
-   isolation evidence exists in the read set.
-9. **Lifecycle provider.** Update, state migration, rollback, and uninstall
-   have only ROADMAP exit-evidence text. Their command surface, refusal
-   names, and data-preservation rules are missing.
-10. **Credential-leak screening procedure.** The read set states constraints
-    but names no screening method, detector, allowed exception, or evidence
-    format.
-11. **Platform evidence.** No observed result exists for Linux x86_64, Linux
-    ARM64, macOS Intel, or macOS ARM. macOS ACL and case behaviour, and device
-    and inode stability, remain UNKNOWN (`O2`, `O12`).
-12. **Provider status records.** No providing PR number appears in the read
-    set, so every behaviour row is missing rather than in flight. A PR number
-    must be supplied by a source before any row can be marked in flight or
-    merged.
+Covers: several AIs; Developer on a remote host with several hosts and places
+and the full-host setting; GitHub test back end; a second project, isolation
+and equal Issue numbers (with R1's project). Also includes **the removal of a
+project from the list**, plus cross-project, full-host and review refusals
+(tried once here).
+
+### What must be there before
+
+- **R1 completed first** (R2 runs alongside R1's registered project).
+- Second project: a new small private repository made only for R2, authorized
+  for registering, publishing and merging by Owner 2026-12-23 answers 5 and 11
+  on the [readiness page](a13-7-readiness-on-main-2793.md), after the PM
+  confirms its name, place and push/merge rights with the Owner.
+- Both projects use the same GitHub account (Owner 2026-12-23 answer 6); an
+  unregistered account is refused.
+- Remote Developer host(s) with several places and a second host, plus AI CLIs
+  and accounts for several AIs (remote hosts shown for one CLI per Owner
+  2026-12-23 answer 4).
+
+### Steps in order
+
+| # | Step | Page and section with commands | What must be seen to count |
+| --- | --- | --- | --- |
+| 1 | Configure several AIs, remote Developer hosts/places and GitHub test back end | [Install guide draft](../guides/a13-install-guide-draft.md), "Choose models and roles after setup" and "Step 5: Run `llmtool setup`"; [Clean-machine check guide](../guides/a13-4-clean-machine-check.md), Steps 2 and 5 | `llmtool roles` exits `0` for configured routes and Reviewer/Debug roles; `places.json` and `deployment.json` are planned and applied; `llmtool doctor` reports host reachability. |
+| 2 | Register the second project and list both projects | [Running two projects at once](../guides/a13-3-two-project-run.md), "What is needed" and "Before the run" | `llmtool project list` shows both R1's project and the second project in separate non-overlapping folders. |
+| 3 | Start Tasks on both projects concurrently with equal Issue and branch numbers | [Running two projects at once](../guides/a13-3-two-project-run.md), "The run" (steps 1 and 2) | Second Task starts before the first Task merges; identical Issue and branch numbers do not collide; Developer runs on a configured remote host/place. |
+| 4 | Try cross-project, full-host and missing-review refusals once | [Running two projects at once](../guides/a13-3-two-project-run.md), "The run" (step 3); [A13.2 gap](a13-2-gap-on-main-2793.md), section 2; [2026-12-12 inventory](a13-requirements-inventory-20261212.md), section 1.1 | `task advance` with mismatched `LLMTOOL_PROJECT` refuses `PROJECT_CONTEXT_MISMATCH` and changes nothing; a full/unreachable host follows the explicit host setting with no silent fallback; missing formal review (when enabled) refuses `FORMAL_PASS_MISSING` / `PROJECT_REVIEW_POST_UNVERIFIED`. |
+| 5 | Complete both PRs to merge with GitHub checks | [Running two projects at once](../guides/a13-3-two-project-run.md), "The run" (step 4) and "When it counts"; [A13.2 gap](a13-2-gap-on-main-2793.md), "Runs made and rulings, 2026-12-22" (item 5) | Exact-head GitHub checks are read and pass; both PRs merge cleanly with nothing from one project appearing in the other. |
+| 6 | **Remove the second project from the list** | **Open** — no command or page for removing a registered project from `registry.json` is shown in the read pages. | **Open** — expected behaviour and refusal codes are not guessed; record as open until designed/merged. |
+
+### Evidence to record for R2
+
+- `main` commit at start, both project keys, both Task numbers, both PRs, both
+  merge commits, start and end times, remote host/place outcome, and the
+  observed `PROJECT_CONTEXT_MISMATCH` and other named refusals (no GitHub
+  account name and no private path).
+
+---
+
+## R3 — Remote test back end, update, rollback and uninstall
+
+Covers: remote test back end; npm update, rollback (including an interrupted
+upgrade) and uninstall.
+
+### What must be there before
+
+- A clean user account on a supported platform with Python 3.9+, Node.js/npm
+  and an authorized repository and GitHub sign-in ([Clean-machine check guide](../guides/a13-4-clean-machine-check.md), "Rules before you start").
+- User-owned remote test host/backend settings (exact remote test provider is
+  **open** in the read pages).
+- Two versions of the npm package (either two locally packed tarballs or
+  published versions once #3182 release decisions are complete).
+
+### Steps in order
+
+| # | Step | Page and section with commands | What must be seen to count |
+| --- | --- | --- | --- |
+| 1 | Pack, install and set up with the remote test back end | [Clean-machine check guide](../guides/a13-4-clean-machine-check.md), Steps 1 and 2; [Install guide draft](../guides/a13-install-guide-draft.md), "Step 5: Run `llmtool setup`" | Package installs cleanly; `setup` configures `remote` test location; `llmtool doctor` reports ready. |
+| 2 | Run one real Issue to merged PR with the remote test back end | [A13.2 gap](a13-2-gap-on-main-2793.md), "Missing glue" item 4 and section 3 item 4 | **Open** — remote test runner and merge-gate adapter are not yet implemented (`task_advance.py`, `project_check_step.py` and `check_evidence_assembly.py` refuse `remote` checks). |
+| 3 | Back up per-user files and update to the newer package version | [Install guide draft](../guides/a13-install-guide-draft.md), "Updating and going back to an earlier version" ("To update") | `llmtool lifecycle backup` creates a verified 12-file backup set; `npm install` updates only the package tree and `bin` link; `llmtool doctor` and `llmtool lifecycle inventory` succeed. |
+| 4 | Try an interrupted upgrade and its write-gate refusals once | [Install guide draft](../guides/a13-install-guide-draft.md), "If an upgrade was interrupted" | Unverified/partial install tree refuses write commands (`setup --apply`, `project register`, `project update`, `lifecycle backup/restore`, `consent grant/revoke`, `task` writes) with `LLMTOOL_ARTIFACT_*`, while read-only commands (`doctor`, `roles`, `uninstall-report`, `lifecycle inventory/check`, `setup --plan`) still run. |
+| 5 | Roll back to the earlier package version and restore the backup | [Install guide draft](../guides/a13-install-guide-draft.md), "Updating and going back to an earlier version" ("To go back to an earlier version") | Reinstalling the earlier version with `npm install`, verifying with `llmtool lifecycle check`, and running `llmtool lifecycle restore` restores the 12 per-user files while keeping `registry.json` projects (`the list of projects was kept`). |
+| 6 | Run `uninstall-report` and uninstall the package | [Clean-machine check guide](../guides/a13-4-clean-machine-check.md), Step 7; [Install guide draft](../guides/a13-install-guide-draft.md), "Uninstalling" | `llmtool uninstall-report` exits `0` and lists kept data directories and metadata; `npm uninstall` removes only the package tree and command link and leaves per-user config, `projects/` and state intact. |
+
+### Evidence to record for R3
+
+- Platform, `main` commit, old and new package versions/digests, backup folder
+  path (redacted), `LLMTOOL_ARTIFACT_*` refusal output, `lifecycle check` and
+  `lifecycle restore` output, `uninstall-report` output, and before/after
+  inventory of preserved per-user files (no secrets or home paths).
+
+---
+
+## What still stops each run
+
+Items marked **Code**, **Owner**, **Provide** or **Earlier run**, reflecting
+current `main` (including the 2026-12-22 corrections and 2026-12-23 Owner
+answers on the [readiness page](a13-7-readiness-on-main-2793.md), [A13.2 gap](a13-2-gap-on-main-2793.md), and [A13.6 gap](a13-6-gap-on-main-2793.md)):
+
+### R1
+
+1. **Code:** `NOT_TESTED` (`checks: []`) wiring in `task_advance.py` and
+   `project_merge_decision.py` ([A13.2 gap](a13-2-gap-on-main-2793.md), section 3
+   item 1) so a zero-check project can publish its PR and hit
+   `NOT_TESTED_AUTO_MERGE_FORBIDDEN` at the merge gate.
+2. **Code:** A13.5 gap pieces 2 and 4 ([readiness page](a13-7-readiness-on-main-2793.md),
+   section 3); `opencode` and `agy` sign-in settings source remains **open**
+   with the Advisor (Owner 2026-12-23 answer 3; `gw-agent` stays paused in v1).
+   A dedicated single-project installed-tree end-to-end guide and any separate
+   `NOT_TESTED` validation-run command remain **open**.
+3. **Provide:** a clean supported machine (macOS verification is still open),
+   different user home, authorized repository, GitHub sign-in, and the user's
+   `claude` CLI and account.
+4. **Earlier run:** none.
+
+### R2
+
+1. **Code:** A13.3 gap pieces 4, 5, 6 and 7 as tracked on the
+   [readiness page](a13-7-readiness-on-main-2793.md) (PR #4812 merged for two
+   projects in a test; account check of piece 5 and full multi-project
+   isolation remain open) and A13.5 gap pieces 2, 4, 5 and 6 (remote Developer
+   host with several places and second host, several AIs).
+2. **Code:** project removal from the registered list (`registry.json`) has no
+   command or guide section in the read pages (**open**).
+3. **Owner / Provide:** PM confirms the second private repository's name, place
+   and push/merge rights with the Owner before creation (Owner 2026-12-23
+   answer 11); clean home, GitHub sign-in, remote Developer hosts with several
+   places and a second host, and AI CLIs/accounts for several AIs.
+4. **Earlier run:** **R1** must complete first, because R2 runs alongside R1's
+   project.
+
+### R3
+
+1. **Code:** `remote` test back end runner and merge-gate adapter
+   ([A13.2 gap](a13-2-gap-on-main-2793.md), section 3 item 4 — currently
+   refused by `task_advance.py`, `project_check_step.py` and
+   `check_evidence_assembly.py`).
+2. **Code:** clean-export helper, publication preflight, remaining owner literals
+   in allowlisted files, and non-placeholder `package.json` metadata
+   ([A13.6 gap](a13-6-gap-on-main-2793.md), section 3 — `npm install`/
+   `uninstall` + `lifecycle backup`/`check`/`restore` are already on `main`,
+   and MIT licence is chosen for the release step).
+3. **Owner / Provide:** #3182 release decisions still open (public repo name,
+   npm package name and initial version, visibility, export authorization,
+   publishing rights and release GO); clean supported machine, different user
+   home, authorized repository, GitHub sign-in and user-owned remote test
+   backend.
+4. **Earlier run:** none named by the inventory for R3 (testing with a
+   published npm package waits on #3182 release GO).
