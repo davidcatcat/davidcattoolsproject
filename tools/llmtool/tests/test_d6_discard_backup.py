@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -143,28 +144,47 @@ class D6DiscardBackupTests(unittest.TestCase):
             "https://github.com/davidcatcat/davidcattoolsproject/issues/1256"
             "#issuecomment-6733583539"
         )
+        other_url = (
+            "https://github.com/example-owner/example-repo/issues/42"
+            "#issuecomment-7"
+        )
         bundle_path = str(self.bundle)
         valid_value = f"x-task={url},{bundle_path},{self.digest}"
-        self.assertEqual(
-            lifecycle._parse_owner_approved_discard([valid_value]),
-            {"x-task": (url, bundle_path, self.digest)},
-        )
+        with patch.object(lifecycle, "_load_trust",
+                          return_value={"slug": "davidcatcat/davidcattoolsproject"}):
+            self.assertEqual(
+                lifecycle._parse_owner_approved_discard([valid_value]),
+                {"x-task": (url, bundle_path, self.digest)},
+            )
 
-        invalid_cases = [
-            f"x-task={url},relative.bundle,{self.digest}",
-            f"x-task=https://github.com/other/davidcattoolsproject/issues/1256#issuecomment-6733583539,{bundle_path},{self.digest}",
-            f"x-task={url},{bundle_path},{self.digest[:-1]}",
-            f"X={url},{bundle_path},{self.digest}",
-            f"x-task={url},{bundle_path}",
-        ]
-        for invalid_value in invalid_cases:
+            invalid_cases = [
+                f"x-task={other_url},{bundle_path},{self.digest}",
+                f"x-task={url},relative.bundle,{self.digest}",
+                f"x-task=https://github.com/other/davidcattoolsproject/issues/1256#issuecomment-6733583539,{bundle_path},{self.digest}",
+                f"x-task={url},{bundle_path},{self.digest[:-1]}",
+                f"X={url},{bundle_path},{self.digest}",
+                f"x-task={url},{bundle_path}",
+            ]
+            for invalid_value in invalid_cases:
+                with self.assertRaises(lifecycle.LifecycleError) as caught:
+                    lifecycle._parse_owner_approved_discard([invalid_value])
+                self.assertEqual(caught.exception.code, "D6_TASK_INPUT_INVALID")
+
             with self.assertRaises(lifecycle.LifecycleError) as caught:
-                lifecycle._parse_owner_approved_discard([invalid_value])
+                lifecycle._parse_owner_approved_discard([valid_value, valid_value])
             self.assertEqual(caught.exception.code, "D6_TASK_INPUT_INVALID")
 
-        with self.assertRaises(lifecycle.LifecycleError) as caught:
-            lifecycle._parse_owner_approved_discard([valid_value, valid_value])
-        self.assertEqual(caught.exception.code, "D6_TASK_INPUT_INVALID")
+        # Synthetic second repository: accepted under its own trust, refused under the other.
+        other_value = f"x-task={other_url},{bundle_path},{self.digest}"
+        with patch.object(lifecycle, "_load_trust",
+                          return_value={"slug": "example-owner/example-repo"}):
+            self.assertEqual(
+                lifecycle._parse_owner_approved_discard([other_value]),
+                {"x-task": (other_url, bundle_path, self.digest)},
+            )
+            with self.assertRaises(lifecycle.LifecycleError) as caught:
+                lifecycle._parse_owner_approved_discard([valid_value])
+            self.assertEqual(caught.exception.code, "D6_TASK_INPUT_INVALID")
 
 
 if __name__ == "__main__":

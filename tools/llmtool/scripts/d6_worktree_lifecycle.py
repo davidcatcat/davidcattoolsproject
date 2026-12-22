@@ -412,6 +412,15 @@ def _retain_release_re(trust):
         "|".join(str(issue) for issue in issues) + r")#issuecomment-[0-9]+\Z")
 
 
+def _discard_re(trust):
+    """Owner approval comment URLs accepted by --owner-approved-discard, from trust."""
+    slug = trust.get("slug") if isinstance(trust, dict) else None
+    if type(slug) is not str or not slug:
+        _fail("TRUST_SCHEMA_INVALID")
+    return re.compile(
+        r"https://github\.com/" + re.escape(slug) + r"/issues/[0-9]+#issuecomment-[0-9]+\Z")
+
+
 # A git lock or a stuck filesystem must not hang a read-only lookup forever.
 # Commands that change the repository (worktree add/lock) and the environment
 # bootstrap (a venv and wheel install) are not timed: they can legitimately
@@ -3810,29 +3819,24 @@ def release_retained_records(*, canonical_root, approvals, workspace_root=None):
         os.close(lock_fd)
 
 
-OWNER_APPROVED_RETAIN_RELEASE_RE = re.compile(
-    r"https://github\.com/davidcatcat/davidcattoolsproject/issues/(?:289|529)"
-    r"#issuecomment-[0-9]+\Z")
-
-
 # #1331: an Owner-approved discard of an unpublished D6 head needs a verified,
 # private Git bundle backup under BACKUP_ROOT. Backups are only read, never removed.
-# Same repository comment URL form as the retain release, on any Issue.
-OWNER_APPROVED_DISCARD_RE = re.compile(
-    OWNER_APPROVED_RETAIN_RELEASE_RE.pattern.replace("(?:289|529)", "[0-9]+"))
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 BACKUP_ROOT = Path("~/.local/state/llmtool/backups")
 
 
-def _parse_owner_approved_discard(values):
+def _parse_owner_approved_discard(values, trust=None):
     """Map TASK_ID=APPROVAL_URL,BUNDLE_PATH,SHA256 values to (url, path, digest)."""
+    if not values:
+        return {}
+    approval_re = _discard_re(_load_trust() if trust is None else trust)
     approvals = {}
-    for value in values or []:
+    for value in values:
         task_id, separator, rest = value.partition("=")
         parts = rest.split(",")
         if (not separator or not TASK_ID_RE.fullmatch(task_id or "") or
                 task_id in approvals or len(parts) != 3 or
-                not OWNER_APPROVED_DISCARD_RE.fullmatch(parts[0]) or
+                not approval_re.fullmatch(parts[0]) or
                 not os.path.isabs(parts[1]) or not SHA256_RE.fullmatch(parts[2])):
             _stop("D6_TASK_INPUT_INVALID")
         approvals[task_id] = tuple(parts)
@@ -3892,13 +3896,14 @@ def _verify_discard_backup(canonical_root, head, bundle, digest, backup_root=Non
     return None
 
 
-def _parse_owner_approved_retain_release(values):
+def _parse_owner_approved_retain_release(values, trust=None):
+    approval_re = _retain_release_re(_load_trust() if trust is None else trust)
     approvals = {}
     for value in values or []:
         task_id, separator, approval = value.partition("=")
         if (not separator or not TASK_ID_RE.fullmatch(task_id or "") or
                 task_id in approvals or
-                not OWNER_APPROVED_RETAIN_RELEASE_RE.fullmatch(approval)):
+                not approval_re.fullmatch(approval)):
             _stop("D6_TASK_INPUT_INVALID")
         approvals[task_id] = approval
     if not approvals:
@@ -3914,13 +3919,15 @@ def owner_approved_retain_release(*, canonical_root, approvals, execute=False,
     result, including a symlink or an unreadable path, is refused. This is a
     dry run unless ``execute`` is true.
     """
-    if (type(approvals) is not dict or not approvals or
-            any(not TASK_ID_RE.fullmatch(task_id or "") or
-                type(approval) is not str or
-                not OWNER_APPROVED_RETAIN_RELEASE_RE.fullmatch(approval)
-                for task_id, approval in approvals.items())):
-        _stop("D6_TASK_INPUT_INVALID")
     trust = _load_trust()
+    if type(approvals) is not dict or not approvals:
+        _stop("D6_TASK_INPUT_INVALID")
+    approval_re = _retain_release_re(trust)
+    if any(not TASK_ID_RE.fullmatch(task_id or "") or
+           type(approval) is not str or
+           not approval_re.fullmatch(approval)
+           for task_id, approval in approvals.items()):
+        _stop("D6_TASK_INPUT_INVALID")
     if workspace_root is None:
         workspace_root = trust["tasks_root"]
     workspace_root = Path(workspace_root)
@@ -3949,7 +3956,10 @@ def owner_approved_retain_release(*, canonical_root, approvals, execute=False,
             _stop("D6_REGISTRY_LOCK_UNAVAILABLE")
     try:
         if execute:
-            _recheck_trust_after_lock(trust)
+            trust = _recheck_trust_after_lock(trust)
+            approval_re = _retain_release_re(trust)
+            if any(not approval_re.fullmatch(approval) for approval in approvals.values()):
+                _stop("D6_TASK_INPUT_INVALID")
         results = []
         for task_id, approval in sorted(approvals.items()):
             record_path = registry / (task_id + ".json")
@@ -4109,7 +4119,9 @@ def _project_main(args):
             squash_evidence=_parse_squash_evidence(args.squash_evidence),
             train_evidence=_parse_train_evidence(args.train_evidence),
             reviewed_pr_evidence=_parse_reviewed_pr_evidence(args.reviewed_pr_evidence),
-            owner_discard=_parse_owner_approved_discard(args.owner_approved_discard),
+            owner_discard=_parse_owner_approved_discard(
+                args.owner_approved_discard,
+                _selected_project(args.project) if args.owner_approved_discard else None),
             project=args.project) else 1
     if (args.execute_approved_retire or args.squash_evidence or args.train_evidence or
             args.reviewed_pr_evidence or args.discard_uncommitted or
@@ -4166,7 +4178,8 @@ def _main(argv=None):
     parser.add_argument("--owner-approved-retain-release", action="append",
                         metavar="TASK_ID=OWNER_COMMENT_URL",
                         help="release an absent RETAIN_BLOCKED record with an Owner approval "
-                             "comment URL from issue 289 or 529 (repeatable); dry run by "
+                             "comment URL from an issue in trust.json "
+                             "approval_refs.retain_release_issues (repeatable); dry run by "
                              "default, --execute-approved-retire applies it")
     parser.add_argument("--discard-uncommitted", action="append", metavar="TASK_ID",
                         help="Owner-approved: discard this retire task's tracked and "
@@ -4300,7 +4313,7 @@ def _main(argv=None):
                 reviewed_pr_evidence=_parse_reviewed_pr_evidence(
                     args.reviewed_pr_evidence),
                 owner_discard=_parse_owner_approved_discard(
-                    args.owner_approved_discard)) else 1
+                    args.owner_approved_discard, trust)) else 1
         if args.reconcile_registry or args.execute_approved_reconcile:
             if (args.retire_task_id is not None or args.execute_approved_retire or
                     args.squash_evidence or args.train_evidence or
@@ -4345,7 +4358,7 @@ def _main(argv=None):
             return 0 if owner_approved_retain_release(
                 canonical_root=args.repo_root,
                 approvals=_parse_owner_approved_retain_release(
-                    args.owner_approved_retain_release),
+                    args.owner_approved_retain_release, trust),
                 execute=args.execute_approved_retire) else 1
         if (args.execute_approved_retire or args.squash_evidence or args.train_evidence or
                 args.reviewed_pr_evidence or

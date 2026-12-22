@@ -76,7 +76,7 @@ class D6RetireTests(unittest.TestCase):
             "repository": {"slug": "davidcatcat/davidcattoolsproject",
                            "allowed_origins": [
                                "git@github.com:davidcatcat/davidcattoolsproject.git"],
-                           "approval_refs": {}},
+                           "approval_refs": {"retain_release_issues": [289, 529]}},
             "ci_trust": {}, "tools": {},
         }), encoding="utf-8")
         trust_path.chmod(0o600)
@@ -959,6 +959,74 @@ class D6RetireTests(unittest.TestCase):
         self.assertFalse(payload["execute"])
         self.assertEqual(payload["records"][0]["result"], "RELEASE_READY")
         self.assertEqual(self._record("owner-cli-task"), before)
+
+    def test_owner_approved_retain_release_requires_trust_issue_list(self):
+        self._retain_blocked_absent("owner-no-issues-task")
+        before = self._record("owner-no-issues-task")
+        self._edit_trust(lambda value: value["repository"].update(approval_refs={}))
+        with self.assertRaises(lifecycle.TrustError) as caught:
+            lifecycle._parse_owner_approved_retain_release(
+                ["owner-no-issues-task=" + OWNER_APPROVED_RETAIN_URL])
+        self.assertEqual(caught.exception.code, "TRUST_SCHEMA_INVALID")
+        with self.assertRaises(lifecycle.TrustError) as caught:
+            self._release_retain(
+                {"owner-no-issues-task": OWNER_APPROVED_RETAIN_URL}, execute=True)
+        self.assertEqual(caught.exception.code, "TRUST_SCHEMA_INVALID")
+        self.assertEqual(self._record("owner-no-issues-task"), before)
+
+    def test_owner_approved_links_follow_trust_repository_and_issues(self):
+        self._retain_blocked_absent("second-repo-retain")
+        second_slug = "example-owner/example-repo"
+        second_retain_url = (
+            f"https://github.com/{second_slug}/issues/77#issuecomment-1234567890"
+        )
+        second_discard_url = (
+            f"https://github.com/{second_slug}/issues/99#issuecomment-1234567890"
+        )
+        first_discard_url = OWNER_APPROVED_RETAIN_URL.replace("/issues/529", "/issues/1256")
+        bundle_path, digest = self._make_discard_bundle("second-repo-retain")
+
+        # Under the first repository's trust, the second repository's URLs are refused.
+        with self.assertRaises(lifecycle.LifecycleError) as caught:
+            lifecycle._parse_owner_approved_retain_release(
+                ["second-repo-retain=" + second_retain_url])
+        self.assertEqual(caught.exception.code, "D6_TASK_INPUT_INVALID")
+        with self.assertRaises(lifecycle.LifecycleError) as caught:
+            lifecycle._parse_owner_approved_discard(
+                [f"second-repo-retain={second_discard_url},{bundle_path},{digest}"])
+        self.assertEqual(caught.exception.code, "D6_TASK_INPUT_INVALID")
+
+        # Under the synthetic second repository's trust, its own URLs are accepted
+        # and the first repository's URLs are refused.
+        self._edit_trust(lambda value: value["repository"].update(
+            slug=second_slug,
+            allowed_origins=[f"git@github.com:{second_slug}.git"],
+            approval_refs={"retain_release_issues": [77]},
+        ))
+        self.assertEqual(
+            lifecycle._parse_owner_approved_retain_release(
+                ["second-repo-retain=" + second_retain_url]),
+            {"second-repo-retain": second_retain_url},
+        )
+        self.assertEqual(
+            lifecycle._parse_owner_approved_discard(
+                [f"second-repo-retain={second_discard_url},{bundle_path},{digest}"]),
+            {"second-repo-retain": (second_discard_url, bundle_path, digest)},
+        )
+        with self.assertRaises(lifecycle.LifecycleError) as caught:
+            lifecycle._parse_owner_approved_retain_release(
+                ["second-repo-retain=" + OWNER_APPROVED_RETAIN_URL])
+        self.assertEqual(caught.exception.code, "D6_TASK_INPUT_INVALID")
+        with self.assertRaises(lifecycle.LifecycleError) as caught:
+            lifecycle._parse_owner_approved_discard(
+                [f"second-repo-retain={first_discard_url},{bundle_path},{digest}"])
+        self.assertEqual(caught.exception.code, "D6_TASK_INPUT_INVALID")
+
+        ok, (line,) = self._release_retain(
+            {"second-repo-retain": second_retain_url}, execute=True)
+        self.assertTrue(ok, line)
+        self.assertEqual(line["result"], "RETIRED_EXTERNALLY")
+        self.assertEqual(line["approval_ref"], second_retain_url)
 
     def _make_discard_bundle(self, task_id):
         bundle_path = self.backup_root / (task_id + ".bundle")
