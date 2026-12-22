@@ -6,9 +6,9 @@ retries one passes the text to the repair function as pm_guidance. Any other
 step, a review repair included, refuses ADVANCE_GUIDANCE_NOT_TEST_REPAIR before
 any write and takes no step; the plan gives the same answer without a write.
 A completion step with no repair claim on the head runs and records as without
-the option; only a failed completion test it routes to a repair gets the text,
-any other outcome stops with that code, and the plan says the use depends on
-the completion step. A text the repair function refuses is refused with its
+the option; the repair of a failed completion test or a failed required check
+it opens gets the text, any answer without a repair adds that code and says the
+text was not used, and the plan says the use depends on the completion step. A text the repair function refuses is refused with its
 own code.
 
 Every record, GitHub read, completion run and repair call is synthetic. No test
@@ -234,51 +234,67 @@ class AdvanceGuidanceTests(unittest.TestCase):
         complete.assert_called_once()
         self.assertEqual(store.writes, [])
 
-    def completion_outcome(self, completion, *, guidance):
-        """(advance answer, completion run, repair, CI route) of one completion run."""
+    def completion_outcome(self, completion, *, guidance, repair=None, capacity=None):
+        """(advance answer, completion run, repair) of one completion run.
+
+        A failed required check is the Mac check; capacity is the answer of the
+        missing-machine check when it is not an ordinary failure.
+        """
         record = completion3494.AdvanceRoutingTests.record(None)
-        repair = Mock(return_value={'state': 'DISPATCHED'})
+        repair = repair or Mock(return_value={'state': 'DISPATCHED'})
         store, kwargs = self.completion_kwargs(record, repair, None)
         kwargs['run_task_complete_call'] = complete = self.completing(store, completion)
         if guidance is not None:
             kwargs['test_repair_guidance'] = guidance
-        route = Mock(return_value=('CI_FAILED', [], {'repair': 'sent'}))
+        mac_run = dict(advance_fixture.check_run(conclusion='failure'),
+                       name=task_advance._default_ci_profile().macos_check)
         with contextlib.ExitStack() as held:
             for item in self.completion_patches(
-                    lambda: patch.object(task_advance, '_route_ci_failure', route),
                     lambda: patch.object(task_advance, '_newest_check_run',
-                                         return_value={'id': 1})):
+                                         return_value=mac_run),
+                    lambda: patch.object(task_advance, '_mac_capacity_check',
+                                         return_value=capacity or ('NOT_CAPACITY', None))):
                 held.enter_context(item())
             result = task_advance.advance(**kwargs)
         self.assertEqual(store.writes, [])
-        return result, complete, repair, route
+        complete.assert_called_once()
+        return result, repair
 
-    def test_completion_run_with_no_test_repair_stops_with_the_code(self):
-        not_used = {'kind': 'COMPLETION_TEST', 'used': False, 'completion_step_ran': True,
-                    'note': task_advance.GUIDANCE_NOT_USED_NOTE}
-        with self.subTest('completion passes'):
-            outcome = {'state': 'PM_EVIDENCE_READY', 'missing_gates': []}
-            plain, *_ = self.completion_outcome(outcome, guidance=None)
-            result, complete, repair, _route = self.completion_outcome(
-                outcome, guidance=GUIDANCE)
-            # Run and recorded as without the option; only the stop is added.
-            self.assertEqual(result, dict(plain, codes=[*plain['codes'], REFUSED],
-                                          test_repair_guidance=not_used))
-            complete.assert_called_once()
-            repair.assert_not_called()
-        with self.subTest('a required check failed: no CI repair is routed'):
-            outcome = {'state': 'BLOCKED', 'missing_gates': ['REQUIRED_CI_FAILED']}
-            plain, _complete, _repair, plain_route = self.completion_outcome(
-                outcome, guidance=None)
-            plain_route.assert_called_once()
-            result, complete, repair, route = self.completion_outcome(
-                outcome, guidance=GUIDANCE)
-            self.assertEqual((result['step'], result['codes']),
-                             ('CI_FAILED', ['REQUIRED_CI_FAILED', REFUSED]))
-            self.assertEqual(result['test_repair_guidance'], not_used)
-            complete.assert_called_once()
-            route.assert_not_called()
-            repair.assert_not_called()
+    CHECK_FAILED = {'state': 'BLOCKED', 'missing_gates': ['REQUIRED_CI_FAILED']}
+
+    def test_completion_run_with_a_failed_check_opens_its_repair_with_the_guidance(self):
+        plain, plain_repair = self.completion_outcome(self.CHECK_FAILED, guidance=None)
+        result, repair = self.completion_outcome(self.CHECK_FAILED, guidance=GUIDANCE)
+        self.assertEqual((plain['step'], plain['codes']), ('CI_FAILED', []))
+        self.assertNotIn('pm_guidance', plain_repair.call_args.kwargs)
+        self.assertEqual(result, dict(plain, test_repair_guidance={
+            'kind': 'REQUIRED_CHECK', 'used': True, 'completion_step_ran': True}))
+        call = self.assert_guided(repair, 'ci_failure')
+        self.assertIsNone(call['retry_claim_id'])
+
+    def test_completion_run_with_no_test_repair_says_the_guidance_was_not_used(self):
+        refusal = task_advance.LLMToolError('refused')
+        refusal.review_repair_code = 'REPAIR_LIMIT_REACHED'
+        rerun = ('RERUN_PENDING', ('WAITING_CI', ['MAC_CI_RERUN_PENDING'], None))
+        passed = {'state': 'PM_EVIDENCE_READY', 'missing_gates': []}
+        for label, outcome, options, calls in (
+                ('completion passes', passed, {}, 0),
+                ('machine missing, the check is run again', self.CHECK_FAILED,
+                 {'capacity': rerun}, 0),
+                ('the repair call refuses before a claim', self.CHECK_FAILED,
+                 {'repair': Mock(side_effect=refusal)}, 1)):
+            with self.subTest(label):
+                plain, _repair = self.completion_outcome(outcome, guidance=None, **options)
+                if 'repair' in options:
+                    options['repair'].reset_mock()
+                result, repair = self.completion_outcome(outcome, guidance=GUIDANCE, **options)
+                # Run, recorded and routed as without the option; only the
+                # statement that the text was not used is added.
+                self.assertEqual(result, dict(
+                    plain, codes=[*plain['codes'], REFUSED], test_repair_guidance={
+                        'kind': 'COMPLETION_TEST', 'used': False, 'completion_step_ran': True,
+                        'note': task_advance.GUIDANCE_NOT_USED_NOTE}))
+                self.assertEqual(repair.call_count, calls)
 
     def test_completion_test_repair_retry_carries_the_guidance(self):
         answered = completion3494._adv_identity(
@@ -434,7 +450,7 @@ class GuidanceReachesClaimAndPacketTests(unittest.TestCase):
         self.assertEqual(claim['pm_guidance']['sha256'],
                          hashlib.sha256(GUIDANCE.encode('utf-8')).hexdigest())
         self.assertEqual(sent[0]['packet']['pm_guidance'], GUIDANCE)
-        self.assertEqual(delivered, [True])
+        self.assertEqual(delivered, ['REMOTE_TEST'])
 
 
 class CommandOptionTests(unittest.TestCase):

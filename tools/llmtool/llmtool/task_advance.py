@@ -11821,18 +11821,18 @@ ADVANCE_GUIDANCE_NOT_TEST_REPAIR = 'ADVANCE_GUIDANCE_NOT_TEST_REPAIR'
 TEST_REPAIR_KIND_REMOTE = 'REMOTE_TEST'
 TEST_REPAIR_KIND_CI = 'REQUIRED_CHECK'
 TEST_REPAIR_KIND_COMPLETION = 'COMPLETION_TEST'
-_TEST_FAILURE_ARGS = ('remote_test_receipt', 'ci_failure', 'completion_test_failure')
+# The repair_review argument that makes a call a test repair, and its kind.
+_TEST_FAILURE_KINDS = {'remote_test_receipt': TEST_REPAIR_KIND_REMOTE,
+                       'ci_failure': TEST_REPAIR_KIND_CI,
+                       'completion_test_failure': TEST_REPAIR_KIND_COMPLETION}
 # Set only by a guidance plan pass; a plan without guidance never records anything.
 _TEST_REPAIR_PROBE = contextvars.ContextVar('llmtool_test_repair_probe', default=None)
-# Set only by an advance with guidance whose step is a completion run with no
-# repair claim on the head: the completion step runs and records as without
-# the option, then routes nothing but a failed completion test to a repair.
-_GUIDANCE_AFTER_COMPLETION = contextvars.ContextVar(
-    'llmtool_guidance_after_completion', default=False)
 GUIDANCE_DEPENDS_NOTE = ('Whether the guidance is used depends on the completion step: '
-                         'only a failed completion test it routes to a repair uses it.')
-GUIDANCE_NOT_USED_NOTE = ('The completion step ran; the guidance was not used for a test '
-                          'repair. Run task advance again without --test-repair-guidance.')
+                         'only a failed completion test or a failed required check that it '
+                         'routes to a repair uses it.')
+GUIDANCE_NOT_USED_NOTE = ('This advance opened or retried no test repair, so the guidance was '
+                          'not used. Give --test-repair-guidance again only on an advance '
+                          'that may open a test repair.')
 
 
 def _probe_test_repair(kind, retry, *, depends=False):
@@ -11873,15 +11873,39 @@ def _planned_test_repair(result, probe):
             'depends_on_completion_step': probe.get('depends') is True}
 
 
-def _with_test_repair_guidance(invoke, guidance, delivered, kinds=_TEST_FAILURE_ARGS):
-    """Pass guidance to a test-repair call of kinds only; any other repair call refuses."""
+def _guided_claims(store, task_id, guidance):
+    """The repair Task ids of the Task's claims that carry this guidance text, or None."""
+    digest = hashlib.sha256(guidance.encode('utf-8')).hexdigest()
+    try:
+        claims = store.get(task_id).get('review_repair_claims') or []
+        return {claim['repair_task_id'] for claim in claims
+                if (claim.get('pm_guidance') or {}).get('sha256') == digest}
+    except Exception:
+        return None
+
+
+def _with_test_repair_guidance(invoke, guidance, delivered, guided_claims=None):
+    """Pass guidance to a test-repair call only; any other repair call refuses.
+
+    delivered gets the kind of the test repair. With guided_claims (a reader of
+    the claims that carry the text), a repair call that refuses and leaves no
+    new such claim opened no repair, so its kind is taken out again.
+    """
     def call(**kwargs):
-        if all(kwargs.get(name) is None for name in kinds):
+        kind = next((kind for name, kind in _TEST_FAILURE_KINDS.items()
+                     if kwargs.get(name) is not None), None)
+        if kind is None:
             error = LLMToolError('Advance guidance refused; details omitted')
             error.review_repair_code = ADVANCE_GUIDANCE_NOT_TEST_REPAIR
             raise error
-        delivered.append(True)
-        return invoke(**dict(kwargs, pm_guidance=guidance))
+        before = None if guided_claims is None else guided_claims()
+        delivered.append(kind)
+        try:
+            return invoke(**dict(kwargs, pm_guidance=guidance))
+        except Exception:
+            if guided_claims is not None and guided_claims() == before:
+                delivered.pop()
+            raise
     return call
 
 
@@ -12417,11 +12441,12 @@ def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
     to that repair call as pm_guidance; otherwise the call refuses
     ADVANCE_GUIDANCE_NOT_TEST_REPAIR before any write and takes no step.
     When the step is a completion run with no repair claim on the head, whether
-    it ends in a test repair is known only after it runs: it runs and records as
-    without the option, and only a failed completion test routed to a repair in
-    this call gets the text. Any other outcome stops there with
-    ADVANCE_GUIDANCE_NOT_TEST_REPAIR (no CI-failure routing or other further
-    step), and test_repair_guidance in the answer says the completion step ran.
+    it ends in a test repair is known only after it runs: it runs, records and
+    routes a failure as without the option, and the repair of a failed
+    completion test or a failed required check opened or retried in this call
+    gets the text. When no repair is opened the answer also carries
+    ADVANCE_GUIDANCE_NOT_TEST_REPAIR; test_repair_guidance in the answer says
+    whether the text was used, for which kind, and that the completion step ran.
     """
     if owner_acceptance is not None and not merge:
         # An Owner acceptance is only for a merge; refuse before anything runs.
@@ -12437,6 +12462,21 @@ def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
             return _advance_refused(task_id, code)
     store = TaskStore() if store is None else store
     delivered, completion_ran, after_completion = [], [], False
+
+    def say_guidance_use(result):
+        # #4295: say whether the completion step ran and the text was used.
+        codes = result['codes'] if type(result.get('codes')) is list else None
+        if not delivered and codes is not None and ADVANCE_GUIDANCE_NOT_TEST_REPAIR not in codes:
+            # The plan pass named a test repair but this step opened none; the
+            # result says the guidance was not used.
+            result = dict(result, codes=[*codes, ADVANCE_GUIDANCE_NOT_TEST_REPAIR])
+        if after_completion:
+            result = dict(result, test_repair_guidance={
+                'kind': delivered[-1] if delivered else TEST_REPAIR_KIND_COMPLETION,
+                'used': bool(delivered), 'completion_step_ran': bool(completion_ran),
+                **({} if delivered else {'note': GUIDANCE_NOT_USED_NOTE})})
+        return result
+
     with contextlib.ExitStack() as held:
         lease = getattr(store, 'advance_lease', None)
         if callable(lease):
@@ -12462,8 +12502,8 @@ def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
             after_completion = test_repair['depends_on_completion_step']
             repair_review_call = _with_test_repair_guidance(
                 repair_review_call or review_repair.repair_review, guidance, delivered,
-                kinds=(('completion_test_failure',) if after_completion else
-                       _TEST_FAILURE_ARGS))
+                guided_claims=((lambda: _guided_claims(store, task_id, guidance))
+                               if after_completion else None))
             if after_completion:
                 complete_call = options.get('run_task_complete_call')
 
@@ -12473,8 +12513,6 @@ def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                     return invoke(args, store=store)
 
                 options['run_task_complete_call'] = run_task_complete_call
-                held.callback(_GUIDANCE_AFTER_COMPLETION.reset,
-                              _GUIDANCE_AFTER_COMPLETION.set(True))
         guard = _external_action_guard(store, task_id)
         ack_context = {}
         try:
@@ -12501,20 +12539,10 @@ def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
         except test_place_selection.SettingsFilesRetired as exc:
             return _advance_refused(task_id, exc.code)
         except _ExternalActionRefused as refused:
-            return _advance_refused(task_id, refused.code)
-        if (guidance is not None and not delivered and type(result) is dict and
-                type(result.get('codes')) is list and
-                ADVANCE_GUIDANCE_NOT_TEST_REPAIR not in result['codes']):
-            # #4295: the plan pass named a test repair but this step reached none;
-            # the result says the guidance was not used.
-            result = dict(result, codes=[*result['codes'], ADVANCE_GUIDANCE_NOT_TEST_REPAIR])
-        if after_completion and type(result) is dict:
-            # #4295: say whether the completion step ran and the text was used.
-            used = bool(delivered)
-            result = dict(result, test_repair_guidance={
-                'kind': TEST_REPAIR_KIND_COMPLETION, 'used': used,
-                'completion_step_ran': bool(completion_ran),
-                **({} if used else {'note': GUIDANCE_NOT_USED_NOTE})})
+            result = _advance_refused(task_id, refused.code)
+            return say_guidance_use(result) if completion_ran else result
+        if guidance is not None and type(result) is dict:
+            result = say_guidance_use(result)
         if ack_context.get('project_merge'):
             return result
         # Still under the advance lease.
@@ -13570,7 +13598,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     profile=ci)
             else:
                 # #4295: the real step runs the completion tests first; only then
-                # is it known whether a failed completion test opens a repair.
+                # is it known whether a failed test or check opens a repair.
                 _probe_test_repair(TEST_REPAIR_KIND_COMPLETION, False, depends=True)
         return planned
     if step == 'RUN_REMOTE_TEST':
@@ -14158,10 +14186,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     ack_context['failed'] = True
                 step, codes, result = (completion_routed[0], list(completion_routed[1]),
                                        completion_routed[2])
-        # #4295: with guidance for a completion run, only a failed completion
-        # test routed above is a repair of this call; no CI failure is routed.
-        guidance_after_completion = _GUIDANCE_AFTER_COMPLETION.get()
-        if (step == 'WAITING_CI' and ci is not None and not guidance_after_completion and
+        if (step == 'WAITING_CI' and ci is not None and
                 'REQUIRED_CI_MISSING' in codes):
             # #3782: completion reads the cancelled never-assigned job as a
             # cancelled outcome (REQUIRED_CI_MISSING). Route the cancelled Mac
@@ -14182,7 +14207,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             # #2793 A13.0 slice 6: never route under the default names.
             step = 'REFUSED'
             codes.append(MERGE_CI_PROFILE_INVALID)
-        elif step == 'CI_FAILED' and not guidance_after_completion:
+        elif step == 'CI_FAILED':
             # #1502 WP-D D11: after PASS, route the newest exact-head Mac run.
             mac_run = _newest_check_run(d6['result_head'], ci.macos_check, get)
             routed = None if mac_run is None else _route_ci_failure(
