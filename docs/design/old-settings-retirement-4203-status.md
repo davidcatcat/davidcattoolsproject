@@ -24,6 +24,10 @@ The retirement of the old names is finished: a search of `tools/llmtool/llmtool`
 - In `selfdev_test_backend.py`, the two earlier backend values `ec2` and `github-hosted`, accepted only when a recorded attempt names them.
 - In `task_store.py`, the earlier completion source `EC2_REMOTE_TEST`, so that stored records that carry it stay readable.
 - `ec2-<n>` test-host names, readable as aliases by design.
+- `monitor_ec2_busy_window_seconds`, a policy key, because a policy file of a user may name it, kept by the Advisor's judgement on issue 4781.
+- `ec2-1`, the default test-host name, because stored test records carry it, kept by the Advisor's judgement on issue 4781.
+- The ending `-ec2` of a stored repair claim family, because stored claims carry it, kept by the Advisor's judgement on issue 4781.
+- `ec2_test_line.py`, the module name, an internal name that the lock directory it keeps in the user's state directory shares and no setting names, kept by the Advisor's judgement on issue 4781.
 
 Retiring these names is cut into pieces in [old-names-settings-retirement-4203.md](old-names-settings-retirement-4203.md) (pull request 4720) and [old-names-backend-retirement-4203.md](old-names-backend-retirement-4203.md) (pull request 4721); eighteen pieces are merged (as listed in the last bullet of the section Current state on main) and the retirement of the old names is finished; the Owner answered on 2026-12-21 the two questions asked on issue 4203 (recorded there as a relayed comment): the settings converter is retired; and, as the answer to the second question asked with it, the error code `REMOTE_HOST_NOT_EC2` and the stored completion source `EC2_REMOTE_TEST` are in scope, with stored records that carry the earlier completion source staying readable.
 
@@ -39,4 +43,4 @@ Retiring these names is cut into pieces in [old-names-settings-retirement-4203.m
 
 ## A machine with no settings files
 
-On a machine with no settings files at all, a Developer run is on the Mac and the test place is EC2, as the code's defaults say. That is not an old setting.
+On a machine with no settings files at all, a Developer run is on the Mac and the tests of an exact head go to a remote test host over ssh, with the default test-host name `ec2-1`, as the code's defaults say. That is not an old setting.
