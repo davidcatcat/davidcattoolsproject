@@ -162,8 +162,11 @@ merged as of the date of this section.
    reminder counts the runs of every project.
 3. Piece 3 is merged by pull request 4795, merge `69649c24`: the cleanup of
    the home LLM sessions keeps the session of another project's Task.
-4. Pieces 4 and 6 are in work in pull requests 4810 and 4812 as of main
-   `3ea02e77`; piece 6 is without its sign-in part.
+4. Piece 4 is merged by pull request 4810, merge `66462b87`, and the start
+   of a Developer refuses an AI service that the selected project does not
+   allow; Piece 6 is merged by pull request 4812, merge `f4651af5`, as one
+   test with two projects in one store, without its sign-in part, which waits
+   with piece 5.
 5. Pieces 5 and 7 wait for the answers of the Owner to the questions below.
 
 Where it differs from the text above, this section applies.
