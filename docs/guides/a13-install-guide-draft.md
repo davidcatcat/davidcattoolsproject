@@ -154,10 +154,19 @@ design does not establish that a bare `llmtool` command is available on `PATH`
 after install (npm launcher design §2, §5). Treat this step as a template until
 the install scope and invocation are decided.
 
-**What you see:** proposed version, configuration, project-registration, and
-doctor diagnostics (ROADMAP, A13.4 milestone row). The exact output format is
-UNKNOWN; the read set does not define it. Doctor is a planned diagnostic, not
-a released command.
+**What you see:** the command changes nothing. Without options it prints one
+short text report: whether metadata is stored and its limits, the provider type
+with its readiness, the line `overall` with the value `ready` or `not-ready`,
+and the state of the diagnostics store; when a Developer route is set to run
+on another host, one more line tells how that host answered. With the option
+`--json` it prints one JSON report with `overall`, `degraded`, a list of
+components, and a `summary`; each component has a name, a fixed code, a
+status, whether it is required or optional, and a remedy where there is one.
+The status is one of `PASS`, `FAIL`, `NOT_RUN`, and `SKIPPED`. The exit status
+is `1`, among other cases, when the stored metadata is damaged or the store
+cannot be read; with the option `--strict` it is also `1` when the readiness
+is not ready. A ready report proves neither a sign-in nor that a model
+answers. No package is published yet.
 
 **Refusals:**
 
@@ -616,8 +625,6 @@ design set and is recorded here from the Task's fixed set.
 - The validation-run command that records `NOT_TESTED` for an empty `checks`
   list: UNKNOWN (A13.1 design §4.2, §4.3; A13.0 test-execution-modes note,
   "No-test path").
-- The `llmtool doctor` output: UNKNOWN in the read design set; doctor is only
-  named as planned A13.4 diagnostics.
 - How a clean user Python obtains the core's declared runtime dependencies,
   and the fixed dependency-refusal name: open (npm launcher design §5).
 - Native Windows support, bundled Python, and an installer: not supported in
