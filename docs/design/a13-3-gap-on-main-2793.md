@@ -153,6 +153,21 @@ project are left out: no exit evidence sentence asks for them (Owner question 4)
 These points are the rulings and the readings. None of the three pieces is
 merged as of the date of this section.
 
+## State on main, 2026-12-22
+
+1. Piece 1 is merged by pull request 4794, merge `e4bb4310`: a worktree name
+   held by a Task of another project blocks only while that Task still holds
+   it.
+2. Piece 2 is merged by pull request 4807, merge `21163e6b`: the idle route
+   reminder counts the runs of every project.
+3. Piece 3 is merged by pull request 4795, merge `69649c24`: the cleanup of
+   the home LLM sessions keeps the session of another project's Task.
+4. Pieces 4 and 6 are in work in pull requests 4810 and 4812 as of main
+   `3ea02e77`; piece 6 is without its sign-in part.
+5. Pieces 5 and 7 wait for the answers of the Owner to the questions below.
+
+Where it differs from the text above, this section applies.
+
 ## Questions only the Owner can answer
 
 1. Which repository is the second one, and are registering it, publishing to it
