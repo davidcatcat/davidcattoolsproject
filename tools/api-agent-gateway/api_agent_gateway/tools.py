@@ -9,6 +9,9 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from .command_test_guard import REFUSAL_CODE as TEST_REFUSAL_CODE
+from .command_test_guard import REFUSAL_MESSAGE as TEST_REFUSAL_MESSAGE
+from .command_test_guard import starts_test_runner
 from .confine import ConfinementError, ConfinementViolation, Workspace, _oserror
 
 TOOL_SCHEMAS = [
@@ -130,6 +133,9 @@ class ToolExecutor:
                 timeout = args.get('timeout_seconds', 120)
                 if not command.strip() or '\0' in command or not 1 <= timeout <= 86400:
                     return _error(name, 'BAD_ARGUMENTS', 'invalid command or timeout')
+                # Checked before any process starts; a text check, not a boundary.
+                if starts_test_runner(command):
+                    return _error(name, TEST_REFUSAL_CODE, TEST_REFUSAL_MESSAGE)
                 return run_command(command, timeout)
             return getattr(self, '_' + name)(args)
         except ConfinementViolation:

@@ -10,6 +10,7 @@ from typing import Callable, Optional
 
 from .adapters import MAX_TOOL_CALLS, ModelError
 from .audit import AuditLog, canonical, sha256_hex
+from .command_test_guard import PROMPT_RULE as TEST_RULE
 from .confine import ConfinementViolation
 from .contract import (BLOCKED, BUDGET_EXCEEDED, DONE, MODEL_ERROR, POLICY_REFUSED, Profile, Refusal,
                        Task)
@@ -47,7 +48,7 @@ COMMAND_PROMPT = (
     'Respect declared paths even though the shell is outside file-tool confinement. '
     'Do not access credentials or use Git or the network without task authorization. '
     'Command text is logged. Keep secrets out of commands. '
-) + _COMMON_INSTRUCTIONS
+) + TEST_RULE + _COMMON_INSTRUCTIONS
 
 
 def contract_text(task: Task) -> str:

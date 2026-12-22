@@ -2,12 +2,14 @@
 import json
 import os
 import signal
+import subprocess
 import time
 from pathlib import Path
 from unittest.mock import patch
 
 from helpers import GatewayCase, reply, tool_call
-from api_agent_gateway.agent import SYSTEM_PROMPT
+from api_agent_gateway.agent import COMMAND_PROMPT, SYSTEM_PROMPT
+from api_agent_gateway.command_test_guard import PROMPT_RULE, REFUSAL_CODE, REFUSAL_MESSAGE
 from api_agent_gateway.screen import PLACEHOLDER, Screener
 from api_agent_gateway.tools import TOOL_SCHEMAS
 
@@ -91,3 +93,66 @@ class CommandTests(GatewayCase):
                     self.assertEqual(code, 0)
                     msg = self.server.requests[-1]['messages'][-1]
                     self.assertTrue(json.loads(msg['content'])['timed_out'])
+
+    def test_test_runner_starts_refused_without_process(self):
+        refused = [
+            'python3 -m unittest tests.test_app',  # stdlib runner as module
+            'python3 -Bm unittest discover -s tests',
+            'pytest -q tests',  # pytest as program
+            '/usr/bin/python3 -m pytest',  # pytest as module
+            'make check', 'make -C tools/llmtool test', 'make',  # repo test/check targets
+            'python3 tests/test_app.py', 'python3 src/app_test.py',  # test file to interpreter
+            "python3 -c 'import unittest; unittest.main()'",  # program text bringing in unittest
+            'cd src && python3 -m unittest',  # inside longer shell lines
+            'PYTHONPATH=src python3 -m pytest -x',
+            'echo start; pytest tests 2>&1 | tail -n 5',
+            'ls || env A=1 timeout 60 python3 -m unittest',
+            "sh -c 'make test'",
+            'python3 \\\n-m unittest',  # backslash-newline continuation, as the shell reads it
+            'make -C tools/llmtool -j 4', 'make -sj 4',  # job count is not a target: default target
+            'cd . # select directory\npython3 -m unittest',  # a comment ends at the line end
+            "python3 -c 'import os\nimport unittest'",  # a quoted newline stays in its word
+            # Command text nested in a word, run by the shell (security review v93 F1):
+            'output="$(python3 -m unittest 2>&1)"',  # quoted substitution in an assignment
+            'echo "result: $(pytest -q)"',  # $( ) inside double quotes in an argument
+            'echo "ran `make check`"',  # backtick form inside double quotes
+            'cat <(python3 -m pytest)',  # process substitution
+            'eval "python3 -m unittest"',  # command string handed to eval
+            "bash <<< 'python3 -m unittest'",  # command string handed to a shell as input
+            "echo 'pytest -q' | sh",
+            "python3 <<< 'import unittest'",  # program text on the command line, as input
+        ]
+        allowed = ['grep -n import tests/test_app.py', 'cat tests/test_app.py', 'ls tests',
+                   'grep -rn import tests', 'grep -n import \\\ntests/test_app.py',
+                   'ls tests # python3 -m unittest', 'head -n 1 "$(ls tests/test_app.py)"']
+        # Split into replies that stay within the gateway's per-reply tool call cap.
+        batches = [refused[:9], refused[9:19], refused[19:], allowed]
+        self.server.script = [reply(*(tool_call('run_command', command=c) for c in batch))
+                              for batch in batches]
+        with patch('api_agent_gateway.agent.subprocess.Popen', wraps=subprocess.Popen) as popen:
+            code, result, audit = self.run_task(self.task(allow_commands=True))
+        self.assertEqual(code, 0)
+        # The patch is module-wide, so the CLI's own Git calls are counted too; keep shell starts.
+        shells = [c.args[0][2] for c in popen.call_args_list if c.args[0][:2] == ['/bin/sh', '-c']]
+        self.assertEqual(shells, allowed)
+        self.assertEqual(result['commands'], allowed)
+        tool_msgs = [json.loads(m['content']) for m in self.server.requests[-1]['messages']
+                     if m['role'] == 'tool']
+        self.assertEqual(tool_msgs[:len(refused)],
+                         [{'error': REFUSAL_CODE, 'message': REFUSAL_MESSAGE}] * len(refused))
+        self.assertEqual([m['output'] for m in tool_msgs[len(refused):][:2]],
+                         ['1:' + self.files['tests/test_app.py'], self.files['tests/test_app.py']])
+        self.assertTrue(all(m['exit_code'] == 0 for m in tool_msgs[len(refused):]))
+        self.assert_audit_ok(audit, result)
+        records = [json.loads(line) for line in Path(audit).read_text().splitlines()]
+        calls = [r for r in records if r.get('tool') == 'run_command' and 'event' not in r]
+        self.assertEqual([(r['ok'], r['code']) for r in calls],
+                         [(False, REFUSAL_CODE)] * len(refused) + [(True, None)] * len(allowed))
+        self.assertEqual([r['command'] for r in records if r.get('event') == 'command_end'], allowed)
+
+    def test_prompt_rule_only_with_command_tool(self):
+        self.assertIn(PROMPT_RULE, COMMAND_PROMPT)
+        self.assertNotIn(PROMPT_RULE, SYSTEM_PROMPT)
+        self.assertNotIn('test', SYSTEM_PROMPT)
+        self.run_task(self.task(allow_commands=True))
+        self.assertEqual(self.server.requests[0]['messages'][0]['content'], COMMAND_PROMPT)
