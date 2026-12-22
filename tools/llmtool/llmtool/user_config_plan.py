@@ -77,7 +77,7 @@ import threading
 from types import MappingProxyType
 from typing import Mapping, NamedTuple
 
-from . import config_override, policy_template, resource_locator, worker_dispatch
+from . import config_override, policy_template, resource_locator, reviewer_setting, worker_dispatch
 from . import user_config_places_plan
 from .config_override import (
     INVALID_ENV_CODE,
@@ -85,6 +85,7 @@ from .config_override import (
     ConfigOverrideError,
 )
 from .developer_routes import RouteError, load_route_config
+from .errors import LLMToolError
 from .resource_locator import ResourceLocatorError
 from .user_config_paths import (
     CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE,
@@ -99,6 +100,8 @@ POLICY_FILE = 'worker-dispatch.json'
 ROUTES_FILE = 'developer-routes.json'
 SINGLE_AI_MODE_FILE = 'single-ai-mode.json'
 SINGLE_AI_MODE_KEY = 'single_ai_mode'
+REVIEWERS_FILE = 'reviewers.json'
+REVIEWERS_KEY = 'reviewers'
 PLACES_KEY = user_config_places_plan.PLACES_KEY
 DEPLOYMENT_KEY = user_config_places_plan.DEPLOYMENT_KEY
 PLACES_FILE = user_config_places_plan.PLACES_FILE
@@ -125,6 +128,8 @@ USER_CONFIG_PLAN_DIR_INVALID = 'USER_CONFIG_PLAN_DIR_INVALID'
 USER_CONFIG_PLAN_ROUTE_ABSENT = 'USER_CONFIG_PLAN_ROUTE_ABSENT'
 USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH = (
     'USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH')
+USER_CONFIG_PLAN_REVIEWERS_DIR_MISMATCH = (
+    'USER_CONFIG_PLAN_REVIEWERS_DIR_MISMATCH')
 USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH = (
     user_config_places_plan.DIR_MISMATCH_CODE)
 USER_CONFIG_PLAN_PLACES_DIR_MISMATCH = (
@@ -145,6 +150,7 @@ OWN_CODES = frozenset((
     USER_CONFIG_PLAN_DIR_INVALID,
     USER_CONFIG_PLAN_ROUTE_ABSENT,
     USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH,
+    USER_CONFIG_PLAN_REVIEWERS_DIR_MISMATCH,
     USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH,
 ))
 
@@ -378,6 +384,16 @@ def _validate_input(input_bytes):
     return document
 
 
+def _check_reviewers_input(value):
+    """Validate the optional reviewers section shape before planning."""
+    if (type(value) is not dict or not value or
+            set(value) - set(reviewer_setting.KINDS)):
+        raise _input_invalid()
+    for keys in value.values():
+        if type(keys) is not list or any(type(key) is not str for key in keys):
+            raise _input_invalid()
+
+
 def _check_document(document):
     """Check the base declaration and the optional sections and boolean field."""
     if type(document) is not dict:
@@ -387,6 +403,8 @@ def _check_document(document):
         if name == SINGLE_AI_MODE_KEY:
             if type(value) is not bool:
                 raise _input_invalid()
+        elif name == REVIEWERS_KEY:
+            _check_reviewers_input(value)
         elif name in (PLACES_KEY, DEPLOYMENT_KEY):
             continue
         else:
@@ -680,15 +698,14 @@ def _is_home_config_dir(directory, home):
             os.path.realpath(os.fspath(expected)))
 
 
-def _read_single_ai_mode(directory):
+def _read_user_setting_file(directory, filename):
     """Return the existing setting bytes, or ``None`` when absent.
 
     The directory and file are judged by the real per-user override resolver
     and reader, with the same limit and refusal code as the routes override.
     """
     limit = resource_locator.MAX_RESOURCE_BYTES
-    path = config_override._check_user_override(
-        directory, SINGLE_AI_MODE_FILE, limit)
+    path = config_override._check_user_override(directory, filename, limit)
     if path is None:
         return None
     try:
@@ -701,20 +718,61 @@ def _read_single_ai_mode(directory):
     return raw
 
 
-def _plan_single_ai_mode(directory, enabled):
-    """Plan the user setting file holding exactly the boolean ``enabled``."""
-    planned = _planner_bytes({SINGLE_AI_MODE_KEY: enabled})
-    current = _read_single_ai_mode(directory)
+def _plan_optional_setting_file(directory, filename, planned, changed_key):
+    """Plan an optional user setting file from its planned bytes."""
+    current = _read_user_setting_file(directory, filename)
     if current is None:
-        return PlannedFile(SINGLE_AI_MODE_FILE, 'absent', 'create', None,
+        return PlannedFile(filename, 'absent', 'create', None,
                            _sha256(planned), planned)
     if current == planned:
         digest = _sha256(current)
-        return PlannedFile(SINGLE_AI_MODE_FILE, 'present', 'keep', digest,
+        return PlannedFile(filename, 'present', 'keep', digest,
                            digest, current)
-    return PlannedFile(SINGLE_AI_MODE_FILE, 'present', 'update',
+    return PlannedFile(filename, 'present', 'update',
                        _sha256(current), _sha256(planned), planned,
-                       (SINGLE_AI_MODE_KEY,), False)
+                       (changed_key,), False)
+
+
+def _plan_single_ai_mode(directory, enabled):
+    """Plan the user setting file holding exactly the boolean ``enabled``."""
+    planned = _planner_bytes({SINGLE_AI_MODE_KEY: enabled})
+    return _plan_optional_setting_file(
+        directory, SINGLE_AI_MODE_FILE, planned, SINGLE_AI_MODE_KEY)
+
+
+# -- reviewers user setting --------------------------------------------------
+
+def _reviewer_reader_check(raw):
+    """Judge planned reviewers bytes with ``reviewer_setting.reviewers``."""
+    read_fd, write_fd = os.pipe()
+    feeder = threading.Thread(target=_feed, args=(write_fd, raw), daemon=True)
+    try:
+        feeder.start()
+    except BaseException:
+        os.close(write_fd)
+        os.close(read_fd)
+        raise
+    try:
+        reviewer_setting.reviewers(
+            reviewer_setting.KINDS[0],
+            path=_FD_DIRECTORY + '/' + str(read_fd))
+    except LLMToolError:
+        raise _input_invalid() from None
+    finally:
+        os.close(read_fd)
+        feeder.join(_FEED_JOIN_SECONDS)
+
+
+def _plan_reviewers(directory, reviewers_input):
+    """Plan ``reviewers.json`` after judging its bytes with the real reader."""
+    document = {'schema_version': 1}
+    for kind in reviewer_setting.KINDS:
+        if kind in reviewers_input:
+            document[kind] = list(reviewers_input[kind])
+    planned = _planner_bytes(document)
+    _reviewer_reader_check(planned)
+    return _plan_optional_setting_file(
+        directory, REVIEWERS_FILE, planned, REVIEWERS_KEY)
 
 
 # -- digest and text ---------------------------------------------------------
@@ -761,10 +819,13 @@ def _render(config_dir_from, files, digest):
 def _build_plan(input_bytes, document, env, home):
     directory, config_dir_from = _resolve_directory(env, home)
     has_single_ai_mode = SINGLE_AI_MODE_KEY in document
+    has_reviewers = REVIEWERS_KEY in document
     has_places = PLACES_KEY in document
     has_deployment = DEPLOYMENT_KEY in document
     if has_single_ai_mode and not _is_home_config_dir(directory, home):
         raise UserConfigPlanError(USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH)
+    if has_reviewers and not _is_home_config_dir(directory, home):
+        raise UserConfigPlanError(USER_CONFIG_PLAN_REVIEWERS_DIR_MISMATCH)
     if (has_places or has_deployment) and not _is_home_config_dir(directory, home):
         raise UserConfigPlanError(
             USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH)
@@ -774,6 +835,8 @@ def _build_plan(input_bytes, document, env, home):
     if has_single_ai_mode:
         files.append(_plan_single_ai_mode(
             directory, document[SINGLE_AI_MODE_KEY]))
+    if has_reviewers:
+        files.append(_plan_reviewers(directory, document[REVIEWERS_KEY]))
     if has_places or has_deployment:
         files.extend(user_config_places_plan.plan_extra_files(directory, document))
     files = tuple(files)
@@ -840,8 +903,11 @@ __all__ = [
     'PLANNED_FILES',
     'PlannedFile',
     'ROUTE_LIMITS_DECLARATION',
+    'REVIEWERS_FILE',
+    'REVIEWERS_KEY',
     'SINGLE_AI_MODE_FILE',
     'SINGLE_AI_MODE_KEY',
+    'USER_CONFIG_PLAN_REVIEWERS_DIR_MISMATCH',
     'USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH',
     'USER_CONFIG_PLAN_PLACES_DIR_MISMATCH',
     'USER_CONFIG_PLAN_DEPLOYMENT_DIR_MISMATCH',
