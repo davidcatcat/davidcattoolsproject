@@ -187,6 +187,25 @@ recommended (recorded on issue 2793, comment 7958670100):
 4. **Question 4 — Settled without a new answer:** remote hosts are shown for
    one CLI, by the A13.5 row of the Roadmap.
 
+## State on main, 2026-12-23
+
+1. Piece 2 is done in another form than the table says: pull request 4857,
+   merge 8c2738d5, lets a user of an installed llmtool allow or pause an own
+   Worker in the local settings without a link to GitHub, while a source
+   checkout refuses such a row; in an installed copy the home LLM can only be
+   paused. The two fixed references for the home LLM stay in the code, because
+   they serve llmtool's own repository.
+2. Of piece 4, the setup part is merged by pull request 4853, merge
+   e6cf242d: the setup input can write the routes `agy`, `claude` and
+   `opencode` and the model and the time limit of the three Reviewer roles and
+   the two Debug roles. Setup has no input for a `codex-developer` route.
+3. Piece 5 is in work and not merged on the main that this section describes.
+4. Piece 6, the run for the exit evidence, is not made; it comes last.
+5. Automatic tests show points 1 and 2; no real run of an allowed Worker in an
+   installed copy is recorded.
+
+Where it differs from the text above, this section applies.
+
 ## Questions only the Owner can answer
 
 1. In single-AI mode, may a same-family Reviewer also perform the security
