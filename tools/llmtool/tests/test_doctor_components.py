@@ -42,6 +42,39 @@ class DoctorComponentsTests(unittest.TestCase):
             status = cli.main(list(argv))
         return status, out.getvalue(), err.getvalue()
 
+    def make_identity_home(self, name):
+        home = self.base / name
+        home.mkdir(mode=0o755)
+        (home / '.config').mkdir(mode=0o755)
+        directory = home / '.config/llmtool'
+        directory.mkdir(mode=0o700)
+        directory.chmod(0o700)
+        return home
+
+    def write_identity_anchors(self, home, *, owner='example-owner',
+                               ai='example-ai-bot', mode=0o600):
+        directory = home / '.config/llmtool'
+        directory.mkdir(mode=0o700, exist_ok=True)
+        directory.chmod(0o700)
+        path = directory / 'owner-anchors.json'
+        path.write_text(json.dumps({
+            'schema_version': 1,
+            'github_logins': {'owner': owner, 'ai': ai},
+            'gw_agent_policy': {'issue': 120},
+        }), encoding='utf-8')
+        path.chmod(mode)
+        return path
+
+    @staticmethod
+    def identity_env(home, *, with_xdg=True):
+        environment = {'HOME': str(home), 'PATH': os.defpath}
+        if with_xdg:
+            environment.update({
+                'XDG_CONFIG_HOME': str(home / '.config'),
+                'XDG_STATE_HOME': str(home / '.local/state'),
+            })
+        return environment
+
     def test_runtime_component_pass_and_failures(self):
         with patch.object(doctor.sys, 'version_info', (3, 11, 2, 'final', 0)), \
                 patch('llmtool.doctor.importlib.import_module', return_value=object()):
@@ -251,6 +284,11 @@ class DoctorComponentsTests(unittest.TestCase):
             doctor._component('dispatch_policy', 'DISPATCH_POLICY_OK', 'PASS'),
             doctor._check_provider_probe(),
             doctor._component('project_registry', 'PROJECT_REGISTRY_ABSENT', 'SKIPPED'),
+            doctor._component('github_identity', 'GITHUB_IDENTITY_OK', 'PASS', {
+                'owner_anchors': 'OK',
+                'ai_gh_config_dir_state': 'PRESENT',
+                'ai_gh_config_dir_code': 'OK',
+            }),
         ]
         with ExitStack() as stack:
             for target in ('llmtool.cli.create_client', 'llmtool.providers.create_client',
@@ -268,12 +306,12 @@ class DoctorComponentsTests(unittest.TestCase):
         self.assertTrue(payload['offline_only'])
         self.assertEqual(payload['overall'], 'ready')
         self.assertFalse(payload['degraded'])
-        self.assertEqual(payload['summary'], {'pass': 7, 'fail': 0, 'not_run': 1, 'skipped': 2})
+        self.assertEqual(payload['summary'], {'pass': 8, 'fail': 0, 'not_run': 1, 'skipped': 2})
         by_name = {item['name']: item for item in payload['components']}
         self.assertEqual(set(by_name), {
             'runtime', 'install_mode', 'platform', 'git', 'gh',
             'agent_clis', 'developer_routes', 'dispatch_policy', 'provider_probe',
-            'project_registry',
+            'project_registry', 'github_identity',
         })
         self.assertEqual(by_name['provider_probe']['status'], 'NOT_RUN')
         self.assertEqual(by_name['provider_probe']['code'], 'PROVIDER_PROBE_NOT_RUN')
@@ -307,6 +345,11 @@ class DoctorComponentsTests(unittest.TestCase):
             doctor._component('dispatch_policy', 'DISPATCH_POLICY_OK', 'PASS'),
             doctor._check_provider_probe(),
             doctor._component('project_registry', 'PROJECT_REGISTRY_ABSENT', 'SKIPPED'),
+            doctor._component('github_identity', 'GITHUB_IDENTITY_OK', 'PASS', {
+                'owner_anchors': 'OK',
+                'ai_gh_config_dir_state': 'PRESENT',
+                'ai_gh_config_dir_code': 'OK',
+            }),
         ]
         with patch('llmtool.doctor.collect_doctor_components', return_value=fake_components):
             status, out, err = self.invoke(('doctor', '--json'))
@@ -316,7 +359,7 @@ class DoctorComponentsTests(unittest.TestCase):
         payload = json.loads(out)
         self.assertEqual(payload['overall'], 'not-ready')
         self.assertFalse(payload['degraded'])
-        self.assertEqual(payload['summary'], {'pass': 7, 'fail': 1, 'not_run': 1, 'skipped': 2})
+        self.assertEqual(payload['summary'], {'pass': 8, 'fail': 1, 'not_run': 1, 'skipped': 2})
         by_name = {item['name']: item for item in payload['components']}
         self.assertEqual(by_name['config'], {
             'name': 'config',
@@ -344,6 +387,11 @@ class DoctorComponentsTests(unittest.TestCase):
             doctor._component('dispatch_policy', 'DISPATCH_POLICY_OK', 'PASS'),
             doctor._check_provider_probe(),
             doctor._component('project_registry', 'PROJECT_REGISTRY_ABSENT', 'SKIPPED'),
+            doctor._component('github_identity', 'GITHUB_IDENTITY_OK', 'PASS', {
+                'owner_anchors': 'OK',
+                'ai_gh_config_dir_state': 'PRESENT',
+                'ai_gh_config_dir_code': 'OK',
+            }),
         ]
         with patch('llmtool.doctor.shutil.which', return_value='/usr/bin/codex'), \
                 patch('llmtool.doctor.collect_doctor_components', return_value=fake_components), \
@@ -353,7 +401,7 @@ class DoctorComponentsTests(unittest.TestCase):
         self.assertEqual((status, err), (1, ''))
         payload = json.loads(out)
         self.assertEqual(payload['overall'], 'not-ready')
-        self.assertEqual(payload['summary'], {'pass': 7, 'fail': 1, 'not_run': 1, 'skipped': 2})
+        self.assertEqual(payload['summary'], {'pass': 8, 'fail': 1, 'not_run': 1, 'skipped': 2})
         by_name = {item['name']: item for item in payload['components']}
         self.assertEqual(by_name['diagnostics_store'], {
             'name': 'diagnostics_store',
@@ -372,7 +420,7 @@ class DoctorComponentsTests(unittest.TestCase):
         self.assertEqual((both_status, both_err), (1, ''))
         both_payload = json.loads(both_out)
         self.assertEqual(both_payload['overall'], 'not-ready')
-        self.assertEqual(both_payload['summary'], {'pass': 7, 'fail': 2, 'not_run': 1, 'skipped': 2})
+        self.assertEqual(both_payload['summary'], {'pass': 8, 'fail': 2, 'not_run': 1, 'skipped': 2})
         both_by_name = {item['name']: item for item in both_payload['components']}
         self.assertEqual(both_by_name['config'], {
             'name': 'config',
@@ -389,6 +437,121 @@ class DoctorComponentsTests(unittest.TestCase):
             'remediation': 'Ensure the diagnostics store directory is accessible and valid.',
         })
 
+    def test_github_identity_component_pass_skipped_and_refused(self):
+        ready_home = self.make_identity_home('identity-ready')
+        self.write_identity_anchors(ready_home)
+        (ready_home / '.config/gh-ai').mkdir(mode=0o700)
+        scope = doctor._Scope(str(ready_home), self.identity_env(ready_home))
+        ready = doctor._check_github_identity(scope)
+        self.assertEqual(ready, {
+            'name': 'github_identity',
+            'code': 'GITHUB_IDENTITY_OK',
+            'status': 'PASS',
+            'requiredness': 'optional',
+            'remediation': '',
+            'details': {
+                'owner_anchors': 'OK',
+                'ai_gh_config_dir_state': 'PRESENT',
+                'ai_gh_config_dir_code': 'OK',
+            },
+        })
+        serialized = json.dumps(ready)
+        self.assertNotIn(str(ready_home), serialized)
+        for login in ('example-owner', 'example-ai-bot'):
+            self.assertNotIn(login, serialized)
+        self.assertEqual(set(ready['details']),
+                         {'owner_anchors', 'ai_gh_config_dir_state',
+                          'ai_gh_config_dir_code'})
+        with patch('llmtool.doctor.Path.home', return_value=ready_home), \
+                patch.dict(os.environ, self.identity_env(ready_home), clear=True):
+            self.assertEqual(doctor._check_github_identity(), ready)
+
+        anchors_missing_home = self.make_identity_home('identity-anchors-missing')
+        (anchors_missing_home / '.config/gh-ai').mkdir(mode=0o700)
+        anchors_missing = doctor._check_github_identity(doctor._Scope(
+            str(anchors_missing_home), self.identity_env(anchors_missing_home)))
+        self.assertEqual((anchors_missing['code'], anchors_missing['status']),
+                         ('OWNER_ANCHORS_MISSING', 'SKIPPED'))
+        self.assertEqual(anchors_missing['details'], {
+            'owner_anchors': 'OWNER_ANCHORS_MISSING',
+            'ai_gh_config_dir_state': 'PRESENT',
+            'ai_gh_config_dir_code': 'OK',
+        })
+
+        gh_missing_home = self.make_identity_home('identity-gh-missing')
+        self.write_identity_anchors(gh_missing_home)
+        gh_missing = doctor._check_github_identity(doctor._Scope(
+            str(gh_missing_home), self.identity_env(gh_missing_home, with_xdg=False)))
+        self.assertEqual((gh_missing['code'], gh_missing['status']),
+                         ('AI_GH_CONFIG_MISSING', 'SKIPPED'))
+        self.assertEqual(gh_missing['details'], {
+            'owner_anchors': 'OK',
+            'ai_gh_config_dir_state': 'MISSING',
+            'ai_gh_config_dir_code': 'AI_GH_CONFIG_MISSING',
+        })
+
+        refused_home = self.make_identity_home('identity-refused')
+        self.write_identity_anchors(refused_home)
+        target = refused_home / 'target-gh'
+        target.mkdir(mode=0o700)
+        os.symlink(target, refused_home / '.config/gh-ai')
+        refused = doctor._check_github_identity(doctor._Scope(
+            str(refused_home), self.identity_env(refused_home)))
+        self.assertEqual((refused['code'], refused['status']),
+                         ('AI_GH_CONFIG_SYMLINK', 'FAIL'))
+        self.assertEqual(refused['details'], {
+            'owner_anchors': 'OK',
+            'ai_gh_config_dir_state': 'REFUSED',
+            'ai_gh_config_dir_code': 'AI_GH_CONFIG_SYMLINK',
+        })
+        self.assertTrue(refused['remediation'].strip())
+        self.assertNotIn(str(refused_home), json.dumps(refused))
+
+    def test_github_identity_component_first_code_order(self):
+        both_refused_home = self.make_identity_home('identity-both-refused')
+        self.write_identity_anchors(both_refused_home, mode=0o644)
+        target = both_refused_home / 'target-gh'
+        target.mkdir(mode=0o700)
+        os.symlink(target, both_refused_home / '.config/gh-ai')
+        both_refused = doctor._check_github_identity(doctor._Scope(
+            str(both_refused_home), self.identity_env(both_refused_home)))
+        self.assertEqual((both_refused['code'], both_refused['status']),
+                         ('OWNER_ANCHORS_FILE_NOT_PRIVATE', 'FAIL'))
+        self.assertEqual(both_refused['details'], {
+            'owner_anchors': 'OWNER_ANCHORS_FILE_NOT_PRIVATE',
+            'ai_gh_config_dir_state': 'REFUSED',
+            'ai_gh_config_dir_code': 'AI_GH_CONFIG_SYMLINK',
+        })
+
+        refused_gh_home = self.make_identity_home('identity-absent-and-refused')
+        (refused_gh_home / '.config/gh-ai').write_text(
+            'synthetic placeholder\n', encoding='utf-8')
+        refused_gh = doctor._check_github_identity(doctor._Scope(
+            str(refused_gh_home), self.identity_env(refused_gh_home)))
+        self.assertEqual((refused_gh['code'], refused_gh['status']),
+                         ('AI_GH_CONFIG_NOT_DIRECTORY', 'FAIL'))
+        self.assertEqual(refused_gh['details']['owner_anchors'], 'OWNER_ANCHORS_MISSING')
+
+        both_absent_home = self.make_identity_home('identity-both-absent')
+        both_absent = doctor._check_github_identity(doctor._Scope(
+            str(both_absent_home), self.identity_env(both_absent_home)))
+        self.assertEqual((both_absent['code'], both_absent['status']),
+                         ('OWNER_ANCHORS_MISSING', 'SKIPPED'))
+
+    def test_github_identity_component_unexpected_error_is_one_fixed_fail(self):
+        home = self.make_identity_home('identity-error')
+        scope = doctor._Scope(str(home), self.identity_env(home))
+        with patch('llmtool.github_identity_readiness.github_identity_readiness',
+                   side_effect=RuntimeError('synthetic failure ' + str(home))):
+            result = doctor._check_github_identity(scope)
+        self.assertEqual((result['name'], result['code'], result['status']),
+                         ('github_identity', 'GITHUB_IDENTITY_CHECK_FAILED', 'FAIL'))
+        self.assertEqual(result['requiredness'], 'optional')
+        self.assertTrue(result['remediation'].strip())
+        serialized = json.dumps(result)
+        self.assertNotIn('synthetic failure', serialized)
+        self.assertNotIn(str(home), serialized)
+
     def test_component_requiredness_and_remediation_validation_and_rules(self):
         with self.assertRaisesRegex(ValueError, 'invalid component status'):
             doctor._component('runtime', 'RUNTIME_OK', 'INVALID_STATUS')
@@ -399,7 +562,12 @@ class DoctorComponentsTests(unittest.TestCase):
 
         with patch('llmtool.doctor.Path.home', return_value=self.user):
             components = doctor.collect_doctor_components()
-        self.assertGreaterEqual(len(components), 10)
+        self.assertEqual(len(components), 11)
+        self.assertEqual([item['name'] for item in components], [
+            'runtime', 'platform', 'install_mode', 'git', 'gh', 'agent_clis',
+            'developer_routes', 'dispatch_policy', 'provider_probe',
+            'project_registry', 'github_identity',
+        ])
         for item in components:
             self.assertIn('requiredness', item)
             self.assertIn(item['requiredness'], doctor.COMPONENT_REQUIREDNESS)
@@ -424,6 +592,7 @@ class DoctorComponentsTests(unittest.TestCase):
             'dispatch_policy': 'required',
             'provider_probe': 'optional',
             'project_registry': 'optional',
+            'github_identity': 'optional',
             'config': 'required',
             'diagnostics_store': 'required',
         }
@@ -446,6 +615,9 @@ class DoctorComponentsTests(unittest.TestCase):
             ('provider_probe', 'PROVIDER_PROBE_NOT_RUN', 'NOT_RUN'),
             ('project_registry', 'PROJECT_REGISTRY_ABSENT', 'SKIPPED'),
             ('project_registry', 'PROJECT_REGISTRY_MISSING', 'FAIL'),
+            ('github_identity', 'OWNER_ANCHORS_MISSING', 'SKIPPED'),
+            ('github_identity', 'AI_GH_CONFIG_NOT_OWNED', 'FAIL'),
+            ('github_identity', 'GITHUB_IDENTITY_CHECK_FAILED', 'FAIL'),
             ('config', 'CONFIG_INVALID', 'FAIL'),
             ('diagnostics_store', 'STORE_UNAVAILABLE', 'FAIL'),
         ]
