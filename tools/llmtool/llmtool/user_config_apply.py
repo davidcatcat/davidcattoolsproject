@@ -175,7 +175,8 @@ def _check_target(directory, name):
     target, when present, is a regular non-symlink file.  Nothing is written.
     """
     if (name not in user_config_plan.PLANNED_FILES and
-            name != user_config_plan.SINGLE_AI_MODE_FILE and
+            name not in (user_config_plan.SINGLE_AI_MODE_FILE,
+                         user_config_plan.REVIEWERS_FILE) and
             not user_config_places_plan.is_planned_file_name(name)):
         raise _refuse()
     base = os.path.realpath(os.fspath(directory))
