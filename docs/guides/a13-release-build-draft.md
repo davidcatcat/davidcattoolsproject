@@ -82,6 +82,7 @@ The helpers named in these steps are on main. The exact commands for the file st
 - **Outputs:** the package installed in that prefix, the prefix `bin` directory on `PATH`, and the launcher help exiting 0 with CLI help.
 - **Stopping answers:** a nonzero install exit; launcher refusal codes `LLMTOOL_CORE_MISSING`, `LLMTOOL_PYTHON_NOT_FOUND`, `LLMTOOL_PYTHON_INVALID`, and `LLMTOOL_LAUNCH_FAILED`; or a nonzero help exit.
 - **Evidence:** commands with private paths redacted, exit statuses, non-secret output lines, tested OS and architecture, Python version, and confirmation that no source checkout or Owner-specific path was used. Nothing in this step has been run.
+- **Installed copy:** before a feature that is for users of an installed llmtool is called done, make the [installed-copy check](./a13-installed-copy-check.md) and record it as that page says.
 
 ### 8. Publish only after the Owner release GO and a package-name check
 
