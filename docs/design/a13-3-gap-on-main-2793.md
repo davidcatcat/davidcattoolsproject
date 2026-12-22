@@ -171,6 +171,23 @@ merged as of the date of this section.
 
 Where it differs from the text above, this section applies.
 
+## Answers of the Owner, 2026-12-23
+
+On 2026-12-23 the Owner answered the questions in one sentence, all as
+recommended (recorded on issue 2793, comment 7958670100):
+
+1. **Question 1 — Answered:** the second repository is a new small private one
+   made only for this, and llmtool may register, publish to and merge in this
+   one.
+2. **Question 2 — Answered:** both are registered outside repositories;
+   llmtool's own repository was not chosen for it.
+3. **Question 3 — Answered:** both projects use the same GitHub account, and an
+   account that is not the registered one is refused.
+4. **Question 4 — Answered:** no money or token limit for each project in
+   version 1; the present repair limits and usage on each Task are enough.
+
+No question on this page remains open.
+
 ## Questions only the Owner can answer
 
 1. Which repository is the second one, and are registering it, publishing to it

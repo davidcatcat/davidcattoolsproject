@@ -206,6 +206,43 @@ is named by that page and its item number only.
 
 Where it differs from the text above, this section applies.
 
+## Answers of the Owner, 2026-12-23
+
+On 2026-12-23 the Owner answered seven questions in one sentence, all as
+recommended (recorded on issue 2793, comment 7958670100):
+
+1. **Question 1 — Answered:** a user with one AI may let the same AI do the
+   security review of rule files in an own project, marked as same-AI, while
+   llmtool's own repository keeps a different AI.
+2. **Question 2 — Answered:** other users may allow their own Workers in local
+   settings without a link, and all starts paused.
+3. **Question 3 — Partly answered, partly open:** the home LLM (`gw-agent`) is
+   not offered to others in version 1 and stays paused. **Still open:** the
+   source of the sign-in settings for `opencode` and `agy`, which is a
+   technical point of the Advisor.
+4. **Question 4 — Settled without a new answer:** remote hosts are shown for
+   one CLI, by the A13.5 row of the Roadmap.
+5. **Question 5 — Answered:** the second repository is a new small private one
+   made only for this, and llmtool may register, publish to and merge in this
+   one; llmtool's own repository was not chosen for it.
+6. **Question 6 — Answered:** both projects use the same GitHub account, and an
+   account that is not the registered one is refused.
+7. **Question 7 — Answered:** no money or token limit for each project in
+   version 1.
+8. **Question 8 — Settled without a new answer:** a Codex-only loop comes
+   after the first release, by the Owner's answer on issue 4110.
+9. **Question 9 — Settled without a new answer:** Android and iOS are listed
+   as not verified.
+10. **Question 10 — Partly answered, partly open:** the licence is MIT. **Still
+    open:** names, visibility, export, publishing rights and GO of the release.
+11. **Question 11 — Partly answered, partly open:** for R2's second
+    repository, a new small private one made only for this is authorized for
+    registering, publishing and merging (alongside the named test repository
+    from the 2026-12-18 runs). **Still open:** external-repository and
+    clean-machine/GitHub sign-in provisioning for R1 to R3 (and for R2, the
+    PM confirms the second repository's name, place, and push/merge rights
+    with the Owner before anything is created).
+
 ## Questions only the Owner can answer
 
 Nothing here is decided on the Owner's behalf.
