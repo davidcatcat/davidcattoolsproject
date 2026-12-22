@@ -70,9 +70,6 @@ ALLOWLIST = {
     (_D6_LIFECYCLE,
      r'r"https://github\.com/" + re.escape(trust["slug"]) + r"/issues/(?:" +'):
         RETAIN_RELEASE_REFS,
-    (_D6_LIFECYCLE,
-     r'r"https://github\.com/davidcatcat/davidcattoolsproject/issues/(?:289|529)"'):
-        RETAIN_RELEASE_REFS,
     (_WORKER_DISPATCH,
      "'https://github.com/davidcatcat/davidcattoolsproject/issues/120')"):
         GW_AGENT_POLICY_REFS,

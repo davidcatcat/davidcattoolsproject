@@ -75,16 +75,17 @@ class OwnerApprovalPatternsTest(unittest.TestCase):
         # The samples must exercise both acceptance and rejection.
         self.assertEqual(decisions, {True, False})
 
-    def test_self_slug_retain_release_matches_current_constant(self):
+    def test_self_slug_retain_release_matches_lifecycle_rule(self):
         built = build(SELF_SLUG, SELF_ISSUES).retain_release
-        current = lifecycle.OWNER_APPROVED_RETAIN_RELEASE_RE
+        current = lifecycle._retain_release_re(
+            {"slug": SELF_SLUG, "retain_release_issues": SELF_ISSUES})
         self._assert_same_decisions(built, current)
         self.assertEqual(built.pattern, current.pattern)
         self.assertEqual(built.flags, current.flags)
 
-    def test_self_slug_discard_matches_current_constant(self):
+    def test_self_slug_discard_matches_lifecycle_rule(self):
         built = build(SELF_SLUG, SELF_ISSUES).discard
-        current = lifecycle.OWNER_APPROVED_DISCARD_RE
+        current = lifecycle._discard_re({"slug": SELF_SLUG})
         self._assert_same_decisions(built, current)
         self.assertEqual(built.pattern, current.pattern)
         self.assertEqual(built.flags, current.flags)

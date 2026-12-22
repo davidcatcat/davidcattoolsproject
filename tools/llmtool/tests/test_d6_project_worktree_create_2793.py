@@ -236,6 +236,53 @@ class ProjectWorktreeTests(TrustFixture, unittest.TestCase):
         record = self.record("project-retire")
         self.assertEqual((record["state"], record["lock_state"]), ("REMOVED", "UNLOCKED"))
 
+    def test_retire_discard_approval_uses_project_repository(self):
+        self.create("project-discard")
+        root = self.project_tasks / "project-discard"
+        (root / "notes.txt").write_text("unpublished\n", encoding="utf-8")
+        _git(root, "add", "notes.txt")
+        _git(root, "commit", "-q", "-m", "unpublished")
+
+        backup_root = self.base / "backups"
+        backup_root.mkdir(mode=0o700)
+        bundle = backup_root / "project-discard.bundle"
+        _git(self.repo, "bundle", "create", str(bundle), "test/project-discard")
+        bundle.chmod(0o600)
+        digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+
+        own_url = "https://github.com/example/project/issues/1#issuecomment-1"
+        llmtool_url = (
+            "https://github.com/davidcatcat/davidcattoolsproject/issues/1"
+            "#issuecomment-1"
+        )
+        project_url = "https://github.com/example/alpha/issues/1#issuecomment-1"
+
+        with patch.object(lifecycle, "BACKUP_ROOT", backup_root):
+            for bad_url in (own_url, llmtool_url):
+                with self.subTest(bad_url=bad_url):
+                    result = self.main(
+                        "--project", "alpha",
+                        "--retire-task-id", "project-discard",
+                        "--owner-approved-discard",
+                        f"project-discard={bad_url},{bundle},{digest}",
+                    )
+                    self.assertEqual(
+                        result,
+                        (1, "", "STOP: D6 lifecycle rejected (D6_TASK_INPUT_INVALID)\n"),
+                    )
+
+            code, out, err = self.main(
+                "--project", "alpha",
+                "--retire-task-id", "project-discard",
+                "--owner-approved-discard",
+                f"project-discard={project_url},{bundle},{digest}",
+            )
+        self.assertEqual(err, "")
+        self.assertEqual(code, 1)
+        payload = json.loads(out)
+        self.assertEqual(payload["publication"], "owner_approved_discard")
+        self.assertEqual(self.record("project-discard")["state"], "ACTIVE")
+
     def test_no_git_command_starts_a_filter_named_by_the_project(self):
         """F1: create and retire refuse a filter in the project's settings before
         any Git command could start it; a control status shows it would run."""
