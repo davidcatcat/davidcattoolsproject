@@ -20,7 +20,8 @@ _CODEX_BINDING = re.compile(
 _SECURITY_VERDICT_MARKER = re.compile(
     r'<!-- activity: type=security_review_verdict actor=(?P<actor>Codex|Claude|AGY) target=PM '
     r'status=(?P<status>PASS|FIX|FAIL) -->\Z')
-# The model family of each security Reviewer; it may not be a writer's family.
+# The model family of each security Reviewer. A writer's own family counts only
+# as same_family_verdict.security_allowed says.
 _SECURITY_ACTOR_FAMILIES = {'Codex': 'codex', 'Claude': 'claude', 'AGY': 'claude'}
 _SECURITY_BINDING = re.compile(
     r'LLMTOOL-SECURITY-REVIEW-BINDING v1 task=([0-9a-f]{32}) run=([0-9a-f]{32}) '
@@ -105,8 +106,13 @@ def _security_verdict(text, *, head, version, task, updated_at='2000-01-01T00:00
         return None
     writer_families = task_completion._head_writer_families(task, store)
     actor = marker.group('actor')
-    if writer_families is None or _SECURITY_ACTOR_FAMILIES[actor] in writer_families:
+    if writer_families is None:
         return None
+    if _SECURITY_ACTOR_FAMILIES[actor] in writer_families:
+        # #2793: counts only for a user's own project, by the one shared answer.
+        from . import same_family_verdict
+        if same_family_verdict.security_review(text, task, store) is None:
+            return None
     binding = next((match for line in lines[1:]
                     if (match := _SECURITY_BINDING.fullmatch(line)) is not None), None)
     task_binding = task.get('task_binding')
@@ -1484,12 +1490,14 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
     output = {'state': outcome, 'event_id': event_id,
               'created': result['created'], 'comment_id': comment_id,
               'head': head, 'version': version}
-    if kind == review_classify.KIND_FORMAL and latest is not None:
+    if latest is not None:
         # #3830 T2: a same-family verdict that counted says so in its own
         # field, only when it applies; the event and its id are unchanged.
         from . import same_family_verdict
         same_family_verdict.add_field(
-            output, same_family_verdict.task_review(latest_body, task))
+            output, same_family_verdict.task_review(latest_body, task)
+            if kind == review_classify.KIND_FORMAL else
+            same_family_verdict.security_review(latest_body, task, store))
     if (kind == review_classify.KIND_FORMAL and
             result['created'] is True and latest is not None):
         counts = _inline_copies(pr_number, head, latest_body,
