@@ -21,6 +21,27 @@ A temporary HOME in an account that already uses llmtool is not enough. The modu
 3. Change only what the feature's guide tells the user to change.
 4. Run the command that shows the effect. For a Worker this is `llmtool dispatch-check` with the name of the Worker. It starts no AI; it prints one line with the answer (such as `allowed`) and a reason, and it ends with exit code 3 when the Worker is refused.
 
+## Walk a whole project Task
+
+The check above looks at one feature. To see where a whole project Task stops in an installed copy, run the walk from a checkout, after a change to a step of a project Task and before a release:
+
+```sh
+python3 tools/llmtool/scripts/installed_copy_walk.py
+```
+
+Run it on a test host, in an account without any llmtool file and not as root; it refuses otherwise. It builds the package tree, uses only that copy, and takes away at the end what it made, also after Ctrl-C. Only a hard kill or a power loss leaves files: a folder `llmtool-walk-` with random letters in the home, `.config/llmtool`, `.config/gh-ai` and `.local/state/llmtool`.
+
+It needs Python 3.9 or newer and Git. To put PyYAML into the copy as a release build does, add `--pyyaml-archive` and `--pyyaml-sha256`; without them the copy uses the PyYAML of the Python that runs the script, and `setup` refuses when there is none.
+
+Each step gives one line: its name, `done`, `refused`, `not reached` or `not possible here`, the exit code, and the fixed code. A code that starts with `WALK_` comes from the script and not from llmtool. Exit code 0 means only that the walk came to its end.
+
+What the answers do not show:
+
+- `done` shows only that llmtool did not refuse the step. The AI programs, the GitHub program and GitHub are stand-ins, and the logins and the session of the PM are made up.
+- `not reached` says nothing about the step itself. A stop hides every stop behind it, so run the walk again after each repair.
+- `refused` can also come from a stand-in: llmtool looks for the GitHub program in fixed system folders for some reads, and no stand-in is there. Read the code before you call it a fault.
+- The advance to the pull request is always `not possible here`, because llmtool pushes only to the real GitHub. The start of a Reviewer and the merge come after it, so the walk never reaches them.
+
 ## What to record
 
 Record the commit, the command, the answer, and the exit code. Record no path of the home, no account, and no host. A check that was not made is written down as not made.
