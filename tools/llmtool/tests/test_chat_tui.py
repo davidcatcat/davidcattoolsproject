@@ -9128,31 +9128,63 @@ class ScrollSelectTests(Base):
                          ['\x1b[?1002h', '\x1b[?1002l'])
 
     def test_ctrl_c_with_a_selection_copies_and_clears_instead_of_exiting(self):
-        async def selected(ui):
-            await self.until(ui, lambda ui: ui.view.selected_range(), 'selection')
-            await self.until(ui, lambda ui: len(self.copies) == 1, 'first copy')
-            self.assertTrue(ui.view.selected_range())
-            self.assertTrue(ui.view.wait_copy())
-            self.assertEqual(len(self.copies), 1)
+        def mouse(event):
+            def send(ui):
+                ui.app.key_processor.feed(KeyPress(Keys.Vt100MouseEvent, event))
+                ui.app.key_processor.process_keys()
+            return send
 
-        async def after_ctrl_c(ui):
-            await self.until(ui, lambda ui: ui.view.selected_range() is None,
-                             'selection cleared by Ctrl-C')
-            await self.until(ui, lambda ui: len(self.copies) == 2, 'copy by Ctrl-C')
-            await self.until(ui, lambda ui: ('已複製 ' in ui.status_text()
-                                             and '再按 Ctrl-C 中斷' in ui.status_text()),
-                             'Ctrl-C copy status')
-            self.assertTrue(ui.view.wait_copy())
-            self.assertIsNone(ui.view.selected_range())
-            self.assertIn('已複製 ', ui.status_text())
-            self.assertIn('再按 Ctrl-C 中斷', ui.status_text())            # QA O1 hint
-            self.assertEqual(self.copies, [self.copies[0], self.copies[0]])
-            self.assertFalse(ui.quit_pending)
-            self.assertIsNone(ui.app.future.result() if ui.app.future.done() else None)
+        for timer_first in (False, True):
+            with self.subTest(timer_first=timer_first):
+                self.copies.clear()
+                state = {}
 
-        ui, result = self.drive([lambda ui: ui.append(SHORT_LINES), press(3, 2), drag(3, 4),
-                                 release(3, 4), selected, '\x03', after_ctrl_c])
-        self.assertEqual(result, 0)   # the drive's final Ctrl-C (no selection) still exits
+                async def fill(ui):
+                    ui.append(SHORT_LINES)
+                    await self.settle(ui)
+
+                def timer_or_not(ui):
+                    # Decide the copy path without waiting for real time: the pending drag
+                    # timer either runs now (copied before release) or is cancelled first.
+                    ui._drag_copy_stop()
+                    if timer_first:
+                        ui._drag_copy_tick()
+                        self.assertTrue(ui.view.wait_copy())
+
+                async def selected(ui):
+                    await self.until(ui, lambda ui: ui.view.selected_range(), 'selection')
+                    self.assertTrue(ui.view.wait_copy())
+                    await self.settle(ui)
+                    text = ui.view.selected_text()
+                    self.assertTrue(text)
+                    self.assertTrue(ui.view.selected_range())
+                    self.assertGreater(selected_cells(ui), 0)
+                    expected = 2 if timer_first else 1
+                    self.assertEqual(len(self.copies), expected)
+                    self.assertEqual(self.copies, [text] * expected)
+                    state['text'], state['before'] = text, len(self.copies)
+
+                async def after_ctrl_c(ui):
+                    await self.until(ui, lambda ui: ui.view.selected_range() is None,
+                                     'selection cleared by Ctrl-C')
+                    self.assertTrue(ui.view.wait_copy())
+                    self.assertEqual(len(self.copies), state['before'] + 1)
+                    self.assertEqual(self.copies,
+                                     [state['text']] * (state['before'] + 1))
+                    await self.until(ui, lambda ui: ('已複製 ' in ui.status_text()
+                                                     and '再按 Ctrl-C 中斷' in ui.status_text()),
+                                     'Ctrl-C copy status')
+                    self.assertTrue(ui.view.wait_copy())
+                    self.assertIsNone(ui.view.selected_range())
+                    self.assertIn('已複製 ', ui.status_text())
+                    self.assertIn('再按 Ctrl-C 中斷', ui.status_text())    # QA O1 hint
+                    self.assertFalse(ui.quit_pending)
+                    self.assertIsNone(ui.app.future.result() if ui.app.future.done() else None)
+
+                ui, result = self.drive([fill, mouse(press(3, 2)), mouse(drag(3, 4)),
+                                         timer_or_not, mouse(release(3, 4)), selected,
+                                         '\x03', after_ctrl_c])
+                self.assertEqual(result, 0)   # the drive's final Ctrl-C (no selection) still exits
 
     def test_pane_switch_ends_drag_timer_and_selection_so_ctrl_c_interrupts_again(self):
         # Codex review v4: with F2/F3/F4 open, a hidden selection kept capturing Ctrl-C, and a
