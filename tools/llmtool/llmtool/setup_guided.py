@@ -22,6 +22,16 @@ A file the reader refuses is never replaced.  Before the confirmation the
 route and role values that the plan sets or changes are shown by field name
 and new value, taken from the plan itself.
 
+One question asks whether a pull request needs a formal review; Enter alone
+always means that it does.  The present value of ``formal-review.json``, as
+``formal_review_setting`` reads it, is shown when the file is there.  The
+question comes last and is left out when another step of the plan is refused:
+nothing can be applied then, and the plan does not cover the file.
+
+When the plan is refused because a folder below the home folder may be written
+to by group or others, one line on standard error names the folder and the
+command that puts it right (``folder_mode_hint``, issue #2793).
+
 No sign-in, credential or token is asked for or written.  A step that needs
 one is shown as a prerequisite for the user to do.
 """
@@ -32,7 +42,7 @@ import json
 import os
 import sys
 
-from . import setup_plan, user_config_plan
+from . import folder_mode_hint, formal_review_setting, setup_plan, user_config_plan
 from .developer_routes import registry_default_model
 
 SETUP_GUIDED_TTY_REQUIRED = 'SETUP_GUIDED_TTY_REQUIRED'
@@ -62,6 +72,14 @@ REMOTE_HOST_PROMPT = 'SSH host for exact-head tests'
 LOCAL_RISK_PROMPT = (
     'Confirm running exact-head tests on this local machine carries risk '
     '(yes/no)')
+FORMAL_REVIEW_NOTE = (
+    'A formal review is an AI Reviewer checking a pull request before it is '
+    'merged. The automatic checks, and a security review where one is needed, '
+    'are not changed by your answer.')
+FORMAL_REVIEW_PRESENT_NOTE = (
+    'Your settings now say that a formal review is {}. Enter alone means '
+    'required.')
+FORMAL_REVIEW_PROMPT = 'Does a pull request need a formal review? (yes/no)'
 CONFIRM_PROMPT = 'Apply this plan? Type yes to apply'
 
 DEFAULT_REPOSITORY = 'example/project'
@@ -70,6 +88,7 @@ DEFAULT_TESTS_LOCATION = 'hosted'
 DEFAULT_REMOTE_HOST = 'build.example'
 DEFAULT_LOCAL_RISK = 'no'
 DEFAULT_CHOOSE_ROUTES = 'no'
+DEFAULT_FORMAL_REVIEW = 'yes'
 DEFAULT_AGY_ROUTE = {
     'default_model': 'gemini-3-pro',
     'default_effort': 'high',
@@ -99,6 +118,7 @@ DEFAULT_ANSWERS = {
     'tests_location': DEFAULT_TESTS_LOCATION,
     'remote_host': DEFAULT_REMOTE_HOST,
     'local_risk_acknowledged': DEFAULT_LOCAL_RISK,
+    'formal_review': DEFAULT_FORMAL_REVIEW,
 }
 
 class _GuidedStop(Exception):
@@ -121,7 +141,8 @@ def build_input_document(answers):
 
     ``developer_routes`` (route name to model and effort) and ``roles`` (role
     name to model) are optional answers.  A role whose model equals the one in
-    ``kept_roles`` (the user's file) is left out, so the plan keeps it.
+    ``kept_roles`` (the user's file) is left out, so the plan keeps it.  A
+    ``formal_review`` answer of ``None`` (not asked) leaves that field out.
     """
     merged = dict(DEFAULT_ANSWERS)
     merged.update(answers)
@@ -156,6 +177,12 @@ def build_input_document(answers):
              if kept_roles.get(role) != model}
     if roles:
         document['roles'] = roles
+    formal_review = merged['formal_review']
+    if formal_review is not None:
+        document[user_config_plan.FORMAL_REVIEW_KEY] = {
+            'yes': formal_review_setting.VALUE_REQUIRED,
+            'no': formal_review_setting.VALUE_NOT_REQUIRED,
+        }.get(str(formal_review).strip().lower(), formal_review)
     location = str(merged['tests_location']).strip().lower()
     if location == 'hosted':
         return document
@@ -422,6 +449,21 @@ def _ask_tests_location(answers, *, stdin, stdout, stderr, build_plan, env,
     raise _GuidedStop(SETUP_GUIDED_ATTEMPTS_EXHAUSTED)
 
 
+def _ask_formal_review(answers, *, stdin, stdout, stderr, build_plan, env,
+                       home):
+    """Ask whether a formal review is needed; show the present value if any."""
+    stdout.write(FORMAL_REVIEW_NOTE + '\n')
+    path = formal_review_setting.setting_path(home)
+    if os.path.lexists(path):
+        stdout.write(FORMAL_REVIEW_PRESENT_NOTE.format(
+            'required' if formal_review_setting.required(path)
+            else 'not required') + '\n')
+    return _ask_validated(
+        answers, 'formal_review', FORMAL_REVIEW_PROMPT, DEFAULT_FORMAL_REVIEW,
+        stdin=stdin, stdout=stdout, stderr=stderr, build_plan=build_plan,
+        env=env, home=home)
+
+
 def run_guided_setup(*, env=None, home=None, stdin=None, stdout=None,
                      stderr=None, build_plan=None):
     """Run guided setup at a terminal and return exit status (0 or 1)."""
@@ -446,7 +488,8 @@ def run_guided_setup(*, env=None, home=None, stdin=None, stdout=None,
     if build_plan is None:
         build_plan = setup_plan.build_setup_plan
 
-    answers = dict(DEFAULT_ANSWERS)
+    # The formal review field stays out of the plan until it is answered.
+    answers = dict(DEFAULT_ANSWERS, formal_review=None)
     current, answers['routes_refusal'] = _read_user_routes(env, home)
     answers['developer_routes'] = {'agy': (
         dict(DEFAULT_AGY_ROUTE) if current is None
@@ -469,6 +512,10 @@ def run_guided_setup(*, env=None, home=None, stdin=None, stdout=None,
         plan, raw = _ask_tests_location(
             answers, stdin=stdin, stdout=stdout, stderr=stderr,
             build_plan=build_plan, env=env, home=home)
+        if not any(step.state == setup_plan.REFUSED for step in plan.steps):
+            plan, raw = _ask_formal_review(
+                answers, stdin=stdin, stdout=stdout, stderr=stderr,
+                build_plan=build_plan, env=env, home=home)
         # Rebuild once from the final validated answers through the same
         # library as --plan so the printed plan is the one that is applied.
         plan = build_plan(home=home, environ=env, user_config=raw,
@@ -483,6 +530,10 @@ def run_guided_setup(*, env=None, home=None, stdin=None, stdout=None,
     report = setup_cli._roles_report(env=env, home=home)
     stdout.write(setup_cli._format_text(plan, report) + '\n')
     stdout.write('\n'.join(_change_lines(plan)) + '\n')
+    stdout.flush()
+    # Shown with the refused plan, before the question, and only once.
+    folder_line = setup_cli._folder_line(plan.steps, env=env, home=home)
+    folder_mode_hint.write_line(folder_line, stderr)
     stdout.write(CONFIRM_PROMPT + ' [no]: ')
     stdout.flush()
     line = stdin.readline()
@@ -499,6 +550,9 @@ def run_guided_setup(*, env=None, home=None, stdin=None, stdout=None,
         stdout.flush()
     if refusal is not None:
         _write_code(stderr, refusal)
+        if folder_line is None and results is not None:
+            folder_mode_hint.write_line(
+                setup_cli._folder_line(results, env=env, home=home), stderr)
         return 1
     return 0
 

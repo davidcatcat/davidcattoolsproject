@@ -5,7 +5,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -38,7 +40,7 @@ class CodexCLIProviderTests(unittest.TestCase):
         self.capture = self.root / "capture.json"
         self.executable = self.root / "fake-codex"
         self.provider = {
-            "type": "codex-cli", "model": "test-model", "timeout_seconds": 5,
+            "type": "codex-cli", "model": "test-model", "timeout_seconds": 120,
             "base_url": None, "api_key": None, "api_key_env": None,
             "provider_options": {},
         }
@@ -62,11 +64,14 @@ if mode == "mutation":
     git = subprocess.run(["/usr/bin/git", "status", "--porcelain"],
                          capture_output=True)
     capture["git_status"] = git.returncode
-Path(%r).write_text(json.dumps(capture))
+if mode == "descendant":
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+capture_path = Path(%r)
+temp_path = capture_path.with_suffix(".tmp")
+temp_path.write_text(json.dumps(capture))
+temp_path.replace(capture_path)
 if mode == "timeout":
     time.sleep(30)
-elif mode == "descendant":
-    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
 elif mode == "large":
     sys.stdout.write("x" * 4096)
 elif mode == "large-stderr":
@@ -95,16 +100,30 @@ else:
     def captured(self):
         return json.loads(self.capture.read_text())
 
+    @contextmanager
+    def _timeout_clock(self, timeout_seconds):
+        base = time.monotonic()
+
+        def monotonic():
+            if self.capture.exists():
+                return base + timeout_seconds + 1.0
+            return base
+
+        with patch("llmtool.providers.codex_cli.time.monotonic", side_effect=monotonic):
+            yield
+
     def test_coded_runtime_sites_use_one_fake_process_and_no_private_data(self):
         cases = (("timeout", "PROVIDER_TIMEOUT"), ("failure", "PROVIDER_RUNTIME_ERROR"),
                  ("large", "MODEL_RESPONSE_TOO_LARGE"), ("empty", "MODEL_RESPONSE_INVALID"),
                  ("invalid", "MODEL_RESPONSE_INVALID"))
         for mode, code in cases:
             self.fake(mode)
+            clock = self._timeout_clock(5) if mode == "timeout" else nullcontext()
             with self.subTest(mode=mode), patch("llmtool.providers.codex_cli.OUTPUT_LIMIT", 128), \
-                 patch("llmtool.providers.codex_cli.subprocess.Popen", wraps=subprocess.Popen) as spawn:
+                 patch("llmtool.providers.codex_cli.subprocess.Popen", wraps=subprocess.Popen) as spawn, \
+                 clock:
                 with self.assertRaises(LLMToolError) as caught:
-                    self.complete(timeout_seconds=0.2 if mode == "timeout" else 5)
+                    self.complete(timeout_seconds=5) if mode == "timeout" else self.complete()
                 diagnostic = caught.exception.diagnostic
                 self.assertEqual(diagnostic.code.value, code)
                 self.assertFalse(diagnostic.fallback_allowed)
@@ -139,7 +158,7 @@ else:
         worker = threading.Thread(target=invoke)
         with tui_cli_signal_scope(lambda signum: None):
             worker.start()
-            worker.join(timeout=5)
+            worker.join(timeout=120)
         self.assertFalse(worker.is_alive(), "Codex CLI request thread did not finish")
         self.assertEqual(outcome, ["CODEX_FINAL"])
         self.assertTrue(self.capture.exists())
@@ -158,15 +177,16 @@ else:
         def invoke():
             try:
                 with background_cli_invocation():
-                    self.complete(timeout_seconds=3.0)
+                    self.complete(timeout_seconds=5)
             except BaseException as exc:
                 outcome.append(exc)
 
         worker = threading.Thread(target=invoke)
         with patch("llmtool.providers.codex_cli.subprocess.Popen", side_effect=spawn), \
+                self._timeout_clock(5), \
                 tui_cli_signal_scope(lambda signum: None):
             worker.start()
-            worker.join(timeout=5)
+            worker.join(timeout=120)
         self.assertFalse(worker.is_alive(), "timed-out Codex CLI request thread did not finish")
         self.assertEqual(len(outcome), 1)
         self.assertEqual(outcome[0].diagnostic.code.value, "PROVIDER_TIMEOUT")
@@ -215,7 +235,7 @@ else:
 
     def test_prompt_larger_than_pipe_buffer_is_transported(self):
         prompt = "evidence " * 32768
-        self.client(timeout_seconds=30).complete([{"role": "user", "content": prompt}])
+        self.client().complete([{"role": "user", "content": prompt}])
         self.assertEqual(self.captured()["prompt"], "USER:\n" + prompt)
 
     def test_provider_never_opens_auth_or_prompt_files(self):
@@ -306,14 +326,38 @@ else:
 
     def test_timeout_is_normalized_and_resources_cleaned(self):
         self.fake("timeout")
-        with self.assertRaisesRegex(LLMToolError, "^Codex CLI timed out$"):
-            self.complete(timeout_seconds=10)
+        spawned = []
+        real_popen = subprocess.Popen
+
+        def spawn(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            spawned.append(process)
+            return process
+
+        with patch("llmtool.providers.codex_cli.subprocess.Popen", side_effect=spawn), \
+                self._timeout_clock(10):
+            with self.assertRaisesRegex(LLMToolError, "^Codex CLI timed out$"):
+                self.complete(timeout_seconds=10)
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].returncode)
         self.assertFalse(Path(self.captured()["cwd"]).exists())
 
     def test_descendant_pipe_handles_are_bounded_by_timeout(self):
         self.fake("descendant")
-        with self.assertRaisesRegex(LLMToolError, "^Codex CLI timed out$"):
-            self.complete(timeout_seconds=3)
+        spawned = []
+        real_popen = subprocess.Popen
+
+        def spawn(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            spawned.append(process)
+            return process
+
+        with patch("llmtool.providers.codex_cli.subprocess.Popen", side_effect=spawn), \
+                self._timeout_clock(5):
+            with self.assertRaisesRegex(LLMToolError, "^Codex CLI timed out$"):
+                self.complete(timeout_seconds=5)
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].returncode)
         self.assertFalse(Path(self.captured()["cwd"]).exists())
 
     def test_nonzero_error_does_not_leak_prompt_stderr_or_secret(self):

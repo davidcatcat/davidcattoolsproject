@@ -1,6 +1,6 @@
 # A13.7 R3 Run Sheet: remote test back end, update, rollback and uninstall
 
-**Procedure only. This sheet allows no run, install, pack or publication by itself, and no run with this sheet is recorded yet.** It follows R3 of the [A13.7 acceptance plan](../design/a13-7-acceptance-plan-draft.md#r3--remote-test-back-end-update-rollback-and-uninstall) and uses [the run evidence check guide](./a13-run-evidence-check.md). The R1 sheet is named as plain text here: `docs/guides/a13-r1-run-sheet.md` (not linked). Read pages decide only what they show; anything else is marked **UNKNOWN**. Steps that need a person answering a prompt are marked **Person at a terminal**. The remote-check step is marked **WAITING** and no run is claimed for it.
+**Procedure only. This sheet allows no run, install, pack or publication by itself, and no run with this sheet is recorded yet.** It follows R3 of the [A13.7 acceptance plan](../design/a13-7-acceptance-plan-draft.md#r3--remote-test-back-end-update-rollback-and-uninstall) and uses [the run evidence check guide](./a13-run-evidence-check.md). The R1 sheet is named as plain text here: `docs/guides/a13-r1-run-sheet.md` (not linked). Read pages decide only what they show; anything else is marked **UNKNOWN**. Steps that need a person answering a prompt are marked **Person at a terminal**.
 
 ## Prepared before the start
 
@@ -8,8 +8,12 @@
 - Python 3.9 or newer, Node.js 20 or newer and npm on `PATH` (the package manifest requires Node.js `>=20`; clean-machine prerequisites are in [the clean-machine check guide](./a13-4-clean-machine-check.md#rules-before-you-start)).
 - A source checkout of `llmtool` outside `<home>` at exact full commits `<old-commit>` and `<new-commit>`, and a PyYAML 6 source archive `<pyyaml-archive>` with the sha256 `<pyyaml-sha256>` published for that archive. No account, host or private path from the run enters the record.
 - An authorized external repository `<repo>` and the GitHub sign-in it needs, **Person at a terminal**, prepared as [the install guide describes](./a13-install-guide-draft.md#set-up-your-github-logins-and-ai-sign-in). Prepare a strict JSON `<user-config-file>` with synthetic values as in [clean-machine Step 2a](./a13-4-clean-machine-check.md#2a-preview-the-plan---plan), a synthetic project key `<project-key>`, and a strict JSON `<project-config-file>` for that key as in [install guide Step 6](./a13-install-guide-draft.md#step-6-register-a-project). Use the home-default configuration directory `<home>/.config/llmtool` (do not set `XDG_CONFIG_HOME`) so the restore project-list rule below can apply.
-- For the remote test path, the Advisor ruling requires a user-owned host reached over SSH and a user `ssh` place in `places.json` ([remote mode options](../design/a13-2-remote-mode-options.md#5-advisor-ruling-2026-12-23)). The per-project setting, its reader, the runner and the remote test provider are not on `main`; their exact values and commands are **UNKNOWN** (Step 2).
-- An unfinished Task record is needed to show that update, restore and uninstall keep an unfinished Task. If the project already has one, note its record path and name as `<task-record>` before Step 3. The read pages show no command that creates an unfinished Task without running a real Issue, and Step 2 is waiting; if none is present, record it as `absent` throughout and state that this preservation check was not exercised (**UNKNOWN**).
+- For the remote test path, the Advisor ruling requires a user-owned host reached over SSH ([remote mode options](../design/a13-2-remote-mode-options.md#5-advisor-ruling-2026-12-23)). The user names the host in two places:
+  1. An `ssh` place in `<home>/.config/llmtool/places.json` (`place_catalogue.py` `read_place_catalogue`), which `llmtool setup` can write from the `places` section of `<user-config-file>` (`user_config_places_plan.py` `plan_extra_files`, `place_catalogue.py` `check_planned_catalogue`; an `ssh` place requires `id`, `kind: "ssh"`, `host`, `user`, `repo_path`, `python`, `capacity`, `routes`).
+  2. An entry for `<project-key>` in `<home>/.config/llmtool/remote-checks.json`, which the user writes by hand as a regular non-symlink file owned by the user with mode `0600` (`remote_check_setting.py` `read_remote_check_setting`; `setup` does not write `remote-checks.json` and `doctor` does not report on it): a JSON object mapping `<project-key>` to `{"place_id": "<ssh-place-id>", "repo_path": "<host-repo-path>"}` (see [remote-checks.json](./optional-user-settings.md#remote-checksjson-which-ssh-host-runs-a-projects-remote-checks)).
+- Before the run, the SSH host must have: SSH access for a non-root login user with `BatchMode=yes` (keys kept where the user's SSH keeps them), `python3` (supporting `-I -X utf8 -`), `git` with the project's repository at `<host-repo-path>` able to provide or fetch from `origin` the exact 40-character published commit, writable `/tmp` for the temporary directory `/tmp/llmtool-run-dir.<32 hex>`, and any executable needed by the declared `remote` check `command` on `/usr/bin:/bin:/usr/sbin:/sbin` or by absolute path (`remote_run_dir.py` `prepare`, `remote_check_runner.py` `run_remote_check`).
+- In `<project-config-file>`, the project declares a check with mode `remote` in `checks` as an object with `"name": "<check-name>"`, `"mode": "remote"`, and `"command": ["<prog>", ...]` (a non-empty list of non-empty strings, with no `github_check`; `required` may be omitted or `true`; `project_checks.py` `validate_project_checks`). For the Task flow in Step 2, `permissions` must set `worktree_write`, `branch_push`, `pull_request_write`, and `merge` to `true`, `data_class` and `allowed_providers` must allow the chosen Developer route, and the user needs an AI CLI sign-in, `developer-routes.json`, and (if skipping formal review) `<home>/.config/llmtool/formal-review.json` set to `{"formal_review": "not_required"}` ([Your first project Task](./a13-first-project-task.md)).
+- An unfinished Task record is needed to show that update, restore and uninstall keep an unfinished Task. If the project already has one, note its record path and name as `<task-record>` before Step 3. The read pages show no command that creates an unfinished Task without running a real Issue; if none is present, record it as `absent` throughout and state that this preservation check was not exercised (**UNKNOWN**).
 
 ### Two packages with different versions, without publication
 
@@ -51,7 +55,7 @@ npm pack <new-tree>
 
 ### Step 1 — Pack, install and set up with the remote test back end
 
-The pack is prepared above; the remote test setting is **WAITING** because no setting schema or command for it is on `main`. Do only the install, setup, registration and consent parts on `main`; do not invent a remote setting.
+The pack is prepared above. `llmtool setup` can write `places.json` (including the `ssh` place) from the `places` section of `<user-config-file>` (`user_config_places_plan.py` `plan_extra_files`), and `llmtool project register` registers `<project-key>` with its `remote` check in `<project-config-file>`. `setup` does not write `remote-checks.json`, and `llmtool doctor` does not report on it; write `<home>/.config/llmtool/remote-checks.json` by hand with mode `0600` as described above.
 
 ```sh
 npm install --global --prefix <home>/<prefix> <old-tarball>
@@ -76,31 +80,74 @@ llmtool consent show <project-key>
 
 - `npm install --global --prefix` exits `0`, puts the package tree at `<home>/<prefix>/lib/node_modules/<PACKAGE_NAME>` (on `main`, `<PACKAGE_NAME>` is `llmtool-placeholder`) and the command link at `<home>/<prefix>/bin/llmtool`, with no administrator rights. With the manifest on `main`, which declares no `scripts`, it runs no package script; another commit's scripts are **UNKNOWN**. Exact npm output text is **UNKNOWN**.
 - `llmtool --help` exits `0` and prints CLI help with none of the launcher refusals `LLMTOOL_PYTHON_INVALID`, `LLMTOOL_PYTHON_NOT_FOUND`, `LLMTOOL_CORE_MISSING`, `LLMTOOL_LAUNCH_FAILED`.
-- `setup --plan` exits `0` with `appliable=yes` and a `plan_digest`; `setup --apply` with that digest exits `0` with `step=user_config result=applied` (and any requested data-directory step applied), no `result=refused` or `not_attempted`; all Workers default to `PAUSED`. No accepted input configures a remote test place on `main`.
+- `setup --plan` exits `0` with `appliable=yes` and a `plan_digest`; `setup --apply` with that digest exits `0` with `step=user_config result=applied` (and any requested data-directory step applied), no `result=refused` or `not_attempted`; all Workers default to `PAUSED`. `setup` accepts a `places` section in `<user-config-file>` to write `places.json` (including an `ssh` place), while `<home>/.config/llmtool/remote-checks.json` is written by hand with mode `0600`.
 - `project register --plan` exits `0` with `plan_digest`; `--apply` exits `0` and prints `project <project-key> registered`. It writes `<home>/.config/llmtool/projects/<project-key>/trust.json` and `registry.json`; `<home>/.config/llmtool/projects/<project-key>/trust.previous.json` is absent at first.
 - `llmtool doctor` is read-only and reports readiness without printing private values; record its exit status and non-secret readiness lines (for example `overall=ready` when the prepared prerequisites are satisfied and diagnostics metadata is not degraded). `llmtool project list` shows `<project-key>`.
 - The consent prompt asks the person to type `yes <project-key>` exactly. `consent grant` exits `0` and prints `Consent recorded for project <project-key>.`; `consent show` (also needs a terminal) prints `project`, `repository`, `operations` and `state: in force` (record `<repo>` in place of a private slug). It writes `<home>/.config/llmtool/consents/<project-key>.json`. A refusal exits `1` with `INTERACTIVE_TERMINAL_REQUIRED`, `CONFIRMATION_DECLINED`, or a fixed code and records no consent.
 
-This finishes the executable part of Step 1. The remote test back end itself is **WAITING** (Step 2).
+This finishes Step 1. Write `<home>/.config/llmtool/remote-checks.json` by hand with mode `0600` and allow one Worker in `worker-dispatch.json` before Step 2.
 
 ### Step 2 — Run one real Issue to a merged PR with the remote test back end
 
-**WAITING. No run is recorded here, and no command is written for this step** because the required setting and runner are not on `main`.
-
-What the [Advisor ruling](../design/a13-2-remote-mode-options.md#5-advisor-ruling-2026-12-23) settles:
+**No run is recorded here.** What the [Advisor ruling](../design/a13-2-remote-mode-options.md#5-advisor-ruling-2026-12-23) settles:
 
 - The first and only `remote` runner is a host the user owns and reaches over SSH. A user-hosted daemon and other CI systems are not part of the first release; a self-hosted GitHub Actions runner is mode `github`, never `remote`.
 - The user's per-project setting names an `ssh` place in the user's `places.json`; the project's trust document names only `mode: "remote"` and `command`. No Owner host is a default and SSH keys stay where the user's SSH keeps them.
 - Each declared check is one selection entry decided by the command's exit code, as for a local check. llmtool starts the run over the user's SSH connection, has the host prepare the exact 40-character commit, and takes the result only from that call; no signature is asked for.
-- Each run gets its own fresh private directory on the host, removed afterwards, runs as the login user with no extra privilege, and is never shared between projects. A missing per-project setting or unreachable host refuses with `EXECUTION_MODE_EVIDENCE_UNAVAILABLE` and never falls back to `local` or `github`.
+- Each run gets its own fresh private directory on the host, removed afterwards, runs as the login user with no extra privilege, and is never shared between projects. A missing per-project setting or unreachable host refuses and never falls back to `local` or `github`.
 
 What the code on `main` does now:
 
-- `project_checks.validate_project_checks`, `execution_mode`, `evidence_binding` and the merge-gate configuration accept `mode: "remote"` with `command` and the `remote` execution mode.
-- `task_advance._declared_checks` refuses a project that declares a `remote` check with `PROJECT_DECLARED_CHECKS_REFUSED`; `project_check_step.publish_checks` and `check_evidence_assembly._assemble` refuse non-`local`/`github` checks with `CHECK_EVIDENCE_KIND_UNDECIDED`.
-- Not on `main`: the per-user setting and its reader, the runner (`remote_check_runner.py` is an unmerged piece), the step that runs the checks and stores their results, the merge-decision reader for stored `remote` results, the removal of the `remote` refusal in `task_advance`, and the setup/doctor wiring.
+- `project_checks.py` `validate_project_checks`, `execution_mode.py` `parse_execution_mode`, `evidence_binding.py` `evidence_binding_status`, and `merge_gate_decision.py` `decide_merge_gate` accept `mode: "remote"` with `command` and the `remote` execution mode.
+- `remote_check_setting.py` `read_remote_check_setting` reads `<home>/.config/llmtool/remote-checks.json` and `<home>/.config/llmtool/places.json` (`place_catalogue.py` `read_place_catalogue`).
+- `remote_check_runner.py` `run_remote_check` runs one declared check at the exact 40-character commit on the user's SSH host through `remote_run_dir.py` (`prepare`, `remove`).
+- `project_remote_checks.py` `run_project_remote_checks` runs all declared `remote` checks in declaration order and stores their outcomes and decision in `project_check_store.py` (`claim_project_remote_check_record`, `load_project_remote_check_record`, `save_project_remote_check_outcome`, `save_project_remote_check_refusal`, `save_project_remote_check_decision`).
+- `task_advance.py` `_advance_project_merge` runs `project_remote_checks.run_project_remote_checks` during the merge step (after `project_publish.read_merged_pull_request` and `project_publish.require_open_pull_request`, and before formal review and `project_merge_decision.decide_project_task_merge`), and `project_merge_decision.decide_project_task_merge` reads both the local and remote check records before allowing the merge.
+- Still open: `setup` does not write `remote-checks.json`, and `doctor` does not report on `remote-checks.json`. Exact end-to-end behaviour on a user's SSH host beyond automatic tests with stand-ins is **UNKNOWN** until a real run is recorded.
 
-Record this step as **WAITING**; an absence of a command here is deliberate, not a missing instruction. The remote test provider is **UNKNOWN**.
+**Commands from the Issue to the merge:**
+
+Allow one Worker in `<home>/.config/llmtool/worker-dispatch.json` (`"ALLOWED"`, `"decided_by": "User"`, `"evidence": "local-setting"`), verify with `llmtool doctor`, prepare `task-spec.json`, record the Task for `<issue-number>`, create the worktree, start the Developer, and advance through publish, remote checks, review (if required), merge, and worktree cleanup:
+
+```sh
+llmtool doctor
+LLMTOOL_PROJECT=<project-key> llmtool task record-pm --stdin-json --issue <issue-number> < task-spec.json
+git -C <project-checkout> fetch origin main
+git -C <project-checkout> rev-parse origin/main
+llmtool project worktree <project-key> --name <worktree-name> --route <developer-route> --branch <branch-name> --base-sha <main-commit>
+cd <worktree-root>
+LLMTOOL_PROJECT=<project-key> llmtool task delegate <task-id> --provider <provider> --mode direct --selection-source PM --executor-task <worktree-name> --read-path <path> --write-path <path> --acceptance "<acceptance-item>" --egress-basis "<reason>"
+LLMTOOL_PROJECT=<project-key> llmtool task advance <task-id> --plan
+LLMTOOL_PROJECT=<project-key> llmtool task advance <task-id>
+git -C <project-checkout> fetch origin
+LLMTOOL_PROJECT=<project-key> llmtool task worktree-second-look <task-id>
+LLMTOOL_PROJECT=<project-key> llmtool task worktree-second-look <task-id> --execute
+```
+
+Repeat `LLMTOOL_PROJECT=<project-key> llmtool task advance <task-id>` after each step until merge.
+
+**Expected answers:**
+
+- `llmtool doctor` exits `0` with `overall=ready`.
+- `task record-pm` exits `0` and prints JSON with `"task_id"` (`<task-id>`), `"state":"PM_RESPONDED"`, and `"issue":<issue-number>`.
+- `git rev-parse origin/main` prints `<main-commit>` (40 hex chars); `project worktree` exits `0` and prints `D6_PROJECT_WORKTREE_READY` with `root=<worktree-root>`.
+- `task delegate` prints `"developer"` with `"state":"DEVELOPER_RESPONDED"` (in project mode, the direct result may exit `1` with `PROJECT_TESTS_NOT_WIRED`; the Task continues with `task advance`).
+- `task advance --plan` prints JSON with `"plan":true` and `"step"` (for example `"PUBLISH"`, `"DISPATCH_REVIEW"`, `"PROJECT_MERGED"`); remote checks do not run under `--plan`.
+- The first real `task advance` runs `PUBLISH`, runs any `local` checks before push, pushes the branch, opens a PR, and returns `"pr":<pr-number>` and `"head":"<head-sha>"`.
+- The merge-step `task advance` verifies the open PR on GitHub, runs declared `remote` checks in declaration order on the SSH host at `<head-sha>`, dispatches/checks formal review if `formal-review.json` requires it, and merges, returning `"step":"PROJECT_MERGED"`, `"next":"PROJECT_MERGE_DONE"`, and `"result":{"pr":<pr-number>,"head":"<head-sha>","merge_sha":"<merge-sha>"}`.
+- `task worktree-second-look --execute` prints JSON with `"deleted"` listing `<worktree-name>`.
+
+**Refusals that can stop the step:**
+
+Any refusal stops the step without merging and prints a fixed code (see [Remote checks in the project refusal guide](./a13-project-refusals.md#remote-checks)):
+
+- Setting and catalogue refusals: `REMOTE_CHECK_SETTING_NOT_SET`, `REMOTE_CHECK_SETTING_PATH_INVALID`, `REMOTE_CHECK_SETTING_NOT_REGULAR`, `REMOTE_CHECK_SETTING_NOT_OWNED`, `REMOTE_CHECK_SETTING_MODE_INVALID`, `REMOTE_CHECK_SETTING_CHANGED`, `REMOTE_CHECK_SETTING_UNREADABLE`, `REMOTE_CHECK_SETTING_TOO_LARGE`, `REMOTE_CHECK_SETTING_JSON_INVALID`, `REMOTE_CHECK_SETTING_KEY_REPEATED`, `REMOTE_CHECK_SETTING_SHAPE_INVALID`, `REMOTE_CHECK_SETTING_PROJECT_KEY_INVALID`, `REMOTE_CHECK_SETTING_REPO_PATH_INVALID`, `REMOTE_CHECK_SETTING_CATALOGUE_MISSING`, `REMOTE_CHECK_SETTING_CATALOGUE_REFUSED`, `REMOTE_CHECK_SETTING_PLACE_UNKNOWN`, `REMOTE_CHECK_SETTING_PLACE_KIND_INVALID`, `PROJECT_REMOTE_CHECKS_SETTING_REFUSED`.
+- Host, runner, store, and check refusals: `REMOTE_CHECK_INPUT_INVALID`, `REMOTE_CHECK_HOST_UNREACHABLE`, `REMOTE_CHECK_COMMIT_UNAVAILABLE`, `REMOTE_CHECK_PREPARE_FAILED`, `REMOTE_CHECK_START_FAILED`, `REMOTE_CHECK_RUN_FAILED`, `REMOTE_CHECK_ANSWER_INVALID`, `REMOTE_CHECK_ANSWER_TOO_LARGE`, `REMOTE_CHECK_CLEANUP_FAILED`, `REMOTE_CHECK_INTERNAL`, `PROJECT_REMOTE_CHECKS_RUN_FAILED`, `PROJECT_REMOTE_CHECKS_STORE_FAILED`, `PROJECT_CHECK_FAILED`, `PROJECT_CHECK_NOT_FINISHED`, `PROJECT_DECLARED_CHECKS_REFUSED`, `PROJECT_MERGE_RECORD_INVALID`.
+- Pull request, publish, review, and merge refusals: `PROJECT_MERGE_PULL_REQUEST_REFUSED`, `PROJECT_TARGET_BRANCH_MISMATCH`, `PROJECT_MERGE_HEAD_MOVED`, `PROJECT_MERGE_UNCLEAR`, and the Task, publish, review, and merge codes in [the project refusal guide](./a13-project-refusals.md).
+
+**What the record of the run holds:**
+
+Record only placeholders (`<project-key>`, `<task-id>`, `<remote-host>`, `<account>`, `<home>`, `<private-repo>`), command names with private values redacted, exit statuses, named result/refusal codes, check names, PR number, and merge SHA; never record a real host name, SSH login, repository slug, or path. `project_remote_checks.py` `run_project_remote_checks` itself stores only the decision, check names, outcomes, and fixed codes in `remote-record.json`, with no host, user, path, or check output.
 
 ### Step 3 — Back up per-user files and update to the newer package version
 
@@ -121,7 +168,7 @@ llmtool project list
 **Expected answers:**
 
 - `lifecycle inventory` exits `0` and lists one line per per-user file with name, path (redact in the record), state and integer `schema_version` when versioned, plus `config_dir_agreement: AGREE`; it prints no file content.
-- `lifecycle backup` exits `0` and prints the new folder path `<backup-dir>` under `<home>/.config/llmtool/lifecycle-backups/<unique-name>`. The backup set has directories `0700`, files `0600`, and `manifest.json` plus the present files among the 12: `config.yaml`, `worker-dispatch.json`, `developer-routes.json`, `single-ai-mode.json`, `places.json`, `deployment.json`, `registry.json`, `owner-anchors.json`, `reviewers.json`, `formal-review.json`, `validated-read-cache.json`, `gateway-profiles.json`. It holds no project-folder trust, consent, acceptance, Task record or state file. An unreadable or refused source exits `1` with `BACKUP_SOURCE_INVALID` and writes nothing.
+- `lifecycle backup` exits `0` and prints the new folder path `<backup-dir>` under `<home>/.config/llmtool/lifecycle-backups/<unique-name>`. The backup set has directories `0700`, files `0600`, and `manifest.json` plus the present files among the 13: `config.yaml`, `worker-dispatch.json`, `developer-routes.json`, `single-ai-mode.json`, `places.json`, `deployment.json`, `registry.json`, `owner-anchors.json`, `reviewers.json`, `formal-review.json`, `validated-read-cache.json`, `gateway-profiles.json`, `remote-checks.json`. It holds no project-folder trust, consent, acceptance, Task record or state file. An unreadable or refused source exits `1` with `BACKUP_SOURCE_INVALID` and writes nothing.
 - `lifecycle check <backup-dir>` exits `0` and prints `OK`; any fixed code (`BACKUP_DIR_INVALID`, `MANIFEST_MISSING`, `MANIFEST_INVALID`, `FILE_MISSING`, `FILE_INVALID`, `FILE_SIZE_MISMATCH`, `FILE_DIGEST_MISMATCH`, `EXTRA_FILE`) exits `1`; stop and record that failure.
 - The first `llmtool uninstall-report` exits `0`, shows the older package version (`<old-version>` when the packed project versions differ) and `install state: installed artifact (verified)`.
 - The `npm install --global --prefix` command exits `0`, installs the newer complete package into the same per-user prefix, and changes only the package tree and its `bin` link; with the manifest on `main` (no `scripts`) it runs no package script and leaves every per-user file untouched. Another commit's scripts are **UNKNOWN**. Exact npm output text is **UNKNOWN**.
@@ -168,10 +215,10 @@ llmtool project list
 
 - `npm install` exits `0`, replaces the package tree and command link with the earlier package, and leaves per-user files untouched. With the manifest on `main` (no `scripts`) it runs no package script; another commit's scripts are **UNKNOWN**. `uninstall-report` shows `<old-version>` and `install state: installed artifact (verified)`.
 - `lifecycle check <backup-dir>` exits `0` and prints `OK`; on any fixed failure code (exit `1`) stop and do not restore.
-- `lifecycle restore <backup-dir>` exits `0` and first prints the path of the new pre-restore backup set it creates (`<pre-restore-backup-dir>`); it then restores every per-user file listed in the backup manifest atomically with mode `0600`. If the manifest does not list any of the last four files (`reviewers.json`, `formal-review.json`, `validated-read-cache.json`, `gateway-profiles.json`), those four are left as they are.
+- `lifecycle restore <backup-dir>` exits `0` and first prints the path of the new pre-restore backup set it creates (`<pre-restore-backup-dir>`); it then restores every per-user file listed in the backup manifest atomically with mode `0600`. If the manifest does not list any of the last five files (`reviewers.json`, `formal-review.json`, `validated-read-cache.json`, `gateway-profiles.json`, `remote-checks.json`), those five are left as they are.
 - The list-of-projects line: when the config directory is the home default, the present `registry.json` is readable, names at least one project, and differs from the backup set's `registry.json`, restore keeps the present `registry.json` and prints one more line: `the list of projects was kept`. Otherwise it restores `registry.json` and prints no such line. Record whether the line appeared; to observe it, the present registry must differ from the backup (for example a project registered after the backup).
 - What restore leaves: it never deletes or writes files outside the manifest, earlier backup sets, `<home>/.config/llmtool/projects/<project-key>/` trust files, `consents/`, `acceptances/`, Task records or `<home>/.local/state/llmtool` state. It never writes legacy `trust.json` when it is not in the manifest. An invalid source or a restore failure exits `1` with `RESTORE_SOURCE_INVALID` or the fixed `LLMTOOL_ARTIFACT_*` gate code and changes nothing.
-- `doctor`, `lifecycle inventory` and `project list` succeed after restore. The 12 restored files match the backup digests (except a kept `registry.json`, which matches the state just before restore); project trust, consents, acceptances and any unfinished Task record have the same digests as before. Fill the record table.
+- `doctor`, `lifecycle inventory` and `project list` succeed after restore. The 13 restored files match the backup digests (except a kept `registry.json`, which matches the state just before restore); project trust, consents, acceptances and any unfinished Task record have the same digests as before. Fill the record table.
 
 ### Step 6 — Run `uninstall-report`, uninstall the package and check what stays
 
@@ -184,7 +231,7 @@ test ! -e <home>/<prefix>/bin/llmtool
 
 Here `<PACKAGE_NAME>` is the name in the packed `package.json` (on `main`, `llmtool-placeholder`); the released package name is **UNKNOWN**.
 
-**Before uninstall:** run `llmtool uninstall-report` and keep its non-secret output with paths replaced by placeholders. It exits `0` and prints `llmtool version: <version>`, `install state: installed artifact (verified)`, one line for each standard data directory (`config`, `project_registry`, `task_store`, `diagnostics`) with `present` or `absent`, one line for each of the 12 per-user files plus any legacy `trust.json` (name, path, state and schema version only), the metadata location line, and the closing line `npm uninstall removes only the llmtool package tree and its command link; every item listed above is kept. Nothing was changed.` It prints no file content and changes nothing.
+**Before uninstall:** run `llmtool uninstall-report` and keep its non-secret output with paths replaced by placeholders. It exits `0` and prints `llmtool version: <version>`, `install state: installed artifact (verified)`, one line for each standard data directory (`config`, `project_registry`, `task_store`, `diagnostics`) with `present` or `absent`, one line for each of the 13 per-user files plus any legacy `trust.json` (name, path, state and schema version only), the metadata location line, and the closing line `npm uninstall removes only the llmtool package tree and its command link; every item listed above is kept. Nothing was changed.` It prints no file content and changes nothing.
 
 **By hand before uninstall:** the report on `main` does not name the folders of projects, consents and acceptances. Inspect these by hand and record only names, presence and SHA-256 digests (never content): `<home>/.config/llmtool/projects/` (including `<project-key>/trust.json`), `<home>/.config/llmtool/consents/` (`<project-key>.json`), `<home>/.config/llmtool/acceptances/` (`<project-key>/<head>.json`, if present), and the unfinished Task record if present. Also note `config`, `project_registry`, `task_store` and `diagnostics` directories.
 
@@ -209,6 +256,7 @@ Write only placeholders, command names with private values redacted, exit status
 | `formal-review.json` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` |
 | `validated-read-cache.json` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` |
 | `gateway-profiles.json` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` |
+| `remote-checks.json` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` |
 | `projects/<project-key>/trust.json` (registered project) | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` |
 | `projects/<project-key>/trust.previous.json` (if present) | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` |
 | `consents/<project-key>.json` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` |

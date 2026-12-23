@@ -31,6 +31,14 @@ directory the setting reader uses), or the plan refuses with
 * ``single-ai-mode.json``, only when ``single_ai_mode`` is present in the
   input: the exact JSON object holding that boolean.  Existing bytes equal
   to the planned bytes are kept; any other present file is replaced.
+* ``config.yaml``, only when ``codex_developer`` is present in the input and
+  the file is absent: the profile of the Codex Developer
+  (``user_config_codex_plan``).  A present file is never changed.
+* ``formal-review.json``, only when ``formal_review`` is present in the
+  input: the exact JSON object that ``formal_review_setting.required`` reads,
+  with one of its two values.  It is handled as ``single-ai-mode.json`` is,
+  with ``USER_CONFIG_PLAN_FORMAL_REVIEW_DIR_MISMATCH`` for another
+  configuration directory.
 
 Existing files are judged by their real loaders, never by a copy of their
 rules here:
@@ -53,8 +61,9 @@ rules here:
 Every planned file is checked by the same loader before a plan is returned:
 the planned policy by ``_parse_policy`` and the planned routes override by
 ``load_route_config``.  The loader reads a path, so the bytes are passed to it
-through an in-memory pipe; no file is written for the check.  The pipe does
-not apply the per-user readers' size caps, so planned bytes are also held to
+through an in-memory pipe; no file is written for the check (only the
+reader of ``config.yaml`` needs a regular file and gets an unnamed temporary
+one).  The pipe does not apply the per-user readers' size caps, so planned bytes are also held to
 those readers' own bounds: ``worker_dispatch.MAX_POLICY_BYTES`` for the
 policy and ``resource_locator.MAX_RESOURCE_BYTES`` (``USER_OVERRIDE_INVALID``)
 for the routes override.
@@ -82,7 +91,8 @@ from types import MappingProxyType
 from typing import Mapping, NamedTuple
 
 from . import config_override, policy_template, resource_locator, reviewer_setting, worker_dispatch
-from . import user_config_places_plan
+from . import formal_review_setting
+from . import user_config_codex_plan, user_config_places_plan
 from .config_override import (
     INVALID_ENV_CODE,
     USER_OVERRIDE_INVALID_CODE,
@@ -110,6 +120,12 @@ PLACES_KEY = user_config_places_plan.PLACES_KEY
 DEPLOYMENT_KEY = user_config_places_plan.DEPLOYMENT_KEY
 PLACES_FILE = user_config_places_plan.PLACES_FILE
 DEPLOYMENT_FILE = user_config_places_plan.DEPLOYMENT_FILE
+CODEX_KEY = user_config_codex_plan.CODEX_KEY
+CODEX_FILE = user_config_codex_plan.CODEX_FILE
+FORMAL_REVIEW_KEY = formal_review_setting.SETTING_KEY
+FORMAL_REVIEW_FILE = Path(formal_review_setting.SETTING_RELATIVE).name
+FORMAL_REVIEW_VALUES = (formal_review_setting.VALUE_REQUIRED,
+                        formal_review_setting.VALUE_NOT_REQUIRED)
 PLANNED_FILES = (POLICY_FILE, ROUTES_FILE)
 
 #: Environment variable name reported when XDG_CONFIG_HOME is not set (the
@@ -144,6 +160,10 @@ USER_CONFIG_PLAN_EXTRA_DIR_MISMATCH = (
     user_config_places_plan.USER_CONFIG_PLAN_EXTRA_DIR_MISMATCH)
 USER_CONFIG_PLAN_LOCAL_SETTINGS_DIR_MISMATCH = (
     user_config_places_plan.USER_CONFIG_PLAN_LOCAL_SETTINGS_DIR_MISMATCH)
+USER_CONFIG_PLAN_CODEX_ENTRY_BY_HAND = (
+    user_config_codex_plan.CODEX_ENTRY_BY_HAND_CODE)
+USER_CONFIG_PLAN_FORMAL_REVIEW_DIR_MISMATCH = (
+    'USER_CONFIG_PLAN_FORMAL_REVIEW_DIR_MISMATCH')
 
 OWN_CODES = frozenset((
     USER_CONFIG_PLAN_FAILED,
@@ -156,6 +176,8 @@ OWN_CODES = frozenset((
     USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH,
     USER_CONFIG_PLAN_REVIEWERS_DIR_MISMATCH,
     USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH,
+    USER_CONFIG_PLAN_CODEX_ENTRY_BY_HAND,
+    USER_CONFIG_PLAN_FORMAL_REVIEW_DIR_MISMATCH,
 ))
 
 # Codes of the readers and loaders this module calls.
@@ -186,10 +208,13 @@ _FEED_JOIN_SECONDS = 10
 
 
 class UserConfigPlanError(ValueError):
-    """A plan refusal carrying one fixed ``code`` and no value or path."""
+    """A plan refusal carrying one fixed ``code`` and no value or path.
 
-    def __init__(self, code):
-        super().__init__(code)
+    ``text`` is an optional fixed sentence in general words.
+    """
+
+    def __init__(self, code, text=None):
+        super().__init__(code if text is None else code + ': ' + text)
         self.code = code
 
 
@@ -293,6 +318,13 @@ INPUT_DECLARATION = _object({
     }),
     'roles': _object(ROLE_MODELS_DECLARATION, required=False),
 })
+
+#: The optional Codex Developer section, checked beside the base declaration
+#: like the other optional sections.
+CODEX_DECLARATION = _object({
+    'model': Field(STRING),
+    'effort': Field(STRING),
+}, required=False)
 
 
 def _input_invalid():
@@ -423,7 +455,7 @@ def _check_reviewers_input(value):
 
 
 def _check_document(document):
-    """Check the base declaration and the optional sections and boolean field."""
+    """Check the base declaration and the optional sections and fields."""
     if type(document) is not dict:
         raise _input_invalid()
     base = {}
@@ -433,6 +465,11 @@ def _check_document(document):
                 raise _input_invalid()
         elif name == REVIEWERS_KEY:
             _check_reviewers_input(value)
+        elif name == CODEX_KEY:
+            _check_value(value, CODEX_DECLARATION)
+        elif name == FORMAL_REVIEW_KEY:
+            if type(value) is not str or value not in FORMAL_REVIEW_VALUES:
+                raise _input_invalid()
         elif name in (PLACES_KEY, DEPLOYMENT_KEY):
             continue
         else:
@@ -812,6 +849,15 @@ def _plan_single_ai_mode(directory, enabled):
         directory, SINGLE_AI_MODE_FILE, planned, SINGLE_AI_MODE_KEY)
 
 
+# -- formal review user setting ----------------------------------------------
+
+def _plan_formal_review(directory, value):
+    """Plan the user setting file holding exactly the reader's ``value``."""
+    planned = _planner_bytes({FORMAL_REVIEW_KEY: value})
+    return _plan_optional_setting_file(
+        directory, FORMAL_REVIEW_FILE, planned, FORMAL_REVIEW_KEY)
+
+
 # -- reviewers user setting --------------------------------------------------
 
 def _reviewer_reader_check(raw):
@@ -894,6 +940,7 @@ def _build_plan(input_bytes, document, env, home):
     has_reviewers = REVIEWERS_KEY in document
     has_places = PLACES_KEY in document
     has_deployment = DEPLOYMENT_KEY in document
+    has_formal_review = FORMAL_REVIEW_KEY in document
     if has_single_ai_mode and not _is_home_config_dir(directory, home):
         raise UserConfigPlanError(USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH)
     if has_reviewers and not _is_home_config_dir(directory, home):
@@ -901,6 +948,8 @@ def _build_plan(input_bytes, document, env, home):
     if (has_places or has_deployment) and not _is_home_config_dir(directory, home):
         raise UserConfigPlanError(
             USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH)
+    if has_formal_review and not _is_home_config_dir(directory, home):
+        raise UserConfigPlanError(USER_CONFIG_PLAN_FORMAL_REVIEW_DIR_MISMATCH)
     policy = _plan_policy(directory, document['policy'], document['repository'])
     routes = _plan_routes(directory, document['developer_routes'],
                           document.get('roles'))
@@ -912,6 +961,12 @@ def _build_plan(input_bytes, document, env, home):
         files.append(_plan_reviewers(directory, document[REVIEWERS_KEY]))
     if has_places or has_deployment:
         files.extend(user_config_places_plan.plan_extra_files(directory, document))
+    if CODEX_KEY in document:
+        files.append(user_config_codex_plan.plan_codex_file(
+            directory, document[CODEX_KEY]))
+    if has_formal_review:
+        files.append(_plan_formal_review(
+            directory, document[FORMAL_REVIEW_KEY]))
     files = tuple(files)
     digest = _plan_digest(
         COMMAND, PLAN_FORMAT_VERSION, _sha256(input_bytes),
@@ -962,7 +1017,12 @@ def build_user_config_plan(input_bytes, *, env, home):
 
 
 __all__ = [
+    'CODEX_FILE',
+    'CODEX_KEY',
     'COMMAND',
+    'FORMAL_REVIEW_FILE',
+    'FORMAL_REVIEW_KEY',
+    'FORMAL_REVIEW_VALUES',
     'GW_AGENT_PROFILE_DECLARATION',
     'INPUT_DECLARATION',
     'MAX_INPUT_BYTES',
@@ -981,6 +1041,8 @@ __all__ = [
     'REVIEWERS_KEY',
     'SINGLE_AI_MODE_FILE',
     'SINGLE_AI_MODE_KEY',
+    'USER_CONFIG_PLAN_CODEX_ENTRY_BY_HAND',
+    'USER_CONFIG_PLAN_FORMAL_REVIEW_DIR_MISMATCH',
     'USER_CONFIG_PLAN_REVIEWERS_DIR_MISMATCH',
     'USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH',
     'USER_CONFIG_PLAN_PLACES_DIR_MISMATCH',

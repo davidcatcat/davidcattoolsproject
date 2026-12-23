@@ -1,6 +1,6 @@
 # Optional user settings files
 
-The first four files below (`reviewers.json`, `formal-review.json`, `single-ai-mode.json`, and `validated-read-cache.json`) are optional; llmtool works without any of them. The fifth file, `worker-dispatch.json`, is required to allow any Worker to run: without it, every Worker is refused. They all belong in the `.config/llmtool` folder of your home folder (`worker-dispatch.json` also follows `XDG_CONFIG_HOME` when set to an absolute path). Each is a small JSON file, and each is read again whenever its setting is needed, so a change takes effect without a restart.
+The first five files below (`reviewers.json`, `formal-review.json`, `single-ai-mode.json`, `validated-read-cache.json`, and `remote-checks.json`) are optional; llmtool works without any of them. The sixth file, `worker-dispatch.json`, is required to allow any Worker to run: without it, every Worker is refused. They all belong in the `.config/llmtool` folder of your home folder (`worker-dispatch.json` also follows `XDG_CONFIG_HOME` when set to an absolute path). Each is a small JSON file, and each is read again whenever its setting is needed, so a change takes effect without a restart.
 
 None of the files holds sign-in data.
 
@@ -32,7 +32,7 @@ Example:
 }
 ```
 
-Without the file, or with any other content, the formal review is required. A security review that is needed stays needed with either value.
+Without the file, or with any other content, the formal review is required. A security review that is needed stays needed with either value. Setup can write this file when the user answers its question on the formal review in the guided form, or gives `formal_review` in the input for the user settings.
 
 ## single-ai-mode.json: a Reviewer of the same AI family as the author
 
@@ -59,6 +59,23 @@ Example:
 ```
 
 Without the file, or with any other content, the cache is off.
+
+## remote-checks.json: which SSH host runs a project's remote checks
+
+This file names the SSH host on which a project's remote checks run. It is a JSON object keyed by project key. Each entry has exactly two keys: `place_id`, the id of an `ssh` place in `places.json`, and `repo_path`, the absolute path of the project's repository on that host. No other keys are allowed, and the repository path recorded on the place itself is never used for the project.
+
+Example:
+
+```json
+{
+  "example-project": {
+    "place_id": "build-one",
+    "repo_path": "/srv/example-project"
+  }
+}
+```
+
+The reader `read_remote_check_setting` in `remote_check_setting.py` reads the file afresh on each call. It asks for a regular file owned by you with mode `0600`, refuses a symbolic link, refuses a file that changes between opening and reading, and limits its size. A mistake in any entry refuses the whole file with a fixed code. Without the file, or with no entry for the named project, the setting is not set: there is no default host or path, and it is not permission to run the check elsewhere. Local checks run before the push, as before. The step `llmtool task advance` with the Task's id runs the remote checks a project declares in the merge step: after the pull request has the recorded commit, and before a review and the merge. Before that it makes sure the pull request is open and is at exactly the recorded commit. When the setting is not set, the host cannot be reached, or a check fails or runs out of time, the step stops with a fixed code and the name of the check, and nothing is merged. After a refusal the next `task advance` may try again; a failed check stays failed for that commit. The host does not shield itself from a check: the check runs with everything the login user may read and write there. Automatic tests show this; no real run on a user's host is recorded.
 
 ## worker-dispatch.json: which Workers may run
 
@@ -99,4 +116,4 @@ To pause the Worker again, edit that Worker's row back to `"dispatch": "PAUSED"`
 
 ## How to undo a setting
 
-For the four optional files, put the earlier value back, or remove the file. Do not remove `worker-dispatch.json`: without it, every Worker is refused. Instead, edit the Worker's row back to `"dispatch": "PAUSED"`. Because each file is read again whenever its setting is needed, the undo takes effect without a restart.
+For the five optional files, put the earlier value back, or remove the file. Do not remove `worker-dispatch.json`: without it, every Worker is refused. Instead, edit the Worker's row back to `"dispatch": "PAUSED"`. Because each file is read again whenever its setting is needed, the undo takes effect without a restart.

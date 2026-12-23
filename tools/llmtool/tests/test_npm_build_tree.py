@@ -87,6 +87,10 @@ def _create_synthetic_tree(root):
     _write_file(root / 'llmtool' / 'subpkg' / 'helper.py', 'def ping():\n    return "ok"\n')
     _write_file(root / 'llmtool' / 'project_cards' / 'common-core.md', '# Common core\n')
     _write_file(root / 'llmtool' / 'project_cards' / 'developer.md', '# Developer\n')
+    _write_file(root / 'llmtool' / 'project_cards' / 'reviewer.md', '# Reviewer\n')
+    _write_file(root / 'llmtool' / 'project_cards' / 'formal-verdict.md', '# Formal verdict\n')
+    _write_file(root / 'llmtool' / 'project_cards' / 'debug.md', '# Debug\n')
+    _write_file(root / 'llmtool' / 'project_cards' / 'debug-report.md', '# Debug report\n')
     _write_file(root / 'llmtool' / 'project_cards' / 'notes.txt', 'ignore me\n')
     _write_file(root / 'llmtool' / 'project_cards' / 'nested' / 'extra.md', '# Nested\n')
     _write_file(root / 'llmtool' / 'skills' / 'alpha' / 'SKILL.md', '# Alpha\n')
@@ -211,7 +215,11 @@ class BuildTreeTests(unittest.TestCase):
                 'python/llmtool/__init__.py',
                 'python/llmtool/core.py',
                 'python/llmtool/project_cards/common-core.md',
+                'python/llmtool/project_cards/debug-report.md',
+                'python/llmtool/project_cards/debug.md',
                 'python/llmtool/project_cards/developer.md',
+                'python/llmtool/project_cards/formal-verdict.md',
+                'python/llmtool/project_cards/reviewer.md',
                 'python/llmtool/scripts/claude_bg_dispatch.py',
                 'python/llmtool/scripts/d6_worktree_lifecycle.py',
                 'python/llmtool/skills/alpha/SKILL.md',
@@ -255,6 +263,10 @@ class BuildTreeTests(unittest.TestCase):
             self.assertIn('python/llmtool/__init__.py', written_a)
             self.assertIn('python/llmtool/project_cards/common-core.md', written_a)
             self.assertIn('python/llmtool/project_cards/developer.md', written_a)
+            self.assertIn('python/llmtool/project_cards/reviewer.md', written_a)
+            self.assertIn('python/llmtool/project_cards/formal-verdict.md', written_a)
+            self.assertIn('python/llmtool/project_cards/debug.md', written_a)
+            self.assertIn('python/llmtool/project_cards/debug-report.md', written_a)
             self.assertIn('python/llmtool/scripts/d6_worktree_lifecycle.py', written_a)
             self.assertIn('python/llmtool/scripts/claude_bg_dispatch.py', written_a)
             self.assertIn('python/policy.json', written_a)
@@ -717,7 +729,14 @@ class BuildTreeTests(unittest.TestCase):
             )
 
     def test_missing_project_card_refuses_before_write(self):
-        for card_name in ('common-core.md', 'developer.md'):
+        for card_name in (
+            'common-core.md',
+            'developer.md',
+            'reviewer.md',
+            'formal-verdict.md',
+            'debug.md',
+            'debug-report.md',
+        ):
             with self.subTest(card=card_name), tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp).resolve()
                 src = tmp_path / 'src_llmtool'
@@ -728,19 +747,20 @@ class BuildTreeTests(unittest.TestCase):
                     build_tree_mod.build_tree(src, out)
                 self.assertFalse(out.exists())
 
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp).resolve()
-            repo, src, _ = _create_git_repo(tmp_path)
-            (src / 'llmtool' / 'project_cards' / 'developer.md').unlink()
-            _run_git(repo, 'add', '-A')
-            _commit(repo, 'remove developer project card')
-            removed_commit = _run_git(
-                repo, 'rev-parse', 'HEAD'
-            ).decode('ascii').strip()
-            out = tmp_path / 'commit_out'
-            with self.assertRaises(build_tree_mod.BuildTreeError):
-                build_tree_mod.build_tree(src, out, commit=removed_commit)
-            self.assertFalse(out.exists())
+        for card_name in ('developer.md', 'reviewer.md'):
+            with self.subTest(commit_card=card_name), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp).resolve()
+                repo, src, _ = _create_git_repo(tmp_path)
+                (src / 'llmtool' / 'project_cards' / card_name).unlink()
+                _run_git(repo, 'add', '-A')
+                _commit(repo, f'remove {card_name} project card')
+                removed_commit = _run_git(
+                    repo, 'rev-parse', 'HEAD'
+                ).decode('ascii').strip()
+                out = tmp_path / 'commit_out'
+                with self.assertRaises(build_tree_mod.BuildTreeError):
+                    build_tree_mod.build_tree(src, out, commit=removed_commit)
+                self.assertFalse(out.exists())
 
 
 if __name__ == '__main__':

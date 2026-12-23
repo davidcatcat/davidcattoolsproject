@@ -39,6 +39,7 @@ from .ai_github_exec import AiIdentityError, verified_ai_env
 from .errors import LLMToolError
 from .project_github_user import (PROJECT_GITHUB_IDENTITY_MISMATCH,
                                   PROJECT_IDENTITY_UNVERIFIED)
+from .resource_locator import ResourceLocatorError, locate_resource, script_candidate_dirs
 from .task_store import (TASK_ID, TaskStore, _json_bytes, external_action_refusal, valid_merged_into,
                          SSH_REMOTE_TEST, completion_source)
 
@@ -860,6 +861,95 @@ def _required_linux_checks(paths, old_paths=(), *, profile=_UNSET):
     return required or None
 
 
+def _merge_required_checks(files, resolved):
+    """Return (required check names, whether macOS is required), or None in doubt."""
+    paths = [item.get('filename') for item in files if type(item) is dict]
+    if len(paths) != len(files) or any(type(path) is not str for path in paths):
+        return None
+    old_paths = [item.get('previous_filename') for item in files
+                 if item.get('previous_filename') is not None]
+    if any(type(path) is not str for path in old_paths):
+        return None
+    required_checks = _required_linux_checks(paths, old_paths, profile=resolved)
+    if required_checks is None:
+        return None
+    docs_only = required_checks == [resolved.docs_check]
+    requires_macos = not docs_only and _mac_ci_runs(paths + old_paths)
+    if requires_macos:
+        required_checks.append(resolved.macos_check)
+    return required_checks, requires_macos
+
+
+def _check_run_suite(item):
+    """The check suite id of one check run, or None when it is not given."""
+    suite = item.get('check_suite')
+    suite_id = suite.get('id') if type(suite) is dict else None
+    return suite_id if type(suite_id) is int and suite_id > 0 else None
+
+
+def _unfilled_name_parts(name):
+    """The fixed texts around each ``${{ }}`` of a check name, or None.
+
+    None means no unfilled expression, or a name that cannot be compared: a
+    broken expression, or no letter or digit outside the expressions.
+    """
+    parts = re.split(r'\$\{\{.*?\}\}', name)
+    if (len(parts) < 2 or any('${{' in part or '}}' in part for part in parts) or
+            not any(char.isalnum() for part in parts for char in part)):
+        return None
+    return parts
+
+
+def _fits_unfilled_name(parts, name):
+    """True when name is parts with at least one character in each gap.
+
+    A plain scan, not a regex: a PR chooses its own job names, and many
+    expressions in one name would make a regex backtrack without bound.
+    """
+    if not name.startswith(parts[0]):
+        return False
+    end = len(parts[0])
+    for part in parts[1:-1]:
+        start = name.find(part, end + 1)
+        if start < 0:
+            return False
+        end = start + len(part)
+    return name.endswith(parts[-1]) and len(name) - len(parts[-1]) > end
+
+
+def _cancelled_matrix_ran_green(item, check_runs, head, required_checks):
+    """True when a newer suite proves the matrix of this cancelled check green.
+
+    A run cancelled before its matrix is made leaves one cancelled check whose
+    name keeps the ``${{ }}`` text, so no later run repeats that name. One single
+    newer suite must hold a filled name that fits, only completed successes
+    among the names that fit, and a success of a check this PR requires. Any
+    doubt gives False.
+    """
+    if any(type(run) is not dict or type(run.get('name')) is not str or
+           run.get('head_sha') != head for run in check_runs):
+        return False
+    if (type(item.get('id')) is not int or item.get('status') != 'completed' or
+            item.get('conclusion') != 'cancelled'):
+        return False
+    parts = _unfilled_name_parts(item['name'])
+    cancelled_suite = _check_run_suite(item)
+    if parts is None or cancelled_suite is None:
+        return False
+    fitting, required_green = {}, set()
+    for run in check_runs:
+        suite = _check_run_suite(run)
+        green = run.get('status') == 'completed' and run.get('conclusion') == 'success'
+        if _fits_unfilled_name(parts, run['name']):
+            if suite is None:
+                return False  # It could belong to any suite.
+            fitting.setdefault(suite, []).append(green and '${{' not in run['name'])
+        if green and suite is not None and run['name'] in required_checks:
+            required_green.add(suite)
+    return any(suite > cancelled_suite and suite in required_green and all(greens)
+               for suite, greens in fitting.items())
+
+
 def _merge_checks(record, number, head, pr, github_get, *, allow_missing_macos=False,
                   owner_acceptance=None, acceptance_out=None, skip_owner_acceptance=False,
                   profile=_UNSET):
@@ -901,33 +991,30 @@ def _merge_checks(record, number, head, pr, github_get, *, allow_missing_macos=F
     # #2734: a cancelled run is also excused by a newer SUCCESS or SKIPPED run of the
     # same exact-head check name. Every other run is excused only by a newer SUCCESS
     # of the same check name (#1433).
-    if any(type(item) is not dict or type(item.get('name')) is not str or
-           item.get('head_sha') != head or
-           (not (type(item.get('id')) is int and
-                 (item['id'] < superseded.get(item.get('name'), 0) or
-                  (item.get('conclusion') == 'cancelled' and
-                   item['id'] < cancelled_superseded.get(item.get('name'), 0)))) and
-            (item.get('status') != 'completed' or
-             item.get('conclusion') not in ('success', 'skipped'))) for item in check_runs):
+    not_green = [
+        item for item in check_runs
+        if (type(item) is not dict or type(item.get('name')) is not str or
+            item.get('head_sha') != head or
+            (not (type(item.get('id')) is int and
+                  (item['id'] < superseded.get(item.get('name'), 0) or
+                   (item.get('conclusion') == 'cancelled' and
+                    item['id'] < cancelled_superseded.get(item.get('name'), 0)))) and
+             (item.get('status') != 'completed' or
+              item.get('conclusion') not in ('success', 'skipped'))))]
+    required = _merge_required_checks(files, resolved)
+    # A cancelled check with an unfilled matrix name is also excused by a newer
+    # suite that ran the same matrix green.
+    if not_green and (required is None or not all(
+            _cancelled_matrix_ran_green(item, check_runs, head, required[0])
+            for item in not_green)):
         return 'MERGE_CHECKS_NOT_GREEN'
     if pr.get('state') not in (None, 'open') or pr.get('merged') is True:
         return 'MERGE_PR_NOT_OPEN'
     if type(pr.get('mergeable')) is not bool or pr.get('mergeable') is not True:
         return 'MERGE_PR_NOT_MERGEABLE'
-    paths = [item.get('filename') for item in files if type(item) is dict]
-    if len(paths) != len(files) or any(type(path) is not str for path in paths):
+    if required is None:
         return 'MERGE_CHECKS_UNAVAILABLE'
-    old_paths = [item.get('previous_filename') for item in files
-                 if type(item) is dict and item.get('previous_filename') is not None]
-    if any(type(path) is not str for path in old_paths):
-        return 'MERGE_CHECKS_UNAVAILABLE'
-    required_checks = _required_linux_checks(paths, old_paths, profile=resolved)
-    if required_checks is None:
-        return 'MERGE_CHECKS_UNAVAILABLE'
-    docs_only = required_checks == [resolved.docs_check]
-    requires_macos = not docs_only and _mac_ci_runs(paths + old_paths)
-    if requires_macos:
-        required_checks.append(resolved.macos_check)
+    required_checks, requires_macos = required
     names = {item['name'] for item in check_runs}
     missing_macos = requires_macos and resolved.macos_check not in names
     other_missing = any(name not in names for name in required_checks
@@ -5904,7 +5991,14 @@ def _lifecycle_error_code(exc):
 
 
 def _record_d6_result(*, task_id, canonical_root, root, write_paths=None, project=None):
-    lifecycle_path = Path(__file__).resolve().parents[1] / 'scripts' / 'd6_worktree_lifecycle.py'
+    # #2793: the script lies beside the package in a checkout and inside it in an
+    # installed copy; a missing script or two differing copies is a failed record.
+    try:
+        lifecycle_path = locate_resource(
+            'd6_worktree_lifecycle.py', script_candidate_dirs(Path(__file__).resolve()),
+            'PUBLISH_RESULT_RECORD_FAILED')
+    except ResourceLocatorError:
+        raise _PublishRefusal('PUBLISH_RESULT_RECORD_FAILED') from None
     spec = importlib.util.spec_from_file_location('_llmtool_d6_worktree_lifecycle', lifecycle_path)
     if spec is None or spec.loader is None:
         raise _PublishRefusal('PUBLISH_RESULT_RECORD_FAILED')
@@ -5942,6 +6036,8 @@ PROJECT_GUIDANCE_UNSUPPORTED = 'PROJECT_GUIDANCE_UNSUPPORTED'
 PROJECT_GITHUB_CLI_UNSUPPORTED = 'PROJECT_GITHUB_CLI_UNSUPPORTED'
 # The merge gate's refusal for a project that declares no checks.
 NOT_TESTED_AUTO_MERGE_FORBIDDEN = 'NOT_TESTED_AUTO_MERGE_FORBIDDEN'
+# The step, and the operation log outcome, of a merge read on GitHub and not made here.
+PROJECT_MERGE_FOUND = 'PROJECT_MERGE_FOUND'
 # The fixed identity of llmtool's own internal commits
 # (task_completion_part3._private_git_repository); never a setting or account.
 PROJECT_COMMIT_NAME = 'llmtool'
@@ -5977,8 +6073,6 @@ def _declared_checks(document):
     try:
         result = validate_project_checks(document.get('checks'), document.get('ci_trust'))
     except ProjectChecksError:
-        return None
-    if any(check.mode == 'remote' for check in result.checks):
         return None
     return result
 
@@ -6330,9 +6424,116 @@ def _project_repair_step(project, record, store, guard, plan, record_result_call
     return dict(result, task_id=task_id, step='PUBLISH', next='ADVANCE', codes=[], acked=[])
 
 
+def _project_merge_operation(project, task_id, branch, answer, outcome):
+    """The operation log entry that keeps the merge commit of a finished project PR."""
+    return dict(task_id=task_id, repository=project.slug, branch=branch,
+                pr=answer.number, creation_url=None, expected_head=answer.head,
+                observed_head=answer.commit, recheck=None, close_attempted=False,
+                record_comment=False, outcome=outcome, next_action=None)
+
+
+def _record_found_project_merge(project, record, store, guard, plan, pull):
+    """Finish a Task whose published PR GitHub already shows as merged.
+
+    No merge permission is needed: nothing is merged, published or posted. The
+    operation log entry names the merge as found. No check and no review is
+    read, so the answer claims neither.
+    """
+    from . import project_publish
+    from .task_store import MAX_PUBLISH_OPERATIONS
+
+    task_id = record['task_id']
+    published = record['published_pr']
+    number, head = published['pr'], published['head_sha']
+    executor = (record.get('completion') or {}).get('executor_task_id')
+    if type(executor) is not str:
+        return _advance_refused(task_id, 'D6_BINDING_UNAVAILABLE')
+    d6 = _d6_snapshot(record, executor, project=project)
+    if d6.get('state') == 'D6_BINDING_UNAVAILABLE':
+        return _advance_refused(task_id, d6['code'])
+    try:
+        current = _load_project(project.key)
+    except Exception:
+        return _advance_refused(task_id, project_publish.MERGE_TRUST_CHANGED)
+    if current.trust_digest != project.trust_digest:
+        return _advance_refused(task_id, project_publish.MERGE_TRUST_CHANGED)
+    try:
+        answer = project_publish.require_found_merge(
+            _project_target(project, d6['root'], d6['common_dir'], d6['branch']), pull,
+            number=number, target_branch=current.target_branch, head=head)
+    except project_publish.ProjectGitError as exc:
+        return _advance_refused(task_id, exc.code)
+    if plan:
+        return {'step': PROJECT_MERGE_FOUND, 'codes': [], 'result': None}
+
+    guard()
+    # The store reaches MERGED only from CLAIMED. A CLAIMED attempt is one whose
+    # result was lost, here or in a merge: it is completed as it stands.
+    prior = record.get('merge_attempt')
+    claim = prior
+    try:
+        if prior is None or prior['state'] != 'CLAIMED':
+            claim = dict(pr=number, head_sha=head, state='CLAIMED',
+                         claimed_at=datetime.now(timezone.utc).isoformat(
+                             timespec='microseconds'))
+            store.compare_and_update(
+                task_id, expected={'record_sha256': record['record_sha256']},
+                merge_attempt=claim)
+    except Exception as exc:
+        return _advance_refused(task_id, getattr(exc, 'task_store_error_code',
+                                                'PROJECT_MERGE_CLAIM_FAILED'))
+    operations = [*record.get('publish_operations', []), _project_merge_operation(
+        project, task_id, d6['branch'], answer, PROJECT_MERGE_FOUND)]
+    result = {'pr': number, 'head': head, 'merge_sha': answer.commit,
+              'merge_found_on_github': True}
+    expected = {'merge_attempt': claim, 'published_pr': published,
+                'publish_operations': record.get('publish_operations')}
+    try:
+        store.compare_and_update(task_id, expected=expected,
+                                 merge_attempt=dict(claim, state='MERGED'),
+                                 publish_operations=operations[-MAX_PUBLISH_OPERATIONS:])
+    except Exception:
+        return dict(_advance_refused(task_id, 'PROJECT_MERGE_RECORD_FAILED'), result=result)
+    return dict(task_id=task_id, step=PROJECT_MERGE_FOUND, next='PROJECT_MERGE_DONE',
+                result=result, codes=[], acked=[], message=(
+                    f'Pull request #{number} is already merged on GitHub. This command '
+                    'found the merge and did not make it. It confirms no check and no '
+                    'review.'))
+
+
+def _project_security_refusal(project, record, number, head):
+    """The refusal of the security gate for a merge without a formal review, else None.
+
+    GitHub is read only through the access of the project's review. A review
+    that is needed and has no PASS at ``head`` also gets the user's next steps.
+    """
+    task_id = record['task_id']
+    code = formal_review_setting.security_gate_code(
+        record, number, head, github_get=_ProjectReview(project, record, number, head).get)
+    if code is None:
+        return None
+    refused = _advance_refused(task_id, code)
+    if code == formal_review_setting.SECURITY_REVIEW_REQUIRED:
+        executor = (record.get('completion') or {}).get('executor_task_id')
+        refused['message'] = (
+            f'Pull request #{number} needs a security review before the merge: a rule file '
+            'is changed (AGENTS.md, CLAUDE.md or a file under .claude/skills/), or this '
+            'review was asked for earlier. Start the security review with a version from '
+            f'{FORMAL_REVIEW_MAX_VERSION + 1} on: llmtool task review-dispatch {task_id} '
+            f'--executor-task {executor} --pr {number} '
+            f'--version {_security_dispatch_version(record)}. '
+            f'Then run llmtool task advance {task_id} again.')
+    return refused
+
+
 def _advance_project_merge(project, record, store, guard, plan, dispatch, repair,
                            record_result_call):
-    """Decide locally, then claim and merge only the published project head."""
+    """Record a merge found on GitHub, else decide locally and merge.
+
+    A pull request that is not merged is claimed and merged only at the
+    published project head. With the formal review off, the security gate is
+    asked first; with it on, the start of that review asks the same gate.
+    """
     from . import project_merge_decision, project_publish
     from .task_store import MAX_PUBLISH_OPERATIONS
 
@@ -6340,13 +6541,67 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch, repair
     published = record['published_pr']
     number, head = published['pr'], published['head_sha']
     prior = record.get('merge_attempt')
-    if prior is not None:
-        if prior['pr'] != number or prior['head_sha'] != head:
-            return _advance_refused(task_id, 'MERGE_CONFLICTING_PR')
-        if prior['state'] != 'UNKNOWN':
-            return _advance_refused(task_id, 'MERGE_ALREADY_CLAIMED')
+    if prior is not None and (prior['pr'] != number or prior['head_sha'] != head):
+        return _advance_refused(task_id, 'MERGE_CONFLICTING_PR')
+    try:
+        pull = project_publish.read_merged_pull_request(project.slug, number)
+    except project_publish.ProjectGitError as exc:
+        return _advance_refused(task_id, exc.code)
+    if pull is not None:
+        return _record_found_project_merge(project, record, store, guard, plan, pull)
+    if prior is not None and prior['state'] != 'UNKNOWN':
+        return _advance_refused(task_id, 'MERGE_ALREADY_CLAIMED')
     if project.declared_checks is None:
         return _advance_refused(task_id, PROJECT_DECLARED_CHECKS_REFUSED)
+    if not plan and any(check.mode == 'remote' for check in project.declared_checks.checks):
+        from . import project_check_store, project_remote_checks, remote_check_runner
+        guard()
+        executor = (record.get('completion') or {}).get('executor_task_id')
+        if type(executor) is not str:
+            return _advance_refused(task_id, 'D6_BINDING_UNAVAILABLE')
+        d6 = _d6_snapshot(record, executor, project=project)
+        if d6.get('state') == 'D6_BINDING_UNAVAILABLE':
+            return _advance_refused(task_id, d6['code'])
+        try:
+            project_publish.require_open_pull_request(
+                _project_target(project, d6['root'], d6['common_dir'], d6['branch']),
+                number=number, repository=project.slug,
+                target_branch=project.target_branch, head=head)
+        except project_publish.ProjectGitError as exc:
+            return _advance_refused(task_id, exc.code)
+
+        def guarded_remote_run(**kwargs):
+            guard()
+            return remote_check_runner.run_remote_check(**kwargs)
+
+        try:
+            remote = project_remote_checks.run_project_remote_checks(
+                project.key, task_id, head, project.trust_digest,
+                project.declared_checks.checks, run=guarded_remote_run)
+        except Exception:
+            remote = None
+        if remote is None or remote.decision is None:
+            code = PROJECT_DECLARED_CHECKS_REFUSED
+            name = None if remote is None else remote.stopped
+            refused = _advance_refused(task_id, code)
+            if type(name) is str and name:
+                refused['check'] = name
+            refused['head'] = head
+            return refused
+        if remote.decision != project_check_store.DECISION_PASSED:
+            if remote.decision == project_check_store.DECISION_FAILED:
+                code = 'PROJECT_CHECK_FAILED'
+            elif remote.decision == project_check_store.DECISION_NOT_FINISHED:
+                code = 'PROJECT_CHECK_NOT_FINISHED'
+            else:
+                code = (remote.refusal_code
+                        if type(remote.refusal_code) is str and remote.refusal_code
+                        else PROJECT_DECLARED_CHECKS_REFUSED)
+            refused = _advance_refused(task_id, code)
+            if type(remote.stopped) is str and remote.stopped:
+                refused['check'] = remote.stopped
+            refused['head'] = head
+            return refused
     inputs = dict(
         project=project.key, task=task_id, head=head, trust_digest=project.trust_digest,
         repository=project.slug, checks_result=project.declared_checks,
@@ -6369,6 +6624,10 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch, repair
                 f'This project has no checks, so llmtool does not merge pull request '
                 f'#{number}. You can merge it on GitHub.')
         return refused
+    if not decision.formal_review_required:
+        refused = _project_security_refusal(project, record, number, head)
+        if refused is not None:
+            return refused
 
     executor = (record.get('completion') or {}).get('executor_task_id')
     if type(executor) is not str:
@@ -6410,10 +6669,8 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch, repair
 
     # The fixed merge_attempt schema binds the PR and its original head.
     # Keep the squash commit in the same atomic write using the operation log.
-    operation = dict(task_id=task_id, repository=project.slug, branch=d6['branch'],
-                     pr=answer.number, creation_url=None, expected_head=answer.head,
-                     observed_head=answer.commit, recheck=None, close_attempted=False,
-                     record_comment=False, outcome='PROJECT_MERGED', next_action=None)
+    operation = _project_merge_operation(project, task_id, d6['branch'], answer,
+                                         'PROJECT_MERGED')
     operations = [*record.get('publish_operations', []), operation]
     result = {'pr': answer.number, 'head': answer.head, 'merge_sha': answer.commit}
     expected = {'merge_attempt': claim, 'published_pr': published,
@@ -12738,7 +12995,8 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
             # #3270, #3280: the stop names its next step, as the real advance does.
             planned['next'] = result['next']
         if (('MERGE_PR_CONFLICT' in planned['codes'] or
-                NOT_TESTED_AUTO_MERGE_FORBIDDEN in planned['codes']) and
+                NOT_TESTED_AUTO_MERGE_FORBIDDEN in planned['codes'] or
+                formal_review_setting.SECURITY_REVIEW_REQUIRED in planned['codes']) and
                 type(result.get('message')) is str):
             planned['message'] = result['message']
         if ((SAME_OUT_OF_WRITE_FAILURE in planned['codes'] or

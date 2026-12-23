@@ -62,8 +62,10 @@ from . import gateway_profiles
 from . import repair_policy
 from . import formal_review_setting
 from .developer_output_normalize import _HUNK
+from . import card_source
 from . import own_repository_cards
 from .own_repository_trust import load_own_repository_trust
+from . import packaged_session_bind
 from . import role_config
 from . import skill_gate
 from . import skill_ledger
@@ -7570,8 +7572,22 @@ def _dispatcher_trust_anchor():
             tuple(trusted.repository['allowed_origins']))
 
 
+def _checkout_moving(error):
+    """Mark a refusal that a checkout just being moved forward can cause.
+
+    Only _bind_lifecycle_source reads the mark; the error itself is unchanged.
+    """
+    error.checkout_moving = True
+    return error
+
+
 def _trusted_d6_helper_source(registration=None, source_rel=None):
-    """Return pinned helper/source bytes, using approved D6 blobs when present."""
+    """Return pinned helper/source bytes, using approved D6 blobs when present.
+
+    A refusal that a moving checkout can cause (a checkout that is not clean, a
+    source file that is missing or differs from HEAD) is marked by
+    _checkout_moving; every other refusal is not.
+    """
     dispatcher_root, allowed_origins = _dispatcher_trust_anchor()
     helper_rel = 'tools/llmtool/scripts/d6_worktree_env.py'
     lifecycle_rel = 'tools/llmtool/scripts/d6_worktree_lifecycle.py'
@@ -7604,7 +7620,10 @@ def _trusted_d6_helper_source(registration=None, source_rel=None):
         except subprocess.TimeoutExpired:
             raise ValueError('dispatcher Git preflight failed') from None
         if result.returncode or result.stderr:
-            raise ValueError('dispatcher Git preflight failed')
+            error = ValueError('dispatcher Git preflight failed')
+            # Only status walks the files, so only it can trip over a folder
+            # that is replaced while it looks.
+            raise _checkout_moving(error) if args[0] == 'status' else error
         return result.stdout
 
     if not dispatcher_root.is_absolute():
@@ -7621,7 +7640,8 @@ def _trusted_d6_helper_source(registration=None, source_rel=None):
             git('remote', 'get-url', 'origin').decode().strip() not in allowed_origins):
         raise _DispatcherPreflightError('ENV_BOOTSTRAP_DISPATCHER_IDENTITY')
     if git('status', '--porcelain=v1', '--untracked-files=all'):
-        raise _DispatcherPreflightError('ENV_BOOTSTRAP_DISPATCHER_DIRTY')
+        raise _checkout_moving(
+            _DispatcherPreflightError('ENV_BOOTSTRAP_DISPATCHER_DIRTY'))
     pinned_head = git('rev-parse', 'HEAD').decode().strip()
     if re.fullmatch(r'[0-9a-f]{40}', pinned_head) is None:
         raise ValueError('dispatcher HEAD is invalid')
@@ -7634,10 +7654,16 @@ def _trusted_d6_helper_source(registration=None, source_rel=None):
         expected_sources.append((lifecycle_rel, lifecycle_source))
     for relative, expected in expected_sources:
         source_path = dispatcher_root / relative
-        info = source_path.lstat()
-        if (not source_path.is_file() or source_path.is_symlink() or
-                info.st_uid != os.getuid() or source_path.read_bytes() != expected):
-            raise ValueError('dispatcher source differs from pinned HEAD')
+        try:
+            info = source_path.lstat()
+            if source_path.is_symlink() or info.st_uid != os.getuid():
+                raise ValueError('dispatcher source differs from pinned HEAD')
+            if not source_path.is_file() or source_path.read_bytes() != expected:
+                raise _checkout_moving(
+                    ValueError('dispatcher source differs from pinned HEAD'))
+        except FileNotFoundError as exc:
+            _checkout_moving(exc)
+            raise
     if registration is not None and registration.env2_approved_tooling_sha is not None:
         approved_sha = registration.env2_approved_tooling_sha
         current = task_completion.read_d6_registration(
@@ -7736,13 +7762,42 @@ def _bootstrap_registered_d6(registration):
             'ENV_BOOTSTRAP_REJECTED')
 
 
+# llmtool moves its own checkout forward after each merge. A session bind that
+# reads the checkout in that moment reads it again: this many whole readings at
+# most, with this wait between two of them.
+_BIND_SOURCE_READINGS = 4
+_BIND_SOURCE_WAIT_SECONDS = 1.0
+_bind_source_wait = time.sleep
+
+
+def _bind_lifecycle_source(registration, lifecycle_rel):
+    """_trusted_d6_helper_source for a session bind, read again while the checkout moves.
+
+    Nothing has been started yet, so reading again is safe. Each reading is a
+    whole, equally strict one and keeps nothing of an earlier one. Only a
+    refusal marked by _checkout_moving is read again; any other refusal, and
+    the last reading's, is raised as it is.
+    """
+    for _ in range(_BIND_SOURCE_READINGS - 1):
+        try:
+            return _trusted_d6_helper_source(registration, source_rel=lifecycle_rel)
+        except (OSError, ValueError) as exc:
+            if not getattr(exc, 'checkout_moving', False):
+                raise
+        _bind_source_wait(_BIND_SOURCE_WAIT_SECONDS)
+    return _trusted_d6_helper_source(registration, source_rel=lifecycle_rel)
+
+
 def _bind_codex_native_session(registration, native_session_id):
     """Ask the pinned D6 lifecycle entry to bind Codex's reported thread id.
 
     #2793: on a project worktree record the entry is asked with that project
     named (--project), so it checks the project as record-result does and
-    binds on the project's own record. The entry itself is always llmtool's
-    own; an llmtool record is asked with exactly the arguments it was before.
+    binds on the project's own record. In a verified installed copy, a
+    project worktree asks packaged_session_bind first and returns its
+    BOUND or fixed refusal code without falling back; when it returns None
+    (a source checkout), the checkout path runs as before. An own-repository
+    worktree (project is None) never calls packaged_session_bind.
     """
     if type(native_session_id) is not str or not native_session_id:
         return 'D6_BIND_NATIVE_SESSION_INPUT_INVALID'
@@ -7751,11 +7806,16 @@ def _bind_codex_native_session(registration, native_session_id):
                                 project.startswith('-') or
                                 any(ord(c) <= 0x20 or ord(c) == 0x7f for c in project)):
         return D6_PROJECT_RECORD_INVALID
+    if project is not None:
+        packaged_answer = packaged_session_bind.bind_session(
+            project, registration.task_id, native_session_id)
+        if packaged_answer is not None:
+            return packaged_answer
     project_args = () if project is None else ('--project', project)
     lifecycle_rel = 'tools/llmtool/scripts/d6_worktree_lifecycle.py'
     try:
-        dispatcher_root, lifecycle_source = _trusted_d6_helper_source(
-            registration, source_rel=lifecycle_rel)
+        dispatcher_root, _lifecycle_source = _bind_lifecycle_source(
+            registration, lifecycle_rel)
         env = {
             'PATH': '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
             'HOME': os.path.expanduser('~'), 'LC_ALL': 'C', 'LANG': 'C',
@@ -8834,6 +8894,29 @@ def _agy_developer_profile(route_config, *, owner_override=None, repository=None
     return _profile_with_provenance((model, effort), role, requested)
 
 
+# #2793 (docs/design/a13-4-installed-claude-task-way-2793.md, N2): the role
+# claude-developer has no account folder.
+CLAUDE_DEVELOPER_ACCOUNT_UNCONFIGURED = 'CLAUDE_DEVELOPER_ACCOUNT_UNCONFIGURED'
+
+
+def _claude_account_unconfigured():
+    """The fixed pre-launch refusal of a claude-developer role with no account folder.
+
+    No folder is guessed: Claude's usual folder is never used in its place. The
+    guides name the sentence after the code, so it stays as it is. No
+    completion_code is set: `task delegate` would then print only the code and
+    leave out the next step.
+    """
+    return _prelaunch_error(
+        f'{CLAUDE_DEVELOPER_ACCOUNT_UNCONFIGURED}: claude-developer config_dir is '
+        'unavailable or invalid; no Task write was made; next: in config.yaml in your '
+        'llmtool settings folder, add an account of the kind claude with its own '
+        'private folder (accounts.<name>.kind and accounts.<name>.config_dir), name '
+        'that account for the role claude-developer (roles.claude-developer.account), '
+        'and sign in to Claude once for that folder',
+        CLAUDE_DEVELOPER_ACCOUNT_UNCONFIGURED)
+
+
 def _claude_developer_profile(route_config, *, owner_override=None, repository=None,
                               fetch_comment=None):
     """Apply the configured Claude role model, effort, and config directory."""
@@ -8846,7 +8929,7 @@ def _claude_developer_profile(route_config, *, owner_override=None, repository=N
     requested = model
     config_dir = role.get('config_dir')
     if type(config_dir) is not str or not os.path.isabs(config_dir):
-        raise LLMToolError('claude-developer config_dir is unavailable or invalid')
+        raise _claude_account_unconfigured()
     _require_developer_model('claude-developer', 'claude', route_config, model, role)
     try:
         model, effort = ClaudeRoute(route_config).validate_profile(model, effort)
@@ -8948,6 +9031,87 @@ def _check_card_project_selection(task):
             PROJECT_SELECTION_MISMATCH)
 
 
+# #2793 (docs/design/a13-4-installed-receipt-design-2793.md, 5.3 and 5.6): the
+# ways out of a pin that names another package or the other kind of copy.
+_CARD_PIN_NEXT_STEPS = {
+    skill_ledger.CARD_PACKAGE_CHANGED:
+        '; next: record a new Task that continues this one, or put the pinned '
+        'package version back',
+    skill_ledger.CARD_SOURCE_CHANGED:
+        '; next: record a new Task that continues this one, or go back to the '
+        'copy of llmtool that pinned it',
+}
+
+
+def _skill_pin_error(label, code):
+    """Return the pre-launch <PROVIDER>_SKILL_PIN_FAILED error for one fixed code."""
+    return _prelaunch_error(
+        label + '_SKILL_PIN_FAILED: ' + code + _CARD_PIN_NEXT_STEPS.get(code, ''),
+        label + '_SKILL_PIN_FAILED')
+
+
+def _package_code(exc):
+    """Return the fixed code of a card_source refusal."""
+    return getattr(exc, 'completion_code', card_source.CARD_PACKAGE_UNVERIFIED)
+
+
+def _package_role_cards(task, route, label):
+    """Pin the installed package that runs and return its cards (#2793).
+
+    pin_dispatch() checks the package itself, and what it pinned is the only
+    package the cards may come from. Nothing here reads Git, GitHub or a
+    trust file.
+    """
+    try:
+        pinned = skill_ledger.pin_dispatch(task['task_id'], task['run_id'], route)
+    except Exception as exc:
+        raise _skill_pin_error(
+            label, getattr(exc, 'skill_ledger_code', 'LEDGER_UNREADABLE')) from None
+    if type(pinned) is not card_source.CardPackage:
+        raise _skill_pin_error(label, 'PIN_INVALID')
+    try:
+        built = card_source.build_package_cards(pinned, route)
+    except skill_manifest.SkillManifestError as exc:
+        if exc.code == skill_manifest.SKILL_MANIFEST_PATH_MISSING:
+            raise _prelaunch_error(label + '_ROLE_CARD_MISSING',
+                                   label + '_ROLE_CARD_MISSING') from None
+        raise _prelaunch_error(exc.code, exc.code) from None
+    except LLMToolError as exc:
+        # The package was changed or came into doubt after the pin.
+        raise _skill_pin_error(label, _package_code(exc)) from None
+    if (type(built) is not dict or built.get('route') != route or
+            built.get('package_version') != pinned.version or
+            built.get('package_digest') != pinned.digest or
+            type(built.get('cards')) is not list):
+        raise _prelaunch_error(label + '_ROLE_CARD_PIN_MISMATCH',
+                               label + '_ROLE_CARD_PIN_MISMATCH')
+    return built
+
+
+def _moved_package_pin_error(task, route, label):
+    """Return the CARD_SOURCE_CHANGED refusal of a run pinned to a package, or None.
+
+    Asked only when a source checkout cannot resolve its card root (#2793): an
+    installed copy needs no trust file, so a run moved from one must not be
+    refused for the missing file. Only a run that already has a pin goes to
+    pin_dispatch(), which then reads no main and appends nothing. No pin, a
+    commit pin and a ledger that cannot be read give None.
+    """
+    key = (task['task_id'], task['run_id'], route)
+    try:
+        status = skill_ledger.run_delivery_status(*key)
+        # A receipt, also a revoked one, is written only under its run's pin.
+        if (status['status'] != skill_ledger.STATUS_VERIFIED and
+                status['reason'] not in (skill_ledger.DELIVERY_RECEIPT_MISSING,
+                                         skill_ledger.DELIVERY_REVOKED)):
+            return None
+        skill_ledger.pin_dispatch(*key)
+    except Exception as exc:
+        if getattr(exc, 'skill_ledger_code', None) == skill_ledger.CARD_SOURCE_CHANGED:
+            return _skill_pin_error(label, skill_ledger.CARD_SOURCE_CHANGED)
+    return None
+
+
 def _developer_card_prefix(task, registration, provider):
     """Pin main for this run and return (prefix, prefix_sha256) of its cards.
 
@@ -8965,17 +9129,33 @@ def _developer_card_prefix(task, registration, provider):
     SKILL_MANIFEST_* code. The legacy whole-file manifest is not used.
     #4478: first of all, a project Task without exactly its own project
     selected is PROJECT_SELECTION_MISMATCH, before the pin or any Git.
+    #2793: in a verified installed copy the package is pinned in place of main
+    and the cards come from it (_package_role_cards()); a package in doubt is
+    <PROVIDER>_SKILL_PIN_FAILED with its fixed code. A run pinned to a package
+    and started again from a checkout is CARD_SOURCE_CHANGED, also when that
+    checkout's card root cannot be resolved (_moved_package_pin_error()).
     """
     _check_card_project_selection(task)
     route = _SKILL_CARD_ROUTES[provider]
     label = provider.upper()
-    cards_root = own_repository_cards.resolve_card_root(registration.root)
+    try:
+        package = card_source.running_source()
+    except LLMToolError as exc:
+        raise _skill_pin_error(label, _package_code(exc)) from None
+    if package is not None:
+        return _screened_card_prefix(_package_role_cards(task, route, label), label)
+    try:
+        cards_root = own_repository_cards.resolve_card_root(registration.root)
+    except Exception:
+        moved = _moved_package_pin_error(task, route, label)
+        if moved is not None:
+            raise moved from None
+        raise
     try:
         pinned = skill_ledger.pin_dispatch(task['task_id'], task['run_id'], route)
     except Exception as exc:
         code = getattr(exc, 'skill_ledger_code', 'LEDGER_UNREADABLE')
-        raise _prelaunch_error(label + '_SKILL_PIN_FAILED: ' + code,
-                               label + '_SKILL_PIN_FAILED') from None
+        raise _skill_pin_error(label, code) from None
     if type(pinned) is not str or re.fullmatch(r'[0-9a-f]{40}', pinned) is None:
         raise _prelaunch_error(label + '_SKILL_PIN_FAILED: PIN_INVALID',
                                label + '_SKILL_PIN_FAILED')
@@ -9027,6 +9207,11 @@ def _developer_card_prefix(task, registration, provider):
             built.get('route') != route or type(built.get('cards')) is not list):
         raise _prelaunch_error(label + '_ROLE_CARD_PIN_MISMATCH',
                                label + '_ROLE_CARD_PIN_MISMATCH')
+    return _screened_card_prefix(built, label)
+
+
+def _screened_card_prefix(built, label):
+    """Screen built cards and return (prefix, prefix_sha256) of their text."""
     for card in built['cards']:
         try:
             # Size is judged on the whole prefix, so it has its own refusal code.
@@ -9044,6 +9229,23 @@ def _developer_card_prefix(task, registration, provider):
     return prefix, hashlib.sha256(prefix.encode('utf-8')).hexdigest()
 
 
+def _receipt_card_root(registration):
+    """Return the root record_card_delivery() gets for a finished run's receipt.
+
+    An installed copy reads no root, so it gets the registered one (#2793). So
+    does a copy in doubt or a root that cannot be resolved: the ledger checks
+    the running copy and the pin itself, resolves the root again before it
+    reads a commit's cards, and so refuses with the code of the real cause
+    (CARD_SOURCE_CHANGED when the package's install metadata is gone).
+    """
+    try:
+        if card_source.running_source() is None:
+            return own_repository_cards.resolve_card_root(registration.root)
+    except Exception:
+        pass
+    return registration.root
+
+
 def _record_skill_delivery(task, registration, snapshot, provider, model,
                            prefix_sha256, result):
     """Record delivery evidence for a run the provider returned from.
@@ -9057,7 +9259,7 @@ def _record_skill_delivery(task, registration, snapshot, provider, model,
     finished run. The append can fail after its line persists: outcome unknown.
     """
     try:
-        cards_root = own_repository_cards.resolve_card_root(registration.root)
+        cards_root = _receipt_card_root(registration)
         skill_ledger.record_card_delivery({
             'task_id': task['task_id'], 'run_id': task['run_id'],
             'session_id': result.session_id,
@@ -9972,7 +10174,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
                     repair=opencode_direct_developer._SESSION.fullmatch(held or '') is not None):
                 # One write saves the result and the evidence naming its D6 session.
                 final_write['completion'] = completion
-        except _D6SessionRefused:
+        except _D6SessionRefused as exc:
             # The D6 holds another session or did not confirm this one. Keep
             # the observed run facts; never replay it.
             developer.update(state='DEVELOPER_OUTCOME_UNKNOWN',
@@ -9981,6 +10183,9 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
                 # Parsed step usage travels with the session refusal.
                 execution={**_direct_execution(result, status='UNKNOWN', evidence=True),
                            'usage_source': 'UNKNOWN'})
+            # The bind step's own fixed code, when it gave one.
+            if type(exc.code) is str and _ERROR_CAUSE_CODE.fullmatch(exc.code):
+                developer['error_cause'] = exc.code
         # #4344: a spec correction original whose run changed nothing carries
         # the lineage's committed result, as the AGY route does. Local and
         # remote runs share this step. Any other run, or a carry that fails a

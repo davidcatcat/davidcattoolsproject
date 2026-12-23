@@ -1,12 +1,16 @@
-"""Automatic project Task merge decision from the private check record (#2793).
+"""Automatic project Task merge decision from the private check records (#2793).
 
-The record must name exactly the project's local and remote checks, together
-and in declaration order.  The record itself stores no mode: it is bound to the
-trust digest, and each stored pass goes to the merge gate with the mode the
-project declares for that check.
+The local record must name exactly the project's local checks, and the remote
+record exactly the project's remote checks, each in declaration order and for
+the same project, Task, commit and trust digest; both must say that every
+check passed.  A mode with no declared check needs no record of that kind.
+The records store no mode: each stored pass goes to the merge gate with the
+mode the project declares for that check.  GitHub-mode checks are read at the
+exact head as before.
 
-Reading remote checks here opens no way by itself: the publish step and the
-advance command still refuse a project with a remote check.
+The publish step runs only the local checks before the push, and the advance
+command runs the declared remote checks in the merge step after the pull
+request has the published commit and before any review or merge decision.
 """
 
 from collections.abc import Mapping
@@ -25,6 +29,7 @@ from .project_check_store import (
     DECISION_PASSED,
     ProjectCheckStoreError,
     load_project_check_record,
+    load_project_remote_check_record,
 )
 from .project_checks import NOT_TESTED
 from .project_git_runner import _base_env
@@ -125,30 +130,46 @@ def decide_project_task_merge(*, project, task, head, trust_digest, repository,
             scope=NO_CHECKS_SCOPE, reason=NO_CHECKS_REASON)
         return ProjectMergeDecision(decision.allowed, decision.code, required)
     refused = ProjectMergeDecision(False, PROJECT_MERGE_RECORD_INVALID, required)
+    stored = tuple(check for check in checks_result.checks
+                   if check.mode in _STORED_MODES)
+    local = tuple(check for check in stored if check.mode == 'local')
+    remote = tuple(check for check in stored if check.mode == 'remote')
+    if not local and not remote:
+        return refused
     try:
         record = load_project_check_record(
             project, task, head, trust_digest, env=env, home=home)
+        if local:
+            # The loader verifies all four bindings and a PASS entry for every
+            # name, in declaration order, before returning a PASSED decision.
+            if (record is None or record.decision != DECISION_PASSED
+                    or record.checks != tuple(check.name for check in local)):
+                return refused
+        elif record is not None:
+            return refused
+        remote_record = None
+        if remote:
+            remote_record = load_project_remote_check_record(
+                project, task, head, trust_digest, env=env, home=home)
+            if (remote_record is None
+                    or remote_record.decision != DECISION_PASSED
+                    or remote_record.checks != tuple(check.name for check in remote)):
+                return refused
     except (ProjectCheckStoreError, OSError):
-        return refused
-
-    # The loader verifies all four bindings and a PASS entry for every
-    # name, in declaration order, before returning a PASSED decision.
-    if record is None or record.decision != DECISION_PASSED:
-        return refused
-    stored = tuple(check for check in checks_result.checks
-                   if check.mode in _STORED_MODES)
-    if record.checks != tuple(check.name for check in stored):
         return refused
 
     read = (_github_read()
             if any(check.mode == 'github' for check in checks_result.checks)
             else _refuse_read)
     modes = {check.name: check.mode for check in stored}
+    entries = tuple(record.entries) if record is not None else ()
+    if remote_record is not None:
+        entries += tuple(remote_record.entries)
     decision = decide_project_merge(
         checks_result=checks_result, ci_trust=ci_trust, repository=repository,
         head=head, merge_kind=MERGE_KIND_AUTOMATIC, read=read,
         formal_review_required=required,
         formal_pass=formal_pass if required else None,
         local_results={entry.check: _stored_pass(modes[entry.check])
-                       for entry in record.entries})
+                       for entry in entries})
     return ProjectMergeDecision(decision.allowed, decision.code, required)

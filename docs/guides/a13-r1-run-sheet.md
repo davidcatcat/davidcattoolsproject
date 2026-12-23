@@ -3,17 +3,21 @@
 **Procedure only — this page allows no run by itself, and no run with it is
 recorded yet.** The run needs the clean supported machine, the authorized
 repository and the logins that the [acceptance plan](../design/a13-7-acceptance-plan-draft.md)
-(R1) names: a clean user account on macOS or Linux with Python 3.9+, Node.js/npm
+(R1) names: a clean user account on macOS with Python 3.9+, Node.js/npm
 and the `claude` CLI on `PATH`, an authorized external repository with the
 GitHub sign-ins of the user and the AI account, and the Owner 2026-12-23
-answers listed in the plan. It follows [the clean-machine check guide](a13-4-clean-machine-check.md),
+answers listed in the plan. Claude as Developer on the user's own machine
+needs macOS because `write_boundary.py` `for_platform` has a write boundary
+(`SandboxExecBoundary`) for that system only; on Linux it returns
+`UnsupportedBoundary` and the start is refused with `BLOCKED_WRITE_ISOLATION`.
+It follows [the clean-machine check guide](a13-4-clean-machine-check.md),
 [the install guide draft](a13-install-guide-draft.md), [Running two projects at once](a13-3-two-project-run.md)
 and [the run evidence check guide](a13-run-evidence-check.md). What the read
 files do not show is marked **UNKNOWN**.
 
 ## 1. Prepared before the start
 
-The four files below are complete synthetic examples with made-up names. Every
+The five files below are complete synthetic examples with made-up names. Every
 value is a placeholder for the run and no sign-in data is included. Each file
 fits the function named beside it.
 
@@ -22,7 +26,9 @@ fits the function named beside it.
 One user, Claude only, own machine (`local` place) and local exact-head tests.
 The input declaration always requires the `agy` route key, so it stays in the
 file; `single_ai_mode: true`, the local place and the deployment select the
-Claude route for this run.
+Claude route for this run, and `"formal_review": "not_required"` tells
+`setup` to write `formal-review.json` so no formal review is required
+(without `formal-review.json`, a formal review is required).
 
 ```json
 {
@@ -47,6 +53,7 @@ Claude route for this run.
     }
   },
   "single_ai_mode": true,
+  "formal_review": "not_required",
   "places": {
     "places": [
       {
@@ -237,6 +244,53 @@ separate file that names only `checks` (and optionally `data_class` and
 `allowed_providers`), copying those fields from the chosen example; any other
 field is refused with `PLAN_CONFIG_INVALID`.
 
+### 1e. Per-user config file: `config.yaml`
+
+Claude as Developer needs `<home>/.config/llmtool/config.yaml` with an account
+of the kind `claude`, an own private folder (`chmod 700`) named as an absolute
+path in `config_dir`, and the role `claude-developer` naming that account.
+`llmtool setup` creates `config.yaml` only when it is absent and the input file
+has the `codex_developer` section (`user_config_codex_plan.py`
+`plan_codex_file`), and then with the profile of the Codex Developer alone, so
+the `claude` account and `claude-developer` role are always added by hand;
+without them, starting Claude as Developer is refused with
+`claude-developer config_dir is unavailable or invalid`
+(`task_submission_cli.py` `_claude_developer_profile`, `role_config.py`
+`resolve_role`), and an invalid or non-private folder is refused with
+`ROLE_ACCOUNT_DIR_INVALID` (`role_config.py` `_validate_account_dir`).
+
+Do these steps before the first start of a Developer (in Step 2, before Step 7),
+using the commands described in [AI program sign-in](ai-program-sign-in.md)
+and [pm-remote-claude-account.md](pm-remote-claude-account.md). You sign in
+personally; no sign-in data goes into a file of `llmtool` or into a report, and
+`llmtool doctor` does not look at the sign-in of `claude` on your own machine
+(`doctor.py` `_check_agent_clis`, `_check_provider_probe`,
+`remote_claude_line`):
+
+```sh
+mkdir -p /path/to/private/claude-config
+chmod 700 /path/to/private/claude-config
+CLAUDE_CONFIG_DIR=/path/to/private/claude-config claude auth login
+CLAUDE_CONFIG_DIR=/path/to/private/claude-config claude auth status
+```
+
+`claude auth status` must exit `0` and report `loggedIn` `true`. Name the same
+folder as an absolute path in `config.yaml`:
+
+```yaml
+accounts:
+  example-claude:
+    kind: claude
+    config_dir: /path/to/private/claude-config
+roles:
+  claude-developer:
+    account: example-claude
+```
+
+Read by `tools/llmtool/llmtool/config.py` `_read_yaml` and
+`tools/llmtool/llmtool/role_config.py` `validate_role_config` and
+`resolve_role`.
+
 ## 2. The seven steps in order
 
 ### Step 1: Pack the npm artifact and install it in a clean user home
@@ -305,6 +359,14 @@ llmtool roles
 
 **Person at a terminal:** the guided `llmtool setup` form (Step 3 of the
 clean-machine guide) needs standard input and output to be a terminal.
+Without `formal-review.json` a formal review is required (`formal_review_setting.py`
+`required`); for this run choose `not_required` in setup — either via
+`"formal_review": "not_required"` in `user-config.json` (`user_config_plan.py`
+`_plan_formal_review`) or by answering `no` to `Does a pull request need a
+formal review? (yes/no)` in the guided form (`setup_guided.py`
+`_ask_formal_review`) — so `setup` writes `formal-review.json`. Also place
+the prepared `config.yaml` (Section 1e) in `<home>/.config/llmtool/config.yaml`
+and sign in to Claude once for that `config_dir`.
 
 Must be seen: `--plan` exits `0` with `appliable=yes` and a `plan_digest`;
 `--apply` exits `0` and prints `step=user_config result=applied`; guided
@@ -383,7 +445,20 @@ and reason and is never `PASS`; automatic merge is refused with
 requires a formal review, the review comes first and the refusal follows its
 `PASS`. No separate validation command exists or is needed.
 
-**Waiting (not merged on `main`):** `task advance` does not notice a pull request merged by hand on GitHub for a project without checks (`checks: []`), as listed on the [readiness page](../design/a13-7-readiness-on-main-2793.md#stops-now-2026-12-23) under R1.
+When the pull request without checks is merged by hand on GitHub, run:
+
+```sh
+LLMTOOL_PROJECT=<project-key> llmtool task advance <task-number>
+```
+
+`task advance` notices the merged pull request (`task_advance.py`
+`_advance_project_merge`, `_record_found_project_merge`) and finishes the Task:
+it returns `step` `PROJECT_MERGE_FOUND`, `next` `PROJECT_MERGE_DONE`, `result`
+with `pr`, `head`, `merge_sha`, and `"merge_found_on_github": true`, and the
+message that the pull request is already merged on GitHub and `llmtool` found
+the merge and did not make it (confirming no check and no review). Running
+`llmtool task advance <task-number>` again returns `step` `PROJECT_MERGE_DONE`
+(`task_advance.py` `_advance_step`).
 
 Record: time (UTC) ________ | exit status ____ | refusal code and answer ____
 
@@ -429,21 +504,39 @@ section 6 describes (`OWNER_PAUSED`), then run `llmtool doctor`.
 ```sh
 LLMTOOL_PROJECT=<project-key> llmtool task record-pm --stdin-json --issue <issue-number> --pm-session-id <pm-session-id> < <spec-file>
 git -C <project-checkout> fetch origin main
-llmtool project worktree <project-key> --name <worktree-name> --route claude --branch <branch-name> --base-sha <main-commit-of-the-project>
-LLMTOOL_PROJECT=<project-key> llmtool task delegate <task-number> --provider claude --mode direct --pm-session <pm-session-id> --selection-source PM --executor-task <worktree-name> --read-path <path> --write-path <path> --acceptance <text> --egress-basis <text>
+llmtool project worktree <project-key> --name <worktree-name> --route claude-developer --branch <branch-name> --base-sha <main-commit-of-the-project>
+LLMTOOL_PROJECT=<project-key> llmtool task delegate <task-number> --provider claude --mode direct --pm-session <pm-session-id> --selection-source PM --executor-task <worktree-name> --read-path <path> --write-path <path> --acceptance "<text>" --egress-basis "<text>"
 LLMTOOL_PROJECT=<project-key> llmtool task advance <task-number> --plan
 LLMTOOL_PROJECT=<project-key> llmtool task advance <task-number>
+git -C <project-checkout> fetch origin
+LLMTOOL_PROJECT=<project-key> llmtool task worktree-second-look <task-number>
+LLMTOOL_PROJECT=<project-key> llmtool task worktree-second-look <task-number> --execute
 ```
 
 Must be seen: `task record-pm` answers with the Task number; fetch exits `0`;
-the worktree answer is `D6_PROJECT_WORKTREE_READY`; the delegate answer is
-`DEVELOPER_RESPONDED`; with a deliberately failing local check (the check in
-`project-fail-check.json` applied by Step 6's update) advance refuses with
-`PROJECT_CHECK_FAILED` and the stored decision is `DECISION_FAILED`; with
-local checks passing (the check in `project-pass-check.json`), one real Issue
-advances through the pull request to step `PROJECT_MERGED` and next
-`PROJECT_MERGE_DONE` using only local checks, with same-AI review marked as
-such where required (Owner 2026-12-23 answer 1).
+the worktree answer is `D6_PROJECT_WORKTREE_READY` (passing the short name
+`--route claude` instead of `--route claude-developer` is refused at the start
+with `D6_CLAUDE_AGENT_REQUIRED`; `project_cli.py` `run_project_worktree`);
+`task delegate` runs on macOS (on Linux it is refused with
+`BLOCKED_WRITE_ISOLATION`, `write_boundary.py` `for_platform`, and without
+the `claude` account and `claude-developer` role in `config.yaml` it is
+refused with `claude-developer config_dir is unavailable or invalid`,
+`role_config.py` `resolve_role`); the delegate answer is `DEVELOPER_RESPONDED`
+(in a project, the direct answer after the Developer's run can end with exit
+code `1` and `PROJECT_TESTS_NOT_WIRED`, `task_submission_cli.py`
+`run_task_direct_result_event`; the Task goes on with `task advance`); when
+the project's `main` moved on GitHub during the Task, the publish step refuses
+with `PUBLISH_BINDING_UNAVAILABLE` (`task_advance.py` `_publish_base_commits`) —
+run `git -C <project-checkout> fetch origin main` and advance again; with a
+deliberately failing local check (the check in `project-fail-check.json` applied
+by Step 6's update) advance refuses with `PROJECT_CHECK_FAILED` and the stored
+decision is `DECISION_FAILED`; with local checks passing (the check in
+`project-pass-check.json`), one real Issue advances through the pull request to
+step `PROJECT_MERGED` and next `PROJECT_MERGE_DONE` using only local checks,
+with same-AI review marked as such where required (Owner 2026-12-23 answer 1).
+Before `llmtool task worktree-second-look` at the end, run
+`git -C <project-checkout> fetch origin` once; without it the worktree is kept
+with `UNIQUE_COMMITS` (`task_end_worktrees.py`).
 
 **Waiting (not merged on `main`):** the code that still stops Step 7 is listed on the [readiness page](../design/a13-7-readiness-on-main-2793.md#stops-now-2026-12-23) under R1.
 
@@ -457,7 +550,7 @@ account, host, repository or private path. Use placeholders such as
 
 | Item | Value to fill in |
 | --- | --- |
-| Platform (OS and CPU architecture, e.g. `Linux x86_64`) | |
+| Platform (OS and CPU architecture, e.g. `macOS arm64`) | |
 | `main` commit at start (`<commit>`) | |
 | Package version | |
 | Package digest (artifact digest) | |
