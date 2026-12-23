@@ -105,6 +105,13 @@ class SensitivePathsTests(unittest.TestCase):
         self.assertIn(path, rules['exact'])
         self.assertTrue(sensitive_paths.is_sensitive(path))
 
+    def test_packaged_session_bind_is_sensitive(self):
+        # #2793: it starts a packed lifecycle script.
+        path = 'tools/llmtool/llmtool/packaged_session_bind.py'
+        rules = json.loads(sensitive_paths._list_path().read_text(encoding='utf-8'))
+        self.assertIn(path, rules['exact'])
+        self.assertTrue(sensitive_paths.is_sensitive(path))
+
     def test_rename_checks_both_names(self):
         self.assertEqual(
             sensitive_paths.sensitive_matches([{
