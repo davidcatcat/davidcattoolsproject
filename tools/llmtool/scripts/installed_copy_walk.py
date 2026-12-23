@@ -23,10 +23,17 @@ switched off, and no trust file or settings file of llmtool's own repository is
 made up. The settings that a user writes by hand are written as the install
 guide says, with made-up names.
 
-No sign-in is made up and none of the account is read. With ``--route claude``
-llmtool also asks for the account folder of the Claude Developer and for its own
-write protection of this system. The script gives neither; where llmtool refuses
-for one of them, the line of the step shows that refusal.
+With ``--route claude`` llmtool also asks for an account folder of the Claude
+Developer. Before the Developer starts, the script makes an empty private folder
+inside its own work folder and names it in ``config.yaml``, as the run sheet lets
+a user do by hand. Without the option and with ``--route opencode`` it makes
+neither.
+
+What is still not given: a sign-in and a write protection. No sign-in is made up,
+copied or read, so the account folder stays empty. The write protection is
+llmtool's own: on macOS it is used as it is, and on Linux llmtool has none for a
+Claude Developer and refuses the start with BLOCKED_WRITE_ISOLATION. The line of
+the step shows what llmtool answers.
 
 llmtool reads the home folder of the account and not HOME for some of its
 files, so a temporary HOME does not keep a walk apart from real settings. The
@@ -87,6 +94,7 @@ REPOSITORY_ID = 1003
 # is also the name of its AI provider and of its program.
 WORKERS = {'opencode': 'opencode-developer', 'claude': 'claude-developer'}
 DEFAULT_ROUTE = 'opencode'
+CLAUDE_ACCOUNT = 'example-claude'
 WORKTREE = 'walk-task'
 BRANCH = 'walk/task'
 CHANGED_FILE = 'NOTES.md'
@@ -388,6 +396,7 @@ class Walk:
         self.tasks = self.workspace / 'tasks'
         self.config = self.home / '.config' / 'llmtool'
         self.pm_config = self.work / 'pm-config'
+        self.claude_account = self.work / 'claude-account'
         self.pm_session = str(uuid.uuid4())
         self.base_sha = None
         self.task_id = None
@@ -637,8 +646,28 @@ class Walk:
             '--base-sha', self.base_sha], cwd=self.checkout)
         return self.answered(status, text)
 
+    def _give_claude_account(self):
+        """The folder and the entry that the run sheet lets a user make by hand.
+
+        The folder stays empty: the walk has no sign-in to put there.
+        """
+        self.claude_account.mkdir(mode=0o700)
+        # A JSON string is also a quoted YAML string, whatever the path holds.
+        folder = json.dumps(str(self.claude_account), ensure_ascii=False)
+        with open(self.config / 'config.yaml', 'w', encoding='utf-8') as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write('accounts:\n'
+                         '  ' + CLAUDE_ACCOUNT + ':\n'
+                         '    kind: claude\n'
+                         '    config_dir: ' + folder + '\n'
+                         'roles:\n'
+                         '  ' + self.worker + ':\n'
+                         '    account: ' + CLAUDE_ACCOUNT + '\n')
+
     def developer_start(self):
         """Done only when llmtool really started the stand-in for the AI."""
+        if self.route == 'claude':
+            self._give_claude_account()
         # llmtool starts a Claude Developer only in the direct mode; the OpenCode
         # route takes no mode.
         mode = ('--mode', 'direct') if self.route == 'claude' else ()

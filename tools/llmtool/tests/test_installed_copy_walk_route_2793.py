@@ -10,12 +10,13 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
-from llmtool import project_provider_allowance, worker_dispatch
+from llmtool import config, project_provider_allowance, role_config, worker_dispatch
 from llmtool.developer_routes import ClaudeRoute
 
 _SCRIPT = Path(__file__).resolve().parents[1] / 'scripts' / 'installed_copy_walk.py'
@@ -78,6 +79,67 @@ class InstalledCopyWalkRouteTests(unittest.TestCase):
                 self.assertEqual(started[0][started[0].index('--provider') + 1], route)
                 # llmtool takes a Claude Developer only with the direct mode.
                 self.assertEqual('--mode' in started[0], route == 'claude')
+
+    def _seen_at_the_start(self, *route):
+        """What the settings give when llmtool is asked to start the Developer."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        home = Path(temp.name).resolve()
+        seen = {}
+
+        def make_steps(place, signals):
+            prepared = walk.Walk(_SCRIPT.parents[1], place, signals, None, *route)
+            prepared.make_stand_ins()
+            prepared.config.mkdir(parents=True)
+            before = set(place.work.iterdir())
+
+            def command(argv, **options):
+                path = config.user_config_path(home)
+                seen['settings'] = [entry.name for entry in prepared.config.iterdir()]
+                seen['folders'] = sorted(set(place.work.iterdir()) - before)
+                if path.exists():
+                    seen['file'] = config._read_yaml(path, 'user config')
+                    seen['file_mode'] = stat.S_IMODE(path.stat().st_mode)
+                    seen['role'] = role_config.resolve_role(
+                        'claude-developer', environ={}, home=home, route_config={
+                            'default_model': 'claude-example', 'default_effort': 'high'})
+                    folder = Path(seen['role']['config_dir'])
+                    seen['folder_mode'] = stat.S_IMODE(folder.lstat().st_mode)
+                    seen['content'] = list(folder.iterdir())
+                return 1, 'llmtool: EXAMPLE_CODE\n'
+
+            prepared.command = command
+            prepared.task_id = 'example'
+            return (walk.Step('developer-start', (), prepared.developer_start),)
+
+        lines = []
+        # llmtool's reader follows XDG_CONFIG_HOME before the given home.
+        with mock.patch.dict(os.environ):
+            for name in ('XDG_CONFIG_HOME', 'XDG_STATE_HOME'):
+                os.environ.pop(name, None)
+            self.assertEqual(walk.walk(home, lines.append, make_steps, (1000, 1000)), 0)
+        self.assertIn('developer-start | refused | exit 1 | EXAMPLE_CODE', lines)
+        self.assertEqual(list(home.iterdir()), [])  # Nothing is left.
+        return seen
+
+    def test_claude_gets_an_empty_private_account_folder_that_llmtool_accepts(self):
+        seen = self._seen_at_the_start('claude')
+        self.assertEqual(seen['settings'], ['config.yaml'])
+        [folder] = seen['folders']  # New, and inside the work folder.
+        self.assertEqual(seen['file'], {
+            'accounts': {'example-claude': {'kind': 'claude', 'config_dir': str(folder)}},
+            'roles': {'claude-developer': {'account': 'example-claude'}}})
+        role = seen['role']
+        self.assertEqual((role['provider'], role['account'], role['config_dir']),
+                         ('claude', 'example-claude', str(folder)))
+        self.assertEqual((seen['folder_mode'], seen['file_mode']), (0o700, 0o600))
+        self.assertEqual(seen['content'], [])
+
+    def test_the_other_route_gets_no_account_folder_and_no_config_file(self):
+        for route in ((), ('opencode',)):
+            with self.subTest(route=route):
+                self.assertEqual(self._seen_at_the_start(*route),
+                                 {'settings': [], 'folders': []})
 
     def test_another_value_is_refused_by_the_option(self):
         errors = io.StringIO()
