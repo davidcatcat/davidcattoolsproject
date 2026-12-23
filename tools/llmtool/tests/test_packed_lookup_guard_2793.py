@@ -64,7 +64,7 @@ KNOWN_PACKED_LOOKUPS: dict[tuple[str, str], LookupEntry] = {
     ),
     ("llmtool/developer_routes/gw_agent.py", "<module>"): LookupEntry(
         mark=CHECKOUT_ONLY,
-        reason="GATEWAY_SOURCE_DIR points to tools/api-agent-gateway/api_agent_gateway in checkout.",
+        reason="GATEWAY_SOURCE_DIR points to the home LLM gateway's Python source folder in a checkout.",
     ),
     ("llmtool/doctor.py", "_check_install_mode"): LookupEntry(
         mark=CHECKOUT_ONLY,
