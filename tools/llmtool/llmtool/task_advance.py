@@ -6864,7 +6864,7 @@ def _publish_recorded_main_pin(record):
 
 
 def _publish_base_commits(git_runner, root, remote_head, recorded_main=None, *,
-                          materialize=None, main_out=None):
+                          materialize=None, main_out=None, fetch_main=None):
     """Return the published commits that bound what HEAD adds (#2367 A-sec).
 
     Only published commits count: this branch's head and the main tip from
@@ -6874,10 +6874,12 @@ def _publish_base_commits(git_runner, root, remote_head, recorded_main=None, *,
     never a base, because a D6 writer that can commit can also move them.
     ``materialize`` may make the recorded pin's commit local (a direct-route
     result verifies its pin before its first publish); it is never used for
-    the unauthenticated remote tip. With no base the added commits are
-    unknown, so publish fails closed. main_out, when a list, gets the
-    published main tips, so publish can tell a branch with no new commit
-    (#2602 D2).
+    the unauthenticated remote tip. ``fetch_main`` is given for a project only
+    (#2793): with no base at all it fetches the one main commit that this
+    call's ls-remote answer named, through the project's network leg. With
+    still no base the added commits are unknown, so publish fails closed.
+    main_out, when a list, gets the published main tips, so publish can tell
+    a branch with no new commit (#2602 D2).
     """
     bases = []
 
@@ -6904,6 +6906,7 @@ def _publish_base_commits(git_runner, root, remote_head, recorded_main=None, *,
     if remote_head:
         add_if_present(remote_head)
 
+    main_tip = None
     listed = _publish_command(git_runner, root,
         ['ls-remote', '--heads', 'origin', 'refs/heads/main'])
     for line in listed.splitlines():
@@ -6914,11 +6917,19 @@ def _publish_base_commits(git_runner, root, remote_head, recorded_main=None, *,
             continue
         if type(main_out) is list and parts[0] not in main_out:
             main_out.append(parts[0])
-        add_if_present(parts[0])
+        main_tip = parts[0]
+        add_if_present(main_tip)
     if type(recorded_main) is str and _HEX40.fullmatch(recorded_main) is not None:
         if type(main_out) is list and recorded_main not in main_out:
             main_out.append(recorded_main)
         add_if_present(recorded_main, fetch_ok=True)
+    if not bases and main_tip is not None and fetch_main is not None:
+        try:
+            fetch_main(main_tip)
+        except Exception:
+            # A failed fetch may leave an incomplete history: never a base.
+            raise _PublishRefusal('PUBLISH_BINDING_UNAVAILABLE') from None
+        add_if_present(main_tip)
     if not bases:
         raise _PublishRefusal('PUBLISH_BINDING_UNAVAILABLE')
     return bases
@@ -7272,8 +7283,10 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
 
     # A direct-route result records its authenticated pin before this publish.
     # If that pin's commit was not materialized then (the capture is best
-    # effort), fetch only this validated pin now; other records and the
-    # unauthenticated remote tip keep today's local-presence rule.
+    # effort), fetch only this validated pin now. In own mode other records and
+    # the unauthenticated remote tip keep the local-presence rule. A project's
+    # record may hold no pin, so there the main commit the remote named is
+    # fetched when nothing else bounds what HEAD adds (#2793).
     def materialize_main(sha):
         if project is not None:
             # The network leg's exact-commit fetch, never the unprotected one.
@@ -7290,7 +7303,8 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
         bases = [failed]
     elif push_denial is None:
         bases = _publish_base_commits(git_runner, root, remote_head, recorded_main,
-                                      materialize=materialize, main_out=main_bases)
+                                      materialize=materialize, main_out=main_bases,
+                                      fetch_main=None if project is None else materialize_main)
     else:
         # Local recording only. Walk every commit since the registered D6
         # start. Never treat that start as published history on a later push.
