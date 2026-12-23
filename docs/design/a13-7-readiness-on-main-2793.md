@@ -585,12 +585,13 @@ Where it differs from the text above, this section applies.
 
 ## Remote checks on main, 2026-12-23
 
-Point 1 of the list of what is missing for R3 in [Stops now, 2026-12-23](#stops-now-2026-12-23) is merged across four pull requests:
+Point 1 of the list of what is missing for R3 in [Stops now, 2026-12-23](#stops-now-2026-12-23) is merged in five pull requests:
 
-- Pull request UNKNOWN, merge `76bb22e4`: `remote_check_runner.py` `run_remote_check` runs one declared check at one exact commit over SSH through `remote_run_dir.py` (`prepare`, `remove`).
-- Pull request UNKNOWN, merge `fad8dc6b`: `remote_check_setting.py` `read_remote_check_setting` reads `<home>/.config/llmtool/remote-checks.json` and `<home>/.config/llmtool/places.json` (`place_catalogue.py` `read_place_catalogue`).
-- Pull request UNKNOWN, merge `565168a7`: `project_remote_checks.py` `run_project_remote_checks` runs declared `remote` checks in declaration order and stores their outcomes and decision in `project_check_store.py`.
-- Pull request 4971, merge `39268bca`: `task_advance.py` `_advance_project_merge` runs `project_remote_checks.run_project_remote_checks` during the merge step (after verifying the open pull request at the published commit and before formal review and merge), and `project_merge_decision.py` `decide_project_task_merge` reads both the local and remote check records before allowing the merge.
+- Pull request 4899, merge `6f513ba2`: `remote_check_runner.py` `run_remote_check` runs one declared check at one exact commit on the user's SSH host through `remote_run_dir.py` (`prepare`, `remove`).
+- Pull request 4900, merge `76bb22e4`: `remote_check_setting.py` `read_remote_check_setting` reads the user's setting (`<home>/.config/llmtool/remote-checks.json` and `<home>/.config/llmtool/places.json` via `place_catalogue.py` `read_place_catalogue`) that names the host.
+- Pull request 4916, merge `fad8dc6b`: `project_merge_decision.py` `decide_project_task_merge` can use the stored results of remote checks alongside local check records.
+- Pull request 4955, merge `565168a7`: `project_remote_checks.py` `run_project_remote_checks` runs the declared remote checks at one commit in declaration order and keeps their results in `project_check_store.py`.
+- Pull request 4971, merge `39268bca`: `task_advance.py` `_advance_project_merge` runs them in the merge step (after verifying the open pull request at the published commit and before formal review and merge), and the merge (`project_merge_decision.py` `decide_project_task_merge`) asks for them.
 
 What remains open from that point: `setup` (`user_config_places_plan.py` `plan_extra_files`) does not write `remote-checks.json`, and `doctor` (`doctor.py` `collect_doctor_components`) does not report on `remote-checks.json`. The user writes `remote-checks.json` by hand with mode `0600`.
 
