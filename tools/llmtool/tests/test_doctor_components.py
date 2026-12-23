@@ -289,6 +289,9 @@ class DoctorComponentsTests(unittest.TestCase):
                 'ai_gh_config_dir_state': 'PRESENT',
                 'ai_gh_config_dir_code': 'OK',
             }),
+            doctor._component('remote_checks', 'REMOTE_CHECK_SETTING_NOT_SET', 'SKIPPED', {
+                'projects': [],
+            }),
         ]
         with ExitStack() as stack:
             for target in ('llmtool.cli.create_client', 'llmtool.providers.create_client',
@@ -306,12 +309,12 @@ class DoctorComponentsTests(unittest.TestCase):
         self.assertTrue(payload['offline_only'])
         self.assertEqual(payload['overall'], 'ready')
         self.assertFalse(payload['degraded'])
-        self.assertEqual(payload['summary'], {'pass': 8, 'fail': 0, 'not_run': 1, 'skipped': 2})
+        self.assertEqual(payload['summary'], {'pass': 8, 'fail': 0, 'not_run': 1, 'skipped': 3})
         by_name = {item['name']: item for item in payload['components']}
         self.assertEqual(set(by_name), {
             'runtime', 'install_mode', 'platform', 'git', 'gh',
             'agent_clis', 'developer_routes', 'dispatch_policy', 'provider_probe',
-            'project_registry', 'github_identity',
+            'project_registry', 'github_identity', 'remote_checks',
         })
         self.assertEqual(by_name['provider_probe']['status'], 'NOT_RUN')
         self.assertEqual(by_name['provider_probe']['code'], 'PROVIDER_PROBE_NOT_RUN')
@@ -350,6 +353,9 @@ class DoctorComponentsTests(unittest.TestCase):
                 'ai_gh_config_dir_state': 'PRESENT',
                 'ai_gh_config_dir_code': 'OK',
             }),
+            doctor._component('remote_checks', 'REMOTE_CHECK_SETTING_NOT_SET', 'SKIPPED', {
+                'projects': [],
+            }),
         ]
         with patch('llmtool.doctor.collect_doctor_components', return_value=fake_components):
             status, out, err = self.invoke(('doctor', '--json'))
@@ -359,7 +365,7 @@ class DoctorComponentsTests(unittest.TestCase):
         payload = json.loads(out)
         self.assertEqual(payload['overall'], 'not-ready')
         self.assertFalse(payload['degraded'])
-        self.assertEqual(payload['summary'], {'pass': 8, 'fail': 1, 'not_run': 1, 'skipped': 2})
+        self.assertEqual(payload['summary'], {'pass': 8, 'fail': 1, 'not_run': 1, 'skipped': 3})
         by_name = {item['name']: item for item in payload['components']}
         self.assertEqual(by_name['config'], {
             'name': 'config',
@@ -392,6 +398,9 @@ class DoctorComponentsTests(unittest.TestCase):
                 'ai_gh_config_dir_state': 'PRESENT',
                 'ai_gh_config_dir_code': 'OK',
             }),
+            doctor._component('remote_checks', 'REMOTE_CHECK_SETTING_NOT_SET', 'SKIPPED', {
+                'projects': [],
+            }),
         ]
         with patch('llmtool.doctor.shutil.which', return_value='/usr/bin/codex'), \
                 patch('llmtool.doctor.collect_doctor_components', return_value=fake_components), \
@@ -401,7 +410,7 @@ class DoctorComponentsTests(unittest.TestCase):
         self.assertEqual((status, err), (1, ''))
         payload = json.loads(out)
         self.assertEqual(payload['overall'], 'not-ready')
-        self.assertEqual(payload['summary'], {'pass': 8, 'fail': 1, 'not_run': 1, 'skipped': 2})
+        self.assertEqual(payload['summary'], {'pass': 8, 'fail': 1, 'not_run': 1, 'skipped': 3})
         by_name = {item['name']: item for item in payload['components']}
         self.assertEqual(by_name['diagnostics_store'], {
             'name': 'diagnostics_store',
@@ -420,7 +429,7 @@ class DoctorComponentsTests(unittest.TestCase):
         self.assertEqual((both_status, both_err), (1, ''))
         both_payload = json.loads(both_out)
         self.assertEqual(both_payload['overall'], 'not-ready')
-        self.assertEqual(both_payload['summary'], {'pass': 8, 'fail': 2, 'not_run': 1, 'skipped': 2})
+        self.assertEqual(both_payload['summary'], {'pass': 8, 'fail': 2, 'not_run': 1, 'skipped': 3})
         both_by_name = {item['name']: item for item in both_payload['components']}
         self.assertEqual(both_by_name['config'], {
             'name': 'config',
@@ -562,11 +571,11 @@ class DoctorComponentsTests(unittest.TestCase):
 
         with patch('llmtool.doctor.Path.home', return_value=self.user):
             components = doctor.collect_doctor_components()
-        self.assertEqual(len(components), 11)
+        self.assertEqual(len(components), 12)
         self.assertEqual([item['name'] for item in components], [
             'runtime', 'platform', 'install_mode', 'git', 'gh', 'agent_clis',
             'developer_routes', 'dispatch_policy', 'provider_probe',
-            'project_registry', 'github_identity',
+            'project_registry', 'github_identity', 'remote_checks',
         ])
         for item in components:
             self.assertIn('requiredness', item)
@@ -593,6 +602,7 @@ class DoctorComponentsTests(unittest.TestCase):
             'provider_probe': 'optional',
             'project_registry': 'optional',
             'github_identity': 'optional',
+            'remote_checks': 'optional',
             'config': 'required',
             'diagnostics_store': 'required',
         }
@@ -618,6 +628,9 @@ class DoctorComponentsTests(unittest.TestCase):
             ('github_identity', 'OWNER_ANCHORS_MISSING', 'SKIPPED'),
             ('github_identity', 'AI_GH_CONFIG_NOT_OWNED', 'FAIL'),
             ('github_identity', 'GITHUB_IDENTITY_CHECK_FAILED', 'FAIL'),
+            ('remote_checks', 'REMOTE_CHECK_SETTING_NOT_SET', 'SKIPPED'),
+            ('remote_checks', 'REMOTE_CHECK_SETTING_MODE_INVALID', 'FAIL'),
+            ('remote_checks', 'REMOTE_CHECKS_CHECK_FAILED', 'FAIL'),
             ('config', 'CONFIG_INVALID', 'FAIL'),
             ('diagnostics_store', 'STORE_UNAVAILABLE', 'FAIL'),
         ]
@@ -645,8 +658,11 @@ class DoctorComponentsTests(unittest.TestCase):
                 'ai_gh_config_dir_state': 'PRESENT',
                 'ai_gh_config_dir_code': 'OK',
             }),
+            doctor._component('remote_checks', 'REMOTE_CHECK_SETTING_NOT_SET', 'SKIPPED', {
+                'projects': [],
+            }),
         ]
-        expected_summary = {'pass': 8, 'fail': 0, 'not_run': 1, 'skipped': 2}
+        expected_summary = {'pass': 8, 'fail': 0, 'not_run': 1, 'skipped': 3}
         expected_names = {item['name'] for item in fake_components}
 
         # 1. Resolved roles report in a throwaway home.
