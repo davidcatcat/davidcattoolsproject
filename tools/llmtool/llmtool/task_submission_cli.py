@@ -7571,8 +7571,22 @@ def _dispatcher_trust_anchor():
             tuple(trusted.repository['allowed_origins']))
 
 
+def _checkout_moving(error):
+    """Mark a refusal that a checkout just being moved forward can cause.
+
+    Only _bind_lifecycle_source reads the mark; the error itself is unchanged.
+    """
+    error.checkout_moving = True
+    return error
+
+
 def _trusted_d6_helper_source(registration=None, source_rel=None):
-    """Return pinned helper/source bytes, using approved D6 blobs when present."""
+    """Return pinned helper/source bytes, using approved D6 blobs when present.
+
+    A refusal that a moving checkout can cause (a checkout that is not clean, a
+    source file that is missing or differs from HEAD) is marked by
+    _checkout_moving; every other refusal is not.
+    """
     dispatcher_root, allowed_origins = _dispatcher_trust_anchor()
     helper_rel = 'tools/llmtool/scripts/d6_worktree_env.py'
     lifecycle_rel = 'tools/llmtool/scripts/d6_worktree_lifecycle.py'
@@ -7605,7 +7619,10 @@ def _trusted_d6_helper_source(registration=None, source_rel=None):
         except subprocess.TimeoutExpired:
             raise ValueError('dispatcher Git preflight failed') from None
         if result.returncode or result.stderr:
-            raise ValueError('dispatcher Git preflight failed')
+            error = ValueError('dispatcher Git preflight failed')
+            # Only status walks the files, so only it can trip over a folder
+            # that is replaced while it looks.
+            raise _checkout_moving(error) if args[0] == 'status' else error
         return result.stdout
 
     if not dispatcher_root.is_absolute():
@@ -7622,7 +7639,8 @@ def _trusted_d6_helper_source(registration=None, source_rel=None):
             git('remote', 'get-url', 'origin').decode().strip() not in allowed_origins):
         raise _DispatcherPreflightError('ENV_BOOTSTRAP_DISPATCHER_IDENTITY')
     if git('status', '--porcelain=v1', '--untracked-files=all'):
-        raise _DispatcherPreflightError('ENV_BOOTSTRAP_DISPATCHER_DIRTY')
+        raise _checkout_moving(
+            _DispatcherPreflightError('ENV_BOOTSTRAP_DISPATCHER_DIRTY'))
     pinned_head = git('rev-parse', 'HEAD').decode().strip()
     if re.fullmatch(r'[0-9a-f]{40}', pinned_head) is None:
         raise ValueError('dispatcher HEAD is invalid')
@@ -7635,10 +7653,16 @@ def _trusted_d6_helper_source(registration=None, source_rel=None):
         expected_sources.append((lifecycle_rel, lifecycle_source))
     for relative, expected in expected_sources:
         source_path = dispatcher_root / relative
-        info = source_path.lstat()
-        if (not source_path.is_file() or source_path.is_symlink() or
-                info.st_uid != os.getuid() or source_path.read_bytes() != expected):
-            raise ValueError('dispatcher source differs from pinned HEAD')
+        try:
+            info = source_path.lstat()
+            if source_path.is_symlink() or info.st_uid != os.getuid():
+                raise ValueError('dispatcher source differs from pinned HEAD')
+            if not source_path.is_file() or source_path.read_bytes() != expected:
+                raise _checkout_moving(
+                    ValueError('dispatcher source differs from pinned HEAD'))
+        except FileNotFoundError as exc:
+            _checkout_moving(exc)
+            raise
     if registration is not None and registration.env2_approved_tooling_sha is not None:
         approved_sha = registration.env2_approved_tooling_sha
         current = task_completion.read_d6_registration(
@@ -7737,6 +7761,32 @@ def _bootstrap_registered_d6(registration):
             'ENV_BOOTSTRAP_REJECTED')
 
 
+# llmtool moves its own checkout forward after each merge. A session bind that
+# reads the checkout in that moment reads it again: this many whole readings at
+# most, with this wait between two of them.
+_BIND_SOURCE_READINGS = 4
+_BIND_SOURCE_WAIT_SECONDS = 1.0
+_bind_source_wait = time.sleep
+
+
+def _bind_lifecycle_source(registration, lifecycle_rel):
+    """_trusted_d6_helper_source for a session bind, read again while the checkout moves.
+
+    Nothing has been started yet, so reading again is safe. Each reading is a
+    whole, equally strict one and keeps nothing of an earlier one. Only a
+    refusal marked by _checkout_moving is read again; any other refusal, and
+    the last reading's, is raised as it is.
+    """
+    for _ in range(_BIND_SOURCE_READINGS - 1):
+        try:
+            return _trusted_d6_helper_source(registration, source_rel=lifecycle_rel)
+        except (OSError, ValueError) as exc:
+            if not getattr(exc, 'checkout_moving', False):
+                raise
+        _bind_source_wait(_BIND_SOURCE_WAIT_SECONDS)
+    return _trusted_d6_helper_source(registration, source_rel=lifecycle_rel)
+
+
 def _bind_codex_native_session(registration, native_session_id):
     """Ask the pinned D6 lifecycle entry to bind Codex's reported thread id.
 
@@ -7755,8 +7805,8 @@ def _bind_codex_native_session(registration, native_session_id):
     project_args = () if project is None else ('--project', project)
     lifecycle_rel = 'tools/llmtool/scripts/d6_worktree_lifecycle.py'
     try:
-        dispatcher_root, lifecycle_source = _trusted_d6_helper_source(
-            registration, source_rel=lifecycle_rel)
+        dispatcher_root, _lifecycle_source = _bind_lifecycle_source(
+            registration, lifecycle_rel)
         env = {
             'PATH': '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
             'HOME': os.path.expanduser('~'), 'LC_ALL': 'C', 'LANG': 'C',
@@ -10092,7 +10142,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
                     repair=opencode_direct_developer._SESSION.fullmatch(held or '') is not None):
                 # One write saves the result and the evidence naming its D6 session.
                 final_write['completion'] = completion
-        except _D6SessionRefused:
+        except _D6SessionRefused as exc:
             # The D6 holds another session or did not confirm this one. Keep
             # the observed run facts; never replay it.
             developer.update(state='DEVELOPER_OUTCOME_UNKNOWN',
@@ -10101,6 +10151,9 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
                 # Parsed step usage travels with the session refusal.
                 execution={**_direct_execution(result, status='UNKNOWN', evidence=True),
                            'usage_source': 'UNKNOWN'})
+            # The bind step's own fixed code, when it gave one.
+            if type(exc.code) is str and _ERROR_CAUSE_CODE.fullmatch(exc.code):
+                developer['error_cause'] = exc.code
         # #4344: a spec correction original whose run changed nothing carries
         # the lineage's committed result, as the AGY route does. Local and
         # remote runs share this step. Any other run, or a carry that fails a
