@@ -276,6 +276,32 @@ def _dispatch_repository(home=None):
     return _own_repository_config(home)
 
 
+# The Owner's standing decision on the home LLM (gw-agent): the Issue whose link
+# a PM pause cites, and the comment on it that allows the Worker. The repository
+# is never written here; it comes from llmtool's own trusted settings.
+_GW_AGENT_DECISION_ISSUE = 120
+_GW_AGENT_DECISION_COMMENT = 6760670167
+
+
+def _gw_agent_refs(slug):
+    """Return the (paused, allowed) fixed gw-agent links in the repository ``slug``."""
+    paused = 'https://github.com/' + slug + '/issues/' + str(_GW_AGENT_DECISION_ISSUE)
+    return paused, paused + '#issuecomment-' + str(_GW_AGENT_DECISION_COMMENT)
+
+
+class _ReferencePatterns(tuple):
+    """The (owner comment, policy evidence) patterns of one trusted repository.
+
+    ``gw_agent_refs`` holds the fixed gw-agent links of that same repository, so
+    the parser can never take them from anywhere else.
+    """
+
+    def __new__(cls, patterns, gw_agent_refs):
+        self = super().__new__(cls, patterns)
+        self.gw_agent_refs = gw_agent_refs
+        return self
+
+
 def _build_reference_patterns(repository=None):
     """Build exact evidence references from validated trusted user config."""
     if repository is None:
@@ -283,13 +309,13 @@ def _build_reference_patterns(repository=None):
     slug = re.escape(repository['slug'])
     dispatch_issue = repository['dispatch_issue']
     evidence_pr = repository['dispatch_evidence_pr']
-    return (
+    return _ReferencePatterns((
         re.compile(r'https://github\.com/' + slug + r'/issues/' + str(dispatch_issue)
                    + r'#issuecomment-[1-9][0-9]*\Z'),
         re.compile(r'https://github\.com/' + slug + r'/(?:issues/' + str(dispatch_issue)
                    + r'|pull/' + str(evidence_pr)
                    + r')(?:#issuecomment-[1-9][0-9]*)?\Z'),
-    )
+    ), _gw_agent_refs(repository['slug']))
 
 
 def owner_comment_ref():
@@ -303,11 +329,6 @@ _GITHUB_POLICY_LINK = re.compile(
     r'/(?:issues|pull)/[1-9][0-9]*(?:#issuecomment-[1-9][0-9]*)?\Z'
 )
 _UNSET = object()
-_GW_AGENT_PAUSED_REF = (
-    'https://github.com/davidcatcat/davidcattoolsproject/issues/120')
-_GW_AGENT_OWNER_REF = (
-    'https://github.com/davidcatcat/davidcattoolsproject/'
-    'issues/120#issuecomment-6760670167')
 
 
 class WorkerDispatchDenied(LLMToolError):
@@ -347,6 +368,20 @@ def _is_local_setting_row(key, worker):
             worker.get('evidence') == LOCAL_SETTING_EVIDENCE and
             worker.get('dispatch') in _LOCAL_SETTING_STATES and
             (key != 'gw-agent' or worker.get('dispatch') == 'PAUSED'))
+
+
+def _is_fixed_gw_agent_row(key, worker, patterns):
+    """True for the PM pause or the Owner permission of the fixed gw-agent decision.
+
+    The links are those of the trusted repository in ``patterns``. Without trust
+    settings (``patterns`` is None) there is no fixed link, so no such row.
+    """
+    refs = getattr(patterns, 'gw_agent_refs', None)
+    if key != 'gw-agent' or type(worker) is not dict or refs is None:
+        return False
+    paused_ref, allowed_ref = refs
+    return ((worker.get('dispatch'), worker.get('decided_by'), worker.get('evidence')) in
+            (('PAUSED', 'PM', paused_ref), ('ALLOWED', 'Owner', allowed_ref)))
 
 
 def _own_trust_file_missing(home=None):
@@ -432,8 +467,9 @@ def _parse_policy(raw, patterns=_UNSET):
 
     - Source checkout, and any layout that cannot be decided: the Owner only,
       with a link to the trusted repository's policy evidence, plus the fixed
-      gw-agent rows. A local-setting row is invalid, so the checkout's policy
-      file stays the only authority there.
+      gw-agent rows, whose links are in that same repository. A local-setting
+      row is invalid, so the checkout's policy file stays the only authority
+      there.
     - Installed copy: the same linked rows, and also the user of this machine.
       Such a row has decided_by ``User`` and evidence ``local-setting``, both
       together, and is PAUSED or ALLOWED. OWNER_ASSIGNMENT_ONLY and every
@@ -445,7 +481,8 @@ def _parse_policy(raw, patterns=_UNSET):
       a row that cites a link may only pause (the paused rows that setup
       writes stay valid with their link); any row with a link that allows a
       Worker or needs an assignment, including gw-agent, is invalid and refuses
-      the whole file, because nobody can check the link. Only a missing trust
+      the whole file, because nobody can check the link. There is no fixed
+      gw-agent link either, so a PM pause of it is invalid. Only a missing trust
       file counts: an unreadable, malformed, unsafe or legacy trust config still
       refuses.
     """
@@ -469,6 +506,7 @@ def _parse_policy(raw, patterns=_UNSET):
         # provenance only; dispatch authority comes from the exact switch and,
         # where required, an exact task/ref row.
         is_local_setting = installed and _is_local_setting_row(key, worker)
+        is_fixed_gw_agent = _is_fixed_gw_agent_row(key, worker, patterns)
         assignments = worker.get('owner_assignments') if type(worker) is dict else None
         if type(worker) is dict and 'owner_assignments' not in worker:
             assignments = []
@@ -478,11 +516,8 @@ def _parse_policy(raw, patterns=_UNSET):
                     {'dispatch', 'decided_by', 'decided_at', 'reason', 'evidence',
                      'owner_assignments'},
                 ) or
-                (worker.get('decided_by') != 'Owner' and not is_local_setting and not (
-                    key == 'gw-agent' and worker.get('decided_by') == 'PM' and
-                    worker.get('dispatch') == 'PAUSED' and
-                    worker.get('evidence') ==
-                    'https://github.com/davidcatcat/davidcattoolsproject/issues/120')) or
+                (worker.get('decided_by') != 'Owner' and not is_local_setting and
+                 not is_fixed_gw_agent) or
                 worker.get('dispatch') not in DISPATCH_STATES or
                 (patterns is None and not is_local_setting and
                  worker.get('dispatch') != 'PAUSED') or
@@ -491,15 +526,7 @@ def _parse_policy(raw, patterns=_UNSET):
                 not worker['reason'] or len(worker['reason']) > 512 or
                 type(worker.get('evidence')) is not str or
                 (not _paused_evidence_matches(worker['evidence'], policy_evidence_ref) and
-                 not is_local_setting and not (
-                    key == 'gw-agent' and (
-                        (worker.get('dispatch') == 'PAUSED' and
-                         worker.get('decided_by') == 'PM' and
-                         worker['evidence'] == _GW_AGENT_PAUSED_REF) or
-                        (policy_evidence_ref is not None and
-                         worker.get('dispatch') == 'ALLOWED' and
-                         worker.get('decided_by') == 'Owner' and
-                         worker['evidence'] == _GW_AGENT_OWNER_REF)))) or
+                 not is_local_setting and not is_fixed_gw_agent) or
                 type(assignments) is not list or
                 any(type(assignment) is not dict or
                     set(assignment) != {'task_id', 'owner_assignment_ref'} or
@@ -513,21 +540,13 @@ def _parse_policy(raw, patterns=_UNSET):
                      for assignment in assignments}) != len(assignments)):
             raise ValueError('invalid worker policy')
         if key == 'gw-agent':
-            is_pm_paused = (worker.get('dispatch') == 'PAUSED' and
-                            worker.get('decided_by') == 'PM' and
-                            worker.get('evidence') == _GW_AGENT_PAUSED_REF)
             # #2793: an Owner pause may cite the trusted repository's own policy
             # evidence, as every other worker does. This admits PAUSED only.
             is_repository_paused = (
                 worker.get('dispatch') == 'PAUSED' and
                 worker.get('decided_by') == 'Owner' and
                 _paused_evidence_matches(worker.get('evidence'), policy_evidence_ref))
-            is_owner_allowed = (policy_evidence_ref is not None and
-                                worker.get('dispatch') == 'ALLOWED' and
-                                worker.get('decided_by') == 'Owner' and
-                                worker.get('evidence') == _GW_AGENT_OWNER_REF)
-            if not (is_pm_paused or is_repository_paused or is_owner_allowed or
-                    is_local_setting):
+            if not (is_fixed_gw_agent or is_repository_paused or is_local_setting):
                 raise ValueError('gw-agent requires the exact paused or Owner-authorized entry')
         if date.fromisoformat(worker['decided_at']).isoformat() != worker['decided_at']:
             raise ValueError('invalid decision date')

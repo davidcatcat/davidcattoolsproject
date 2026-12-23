@@ -60,7 +60,8 @@ class AliasHelperTests(unittest.TestCase):
         self.assertEqual(
             {key: workers['gw-agent'][key] for key in ('dispatch', 'decided_by', 'evidence')},
             {'dispatch': 'ALLOWED', 'decided_by': 'Owner',
-             'evidence': worker_dispatch._GW_AGENT_OWNER_REF})
+             'evidence': worker_dispatch._gw_agent_refs(
+                 'davidcatcat/davidcattoolsproject')[1]})
 
 
 class RetiredIdRefusalTests(_PolicyCase):

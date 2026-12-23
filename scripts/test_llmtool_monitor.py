@@ -2680,12 +2680,29 @@ class UserRepositoryDispatchAgreementTests(_GateMixin, unittest.TestCase):
         self.assertEqual(problem, "")
         self.assertEqual(switches["gw-agent"][:2], ("PAUSED", "Owner"))
 
-    def test_fixed_gw_agent_entries_stay_accepted_by_both(self):
-        for label, change in (
-                ("paused by PM", {"decided_by": "PM", "evidence": GW_AGENT_EVIDENCE}),
-                ("allowed by Owner", dict(GW_AGENT_OWNER_ALLOWED))):
-            with self.subTest(label):
-                self.check(user_policy({"gw-agent": change}), True)
+    def test_fixed_gw_agent_entries_count_only_in_the_trusted_repository(self):
+        # The same Issue and comment: accepted by both in the trusted
+        # repository, refused by both in llmtool's own.
+        for slug, expected in ((USER_REPOSITORY["slug"], True), (THIS_REPOSITORY["slug"], False)):
+            for label, change in (
+                    ("paused by PM", {"decided_by": "PM", "evidence": GW_AGENT_EVIDENCE}),
+                    ("allowed by Owner", dict(GW_AGENT_OWNER_ALLOWED))):
+                evidence = change["evidence"].replace(THIS_REPOSITORY["slug"], slug)
+                with self.subTest(label, slug=slug):
+                    self.check(user_policy({"gw-agent": dict(change, evidence=evidence)}), expected)
+
+    def test_no_fixed_gw_agent_entry_when_the_gate_gives_no_links(self):
+        gate = mon._checkout_llmtool_module("worker_dispatch", "_build_reference_patterns")
+        plain = tuple(gate._build_reference_patterns(self.repository))
+        paused, allowed = (link.replace(THIS_REPOSITORY["slug"], USER_REPOSITORY["slug"])
+                           for link in (GW_AGENT_EVIDENCE, GW_AGENT_OWNER_EVIDENCE))
+        with patch.object(gate, "_build_reference_patterns", return_value=plain):
+            self.assertEqual(mon.worker_dispatch(json.dumps(user_policy({})).encode())[1], "")
+            for change in ({"decided_by": "PM", "evidence": paused},
+                           dict(GW_AGENT_OWNER_ALLOWED, evidence=allowed)):
+                with self.subTest(change["decided_by"]):
+                    raw = json.dumps(user_policy({"gw-agent": change})).encode()
+                    self.assertEqual(mon.worker_dispatch(raw)[1], "rejected")
 
     def test_every_other_reference_is_refused_by_both(self):
         cases = {

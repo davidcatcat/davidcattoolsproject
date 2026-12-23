@@ -40,8 +40,12 @@ may only repair a torn append under the lock. Receipts without a prepared_id
 Source forms (#2793): a pin or a receipt names the source of its cards either
 by base_commit (commit form) or by package_version and package_digest (package
 form, for an installed llmtool). _source_form() alone decides the form; a row
-without exactly one good form is refused. Package rows are only read here:
-nothing writes one yet, and the writers refuse a package pin.
+without exactly one good form is refused. pin_dispatch() and
+record_card_delivery() ask card_source which copy runs, on every call: a
+source checkout writes commit rows, a verified package writes package rows and
+uses no Git, GitHub or trust file. A pin of another package refuses with
+CARD_PACKAGE_CHANGED and a pin of the other kind of copy with
+CARD_SOURCE_CHANGED. The prepare/confirm flow has no package form.
 """
 
 import fcntl
@@ -101,9 +105,10 @@ _PACKAGE_VERSION_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9.+-]{0,127}')
 _PACKAGE_KEYS = ('package_version', 'package_digest')
 _COMMIT_FORM = 'commit'
 _PACKAGE_FORM = 'package'
-# Refusals of a package pin: by pin_dispatch() and record_card_delivery(), and
-# by the prepare/confirm producer.
+# The pin names the other kind of copy, or another package, than the one that
+# runs; and the prepare/confirm producer met a package pin.
 CARD_SOURCE_CHANGED = 'CARD_SOURCE_CHANGED'
+CARD_PACKAGE_CHANGED = 'CARD_PACKAGE_CHANGED'
 CARD_PIN_UNSUPPORTED = 'CARD_PIN_UNSUPPORTED'
 # record_card_delivery() derives these itself; a caller may never supply them.
 _CALLER_DIGEST_KEYS = ('cards', 'cards_sha256', 'prefix_size')
@@ -550,10 +555,37 @@ def _source_form(row):
             return None
         return _COMMIT_FORM, commit
     version, digest = (row.get(key) for key in _PACKAGE_KEYS)
-    if (type(version) is not str or _PACKAGE_VERSION_RE.fullmatch(version) is None or
-            type(digest) is not str or _SHA256_RE.fullmatch(digest) is None):
+    if not is_package_identity(version, digest):
         return None
     return _PACKAGE_FORM, version, digest
+
+
+def is_package_identity(version, digest):
+    """True if version and digest are well formed for a package row."""
+    return (type(version) is str and _PACKAGE_VERSION_RE.fullmatch(version) is not None and
+            type(digest) is str and _SHA256_RE.fullmatch(digest) is not None)
+
+
+def _running_package():
+    """Return the verified package that runs, or None for a source checkout.
+
+    A package in doubt fails with its fixed code.
+    """
+    # Imported here so the skill hook does not load the package modules.
+    from . import card_source
+    try:
+        return card_source.running_source()
+    except LLMToolError as exc:
+        _fail(getattr(exc, 'completion_code', card_source.CARD_PACKAGE_UNVERIFIED))
+
+
+def _require_pin_source(pin, package):
+    """Fail unless the pin names the copy that runs (package, or None)."""
+    form = _source_form(pin)
+    if (form[0] == _PACKAGE_FORM) != (package is not None):
+        _fail(CARD_SOURCE_CHANGED)
+    if package is not None and form != (_PACKAGE_FORM, package.version, package.digest):
+        _fail(CARD_PACKAGE_CHANGED)
 
 
 def _refuse_package_pin(pin, code):
@@ -595,8 +627,11 @@ def _pin_key(task_id, run_id, route):
 
 
 def pin_dispatch(task_id, run_id, route):
-    """Pin the authenticated main commit for one Task/run/route; return it.
+    """Pin the card source for one Task/run/route; return it.
 
+    In a source checkout that is the authenticated main commit, returned as
+    text; in an installed copy it is the verified package, returned as a
+    card_source.CardPackage (see _pin_package()).
     Called by the controller before the run's role cards are built. The commit
     is read here from GitHub through task_completion.read_authenticated_main_sha;
     no caller can supply it. The first pin for a Task/run/route is immutable:
@@ -606,9 +641,12 @@ def pin_dispatch(task_id, run_id, route):
     installed package is refused as CARD_SOURCE_CHANGED before main is read.
     """
     _pin_key(task_id, run_id, route)
+    package = _running_package()
+    if package is not None:
+        return _pin_package(task_id, run_id, route, package)
     existing = _locked_records(lambda _path, records: _find_pin(records, task_id, run_id, route))
-    _refuse_package_pin(existing, CARD_SOURCE_CHANGED)
     if existing is not None:
+        _require_pin_source(existing, None)
         return existing['base_commit']
     # Imported here so the skill hook does not load the completion module.
     from . import own_repository_cards
@@ -618,32 +656,64 @@ def pin_dispatch(task_id, run_id, route):
         _fail('MAIN_REF_PIN_INVALID')
     if type(main_sha) is not str or _COMMIT_RE.fullmatch(main_sha) is None:
         _fail('MAIN_REF_PIN_INVALID')
-    value = {
-        'schema_version': SCHEMA_VERSION, 'entry_type': DISPATCH_PIN,
-        'receipt_id': secrets.token_hex(16), 'status': 'PINNED',
-        'created_at': _now_text(), 'task_id': task_id, 'run_id': run_id,
-        'route': route, 'base_commit': main_sha.lower(),
-    }
+    value = _pin_row(task_id, run_id, route, {'base_commit': main_sha.lower()})
 
     def append(path, records):
         # A concurrent dispatch of the same run may have pinned first.
         current = _find_pin(records, task_id, run_id, route)
-        _refuse_package_pin(current, CARD_SOURCE_CHANGED)
         if current is not None:
+            _require_pin_source(current, None)
             return current['base_commit']
         _append_locked(path, records, value)
         return value['base_commit']
     return _locked_records(append)
 
 
+def _pin_row(task_id, run_id, route, source):
+    return {
+        'schema_version': SCHEMA_VERSION, 'entry_type': DISPATCH_PIN,
+        'receipt_id': secrets.token_hex(16), 'status': 'PINNED',
+        'created_at': _now_text(), 'task_id': task_id, 'run_id': run_id,
+        'route': route, **source,
+    }
+
+
+def _package_source(package):
+    """Return the source fields of a row for the verified package."""
+    return {'package_version': package.version, 'package_digest': package.digest}
+
+
+def _pin_package(task_id, run_id, route, package):
+    """Pin the verified package that runs, or return it if the run has that pin.
+
+    The first pin is immutable, and the cards of a replaced package are gone:
+    a pin of another package is CARD_PACKAGE_CHANGED, a commit pin is
+    CARD_SOURCE_CHANGED, and neither appends anything.
+    """
+    value = _pin_row(task_id, run_id, route, _package_source(package))
+
+    def append(path, records):
+        current = _find_pin(records, task_id, run_id, route)
+        if current is None:
+            _append_locked(path, records, value)
+        else:
+            _require_pin_source(current, package)
+        return package
+    return _locked_records(append)
+
+
 def record_card_delivery(entry, *, repo_root, ttl_seconds=86400):
     """Append a CONTROLLER_DELIVERED receipt bound to the run's pinned cards.
 
-    ``entry`` holds every binding field plus ``route``. The base commit is
+    ``entry`` holds every binding field plus ``route``. The card source is
     never taken from the caller: it is the DISPATCH_PIN that pin_dispatch()
     wrote for this ``task_id``/``run_id``/``route`` (DISPATCH_PIN_MISSING if
-    none, so another run's pin cannot be replayed; CARD_SOURCE_CHANGED if it
-    names an installed package, before a card is read). The cards, their sha256
+    none, so another run's pin cannot be replayed). The pin must name the copy
+    that runs now, checked before a card is read: CARD_SOURCE_CHANGED for the
+    other kind of copy, CARD_PACKAGE_CHANGED for another package, and the fixed
+    code of a package in doubt. In an installed copy the cards are built by
+    card_source.build_package_cards() from that package and ``repo_root`` is
+    not used. In a source checkout the cards, their sha256
     and the cards digest are derived here by skill_manifest.build_role_cards()
     from Git objects in ``repo_root`` at the pinned commit, which must still be
     on origin/main; the Git reader is not injectable. The derived commit must
@@ -680,11 +750,43 @@ def record_card_delivery(entry, *, repo_root, ttl_seconds=86400):
     # Validate that the stamped value encodes before any Git or ledger access.
     value = _stamped(value, ttl_seconds)
     task_id, run_id = value['task_id'], value['run_id']
+    package = _running_package()
     pin = _locked_records(lambda _path, records: _find_pin(records, task_id, run_id, route))
     if pin is None:
         _fail('DISPATCH_PIN_MISSING')
-    _refuse_package_pin(pin, CARD_SOURCE_CHANGED)
-    base_commit = pin['base_commit']
+    _require_pin_source(pin, package)
+    if package is None:
+        source = {'base_commit': pin['base_commit']}
+        built = _build_commit_cards(source['base_commit'], route, repo_root)
+    else:
+        source = _package_source(package)
+        built = _build_package_cards(package, route)
+    # The stored digest is always derived here from the pinned cards; the
+    # caller's digest of what it sent must equal it and is never stored.
+    try:
+        prefix = skill_manifest.role_card_prefix(built)
+    except skill_manifest.SkillManifestError as exc:
+        _fail(exc.code)
+    derived = hashlib.sha256(prefix.encode('utf-8')).hexdigest()
+    if value['manifest_sha256'] != derived:
+        _fail('MANIFEST_DIGEST_MISMATCH')
+    value.update(
+        manifest_sha256=derived,
+        route=route, **source, pin_id=pin['receipt_id'],
+        cards=_card_digests([{'path': card['path'], 'sha256': card['sha256']}
+                             for card in built['cards']]),
+        cards_sha256=built['cards_sha256'], prefix_size=built['prefix_size'])
+
+    def append(path, records):
+        current = _find_pin(records, task_id, run_id, route)
+        if not _same_pin(current, pin):
+            _fail('PIN_MISMATCH')
+        return _append_locked(path, records, value)
+    return _locked_records(append)
+
+
+def _build_commit_cards(base_commit, route, repo_root):
+    """Build the cards from Git objects at the pinned commit, on origin/main."""
     # Imported here so the skill hook does not load the completion module.
     from . import own_repository_cards
     cards_root = own_repository_cards.resolve_card_root(repo_root)
@@ -697,28 +799,23 @@ def record_card_delivery(entry, *, repo_root, ttl_seconds=86400):
         _fail('INVALID_ENTRY')
     if built.get('commit') != base_commit:
         _fail('PIN_MISMATCH')
-    # The stored digest is always derived here from the pinned cards; the
-    # caller's digest of what it sent must equal it and is never stored.
+    return built
+
+
+def _build_package_cards(package, route):
+    """Build the cards from the pinned package, checked again on disk."""
+    from . import card_source
     try:
-        prefix = skill_manifest.role_card_prefix(built)
+        built = card_source.build_package_cards(package, route)
     except skill_manifest.SkillManifestError as exc:
         _fail(exc.code)
-    derived = hashlib.sha256(prefix.encode('utf-8')).hexdigest()
-    if value['manifest_sha256'] != derived:
-        _fail('MANIFEST_DIGEST_MISMATCH')
-    value.update(
-        manifest_sha256=derived,
-        route=route, base_commit=base_commit, pin_id=pin['receipt_id'],
-        cards=_card_digests([{'path': card['path'], 'sha256': card['sha256']}
-                             for card in built['cards']]),
-        cards_sha256=built['cards_sha256'], prefix_size=built['prefix_size'])
-
-    def append(path, records):
-        current = _find_pin(records, task_id, run_id, route)
-        if not _same_pin(current, pin):
-            _fail('PIN_MISMATCH')
-        return _append_locked(path, records, value)
-    return _locked_records(append)
+    except LLMToolError as exc:
+        _fail(getattr(exc, 'completion_code', card_source.CARD_PACKAGE_UNVERIFIED))
+    if type(built) is not dict or built.get('route') != route:
+        _fail('INVALID_ENTRY')
+    if any(built.get(key) != value for key, value in _package_source(package).items()):
+        _fail('PIN_MISMATCH')
+    return built
 
 
 def record_not_delivered(entry, *, ttl_seconds=86400):
@@ -981,21 +1078,12 @@ def _derive_pinned_cards(pin, route, repo_root):
     """Derive the cards and prefix digest from a pin's commit.
 
     Same derivation as record_card_delivery(): the Git reader is not
-    injectable and the pinned commit must still be on origin/main.
+    injectable and the pinned commit must still be on origin/main. An
+    installed copy never reads Git, so there a commit pin is refused.
     """
+    _require_pin_source(pin, _running_package())
     base_commit = pin['base_commit']
-    # Imported here so the skill hook does not load the completion module.
-    from . import own_repository_cards
-    cards_root = own_repository_cards.resolve_card_root(repo_root)
-    try:
-        built = skill_manifest.build_role_cards(
-            cards_root, base_commit, route, main_ref=skill_manifest.DEFAULT_MAIN_REF)
-    except skill_manifest.SkillManifestError as exc:
-        _fail(exc.code)
-    if type(built) is not dict or built.get('route') != route:
-        _fail('INVALID_ENTRY')
-    if built.get('commit') != base_commit:
-        _fail('PIN_MISMATCH')
+    built = _build_commit_cards(base_commit, route, repo_root)
     try:
         prefix = skill_manifest.role_card_prefix(built)
     except skill_manifest.SkillManifestError as exc:

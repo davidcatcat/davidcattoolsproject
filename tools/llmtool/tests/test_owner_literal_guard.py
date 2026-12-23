@@ -59,8 +59,7 @@ _STATIC_RULES = (
 )
 
 RETAIN_RELEASE_REFS = 'RETAIN_RELEASE_REFS'
-GW_AGENT_POLICY_REFS = 'GW_AGENT_POLICY_REFS'
-LABELS = frozenset((RETAIN_RELEASE_REFS, GW_AGENT_POLICY_REFS))
+LABELS = frozenset((RETAIN_RELEASE_REFS,))
 
 # Exact (repository-relative path, stripped line text) -> label.
 _WORKER_DISPATCH = 'tools/llmtool/llmtool/worker_dispatch.py'
@@ -71,18 +70,6 @@ ALLOWLIST = {
     (_D6_LIFECYCLE,
      r'r"https://github\.com/" + re.escape(trust["slug"]) + r"/issues/(?:" +'):
         RETAIN_RELEASE_REFS,
-    (_WORKER_DISPATCH,
-     "'https://github.com/davidcatcat/davidcattoolsproject/issues/120')"):
-        GW_AGENT_POLICY_REFS,
-    (_WORKER_DISPATCH,
-     "'https://github.com/davidcatcat/davidcattoolsproject/'"):
-        GW_AGENT_POLICY_REFS,
-    (_WORKER_DISPATCH,
-     "'issues/120#issuecomment-6760670167')"):
-        GW_AGENT_POLICY_REFS,
-    (_WORKER_DISPATCH,
-     "'https://github.com/davidcatcat/davidcattoolsproject/issues/120')) or"):
-        GW_AGENT_POLICY_REFS,
 }
 
 
@@ -174,6 +161,7 @@ class OwnerLiteralGuardTest(unittest.TestCase):
         self.assertIn('tools/llmtool/llmtool.py', scanned)
         self.assertIn(_GITHUB_IDENTITY, scanned)
         self.assertIn(_D6_LIFECYCLE, scanned)
+        self.assertIn(_WORKER_DISPATCH, scanned)
         self.assertIn('tools/treeguard/treeguard/__init__.py', scanned)
         self.assertIn('tools/treeguard/treeguard/__main__.py', scanned)
         self.assertIn('tools/llmtool/llmtool/project_cards/common-core.md', scanned)
