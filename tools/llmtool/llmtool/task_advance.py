@@ -860,6 +860,95 @@ def _required_linux_checks(paths, old_paths=(), *, profile=_UNSET):
     return required or None
 
 
+def _merge_required_checks(files, resolved):
+    """Return (required check names, whether macOS is required), or None in doubt."""
+    paths = [item.get('filename') for item in files if type(item) is dict]
+    if len(paths) != len(files) or any(type(path) is not str for path in paths):
+        return None
+    old_paths = [item.get('previous_filename') for item in files
+                 if item.get('previous_filename') is not None]
+    if any(type(path) is not str for path in old_paths):
+        return None
+    required_checks = _required_linux_checks(paths, old_paths, profile=resolved)
+    if required_checks is None:
+        return None
+    docs_only = required_checks == [resolved.docs_check]
+    requires_macos = not docs_only and _mac_ci_runs(paths + old_paths)
+    if requires_macos:
+        required_checks.append(resolved.macos_check)
+    return required_checks, requires_macos
+
+
+def _check_run_suite(item):
+    """The check suite id of one check run, or None when it is not given."""
+    suite = item.get('check_suite')
+    suite_id = suite.get('id') if type(suite) is dict else None
+    return suite_id if type(suite_id) is int and suite_id > 0 else None
+
+
+def _unfilled_name_parts(name):
+    """The fixed texts around each ``${{ }}`` of a check name, or None.
+
+    None means no unfilled expression, or a name that cannot be compared: a
+    broken expression, or no letter or digit outside the expressions.
+    """
+    parts = re.split(r'\$\{\{.*?\}\}', name)
+    if (len(parts) < 2 or any('${{' in part or '}}' in part for part in parts) or
+            not any(char.isalnum() for part in parts for char in part)):
+        return None
+    return parts
+
+
+def _fits_unfilled_name(parts, name):
+    """True when name is parts with at least one character in each gap.
+
+    A plain scan, not a regex: a PR chooses its own job names, and many
+    expressions in one name would make a regex backtrack without bound.
+    """
+    if not name.startswith(parts[0]):
+        return False
+    end = len(parts[0])
+    for part in parts[1:-1]:
+        start = name.find(part, end + 1)
+        if start < 0:
+            return False
+        end = start + len(part)
+    return name.endswith(parts[-1]) and len(name) - len(parts[-1]) > end
+
+
+def _cancelled_matrix_ran_green(item, check_runs, head, required_checks):
+    """True when a newer suite proves the matrix of this cancelled check green.
+
+    A run cancelled before its matrix is made leaves one cancelled check whose
+    name keeps the ``${{ }}`` text, so no later run repeats that name. One single
+    newer suite must hold a filled name that fits, only completed successes
+    among the names that fit, and a success of a check this PR requires. Any
+    doubt gives False.
+    """
+    if any(type(run) is not dict or type(run.get('name')) is not str or
+           run.get('head_sha') != head for run in check_runs):
+        return False
+    if (type(item.get('id')) is not int or item.get('status') != 'completed' or
+            item.get('conclusion') != 'cancelled'):
+        return False
+    parts = _unfilled_name_parts(item['name'])
+    cancelled_suite = _check_run_suite(item)
+    if parts is None or cancelled_suite is None:
+        return False
+    fitting, required_green = {}, set()
+    for run in check_runs:
+        suite = _check_run_suite(run)
+        green = run.get('status') == 'completed' and run.get('conclusion') == 'success'
+        if _fits_unfilled_name(parts, run['name']):
+            if suite is None:
+                return False  # It could belong to any suite.
+            fitting.setdefault(suite, []).append(green and '${{' not in run['name'])
+        if green and suite is not None and run['name'] in required_checks:
+            required_green.add(suite)
+    return any(suite > cancelled_suite and suite in required_green and all(greens)
+               for suite, greens in fitting.items())
+
+
 def _merge_checks(record, number, head, pr, github_get, *, allow_missing_macos=False,
                   owner_acceptance=None, acceptance_out=None, skip_owner_acceptance=False,
                   profile=_UNSET):
@@ -901,33 +990,30 @@ def _merge_checks(record, number, head, pr, github_get, *, allow_missing_macos=F
     # #2734: a cancelled run is also excused by a newer SUCCESS or SKIPPED run of the
     # same exact-head check name. Every other run is excused only by a newer SUCCESS
     # of the same check name (#1433).
-    if any(type(item) is not dict or type(item.get('name')) is not str or
-           item.get('head_sha') != head or
-           (not (type(item.get('id')) is int and
-                 (item['id'] < superseded.get(item.get('name'), 0) or
-                  (item.get('conclusion') == 'cancelled' and
-                   item['id'] < cancelled_superseded.get(item.get('name'), 0)))) and
-            (item.get('status') != 'completed' or
-             item.get('conclusion') not in ('success', 'skipped'))) for item in check_runs):
+    not_green = [
+        item for item in check_runs
+        if (type(item) is not dict or type(item.get('name')) is not str or
+            item.get('head_sha') != head or
+            (not (type(item.get('id')) is int and
+                  (item['id'] < superseded.get(item.get('name'), 0) or
+                   (item.get('conclusion') == 'cancelled' and
+                    item['id'] < cancelled_superseded.get(item.get('name'), 0)))) and
+             (item.get('status') != 'completed' or
+              item.get('conclusion') not in ('success', 'skipped'))))]
+    required = _merge_required_checks(files, resolved)
+    # A cancelled check with an unfilled matrix name is also excused by a newer
+    # suite that ran the same matrix green.
+    if not_green and (required is None or not all(
+            _cancelled_matrix_ran_green(item, check_runs, head, required[0])
+            for item in not_green)):
         return 'MERGE_CHECKS_NOT_GREEN'
     if pr.get('state') not in (None, 'open') or pr.get('merged') is True:
         return 'MERGE_PR_NOT_OPEN'
     if type(pr.get('mergeable')) is not bool or pr.get('mergeable') is not True:
         return 'MERGE_PR_NOT_MERGEABLE'
-    paths = [item.get('filename') for item in files if type(item) is dict]
-    if len(paths) != len(files) or any(type(path) is not str for path in paths):
+    if required is None:
         return 'MERGE_CHECKS_UNAVAILABLE'
-    old_paths = [item.get('previous_filename') for item in files
-                 if type(item) is dict and item.get('previous_filename') is not None]
-    if any(type(path) is not str for path in old_paths):
-        return 'MERGE_CHECKS_UNAVAILABLE'
-    required_checks = _required_linux_checks(paths, old_paths, profile=resolved)
-    if required_checks is None:
-        return 'MERGE_CHECKS_UNAVAILABLE'
-    docs_only = required_checks == [resolved.docs_check]
-    requires_macos = not docs_only and _mac_ci_runs(paths + old_paths)
-    if requires_macos:
-        required_checks.append(resolved.macos_check)
+    required_checks, requires_macos = required
     names = {item['name'] for item in check_runs}
     missing_macos = requires_macos and resolved.macos_check not in names
     other_missing = any(name not in names for name in required_checks
