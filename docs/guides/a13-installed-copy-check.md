@@ -56,6 +56,26 @@ The step is named `advance-until-push` and comes after `delivery-record`. It run
 
 The step shows no push, no pull request, and no local check of the project; none of them is run. The three steps after it stay as they are without the option.
 
+## The walk with Claude as Developer
+
+Without an option the walk uses OpenCode as the Developer. With the option `--route claude` it uses Claude:
+
+```sh
+python3 tools/llmtool/scripts/installed_copy_walk.py --route claude
+```
+
+The two options can be given together:
+
+```sh
+python3 tools/llmtool/scripts/installed_copy_walk.py --route claude --until-push
+```
+
+The program `claude` is a stand-in then too. The walk makes an empty private account folder and the entry for it in config.yaml, as a user does by hand, and takes both away at the end. It makes up no sign-in and reads none, so the walk says nothing about the sign-in of the real program.
+
+On Linux the step `developer-start` is refused with `BLOCKED_WRITE_ISOLATION`, because llmtool has its write protection for a Claude Developer on the own machine for macOS only. So a walk with Claude shows the start and the steps after it only on macOS. It is run there in an account without any llmtool file, before llmtool is installed or set up in that account, because the script refuses an account that has llmtool files. That makes it a useful first step in the account that is made for a first real run, and it does not replace that run.
+
+No walk with Claude on macOS is recorded on this page.
+
 ## An empty account on a Linux host
 
 Where the program bubblewrap (bwrap) is there and works without root, the walk can run in a sandbox with an empty home: nothing of the real account is in sight, there is no network, and all is gone at the end.
