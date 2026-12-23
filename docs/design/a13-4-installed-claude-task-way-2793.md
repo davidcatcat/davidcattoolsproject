@@ -200,7 +200,8 @@ one stays needed. The code goes on where the guide says it stops.
 
 ## Decisions of 2026-12-23
 
-These repairs are decided and not all merged.
+These repairs are decided and not all merged; see
+[State on main, 2026-12-23](#state-on-main-2026-12-23).
 
 - **N1:** the first run uses a Mac; a boundary for Linux is not planned for
   version 1.
@@ -213,6 +214,62 @@ These repairs are decided and not all merged.
 - **Gap without a stop:** the code will follow the guide, so llmtool does not
   merge a change of such a file without its security review.
 - **N7 and N8:** repaired after the first run, which touches no such file.
+
+## State on main, 2026-12-23
+
+Source: `main` after pull request 4944 (merge `1eadca0c`). These repairs are
+shown by tests and by walks with stand-ins, not by a real run.
+
+- **Section 2 — worktree script (pull request 4942, merge `2281256c`):**
+  `scripts/d6_worktree_lifecycle.py` (`_own_llmtool_import_paths()`,
+  `_llmtool_modules()`) puts the packed `python` and `_vendor` folders first on
+  `sys.path` instead of looking one folder too deep.
+- **Section 2 — record of the result (pull request 4946, merge `935bd6ad`):**
+  `task_advance.py` (`_record_d6_result()`) locates the worktree script in an
+  installed copy rather than only in a checkout.
+- **Section 2 — role cards (pull request 4908, merge `e6491035`; pull request
+  4947, merge `43f45f73`; pull request 4975, merge `75d8b4fe`):**
+  `card_source.py` (`running_source()`, `build_package_cards()`) and
+  `skill_ledger.py` (`pin_dispatch()`, `record_card_delivery()`) build
+  Developer role cards from the verified installed package and record
+  package-form pins and receipts without a checkout.
+- **N1, N3 and N9 (pull request 4977, merge `68dbe9c6`):**
+  [R1 run sheet](../guides/a13-r1-run-sheet.md) and
+  [first project Task](../guides/a13-first-project-task.md) name macOS as the
+  machine for `claude-developer` (N1), pass `--route claude-developer` to
+  `project worktree` (N3), and tell the user to run `git fetch origin main`
+  before a retry when `main` moved (N9).
+- **N2 (pull request 4977, merge `68dbe9c6`; pull request 4978, merge
+  `f9a9c3fa`):** [R1 run sheet](../guides/a13-r1-run-sheet.md),
+  [first project Task](../guides/a13-first-project-task.md), and
+  [install guide draft](../guides/a13-install-guide-draft.md) state that
+  `config.yaml` with the `claude` account and `claude-developer` role must be
+  written by hand; setup does not write the account folder on this `main`.
+- **N4 (pull request 4970, merge `2c135058`):** `user_config_plan.py`
+  (`INPUT_DECLARATION`, `_plan_formal_review()`) plans `formal-review.json`
+  from the optional `formal_review` setting so setup can write
+  `"not_required"`.
+- **N5 (pull request 4959, merge `4f36a236`; pull request 4976, merge
+  `ad50f74f`):** `task_end_worktrees.py` (`_recorded_squash()`,
+  `_project_squash_commits()`) accepts `PROJECT_MERGED` and
+  `PROJECT_MERGE_FOUND` entries in `publish_operations` as squash-merge
+  evidence, and [first project Task](../guides/a13-first-project-task.md)
+  tells the user to fetch `origin` before `worktree-second-look`.
+- **N7 (pull request 4964, merge `ac8d57b3`):** `review_dispatch.py`
+  (`_head_passes_test_gate()`) accepts a project Task's passed local check
+  record in place of a remote test receipt for the security review gate.
+- **N8 (pull request 4963, merge `6776beac`):** `same_family_verdict.py`
+  (`own_project_of_user()`, `_apart_from_running_copy()`, `security_allowed()`)
+  treats a project apart from the running installed copy as the user's own
+  when `llmtool`'s own trust file is absent, allowing a same-family security
+  verdict in single-AI mode.
+- **Still open on this `main`:** N6 (`sensitive-paths.json` is not packed),
+  the gap without a stop (no security review is requested at merge when formal
+  review is off), and the record of the delivered cards for a session in an
+  installed copy.
+
+Where this section differs from the text above and below, this section
+applies.
 
 ## 2. The three known stops
 
