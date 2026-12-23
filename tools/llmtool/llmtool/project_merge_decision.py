@@ -1,4 +1,13 @@
-"""Automatic project Task merge decision from the private check record (#2793)."""
+"""Automatic project Task merge decision from the private check record (#2793).
+
+The record must name exactly the project's local and remote checks, together
+and in declaration order.  The record itself stores no mode: it is bound to the
+trust digest, and each stored pass goes to the merge gate with the mode the
+project declares for that check.
+
+Reading remote checks here opens no way by itself: the publish step and the
+advance command still refuse a project with a remote check.
+"""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -26,6 +35,8 @@ PROJECT_MERGE_RECORD_INVALID = 'PROJECT_MERGE_RECORD_INVALID'
 # The fixed statement the merge gate gets for a project with no checks.
 NO_CHECKS_SCOPE = 'All automated checks of this project'
 NO_CHECKS_REASON = 'The project is registered with an empty list of checks.'
+# The modes whose results llmtool stores in the private check record.
+_STORED_MODES = ('local', 'remote')
 _SAFE_PROGRAM = re.compile(r'/[A-Za-z0-9._/+-]{1,1023}\Z')
 
 
@@ -82,8 +93,8 @@ def _github_read():
         return _refuse_read
 
 
-def _stored_pass():
-    """PASS means a local exit of zero. No streams or timing are retained.
+def _stored_pass(mode):
+    """PASS means an exit of zero in ``mode``. No streams or timing are retained.
 
     Empty buffers and zero duration are adapter placeholders only. This
     result is consumed by evidence assembly and never written as a run.
@@ -91,7 +102,8 @@ def _stored_pass():
     empty = StreamDigest(sha256=sha256(b'').hexdigest(), bytes_seen=0,
                          bytes_read=0, bytes_truncated=0)
     return LocalCheckResult(status=STATUS_EXITED, exit_code=0,
-                            duration_seconds=0.0, stdout=empty, stderr=empty)
+                            duration_seconds=0.0, stdout=empty, stderr=empty,
+                            execution_mode=mode)
 
 
 def decide_project_task_merge(*, project, task, head, trust_digest, repository,
@@ -123,18 +135,20 @@ def decide_project_task_merge(*, project, task, head, trust_digest, repository,
     # name, in declaration order, before returning a PASSED decision.
     if record is None or record.decision != DECISION_PASSED:
         return refused
-    local_names = tuple(check.name for check in checks_result.checks
-                        if check.mode == 'local')
-    if record.checks != local_names:
+    stored = tuple(check for check in checks_result.checks
+                   if check.mode in _STORED_MODES)
+    if record.checks != tuple(check.name for check in stored):
         return refused
 
     read = (_github_read()
             if any(check.mode == 'github' for check in checks_result.checks)
             else _refuse_read)
+    modes = {check.name: check.mode for check in stored}
     decision = decide_project_merge(
         checks_result=checks_result, ci_trust=ci_trust, repository=repository,
         head=head, merge_kind=MERGE_KIND_AUTOMATIC, read=read,
         formal_review_required=required,
         formal_pass=formal_pass if required else None,
-        local_results={entry.check: _stored_pass() for entry in record.entries})
+        local_results={entry.check: _stored_pass(modes[entry.check])
+                       for entry in record.entries})
     return ProjectMergeDecision(decision.allowed, decision.code, required)

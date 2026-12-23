@@ -18,6 +18,8 @@ from llmtool.project_checks import validate_project_checks
 HEAD = 'a' * 40
 OTHER_HEAD = 'b' * 40
 LOCAL = {'name': 'unit', 'mode': 'local', 'command': ['example-check']}
+REMOTE = {'name': 'device', 'mode': 'remote', 'command': ['example-check']}
+GITHUB = {'name': 'ci', 'mode': 'github', 'github_check': 'build'}
 CI = {
     'mode': 'github-hosted', 'github_actions_app_id': 15368,
     'not_run_checks': [],
@@ -68,10 +70,11 @@ class ProjectTaskMergeTest(unittest.TestCase):
         self.setting.write_text('{"formal_review":"not_required"}',
                                 encoding='utf-8')
 
-    def passed(self):
-        store.claim_project_check_record(**self.keys, check_names=['unit'])
-        store.save_project_check_outcome(
-            **self.keys, check_name='unit', outcome=store.OUTCOME_PASS)
+    def passed(self, names=('unit',)):
+        store.claim_project_check_record(**self.keys, check_names=names)
+        for name in names:
+            store.save_project_check_outcome(
+                **self.keys, check_name=name, outcome=store.OUTCOME_PASS)
         store.save_project_check_decision(
             **self.keys, decision=store.DECISION_PASSED)
 
@@ -258,6 +261,41 @@ class ProjectTaskMergeTest(unittest.TestCase):
             result = self.decide(checks_result=checks)
         self.assertTrue(result.allowed)
         self.assertEqual(result.code, MERGE_ALLOWED)
+
+    def test_all_three_kinds_pass_with_each_stored_mode(self):
+        self.passed(('device', 'unit'))
+        self.review_off()
+        gh_bin, _, gh_config = self._gh_setup()
+        checks = validate_project_checks([REMOTE, GITHUB, LOCAL], ci_trust=CI)
+        with patch.object(ai_github_exec, 'verified_ai_env',
+                          return_value={'GH_CONFIG_DIR': gh_config, 'PATH': gh_bin}), \
+                patch.object(decision.subprocess, 'Popen',
+                             side_effect=_FakeGh(self._gh_answers())), \
+                patch.object(decision, 'decide_project_merge',
+                             wraps=decision.decide_project_merge) as join:
+            result = self.decide(checks_result=checks)
+        self.assertTrue(result.allowed)
+        self.assertEqual(result.code, MERGE_ALLOWED)
+        self.assertEqual(
+            {name: item.execution_mode for name, item
+             in join.call_args.kwargs['local_results'].items()},
+            {'device': 'remote', 'unit': 'local'})
+
+    def test_record_must_hold_exactly_the_declared_checks_in_order(self):
+        self.review_off()
+        three = [LOCAL, GITHUB, REMOTE]
+        cases = (
+            ('without the remote check', 'task-a', ('unit',), three),
+            ('another order', 'task-b', ('device', 'unit'), three),
+            ('surplus remote check', 'task-c', ('unit', 'device'), [LOCAL]),
+            ('github check stored', 'task-d', ('unit', 'ci', 'device'), three),
+        )
+        for label, task, names, entries in cases:
+            with self.subTest(case=label):
+                self.keys['task'] = task
+                self.passed(names)
+                self.assert_record_refused(
+                    checks_result=validate_project_checks(entries, ci_trust=CI))
 
     def test_local_checks_only_makes_no_github_reading(self):
         self.passed()

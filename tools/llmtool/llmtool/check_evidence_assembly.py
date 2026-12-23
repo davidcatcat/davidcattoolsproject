@@ -1,9 +1,10 @@
 """#3560 A13.2: a project's configured checks to the merge gate's input.
 
-Three existing modules each turn one kind of check into merge-gate input:
+Four existing modules each turn one kind of check into merge-gate input:
 ``github_check_flow`` (a check read from GitHub; its per-check builder turns
 one read answer into ``RequiredCheckEvidence``), ``local_check_gate`` (a check
-run locally) and ``not_tested_gate`` (a project that configures no check).
+run locally), ``remote_check_gate`` (a check run on the user's own host) and
+``not_tested_gate`` (a project that configures no check).
 This module joins them once.  Given the configured checks, the result each
 check's kind needs as supplied by the caller, and the ``NOT_TESTED`` scope and
 reason, it returns the ``required_checks`` and ``not_tested`` values that
@@ -15,15 +16,19 @@ Supplied results, keyed by configured check name:
 * ``github``: the read answer for that check, an object with ``result`` and
   ``binding`` (what the flow's reader returns).
 * ``local``: the ``local_check_runner.LocalCheckResult`` for that check.
+* ``remote``: the ``LocalCheckResult`` with the mode ``remote`` for that check.
+  A result of one mode never stands for another.
 
-A check of a kind that is not decided yet (``remote`` included) gives
+A check of a kind that is not decided gives
 ``CHECK_EVIDENCE_KIND_UNDECIDED``; a configured check without a supplied
 result gives ``CHECK_EVIDENCE_RESULT_MISSING``.  Every refusal is the whole
 answer: it carries no evidence and no status, so nothing in it reads as
 passed.  The entry never raises and keeps no caller value in a refusal.
 
 Pure: no file, Git, ``gh``, network, environment or process access, and no
-read function is taken or called.  Nothing calls this module yet.
+read function is taken or called.  ``project_merge_gate`` calls this module.
+Deciding ``remote`` here opens no way by itself: the publish step and the
+advance command still refuse a project with a remote check.
 """
 
 from dataclasses import dataclass
@@ -31,6 +36,7 @@ from typing import Optional
 
 from . import github_check_flow
 from . import local_check_gate
+from . import remote_check_gate
 from .merge_gate_decision import (
     ConfiguredCheck,
     NotTestedStatus,
@@ -55,7 +61,7 @@ CHECK_EVIDENCE_ASSEMBLY_READY = 'CHECK_EVIDENCE_ASSEMBLY_READY'
 # Malformed configured checks or results (wrong type, duplicate or invalid
 # name, a result for a name that is not configured).
 CHECK_EVIDENCE_ASSEMBLY_INVALID = 'CHECK_EVIDENCE_ASSEMBLY_INVALID'
-# A configured check whose kind has no decided evidence path (remote included).
+# A configured check whose kind has no decided evidence path.
 CHECK_EVIDENCE_KIND_UNDECIDED = 'CHECK_EVIDENCE_KIND_UNDECIDED'
 # A configured check of a decided kind with no supplied result.
 CHECK_EVIDENCE_RESULT_MISSING = 'CHECK_EVIDENCE_RESULT_MISSING'
@@ -71,7 +77,8 @@ REFUSAL_CODES = frozenset((
 
 _KIND_GITHUB = 'github'
 _KIND_LOCAL = 'local'
-DECIDED_KINDS = frozenset((_KIND_GITHUB, _KIND_LOCAL))
+_KIND_REMOTE = 'remote'
+DECIDED_KINDS = frozenset((_KIND_GITHUB, _KIND_LOCAL, _KIND_REMOTE))
 
 _STATE_UNKNOWN = 'unknown'
 
@@ -121,9 +128,18 @@ def _local_evidence(project, head, check, result):
         return _fail_closed(check.name)
 
 
+def _remote_evidence(project, head, check, result):
+    try:
+        return remote_check_gate.build_required_check_evidence(
+            project, head, check, result)
+    except Exception:  # The builder normally never raises; stay fail-closed.
+        return _fail_closed(check.name)
+
+
 _BUILDERS = {
     _KIND_GITHUB: _github_evidence,
     _KIND_LOCAL: _local_evidence,
+    _KIND_REMOTE: _remote_evidence,
 }
 
 

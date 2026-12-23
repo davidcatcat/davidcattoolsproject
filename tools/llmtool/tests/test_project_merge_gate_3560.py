@@ -109,11 +109,12 @@ class Read:
         raise AssertionError('synthetic unexpected read path')
 
 
-def _local(status=STATUS_EXITED, exit_code=0):
+def _local(status=STATUS_EXITED, exit_code=0,
+           execution_mode=LOCAL_EXECUTION_MODE):
     return LocalCheckResult(
         status=status, exit_code=exit_code, duration_seconds=0.1,
         stdout=_EMPTY_DIGEST, stderr=_EMPTY_DIGEST,
-        execution_mode=LOCAL_EXECUTION_MODE)
+        execution_mode=execution_mode)
 
 
 def _decide(entries, read=None, formal_pass=FormalPass(passed=True, head=HEAD),
@@ -271,20 +272,30 @@ class FormalAnswerTest(unittest.TestCase):
 
 
 class RemoteCheckTest(unittest.TestCase):
-    def test_remote_check_is_refused_closed(self):
+    def test_remote_check_needs_a_clean_remote_result_of_its_own(self):
+        remote = _local(execution_mode='remote')
+        missing = _refused('CHECK_EVIDENCE_RESULT_MISSING')
+        every = [GITHUB_ENTRY, LOCAL_ENTRY, REMOTE_ENTRY]
         cases = (
-            ('remote alone', [REMOTE_ENTRY], {}),
-            ('remote with a supplied clean result', [REMOTE_ENTRY],
-             {REMOTE_NAME: _local()}),
-            ('remote beside passing checks',
-             [GITHUB_ENTRY, LOCAL_ENTRY, REMOTE_ENTRY],
-             {LOCAL_NAME: _local()}),
+            ('clean remote result', [REMOTE_ENTRY],
+             {REMOTE_NAME: remote}, ALLOWED),
+            ('failed remote result', [REMOTE_ENTRY],
+             {REMOTE_NAME: _local(exit_code=1, execution_mode='remote')},
+             _refused('REQUIRED_CHECK_FAILED')),
+            ('local result in its place', [REMOTE_ENTRY],
+             {REMOTE_NAME: _local()}, _refused('REQUIRED_CHECK_UNKNOWN')),
+            ('remote result for a local check', [LOCAL_ENTRY],
+             {LOCAL_NAME: remote}, _refused('REQUIRED_CHECK_UNKNOWN')),
+            ('missing alone', [REMOTE_ENTRY], {}, missing),
+            ('missing beside passing checks', every,
+             {LOCAL_NAME: _local()}, missing),
+            ('all three kinds pass', every,
+             {LOCAL_NAME: _local(), REMOTE_NAME: remote}, ALLOWED),
         )
-        for label, entries, local_results in cases:
+        for label, entries, local_results, expected in cases:
             with self.subTest(case=label):
-                decision = _decide(entries, local_results=local_results)
                 self.assertEqual(
-                    decision, _refused('CHECK_EVIDENCE_KIND_UNDECIDED'))
+                    _decide(entries, local_results=local_results), expected)
 
 
 class ModuleBoundaryTest(unittest.TestCase):

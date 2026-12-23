@@ -12,6 +12,7 @@ from urllib.parse import unquote
 
 from llmtool import github_check_flow
 from llmtool import local_check_gate
+from llmtool import remote_check_gate
 from llmtool.check_evidence_assembly import (
     CHECK_EVIDENCE_ASSEMBLY_READY,
     CHECK_EVIDENCE_KIND_UNDECIDED,
@@ -42,6 +43,8 @@ WORKFLOW_PATH = '.github/workflows/synthetic-a.yml'
 GITHUB_CHECK = 'synthetic-a-check'
 GITHUB_NAME = 'own-github'
 LOCAL_NAME = 'own-local'
+REMOTE_NAME = 'own-remote'
+REMOTE_MODE = 'remote'
 SUITE = 8001
 RUN = 101
 SCOPE = 'synthetic scope'
@@ -78,11 +81,11 @@ def _github_answer():
                              WORKFLOW_PATH, DEFAULT_MAX_BYTES)
 
 
-def _local_result():
+def _local_result(execution_mode=LOCAL_EXECUTION_MODE):
     return LocalCheckResult(
         status=STATUS_EXITED, exit_code=0, duration_seconds=0.1,
         stdout=_EMPTY_DIGEST, stderr=_EMPTY_DIGEST,
-        execution_mode=LOCAL_EXECUTION_MODE)
+        execution_mode=execution_mode)
 
 
 def _check(name, mode):
@@ -122,6 +125,29 @@ class EvidenceFromExistingModulesTest(unittest.TestCase):
         self.assertEqual(answer.not_tested,
                          build_not_tested_status(list(_configured()), None, None))
         self.assertFalse(answer.not_tested.active)
+
+    def test_remote_check_gives_its_modules_evidence(self):
+        remote = _check(REMOTE_NAME, REMOTE_MODE)
+        for mode, state in ((REMOTE_MODE, 'passed'),
+                            (LOCAL_EXECUTION_MODE, 'unknown')):
+            with self.subTest(result_mode=mode):
+                result = _local_result(mode)
+                answer = _assemble(_configured() + (remote,),
+                                   dict(_results(), **{REMOTE_NAME: result}))
+                self.assertEqual(answer.code, CHECK_EVIDENCE_ASSEMBLY_READY)
+                self.assertEqual(
+                    answer.required_checks[-1],
+                    remote_check_gate.build_required_check_evidence(
+                        REPO, HEAD, remote, result))
+                self.assertEqual(
+                    [item.state for item in answer.required_checks],
+                    ['passed', 'passed', state])
+
+    def test_remote_result_never_stands_for_a_local_check(self):
+        answer = _assemble(_configured(), dict(
+            _results(), **{LOCAL_NAME: _local_result(REMOTE_MODE)}))
+        self.assertEqual([item.state for item in answer.required_checks],
+                         ['passed', 'unknown'])
 
     def test_empty_list_gives_the_not_tested_status_its_module_builds(self):
         answer = _assemble((), {}, SCOPE, REASON)
@@ -164,17 +190,20 @@ class RefusalTest(unittest.TestCase):
         self.assertFalse(answer.ready)
 
     def test_undecided_kind_is_refused_and_never_passed(self):
-        for mode in ('remote', 'synthetic-undecided-kind'):
-            with self.subTest(mode=mode):
-                configured = _configured() + (_check('own-other', mode),)
-                results = dict(_results(), **{'own-other': _local_result()})
-                self._assert_refused(_assemble(configured, results),
-                                     CHECK_EVIDENCE_KIND_UNDECIDED)
+        configured = _configured() + (
+            _check('own-other', 'synthetic-undecided-kind'),)
+        results = dict(_results(), **{'own-other': _local_result()})
+        self._assert_refused(_assemble(configured, results),
+                             CHECK_EVIDENCE_KIND_UNDECIDED)
 
     def test_configured_check_without_result_is_refused(self):
         results = _results()
         del results[LOCAL_NAME]
         self._assert_refused(_assemble(_configured(), results),
+                             CHECK_EVIDENCE_RESULT_MISSING)
+
+        configured = _configured() + (_check(REMOTE_NAME, REMOTE_MODE),)
+        self._assert_refused(_assemble(configured, _results()),
                              CHECK_EVIDENCE_RESULT_MISSING)
 
 
