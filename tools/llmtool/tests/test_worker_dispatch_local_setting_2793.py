@@ -17,6 +17,7 @@ from llmtool import policy_template, worker_dispatch
 REPOSITORY = {'slug': 'example-org/example-repo',
               'dispatch_issue': 12, 'dispatch_evidence_pr': 34}
 LINK = 'https://github.com/example-org/example-repo/issues/12'
+OWNER_SLUG = 'davidcatcat/davidcattoolsproject'
 HOME_LLM_PAUSED_LINK, HOME_LLM_ALLOWED_LINK = worker_dispatch._gw_agent_refs(
     REPOSITORY['slug'])
 WORKER, OTHER_WORKER, HOME_LLM = 'claude-developer', 'agy', 'gw-agent'
@@ -150,6 +151,19 @@ class LocalSettingTests(unittest.TestCase):
                 self.assertEqual(self._decide(HOME_LLM), home_llm)
                 if layout == 'installed':
                     self.policy_path.unlink()
+
+    def test_checkout_accepts_the_fixed_pair_of_its_trusted_repository_only(self):
+        self._use_layout('source')
+        for slug, paused, allowed in (
+                (REPOSITORY['slug'], PAUSED, ALLOWED),
+                (OWNER_SLUG, INVALID, INVALID)):
+            paused_link, allowed_link = worker_dispatch._gw_agent_refs(slug)
+            for row, expected in (
+                    (_row('PAUSED', 'PM', paused_link), paused),
+                    (_row('ALLOWED', 'Owner', allowed_link), allowed)):
+                with self.subTest(slug=slug, dispatch=row['dispatch']):
+                    self._write({HOME_LLM: row})
+                    self.assertEqual(self._decide(HOME_LLM), expected)
 
     def test_all_paused_template_is_valid_in_both_layouts(self):
         for layout in ('installed', 'source'):
