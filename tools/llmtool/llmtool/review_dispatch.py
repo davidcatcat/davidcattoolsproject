@@ -3420,26 +3420,36 @@ def _project_head_passes_test_gate(project_key, task_id, head):
         raise _GateInputReadFailed()
     if declared.status == project_checks.NOT_TESTED and not declared.checks:
         return False
-    expected_checks = tuple(
-        check.name for check in declared.checks
-        if check.mode in ('local', 'remote'))
-    if not expected_checks:
+    local = tuple(check for check in declared.checks if check.mode == 'local')
+    remote = tuple(check for check in declared.checks if check.mode == 'remote')
+    if not local and not remote:
         return False
+    local_names = tuple(check.name for check in local)
+    remote_names = tuple(check.name for check in remote)
     try:
-        check_record = project_check_store.load_project_check_record(
+        local_record = project_check_store.load_project_check_record(
             project.key, task_id, head, project.trust_digest)
+        if local:
+            if (local_record is None or
+                    local_record.decision != project_check_store.DECISION_PASSED or
+                    local_record.checks != local_names):
+                return False
+        elif local_record is not None:
+            return False
+        if remote:
+            remote_record = project_check_store.load_project_remote_check_record(
+                project.key, task_id, head, project.trust_digest)
+            if (remote_record is None or
+                    remote_record.decision != project_check_store.DECISION_PASSED or
+                    remote_record.checks != remote_names):
+                return False
+    except project_check_store.ProjectCheckStoreError as exc:
+        if exc.code == project_check_store.PROJECT_CHECK_MISMATCHED:
+            return False
+        raise _GateInputReadFailed() from None
     except Exception:
         raise _GateInputReadFailed() from None
-    if check_record is None:
-        return False
-    if (not check_record.complete or
-            check_record.decision != project_check_store.DECISION_PASSED or
-            check_record.checks != expected_checks or
-            len(check_record.entries) != len(expected_checks)):
-        return False
-    return all(
-        entry.check == name and entry.outcome == project_check_store.OUTCOME_PASS
-        for entry, name in zip(check_record.entries, expected_checks))
+    return True
 
 
 def cli_test_gate_allows(*, store, task_id, executor_task, pr_number, version,
