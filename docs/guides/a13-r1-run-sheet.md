@@ -247,15 +247,35 @@ field is refused with `PLAN_CONFIG_INVALID`.
 ### 1e. Per-user config file: `config.yaml`
 
 Claude as Developer needs `<home>/.config/llmtool/config.yaml` with an account
-of the kind `claude`, an own private folder (`chmod 700`) for it, and the role
-`claude-developer` naming that account. `llmtool setup` creates `config.yaml`
-only when it is absent and the input file has the `codex_developer` section
-(`user_config_codex_plan.py` `plan_codex_file`), and then with the profile of
-the Codex Developer alone, so the `claude` account and `claude-developer` role
-are always added by hand; without them, starting Claude as Developer is
-refused with `claude-developer config_dir is unavailable or invalid`
-(`role_config.py` `resolve_role`, `_validate_account_dir`). Sign in to Claude
-once for that folder.
+of the kind `claude`, an own private folder (`chmod 700`) named as an absolute
+path in `config_dir`, and the role `claude-developer` naming that account.
+`llmtool setup` creates `config.yaml` only when it is absent and the input file
+has the `codex_developer` section (`user_config_codex_plan.py`
+`plan_codex_file`), and then with the profile of the Codex Developer alone, so
+the `claude` account and `claude-developer` role are always added by hand;
+without them, starting Claude as Developer is refused with
+`claude-developer config_dir is unavailable or invalid`
+(`task_submission_cli.py` `_claude_developer_profile`, `role_config.py`
+`resolve_role`), and an invalid or non-private folder is refused with
+`ROLE_ACCOUNT_DIR_INVALID` (`role_config.py` `_validate_account_dir`).
+
+Do these steps before the first start of a Developer (in Step 2, before Step 7),
+using the commands described in [AI program sign-in](ai-program-sign-in.md)
+and [pm-remote-claude-account.md](pm-remote-claude-account.md). You sign in
+personally; no sign-in data goes into a file of `llmtool` or into a report, and
+`llmtool doctor` does not look at the sign-in of `claude` on your own machine
+(`doctor.py` `_check_agent_clis`, `_check_provider_probe`,
+`remote_claude_line`):
+
+```sh
+mkdir -p /path/to/private/claude-config
+chmod 700 /path/to/private/claude-config
+CLAUDE_CONFIG_DIR=/path/to/private/claude-config claude auth login
+CLAUDE_CONFIG_DIR=/path/to/private/claude-config claude auth status
+```
+
+`claude auth status` must exit `0` and report `loggedIn` `true`. Name the same
+folder as an absolute path in `config.yaml`:
 
 ```yaml
 accounts:

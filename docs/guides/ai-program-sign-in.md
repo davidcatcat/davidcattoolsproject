@@ -13,9 +13,10 @@
 ### `claude`
 
 - **Where `llmtool` looks on your own machine when nothing is set:**
-  `llmtool` passes your `HOME` environment variable to `claude` and does not set `CLAUDE_CONFIG_DIR`. `claude` uses its own default location under `HOME` (the exact folder inside `HOME` that `claude` reads is not described here).
-- **Which setting names another place:**
-  In `<home>/.config/llmtool/config.yaml` (or `$XDG_CONFIG_HOME/llmtool/config.yaml` when `XDG_CONFIG_HOME` is an absolute path), define an account under `accounts` with `kind: claude` and `config_dir` set to an existing, non-symlink directory owned by you and not writable by group or others (for example `chmod 700`), and bind it to a role under `roles`:
+  For roles other than `claude-developer` when no `account` (and for `pm`, no legacy `pm_runtime.claude_config_dir`) is set, `llmtool` passes your `HOME` environment variable to `claude` and does not set `CLAUDE_CONFIG_DIR`, so `claude` uses its own default location under `HOME` (the exact folder inside `HOME` that `claude` reads is not described here).
+  **Claude as Developer (`claude-developer`) does not use that default location:** `tools/llmtool/llmtool/task_submission_cli.py` `_claude_developer_profile` requires an absolute `config_dir` from `tools/llmtool/llmtool/role_config.py` `resolve_role`, and refuses the start with `claude-developer config_dir is unavailable or invalid` when `claude-developer` has no account folder.
+- **Which setting names the account folder (required for `claude-developer`):**
+  In `<home>/.config/llmtool/config.yaml` (or `$XDG_CONFIG_HOME/llmtool/config.yaml` when `XDG_CONFIG_HOME` is an absolute path), define an account under `accounts` with `kind: claude` and `config_dir` set to the absolute path of an existing, non-symlink directory owned by you and not writable by group or others (otherwise `tools/llmtool/llmtool/role_config.py` `_validate_account_dir` refuses with `ROLE_ACCOUNT_DIR_INVALID`), and bind it to a role under `roles`:
 
   ```yaml
   accounts:
@@ -28,6 +29,27 @@
   ```
 
   You can also select an account for one run with the environment variable `LLMTOOL_ROLE_<ROLE>_ACCOUNT` (for example `LLMTOOL_ROLE_CLAUDE_DEVELOPER_ACCOUNT`) or on the command line. When a `config_dir` is resolved, `llmtool` sets `CLAUDE_CONFIG_DIR` to that folder. (For the `pm` role, the legacy `pm_runtime.claude_config_dir` setting also sets `CLAUDE_CONFIG_DIR` when no `account` is set.)
+- **How to make the folder, sign in, and check it on your own machine:**
+  1. Make the private folder with the rights `tools/llmtool/llmtool/role_config.py` `_validate_account_dir` asks for (owned by you, not a symlink, not writable by group or others):
+
+     ```sh
+     mkdir -p /path/to/private/claude-config
+     chmod 700 /path/to/private/claude-config
+     ```
+
+  2. Sign in personally at a terminal with `CLAUDE_CONFIG_DIR` set to that folder (as in [pm-remote-claude-account.md](pm-remote-claude-account.md)); no sign-in data goes into any `llmtool` file or into a report:
+
+     ```sh
+     CLAUDE_CONFIG_DIR=/path/to/private/claude-config claude auth login
+     ```
+
+  3. Check the state of the sign-in for the same folder (it must exit `0` and report `loggedIn` `true`):
+
+     ```sh
+     CLAUDE_CONFIG_DIR=/path/to/private/claude-config claude auth status
+     ```
+
+  `llmtool doctor` does not look at the sign-in of `claude` on your own machine (`tools/llmtool/llmtool/doctor.py` `_check_agent_clis`, `_check_provider_probe`, and `remote_claude_line`).
 - **Remote host in the present version and place catalogue (`places.json`):**
   Yes, `claude` can run on a remote `ssh` host configured in `places.json` and `deployment.json`. In `places.json`, under `places[].routes.claude`, the `signin` field names the folder on that host—either as a single directory path or as a map from account names to directory paths:
 
