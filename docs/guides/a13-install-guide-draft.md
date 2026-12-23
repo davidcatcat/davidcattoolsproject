@@ -217,8 +217,14 @@ shown default, and a question without one shows no default. The form then asks
 `Where exact-head tests run? (hosted/remote/local; local needs explicit risk
 confirmation)` (default `hosted`); `remote` adds `SSH host for exact-head
 tests` (default `build.example`), and `local` adds `Confirm running exact-head
-tests on this local machine carries risk (yes/no)` (default `no`). Each answer
-is judged by the real plan code; on a plan refusal it shows the refusal code
+tests on this local machine carries risk (yes/no)` (default `no`). It then
+prints `A formal review is an AI Reviewer checking a pull request before it is
+merged. The automatic checks, and a security review where one is needed, are
+not changed by your answer.` and asks `Does a pull request need a formal
+review? (yes/no)` (default `yes`; answering `no` sets `formal_review` to
+`not_required` so `setup` writes `formal-review.json`; `setup_guided.py`
+`_ask_formal_review`). Each answer is judged by the real plan code; on a plan
+refusal it shows the refusal code
 and asks again, up to three attempts (`setup_guided.py` `build_input_document`,
 `_ask_validated`, `_ask_routes_and_roles`, and `_ask_tests_location`). It then
 prints the plan in the `--plan` text form, then the route and role values that
@@ -326,6 +332,19 @@ requested steps `not_attempted`).
   requires `<home>/.config/llmtool`, is checked against the planned or present
   `places.json` catalogue, and plans `deployment.json` in
   `user_config_places_plan.py` `plan_extra_files`.
+- `reviewers` (optional object) — plans `reviewers.json` (`user_config_plan.py`
+  `_plan_reviewers`); requires `<home>/.config/llmtool` (otherwise refuses with
+  `USER_CONFIG_PLAN_REVIEWERS_DIR_MISMATCH`).
+- `codex_developer` (optional object) — `model` and `effort` for the
+  `codex-developer` profile in `config.yaml` (`user_config_codex_plan.py`
+  `plan_codex_file`); creates `config.yaml` only when it is absent, with that
+  profile alone, and never changes a present `config.yaml`.
+- `formal_review` (optional string) — `"required"` or `"not_required"`;
+  requires `<home>/.config/llmtool` (otherwise refuses with
+  `USER_CONFIG_PLAN_FORMAL_REVIEW_DIR_MISMATCH`) and plans `formal-review.json`
+  holding `{"formal_review": "<value>"}` (`user_config_plan.py`
+  `_plan_formal_review`). Without `formal-review.json`, a formal review is
+  required (`formal_review_setting.py` `required`).
 
 Naming a route in `developer_routes` or a role in `roles` starts no AI and
 allows no Worker: for a new user, `user_config_plan.py` `_plan_policy` creates
@@ -456,7 +475,7 @@ not recorded yet.
 
 ### What setup writes and what stays by hand
 
-Through `--user-config` in `llmtool setup` (Step 5), you can configure `agy`, `claude`, and `opencode` in `developer-routes.json` and set `default_model` and `timeout` for the five Reviewer and Debug roles (`codex-reviewer`, `claude-reviewer`, `agy-reviewer`, `codex-debug`, `claude-debug`), as well as update the `profile` of a `gw-agent` route that is already in `developer-routes.json` (`user_config_plan.py` `_apply_routes`). The guided form of `llmtool setup` (Step 5) can also set the `agy`, `claude`, and `opencode` routes and `default_model` for those five roles (`setup_guided.py` `_ask_routes_and_roles`); it does not ask for `timeout` or update a `gw-agent` profile.
+Through `--user-config` in `llmtool setup` (Step 5), you can configure `agy`, `claude`, and `opencode` in `developer-routes.json` and set `default_model` and `timeout` for the five Reviewer and Debug roles (`codex-reviewer`, `claude-reviewer`, `agy-reviewer`, `codex-debug`, `claude-debug`), as well as update the `profile` of a `gw-agent` route that is already in `developer-routes.json` (`user_config_plan.py` `_apply_routes`). Through `--user-config`, `setup` can also write `worker-dispatch.json` (when absent, all paused), `single-ai-mode.json`, `reviewers.json`, `places.json`, `deployment.json`, `config.yaml` (only when absent and `codex_developer` is in the input, with the Codex Developer profile alone; `user_config_codex_plan.py` `plan_codex_file`), and `formal-review.json` (`user_config_plan.py` `_plan_formal_review`). The guided form of `llmtool setup` (Step 5) can also set the `agy`, `claude`, and `opencode` routes and `default_model` for those five roles (`setup_guided.py` `_ask_routes_and_roles`), as well as `single-ai-mode.json`, `places.json`, `deployment.json`, and `formal-review.json` (`setup_guided.py` `_ask_formal_review`); it does not ask for `timeout`, `reviewers`, `codex_developer`, or a `gw-agent` profile update.
 
 When `developer-routes.json` already exists, `setup` updates only the fields declared in your input file; any existing routes (such as `gw-agent`), unmentioned roles, and untouched keys (such as `remote_test_timeout`, `allowed_models`, or unknown keys) keep their values (`user_config_plan.py` `_apply_routes`).
 
@@ -486,7 +505,7 @@ Both files live in your user configuration folder:
 The two files are:
 
 1. **`developer-routes.json`** — defines Developer routes (`agy`, `claude`, `gw-agent`, `opencode`) and the `roles` registry for Reviewer and Debug roles. `llmtool setup` can create and update `agy`, `claude`, `opencode`, `roles`, and an existing `gw-agent` profile; you edit this file by hand for a new `gw-agent` route, `allowed_models`, or `remote_test_timeout`. A valid `developer-routes.json` in your user configuration folder overrides any shipped default, and an invalid file refuses fail-closed without falling back.
-2. **`config.yaml`** — optional per-user YAML file (at most 64 KiB, strict YAML with no aliases or duplicate keys) for `accounts` and per-role overrides under `roles`. `llmtool setup` creates `config.yaml` only when it is absent and the input file has the `codex_developer` section, and never changes a present one; everything else in it you create and edit yourself.
+2. **`config.yaml`** — required for a user of Claude as Developer (with a `claude` account, its own `config_dir`, and `roles.claude-developer` naming that account; without them, starting Claude as Developer refuses with `claude-developer config_dir is unavailable or invalid`, `role_config.py` `resolve_role`) and optional otherwise; per-user YAML file (at most 64 KiB, strict YAML with no aliases or duplicate keys) for `accounts` and per-role overrides under `roles`. `llmtool setup` creates `config.yaml` only when it is absent and the input file has the `codex_developer` section, and then with the profile of the Codex Developer alone, and never changes a present one; everything else in it (including the `claude` account and `claude-developer` role) you create and edit yourself.
 
 Both files must be regular files (not symlinks) inside a real, non-symlink user configuration directory owned by you.
 
@@ -1071,9 +1090,9 @@ the change passed.
 **Two ways forward:**
 
 1. **Merge on GitHub yourself:** you can merge the pull request by hand on
-   GitHub. Note that `llmtool` does not notice yet when you merge by hand:
-   running `llmtool task advance` again gives the same refusal and the Task
-   stays unfinished.
+   GitHub. Running `llmtool task advance` again notices the merge
+   (`task_advance.py` `_record_found_project_merge`), returns `step`
+   `PROJECT_MERGE_FOUND` and `next` `PROJECT_MERGE_DONE`, and finishes the Task.
 2. **Let `llmtool` merge instead:** add at least one check to the project with
    `llmtool project update` (see
    [Changing a registered project's settings](#changing-a-registered-projects-settings)),
