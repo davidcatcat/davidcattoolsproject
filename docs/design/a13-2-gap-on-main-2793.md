@@ -200,6 +200,31 @@ Where it differs from the text above, this section applies.
 
 Where it differs from the text above and from question 1 below, this section applies.
 
+## Remote mode on main, after pull request 4971
+
+1. The last piece of the plan in the section "Remote mode ruling,
+   2026-12-23" is merged by pull request 4971, merge 39268bca, on
+   2026-12-23. The pieces before it are the use of stored remote
+   results by a merge decision, pull request 4916, merge fad8dc6b, and
+   the module that runs the declared remote checks at one commit and
+   keeps their results, pull request 4955, merge 565168a7.
+2. A project may declare remote checks now. The command `task
+   advance` runs them in the merge step, after the pull request has
+   the commit and before a review and the merge, on the SSH host that
+   the user names in `remote-checks.json`.
+3. Before each check it makes sure that the Task may still act, and
+   before the first one that the pull request is open and at exactly
+   the recorded commit.
+4. A check that fails, runs out of time or cannot be run stops the
+   step with a fixed code, and nothing is merged.
+5. Automatic tests show this with a stand-in for the host; no real
+   run on a user's host is recorded, and the third real run (R3) is
+   planned to make one.
+6. One piece is open: a review that the user starts by hand does not
+   yet read the record of the remote checks.
+
+Where it differs from the text above, this section applies.
+
 ## Questions only the Owner can answer
 
 All three questions are answered and kept as the record of what was asked.
