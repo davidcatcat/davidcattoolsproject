@@ -5988,8 +5988,6 @@ def _declared_checks(document):
         result = validate_project_checks(document.get('checks'), document.get('ci_trust'))
     except ProjectChecksError:
         return None
-    if any(check.mode == 'remote' for check in result.checks):
-        return None
     return result
 
 
@@ -6443,6 +6441,36 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch, repair
         return _advance_refused(task_id, 'MERGE_ALREADY_CLAIMED')
     if project.declared_checks is None:
         return _advance_refused(task_id, PROJECT_DECLARED_CHECKS_REFUSED)
+    if not plan and any(check.mode == 'remote' for check in project.declared_checks.checks):
+        from . import project_check_store, project_remote_checks
+        try:
+            remote = project_remote_checks.run_project_remote_checks(
+                project.key, task_id, head, project.trust_digest,
+                project.declared_checks.checks)
+        except Exception:
+            remote = None
+        if remote is None or remote.decision is None:
+            code = PROJECT_DECLARED_CHECKS_REFUSED
+            name = None if remote is None else remote.stopped
+            refused = _advance_refused(task_id, code)
+            if type(name) is str and name:
+                refused['check'] = name
+            refused['head'] = head
+            return refused
+        if remote.decision != project_check_store.DECISION_PASSED:
+            if remote.decision == project_check_store.DECISION_FAILED:
+                code = 'PROJECT_CHECK_FAILED'
+            elif remote.decision == project_check_store.DECISION_NOT_FINISHED:
+                code = 'PROJECT_CHECK_NOT_FINISHED'
+            else:
+                code = (remote.refusal_code
+                        if type(remote.refusal_code) is str and remote.refusal_code
+                        else PROJECT_DECLARED_CHECKS_REFUSED)
+            refused = _advance_refused(task_id, code)
+            if type(remote.stopped) is str and remote.stopped:
+                refused['check'] = remote.stopped
+            refused['head'] = head
+            return refused
     inputs = dict(
         project=project.key, task=task_id, head=head, trust_digest=project.trust_digest,
         repository=project.slug, checks_result=project.declared_checks,

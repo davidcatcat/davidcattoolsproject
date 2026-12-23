@@ -137,6 +137,35 @@ class PublishChecksTests(base._Base):
         self.assertEqual(self.resume()['codes'], first['codes'])
         self.assertEqual([event[0] for event in self.events], ['record', 'unit', 'lint'])
 
+    def test_remote_only_publishes_without_a_local_record(self):
+        self.project.declared_checks = task_advance._declared_checks({'checks': [
+            {'name': 'device', 'mode': 'remote', 'command': ['make', 'device']}]})
+        first = self.advance(self.task())
+        head = self.fx.registered_head()
+        self.assertEqual((first['codes'], first['pr'], first['head']), ([], 17, head))
+        self.assertEqual(self.events, [
+            ('record', head), ('push', head, None, ()), ('pr', 'GET'), ('pr', 'POST')])
+        self.assertIsNone(decisions.load_project_check_record(
+            base.KEY, base.TASK_ID, head, self.project.trust_digest))
+        self.assertIsNone(decisions.load_project_remote_check_record(
+            base.KEY, base.TASK_ID, head, self.project.trust_digest))
+        self.assert_nothing_unprotected()
+
+    def test_remote_is_not_run_or_stored_with_local_checks_at_publish(self):
+        self.project.declared_checks = task_advance._declared_checks({'checks': [
+            {'name': 'unit', 'mode': 'local', 'command': ['make', 'unit']},
+            {'name': 'device', 'mode': 'remote', 'command': ['make', 'device']}]})
+        first = self.advance(self.task())
+        head = self.fx.registered_head()
+        self.assertEqual((first['codes'], first['pr'], first['head']), ([], 17, head))
+        self.assertEqual(self.events, [
+            ('record', head), ('unit', head, 'plain notes\n'),
+            ('push', head, decisions.DECISION_PASSED, ('unit',)),
+            ('pr', 'GET'), ('pr', 'POST')])
+        self.assertIsNone(decisions.load_project_remote_check_record(
+            base.KEY, base.TASK_ID, head, self.project.trust_digest))
+        self.assert_nothing_unprotected()
+
     def test_empty_list_publishes_without_a_check_record(self):
         self.project.declared_checks = task_advance._declared_checks({'checks': []})
         first = self.advance(self.task())

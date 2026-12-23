@@ -55,10 +55,20 @@ def run_project_local_check(
 
 
 def publish_checks(project, task, head, digest, checks, export):
-    """Return the durable decision and, on a stop, the affected local name."""
+    """Return the durable decision and, on a stop, the affected local name.
+
+    Only ``local`` checks run and are recorded here, before the push.
+    ``remote`` checks run later in the merge step at the published commit; a
+    project with remote checks and no local ones gets no local record.
+    A project with only ``github`` checks is refused as before.
+    """
     keys = project, task, head, digest
     local = tuple(check for check in checks if check.mode == 'local')
-    if not local or any(check.mode not in ('local', 'github') for check in checks):
+    if any(check.mode not in ('local', 'remote', 'github') for check in checks):
+        return store.DECISION_REFUSED, None
+    if not local:
+        if any(check.mode == 'remote' for check in checks):
+            return store.DECISION_PASSED, None
         return store.DECISION_REFUSED, None
     names = tuple(check.name for check in local)
     claim = store.claim_project_check_record(*keys, names)
