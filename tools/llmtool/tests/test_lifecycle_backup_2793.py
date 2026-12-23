@@ -252,6 +252,12 @@ class LifecycleBackupTests(unittest.TestCase):
             li.GATEWAY_PROFILES_FILE: json.dumps(
                 {'schema_version': 1, 'label': 'synthetic-gateway'}
             ).encode('utf-8'),
+            li.REMOTE_CHECK_SETTING_FILE: json.dumps(
+                {'example-project': {
+                    'place_id': 'build-one',
+                    'repo_path': '/srv/example-project',
+                }}
+            ).encode('utf-8'),
         }
         for name, data in raw.items():
             self._write_cfg_file(name, data)
@@ -313,6 +319,12 @@ class LifecycleBackupTests(unittest.TestCase):
             ).encode('utf-8'),
             li.GATEWAY_PROFILES_FILE: json.dumps(
                 {'schema_version': 1, 'label': 'synthetic-live-gateway'}
+            ).encode('utf-8'),
+            li.REMOTE_CHECK_SETTING_FILE: json.dumps(
+                {'example-project': {
+                    'place_id': 'build-one',
+                    'repo_path': '/srv/live-example-project',
+                }}
             ).encode('utf-8'),
         }
         self._write_cfg_file(li.POLICY_FILE, current_policy)

@@ -18,6 +18,7 @@ import stat
 from typing import Mapping
 
 from . import config as llmtool_config
+from . import remote_check_setting
 from . import user_config_places_plan, user_config_plan
 from .user_config_paths import user_config_dir
 
@@ -32,6 +33,7 @@ __all__ = (
     'PLACES_FILE',
     'POLICY_FILE',
     'REGISTRY_FILE',
+    'REMOTE_CHECK_SETTING_FILE',
     'REVIEWERS_FILE',
     'ROUTES_FILE',
     'SINGLE_AI_MODE_FILE',
@@ -59,6 +61,7 @@ REVIEWERS_FILE = 'reviewers.json'
 FORMAL_REVIEW_FILE = 'formal-review.json'
 VALIDATED_READ_CACHE_FILE = 'validated-read-cache.json'
 GATEWAY_PROFILES_FILE = 'gateway-profiles.json'
+REMOTE_CHECK_SETTING_FILE = remote_check_setting.SETTING_NAME
 TRUST_FILE = 'trust.json'
 
 PER_USER_FILES = (
@@ -74,6 +77,7 @@ PER_USER_FILES = (
     FORMAL_REVIEW_FILE,
     VALIDATED_READ_CACHE_FILE,
     GATEWAY_PROFILES_FILE,
+    REMOTE_CHECK_SETTING_FILE,
 )
 
 STATE_ABSENT = 'absent'

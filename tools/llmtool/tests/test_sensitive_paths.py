@@ -88,6 +88,13 @@ class SensitivePathsTests(unittest.TestCase):
         self.assertFalse(
             sensitive_paths.is_sensitive('tools/llmtool/llmtool/chat.py'))
 
+    def test_remote_check_runner_is_sensitive(self):
+        # #2793: it runs project code on another machine.
+        path = 'tools/llmtool/llmtool/remote_check_runner.py'
+        rules = json.loads(sensitive_paths._list_path().read_text(encoding='utf-8'))
+        self.assertIn(path, rules['exact'])
+        self.assertTrue(sensitive_paths.is_sensitive(path))
+
     def test_rename_checks_both_names(self):
         self.assertEqual(
             sensitive_paths.sensitive_matches([{

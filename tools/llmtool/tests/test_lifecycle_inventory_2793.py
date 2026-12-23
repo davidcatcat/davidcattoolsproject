@@ -16,6 +16,7 @@ from llmtool import (
     formal_review_setting,
     gateway_profiles,
     lifecycle_inventory as li,
+    remote_check_setting,
     reviewer_setting,
     uninstall_report,
     user_config_places_plan,
@@ -62,6 +63,7 @@ class LifecycleInventoryTests(unittest.TestCase):
                 Path(formal_review_setting.SETTING_RELATIVE).name,
                 Path(validated_read_cache.SETTING_RELATIVE).name,
                 gateway_profiles.default_path().name,
+                remote_check_setting.SETTING_NAME,
             ),
         )
 
@@ -194,6 +196,7 @@ class LifecycleInventoryTests(unittest.TestCase):
             li.FORMAL_REVIEW_FILE,
             li.VALIDATED_READ_CACHE_FILE,
             li.GATEWAY_PROFILES_FILE,
+            li.REMOTE_CHECK_SETTING_FILE,
         ):
             self._write_cfg_file(name, b'\xff\xfe')
 
@@ -274,6 +277,10 @@ class LifecycleInventoryTests(unittest.TestCase):
              li.STATE_UNVERSIONED, None),
             (li.GATEWAY_PROFILES_FILE, {'schema_version': 1, 'label': marker},
              li.STATE_VERSIONED, 1),
+            (li.REMOTE_CHECK_SETTING_FILE,
+             {'example-project': {'place_id': 'build-one',
+                                  'repo_path': '/srv/example-project'}},
+             li.STATE_UNVERSIONED, None),
         )
         for name, payload, _state, _version in expected:
             self._write_cfg_file(name, json.dumps(payload))
@@ -290,6 +297,9 @@ class LifecycleInventoryTests(unittest.TestCase):
         self.assertNotIn(marker, serialized)
         self.assertNotIn('not_required', serialized)
         self.assertNotIn('validated_read_cache', serialized)
+        self.assertNotIn('example-project', serialized)
+        self.assertNotIn('build-one', serialized)
+        self.assertNotIn('/srv/example-project', serialized)
 
     def test_added_file_at_own_reader_size_limit_is_not_refused_for_size(self):
         limits = (
@@ -302,6 +312,10 @@ class LifecycleInventoryTests(unittest.TestCase):
              {'validated_read_cache': 'on'}, li.STATE_UNVERSIONED, None),
             (li.GATEWAY_PROFILES_FILE, gateway_profiles.FILE_LIMIT,
              {'schema_version': 1}, li.STATE_VERSIONED, 1),
+            (li.REMOTE_CHECK_SETTING_FILE, remote_check_setting.MAX_SETTING_BYTES,
+             {'example-project': {'place_id': 'build-one',
+                                  'repo_path': '/srv/example-project'}},
+             li.STATE_UNVERSIONED, None),
         )
         for name, size, payload, state, version in limits:
             with self.subTest(name=name):
@@ -326,6 +340,10 @@ class LifecycleInventoryTests(unittest.TestCase):
              {'validated_read_cache': 'on', 'label': marker}, 'unversioned'),
             (li.GATEWAY_PROFILES_FILE, {'schema_version': 1, 'label': marker},
              'versioned, schema version 1'),
+            (li.REMOTE_CHECK_SETTING_FILE,
+             {'example-project': {'place_id': 'build-one',
+                                  'repo_path': '/srv/example-project'}},
+             'unversioned'),
         )
         for name, payload, _state in payloads:
             self._write_cfg_file(name, json.dumps(payload))
