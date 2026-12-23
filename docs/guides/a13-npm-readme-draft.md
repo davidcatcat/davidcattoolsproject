@@ -22,7 +22,7 @@ nothing is published, so the install command cannot be used literally yet.
 - Node.js 20 or newer and npm (the package file requires Node `>=20`; npm
   version is `UNKNOWN` in the read files). npm is the only install step.
 - Design targets: macOS (Intel and ARM) and Linux x86_64 and ARM64; Windows is
-  not in version 1. Real runs cover Linux ARM64 only.
+  not in version 1. Real runs cover Linux ARM64 and macOS on Intel.
 - At least one of `claude`, `codex`, `agy`, `opencode` on `PATH`; without one,
   `setup` cannot apply and `doctor` reports required `agent_clis` failed.
 - For registration: a GitHub identity and a repository you may register.
@@ -139,19 +139,22 @@ package file has none yet. The vendored PyYAML licence is at
 ## What no real run has shown yet
 
 The [capability matrix](../design/a13-7-capability-matrix.md) records real
-runs, on Linux ARM64 only: install from a locally packed file for one user,
+runs, on Linux ARM64: install from a locally packed file for one user,
 guided and non-interactive `setup`, `doctor`, and `llmtool uninstall-report`
 (run 5). Run 6 (a reused Linux ARM64 host) covered install and setup without
-`doctor` and skipped GitHub sign-in steps.
+`doctor` and skipped GitHub sign-in steps. Run R1 (2026-12-23, macOS on Intel)
+covered a package packed locally, `setup`, registration of a project, Claude as
+Developer on the same machine, a check on the same machine, a project without
+checks, a change of the project's settings, and a merge by llmtool.
 
-**Not verified:** Linux x86_64; macOS Intel and ARM; Windows; public npm
-registry install; update, interrupted update, or going back; `npm uninstall`;
-any AI as Developer or Reviewer; several AIs; a remote Developer host; remote
-tests; a registered project.
+**Not verified:** Linux x86_64; macOS on ARM; Windows; public npm registry
+install; update, interrupted update, or going back; `npm uninstall`; any AI
+other than Claude as Developer (only Claude as Developer has been shown), or
+any AI as Reviewer; several AIs; a remote Developer host; remote tests.
 
-**Tested only** (automatic tests, no real run): setup rerun or interruption;
-project registration (in part), settings change, and removal; one AI only (in
-part); local tests; GitHub checks (in part); two projects; a project without
-checks. See the [clean-machine check](./a13-4-clean-machine-check.md); the
+**Tested only** (automatic tests, no real run): setup rerun (only the form
+without questions was shown) or interruption; project removal; one AI only
+(in part); GitHub checks (in part); two projects. See the
+[clean-machine check](./a13-4-clean-machine-check.md); the
 [release build procedure](./a13-release-build-draft.md) has not been run
 either.
