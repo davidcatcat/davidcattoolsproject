@@ -188,15 +188,24 @@ recommended (recorded on issue 2793, comment 7958670100):
 
 No question on this page remains open.
 
+## State on main, 2026-12-23
+
+1. Piece 5 is merged by pull request 4881: before a push, a pull request, a
+   comment or a merge, `task_advance.py` compares the GitHub account the
+   project is registered for with the AI account in the settings of this
+   machine; another account is refused with `PROJECT_GITHUB_IDENTITY_MISMATCH`
+   and an account that cannot be read with `PROJECT_IDENTITY_UNVERIFIED`.
+2. The tests of this refusal are in `test_project_account_match_2793.py`, so
+   the sign-in part that piece 6 left open is shown there; no real run has
+   shown it.
+3. Piece 7, the real run with two projects, is the only piece left; it is run
+   R2 of the acceptance plan
+   [a13-7-acceptance-plan-draft.md](a13-7-acceptance-plan-draft.md) in the same
+   folder, linked there, and it comes after run R1.
+
+Where it differs from the text above, this section applies.
+
 ## Questions only the Owner can answer
 
-1. Which repository is the second one, and are registering it, publishing to it
-   and merging in it allowed? The present word covers the named test repository
-   only ([project-publish-git-status-2793.md](project-publish-git-status-2793.md)).
-2. Must both be registered outside repositories, or may llmtool's own repository
-   count as one of the two?
-3. Will both projects use the same GitHub account? If so, is refusing an account
-   that is not the registered one enough to meet "credentials rejected", or must
-   each project have its own sign-in?
-4. Does "budgets" in the Roadmap row ask for a spending or token limit for each
-   project, or are the present repair limits and usage on each Task enough?
+All four questions are answered, and the text is kept as the record of what
+was asked.
