@@ -58,7 +58,7 @@ class ProjectSquashEvidenceTests(unittest.TestCase):
             published_pr={'pr': fixture.PR, 'head_sha': self.pr_head,
                           'recorded_at': STAMP})
         project = SimpleNamespace(
-            key=KEY, slug=SLUG, trust_digest='2' * 64, declared_checks=(),
+            key=KEY, slug=SLUG, trust_digest='2' * 64, declared_checks=task_advance._declared_checks({'checks': []}),
             ci_trust=None, target_branch='main', permissions={})
         store = SimpleNamespace(compare_and_update=(
             lambda task_id, *, expected, **changes: record.update(changes)))
