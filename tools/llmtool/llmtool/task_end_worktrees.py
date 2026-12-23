@@ -34,7 +34,8 @@ Safety rules, applied before any removal:
   Task's own merge record names exactly the worktree's HEAD as the merged PR
   head (#3989), and the lifecycle script then judges that evidence itself.
   A project Task's merge record includes the entry its merge step stored in
-  ``publish_operations`` (#2793); llmtool's own Tasks never use that entry;
+  ``publish_operations`` (#2793), whether the step merged the pull request or
+  found it already merged; llmtool's own Tasks never use that entry;
 * unsaved changes, new files included, are first saved to a small private
   file and the saved file is checked.  If either step fails the worktree is
   kept.  Only after the check does the lifecycle script remove it.
@@ -120,9 +121,12 @@ LIFECYCLE_MISSING_CODE = 'D6_LIFECYCLE_UNAVAILABLE'
 SAVE_DIR_NAME = '.task-end-saves'
 LSOF_CANDIDATES = ('/usr/sbin/lsof', '/usr/bin/lsof')
 SHA40_RE = re.compile(r'[0-9a-f]{40}')
-# The outcome of the ``publish_operations`` entry in which the project merge
+# The outcomes of the ``publish_operations`` entry in which the project merge
 # step of ``task_advance`` stores the squash commit (#2793).
 PROJECT_MERGED_OUTCOME = 'PROJECT_MERGED'
+PROJECT_MERGE_FOUND_OUTCOME = 'PROJECT_MERGE_FOUND'
+PROJECT_MERGE_OUTCOMES = frozenset((
+    PROJECT_MERGED_OUTCOME, PROJECT_MERGE_FOUND_OUTCOME))
 
 
 @dataclass(frozen=True)
@@ -294,10 +298,11 @@ def _project_squash_commits(record, pr, pr_head):
     """The squash commits named by a project Task's own merge entries (#2793).
 
     The merge step of a project Task stores the squash commit GitHub answered
-    as ``observed_head`` of a ``PROJECT_MERGED`` entry of
-    ``publish_operations``. No such entry gives an empty set. None means that
-    the operations are malformed or that such an entry contradicts the record:
-    another Task, PR or head, or not the one repository the record names.
+    as ``observed_head`` of a ``PROJECT_MERGED`` or ``PROJECT_MERGE_FOUND``
+    entry of ``publish_operations``. No such entry gives an empty set. None
+    means that the operations are malformed or that such an entry contradicts
+    the record: another Task, PR or head, or not the one repository the record
+    names.
     """
     if 'publish_operations' not in record:
         return set()
@@ -307,7 +312,7 @@ def _project_squash_commits(record, pr, pr_head):
             not all(_valid_publish_operation(item) for item in operations)):
         return None
     merges = [item for item in operations
-              if item['outcome'] == PROJECT_MERGED_OUTCOME]
+              if item['outcome'] in PROJECT_MERGE_OUTCOMES]
     if not merges:
         return set()
     for item in merges:
@@ -331,8 +336,9 @@ def _recorded_squash(ended_task_id, records):
     Two parts of the stored record must agree: ``merge_attempt``, where
     llmtool's own merge step names the PR and the head it merged, and the
     GITHUB merge event for that PR. For a Task that belongs to a project the
-    ``PROJECT_MERGED`` entry of its merge step counts as the second part too
-    (#2793); for a Task of llmtool itself it never does. ``github_events`` stores the PR number of
+    ``PROJECT_MERGED`` or ``PROJECT_MERGE_FOUND`` entry of its merge step
+    counts as the second part too (#2793); for a Task of llmtool itself it
+    never does. ``github_events`` stores the PR number of
     a merge as ``issue_number`` and the squash commit as both ``source_sha``
     and ``merge_sha``; it stores no PR head. An event for another PR is not
     evidence, and neither is a merge whose PR or head differs from the Task's
