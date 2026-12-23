@@ -5,6 +5,11 @@ A person runs this on a test host, in an account without any llmtool file:
 
     python3 tools/llmtool/scripts/installed_copy_walk.py
 
+The option --route chooses the Developer route of the walk: ``--route opencode``
+(also without the option) or ``--route claude``. The allowed Worker, the allowed
+AI provider of the project, the route of the Task and the start of the Developer
+follow it.
+
 It builds the package tree from this checkout with the build steps in
 ``tools/llmtool/npm``, puts it into a folder of its own and uses only that copy
 from then on. Each step gives one line: name, state, exit code, fixed code.
@@ -17,6 +22,11 @@ the disk). What is not: llmtool. No module of it is replaced, no check is
 switched off, and no trust file or settings file of llmtool's own repository is
 made up. The settings that a user writes by hand are written as the install
 guide says, with made-up names.
+
+No sign-in is made up and none of the account is read. With ``--route claude``
+llmtool also asks for the account folder of the Claude Developer and for its own
+write protection of this system. The script gives neither; where llmtool refuses
+for one of them, the line of the step shows that refusal.
 
 llmtool reads the home folder of the account and not HOME for some of its
 files, so a temporary HOME does not keep a walk apart from real settings. The
@@ -73,10 +83,14 @@ OWNER_LOGIN = 'example-owner'
 AI_LOGIN = 'example-ai'
 AI_USER_ID = 1002
 REPOSITORY_ID = 1003
-WORKER = 'opencode-developer'
+# The Developer routes of the walk and the Worker of each. The name of the route
+# is also the name of its AI provider and of its program.
+WORKERS = {'opencode': 'opencode-developer', 'claude': 'claude-developer'}
+DEFAULT_ROUTE = 'opencode'
 WORKTREE = 'walk-task'
 BRANCH = 'walk/task'
 CHANGED_FILE = 'NOTES.md'
+CHANGED_LINE = 'A line from the stand-in.\n'
 
 GIT = '/usr/bin/git'
 SYSTEM_PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
@@ -103,6 +117,8 @@ _CODE_PLACES = tuple(re.compile(pattern, re.M) for pattern in (
     _CODE,
 ))
 
+# The head of every stand-in for an AI program. The answer of the chosen route
+# follows it, so only the program of that route does any work.
 _STANDIN_AI = r'''#!%(python)s -I
 """Stand-in for an AI program. It asks no model and uses no network."""
 import json, os, sys
@@ -110,13 +126,15 @@ name = os.path.basename(sys.argv[0])
 if '--version' in sys.argv[1:]:
     print(name + ' v1.0.0' if name == 'opencode' else '1.0.0')
     sys.exit(0)
-if name != 'opencode' or sys.argv[1:2] != ['run']:
+'''
+
+_ANSWER_OPENCODE = r'''if name != 'opencode' or sys.argv[1:2] != ['run']:
     sys.exit(1)
 sys.stdin.read()
 with open(%(marker)r, 'w') as stream:
     stream.write('started\n')
 with open(%(changed)r, 'a') as stream:
-    stream.write('A line from the stand-in.\n')
+    stream.write(%(line)r)
 def event(kind, **part):
     print(json.dumps({'type': kind, 'sessionID': 'ses_walk1',
                       'part': dict(part, type=kind.replace('_', '-'))}), flush=True)
@@ -125,6 +143,35 @@ event('text', text='Changed: ' + %(changed)r + ' (one line). Self-review: none f
       'Read outside read_paths: none. Tests: not run. Unmet: none.')
 event('step_finish', reason='stop', tokens={'input': 1, 'output': 1})
 '''
+
+# On macOS llmtool lets a Claude Developer write only the files of the Task, so
+# the mark may be refused there. The changed line then shows the start.
+_ANSWER_CLAUDE = r'''if name != 'claude' or sys.argv[1:2] != ['-p']:
+    sys.exit(1)
+import uuid
+model = sys.argv[sys.argv.index('--model') + 1]
+try:
+    with open(%(marker)r, 'w') as stream:
+        stream.write('started\n')
+except OSError:
+    pass
+with open(%(changed)r, 'a') as stream:
+    stream.write(%(line)r)
+session = str(uuid.uuid4())
+text = ('Changed: ' + %(changed)r + ' (one line). Self-review: none found. '
+        'Read outside read_paths: none. Tests: not run. Unmet: none.')
+usage = {'input_tokens': 1, 'output_tokens': 1}
+for event in (
+        {'type': 'system', 'subtype': 'init', 'model': model},
+        {'type': 'assistant', 'message': {
+            'role': 'assistant', 'model': model, 'content': [{'type': 'text', 'text': text}]}},
+        {'type': 'result', 'subtype': 'success', 'is_error': False, 'num_turns': 1,
+         'duration_ms': 1, 'result': text, 'usage': usage,
+         'modelUsage': {model: {'inputTokens': 1, 'outputTokens': 1}}}):
+    print(json.dumps(dict(event, session_id=session)), flush=True)
+'''
+
+_ANSWERS = {'opencode': _ANSWER_OPENCODE, 'claude': _ANSWER_CLAUDE}
 
 _STANDIN_GH = r'''#!%(python)s -I
 """Stand-in for the GitHub program: two fixed reads, no network, no sign-in."""
@@ -324,7 +371,9 @@ def _remove_tree(path):
 class Walk:
     """The commands of the walk, all of them against the installed copy."""
 
-    def __init__(self, source, place, signals, pyyaml=None):
+    def __init__(self, source, place, signals, pyyaml=None, route=DEFAULT_ROUTE):
+        self.route = route
+        self.worker = WORKERS[route]
         self.source = source
         self.home = place.home
         self.work = place.work
@@ -504,12 +553,12 @@ class Walk:
     def allow_worker(self):
         """Write the local setting as its guide says and ask for its effect."""
         policy = json.loads(self._policy().read_text(encoding='utf-8'))
-        policy['workers'][WORKER] = {
+        policy['workers'][self.worker] = {
             'dispatch': 'ALLOWED', 'decided_by': 'User',
             'decided_at': datetime.date.today().isoformat(),
             'reason': 'Walk through an installed copy.', 'evidence': 'local-setting'}
         _write_json(self._policy(), policy)
-        status, text = self.llmtool('dispatch-check', WORKER)
+        status, text = self.llmtool('dispatch-check', self.worker)
         return self.answered(status, text)
 
     def git_project(self):
@@ -557,7 +606,7 @@ class Walk:
             'ci_trust': None,
             'checks': [{'name': 'check', 'mode': 'local', 'command': ['true']}],
             'tools': {'git': None, 'gh_path': str(self.bin), 'lsof': None},
-            'data_class': 'PUBLIC', 'allowed_providers': ['opencode']}
+            'data_class': 'PUBLIC', 'allowed_providers': [self.route]}
 
     def consent(self):
         argv = ['consent', 'grant', PROJECT]
@@ -569,7 +618,7 @@ class Walk:
     def record_task(self):
         response = {'schema_version': 1, 'summary': 'Add one line to the notes.',
                     'developer_assignment': {
-                        'route': 'opencode', 'risk': 'LOW', 'goal': 'Add one line to the notes.',
+                        'route': self.route, 'risk': 'LOW', 'goal': 'Add one line to the notes.',
                         'acceptance': ['The notes have one more line.']}}
         status, text = self.in_project(
             'task', 'record-pm', '--stdin-json', '--pm-session-id', self.pm_session,
@@ -583,23 +632,36 @@ class Walk:
         status, text = self.command([
             sys.executable, '-I',
             self.copy / 'python' / 'llmtool' / 'scripts' / 'd6_worktree_lifecycle.py',
-            '--project', PROJECT, '--task-id', WORKTREE, '--agent-id', WORKER,
+            '--project', PROJECT, '--task-id', WORKTREE, '--agent-id', self.worker,
             '--session-ref', WORKTREE, '--lease-ref', WORKTREE, '--branch', BRANCH,
             '--base-sha', self.base_sha], cwd=self.checkout)
         return self.answered(status, text)
 
     def developer_start(self):
         """Done only when llmtool really started the stand-in for the AI."""
+        # llmtool starts a Claude Developer only in the direct mode; the OpenCode
+        # route takes no mode.
+        mode = ('--mode', 'direct') if self.route == 'claude' else ()
         status, text = self.in_project(
-            'task', 'delegate', self.task_id, '--provider', 'opencode',
+            'task', 'delegate', self.task_id, '--provider', self.route, *mode,
             '--selection-source', 'PM', '--executor-task', WORKTREE,
             '--read-path', CHANGED_FILE, '--write-path', CHANGED_FILE,
             '--acceptance', 'The notes have one more line.',
             '--egress-basis', 'A made-up public project.', cwd=self.tasks / WORKTREE)
         self.delegated = status, text
-        if self.marker.exists():
+        if self._stand_in_started():
             return Outcome(DONE)  # The exit code belongs to the end of the run.
         return self.answered(status or 1, text)
+
+    def _stand_in_started(self):
+        """By its mark, or by its line where llmtool lets it write only that file."""
+        if self.marker.exists():
+            return True
+        try:
+            text = (self.tasks / WORKTREE / CHANGED_FILE).read_text(encoding='utf-8')
+        except (OSError, UnicodeError):
+            return False
+        return CHANGED_LINE in text
 
     def delivery_record(self):
         """The end of the run. llmtool names a missing record in its output."""
@@ -619,8 +681,9 @@ class Walk:
             path.mkdir(mode=0o700)
         _write_json(path / (self.pm_session + '.jsonl'), {'type': 'stand-in'})
         self.bin.mkdir(mode=0o700)
-        texts = dict.fromkeys(AI_PROGRAMS, _STANDIN_AI % {
-            'python': sys.executable, 'marker': str(self.marker), 'changed': CHANGED_FILE})
+        texts = dict.fromkeys(AI_PROGRAMS, (_STANDIN_AI + _ANSWERS[self.route]) % {
+            'python': sys.executable, 'marker': str(self.marker),
+            'changed': CHANGED_FILE, 'line': CHANGED_LINE})
         texts['gh'] = _STANDIN_GH % {
             'python': sys.executable, 'login': AI_LOGIN, 'user_id': AI_USER_ID,
             'slug': SLUG, 'repository_id': REPOSITORY_ID}
@@ -712,6 +775,8 @@ def walk(home, say, make_steps, user_ids=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    parser.add_argument('--route', choices=tuple(WORKERS), default=DEFAULT_ROUTE,
+                        help='Developer route of the walk (default: %(default)s)')
     parser.add_argument('--pyyaml-archive', type=Path,
                         help='PyYAML archive to put into the copy, as for a release build; '
                              'without it the copy uses the PyYAML of this Python')
@@ -725,7 +790,7 @@ def main(argv=None):
 
     def make_steps(place, signals):
         source = Path(__file__).resolve().parents[1]
-        prepared = Walk(source, place, signals, pyyaml)
+        prepared = Walk(source, place, signals, pyyaml, args.route)
         prepared.make_stand_ins()
         return prepared.steps()
 
