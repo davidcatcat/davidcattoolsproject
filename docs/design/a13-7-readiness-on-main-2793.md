@@ -6,7 +6,7 @@ on main `bbe337ac`. It answers the three questions of the Task in the form of
 `tools/llmtool/llmtool/`. **UNKNOWN** means the deciding code or page was not in
 the read set. This page changes no code, no setting and no other page, and
 decides nothing for the Owner. For the current state of what still stops R1,
-R2 and R3, see [State on main, 2026-12-23](#state-on-main-2026-12-23).
+R2 and R3, see [Stops now, 2026-12-23](#stops-now-2026-12-23).
 
 State sources for the step tables below are the page named in the command
 column and the stops in section 3; a `ready` state rests on the command and
@@ -395,6 +395,178 @@ Recent merges on `main` recorded here or in the read pages:
    authorized repository, GitHub sign-in, and user-owned remote test
    host/backend settings (the exact remote test provider is **UNKNOWN** in the
    read pages; [A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R3).
+5. **Earlier run:** none named by the inventory for R3
+   ([A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R3).
+
+Where it differs from the text above, this section applies.
+
+## Stops now, 2026-12-23
+
+This section updates [State on main, 2026-12-23](#state-on-main-2026-12-23)
+against this Task's source (`4c2c0a24`),
+[A13.4 own-checkout needs](a13-4-own-checkout-needs-2793.md) and
+[A13.4 installed-copy card pin and receipt](a13-4-installed-receipt-design-2793.md).
+Code that is not on `main` is marked **not on main** without a pull request
+number, date or merge order.
+
+### R1
+
+1. **Code (not on main):**
+   - **Verified-package detector (`card_source.py` / `running_source()`):**
+     needed at **Step 7** (Developer start, card build, pin and receipt, and
+     Reviewer/Debug rule lookup if review runs). Comes after
+     `source_freshness.py` `install_state()` and the packed tree (Developer
+     cards are already packed on `main` by PR 4890, merge `318be0e6`;
+     Reviewer/Debug card packing is still missing below).
+   - **Developer role cards built from the installed package
+     (`own_repository_cards.py` and `skill_manifest.py`):** needed at
+     **Step 7** (`task_submission_cli.py` `_developer_card_prefix()` and
+     `_record_skill_delivery()`), so `common-core.md` and `developer.md` are
+     read from the package without `trust.json`, a checkout or GitHub. Needs
+     the verified-package detector first.
+   - **Card-delivery pin and receipt, pieces A to C (`skill_ledger.py` and
+     `task_submission_cli.py`):** needed at **Step 7** (Developer start and
+     `run_task_complete()` / `skill_gate.py` `check_completion()`), so
+     `DISPATCH_PIN` and `CONTROLLER_DELIVERED` record `package_version` and
+     `package_digest` instead of `base_commit`. Order: Piece A (`_row_source()`
+     in `skill_ledger.py`, needs nothing) → Piece B (writing package pins and
+     receipts in `skill_ledger.py`, needs Piece A, the verified-package
+     detector and package card building) → Piece C (`_developer_card_prefix()`
+     and `_record_skill_delivery()` in `task_submission_cli.py`, needs Piece B).
+   - **No-`trust.json` Worker dispatch and worktree/TreeGuard lookup:**
+     `worker_dispatch.py` (`_dispatch_repository()` →
+     `_own_repository_config()` → `load_own_repository_trust()`) still reads
+     `trust.json` when `LLMTOOL_PROJECT` is set, refusing every Worker at
+     **Step 7** (`WORKER_REPOSITORY_CONFIG_INVALID`). Needs `_installed_layout()`
+     (already on `main`) so an installed copy in project mode does not require
+     `trust.json`. Separately, `scripts/d6_worktree_lifecycle.py`
+     (`_selected_project()` → `_refuse_own_repository()` → `_load_trust()`,
+     `_own_treeguard_root()`, `_treeguard_modules()`) still reads `trust.json`
+     and `OWN_TREEGUARD_ROOT`, blocking project worktree creation and cleanup at
+     **Step 7** (and Reviewer D6 creation if review runs). Needs the
+     verified-package detector (and packed `treeguard/`, already on `main`).
+     (`task_submission_cli.py` `_bind_codex_native_session()` is for `agy` and
+     `opencode`, not Claude-only R1.)
+   - **Installed-copy command to create a project Task's worktree (`cli.py`):**
+     needed at **Step 7** (and any Task worktree creation in Steps 5–7);
+     depends on `d6_worktree_lifecycle.py` working without `trust.json` or
+     `OWN_TREEGUARD_ROOT` in an installed copy. The dedicated single-project
+     installed-tree end-to-end guide follows this piece and remains **open**.
+   - **Reviewer and Debug cards and rules (`build_tree.py`,
+     `own_repository_rules.py`, `skill_manifest.py`, `review_dispatch.py`
+     `_review_rules()`, `high_debug.py` `_debug_rules()`):** needed at
+     **Step 7** only if formal review, security review or Debug runs. Needs
+     packing `reviewer.md`, `debug.md`, `formal-verdict.md` and
+     `high-debug-report.md` in `tools/llmtool/npm/build_tree.py`, plus the
+     verified-package detector. **Setting to avoid this stop for formal
+     review (and Debug):** set `~/.config/llmtool/formal-review.json` to
+     `{"formal_review": "not_required"}`; `formal_review_setting.py`
+     `required()` then returns `False`, so `task_advance.py`
+     `_advance_project_merge()` (via `project_merge_decision.decide_project_task_merge()`)
+     and `task_submission_cli.py` `run_task_complete()` skip formal review.
+   - **Same-AI security review in a user's own project:** even when
+     `formal_review_setting.py` `required()` is `False`,
+     `formal_review_setting.py` `security_gate_code()` and
+     `review_dispatch.py` `_select_reviewer()` (`kind='security'`, calling
+     `_first_usable_reviewer(..., formal=False)`) still refuse
+     `SECURITY_REVIEWER_SAME_FAMILY` in Claude-only mode if a PR touches a rule
+     file or sensitive path. Needed at **Step 7** only if the R1 Issue touches
+     a rule file or sensitive path; otherwise avoided by choosing an R1 Issue
+     that touches neither.
+   - **GitHub sign-in check before push, PR, review comment or merge (A13.3
+     piece 5):** checks that the signed-in GitHub account matches the
+     project's registered account at **Step 7**. Not required to avoid a
+     collision in single-account R1 (R1 uses one project and one GitHub account,
+     and `llmtool doctor` / `github_identity_readiness.py` already checks
+     readiness at **Step 4**).
+   - **Manual GitHub merge detection (`task_advance.py`):** needed at **Step 5**
+     only to close the `NOT_TESTED` (`checks: []`) Task after the user merges
+     its PR on GitHub by hand (`NOT_TESTED_AUTO_MERGE_FORBIDDEN` itself is
+     already on `main` via PR 4849, merge `1136af74`). Needs nothing before it.
+2. **Provide:** a clean supported machine (macOS and Linux `x86_64` verification
+   are still missing; Linux ARM64 is shown in Runs 5 and 6A), a different user
+   home, an authorized external repository with GitHub sign-in, and the user's
+   `claude` CLI and account
+   ([A13.4 setup status](a13-4-setup-status.md);
+   [A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R1).
+3. **Earlier run:** none
+   ([A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R1).
+
+### R2
+
+**Gone since `State on main, 2026-12-23`:**
+
+- The record of the place where a run was made (`developer.run_place` for
+  `codex`, `agy` and `gw-agent`), merged by pull request 4854 (merge `4eb88d65`).
+- The sign-in sources for `opencode` and `agy`, settled by the Advisor and
+  merged by pull request 4905 (merge `330e8c88`; [A13.5 gap](a13-5-gap-on-main-2793.md)).
+- The guided questions on routes and models, merged by pull request 4885
+  (merge `94b284ac`).
+
+**Still missing for R2:**
+
+1. **Code (not on main):** all installed-copy pieces listed under R1 above
+   (including `task_submission_cli.py` `_bind_codex_native_session()` for `agy`
+   and `opencode`, and formal/security Reviewer card delivery and rules in
+   `review_dispatch.py` `_review_rules()` when `formal_review_setting.py`
+   `required()` is `True`).
+2. **Code (not on main):** A13.3 piece 5 (checking that the signed-in GitHub
+   account matches the project's registered account before push, pull request,
+   review comment or merge) and the sign-in part of piece 6
+   ([A13.3 gap](a13-3-gap-on-main-2793.md)).
+3. **Code (not on main):** the remainder of A13.5 piece 4 beyond pull requests
+   4853 and 4885 (`codex-developer` setup input, and `role_config.py`
+   account/credential validation for `agy` and `opencode`;
+   [A13.5 gap](a13-5-gap-on-main-2793.md)).
+4. **Owner:** confirm the second private repository's name, place, and
+   push/merge rights before anything is created (Answers of the Owner,
+   2026-12-23, item 11;
+   [A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R2).
+5. **Provide:** the second private repository, a clean home on a supported
+   machine, the shared GitHub sign-in, remote Developer hosts with several
+   places and a second host, and AI CLIs and accounts for several AIs
+   ([A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R2;
+   [A13.4 setup status](a13-4-setup-status.md)).
+6. **Earlier run:** **R1** must complete first, because R2 runs alongside
+   R1's registered project
+   ([A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R2).
+
+### R3
+
+**Gone since `State on main, 2026-12-23`:**
+
+- The ruling on remote checks (`remote` runner option, trust bar and piece
+  plan), merged by pull request 4896 (merge `47f59804`;
+  [A13.2 remote mode options](a13-2-remote-mode-options.md), sections 5 and 6).
+- The ruling on the scope of a backup (12 `PER_USER_FILES` only, excluding
+  `projects/<key>/trust.json`, `consents/` and `acceptances/`), merged by pull
+  request 4913 (merge `952cd3fe`; [A13.6 gap](a13-6-gap-on-main-2793.md)).
+
+**Still missing for R3:**
+
+1. **Code (not on main):** `remote` test back end runner and merge-gate glue:
+   `task_advance.py` (`_declared_checks()`) still refuses `remote` checks, and
+   the `remote` SSH runner, per-user `ssh` place setting/reader, check-step/store
+   wiring, merge-gate adapter, setup/doctor wiring and user guide
+   ([A13.2 remote mode options](a13-2-remote-mode-options.md), section 6) are
+   not on `main`.
+2. **Code (not on main):** remaining Owner literals in
+   `tools/llmtool/llmtool/worker_dispatch.py` (`_GW_AGENT_PAUSED_REF` and
+   `_GW_AGENT_OWNER_REF`), the clean one-way export helper, non-placeholder
+   `package.json` metadata (`llmtool-placeholder`, `0.0.0-placeholder`,
+   `"private": true`), and `uninstall_report.py` naming the `projects`,
+   `consents` and `acceptances` folders (with compatible schema migration
+   waiting for the first `schema_version: 2` change;
+   [A13.6 gap](a13-6-gap-on-main-2793.md)).
+3. **Owner:** issue #3182 release decisions (clean-history public repository
+   name and visibility, export authorization, npm package name and initial
+   release version, publishing rights and release `GO` if testing with
+   published packages; [A13.6 gap](a13-6-gap-on-main-2793.md), questions 1 and 2;
+   [A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R3).
+4. **Provide:** a clean supported machine, a different user home, an
+   authorized repository, GitHub sign-in, and user-owned remote test
+   host (`ssh` place) settings
+   ([A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R3).
 5. **Earlier run:** none named by the inventory for R3
    ([A13.7 acceptance plan](a13-7-acceptance-plan-draft.md), R3).
 
