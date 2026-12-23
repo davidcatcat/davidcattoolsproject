@@ -172,11 +172,14 @@ Where it differs from the text above and from the questions below, this section 
 6. For the first release a backup keeps none of the three: not the trust file of a project, not a consent, not an acceptance; the twelve files stay as they are. Reasons: a consent and an acceptance that were taken back leave no trace, so an old copy could bring them back; and an old trust file could make a project trusted that the user has not registered.
 7. A restore never writes one of the three. When the restored list names a project whose folder is missing, llmtool refuses this one project and the others go on; when all its Tasks have ended, the user takes it off the list with project unregister and registers it again. A lapsed consent is given again by the user.
 8. The design note a13-6-backup-projects-2793.md of task 8431be25 proposes to keep a copy of the trust file in a backup, or to refuse a restore when the list does not fit the trust files; this ruling applies instead: the restore stays as it is, because leaving the list out would also lose the projects that do fit.
-9. One code piece follows and is not merged: the uninstall report also names the folders of projects, consents and acceptances.
+9. One code piece is merged by pull request 4909, merge 8b5830b8: the uninstall report also names the folders of projects, consents and acceptances.
 
 Where it differs from the text above and from the questions below, this section applies.
 
 ## Questions only the Owner can answer
+
+Questions 1 and 2 are open and belong to the release, questions 3 and 4 are
+answered and kept as the record of what was asked.
 
 1. **Public repository (#3182):** What are the clean-history public
    repository's name and visibility, and is exporting a snapshot to it
@@ -186,7 +189,8 @@ Where it differs from the text above and from the questions below, this section 
    `0.0.0-placeholder`, and `"private": true` in `tools/llmtool/npm/package.json`),
    who holds npm publishing rights, and is public npm publication approved (`GO`)?
 3. **TreeGuard pinned version:** Which exact TreeGuard version or commit is
-   pinned for packing in the version 1 npm release?
+   pinned for packing in the version 1 npm release? The Advisor has settled it,
+   see point 4 of the section State and rulings, 2026-12-22.
 4. **Consents and backup scope:** Which per-user record is authoritative for
    user consents and human acceptances, and should `lifecycle backup` and
    `restore` cover `consents/` or `projects/<key>/trust.json` beyond the 12
