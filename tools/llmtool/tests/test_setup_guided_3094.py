@@ -13,7 +13,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from llmtool import cli, doctor, setup_cli, setup_guided, setup_plan
+from llmtool import (
+    cli, doctor, setup_cli, setup_guided, setup_plan, user_config_claude_plan)
 
 READY = doctor.Readiness((), False, 'ready')
 
@@ -392,7 +393,7 @@ class SetupGuidedTests(unittest.TestCase):
                              for role, model in ROLES.items()}
         document['claude_account'] = {
             'config_dir': str(account_dir),
-            'roles': ['claude-developer', 'claude-reviewer', 'claude-debug'],
+            'roles': list(user_config_claude_plan.CLAUDE_ROLES),
         }
         self.assert_files_equal_apply_form(
             json.dumps(document, sort_keys=True).encode('utf-8'))
