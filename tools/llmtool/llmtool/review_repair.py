@@ -2203,6 +2203,11 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
     that claim is the chain's only review repair claim (v91 F1). A manual task
     repair (auto False) keeps D1 and its replay. auto has no effect on a
     test-failure repair.
+
+    A Task of a user's own project gets one repair for each pull request, of
+    the security FAIL at its published head if there is one, else of the formal
+    FAIL, with either value of the formal review setting. A security result
+    that is not recorded yet is recorded here first.
     """
     if completion_test_failure is not None and (
             ci_failure is not None or remote_test_receipt is not None):
@@ -2225,7 +2230,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         try:
             if (test_failure or retry_claim_id is not None or
                     family not in (None, f'pr-{pr_number}') or
-                    kind not in (None, review_classify.KIND_FORMAL) or
+                    (kind is not None and review_classify.classify_kind_word(kind) ==
+                     review_classify.UNKNOWN) or
                     task.get('review_repair_claims') or task.get('merge_attempt') or
                     task_submission_cli._project_repair_member(task, store, executor_task)):
                 _refuse(task_advance.PROJECT_REPAIR_CHAIN_UNSUPPORTED)
@@ -2233,20 +2239,41 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             project_args = {'project': project}
             head = task['published_pr']['head_sha']
             access = task_advance._ProjectReview(project, task, pr_number, head)
-            current = task_advance._head_review_claim(task, pr_number, head)
-            if (not current or current.get('state') != 'COMPLETED' or
-                    current.get('executor_task') != executor_task or
-                    review_classify.classify_stored_verdict(current) != review_classify.WORD_FAIL):
+            current = (None if kind == review_classify.KIND_FORMAL else
+                       task_advance._failed_security_claim(
+                           task, pr_number, head, executor_task, store))
+            if current is not None:
+                kind = review_classify.KIND_SECURITY
+                # Record the result when no advance or review-result did. The
+                # event is written once, so the Task is read and checked again.
+                posted = review_result.record_review_result(
+                    store=store, task_id=task_id, executor_task=executor_task,
+                    pr_number=pr_number, version=review_classify.recorded_version(current),
+                    github_get=access.get, kind=kind)['comment_id']
+                task = store.get(task_id)
+                if (task.get('review_repair_claims') or task.get('merge_attempt') or
+                        task['published_pr']['head_sha'] != head or
+                        task_advance._failed_security_claim(
+                            task, pr_number, head, executor_task, store) != current):
+                    _refuse(task_advance.PROJECT_REPAIR_CHAIN_UNSUPPORTED)
+            elif kind == review_classify.KIND_SECURITY:
                 _refuse('REVIEW_FAIL_EVENT_MISSING')
-            review_result._completed_claim_result(
-                task, current, version=review_classify.recorded_version(current), store=store)
-            posted = task_advance._verified_posted_verdict_id(task, current, access.get)
-            if posted is None:
-                _refuse('PROJECT_REVIEW_POST_UNVERIFIED')
+            else:
+                kind = review_classify.KIND_FORMAL
+                current = task_advance._head_review_claim(task, pr_number, head)
+                if (not current or current.get('state') != 'COMPLETED' or
+                        current.get('executor_task') != executor_task or
+                        review_classify.classify_stored_verdict(current) !=
+                        review_classify.WORD_FAIL):
+                    _refuse('REVIEW_FAIL_EVENT_MISSING')
+                review_result._completed_claim_result(
+                    task, current, version=review_classify.recorded_version(current), store=store)
+                posted = task_advance._verified_posted_verdict_id(task, current, access.get)
+                if posted is None:
+                    _refuse('PROJECT_REVIEW_POST_UNVERIFIED')
         except Exception as exc:
             _refuse(getattr(exc, 'review_repair_code', task_advance.PROJECT_REPAIR_CHAIN_UNSUPPORTED))
         github_get = access.get
-        kind = review_classify.KIND_FORMAL
         auto, auto_review = True, False
     developer = task.get('developer')
     completion = task.get('completion')

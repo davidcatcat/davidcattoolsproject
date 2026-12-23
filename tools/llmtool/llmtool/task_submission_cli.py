@@ -18031,7 +18031,8 @@ def _completion_repair_artifact_segments(task, store, *, executor_task, common_d
 
 
 def _project_repair_enabled(task):
-    return bool(task.get('project_id') and formal_review_setting.required())
+    """True for a Task of a user's own project, whatever the formal review setting."""
+    return bool(task.get('project_id'))
 
 
 def _project_repair_member(task, store, executor_task):
@@ -18053,15 +18054,28 @@ def _project_repair_member(task, store, executor_task):
     claim = claims[0]
     number = task['published_pr']['pr']
     failed = claim['head_sha']
-    review = task_advance._head_review_claim(task, number, failed)
+    # The version names the kind of the failed review: a security review from 91 on.
+    version = review_classify.recorded_version(claim)
+    security = review_classify.classify_version_space(
+        {'review_kind': review_classify.KIND_FORMAL,
+         'version': version}) == review_classify.KIND_SECURITY
+    if security:
+        # Its result is read from the stored claim, with no comment id (0).
+        review = task_advance._failed_security_claim(
+            task, number, failed, executor_task, store)
+        failed_review = review is not None and claim.get('comment_id') == 0
+    else:
+        review = task_advance._head_review_claim(task, number, failed)
+        failed_review = (
+            review_classify.classify_stored_verdict(review) == review_classify.WORD_FAIL and
+            bool(claim.get('comment_id')))
     if (claim.get('pr') != number or claim.get('executor_task') != executor_task or
             claim.get('attempt') != 1 or claim.get('state') != 'DISPATCHED' or
-            claim.get('family') != f'pr-{number}' or not claim.get('comment_id') or
+            claim.get('family') != f'pr-{number}' or not failed_review or
             not re.fullmatch(r'[0-9a-f]{40}', failed) or
             review is None or review.get('state') != 'COMPLETED' or
             review.get('executor_task') != executor_task or
-            review_classify.classify_stored_verdict(review) != review_classify.WORD_FAIL or
-            review_classify.recorded_version(review) != review_classify.recorded_version(claim)):
+            review_classify.recorded_version(review) != version):
         _artifact_chain_invalid()
     member = store.get(claim['repair_task_id'])
     if (member.get('task_id') != claim['repair_task_id'] or
@@ -18126,7 +18140,8 @@ def _repair_head_admitted(task, store, evidence, *, executor_task, head,
         if project_mode is None:
             project_mode = _result_project_mode(task, executor_task,
                                                 evidence.get('common_dir'))
-        if project_mode and formal_review_setting.required():
+        if project_mode and (task.get('review_repair_claims') or
+                             formal_review_setting.required()):
             from . import task_advance
             project = task_advance._project_mode(task)
             member = _project_repair_member(task, store, executor_task)
@@ -18189,7 +18204,8 @@ def result_head_admitted(task, store, evidence, *, executor_task, root, recorded
         return False
     if project_mode:
         if _project_repair_enabled(task) and (
-                task.get('review_repair_claims') or task.get('continues')):
+                task.get('review_repair_claims') or
+                (task.get('continues') and formal_review_setting.required())):
             return _repair_head_admitted(task, store, evidence, executor_task=executor_task,
                                          head=head, project_mode=True)
         # #4478 row C6: the same admission with the main commit never fetched.
