@@ -1,13 +1,13 @@
 # A13.7 R2 Run Sheet: several AIs, remote Developer host, GitHub checks, second project
 
-**Procedure only. This sheet allows no run, install, pack, external repository write or publication by itself, no run with this sheet is recorded yet, and R1 must be completed first.** It follows R2 of the [A13.7 acceptance plan](../design/a13-7-acceptance-plan-draft.md#r2--several-ais-remote-developer-host-github-checks-second-project) and uses [the run evidence check guide](./a13-run-evidence-check.md). Read files decide only what they show; anything else is marked **UNKNOWN**. Steps that need a person at a terminal are marked **Person at a terminal**. What is refused on this Task's source is marked **WAITING** and no run is claimed for it.
+**Procedure only. This sheet allows no run, install, pack, external repository write or publication by itself, no run with this sheet is recorded yet, and R1 is done ([issue #2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)).** It follows R2 of the [A13.7 acceptance plan](../design/a13-7-acceptance-plan-draft.md#r2--several-ais-remote-developer-host-github-checks-second-project) and uses [the run evidence check guide](./a13-run-evidence-check.md). Read files decide only what they show; anything else is marked **UNKNOWN**. Steps that need a person at a terminal are marked **Person at a terminal**. What is refused on this Task's source is marked **WAITING** and no run is claimed for it.
 
 ## Prepared before the start
 
-- **R1 completed first:** R2 runs alongside R1's already registered project (`<first-project-key>`), using the same clean user home `<home>` and the same GitHub AI account.
+- **R1 completed first:** R2 runs alongside R1's already registered project (`<first-project-key>`, which keeps its own local check from R1), using the same clean user home `<home>` and the same GitHub AI account.
 - **Second project:** a new small private repository made only for R2, authorized for registering, publishing and merging by the Owner's 2026-12-23 answers after the PM confirms its name, place and push/merge rights with the Owner before creation. The real repository name is not written here; use `<second-repo>` in records.
 - **Shared GitHub sign-in:** both projects use the same GitHub account (`<home>/.config/llmtool/owner-anchors.json` with mode `0600` and `<home>/.config/gh-ai` signed in via `GH_CONFIG_DIR="$HOME/.config/gh-ai" gh auth login`, **Person at a terminal**).
-- **Several AIs and remote Developer hosts:** AI CLIs (`claude`, `opencode`, `agy`, `codex`) on `PATH` and signed in by the **Person at a terminal** on each machine where they run ([AI program sign-in](./ai-program-sign-in.md)); a remote Developer host with two places (`remote-a-1`, `remote-a-2`) and a second host (`remote-b`).
+- **Several AIs and remote Developer hosts:** in this run, the first project uses `claude` as Developer and `codex` as Reviewer, and the second project uses `opencode` as Developer and `claude` as Reviewer; therefore `claude`, `codex`, and `opencode` are on `PATH` and signed in beforehand by the **Person at a terminal** ([AI program sign-in](./ai-program-sign-in.md)). Remote Developer hosts remain **WAITING** below.
 - **Remote-host status on this Task's source (checked in `tools/llmtool/llmtool/task_submission_cli.py`):**
   - `claude` and `opencode` refuse any project Task when a remote host is named in `places.json` / `deployment.json` with `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` (`_refuse_project_remote_claude_at_delegate`, `_refuse_project_remote_claude`, `_refuse_project_remote_opencode_at_delegate`).
   - `agy` (`run_task_agy_delegate`), `codex` (`run_task_codex_delegate`) and `gw-agent` (`run_task_gw_agent_delegate`) run locally only and have no remote Developer host runner in `task_submission_cli.py` (`gw-agent` also remains `PAUSED` in version 1).
@@ -15,7 +15,7 @@
 
 ### Prepared setup input (`user-config-r2.json`, synthetic values only)
 
-Accepted by `user_config_plan.py` (`INPUT_DECLARATION`, `_check_document`), `user_config_places_plan.py` (`plan_extra_files`), `place_catalogue.py` (`check_planned_catalogue`), and `deployment_setting.py` (`check_planned_deployment`). This configures `agy`, `claude` and `opencode`, all five Reviewer and Debug roles, a `places.json` with a local place (`local-mac`), one remote host (`remote-a.example`) having **two places** (`remote-a-1`, `remote-a-2`), and a **second host** (`remote-b.example`, place `remote-b`), plus `deployment.json`:
+Accepted by `user_config_plan.py` (`INPUT_DECLARATION`, `_check_document`), `user_config_places_plan.py` (`plan_extra_files`), `place_catalogue.py` (`check_planned_catalogue`), `deployment_setting.py` (`check_planned_deployment`, which knows `agy` rather than `agy-developer`), and `user_config_claude_plan.py` (`check_section`, `planned_document`). This configures `agy`, `claude` and `opencode`, all five Reviewer and Debug roles, `single_ai_mode` (`false`), `formal_review` (`required`, because this run shows a review by another AI), `claude_account`, and a `places.json` and `deployment.json` with one local place (`local-mac`, the user's own Mac) for `claude-developer`, `opencode-developer`, and `agy` with no `commands` entry and no remote host. No remote host is in this input because `task_submission_cli.py` (`_refuse_project_remote_claude_at_delegate`, `_refuse_project_remote_claude`, `_refuse_project_remote_opencode_at_delegate`) refuses a project Task with `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` as soon as a host is named for Claude or OpenCode, and `agy`, `codex`, and `gw-agent` have no remote Developer host runner; therefore the parts on a remote Developer stay **WAITING**.
 
 ```json
 {
@@ -60,6 +60,8 @@ Accepted by `user_config_plan.py` (`INPUT_DECLARATION`, `_check_document`), `use
       "default_model": "claude-example"
     }
   },
+  "single_ai_mode": false,
+  "formal_review": "required",
   "places": {
     "places": [
       {
@@ -88,109 +90,33 @@ Accepted by `user_config_plan.py` (`INPUT_DECLARATION`, `_check_document`), `use
             "confinement": "place"
           }
         }
-      },
-      {
-        "id": "remote-a-1",
-        "kind": "ssh",
-        "host": "remote-a.example",
-        "user": "example-user",
-        "repo_path": "/srv/example/repo-1",
-        "python": "/usr/bin/python3",
-        "capacity": 1,
-        "routes": {
-          "claude": {
-            "executable": "/usr/local/bin/claude",
-            "signin": "/srv/example/claude-config-1",
-            "confinement": "place"
-          },
-          "opencode": {
-            "executable": "/usr/local/bin/opencode",
-            "signin": "/srv/example/slot-1/opencode",
-            "confinement": "place"
-          }
-        }
-      },
-      {
-        "id": "remote-a-2",
-        "kind": "ssh",
-        "host": "remote-a.example",
-        "user": "example-user",
-        "repo_path": "/srv/example/repo-2",
-        "python": "/usr/bin/python3",
-        "capacity": 1,
-        "routes": {
-          "claude": {
-            "executable": "/usr/local/bin/claude",
-            "signin": "/srv/example/claude-config-2",
-            "confinement": "place"
-          },
-          "opencode": {
-            "executable": "/srv/example/slot-2/opencode",
-            "signin": "/srv/example/slot-2/opencode",
-            "confinement": "place"
-          }
-        }
-      },
-      {
-        "id": "remote-b",
-        "kind": "ssh",
-        "host": "remote-b.example",
-        "user": "example-user",
-        "repo_path": "/srv/example/repo-b",
-        "python": "/usr/bin/python3",
-        "capacity": 1,
-        "routes": {
-          "claude": {
-            "executable": "/usr/local/bin/claude",
-            "signin": "/srv/example/claude-config-b",
-            "confinement": "place"
-          },
-          "opencode": {
-            "executable": "/usr/local/bin/opencode",
-            "signin": "/srv/example/slot-b/opencode",
-            "confinement": "place"
-          }
-        }
       }
     ]
   },
   "deployment": {
     "roles": {
       "claude-developer": {
-        "places": ["remote-a-1", "remote-a-2"],
-        "overflow": "remote-b",
-        "commands": {
-          "remote-a-1": "on",
-          "remote-a-2": "on",
-          "remote-b": "on"
-        },
-        "command_network_accepted": ["remote-a-1", "remote-a-2", "remote-b"]
-      },
-      "opencode-developer": {
-        "places": ["remote-a-1", "remote-a-2"],
-        "overflow": "remote-b",
-        "commands": {
-          "remote-a-1": "on",
-          "remote-a-2": "on",
-          "remote-b": "on"
-        },
-        "command_network_accepted": ["remote-a-1", "remote-a-2", "remote-b"]
-      },
-      "agy-developer": {
         "places": ["local-mac"]
       },
-      "codex-developer": {
+      "opencode-developer": {
+        "places": ["local-mac"]
+      },
+      "agy": {
         "places": ["local-mac"]
       }
     },
     "tests": {}
+  },
+  "claude_account": {
+    "config_dir": "/path/to/private/claude-config",
+    "roles": ["claude-developer", "claude-reviewer"]
   }
 }
 ```
 
 ### Prepared second-project config (`project-config-r2.json`, synthetic values only)
 
-Accepted by `project_register_plan.py` (`CONFIG_FIELDS`, `build_register_plan`), `project_trust_schema.py` (`validate_project_trust`), and `project_checks.py` (`validate_project_checks`, `_covered_github_checks`). Put this file outside `canonical_root` and `workspace_root` with mode `0600`. The three root directories must already exist and be owned by you (`0700`, non-symlink), with `tasks_root` a strict child of `workspace_root` and disjoint from R1's project roots:
+Accepted by `project_register_plan.py` (`CONFIG_FIELDS`, `build_register_plan`), `project_trust_schema.py` (`validate_project_trust`), and `project_checks.py` (`validate_project_checks`, `_covered_github_checks`). Put this file outside `canonical_root` and `workspace_root` with mode `0600`. The three root directories must already exist and be owned by you (`0700`, non-symlink), with `tasks_root` a strict child of `workspace_root` and disjoint from R1's project roots. A `local` check is needed alongside the `github` check because `publish_checks` in `project_check_step.py` refuses a project with `github` checks alone before the push, so `task advance` would answer `PROJECT_DECLARED_CHECKS_REFUSED`.
 
 ```json
 {
@@ -233,6 +159,11 @@ Accepted by `project_register_plan.py` (`CONFIG_FIELDS`, `build_register_plan`),
   },
   "checks": [
     {
+      "name": "example-local-check",
+      "mode": "local",
+      "command": ["/usr/local/bin/node", "--test", "test/example.test.js"]
+    },
+    {
       "name": "example-github-check",
       "mode": "github",
       "github_check": "example-github-check",
@@ -252,7 +183,7 @@ Accepted by `project_register_plan.py` (`CONFIG_FIELDS`, `build_register_plan`),
 **What the second repository needs for the GitHub check (`project_checks.py` `_covered_github_checks`):**
 
 - A GitHub Actions workflow file at `.github/workflows/ci.yml` on `main` (matching `ci_trust.workflows[0].path`).
-- The workflow runs via GitHub Actions (`github_actions_app_id: 15368`) on a GitHub-hosted runner matching `runner_labels` (`ubuntu-latest`), triggers on `pull_request` for the exact PR head, and reports a check run named `example-github-check` (matching `ci_trust.workflows[0].code_check` and `checks[0].github_check`).
+- The workflow runs via GitHub Actions (`github_actions_app_id: 15368`) on a GitHub-hosted runner matching `runner_labels` (`ubuntu-latest`), triggers on `pull_request` for the exact PR head, and reports a check run named `example-github-check` (matching `ci_trust.workflows[0].code_check` and `checks[1].github_check`).
 - An open Issue `<issue-number>` with the same Issue number in both R1's repository and the second repository.
 
 ---
@@ -273,9 +204,9 @@ llmtool roles
 - **Expected answers:**
   - `setup --plan` exits `0` with `appliable=yes` and `plan_digest=<digest>` (validating `places.json` and `deployment.json` with no writes).
   - `setup --apply` exits `0` with `step=user_config result=applied` (and any requested `data_directories` step applied). All Workers in `worker-dispatch.json` remain `PAUSED` until the user explicitly enables own Workers in local settings.
-  - `llmtool doctor` exits `0` with `overall=ready` (when prerequisites are met), `GITHUB_IDENTITY_OK`, `GH_AUTH_OK`, and `remote_claude_cli=...` / `remote_opencode_cli=...` host lines (read-only).
+  - `llmtool doctor` exits `0` with no failed required component, `GITHUB_IDENTITY_OK`, and `GH_AUTH_OK` (read-only).
   - `llmtool roles` prints one tab-separated line per role; `agy-developer`, `claude-developer`, and all five Reviewer/Debug roles resolve (`gw-agent-developer` still prints `ERROR	ROUTE_CONFIG_INVALID` when no `gw-agent` route is configured, so `llmtool roles` exits `1` unless all roles resolve).
-- **Record:** commands, exit statuses, non-secret `step=...`, `readiness=...`, `remote_*_cli=...`, and role lines (redact any private paths or account names).
+- **Record:** commands, exit statuses, non-secret `step=...`, `readiness=...`, and role lines (redact any private paths or account names).
 
 ### Step 2 — Register the second project and list both projects
 
@@ -305,34 +236,36 @@ llmtool project list
 
 ### Step 3 — Start Tasks on both projects concurrently with equal Issue and branch numbers
 
-Run each project in its own process with `LLMTOOL_PROJECT` set to that project's key. Start the second Task **before the first Task is merged**, using the **same `<issue-number>`** and **same `<branch-name>`**, and distinct worktree names `<worktree-1>` and `<worktree-2>`.
+Before starting Tasks, edit `<home>/.config/llmtool/worker-dispatch.json` to set `claude-developer` and `opencode-developer` to `ALLOWED` (as a local user setting, with `"decided_by": "User"` and `"evidence": "local-setting"`), then run `llmtool doctor` to confirm no failed required component.
 
-**First project (`<first-project-key>`):**
+Run each project in its own process with `LLMTOOL_PROJECT` set to that project's key, and run the Task commands from `llmtool task record-pm` on inside a Claude Code session (as [Your first project Task](./a13-first-project-task.md) describes; `pm_caller.py` `resolve_caller_session` reads `CLAUDE_CODE_SESSION_ID`), starting one session for each project in its checkout (`CLAUDE_CONFIG_DIR=/path/to/private/claude-config claude`). Start the second Task **before the first Task is merged**, using the **same `<issue-number>`** and **same `<branch-name>`**, and distinct worktree names `<worktree-1>` and `<worktree-2>`.
+
+**First project (`<first-project-key>`, Developer `claude`, Reviewer `codex`; keeps its own local check from R1):**
 
 ```sh
-LLMTOOL_PROJECT=<first-project-key> llmtool task record-pm --stdin-json --issue <issue-number> --pm-session-id <pm-session-id> < <spec-file-1>
+LLMTOOL_PROJECT=<first-project-key> llmtool task record-pm --stdin-json --issue <issue-number> --pm-session-id "$CLAUDE_CODE_SESSION_ID" < <spec-file-1>
 git -C <first-canonical-root> fetch origin main
-LLMTOOL_PROJECT=<first-project-key> llmtool project worktree <first-project-key> --name <worktree-1> --route <developer-route-1> --branch <branch-name> --base-sha <first-main-sha>
+LLMTOOL_PROJECT=<first-project-key> llmtool project worktree <first-project-key> --name <worktree-1> --route claude-developer --branch <branch-name> --base-sha <first-main-sha>
 ```
 
-From inside `<worktree-1>`:
+From inside `<worktree-1>` (in the first project's Claude Code session):
 
 ```sh
-LLMTOOL_PROJECT=<first-project-key> llmtool task delegate <first-task-id> --provider <developer-route-1> --mode direct --pm-session <pm-session-id> --selection-source PM --executor-task <worktree-1> --read-path <path-1> --write-path <path-1> --acceptance "<acceptance-1>" --egress-basis "<egress-basis-1>"
+LLMTOOL_PROJECT=<first-project-key> llmtool task delegate <first-task-id> --provider claude --mode direct --selection-source PM --executor-task <worktree-1> --read-path <path-1> --write-path <path-1> --acceptance "<acceptance-1>" --egress-basis "<egress-basis-1>"
 ```
 
-**Second project (`<second-project-key>`, started before `<first-task-id>` merges):**
+**Second project (`<second-project-key>`, Developer `opencode`, Reviewer `claude`, started before `<first-task-id>` merges):**
 
 ```sh
-LLMTOOL_PROJECT=<second-project-key> llmtool task record-pm --stdin-json --issue <issue-number> --pm-session-id <pm-session-id> < <spec-file-2>
+LLMTOOL_PROJECT=<second-project-key> llmtool task record-pm --stdin-json --issue <issue-number> --pm-session-id "$CLAUDE_CODE_SESSION_ID" < <spec-file-2>
 git -C <second-canonical-root> fetch origin main
-LLMTOOL_PROJECT=<second-project-key> llmtool project worktree <second-project-key> --name <worktree-2> --route <developer-route-2> --branch <branch-name> --base-sha <second-main-sha>
+LLMTOOL_PROJECT=<second-project-key> llmtool project worktree <second-project-key> --name <worktree-2> --route opencode-developer --branch <branch-name> --base-sha <second-main-sha>
 ```
 
-From inside `<worktree-2>`:
+From inside `<worktree-2>` (in the second project's Claude Code session):
 
 ```sh
-LLMTOOL_PROJECT=<second-project-key> llmtool task delegate <second-task-id> --provider <developer-route-2> --mode direct --pm-session <pm-session-id> --selection-source PM --executor-task <worktree-2> --read-path <path-2> --write-path <path-2> --acceptance "<acceptance-2>" --egress-basis "<egress-basis-2>"
+LLMTOOL_PROJECT=<second-project-key> llmtool task delegate <second-task-id> --provider opencode --mode direct --selection-source PM --executor-task <worktree-2> --read-path <path-2> --write-path <path-2> --acceptance "<acceptance-2>" --egress-basis "<egress-basis-2>"
 ```
 
 - **Expected answers:**
@@ -427,8 +360,8 @@ Write only placeholders, command names with private values redacted, exit status
 
 | Item / Step | Expected / Target | Recorded result |
 | --- | --- | --- |
-| Run metadata (`main` commit, platform, start/end times, `<first-project-key>`, `<second-project-key>`) | R1 completed first; same GitHub AI account; second repo confirmed with Owner | `NOT_RUN` |
-| Step 1 — `setup --plan/--apply`, `doctor`, `roles`, sign-ins (Person at a terminal) | `setup` `result=applied`; `doctor` ready; `roles` resolved | `NOT_RUN` |
+| Run metadata (`main` commit, platform, start/end times, `<first-project-key>`, `<second-project-key>`) | R1 done ([issue #2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)); same GitHub AI account; second repo confirmed with Owner | `NOT_RUN` |
+| Step 1 — `setup --plan/--apply`, `doctor`, `roles`, sign-ins (Person at a terminal) | `setup` `result=applied`; `doctor` no failed required component; `roles` resolved | `NOT_RUN` |
 | Step 2 — `project register`, `consent grant/show` (Person at a terminal), `project list` | Both projects listed in separate non-overlapping folders | `NOT_RUN` |
 | Step 3 — Concurrent Tasks (`<first-task-id>`, `<second-task-id>`) with equal `<issue-number>` & `<branch-name>` | Second Task started before first merged; no cross-project mixing | `NOT_RUN` |
 | Step 3 — Remote Developer host execution (`claude` / `opencode` / `agy` / `codex`) | **WAITING** (`PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` for project Tasks on remote `claude`/`opencode`; no remote runner for `agy`/`codex`/`gw-agent`) | `WAITING` |
