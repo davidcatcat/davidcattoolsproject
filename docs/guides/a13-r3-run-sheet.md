@@ -8,7 +8,7 @@
 - Python 3.9 or newer, Node.js 20 or newer and npm on `PATH` (the package manifest requires Node.js `>=20`; clean-machine prerequisites are in [the clean-machine check guide](./a13-4-clean-machine-check.md#rules-before-you-start)).
 - A source checkout of `llmtool` outside `<home>` at exact full commits `<old-commit>` and `<new-commit>`, and a PyYAML 6 source archive `<pyyaml-archive>` with the sha256 `<pyyaml-sha256>` published for that archive. No account, host or private path from the run enters the record.
 - An authorized external repository `<repo>` and the GitHub sign-in it needs, **Person at a terminal**, prepared as [the install guide describes](./a13-install-guide-draft.md#set-up-your-github-logins-and-ai-sign-in). Prepare a strict JSON `<user-config-file>` with synthetic values as in [clean-machine Step 2a](./a13-4-clean-machine-check.md#2a-preview-the-plan---plan), a synthetic project key `<project-key>`, and a strict JSON `<project-config-file>` for that key as in [install guide Step 6](./a13-install-guide-draft.md#step-6-register-a-project). Use the home-default configuration directory `<home>/.config/llmtool` (do not set `XDG_CONFIG_HOME`) so the restore project-list rule below can apply.
-- For the remote test path, the Advisor ruling requires a user-owned host reached over SSH and a user `ssh` place in `places.json` ([remote mode options](../design/a13-2-remote-mode-options.md#5-advisor-ruling-2026-12-23)). The per-project setting, its reader, the runner and the remote test provider are not on `main`; their exact values and commands are **UNKNOWN** (Step 2).
+- For the remote test path, the Advisor ruling requires a user-owned host reached over SSH and a user `ssh` place in `places.json` ([remote mode options](../design/a13-2-remote-mode-options.md#5-advisor-ruling-2026-12-23)). The per-project setting and its reader are on `main`; the runner and the remote test provider are not, so their exact commands are **UNKNOWN** (Step 2).
 - An unfinished Task record is needed to show that update, restore and uninstall keep an unfinished Task. If the project already has one, note its record path and name as `<task-record>` before Step 3. The read pages show no command that creates an unfinished Task without running a real Issue, and Step 2 is waiting; if none is present, record it as `absent` throughout and state that this preservation check was not exercised (**UNKNOWN**).
 
 ### Two packages with different versions, without publication
@@ -51,7 +51,7 @@ npm pack <new-tree>
 
 ### Step 1 — Pack, install and set up with the remote test back end
 
-The pack is prepared above; the remote test setting is **WAITING** because no setting schema or command for it is on `main`. Do only the install, setup, registration and consent parts on `main`; do not invent a remote setting.
+The pack is prepared above; the remote test setting is **WAITING** because no command on `main` configures it or runs remote checks. Do only the install, setup, registration and consent parts on `main`; do not invent a remote setting command.
 
 ```sh
 npm install --global --prefix <home>/<prefix> <old-tarball>
@@ -85,7 +85,7 @@ This finishes the executable part of Step 1. The remote test back end itself is 
 
 ### Step 2 — Run one real Issue to a merged PR with the remote test back end
 
-**WAITING. No run is recorded here, and no command is written for this step** because the required setting and runner are not on `main`.
+**WAITING. No run is recorded here, and no command is written for this step** because the command that configures the setting and the runner are not on `main`.
 
 What the [Advisor ruling](../design/a13-2-remote-mode-options.md#5-advisor-ruling-2026-12-23) settles:
 
@@ -98,7 +98,7 @@ What the code on `main` does now:
 
 - `project_checks.validate_project_checks`, `execution_mode`, `evidence_binding` and the merge-gate configuration accept `mode: "remote"` with `command` and the `remote` execution mode.
 - `task_advance._declared_checks` refuses a project that declares a `remote` check with `PROJECT_DECLARED_CHECKS_REFUSED`; `project_check_step.publish_checks` and `check_evidence_assembly._assemble` refuse non-`local`/`github` checks with `CHECK_EVIDENCE_KIND_UNDECIDED`.
-- Not on `main`: the per-user setting and its reader, the runner (`remote_check_runner.py` is an unmerged piece), the step that runs the checks and stores their results, the merge-decision reader for stored `remote` results, the removal of the `remote` refusal in `task_advance`, and the setup/doctor wiring.
+- The per-user setting and its reader (`remote_check_setting.py` `read_remote_check_setting`) are on `main`. Not on `main`: the runner (`remote_check_runner.py` is an unmerged piece), the step that runs the checks and stores their results, the merge-decision reader for stored `remote` results, the removal of the `remote` refusal in `task_advance`, and the setup/doctor wiring.
 
 Record this step as **WAITING**; an absence of a command here is deliberate, not a missing instruction. The remote test provider is **UNKNOWN**.
 
@@ -121,7 +121,7 @@ llmtool project list
 **Expected answers:**
 
 - `lifecycle inventory` exits `0` and lists one line per per-user file with name, path (redact in the record), state and integer `schema_version` when versioned, plus `config_dir_agreement: AGREE`; it prints no file content.
-- `lifecycle backup` exits `0` and prints the new folder path `<backup-dir>` under `<home>/.config/llmtool/lifecycle-backups/<unique-name>`. The backup set has directories `0700`, files `0600`, and `manifest.json` plus the present files among the 12: `config.yaml`, `worker-dispatch.json`, `developer-routes.json`, `single-ai-mode.json`, `places.json`, `deployment.json`, `registry.json`, `owner-anchors.json`, `reviewers.json`, `formal-review.json`, `validated-read-cache.json`, `gateway-profiles.json`. It holds no project-folder trust, consent, acceptance, Task record or state file. An unreadable or refused source exits `1` with `BACKUP_SOURCE_INVALID` and writes nothing.
+- `lifecycle backup` exits `0` and prints the new folder path `<backup-dir>` under `<home>/.config/llmtool/lifecycle-backups/<unique-name>`. The backup set has directories `0700`, files `0600`, and `manifest.json` plus the present files among the 13: `config.yaml`, `worker-dispatch.json`, `developer-routes.json`, `single-ai-mode.json`, `places.json`, `deployment.json`, `registry.json`, `owner-anchors.json`, `reviewers.json`, `formal-review.json`, `validated-read-cache.json`, `gateway-profiles.json`, `remote-checks.json`. It holds no project-folder trust, consent, acceptance, Task record or state file. An unreadable or refused source exits `1` with `BACKUP_SOURCE_INVALID` and writes nothing.
 - `lifecycle check <backup-dir>` exits `0` and prints `OK`; any fixed code (`BACKUP_DIR_INVALID`, `MANIFEST_MISSING`, `MANIFEST_INVALID`, `FILE_MISSING`, `FILE_INVALID`, `FILE_SIZE_MISMATCH`, `FILE_DIGEST_MISMATCH`, `EXTRA_FILE`) exits `1`; stop and record that failure.
 - The first `llmtool uninstall-report` exits `0`, shows the older package version (`<old-version>` when the packed project versions differ) and `install state: installed artifact (verified)`.
 - The `npm install --global --prefix` command exits `0`, installs the newer complete package into the same per-user prefix, and changes only the package tree and its `bin` link; with the manifest on `main` (no `scripts`) it runs no package script and leaves every per-user file untouched. Another commit's scripts are **UNKNOWN**. Exact npm output text is **UNKNOWN**.
@@ -168,10 +168,10 @@ llmtool project list
 
 - `npm install` exits `0`, replaces the package tree and command link with the earlier package, and leaves per-user files untouched. With the manifest on `main` (no `scripts`) it runs no package script; another commit's scripts are **UNKNOWN**. `uninstall-report` shows `<old-version>` and `install state: installed artifact (verified)`.
 - `lifecycle check <backup-dir>` exits `0` and prints `OK`; on any fixed failure code (exit `1`) stop and do not restore.
-- `lifecycle restore <backup-dir>` exits `0` and first prints the path of the new pre-restore backup set it creates (`<pre-restore-backup-dir>`); it then restores every per-user file listed in the backup manifest atomically with mode `0600`. If the manifest does not list any of the last four files (`reviewers.json`, `formal-review.json`, `validated-read-cache.json`, `gateway-profiles.json`), those four are left as they are.
+- `lifecycle restore <backup-dir>` exits `0` and first prints the path of the new pre-restore backup set it creates (`<pre-restore-backup-dir>`); it then restores every per-user file listed in the backup manifest atomically with mode `0600`. If the manifest does not list any of the last five files (`reviewers.json`, `formal-review.json`, `validated-read-cache.json`, `gateway-profiles.json`, `remote-checks.json`), those five are left as they are.
 - The list-of-projects line: when the config directory is the home default, the present `registry.json` is readable, names at least one project, and differs from the backup set's `registry.json`, restore keeps the present `registry.json` and prints one more line: `the list of projects was kept`. Otherwise it restores `registry.json` and prints no such line. Record whether the line appeared; to observe it, the present registry must differ from the backup (for example a project registered after the backup).
 - What restore leaves: it never deletes or writes files outside the manifest, earlier backup sets, `<home>/.config/llmtool/projects/<project-key>/` trust files, `consents/`, `acceptances/`, Task records or `<home>/.local/state/llmtool` state. It never writes legacy `trust.json` when it is not in the manifest. An invalid source or a restore failure exits `1` with `RESTORE_SOURCE_INVALID` or the fixed `LLMTOOL_ARTIFACT_*` gate code and changes nothing.
-- `doctor`, `lifecycle inventory` and `project list` succeed after restore. The 12 restored files match the backup digests (except a kept `registry.json`, which matches the state just before restore); project trust, consents, acceptances and any unfinished Task record have the same digests as before. Fill the record table.
+- `doctor`, `lifecycle inventory` and `project list` succeed after restore. The 13 restored files match the backup digests (except a kept `registry.json`, which matches the state just before restore); project trust, consents, acceptances and any unfinished Task record have the same digests as before. Fill the record table.
 
 ### Step 6 — Run `uninstall-report`, uninstall the package and check what stays
 
@@ -184,7 +184,7 @@ test ! -e <home>/<prefix>/bin/llmtool
 
 Here `<PACKAGE_NAME>` is the name in the packed `package.json` (on `main`, `llmtool-placeholder`); the released package name is **UNKNOWN**.
 
-**Before uninstall:** run `llmtool uninstall-report` and keep its non-secret output with paths replaced by placeholders. It exits `0` and prints `llmtool version: <version>`, `install state: installed artifact (verified)`, one line for each standard data directory (`config`, `project_registry`, `task_store`, `diagnostics`) with `present` or `absent`, one line for each of the 12 per-user files plus any legacy `trust.json` (name, path, state and schema version only), the metadata location line, and the closing line `npm uninstall removes only the llmtool package tree and its command link; every item listed above is kept. Nothing was changed.` It prints no file content and changes nothing.
+**Before uninstall:** run `llmtool uninstall-report` and keep its non-secret output with paths replaced by placeholders. It exits `0` and prints `llmtool version: <version>`, `install state: installed artifact (verified)`, one line for each standard data directory (`config`, `project_registry`, `task_store`, `diagnostics`) with `present` or `absent`, one line for each of the 13 per-user files plus any legacy `trust.json` (name, path, state and schema version only), the metadata location line, and the closing line `npm uninstall removes only the llmtool package tree and its command link; every item listed above is kept. Nothing was changed.` It prints no file content and changes nothing.
 
 **By hand before uninstall:** the report on `main` does not name the folders of projects, consents and acceptances. Inspect these by hand and record only names, presence and SHA-256 digests (never content): `<home>/.config/llmtool/projects/` (including `<project-key>/trust.json`), `<home>/.config/llmtool/consents/` (`<project-key>.json`), `<home>/.config/llmtool/acceptances/` (`<project-key>/<head>.json`, if present), and the unfinished Task record if present. Also note `config`, `project_registry`, `task_store` and `diagnostics` directories.
 
@@ -209,6 +209,7 @@ Write only placeholders, command names with private values redacted, exit status
 | `formal-review.json` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` |
 | `validated-read-cache.json` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` |
 | `gateway-profiles.json` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` |
+| `remote-checks.json` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` |
 | `projects/<project-key>/trust.json` (registered project) | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` |
 | `projects/<project-key>/trust.previous.json` (if present) | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` |
 | `consents/<project-key>.json` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` |
