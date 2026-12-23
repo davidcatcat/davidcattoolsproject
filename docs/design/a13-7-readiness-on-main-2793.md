@@ -403,13 +403,37 @@ Where it differs from the text above, this section applies.
 ## Stops now, 2026-12-23
 
 This section updates [State on main, 2026-12-23](#state-on-main-2026-12-23)
-against this Task's source (`4c2c0a24`),
+against this Task's source (`58a4cca3`),
 [A13.4 own-checkout needs](a13-4-own-checkout-needs-2793.md) and
 [A13.4 installed-copy card pin and receipt](a13-4-installed-receipt-design-2793.md).
 Code that is not on `main` is marked **not on main** without a pull request
 number, date or merge order.
 
 ### R1
+
+**Gone since `State on main, 2026-12-23`:**
+
+- The gate that refused every Worker in an installed copy without llmtool's
+  own trust file, merged by pull request 4882 (merge `eefe9ca4`):
+  `worker_dispatch.py` `_reference_patterns_for_layout()` returns no policy
+  link patterns when that file is missing in an installed copy and
+  `_parse_policy()` decides the policy without them.
+- The command that makes the worktree of a project Task, merged by pull request
+  4886 (merge `67f10819`): `project_cli.py` `add_project_parser()` adds the
+  `project worktree` action and `run_project_worktree()` runs it; `cli.py`
+  `main()` dispatches it.
+- The worktree script that asked for llmtool's own trust file, merged by pull
+  request 4889 (merge `ac3c25f0`): `scripts/d6_worktree_lifecycle.py`
+  `_own_trust_for_project()` and `_selected_project()` use the project's trust
+  alone in an installed copy (`_running_copy_is_installed()` decides it).
+- **TreeGuard lookup is no stop:** a tree packed from main `8b5830b8` on
+  2026-12-23 holds TreeGuard in `python/treeguard`, the folder that
+  `OWN_TREEGUARD_ROOT` of the packed `scripts/d6_worktree_lifecycle.py` names;
+  no installed copy has run it yet.
+
+The dedicated single-project installed-tree end-to-end guide remains **open**.
+
+**Still missing for R1:**
 
 1. **Code (not on main):**
    - **Verified-package detector (`card_source.py` / `running_source()`):**
@@ -433,25 +457,6 @@ number, date or merge order.
      receipts in `skill_ledger.py`, needs Piece A, the verified-package
      detector and package card building) → Piece C (`_developer_card_prefix()`
      and `_record_skill_delivery()` in `task_submission_cli.py`, needs Piece B).
-   - **No-`trust.json` Worker dispatch and worktree/TreeGuard lookup:**
-     `worker_dispatch.py` (`_dispatch_repository()` →
-     `_own_repository_config()` → `load_own_repository_trust()`) still reads
-     `trust.json` when `LLMTOOL_PROJECT` is set, refusing every Worker at
-     **Step 7** (`WORKER_REPOSITORY_CONFIG_INVALID`). Needs `_installed_layout()`
-     (already on `main`) so an installed copy in project mode does not require
-     `trust.json`. Separately, `scripts/d6_worktree_lifecycle.py`
-     (`_selected_project()` → `_refuse_own_repository()` → `_load_trust()`,
-     `_own_treeguard_root()`, `_treeguard_modules()`) still reads `trust.json`
-     and `OWN_TREEGUARD_ROOT`, blocking project worktree creation and cleanup at
-     **Step 7** (and Reviewer D6 creation if review runs). Needs the
-     verified-package detector (and packed `treeguard/`, already on `main`).
-     (`task_submission_cli.py` `_bind_codex_native_session()` is for `agy` and
-     `opencode`, not Claude-only R1.)
-   - **Installed-copy command to create a project Task's worktree (`cli.py`):**
-     needed at **Step 7** (and any Task worktree creation in Steps 5–7);
-     depends on `d6_worktree_lifecycle.py` working without `trust.json` or
-     `OWN_TREEGUARD_ROOT` in an installed copy. The dedicated single-project
-     installed-tree end-to-end guide follows this piece and remains **open**.
    - **Reviewer and Debug cards and rules (`build_tree.py`,
      `own_repository_rules.py`, `skill_manifest.py`, `review_dispatch.py`
      `_review_rules()`, `high_debug.py` `_debug_rules()`):** needed at
@@ -502,10 +507,13 @@ number, date or merge order.
   merged by pull request 4905 (merge `330e8c88`; [A13.5 gap](a13-5-gap-on-main-2793.md)).
 - The guided questions on routes and models, merged by pull request 4885
   (merge `94b284ac`).
+- The installed-copy pieces gone under R1 above (Worker dispatch without
+  `trust.json`, the project worktree command and script, and the TreeGuard
+  lookup) no longer stop R2.
 
 **Still missing for R2:**
 
-1. **Code (not on main):** all installed-copy pieces listed under R1 above
+1. **Code (not on main):** all installed-copy pieces still listed under R1 above
    (including `task_submission_cli.py` `_bind_codex_native_session()` for `agy`
    and `opencode`, and formal/security Reviewer card delivery and rules in
    `review_dispatch.py` `_review_rules()` when `formal_review_setting.py`
@@ -541,6 +549,10 @@ number, date or merge order.
 - The ruling on the scope of a backup (12 `PER_USER_FILES` only, excluding
   `projects/<key>/trust.json`, `consents/` and `acceptances/`), merged by pull
   request 4913 (merge `952cd3fe`; [A13.6 gap](a13-6-gap-on-main-2793.md)).
+- The uninstall report naming the `projects`, `consents` and `acceptances`
+  folders, merged by pull request 4909 (merge `8b5830b8`):
+  `uninstall_report.py` `_record_lines()` lists all three and `build_report()`
+  includes them.
 
 **Still missing for R3:**
 
@@ -552,11 +564,10 @@ number, date or merge order.
    not on `main`.
 2. **Code (not on main):** remaining Owner literals in
    `tools/llmtool/llmtool/worker_dispatch.py` (`_GW_AGENT_PAUSED_REF` and
-   `_GW_AGENT_OWNER_REF`), the clean one-way export helper, non-placeholder
+   `_GW_AGENT_OWNER_REF`), the clean one-way export helper, and non-placeholder
    `package.json` metadata (`llmtool-placeholder`, `0.0.0-placeholder`,
-   `"private": true`), and `uninstall_report.py` naming the `projects`,
-   `consents` and `acceptances` folders (with compatible schema migration
-   waiting for the first `schema_version: 2` change;
+   `"private": true`) (with compatible schema migration waiting for the first
+   `schema_version: 2` change;
    [A13.6 gap](a13-6-gap-on-main-2793.md)).
 3. **Owner:** issue #3182 release decisions (clean-history public repository
    name and visibility, export authorization, npm package name and initial
