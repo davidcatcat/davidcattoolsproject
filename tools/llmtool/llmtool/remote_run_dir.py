@@ -29,6 +29,21 @@ standard input:
   program text on SSH's standard input (see ``_history_program``), so no
   argument list on either machine shows it.
 
+Practice repository (#4950). ``prepare``, ``collect`` and ``changed_counts``
+take ``practice``, off unless asked for; nothing in llmtool asks for it yet.
+With it, ``prepare`` makes a Git repository at the top of ``files`` for the
+Developer to compare, save a state and go back: one branch, one starting commit
+of every file written there, a neutral author, no remote, no hooks, no link to
+another repository, and nothing taken from the settings of the host's user or
+system. When it cannot be made whole, ``prepare`` fails with
+``PRACTICE_FAILED`` and removes what it made. The other two operations are told
+by their caller, never by the run directory, that it exists. They then leave
+out the one entry ``.git`` at the top when it is a real directory, without
+opening it; any other ``.git`` is reported as without the option. Files are
+always compared with the commit in the host's own repository. Once ``prepare``
+has ended the practice repository belongs to the Developer: no Git command here
+may use the run directory as its repository.
+
 Layout. ``prepare`` creates ``<base>/llmtool-run-dir.<32 hex>`` (mode 0700)
 with exactly two entries: ``marker``, a file naming this module and one
 per-prepare nonce, and ``files``, the directory (mode 0700) that holds the
@@ -125,7 +140,10 @@ HOST_CODES = frozenset((
     'PATH_UNSUPPORTED',
     'DIRECTORY_EXISTS', 'DIRECTORY_MISSING', 'ENTRY_LIMIT', 'FILE_LIMIT',
     'TOTAL_LIMIT', 'HOST_TIMEOUT', 'PREPARE_FAILED', 'COLLECT_FAILED',
-    'REMOVE_FAILED', 'HISTORY_EXISTS', 'HISTORY_FAILED'))
+    'REMOVE_FAILED', 'HISTORY_EXISTS', 'HISTORY_FAILED', 'PRACTICE_FAILED'))
+# #4950: the last word of a prepare, collect or counts call that asks for the
+# practice repository. Without the option no word is added.
+_PRACTICE_WORD = 'practice'
 
 # #4200: the history extract. One directory in the run directory holding one
 # file per name, in this order. The extract travels on SSH's standard input,
@@ -152,6 +170,8 @@ NAME=re.compile(r"llmtool-run-dir\.[0-9a-f]{32}/"+FILES+r"\Z")
 HISTORY=".llmtool-history"
 HISTORY_NAMES=("log","diff")
 HISTORY_LIMIT=65536
+PRACTICE="practice"
+GITDIR=".git"
 HISTWORD=re.compile(r"d[A-Za-z0-9+/=]{0,87384}\Z")
 # #4200: the history extract, set only by the line the Mac puts before this
 # program for the history operation (never from an argument).
@@ -184,11 +204,21 @@ def relative(path,from_tree):
     return path
 
 
-def run(argv,data=None):
+def apart():
+    """An environment in which Git reads no setting of the user or the system."""
+    env={name:value for name,value in os.environ.items() if not name.startswith("GIT_")}
+    # HOME and XDG_CONFIG_HOME also cover a Git too old for GIT_CONFIG_GLOBAL.
+    env.update(HOME=os.devnull,XDG_CONFIG_HOME=os.devnull,GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_CONFIG_NOSYSTEM="1",GIT_ATTR_NOSYSTEM="1",GIT_DEFAULT_HASH="sha1",
+               GIT_DEFAULT_REF_FORMAT="files")
+    return env
+
+
+def run(argv,data=None,base_env=None):
     left=DEADLINE-time.monotonic()
     if left<=0:
         raise Fail("HOST_TIMEOUT")
-    env=dict(os.environ,GIT_TERMINAL_PROMPT="0")
+    env=dict(os.environ if base_env is None else base_env,GIT_TERMINAL_PROMPT="0")
     feed={"input":data} if data is not None else {"stdin":subprocess.DEVNULL}
     try:
         return subprocess.run(argv,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
@@ -426,7 +456,49 @@ def fetch(repo,sha):
         raise Fail("COMMIT_MISMATCH")
 
 
-def prepare(base,directory,repo,sha,ref,nonce):
+def practise(directory,items):
+    """Make the practice repository of the files prepare has just written.
+
+    Runs before the Developer can write anything here, and never later. Any
+    failure, also a time limit, has the one code PRACTICE_FAILED."""
+    env=apart()
+
+    def git(*words):
+        done=run(GIT+[directory,*words],base_env=env)
+        if done.returncode:
+            raise Fail("PRACTICE_FAILED")
+        return done.stdout
+
+    try:
+        # The empty template leaves out hooks and every other sample file.
+        git("init","-q","--template=")
+        git("symbolic-ref","HEAD","refs/heads/"+PRACTICE)
+        # The last two keep a later commit from starting background work that
+        # could outlive the run.
+        for name,value in (("user.name","Practice"),("user.email","practice@example.invalid"),
+                           ("gc.auto","0"),("maintenance.auto","false")):
+            git("config","--local",name,value)
+        # The files hold the committed bytes. The commit's own attributes must
+        # not convert them here, nor when the Developer goes back to a state.
+        info=directory+"/"+GITDIR+"/info"
+        os.makedirs(info,0o755,exist_ok=True)
+        with open(info+"/attributes","x",encoding="ascii") as handle:
+            handle.write("* -text -ident -filter !eol !working-tree-encoding\n")
+        git("add","--force","--all","--",".")
+        git("commit","-q","--no-verify","--no-gpg-sign","--allow-empty","-m","Start")
+        listed=git("ls-tree","-r","-z","--full-tree","HEAD")
+        expected=set()
+        for path,(kind,oid,size,executable) in items.items():
+            if kind!="directory":
+                mode="120000" if kind=="symlink" else "100755" if executable else "100644"
+                expected.add((mode+" blob "+oid+"\t"+path).encode("utf-8"))
+        if set(listed.split(b"\0"))-{b""}!=expected:
+            raise Fail("PRACTICE_FAILED")
+    except Exception:
+        raise Fail("PRACTICE_FAILED")
+
+
+def prepare(base,directory,repo,sha,ref,nonce,practice=False):
     if (not absolute(repo) or not SHA.fullmatch(sha) or not REF.fullmatch(ref) or
             not NONCE.fullmatch(nonce)):
         raise Fail("ARGUMENT_INVALID")
@@ -487,6 +559,8 @@ def prepare(base,directory,repo,sha,ref,nonce):
                         view=view[os.write(fd,view):]
                 finally:
                     os.close(fd)
+        if practice:
+            practise(directory,items)
     except Exception as exc:
         try:
             erase(top)
@@ -495,7 +569,10 @@ def prepare(base,directory,repo,sha,ref,nonce):
         if isinstance(exc,Fail):
             raise
         raise Fail("PREPARE_FAILED")
-    return {"ok":True,"directory":directory,"commit":sha}
+    reply={"ok":True,"directory":directory,"commit":sha}
+    if practice:
+        reply["practice"]=True
+    return reply
 
 
 def kind_of(mode):
@@ -534,7 +611,7 @@ def read(full,info,limit):
         os.close(fd)
 
 
-def collect(directory,repo,sha,max_file,max_total,max_entries,counts_only=False):
+def collect(directory,repo,sha,max_file,max_total,max_entries,counts_only=False,practice=False):
     if not absolute(repo) or not SHA.fullmatch(sha):
         raise Fail("ARGUMENT_INVALID")
     top=os.path.dirname(directory)
@@ -564,12 +641,19 @@ def collect(directory,repo,sha,max_file,max_total,max_entries,counts_only=False)
     added=set()
     folders=set()
 
+    def own(path,info):
+        # The practice repository itself: only the caller's option, this one
+        # place and a real directory. It is not opened.
+        return practice and path==GITDIR and stat.S_ISDIR(info.st_mode)
+
     def scan(folder,prefix):
         for name in sorted(os.listdir(folder)):
             in_time()
             path=relative(prefix+name,False)
             full=folder+"/"+name
             info=os.lstat(full)
+            if own(path,info):
+                continue
             if (items.get(path) is None and path not in implied and
                     not any(part.casefold()==".git" for part in path.split("/"))):
                 added.add(path)
@@ -614,6 +698,8 @@ def collect(directory,repo,sha,max_file,max_total,max_entries,counts_only=False)
             full=folder+"/"+name
             info=os.lstat(full)
             mode=info.st_mode
+            if own(path,info):
+                continue
             if path in skip:
                 if not stat.S_ISDIR(mode):
                     seen.add(path)
@@ -731,13 +817,17 @@ def main(args):
     if (not absolute(base) or not directory.startswith(base+"/") or
             NAME.fullmatch(directory[len(base)+1:]) is None):
         raise Fail("DIRECTORY_REFUSED")
+    practice=op in ("prepare","collect","counts") and rest[-1:]==[PRACTICE]
+    if practice:
+        rest=rest[:-1]
     if op=="prepare" and len(rest)==4:
-        return prepare(base,directory,*rest)
+        return prepare(base,directory,*rest,practice=practice)
     if op=="counts" and len(rest)==2:
         # Hash equal-sized files without retaining their bytes.
-        return collect(directory,*rest,0,0,0,counts_only=True)
+        return collect(directory,*rest,0,0,0,counts_only=True,practice=practice)
     if op=="collect" and len(rest)==5 and all(COUNT.fullmatch(word) for word in rest[2:]):
-        return collect(directory,rest[0],rest[1],*(int(word) for word in rest[2:]))
+        return collect(directory,rest[0],rest[1],*(int(word) for word in rest[2:]),
+                       practice=practice)
     if op=="remove" and len(rest)<=1 and all(NONCE.fullmatch(word) for word in rest):
         return remove(directory,rest[0] if rest else None)
     if (op=="history" and not rest and type(HISTORY_INPUT) is tuple and
@@ -869,8 +959,12 @@ def _removal(target, base, directory, timeout, transport, nonce=None):
     return reply['state'] if reply['ok'] else reply['code']
 
 
+def _practice_words(practice):
+    return [_PRACTICE_WORD] if practice else []
+
+
 def prepare(*, user, host, repo_path, sha, ref, timeout, base=_DEFAULT_BASE,
-            transport=None):
+            transport=None, practice=False):
     """Make a fresh private directory on the host holding commit ``sha``.
 
     The host uses ``sha`` when its repository has it, otherwise fetches
@@ -878,12 +972,16 @@ def prepare(*, user, host, repo_path, sha, ref, timeout, base=_DEFAULT_BASE,
     decide whether the commit can be obtained. Success: ``{'ok': True, 'directory': ..., 'commit': sha}``.
     On failure the removal attempted afterwards carries this call's nonce, so
     it deletes only a directory this same call created.
+
+    With ``practice`` the directory also holds a practice repository (see the
+    module text) and the answer also has ``'practice': True``; when it cannot
+    be made whole the code is ``PRACTICE_FAILED``.
     """
     target = _target(user, host)
     if (target is None or not _absolute(base) or not _absolute(repo_path) or
             type(sha) is not str or _SHA.fullmatch(sha) is None or
             type(ref) is not str or _REF.fullmatch(ref) is None or
-            not _count(timeout, 1)):
+            not _count(timeout, 1) or type(practice) is not bool):
         return {'ok': False, 'code': ARGUMENT_INVALID, 'removal': None}
     directory = base + '/' + _NAME_PREFIX + _token() + '/' + _FILES
     nonce = _token()
@@ -891,18 +989,20 @@ def prepare(*, user, host, repo_path, sha, ref, timeout, base=_DEFAULT_BASE,
         return {'ok': False, 'code': ARGUMENT_INVALID, 'removal': None}
     try:
         value = _call(target, ['prepare', str(timeout), base, directory, repo_path, sha, ref,
-                               nonce],
+                               nonce, *_practice_words(practice)],
                       timeout, _SMALL_ANSWER_LIMIT, transport)
-        if (set(value) != {'ok', 'directory', 'commit'} or
-                value['directory'] != directory or value['commit'] != sha):
+        expected = {'ok': True, 'directory': directory, 'commit': sha}
+        if practice:
+            expected['practice'] = True
+        if value != expected or (practice and value['practice'] is not True):
             raise _Refused(ANSWER_MALFORMED)
     except _Refused as exc:
         return {'ok': False, 'code': exc.code,
                 'removal': _removal(target, base, directory, timeout, transport, nonce)}
-    return {'ok': True, 'directory': directory, 'commit': sha}
+    return expected
 
 
-def _parse_entries(value, max_file_bytes, max_total_bytes, max_entries):
+def _parse_entries(value, max_file_bytes, max_total_bytes, max_entries, practice=False):
     entries = value.get('entries')
     if set(value) != {'ok', 'entries'} or type(entries) is not list or len(entries) > max_entries:
         raise _Refused(ANSWER_MALFORMED)
@@ -916,6 +1016,9 @@ def _parse_entries(value, max_file_bytes, max_total_bytes, max_entries):
         if (not _relative_ok(path) or path in seen or
                 type(status) is not str or status not in STATUSES or
                 type(kind) is not str or kind not in KINDS or (status == 'removed' and kind not in _REMOVED_KINDS)):
+            raise _Refused(ANSWER_MALFORMED)
+        # The practice repository and its content are never part of an answer.
+        if practice and (path.startswith('.git/') or (path == '.git' and kind == 'directory')):
             raise _Refused(ANSWER_MALFORMED)
         seen.add(path)
         entry = {'path': path, 'status': status, 'kind': kind}
@@ -947,7 +1050,7 @@ def _parse_entries(value, max_file_bytes, max_total_bytes, max_entries):
 
 
 def collect(*, user, host, repo_path, directory, sha, max_file_bytes, max_total_bytes,
-            max_entries, timeout, base=_DEFAULT_BASE, transport=None):
+            max_entries, timeout, base=_DEFAULT_BASE, transport=None, practice=False):
     """Report every entry of ``directory`` that differs from commit ``sha``.
 
     An added path that the commit's own ignore rules cover is omitted: it is
@@ -961,6 +1064,10 @@ def collect(*, user, host, repo_path, directory, sha, max_file_bytes, max_total_
     ``size`` (its size in the commit) and no content. Links, empty directories and
     special files are reported by kind only. Any failure attempts removal
     whenever the target, base, directory and time limit allow a remove call.
+
+    ``practice`` says that ``prepare`` was asked for a practice repository: the
+    directory ``.git`` at the top is then left out, unopened. A top ``.git`` of
+    any other kind and a ``.git`` lower down are still reported.
     """
     target = _target(user, host)
     if target is None or not _absolute(base) or not _count(timeout, 1):
@@ -969,31 +1076,36 @@ def collect(*, user, host, repo_path, directory, sha, max_file_bytes, max_total_
         return {'ok': False, 'code': DIRECTORY_REFUSED, 'removal': None}
     if (not _absolute(repo_path) or type(sha) is not str or _SHA.fullmatch(sha) is None or
             not _count(max_file_bytes) or not _count(max_total_bytes) or
-            not _count(max_entries)):
+            not _count(max_entries) or type(practice) is not bool):
         return {'ok': False, 'code': ARGUMENT_INVALID,
                 'removal': _removal(target, base, directory, timeout, transport)}
     limit = (_SMALL_ANSWER_LIMIT + max_entries * _ENTRY_ANSWER_BYTES +
              4 * (max_total_bytes // 3 + max_entries + 1))
     try:
         value = _call(target, ['collect', str(timeout), base, directory, repo_path, sha,
-                               str(max_file_bytes), str(max_total_bytes), str(max_entries)],
+                               str(max_file_bytes), str(max_total_bytes), str(max_entries),
+                               *_practice_words(practice)],
                       timeout, limit, transport)
-        entries = _parse_entries(value, max_file_bytes, max_total_bytes, max_entries)
+        entries = _parse_entries(value, max_file_bytes, max_total_bytes, max_entries, practice)
     except _Refused as exc:
         return {'ok': False, 'code': exc.code,
                 'removal': _removal(target, base, directory, timeout, transport)}
     return {'ok': True, 'entries': entries}
 
 
-def changed_counts(*, user, host, repo_path, directory, sha, timeout, base, transport):
-    """Only totals cross the host boundary. The caller still owns removal."""
+def changed_counts(*, user, host, repo_path, directory, sha, timeout, base, transport,
+                   practice=False):
+    """Only totals cross the host boundary. The caller still owns removal.
+
+    ``practice`` has the same meaning as for ``collect``."""
     target = _target(user, host)
     if (target is None or not _absolute(base) or not _directory_ok(base, directory)
             or not _absolute(repo_path) or type(sha) is not str or not _SHA.fullmatch(sha)
-            or not _count(timeout, 1)):
+            or not _count(timeout, 1) or type(practice) is not bool):
         return None
     try:
-        reply = _call(target, ['counts', str(timeout), base, directory, repo_path, sha],
+        reply = _call(target, ['counts', str(timeout), base, directory, repo_path, sha,
+                               *_practice_words(practice)],
                       timeout, _SMALL_ANSWER_LIMIT, transport)
     except _Refused:
         return None
