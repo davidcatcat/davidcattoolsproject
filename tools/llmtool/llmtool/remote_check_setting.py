@@ -262,29 +262,7 @@ def _checked_against_catalogue(
     if not entries:
         return {}
     result = place_catalogue.read_place_catalogue(catalogue_path)
-    if not result.get('ok'):
-        raise _Refused(REMOTE_CHECK_SETTING_CATALOGUE_REFUSED)
-    if result.get('code') == place_catalogue.PLACE_CATALOGUE_ABSENT:
-        raise _Refused(REMOTE_CHECK_SETTING_CATALOGUE_MISSING)
-    places = result.get('places')
-    if type(places) is not dict:
-        raise _Refused(REMOTE_CHECK_SETTING_CATALOGUE_REFUSED)
-    resolved: dict[str, dict[str, Any]] = {}
-    for project, entry in entries.items():
-        place = places.get(entry['place_id'])
-        if type(place) is not dict:
-            raise _Refused(REMOTE_CHECK_SETTING_PLACE_UNKNOWN)
-        if place.get('kind') != 'ssh':
-            raise _Refused(REMOTE_CHECK_SETTING_PLACE_KIND_INVALID)
-        resolved[project] = {
-            'place': {
-                'id': place['id'],
-                'user': place['user'],
-                'host': place['host'],
-            },
-            'repo_path': entry['repo_path'],
-        }
-    return resolved
+    return _resolved_against_catalogue_result(entries, result)
 
 
 def read_remote_check_setting(project: str, path: str | Path | None = None, *,
@@ -329,3 +307,59 @@ def read_remote_check_setting(project: str, path: str | Path | None = None, *,
 
 
 remote_check_setting_for = read_remote_check_setting
+
+REMOTE_CHECK_SETTING_OK = 'REMOTE_CHECK_SETTING_OK'
+
+
+def _resolved_against_catalogue_result(
+        entries: dict[str, dict[str, str]],
+        result: Any) -> dict[str, dict[str, Any]]:
+    if not entries:
+        return {}
+    if type(result) is not dict or not result.get('ok'):
+        raise _Refused(REMOTE_CHECK_SETTING_CATALOGUE_REFUSED)
+    if result.get('code') == place_catalogue.PLACE_CATALOGUE_ABSENT:
+        raise _Refused(REMOTE_CHECK_SETTING_CATALOGUE_MISSING)
+    places = result.get('places')
+    if type(places) is not dict:
+        raise _Refused(REMOTE_CHECK_SETTING_CATALOGUE_REFUSED)
+    resolved: dict[str, dict[str, Any]] = {}
+    for project, entry in entries.items():
+        place = places.get(entry['place_id'])
+        if type(place) is not dict:
+            raise _Refused(REMOTE_CHECK_SETTING_PLACE_UNKNOWN)
+        if place.get('kind') != 'ssh':
+            raise _Refused(REMOTE_CHECK_SETTING_PLACE_KIND_INVALID)
+        resolved[project] = {
+            'place': {
+                'id': place['id'],
+                'user': place['user'],
+                'host': place['host'],
+            },
+            'repo_path': entry['repo_path'],
+        }
+    return resolved
+
+
+def check_planned_remote_checks(raw: bytes,
+                                catalogue: dict[str, Any]) -> dict[str, Any]:
+    """Judge planned setting bytes against a checked catalogue, writing nothing.
+
+    ``catalogue`` is the result of a catalogue check (planned or read-only):
+    ``{'ok', 'code', 'places'}``.  The setting's own size, strict JSON, shape,
+    project-key and repository-path checks are used, and an entry whose place
+    is absent or is not an ``ssh`` place is refused with the setting's code.
+    An empty document is accepted without reading the catalogue, as the
+    reader does.  Returns ``{'ok', 'code', 'entries'}``.
+    """
+    try:
+        if type(raw) is not bytes:
+            raise _Refused(REMOTE_CHECK_SETTING_JSON_INVALID)
+        if len(raw) > MAX_SETTING_BYTES:
+            raise _Refused(REMOTE_CHECK_SETTING_TOO_LARGE)
+        entries = _checked_entries(_parse_json(raw))
+        resolved = _resolved_against_catalogue_result(entries, catalogue)
+        return {'ok': True, 'code': REMOTE_CHECK_SETTING_OK,
+                'entries': resolved}
+    except _Refused as exc:
+        return {'ok': False, 'code': exc.code, 'entries': None}

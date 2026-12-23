@@ -26,12 +26,15 @@ def _load(suffix):
 # them in this module's text, keeping their reader pins unchanged.
 _places_module = _load('place_' + 'catalogue')
 _deployment_module = _load('deployment_' + 'setting')
+_remote_checks_module = _load('remote_check_' + 'setting')
 
 PLACES_KEY = 'places'
 DEPLOYMENT_KEY = 'deployment'
+REMOTE_CHECKS_KEY = 'remote_checks'
 PLACES_FILE = 'places.json'
 DEPLOYMENT_FILE = 'deployment.json'
-EXTRA_PLANNED_FILES = (PLACES_FILE, DEPLOYMENT_FILE)
+REMOTE_CHECKS_FILE = 'remote-checks.json'
+EXTRA_PLANNED_FILES = (PLACES_FILE, DEPLOYMENT_FILE, REMOTE_CHECKS_FILE)
 
 DIR_MISMATCH_CODE = 'USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH'
 USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH = DIR_MISMATCH_CODE
@@ -41,18 +44,22 @@ USER_CONFIG_PLAN_EXTRA_DIR_MISMATCH = DIR_MISMATCH_CODE
 USER_CONFIG_PLAN_LOCAL_SETTINGS_DIR_MISMATCH = DIR_MISMATCH_CODE
 
 #: Refusal codes the place and deployment checks can return.
-REFUSAL_CODES = frozenset(_places_module.REFUSAL_CODES) | frozenset((
-    _places_module.PLACE_CATALOGUE_ABSENT,
-    'DEPLOYMENT_ABSENT',
-    'DEPLOYMENT_JSON_INVALID',
-    'DEPLOYMENT_SHAPE_INVALID',
-    'DEPLOYMENT_UNKNOWN_ROLE',
-    'DEPLOYMENT_UNKNOWN_PLACE',
-    'DEPLOYMENT_DUPLICATE_PLACE',
-    'DEPLOYMENT_READ_ONLY_COMMANDS',
-    'DEPLOYMENT_LOCAL_ACK_REQUIRED',
-    'DEPLOYMENT_TOO_LARGE',
-))
+REFUSAL_CODES = (
+    frozenset(_places_module.REFUSAL_CODES)
+    | frozenset(_remote_checks_module.REFUSAL_CODES)
+    | frozenset((
+        _places_module.PLACE_CATALOGUE_ABSENT,
+        'DEPLOYMENT_ABSENT',
+        'DEPLOYMENT_JSON_INVALID',
+        'DEPLOYMENT_SHAPE_INVALID',
+        'DEPLOYMENT_UNKNOWN_ROLE',
+        'DEPLOYMENT_UNKNOWN_PLACE',
+        'DEPLOYMENT_DUPLICATE_PLACE',
+        'DEPLOYMENT_READ_ONLY_COMMANDS',
+        'DEPLOYMENT_LOCAL_ACK_REQUIRED',
+        'DEPLOYMENT_TOO_LARGE',
+    ))
+)
 
 
 def is_planned_file_name(name):
@@ -125,13 +132,13 @@ def plan_extra_files(directory, document):
             raise _error(result['code'])
         places_result = result
         files.append(_planned_file(PLACES_FILE, planned, current))
+    catalogue_result = places_result
+    if (catalogue_result is None and
+            (DEPLOYMENT_KEY in document or REMOTE_CHECKS_KEY in document)):
+        catalogue_result = _places_module.check_catalogue_readonly(
+            str(path_base / PLACES_FILE))
     if DEPLOYMENT_KEY in document:
         planned = _document_bytes(document[DEPLOYMENT_KEY])
-        if places_result is not None:
-            catalogue_result = places_result
-        else:
-            catalogue_result = _places_module.check_catalogue_readonly(
-                str(path_base / PLACES_FILE))
         if catalogue_result['code'] != _places_module.PLACE_CATALOGUE_OK:
             raise _error(catalogue_result['code'])
         result = _deployment_module.check_planned_deployment(
@@ -140,6 +147,14 @@ def plan_extra_files(directory, document):
             raise _error(result['code'])
         current = _read_current(directory, DEPLOYMENT_FILE)
         files.append(_planned_file(DEPLOYMENT_FILE, planned, current))
+    if REMOTE_CHECKS_KEY in document:
+        planned = _document_bytes(document[REMOTE_CHECKS_KEY])
+        result = _remote_checks_module.check_planned_remote_checks(
+            planned, catalogue_result)
+        if not result['ok']:
+            raise _error(result['code'])
+        current = _read_current(directory, REMOTE_CHECKS_FILE)
+        files.append(_planned_file(REMOTE_CHECKS_FILE, planned, current))
     return tuple(files)
 
 
@@ -151,6 +166,8 @@ __all__ = [
     'PLACES_FILE',
     'PLACES_KEY',
     'REFUSAL_CODES',
+    'REMOTE_CHECKS_FILE',
+    'REMOTE_CHECKS_KEY',
     'USER_CONFIG_PLAN_DEPLOYMENT_DIR_MISMATCH',
     'USER_CONFIG_PLAN_EXTRA_DIR_MISMATCH',
     'USER_CONFIG_PLAN_LOCAL_SETTINGS_DIR_MISMATCH',
