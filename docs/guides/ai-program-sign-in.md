@@ -50,6 +50,8 @@
      ```
 
   `llmtool doctor` does not look at the sign-in of `claude` on your own machine (`tools/llmtool/llmtool/doctor.py` `_check_agent_clis`, `_check_provider_probe`, and `remote_claude_line`).
+- **Managed settings of the account's organization (from the Claude Code documentation):**
+  When the account belongs to an organization, for example a team plan, the organization can give central settings, called managed settings, and Claude Code also uses them for the runs that `llmtool` starts. `llmtool` does not read them, does not change them and cannot get round them. How to look before the first `Task`: start `claude` at a terminal with `CLAUDE_CONFIG_DIR` set to the same folder and type `/status`; its line `Setting sources` names managed settings when there are any. On macOS a file of the computer's administrator is at `/Library/Application Support/ClaudeCode/managed-settings.json`. Settings that can stop a run are for example: only certain models are allowed, only the organization's own permission rules count, or the sign-in must belong to a certain organization. What to do: ask the administrator of the organization, or use another account; a run that stops for this reason is not a defect of `llmtool`. This point comes from the documentation of Claude Code, https://code.claude.com/docs/en/managed-settings, and no run of `llmtool` with managed settings is recorded.
 - **Remote host in the present version and place catalogue (`places.json`):**
   Yes, `claude` can run on a remote `ssh` host configured in `places.json` and `deployment.json`. In `places.json`, under `places[].routes.claude`, the `signin` field names the folder on that host—either as a single directory path or as a map from account names to directory paths:
 
