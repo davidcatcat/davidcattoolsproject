@@ -203,6 +203,7 @@ LLMTOOL_PROJECT=<project-key> llmtool task advance <task-id>
 
 - `NOT_TESTED_AUTO_MERGE_FORBIDDEN` — the project was registered with `"checks": []`. Either merge the pull request yourself on GitHub (then run `llmtool task advance <task-id>` again: `task_advance.py` `_record_found_project_merge` notices the merge, returns `step` `PROJECT_MERGE_FOUND` and `next` `PROJECT_MERGE_DONE`, and finishes the Task), or add at least one check with `llmtool project update` and grant consent again with `llmtool consent grant`. See [Section 9](./a13-project-refusals.md#9-the-merge).
 - `REQUIRED_CHECK_*` — a required GitHub check is pending, failed, missing, or unknown. See [Section 8](./a13-project-refusals.md#8-the-local-and-the-github-checks).
+- `PROJECT_PULL_REQUEST_CONFLICT` — the pull request conflicts with the project's target branch, for example because another person merged something in the meantime. llmtool does not resolve a conflict, and it started no check, review or merge. Make a new Task from the present target branch (start again at [Section 3](#3-write-the-file-for-the-task)); after that you can close this pull request. See [Section 9](./a13-project-refusals.md#9-the-merge).
 - `PROJECT_MERGE_PULL_REQUEST_REFUSED`, `PROJECT_TARGET_BRANCH_MISMATCH`, `PROJECT_MERGE_REFUSED`, `PROJECT_MERGE_UNCLEAR`, `PROJECT_PERMISSION_DENIED`, `PROJECT_STEP_UNSUPPORTED` — see [Section 9](./a13-project-refusals.md#9-the-merge).
 
 ## 11. End the Task and its worktree

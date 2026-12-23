@@ -43,7 +43,9 @@ empty working directory.
 
 ``read_merged_pull_request`` and ``require_found_merge`` answer whether the
 Task's pull request is already merged on GitHub. They only read: one ``GET``
-through the same ``gh`` call, no merge, no publish and no comment.
+through the same ``gh`` call, no merge, no publish and no comment. The same
+answer tells whether the open pull request at the recorded commit conflicts
+with its target branch.
 """
 
 from __future__ import annotations
@@ -75,6 +77,7 @@ MERGE_UNCLEAR = 'PROJECT_MERGE_UNCLEAR'
 # Refusals of the read that looks for a merge made on GitHub.
 PULL_REQUEST_UNREADABLE = 'PROJECT_PULL_REQUEST_UNREADABLE'
 PULL_REQUEST_CLOSED = 'PROJECT_PULL_REQUEST_CLOSED'
+PULL_REQUEST_CONFLICT = 'PROJECT_PULL_REQUEST_CONFLICT'
 FOUND_MERGE_HEAD_MISMATCH = 'PROJECT_FOUND_MERGE_HEAD_MISMATCH'
 FOUND_MERGE_COMMIT_INVALID = 'PROJECT_FOUND_MERGE_COMMIT_INVALID'
 # llmtool's own pull requests are merged with --squash (task_advance).
@@ -423,7 +426,7 @@ def require_open_pull_request(target, *, number, repository, target_branch, head
 read_open_pull_request = require_open_pull_request
 
 
-def read_merged_pull_request(slug, number):
+def read_merged_pull_request(slug, number, *, head=None):
     """Read one pull request; None while it is open, GitHub's answer once merged.
 
     A pull request closed without a merge is ``PROJECT_PULL_REQUEST_CLOSED``.
@@ -431,6 +434,11 @@ def read_merged_pull_request(slug, number):
     is ``PROJECT_PULL_REQUEST_UNREADABLE``. A refused sign-in check keeps its
     own code. Nothing about the merge is judged here: see
     ``require_found_merge``.
+
+    With ``head``, the recorded commit, a pull request that is open at exactly
+    that commit and that GitHub calls ``dirty`` is
+    ``PROJECT_PULL_REQUEST_CONFLICT``. Any other ``mergeable_state``, a missing
+    one and one GitHub has not worked out yet are no conflict.
     """
     if not _pr_number(number):
         _stop(MERGE_PULL_REQUEST_REFUSED)
@@ -444,6 +452,10 @@ def read_merged_pull_request(slug, number):
         _stop(PULL_REQUEST_UNREADABLE)
     state, merged = pull.get('state'), pull.get('merged')
     if state == 'open' and merged is not True:
+        pull_head = pull.get('head')
+        if (_commit(head) and type(pull_head) is dict and pull_head.get('sha') == head and
+                pull.get('mergeable_state') == 'dirty'):
+            _stop(PULL_REQUEST_CONFLICT)
         return None
     if state != 'closed' or type(merged) is not bool:
         _stop(PULL_REQUEST_UNREADABLE)
