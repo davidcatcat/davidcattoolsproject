@@ -72,7 +72,8 @@ _PUSH_IDENTITY_MARKER = b'llmtool: GITHUB_AI_IDENTITY_REFUSED'
 
 
 def _publish_run_git(root, args):
-    cmd = ['git', *args]
+    cmd = ['git', '-c', 'core.hooksPath=/dev/null',
+           '-c', 'core.fsmonitor=false', *args]
     if args and args[0] in _REMOTE_GIT_COMMANDS:
         try:
             env = verified_ai_env()

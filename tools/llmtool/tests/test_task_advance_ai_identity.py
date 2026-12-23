@@ -36,7 +36,9 @@ class TaskAdvanceAiIdentityTests(unittest.TestCase):
                 result = _publish_run_git("/fake/root", ["push", "origin", "main"])
                 mock_run.assert_called_once()
                 args, kwargs = mock_run.call_args
-                self.assertEqual(args[0], ["git", "push", "origin", "main"])
+                self.assertEqual(args[0], [
+                    "git", "-c", "core.hooksPath=/dev/null",
+                    "-c", "core.fsmonitor=false", "push", "origin", "main"])
                 self.assertEqual(kwargs.get("cwd"), "/fake/root")
                 self.assertEqual(kwargs.get("env"), fake_env)
                 self.assertEqual(result.returncode, 0)
@@ -51,7 +53,9 @@ class TaskAdvanceAiIdentityTests(unittest.TestCase):
                 mock_verified.assert_not_called()
                 mock_run.assert_called_once()
                 args, kwargs = mock_run.call_args
-                self.assertEqual(args[0], ["git", "rev-parse", "HEAD"])
+                self.assertEqual(args[0], [
+                    "git", "-c", "core.hooksPath=/dev/null",
+                    "-c", "core.fsmonitor=false", "rev-parse", "HEAD"])
                 self.assertEqual(kwargs.get("cwd"), "/fake/root")
                 self.assertNotIn("env", kwargs)
                 self.assertEqual(result.returncode, 0)

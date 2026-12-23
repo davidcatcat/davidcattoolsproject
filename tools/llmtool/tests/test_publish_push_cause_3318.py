@@ -266,7 +266,10 @@ class PublishPushCauseTests(unittest.TestCase):
         seen = []
 
         def fake_run(cmd, **kwargs):
-            seen.append((cmd[1], kwargs.get('stderr')))
+            self.assertEqual(cmd[:5], [
+                'git', '-c', 'core.hooksPath=/dev/null',
+                '-c', 'core.fsmonitor=false'])
+            seen.append((cmd[5], kwargs.get('stderr')))
             return subprocess.CompletedProcess(cmd, 0, stdout=b'', stderr=None)
 
         with mock.patch.object(task_advance.subprocess, 'run', fake_run), \
