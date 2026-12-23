@@ -120,8 +120,10 @@ REVIEWERS_FILE = 'reviewers.json'
 REVIEWERS_KEY = 'reviewers'
 PLACES_KEY = user_config_places_plan.PLACES_KEY
 DEPLOYMENT_KEY = user_config_places_plan.DEPLOYMENT_KEY
+REMOTE_CHECKS_KEY = user_config_places_plan.REMOTE_CHECKS_KEY
 PLACES_FILE = user_config_places_plan.PLACES_FILE
 DEPLOYMENT_FILE = user_config_places_plan.DEPLOYMENT_FILE
+REMOTE_CHECKS_FILE = user_config_places_plan.REMOTE_CHECKS_FILE
 CODEX_KEY = user_config_codex_plan.CODEX_KEY
 CODEX_FILE = user_config_codex_plan.CODEX_FILE
 CLAUDE_KEY = user_config_claude_plan.CLAUDE_KEY
@@ -440,11 +442,13 @@ def _validate_input(input_bytes):
         raise UserConfigPlanError(USER_CONFIG_PLAN_INPUT_NOT_JSON) from None
     if not within:
         has_section = (type(document) is dict and
-                       (PLACES_KEY in document or DEPLOYMENT_KEY in document))
+                       (PLACES_KEY in document or DEPLOYMENT_KEY in document
+                        or REMOTE_CHECKS_KEY in document))
         if not has_section:
             raise UserConfigPlanError(USER_CONFIG_PLAN_INPUT_TOO_DEEP)
         base = {name: value for name, value in document.items()
-                if name not in (PLACES_KEY, DEPLOYMENT_KEY)}
+                if name not in (PLACES_KEY, DEPLOYMENT_KEY,
+                                REMOTE_CHECKS_KEY)}
         if _value_depth(base) > MAX_INPUT_DEPTH:
             raise UserConfigPlanError(USER_CONFIG_PLAN_INPUT_TOO_DEEP)
     _check_document(document)
@@ -479,7 +483,7 @@ def _check_document(document):
         elif name == FORMAL_REVIEW_KEY:
             if type(value) is not str or value not in FORMAL_REVIEW_VALUES:
                 raise _input_invalid()
-        elif name in (PLACES_KEY, DEPLOYMENT_KEY):
+        elif name in (PLACES_KEY, DEPLOYMENT_KEY, REMOTE_CHECKS_KEY):
             continue
         else:
             base[name] = value
@@ -949,12 +953,14 @@ def _build_plan(input_bytes, document, env, home):
     has_reviewers = REVIEWERS_KEY in document
     has_places = PLACES_KEY in document
     has_deployment = DEPLOYMENT_KEY in document
+    has_remote_checks = REMOTE_CHECKS_KEY in document
     has_formal_review = FORMAL_REVIEW_KEY in document
     if has_single_ai_mode and not _is_home_config_dir(directory, home):
         raise UserConfigPlanError(USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH)
     if has_reviewers and not _is_home_config_dir(directory, home):
         raise UserConfigPlanError(USER_CONFIG_PLAN_REVIEWERS_DIR_MISMATCH)
-    if (has_places or has_deployment) and not _is_home_config_dir(directory, home):
+    if ((has_places or has_deployment or has_remote_checks) and
+            not _is_home_config_dir(directory, home)):
         raise UserConfigPlanError(
             USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH)
     if has_formal_review and not _is_home_config_dir(directory, home):
@@ -968,7 +974,7 @@ def _build_plan(input_bytes, document, env, home):
             directory, document[SINGLE_AI_MODE_KEY]))
     if has_reviewers:
         files.append(_plan_reviewers(directory, document[REVIEWERS_KEY]))
-    if has_places or has_deployment:
+    if has_places or has_deployment or has_remote_checks:
         files.extend(user_config_places_plan.plan_extra_files(directory, document))
     if CODEX_KEY in document or CLAUDE_KEY in document:
         files.append(user_config_codex_plan.plan_config_file(
@@ -1045,6 +1051,8 @@ __all__ = [
     'DEPLOYMENT_KEY',
     'PLACES_FILE',
     'PLACES_KEY',
+    'REMOTE_CHECKS_FILE',
+    'REMOTE_CHECKS_KEY',
     'PLAN_FORMAT_VERSION',
     'PLANNED_FILES',
     'PlannedFile',

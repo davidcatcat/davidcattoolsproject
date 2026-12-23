@@ -332,6 +332,16 @@ requested steps `not_attempted`).
   requires `<home>/.config/llmtool`, is checked against the planned or present
   `places.json` catalogue, and plans `deployment.json` in
   `user_config_places_plan.py` `plan_extra_files`.
+- `remote_checks` (optional object) — whole JSON document for
+  `remote-checks.json`; requires `<home>/.config/llmtool` (otherwise refuses
+  with `USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH`), is checked by the
+  setting's own checks in `remote_check_setting.py`
+  `check_planned_remote_checks` against the planned `places.json` or the
+  present one read without writing, and plans `remote-checks.json` after
+  `places.json` through `user_config_places_plan.py` `plan_extra_files`. Each
+  `place_id` must name an `ssh` place in that catalogue; the named project
+  need not be registered yet. Without the section the file is never touched
+  and the plan is unchanged.
 - `reviewers` (optional object) — plans `reviewers.json` (`user_config_plan.py`
   `_plan_reviewers`); requires `<home>/.config/llmtool` (otherwise refuses with
   `USER_CONFIG_PLAN_REVIEWERS_DIR_MISMATCH`).
@@ -495,7 +505,7 @@ not recorded yet.
 
 ### What setup writes and what stays by hand
 
-Through `--user-config` in `llmtool setup` (Step 5), you can configure `agy`, `claude`, and `opencode` in `developer-routes.json` and set `default_model` and `timeout` for the five Reviewer and Debug roles (`codex-reviewer`, `claude-reviewer`, `agy-reviewer`, `codex-debug`, `claude-debug`), as well as update the `profile` of a `gw-agent` route that is already in `developer-routes.json` (`user_config_plan.py` `_apply_routes`). Through `--user-config`, `setup` can also write `worker-dispatch.json` (when absent, all paused), `single-ai-mode.json`, `reviewers.json`, `places.json`, `deployment.json`, `config.yaml` (only when absent, with the Codex Developer profile when `codex_developer` is in the input and the Claude account and named roles when `claude_account` is in the input, together in one planned file; `user_config_codex_plan.py` `plan_config_file`, `user_config_claude_plan.py`), and `formal-review.json` (`user_config_plan.py` `_plan_formal_review`). The guided form of `llmtool setup` (Step 5) can also set the `agy`, `claude`, and `opencode` routes and `default_model` for those five roles (`setup_guided.py` `_ask_routes_and_roles`), as well as `single-ai-mode.json`, `places.json`, `deployment.json`, and `formal-review.json` (`setup_guided.py` `_ask_formal_review`); it does not ask for `timeout`, `reviewers`, `codex_developer`, `claude_account`, or a `gw-agent` profile update.
+Through `--user-config` in `llmtool setup` (Step 5), you can configure `agy`, `claude`, and `opencode` in `developer-routes.json` and set `default_model` and `timeout` for the five Reviewer and Debug roles (`codex-reviewer`, `claude-reviewer`, `agy-reviewer`, `codex-debug`, `claude-debug`), as well as update the `profile` of a `gw-agent` route that is already in `developer-routes.json` (`user_config_plan.py` `_apply_routes`). Through `--user-config`, `setup` can also write `worker-dispatch.json` (when absent, all paused), `single-ai-mode.json`, `reviewers.json`, `places.json`, `deployment.json`, `remote-checks.json` (`user_config_places_plan.py` `plan_extra_files`, `remote_check_setting.py` `check_planned_remote_checks`), `config.yaml` (only when absent, with the Codex Developer profile when `codex_developer` is in the input and the Claude account and named roles when `claude_account` is in the input, together in one planned file; `user_config_codex_plan.py` `plan_config_file`, `user_config_claude_plan.py`), and `formal-review.json` (`user_config_plan.py` `_plan_formal_review`). The guided form of `llmtool setup` (Step 5) can also set the `agy`, `claude`, and `opencode` routes and `default_model` for those five roles (`setup_guided.py` `_ask_routes_and_roles`), as well as `single-ai-mode.json`, `places.json`, `deployment.json`, and `formal-review.json` (`setup_guided.py` `_ask_formal_review`); it does not ask for `timeout`, `reviewers`, `codex_developer`, `claude_account`, `remote_checks`, or a `gw-agent` profile update. The `--user-config` input can also give the optional `remote_checks` section (`user_config_plan.py` `_check_document`), the whole document of `remote-checks.json`; its entries are checked against the planned or present `places.json` catalogue and the named project need not be registered yet.
 
 When `developer-routes.json` already exists, `setup` updates only the fields declared in your input file; any existing routes (such as `gw-agent`), unmentioned roles, and untouched keys (such as `remote_test_timeout`, `allowed_models`, or unknown keys) keep their values (`user_config_plan.py` `_apply_routes`).
 
