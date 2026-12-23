@@ -9407,25 +9407,23 @@ DISPATCH_VALUES = frozenset({"ALLOWED", "PAUSED", "OWNER_ASSIGNMENT_ONLY"})
 # _read_policy_file) is all or nothing: one invalid entry refuses every
 # Worker. The monitor applies the same rules so it never shows a switch the
 # gate would refuse; a test checks both agree. The evidence and assignment
-# reference patterns come from the gate's own code over the trusted repository
-# configuration (_dispatch_reference_patterns).
+# reference patterns and the two fixed gw-agent links come from the gate's own
+# code over the trusted repository configuration (_dispatch_reference_patterns).
 DISPATCH_WORKERS = frozenset({"codex-developer", "claude-developer", "opencode-developer", "agy",
                               "company-gw", "gw-agent", "claude-reviewer",
                               "codex-reviewer", "agy-reviewer"})
 # #1502 WP-B: the AI Debug keys are optional, as in the gate: a file without
 # them is valid, a file with only one of them is not.
 DISPATCH_DEBUG_WORKERS = frozenset({"codex-debug", "claude-debug"})
-# The gw Agent route (#120) accepts only these entries, as the gate does:
-# PAUSED by the PM with the bare issue as evidence (WP3b), ALLOWED by the Owner
-# with exactly the 2026-11-10 standing authorization comment (#120), or PAUSED
-# by the Owner with the policy evidence every other Worker cites (#2793,
-# checked in _dispatch_entry_ok). Anything else for this key fails closed.
-# Every other key still needs Owner.
-DISPATCH_EXACT_ENTRIES = {"gw-agent": frozenset({
-    ("PAUSED", "PM", "https://github.com/davidcatcat/davidcattoolsproject/issues/120"),
-    ("ALLOWED", "Owner",
-     "https://github.com/davidcatcat/davidcattoolsproject/issues/120#issuecomment-6760670167"),
-})}
+# The gw Agent route (#120) accepts only three entries, as the gate does:
+# PAUSED by the PM with the bare decision Issue as evidence (WP3b), ALLOWED by
+# the Owner with exactly the standing authorization comment on that Issue, or
+# PAUSED by the Owner with the policy evidence every other Worker cites (#2793,
+# checked in _dispatch_entry_ok). The first two links are fixed in the gate and
+# lie in the trusted repository; the monitor keeps no copy, and without them it
+# accepts neither entry. Anything else for this key fails closed. Every other
+# key still needs Owner.
+DISPATCH_FIXED_LINK_WORKER = "gw-agent"
 DISPATCH_FIELDS = (frozenset({"dispatch", "decided_by", "decided_at", "reason", "evidence"}),
                    frozenset({"dispatch", "decided_by", "decided_at", "reason", "evidence",
                               "owner_assignments"}))
@@ -9504,32 +9502,39 @@ def _unique_keys(pairs):
 
 
 def _dispatch_reference_patterns() -> tuple | None:
-    """(policy evidence pattern, assignment reference pattern), built by the
-    gate's worker_dispatch._build_reference_patterns over
-    config.repository_config(), both from this checkout. None when either module
-    cannot be loaded or the repository configuration refuses."""
+    """(policy evidence pattern, assignment reference pattern, fixed gw-agent
+    entries), built by the gate's worker_dispatch._build_reference_patterns over
+    config.repository_config(), both from this checkout. The entries are
+    (dispatch, decided_by, link); there are none when the gate gives no fixed
+    links. None when either module cannot be loaded or the repository
+    configuration refuses."""
     config = _checkout_llmtool_module("config", "repository_config")
     gate = _checkout_llmtool_module("worker_dispatch", "_build_reference_patterns")
     if config is None or gate is None:
         return None
     try:
-        assignment, evidence = gate._build_reference_patterns(config.repository_config())
+        patterns = gate._build_reference_patterns(config.repository_config())
+        assignment, evidence = patterns
+        links = getattr(patterns, "gw_agent_refs", None)
+        fixed = frozenset()
+        if links is not None:
+            paused_link, allowed_link = links
+            fixed = frozenset({("PAUSED", "PM", paused_link), ("ALLOWED", "Owner", allowed_link)})
     except Exception:   # fail closed: any refusal means no readable policy
         return None
-    return evidence, assignment
+    return evidence, assignment, fixed
 
 
 def _dispatch_entry_ok(key, item, patterns) -> bool:
-    evidence_pattern, assignment_pattern = patterns
+    evidence_pattern, assignment_pattern, fixed_entries = patterns
     if type(item) is not dict or frozenset(item) not in DISPATCH_FIELDS:
         return False
     assignments = item.get("owner_assignments", [])
     reason, evidence, when = item.get("reason"), item.get("evidence"), item.get("decided_at")
-    exact = DISPATCH_EXACT_ENTRIES.get(key)
-    if exact is not None:
+    if key == DISPATCH_FIXED_LINK_WORKER:
         authority_ok = (type(item.get("dispatch")) is str and type(item.get("decided_by")) is str and
                         type(evidence) is str and
-                        ((item["dispatch"], item["decided_by"], evidence) in exact or
+                        ((item["dispatch"], item["decided_by"], evidence) in fixed_entries or
                          # #2793: policy evidence admits an Owner pause only.
                          ((item["dispatch"], item["decided_by"]) == ("PAUSED", "Owner") and
                           evidence_pattern.fullmatch(evidence) is not None)))

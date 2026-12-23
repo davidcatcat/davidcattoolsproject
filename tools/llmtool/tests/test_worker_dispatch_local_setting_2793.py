@@ -17,6 +17,9 @@ from llmtool import policy_template, worker_dispatch
 REPOSITORY = {'slug': 'example-org/example-repo',
               'dispatch_issue': 12, 'dispatch_evidence_pr': 34}
 LINK = 'https://github.com/example-org/example-repo/issues/12'
+OWNER_SLUG = 'davidcatcat/davidcattoolsproject'
+HOME_LLM_PAUSED_LINK, HOME_LLM_ALLOWED_LINK = worker_dispatch._gw_agent_refs(
+    REPOSITORY['slug'])
 WORKER, OTHER_WORKER, HOME_LLM = 'claude-developer', 'agy', 'gw-agent'
 TASK_ID = '0123456789abcdef' * 2
 ASSIGNMENT = {'task_id': TASK_ID, 'owner_assignment_ref': LINK + '#issuecomment-7'}
@@ -125,7 +128,7 @@ class LocalSettingTests(unittest.TestCase):
         for label, row in {
                 'local': _row(),
                 'trusted link': _row('ALLOWED', 'Owner', LINK),
-                'fixed link': _row('ALLOWED', 'Owner', worker_dispatch._GW_AGENT_OWNER_REF),
+                'fixed link': _row('ALLOWED', 'Owner', HOME_LLM_ALLOWED_LINK),
         }.items():
             with self.subTest(case=label):
                 self._write({HOME_LLM: row})
@@ -135,7 +138,7 @@ class LocalSettingTests(unittest.TestCase):
         rows = {WORKER: _row('OWNER_ASSIGNMENT_ONLY', 'Owner', LINK,
                              owner_assignments=[ASSIGNMENT]),
                 OTHER_WORKER: _row('ALLOWED', 'Owner', LINK),
-                HOME_LLM: _row('ALLOWED', 'Owner', worker_dispatch._GW_AGENT_OWNER_REF)}
+                HOME_LLM: _row('ALLOWED', 'Owner', HOME_LLM_ALLOWED_LINK)}
         for layout, home_llm in (('installed', INVALID), ('source', ALLOWED)):
             with self.subTest(layout=layout):
                 self._use_layout(layout)
@@ -148,6 +151,19 @@ class LocalSettingTests(unittest.TestCase):
                 self.assertEqual(self._decide(HOME_LLM), home_llm)
                 if layout == 'installed':
                     self.policy_path.unlink()
+
+    def test_checkout_accepts_the_fixed_pair_of_its_trusted_repository_only(self):
+        self._use_layout('source')
+        for slug, paused, allowed in (
+                (REPOSITORY['slug'], PAUSED, ALLOWED),
+                (OWNER_SLUG, INVALID, INVALID)):
+            paused_link, allowed_link = worker_dispatch._gw_agent_refs(slug)
+            for row, expected in (
+                    (_row('PAUSED', 'PM', paused_link), paused),
+                    (_row('ALLOWED', 'Owner', allowed_link), allowed)):
+                with self.subTest(slug=slug, dispatch=row['dispatch']):
+                    self._write({HOME_LLM: row})
+                    self.assertEqual(self._decide(HOME_LLM), expected)
 
     def test_all_paused_template_is_valid_in_both_layouts(self):
         for layout in ('installed', 'source'):
@@ -228,8 +244,20 @@ class RealTrustLocalSettingTests(unittest.TestCase):
         self._write({WORKER: _row(), OTHER_WORKER: _row('ALLOWED', 'Owner', LINK)})
         self.assertEqual(self._decide(), INVALID)
         self.assertEqual(self._decide(OTHER_WORKER), INVALID)
-        self._write({HOME_LLM: _row('ALLOWED', 'Owner', worker_dispatch._GW_AGENT_OWNER_REF)})
+        self._write({HOME_LLM: _row('ALLOWED', 'Owner', HOME_LLM_ALLOWED_LINK)})
         self.assertEqual(self._decide(HOME_LLM), INVALID)
+
+    def test_no_trust_file_accepts_no_fixed_home_llm_link(self):
+        # The Owner pause of a new user's policy is valid; a PM pause needs the
+        # fixed link, and without trust settings no repository has one.
+        for decided_by, link, expected in (
+                ('Owner', LINK, ALLOWED),
+                ('PM', HOME_LLM_PAUSED_LINK, INVALID),
+                ('PM', LINK, INVALID)):
+            with self.subTest(decided_by=decided_by, link=link):
+                self._write({WORKER: _row(), HOME_LLM: _row('PAUSED', decided_by, link)})
+                self.assertEqual(self._decide(), expected)
+                self.assertFalse(self._decide(HOME_LLM)[0])
 
     def test_no_trust_file_with_linked_assignment(self):
         for assignments in ([ASSIGNMENT], []):

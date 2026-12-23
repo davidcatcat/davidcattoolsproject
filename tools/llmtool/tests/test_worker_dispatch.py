@@ -159,7 +159,8 @@ class WorkerDispatchTests(unittest.TestCase):
         self.assertEqual(gw_agent_entry['dispatch'], 'ALLOWED')
         self.assertEqual(gw_agent_entry['decided_by'], 'Owner')
         self.assertEqual(gw_agent_entry['decided_at'], '2026-11-10')
-        self.assertEqual(gw_agent_entry['evidence'], worker_dispatch._GW_AGENT_OWNER_REF)
+        self.assertEqual(gw_agent_entry['evidence'], worker_dispatch._gw_agent_refs(
+            'davidcatcat/davidcattoolsproject')[1])
         with patch.object(worker_dispatch, '_POLICY_PATH',
                           Path(worker_dispatch._DEFAULT_POLICY_PATH)):
             decision = worker_dispatch.evaluate('agy')
@@ -185,7 +186,9 @@ class WorkerDispatchTests(unittest.TestCase):
                      'issues/120#issuecomment-6760670167')
         old_ref = ('https://github.com/davidcatcat/davidcattoolsproject/'
                    'issues/120#issuecomment-6594101520')
-        self.assertEqual(worker_dispatch._GW_AGENT_OWNER_REF, owner_ref)
+        self.assertEqual(
+            worker_dispatch._gw_agent_refs('davidcatcat/davidcattoolsproject'),
+            ('https://github.com/davidcatcat/davidcattoolsproject/issues/120', owner_ref))
 
         # The new row validates and evaluates to ALLOWED with no Owner assignment.
         worker.update(dispatch='ALLOWED', decided_by='Owner',
