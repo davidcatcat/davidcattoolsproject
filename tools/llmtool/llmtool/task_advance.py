@@ -6501,12 +6501,38 @@ def _record_found_project_merge(project, record, store, guard, plan, pull):
                     'review.'))
 
 
+def _project_security_refusal(project, record, number, head):
+    """The refusal of the security gate for a merge without a formal review, else None.
+
+    GitHub is read only through the access of the project's review. A review
+    that is needed and has no PASS at ``head`` also gets the user's next steps.
+    """
+    task_id = record['task_id']
+    code = formal_review_setting.security_gate_code(
+        record, number, head, github_get=_ProjectReview(project, record, number, head).get)
+    if code is None:
+        return None
+    refused = _advance_refused(task_id, code)
+    if code == formal_review_setting.SECURITY_REVIEW_REQUIRED:
+        executor = (record.get('completion') or {}).get('executor_task_id')
+        refused['message'] = (
+            f'Pull request #{number} needs a security review before the merge: a rule file '
+            'is changed (AGENTS.md, CLAUDE.md or a file under .claude/skills/), or this '
+            'review was asked for earlier. Start the security review with a version from '
+            f'{FORMAL_REVIEW_MAX_VERSION + 1} on: llmtool task review-dispatch {task_id} '
+            f'--executor-task {executor} --pr {number} '
+            f'--version {_security_dispatch_version(record)}. '
+            f'Then run llmtool task advance {task_id} again.')
+    return refused
+
+
 def _advance_project_merge(project, record, store, guard, plan, dispatch, repair,
                            record_result_call):
     """Record a merge found on GitHub, else decide locally and merge.
 
     A pull request that is not merged is claimed and merged only at the
-    published project head.
+    published project head. With the formal review off, the security gate is
+    asked first; with it on, the start of that review asks the same gate.
     """
     from . import project_merge_decision, project_publish
     from .task_store import MAX_PUBLISH_OPERATIONS
@@ -6598,6 +6624,10 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch, repair
                 f'This project has no checks, so llmtool does not merge pull request '
                 f'#{number}. You can merge it on GitHub.')
         return refused
+    if not decision.formal_review_required:
+        refused = _project_security_refusal(project, record, number, head)
+        if refused is not None:
+            return refused
 
     executor = (record.get('completion') or {}).get('executor_task_id')
     if type(executor) is not str:
@@ -12965,7 +12995,8 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
             # #3270, #3280: the stop names its next step, as the real advance does.
             planned['next'] = result['next']
         if (('MERGE_PR_CONFLICT' in planned['codes'] or
-                NOT_TESTED_AUTO_MERGE_FORBIDDEN in planned['codes']) and
+                NOT_TESTED_AUTO_MERGE_FORBIDDEN in planned['codes'] or
+                formal_review_setting.SECURITY_REVIEW_REQUIRED in planned['codes']) and
                 type(result.get('message')) is str):
             planned['message'] = result['message']
         if ((SAME_OUT_OF_WRITE_FAILURE in planned['codes'] or

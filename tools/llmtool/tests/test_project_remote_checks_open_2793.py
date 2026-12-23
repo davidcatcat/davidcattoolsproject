@@ -54,6 +54,11 @@ class RemoteChecksOpenTests(base._Base):
         self.api = self.enterContext(mock.patch.object(
             project_publish, '_gh_json',
             return_value=self.pull(self.fx.start)))
+        # The question for the changed files: no rule file is changed.
+        self.enterContext(mock.patch.object(
+            task_advance._ProjectReview, 'get', side_effect=lambda path: (
+                [{'filename': 'notes.txt'}] if '/files?' in path else
+                {'number': 17, 'head': {'sha': self.record['published_pr']['head_sha']}})))
         for name in ('_fast_forward_after_merge', '_record_own_merge_event',
                      '_ended_task_worktrees', '_lineage_after_merge'):
             self.enterContext(mock.patch.object(

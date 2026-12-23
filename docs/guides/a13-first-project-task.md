@@ -170,9 +170,19 @@ LLMTOOL_PROJECT=<project-key> llmtool task advance <task-id>
 Whether a formal review runs depends on `<home>/.config/llmtool/formal-review.json` (see [formal-review.json](./optional-user-settings.md#formal-reviewjson-whether-a-pull-request-needs-a-formal-review)):
 
 - **When `formal-review.json` is absent or set to `"required"`:** `llmtool task advance <task-id>` dispatches the formal review (`"step":"DISPATCH_REVIEW"`), waits for completion, and on `FAIL` dispatches a repair (`"step":"REPAIR_REVIEW"`). You can also choose the Reviewer order in [reviewers.json](./optional-user-settings.md#reviewersjson-which-ai-reviews) and same-family review in [single-ai-mode.json](./optional-user-settings.md#single-ai-modejson-a-reviewer-of-the-same-ai-family-as-the-author).
-- **When `formal-review.json` is `{"formal_review":"not_required"}`:** `llmtool task advance <task-id>` skips formal review, and at present no security review is asked for at the merge of a project's pull request (`task_advance.py` `_advance_project_merge`).
+- **When `formal-review.json` is `{"formal_review":"not_required"}`:** `llmtool task advance <task-id>` skips the formal review. Before the merge, also with `--plan`, it asks whether the pull request needs a security review (`task_advance.py` `_advance_project_merge`). In your own project one is needed when the pull request changes, removes or renames a rule file (`AGENTS.md`, `CLAUDE.md` or a file under `.claude/skills/`), or when a security review was already started for this pull request. A pull request that needs one is merged only with a security `PASS` at exactly the commit that is merged; any other pull request is merged without one.
 
-**On refusal:** `PROJECT_REVIEW_PENDING`, `PROJECT_FORMAL_REVIEW_FAILED`, `PROJECT_PERMISSION_DENIED`, `PROJECT_REVIEW_DISPATCH_FAILED` (see [Section 9](./a13-project-refusals.md#9-the-merge)), or `REVIEW_RULES_MAIN_UNREADABLE` in an installed copy without checkout (other internal `review_dispatch.py` refusals are `UNKNOWN`).
+**On refusal of the security question:**
+
+- `SECURITY_REVIEW_REQUIRED` — a security review is needed and has no `PASS` at this commit; nothing was merged. Start it with a version from 91 on, then run `llmtool task advance <task-id>` again. `message` in the answer holds the complete command:
+
+  ```sh
+  LLMTOOL_PROJECT=<project-key> llmtool task review-dispatch <task-id> --executor-task <worktree-name> --pr <pr-number> --version 91
+  ```
+
+- `SECURITY_REVIEW_REQUIRED_UNKNOWN` — llmtool could not find out whether a security review is needed, for example because GitHub's list of changed files could not be read; nothing was merged. Run `llmtool task advance <task-id>` again.
+
+**On another refusal:** `PROJECT_REVIEW_PENDING`, `PROJECT_FORMAL_REVIEW_FAILED`, `PROJECT_PERMISSION_DENIED`, `PROJECT_REVIEW_DISPATCH_FAILED` (see [Section 9](./a13-project-refusals.md#9-the-merge)), or `REVIEW_RULES_MAIN_UNREADABLE` in an installed copy without checkout (other internal `review_dispatch.py` refusals are `UNKNOWN`).
 
 ## 10. Merge
 

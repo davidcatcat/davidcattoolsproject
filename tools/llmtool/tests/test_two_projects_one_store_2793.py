@@ -106,6 +106,7 @@ class TwoProjectsOneStoreTests(test_trust.TrustFixture, unittest.TestCase):
                             'merge_commit_sha': MERGED if self.merged_by_hand else None,
                             'base': {'ref': 'main', 'repo': repo},
                             'head': {'ref': BRANCH, 'sha': HEAD, 'repo': repo}},
+            (path + '/files?per_page=100', 'GET'): [{'filename': WRITE_PATH}],
             (path + '/merge', 'PUT'): {'merged': True, 'sha': MERGED},
         }[args[1], args[3]]
         return SimpleNamespace(returncode=0, stdout=json.dumps(answer).encode())
