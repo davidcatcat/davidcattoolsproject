@@ -860,6 +860,8 @@ llmtool consent revoke <key>
 
 **Settings changes make consent lapse:** every consent record is bound to the project's registered `trust_sha256`. When the project's settings change (for example via `project update`), that digest changes, so the consent lapses (`state: lapsed (the project trust file changed)` in `consent show`, `refuse_trust_mismatch` in `external_write_authorization.py`) and must be granted again with `consent grant`.
 
+After registering a project and granting consent, see [Your first project Task](./a13-first-project-task.md) to take one Task from an Issue to a merge.
+
 ## Changing a registered project's settings
 
 ```sh
