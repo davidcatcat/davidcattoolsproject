@@ -88,6 +88,7 @@ The helpers named in these steps are on main. The exact commands for the file st
 
 - **Helper:** none on main for publication; no publication command is authorized or run here.
 - **Inputs:** the verified tarball and evidence from steps 1–7, explicit Owner release GO, and a separate package-name availability check. In the release step after the Owner's decision, the package name and version are set, `"private": true` is removed, the licence field and licence text are added, and steps 4–7 are repeated before publication; this guide proposes no package name, no version, and no date.
+- **npm README:** the release step copies the [npm README draft](./a13-npm-readme-draft.md) text into the package as `README.md`.
 - **Outputs:** the published npm package only after GO; not performed, and nothing in this note claims a released package.
 - **Stopping answers:** no fixed helper code exists on main; missing Owner release GO, a missing package-name availability check, or any release check finding stops publication.
 - **Evidence:** relayed Owner release GO record (`actor=PM`), package-name availability check record, published package name, version and dist-tag, and npm integrity and provenance record. None exists yet; publication has never been run.

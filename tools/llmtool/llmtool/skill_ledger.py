@@ -36,6 +36,12 @@ card_preparation_status() and not_delivered_status() are read-only verifiers
 returning SKILL_DELIVERY_* reasons: they append nothing and, like check(),
 may only repair a torn append under the lock. Receipts without a prepared_id
 (record_card_delivery() rows) never satisfy card_receipt_status().
+
+Source forms (#2793): a pin or a receipt names the source of its cards either
+by base_commit (commit form) or by package_version and package_digest (package
+form, for an installed llmtool). _source_form() alone decides the form; a row
+without exactly one good form is refused. Package rows are only read here:
+nothing writes one yet, and the writers refuse a package pin.
 """
 
 import fcntl
@@ -91,10 +97,18 @@ _MAX_CARD_PATH = 512
 _ROUTE_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,63}')
 _COMMIT_RE = re.compile(r'[0-9a-fA-F]{40}')
 _SHA256_RE = re.compile(r'[0-9a-f]{64}')
+_PACKAGE_VERSION_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9.+-]{0,127}')
+_PACKAGE_KEYS = ('package_version', 'package_digest')
+_COMMIT_FORM = 'commit'
+_PACKAGE_FORM = 'package'
+# Refusals of a package pin: by pin_dispatch() and record_card_delivery(), and
+# by the prepare/confirm producer.
+CARD_SOURCE_CHANGED = 'CARD_SOURCE_CHANGED'
+CARD_PIN_UNSUPPORTED = 'CARD_PIN_UNSUPPORTED'
 # record_card_delivery() derives these itself; a caller may never supply them.
 _CALLER_DIGEST_KEYS = ('cards', 'cards_sha256', 'prefix_size')
-# The base commit comes only from the run's dispatch pin.
-_CALLER_PIN_KEYS = ('base_commit', 'pin_id')
+# The card source comes only from the run's dispatch pin.
+_CALLER_PIN_KEYS = ('base_commit', 'pin_id') + _PACKAGE_KEYS
 _CARD_ENTRY_KEYS = frozenset(_BINDING_FIELDS + ('route', 'evidence_level'))
 
 
@@ -521,18 +535,50 @@ def record(entry, *, ttl_seconds=86400):
     return _append_new(value)
 
 
+def _source_form(row):
+    """Return the whole source form of a pin or receipt row, or None.
+
+    (_COMMIT_FORM, base_commit) or (_PACKAGE_FORM, version, digest). A field
+    that is present counts as present whatever its value, so a row with both
+    forms, half a form, no form or a bad value has none.
+    """
+    has_package = any(key in row for key in _PACKAGE_KEYS)
+    if 'base_commit' in row:
+        commit = row['base_commit']
+        if (has_package or type(commit) is not str or
+                _COMMIT_RE.fullmatch(commit) is None or commit != commit.lower()):
+            return None
+        return _COMMIT_FORM, commit
+    version, digest = (row.get(key) for key in _PACKAGE_KEYS)
+    if (type(version) is not str or _PACKAGE_VERSION_RE.fullmatch(version) is None or
+            type(digest) is not str or _SHA256_RE.fullmatch(digest) is None):
+        return None
+    return _PACKAGE_FORM, version, digest
+
+
+def _refuse_package_pin(pin, code):
+    """Fail with code if the pin (or None) has the package form."""
+    if pin is not None and _source_form(pin)[0] == _PACKAGE_FORM:
+        _fail(code)
+
+
+def _same_pin(current, pin):
+    """True if current (or None) is the pin with the same id and whole form."""
+    return (current is not None and current['receipt_id'] == pin['receipt_id'] and
+            _source_form(current) == _source_form(pin))
+
+
 def _find_pin(records, task_id, run_id, route):
     """Return the first DISPATCH_PIN row for one Task/run/route, or None.
 
     Pins are immutable: a later row for the same key never replaces the first.
+    A returned pin always has a source form; one without is PIN_INVALID.
     """
     for item in records:
         if (type(item) is dict and item.get('entry_type') == DISPATCH_PIN and
                 item.get('task_id') == task_id and item.get('run_id') == run_id and
                 item.get('route') == route):
-            commit = item.get('base_commit')
-            if (type(commit) is not str or _COMMIT_RE.fullmatch(commit) is None or
-                    commit != commit.lower() or type(item.get('receipt_id')) is not str):
+            if _source_form(item) is None or type(item.get('receipt_id')) is not str:
                 _fail('PIN_INVALID')
             return item
     return None
@@ -556,10 +602,12 @@ def pin_dispatch(task_id, run_id, route):
     no caller can supply it. The first pin for a Task/run/route is immutable:
     a later call returns it without reading main again, so a run pinned to A
     stays pinned to A after main advances. A failed main read is refused as
-    MAIN_REF_PIN_INVALID and appends nothing.
+    MAIN_REF_PIN_INVALID and appends nothing. A run already pinned to an
+    installed package is refused as CARD_SOURCE_CHANGED before main is read.
     """
     _pin_key(task_id, run_id, route)
     existing = _locked_records(lambda _path, records: _find_pin(records, task_id, run_id, route))
+    _refuse_package_pin(existing, CARD_SOURCE_CHANGED)
     if existing is not None:
         return existing['base_commit']
     # Imported here so the skill hook does not load the completion module.
@@ -580,6 +628,7 @@ def pin_dispatch(task_id, run_id, route):
     def append(path, records):
         # A concurrent dispatch of the same run may have pinned first.
         current = _find_pin(records, task_id, run_id, route)
+        _refuse_package_pin(current, CARD_SOURCE_CHANGED)
         if current is not None:
             return current['base_commit']
         _append_locked(path, records, value)
@@ -593,7 +642,8 @@ def record_card_delivery(entry, *, repo_root, ttl_seconds=86400):
     ``entry`` holds every binding field plus ``route``. The base commit is
     never taken from the caller: it is the DISPATCH_PIN that pin_dispatch()
     wrote for this ``task_id``/``run_id``/``route`` (DISPATCH_PIN_MISSING if
-    none, so another run's pin cannot be replayed). The cards, their sha256
+    none, so another run's pin cannot be replayed; CARD_SOURCE_CHANGED if it
+    names an installed package, before a card is read). The cards, their sha256
     and the cards digest are derived here by skill_manifest.build_role_cards()
     from Git objects in ``repo_root`` at the pinned commit, which must still be
     on origin/main; the Git reader is not injectable. The derived commit must
@@ -602,9 +652,9 @@ def record_card_delivery(entry, *, repo_root, ttl_seconds=86400):
     derived cards; the caller's ``manifest_sha256`` (the digest of the prefix
     it sent) must equal it (MANIFEST_DIGEST_MISMATCH, nothing appended) and is
     never stored. Caller-supplied ``cards``, ``cards_sha256`` or ``prefix_size`` are refused
-    (CALLER_DIGESTS_REFUSED), as are ``base_commit`` and ``pin_id``
-    (CALLER_BASE_REFUSED); any other unknown field is INVALID_ENTRY. A card
-    build failure is refused with its SKILL_MANIFEST_* code. ``role`` must be
+    (CALLER_DIGESTS_REFUSED), as are ``base_commit``, ``pin_id``,
+    ``package_version`` and ``package_digest`` (CALLER_BASE_REFUSED); any other
+    unknown field is INVALID_ENTRY. A card build failure is refused with its SKILL_MANIFEST_* code. ``role`` must be
     the Developer role the cards are for (ROLE_MISMATCH). ``evidence_level``
     may be omitted; any value other than CONTROLLER_DELIVERED is refused.
     ``repo_root`` is trusted caller input: a same-user caller can still point
@@ -633,6 +683,7 @@ def record_card_delivery(entry, *, repo_root, ttl_seconds=86400):
     pin = _locked_records(lambda _path, records: _find_pin(records, task_id, run_id, route))
     if pin is None:
         _fail('DISPATCH_PIN_MISSING')
+    _refuse_package_pin(pin, CARD_SOURCE_CHANGED)
     base_commit = pin['base_commit']
     # Imported here so the skill hook does not load the completion module.
     from . import own_repository_cards
@@ -664,8 +715,7 @@ def record_card_delivery(entry, *, repo_root, ttl_seconds=86400):
 
     def append(path, records):
         current = _find_pin(records, task_id, run_id, route)
-        if (current is None or current['receipt_id'] != pin['receipt_id'] or
-                current['base_commit'] != base_commit):
+        if not _same_pin(current, pin):
             _fail('PIN_MISMATCH')
         return _append_locked(path, records, value)
     return _locked_records(append)
@@ -728,12 +778,7 @@ def _card_receipt_pinned(records, item):
     """
     if item.get('evidence_level') != CONTROLLER_DELIVERED or 'route' not in item:
         return True
-    try:
-        pin = _find_pin(records, item.get('task_id'), item.get('run_id'), item.get('route'))
-    except SkillLedgerError:
-        return False
-    return (pin is not None and pin['receipt_id'] == item.get('pin_id') and
-            pin['base_commit'] == item.get('base_commit'))
+    return _pin_current(records, item)
 
 
 def _revoked(records, receipt_id):
@@ -897,7 +942,10 @@ def task_summary(task_id, roles, now=None):
             if expiry is None or current >= expiry:
                 continue
             level = item.get('evidence_level')
-            if level in EVIDENCE_LEVELS:
+            if (level == CONTROLLER_DELIVERED and 'route' in item and
+                    _source_form(item) is None):
+                summary[role] = 'UNVERIFIED'  # a card receipt without a source form
+            elif level in EVIDENCE_LEVELS:
                 summary[role] = level
             else:
                 summary[role] = 'UNVERIFIED'
@@ -975,7 +1023,8 @@ def _is_prepared_row(item):
             type(item.get('receipt_id')) is str and bool(item['receipt_id']) and
             item.get('prepared_id') == item['receipt_id'] and
             all(type(item.get(key)) is str and bool(item[key])
-                for key in _PREPARED_BINDING_KEYS) and
+                for key in _PREPARED_BINDING_KEYS if key != 'base_commit') and
+            _source_form(item) is not None and
             _valid_route(item['route']))
 
 
@@ -1002,13 +1051,16 @@ def _find_prepared(records, prepared_id, before=None):
 
 
 def _pin_current(records, item):
-    """True only if the row's own DISPATCH_PIN is still first in the chain."""
+    """True only if the row's own DISPATCH_PIN is still first in the chain.
+
+    The pin id and the whole source form must be equal.
+    """
     try:
         pin = _find_pin(records, item.get('task_id'), item.get('run_id'), item.get('route'))
     except SkillLedgerError:
         return False
     return (pin is not None and pin['receipt_id'] == item.get('pin_id') and
-            pin['base_commit'] == item.get('base_commit'))
+            _source_form(pin) == _source_form(item))
 
 
 def _refused(reason):
@@ -1067,7 +1119,8 @@ def prepare_card_delivery(entry, repo_root, *, ttl_seconds=86400):
     Runs the record_card_delivery() checks with the same refusal codes
     (CALLER_DIGESTS_REFUSED, CALLER_BASE_REFUSED, INVALID_ENTRY,
     DISPATCH_PIN_MISSING, ROLE_MISMATCH, PIN_MISMATCH,
-    MANIFEST_DIGEST_MISMATCH, SKILL_MANIFEST_*). ``entry`` holds every
+    MANIFEST_DIGEST_MISMATCH, SKILL_MANIFEST_*), except that a package pin is
+    refused as CARD_PIN_UNSUPPORTED. ``entry`` holds every
     binding field plus ``route``; ``session_id`` is the Task's
     developer.session_id. ``evidence_level`` may be omitted; any value other
     than UNVERIFIED is refused. The row stores the binding, the derived
@@ -1095,6 +1148,7 @@ def prepare_card_delivery(entry, repo_root, *, ttl_seconds=86400):
     pin = _locked_records(lambda _path, records: _find_pin(records, task_id, run_id, route))
     if pin is None:
         _fail('DISPATCH_PIN_MISSING')
+    _refuse_package_pin(pin, CARD_PIN_UNSUPPORTED)
     derived = _derive_pinned_cards(pin, route, repo_root)
     if value['manifest_sha256'] != derived['manifest_sha256']:
         _fail('MANIFEST_DIGEST_MISMATCH')
@@ -1103,8 +1157,7 @@ def prepare_card_delivery(entry, repo_root, *, ttl_seconds=86400):
 
     def append(path, records):
         current = _find_pin(records, task_id, run_id, route)
-        if (current is None or current['receipt_id'] != pin['receipt_id'] or
-                current['base_commit'] != pin['base_commit']):
+        if not _same_pin(current, pin):
             _fail('PIN_MISMATCH')
         return _append_locked(path, records, value)
     return _locked_records(append)
@@ -1127,6 +1180,11 @@ def _confirmable(records, prepared_id, task_id, run_id, session_id):
     if any(_is_gate_receipt(item) and item['prepared_id'] == prepared_id
            for item in records):
         _fail(DELIVERY_ALREADY_CONFIRMED)
+    try:
+        pin = _find_pin(records, task_id, run_id, prepared['route'])
+    except SkillLedgerError:
+        pin = None  # a pin without a source form is a mismatch below
+    _refuse_package_pin(pin, CARD_PIN_UNSUPPORTED)
     if not _pin_current(records, prepared):
         _fail(DELIVERY_PIN_MISMATCH)
     return dict(prepared)
@@ -1144,7 +1202,8 @@ def confirm_card_delivery(prepared_id, task_id, run_id, session_id, repo_root, *
     SKILL_DELIVERY_PIN_MISMATCH). Refusals: SKILL_DELIVERY_PREPARATION_MISSING
     (no prepared row for this Task), _WRONG_RUN, _WRONG_SESSION, _WRONG_ROLE,
     _REVOKED, _ALREADY_CONFIRMED (a repeat confirm; nothing is appended),
-    _LEDGER_UNREADABLE (lock, read or broken chain), plus INVALID_ENTRY and
+    _LEDGER_UNREADABLE (lock, read or broken chain), plus INVALID_ENTRY,
+    CARD_PIN_UNSUPPORTED (the run's pin names an installed package) and
     SKILL_MANIFEST_* codes. An append can raise after its line persists;
     callers must treat any raise as refused and never replay.
     """

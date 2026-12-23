@@ -60,10 +60,42 @@ ended, read the answer of advance again and follow the section What you do.
 - After a second capacity cancel on the same head, add the `mac-ci-intel` label so
   the new run goes to an Intel runner. Adding the label starts a new run and is not a
   rerun, so add it only when no Mac run is in progress on the pull request, and
-  remove it after that run has ended.
+  remove it after that run has ended. The section When no ordinary runner starts at
+  all is the exception to the second cancel.
 - To go back from an Intel run to an ordinary runner, do not rerun the earlier run:
   with no Mac run in progress on the pull request, remove the `mac-ci` label and add
   it again, which starts a fresh run with the newest number.
+
+## When no ordinary runner starts at all
+
+On 2026-12-23, many pull requests waited at once and no ordinary Mac runner started a
+job for any of them. The second cancel is a practice and not a gate, because the same
+Mac job runs at the same head on the other kind of runner. In that situation:
+
+1. When several pull requests wait and no ordinary Mac runner has started a job for
+   about fifteen minutes, the `mac-ci-intel` label may be added after the first
+   cancel, and the rerun is left out.
+2. This holds only when the older run has ended. A run whose select job was cancelled
+   can no longer pass, but its check job may still be queued, and that job is made to
+   run also after a cancel. When the select job of the older run was cancelled and its
+   check job is still queued, the PM sends one ordinary cancel for that run, waits
+   until the run reads as completed, and only then adds the label. On 2026-12-23,
+   three such runs did end as cancelled after an ordinary cancel, but late — between
+   about seven and about twenty minutes after it, which is what was seen on that day
+   and no promise — and the new Intel run of each pull request then started by itself.
+   During the wait the run still reads as queued; that is no sign that the cancel
+   failed, and it is not sent again and again. A forced cancel is not used, because
+   the repository's rules allow no force operations, and it was not needed. A label
+   that was added too early does no harm beyond the wait: the new run stays pending
+   until the older one has ended.
+3. A run whose select job is still queued is left alone for the same reason.
+4. Move two pull requests at a time, because Intel runners are few too and a job
+   there can also be cancelled after about fifteen minutes; a pull request whose
+   select job reports the mode full starts three Intel jobs, and then no further one
+   is added until they run.
+5. While the Intel run is going, add no other label and push nothing.
+6. A test that fails on the Intel runner is a real failure and not a capacity
+   matter.
 
 ## What cancels a Mac run by accident
 

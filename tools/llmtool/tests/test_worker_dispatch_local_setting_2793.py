@@ -159,5 +159,122 @@ class LocalSettingTests(unittest.TestCase):
                 self.policy_path.unlink()
 
 
+class RealTrustLocalSettingTests(unittest.TestCase):
+    """Real trust-file reading with no repository-identity stand-in."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.home = self.root / 'home'
+        self.home.mkdir(parents=True, exist_ok=True)
+        environment = patch.dict(os.environ, {'HOME': str(self.home)})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('XDG_CONFIG_HOME', None)
+        os.environ.pop('XDG_STATE_HOME', None)
+        os.environ.pop('LLMTOOL_PROJECT', None)
+        self.site = self.root / 'site-packages'
+        patcher = patch.object(
+            worker_dispatch.sysconfig, 'get_path', side_effect=self._get_path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self._use_layout('installed')
+
+    def _get_path(self, name):
+        return str(self.root / 'prefix' if name == 'data' else self.site)
+
+    def _use_layout(self, layout):
+        if layout == 'installed':
+            package = self.site / 'llmtool'
+            self.policy_path = self.home / '.config' / 'llmtool' / 'worker-dispatch.json'
+        else:
+            package = self.root / 'repo' / 'tools' / 'llmtool' / 'llmtool'
+            self.policy_path = package.parent / 'worker-dispatch.json'
+        package.mkdir(parents=True, exist_ok=True)
+        self.policy_path.parent.mkdir(parents=True, exist_ok=True)
+        for name, value in (('__file__', str(package / 'worker_dispatch.py')),
+                            ('_DEFAULT_POLICY_PATH', self.policy_path),
+                            ('_POLICY_PATH', self.policy_path)):
+            patcher = patch.object(worker_dispatch, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.assertEqual(worker_dispatch._installed_layout(), layout == 'installed')
+
+    def _write(self, rows):
+        policy = policy_template.build_all_paused_policy(REPOSITORY, LINK)
+        policy['workers'].update(rows)
+        self.policy_path.write_text(json.dumps(policy), encoding='utf-8')
+
+    def _decide(self, worker=WORKER, *binding):
+        decision = worker_dispatch.evaluate_for(
+            worker, *binding, home=self.home, environ=os.environ)
+        return decision.allowed, decision.reason_code
+
+    def test_no_trust_file_with_paused_template(self):
+        self._write({})
+        for worker in sorted(worker_dispatch.WORKERS | worker_dispatch.DEBUG_WORKERS):
+            self.assertEqual(self._decide(worker), PAUSED)
+
+    def test_no_trust_file_with_allowed_local_row(self):
+        self._write({WORKER: _row(), OTHER_WORKER: _row('PAUSED'), HOME_LLM: _row('PAUSED')})
+        self.assertEqual(self._decide(), ALLOWED)
+        self.assertEqual(self._decide(OTHER_WORKER), PAUSED)
+        self.assertEqual(self._decide(HOME_LLM), PAUSED)
+        self._write({HOME_LLM: _row('ALLOWED')})
+        self.assertEqual(self._decide(HOME_LLM), INVALID)
+
+    def test_no_trust_file_with_linked_row_that_allows(self):
+        self._write({WORKER: _row(), OTHER_WORKER: _row('ALLOWED', 'Owner', LINK)})
+        self.assertEqual(self._decide(), INVALID)
+        self.assertEqual(self._decide(OTHER_WORKER), INVALID)
+        self._write({HOME_LLM: _row('ALLOWED', 'Owner', worker_dispatch._GW_AGENT_OWNER_REF)})
+        self.assertEqual(self._decide(HOME_LLM), INVALID)
+
+    def test_no_trust_file_with_linked_assignment(self):
+        for assignments in ([ASSIGNMENT], []):
+            with self.subTest(assignments=assignments):
+                self._write({
+                    WORKER: _row(),
+                    OTHER_WORKER: _row('OWNER_ASSIGNMENT_ONLY', 'Owner', LINK,
+                                       owner_assignments=assignments),
+                })
+                self.assertEqual(self._decide(), INVALID)
+                self.assertEqual(self._decide(OTHER_WORKER), INVALID)
+
+    def test_malformed_trust_file_refuses_every_worker(self):
+        config_dir = self.home / '.config' / 'llmtool'
+        config_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(config_dir, 0o700)
+        trust_path = config_dir / 'trust.json'
+        trust_path.write_text('{malformed', encoding='utf-8')
+        os.chmod(trust_path, 0o600)
+        self._write({WORKER: _row()})
+        self.assertEqual(self._decide(), (False, 'WORKER_REPOSITORY_CONFIG_INVALID'))
+
+    def test_unsafe_trust_dir_with_trust_file_refuses_every_worker(self):
+        config_dir = self.home / '.config' / 'llmtool'
+        config_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(config_dir, 0o755)
+        trust_path = config_dir / 'trust.json'
+        trust_path.write_text('{}', encoding='utf-8')
+        os.chmod(trust_path, 0o600)
+        self._write({WORKER: _row()})
+        self.assertEqual(self._decide(), (False, 'WORKER_REPOSITORY_CONFIG_INVALID'))
+
+    def test_source_checkout_without_trust_file_refuses_every_worker(self):
+        self._use_layout('source')
+        self._write({})
+        self.assertEqual(self._decide(), (False, 'WORKER_REPOSITORY_CONFIG_INVALID'))
+
+    def test_selected_project_without_own_trust_file(self):
+        with patch.dict(os.environ, {'LLMTOOL_PROJECT': 'example-project'}):
+            self._write({WORKER: _row()})
+            self.assertEqual(self._decide(), ALLOWED)
+            self._write({WORKER: _row(), OTHER_WORKER: _row('ALLOWED', 'Owner', LINK)})
+            self.assertEqual(self._decide(), INVALID)
+            self.assertEqual(self._decide(OTHER_WORKER), INVALID)
+
+
 if __name__ == '__main__':
     unittest.main()

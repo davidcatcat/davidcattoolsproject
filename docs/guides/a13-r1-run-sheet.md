@@ -1,0 +1,448 @@
+# A13.7 R1 Run Sheet: Claude only, own machine, local checks, clean install
+
+**Procedure only — this page allows no run by itself, and no run with it is
+recorded yet.** The run needs the clean supported machine, the authorized
+repository and the logins that the [acceptance plan](../design/a13-7-acceptance-plan-draft.md)
+(R1) names: a clean user account on macOS or Linux with Python 3.9+, Node.js/npm
+and the `claude` CLI on `PATH`, an authorized external repository with the
+GitHub sign-ins of the user and the AI account, and the Owner 2026-12-23
+answers listed in the plan. It follows [the clean-machine check guide](a13-4-clean-machine-check.md),
+[the install guide draft](a13-install-guide-draft.md), [Running two projects at once](a13-3-two-project-run.md)
+and [the run evidence check guide](a13-run-evidence-check.md). What the read
+files do not show is marked **UNKNOWN**.
+
+## 1. Prepared before the start
+
+The four files below are complete synthetic examples with made-up names. Every
+value is a placeholder for the run and no sign-in data is included. Each file
+fits the function named beside it.
+
+### 1a. Setup input file: `user-config.json`
+
+One user, Claude only, own machine (`local` place) and local exact-head tests.
+The input declaration always requires the `agy` route key, so it stays in the
+file; `single_ai_mode: true`, the local place and the deployment select the
+Claude route for this run.
+
+```json
+{
+  "schema_version": 1,
+  "repository": {
+    "slug": "example-org/example-repo",
+    "dispatch_issue": 1,
+    "dispatch_evidence_pr": 1
+  },
+  "policy": {
+    "evidence_ref": "https://github.com/example-org/example-repo/issues/1",
+    "decided_at": "2026-12-19"
+  },
+  "developer_routes": {
+    "agy": {
+      "default_model": "gemini-2.5-pro",
+      "default_effort": "low"
+    },
+    "claude": {
+      "default_model": "claude-example",
+      "default_effort": "medium"
+    }
+  },
+  "single_ai_mode": true,
+  "places": {
+    "places": [
+      {
+        "id": "local",
+        "kind": "local",
+        "capacity": 1,
+        "routes": {
+          "claude": {
+            "executable": "/usr/local/bin/claude",
+            "signin": "/srv/claude/account",
+            "confinement": "place"
+          }
+        }
+      }
+    ]
+  },
+  "deployment": {
+    "roles": {
+      "claude-developer": {
+        "places": ["local"],
+        "commands": {"local": "on"}
+      }
+    },
+    "tests": {
+      "exact_head": ["local"],
+      "local_risk_acknowledged": true
+    }
+  }
+}
+```
+
+Read by `tools/llmtool/llmtool/setup_cli.py` `_read_user_config_file` and
+judged and planned by `tools/llmtool/llmtool/user_config_plan.py`
+`build_user_config_plan`; the `places` and `deployment` sections are checked
+by `tools/llmtool/llmtool/user_config_places_plan.py` `plan_extra_files`.
+
+### 1b. Project file without a check: `project-no-check.json`
+
+`checks: []` registers the project as `NOT_TESTED`.
+
+```json
+{
+  "canonical_root": "/path/to/example-repo",
+  "workspace_root": "/path/to/example-workspace",
+  "tasks_root": "/path/to/example-workspace/tasks",
+  "repository": {
+    "slug": "example-org/example-repo",
+    "allowed_origins": [
+      "git@github.com:example-org/example-repo.git",
+      "https://github.com/example-org/example-repo.git"
+    ]
+  },
+  "target_branch": "main",
+  "github_identity": {
+    "login": "example-ai",
+    "user_id": 123456
+  },
+  "permissions": {
+    "worktree_write": true,
+    "branch_push": true,
+    "pull_request_write": true,
+    "issue_write": true,
+    "merge": true
+  },
+  "ci_trust": null,
+  "checks": [],
+  "tools": {
+    "git": null,
+    "gh_path": null,
+    "lsof": null
+  },
+  "data_class": "INTERNAL",
+  "allowed_providers": ["claude"]
+}
+```
+
+Read by `tools/llmtool/llmtool/project_register_plan.py` `build_register_plan`
+(`_read_config_bytes`, `_parse_config`), with `validate_project_trust` and
+`validate_project_checks` below; `validate_project_checks` returns
+`NOT_TESTED`.
+
+### 1c. Project file with one local check that passes: `project-pass-check.json`
+
+The local check runs `echo ok` and exits `0`.
+
+```json
+{
+  "canonical_root": "/path/to/example-repo",
+  "workspace_root": "/path/to/example-workspace",
+  "tasks_root": "/path/to/example-workspace/tasks",
+  "repository": {
+    "slug": "example-org/example-repo",
+    "allowed_origins": [
+      "git@github.com:example-org/example-repo.git",
+      "https://github.com/example-org/example-repo.git"
+    ]
+  },
+  "target_branch": "main",
+  "github_identity": {
+    "login": "example-ai",
+    "user_id": 123456
+  },
+  "permissions": {
+    "worktree_write": true,
+    "branch_push": true,
+    "pull_request_write": true,
+    "issue_write": true,
+    "merge": true
+  },
+  "ci_trust": null,
+  "checks": [
+    {
+      "name": "example-check",
+      "mode": "local",
+      "command": ["echo", "ok"]
+    }
+  ],
+  "tools": {
+    "git": null,
+    "gh_path": null,
+    "lsof": null
+  },
+  "data_class": "INTERNAL",
+  "allowed_providers": ["claude"]
+}
+```
+
+Read by `tools/llmtool/llmtool/project_register_plan.py` `build_register_plan`
+(`_read_config_bytes`, `_parse_config`), with `validate_project_trust` and
+`validate_project_checks`; `validate_project_checks` returns `CONFIGURED`.
+
+### 1d. Project file with one local check that fails on purpose: `project-fail-check.json`
+
+The local check runs `sh -c 'exit 1'` and exits non-zero on purpose.
+
+```json
+{
+  "canonical_root": "/path/to/example-repo",
+  "workspace_root": "/path/to/example-workspace",
+  "tasks_root": "/path/to/example-workspace/tasks",
+  "repository": {
+    "slug": "example-org/example-repo",
+    "allowed_origins": [
+      "git@github.com:example-org/example-repo.git",
+      "https://github.com/example-org/example-repo.git"
+    ]
+  },
+  "target_branch": "main",
+  "github_identity": {
+    "login": "example-ai",
+    "user_id": 123456
+  },
+  "permissions": {
+    "worktree_write": true,
+    "branch_push": true,
+    "pull_request_write": true,
+    "issue_write": true,
+    "merge": true
+  },
+  "ci_trust": null,
+  "checks": [
+    {
+      "name": "example-check",
+      "mode": "local",
+      "command": ["sh", "-c", "exit 1"]
+    }
+  ],
+  "tools": {
+    "git": null,
+    "gh_path": null,
+    "lsof": null
+  },
+  "data_class": "INTERNAL",
+  "allowed_providers": ["claude"]
+}
+```
+
+Read by `tools/llmtool/llmtool/project_register_plan.py` `build_register_plan`
+(`_read_config_bytes`, `_parse_config`), with `validate_project_trust` and
+`validate_project_checks`; `validate_project_checks` returns `CONFIGURED`.
+
+All three project files 1b, 1c and 1d are validated by
+`tools/llmtool/llmtool/project_trust_schema.py` `validate_project_trust` and
+`tools/llmtool/llmtool/project_checks.py` `validate_project_checks`. The three
+folders named in `canonical_root`, `workspace_root` and `tasks_root` must exist
+on disk as the install guide describes. For `project update` in Step 6, use a
+separate file that names only `checks` (and optionally `data_class` and
+`allowed_providers`), copying those fields from the chosen example; any other
+field is refused with `PLAN_CONFIG_INVALID`.
+
+## 2. The seven steps in order
+
+### Step 1: Pack the npm artifact and install it in a clean user home
+
+Guide: [clean-machine check guide](a13-4-clean-machine-check.md), "Step 1:
+Pack the npm package locally and install from that file" (1a and 1b).
+
+```sh
+python3 tools/llmtool/npm/build_tree.py tools/llmtool <tree> --commit <commit>
+cp tools/llmtool/npm/package.json tools/llmtool/npm/python_bootstrap.py <tree>/
+cp -R tools/llmtool/npm/bin <tree>/bin
+python3 tools/llmtool/npm/vendor_yaml.py <pyyaml-archive> --sha256 <digest> --vendor-dir <tree>/python/_vendor
+python3 tools/llmtool/npm/pack_manifest.py <tree>
+npm pack <tree>
+npm install --global --prefix <home>/<prefix> ./llmtool-placeholder-0.0.0-placeholder.tgz
+export PATH="<home>/<prefix>/bin:$PATH"
+llmtool --help
+```
+
+Must be seen: `pack_manifest.py` prints the artifact digest; every pack step
+exits `0` and `npm pack` writes a local `.tgz`; `npm install --global
+--prefix` installs without administrator rights; `llmtool --help` exits `0`
+with no launcher refusal.
+
+Record: time (UTC) ________ | exit status ____ | digest and answer ____________
+
+### Step 2: Run first-run setup and check readiness and roles
+
+Guide: [clean-machine check guide](a13-4-clean-machine-check.md), Steps 2, 3
+and 5; [install guide draft](a13-install-guide-draft.md), "Step 4: Run
+`llmtool doctor`", "Step 5: Run `llmtool setup`" and "Choose models and roles
+after setup".
+
+```sh
+llmtool setup --plan --user-config user-config.json
+llmtool setup --apply --plan-digest <digest> --user-config user-config.json
+llmtool setup
+llmtool doctor
+llmtool roles
+```
+
+**Person at a terminal:** the guided `llmtool setup` form (Step 3 of the
+clean-machine guide) needs standard input and output to be a terminal.
+
+Must be seen: `--plan` exits `0` with `appliable=yes` and a `plan_digest`;
+`--apply` exits `0` and prints `step=user_config result=applied`; guided
+`llmtool setup` at a terminal exits `0` and prints `step=... result=applied`;
+all Workers start `PAUSED`; `llmtool doctor` and `llmtool roles` print their
+expected readiness and role lines with no secrets or `config_dir` paths. Per
+clean-machine guide Step 5b, `llmtool roles` can exit `1` for unconfigured
+roles; record its exit status and lines.
+
+Record: time (UTC) ________ | exit status ____ | plan digest and answer ____
+
+### Step 3: Try setup and paused-dispatch refusals once
+
+Guide: [clean-machine check guide](a13-4-clean-machine-check.md), "Step 6:
+Check paused dispatch, blocked readiness, and interruption behavior" (6a and
+6b).
+
+```sh
+llmtool setup --plan --user-config missing-file.json
+llmtool setup --apply --plan-digest <digest> --user-config user-config.json
+llmtool setup run < /dev/null
+```
+
+Must be seen: Workers default to `PAUSED`; the missing input refuses with
+`SETUP_CLI_INPUT_INVALID`; a non-appliable plan refuses with
+`SETUP_CLI_PLAN_NOT_APPLIABLE` and a mismatched digest refuses with
+`SETUP_CLI_PLAN_DIGEST_MISMATCH`; the non-TTY guided run refuses with
+`SETUP_GUIDED_TTY_REQUIRED`. Each refusal exits `1` and writes nothing. A bare
+`llmtool setup` without a terminal exits `2` with the usage error, so use
+`llmtool setup run` for the guided refusal.
+
+Record: time (UTC) ________ | exit status ____ | refusal codes ____________
+
+### Step 4: Configure GitHub logins, register the project and grant consent
+
+Guide: [install guide draft](a13-install-guide-draft.md), "Set up your GitHub
+logins and AI sign-in", "Step 6: Register a project" and "Step 7: Grant
+consent interactively".
+
+**Person at a terminal:** write `<home>/.config/llmtool/owner-anchors.json` by
+hand and run `GH_CONFIG_DIR="$HOME/.config/gh-ai" gh auth login` as the
+install guide describes; the sign-in is the user's own step. Do not record any
+sign-in data. `llmtool consent grant <key> --operation branch_push --operation
+pull_request_write --operation merge` is interactive too; type `yes <key>` at
+the prompt.
+
+```sh
+llmtool doctor
+llmtool project register <key> --plan --config project-no-check.json
+llmtool project register <key> --apply --config project-no-check.json --plan-digest <digest>
+llmtool consent grant <key> --operation branch_push --operation pull_request_write --operation merge
+```
+
+Must be seen: `llmtool doctor` reports `GITHUB_IDENTITY_OK`; `project register
+--plan/--apply` exits `0`; `consent grant` records consent after typing
+`yes <key>`.
+
+Record: time (UTC) ________ | exit status ____ | answer and code ___________
+
+### Step 5: Try a project without checks (`NOT_TESTED`) once
+
+Guide: [install guide draft](a13-install-guide-draft.md), "First run when no
+checks are configured (NOT_TESTED)"; [A13.2 gap](../design/a13-2-gap-on-main-2793.md),
+"The four named rejections" and "Runs made and rulings, 2026-12-22".
+
+Start the Task for `<key>` with the Step 7 commands, using the project
+registered from `project-no-check.json`, then advance:
+
+```sh
+LLMTOOL_PROJECT=<project-key> llmtool task advance <task-number>
+```
+
+Must be seen: the pull request publishes; `NOT_TESTED` is recorded with scope
+and reason and is never `PASS`; automatic merge is refused with
+`NOT_TESTED_AUTO_MERGE_FORBIDDEN` and nothing is merged. Where the machine
+requires a formal review, the review comes first and the refusal follows its
+`PASS`. No separate validation command exists or is needed.
+
+**Waiting (not merged on `main`):** `task advance` does not notice a pull request merged by hand on GitHub for a project without checks (`checks: []`), as listed on the [readiness page](../design/a13-7-readiness-on-main-2793.md#stops-now-2026-12-23) under R1.
+
+Record: time (UTC) ________ | exit status ____ | refusal code and answer ____
+
+### Step 6: Try a change of project settings and consent lapse once
+
+Guide: [install guide draft](a13-install-guide-draft.md), "Changing a
+registered project's settings" and "Step 7: Grant consent interactively".
+
+Make `<update-file>` hold only the `checks` field copied from
+`project-pass-check.json` (plus `data_class` or `allowed_providers` if those
+are changed); `project update` refuses any other field with
+`PLAN_CONFIG_INVALID`.
+
+```sh
+llmtool project update <key> --plan --config <update-file>
+llmtool project update <key> --apply --config <update-file> --plan-digest <digest>
+llmtool consent show <key>
+llmtool consent grant <key> --operation branch_push --operation pull_request_write --operation merge
+```
+
+**Person at a terminal:** all three consent actions (`grant`, `show`,
+`revoke`) are interactive and need a terminal; type `yes <key>` for the
+re-grant.
+
+Must be seen: `project update --plan/--apply` exits `0`, updates `checks`
+(and `data_class` or `allowed_providers` if changed) and writes
+`trust.previous.json`; `consent show` prints
+`state: lapsed (the project trust file changed)`; `consent grant` re-grants
+consent after typing `yes <key>`.
+
+Record: time (UTC) ________ | exit status ____ | lapsed and answer ________
+
+### Step 7: Run one real Issue to merged PR with local checks and one failed-check refusal
+
+Guide: [Running two projects at once](a13-3-two-project-run.md), "The run"
+(Task record, fetch, worktree, delegate, advance); [A13.2 gap](../design/a13-2-gap-on-main-2793.md),
+section 2.
+
+A new user's policy has every Worker `PAUSED`; before delegating, enable the
+Claude Worker's row in the installed copy as the [refusal guide](a13-project-refusals.md)
+section 6 describes (`OWNER_PAUSED`), then run `llmtool doctor`.
+
+```sh
+LLMTOOL_PROJECT=<project-key> llmtool task record-pm --stdin-json --issue <issue-number> --pm-session-id <pm-session-id> < <spec-file>
+git -C <project-checkout> fetch origin main
+llmtool project worktree <project-key> --name <worktree-name> --route claude --branch <branch-name> --base-sha <main-commit-of-the-project>
+LLMTOOL_PROJECT=<project-key> llmtool task delegate <task-number> --provider claude --mode direct --pm-session <pm-session-id> --selection-source PM --executor-task <worktree-name> --read-path <path> --write-path <path> --acceptance <text> --egress-basis <text>
+LLMTOOL_PROJECT=<project-key> llmtool task advance <task-number> --plan
+LLMTOOL_PROJECT=<project-key> llmtool task advance <task-number>
+```
+
+Must be seen: `task record-pm` answers with the Task number; fetch exits `0`;
+the worktree answer is `D6_PROJECT_WORKTREE_READY`; the delegate answer is
+`DEVELOPER_RESPONDED`; with a deliberately failing local check (the check in
+`project-fail-check.json` applied by Step 6's update) advance refuses with
+`PROJECT_CHECK_FAILED` and the stored decision is `DECISION_FAILED`; with
+local checks passing (the check in `project-pass-check.json`), one real Issue
+advances through the pull request to step `PROJECT_MERGED` and next
+`PROJECT_MERGE_DONE` using only local checks, with same-AI review marked as
+such where required (Owner 2026-12-23 answer 1).
+
+**Waiting (not merged on `main`):** the code that still stops Step 7 is listed on the [readiness page](../design/a13-7-readiness-on-main-2793.md#stops-now-2026-12-23) under R1.
+
+Record: time (UTC) ________ | exit status ____ | step and answer __________
+
+## 3. Record for R1
+
+Fill in this table as the run goes; record no sign-in data and no real
+account, host, repository or private path. Use placeholders such as
+`<home>`, `<project-key>` and `<private-repo>`.
+
+| Item | Value to fill in |
+| --- | --- |
+| Platform (OS and CPU architecture, e.g. `Linux x86_64`) | |
+| `main` commit at start (`<commit>`) | |
+| Package version | |
+| Package digest (artifact digest) | |
+| Task number | |
+| Pull request number (`#`) | |
+| Merge commit | |
+| Refusal 1: `NOT_TESTED_AUTO_MERGE_FORBIDDEN` (Step 5) | time ____, exit status ____, observed once |
+| Refusal 2: consent lapse after `project update` (`state: lapsed (the project trust file changed)`, Step 6) | time ____, exit status ____, observed once |
+| Refusal 3: `PROJECT_CHECK_FAILED` / `DECISION_FAILED` (Step 7) | time ____, exit status ____, observed once |
+
+Write and check the record with [the run evidence check guide](a13-run-evidence-check.md)
+before it is published; that guide gives the placeholders and the pre-publish
+read and search.

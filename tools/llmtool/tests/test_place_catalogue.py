@@ -277,7 +277,8 @@ class ReaderIsolationTest(unittest.TestCase):
         package = Path(__file__).resolve().parents[1] / 'llmtool'
         expected = {
             'place_catalogue': {'deployment_setting.py', 'settings_migration.py',
-                                'developer_place_selection.py'},
+                                'developer_place_selection.py',
+                                'remote_check_setting.py'},
             'deployment_setting': {'settings_migration.py', 'developer_place_selection.py',
                                    'pm_runtime.py'},
             'settings_migration': {'developer_place_selection.py', 'test_place_selection.py'},

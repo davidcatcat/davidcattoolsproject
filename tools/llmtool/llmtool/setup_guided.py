@@ -15,6 +15,13 @@ input or standard output is not a terminal the command refuses with
 ``SETUP_GUIDED_TTY_REQUIRED`` naming the ``--plan`` and ``--apply`` forms and
 writes nothing.
 
+An existing valid ``developer-routes.json`` of the user keeps its route and
+role values unless the user answers otherwise: the values are read with the
+plan's own reader and the ``agy`` values go into the input document unchanged.
+A file the reader refuses is never replaced.  Before the confirmation the
+route and role values that the plan sets or changes are shown by field name
+and new value, taken from the plan itself.
+
 No sign-in, credential or token is asked for or written.  A step that needs
 one is shown as a prerequisite for the user to do.
 """
@@ -25,15 +32,29 @@ import json
 import os
 import sys
 
-from . import setup_plan
+from . import setup_plan, user_config_plan
+from .developer_routes import registry_default_model
 
 SETUP_GUIDED_TTY_REQUIRED = 'SETUP_GUIDED_TTY_REQUIRED'
 SETUP_GUIDED_ATTEMPTS_EXHAUSTED = 'SETUP_GUIDED_ATTEMPTS_EXHAUSTED'
 SETUP_GUIDED_INPUT_CLOSED = 'SETUP_GUIDED_INPUT_CLOSED'
+SETUP_GUIDED_ANSWER_INVALID = 'SETUP_GUIDED_ANSWER_INVALID'
 MAX_ATTEMPTS = 3
 
 REPOSITORY_PROMPT = 'Repository the user works on (owner/name)'
 AI_MODE_PROMPT = 'One AI or several? (one/several)'
+ROUTES_NOTE = (
+    'A route or a role starts no AI, and every Worker of a new user stays '
+    'paused.')
+CHOOSE_ROUTES_PROMPT = 'Choose the AI routes and models now? (yes/no)'
+ROUTE_WANTED_PROMPT = 'Use the {} route? (yes/no)'
+ROUTE_MODEL_PROMPT = 'Default model of the {} route'
+ROUTE_EFFORT_PROMPT = 'Default effort of the {} route ({})'
+ROLE_MODEL_PROMPT = 'Default model of the {} role'
+ROUTE_KEPT_NOTE = (
+    'The {} route stays as it is in your file; this form removes no route.')
+CHANGES_HEADING = 'Route and role values that this plan sets or changes:'
+NO_CHANGES_NOTE = 'Route and role values: no change.'
 TESTS_LOCATION_PROMPT = (
     'Where exact-head tests run? (hosted/remote/local; '
     'local needs explicit risk confirmation)')
@@ -48,6 +69,29 @@ DEFAULT_AI_MODE = 'several'
 DEFAULT_TESTS_LOCATION = 'hosted'
 DEFAULT_REMOTE_HOST = 'build.example'
 DEFAULT_LOCAL_RISK = 'no'
+DEFAULT_CHOOSE_ROUTES = 'no'
+DEFAULT_AGY_ROUTE = {
+    'default_model': 'gemini-3-pro',
+    'default_effort': 'high',
+}
+
+# Shown as help in the effort questions only; the plan code judges the answer.
+_ROUTE_EFFORTS = {
+    'agy': 'minimal/low/medium/high',
+    'claude': 'low/medium/high/xhigh/max',
+    'opencode': 'low/medium/high',
+}
+# The plan needs a complete document to judge one answer.  These values stand
+# in for questions that are not answered yet; they are never shown, and every
+# one is replaced by the user's answer before the final plan is built.
+_PENDING_EFFORT = 'high'
+_PENDING_ROLE_MODELS = {
+    'codex-reviewer': 'codex-pending',
+    'claude-reviewer': 'claude-pending',
+    'agy-reviewer': 'claude-pending',
+    'codex-debug': 'codex-pending',
+    'claude-debug': 'claude-pending',
+}
 
 DEFAULT_ANSWERS = {
     'repository': DEFAULT_REPOSITORY,
@@ -74,6 +118,10 @@ def build_input_document(answers):
 
     The mapping only turns chosen answers into document fields; whether an
     answer is acceptable is left to the plan code, which judges the document.
+
+    ``developer_routes`` (route name to model and effort) and ``roles`` (role
+    name to model) are optional answers.  A role whose model equals the one in
+    ``kept_roles`` (the user's file) is left out, so the plan keeps it.
     """
     merged = dict(DEFAULT_ANSWERS)
     merged.update(answers)
@@ -97,13 +145,17 @@ def build_input_document(answers):
             'decided_at': '2026-01-01',
         },
         'developer_routes': {
-            'agy': {
-                'default_model': 'gemini-3-pro',
-                'default_effort': 'high',
-            },
+            name: dict(route) for name, route in merged.get(
+                'developer_routes', {'agy': DEFAULT_AGY_ROUTE}).items()
         },
         'single_ai_mode': single_ai_mode,
     }
+    kept_roles = merged.get('kept_roles', {})
+    roles = {role: {'default_model': model}
+             for role, model in merged.get('roles', {}).items()
+             if kept_roles.get(role) != model}
+    if roles:
+        document['roles'] = roles
     location = str(merged['tests_location']).strip().lower()
     if location == 'hosted':
         return document
@@ -187,15 +239,48 @@ def _write_code(stderr, code):
 
 
 def _prompt(stdin, stdout, label, default):
-    stdout.write(label + ' [' + default + ']: ')
+    """Ask one question; without a default an empty answer stays empty."""
+    stdout.write(label + (': ' if default is None else ' [' + default + ']: '))
     stdout.flush()
     line = stdin.readline()
     if line == '':
         return None
     value = line.rstrip('\r\n')
-    if value == '':
+    if value == '' and default is not None:
         return default
     return value
+
+
+def _ask_yes_no(label, default, *, stdin, stdout, stderr):
+    for _attempt in range(MAX_ATTEMPTS):
+        value = _prompt(stdin, stdout, label, default)
+        if value is None:
+            raise _GuidedStop(SETUP_GUIDED_INPUT_CLOSED)
+        choice = value.strip().lower()
+        if choice in ('yes', 'no'):
+            return choice == 'yes'
+        _write_code(stderr, SETUP_GUIDED_ANSWER_INVALID)
+    raise _GuidedStop(SETUP_GUIDED_ATTEMPTS_EXHAUSTED)
+
+
+def _read_user_routes(env, home):
+    """Return ``(document, refusal)`` of the user's developer-routes.json.
+
+    The plan's own reader finds and judges the file.  Both values are ``None``
+    when there is no file.
+    """
+    try:
+        directory, _source = user_config_plan._resolve_directory(env, home)
+        existing = user_config_plan._read_routes(directory)
+    except Exception as error:
+        known = user_config_plan._passthrough(error)
+        return None, (user_config_plan.USER_CONFIG_PLAN_FAILED
+                      if known is None else known.code)
+    return (None if existing is None else existing[1]), None
+
+
+def _route_values(route):
+    return {name: route[name] for name in ('default_model', 'default_effort')}
 
 
 def _plan_for(answers, *, build_plan, env, home):
@@ -207,22 +292,91 @@ def _plan_for(answers, *, build_plan, env, home):
         if step.name == setup_plan.USER_CONFIG_STEP:
             refusal = step.refusal
             break
+    if refusal is None:
+        # A file that could not be read at the start is never replaced, even
+        # when the plan can read it later in the same run.
+        refusal = answers.get('routes_refusal')
     return plan, raw, refusal
 
 
 def _ask_validated(answers, key, label, default, *, stdin, stdout, stderr,
-                   build_plan, env, home):
+                   build_plan, env, home, target=None):
+    """Ask until the plan accepts ``answers`` with the value stored.
+
+    The value is stored in ``target``, a part of ``answers`` (default: all).
+    """
+    if target is None:
+        target = answers
     for _attempt in range(MAX_ATTEMPTS):
         value = _prompt(stdin, stdout, label, default)
         if value is None:
             raise _GuidedStop(SETUP_GUIDED_INPUT_CLOSED)
-        answers[key] = value
+        target[key] = value
         plan, raw, refusal = _plan_for(
             answers, build_plan=build_plan, env=env, home=home)
         if refusal is None:
             return plan, raw
         _write_code(stderr, refusal)
     raise _GuidedStop(SETUP_GUIDED_ATTEMPTS_EXHAUSTED)
+
+
+def _ask_routes_and_roles(answers, current, *, stdin, stdout, stderr,
+                          build_plan, env, home):
+    """Ask for the routes and role models; ``current`` is the user's file."""
+    streams = {'stdin': stdin, 'stdout': stdout, 'stderr': stderr}
+    context = dict(streams, build_plan=build_plan, env=env, home=home)
+    current = current or {}
+    current_routes = current.get('routes', {'agy': DEFAULT_AGY_ROUTE})
+    routes = answers['developer_routes']
+    for name in ('agy', 'claude', 'opencode'):
+        existing = current_routes.get(name)
+        if name != 'agy' and not _ask_yes_no(
+                ROUTE_WANTED_PROMPT.format(name),
+                'no' if existing is None else 'yes', **streams):
+            if existing is not None:
+                stdout.write(ROUTE_KEPT_NOTE.format(name) + '\n')
+            continue
+        shown = {} if existing is None else _route_values(existing)
+        routes[name] = dict({'default_effort': _PENDING_EFFORT}, **shown)
+        _ask_validated(
+            answers, 'default_model', ROUTE_MODEL_PROMPT.format(name),
+            shown.get('default_model'), target=routes[name], **context)
+        _ask_validated(
+            answers, 'default_effort',
+            ROUTE_EFFORT_PROMPT.format(name, _ROUTE_EFFORTS[name]),
+            shown.get('default_effort'), target=routes[name], **context)
+    kept = {role: registry_default_model(entry)
+            for role, entry in current.get('roles', {}).items()}
+    answers['kept_roles'] = kept
+    answers['roles'] = dict(_PENDING_ROLE_MODELS, **kept)
+    for role in _PENDING_ROLE_MODELS:
+        _ask_validated(
+            answers, role, ROLE_MODEL_PROMPT.format(role), kept.get(role),
+            target=answers['roles'], **context)
+
+
+def _change_lines(plan):
+    """Return the route and role values that ``plan`` sets or changes."""
+    lines = []
+    for step in plan.steps:
+        if step.name != setup_plan.USER_CONFIG_STEP or step.plan is None:
+            continue
+        for item in step.plan.files:
+            if (item.name != user_config_plan.ROUTES_FILE or
+                    item.action == 'keep'):
+                continue
+            document = json.loads(item.planned_bytes.decode('utf-8'))
+            for section in ('routes', 'roles'):
+                for name, entry in sorted(document.get(section, {}).items()):
+                    for field in ('default_model', 'default_effort'):
+                        path = '.'.join((section, name, field))
+                        if field in entry and (
+                                item.action == 'create' or
+                                path in item.changed_fields):
+                            lines.append(path + ' = ' + entry[field])
+    if not lines:
+        return [NO_CHANGES_NOTE]
+    return [CHANGES_HEADING] + ['  ' + line for line in lines]
 
 
 def _ask_tests_location(answers, *, stdin, stdout, stderr, build_plan, env,
@@ -293,6 +447,10 @@ def run_guided_setup(*, env=None, home=None, stdin=None, stdout=None,
         build_plan = setup_plan.build_setup_plan
 
     answers = dict(DEFAULT_ANSWERS)
+    current, answers['routes_refusal'] = _read_user_routes(env, home)
+    answers['developer_routes'] = {'agy': (
+        dict(DEFAULT_AGY_ROUTE) if current is None
+        else _route_values(current['routes']['agy']))}
     try:
         plan, raw = _ask_validated(
             answers, 'repository', REPOSITORY_PROMPT, DEFAULT_REPOSITORY,
@@ -302,6 +460,12 @@ def run_guided_setup(*, env=None, home=None, stdin=None, stdout=None,
             answers, 'ai_mode', AI_MODE_PROMPT, DEFAULT_AI_MODE,
             stdin=stdin, stdout=stdout, stderr=stderr,
             build_plan=build_plan, env=env, home=home)
+        stdout.write(ROUTES_NOTE + '\n')
+        if _ask_yes_no(CHOOSE_ROUTES_PROMPT, DEFAULT_CHOOSE_ROUTES,
+                       stdin=stdin, stdout=stdout, stderr=stderr):
+            _ask_routes_and_roles(
+                answers, current, stdin=stdin, stdout=stdout, stderr=stderr,
+                build_plan=build_plan, env=env, home=home)
         plan, raw = _ask_tests_location(
             answers, stdin=stdin, stdout=stdout, stderr=stderr,
             build_plan=build_plan, env=env, home=home)
@@ -318,6 +482,7 @@ def run_guided_setup(*, env=None, home=None, stdin=None, stdout=None,
     # the plan's own combined digest and does not cover it.
     report = setup_cli._roles_report(env=env, home=home)
     stdout.write(setup_cli._format_text(plan, report) + '\n')
+    stdout.write('\n'.join(_change_lines(plan)) + '\n')
     stdout.write(CONFIRM_PROMPT + ' [no]: ')
     stdout.flush()
     line = stdin.readline()
@@ -342,6 +507,7 @@ __all__ = [
     'CONFIRM_PROMPT',
     'DEFAULT_ANSWERS',
     'MAX_ATTEMPTS',
+    'SETUP_GUIDED_ANSWER_INVALID',
     'SETUP_GUIDED_ATTEMPTS_EXHAUSTED',
     'SETUP_GUIDED_INPUT_CLOSED',
     'SETUP_GUIDED_TTY_REQUIRED',

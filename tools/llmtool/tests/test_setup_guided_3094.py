@@ -17,6 +17,23 @@ from llmtool import cli, doctor, setup_cli, setup_guided, setup_plan
 
 READY = doctor.Readiness((), False, 'ready')
 
+ROUTES = {
+    'agy': {'default_model': 'gemini-synthetic', 'default_effort': 'low'},
+    'claude': {'default_model': 'claude-synthetic', 'default_effort': 'max'},
+    'opencode': {'default_model': 'synthetic/opencode-model',
+                 'default_effort': 'medium'},
+}
+ROLES = {
+    'codex-reviewer': 'gpt-synthetic-reviewer',
+    'claude-reviewer': 'claude-synthetic-reviewer',
+    'agy-reviewer': 'claude-synthetic-agy-reviewer',
+    'codex-debug': 'gpt-synthetic-debug',
+    'claude-debug': 'claude-synthetic-debug',
+}
+CHOOSE_ALL = ['', '', 'yes', *ROUTES['agy'].values(),
+              'yes', *ROUTES['claude'].values(),
+              'yes', *ROUTES['opencode'].values(), *ROLES.values(), '']
+
 
 class FakeInput(io.StringIO):
     def __init__(self, lines, terminal=True):
@@ -89,15 +106,19 @@ class SetupGuidedTests(unittest.TestCase):
                 home=str(self.home), environ=self.env, user_config=raw)
         expected_report = setup_cli._roles_report(
             env=self.env, home=str(self.home))
-        code, out, err = self.run_guided(['', '', '', 'yes'])
+        code, out, err = self.run_guided(['', '', '', '', 'yes'])
         self.assertEqual(code, 0, err)
         self.assertEqual(err, '')
+        self.assertNotIn(setup_guided.ROUTE_MODEL_PROMPT.format('agy'), out)
         self.assertIn(
             setup_cli._format_text(expected_plan, expected_report), out)
         self.assertIn('step=data_directories state=planned', out)
         self.assertIn('step=data_directories result=applied', out)
-        guided_files = snapshot(self.home)
+        self.assert_files_equal_apply_form(raw)
 
+    def assert_files_equal_apply_form(self, raw):
+        """The guided files equal those ``setup --apply`` writes for ``raw``."""
+        guided_files = snapshot(self.home)
         other_home = self.base / 'other-home'
         other_home.mkdir(mode=0o755)
         user_file = self.base / 'user-config.json'
@@ -125,7 +146,7 @@ class SetupGuidedTests(unittest.TestCase):
                 home = self.base / ('decline-' + (answer or 'blank'))
                 home.mkdir(mode=0o755)
                 code, _out, _err = self.run_guided(
-                    ['', '', '', answer], home=home)
+                    ['', '', '', '', answer], home=home)
                 self.assertEqual(code, 1)
                 self.assertEqual(list(home.iterdir()), [])
 
@@ -160,7 +181,7 @@ class SetupGuidedTests(unittest.TestCase):
         self.assertEqual(list(self.home.iterdir()), [])
 
     def test_setup_run_routes_to_guided_on_fake_terminal(self):
-        stdin = FakeInput(['', '', '', 'yes'])
+        stdin = FakeInput(['', '', '', '', 'yes'])
         stdout = FakeOutput()
         stderr = FakeOutput()
         args = cli.parser_for_cli().parse_args(['setup', 'run'])
@@ -175,7 +196,7 @@ class SetupGuidedTests(unittest.TestCase):
 
     def test_refused_answer_shows_code_and_reasks_within_bound(self):
         code, out, err = self.run_guided(
-            ['', 'three', '', '', 'yes'])
+            ['', 'three', '', '', '', 'yes'])
         self.assertEqual(code, 0, err)
         self.assertIn('USER_CONFIG_PLAN_INPUT_INVALID', err)
         self.assertGreaterEqual(out.count(setup_guided.AI_MODE_PROMPT), 2)
@@ -195,7 +216,7 @@ class SetupGuidedTests(unittest.TestCase):
 
     def test_local_tests_need_explicit_risk_confirmation(self):
         code, out, err = self.run_guided(
-            ['', 'one', 'local', 'no', 'yes', 'yes'])
+            ['', 'one', '', 'local', 'no', 'yes', 'yes'])
         self.assertEqual(code, 0, err)
         self.assertIn('DEPLOYMENT_LOCAL_ACK_REQUIRED', err)
         self.assertGreaterEqual(
@@ -213,7 +234,7 @@ class SetupGuidedTests(unittest.TestCase):
 
     def test_remote_host_answer_writes_places_and_deployment(self):
         code, _out, err = self.run_guided(
-            ['', '', 'remote', 'build.example', 'yes'])
+            ['', '', '', 'remote', 'build.example', 'yes'])
         self.assertEqual(code, 0, err)
         config_dir = self.home / '.config' / 'llmtool'
         deployment = json.loads(
@@ -225,10 +246,12 @@ class SetupGuidedTests(unittest.TestCase):
         self.assertEqual(places['places'][0]['host'], 'build.example')
 
     def test_questions_and_written_files_hold_plain_answers_only(self):
-        code, out, err = self.run_guided(['', '', '', 'yes'])
+        code, out, err = self.run_guided(['', '', '', '', 'yes'])
         self.assertEqual(code, 0, err)
         for label in (setup_guided.REPOSITORY_PROMPT,
                       setup_guided.AI_MODE_PROMPT,
+                      setup_guided.ROUTES_NOTE,
+                      setup_guided.CHOOSE_ROUTES_PROMPT,
                       setup_guided.TESTS_LOCATION_PROMPT,
                       setup_guided.CONFIRM_PROMPT):
             self.assertIn(label, out)
@@ -236,6 +259,115 @@ class SetupGuidedTests(unittest.TestCase):
         for path in config_dir.iterdir():
             if path.suffix == '.json':
                 json.loads(path.read_text(encoding='utf-8'))
+
+    def write_own_routes(self):
+        """Write a valid routes file with own values; return its path."""
+        config_dir = self.home / '.config' / 'llmtool'
+        config_dir.mkdir(mode=0o700, parents=True)
+        fixed = {'state_dirs': {'policy': 'private-temp-only'}}
+        roles = {role: {'default_model': model}
+                 for role, model in ROLES.items()}
+        # The older role form that names its default only in allowed_models.
+        roles['claude-debug'] = {'allowed_models': [ROLES['claude-debug']]}
+        path = config_dir / 'developer-routes.json'
+        path.write_text(json.dumps({
+            'schema_version': 1,
+            'routes': {
+                'agy': dict(ROUTES['agy'], executable='agy',
+                            denied_dirs=['.gemini'], **fixed),
+                'claude': dict(ROUTES['claude'], executable='claude',
+                               denied_dirs=['.claude'], **fixed),
+            },
+            'roles': roles,
+        }), encoding='utf-8')
+        path.chmod(0o600)
+        return path
+
+    def test_second_run_with_default_answers_keeps_own_routes_and_roles(self):
+        path = self.write_own_routes()
+        before = path.read_bytes()
+        choose_defaults = ['', '', 'yes', *([''] * 12), 'yes']
+        for lines in (['', '', '', '', 'yes'], choose_defaults):
+            with self.subTest(answers=len(lines)):
+                code, out, err = self.run_guided(lines)
+                self.assertEqual((code, err), (0, ''))
+                self.assertIn(setup_guided.NO_CHANGES_NOTE, out)
+                self.assertEqual(path.read_bytes(), before)
+        self.assertIn(setup_guided.ROLE_MODEL_PROMPT.format('claude-debug') +
+                      ' [' + ROLES['claude-debug'] + ']: ', out)
+
+    def test_changed_values_only_are_shown_and_written(self):
+        path = self.write_own_routes()
+        expected = json.loads(path.read_text(encoding='utf-8'))
+        expected['routes']['agy']['default_effort'] = 'medium'
+        expected['roles']['codex-debug']['default_model'] = 'gpt-synthetic-new'
+        # The claude route is answered with no: it stays in the file.
+        code, out, err = self.run_guided(
+            ['', '', 'yes', '', 'medium', 'no', '', '', '', '',
+             'gpt-synthetic-new', '', '', 'yes'])
+        self.assertEqual((code, err), (0, ''))
+        self.assertIn(setup_guided.ROUTE_KEPT_NOTE.format('claude'), out)
+        self.assertIn(
+            '\n' + setup_guided.CHANGES_HEADING + '\n'
+            '  routes.agy.default_effort = medium\n'
+            '  roles.codex-debug.default_model = gpt-synthetic-new\n' +
+            setup_guided.CONFIRM_PROMPT, out)
+        self.assertEqual(json.loads(path.read_text(encoding='utf-8')), expected)
+
+    def test_yes_sets_three_routes_and_five_roles_as_apply_form_does(self):
+        code, out, err = self.run_guided([*CHOOSE_ALL, 'yes'])
+        self.assertEqual((code, err), (0, ''))
+        shown = out.split(setup_guided.CHANGES_HEADING)[1]
+        for name, route in ROUTES.items():
+            for field, value in route.items():
+                self.assertIn(
+                    '  routes.{}.{} = {}\n'.format(name, field, value), shown)
+        for role, model in ROLES.items():
+            self.assertIn(
+                '  roles.{}.default_model = {}\n'.format(role, model), shown)
+        self.assertNotIn('-pending', out)
+        document = setup_guided.build_input_document(
+            setup_guided.DEFAULT_ANSWERS)
+        document['developer_routes'] = ROUTES
+        document['roles'] = {role: {'default_model': model}
+                             for role, model in ROLES.items()}
+        self.assert_files_equal_apply_form(
+            json.dumps(document, sort_keys=True).encode('utf-8'))
+
+    def test_choosing_and_then_not_confirming_writes_nothing(self):
+        code, out, _err = self.run_guided([*CHOOSE_ALL, 'no'])
+        self.assertEqual(code, 1)
+        self.assertIn(setup_guided.CHANGES_HEADING, out)
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_wrong_family_and_empty_model_are_refused_and_asked_again(self):
+        first_role = CHOOSE_ALL.index(ROLES['codex-reviewer'])
+        lines = list(CHOOSE_ALL)
+        lines[first_role:first_role] = [ROLES['claude-reviewer'], '']
+        code, out, err = self.run_guided([*lines, 'yes'])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, 'llmtool: ROUTE_CONFIG_INVALID\n' * 2)
+        # No model is suggested where the user's file has none.
+        self.assertEqual(out.count(
+            setup_guided.ROLE_MODEL_PROMPT.format('codex-reviewer') + ': '), 3)
+
+        other_home = self.base / 'empty-home'
+        other_home.mkdir(mode=0o755)
+        code, _out, err = self.run_guided(
+            CHOOSE_ALL[:first_role] + [''] * setup_guided.MAX_ATTEMPTS,
+            home=other_home)
+        self.assertEqual(code, 1)
+        self.assertIn(setup_guided.SETUP_GUIDED_ATTEMPTS_EXHAUSTED, err)
+        self.assertEqual(list(other_home.iterdir()), [])
+
+    def test_invalid_routes_file_is_refused_and_not_replaced(self):
+        path = self.write_own_routes()
+        path.write_text('{}', encoding='utf-8')
+        before = snapshot(self.home)
+        code, _out, err = self.run_guided([''] * setup_guided.MAX_ATTEMPTS)
+        self.assertEqual(code, 1)
+        self.assertIn('ROUTE_CONFIG_INVALID', err)
+        self.assertEqual(snapshot(self.home), before)
 
 
 if __name__ == '__main__':

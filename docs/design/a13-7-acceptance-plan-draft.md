@@ -3,7 +3,7 @@
 **Plan only.** This page allows no run, install, external repository write or
 publication by itself. Recorded evidence holds no secrets, tokens,
 credentials, real account names, real host names or private paths (replace
-home paths with `<home>`). The earlier fifteen-scenario draft is in the Git
+home paths with `<home>`; follow [the run evidence check guide](../guides/a13-run-evidence-check.md)). The earlier fifteen-scenario draft is in the Git
 history.
 
 This plan covers runs R1, R2 and R3 of the
@@ -18,6 +18,8 @@ is marked **open** and not guessed.
 ---
 
 ## R1 — Claude only, own machine, local checks, clean install
+
+Follow the prepared files, the seven steps and the record form on [the R1 run sheet](../guides/a13-r1-run-sheet.md).
 
 Covers: Claude only; own machine only (no remote host, no GitHub Actions);
 local test back end; npm install on a clean machine. Also includes **a project
@@ -65,7 +67,7 @@ Covers: several AIs; Developer on a remote host with several hosts and places
 and the full-host setting; GitHub test back end; a second project, isolation
 and equal Issue numbers (with R1's project). Also includes **the removal of a
 project from the list**, plus cross-project, full-host and review refusals
-(tried once here).
+(tried once here). Run sheet: [A13.7 R2 run sheet](../guides/a13-r2-run-sheet.md).
 
 ### What must be there before
 
@@ -103,7 +105,7 @@ project from the list**, plus cross-project, full-host and review refusals
 ## R3 — Remote test back end, update, rollback and uninstall
 
 Covers: remote test back end; npm update, rollback (including an interrupted
-upgrade) and uninstall.
+upgrade) and uninstall. Run sheet: [A13.7 R3 run sheet](../guides/a13-r3-run-sheet.md).
 
 ### What must be there before
 
@@ -136,67 +138,22 @@ upgrade) and uninstall.
 
 ## What still stops each run
 
-Items marked **Code**, **Owner**, **Provide** or **Earlier run**, reflecting
-current `main` (including the 2026-12-22 corrections and 2026-12-23 Owner
-answers on the [readiness page](a13-7-readiness-on-main-2793.md), [A13.2 gap](a13-2-gap-on-main-2793.md), and [A13.6 gap](a13-6-gap-on-main-2793.md)):
+Items marked **Code**, **Owner**, **Provide** or **Earlier run**; the code stops are listed only on the [readiness page](a13-7-readiness-on-main-2793.md#stops-now-2026-12-23), section "Stops now, 2026-12-23":
 
 ### R1
 
-1. **Code:** three code pieces stand before R1 (none is merged on `main` as of
-   this update; `NOT_TESTED` (`checks: []`) PR publishing and
-   `NOT_TESTED_AUTO_MERGE_FORBIDDEN` are merged by pull request 4849, merge
-   `1136af74`, and no separate validation command exists or is needed):
-   - `task advance` does not notice a pull request that the user merged on
-     GitHub by hand, which is what a project without checks (`checks: []`) asks
-     for (not merged on `main`).
-   - An installed `llmtool` has no command to create the worktree of a project
-     Task (not merged on `main`). The dedicated guide for one project from an
-     Issue to a merge with an installed `llmtool` stays **open** and follows
-     this piece.
-   - An installed `llmtool` without `llmtool`'s own trust file (which
-     `trust init` makes only from a checkout of `llmtool`) refuses every Worker
-     and every project worktree (found on 2026-12-23 by a check of a packed
-     tree with an empty home for the Workers, and by reading the script for the
-     worktree; not merged on `main`).
-2. **Code:** A13.5 gap pieces 2 and 4 ([readiness page](a13-7-readiness-on-main-2793.md),
-   section 3); `opencode` and `agy` sign-in settings source remains **open**
-   with the Advisor (Owner 2026-12-23 answer 3; `gw-agent` stays paused in v1).
-   The dedicated single-project installed-tree end-to-end guide remains
-   **open** and follows the worktree-creation command above.
-3. **Provide:** a clean supported machine (macOS verification is still open),
-   different user home, authorized repository, GitHub sign-in, and the user's
-   `claude` CLI and account.
-4. **Earlier run:** none.
+1. **Code:** the code that still stops R1 is listed on the [readiness page](a13-7-readiness-on-main-2793.md#stops-now-2026-12-23) under R1.
+2. **Provide:** a clean supported machine (macOS verification is still open), different user home, authorized repository, GitHub sign-in, and the user's `claude` CLI and account.
+3. **Earlier run:** none.
 
 ### R2
 
-1. **Code:** A13.3 gap pieces 4, 5, 6 and 7 as tracked on the
-   [readiness page](a13-7-readiness-on-main-2793.md) (PR #4812 merged for two
-   projects in a test; account check of piece 5 and full multi-project
-   isolation remain open) and A13.5 gap pieces 2, 4, 5 and 6 (remote Developer
-   host with several places and second host, several AIs).
-2. **Owner / Provide:** PM confirms the second private repository's name, place
-   and push/merge rights with the Owner before creation (Owner 2026-12-23
-   answer 11); clean home, GitHub sign-in, remote Developer hosts with several
-   places and a second host, and AI CLIs/accounts for several AIs.
-3. **Earlier run:** **R1** must complete first, because R2 runs alongside R1's
-   project.
+1. **Code:** the code that still stops R2 is listed on the [readiness page](a13-7-readiness-on-main-2793.md#stops-now-2026-12-23) under R2.
+2. **Owner / Provide:** PM confirms the second private repository's name, place and push/merge rights with the Owner before creation (Owner 2026-12-23 answer 11); clean home, GitHub sign-in, remote Developer hosts with several places and a second host, and AI CLIs/accounts for several AIs.
+3. **Earlier run:** **R1** must complete first, because R2 runs alongside R1's project.
 
 ### R3
 
-1. **Code:** `remote` test back end runner and merge-gate adapter
-   ([A13.2 gap](a13-2-gap-on-main-2793.md), section 3 item 4 — currently
-   refused by `task_advance.py`, `project_check_step.py` and
-   `check_evidence_assembly.py`).
-2. **Code:** clean-export helper, publication preflight, remaining owner literals
-   in allowlisted files, and non-placeholder `package.json` metadata
-   ([A13.6 gap](a13-6-gap-on-main-2793.md), section 3 — `npm install`/
-   `uninstall` + `lifecycle backup`/`check`/`restore` are already on `main`,
-   and MIT licence is chosen for the release step).
-3. **Owner / Provide:** #3182 release decisions still open (public repo name,
-   npm package name and initial version, visibility, export authorization,
-   publishing rights and release GO); clean supported machine, different user
-   home, authorized repository, GitHub sign-in and user-owned remote test
-   backend.
-4. **Earlier run:** none named by the inventory for R3 (testing with a
-   published npm package waits on #3182 release GO).
+1. **Code:** the code that still stops R3 is listed on the [readiness page](a13-7-readiness-on-main-2793.md#stops-now-2026-12-23) under R3.
+2. **Owner / Provide:** #3182 release decisions still open (public repo name, npm package name and initial version, visibility, export authorization, publishing rights and release GO); clean supported machine, different user home, authorized repository, GitHub sign-in and user-owned remote test backend.
+3. **Earlier run:** none named by the inventory for R3 (testing with a published npm package waits on #3182 release GO).

@@ -1,6 +1,7 @@
 # A13 version 1 install and first-run guide
 
 **Status: DRAFT. Not published. Nothing in this note is released.**
+For the fixed refusal codes a user meets while setting up and using an own project, see [Project refusal codes](./a13-project-refusals.md).
 
 This is a first draft only. It describes the version 1 pieces that are on main
 (the npm package files under `tools/llmtool/npm`, setup with its plan, apply,
@@ -191,19 +192,43 @@ guide instead (Step 6 onward).
 **Guided form (neither `--plan` nor `--apply`):** `setup_guided.py`
 `run_guided_setup` needs a terminal; when standard input or standard output is
 not a terminal it writes nothing and refuses with `SETUP_GUIDED_TTY_REQUIRED`,
-naming the `--plan` and `--apply` forms. At a terminal it asks, showing each
-default, for the repository (`owner/name`, default `example/project`), one AI or
-several (`one`/`several`, default `several`), and where exact-head tests run
-(`hosted`/`remote`/`local`, default `hosted`); `remote` adds the SSH host for
-exact-head tests (default `build.example`), and `local` adds confirmation that
-running exact-head tests on this local machine carries risk (`yes`/`no`, default
-`no`) (`setup_guided.py` `build_input_document`, `_ask_validated`, and
-`_ask_tests_location`). Each answer is judged by the real plan code; on a plan
-refusal it shows the refusal code and asks again, up to three attempts. It then
-prints the plan in the `--plan` text form and asks `Apply this plan? Type yes to
-apply` (default `no`); it applies through the same confirmed apply path as
-`--apply` only on an explicit `yes`, and writes nothing on any other answer. It
-asks for no sign-in, credential, or token.
+naming the `--plan` and `--apply` forms. At a terminal it asks, in order and
+showing each default, `Repository the user works on (owner/name)` (default
+`example/project`) and `One AI or several? (one/several)` (default `several`);
+it then prints the line `A route or a role starts no AI, and every Worker of a
+new user stays paused.`, and asks `Choose the AI routes and models now?
+(yes/no)` (default `no`). Answering `no` asks no route or role questions and
+builds the plan with the `agy` route from the user's `developer-routes.json`
+when that file exists, leaving its route and role values as they are, and with
+the form's default `agy` route (`default_model` `gemini-3-pro`, `default_effort`
+`high`) and no `roles` when there is no file; a `developer-routes.json` that
+the reader refuses is never replaced. Answering `yes` asks `Default model of
+the agy route` and `Default effort of the agy route
+(minimal/low/medium/high)`, asks `Use the claude
+route? (yes/no)` and `Use the opencode route? (yes/no)` (default `yes` when the
+route is in the file, `no` otherwise) and for each chosen route `Default model
+of the <route> route` and `Default effort of the <route> route` (with that
+route's allowed efforts in the prompt), then asks `Default model of the <role>
+role` for each of the five Reviewer and Debug roles (`codex-reviewer`,
+`claude-reviewer`, `agy-reviewer`, `codex-debug`, `claude-debug`); answering
+`no` for a route that is in the file leaves that route there and prints that it
+stays as it is. For a route or role value, a value from the user's file is the
+shown default, and a question without one shows no default. The form then asks
+`Where exact-head tests run? (hosted/remote/local; local needs explicit risk
+confirmation)` (default `hosted`); `remote` adds `SSH host for exact-head
+tests` (default `build.example`), and `local` adds `Confirm running exact-head
+tests on this local machine carries risk (yes/no)` (default `no`). Each answer
+is judged by the real plan code; on a plan refusal it shows the refusal code
+and asks again, up to three attempts (`setup_guided.py` `build_input_document`,
+`_ask_validated`, `_ask_routes_and_roles`, and `_ask_tests_location`). It then
+prints the plan in the `--plan` text form, then the route and role values that
+the plan sets or changes by field name (under `Route and role values that this
+plan sets or changes:`, as `routes.<name>.<field> = <value>` or
+`roles.<role>.default_model = <value>`, or `Route and role values: no
+change.`), and asks `Apply this plan? Type yes to apply` (default `no`); it
+applies through the same confirmed apply path as `--apply` only on an explicit
+`yes`, and writes nothing on any other answer. It asks for no sign-in,
+credential, or token.
 
 **`--plan` (read-only):** builds the setup plan for the current home through
 `setup_plan.py` `build_setup_plan` and writes nothing (no files, directories,
@@ -431,7 +456,7 @@ not recorded yet.
 
 ### What setup writes and what stays by hand
 
-Through `--user-config` in `llmtool setup` (Step 5), you can configure `agy`, `claude`, and `opencode` in `developer-routes.json` and set `default_model` and `timeout` for the five Reviewer and Debug roles (`codex-reviewer`, `claude-reviewer`, `agy-reviewer`, `codex-debug`, `claude-debug`), as well as update the `profile` of a `gw-agent` route that is already in `developer-routes.json` (`user_config_plan.py` `_apply_routes`).
+Through `--user-config` in `llmtool setup` (Step 5), you can configure `agy`, `claude`, and `opencode` in `developer-routes.json` and set `default_model` and `timeout` for the five Reviewer and Debug roles (`codex-reviewer`, `claude-reviewer`, `agy-reviewer`, `codex-debug`, `claude-debug`), as well as update the `profile` of a `gw-agent` route that is already in `developer-routes.json` (`user_config_plan.py` `_apply_routes`). The guided form of `llmtool setup` (Step 5) can also set the `agy`, `claude`, and `opencode` routes and `default_model` for those five roles (`setup_guided.py` `_ask_routes_and_roles`); it does not ask for `timeout` or update a `gw-agent` profile.
 
 When `developer-routes.json` already exists, `setup` updates only the fields declared in your input file; any existing routes (such as `gw-agent`), unmentioned roles, and untouched keys (such as `remote_test_timeout`, `allowed_models`, or unknown keys) keep their values (`user_config_plan.py` `_apply_routes`).
 
@@ -469,7 +494,7 @@ Both files must be regular files (not symlinks) inside a real, non-symlink user 
 
 ### Add a Developer route
 
-You can add `agy`, `claude`, and `opencode` (and update an existing `gw-agent` profile) through `llmtool setup` (Step 5), or edit `developer-routes.json` by hand for a new `gw-agent` route, `allowed_models`, or `remote_test_timeout`. In `developer-routes.json`, the top-level object requires `schema_version` (`1`) and `routes`, and optionally accepts `roles` and `remote_test_timeout` (integer `1` to `3600`, default `1800`). `routes` must contain `agy` and may also contain `claude`, `gw-agent`, and `opencode`:
+You can add `agy`, `claude`, and `opencode` through `llmtool setup` (Step 5), either with the `--user-config` input file or through the guided form (answer `yes` to `Choose the AI routes and models now?`), and update an existing `gw-agent` profile through `--user-config`; or edit `developer-routes.json` by hand for a new `gw-agent` route, `allowed_models`, or `remote_test_timeout`. In `developer-routes.json`, the top-level object requires `schema_version` (`1`) and `routes`, and optionally accepts `roles` and `remote_test_timeout` (integer `1` to `3600`, default `1800`). `routes` must contain `agy` and may also contain `claude`, `gw-agent`, and `opencode`:
 
 | Route | Required fields | Allowed values | Program required |
 |---|---|---|---|
@@ -489,7 +514,7 @@ Do not add `remote_commands` to the `claude` route; that key is retired and refu
 
 ### Choose models for the five Reviewer and Debug roles
 
-You can set `default_model` and `timeout` for the Reviewer and Debug roles through `llmtool setup --user-config` (Step 5), or add and edit the top-level `roles` object in `developer-routes.json` by hand (including `allowed_models`). When `roles` is present in `developer-routes.json`, it must include **all five** canonical roles:
+You can set `default_model` and `timeout` for the Reviewer and Debug roles through `llmtool setup --user-config` (Step 5); the guided form of `llmtool setup` (Step 5) can also set `default_model` for the five roles but does not ask for `timeout`. You can also add and edit the top-level `roles` object in `developer-routes.json` by hand (including `allowed_models`). When `roles` is present in `developer-routes.json`, it must include **all five** canonical roles:
 
 - **`codex-reviewer`** and **`codex-debug`**: Codex/GPT family (`gpt-...` or `codex-...`, lower-case, no provider prefix, and no `claude` or `anthropic` marker).
 - **`claude-reviewer`**, **`agy-reviewer`**, and **`claude-debug`**: Claude family (`claude-...`, lower-case, no provider prefix, and no `gpt`, `codex`, or `openai` marker).
@@ -601,6 +626,8 @@ When a role cannot be resolved, it prints `role	ERROR	<CODE>` and exits `1`. The
 - `ROLE_ACCOUNT_DIR_INVALID` — an `accounts.<name>.config_dir` directory is missing, relative, a symlink, not owned by you, or group-/world-writable. Create a private directory (`chmod 700`) and use its absolute path.
 
 ## Set up your GitHub logins and AI sign-in
+
+For how each AI program (`claude`, `codex`, `opencode`, `agy`) uses its own sign-in, see [AI program sign-in](./ai-program-sign-in.md).
 
 Before registering a project in Step 6, configure your two GitHub logins in
 `owner-anchors.json` and sign in the AI account in its own `gh` configuration
@@ -832,6 +859,8 @@ llmtool consent revoke <key>
 **Operations and project `permissions`:** `--operation` accepts `branch_push`, `pull_request_write`, `issue_write`, and `merge` (`external_write_authorization.py` `ALLOWED_OPERATIONS`). `permissions` in the project's trust settings (Step 6) sets the project-level boolean flags (which also include `worktree_write`), whereas `consent` records the human's per-project, per-operation confirmation bound to the current trust digest (`trust_sha256`). Registration or a `permissions` flag alone never authorizes an external write, and whether `consent grant` checks the project's `permissions` flags before prompting is not enforced in `consent_cli.py` (exact runtime enforcement beyond `check_external_write` is UNKNOWN from the read files).
 
 **Settings changes make consent lapse:** every consent record is bound to the project's registered `trust_sha256`. When the project's settings change (for example via `project update`), that digest changes, so the consent lapses (`state: lapsed (the project trust file changed)` in `consent show`, `refuse_trust_mismatch` in `external_write_authorization.py`) and must be granted again with `consent grant`.
+
+After registering a project and granting consent, see [Your first project Task](./a13-first-project-task.md) to take one Task from an Issue to a merge.
 
 ## Changing a registered project's settings
 
