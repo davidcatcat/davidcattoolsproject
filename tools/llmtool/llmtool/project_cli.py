@@ -31,7 +31,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from llmtool import project_files_read, project_listing
+from llmtool import folder_mode_hint, project_files_read, project_listing
 from llmtool.project_github_user import ProjectGitHubUserError
 from llmtool.project_key import ProjectKeyError, check_key
 from llmtool.project_root_stat import ProjectRootStatError
@@ -226,6 +226,16 @@ def _refusal(error):
     return 1
 
 
+def _register_refusal(error, home):
+    """Print the refusal and, when the cause is a folder that group or others
+    may write to, one more line with that folder and the command."""
+    status = _refusal(error)
+    if error.code == "TRUST_ANCESTOR_INVALID":
+        folder_mode_hint.write_line(
+            folder_mode_hint.registry_line(home), sys.stderr)
+    return status
+
+
 def _usage_error():
     print("llmtool: invalid command or options; use --help", file=sys.stderr)
     return 2
@@ -259,7 +269,7 @@ def run_project_register(args, *, home=None, **seams):
                 args.key, args.config, home=home, **seams)
         except (TrustError, ProjectKeyError, ProjectRootStatError,
                 ProjectGitHubUserError) as error:
-            return _refusal(error)
+            return _register_refusal(error, home)
         print(plan.text)
         return 0
 
@@ -277,7 +287,7 @@ def run_project_register(args, *, home=None, **seams):
                 plan, args.plan_digest, args.config, home=home, **seams)
         except (TrustError, ProjectKeyError, ProjectRootStatError,
                 ProjectGitHubUserError) as error:
-            return _refusal(error)
+            return _register_refusal(error, home)
         if commit.durability == project_register_commit.DURABILITY_CONFIRMED:
             print("project " + commit.project_id + " registered")
         else:

@@ -40,6 +40,12 @@ llmtool setup
 
 If a setup step is refused, the code on the refused step is that step's own code: for example a `project_register` step shows the registration codes in section 3. The plan's roles report is information only; a code in that report is handled as a code not listed here.
 
+The `data_directories` step looks at every existing folder below your home folder on the way to each folder that llmtool keeps its files in. `llmtool setup --plan` shows the refused one of those as `entry=<name>`; the cause can be that folder or a folder above it.
+
+| Code | What it means | What to do next |
+|---|---|---|
+| `DATA_DIR_WRITABLE` | A folder that llmtool keeps its files in, or a folder between it and your home folder, may be written to by your group or by others. On many Linux systems a new folder, such as `~/.config`, gets that right by itself. llmtool changes no rights by itself. | One more line on standard error names the folder and the command that takes the right away, for example `chmod go-w ~/.config`. Give that command, then plan again; if another folder has the same cause, the next plan names it. `--plan --json` does not show the line, and it is left out when the folder is outside your home folder or its name has special characters: then look at the folders with `ls -ld <folder>`. |
+
 ### Planning and applying the user settings
 
 When `llmtool setup --plan --user-config <file>` or `llmtool setup --apply --user-config <file>` plans or applies the user settings, `user_config_plan.py` builds the plan without writing anything and `user_config_apply.py` writes only when the plan rebuilt under the per-user lock still has the confirmed digest. The refusal appears on the refused setup step, as described above.
@@ -176,7 +182,7 @@ You can inspect registered keys with `llmtool project list`. Registration and up
 | `EXECUTION_MODE_MULTIPLE` | A check entry supplied more than one execution mode. | Give exactly one `mode`. |
 | `EXECUTION_MODE_INVALID` | The check `mode` is not an accepted value. | Use `"github"`, `"local"`, or `"remote"`. |
 | `TRUST_SCHEMA_INVALID` | A value in the assembled settings, or the `target_branch` in Git's branch-name check, failed schema validation. | Fix the named field (for example `target_branch`) and run the same `--plan` command again. |
-| `TRUST_ANCESTOR_INVALID` | A directory leading to or inside the user configuration folder is not a safe owner-only directory, or the projects folder could not be listed safely. | Fix ownership and permissions of the configuration folder as described in the install guide, then run the same command again. |
+| `TRUST_ANCESTOR_INVALID` | A directory leading to or inside the user configuration folder is not a safe owner-only directory, or the projects folder could not be listed safely. A frequent cause on Linux is a `~/.config` folder that your group or others may write to. | If that is the cause, `llmtool project register`, `llmtool setup --plan` (text form) and `llmtool setup --apply` print one more line that names the folder and the command that takes the right away: `chmod go-w ~/.config`. llmtool changes no rights by itself. Give that command, then run the same command again. Without that line, fix ownership and permissions of the configuration folder as described in the install guide, then run the same command again. |
 | `TRUST_TOO_LARGE` | The trust document or registry document would exceed the allowed file size. | Reduce the settings (for example the number or size of check entries) and run the same `--plan` command again. |
 
 ### Registration plan and apply

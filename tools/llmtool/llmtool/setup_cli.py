@@ -20,6 +20,11 @@ When the data_directories step is refused and its plan holds the refused
 entry, ``setup --plan`` (text and JSON) also shows that entry's name
 (``entry=``), found by ``_refused_entry`` (issue #4633).  Only the name is
 shown, never a path or mode, and the combined digest is unchanged.
+
+When a step is refused because a folder below the home folder may be written
+to by group or others, ``--plan`` in its text form and ``--apply`` add one
+line on standard error that names the folder and the command that puts it
+right (``folder_mode_hint``, issue #2793).
 """
 
 from __future__ import annotations
@@ -31,8 +36,9 @@ import re
 import stat
 import sys
 
-from . import (project_register_commit, roles_cli, setup_data_dirs,
-               setup_plan, user_config_apply, user_config_plan)
+from . import (folder_mode_hint, project_register_commit, roles_cli,
+               setup_data_dirs, setup_plan, user_config_apply,
+               user_config_plan)
 
 COMMAND = 'setup'
 SETUP_CLI_INPUT_INVALID = 'SETUP_CLI_INPUT_INVALID'
@@ -206,6 +212,34 @@ def _refused_entry(step):
                 type(name) is str and _ENTRY_NAME.fullmatch(name)):
             return name
         return None
+    return None
+
+
+def _folder_line(steps, *, env, home):
+    """Return the ``folder_mode_hint`` line for the refused ``steps``.
+
+    ``steps`` are plan steps or apply results.  The data folders are looked
+    at again, read-only, because an apply result holds no plan.
+    """
+    for step in steps:
+        line = None
+        if (step.name == setup_plan.DATA_DIRECTORIES_STEP and
+                step.refusal == setup_data_dirs.DATA_DIR_WRITABLE):
+            try:
+                entries = setup_data_dirs.plan_data_directories(
+                    home=home, environ=env).entries
+            except Exception:
+                continue
+            refused = [entry for entry in entries
+                       if entry.status == setup_data_dirs.REFUSED]
+            if refused and refused[0].refusal == step.refusal:
+                line = folder_mode_hint.data_folder_line(
+                    refused[0].path, home)
+        elif (step.name == setup_plan.PROJECT_REGISTER_STEP and
+                step.refusal == 'TRUST_ANCESTOR_INVALID'):
+            line = folder_mode_hint.registry_line(home)
+        if line is not None:
+            return line
     return None
 
 
@@ -439,6 +473,8 @@ def run_setup(args, *, env=None, home=None, build_plan=None):
                              indent=2))
         else:
             print(_format_text(plan, report))
+            folder_mode_hint.write_line(
+                _folder_line(plan.steps, env=env, home=home), sys.stderr)
         return 0 if plan.appliable else 1
 
     refusal, results = _apply_confirmed_plan(
@@ -449,14 +485,18 @@ def run_setup(args, *, env=None, home=None, build_plan=None):
         env=env,
         home=home,
     )
-    if results is None:
-        return _refusal(refusal)
-    if as_json:
-        print(json.dumps(_apply_json(results), ensure_ascii=True, indent=2))
-    else:
-        print(_format_apply_text(results))
+    if results is not None:
+        if as_json:
+            print(json.dumps(_apply_json(results), ensure_ascii=True,
+                             indent=2))
+        else:
+            print(_format_apply_text(results))
     if refusal is not None:
-        return _refusal(refusal)
+        status = _refusal(refusal)
+        folder_mode_hint.write_line(
+            _folder_line(plan.steps if results is None else results,
+                         env=env, home=home), sys.stderr)
+        return status
     return 0
 
 
