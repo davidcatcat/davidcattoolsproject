@@ -25,7 +25,7 @@ Checked against the code of this Task's source:
 Before starting a Task, finish installation, setup, sign-in, project registration, and consent:
 
 1. **Install and set up `llmtool`** — see [Step 4: Run `llmtool doctor`](./a13-install-guide-draft.md#step-4-run-llmtool-doctor) and [Step 5: Run `llmtool setup`, or use the separate steps](./a13-install-guide-draft.md#step-5-run-llmtool-setup-or-use-the-separate-steps), and [Choose models and roles after setup](./a13-install-guide-draft.md#choose-models-and-roles-after-setup) so `developer-routes.json` is present.
-2. **Sign in to the AI programs you will use** — see [AI program sign-in](./ai-program-sign-in.md).
+2. **Sign in to the AI programs you will use** — see [AI program sign-in](./ai-program-sign-in.md). For Claude as Developer on your own machine, you need macOS (`write_boundary.py` `for_platform`, `task_submission_cli.py` `_claude_mac_write_boundary`; Linux is refused with `BLOCKED_WRITE_ISOLATION`) and `config.yaml` with an account of kind `claude`, an own private `config_dir` folder (`chmod 700`), and `roles.claude-developer` naming that account (`role_config.py` `validate_role_config`, `_validate_account_dir`, `resolve_role`); `setup` does not write `config.yaml`, and you sign in to Claude once for that folder. Without it, starting Claude is refused with `claude-developer config_dir is unavailable or invalid` (`task_submission_cli.py` `run_task_claude_delegate`).
 3. **Set up GitHub logins and AI `gh` sign-in** — see [Set up your GitHub logins and AI sign-in](./a13-install-guide-draft.md#set-up-your-github-logins-and-ai-sign-in) (`<home>/.config/llmtool/owner-anchors.json` and `GH_CONFIG_DIR="$HOME/.config/gh-ai" gh auth login`).
 4. **Register your project** — see [Step 6: Register a project](./a13-install-guide-draft.md#step-6-register-a-project). Confirm with `llmtool project list` that `<project-key>` shows `OK`. If `llmtool` will push, open a pull request, and merge, the project's registration must set `worktree_write`, `branch_push`, `pull_request_write`, and `merge` to `true` in `permissions` (and have at least one check in `checks` for automatic merge).
 5. **Grant external-write consent** — see [Step 7: Grant consent interactively](./a13-install-guide-draft.md#step-7-grant-consent-interactively). Grant consent for the external operations `llmtool` will run (for example `branch_push`, `pull_request_write`, and `merge`).
@@ -104,7 +104,7 @@ Create the worktree using `llmtool project worktree`, which needs no checkout of
 llmtool project worktree <project-key> --name <worktree-name> --route <developer-route> --branch <branch-name> --base-sha <main-commit>
 ```
 
-Replace `<developer-route>` with the Worker ID for the route (for example `claude-developer`, `opencode-developer`, or `agy`).
+Replace `<developer-route>` with the Worker ID for the route (for example `claude-developer`, `opencode-developer`, or `agy`). For Claude as Developer, use `claude-developer` (`project_cli.py` `run_project_worktree`); the short name `claude` is refused at the start of `task delegate` with `D6_CLAUDE_AGENT_REQUIRED` (`task_submission_cli.py` `run_task_claude_delegate`).
 
 **Answer to wait for:** exit `0` and one line starting with `D6_PROJECT_WORKTREE_READY` containing `root=<worktree-root>`, `task_id=<worktree-name>`, and `project=<project-key>`.
 
@@ -126,10 +126,13 @@ LLMTOOL_PROJECT=<project-key> llmtool task delegate <task-id> --provider <provid
 
 Repeat `--read-path`, `--write-path`, and `--acceptance` as needed. Every `--acceptance` string must match the `acceptance` list recorded in step 4. If `record-pm` used `--pm-session-id`, pass `--pm-session <pm-session-id>` when needed.
 
-**Answer to wait for:** JSON printed to stdout with `"developer"` showing `"state":"DEVELOPER_RESPONDED"` (or `"state":"DEVELOPER_DISPATCHING"` when `--background` is used for `codex` or `opencode`).
+**Answer to wait for:** JSON printed to stdout with `"developer"` showing `"state":"DEVELOPER_RESPONDED"` (or `"state":"DEVELOPER_DISPATCHING"` when `--background` is used for `codex` or `opencode`). In a project, the direct answer after the Developer's run can end with exit code `1` and `PROJECT_TESTS_NOT_WIRED` in `missing_gates` (`task_submission_cli.py` `run_task_direct_result_event`, `_direct_result_tests`); the Task goes on with `llmtool task advance` (step 8).
 
 **On refusal:**
 
+- `BLOCKED_WRITE_ISOLATION` — Claude as Developer on the user's own machine requires macOS (`write_boundary.py` `for_platform`, `task_submission_cli.py` `_claude_mac_write_boundary`); on Linux the start is refused.
+- `claude-developer config_dir is unavailable or invalid` — `config.yaml` is missing or its `claude-developer` account/folder is missing or invalid (`role_config.py` `_validate_account_dir`, `task_submission_cli.py` `run_task_claude_delegate`). Create `config.yaml` with a `claude` account, its own private `config_dir` (`chmod 700`), and `roles.claude-developer` naming it, and sign in to Claude once for that folder.
+- `D6_CLAUDE_AGENT_REQUIRED` — the worktree was created with the short name `claude` instead of `claude-developer` (`task_submission_cli.py` `run_task_claude_delegate`). Create a new worktree with `--route claude-developer`.
 - `OWNER_PAUSED`, `OWNER_ASSIGNMENT_REQUIRED`, `WORKER_POLICY_*` — check `worker-dispatch.json` (step 2) and [Section 6](./a13-project-refusals.md#6-starting-a-developer-for-the-project).
 - `PROJECT_MODE_MISMATCH` or `D6_PROJECT_TASK_MISMATCH` — ensure `LLMTOOL_PROJECT=<project-key>` matches both the Task and the worktree, and run from inside `<worktree-root>`.
 - `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` — a project Task cannot run on a remote Claude or OpenCode host; configure the route locally.
@@ -157,6 +160,7 @@ LLMTOOL_PROJECT=<project-key> llmtool task advance <task-id>
 **On refusal:**
 
 - `PROJECT_PERMISSION_DENIED` — the project's registered `permissions` does not allow `worktree_write`, `branch_push`, or `pull_request_write`. See [Section 7](./a13-project-refusals.md#7-publishing).
+- `PUBLISH_BINDING_UNAVAILABLE` — when the project's `main` moved on GitHub during the Task, fetch `main` in `<project-checkout>` (`git -C <project-checkout> fetch origin main`) and run `llmtool task advance <task-id>` again (`task_advance.py` `_publish_base_commits`, `_publish_task`).
 - `PUBLISH_OUT_OF_SCOPE`, `PUBLISH_NO_NEW_COMMIT`, `PUBLISH_NON_FAST_FORWARD`, `DEVELOPER_OUTPUT_SENSITIVE`, `PUBLISH_PUSH_FAILED`, `PUBLISH_GITHUB_FAILED` — see [Section 7](./a13-project-refusals.md#7-publishing).
 - `PROJECT_CHECK_FAILED`, `PROJECT_CHECK_NOT_FINISHED`, `PROJECT_DECLARED_CHECKS_REFUSED` — fix the failing local check or update checks with `llmtool project update` (and re-grant consent). See [Section 8](./a13-project-refusals.md#8-the-local-and-the-github-checks).
 - `PROJECT_STEP_UNSUPPORTED` — do not pass `--merge`, `--pr`, `--integration-pr`, or `--executor-task` to `task advance` in project mode.
@@ -166,7 +170,7 @@ LLMTOOL_PROJECT=<project-key> llmtool task advance <task-id>
 Whether a formal review runs depends on `<home>/.config/llmtool/formal-review.json` (see [formal-review.json](./optional-user-settings.md#formal-reviewjson-whether-a-pull-request-needs-a-formal-review)):
 
 - **When `formal-review.json` is absent or set to `"required"`:** `llmtool task advance <task-id>` dispatches the formal review (`"step":"DISPATCH_REVIEW"`), waits for completion, and on `FAIL` dispatches a repair (`"step":"REPAIR_REVIEW"`). You can also choose the Reviewer order in [reviewers.json](./optional-user-settings.md#reviewersjson-which-ai-reviews) and same-family review in [single-ai-mode.json](./optional-user-settings.md#single-ai-modejson-a-reviewer-of-the-same-ai-family-as-the-author).
-- **When `formal-review.json` is `{"formal_review":"not_required"}`:** `llmtool task advance <task-id>` skips formal review unless a security review is required (`formal_review_setting.py`).
+- **When `formal-review.json` is `{"formal_review":"not_required"}`:** `llmtool task advance <task-id>` skips formal review (`formal_review_setting.py` `required`). At present no security review is asked for at the merge of a project's pull request (`task_advance.py` `_advance_project_merge`).
 
 **On refusal:** `PROJECT_REVIEW_PENDING`, `PROJECT_FORMAL_REVIEW_FAILED`, `PROJECT_PERMISSION_DENIED`, `PROJECT_REVIEW_DISPATCH_FAILED` (see [Section 9](./a13-project-refusals.md#9-the-merge)), or `REVIEW_RULES_MAIN_UNREADABLE` in an installed copy without checkout (other internal `review_dispatch.py` refusals are `UNKNOWN`).
 
@@ -196,14 +200,15 @@ LLMTOOL_PROJECT=<project-key> llmtool task advance <task-id>
 
 ## 11. End the Task and its worktree
 
-In project mode, `llmtool task advance` returns at `PROJECT_MERGED` before automatic worktree cleanup runs (`task_advance.py` `advance()`). Once the Task has ended, inspect and remove the Task's worktree with `llmtool task worktree-second-look` (`task_submission_cli.py`, `task_end_worktrees.py`):
+In project mode, `llmtool task advance` returns at `PROJECT_MERGED` before automatic worktree cleanup runs (`task_advance.py` `advance()`). Once the Task has ended, fetch the project's `origin` once, then inspect and remove the Task's worktree with `llmtool task worktree-second-look` (`task_submission_cli.py`, `task_end_worktrees.py`):
 
 ```sh
+git -C <project-checkout> fetch origin
 LLMTOOL_PROJECT=<project-key> llmtool task worktree-second-look <task-id>
 LLMTOOL_PROJECT=<project-key> llmtool task worktree-second-look <task-id> --execute
 ```
 
-The first command is a dry run (`would_delete`); `--execute` runs the removal through `d6_worktree_lifecycle.py --project <project-key>`.
+The first `task worktree-second-look` command is a dry run (`would_delete`); `--execute` runs the removal through `d6_worktree_lifecycle.py --project <project-key>`. Without fetching `origin` first, the worktree is kept with `UNIQUE_COMMITS` (`task_end_worktrees.py` `_unique_commits`, `_worktree_facts`).
 
 **Answer to wait for:** JSON with `"deleted"` listing `<worktree-name>` (or `"already_gone"` / `"kept"` with `"reason"`; exact `task_worktree_second_look.py` output keys beyond `task_submission_cli._worktree_summary` are `UNKNOWN`).
 

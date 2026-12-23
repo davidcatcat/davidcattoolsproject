@@ -486,7 +486,7 @@ Both files live in your user configuration folder:
 The two files are:
 
 1. **`developer-routes.json`** — defines Developer routes (`agy`, `claude`, `gw-agent`, `opencode`) and the `roles` registry for Reviewer and Debug roles. `llmtool setup` can create and update `agy`, `claude`, `opencode`, `roles`, and an existing `gw-agent` profile; you edit this file by hand for a new `gw-agent` route, `allowed_models`, or `remote_test_timeout`. A valid `developer-routes.json` in your user configuration folder overrides any shipped default, and an invalid file refuses fail-closed without falling back.
-2. **`config.yaml`** — optional per-user YAML file (at most 64 KiB, strict YAML with no aliases or duplicate keys) for `accounts` and per-role overrides under `roles`. `llmtool setup` never writes `config.yaml`; you create and edit it yourself.
+2. **`config.yaml`** — required for a user of Claude as Developer and optional otherwise (per-user YAML file, at most 64 KiB, strict YAML with no aliases or duplicate keys) for `accounts` and per-role overrides under `roles`. `llmtool setup` never writes `config.yaml`; you create and edit it yourself. For Claude as Developer, it needs an account of the kind `claude`, an own private `config_dir` folder (`chmod 700`), and `roles.claude-developer` naming that account (`role_config.py` `validate_role_config`, `_validate_account_dir`, `resolve_role`); without it, starting Claude as Developer is refused with `claude-developer config_dir is unavailable or invalid` (`task_submission_cli.py` `run_task_claude_delegate`), and you sign in to Claude once for that folder.
 
 Both files must be regular files (not symlinks) inside a real, non-symlink user configuration directory owned by you.
 
@@ -510,7 +510,7 @@ Any route may also include optional `allowed_models` (1 to 16 unique valid model
 - `max_task_paths`: `1` to `1024` (default `1024`).
 - `max_prompt_bytes`: `1` to `5242880` (default `5242880`).
 
-Do not add `remote_commands` to the `claude` route; that key is retired and refused like any unknown key (remote command permissions come from `deployment.json` and `places.json`). Also note that `opencode-developer` appears in `llmtool roles`, but has no route or registry mapping in the current role resolver; how `opencode-developer` resolves a default model is UNKNOWN from the read code.
+Do not add `remote_commands` to the `claude` route; that key is retired and refused like any unknown key (remote command permissions come from `deployment.json` and `places.json`). Running Claude as Developer on your own machine also requires macOS, because `llmtool` has a write boundary for macOS only; on Linux the start is refused with `BLOCKED_WRITE_ISOLATION` (`write_boundary.py` `for_platform`, `task_submission_cli.py` `_claude_mac_write_boundary`). Also note that `opencode-developer` appears in `llmtool roles`, but has no route or registry mapping in the current role resolver; how `opencode-developer` resolves a default model is UNKNOWN from the read code.
 
 ### Choose models for the five Reviewer and Debug roles
 
@@ -593,7 +593,7 @@ This `developer-routes.json` uses made-up model IDs of the required families and
 }
 ```
 
-This optional `config.yaml` uses made-up names (with `config_dir` pointing to an existing private directory owned by you):
+This `config.yaml` (required for a user of Claude as Developer, optional otherwise) uses made-up names (with `config_dir` pointing to an existing private directory owned by you):
 
 ```yaml
 accounts:
