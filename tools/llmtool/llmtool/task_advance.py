@@ -39,6 +39,7 @@ from .ai_github_exec import AiIdentityError, verified_ai_env
 from .errors import LLMToolError
 from .project_github_user import (PROJECT_GITHUB_IDENTITY_MISMATCH,
                                   PROJECT_IDENTITY_UNVERIFIED)
+from .resource_locator import ResourceLocatorError, locate_resource, script_candidate_dirs
 from .task_store import (TASK_ID, TaskStore, _json_bytes, external_action_refusal, valid_merged_into,
                          SSH_REMOTE_TEST, completion_source)
 
@@ -5904,7 +5905,14 @@ def _lifecycle_error_code(exc):
 
 
 def _record_d6_result(*, task_id, canonical_root, root, write_paths=None, project=None):
-    lifecycle_path = Path(__file__).resolve().parents[1] / 'scripts' / 'd6_worktree_lifecycle.py'
+    # #2793: the script lies beside the package in a checkout and inside it in an
+    # installed copy; a missing script or two differing copies is a failed record.
+    try:
+        lifecycle_path = locate_resource(
+            'd6_worktree_lifecycle.py', script_candidate_dirs(Path(__file__).resolve()),
+            'PUBLISH_RESULT_RECORD_FAILED')
+    except ResourceLocatorError:
+        raise _PublishRefusal('PUBLISH_RESULT_RECORD_FAILED') from None
     spec = importlib.util.spec_from_file_location('_llmtool_d6_worktree_lifecycle', lifecycle_path)
     if spec is None or spec.loader is None:
         raise _PublishRefusal('PUBLISH_RESULT_RECORD_FAILED')
