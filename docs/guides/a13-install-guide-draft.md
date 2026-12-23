@@ -172,7 +172,19 @@ code or `REMOTE_CHECKS_CHECK_FAILED` for an unexpected error (`doctor.py`
 `_check_remote_checks`, `remote_check_setting.py`
 `check_remote_check_setting_readonly`, `check_planned_remote_checks`). It never
 shows a host, user, place id or path, starts no program, contacts no host and
-writes nothing, including no record of place ids. The exit status
+writes nothing, including no record of place ids. After it comes the optional
+component `claude_developer_account` (`doctor.py`
+`_check_claude_developer_account`): it is `SKIPPED` with
+`CLAUDE_DEVELOPER_ACCOUNT_SKIPPED` when `worker-dispatch.json` does not allow
+`claude-developer` or its policy cannot be read, `PASS` with
+`CLAUDE_DEVELOPER_ACCOUNT_OK` when the role names an account whose `config_dir`
+is a private folder of yours, and `FAIL` with
+`CLAUDE_DEVELOPER_ACCOUNT_UNCONFIGURED` when the role names no account or its
+folder is missing or not private, with the role settings' own code (for
+example `ROLE_CONFIG_INVALID`) for another mistake in the role settings, or with
+`CLAUDE_DEVELOPER_ACCOUNT_CHECK_FAILED` for an unexpected error. Doctor looks
+only at the settings and at the folder's place and rights, not into the
+folder: it checks no sign-in, and a `PASS` is no proof of one. The exit status
 is `1`, among other cases, when the stored metadata is damaged or the store
 cannot be read; with the option `--strict` it is also `1` when the readiness
 is not ready. A ready report proves neither a sign-in nor that a model
@@ -822,6 +834,34 @@ the setting's own refusal code and a short remedy, and an unexpected error is
 `FAIL` with `REMOTE_CHECKS_CHECK_FAILED`. It never shows a host, user, place id
 or path, starts no program, contacts no host and writes nothing, also not the
 record of place ids; its failure is not a required failure.
+
+**Check the Claude Developer's account folder with `doctor`:**
+`llmtool doctor --json` and its readiness result also report the optional
+component `claude_developer_account` after `remote_checks` (`doctor.py`
+`_check_claude_developer_account`, `role_config.py` `_validate_account_dir`):
+
+- `SKIPPED` with `CLAUDE_DEVELOPER_ACCOUNT_SKIPPED` — `worker-dispatch.json`
+  does not allow `claude-developer`, or its policy cannot be read. If you want
+  to use `claude-developer`, allow it there and make sure that the policy can
+  be read.
+- `PASS` with `CLAUDE_DEVELOPER_ACCOUNT_OK` — `claude-developer` is allowed, and
+  its role names an account in `config.yaml` whose `config_dir` is an absolute
+  path to an existing, non-symlink directory owned by you and not group- or
+  world-writable.
+- `FAIL` with `CLAUDE_DEVELOPER_ACCOUNT_UNCONFIGURED` — the role names no
+  account, or the account's folder does not meet those conditions. Add a private
+  Claude account folder for `claude-developer` in `config.yaml`, name it for the
+  role, and sign in to Claude once for that folder.
+- `FAIL` with the role settings' own code, for example `ROLE_CONFIG_INVALID` —
+  there is another mistake in the role settings. Check the `claude-developer`
+  role and account settings in `config.yaml`.
+- `FAIL` with `CLAUDE_DEVELOPER_ACCOUNT_CHECK_FAILED` — an unexpected error
+  stopped the check. Check the same settings, then run `doctor` again.
+
+Doctor looks only at the settings and at the folder's place and rights, not into
+the folder: it checks no sign-in, and a `PASS` is no proof of one. The component
+never shows the folder or the account's name, and its failure is not a required
+failure.
 
 **Sign out:** run `gh auth logout` with the same variable:
 
