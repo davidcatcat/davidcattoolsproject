@@ -8,6 +8,8 @@ the read set. This page changes no code, no setting and no other page, and
 decides nothing for the Owner. For the current state of what still stops R1,
 R2 and R3, see
 [State after the last pieces for R1, 2026-12-23](#state-after-the-last-pieces-for-r1-2026-12-23).
+See also [State after run R1, 2026-12-23](#state-after-run-r1-2026-12-23), the
+recorded run.
 
 State sources for the step tables below are the page named in the command
 column and the stops in section 3; a `ready` state rests on the command and
@@ -716,6 +718,16 @@ stops with `PROJECT_REPAIR_CHAIN_UNSUPPORTED`.
 - **Points 3 to 5** stay.
 
 Where it differs from the text above, this section applies.
+
+## State after run R1, 2026-12-23
+
+Run R1 is done, as recorded on [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985). It was made on 2026-12-23 on macOS 15.8 on Intel (x86_64), in a clean separate account on the Owner's Mac, with a package packed locally from `main` after pull request 5021 (merge `720c96f1`), in the public practice repository `llmtool-dryrun-game`. Claude was the Developer on the same Mac without a command tool, and formal review was set to not required. The Owner ran it with commands given by the PM.
+
+Shown: install; setup by plan and apply, and a second apply with a changed input; three refusals of setup; registration of a project without checks; consent, which lapsed after each change of the project's settings and was given again; a first Task whose pull request llmtool did not merge (`NOT_TESTED_AUTO_MERGE_FORBIDDEN`) and whose merge by hand it then found; two changes of the project's settings; a second Task that stopped with `PROJECT_CHECK_FAILED` before the push and, after the change to the real check, went to a pull request and a merge by llmtool; removal of both worktrees.
+
+Not shown: a formal review, Claude as Reviewer, a check on GitHub, a private repository, a remote host, another AI as Developer.
+
+R1 is done with these limits. The earlier-run point of R2 is therefore met. Where it differs from the text above, this section applies.
 
 ## Questions only the Owner can answer
 
