@@ -649,6 +649,20 @@ No stop in the code is known for R1. That is not a result, because push, pull
 request, review and merge from an installed copy have not been run anywhere, and
 R1 is the run that shows them.
 
+On 2026-12-23, `installed_copy_walk.py` with `--until-push` ran once from
+`main` after pull request 4999 (merge `ee859bf6`), on a Linux host in a
+sandbox without network, with the `opencode` route, and ended with exit 0. It
+showed with an installed copy: build, installation, setup, allowing one Worker,
+registration of a project, consent, the recorded Task, the worktree, the
+Developer's run, and `task advance` with the commit made and recorded. Then
+`task advance` stopped with `PROJECT_PERMISSION_DENIED`, which is wanted,
+because the project of the walk gives no right to push. The AI and GitHub were
+stand-ins. It did not show the push, the pull request, the review, the merge, a
+local check of the project, the bundled PyYAML (because no archive was given),
+or Claude as Developer on macOS. This is no real run, and R1 stays the first
+one (see [the installed-copy check guide](../guides/a13-installed-copy-check.md)
+for the walk itself).
+
 What a person must provide for R1 remains as listed in point 2 of
 `Still missing for R1` in [Stops now, 2026-12-23](#stops-now-2026-12-23) (a
 clean supported machine, a different user home, an authorized external
