@@ -248,7 +248,21 @@ class PRConflictTests(unittest.TestCase):
              b'100644', blob.encode('ascii'), b'bad\xff-name'],
             cwd=repo.root, env=repo.env, stdin=subprocess.DEVNULL,
             capture_output=True, check=True)
-        head = repo.git('commit', '-q', '-m', 'head')
+        repo.git('commit', '-q', '-m', 'head')
+        head = repo.git('rev-parse', 'HEAD')
+        self.assertRegex(head, r'^[0-9a-f]{40}$')
+        tree = subprocess.run(
+            ['git', 'ls-tree', '-z', head], cwd=repo.root, env=repo.env,
+            stdin=subprocess.DEVNULL, capture_output=True, check=True).stdout
+        entries = {}
+        for record in tree.split(b'\x00'):
+            if record:
+                meta, name = record.split(b'\t', 1)
+                entries[name] = meta
+        self.assertEqual(
+            entries.get(b'bad\xff-name'),
+            b'100644 blob ' + blob.encode('ascii'))
+        self.assertEqual(self.classify(repo, base, main), ([], [], []))
         self.refusal(repo, head, main)
 
 
