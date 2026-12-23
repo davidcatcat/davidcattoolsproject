@@ -26,17 +26,29 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 import sys
+from pathlib import Path
 
 from llmtool import project_files_read, project_listing
 from llmtool.project_github_user import ProjectGitHubUserError
 from llmtool.project_key import ProjectKeyError, check_key
 from llmtool.project_root_stat import ProjectRootStatError
+from llmtool.resource_locator import (
+    ResourceLocatorError, locate_resource, script_candidate_dirs)
 from llmtool.trust import TrustError
 
 PROJECT_REGISTRY_MISSING = "PROJECT_REGISTRY_MISSING"
 PROJECT_OPERATION_UNSUPPORTED = "PROJECT_OPERATION_UNSUPPORTED"
 PROJECT_INPUT_REQUIRED = "PROJECT_INPUT_REQUIRED"
+PROJECT_WORKTREE_FAILED = "PROJECT_WORKTREE_FAILED"
+PROJECT_WORKTREE_TIMEOUT = "PROJECT_WORKTREE_TIMEOUT"
+PROJECT_WORKTREE_TIMEOUT_SECONDS = 180
+_PROJECT_WORKTREE_REJECTED = re.compile(
+    rb"D6 lifecycle rejected \(([A-Z0-9_]{1,64})\)")
+_PROJECT_WORKTREE_BASE_HINT = (
+    "the main branch of the project has to be fetched first")
 
 _UPDATE_INCOMPLETE_HINT = (
     "llmtool: plan and confirm the same update again; every command refuses "
@@ -84,6 +96,20 @@ def add_project_parser(subparsers):
         "unregister",
         help="Plan or apply taking a project off the registry")
     _add_plan_and_apply_forms(unregister)
+    worktree = actions.add_parser(
+        "worktree", help="Create a worktree of a registered project")
+    worktree.add_argument("key", nargs="?", help="project key")
+    worktree.add_argument("--project", dest="project_key", help="project key")
+    worktree.add_argument(
+        "--name", "--task-id", "--worktree-name", dest="name", required=True,
+        help="worktree name")
+    worktree.add_argument(
+        "--route", "--agent-id", dest="route", required=True,
+        help="Developer route")
+    worktree.add_argument("--branch", required=True, help="branch name")
+    worktree.add_argument(
+        "--base-sha", "--base", dest="base_sha", required=True,
+        help="base commit")
     return parser
 
 
@@ -395,7 +421,104 @@ def run_project_unregister(args):
     return 0
 
 
+def _project_worktree_script():
+    """Locate the D6 lifecycle script of the running llmtool."""
+    return locate_resource(
+        "d6_worktree_lifecycle.py",
+        script_candidate_dirs(Path(__file__).resolve()),
+        PROJECT_WORKTREE_FAILED)
+
+
+def _worktree_failure(code):
+    print("llmtool: " + code, file=sys.stderr)
+    return 1
+
+
+def _ready_line(stdout, key, name):
+    """Return the script's ready line for this worktree, or ``None``."""
+    try:
+        text = (stdout or b"").decode("utf-8")
+    except UnicodeError:
+        return None
+    for line in text.splitlines():
+        if not line.startswith("D6_PROJECT_WORKTREE_READY "):
+            continue
+        fields = {}
+        for token in line.split()[1:]:
+            field, separator, value = token.partition("=")
+            if separator:
+                fields[field] = value
+        if (os.path.isabs(fields.get("root", "")) and
+                fields.get("task_id", name) == name and
+                fields.get("project", key) == key):
+            return line
+    return None
+
+
+def run_project_worktree(args, *, run=None):
+    """Create a worktree of a registered project through the D6 script.
+
+    The script is found through ``resource_locator`` like the one High Debug
+    uses, starts with the same Python and never through a shell.  The project
+    registration supplies the repository folder, so no repository option is
+    accepted.  Session and lease references are the worktree name.
+    """
+    key = getattr(args, "project_key", None)
+    positional = getattr(args, "key", None)
+    if key is not None and positional is not None and key != positional:
+        return _usage_error()
+    key = key if key is not None else positional
+    if not key:
+        return _usage_error()
+    try:
+        script = _project_worktree_script()
+    except ResourceLocatorError as error:
+        return _worktree_failure(error.code)
+    argv = [
+        sys.executable, "-B", str(script),
+        "--project", key,
+        "--task-id", args.name,
+        "--agent-id", args.route,
+        "--session-ref", args.name,
+        "--lease-ref", args.name,
+        "--branch", args.branch,
+        "--base-sha", args.base_sha,
+    ]
+    runner = subprocess.run if run is None else run
+    try:
+        result = runner(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, check=False, shell=False,
+            timeout=PROJECT_WORKTREE_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        return _worktree_failure(PROJECT_WORKTREE_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return _worktree_failure(PROJECT_WORKTREE_FAILED)
+    if result.returncode != 0:
+        stderr = result.stderr or b""
+        match = (
+            _PROJECT_WORKTREE_REJECTED.search(stderr)
+            if (type(result.returncode) is int and result.returncode > 0 and
+                b"Traceback (most recent call last)" not in stderr)
+            else None)
+        if match is not None:
+            code = match.group(1).decode("ascii")
+            status = _worktree_failure(code)
+            if code == "D6_BASE_UNAVAILABLE":
+                print("llmtool: " + _PROJECT_WORKTREE_BASE_HINT,
+                      file=sys.stderr)
+            return status
+        return _worktree_failure(PROJECT_WORKTREE_FAILED)
+    line = _ready_line(result.stdout, key, args.name)
+    if line is None:
+        return _worktree_failure(PROJECT_WORKTREE_FAILED)
+    print(line)
+    return 0
+
+
 __all__ = ["PROJECT_INPUT_REQUIRED", "PROJECT_OPERATION_UNSUPPORTED",
-           "PROJECT_REGISTRY_MISSING", "add_project_parser",
+           "PROJECT_REGISTRY_MISSING", "PROJECT_WORKTREE_FAILED",
+           "PROJECT_WORKTREE_TIMEOUT", "add_project_parser",
            "run_project_list", "run_project_register",
-           "run_project_unregister", "run_project_update"]
+           "run_project_unregister", "run_project_update",
+           "run_project_worktree"]

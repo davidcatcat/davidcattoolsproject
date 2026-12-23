@@ -43,7 +43,7 @@ from .board_check import add_board_check_parser, run_board_check
 from .trust_cli import add_trust_parser, run_trust
 from .project_cli import (add_project_parser, run_project_list,
                           run_project_register, run_project_unregister,
-                          run_project_update)
+                          run_project_update, run_project_worktree)
 from .user_config_cli import (COMMAND as USER_CONFIG_COMMAND,
                               add_user_config_parser, run_user_config)
 from .setup_cli import (COMMAND as SETUP_COMMAND,
@@ -689,7 +689,7 @@ def _requires_fresh_install(args):
     if command == 'trust':
         return action == 'init'
     if command == 'project':
-        return action in ('register', 'update', 'unregister')
+        return action in ('register', 'update', 'unregister', 'worktree')
     if command == USER_CONFIG_COMMAND:
         return bool(getattr(args, 'apply', False) or action == 'apply')
     if command == SETUP_COMMAND:
@@ -740,6 +740,8 @@ def main(argv=None):
             return run_project_update(args)
         if args.command == 'project' and args.action == 'unregister':
             return run_project_unregister(args)
+        if args.command == 'project' and args.action == 'worktree':
+            return run_project_worktree(args)
         if args.command == USER_CONFIG_COMMAND:
             return run_user_config(args)
         if args.command == SETUP_COMMAND:
