@@ -71,6 +71,9 @@ class ProjectSquashEvidenceTests(unittest.TestCase):
                 mock.patch.object(task_advance, '_project_target'), \
                 mock.patch.object(task_advance, '_load_project', return_value=project), \
                 mock.patch.object(
+                    project_publish, 'read_merged_pull_request',
+                    return_value=None), \
+                mock.patch.object(
                     project_publish, 'merge_project_pull_request',
                     return_value=SimpleNamespace(
                         number=fixture.PR, head=self.pr_head, commit=self.squash)):
