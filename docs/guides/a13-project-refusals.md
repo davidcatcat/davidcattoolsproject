@@ -8,6 +8,17 @@ These three sentences stand only as far as the code read supports them; where a 
 
 Placeholders in commands are written with angle brackets, such as `<key>` or `<file>`; replace them with your own values. Every llmtool command named in this guide exists in the version described here.
 
+## Starting llmtool from the npm package
+
+An installed `llmtool` starts through `tools/llmtool/npm/bin/llmtool.js`, which finds a usable Python and then runs `python_bootstrap.py` inside the packed core. `python_bootstrap.py` defines no refusal code of its own. The launcher prints these four fixed codes on standard error with exit status 1 before the core command starts. For `llmtool`, the launcher uses the first usable interpreter and never installs or upgrades Python.
+
+| Code | What it means | What to do next |
+|---|---|---|
+| `LLMTOOL_PYTHON_INVALID` | `LLMTOOL_PYTHON` is set, but its value is not an absolute path or it does not qualify as Python 3.9 or newer. No other interpreter on `PATH` is tried. | Set `LLMTOOL_PYTHON` to the absolute path of Python 3.9 or newer, or unset it, then run the command again. |
+| `LLMTOOL_PYTHON_NOT_FOUND` | `LLMTOOL_PYTHON` is unset, and neither `python3` nor `python` on an absolute `PATH` entry is an executable that qualifies as Python 3.9 or newer. Relative and empty `PATH` entries are ignored. | Install Python 3.9 or newer or set `LLMTOOL_PYTHON` to its absolute path; make `python3` or `python` available on an absolute `PATH` entry, then run the command again. |
+| `LLMTOOL_CORE_MISSING` | The packed core is incomplete: the `python` folder, `python_bootstrap.py`, `python/llmtool/__init__.py`, or `python/llmtool/entrypoint.py` is missing beside the launcher. The launcher does not fall back to another copy of llmtool. | Reinstall the complete llmtool package, then run the command again. |
+| `LLMTOOL_LAUNCH_FAILED` | The launcher could not start the Python core process, or an unexpected error occurred in the launcher itself. | No further step is shown in `llmtool.js` or `python_bootstrap.py`; keep the code and the command and report it. |
+
 ## 1. Setup
 
 The setup forms are:
@@ -28,6 +39,48 @@ llmtool setup
 | `SETUP_GUIDED_INPUT_CLOSED` | Input ended before the guided form received an answer. Nothing was applied. | Run `llmtool setup` again at a terminal and finish the answers, or use the `--plan` and `--apply` forms. |
 
 If a setup step is refused, the code on the refused step is that step's own code: for example a `project_register` step shows the registration codes in section 3. The plan's roles report is information only; a code in that report is handled as a code not listed here.
+
+### Planning and applying the user settings
+
+When `llmtool setup --plan --user-config <file>` or `llmtool setup --apply --user-config <file>` plans or applies the user settings, `user_config_plan.py` builds the plan without writing anything and `user_config_apply.py` writes only when the plan rebuilt under the per-user lock still has the confirmed digest. The refusal appears on the refused setup step, as described above.
+
+| Code | What it means | What to do next |
+|---|---|---|
+| `USER_CONFIG_PLAN_INPUT_INVALID` | The input document does not match the required declaration: wrong type, missing required field, unknown field, a bad optional `single_ai_mode` or `reviewers` shape, or `roles` that does not name all five roles when `developer-routes.json` has no `roles` section yet. Nothing was written. | Correct the input JSON (the install guide describes the fields) and run `llmtool setup --plan --user-config <file>` again. |
+| `USER_CONFIG_PLAN_INPUT_NOT_JSON` | The input is not strict UTF-8 JSON: invalid UTF-8 or JSON syntax, a UTF-8 byte-order mark, duplicate keys, or a non-finite number. Nothing was written. | Save the input as strict UTF-8 JSON without a byte-order mark, duplicate keys, or non-finite numbers, then run the plan again. |
+| `USER_CONFIG_PLAN_INPUT_TOO_DEEP` | The input nests deeper than the allowed depth of 5. A `places` or `deployment` section may nest up to 64, but the rest of the input must still stay within 5. Nothing was written. | Reduce the nesting of the input document and run the plan again. |
+| `USER_CONFIG_PLAN_INPUT_TOO_LARGE` | The input file is larger than 16 KiB (`MAX_INPUT_BYTES`). Nothing was written. | Shorten the input file to at most 16 KiB and run the plan again. |
+| `USER_CONFIG_PLAN_DIR_INVALID` | The resolved per-user configuration directory cannot be used as a path: it contains a NUL character or is not absolute. Nothing was written. | Correct `XDG_CONFIG_HOME` or `HOME` so the configuration directory resolves to an absolute usable path, then run the plan again. |
+| `USER_CONFIG_PLAN_ROUTE_ABSENT` | The input updates `developer_routes.gw-agent`, but the present `developer-routes.json` has no `gw-agent` route with a profile. A new `gw-agent` route is never added by the plan. Nothing was written. | Remove `gw-agent` from the input, or add the full `gw-agent` route to `developer-routes.json` by hand first, then run the plan again. |
+| `USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH` | The input has `single_ai_mode`, but the resolved configuration directory is not the home default `<home>/.config/llmtool`. Nothing was written. | Remove `single_ai_mode` from the input, or use the home default configuration directory, then run the plan again. |
+| `USER_CONFIG_PLAN_REVIEWERS_DIR_MISMATCH` | The input has `reviewers`, but the resolved configuration directory is not the home default `<home>/.config/llmtool`. Nothing was written. | Remove `reviewers` from the input, or use the home default configuration directory, then run the plan again. |
+| `USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH` | The input has `places` or `deployment`, but the resolved configuration directory is not the home default `<home>/.config/llmtool`. The names `USER_CONFIG_PLAN_PLACES_DIR_MISMATCH`, `USER_CONFIG_PLAN_DEPLOYMENT_DIR_MISMATCH`, `USER_CONFIG_PLAN_EXTRA_DIR_MISMATCH`, and `USER_CONFIG_PLAN_LOCAL_SETTINGS_DIR_MISMATCH` are aliases with this same code string. Nothing was written. | Remove the `places` or `deployment` section from the input, or use the home default configuration directory, then run the plan again. |
+| `USER_CONFIG_PLAN_FAILED` | An unexpected error stopped the plan and was not in the closed set of pass-through codes, so the plan module reported this one fallback code. Nothing was written. | No user action is shown in `user_config_plan.py`; keep the code and report it. |
+| `USER_OVERRIDE_INVALID` | An existing per-user override file or its directory was refused by the override rules (for example a symlink, not a private regular file, too large, or changed during reading), or the planned bytes would exceed the resource size limit. Nothing was written. | Fix the file type and permissions or shorten the file as described in the install guide, then run the plan again. |
+| `CONFIG_ENV_INVALID` | The per-user directory resolver refused an environment setting used to locate the configuration directory. Nothing was written. | Correct the configuration path environment (`XDG_CONFIG_HOME` and `HOME`) and run the plan again. |
+| `xdg-config-home-not-absolute` | `XDG_CONFIG_HOME` is set to a value that is not an absolute path. Nothing was written. | Unset `XDG_CONFIG_HOME` or set it to an absolute path, then run the plan again. |
+
+When the input has a `places` or `deployment` section, `user_config_places_plan.py` checks the planned bytes. It lists the following codes in `REFUSAL_CODES`: `PLACE_CATALOGUE_ABSENT` (the place catalogue module's constant, checked before planning a deployment) and the deployment check codes below. The checks themselves live in the place catalogue and deployment setting modules, which are not among the files this guide was written from, so the exact trigger of those codes is not shown here. The place catalogue module's other refusal codes are passed through in the same set but are not defined in `user_config_places_plan.py`.
+
+| Code | What it means | What to do next |
+|---|---|---|
+| `PLACE_CATALOGUE_ABSENT` | While planning a deployment, the place catalogue check of `places.json` reported the catalogue absent. The code is referenced in `user_config_places_plan.py` through the place catalogue module's constant and listed in `REFUSAL_CODES`. | No next step is shown in the read files beyond supplying a usable `places` catalogue (in the input or a present `places.json`); keep the code and report it if it repeats. |
+| `DEPLOYMENT_ABSENT` | The deployment check refused the planned `deployment.json`; the code is listed in `user_config_places_plan.py` `REFUSAL_CODES`, and its name says a deployment or a required part of it is absent. The exact trigger is not shown in the read files. | No next step is shown in the read files; keep the code and report it. |
+| `DEPLOYMENT_JSON_INVALID` | The deployment check refused the planned `deployment.json` JSON; the code is listed in `user_config_places_plan.py` `REFUSAL_CODES`. The exact JSON rule is not shown in the read files. | No next step is shown in the read files; keep the code and report it. |
+| `DEPLOYMENT_SHAPE_INVALID` | The deployment check refused the shape of the planned `deployment.json`; the code is listed in `user_config_places_plan.py` `REFUSAL_CODES`. The exact shape rule is not shown in the read files. | No next step is shown in the read files; keep the code and report it. |
+| `DEPLOYMENT_UNKNOWN_ROLE` | The deployment check refused the planned `deployment.json` because it names an unknown role; the code is listed in `user_config_places_plan.py` `REFUSAL_CODES`. The accepted roles are not shown in the read files. | No next step is shown in the read files; keep the code and report it. |
+| `DEPLOYMENT_UNKNOWN_PLACE` | The deployment check refused the planned `deployment.json` because it names a place not in the places catalogue; the code is listed in `user_config_places_plan.py` `REFUSAL_CODES`. | Check the place names against the planned or present `places` catalogue and run the plan again; no further next step is shown in the read files. |
+| `DEPLOYMENT_DUPLICATE_PLACE` | The deployment check refused the planned `deployment.json` because a place is named more than once; the code is listed in `user_config_places_plan.py` `REFUSAL_CODES`. | Remove the duplicate place from the deployment document and run the plan again; no further next step is shown in the read files. |
+| `DEPLOYMENT_READ_ONLY_COMMANDS` | The deployment check refused the planned `deployment.json` with this code about read-only commands; the code is listed in `user_config_places_plan.py` `REFUSAL_CODES`. The exact rule is not shown in the read files. | No next step is shown in the read files; keep the code and report it. |
+| `DEPLOYMENT_LOCAL_ACK_REQUIRED` | The deployment check refused the planned `deployment.json` with this code about an acknowledgement for a local place; the code is listed in `user_config_places_plan.py` `REFUSAL_CODES`. The exact field is not shown in the read files. | No next step is shown in the read files; keep the code and report it. |
+| `DEPLOYMENT_TOO_LARGE` | The deployment check refused the planned `deployment.json` as too large; the code is listed in `user_config_places_plan.py` `REFUSAL_CODES`. The size limit is not shown in the read files. | Reduce the size of the deployment document and run the plan again; no further next step is shown in the read files. |
+
+The plan codes above can also be reported by `llmtool setup --apply --user-config <file>` because apply rebuilds the plan and passes a plan refusal through unchanged. `WORKER_POLICY_INVALID`, `WORKER_POLICY_CHANGED`, and `ROUTE_CONFIG_INVALID` also pass through from the plan and are explained in sections 2 and 6. The apply module itself adds two codes:
+
+| Code | What it means | What to do next |
+|---|---|---|
+| `USER_CONFIG_APPLY_DIGEST_MISMATCH` | The `--apply` confirmation digest is not the digest of the plan rebuilt from the current state, either before any directory or lock is created or under the per-user lock. No planned file was written. | Run `llmtool setup --plan --user-config <file>` again and pass the new plan digest to `--apply`. |
+| `USER_CONFIG_APPLY_FAILED` | Any other apply failure: a plan refusal whose code is not in the pass-through set, a configuration directory or ancestor that cannot be prepared (a symlink, a non-directory, creation failure, or lock refusal), a target that is a symlink or not a regular file, or a write failure. A plan refusal leaves files changed by no apply step unchanged. | No specific user action is shown in `user_config_apply.py`; check that the configuration directory and target files are real, user-owned regular files or directories, then plan and apply again. Keep the code and report it if it repeats. |
 
 ## 2. Doctor
 
@@ -161,6 +214,46 @@ You can inspect registered keys with `llmtool project list`. Registration and up
 | `PROJECT_REGISTRY_LOCKED` | The exclusive registry lock could not be acquired in time. Nothing was written. | Wait for other llmtool commands to finish, check permissions on `<home>/.config/llmtool`, then run the command again. |
 | `PROJECT_WRITE_FAILED` | The settings and registry were not changed because a write failed before the commit point. | Check permissions and free space on `<home>/.config/llmtool`, then plan and apply again. |
 | `TRUST_HOME_INVALID` | The home directory used for the write is not an absolute normalized path. | Use a normal absolute home directory (check `HOME`) and run the command again. |
+
+### Creating a worktree of a registered project
+
+```sh
+llmtool project worktree <key> --name <name> --route <route> --branch <branch> --base-sha <commit>
+```
+
+The project key may also be given with `--project <key>`. The command runs the D6 lifecycle script (`scripts/d6_worktree_lifecycle.py`) for that registered project with no shell and passes its fixed refusal code through. When the script loads the selected project's registration and trust file, the project selection and trust codes from sections 2 and 3 can also be printed unchanged. The command itself has these two codes:
+
+| Code | What it means | What to do next |
+|---|---|---|
+| `PROJECT_WORKTREE_FAILED` | The command could not locate or run the D6 lifecycle script, the script exited non-zero without a fixed D6 refusal (for example with a traceback), or its output had no valid ready line for this project key and worktree name. | No next step is shown in `project_cli.py`; keep the code and the command and report it. |
+| `PROJECT_WORKTREE_TIMEOUT` | The D6 lifecycle script did not finish within 180 seconds (`PROJECT_WORKTREE_TIMEOUT_SECONDS`). | No next step is shown in `project_cli.py` beyond the timeout; check whether the project's Git or filesystem is stalled, then run the command again or report the code. |
+
+The lifecycle script adds these codes for a project worktree. Every refusal comes before the worktree is made, except where a row says otherwise.
+
+| Code | What it means | What to do next |
+|---|---|---|
+| `D6_PROJECT_CONTEXT_INVALID` | The project key or the loaded project context is not valid for a project worktree, or the context modules needed to check it could not be loaded. | Check the registration with `llmtool project list` and `llmtool doctor`; no other next step is shown in the script. Keep the code and report it. |
+| `TRUST_UNSUPPORTED_PLATFORM` | The command was not run on a supported POSIX platform. | Run llmtool on macOS or Linux. |
+| `TRUST_IDENTITY_INVALID` | The command was not run as your own non-root user (for example through `sudo`, `su`, or as root). | Run `llmtool project worktree` as your own user without `sudo` or `su`. |
+| `TRUST_HOME_INVALID` | Your user's home directory is missing, is not absolute, or is not a normalized real path. | Use a canonical absolute home directory and run the command again. |
+| `TRUST_CHANGED_DURING_RUN` | The project's trust file changed between the first read and the re-read under the lifecycle lock. Nothing was created. | Leave the trust file unchanged and run the command again. |
+| `D6_REPOSITORY_INVALID` | The project's canonical root is missing, is not the registered repository root, or does not have the expected `.git` folder at that root. | Check that the registered project root and repository exist as registered with `llmtool project list`; do not edit the trust file by hand. If the registration names the wrong root, register the correct project under a new key. |
+| `D6_COMMON_DIR_INVALID` | The repository's Git common directory is not an absolute real `.git` directory at the project root. | No next step is shown in the script; keep the code and report it. |
+| `D6_ORIGIN_INVALID` | The project repository's origin fetch or push URL does not match the registered project's allowed origins, or the origin binding could not be verified. | Make the `origin` fetch and push URLs match the registered repository, then run the command again. |
+| `D6_PROJECT_GIT_PROGRAM_CONFIGURED` | The project repository's Git settings name a program (for example a clean or process filter, a diff text converter or command, a merge driver, an include, a submodule, an alias, a pager, or a credential helper), or those settings could not be read. The script refuses to run Git on such a repository. | Remove the configured program from the project repository's Git settings, then run the command again. Do not try to bypass this check. |
+| `D6_TASK_INPUT_INVALID` | The worktree name, route, branch, or base commit is not in the accepted form: the name (also used as session and lease reference) must be lowercase letters, digits, or hyphens up to 96 characters and must start with a letter or digit; the route must match the script's route pattern; the branch must be non-empty, must not start with `-` or contain `@{`, and must pass `git check-ref-format refs/heads/<branch>`; the base must be 40 lowercase hexadecimal characters. | Supply a valid worktree name, route, branch, and full 40-character lowercase commit SHA, then run the command again. |
+| `D6_BASE_UNAVAILABLE` | The base commit is not a commit in the project's repository, for example because the branch or commit has not been fetched. | Fetch the project's branch so the commit exists in the project repository (the command prints that the main branch of the project has to be fetched first), then run the command again with the fetched commit. |
+| `D6_BRANCH_EXISTS` | A local branch named `<branch>` already exists in the project's repository. | Choose a branch name that does not already exist in the repository and run the command again. |
+| `D6_TASK_ALREADY_EXISTS` | The worktree folder `<tasks_root>/<name>` or its lifecycle record already exists, so a folder or record is in the way. | Choose a different worktree name; do not delete or edit lifecycle records by hand. |
+| `D6_PATH_UNAVAILABLE` | A required folder could not be created or inspected, for example the lifecycle registry folder could not be made or the project's tasks root is missing. | Check that the project's tasks root and its `.git/llmtool-worktrees` folder exist and are readable and writable by you, then run the command again. |
+| `D6_PATH_INVALID` | A required folder (the project's tasks root or its lifecycle registry) exists but is a symlink or is not a real directory owned by you with mode `0700`. | Correct ownership and mode on that folder to your user and `0700` as the script requires; do not make it open to everyone. Then run the command again. |
+| `D6_REGISTRY_LOCK_UNAVAILABLE` | The lifecycle lock file in `<git-common-dir>/llmtool-worktrees/.lifecycle.lock` could not be created, opened, or locked. | Check permissions on the registry folder and the lock file, then run the command again; no other next step is shown in the script. |
+| `D6_GIT_UNAVAILABLE` | Git could not be started, or a read-only Git command timed out. The script runs `/usr/bin/git` with short timeouts for read-only commands. | Check that Git is available at `/usr/bin/git` and that the project repository responds, then run the command again. |
+| `D6_GIT_REJECTED` | A required Git command in the project's repository failed. | Check the project repository's state, then run the command again; if it repeats, keep the code and report it. |
+| `D6_TREEGUARD_CREATE_UNAVAILABLE` | TreeGuard's create command could not be started, or llmtool's own TreeGuard package needed for a project worktree is missing or incomplete. | No next step is shown in the script; keep the code and report it. |
+| `D6_TREEGUARD_CREATE_REFUSED` | TreeGuard refused the create request: its command builder refused the arguments, or TreeGuard answered `REFUSED` (for example for a conflicting worktree folder, branch, or base). `llmtool project worktree` prints this fixed code and does not pass on the separate TreeGuard detail line. | Check the worktree folder, branch, and base commit for a conflict, then run the command again; keep the code and report it if it repeats. |
+| `D6_TREEGUARD_CREATE_UNTRUSTED` | TreeGuard's answer to create was missing, malformed, or could not be trusted. The answer was not accepted. | Inspect the worktree folder and lifecycle record before retrying; keep the code and report it. |
+| `D6_TREEGUARD_CREATE_TIMEOUT` | TreeGuard's create command did not finish within the timeout (600 seconds). | Inspect whether the worktree folder was created before retrying; no other next step is shown in the script. Keep the code and report it if it repeats. |
 
 ## 4. Consent
 
@@ -315,3 +408,31 @@ An installed package carries an installation record and an artifact manifest. If
 | `LLMTOOL_ARTIFACT_METADATA_CONFLICT` | The installation record conflicts with the checkout or installation layout. | Reinstall the package cleanly as in the install guide, then run `llmtool doctor`. |
 | `LLMTOOL_ARTIFACT_FRESHNESS_UNKNOWN` | The freshness or identity of the installed tree could not be determined. | Reinstall the complete package as in the install guide, then run `llmtool doctor` and `llmtool uninstall-report`. |
 | Any other fixed code starting with `LLMTOOL_ARTIFACT_` | The installed tree does not match its installation record or artifact manifest, or its identity check failed. | Reinstall the complete package as in Step 2 of the install guide, then run `llmtool doctor` and `llmtool uninstall-report`. `llmtool uninstall-report` prints the install state or the `LLMTOOL_ARTIFACT_*` code without changing anything. |
+
+## 11. Backup, check and restore
+
+```sh
+llmtool lifecycle inventory
+llmtool lifecycle backup
+llmtool lifecycle check <backup_dir>
+llmtool lifecycle restore <backup_dir>
+```
+
+`llmtool lifecycle backup` creates a complete backup set of the present per-user files in a new folder under `<config_dir>/lifecycle-backups` and prints that folder's path. `llmtool lifecycle check <backup_dir>` verifies one backup set read-only. `llmtool lifecycle restore <backup_dir>` requires a backup folder that is a direct child of `<config_dir>/lifecycle-backups` and passes the check; it first makes a pre-restore backup set of the current per-user files, then restores the listed files and prints the pre-restore backup folder's path. Nothing in a backup or restore deletes earlier backup sets or per-user files not listed in the manifest. If the configuration directory resolver refuses, its code (for example `CONFIG_ENV_INVALID` or `xdg-config-home-not-absolute`, explained in section 1) is printed unchanged.
+
+| Code | What it means | What to do next |
+|---|---|---|
+| `LLMTOOL_LIFECYCLE_FAILED` | A lifecycle action stopped with an error that did not carry one of the fixed codes below. | No user action is shown in `lifecycle_cli.py`; keep the code and report it. |
+| `BACKUP_SOURCE_INVALID` | `llmtool lifecycle backup` refused without writing a backup: the configuration directory or `lifecycle-backups` folder is not a real directory owned by you, a per-user file has a state other than absent, versioned, or unversioned, a present per-user file could not be read as a regular user-owned file within the size limit, or creating or publishing the backup failed. The pre-restore backup inside `llmtool lifecycle restore` can report this code too, and then nothing is restored. | No per-code next step is shown in `lifecycle_backup.py`; inspect the per-user files with `llmtool lifecycle inventory`, fix any unreadable or refused file or folder ownership, then run the command again. Keep the code and report it if it repeats. |
+| `OK` | `llmtool lifecycle check` verified the folder: `manifest.json` is valid, every listed file is present, regular, user-owned, and matches its recorded size and SHA-256 digest, and no extra entry is present. The check exits 0. | No action is needed for this check. A backup set directly under `<config_dir>/lifecycle-backups` that checks `OK` can be given to `llmtool lifecycle restore <backup_dir>`. |
+| `BACKUP_DIR_INVALID` | `llmtool lifecycle check` found that `<backup_dir>` is not an existing real directory owned by you, or its entries could not be listed. | Pass a real, user-owned backup folder directly under `<config_dir>/lifecycle-backups`; no other next step is shown in `lifecycle_backup.py`. |
+| `MANIFEST_MISSING` | `manifest.json` is missing from the backup folder. | Use a complete backup set, or make a new one with `llmtool lifecycle backup` and check it; no other next step is shown in `lifecycle_backup.py`. |
+| `MANIFEST_INVALID` | `manifest.json` is unreadable, not a regular user-owned file, too large, or not valid JSON or manifest schema (schema version 1, allowed file names, sizes, and SHA-256 digests). | Use an untouched backup set that checks `OK`, or make a new backup with `llmtool lifecycle backup`; no other next step is shown in `lifecycle_backup.py`. |
+| `FILE_MISSING` | A file listed in `manifest.json` is missing from the backup folder. | Use a complete backup set, or make a new backup with `llmtool lifecycle backup`; do not edit the manifest or copy files into the set by hand. |
+| `FILE_INVALID` | A file listed in `manifest.json` is a symlink, not a regular file, not owned by you, or cannot be read. | Use a backup set with regular user-owned files, or make a new backup with `llmtool lifecycle backup`. |
+| `FILE_SIZE_MISMATCH` | A file listed in `manifest.json` has a different size from the size recorded in the manifest. | Use an untouched backup set, or make a new backup with `llmtool lifecycle backup` and check it. |
+| `FILE_DIGEST_MISMATCH` | A file listed in `manifest.json` has a different SHA-256 digest from the digest recorded in the manifest. | Use an untouched backup set, or make a new backup with `llmtool lifecycle backup` and check it. |
+| `EXTRA_FILE` | The backup folder contains an entry other than `manifest.json` and the files listed in the manifest. | Use a backup set with no extra entries, or make a new backup with `llmtool lifecycle backup` and check it. |
+| `RESTORE_SOURCE_INVALID` | `llmtool lifecycle restore <backup_dir>` refused without writing restored files: `<backup_dir>` is not a direct child folder of `<config_dir>/lifecycle-backups`, the configuration or backups folder is not a usable real directory owned by you, the backup set does not check `OK`, the manifest is invalid or lists a name outside the allowed per-user files or the same name twice, a listed file's size or digest does not match, a present target is a symlink, not a regular file, or not owned by you, or a file write failed. | Use a backup folder directly under `<config_dir>/lifecycle-backups` that passes `llmtool lifecycle check <backup_dir>` and contains only allowed per-user files; check that present target files are regular user-owned files. No other next step is shown in `lifecycle_restore.py`. |
+
+**When the present list of projects is kept.** After a restore, `llmtool lifecycle restore` prints the path of the pre-restore backup set. It prints one more line, `the list of projects was kept`, when the user configuration directory is the home default `<home>/.config/llmtool`, the present `registry.json` can be read, it names at least one project, and its bytes differ from the `registry.json` in the backup set. In that case the present `registry.json` is kept unchanged, so projects registered after the backup stay registered; the other files listed in the backup set are still restored.
