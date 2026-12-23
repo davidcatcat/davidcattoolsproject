@@ -19,6 +19,8 @@ is marked **open** and not guessed.
 
 ## R1 — Claude only, own machine, local checks, clean install
 
+Follow the prepared files, the seven steps and the record form on [the R1 run sheet](../guides/a13-r1-run-sheet.md).
+
 Covers: Claude only; own machine only (no remote host, no GitHub Actions);
 local test back end; npm install on a clean machine. Also includes **a project
 without checks (`NOT_TESTED`)** and **a change of a project's settings**, plus
