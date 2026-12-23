@@ -8,7 +8,8 @@ still the confirmed one; a stale digest refuses with one fixed code and
 writes no planned file.
 
 A plan may also carry ``single-ai-mode.json`` when its input has the optional
-``single_ai_mode`` field; it is written under the same target, lock and
+``single_ai_mode`` field, and ``formal-review.json`` when it has the optional
+``formal_review`` field; each is written under the same target, lock and
 digest checks as the two base files.
 
 Writes go through ``project_atomic_write.write_project_file`` (an exclusive
@@ -181,7 +182,8 @@ def _check_target(directory, name):
     if (name not in user_config_plan.PLANNED_FILES and
             name not in (user_config_plan.SINGLE_AI_MODE_FILE,
                          user_config_plan.REVIEWERS_FILE,
-                         user_config_plan.CODEX_FILE) and
+                         user_config_plan.CODEX_FILE,
+                         user_config_plan.FORMAL_REVIEW_FILE) and
             not user_config_places_plan.is_planned_file_name(name)):
         raise _refuse()
     base = os.path.realpath(os.fspath(directory))
