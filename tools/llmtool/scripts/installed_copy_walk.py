@@ -35,6 +35,16 @@ llmtool's own: on macOS it is used as it is, and on Linux llmtool has none for a
 Claude Developer and refuses the start with BLOCKED_WRITE_ISOLATION. The line of
 the step shows what llmtool answers.
 
+With ``--until-push`` the walk also runs ``task advance`` once, up to the place
+where a push would begin. It registers its project with the permission
+``branch_push`` false and grants no consent for that operation, so llmtool
+commits the change, records the result and then refuses with
+PROJECT_PERMISSION_DENIED. The step ``advance-until-push`` is done only when that
+is the answer, the worktree has exactly one new commit with the line of the
+stand-in, and llmtool's record of the worktree names that commit. It shows the
+local commit and its record. It does not show a push, a pull request or a local
+check of the project: none of them is run. The option works with both routes.
+
 llmtool reads the home folder of the account and not HOME for some of its
 files, so a temporary HOME does not keep a walk apart from real settings. The
 script therefore refuses to start where llmtool files exist.
@@ -113,6 +123,10 @@ OUTPUT_LIMIT = 4 * 1024 * 1024
 PUSH_NEEDS_NETWORK = 'WALK_PUSH_NEEDS_REAL_GITHUB'
 NO_YAML_ARCHIVE = 'WALK_NO_PYYAML_ARCHIVE_GIVEN'
 CODE_UNKNOWN = 'WALK_NO_FIXED_CODE'
+# llmtool's answer to a push that the registered project does not permit.
+PUSH_DENIED = 'PROJECT_PERMISSION_DENIED'
+# llmtool puts this word into every view of a Task, so it is never a reason.
+CONSTANT_IN_VIEW = 'EXECUTOR_EVIDENCE_NOT_ATTACHED'
 
 _CODE = r'(?<![\w./@~-])([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?![\w/@-]|\.\w)'
 # Where llmtool puts its fixed code, the surest place first.
@@ -276,6 +290,27 @@ def fixed_code(text):
     return None
 
 
+def json_answers(text):
+    """The JSON objects in the output of a command, one for each line, last first."""
+    for line in reversed(text.splitlines()):
+        try:
+            value = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(value, dict):
+            yield value
+
+
+def first_missing_gate(text):
+    """The first entry of ``missing_gates`` in the Developer part of a Task, or None."""
+    for value in json_answers(text):
+        for name in ('developer', 'direct_result_callback', 'missing_gates'):
+            value = value.get(name) if isinstance(value, dict) else None
+        if isinstance(value, list) and value:
+            return str(value[0])
+    return None
+
+
 def format_line(name, outcome):
     """One report line. It holds only fixed words, a number and a code."""
     exit_code = '-' if outcome.exit_code is None else str(outcome.exit_code)
@@ -379,8 +414,10 @@ def _remove_tree(path):
 class Walk:
     """The commands of the walk, all of them against the installed copy."""
 
-    def __init__(self, source, place, signals, pyyaml=None, route=DEFAULT_ROUTE):
+    def __init__(self, source, place, signals, pyyaml=None, route=DEFAULT_ROUTE,
+                 *, until_push=False):
         self.route = route
+        self.until_push = until_push
         self.worker = WORKERS[route]
         self.source = source
         self.home = place.home
@@ -409,6 +446,10 @@ class Walk:
                     'GIT_TERMINAL_PROMPT': '0'}
 
     def steps(self):
+        # It needs only a started Developer: a refused delivery-record is the
+        # expected answer in a project, and a user goes on from there.
+        until_push = (Step('advance-until-push', ('developer-start',),
+                           self.advance_until_push),) if self.until_push else ()
         return (
             Step('build', (), self.build),
             Step('vendor-pyyaml', ('build',), self.vendor,
@@ -423,6 +464,7 @@ class Walk:
             Step('worktree', ('register-project',), self.worktree),
             Step('developer-start', ('record-task', 'worktree'), self.developer_start),
             Step('delivery-record', ('developer-start',), self.delivery_record),
+            *until_push,
             Step('advance-to-pull-request', impossible=PUSH_NEEDS_NETWORK),
             Step('reviewer-start', ('advance-to-pull-request',)),
             Step('merge', ('advance-to-pull-request',)),
@@ -610,7 +652,7 @@ class Walk:
             'repository': {'slug': SLUG, 'allowed_origins': [ORIGIN]},
             'target_branch': 'main',
             'github_identity': {'login': AI_LOGIN, 'user_id': AI_USER_ID},
-            'permissions': {'worktree_write': True, 'branch_push': True,
+            'permissions': {'worktree_write': True, 'branch_push': not self.until_push,
                             'pull_request_write': True, 'issue_write': True, 'merge': True},
             'ci_trust': None,
             'checks': [{'name': 'check', 'mode': 'local', 'command': ['true']}],
@@ -619,7 +661,8 @@ class Walk:
 
     def consent(self):
         argv = ['consent', 'grant', PROJECT]
-        for operation in ('branch_push', 'pull_request_write', 'issue_write', 'merge'):
+        pushes = () if self.until_push else ('branch_push',)
+        for operation in (*pushes, 'pull_request_write', 'issue_write', 'merge'):
             argv += ['--operation', operation]
         status, text = self.llmtool(*argv, answer='yes ' + PROJECT)
         return self.answered(status, text)
@@ -693,12 +736,43 @@ class Walk:
         return CHANGED_LINE in text
 
     def delivery_record(self):
-        """The end of the run. llmtool names a missing record in its output."""
+        """The end of the run. llmtool names a missing record in its output, and
+        else what the result still needs in ``missing_gates``."""
         status, text = self.delegated
         missing = re.search(r'\b[A-Z]+_SKILL_LEDGER_OUTCOME_UNKNOWN\b(?:: ' + _CODE + ')?', text)
         if missing is not None:
             return Outcome(REFUSED, status, missing.group(1) or 'SKILL_LEDGER_OUTCOME_UNKNOWN')
-        return self.answered(status, text)
+        gate = first_missing_gate(text)
+        if gate is not None:
+            return Outcome(REFUSED, status, fixed_code(gate) or CODE_UNKNOWN)
+        outcome = self.answered(status, text)
+        if outcome.code == CONSTANT_IN_VIEW:
+            outcome.code = CODE_UNKNOWN
+        return outcome
+
+    def advance_until_push(self):
+        """Done only when llmtool committed and recorded the change and then
+        refused the push that the registered project does not permit."""
+        status, text = self.in_project('task', 'advance', self.task_id)
+        answer = next(json_answers(text), {})
+        if answer.get('codes') == [PUSH_DENIED] and self._commit_recorded():
+            return Outcome(DONE, status, PUSH_DENIED)
+        return Outcome(REFUSED, status, fixed_code(text) or CODE_UNKNOWN)
+
+    def _commit_recorded(self):
+        """One new commit with the line of the stand-in, named by llmtool's record."""
+        worktree = self.tasks / WORKTREE
+        record = self.checkout / '.git' / 'llmtool-worktrees' / (WORKTREE + '.json')
+        try:
+            head = self.git('rev-parse', '--verify', 'HEAD', cwd=worktree)
+            # One line for each new commit: the commit and its parents.
+            new = self.git('rev-list', '--parents', self.base_sha + '..HEAD', cwd=worktree)
+            notes = self.git('show', head + ':' + CHANGED_FILE, cwd=worktree)
+            recorded = json.loads(record.read_text(encoding='utf-8'))['head_sha']
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            return False
+        return (new == head + ' ' + self.base_sha and recorded == head and
+                CHANGED_LINE.strip() in notes.splitlines())
 
     def make_stand_ins(self):
         """The programs, and the session file that the PM's AI program keeps for
@@ -806,6 +880,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('--route', choices=tuple(WORKERS), default=DEFAULT_ROUTE,
                         help='Developer route of the walk (default: %(default)s)')
+    parser.add_argument('--until-push', action='store_true',
+                        help='also run task advance once, in a project that permits no push: '
+                             'up to the local commit and its record, without a push')
     parser.add_argument('--pyyaml-archive', type=Path,
                         help='PyYAML archive to put into the copy, as for a release build; '
                              'without it the copy uses the PyYAML of this Python')
@@ -819,7 +896,8 @@ def main(argv=None):
 
     def make_steps(place, signals):
         source = Path(__file__).resolve().parents[1]
-        prepared = Walk(source, place, signals, pyyaml, args.route)
+        prepared = Walk(source, place, signals, pyyaml, args.route,
+                        until_push=args.until_push)
         prepared.make_stand_ins()
         return prepared.steps()
 
