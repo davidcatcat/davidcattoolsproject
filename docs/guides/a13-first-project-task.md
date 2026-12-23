@@ -24,6 +24,13 @@ Before starting a Task, finish installation, setup, sign-in, project registratio
 5. **Grant external-write consent** — see [Step 7: Grant consent interactively](./a13-install-guide-draft.md#step-7-grant-consent-interactively). Grant consent for the external operations `llmtool` will run (for example `branch_push`, `pull_request_write`, and `merge`).
 6. **An open GitHub Issue** in your registered project's repository (`<issue-number>`).
 7. **Set `LLMTOOL_PROJECT=<project-key>`** in the shell where you run project Task commands (`cli.py` / `task_advance.py`).
+8. **Start a Claude Code session to act as the PM** for the Task commands from `llmtool task record-pm` on. Setup, project registration, and `llmtool consent` stay with the person at a terminal, because consent asks for a typed answer. Start the session in the project's checkout (`<project-checkout>`), with `CLAUDE_CONFIG_DIR` set to the private account folder, so that one sign-in is enough:
+
+   ```sh
+   CLAUDE_CONFIG_DIR=/path/to/private/claude-config claude
+   ```
+
+   Inside that session, Claude Code gives its commands the environment variable `CLAUDE_CODE_SESSION_ID`, and `pm_caller.py` (`resolve_caller_session`) reads it. `llmtool task record-pm` gets `--pm-session-id` with that value, and `--pm-cwd` with the folder in which the session was started when the command runs in another folder; it refuses when no record of that session lies there (`active_pm_inbox.py` `observe_claude_session`). The later Task commands need no option for it inside the same session; outside of it they need `--pm-session` with the same value. Codex as the PM has its own environment variable `CODEX_THREAD_ID` (`pm_caller.py` `ENVIRONMENT_KEYS`) and was not tried. A stand-in for the session was used in the walks, and no real run is recorded.
 
 ## 2. Allow one Worker (starts paused)
 
@@ -59,13 +66,13 @@ Do not put real credentials, accounts, hosts, repositories, or private paths in 
 
 ## 4. Record the Task
 
-Run `record-pm` with `LLMTOOL_PROJECT` set to `<project-key>`:
+Run `record-pm` from the Claude Code PM session with `LLMTOOL_PROJECT` set to `<project-key>`:
 
 ```sh
-LLMTOOL_PROJECT=<project-key> llmtool task record-pm --stdin-json --issue <issue-number> < task-spec.json
+LLMTOOL_PROJECT=<project-key> llmtool task record-pm --stdin-json --issue <issue-number> --pm-session-id "$CLAUDE_CODE_SESSION_ID" < task-spec.json
 ```
 
-If you are recording from a live Claude Code or Codex PM session, also pass `--pm-session-id <pm-session-id>` (and `--pm-runtime claude-code` or `codex` if needed).
+When running in another folder than where the session was started, also pass `--pm-cwd <project-checkout>` (`active_pm_inbox.py` `observe_claude_session`); for Codex as the PM (`CODEX_THREAD_ID`, not tried), pass `--pm-session-id "$CODEX_THREAD_ID"` and `--pm-runtime codex`.
 
 **Answer to wait for:** exit `0` and one JSON object on stdout containing `"task_id"` (a 32-character hex ID, referred to below as `<task-id>`), `"state":"PM_RESPONDED"`, `"issue":<issue-number>`, and `"pm_assignment"`.
 
@@ -118,7 +125,7 @@ cd <worktree-root>
 LLMTOOL_PROJECT=<project-key> llmtool task delegate <task-id> --provider <provider> --mode direct --selection-source PM --executor-task <worktree-name> --read-path <path> --write-path <path> --acceptance "<acceptance-item>" --egress-basis "<reason>"
 ```
 
-Repeat `--read-path`, `--write-path`, and `--acceptance` as needed. Every `--acceptance` string must match the `acceptance` list recorded in step 4. If `record-pm` used `--pm-session-id`, pass `--pm-session <pm-session-id>` when needed.
+Repeat `--read-path`, `--write-path`, and `--acceptance` as needed. Every `--acceptance` string must match the `acceptance` list recorded in step 4. Inside the same Claude Code session, `pm_caller.py` reads `CLAUDE_CODE_SESSION_ID` without an extra option; outside of it, pass `--pm-session <pm-session-id>` with the same value.
 
 **Answer to wait for:** JSON printed to stdout with `"developer"` showing `"state":"DEVELOPER_RESPONDED"` (or `"state":"DEVELOPER_DISPATCHING"` when `--background` is used for `codex` or `opencode`). In a project, the direct answer after the Developer's run (`task_submission_cli.py` `run_task_direct_result_event`) can end with exit code `1` and `PROJECT_TESTS_NOT_WIRED` in `missing_gates`; the Task goes on with `llmtool task advance <task-id>` (step 8).
 
