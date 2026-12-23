@@ -364,7 +364,12 @@ requested steps `not_attempted`).
 - `deployment` (optional object) — whole JSON document for `deployment.json`;
   requires `<home>/.config/llmtool`, is checked against the planned or present
   `places.json` catalogue, and plans `deployment.json` in
-  `user_config_places_plan.py` `plan_extra_files`.
+  `user_config_places_plan.py` `plan_extra_files`. A Claude Developer on your
+  own machine (`local` place) has no command tool—`plan_extra_files` refuses
+  `commands` there with `DEPLOYMENT_LOCAL_COMMANDS_UNAVAILABLE`, and
+  `setup_guided.py` `build_input_document` omits `commands` for `local`—so
+  Claude still edits files there while `llmtool` runs the project's checks
+  itself.
 - `remote_checks` (optional object) — whole JSON document for
   `remote-checks.json`; requires `<home>/.config/llmtool` (otherwise refuses
   with `USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH`), is checked by the
