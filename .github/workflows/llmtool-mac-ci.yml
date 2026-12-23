@@ -370,7 +370,9 @@ jobs:
   check:
     name: check (macOS 3.13)
     needs: [select, shards]
-    if: always() && vars.HOSTED_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac-ci')) && (github.event.action != 'labeled' || github.event.label.name == 'mac-ci' || github.event.label.name == 'mac-ci-intel')
+    # Runs after a failed select or shard, so that the failure is reported, but not
+    # in a cancelled run: always() kept its place in the queue there.
+    if: ${{ !cancelled() && vars.HOSTED_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac-ci')) && (github.event.action != 'labeled' || github.event.label.name == 'mac-ci' || github.event.label.name == 'mac-ci-intel') }}
     runs-on: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'mac-ci-intel') && needs.select.outputs.mode != 'full' && 'macos-15' || 'macos-15-intel' }}
     steps:
       # Test the PR's own head commit, not GitHub's temporary merge commit
