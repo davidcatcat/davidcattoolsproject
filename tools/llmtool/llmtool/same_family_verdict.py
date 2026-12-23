@@ -1,4 +1,4 @@
-"""#3830 T2: the one same-family reading of a formal verdict.
+"""#3830 T2: the one same-family reading of a review verdict.
 
 Design note: docs/design/single-ai-mode-3830.md sections 3.2, 4.3 and 4.5.
 
@@ -18,12 +18,23 @@ once, the three parts they share:
 * the field that reports an accepted same-family verdict (``FIELD``), added
   only when it applies so every other report keeps its bytes.
 
-Security verdicts never come here: a same-family security verdict is not
-accepted in either mode (Advisor ruling, pending an Owner decision).
+A same-family security verdict comes here only for a Task of a user's own
+project (#2793, Owner decision of 2026-12-23). ``security_allowed`` is the one
+answer to whether it may count; the Reviewer selection, the label line of the
+prompt and the reading of the verdict (``security_review``) all ask it. It
+needs all of these: the Task's record names a project; that project's
+repository is not the one llmtool trusts as its own; single-AI mode is on; and
+no allowed Reviewer of another family exists. The verdict must also carry the
+label of a formal verdict, at the same place. For a Task of llmtool's own
+repository, also when that repository is registered as a project, a
+same-family security verdict is refused in either mode, as is anything that
+cannot be read.
 
 The callers load this module where they use it, never at their own import, so
 no loading cycle arises with the family modules it builds on.
 """
+
+import os
 
 from . import review_classify
 # single_ai_mode loads reviewer_families (and through it task_completion) at
@@ -35,13 +46,84 @@ from . import task_completion
 
 FIELD = 'same_family_review'
 
-# The formal verdict marker actor and the Reviewer key it names.
+# The verdict marker actor and the Reviewer key it names.
 _ACTOR_KEYS = {'Claude': 'claude-reviewer', 'Codex': 'codex-reviewer',
                'AGY': 'agy-reviewer'}
 
+# Dispatch decisions that say the policy was not read, so they do not show
+# that a Reviewer is not allowed.
+_POLICY_UNREAD = frozenset((
+    'WORKER_REPOSITORY_CONFIG_INVALID', 'WORKER_POLICY_AMBIGUOUS',
+    'WORKER_POLICY_CHANGED', 'WORKER_POLICY_INVALID', 'WORKER_POLICY_MISSING'))
+
+
+def _own_project_of_user(task):
+    """True when ``task`` names the selected project and it is not llmtool's repository.
+
+    The project's identity is its registered trust and llmtool's is its own
+    trust.json, never the Task or a worktree. GitHub compares names without
+    case. An unreadable trust raises; the caller answers no.
+    """
+    key = task.get('project_id') if type(task) is dict else None
+    if type(key) is not str or not key:
+        return False
+    from . import own_repository_trust, trust
+    project = trust.load_trust()
+    if project.project_id != key:
+        return False
+    own = own_repository_trust.load_own_repository_trust()
+    return (project.repository['slug'].lower() != own.repository['slug'].lower() and
+            os.path.realpath(project.canonical_root) != os.path.realpath(own.canonical_root))
+
+
+def _no_other_family_allowed(task, families):
+    """True when the policy, read now, allows no security Reviewer of another family.
+
+    The pool is the user's own choice, else every Reviewer. A quota hold does
+    not remove an allowed Reviewer, as for a formal review.
+    """
+    from . import review_dispatch, reviewer_setting
+    for key in reviewer_setting.reviewers('security') or review_dispatch._FORMAL_REVIEWERS:
+        if not reviewer_families.reviewer_allowed_for_families(families, key):
+            continue
+        decision = review_dispatch._policy(task, key)
+        if decision.allowed or decision.reason_code in _POLICY_UNREAD:
+            return False
+    return True
+
+
+def security_allowed(task, families, key):
+    """The one answer: may Reviewer ``key`` of a writer's family do this security review.
+
+    The conditions are those of the module text. Everything is read now; any
+    condition that fails or cannot be read is False.
+    """
+    try:
+        return (single_ai_mode.same_family_allowed(families, key) and
+                _own_project_of_user(task) and
+                _no_other_family_allowed(task, families))
+    except Exception:
+        return False
+
+
+def security_review(body, task, store=None):
+    """For ``review_result``: the field of a same-family security verdict, else None.
+
+    The Reviewer key and the word are read as for ``comment_review``, from the
+    security verdict marker. With the mode off nothing is read.
+    """
+    if type(body) is not str or not single_ai_mode.enabled():
+        return None
+    from . import review_result  # the caller; already loaded
+    key, word = _key_and_word(body, review_result._SECURITY_VERDICT_MARKER)
+    families = task_completion._head_writer_families(task, store)
+    if not security_allowed(task, families, key):
+        return None
+    return accepted_label(families, key, body, word)
+
 
 def accepted_label(families, key, body, word):
-    """The same-family field of a formal verdict that may count, else None.
+    """The same-family field of a verdict that may count, else None.
 
     ``families`` is the writer family set llmtool computed for the head
     (``None`` is not known), ``key`` the Reviewer key, ``body`` the verdict's
@@ -50,7 +132,8 @@ def accepted_label(families, key, body, word):
     yes (the mode is checked before the label is read); the label stands at
     the place for the word; and it states the Reviewer key's family as both
     reviewer and author, the family llmtool computed as shared. The result is
-    ``{'author': family, 'reviewer': family}``.
+    ``{'author': family, 'reviewer': family}``. For a security verdict the
+    caller asks ``security_allowed`` first.
     """
     if type(body) is not str or not review_classify.is_known(word):
         return None
@@ -67,6 +150,20 @@ def accepted_label(families, key, body, word):
     return expected
 
 
+def _key_and_word(body, marker_pattern):
+    """The Reviewer key and verdict word of the first two lines, else (None, None)."""
+    from . import review_result  # the caller; already loaded
+    lines = [line for line in body.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return None, None
+    marker = marker_pattern.fullmatch(lines[0])
+    status = review_result._VERDICT_VERSION_HEAD.fullmatch(lines[1])
+    if marker is None or status is None:
+        return None, None
+    return _ACTOR_KEYS.get(marker.group(1)), review_classify.classify_verdict_word(
+        status.group(1), review_classify.PLACE_STATUS_LINE_VERSION_HEAD)
+
+
 def comment_review(body, families):
     """For ``review_result``: the field of a formal verdict comment, else None.
 
@@ -75,17 +172,8 @@ def comment_review(body, families):
     """
     if type(body) is not str:
         return None
-    from . import review_result  # the caller; already loaded
-    lines = [line for line in body.splitlines() if line.strip()]
-    if len(lines) < 2:
-        return None
-    marker = task_completion._VERDICT_MARKER.fullmatch(lines[0])
-    status = review_result._VERDICT_VERSION_HEAD.fullmatch(lines[1])
-    if marker is None or status is None:
-        return None
-    word = review_classify.classify_verdict_word(
-        status.group(1), review_classify.PLACE_STATUS_LINE_VERSION_HEAD)
-    return accepted_label(families, _ACTOR_KEYS.get(marker.group(1)), body, word)
+    key, word = _key_and_word(body, task_completion._VERDICT_MARKER)
+    return None if key is None else accepted_label(families, key, body, word)
 
 
 def task_review(body, task):

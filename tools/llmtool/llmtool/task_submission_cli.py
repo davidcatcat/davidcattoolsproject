@@ -3230,13 +3230,15 @@ def _review_prompt_author_family(developer):
 
 
 def _review_prompt_label(task, store, version, reviewer_identity):
-    """The optional line immediately after each formal verdict binding."""
-    from . import reviewer_families, single_ai_mode
+    """The optional line immediately after each verdict binding."""
+    from . import reviewer_families, same_family_verdict, single_ai_mode
 
-    if review_classify.is_security_version(version) or not single_ai_mode.enabled():
+    if not single_ai_mode.enabled():
         return ()
     families = task_completion._head_writer_families(task, store)
-    if not single_ai_mode.same_family_allowed(families, reviewer_identity):
+    if not (same_family_verdict.security_allowed(task, families, reviewer_identity)
+            if review_classify.is_security_version(version) else
+            single_ai_mode.same_family_allowed(families, reviewer_identity)):
         return ()
     family = reviewer_families.REVIEWER_FAMILIES[reviewer_identity]
     return (f'{review_classify.SAME_FAMILY_LABEL_PREFIX} v1 author={family} reviewer={family}',)

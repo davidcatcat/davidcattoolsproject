@@ -40,6 +40,10 @@ section 4) merges one project pull request at an exact head. It has no caller
 yet. Like the pull request call of publish it runs ``gh`` through
 ``project_publish_gh``: repository-explicit API paths only, from a private
 empty working directory.
+
+``read_merged_pull_request`` and ``require_found_merge`` answer whether the
+Task's pull request is already merged on GitHub. They only read: one ``GET``
+through the same ``gh`` call, no merge, no publish and no comment.
 """
 
 from __future__ import annotations
@@ -68,6 +72,11 @@ MERGE_TRUST_CHANGED = 'PROJECT_MERGE_TRUST_CHANGED'
 MERGE_HEAD_MOVED = 'PROJECT_MERGE_HEAD_MOVED'
 MERGE_REFUSED = 'PROJECT_MERGE_REFUSED'
 MERGE_UNCLEAR = 'PROJECT_MERGE_UNCLEAR'
+# Refusals of the read that looks for a merge made on GitHub.
+PULL_REQUEST_UNREADABLE = 'PROJECT_PULL_REQUEST_UNREADABLE'
+PULL_REQUEST_CLOSED = 'PROJECT_PULL_REQUEST_CLOSED'
+FOUND_MERGE_HEAD_MISMATCH = 'PROJECT_FOUND_MERGE_HEAD_MISMATCH'
+FOUND_MERGE_COMMIT_INVALID = 'PROJECT_FOUND_MERGE_COMMIT_INVALID'
 # llmtool's own pull requests are merged with --squash (task_advance).
 MERGE_METHOD = 'squash'
 _PR_NUMBER_MAX = 9999999
@@ -376,6 +385,64 @@ def merge_project_pull_request(target, *, number, task_number, repository, base,
             merged.get('sha')):
         _stop(MERGE_UNCLEAR)
     return ProjectMerge(number, head, merged['sha'])
+
+
+def read_merged_pull_request(slug, number):
+    """Read one pull request; None while it is open, GitHub's answer once merged.
+
+    A pull request closed without a merge is ``PROJECT_PULL_REQUEST_CLOSED``.
+    A read that failed, or an answer that is incomplete or contradicts itself,
+    is ``PROJECT_PULL_REQUEST_UNREADABLE``. A refused sign-in check keeps its
+    own code. Nothing about the merge is judged here: see
+    ``require_found_merge``.
+    """
+    if not _pr_number(number):
+        _stop(MERGE_PULL_REQUEST_REFUSED)
+    try:
+        status, pull = _gh_json(['api', f'repos/{slug}/pulls/{number}', '--method', 'GET'])
+    except ProjectGitError as error:
+        if error.code == MERGE_UNCLEAR:
+            _stop(PULL_REQUEST_UNREADABLE)
+        raise
+    if status != 0 or type(pull) is not dict or pull.get('number') != number:
+        _stop(PULL_REQUEST_UNREADABLE)
+    state, merged = pull.get('state'), pull.get('merged')
+    if state == 'open' and merged is not True:
+        return None
+    if state != 'closed' or type(merged) is not bool:
+        _stop(PULL_REQUEST_UNREADABLE)
+    if not merged:
+        _stop(PULL_REQUEST_CLOSED)
+    return pull
+
+
+def require_found_merge(target, pull, *, number, target_branch, head):
+    """Return the ``ProjectMerge`` that ``pull`` shows, or refuse.
+
+    ``pull`` is ``read_merged_pull_request``'s answer. The merge counts only
+    from the target's branch in its registered repository, into
+    ``target_branch`` of that repository, at exactly ``head`` and with a valid
+    merge commit. No GitHub call is made.
+    """
+    if type(target) is not ProjectTarget or not _commit(head):
+        _stop(_runner.INPUT_INVALID)
+    if (type(pull) is not dict or pull.get('number') != number or
+            pull.get('state') != 'closed' or pull.get('merged') is not True):
+        _stop(PULL_REQUEST_UNREADABLE)
+    pull_base, pull_head = pull.get('base'), pull.get('head')
+    if (not _same_repository(pull_head, target.slug) or
+            not _same_repository(pull_base, target.slug) or
+            pull_head.get('ref') != target.branch):
+        _stop(MERGE_PULL_REQUEST_REFUSED)
+    try:
+        project_policy_gate.require_target_branch(target_branch, pull_base.get('ref'))
+    except Exception:
+        _stop(TARGET_BRANCH_MISMATCH)
+    if pull_head.get('sha') != head:
+        _stop(FOUND_MERGE_HEAD_MISMATCH)
+    if not _commit(pull.get('merge_commit_sha')):
+        _stop(FOUND_MERGE_COMMIT_INVALID)
+    return ProjectMerge(number, head, pull['merge_commit_sha'])
 
 
 def project_export_runner(target):

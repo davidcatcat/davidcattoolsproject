@@ -22,6 +22,10 @@ A file the reader refuses is never replaced.  Before the confirmation the
 route and role values that the plan sets or changes are shown by field name
 and new value, taken from the plan itself.
 
+When the plan is refused because a folder below the home folder may be written
+to by group or others, one line on standard error names the folder and the
+command that puts it right (``folder_mode_hint``, issue #2793).
+
 No sign-in, credential or token is asked for or written.  A step that needs
 one is shown as a prerequisite for the user to do.
 """
@@ -32,7 +36,7 @@ import json
 import os
 import sys
 
-from . import setup_plan, user_config_plan
+from . import folder_mode_hint, setup_plan, user_config_plan
 from .developer_routes import registry_default_model
 
 SETUP_GUIDED_TTY_REQUIRED = 'SETUP_GUIDED_TTY_REQUIRED'
@@ -483,6 +487,10 @@ def run_guided_setup(*, env=None, home=None, stdin=None, stdout=None,
     report = setup_cli._roles_report(env=env, home=home)
     stdout.write(setup_cli._format_text(plan, report) + '\n')
     stdout.write('\n'.join(_change_lines(plan)) + '\n')
+    stdout.flush()
+    # Shown with the refused plan, before the question, and only once.
+    folder_line = setup_cli._folder_line(plan.steps, env=env, home=home)
+    folder_mode_hint.write_line(folder_line, stderr)
     stdout.write(CONFIRM_PROMPT + ' [no]: ')
     stdout.flush()
     line = stdin.readline()
@@ -499,6 +507,9 @@ def run_guided_setup(*, env=None, home=None, stdin=None, stdout=None,
         stdout.flush()
     if refusal is not None:
         _write_code(stderr, refusal)
+        if folder_line is None and results is not None:
+            folder_mode_hint.write_line(
+                setup_cli._folder_line(results, env=env, home=home), stderr)
         return 1
     return 0
 

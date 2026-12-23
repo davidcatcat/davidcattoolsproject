@@ -28,10 +28,16 @@ the setup, consent, local-check and `NOT_TESTED` refusals (tried once here).
 
 ### What must be there before
 
-- A clean user account on a supported platform (macOS Intel/ARM or Linux
-  `x86_64`/ARM64; macOS is not yet verified) with no original repository
-  checkout and no Owner-specific paths, plus Python 3.9+, Node.js/npm and the
-  `claude` CLI on `PATH` ([Clean-machine check guide](../guides/a13-4-clean-machine-check.md), "Rules before you start").
+- A clean user account on a Mac (macOS Intel/ARM; macOS is not yet verified)
+  with no original repository checkout and no Owner-specific paths, plus
+  Python 3.9+, Node.js/npm and the `claude` CLI on `PATH` ([Clean-machine
+  check guide](../guides/a13-4-clean-machine-check.md), "Rules before you
+  start"). The Developer start on the user's own machine is macOS-only,
+  because `for_platform` in `tools/llmtool/llmtool/developer_routes/write_boundary.py`
+  returns the write boundary for macOS only and on Linux the start is refused
+  with `BLOCKED_WRITE_ISOLATION`. A Linux machine can still show installation,
+  setup, registration of a project and the worktree, but not the start of the
+  Developer.
 - An authorized external repository and GitHub sign-in for the user and AI
   account ([Install guide draft](../guides/a13-install-guide-draft.md), "Set up your GitHub logins and AI sign-in").
 - Owner 2026-12-23 answers (given on the [readiness page](a13-7-readiness-on-main-2793.md)):

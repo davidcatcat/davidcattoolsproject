@@ -39,6 +39,7 @@ from .ai_github_exec import AiIdentityError, verified_ai_env
 from .errors import LLMToolError
 from .project_github_user import (PROJECT_GITHUB_IDENTITY_MISMATCH,
                                   PROJECT_IDENTITY_UNVERIFIED)
+from .resource_locator import ResourceLocatorError, locate_resource, script_candidate_dirs
 from .task_store import (TASK_ID, TaskStore, _json_bytes, external_action_refusal, valid_merged_into,
                          SSH_REMOTE_TEST, completion_source)
 
@@ -5904,7 +5905,14 @@ def _lifecycle_error_code(exc):
 
 
 def _record_d6_result(*, task_id, canonical_root, root, write_paths=None, project=None):
-    lifecycle_path = Path(__file__).resolve().parents[1] / 'scripts' / 'd6_worktree_lifecycle.py'
+    # #2793: the script lies beside the package in a checkout and inside it in an
+    # installed copy; a missing script or two differing copies is a failed record.
+    try:
+        lifecycle_path = locate_resource(
+            'd6_worktree_lifecycle.py', script_candidate_dirs(Path(__file__).resolve()),
+            'PUBLISH_RESULT_RECORD_FAILED')
+    except ResourceLocatorError:
+        raise _PublishRefusal('PUBLISH_RESULT_RECORD_FAILED') from None
     spec = importlib.util.spec_from_file_location('_llmtool_d6_worktree_lifecycle', lifecycle_path)
     if spec is None or spec.loader is None:
         raise _PublishRefusal('PUBLISH_RESULT_RECORD_FAILED')
@@ -5942,6 +5950,8 @@ PROJECT_GUIDANCE_UNSUPPORTED = 'PROJECT_GUIDANCE_UNSUPPORTED'
 PROJECT_GITHUB_CLI_UNSUPPORTED = 'PROJECT_GITHUB_CLI_UNSUPPORTED'
 # The merge gate's refusal for a project that declares no checks.
 NOT_TESTED_AUTO_MERGE_FORBIDDEN = 'NOT_TESTED_AUTO_MERGE_FORBIDDEN'
+# The step, and the operation log outcome, of a merge read on GitHub and not made here.
+PROJECT_MERGE_FOUND = 'PROJECT_MERGE_FOUND'
 # The fixed identity of llmtool's own internal commits
 # (task_completion_part3._private_git_repository); never a setting or account.
 PROJECT_COMMIT_NAME = 'llmtool'
@@ -6330,9 +6340,90 @@ def _project_repair_step(project, record, store, guard, plan, record_result_call
     return dict(result, task_id=task_id, step='PUBLISH', next='ADVANCE', codes=[], acked=[])
 
 
+def _project_merge_operation(project, task_id, branch, answer, outcome):
+    """The operation log entry that keeps the merge commit of a finished project PR."""
+    return dict(task_id=task_id, repository=project.slug, branch=branch,
+                pr=answer.number, creation_url=None, expected_head=answer.head,
+                observed_head=answer.commit, recheck=None, close_attempted=False,
+                record_comment=False, outcome=outcome, next_action=None)
+
+
+def _record_found_project_merge(project, record, store, guard, plan, pull):
+    """Finish a Task whose published PR GitHub already shows as merged.
+
+    No merge permission is needed: nothing is merged, published or posted. The
+    operation log entry names the merge as found. No check and no review is
+    read, so the answer claims neither.
+    """
+    from . import project_publish
+    from .task_store import MAX_PUBLISH_OPERATIONS
+
+    task_id = record['task_id']
+    published = record['published_pr']
+    number, head = published['pr'], published['head_sha']
+    executor = (record.get('completion') or {}).get('executor_task_id')
+    if type(executor) is not str:
+        return _advance_refused(task_id, 'D6_BINDING_UNAVAILABLE')
+    d6 = _d6_snapshot(record, executor, project=project)
+    if d6.get('state') == 'D6_BINDING_UNAVAILABLE':
+        return _advance_refused(task_id, d6['code'])
+    try:
+        current = _load_project(project.key)
+    except Exception:
+        return _advance_refused(task_id, project_publish.MERGE_TRUST_CHANGED)
+    if current.trust_digest != project.trust_digest:
+        return _advance_refused(task_id, project_publish.MERGE_TRUST_CHANGED)
+    try:
+        answer = project_publish.require_found_merge(
+            _project_target(project, d6['root'], d6['common_dir'], d6['branch']), pull,
+            number=number, target_branch=current.target_branch, head=head)
+    except project_publish.ProjectGitError as exc:
+        return _advance_refused(task_id, exc.code)
+    if plan:
+        return {'step': PROJECT_MERGE_FOUND, 'codes': [], 'result': None}
+
+    guard()
+    # The store reaches MERGED only from CLAIMED. A CLAIMED attempt is one whose
+    # result was lost, here or in a merge: it is completed as it stands.
+    prior = record.get('merge_attempt')
+    claim = prior
+    try:
+        if prior is None or prior['state'] != 'CLAIMED':
+            claim = dict(pr=number, head_sha=head, state='CLAIMED',
+                         claimed_at=datetime.now(timezone.utc).isoformat(
+                             timespec='microseconds'))
+            store.compare_and_update(
+                task_id, expected={'record_sha256': record['record_sha256']},
+                merge_attempt=claim)
+    except Exception as exc:
+        return _advance_refused(task_id, getattr(exc, 'task_store_error_code',
+                                                'PROJECT_MERGE_CLAIM_FAILED'))
+    operations = [*record.get('publish_operations', []), _project_merge_operation(
+        project, task_id, d6['branch'], answer, PROJECT_MERGE_FOUND)]
+    result = {'pr': number, 'head': head, 'merge_sha': answer.commit,
+              'merge_found_on_github': True}
+    expected = {'merge_attempt': claim, 'published_pr': published,
+                'publish_operations': record.get('publish_operations')}
+    try:
+        store.compare_and_update(task_id, expected=expected,
+                                 merge_attempt=dict(claim, state='MERGED'),
+                                 publish_operations=operations[-MAX_PUBLISH_OPERATIONS:])
+    except Exception:
+        return dict(_advance_refused(task_id, 'PROJECT_MERGE_RECORD_FAILED'), result=result)
+    return dict(task_id=task_id, step=PROJECT_MERGE_FOUND, next='PROJECT_MERGE_DONE',
+                result=result, codes=[], acked=[], message=(
+                    f'Pull request #{number} is already merged on GitHub. This command '
+                    'found the merge and did not make it. It confirms no check and no '
+                    'review.'))
+
+
 def _advance_project_merge(project, record, store, guard, plan, dispatch, repair,
                            record_result_call):
-    """Decide locally, then claim and merge only the published project head."""
+    """Record a merge found on GitHub, else decide locally and merge.
+
+    A pull request that is not merged is claimed and merged only at the
+    published project head.
+    """
     from . import project_merge_decision, project_publish
     from .task_store import MAX_PUBLISH_OPERATIONS
 
@@ -6340,11 +6431,16 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch, repair
     published = record['published_pr']
     number, head = published['pr'], published['head_sha']
     prior = record.get('merge_attempt')
-    if prior is not None:
-        if prior['pr'] != number or prior['head_sha'] != head:
-            return _advance_refused(task_id, 'MERGE_CONFLICTING_PR')
-        if prior['state'] != 'UNKNOWN':
-            return _advance_refused(task_id, 'MERGE_ALREADY_CLAIMED')
+    if prior is not None and (prior['pr'] != number or prior['head_sha'] != head):
+        return _advance_refused(task_id, 'MERGE_CONFLICTING_PR')
+    try:
+        pull = project_publish.read_merged_pull_request(project.slug, number)
+    except project_publish.ProjectGitError as exc:
+        return _advance_refused(task_id, exc.code)
+    if pull is not None:
+        return _record_found_project_merge(project, record, store, guard, plan, pull)
+    if prior is not None and prior['state'] != 'UNKNOWN':
+        return _advance_refused(task_id, 'MERGE_ALREADY_CLAIMED')
     if project.declared_checks is None:
         return _advance_refused(task_id, PROJECT_DECLARED_CHECKS_REFUSED)
     inputs = dict(
@@ -6410,10 +6506,8 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch, repair
 
     # The fixed merge_attempt schema binds the PR and its original head.
     # Keep the squash commit in the same atomic write using the operation log.
-    operation = dict(task_id=task_id, repository=project.slug, branch=d6['branch'],
-                     pr=answer.number, creation_url=None, expected_head=answer.head,
-                     observed_head=answer.commit, recheck=None, close_attempted=False,
-                     record_comment=False, outcome='PROJECT_MERGED', next_action=None)
+    operation = _project_merge_operation(project, task_id, d6['branch'], answer,
+                                         'PROJECT_MERGED')
     operations = [*record.get('publish_operations', []), operation]
     result = {'pr': answer.number, 'head': answer.head, 'merge_sha': answer.commit}
     expected = {'merge_attempt': claim, 'published_pr': published,

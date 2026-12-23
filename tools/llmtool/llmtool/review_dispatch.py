@@ -406,12 +406,17 @@ def _formal_candidate(task, families, key):
                    _policy(task, other).allowed for other in pool)
 
 
+def _security_candidate(task, families, key):
+    """#2793: another family, or the writer's own where the one shared answer allows it."""
+    from . import reviewer_families, same_family_verdict
+    return (reviewer_families.reviewer_allowed_for_families(families, key) or
+            same_family_verdict.security_allowed(task, families, key))
+
+
 def _first_usable_reviewer(task, families, store, *, keys, same_family, formal=False):
     """The first eligible, authorized Reviewer without a quota hold."""
-    from . import reviewer_families
-    candidates = [key for key in keys
-                  if (_formal_candidate(task, families, key) if formal else
-                      reviewer_families.reviewer_allowed_for_families(families, key))]
+    candidate = _formal_candidate if formal else _security_candidate
+    candidates = [key for key in keys if candidate(task, families, key)]
     if not candidates:
         _refuse(same_family)
     quota_blocked = False
@@ -441,6 +446,7 @@ def _select_reviewer(task, requested=None, *, store=None, kind='formal'):
     if kind == review_classify.KIND_SECURITY:
         # Owner 2026-12-10: a security review is tied to no AI; the user chooses
         # who does it. An explicit request is never replaced by another Reviewer.
+        # A writer's own family only as same_family_verdict.security_allowed says.
         if requested is not None and requested not in _FORMAL_REVIEWERS:
             _refuse('REVIEWER_INVALID')
         return _first_usable_reviewer(
@@ -902,13 +908,14 @@ def _parse_codex_review_inner(raw, *, task_id, run_id, contract_digest, head, ve
         kind=kind)
 
 
-def _require_formal_label(families, key, text, word):
-    from . import single_ai_mode
+def _require_formal_label(families, key, text, word, *, security_task=None):
+    """Refuse an unlabelled same-family verdict; ``security_task`` for a security one."""
+    from . import same_family_verdict, single_ai_mode
     # Selection enforces separation when the mode is off. A result that
     # reaches storage in that mode keeps the original verdict checks.
-    if not single_ai_mode.same_family_allowed(families, key):
+    if not (single_ai_mode.same_family_allowed(families, key) if security_task is None else
+            same_family_verdict.security_allowed(security_task, families, key)):
         return
-    from . import same_family_verdict
     if same_family_verdict.accepted_label(families, key, text, word) is None:
         reason = 'REVIEW_SAME_FAMILY_LABEL_MISSING'
         _refuse('REVIEW_NOT_POSTED', f'{reason} (verdict {word})',
@@ -3374,6 +3381,18 @@ def cli_test_gate_refusal(*, store, task_id, executor_task, pr_number, version):
             return None
     except Exception:
         return REVIEW_REMOTE_TEST_REQUIRED
+    selected = os.environ.get(trust.PROJECT_ENV)
+    recorded = record.get('project_id') if type(record) is dict else None
+    if selected is not None or recorded is not None:
+        if type(selected) is not str or not selected or selected != recorded:
+            return REVIEW_REMOTE_TEST_REQUIRED
+        try:
+            allowed = _project_head_passes_test_gate(selected, task_id, head)
+        except _GateInputReadFailed:
+            return REVIEW_REMOTE_TEST_INPUT_UNREADABLE
+        except Exception:
+            return REVIEW_REMOTE_TEST_REQUIRED
+        return None if allowed else REVIEW_REMOTE_TEST_REQUIRED
     try:
         allowed = _head_passes_test_gate(store, record, pr_number, head)
     except _GateInputReadFailed:
@@ -3381,6 +3400,46 @@ def cli_test_gate_refusal(*, store, task_id, executor_task, pr_number, version):
     except Exception:
         return REVIEW_REMOTE_TEST_REQUIRED
     return None if allowed else REVIEW_REMOTE_TEST_REQUIRED
+
+
+def _project_head_passes_test_gate(project_key, task_id, head):
+    """Check the private project check record for a project Task at exact head."""
+    from . import project_check_store, project_checks, task_advance
+    try:
+        project = task_advance._load_project(project_key)
+    except task_advance._ProjectModeRefused as exc:
+        if exc.code == task_advance.PROJECT_MODE_MISMATCH:
+            return False
+        raise _GateInputReadFailed() from None
+    except Exception:
+        raise _GateInputReadFailed() from None
+    if type(project) is not task_advance.ProjectMode or project.key != project_key:
+        return False
+    declared = project.declared_checks
+    if declared is None or type(project.trust_digest) is not str:
+        raise _GateInputReadFailed()
+    if declared.status == project_checks.NOT_TESTED and not declared.checks:
+        return False
+    expected_checks = tuple(
+        check.name for check in declared.checks
+        if check.mode in ('local', 'remote'))
+    if not expected_checks:
+        return False
+    try:
+        check_record = project_check_store.load_project_check_record(
+            project.key, task_id, head, project.trust_digest)
+    except Exception:
+        raise _GateInputReadFailed() from None
+    if check_record is None:
+        return False
+    if (not check_record.complete or
+            check_record.decision != project_check_store.DECISION_PASSED or
+            check_record.checks != expected_checks or
+            len(check_record.entries) != len(expected_checks)):
+        return False
+    return all(
+        entry.check == name and entry.outcome == project_check_store.OUTCOME_PASS
+        for entry, name in zip(check_record.entries, expected_checks))
 
 
 def cli_test_gate_allows(*, store, task_id, executor_task, pr_number, version,
@@ -3969,8 +4028,7 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
         if worker_availability.fresh_quota_fail(store, reviewer_key):
             _refuse(worker_availability.REFUSAL_CODE)
         # Capture the verified writers before passing the task to any runner.
-        writer_families = (task_completion._head_writer_families(task, store)
-                           if kind == review_classify.KIND_FORMAL else None)
+        writer_families = task_completion._head_writer_families(task, store)
         structured_result = None
         if reviewer_key == 'codex-reviewer':
             reviewer = task_completion.read_d6_registration(
@@ -4046,10 +4104,11 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
                  **bind_options)
         # All three routes, including caller-provided runners, converge here.
         # Refuse before the screen's withheld-result handler or any result write.
-        if kind == review_classify.KIND_FORMAL:
-            _require_formal_label(writer_families, reviewer_key,
-                                  structured_result.get('review_text'),
-                                  review_classify.formal_result_word(structured_result))
+        _require_formal_label(writer_families, reviewer_key,
+                              structured_result.get('review_text'),
+                              review_classify.formal_result_word(structured_result),
+                              security_task=(task if kind == review_classify.KIND_SECURITY
+                                             else None))
         dispatched = dict(claim, state='COMPLETED', reviewer_task=reviewer_task,
                           native_session_id=session_id, updated_at=_now())
         binding = task.get('task_binding')
@@ -4281,6 +4340,11 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
                     'REVIEWER_FAMILY_UNSUPPORTED', 'REVIEWER_INVALID'):
             dispute_refuse('DISPUTE_ARBITER_UNAVAILABLE')
         raise
+    # #2793: the same AI may do a security review of a user's own project; a
+    # ruling on a security finding still needs another family.
+    if (review_kind == review_classify.KIND_SECURITY and _reviewer_family(selected) in
+            (task_completion._head_writer_families(task, store) or ())):
+        dispute_refuse('DISPUTE_ARBITER_UNAVAILABLE')
     # #2793 (security v91 F2): a record and selected project that disagree
     # refuse here, before every later check, the claim and the worktree.
     project, project_config = _review_project_config(executor)

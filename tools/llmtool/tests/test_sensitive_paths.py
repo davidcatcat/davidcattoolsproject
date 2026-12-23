@@ -62,6 +62,16 @@ class SensitivePathsTests(unittest.TestCase):
         self.assertTrue(sensitive_paths.is_sensitive(
             'tools/llmtool/llmtool/developer_diff_screen.py'))
 
+    def test_card_evidence_modules_are_sensitive(self):
+        # #2793: these decide what counts as evidence of a card delivery.
+        rules = json.loads(sensitive_paths._list_path().read_text(encoding='utf-8'))
+        for path in ('tools/llmtool/llmtool/skill_ledger.py',
+                     'tools/llmtool/llmtool/skill_gate.py',
+                     'tools/llmtool/llmtool/card_source.py'):
+            with self.subTest(path=path):
+                self.assertIn(path, rules['exact'])
+                self.assertTrue(sensitive_paths.is_sensitive(path))
+
     def test_project_registry_and_settings_modules_are_sensitive(self):
         # #2793: these change who may receive a project's code, or take a
         # project off the registry.
@@ -87,6 +97,13 @@ class SensitivePathsTests(unittest.TestCase):
                 self.assertTrue(sensitive_paths.is_sensitive(path))
         self.assertFalse(
             sensitive_paths.is_sensitive('tools/llmtool/llmtool/chat.py'))
+
+    def test_remote_check_runner_is_sensitive(self):
+        # #2793: it runs project code on another machine.
+        path = 'tools/llmtool/llmtool/remote_check_runner.py'
+        rules = json.loads(sensitive_paths._list_path().read_text(encoding='utf-8'))
+        self.assertIn(path, rules['exact'])
+        self.assertTrue(sensitive_paths.is_sensitive(path))
 
     def test_rename_checks_both_names(self):
         self.assertEqual(
