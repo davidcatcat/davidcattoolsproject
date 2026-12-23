@@ -8885,6 +8885,29 @@ def _agy_developer_profile(route_config, *, owner_override=None, repository=None
     return _profile_with_provenance((model, effort), role, requested)
 
 
+# #2793 (docs/design/a13-4-installed-claude-task-way-2793.md, N2): the role
+# claude-developer has no account folder.
+CLAUDE_DEVELOPER_ACCOUNT_UNCONFIGURED = 'CLAUDE_DEVELOPER_ACCOUNT_UNCONFIGURED'
+
+
+def _claude_account_unconfigured():
+    """The fixed pre-launch refusal of a claude-developer role with no account folder.
+
+    No folder is guessed: Claude's usual folder is never used in its place. The
+    guides name the sentence after the code, so it stays as it is. No
+    completion_code is set: `task delegate` would then print only the code and
+    leave out the next step.
+    """
+    return _prelaunch_error(
+        f'{CLAUDE_DEVELOPER_ACCOUNT_UNCONFIGURED}: claude-developer config_dir is '
+        'unavailable or invalid; no Task write was made; next: in config.yaml in your '
+        'llmtool settings folder, add an account of the kind claude with its own '
+        'private folder (accounts.<name>.kind and accounts.<name>.config_dir), name '
+        'that account for the role claude-developer (roles.claude-developer.account), '
+        'and sign in to Claude once for that folder',
+        CLAUDE_DEVELOPER_ACCOUNT_UNCONFIGURED)
+
+
 def _claude_developer_profile(route_config, *, owner_override=None, repository=None,
                               fetch_comment=None):
     """Apply the configured Claude role model, effort, and config directory."""
@@ -8897,7 +8920,7 @@ def _claude_developer_profile(route_config, *, owner_override=None, repository=N
     requested = model
     config_dir = role.get('config_dir')
     if type(config_dir) is not str or not os.path.isabs(config_dir):
-        raise LLMToolError('claude-developer config_dir is unavailable or invalid')
+        raise _claude_account_unconfigured()
     _require_developer_model('claude-developer', 'claude', route_config, model, role)
     try:
         model, effort = ClaudeRoute(route_config).validate_profile(model, effort)
