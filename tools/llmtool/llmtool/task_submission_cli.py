@@ -65,6 +65,7 @@ from .developer_output_normalize import _HUNK
 from . import card_source
 from . import own_repository_cards
 from .own_repository_trust import load_own_repository_trust
+from . import packaged_session_bind
 from . import role_config
 from . import skill_gate
 from . import skill_ledger
@@ -7792,8 +7793,11 @@ def _bind_codex_native_session(registration, native_session_id):
 
     #2793: on a project worktree record the entry is asked with that project
     named (--project), so it checks the project as record-result does and
-    binds on the project's own record. The entry itself is always llmtool's
-    own; an llmtool record is asked with exactly the arguments it was before.
+    binds on the project's own record. In a verified installed copy, a
+    project worktree asks packaged_session_bind first and returns its
+    BOUND or fixed refusal code without falling back; when it returns None
+    (a source checkout), the checkout path runs as before. An own-repository
+    worktree (project is None) never calls packaged_session_bind.
     """
     if type(native_session_id) is not str or not native_session_id:
         return 'D6_BIND_NATIVE_SESSION_INPUT_INVALID'
@@ -7802,6 +7806,11 @@ def _bind_codex_native_session(registration, native_session_id):
                                 project.startswith('-') or
                                 any(ord(c) <= 0x20 or ord(c) == 0x7f for c in project)):
         return D6_PROJECT_RECORD_INVALID
+    if project is not None:
+        packaged_answer = packaged_session_bind.bind_session(
+            project, registration.task_id, native_session_id)
+        if packaged_answer is not None:
+            return packaged_answer
     project_args = () if project is None else ('--project', project)
     lifecycle_rel = 'tools/llmtool/scripts/d6_worktree_lifecycle.py'
     try:
