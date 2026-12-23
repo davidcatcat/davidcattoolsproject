@@ -598,7 +598,7 @@ Point 1 of the list of what is missing for R3 in [Stops now, 2026-12-23](#stops-
 - Pull request 4955, merge `565168a7`: `project_remote_checks.py` `run_project_remote_checks` runs the declared remote checks at one commit in declaration order and keeps their results in `project_check_store.py`.
 - Pull request 4971, merge `39268bca`: `task_advance.py` `_advance_project_merge` runs them in the merge step (after verifying the open pull request at the published commit and before formal review and merge), and the merge (`project_merge_decision.py` `decide_project_task_merge`) asks for them.
 
-What remains open from that point: `setup` (`user_config_places_plan.py` `plan_extra_files`) does not write `remote-checks.json`, and `doctor` (`doctor.py` `collect_doctor_components`) does not report on `remote-checks.json`. The user writes `remote-checks.json` by hand with mode `0600`.
+What remains open from that point: `setup` (`user_config_places_plan.py` `plan_extra_files`) can write `remote-checks.json` now (from the `remote_checks` section of the input file, pull request 5001, merge `eef3678b`), and `doctor` (`doctor.py` `collect_doctor_components`) does not report on `remote-checks.json` on this `main`; the user may still write `remote-checks.json` by hand with mode `0600`.
 
 Points 2 to 5 of the list of what is missing for R3 stay.
 
@@ -606,7 +606,7 @@ Where it differs from the text above, this section applies.
 
 ## State after the last pieces for R1, 2026-12-23
 
-Source: `main` after pull request 4989, merge `de7f43f6`.
+Source: `main` after pull request 4995, merge `cced47ef`.
 
 ### R1
 
@@ -656,8 +656,11 @@ repository with GitHub sign-in, and the user's `claude` CLI and account), and
 Claude as Developer on the user's own machine needs macOS
 (`write_boundary.py` `for_platform()`).
 
-One limit remains for R1: a change of a rule file waits for its security
-review, and the repair after a failed security review is not on that `main`.
+One limit remains for R1: the repair after a failed security review in a user's
+own project is merged now (pull request 4995, merge `cced47ef`; llmtool starts
+the one repair, publishes it and asks for the review again), with the limit of
+one repair for each pull request; a second failed review, formal or security,
+stops with `PROJECT_REPAIR_CHAIN_UNSUPPORTED`.
 
 ### R2
 
@@ -674,6 +677,9 @@ review, and the repair after a failed security review is not on that `main`.
   [Stops now, 2026-12-23](#stops-now-2026-12-23), the fixed links for the home
   LLM (`gw-agent`) are gone by pull request 4930, merge `68af49a4`, and the
   rest of point 2 stays.
+- Writing `remote-checks.json` from the `remote_checks` section of the setup
+  input file (`user_config_places_plan.py` `plan_extra_files`) is merged by
+  pull request 5001, merge `eef3678b` (`doctor` still does not report on it).
 - **Points 3 to 5** stay.
 
 Where it differs from the text above, this section applies.
