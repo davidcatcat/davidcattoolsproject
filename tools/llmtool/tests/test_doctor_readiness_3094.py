@@ -134,6 +134,22 @@ class ReadinessTests(unittest.TestCase):
         self.assertEqual(result.overall, baseline.overall)
         self.assertEqual(result.required_failures, baseline.required_failures)
 
+    def test_claude_developer_account_absent_is_optional_and_skipped(self):
+        home, env = self.make_home('home'), self.make_env('bin')
+        result = doctor.readiness(home=home, environ=env)
+        component = self.component(result, 'claude_developer_account')
+        self.assertIsNotNone(component)
+        self.assertEqual((component['code'], component['status']),
+                         ('CLAUDE_DEVELOPER_ACCOUNT_SKIPPED', 'SKIPPED'))
+        self.assertEqual(component['requiredness'], 'optional')
+        self.assertNotIn('claude_developer_account', result.required_failures)
+        others = [item for item in result.components
+                  if item['name'] != 'claude_developer_account']
+        with patch.object(doctor, 'collect_doctor_components', return_value=others):
+            baseline = doctor.readiness(home=home, environ=env)
+        self.assertEqual(result.overall, baseline.overall)
+        self.assertEqual(result.required_failures, baseline.required_failures)
+
     def test_github_identity_unexpected_error_does_not_stop_readiness(self):
         home = self.make_home('home')
         env = dict(self.make_env('bin'), HOME=str(home))

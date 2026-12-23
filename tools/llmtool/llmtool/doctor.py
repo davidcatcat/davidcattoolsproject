@@ -28,6 +28,10 @@ ROLES_FAILED = 'failed'
 ROLES_UNAVAILABLE = 'unavailable'
 DOCTOR_ROLES_REPORT_FAILED = 'DOCTOR_ROLES_REPORT_FAILED'
 REMOTE_CHECKS_CHECK_FAILED = 'REMOTE_CHECKS_CHECK_FAILED'
+CLAUDE_DEVELOPER_ACCOUNT_UNCONFIGURED = 'CLAUDE_DEVELOPER_ACCOUNT_UNCONFIGURED'
+CLAUDE_DEVELOPER_ACCOUNT_SKIPPED = 'CLAUDE_DEVELOPER_ACCOUNT_SKIPPED'
+CLAUDE_DEVELOPER_ACCOUNT_OK = 'CLAUDE_DEVELOPER_ACCOUNT_OK'
+CLAUDE_DEVELOPER_ACCOUNT_CHECK_FAILED = 'CLAUDE_DEVELOPER_ACCOUNT_CHECK_FAILED'
 
 COMPONENT_STATUSES = frozenset(('PASS', 'FAIL', 'NOT_RUN', 'SKIPPED'))
 COMPONENT_REQUIREDNESS = frozenset(('required', 'optional'))
@@ -44,6 +48,7 @@ _COMPONENT_REQUIREDNESS = {
     'project_registry': 'optional',
     'github_identity': 'optional',
     'remote_checks': 'optional',
+    'claude_developer_account': 'optional',
     'config': 'required',
     'diagnostics_store': 'required',
 }
@@ -145,6 +150,13 @@ _COMPONENT_REMEDIATIONS = {
     ('github_identity', 'GITHUB_IDENTITY_CHECK_FAILED'): (
         'Resolve the GitHub identity readiness check error and retry.'
     ),
+    ('claude_developer_account', 'CLAUDE_DEVELOPER_ACCOUNT_UNCONFIGURED'): (
+        'Add a private Claude account folder for claude-developer in config.yaml, '
+        'name it for the role, and sign in to Claude once for that folder.'
+    ),
+    ('claude_developer_account', 'CLAUDE_DEVELOPER_ACCOUNT_SKIPPED'): (
+        'Allow claude-developer in worker-dispatch.json and ensure its policy can be read.'
+    ),
     ('config', 'CONFIG_INVALID'): 'Fix the llmtool configuration file syntax and required fields.',
     ('diagnostics_store', 'STORE_UNSAFE'): 'Fix diagnostics store directory permissions or ownership.',
     ('diagnostics_store', 'STORE_UNAVAILABLE'): 'Ensure the diagnostics store directory is accessible and valid.',
@@ -155,6 +167,7 @@ _COMPONENT_DEFAULT_REMEDIATIONS = {
     'project_registry': 'Check project registry and trust file permissions, JSON syntax, and schema.',
     'github_identity': 'Check the owner anchors file and AI GitHub configuration directory permissions and ownership.',
     'remote_checks': 'Check remote-checks.json and places.json permissions, fields, and place entries.',
+    'claude_developer_account': 'Check the claude-developer role and account settings in config.yaml.',
     'diagnostics_store': 'Check diagnostics store accessibility and permissions.',
 }
 _AGENT_CLI_NAMES = ('claude', 'codex', 'agy', 'opencode')
@@ -1474,6 +1487,105 @@ def _check_remote_checks(scope=None):
         return _component('remote_checks', REMOTE_CHECKS_CHECK_FAILED, 'FAIL')
 
 
+def _scope_role_config_matches_process(scope):
+    """True when role_config's process-based config path is the scoped file."""
+    from .config import user_config_path
+    from .user_config_paths import user_config_dir
+
+    try:
+        scoped = Path(user_config_dir(scope.environ, scope.home)) / 'config.yaml'
+        process = Path(user_config_path(Path(scope.home)))
+    except Exception:
+        return False
+    return os.path.abspath(scoped) == os.path.abspath(process)
+
+
+def _resolve_scoped_claude_role(role_config, scope):
+    """Resolve claude-developer from the supplied home and environment files."""
+    from .config import _read_yaml
+    from .user_config_paths import user_config_dir
+
+    path = Path(user_config_dir(scope.environ, scope.home)) / 'config.yaml'
+    user = _read_yaml(path, 'user config') if os.path.lexists(path) else {}
+    accounts, roles = role_config.validate_role_config(user)
+    configured = roles.get('claude-developer')
+    settings = dict(configured) if type(configured) is dict else {}
+    values = role_config._env_values(scope.environ, 'claude-developer')
+    ordered = sorted(values.items(), key=lambda item: (item[0] != 'account', item[0]))
+    for key, value in ordered:
+        if key not in ('account', 'provider'):
+            continue
+        role_config._override_value(key, value)
+        if key == 'account':
+            settings['account'] = value
+            if value not in accounts:
+                role_config._fail('role override names an unknown account',
+                                  'ROLE_CONFIG_OVERRIDE_INVALID')
+            settings['provider'] = accounts[value]['kind']
+        else:
+            if (settings.get('account') is not None and
+                    accounts[settings['account']]['kind'] != value):
+                role_config._fail('role override conflicts with account kind',
+                                  'ROLE_CONFIG_OVERRIDE_INVALID')
+            settings['provider'] = value
+    account_name = settings.get('account')
+    if account_name is None:
+        return {'config_dir': None}
+    if account_name not in accounts:
+        role_config._fail('role override names an unknown account',
+                          'ROLE_CONFIG_OVERRIDE_INVALID')
+    account = accounts[account_name]
+    return {'config_dir': role_config._validate_account_dir(account['config_dir'])}
+
+
+def _check_claude_developer_account(scope=None):
+    """Report the claude-developer account folder read-only with fixed codes only."""
+    from . import role_config, worker_dispatch
+
+    try:
+        if scope is None:
+            decision = worker_dispatch.evaluate('claude-developer')
+        else:
+            decision = worker_dispatch.evaluate_for(
+                'claude-developer', home=scope.home, environ=scope.environ)
+        if getattr(decision, 'allowed', None) is not True:
+            return _component('claude_developer_account',
+                              CLAUDE_DEVELOPER_ACCOUNT_SKIPPED, 'SKIPPED')
+        try:
+            if scope is None:
+                role = role_config.resolve_role('claude-developer')
+            elif _scope_role_config_matches_process(scope):
+                role = role_config.resolve_role(
+                    'claude-developer', environ=scope.environ, home=scope.home)
+            else:
+                role = _resolve_scoped_claude_role(role_config, scope)
+        except LLMToolError as exc:
+            code = getattr(exc, 'role_config_code', None)
+            if code == 'ROLE_ACCOUNT_DIR_INVALID':
+                code = CLAUDE_DEVELOPER_ACCOUNT_UNCONFIGURED
+            elif type(code) is not str or _FIXED_LINE_CODE.fullmatch(code) is None:
+                code = 'ROLE_CONFIG_INVALID'
+            return _component('claude_developer_account', code, 'FAIL')
+        if type(role) is not dict:
+            raise ValueError('invalid claude-developer role')
+        config_dir = role.get('config_dir')
+        if type(config_dir) is not str or not os.path.isabs(config_dir):
+            return _component('claude_developer_account',
+                              CLAUDE_DEVELOPER_ACCOUNT_UNCONFIGURED, 'FAIL')
+        try:
+            role_config._validate_account_dir(config_dir)
+        except LLMToolError as exc:
+            if getattr(exc, 'role_config_code', None) == 'ROLE_ACCOUNT_DIR_INVALID':
+                return _component('claude_developer_account',
+                                  CLAUDE_DEVELOPER_ACCOUNT_UNCONFIGURED, 'FAIL')
+            raise
+        return _component('claude_developer_account',
+                          CLAUDE_DEVELOPER_ACCOUNT_OK, 'PASS')
+    except Exception:
+        return _component('claude_developer_account',
+                          CLAUDE_DEVELOPER_ACCOUNT_CHECK_FAILED, 'FAIL')
+
+
 def collect_doctor_components(scope=None):
     """Collect read-only readiness checks for all doctor components."""
     scoped = () if scope is None else (scope,)
@@ -1490,6 +1602,7 @@ def collect_doctor_components(scope=None):
         _check_project_registry(*scoped),
         _check_github_identity(*scoped),
         _check_remote_checks(*scoped),
+        _check_claude_developer_account(*scoped),
     ]
 
 
