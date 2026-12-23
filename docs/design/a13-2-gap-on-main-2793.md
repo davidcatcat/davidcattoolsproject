@@ -187,11 +187,23 @@ Where it differs from the text above, this section applies.
 
 1. Piece 4 in section 3 (`remote` runner and glue) no longer waits.
 2. Question 1 in "Questions only the Owner can answer" below is answered by the Advisor ruling in [a13-2-remote-mode-options.md](a13-2-remote-mode-options.md#5-advisor-ruling-2026-12-23), which selects a user-owned SSH host as the first and only `remote` runner, classifies self-hosted GitHub Actions runners as `github`, and sets out the trust, per-check outcome, per-user `ssh` place setting, fresh-directory cleanup, and no-fallback refusal rules along with the ordered plan of code pieces (where Piece 1, `remote_check_runner.py`, is in work as a Task of its own).
+3. `remote_check_setting.py` (`read_remote_check_setting`) is the reader of the
+   user's setting that says on which SSH host the remote checks of a project
+   run; it is merged by pull request 4900, merge 76bb22e4. Nothing calls it
+   yet.
+4. The Advisor has corrected the plan on 2026-12-23: local checks run before
+   the push as now, and remote checks run after the pull request has the
+   commit and before the merge, because the user's host takes the commit from
+   the repository on GitHub; their results get a record of their own.
+5. A project with a remote check is still refused by the advance command
+   until the last of these pieces is merged.
 
 Where it differs from the text above and from question 1 below, this section applies.
 
 ## Questions only the Owner can answer
 
-1. For project `remote` checks ([a13-2-remote-mode-options.md](a13-2-remote-mode-options.md)): which runner option(s) should A13.2 support (user-owned SSH host, self-hosted CI runner, or user-hosted daemon), and what trust/verification bar is required?
-2. For the local, no-CI (`NOT_TESTED`) path: is rejecting `NOT_TESTED_AUTO_MERGE_FORBIDDEN` enough for A13.2, or must A13.2 also support a manual merge with a recorded `HumanAcceptance` (and how should `HumanAcceptance` be recorded and authorized)?
-3. Which external repository is authorized for the A13.2 real run, and should `formal_review_setting` be on or off there for showing formal review and one repair?
+All three questions are answered and kept as the record of what was asked.
+
+1. For project `remote` checks ([a13-2-remote-mode-options.md](a13-2-remote-mode-options.md)): which runner option(s) should A13.2 support (user-owned SSH host, self-hosted CI runner, or user-hosted daemon), and what trust/verification bar is required? Answered by the ruling of the Advisor of 2026-12-23.
+2. For the local, no-CI (`NOT_TESTED`) path: is rejecting `NOT_TESTED_AUTO_MERGE_FORBIDDEN` enough for A13.2, or must A13.2 also support a manual merge with a recorded `HumanAcceptance` (and how should `HumanAcceptance` be recorded and authorized)? Answered by point 4 of the section "Runs made and rulings, 2026-12-22".
+3. Which external repository is authorized for the A13.2 real run, and should `formal_review_setting` be on or off there for showing formal review and one repair? Answered by point 2 of the section "Runs made and rulings, 2026-12-22".
