@@ -14,6 +14,7 @@ from test_project_checks import _synthetic_ci_trust
 
 
 LOCAL = {'name': 'unit', 'mode': 'local', 'command': ['make', 'test']}
+REMOTE = {'name': 'device', 'mode': 'remote', 'command': ['make', 'device-test']}
 GITHUB = {'name': 'ci', 'mode': 'github', 'github_check': 'synthetic-code-check'}
 
 
@@ -60,10 +61,19 @@ class DeclaredChecksTests(unittest.TestCase):
         self.assertEqual(project.declared_checks,
                          project_checks.ProjectChecksResult(project_checks.NOT_TESTED, ()))
 
+    def test_remote_mode_is_accepted_beside_local(self):
+        project = self.load({'checks': [LOCAL, REMOTE]})
+        self.assertIsNone(project.checks_refusal)
+        self.assertEqual(project.declared_checks, project_checks.ProjectChecksResult(
+            project_checks.CONFIGURED, (
+                project_checks.ProjectCheck('unit', 'local', command=('make', 'test')),
+                project_checks.ProjectCheck('device', 'remote',
+                                            command=('make', 'device-test')),
+            )))
+
     def test_refuse_whole_list_without_preventing_selection_or_using_fallbacks(self):
-        remote = dict(LOCAL, name='other', mode='remote')
         for document in ({}, {'checks': {}}, {'checks': [LOCAL, LOCAL]},
-                         {'checks': [GITHUB]}, {'checks': [LOCAL, remote]}):
+                         {'checks': [GITHUB]}):
             with self.subTest(document=document):
                 project = self.load(document)
                 self.assertEqual(project.target_branch, 'main')

@@ -70,13 +70,21 @@ class ProjectTaskMergeTest(unittest.TestCase):
         self.setting.write_text('{"formal_review":"not_required"}',
                                 encoding='utf-8')
 
-    def passed(self, names=('unit',)):
-        store.claim_project_check_record(**self.keys, check_names=names)
-        for name in names:
-            store.save_project_check_outcome(
-                **self.keys, check_name=name, outcome=store.OUTCOME_PASS)
-        store.save_project_check_decision(
-            **self.keys, decision=store.DECISION_PASSED)
+    def passed(self, local=('unit',), remote=()):
+        if local:
+            store.claim_project_check_record(**self.keys, check_names=local)
+            for name in local:
+                store.save_project_check_outcome(
+                    **self.keys, check_name=name, outcome=store.OUTCOME_PASS)
+            store.save_project_check_decision(
+                **self.keys, decision=store.DECISION_PASSED)
+        if remote:
+            store.claim_project_remote_check_record(**self.keys, check_names=remote)
+            for name in remote:
+                store.save_project_remote_check_outcome(
+                    **self.keys, check_name=name, outcome=store.OUTCOME_PASS)
+            store.save_project_remote_check_decision(
+                **self.keys, decision=store.DECISION_PASSED)
 
     def decide(self, **changes):
         values = dict(self.keys, repository='example/sample', ci_trust=CI,
@@ -263,7 +271,7 @@ class ProjectTaskMergeTest(unittest.TestCase):
         self.assertEqual(result.code, MERGE_ALLOWED)
 
     def test_all_three_kinds_pass_with_each_stored_mode(self):
-        self.passed(('device', 'unit'))
+        self.passed(('unit',), ('device',))
         self.review_off()
         gh_bin, _, gh_config = self._gh_setup()
         checks = validate_project_checks([REMOTE, GITHUB, LOCAL], ci_trust=CI)
@@ -284,18 +292,42 @@ class ProjectTaskMergeTest(unittest.TestCase):
     def test_record_must_hold_exactly_the_declared_checks_in_order(self):
         self.review_off()
         three = [LOCAL, GITHUB, REMOTE]
+        two_remote = [LOCAL, GITHUB, dict(REMOTE, name='other'), REMOTE]
         cases = (
-            ('without the remote check', 'task-a', ('unit',), three),
-            ('another order', 'task-b', ('device', 'unit'), three),
-            ('surplus remote check', 'task-c', ('unit', 'device'), [LOCAL]),
-            ('github check stored', 'task-d', ('unit', 'ci', 'device'), three),
+            ('without the remote check', 'task-a', ('unit',), (), three),
+            ('without the local check', 'task-b', (), ('device',), three),
+            ('remote check in the local record', 'task-c', ('unit', 'device'), (),
+             three),
+            ('another remote order', 'task-d', ('unit',), ('device', 'other'),
+             two_remote),
+            ('surplus remote check', 'task-e', ('unit',), ('device', 'extra'), three),
+            ('github check stored', 'task-f', ('unit', 'ci'), ('device',), three),
         )
-        for label, task, names, entries in cases:
+        for label, task, local, remote, entries in cases:
             with self.subTest(case=label):
                 self.keys['task'] = task
-                self.passed(names)
+                self.passed(local, remote)
                 self.assert_record_refused(
                     checks_result=validate_project_checks(entries, ci_trust=CI))
+
+    def test_remote_only_needs_no_local_record_and_refuses_one(self):
+        self.review_off()
+        remote_only = validate_project_checks([REMOTE])
+        self.assert_record_refused(checks_result=remote_only)
+        self.keys['task'] = 'task-r'
+        self.passed(('device',), ('device',))
+        self.assert_record_refused(checks_result=remote_only)
+        self.keys['task'] = 'task-s'
+        self.passed((), ('device',))
+        with patch.object(decision, 'decide_project_merge',
+                          wraps=decision.decide_project_merge) as join:
+            result = self.decide(task='task-s', checks_result=remote_only)
+        self.assertTrue(result.allowed)
+        self.assertEqual(result.code, MERGE_ALLOWED)
+        self.assertEqual(
+            {name: item.execution_mode for name, item
+             in join.call_args.kwargs['local_results'].items()},
+            {'device': 'remote'})
 
     def test_local_checks_only_makes_no_github_reading(self):
         self.passed()
