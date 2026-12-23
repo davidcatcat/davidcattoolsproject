@@ -58,9 +58,28 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-_PACKAGE_ROOT = Path(__file__).resolve().parents[1]
-if str(_PACKAGE_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PACKAGE_ROOT))
+_RESOLVED_SCRIPT = Path(__file__).resolve()
+_PARENT_DIR = _RESOLVED_SCRIPT.parents[1]
+if (_PARENT_DIR / "llmtool" / "__init__.py").is_file():
+    _PACKAGE_ROOT = _PARENT_DIR
+    if str(_PACKAGE_ROOT) not in sys.path:
+        sys.path.insert(0, str(_PACKAGE_ROOT))
+elif (len(_RESOLVED_SCRIPT.parents) > 2
+      and (_PARENT_DIR / "__init__.py").is_file()
+      and (_RESOLVED_SCRIPT.parents[2] / "llmtool" / "__init__.py").is_file()):
+    _PACKAGE_ROOT = _RESOLVED_SCRIPT.parents[2]
+    _VENDOR_DIR = _PACKAGE_ROOT / "_vendor"
+    _PATH_ENTRIES = [str(_PACKAGE_ROOT)]
+    if _VENDOR_DIR.is_dir():
+        _PATH_ENTRIES.append(str(_VENDOR_DIR))
+    for _entry in reversed(_PATH_ENTRIES):
+        if _entry in sys.path:
+            sys.path.remove(_entry)
+        sys.path.insert(0, _entry)
+else:
+    _PACKAGE_ROOT = _PARENT_DIR
+    if str(_PACKAGE_ROOT) not in sys.path:
+        sys.path.insert(0, str(_PACKAGE_ROOT))
 
 from llmtool.errors import LLMToolError  # noqa: E402
 from llmtool.task_completion import read_d6_registration  # noqa: E402
