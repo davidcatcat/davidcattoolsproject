@@ -249,3 +249,85 @@ No real run in an installed copy has shown these refusals; they are traced from 
    - Reaching rule-card setup in `dispatch_review()`, `review_dispatch.py` · `_review_rules()` calls `own_repository_rules.resolve_rules_main()` (`UNKNOWN` internally, not in `read_paths`) and `skill_manifest.build_review_cards()`. `_review_rules()` catches any failure in `resolve_rules_main()` and refuses `REVIEW_RULES_MAIN_UNREADABLE`, and maps `SkillManifestError` via `_REVIEW_RULES_CODES` to `REVIEW_RULES_CARD_MISSING`, `REVIEW_RULES_NOT_UTF8`, `REVIEW_RULES_TOO_LARGE`, or `REVIEW_RULES_MAIN_UNREADABLE`.
 
 This section applies where it differs from the text above.
+
+## Second state, 2026-12-23
+
+Checked against this Task's source (`e64910351c734648848ffcfc80f7cb4ceafb3c23`).
+
+### Status of the six pieces
+
+1. **Piece 1 — Pack role cards, Reviewer/Debug skill files, and helper scripts into the installed tree.**
+   - **On `main` now**: in `tools/llmtool/npm/build_tree.py`, `ALLOWLIST_PATTERNS` includes `'llmtool/project_cards/*.md'`, `'llmtool/skills/*/SKILL.md'`, `'scripts/claude_bg_dispatch.py'`, `'scripts/d6_worktree_lifecycle.py'`, and `'treeguard/treeguard/**/*.py'`, and `_REQUIRED_FILES` requires `'llmtool/project_cards/common-core.md'`, `'llmtool/project_cards/developer.md'`, `'scripts/claude_bg_dispatch.py'`, `'scripts/d6_worktree_lifecycle.py'`, `'treeguard/treeguard/__init__.py'`, and `'treeguard/treeguard/__main__.py'` (used by `build_tree()`, `_collect_tree_files()`, and `_collect_commit_files()`).
+   - **Still missing** (**not on main**): requiring the Reviewer and Debug packaged cards (`llmtool/project_cards/reviewer.md`, `llmtool/project_cards/formal-verdict.md`, `llmtool/project_cards/debug.md`, and `llmtool/project_cards/debug-report.md`) in `_REQUIRED_FILES`.
+   - **Piece-cutting**:
+     - *Files to change*: `tools/llmtool/npm/build_tree.py` (and `tools/llmtool/pyproject.toml` if wheel data is updated; `pyproject.toml` is not in `read_paths`, so its state is `UNKNOWN`).
+     - *Tests holding present behaviour*: `UNKNOWN` (build-tree tests are not in `read_paths`).
+
+2. **Piece 2 — Shared installed-package detector and manifest-verified identity helper.**
+   - **On `main` now** (PR #4893, merge `58a4cca3`): `tools/llmtool/llmtool/installed_package.py` provides `InstalledPackage`, `installed_package()`, and `read_packed_file()`. `installed_package()` calls `source_freshness.install_state()`, returns `None` for a source checkout, refuses with `LLMTOOL_ARTIFACT_*` (or `LLMTOOL_ARTIFACT_FRESHNESS_UNKNOWN`) when not `FRESH`, checks `install-metadata.json`, `package.json`, and `artifact-manifest.json` via `install_mode.decide_install_mode()`, `artifact_manifest.verify_manifest()`, and `artifact_identity.check_artifact_identity()`, and returns `InstalledPackage(folder, name, version, manifest_digest)`. `read_packed_file()` re-verifies `artifact-manifest.json` against `package.manifest_digest`, confirms the path is listed, and reads regular non-symlink bytes matching the listed size and SHA-256.
+   - **Still missing**: Piece 2 itself is on `main`; the `card_source.py` (`running_source()`) wrapper planned for Piece 4B in [A13.4 Installed-Copy Card Pin and Receipt](a13-4-installed-receipt-design-2793.md) is **not on main**.
+
+3. **Piece 3 — Installed-package Developer role cards.**
+   - **On `main` now** (PR #4895, merge `d86c908d`): `tools/llmtool/llmtool/skill_manifest.py` provides `PACKAGED_CARD_ROOT = 'python/llmtool/project_cards'`, `_PACKAGED_CARD_TABLE`, `_PACKAGED_CARD_CAPS`, `_validated_package()`, `_read_packaged_card()`, and `build_packaged_cards(kind, route, package, read_file)` for `'developer'`, `'review'`, and `'debug'`.
+   - **Still missing** (**not on main**): `tools/llmtool/llmtool/own_repository_cards.py` (`resolve_card_root()`, `read_card_main_sha()`, `_verified_own_trust()`) still reads `trust.json`, verifies llmtool's own checkout, and reads GitHub `main` when `LLMTOOL_PROJECT` is set; wiring `installed_package.installed_package()` + `read_packed_file()` + `skill_manifest.build_packaged_cards()` into the Developer card callers is **not on main**.
+   - **Piece-cutting**:
+     - *Files to change*: `tools/llmtool/llmtool/own_repository_cards.py` (or `card_source.py` alongside Piece 4B/4C in `skill_ledger.py` and `task_submission_cli.py`).
+     - *Tests holding present behaviour*: `tools/llmtool/tests/test_own_repository_cards_2793.py`, `tools/llmtool/tests/test_skill_manifest.py` (named in [a13-4-installed-receipt-design-2793.md](a13-4-installed-receipt-design-2793.md#6-present-tests-that-pin-the-form)).
+
+4. **Piece 4 — Installed-package delivery pin and receipt.**
+   - **On `main` now** (PR #4908, Piece A of [a13-4-installed-receipt-design-2793.md](a13-4-installed-receipt-design-2793.md)): `tools/llmtool/llmtool/skill_ledger.py` implements `_source_form()`, `_refuse_package_pin()`, and `_same_pin()`, and `_find_pin()`, `_card_receipt_pinned()`, `_pin_current()`, `pin_dispatch()`, and `record_card_delivery()` now recognize both `_COMMIT_FORM` (`base_commit`) and `_PACKAGE_FORM` (`package_version`, `package_digest`).
+   - **Still missing** (**not on main**): Pieces B, C, and D of [a13-4-installed-receipt-design-2793.md](a13-4-installed-receipt-design-2793.md). `skill_ledger.py` (`pin_dispatch()`, `record_card_delivery()`) and `tools/llmtool/llmtool/task_submission_cli.py` (`_developer_card_prefix()`, `_record_skill_delivery()`) still write only commit-form pins and receipts and still call `own_repository_cards.resolve_card_root()`, `own_repository_cards.read_card_main_sha()`, `task_completion.ensure_main_commit()`, `source_freshness._fetch_origin_main()`, and `skill_manifest.build_role_cards()`.
+   - **Piece-cutting**:
+     - *Files to change*: Piece B: new `tools/llmtool/llmtool/card_source.py` and `tools/llmtool/llmtool/skill_ledger.py`; Piece C: `tools/llmtool/llmtool/task_submission_cli.py`; Piece D: `AGENTS.md`.
+     - *Tests holding present behaviour* (named in [a13-4-installed-receipt-design-2793.md](a13-4-installed-receipt-design-2793.md#6-present-tests-that-pin-the-form)): `test_skill_ledger.py`, `test_skill_ledger_card_gate.py`, `test_skill_delivery_status_pins.py`, `test_skill_gate_completion_1502.py`, `test_task_store_card_delivery.py`, `test_own_repository_cards_2793.py`, `test_skill_manifest.py`, `test_developer_card_prefix_fetch.py`, `test_card_pin_fetch_failure_3715.py`, `test_project_card_selection_4478.py`, `test_claude_route_wiring.py`, `test_agy_route_wiring.py`, `test_opencode_route_wiring.py`, `test_repair_dispatch_coded_refusal_2602v.py`.
+
+5. **Piece 5 — Installed-package Reviewer and Debug rule cards.**
+   - **On `main` now**: `skill_manifest.build_packaged_cards()` (PR #4895, merge `d86c908d`) supports `'review'` and `'debug'`, but `tools/llmtool/llmtool/own_repository_rules.py` (`resolve_rules_main()`, `_read_own_main_sha()`), `tools/llmtool/llmtool/review_dispatch.py` (`_review_rules()`), and `tools/llmtool/llmtool/high_debug.py` (`_debug_rules()`) still read `<home>/.config/llmtool/trust.json` (`load_own_repository_trust()`), verify llmtool's own checkout (`trust.verify_repository()`), read GitHub `main` (`_read_own_main_sha()`), call `task_completion.ensure_main_commit()`, and build cards from Git objects (`skill_manifest.build_review_cards()`, `skill_manifest.build_debug_cards()`).
+   - **Still missing** (**not on main**): reading Reviewer and Debug rule cards from the verified installed package via `installed_package.installed_package()` and `skill_manifest.build_packaged_cards()` without `trust.json`, GitHub `main`, or Git objects (and packing those cards in Piece 1).
+   - **Piece-cutting**:
+     - *Files to change*: `tools/llmtool/llmtool/own_repository_rules.py`, `tools/llmtool/llmtool/review_dispatch.py` (`_review_rules()`), `tools/llmtool/llmtool/high_debug.py` (`_debug_rules()`), plus `tools/llmtool/npm/build_tree.py` (Piece 1).
+     - *Tests holding present behaviour*: `UNKNOWN` (Reviewer and Debug rule-card test files are not in `read_paths`; `high_debug.py` comments cite `test_high_debug_not_started_2367` for prelaunch refusals).
+
+6. **Piece 6 — Installed-package native-session bind and lifecycle/TreeGuard lookup.**
+   - **On `main` now**:
+     - PR #4882 (merge `eefe9ca4`): `tools/llmtool/llmtool/worker_dispatch.py` (`_installed_layout()`, `_is_packed_tree_layout()`, `_own_trust_file_missing()`, `_reference_patterns_for_layout()`, `_parse_policy()`, `_is_local_setting_row()`, `evaluate_for()`) admits an installed copy with `TRUST_MISSING` (or `TRUST_DIRECTORY_NOT_PRIVATE` when `_own_trust_file_missing()` is True) without `trust.json`, accepting local-setting rows (`decided_by: "User"`, `evidence: "local-setting"`) and `PAUSED` linked rows.
+     - PR #4886 (merge `67f10819`): `tools/llmtool/llmtool/project_cli.py` (`add_project_parser()`, `run_project_worktree()`, `_project_worktree_script()`) adds `llmtool project worktree`, locating `d6_worktree_lifecycle.py` via `resource_locator.locate_resource()` and `script_candidate_dirs()`.
+     - PR #4889 (merge `ac3c25f0`): `tools/llmtool/scripts/d6_worktree_lifecycle.py` (`_running_copy_is_installed()`, `_own_trust_for_project()`, `_refuse_own_repository()`) skips `TRUST_MISSING` when `worker_dispatch._installed_layout()` is `True` and checks the project against `OWN_CHECKOUT_ROOT`.
+     - **TreeGuard in the packed tree**: in `tools/llmtool/scripts/d6_worktree_lifecycle.py`, `OWN_TREEGUARD_ROOT` is `Path(__file__).resolve().parents[2] / "treeguard"` (used by `_own_treeguard_root()` and `_treeguard_run()`). Because `build_tree.py` (`_dest_relative_path()`) places `d6_worktree_lifecycle.py` at `python/llmtool/scripts/d6_worktree_lifecycle.py` and TreeGuard at `python/treeguard`, `OWN_TREEGUARD_ROOT` in the packed script looks in `python/treeguard`, where TreeGuard lies in the packed tree—as seen by the Advisor in a tree packed from `main` `8b5830b8`. No installed copy has run it yet.
+   - **Still missing** (**not on main**):
+     - `tools/llmtool/llmtool/task_submission_cli.py` (`_bind_codex_native_session()` → `_trusted_d6_helper_source()` → `_dispatcher_trust_anchor()`) still calls `load_own_repository_trust()` and runs `git -C <dispatcher_root>` checks against `HEAD` instead of locating `d6_worktree_lifecycle.py` from the verified installed package.
+     - Running and verifying `d6_worktree_lifecycle.py` (`OWN_TREEGUARD_ROOT` at `python/treeguard`) in a real installed copy.
+   - **Piece-cutting**:
+     - *Files to change*: `tools/llmtool/llmtool/task_submission_cli.py` (`_bind_codex_native_session()`).
+     - *Tests holding present behaviour*: `UNKNOWN` for native-session bind tests (not in `read_paths`; `test_agy_route_wiring.py` and `test_opencode_route_wiring.py` are named in [a13-4-installed-receipt-design-2793.md](a13-4-installed-receipt-design-2793.md#6-present-tests-that-pin-the-form) for route wiring).
+
+### First refusal now in an installed copy with no checkout
+
+Traced from the read source files on `main` (`e6491035`), assuming `LLMTOOL_PROJECT` is set to a registered project that allows the route and `worker-dispatch.json` allows the worker (via a local-setting `ALLOWED` row; `worker_dispatch.evaluate()` no longer refuses `WORKER_REPOSITORY_CONFIG_INVALID` on `TRUST_MISSING` in an installed copy per PR #4882):
+
+1. **Start of a Developer (`claude`, `opencode`, `agy`)**:
+   - All three routes (`task_submission_cli.py` · `run_task_claude_delegate()`, `run_task_opencode_delegate()`, and `run_task_agy_delegate()`, as well as the `opencode --background` pre-fork path in `run_task_delegate()`) pass `worker_dispatch.evaluate(...)` and reach `task_submission_cli.py` · `_developer_card_prefix()`.
+   - `_developer_card_prefix()` calls `own_repository_cards.resolve_card_root(registration.root)`.
+   - With `LLMTOOL_PROJECT` set, `own_repository_cards.py` · `resolve_card_root()` → `_verified_own_trust()` → `own_repository_trust.py` · `load_own_repository_trust()` → `trust._read_trust_bytes()` raises `TrustError('TRUST_MISSING')` (uncaught).
+   - *(If `LLMTOOL_PROJECT` were unset, `resolve_card_root()` would return `registration.root`, and `skill_ledger.pin_dispatch()` → `own_repository_cards.read_card_main_sha()` would fail and raise `SkillLedgerError('MAIN_REF_PIN_INVALID')`, which `_developer_card_prefix()` raises as `CLAUDE_SKILL_PIN_FAILED`, `OPENCODE_SKILL_PIN_FAILED`, or `AGY_SKILL_PIN_FAILED`.)*
+2. **Record of the delivery**:
+   - In `task_submission_cli.py` · `_record_skill_delivery()`:
+     - Calls `own_repository_cards.resolve_card_root(registration.root)` → `_verified_own_trust()` → `load_own_repository_trust()`, which raises `TrustError('TRUST_MISSING')`.
+     - `_record_skill_delivery()` catches `Exception` and prints `<PROVIDER>_SKILL_LEDGER_OUTCOME_UNKNOWN: LEDGER_UNREADABLE` (`CLAUDE_SKILL_LEDGER_OUTCOME_UNKNOWN: LEDGER_UNREADABLE`, `OPENCODE_SKILL_LEDGER_OUTCOME_UNKNOWN: LEDGER_UNREADABLE`, or `AGY_SKILL_LEDGER_OUTCOME_UNKNOWN: LEDGER_UNREADABLE`) to stderr and continues the run.
+3. **Binding of the native session**:
+   - In `task_submission_cli.py` · `_bind_direct_native_session()` (called by `run_task_opencode_delegate()`) and `run_task_agy_delegate()`:
+     - Calls `_bind_codex_native_session()` → `_trusted_d6_helper_source(..., source_rel='tools/llmtool/scripts/d6_worktree_lifecycle.py')` → `_dispatcher_trust_anchor()`.
+     - `_dispatcher_trust_anchor()` calls `load_own_repository_trust()`, which raises `TrustError('TRUST_MISSING')`, re-raised as `_DispatcherPreflightError('TRUST_MISSING')`.
+     - `_bind_codex_native_session()` catches `_DispatcherPreflightError` (`code.startswith('TRUST_')`) and returns `'TRUST_MISSING'`.
+     - For `opencode`, `_bind_direct_native_session()` raises `_D6SessionRefused('TRUST_MISSING')`, and `run_task_opencode_delegate()` sets `state='DEVELOPER_OUTCOME_UNKNOWN'` and `error_code='OPENCODE_D6_SESSION_REFUSED'` (exit code `1`).
+     - For `agy`, `run_task_agy_delegate()` sees `binding != 'BOUND'`, leaves `executor_native_session` as `'UNKNOWN'`, and continues to record `DEVELOPER_RESPONDED`.
+4. **Start of a Reviewer**:
+   - In `review_dispatch.py` · `dispatch_review()`, `_preflight()` → `_select_reviewer()` → `_policy()` → `worker_dispatch.evaluate()` passes when `worker-dispatch.json` allows the Reviewer.
+   - `dispatch_review()` then calls `_review_rules(repo_root)`, which calls `own_repository_rules.py` · `resolve_rules_main(repo_root)`.
+   - With `LLMTOOL_PROJECT` set, `resolve_rules_main()` calls `load_own_repository_trust()` and raises `TrustError('TRUST_MISSING')`; `_review_rules()` catches `Exception` and refuses with `REVIEW_RULES_MAIN_UNREADABLE`.
+5. **Debug run**:
+   - In `high_debug.py` · `run_high_debug()`, `worker_dispatch.evaluate(worker_key, None, task_id)` passes when `worker-dispatch.json` allows the Debug worker.
+   - With `LLMTOOL_PROJECT` set (`selected_project is not None`), `run_high_debug()` calls `_debug_rules(repo_root)`, which calls `own_repository_rules.py` · `resolve_rules_main(repo_root)` → `load_own_repository_trust()` → `TrustError('TRUST_MISSING')`.
+   - `_debug_rules()` catches `Exception` and refuses with `HIGH_DEBUG_RULES_MAIN_UNREADABLE`.
+
+This section applies where it differs from the text above.
