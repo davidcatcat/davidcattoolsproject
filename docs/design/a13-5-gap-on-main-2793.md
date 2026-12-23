@@ -183,7 +183,8 @@ recommended (recorded on issue 2793, comment 7958670100):
 3. **Question 3 — Partly answered, partly open:** the home LLM (`gw-agent`) is
    not offered to others in version 1 and stays paused. **Still open:** the
    source of the sign-in settings for `opencode` and `agy`, which is a
-   technical point of the Advisor.
+   technical point of the Advisor; this part is settled now, see point 6 of
+   the section State on main, 2026-12-23.
 4. **Question 4 — Settled without a new answer:** remote hosts are shown for
    one CLI, by the A13.5 row of the Roadmap.
 
@@ -220,14 +221,28 @@ Where it differs from the text above, this section applies.
 
 ## Questions only the Owner can answer
 
+All four questions are answered — the answers of the Owner, 2026-12-23, record
+each one — and this text is kept as the record of what was asked.
+
 1. In single-AI mode, may a same-family Reviewer also perform the security
    review of rule files, or must rule-file security review remain cross-family?
+   **Note:** answered by the Owner on 2026-12-23, yes in a user's own
+   project, marked as same-AI; in llmtool's own repository a different AI
+   stays necessary.
 2. Should `worker_dispatch._parse_policy` continue to require `decided_by`
    Owner and repository issue/PR evidence URLs for an independent user's local
    `worker-dispatch.json`, or should a user-owned dispatch format be accepted?
+   **Note:** answered by the Owner on 2026-12-23, users may allow their own
+   Workers in their local settings without a link, and all starts paused.
 3. Which configuration source is authoritative for a new user's `opencode` and
    `agy` credentials (`config.yaml` vs `places.json`), and is `gw-agent`
    in scope for independent users or `PAUSED` by default?
+   **Note:** the home LLM is not offered to others in version 1 and stays
+   paused, answered by the Owner on 2026-12-23; the source of the sign-in for
+   `opencode` and `agy` is settled by the Advisor in the page
+   [a13-5-signin-sources-2793.md](a13-5-signin-sources-2793.md) in the same
+   folder, linked there.
 4. For A13.5 exit evidence, must a remote-host run with more than one place and
    a second host be shown for every Developer CLI, or is showing it for one CLI
    enough?
+   **Note:** settled without a new answer, remote hosts are shown for one CLI.
