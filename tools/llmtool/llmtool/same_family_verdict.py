@@ -22,13 +22,22 @@ A same-family security verdict comes here only for a Task of a user's own
 project (#2793, Owner decision of 2026-12-23). ``security_allowed`` is the one
 answer to whether it may count; the Reviewer selection, the label line of the
 prompt and the reading of the verdict (``security_review``) all ask it. It
-needs all of these: the Task's record names a project; that project's
-repository is not the one llmtool trusts as its own; single-AI mode is on; and
-no allowed Reviewer of another family exists. The verdict must also carry the
-label of a formal verdict, at the same place. For a Task of llmtool's own
-repository, also when that repository is registered as a project, a
-same-family security verdict is refused in either mode, as is anything that
-cannot be read.
+needs all of these: the Task belongs to a user's own project
+(``own_project_of_user``); single-AI mode is on; and no allowed Reviewer of
+another family exists. The verdict must also carry the label of a formal
+verdict, at the same place.
+
+A Task belongs to a user's own project when its record names the selected
+project and that project is not llmtool's own repository. llmtool's own trust
+file says which repository that is, in every layout. An installed copy usually
+has no such file: when the dispatch gate (``worker_dispatch``) finds both an
+installed copy and a missing file, the project counts as the user's own unless
+its folder is, holds or lies in the folder of the running llmtool. In a source
+checkout a missing file is a no. A file that exists but cannot be used, or
+that lies in an unsafe folder, is a no everywhere. So for a Task of llmtool's
+own repository, also when that repository is registered as a project where the
+file exists, a same-family security verdict is refused in either mode, as is
+anything that cannot be read.
 
 The callers load this module where they use it, never at their own import, so
 no loading cycle arises with the family modules it builds on.
@@ -57,23 +66,45 @@ _POLICY_UNREAD = frozenset((
     'WORKER_POLICY_CHANGED', 'WORKER_POLICY_INVALID', 'WORKER_POLICY_MISSING'))
 
 
-def _own_project_of_user(task):
-    """True when ``task`` names the selected project and it is not llmtool's repository.
+def _apart_from_running_copy(project):
+    """True when the installed copy has no own trust file and ``project`` lies apart from it.
 
-    The project's identity is its registered trust and llmtool's is its own
-    trust.json, never the Task or a worktree. GitHub compares names without
-    case. An unreadable trust raises; the caller answers no.
+    The dispatch gate answers both questions, installed copy and missing file:
+    only then has it no reference patterns. For a source checkout or a trust
+    file that cannot be used it raises.
+    """
+    from . import trust, worker_dispatch
+    if worker_dispatch._reference_patterns_for_layout() is not None:
+        return False
+    running = os.path.dirname(os.path.realpath(worker_dispatch.__file__))
+    return not trust._overlap(os.path.realpath(project.canonical_root), running)
+
+
+def own_project_of_user(task):
+    """The one answer: does ``task`` belong to a user's own project.
+
+    True when it names the selected project and that is not llmtool's
+    repository, as the module text says. The project's identity is its
+    registered trust and llmtool's is its own trust.json, never the Task or a
+    worktree. GitHub compares names without case. Anything that cannot be read
+    is False.
     """
     key = task.get('project_id') if type(task) is dict else None
     if type(key) is not str or not key:
         return False
     from . import own_repository_trust, trust
-    project = trust.load_trust()
-    if project.project_id != key:
+    try:
+        project = trust.load_trust()
+        if project.project_id != key:
+            return False
+        try:
+            own = own_repository_trust.load_own_repository_trust()
+        except trust.TrustError:
+            return _apart_from_running_copy(project)
+        return (project.repository['slug'].lower() != own.repository['slug'].lower() and
+                os.path.realpath(project.canonical_root) != os.path.realpath(own.canonical_root))
+    except Exception:
         return False
-    own = own_repository_trust.load_own_repository_trust()
-    return (project.repository['slug'].lower() != own.repository['slug'].lower() and
-            os.path.realpath(project.canonical_root) != os.path.realpath(own.canonical_root))
 
 
 def _no_other_family_allowed(task, families):
@@ -100,7 +131,7 @@ def security_allowed(task, families, key):
     """
     try:
         return (single_ai_mode.same_family_allowed(families, key) and
-                _own_project_of_user(task) and
+                own_project_of_user(task) and
                 _no_other_family_allowed(task, families))
     except Exception:
         return False
