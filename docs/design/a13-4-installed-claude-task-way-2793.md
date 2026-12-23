@@ -198,6 +198,22 @@ stopped earlier (step 8); another Developer could bring a file under
 [Optional user settings](../guides/optional-user-settings.md) says that a needed
 one stays needed. The code goes on where the guide says it stops.
 
+## Decisions of 2026-12-23
+
+These repairs are decided and not all merged.
+
+- **N1:** the first run uses a Mac; a boundary for Linux is not planned for
+  version 1.
+- **N2, N3, N4, N5 and N9:** the run sheet and the guides are corrected; for N4
+  setup gets an optional field, and for N5 the end of a Task accepts the stored
+  merge as evidence.
+- **N6:** `sensitive-paths.json` is not packed, because it is about llmtool's
+  own files; for a user's own project only `AGENTS.md`, `CLAUDE.md` and files
+  under `.claude/skills/` ask for a security review.
+- **Gap without a stop:** the code will follow the guide, so llmtool does not
+  merge a change of such a file without its security review.
+- **N7 and N8:** repaired after the first run, which touches no such file.
+
 ## 2. The three known stops
 
 Their pull requests were not read here, only the code at the source above.
@@ -205,8 +221,8 @@ Their pull requests were not read here, only the code at the source above.
 | Pull request | Step | What stops |
 | --- | --- | --- |
 | 4942 | Worktree, and again at the end | `scripts/d6_worktree_lifecycle.py` `_llmtool_modules()` looks for the package one folder too deep in the packed tree, so the script does not find its modules. It then cannot tell that it is installed, asks for llmtool's own trust file and stops with `TRUST_MISSING`. |
-| 4946 | Start | The role cards need a checkout: `task_submission_cli.py` `_developer_card_prefix()` calls `own_repository_cards.py` `resolve_card_root()`; stops with `TRUST_MISSING`. |
-| 4947 | Commit | `task_advance.py` `_record_d6_result()` loads the worktree script from its place in a checkout; stops with `PUBLISH_RESULT_RECORD_FAILED`. |
+| 4947 | Start | The role cards need a checkout: `task_submission_cli.py` `_developer_card_prefix()` calls `own_repository_cards.py` `resolve_card_root()`; stops with `TRUST_MISSING`. This is only the first part; two more parts follow under issue 2793. |
+| 4946 | Commit | `task_advance.py` `_record_d6_result()` loads the worktree script from its place in a checkout; stops with `PUBLISH_RESULT_RECORD_FAILED`. |
 
 ## 3. The way, step by step
 
@@ -240,15 +256,15 @@ then `run_task_claude_delegate()`:
 | `developer_place_selection.py` `select()` | `places.json` and `deployment.json`, which setup can write | **works** for the own machine |
 | `shutil.which('claude')` in `run_task_claude_delegate()` | the program `claude` on `PATH` | **works** when it is installed; otherwise stops without a code, `Claude executable is unavailable` |
 | `_claude_mac_write_boundary()` | `/usr/bin/sandbox-exec` | **works** on macOS; on Linux **stops with `BLOCKED_WRITE_ISOLATION`** (N1) |
-| `_developer_card_prefix()` | a checkout and Git history of llmtool | **stops with `TRUST_MISSING`** (known, 4946) |
+| `_developer_card_prefix()` | a checkout and Git history of llmtool | **stops with `TRUST_MISSING`** (known, 4947) |
 | the run of `claude` itself | the user's sign-in and the boundary of the system | **UNKNOWN**: whether the installed `claude` version runs inside the boundary, and whether it gets a command tool, is decided by the run and not by the code |
 
 ### Step 2. The Developer's answer
 
 | File and function | Reads | Mark |
 | --- | --- | --- |
-| `task_submission_cli.py` `_record_skill_delivery()` | the same checkout as the cards | does not stop; prints `CLAUDE_SKILL_LEDGER_OUTCOME_UNKNOWN` (belongs to 4946) |
-| `run_task_direct_result_event()`, `skill_gate.py` `check_completion()` | the record of the delivered cards | **UNKNOWN** after 4946: a card pin without a delivery record stops with `SKILL_DELIVERY_RECEIPT_MISSING`; what 4946 records was not read |
+| `task_submission_cli.py` `_record_skill_delivery()` | the same checkout as the cards | does not stop; prints `CLAUDE_SKILL_LEDGER_OUTCOME_UNKNOWN` (belongs to 4947) |
+| `run_task_direct_result_event()`, `skill_gate.py` `check_completion()` | the record of the delivered cards | **UNKNOWN** after 4947: a card pin without a delivery record stops with `SKILL_DELIVERY_RECEIPT_MISSING`; what 4947 records was not read |
 | `_direct_result_tests()` | nothing of llmtool | **stops with `PROJECT_TESTS_NOT_WIRED`** in the callback, in a checkout too |
 
 The last line ends only the callback. The Developer stays
@@ -269,7 +285,7 @@ recorded (N9).
 | `_publish_base_commits()` | `main` of the project as GitHub has it | **stops with `PUBLISH_BINDING_UNAVAILABLE`** when it moved (N9); otherwise **works** |
 | `developer_diff_screen.py` `developer_diff_sensitive()` | no file beside the source | **works** |
 | `_publish_task()`, commit | nothing of llmtool | **works** |
-| `_record_d6_result()` | the worktree script, in the place of a checkout | **stops with `PUBLISH_RESULT_RECORD_FAILED`** (known, 4947) |
+| `_record_d6_result()` | the worktree script, in the place of a checkout | **stops with `PUBLISH_RESULT_RECORD_FAILED`** (known, 4946) |
 | `scripts/d6_worktree_lifecycle.py` `_record_project_result()` | `policy.json`, packed | **works** |
 
 ### Step 4. Local checks
