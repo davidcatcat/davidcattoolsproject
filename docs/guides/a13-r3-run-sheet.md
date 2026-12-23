@@ -4,7 +4,7 @@
 
 ## Prepared before the start
 
-- A clean user account on a supported platform (macOS Intel/ARM or Linux `x86_64`/ARM64; macOS is not yet verified), with home `<home>` and no original repository checkout there. Use a per-user install prefix `<home>/<prefix>` inside that home, with no administrator rights.
+- A clean user account on a supported platform (macOS Intel/ARM or Linux `x86_64`/ARM64; R1 ran on macOS on an Intel machine from the install to a merge, on Linux ARM64 run 5 and run 6 phase A showed install and setup but no Task, and Linux `x86_64` and macOS on ARM have no recorded real run yet), with home `<home>` and no original repository checkout there. Use a per-user install prefix `<home>/<prefix>` inside that home, with no administrator rights.
 - Python 3.9 or newer, Node.js 20 or newer and npm on `PATH` (the package manifest requires Node.js `>=20`; clean-machine prerequisites are in [the clean-machine check guide](./a13-4-clean-machine-check.md#rules-before-you-start)).
 - A source checkout of `llmtool` outside `<home>` at exact full commits `<old-commit>` and `<new-commit>`, and a PyYAML 6 source archive `<pyyaml-archive>` with the sha256 `<pyyaml-sha256>` published for that archive. No account, host or private path from the run enters the record.
 - An authorized external repository `<repo>` and the GitHub sign-in it needs, **Person at a terminal**, prepared as [the install guide describes](./a13-install-guide-draft.md#set-up-your-github-logins-and-ai-sign-in). Prepare a strict JSON `<user-config-file>` with synthetic values as in [clean-machine Step 2a](./a13-4-clean-machine-check.md#2a-preview-the-plan---plan), a synthetic project key `<project-key>`, and a strict JSON `<project-config-file>` for that key as in [install guide Step 6](./a13-install-guide-draft.md#step-6-register-a-project). Use the home-default configuration directory `<home>/.config/llmtool` (do not set `XDG_CONFIG_HOME`) so the restore project-list rule below can apply.
@@ -12,12 +12,152 @@
   1. An `ssh` place in `<home>/.config/llmtool/places.json` (`place_catalogue.py` `read_place_catalogue`), which `llmtool setup` can write from the `places` section of `<user-config-file>` (`user_config_places_plan.py` `plan_extra_files`, `place_catalogue.py` `check_planned_catalogue`; an `ssh` place requires `id`, `kind: "ssh"`, `host`, `user`, `repo_path`, `python`, `capacity`, `routes`).
   2. An entry for `<project-key>` in `<home>/.config/llmtool/remote-checks.json`, which `llmtool setup` can write from the optional `remote_checks` section of `<user-config-file>` (`user_config_places_plan.py` `plan_extra_files`, `remote_check_setting.py` `check_planned_remote_checks`) or the user writes by hand as a regular non-symlink file owned by the user with mode `0600` (`remote_check_setting.py` `read_remote_check_setting`; `llmtool doctor` reports the optional `remote_checks` component through `remote_check_setting.py` `check_remote_check_setting_readonly`): a JSON object mapping `<project-key>` to `{"place_id": "<ssh-place-id>", "repo_path": "<host-repo-path>"}` (see [remote-checks.json](./optional-user-settings.md#remote-checksjson-which-ssh-host-runs-a-projects-remote-checks)).
 - Before the run, the SSH host must have: SSH access for a non-root login user with `BatchMode=yes` (keys kept where the user's SSH keeps them), `python3` (supporting `-I -X utf8 -`), `git` with the project's repository at `<host-repo-path>` able to provide or fetch from `origin` the exact 40-character published commit, writable `/tmp` for the temporary directory `/tmp/llmtool-run-dir.<32 hex>`, and any executable needed by the declared `remote` check `command` on `/usr/bin:/bin:/usr/sbin:/sbin` or by absolute path (`remote_run_dir.py` `prepare`, `remote_check_runner.py` `run_remote_check`).
-- In `<project-config-file>`, the project declares a check with mode `remote` in `checks` as an object with `"name": "<check-name>"`, `"mode": "remote"`, and `"command": ["<prog>", ...]` (a non-empty list of non-empty strings, with no `github_check`; `required` may be omitted or `true`; `project_checks.py` `validate_project_checks`). For the Task flow in Step 2, `permissions` must set `worktree_write`, `branch_push`, `pull_request_write`, and `merge` to `true`, `data_class` and `allowed_providers` must allow the chosen Developer route, and the user needs an AI CLI sign-in, `developer-routes.json`, and (if skipping formal review) `<home>/.config/llmtool/formal-review.json` set to `{"formal_review": "not_required"}` ([Your first project Task](./a13-first-project-task.md)).
+- In `<project-config-file>`, the project declares a check with mode `remote` in `checks` as an object with `"name": "<check-name>"`, `"mode": "remote"`, and `"command": ["<prog>", ...]` (a non-empty list of non-empty strings, with no `github_check`; `required` may be omitted or `true`; `project_checks.py` `validate_project_checks`). For the Task flow in Step 2, `permissions` must set `worktree_write`, `branch_push`, `pull_request_write`, and `merge` to `true`, `data_class` and `allowed_providers` must allow the chosen Developer route, and R1 showed that all of the following are needed before the first Task:
+  - A sign-in of the AI (`claude auth login` and `claude auth status` with `CLAUDE_CONFIG_DIR` on a private `0700` folder) in the account of the run, and its entry in `<home>/.config/llmtool/config.yaml` (`accounts.<name>.kind: claude`, `config_dir`, and `roles.claude-developer.account`; `user_config_claude_plan.py` `check_section`, `planned_document`, `role_config.py` `resolve_role`). `llmtool setup` writes `config.yaml` from `claude_account` when `config.yaml` is absent; if `config.yaml` already exists and does not match, `setup` refuses with `USER_CONFIG_PLAN_CLAUDE_ENTRY_BY_HAND` and the entry is added by hand.
+  - One Worker allowed (`claude-developer` set to `"ALLOWED"` with `"decided_by": "User"` and `"evidence": "local-setting"` in `<home>/.config/llmtool/worker-dispatch.json`).
+  - A PM session started in `<project-checkout>` with `CLAUDE_CONFIG_DIR` set (or `--pm-session-id` / `CLAUDE_CODE_SESSION_ID` via `pm_caller.py` `resolve_caller_session`; [Your first project Task](./a13-first-project-task.md)).
+  - Local check programs named by their full path (for example `"/bin/echo"`), because local checks run with an empty caller environment and a short fixed search path (`project_check_step.py` `run_project_local_check`).
+  - `developer-routes.json`, and (if skipping formal review) `<home>/.config/llmtool/formal-review.json` set to `{"formal_review": "not_required"}` ([Your first project Task](./a13-first-project-task.md)).
 - An unfinished Task record is needed to show that update, restore and uninstall keep an unfinished Task. If the project already has one, note its record path and name as `<task-record>` before Step 3. The read pages show no command that creates an unfinished Task without running a real Issue; if none is present, record it as `absent` throughout and state that this preservation check was not exercised (**UNKNOWN**).
+
+**Prepared setup input (`user-config-r3.json`, synthetic values only):**
+
+Accepted by `user_config_plan.py` (`INPUT_DECLARATION`, `build_user_config_plan`), `user_config_places_plan.py` (`plan_extra_files`), `place_catalogue.py` (`check_planned_catalogue`), `deployment_setting.py` (`check_planned_deployment`), `remote_check_setting.py` (`check_planned_remote_checks`), and `user_config_claude_plan.py` (`check_section`, `planned_document`). It configures a `local` place, one `ssh` place (`remote-build`), a `deployment` that names only `local` for `claude-developer` with no `commands` entry there (because the Developer is Claude on the user's own machine and `deployment_setting.py` `command_ability` refuses local Claude commands), and the `remote_checks` section. All names, hosts, paths, and accounts are made up. The `config_dir` folder must exist with mode `0700` and be signed in before `--plan`.
+
+```json
+{
+  "schema_version": 1,
+  "repository": {
+    "slug": "example-org/example-repo",
+    "dispatch_issue": 1,
+    "dispatch_evidence_pr": 1
+  },
+  "policy": {
+    "evidence_ref": "https://github.com/example-org/example-repo/issues/1",
+    "decided_at": "2026-12-19"
+  },
+  "developer_routes": {
+    "agy": {
+      "default_model": "gemini-2.5-pro",
+      "default_effort": "low"
+    },
+    "claude": {
+      "default_model": "claude-example",
+      "default_effort": "medium"
+    }
+  },
+  "single_ai_mode": true,
+  "formal_review": "not_required",
+  "places": {
+    "places": [
+      {
+        "id": "local",
+        "kind": "local",
+        "capacity": 1,
+        "routes": {
+          "claude": {
+            "executable": "/usr/local/bin/claude",
+            "signin": "/path/to/private/claude-config",
+            "confinement": "place"
+          }
+        }
+      },
+      {
+        "id": "remote-build",
+        "kind": "ssh",
+        "host": "build.example.invalid",
+        "user": "example-runner",
+        "repo_path": "/srv/example-repo",
+        "python": "/usr/bin/python3",
+        "capacity": 1,
+        "routes": {
+          "claude": {
+            "executable": "/usr/local/bin/claude",
+            "signin": "/home/example-runner/.claude",
+            "confinement": "place"
+          }
+        }
+      }
+    ]
+  },
+  "deployment": {
+    "roles": {
+      "claude-developer": {
+        "places": ["local"]
+      }
+    },
+    "tests": {
+      "exact_head": ["local"],
+      "local_risk_acknowledged": true
+    }
+  },
+  "remote_checks": {
+    "example-project": {
+      "place_id": "remote-build",
+      "repo_path": "/srv/example-repo"
+    }
+  },
+  "claude_account": {
+    "config_dir": "/path/to/private/claude-config",
+    "roles": ["claude-developer", "claude-reviewer"]
+  }
+}
+```
+
+**Prepared project file (`project-config-r3.json`, synthetic values only):**
+
+Accepted by `project_register_plan.py` (`build_register_plan`), `project_trust_schema.py` (`validate_project_trust`), and `project_checks.py` (`validate_project_checks`). It declares one `local` check that passes (using a full path because local checks have a short fixed search path) and one `remote` check. All names, paths, and accounts are made up; the three root folders must exist on disk with mode `0700` and `tasks_root` inside `workspace_root`.
+
+```json
+{
+  "canonical_root": "/path/to/example-repo",
+  "workspace_root": "/path/to/example-workspace",
+  "tasks_root": "/path/to/example-workspace/tasks",
+  "repository": {
+    "slug": "example-org/example-repo",
+    "allowed_origins": [
+      "git@github.com:example-org/example-repo.git",
+      "https://github.com/example-org/example-repo.git"
+    ]
+  },
+  "target_branch": "main",
+  "github_identity": {
+    "login": "example-ai",
+    "user_id": 123456
+  },
+  "permissions": {
+    "worktree_write": true,
+    "branch_push": true,
+    "pull_request_write": true,
+    "issue_write": true,
+    "merge": true
+  },
+  "ci_trust": null,
+  "checks": [
+    {
+      "name": "example-local-check",
+      "mode": "local",
+      "command": ["/bin/echo", "ok"]
+    },
+    {
+      "name": "example-remote-check",
+      "mode": "remote",
+      "command": ["/bin/echo", "ok"]
+    }
+  ],
+  "tools": {
+    "git": null,
+    "gh_path": null,
+    "lsof": null
+  },
+  "data_class": "INTERNAL",
+  "allowed_providers": ["claude"]
+}
+```
 
 ### Two packages with different versions, without publication
 
-Choose or prepare two commits of `llmtool` whose `tools/llmtool/npm/package.json` declare two different package versions. On `main` the checked-in manifest is `llmtool-placeholder` at `0.0.0-placeholder` with `"private": true`; no two commits or versions for this run are named in the read files, so the exact pair and its versions are **UNKNOWN** until chosen. To let `llmtool uninstall-report` also tell the two apart, give them distinct matching versions in `pyproject.toml` (`llmtool version:` comes from the packed `pyproject.toml`); otherwise use the package's own `python/install-metadata.json` described below.
+Choose or prepare two commits of `llmtool` whose `tools/llmtool/npm/package.json` declare two different package versions. Each of the two package versions (`<old-version>` for the older package and `<new-version>` for the newer package) is chosen for this local run only and is never published. On `main` the checked-in manifest is `llmtool-placeholder` at `0.0.0-placeholder` with `"private": true`; no two commits or versions for this run are named in the read files, so the exact pair and its versions are **UNKNOWN** until chosen. To let `llmtool uninstall-report` also tell the two apart, give them distinct matching versions in `pyproject.toml` (`llmtool version:` comes from the packed `pyproject.toml`); otherwise use the package's own `python/install-metadata.json` described below.
 
 Build and pack the older package from `<old-commit>` into an empty `<old-tree>` outside the repository, using that commit's `tools/llmtool/npm` launcher files:
 
@@ -134,7 +274,7 @@ Repeat `LLMTOOL_PROJECT=<project-key> llmtool task advance <task-id>` after each
 - `task delegate` prints `"developer"` with `"state":"DEVELOPER_RESPONDED"` (in project mode, the direct result may exit `1` with `PROJECT_TESTS_NOT_WIRED`; the Task continues with `task advance`).
 - `task advance --plan` prints JSON with `"plan":true` and `"step"` (for example `"PUBLISH"`, `"DISPATCH_REVIEW"`, `"PROJECT_MERGED"`); remote checks do not run under `--plan`.
 - The first real `task advance` runs `PUBLISH`, runs any `local` checks before push, pushes the branch, opens a PR, and returns `"pr":<pr-number>` and `"head":"<head-sha>"`.
-- The merge-step `task advance` verifies the open PR on GitHub, runs declared `remote` checks in declaration order on the SSH host at `<head-sha>`, dispatches/checks formal review if `formal-review.json` requires it, and merges, returning `"step":"PROJECT_MERGED"`, `"next":"PROJECT_MERGE_DONE"`, and `"result":{"pr":<pr-number>,"head":"<head-sha>","merge_sha":"<merge-sha>"}`.
+- The merge-step `task advance` verifies the open PR on GitHub, runs declared `remote` checks in declaration order on the SSH host at `<head-sha>`, dispatches/checks formal review if `formal-review.json` requires it, and merges, returning `"step":"PROJECT_MERGED"`, `"next":"PROJECT_MERGE_DONE"`, and `"result":{"pr":<pr-number>,"head":"<head-sha>","merge_sha":"<merge-sha>"}`. A finished Task of a project ends `task advance` with exit `0` (returning `"step":"PROJECT_MERGE_DONE"`).
 - `task worktree-second-look --execute` prints JSON with `"deleted"` listing `<worktree-name>`.
 
 **Refusals that can stop the step:**
