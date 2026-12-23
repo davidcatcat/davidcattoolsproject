@@ -103,7 +103,7 @@ project from the list**, plus cross-project, full-host and review refusals
 ## R3 — Remote test back end, update, rollback and uninstall
 
 Covers: remote test back end; npm update, rollback (including an interrupted
-upgrade) and uninstall.
+upgrade) and uninstall. Run sheet: [A13.7 R3 run sheet](../guides/a13-r3-run-sheet.md).
 
 ### What must be there before
 
