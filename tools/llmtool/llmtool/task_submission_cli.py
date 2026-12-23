@@ -9006,6 +9006,30 @@ def _package_role_cards(task, route, label):
     return built
 
 
+def _moved_package_pin_error(task, route, label):
+    """Return the CARD_SOURCE_CHANGED refusal of a run pinned to a package, or None.
+
+    Asked only when a source checkout cannot resolve its card root (#2793): an
+    installed copy needs no trust file, so a run moved from one must not be
+    refused for the missing file. Only a run that already has a pin goes to
+    pin_dispatch(), which then reads no main and appends nothing. No pin, a
+    commit pin and a ledger that cannot be read give None.
+    """
+    key = (task['task_id'], task['run_id'], route)
+    try:
+        status = skill_ledger.run_delivery_status(*key)
+        # A receipt, also a revoked one, is written only under its run's pin.
+        if (status['status'] != skill_ledger.STATUS_VERIFIED and
+                status['reason'] not in (skill_ledger.DELIVERY_RECEIPT_MISSING,
+                                         skill_ledger.DELIVERY_REVOKED)):
+            return None
+        skill_ledger.pin_dispatch(*key)
+    except Exception as exc:
+        if getattr(exc, 'skill_ledger_code', None) == skill_ledger.CARD_SOURCE_CHANGED:
+            return _skill_pin_error(label, skill_ledger.CARD_SOURCE_CHANGED)
+    return None
+
+
 def _developer_card_prefix(task, registration, provider):
     """Pin main for this run and return (prefix, prefix_sha256) of its cards.
 
@@ -9025,7 +9049,9 @@ def _developer_card_prefix(task, registration, provider):
     selected is PROJECT_SELECTION_MISMATCH, before the pin or any Git.
     #2793: in a verified installed copy the package is pinned in place of main
     and the cards come from it (_package_role_cards()); a package in doubt is
-    <PROVIDER>_SKILL_PIN_FAILED with its fixed code.
+    <PROVIDER>_SKILL_PIN_FAILED with its fixed code. A run pinned to a package
+    and started again from a checkout is CARD_SOURCE_CHANGED, also when that
+    checkout's card root cannot be resolved (_moved_package_pin_error()).
     """
     _check_card_project_selection(task)
     route = _SKILL_CARD_ROUTES[provider]
@@ -9036,7 +9062,13 @@ def _developer_card_prefix(task, registration, provider):
         raise _skill_pin_error(label, _package_code(exc)) from None
     if package is not None:
         return _screened_card_prefix(_package_role_cards(task, route, label), label)
-    cards_root = own_repository_cards.resolve_card_root(registration.root)
+    try:
+        cards_root = own_repository_cards.resolve_card_root(registration.root)
+    except Exception:
+        moved = _moved_package_pin_error(task, route, label)
+        if moved is not None:
+            raise moved from None
+        raise
     try:
         pinned = skill_ledger.pin_dispatch(task['task_id'], task['run_id'], route)
     except Exception as exc:

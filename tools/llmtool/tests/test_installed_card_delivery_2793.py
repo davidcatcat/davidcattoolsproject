@@ -23,9 +23,9 @@ from test_card_source_2793 import CARDS, PackedTreeCase
 from test_project_card_selection_4478 import (HEAD, PROJECT_RECORD, ROUTES, _selection,
                                               _Store, _task)
 
-from llmtool import (card_source, own_repository_cards, own_repository_trust, skill_gate,
-                     skill_ledger, skill_manifest, source_freshness, task_completion,
-                     task_submission_cli as cli, trust)
+from llmtool import (card_source, own_repository_cards, own_repository_rules,
+                     own_repository_trust, skill_gate, skill_ledger, skill_manifest,
+                     source_freshness, task_completion, task_submission_cli as cli, trust)
 from llmtool.errors import LLMToolError
 from llmtool.opencode_direct_developer import DirectResult
 
@@ -44,6 +44,9 @@ PACKAGE_NEXT = ('; next: record a new Task that continues this one, or put the p
                 'package version back')
 SOURCE_NEXT = ('; next: record a new Task that continues this one, or go back to the copy '
                'of llmtool that pinned it')
+# The real trust check and its loader, kept before setUp puts mocks in place.
+VERIFIED_OWN_TRUST = own_repository_cards._verified_own_trust
+LOAD_OWN_TRUST = own_repository_trust.load_own_repository_trust
 
 
 class InstalledCardDeliveryTests(PackedTreeCase):
@@ -177,19 +180,40 @@ class InstalledCardDeliveryTests(PackedTreeCase):
                     cli.run_task_agy_delegate(args, store=store, route_runner=direct_run)
                 else:
                     cli.run_task_claude_delegate(args, store=store, route_runner=direct_run)
-            except LLMToolError as exc:
+            except (LLMToolError, trust.TrustError) as exc:
                 error = exc
         return SimpleNamespace(store=store, prompts=prompts, error=error,
                                stderr=stderr.getvalue())
 
+    @contextlib.contextmanager
+    def checkout_without_trust_file(self):
+        """Run from a checkout whose real trust check finds no trust file."""
+        self.run_from_checkout()
+        home = self.base / 'home-without-trust'
+        home.mkdir(mode=0o700, exist_ok=True)
+
+        def load():
+            return LOAD_OWN_TRUST(home=str(home), _allow_root=os.geteuid() == 0)
+
+        with patch.object(own_repository_cards, '_verified_own_trust', VERIFIED_OWN_TRUST), \
+                patch.object(own_repository_cards, 'load_own_repository_trust', load), \
+                patch.object(own_repository_rules, '_read_own_main_sha') as read_main:
+            yield
+        read_main.assert_not_called()
+
     def assert_refused(self, route, message, **kwargs):
+        """A pre-launch refusal of llmtool's own with message, and nothing started."""
+        error = self.assert_not_started(route, message, **kwargs)
+        self.assertTrue(error.prelaunch_refusal)
+        return error
+
+    def assert_not_started(self, route, message, **kwargs):
         """The start refuses with message, before any Task write, row or provider run."""
         before = self.path.read_bytes() if self.path.exists() else None
         task = _task(route, 'alpha')
         run = self.start(route, **kwargs)
         self.assertIsNotNone(run.error)
         self.assertEqual(str(run.error), message)
-        self.assertTrue(run.error.prelaunch_refusal)
         self.assertEqual((run.store.writes, run.store.task), (0, task))
         self.assertEqual(run.prompts, [])
         self.assertEqual(self.path.read_bytes() if self.path.exists() else None, before)
@@ -283,11 +307,35 @@ class InstalledCardDeliveryTests(PackedTreeCase):
                 self.fresh_ledger()
                 self.run_from(tree)
                 self.assertIsNone(self.start(route).error)
-                self.run_from_checkout()
-                with patch.object(own_repository_cards, '_verified_own_trust',
-                                  return_value=SimpleNamespace(canonical_root='/own')):
-                    self.assert_refused(
+                with self.checkout_without_trust_file():
+                    error = self.assert_refused(
                         route, route.upper() + pinned + 'CARD_SOURCE_CHANGED' + SOURCE_NEXT)
+                self.assertEqual(error.code, route.upper() + '_SKILL_PIN_FAILED')
+        self.assert_nothing_outside()
+
+    def test_checkout_without_a_package_pin_keeps_the_refusal_of_the_trust_check(self):
+        def no_pin(_route):
+            pass
+
+        def commit_pin(route):
+            skill_ledger._append_new(skill_ledger._pin_row(
+                'a' * 32, 'b' * 32, cli._SKILL_CARD_ROUTES[route], {'base_commit': COMMIT}))
+
+        def unreadable(_route):
+            self.path.write_bytes(b'not a row\n')
+            self.path.chmod(0o600)
+
+        for route in ROUTES:
+            for prepare, judged in ((no_pin, 0), (commit_pin, 1), (unreadable, 0)):
+                with self.subTest(route=route, case=prepare.__name__):
+                    self.fresh_ledger()
+                    prepare(route)
+                    with self.checkout_without_trust_file(), patch.object(
+                            skill_ledger, 'pin_dispatch',
+                            side_effect=skill_ledger.pin_dispatch) as pin:
+                        error = self.assert_not_started(route, 'TRUST_MISSING')
+                    self.assertIs(type(error), trust.TrustError)
+                    self.assertEqual(pin.call_count, judged)
         self.assert_nothing_outside()
 
     def test_package_in_doubt_refuses_the_start_whatever_the_environment_says(self):
