@@ -19,7 +19,9 @@ GITHUB = {'name': 'ci', 'mode': 'github', 'github_check': 'synthetic-code-check'
 
 class DeclaredChecksTests(unittest.TestCase):
     def load(self, document, *, mismatch=False):
-        raw = json.dumps(dict(document, target_branch='main')).encode()
+        raw = json.dumps(dict(
+            {'github_identity': {'login': 'fixture-ai', 'user_id': 1}},
+            **document, target_branch='main')).encode()
         digest = hashlib.sha256(raw).hexdigest()
         source = project_files_read.ProjectTrustRead(raw, digest)
         with tempfile.TemporaryDirectory() as root:
@@ -34,6 +36,8 @@ class DeclaredChecksTests(unittest.TestCase):
                       'task_contract': {'test_commands': [{'argv': other['command']}]}}
             with mock.patch.dict(os.environ, {trust.PROJECT_ENV: 'sample'}), \
                     mock.patch.object(trust, 'load_trust', return_value=config), \
+                    mock.patch.object(task_advance.github_identity, 'ai_login',
+                                      return_value='fixture-ai'), \
                     mock.patch.object(project_files_read, 'read_project_trust',
                                       return_value=source) as read:
                 project = task_advance._project_mode(record)

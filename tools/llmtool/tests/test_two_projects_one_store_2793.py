@@ -25,7 +25,7 @@ import review_trust_fixture
 import test_project_active_selection_2793 as selection_fixture
 import test_trust
 import worker_policy_fixture
-from llmtool import (project_check_store, project_publish, task_completion,
+from llmtool import (github_identity, project_check_store, project_publish, task_completion,
                      task_submission_cli as cli, trust)
 from llmtool.errors import LLMToolError
 from llmtool.local_check_runner import STATUS_EXITED, LocalCheckResult, StreamDigest
@@ -64,6 +64,8 @@ class TwoProjectsOneStoreTests(test_trust.TrustFixture, unittest.TestCase):
         # The machine setting a user writes when no formal review is required.
         setting = self.trust_dir / 'formal-review.json'
         setting.write_text('{"formal_review": "not_required"}', encoding='utf-8')
+        self.enterContext(mock.patch.object(
+            github_identity, 'ai_login', return_value='example'))
         self.stand_ins()
         self.projects = {}
         self.worktrees = {key: self.add_project(key) for key in ('alpha', 'beta')}
