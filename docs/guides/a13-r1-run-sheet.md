@@ -270,6 +270,31 @@ and 5; [install guide draft](a13-install-guide-draft.md), "Step 4: Run
 `llmtool doctor`", "Step 5: Run `llmtool setup`" and "Choose models and roles
 after setup".
 
+**Folder rights first.** On many Linux systems a new folder may be written
+to by the user's group. llmtool refuses each existing folder between the home
+and its own folders that the group or others may write to: `setup --plan`
+shows the code `DATA_DIR_WRITABLE`, `setup --apply` shows only
+`SETUP_CLI_PLAN_NOT_APPLIABLE`, and the registration of a project shows
+`TRUST_ANCESTOR_INVALID`. Check the folders with:
+
+```sh
+ls -ld ~ ~/.config ~/.local ~/.local/state
+```
+
+A folder that does not exist yet is no problem. A folder whose rights show a
+`w` for the group or for others is put right with `chmod go-w` and the name
+of the folder, for example:
+
+```sh
+chmod go-w ~/.config
+```
+
+No other rights are changed, and a check of llmtool is never switched off.
+The same facts stand in Step 2 of the [clean-machine check
+guide](a13-4-clean-machine-check.md).
+
+Record: time (UTC) ________ | folders changed, or none ____________
+
 ```sh
 llmtool setup --plan --user-config user-config.json
 llmtool setup --apply --plan-digest <digest> --user-config user-config.json
