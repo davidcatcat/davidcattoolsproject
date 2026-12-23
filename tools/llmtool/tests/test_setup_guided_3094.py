@@ -13,7 +13,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from llmtool import cli, doctor, setup_cli, setup_guided, setup_plan
+from llmtool import (
+    cli, doctor, setup_cli, setup_guided, setup_plan, user_config_claude_plan)
 
 READY = doctor.Readiness((), False, 'ready')
 
@@ -32,7 +33,8 @@ ROLES = {
 }
 CHOOSE_ALL = ['', '', 'yes', *ROUTES['agy'].values(),
               'yes', *ROUTES['claude'].values(),
-              'yes', *ROUTES['opencode'].values(), *ROLES.values(), '', '']
+              'yes', *ROUTES['opencode'].values(), *ROLES.values(), '', '', '']
+CLAUDE_ACCOUNT_INDEX = CHOOSE_ALL.index(ROLES['claude-debug']) + 1
 
 
 class FakeInput(io.StringIO):
@@ -288,7 +290,7 @@ class SetupGuidedTests(unittest.TestCase):
     def test_second_run_with_default_answers_keeps_own_routes_and_roles(self):
         path = self.write_own_routes()
         before = path.read_bytes()
-        choose_defaults = ['', '', 'yes', *([''] * 13), 'yes']
+        choose_defaults = ['', '', 'yes', *([''] * 14), 'yes']
         for lines in (['', '', '', '', '', 'yes'], choose_defaults):
             with self.subTest(answers=len(lines)):
                 code, out, err = self.run_guided(lines)
@@ -370,6 +372,71 @@ class SetupGuidedTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('ROUTE_CONFIG_INVALID', err)
         self.assertEqual(snapshot(self.home), before)
+
+    def test_claude_account_folder_writes_config_yaml(self):
+        account_dir = self.base / 'claude-account'
+        account_dir.mkdir(mode=0o700)
+        lines = list(CHOOSE_ALL)
+        lines[CLAUDE_ACCOUNT_INDEX] = str(account_dir)
+        code, out, err = self.run_guided([*lines, 'yes'])
+        self.assertEqual((code, err), (0, ''))
+        self.assertIn(setup_guided.CLAUDE_ACCOUNT_NOTE, out)
+        self.assertIn(setup_guided.CLAUDE_ACCOUNT_PROMPT, out)
+        self.assertNotIn(str(account_dir), out)
+        self.assertNotIn(str(account_dir), err)
+        config_path = self.home / '.config' / 'llmtool' / 'config.yaml'
+        self.assertTrue(config_path.is_file())
+        document = setup_guided.build_input_document(
+            setup_guided.DEFAULT_ANSWERS)
+        document['developer_routes'] = ROUTES
+        document['roles'] = {role: {'default_model': model}
+                             for role, model in ROLES.items()}
+        document['claude_account'] = {
+            'config_dir': str(account_dir),
+            'roles': list(user_config_claude_plan.CLAUDE_ROLES),
+        }
+        self.assert_files_equal_apply_form(
+            json.dumps(document, sort_keys=True).encode('utf-8'))
+
+    def test_claude_account_enter_alone_leaves_config_yaml_out(self):
+        code, out, err = self.run_guided([*CHOOSE_ALL, 'yes'])
+        self.assertEqual((code, err), (0, ''))
+        self.assertIn(setup_guided.CLAUDE_ACCOUNT_NOTE, out)
+        self.assertIn(setup_guided.CLAUDE_ACCOUNT_PROMPT, out)
+        config_path = self.home / '.config' / 'llmtool' / 'config.yaml'
+        self.assertFalse(config_path.exists())
+
+    def test_refused_claude_account_then_enter_alone_clears_it(self):
+        missing_dir = str(self.base / 'missing-claude-account')
+        lines = list(CHOOSE_ALL)
+        lines[CLAUDE_ACCOUNT_INDEX:CLAUDE_ACCOUNT_INDEX] = [missing_dir]
+        code, out, err = self.run_guided([*lines, 'yes'])
+        self.assertEqual(code, 0, err)
+        self.assertIn('USER_CONFIG_PLAN_INPUT_INVALID', err)
+        self.assertNotIn(missing_dir, out)
+        self.assertNotIn(missing_dir, err)
+        self.assertEqual(
+            out.count(setup_guided.CLAUDE_ACCOUNT_PROMPT + ': '), 2)
+        config_path = self.home / '.config' / 'llmtool' / 'config.yaml'
+        self.assertFalse(config_path.exists())
+
+    def test_present_config_yaml_is_never_changed(self):
+        config_dir = self.home / '.config' / 'llmtool'
+        config_dir.mkdir(mode=0o700, parents=True)
+        config_path = config_dir / 'config.yaml'
+        original = b'accounts: {}\n'
+        config_path.write_bytes(original)
+        config_path.chmod(0o600)
+        account_dir = self.base / 'claude-account'
+        account_dir.mkdir(mode=0o700)
+        lines = list(CHOOSE_ALL)
+        lines[CLAUDE_ACCOUNT_INDEX:CLAUDE_ACCOUNT_INDEX] = [str(account_dir)]
+        code, out, err = self.run_guided([*lines, 'yes'])
+        self.assertEqual(code, 0, err)
+        self.assertIn('USER_CONFIG_PLAN_CLAUDE_ENTRY_BY_HAND', err)
+        self.assertNotIn(str(account_dir), out)
+        self.assertNotIn(str(account_dir), err)
+        self.assertEqual(config_path.read_bytes(), original)
 
 
 if __name__ == '__main__':

@@ -28,6 +28,11 @@ always means that it does.  The present value of ``formal-review.json``, as
 question comes last and is left out when another step of the plan is refused:
 nothing can be applied then, and the plan does not cover the file.
 
+When the user chooses the ``claude`` route in this run, one more question
+after the routes and roles asks for ``Absolute path of the Claude account
+folder`` (with no default); Enter alone leaves ``claude_account`` out and
+skips planning ``config.yaml``.
+
 When the plan is refused because a folder below the home folder may be written
 to by group or others, one line on standard error names the folder and the
 command that puts it right (``folder_mode_hint``, issue #2793).
@@ -42,7 +47,7 @@ import json
 import os
 import sys
 
-from . import folder_mode_hint, formal_review_setting, setup_plan, user_config_plan
+from . import folder_mode_hint, formal_review_setting, setup_plan, user_config_claude_plan, user_config_plan
 from .developer_routes import registry_default_model
 
 SETUP_GUIDED_TTY_REQUIRED = 'SETUP_GUIDED_TTY_REQUIRED'
@@ -63,6 +68,12 @@ ROUTE_EFFORT_PROMPT = 'Default effort of the {} route ({})'
 ROLE_MODEL_PROMPT = 'Default model of the {} role'
 ROUTE_KEPT_NOTE = (
     'The {} route stays as it is in your file; this form removes no route.')
+CLAUDE_ACCOUNT_NOTE = (
+    'The Claude account folder must already exist, belong to you, be '
+    'private (not group- or world-writable), and already be signed in to '
+    'claude. Setup neither creates the folder nor signs in nor looks '
+    'inside; press Enter alone to leave this out.')
+CLAUDE_ACCOUNT_PROMPT = 'Absolute path of the Claude account folder'
 CHANGES_HEADING = 'Route and role values that this plan sets or changes:'
 NO_CHANGES_NOTE = 'Route and role values: no change.'
 TESTS_LOCATION_PROMPT = (
@@ -177,6 +188,12 @@ def build_input_document(answers):
              if kept_roles.get(role) != model}
     if roles:
         document['roles'] = roles
+    claude_dir = merged.get('claude_account')
+    if claude_dir is not None and claude_dir != '':
+        document[user_config_claude_plan.CLAUDE_KEY] = {
+            'config_dir': claude_dir,
+            'roles': list(user_config_claude_plan.CLAUDE_ROLES),
+        }
     formal_review = merged['formal_review']
     if formal_review is not None:
         document[user_config_plan.FORMAL_REVIEW_KEY] = {
@@ -347,6 +364,28 @@ def _ask_validated(answers, key, label, default, *, stdin, stdout, stderr,
     raise _GuidedStop(SETUP_GUIDED_ATTEMPTS_EXHAUSTED)
 
 
+def _ask_claude_account(answers, *, stdin, stdout, stderr, build_plan, env,
+                        home):
+    """Ask for an optional Claude account folder; Enter alone leaves it out."""
+    stdout.write(CLAUDE_ACCOUNT_NOTE + '\n')
+    for _attempt in range(MAX_ATTEMPTS):
+        value = _prompt(stdin, stdout, CLAUDE_ACCOUNT_PROMPT, None)
+        if value is None:
+            raise _GuidedStop(SETUP_GUIDED_INPUT_CLOSED)
+        if value == '':
+            answers.pop('claude_account', None)
+            return _plan_for(
+                answers, build_plan=build_plan, env=env, home=home)[:2]
+        answers['claude_account'] = value
+        plan, raw, refusal = _plan_for(
+            answers, build_plan=build_plan, env=env, home=home)
+        if refusal is None:
+            return plan, raw
+        answers.pop('claude_account', None)
+        _write_code(stderr, refusal)
+    raise _GuidedStop(SETUP_GUIDED_ATTEMPTS_EXHAUSTED)
+
+
 def _ask_routes_and_roles(answers, current, *, stdin, stdout, stderr,
                           build_plan, env, home):
     """Ask for the routes and role models; ``current`` is the user's file."""
@@ -380,6 +419,8 @@ def _ask_routes_and_roles(answers, current, *, stdin, stdout, stderr,
         _ask_validated(
             answers, role, ROLE_MODEL_PROMPT.format(role), kept.get(role),
             target=answers['roles'], **context)
+    if 'claude' in routes:
+        _ask_claude_account(answers, **context)
 
 
 def _change_lines(plan):
