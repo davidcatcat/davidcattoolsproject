@@ -18,6 +18,9 @@ record names the project and says it has no llmtool environment. Create,
 retire, record-result and bind-native-session take ``--project``; a request
 for the environment step refuses. A project record is bound to a session
 only with its project named; without ``--project`` the bind refuses it.
+An installed copy of llmtool has no trust file of its own; there, and only
+when that file does not exist, ``--project`` works from the registered
+project's trust alone.
 """
 
 from __future__ import annotations
@@ -685,22 +688,63 @@ def _paths_overlap(left, right):
     return left == right or left.startswith(right + "/") or right.startswith(left + "/")
 
 
+def _running_copy_is_installed():
+    """Whether this script belongs to an installed llmtool.
+
+    ``worker_dispatch._installed_layout`` decides it for the module that is
+    loaded. The script may load an installed llmtool while it lies in a source
+    checkout itself, so an answer about another copy than the package beside
+    this script does not count. Anything undecidable is a source checkout.
+    """
+    try:
+        dispatch, = _llmtool_modules(("worker_dispatch",), D6_PROJECT_CONTEXT_INVALID)
+        beside = Path(__file__).resolve().parents[1] / "llmtool" / "worker_dispatch.py"
+        if os.path.lexists(beside) and not os.path.samefile(beside, dispatch.__file__):
+            return False
+        return dispatch._installed_layout() is True
+    except Exception:  # fail closed: the missing trust file refuses
+        return False
+
+
+def _own_trust_for_project():
+    """llmtool's own trust for a project run, or None where it has none.
+
+    Only a trust file that does not exist, in an installed copy, gives None.
+    Every other failure refuses with the trust reader's code.
+    """
+    try:
+        return _load_trust()
+    except TrustError as exc:
+        if exc.code != "TRUST_MISSING" or not _running_copy_is_installed():
+            raise
+        return None
+
+
 def _refuse_own_repository(project, own):
-    """Refuse a project that names llmtool's own repository or checkout."""
+    """Refuse a project that names llmtool's own repository or checkout.
+
+    ``own`` is None in an installed copy without its own trust file; the
+    folder of the running llmtool is refused there too.
+    """
+    own_roots = [OWN_CHECKOUT_ROOT]
+    if own is None:
+        own = {}
+    else:
+        own_roots.append(own["canonical_root"])
     own_origins = {origin.casefold() for origin in own.get("origins", ())}
     own_slug = own.get("slug")
     if ((type(own_slug) is str and project["slug"].casefold() == own_slug.casefold()) or
             any(origin.casefold() in own_origins for origin in project["origins"]) or
             any(_paths_overlap(project[key], root)
                 for key in ("canonical_root", "workspace_root")
-                for root in (own["canonical_root"], OWN_CHECKOUT_ROOT))):
+                for root in own_roots)):
         _stop(D6_PROJECT_IS_OWN_REPOSITORY)
 
 
 def _selected_project(project_key):
     """Load the named project and refuse it if it is llmtool's own repository."""
     project = _load_project_trust(project_key)
-    _refuse_own_repository(project, _load_trust())
+    _refuse_own_repository(project, _own_trust_for_project())
     return project
 
 
@@ -4213,8 +4257,9 @@ def _main(argv=None):
     if args.owner_approved_discard and args.retire_task_id is None:
         _stop("D6_TASK_INPUT_INVALID")
     try:
-        trust = _load_trust()
-        if args.trust_sha256 is not None and args.trust_sha256 != trust["sha256"]:
+        trust = _load_trust() if args.project is None else _own_trust_for_project()
+        if args.trust_sha256 is not None and (
+                trust is None or args.trust_sha256 != trust["sha256"]):
             _stop("TRUST_CHANGED_DURING_RUN")
         if args.project is not None:
             return _project_main(args)
