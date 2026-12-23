@@ -81,6 +81,10 @@ Claude route for this run, and `"formal_review": "not_required"` tells
       "exact_head": ["local"],
       "local_risk_acknowledged": true
     }
+  },
+  "claude_account": {
+    "config_dir": "/path/to/private/claude-config",
+    "roles": ["claude-developer", "claude-reviewer"]
   }
 }
 ```
@@ -88,7 +92,13 @@ Claude route for this run, and `"formal_review": "not_required"` tells
 Read by `tools/llmtool/llmtool/setup_cli.py` `_read_user_config_file` and
 judged and planned by `tools/llmtool/llmtool/user_config_plan.py`
 `build_user_config_plan`; the `places` and `deployment` sections are checked
-by `tools/llmtool/llmtool/user_config_places_plan.py` `plan_extra_files`.
+by `tools/llmtool/llmtool/user_config_places_plan.py` `plan_extra_files`, and
+the optional `claude_account` section is checked by
+`tools/llmtool/llmtool/user_config_claude_plan.py` `check_section` (exists
+since pull request 4989, merge `de7f43f6`). The `config_dir` folder must
+exist, be private (`chmod 700`), and be signed in before the plan, because the
+plan refuses a missing or non-private folder with
+`USER_CONFIG_PLAN_INPUT_INVALID`.
 
 ### 1b. Project file without a check: `project-no-check.json`
 
@@ -248,18 +258,14 @@ field is refused with `PLAN_CONFIG_INVALID`.
 
 Claude as Developer needs `<home>/.config/llmtool/config.yaml` with an account
 of the kind `claude`, an own private folder (`chmod 700`) named as an absolute
-path in `config_dir`, and the role `claude-developer` naming that account.
-`llmtool setup` creates `config.yaml` only when it is absent and the input file
-has the `codex_developer` section (`user_config_codex_plan.py`
-`plan_codex_file`), and then with the profile of the Codex Developer alone, so
-the `claude` account and `claude-developer` role are always added by hand;
+path in `config_dir`, and the role `claude-developer` naming that account;
 without them, starting Claude as Developer is refused with
 `claude-developer config_dir is unavailable or invalid`
 (`task_submission_cli.py` `_claude_developer_profile`, `role_config.py`
 `resolve_role`), and an invalid or non-private folder is refused with
 `ROLE_ACCOUNT_DIR_INVALID` (`role_config.py` `_validate_account_dir`).
 
-Do these steps before the first start of a Developer (in Step 2, before Step 7),
+Run the four commands below before Step 2 to make the folder and sign in,
 using the commands described in [AI program sign-in](ai-program-sign-in.md)
 and [pm-remote-claude-account.md](pm-remote-claude-account.md). You sign in
 personally; no sign-in data goes into a file of `llmtool` or into a report, and
@@ -274,8 +280,17 @@ CLAUDE_CONFIG_DIR=/path/to/private/claude-config claude auth login
 CLAUDE_CONFIG_DIR=/path/to/private/claude-config claude auth status
 ```
 
-`claude auth status` must exit `0` and report `loggedIn` `true`. Name the same
-folder as an absolute path in `config.yaml`:
+`claude auth status` must exit `0` and report `loggedIn` `true`.
+
+`llmtool setup` writes `config.yaml` from `claude_account`
+(`user_config_claude_plan.py` `planned_document`, `user_config_codex_plan.py`
+`plan_config_file`) when `config.yaml` is absent. `setup` does not make the
+folder, does not sign in, and does not look inside
+(`user_config_claude_plan.py` `check_section`). A `config.yaml` that is
+already there is never changed: it is kept when it fits
+(`user_config_claude_plan.py` `matches`), and otherwise the plan refuses with
+`USER_CONFIG_PLAN_CLAUDE_ENTRY_BY_HAND` and the entry is made by hand as the
+example below shows (naming the same folder as an absolute path):
 
 ```yaml
 accounts:
@@ -292,6 +307,26 @@ Read by `tools/llmtool/llmtool/config.py` `_read_yaml` and
 `resolve_role`.
 
 ## 2. The seven steps in order
+
+### Before Step 1: a walk with stand-ins in the clean account
+
+From a checkout of `llmtool`, in the account of the run and before anything of
+`llmtool` is installed or set up there, run:
+
+```sh
+python3 tools/llmtool/scripts/installed_copy_walk.py --route claude --pyyaml-archive <pyyaml-archive> --pyyaml-sha256 <digest>
+```
+
+Use the same archive as Step 1. The script refuses an account that has
+`llmtool` files (`WALK_ACCOUNT_HAS_LLMTOOL_FILES`, `installed_copy_walk.py`
+`check_account`), uses stand-ins for the AI and for GitHub, needs no sign-in,
+and takes away what it made (`installed_copy_walk.py` `Place.clean_up`). Exit
+code `0` means only that the walk came to its end; the lines of the steps are
+what is noted. Wanted there: `developer-start` is `done`, which shows that
+`llmtool`'s write protection for Claude starts on this Mac. The walk does not
+push, opens no pull request, and does not replace the run.
+
+Record: time (UTC) ________ | exit status ____ | developer-start line ________
 
 ### Step 1: Pack the npm artifact and install it in a clean user home
 
@@ -364,9 +399,13 @@ Without `formal-review.json` a formal review is required (`formal_review_setting
 `"formal_review": "not_required"` in `user-config.json` (`user_config_plan.py`
 `_plan_formal_review`) or by answering `no` to `Does a pull request need a
 formal review? (yes/no)` in the guided form (`setup_guided.py`
-`_ask_formal_review`) — so `setup` writes `formal-review.json`. Also place
-the prepared `config.yaml` (Section 1e) in `<home>/.config/llmtool/config.yaml`
-and sign in to Claude once for that `config_dir`.
+`_ask_formal_review`) — so `setup` writes `formal-review.json`. Make the
+private `config_dir` folder and sign in to Claude once before Step 2 (Section
+1e); when `config.yaml` is absent, `setup` writes it from `claude_account`
+without making the folder, signing in, or looking inside, and a `config.yaml`
+that is already there is never changed (it is kept when it fits, and otherwise
+the plan refuses with `USER_CONFIG_PLAN_CLAUDE_ENTRY_BY_HAND` and the entry is
+made by hand as Section 1e shows).
 
 Must be seen: `--plan` exits `0` with `appliable=yes` and a `plan_digest`;
 `--apply` exits `0` and prints `step=user_config result=applied`; guided
