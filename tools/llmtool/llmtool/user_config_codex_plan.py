@@ -1,11 +1,14 @@
-"""Plan the optional Codex Developer section of the user-config plan.
+"""Plan the optional Codex Developer and Claude account sections of config.yaml.
 
 The Codex Developer takes its model and effort from ``config.yaml`` in the
 per-user configuration directory.  When the input has the section and that
-file is absent, the plan creates it with only the profile the Codex Developer
-reads.  A present ``config.yaml`` is never changed: it is kept when its Codex
-Developer already gives the asked model and effort, and otherwise the plan
-refuses with ``USER_CONFIG_PLAN_CODEX_ENTRY_BY_HAND``.
+file is absent, the plan creates it with the profile the Codex Developer
+reads.  The optional ``claude_account`` section is planned into the same file
+(``user_config_claude_plan``), so one section cannot undo the other.  A
+present ``config.yaml`` is never changed: it is kept when it already satisfies
+every section in the input, and otherwise the plan refuses with
+``USER_CONFIG_PLAN_CODEX_ENTRY_BY_HAND`` or
+``USER_CONFIG_PLAN_CLAUDE_ENTRY_BY_HAND``.
 
 The readers and checks of ``config``, ``role_config``, ``developer_routes``
 and ``codex_direct_developer`` judge the content, in the order
@@ -21,6 +24,7 @@ from pathlib import Path
 import tempfile
 
 from . import codex_direct_developer, config, config_override, resource_locator, role_config
+from . import user_config_claude_plan
 from .config_override import USER_OVERRIDE_INVALID_CODE, ConfigOverrideError
 from .developer_routes import model_family
 from .errors import LLMToolError
@@ -46,6 +50,17 @@ def _by_hand():
     from . import user_config_plan
     return user_config_plan.UserConfigPlanError(
         CODEX_ENTRY_BY_HAND_CODE, CODEX_ENTRY_BY_HAND_TEXT)
+
+
+def _claude_by_hand():
+    from . import user_config_plan
+    return user_config_plan.UserConfigPlanError(
+        user_config_claude_plan.CLAUDE_ENTRY_BY_HAND_CODE,
+        user_config_claude_plan.CLAUDE_ENTRY_BY_HAND_TEXT)
+
+
+def _present_refusal(has_codex):
+    return _by_hand() if has_codex else _claude_by_hand()
 
 
 def _codex_settings(user):
@@ -93,6 +108,23 @@ def _planned_bytes(model, effort):
         document, sort_keys=False).encode('utf-8')
 
 
+def _planned_document(codex_section, claude_section):
+    """Build the one planned ``config.yaml`` document for both sections."""
+    document = {}
+    if codex_section is not None:
+        document['providers'] = {PROFILE_NAME: {
+            'type': _PROVIDER_TYPE,
+            'model': codex_section['model'],
+            'provider_options': {
+                'reasoning_effort': codex_section['effort'],
+            },
+        }}
+    if claude_section is not None:
+        document.update(
+            user_config_claude_plan.planned_document(claude_section))
+    return document
+
+
 def _read_planned(raw):
     """Read exactly ``raw`` with the real YAML reader of ``config``."""
     with tempfile.TemporaryFile() as stream:
@@ -116,17 +148,37 @@ def _current_bytes(directory):
     return raw
 
 
-def plan_codex_file(directory, section):
-    """Plan ``config.yaml`` for the validated input ``section``.
+def _matches(user, codex_asked, claude_section):
+    """Return whether ``user`` satisfies every asked section."""
+    if (codex_asked is not None and
+            _codex_settings(user) != codex_asked):
+        return False
+    if (claude_section is not None and
+            not user_config_claude_plan.matches(user, claude_section)):
+        return False
+    return True
 
-    A model or effort the real checks refuse gives the plan's fixed input
-    refusal.  Nothing is written in ``directory``.
+
+def plan_config_file(directory, *, codex_section=None, claude_section=None):
+    """Plan the one ``config.yaml`` for the validated optional sections.
+
+    A model, effort or folder the real checks refuse gives the plan's fixed
+    input refusal.  Nothing is written in ``directory``.
     """
     from . import user_config_plan
-    asked = (section['model'], section['effort'])
-    planned = _planned_bytes(*asked)
+    if codex_section is None and claude_section is None:
+        raise user_config_plan._input_invalid()
+    if claude_section is not None:
+        user_config_claude_plan.check_section(claude_section)
+    codex_asked = None
+    if codex_section is not None:
+        codex_asked = (codex_section['model'], codex_section['effort'])
+    planned = config.yaml_module().safe_dump(
+        _planned_document(codex_section, claude_section),
+        sort_keys=False).encode('utf-8')
     try:
-        accepted = _codex_settings(_read_planned(planned)) == asked
+        accepted = _matches(
+            _read_planned(planned), codex_asked, claude_section)
     except LLMToolError:
         accepted = False
     if not accepted:
@@ -135,21 +187,47 @@ def plan_codex_file(directory, section):
     digest = user_config_plan._sha256
     try:
         current = _current_bytes(directory)
-        if current is None:
-            return user_config_plan.PlannedFile(
-                CODEX_FILE, 'absent', 'create', None, digest(planned), planned)
-        # The user's file is read in place, never copied; the second read
-        # shows that the judged content is the content in the digest.
-        given = _codex_settings(
-            config._read_yaml(Path(directory) / CODEX_FILE, _LABEL))
-        same = given == asked and _current_bytes(directory) == current
     except (LLMToolError, ResourceLocatorError):
-        same = False
-    if not same:
-        raise _by_hand()
+        raise _present_refusal(codex_section is not None) from None
+    if current is None:
+        return user_config_plan.PlannedFile(
+            CODEX_FILE, 'absent', 'create', None, digest(planned), planned)
+    # The user's file is read in place, never copied; the second read
+    # shows that the judged content is the content in the digest.
+    try:
+        user = config._read_yaml(Path(directory) / CODEX_FILE, _LABEL)
+    except LLMToolError:
+        raise _present_refusal(codex_section is not None) from None
+    codex_ok = True
+    if codex_section is not None:
+        try:
+            codex_ok = _codex_settings(user) == codex_asked
+        except LLMToolError:
+            codex_ok = False
+    claude_ok = True
+    if claude_section is not None:
+        try:
+            claude_ok = user_config_claude_plan.matches(user, claude_section)
+        except LLMToolError:
+            claude_ok = False
+    try:
+        unchanged = _current_bytes(directory) == current
+    except (LLMToolError, ResourceLocatorError):
+        unchanged = False
+    if not unchanged or not (codex_ok and claude_ok):
+        if codex_section is not None and not codex_ok:
+            raise _by_hand()
+        if claude_section is not None and not claude_ok:
+            raise _claude_by_hand()
+        raise _present_refusal(codex_section is not None)
     current_digest = digest(current)
     return user_config_plan.PlannedFile(
         CODEX_FILE, 'present', 'keep', current_digest, current_digest, current)
+
+
+def plan_codex_file(directory, section):
+    """Plan ``config.yaml`` for the Codex Developer ``section`` alone."""
+    return plan_config_file(directory, codex_section=section)
 
 
 __all__ = [
@@ -159,4 +237,5 @@ __all__ = [
     'CODEX_KEY',
     'PROFILE_NAME',
     'plan_codex_file',
+    'plan_config_file',
 ]

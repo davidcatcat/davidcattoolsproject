@@ -31,9 +31,11 @@ directory the setting reader uses), or the plan refuses with
 * ``single-ai-mode.json``, only when ``single_ai_mode`` is present in the
   input: the exact JSON object holding that boolean.  Existing bytes equal
   to the planned bytes are kept; any other present file is replaced.
-* ``config.yaml``, only when ``codex_developer`` is present in the input and
-  the file is absent: the profile of the Codex Developer
-  (``user_config_codex_plan``).  A present file is never changed.
+* ``config.yaml``, only when ``codex_developer`` or ``claude_account`` is
+  present in the input and the file is absent: the Codex Developer profile
+  (``user_config_codex_plan``) and the Claude account with its named roles
+  (``user_config_claude_plan``) in one planned file.  A present file is never
+  changed.
 * ``formal-review.json``, only when ``formal_review`` is present in the
   input: the exact JSON object that ``formal_review_setting.required`` reads,
   with one of its two values.  It is handled as ``single-ai-mode.json`` is,
@@ -92,7 +94,7 @@ from typing import Mapping, NamedTuple
 
 from . import config_override, policy_template, resource_locator, reviewer_setting, worker_dispatch
 from . import formal_review_setting
-from . import user_config_codex_plan, user_config_places_plan
+from . import user_config_claude_plan, user_config_codex_plan, user_config_places_plan
 from .config_override import (
     INVALID_ENV_CODE,
     USER_OVERRIDE_INVALID_CODE,
@@ -122,6 +124,8 @@ PLACES_FILE = user_config_places_plan.PLACES_FILE
 DEPLOYMENT_FILE = user_config_places_plan.DEPLOYMENT_FILE
 CODEX_KEY = user_config_codex_plan.CODEX_KEY
 CODEX_FILE = user_config_codex_plan.CODEX_FILE
+CLAUDE_KEY = user_config_claude_plan.CLAUDE_KEY
+CLAUDE_FILE = user_config_claude_plan.CLAUDE_FILE
 FORMAL_REVIEW_KEY = formal_review_setting.SETTING_KEY
 FORMAL_REVIEW_FILE = Path(formal_review_setting.SETTING_RELATIVE).name
 FORMAL_REVIEW_VALUES = (formal_review_setting.VALUE_REQUIRED,
@@ -162,6 +166,8 @@ USER_CONFIG_PLAN_LOCAL_SETTINGS_DIR_MISMATCH = (
     user_config_places_plan.USER_CONFIG_PLAN_LOCAL_SETTINGS_DIR_MISMATCH)
 USER_CONFIG_PLAN_CODEX_ENTRY_BY_HAND = (
     user_config_codex_plan.CODEX_ENTRY_BY_HAND_CODE)
+USER_CONFIG_PLAN_CLAUDE_ENTRY_BY_HAND = (
+    user_config_claude_plan.CLAUDE_ENTRY_BY_HAND_CODE)
 USER_CONFIG_PLAN_FORMAL_REVIEW_DIR_MISMATCH = (
     'USER_CONFIG_PLAN_FORMAL_REVIEW_DIR_MISMATCH')
 
@@ -177,6 +183,7 @@ OWN_CODES = frozenset((
     USER_CONFIG_PLAN_REVIEWERS_DIR_MISMATCH,
     USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH,
     USER_CONFIG_PLAN_CODEX_ENTRY_BY_HAND,
+    USER_CONFIG_PLAN_CLAUDE_ENTRY_BY_HAND,
     USER_CONFIG_PLAN_FORMAL_REVIEW_DIR_MISMATCH,
 ))
 
@@ -467,6 +474,8 @@ def _check_document(document):
             _check_reviewers_input(value)
         elif name == CODEX_KEY:
             _check_value(value, CODEX_DECLARATION)
+        elif name == CLAUDE_KEY:
+            user_config_claude_plan.check_section(value)
         elif name == FORMAL_REVIEW_KEY:
             if type(value) is not str or value not in FORMAL_REVIEW_VALUES:
                 raise _input_invalid()
@@ -961,9 +970,11 @@ def _build_plan(input_bytes, document, env, home):
         files.append(_plan_reviewers(directory, document[REVIEWERS_KEY]))
     if has_places or has_deployment:
         files.extend(user_config_places_plan.plan_extra_files(directory, document))
-    if CODEX_KEY in document:
-        files.append(user_config_codex_plan.plan_codex_file(
-            directory, document[CODEX_KEY]))
+    if CODEX_KEY in document or CLAUDE_KEY in document:
+        files.append(user_config_codex_plan.plan_config_file(
+            directory,
+            codex_section=document.get(CODEX_KEY),
+            claude_section=document.get(CLAUDE_KEY)))
     if has_formal_review:
         files.append(_plan_formal_review(
             directory, document[FORMAL_REVIEW_KEY]))
@@ -1017,6 +1028,8 @@ def build_user_config_plan(input_bytes, *, env, home):
 
 
 __all__ = [
+    'CLAUDE_FILE',
+    'CLAUDE_KEY',
     'CODEX_FILE',
     'CODEX_KEY',
     'COMMAND',
@@ -1042,6 +1055,7 @@ __all__ = [
     'SINGLE_AI_MODE_FILE',
     'SINGLE_AI_MODE_KEY',
     'USER_CONFIG_PLAN_CODEX_ENTRY_BY_HAND',
+    'USER_CONFIG_PLAN_CLAUDE_ENTRY_BY_HAND',
     'USER_CONFIG_PLAN_FORMAL_REVIEW_DIR_MISMATCH',
     'USER_CONFIG_PLAN_REVIEWERS_DIR_MISMATCH',
     'USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH',
