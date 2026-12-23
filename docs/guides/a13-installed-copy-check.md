@@ -42,6 +42,37 @@ What the answers do not show:
 - `refused` can also come from a stand-in: llmtool looks for the GitHub program in fixed system folders for some reads, and no stand-in is there. Read the code before you call it a fault.
 - The advance to the pull request is always `not possible here`, because llmtool pushes only to the real GitHub. The start of a Reviewer and the merge come after it, so the walk never reaches them.
 
+## An empty account on a Linux host
+
+Where the program bubblewrap (bwrap) is there and works without root, the walk can run in a sandbox with an empty home: nothing of the real account is in sight, there is no network, and all is gone at the end.
+
+In the command, `<checkout>` stands for the folder of the checkout.
+
+```sh
+bwrap --dir /home \
+  --ro-bind /usr /usr \
+  --ro-bind /etc /etc \
+  --symlink usr/bin /bin \
+  --symlink usr/sbin /sbin \
+  --symlink usr/lib /lib \
+  --symlink usr/lib64 /lib64 \
+  --dev /dev \
+  --proc /proc \
+  --tmpfs /tmp \
+  --tmpfs "$HOME" \
+  --ro-bind <checkout> <checkout> \
+  --unshare-net \
+  --die-with-parent \
+  --chdir / \
+  python3 <checkout>/tools/llmtool/scripts/installed_copy_walk.py
+```
+
+The links for `bin`, `sbin`, `lib` and `lib64` are for a system where these folders are links into `usr`. The whole root folder is not bound into the sandbox: then the folder `/` has an owner that llmtool does not trust, and it gives refusals that a real account does not have. For the same reason a refusal that names a system program under `/usr` can come from the sandbox alone. Nothing is installed for this, and no root rights are used.
+
+## What the first walks found
+
+On 2026-12-23 the first walk, in an account in use, stopped at `setup` and at the registration, because the folder `.config` could be written to by the group. The second walk, in the sandbox, from `main` at `aba3d375`, went through `build`, `install`, `setup`, `allow-worker`, `git-project`, `register-project`, `consent` and `record-task`, and stopped at `worktree` with `TRUST_MISSING`; the steps after it were not reached.
+
 ## What to record
 
 Record the commit, the command, the answer, and the exit code. Record no path of the home, no account, and no host. A check that was not made is written down as not made.
