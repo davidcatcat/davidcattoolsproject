@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from llmtool import cli, doctor, setup_cli, setup_guided, setup_plan
+from llmtool import cli, config, doctor, role_config, setup_cli, setup_guided, setup_plan
 
 READY = doctor.Readiness((), False, 'ready')
 
@@ -30,9 +30,10 @@ ROLES = {
     'codex-debug': 'gpt-synthetic-debug',
     'claude-debug': 'claude-synthetic-debug',
 }
-CHOOSE_ALL = ['', '', 'yes', *ROUTES['agy'].values(),
-              'yes', *ROUTES['claude'].values(),
-              'yes', *ROUTES['opencode'].values(), *ROLES.values(), '', '']
+CHOOSE_ALL_PREFIX = ['', '', 'yes', *ROUTES['agy'].values(),
+                     'yes', *ROUTES['claude'].values(),
+                     'yes', *ROUTES['opencode'].values(), *ROLES.values()]
+CHOOSE_ALL = [*CHOOSE_ALL_PREFIX, '', '', '']
 
 
 class FakeInput(io.StringIO):
@@ -257,6 +258,8 @@ class SetupGuidedTests(unittest.TestCase):
                       setup_guided.FORMAL_REVIEW_PROMPT,
                       setup_guided.CONFIRM_PROMPT):
             self.assertIn(label, out)
+        self.assertNotIn(setup_guided.CLAUDE_ACCOUNT_PROMPT, out)
+        self.assertNotIn(setup_guided.CLAUDE_ACCOUNT_NOTE, out)
         config_dir = self.home / '.config' / 'llmtool'
         for path in config_dir.iterdir():
             if path.suffix == '.json':
@@ -288,7 +291,7 @@ class SetupGuidedTests(unittest.TestCase):
     def test_second_run_with_default_answers_keeps_own_routes_and_roles(self):
         path = self.write_own_routes()
         before = path.read_bytes()
-        choose_defaults = ['', '', 'yes', *([''] * 13), 'yes']
+        choose_defaults = ['', '', 'yes', *([''] * 14), 'yes']
         for lines in (['', '', '', '', '', 'yes'], choose_defaults):
             with self.subTest(answers=len(lines)):
                 code, out, err = self.run_guided(lines)
@@ -370,6 +373,79 @@ class SetupGuidedTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('ROUTE_CONFIG_INVALID', err)
         self.assertEqual(snapshot(self.home), before)
+
+    def test_claude_account_folder_writes_config_yaml_with_three_roles(self):
+        folder = self.base / 'claude-account-private'
+        folder.mkdir(mode=0o700)
+        folder.chmod(0o700)
+        code, out, err = self.run_guided(
+            [*CHOOSE_ALL_PREFIX, str(folder), '', '', 'yes'])
+        self.assertEqual((code, err), (0, ''))
+        self.assertIn(setup_guided.CLAUDE_ACCOUNT_NOTE, out)
+        self.assertIn(setup_guided.CLAUDE_ACCOUNT_PROMPT, out)
+        self.assertNotIn(str(folder), out + err)
+        self.assertNotIn(folder.name, out + err)
+        config_yaml = self.home / '.config' / 'llmtool' / 'config.yaml'
+        self.assertTrue(config_yaml.is_file())
+        user = config._read_yaml(config_yaml, 'user config')
+        accounts, roles = role_config.validate_role_config(user)
+        self.assertEqual(accounts['claude'],
+                         {'kind': 'claude', 'config_dir': str(folder)})
+        self.assertEqual(set(roles), {
+            'claude-developer', 'claude-reviewer', 'claude-debug'})
+        for role in roles:
+            self.assertEqual(roles[role], {'account': 'claude'})
+        document = setup_guided.build_input_document(dict(
+            setup_guided.DEFAULT_ANSWERS,
+            claude_account={'config_dir': str(folder),
+                            'roles': ['claude-developer', 'claude-reviewer',
+                                      'claude-debug']}))
+        self.assertEqual(document['claude_account'], {
+            'config_dir': str(folder),
+            'roles': ['claude-developer', 'claude-reviewer',
+                      'claude-debug']})
+
+    def test_claude_account_enter_alone_plans_no_config_yaml(self):
+        code, out, err = self.run_guided(
+            [*CHOOSE_ALL_PREFIX, '', '', '', 'yes'])
+        self.assertEqual((code, err), (0, ''))
+        self.assertIn(setup_guided.CLAUDE_ACCOUNT_PROMPT, out)
+        config_dir = self.home / '.config' / 'llmtool'
+        self.assertFalse((config_dir / 'config.yaml').exists())
+        self.assertTrue((config_dir / 'developer-routes.json').is_file())
+
+    def test_refused_claude_folder_then_enter_alone_leaves_it_out(self):
+        missing = self.base / 'claude-missing-folder'
+        code, out, err = self.run_guided(
+            [*CHOOSE_ALL_PREFIX, str(missing), '', '', '', 'yes'])
+        self.assertEqual(code, 0, err)
+        self.assertIn('USER_CONFIG_PLAN_INPUT_INVALID', err)
+        self.assertEqual(out.count(setup_guided.CLAUDE_ACCOUNT_PROMPT), 2)
+        self.assertNotIn(str(missing), out + err)
+        self.assertNotIn(missing.name, out + err)
+        config_dir = self.home / '.config' / 'llmtool'
+        self.assertFalse((config_dir / 'config.yaml').exists())
+        self.assertTrue((config_dir / 'developer-routes.json').is_file())
+
+    def test_present_config_yaml_refuses_by_hand_and_is_unchanged(self):
+        folder = self.base / 'claude-account-private'
+        folder.mkdir(mode=0o700)
+        folder.chmod(0o700)
+        config_dir = self.home / '.config' / 'llmtool'
+        config_dir.mkdir(mode=0o700, parents=True)
+        config_yaml = config_dir / 'config.yaml'
+        config_yaml.write_bytes(b'accounts: {}\n')
+        config_yaml.chmod(0o600)
+        before = (config_yaml.stat().st_ino, config_yaml.read_bytes())
+        code, out, err = self.run_guided(
+            [*CHOOSE_ALL_PREFIX, str(folder), '', '', '', 'yes'])
+        self.assertEqual(code, 0, err)
+        self.assertIn('USER_CONFIG_PLAN_CLAUDE_ENTRY_BY_HAND', err)
+        self.assertEqual(out.count(setup_guided.CLAUDE_ACCOUNT_PROMPT), 2)
+        self.assertNotIn(str(folder), out + err)
+        self.assertNotIn(folder.name, out + err)
+        self.assertEqual(
+            (config_yaml.stat().st_ino, config_yaml.read_bytes()), before)
 
 
 if __name__ == '__main__':

@@ -212,8 +212,21 @@ route's allowed efforts in the prompt), then asks `Default model of the <role>
 role` for each of the five Reviewer and Debug roles (`codex-reviewer`,
 `claude-reviewer`, `agy-reviewer`, `codex-debug`, `claude-debug`); answering
 `no` for a route that is in the file leaves that route there and prints that it
-stays as it is. For a route or role value, a value from the user's file is the
-shown default, and a question without one shows no default. The form then asks
+stays as it is. When the user answers `yes` to `Use the claude route? (yes/no)`,
+after the role questions the form prints a note that the Claude account folder
+must exist, belong to the user, be private and be signed in to `claude`
+already, that setup neither makes it nor signs in nor looks inside, and that
+Enter alone leaves the question out, and asks `Claude account folder (absolute
+path)` (`setup_guided.py` `_ask_claude_account`). A path puts the
+`claude_account` section with that folder and the three Claude roles
+(`claude-developer`, `claude-reviewer`, `claude-debug`) in the input document
+and plans `config.yaml` when it is absent; Enter alone leaves the section out,
+also after a refused answer, and plans no `config.yaml`. A present `config.yaml`
+is never changed: the plan's own refusal `USER_CONFIG_PLAN_CLAUDE_ENTRY_BY_HAND`
+is shown and the question is asked again within the same attempts. The path is
+not repeated in any output. For a route or role value, a value from the user's
+file is the shown default, and a question without one shows no default. The
+form then asks
 `Where exact-head tests run? (hosted/remote/local; local needs explicit risk
 confirmation)` (default `hosted`); `remote` adds `SSH host for exact-head
 tests` (default `build.example`), and `local` adds `Confirm running exact-head
@@ -226,7 +239,8 @@ review? (yes/no)` (default `yes`; answering `no` sets `formal_review` to
 `_ask_formal_review`). Each answer is judged by the real plan code; on a plan
 refusal it shows the refusal code
 and asks again, up to three attempts (`setup_guided.py` `build_input_document`,
-`_ask_validated`, `_ask_routes_and_roles`, and `_ask_tests_location`). It then
+`_ask_validated`, `_ask_routes_and_roles`, `_ask_claude_account`, and
+`_ask_tests_location`). It then
 prints the plan in the `--plan` text form, then the route and role values that
 the plan sets or changes by field name (under `Route and role values that this
 plan sets or changes:`, as `routes.<name>.<field> = <value>` or
@@ -495,7 +509,7 @@ not recorded yet.
 
 ### What setup writes and what stays by hand
 
-Through `--user-config` in `llmtool setup` (Step 5), you can configure `agy`, `claude`, and `opencode` in `developer-routes.json` and set `default_model` and `timeout` for the five Reviewer and Debug roles (`codex-reviewer`, `claude-reviewer`, `agy-reviewer`, `codex-debug`, `claude-debug`), as well as update the `profile` of a `gw-agent` route that is already in `developer-routes.json` (`user_config_plan.py` `_apply_routes`). Through `--user-config`, `setup` can also write `worker-dispatch.json` (when absent, all paused), `single-ai-mode.json`, `reviewers.json`, `places.json`, `deployment.json`, `config.yaml` (only when absent, with the Codex Developer profile when `codex_developer` is in the input and the Claude account and named roles when `claude_account` is in the input, together in one planned file; `user_config_codex_plan.py` `plan_config_file`, `user_config_claude_plan.py`), and `formal-review.json` (`user_config_plan.py` `_plan_formal_review`). The guided form of `llmtool setup` (Step 5) can also set the `agy`, `claude`, and `opencode` routes and `default_model` for those five roles (`setup_guided.py` `_ask_routes_and_roles`), as well as `single-ai-mode.json`, `places.json`, `deployment.json`, and `formal-review.json` (`setup_guided.py` `_ask_formal_review`); it does not ask for `timeout`, `reviewers`, `codex_developer`, `claude_account`, or a `gw-agent` profile update.
+Through `--user-config` in `llmtool setup` (Step 5), you can configure `agy`, `claude`, and `opencode` in `developer-routes.json` and set `default_model` and `timeout` for the five Reviewer and Debug roles (`codex-reviewer`, `claude-reviewer`, `agy-reviewer`, `codex-debug`, `claude-debug`), as well as update the `profile` of a `gw-agent` route that is already in `developer-routes.json` (`user_config_plan.py` `_apply_routes`). Through `--user-config`, `setup` can also write `worker-dispatch.json` (when absent, all paused), `single-ai-mode.json`, `reviewers.json`, `places.json`, `deployment.json`, `config.yaml` (only when absent, with the Codex Developer profile when `codex_developer` is in the input and the Claude account and named roles when `claude_account` is in the input, together in one planned file; `user_config_codex_plan.py` `plan_config_file`, `user_config_claude_plan.py`), and `formal-review.json` (`user_config_plan.py` `_plan_formal_review`). The guided form of `llmtool setup` (Step 5) can also set the `agy`, `claude`, and `opencode` routes and `default_model` for those five roles (`setup_guided.py` `_ask_routes_and_roles`), as well as `single-ai-mode.json`, `places.json`, `deployment.json`, and `formal-review.json` (`setup_guided.py` `_ask_formal_review`); when the user chooses the `claude` route it asks `Claude account folder (absolute path)` (`setup_guided.py` `_ask_claude_account`) and can create `config.yaml` with that `claude_account` section and the three Claude roles when the file is absent. It does not ask for `timeout`, `reviewers`, `codex_developer`, or a `gw-agent` profile update.
 
 When `developer-routes.json` already exists, `setup` updates only the fields declared in your input file; any existing routes (such as `gw-agent`), unmentioned roles, and untouched keys (such as `remote_test_timeout`, `allowed_models`, or unknown keys) keep their values (`user_config_plan.py` `_apply_routes`).
 
@@ -525,7 +539,7 @@ Both files live in your user configuration folder:
 The two files are:
 
 1. **`developer-routes.json`** — defines Developer routes (`agy`, `claude`, `gw-agent`, `opencode`) and the `roles` registry for Reviewer and Debug roles. `llmtool setup` can create and update `agy`, `claude`, `opencode`, `roles`, and an existing `gw-agent` profile; you edit this file by hand for a new `gw-agent` route, `allowed_models`, or `remote_test_timeout`. A valid `developer-routes.json` in your user configuration folder overrides any shipped default, and an invalid file refuses fail-closed without falling back.
-2. **`config.yaml`** — required for a user of Claude as Developer (with a `claude` account, its own `config_dir`, and `roles.claude-developer` naming that account; without them, starting Claude as Developer refuses with `claude-developer config_dir is unavailable or invalid`, `role_config.py` `resolve_role`) and optional otherwise; per-user YAML file (at most 64 KiB, strict YAML with no aliases or duplicate keys) for `accounts` and per-role overrides under `roles`. Make the Claude account folder and sign in to `claude` with it yourself first (`chmod 700`); `setup` does not create or sign in to it. `llmtool setup` creates `config.yaml` only when it is absent and the input file has the `codex_developer` and/or `claude_account` section, with the Codex Developer profile and/or one `claude` account and the named roles (`claude-developer`, `claude-reviewer`, `claude-debug`) pointing to it, both sections together in one planned file; it never changes a present `config.yaml`. When `config.yaml` is already there with a different entry (or an entry that cannot be kept), the entry is still made by hand as shown below.
+2. **`config.yaml`** — required for a user of Claude as Developer (with a `claude` account, its own `config_dir`, and `roles.claude-developer` naming that account; without them, starting Claude as Developer refuses with `claude-developer config_dir is unavailable or invalid`, `role_config.py` `resolve_role`) and optional otherwise; per-user YAML file (at most 64 KiB, strict YAML with no aliases or duplicate keys) for `accounts` and per-role overrides under `roles`. Make the Claude account folder and sign in to `claude` with it yourself first (`chmod 700`); `setup` does not create or sign in to it. `llmtool setup` creates `config.yaml` only when it is absent and the input file has the `codex_developer` and/or `claude_account` section, with the Codex Developer profile and/or one `claude` account and the named roles (`claude-developer`, `claude-reviewer`, `claude-debug`) pointing to it, both sections together in one planned file; the guided form asks `Claude account folder (absolute path)` when the `claude` route is chosen and puts the `claude_account` section in its input document (`setup_guided.py` `_ask_claude_account`). It never changes a present `config.yaml`. When `config.yaml` is already there with a different entry (or an entry that cannot be kept), the entry is still made by hand as shown below.
 
 Both files must be regular files (not symlinks) inside a real, non-symlink user configuration directory owned by you.
 

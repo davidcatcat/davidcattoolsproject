@@ -98,16 +98,6 @@ def _codex_settings(user):
     return model, effort
 
 
-def _planned_bytes(model, effort):
-    document = {'providers': {PROFILE_NAME: {
-        'type': _PROVIDER_TYPE,
-        'model': model,
-        'provider_options': {'reasoning_effort': effort},
-    }}}
-    return config.yaml_module().safe_dump(
-        document, sort_keys=False).encode('utf-8')
-
-
 def _planned_document(codex_section, claude_section):
     """Build the one planned ``config.yaml`` document for both sections."""
     document = {}
