@@ -1,7 +1,7 @@
 # A13.7 R1 Run Sheet: Claude only, own machine, local checks, clean install
 
-**Procedure only — this page allows no run by itself, and no run with it is
-recorded yet.** The run needs the clean supported machine, the authorized
+**Procedure only — this page allows no run by itself; run R1 was recorded on
+2026-12-23 in [issue 2793](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985).** The run needs the clean supported machine, the authorized
 repository and the logins that the [acceptance plan](../design/a13-7-acceptance-plan-draft.md)
 (R1) names: a clean user account on macOS with Python 3.9+, Node.js/npm
 and the `claude` CLI on `PATH`, an authorized external repository with the
@@ -73,8 +73,7 @@ Claude route for this run, and `"formal_review": "not_required"` tells
   "deployment": {
     "roles": {
       "claude-developer": {
-        "places": ["local"],
-        "commands": {"local": "on"}
+        "places": ["local"]
       }
     },
     "tests": {
@@ -95,7 +94,12 @@ judged and planned by `tools/llmtool/llmtool/user_config_plan.py`
 by `tools/llmtool/llmtool/user_config_places_plan.py` `plan_extra_files`, and
 the optional `claude_account` section is checked by
 `tools/llmtool/llmtool/user_config_claude_plan.py` `check_section` (exists
-since pull request 4989, merge `de7f43f6`). The `"executable"` path of `claude`
+since pull request 4989, merge `de7f43f6`). In `deployment.roles.claude-developer`,
+there is no `commands` entry because on the user's own machine (`local`)
+`llmtool` refuses a Claude Developer with commands turned on
+(`deployment_setting.py` `command_ability` returns `PLACE_CANNOT_CONFINE_COMMANDS`);
+without the entry Claude edits files, and `llmtool` itself runs the
+project's checks. The `"executable"` path of `claude`
 (`/usr/local/bin/claude`) is an example; `command -v claude` gives the real
 one. The `config_dir` folder must
 exist, be private (`chmod 700`), and be signed in before the plan, because the
@@ -471,6 +475,13 @@ Must be seen: `llmtool doctor` reports `GITHUB_IDENTITY_OK`; `project register
 --plan/--apply` exits `0`; `consent grant` records consent after typing
 `yes <key>`.
 
+Before Step 5, allow the Claude Worker (`claude-developer`) in
+`<home>/.config/llmtool/worker-dispatch.json` (`ALLOWED` with `"decided_by":
+"User"` and `"evidence": "local-setting"`, as [the refusal guide](a13-project-refusals.md)
+section 6 describes), check `llmtool doctor`, and start the Claude Code PM
+session in `<project-checkout>` with `CLAUDE_CONFIG_DIR` set ([Your first
+project Task](a13-first-project-task.md)), because Step 5 needs both already.
+
 Record: time (UTC) ________ | exit status ____ | answer and code ___________
 
 ### Step 5: Try a project without checks (`NOT_TESTED`) once
@@ -479,11 +490,21 @@ Guide: [install guide draft](a13-install-guide-draft.md), "First run when no
 checks are configured (NOT_TESTED)"; [A13.2 gap](../design/a13-2-gap-on-main-2793.md),
 "The four named rejections" and "Runs made and rulings, 2026-12-22".
 
-Start the Task for `<key>` with the Step 7 commands, using the project
-registered from `project-no-check.json`, then advance:
+Local checks run only in the publish (`project_check_step.py` `publish_checks`),
+before the push, and their record belongs to that commit and to the project's
+settings at that time (`project_merge_decision.py` `decide_project_task_merge`),
+so a pull request that was published without checks cannot be carried on after
+a change of the settings. Step 5 therefore uses a first Task (`<task-1>`) and
+an Issue of its own (`<issue-1>`), and finishes before Step 6 changes the
+settings.
+
+With the Worker allowed and the Claude Code PM session already started, run
+this first Task for `<key>` (registered from `project-no-check.json`) using
+the Step 7 Task commands (`task record-pm`, `fetch`, `project worktree`,
+`task delegate`, `task advance --plan`, and `task advance`):
 
 ```sh
-LLMTOOL_PROJECT=<project-key> llmtool task advance <task-number>
+LLMTOOL_PROJECT=<project-key> llmtool task advance <task-1>
 ```
 
 Must be seen: the pull request publishes; `NOT_TESTED` is recorded with scope
@@ -492,10 +513,11 @@ and reason and is never `PASS`; automatic merge is refused with
 requires a formal review, the review comes first and the refusal follows its
 `PASS`. No separate validation command exists or is needed.
 
-When the pull request without checks is merged by hand on GitHub, run:
+When the pull request without checks is merged by hand on GitHub, run one
+more `task advance` before the settings are changed in Step 6:
 
 ```sh
-LLMTOOL_PROJECT=<project-key> llmtool task advance <task-number>
+LLMTOOL_PROJECT=<project-key> llmtool task advance <task-1>
 ```
 
 `task advance` notices the merged pull request (`task_advance.py`
@@ -504,7 +526,7 @@ it returns `step` `PROJECT_MERGE_FOUND`, `next` `PROJECT_MERGE_DONE`, `result`
 with `pr`, `head`, `merge_sha`, and `"merge_found_on_github": true`, and the
 message that the pull request is already merged on GitHub and `llmtool` found
 the merge and did not make it (confirming no check and no review). Running
-`llmtool task advance <task-number>` again returns `step` `PROJECT_MERGE_DONE`
+`llmtool task advance <task-1>` again returns `step` `PROJECT_MERGE_DONE`
 (`task_advance.py` `_advance_step`).
 
 Record: time (UTC) ________ | exit status ____ | refusal code and answer ____
@@ -515,9 +537,9 @@ Guide: [install guide draft](a13-install-guide-draft.md), "Changing a
 registered project's settings" and "Step 7: Grant consent interactively".
 
 Make `<update-file>` hold only the `checks` field copied from
-`project-pass-check.json` (plus `data_class` or `allowed_providers` if those
-are changed); `project update` refuses any other field with
-`PLAN_CONFIG_INVALID`.
+`project-fail-check.json` (the check that fails on purpose; plus `data_class`
+or `allowed_providers` if those are changed); `project update` refuses any
+other field with `PLAN_CONFIG_INVALID`.
 
 ```sh
 llmtool project update <key> --plan --config <update-file>
@@ -544,25 +566,36 @@ Guide: [Running two projects at once](a13-3-two-project-run.md), "The run"
 (Task record, fetch, worktree, delegate, advance); [A13.2 gap](../design/a13-2-gap-on-main-2793.md),
 section 2.
 
-A new user's policy has every Worker `PAUSED`; before delegating, enable the
-Claude Worker's row in the installed copy as the [refusal guide](a13-project-refusals.md)
-section 6 describes (`OWNER_PAUSED`), then run `llmtool doctor`. Run the Task
-commands below from the Claude Code session as [Your first project Task](a13-first-project-task.md)
+Step 7 uses a second Task (`<task-2>`) and another Issue (`<issue-2>`). The
+Claude Worker is already `ALLOWED`; run the Task commands below from the
+Claude Code session as [Your first project Task](a13-first-project-task.md)
 says (`pm_caller.py` `resolve_caller_session` reads `CLAUDE_CODE_SESSION_ID`;
 outside that session, pass `--pm-session <pm-session-id>`). The sign-ins are
 made in a desktop login of that account, because the sign-in uses a browser and
 the keychain.
 
 ```sh
-LLMTOOL_PROJECT=<project-key> llmtool task record-pm --stdin-json --issue <issue-number> --pm-session-id <pm-session-id> < <spec-file>
+LLMTOOL_PROJECT=<project-key> llmtool task record-pm --stdin-json --issue <issue-2> --pm-session-id <pm-session-id> < <spec-file>
 git -C <project-checkout> fetch origin main
-llmtool project worktree <project-key> --name <worktree-name> --route claude-developer --branch <branch-name> --base-sha <main-commit-of-the-project>
-LLMTOOL_PROJECT=<project-key> llmtool task delegate <task-number> --provider claude --mode direct --pm-session <pm-session-id> --selection-source PM --executor-task <worktree-name> --read-path <path> --write-path <path> --acceptance "<text>" --egress-basis "<text>"
-LLMTOOL_PROJECT=<project-key> llmtool task advance <task-number> --plan
-LLMTOOL_PROJECT=<project-key> llmtool task advance <task-number>
+llmtool project worktree <project-key> --name <worktree-2> --route claude-developer --branch <branch-2> --base-sha <main-commit-of-the-project>
+LLMTOOL_PROJECT=<project-key> llmtool task delegate <task-2> --provider claude --mode direct --pm-session <pm-session-id> --selection-source PM --executor-task <worktree-2> --read-path <path> --write-path <path> --acceptance "<text>" --egress-basis "<text>"
+LLMTOOL_PROJECT=<project-key> llmtool task advance <task-2> --plan
+LLMTOOL_PROJECT=<project-key> llmtool task advance <task-2>
+```
+
+First, with the failing check from `project-fail-check.json` (applied in Step
+6), `llmtool task advance <task-2>` refuses in publish with
+`PROJECT_CHECK_FAILED` (`DECISION_FAILED`), with nothing pushed. Next, update
+`checks` to the passing check from `project-pass-check.json` with
+`llmtool project update`, grant consent again with `llmtool consent grant`,
+and run `llmtool task advance <task-2>` on the same second Task without a
+repair, then finish the worktree:
+
+```sh
+LLMTOOL_PROJECT=<project-key> llmtool task advance <task-2>
 git -C <project-checkout> fetch origin
-LLMTOOL_PROJECT=<project-key> llmtool task worktree-second-look <task-number>
-LLMTOOL_PROJECT=<project-key> llmtool task worktree-second-look <task-number> --execute
+LLMTOOL_PROJECT=<project-key> llmtool task worktree-second-look <task-2>
+LLMTOOL_PROJECT=<project-key> llmtool task worktree-second-look <task-2> --execute
 ```
 
 Must be seen: `task record-pm` answers with the Task number; fetch exits `0`;
@@ -580,18 +613,18 @@ code `1` and `PROJECT_TESTS_NOT_WIRED`, `task_submission_cli.py`
 the project's `main` moved on GitHub during the Task, the first publish fetches
 that one commit itself and goes on (`task_advance.py` `_publish_base_commits`);
 only when that fetch fails does it refuse with `PUBLISH_BINDING_UNAVAILABLE` —
-then run `git -C <project-checkout> fetch origin main` and advance again; with a
-deliberately failing local check (the check in `project-fail-check.json` applied
-by Step 6's update) advance refuses with `PROJECT_CHECK_FAILED` and the stored
-decision is `DECISION_FAILED`; with local checks passing (the check in
-`project-pass-check.json`), one real Issue advances through the pull request to
-step `PROJECT_MERGED` and next `PROJECT_MERGE_DONE` using only local checks,
-with same-AI review marked as such where required (Owner 2026-12-23 answer 1).
+then run `git -C <project-checkout> fetch origin main` and advance again; with
+the deliberately failing local check (`project-fail-check.json`, applied by
+Step 6's update), `task advance` refuses with `PROJECT_CHECK_FAILED` and the
+stored decision is `DECISION_FAILED` with nothing pushed; after changing to
+the passing check (`project-pass-check.json`) and granting consent again,
+`llmtool task advance <task-2>` on the same second Task without a repair
+advances through the pull request to step `PROJECT_MERGED` and next
+`PROJECT_MERGE_DONE` using only local checks, with same-AI review marked as
+such where required (Owner 2026-12-23 answer 1).
 Before `llmtool task worktree-second-look` at the end, run
 `git -C <project-checkout> fetch origin` once; without it the worktree is kept
 with `UNIQUE_COMMITS` (`task_end_worktrees.py`).
-
-**Waiting (not merged on `main`):** the code that still stops Step 7 is listed on the [readiness page](../design/a13-7-readiness-on-main-2793.md#stops-now-2026-12-23) under R1.
 
 Record: time (UTC) ________ | exit status ____ | step and answer __________
 

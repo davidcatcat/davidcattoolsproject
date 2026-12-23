@@ -7,8 +7,8 @@ For fixed refusal codes, see [Project refusal codes](./a13-project-refusals.md).
 ## What is shown and what is not in an installed copy
 
 - **No step of this page is known to be refused in an installed copy for a missing checkout of `llmtool`.** The earlier blocks at Developer start, formal review rules, worktree creation, and result recording have been repaired.
-- **What has run so far:** walks with stand-ins for the AI and for GitHub came to the end of the Developer's run on a Linux host on 2026-12-23.
-- **What has not run yet:** push, pull request, review, and merge with an installed copy have not been run anywhere, and the first real run is still to come.
+- **What has run so far:** on 2026-12-23, run R1 on an Intel Mac came with an installed copy to a merge by `llmtool` ([issue 2793](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)).
+- **What was not part of R1:** a review, a check on GitHub, a remote host, and another AI as Developer were not part of it.
 - **Platform limit:** Claude as Developer on your own machine needs macOS (`write_boundary.py` `for_platform`).
 
 ---
@@ -42,7 +42,7 @@ Check that the policy and setup are valid:
 llmtool doctor
 ```
 
-**Answer to wait for:** `overall` is `ready` (exit `0`).
+**Answer to wait for:** exit `0` and no required component failed (`doctor.py` `Readiness.required_failures`, `run_doctor`). `overall` comes from the older provider setting in `doctor.py` `doctor_output` (and `readiness`), so it can stay `not-ready` when only that older provider setting is missing, as in R1.
 
 **On refusal:**
 
@@ -73,6 +73,8 @@ LLMTOOL_PROJECT=<project-key> llmtool task record-pm --stdin-json --issue <issue
 ```
 
 When running in another folder than where the session was started, also pass `--pm-cwd <project-checkout>` (`active_pm_inbox.py` `observe_claude_session`); for Codex as the PM (`CODEX_THREAD_ID`, not tried), pass `--pm-session-id "$CODEX_THREAD_ID"` and `--pm-runtime codex`.
+
+Record a Task once and from one session: a second `llmtool task record-pm` for the same Issue makes a second Task, and the worktree step then refuses the same branch with `D6_BRANCH_EXISTS`.
 
 **Answer to wait for:** exit `0` and one JSON object on stdout containing `"task_id"` (a 32-character hex ID, referred to below as `<task-id>`), `"state":"PM_RESPONDED"`, `"issue":<issue-number>`, and `"pm_assignment"`.
 
