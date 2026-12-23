@@ -1393,7 +1393,9 @@ def add_task_submission_parsers(actions):
                                    'company-gw-agent'),
                           help='explicit Developer route')
     delegate.add_argument('--mode', choices=('proposal', 'direct'), default='proposal',
-                          help='Codex: text proposal (default) or direct D6 development')
+                          help=('Claude, OpenCode, AGY, gw-agent and Codex: direct D6 '
+                                'development; Codex and OpenCode also accept proposal '
+                                '(default; Codex text proposal)'))
     delegate.add_argument('--background', action='store_true',
                           help='run a direct Codex or OpenCode Developer in a detached child')
     delegate.add_argument('--reassign-from', metavar='ASSIGNMENT_ID',
@@ -16173,7 +16175,8 @@ def _auto_direct_replacement(args, store):
     if provider == 'agy':
         if getattr(args, 'mode', 'proposal') != 'direct' or getattr(args, 'background', False):
             return args
-    elif getattr(args, 'mode', 'proposal') == 'direct':
+    elif (getattr(args, 'mode', 'proposal') == 'direct' and
+          (provider != 'opencode' or getattr(args, 'background', False))):
         return args
     task = store.get(args.task_id)
     previous = task.get('developer')
@@ -16593,11 +16596,12 @@ def run_task_delegate(args, *, store=None):
             store, args.task_id, lambda: run_task_gw_agent_delegate(args, store=store))
     _validate_acceptance_scope(getattr(args, 'acceptance', None))
     if getattr(args, 'mode', 'proposal') == 'direct':
-        if provider != 'codex':
+        if provider not in ('codex', 'opencode'):
             raise LLMToolError('--mode direct is supported only for the Codex Developer route')
-        _check_delegate_repair_cap(args, store)
-        return _with_quota_observation(
-            store, args.task_id, lambda: run_task_codex_delegate(args, store=store))
+        if provider == 'codex':
+            _check_delegate_repair_cap(args, store)
+            return _with_quota_observation(
+                store, args.task_id, lambda: run_task_codex_delegate(args, store=store))
     if provider == 'opencode':
         # #4478: a project Task on a remote OpenCode host is refused here, as
         # its own step before the D6 session check and the repair-cap check
@@ -16605,6 +16609,10 @@ def run_task_delegate(args, *, store=None):
         _refuse_project_remote_opencode_at_delegate(args, store)
         _refuse_other_route_session_for_dispatch(args, 'opencode', store)
         _check_delegate_repair_cap(args, store)
+        # --mode direct is accepted for OpenCode and runs the same foreground
+        # Developer as the default; hand the route the canonical mode.
+        args = copy.copy(args)
+        args.mode = 'proposal'
         return _with_quota_observation(
             store, args.task_id, lambda: run_task_opencode_delegate(args, store=store))
     if provider != 'codex':
