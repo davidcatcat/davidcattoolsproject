@@ -158,7 +158,7 @@ class ProjectSecurityGateTests(base._Base):
                     f'{base.EXECUTOR} --pr {PR} --version 91.', message)
                 self.assertIn(f'llmtool task advance {base.TASK_ID} again', message)
                 self.security_review('FAIL')
-                self.assert_refused(REQUIRED)
+                self.assertEqual((self.plan()['step'], self.states), ('REPAIR_REVIEW', []))
                 self.security_review(head=self.fx.main_head)
                 self.assert_refused(REQUIRED)
                 self.security_review()

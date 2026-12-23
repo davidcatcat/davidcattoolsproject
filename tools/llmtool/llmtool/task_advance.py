@@ -6276,29 +6276,92 @@ def _invoke_review_repair(invoke, **kwargs):
         return value
 
 
+def _head_security_claim(record, number, head):
+    """The highest-version security claim for one PR and head, or None.
+
+    A claim of this PR whose kind or version is not recognised is doubt: None.
+    """
+    newest = None
+    for claim in _claims(record):
+        if type(claim) is not dict:
+            return None
+        if claim.get('pr') != number:
+            continue
+        kind = review_classify.classify_item_kind(claim)
+        version = review_classify.classify_item_version(claim)
+        if review_classify.UNKNOWN in (kind, version):
+            return None
+        if kind != review_classify.KIND_SECURITY or claim.get('head_sha') != head:
+            continue
+        if not review_classify.version_fits_kind(version, kind):
+            return None
+        if newest is None or version > review_classify.classify_item_version(newest):
+            newest = claim
+    return newest
+
+
+def _failed_security_claim(record, number, head, executor, store):
+    """The newest security claim at the head when it is a completed, bound FAIL.
+
+    A running, withheld or BLOCKED review, a claim of another Developer
+    worktree and a stored result that does not fit its claim give None: no
+    repair starts and the security gate answers as before.
+    """
+    claim = _head_security_claim(record, number, head)
+    if (claim is None or claim.get('state') != 'COMPLETED' or
+            type(executor) is not str or claim.get('executor_task') != executor or
+            review_classify.classify_stored_verdict(claim) not in _SECURITY_FIX_WORDS):
+        return None
+    try:
+        latest, _ = review_result._completed_claim_result(
+            record, claim, version=review_classify.classify_item_version(claim), store=store)
+    except Exception:
+        return None
+    return (claim if review_classify.classify_event_outcome(latest[2]) ==
+            review_classify.WORD_FAIL else None)
+
+
 def _advance_project_repair(project, record, store, plan, current, repair):
+    """Start the one repair of the formal or security FAIL that ``current`` holds.
+
+    A security FAIL with no blocking finding left leaves a Developer nothing to
+    repair: the security gate answers and names the next security review. Its
+    result is recorded by the repair itself (``review_repair.repair_review``).
+    """
     task_id = record['task_id']
     if record.get('review_repair_claims') or record.get('merge_attempt'):
         return _advance_refused(task_id, PROJECT_REPAIR_CHAIN_UNSUPPORTED)
     number, head = current['pr'], current['head_sha']
     executor = current['executor_task']
+    kind = review_classify.classify_item_kind(current)
+    version = review_classify.recorded_version(current)
     access = _ProjectReview(project, record, number, head)
     try:
         latest, _ = review_result._completed_claim_result(
-            record, current, version=review_classify.recorded_version(current), store=store)
-        if not latest[3]:
-            return _advance_refused(task_id, 'PROJECT_FORMAL_REVIEW_FAILED')
-        comment = _verified_posted_verdict_id(record, current, access.get)
-        if comment is None:
-            return _advance_refused(task_id, 'PROJECT_REVIEW_POST_UNVERIFIED')
+            record, current, version=version, store=store)
+        if kind == review_classify.KIND_SECURITY:
+            text = current['review_result']['review_text']
+            if (not latest[3] or review_result.blocking_findings(text) == [] or
+                    _security_findings_withdrawn(record, number, head, version, text)):
+                return (_project_security_refusal(project, record, number, head) or
+                        _advance_refused(task_id, formal_review_setting.SECURITY_REVIEW_REQUIRED))
+            if review_repair.dispute_open_on(record, number, head):
+                return _advance_refused(task_id, 'REPAIR_DISPUTE_OPEN')
+        else:
+            if not latest[3]:
+                return _advance_refused(task_id, 'PROJECT_FORMAL_REVIEW_FAILED')
+            comment = _verified_posted_verdict_id(record, current, access.get)
+            if comment is None:
+                return _advance_refused(task_id, 'PROJECT_REVIEW_POST_UNVERIFIED')
         if plan:
             return _plan_action(record, 'REPAIR_REVIEW', [])
-        _record_completed_codex_result(store=store, task=record, claim=current,
-                                       comment_id=comment)
+        if kind != review_classify.KIND_SECURITY:
+            _record_completed_codex_result(store=store, task=record, claim=current,
+                                           comment_id=comment)
         result = _invoke_review_repair(
             repair, store=store, task_id=task_id, executor_task=executor,
             pr_number=number, auto=True, auto_review=False, github_get=access.get,
-            kind=review_classify.KIND_FORMAL)
+            kind=kind)
     except _ExternalActionRefused:
         raise
     except Exception as exc:
@@ -6316,7 +6379,7 @@ def _advance_project_review(project, record, store, plan, dispatch, repair):
     executor = (record.get('completion') or {}).get('executor_task_id')
     if type(executor) is not str:
         return _advance_refused(task_id, 'D6_BINDING_UNAVAILABLE'), None
-    versions = []
+    versions, security_asked = [], False
     for claim in _claims(record):
         if type(claim) is not dict:
             return _advance_refused(task_id, 'PROJECT_REVIEW_INVALID'), None
@@ -6327,12 +6390,23 @@ def _advance_project_review(project, record, store, plan, dispatch, repair):
         if type(version) is not int or kind == review_classify.UNKNOWN:
             return _advance_refused(task_id, 'PROJECT_REVIEW_INVALID'), None
         versions.append(version)
+        security_asked = security_asked or kind == review_classify.KIND_SECURITY
         if kind != review_classify.KIND_FORMAL or claim.get('head_sha') != head:
             continue
         if (claim.get('executor_task') != executor or
                 not review_classify.version_fits_kind(version, kind)):
             return _advance_refused(task_id, 'PROJECT_REVIEW_INVALID'), None
+    failed = _failed_security_claim(record, number, head, executor, store)
+    if failed is not None:
+        return _advance_project_repair(project, record, store, plan, failed, repair), None
     current = _head_review_claim(record, number, head)
+    # Once a security review was asked for, no formal review starts and no
+    # formal PASS counts before the security PASS at this exact head.
+    if security_asked and (current is None or review_classify.eligible_to_pass(
+            review_classify.classify_stored_verdict(current))):
+        refused = _project_security_refusal(project, record, number, head)
+        if refused is not None:
+            return refused, None
     if current is not None:
         if current.get('state') != 'COMPLETED':
             return _advance_refused(task_id, 'PROJECT_REVIEW_PENDING'), None
@@ -6502,7 +6576,7 @@ def _record_found_project_merge(project, record, store, guard, plan, pull):
 
 
 def _project_security_refusal(project, record, number, head):
-    """The refusal of the security gate for a merge without a formal review, else None.
+    """The refusal of the security gate at the published head, else None.
 
     GitHub is read only through the access of the project's review. A review
     that is needed and has no PASS at ``head`` also gets the user's next steps.
@@ -6532,7 +6606,9 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch, repair
 
     A pull request that is not merged is claimed and merged only at the
     published project head. With the formal review off, the security gate is
-    asked first; with it on, the start of that review asks the same gate.
+    asked first; with it on, the start of that review asks the same gate. With
+    both, a security FAIL at the published head starts the one repair of the
+    pull request, whatever its checks on GitHub say.
     """
     from . import project_merge_decision, project_publish
     from .task_store import MAX_PUBLISH_OPERATIONS
@@ -6617,6 +6693,17 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch, repair
         if step is not None:
             return step
         decision = project_merge_decision.decide_project_task_merge(**inputs, formal_pass=passed)
+    elif (decision.allowed or decision.code == NOT_TESTED_AUTO_MERGE_FORBIDDEN or
+            decision.code.startswith('REQUIRED_CHECK_')):
+        # The states in which the decision with a formal review asks for that review.
+        failed = _failed_security_claim(
+            record, number, head, (record.get('completion') or {}).get('executor_task_id'), store)
+        if failed is not None or record.get('review_repair_claims'):
+            step = _project_repair_step(project, record, store, guard, plan, record_result_call)
+            if step is not None:
+                return step
+        if failed is not None:
+            return _advance_project_repair(project, record, store, plan, failed, repair)
     if not decision.allowed:
         refused = _advance_refused(task_id, decision.code)
         if decision.code == NOT_TESTED_AUTO_MERGE_FORBIDDEN:
