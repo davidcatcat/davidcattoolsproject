@@ -3796,7 +3796,8 @@ def run_task_review_dispatch(args, *, store=None):
 
 # #1519: (step, code) pairs that still exit 0; every other code exits 1.
 _ADVANCE_EXIT_ZERO = frozenset({('MERGED', 'MERGE_RECONCILED'),
-                                ('READY_FOR_INTEGRATION', 'WAITING_INTEGRATION')})
+                                ('READY_FOR_INTEGRATION', 'WAITING_INTEGRATION'),
+                                ('PROJECT_MERGE_DONE', 'PROJECT_MERGE_DONE')})
 # #2002 security v91: a drive with no codes exits 0 only at a successful stop.
 _DRIVE_EMPTY_CODES_EXIT_ZERO_STEPS = frozenset({'CLOSED', 'MERGED', 'READY_FOR_INTEGRATION'})
 

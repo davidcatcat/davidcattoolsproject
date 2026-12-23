@@ -234,3 +234,33 @@ class TaskDriveExitCodeTests(unittest.TestCase):
         self.assertEqual(
             task_submission_cli._advance_exit_code({'step': 'MAX_STEPS', 'codes': []}),
             0)
+
+    @patch('llmtool.task_submission_cli._print')
+    @patch('llmtool.pm_caller.guarded', side_effect=lambda func, *a, **kw: func)
+    @patch('llmtool.pm_caller.check_caller', return_value='test-caller-key')
+    def test_project_merge_done_pair_returns_zero_unchanged(
+            self, _check_caller, _guarded, mock_print):
+        result = {'task_id': 'task-1', 'step': 'PROJECT_MERGE_DONE',
+                  'codes': ['PROJECT_MERGE_DONE']}
+        advance, _calls = self.adapter([result])
+        args = parser_for_cli().parse_args([
+            'task', 'drive', 'task-1', '--poll-seconds', '0'])
+        exit_code = task_submission_cli.run_task_drive(
+            args, store=self.store, advance_call=advance, sleep=lambda _: None)
+        self.assertEqual(exit_code, 0)
+        printed = mock_print.call_args[0][0]
+        self.assertEqual(printed['step'], 'PROJECT_MERGE_DONE')
+        self.assertEqual(printed['codes'], ['PROJECT_MERGE_DONE'])
+
+    def test_project_merge_done_code_with_another_step_returns_one(self):
+        self.assertEqual(
+            task_submission_cli._advance_exit_code({
+                'step': 'MERGED', 'codes': ['PROJECT_MERGE_DONE']}),
+            1)
+
+    def test_project_merge_done_with_second_code_returns_one(self):
+        self.assertEqual(
+            task_submission_cli._advance_exit_code({
+                'step': 'PROJECT_MERGE_DONE',
+                'codes': ['PROJECT_MERGE_DONE', 'MERGE_RECONCILED']}),
+            1)
