@@ -91,16 +91,19 @@ class TwoProjectsOneStoreTests(test_trust.TrustFixture, unittest.TestCase):
             project_publish, 'read_worktree_status',
             return_value=project_publish.WorktreeStatus(BRANCH, HEAD, True)))
         self.github_calls = []
+        self.merged_by_hand = False
         self.enterContext(mock.patch.object(
             project_publish, 'project_publish_gh', side_effect=self.github))
 
     def github(self, _root, args):
-        """The answers of the selected project's repository about its open PR."""
+        """The answers of the selected project's repository about its PR."""
         path = f'repos/example/{self.selected()}/pulls/{PR}'
         self.github_calls.append((args[1], args[3]))
         repo = {'full_name': 'example/' + self.selected()}
         answer = {
-            (path, 'GET'): {'number': PR, 'state': 'open', 'merged': False,
+            (path, 'GET'): {'number': PR, 'merged': self.merged_by_hand,
+                            'state': 'closed' if self.merged_by_hand else 'open',
+                            'merge_commit_sha': MERGED if self.merged_by_hand else None,
                             'base': {'ref': 'main', 'repo': repo},
                             'head': {'ref': BRANCH, 'sha': HEAD, 'repo': repo}},
             (path + '/merge', 'PUT'): {'merged': True, 'sha': MERGED},
@@ -306,11 +309,37 @@ class TwoProjectsOneStoreTests(test_trust.TrustFixture, unittest.TestCase):
             self.assertEqual(caught.exception.code,
                              project_check_store.PROJECT_CHECK_MISMATCHED)
             refused()
-        self.assertEqual(self.github_calls, [])
+        # The pull request was only read, and only the second project's own.
+        self.assertEqual(set(self.github_calls), {(f'repos/example/beta/pulls/{PR}', 'GET')})
 
         # The first project's own evidence still counts for it.
         self.select('alpha')
         self.assert_merged(self.advance(tasks['alpha']))
+
+    def test_merge_by_hand_is_stored_for_its_own_task_after_a_lost_record(self):
+        tasks = {}
+        for key in ('beta', 'alpha'):
+            self.select(key)
+            tasks[key] = self.record_pm()
+            self.bind(tasks[key])
+            self.finish_developer(tasks[key])
+        task_id = tasks['alpha']['task_id']
+        claim = dict(pr=PR, head_sha=HEAD, state='CLAIMED',
+                     claimed_at='2026-12-19T00:00:00.000000+00:00')
+        for state in ('CLAIMED', 'UNKNOWN'):
+            stored = TaskStore().get(task_id)
+            TaskStore().compare_and_update(
+                task_id, expected={'record_sha256': stored['record_sha256']},
+                merge_attempt=dict(claim, state=state))
+        self.merged_by_hand = True
+        with self.changes_only(tasks['alpha'], tasks['beta']):
+            self.assertEqual(self.advance(tasks['alpha'])['step'], 'PROJECT_MERGE_FOUND')
+        self.assertEqual(self.listed(), {task_id: 'COMPLETED'})
+        stored = TaskStore().get(task_id)
+        self.assertEqual(stored['merge_attempt']['state'], 'MERGED')
+        self.assertEqual(stored['publish_operations'][-1]['outcome'], 'PROJECT_MERGE_FOUND')
+        self.assertEqual(self.advance(tasks['alpha'])['codes'], ['PROJECT_MERGE_DONE'])
+        self.assertEqual({method for _path, method in self.github_calls}, {'GET'})
 
 
 if __name__ == '__main__':
