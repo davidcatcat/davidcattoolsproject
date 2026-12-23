@@ -240,13 +240,15 @@ class PRConflictTests(unittest.TestCase):
         repo.write('main.txt', b'main\n')
         main = repo.commit('main')
         repo.checkout('-b', 'head', base)
-        bad = os.path.join(os.fsencode(repo.root), b'bad\xff-name')
-        descriptor = os.open(bad, os.O_WRONLY | os.O_CREAT, 0o644)
-        try:
-            os.write(descriptor, b'head\n')
-        finally:
-            os.close(descriptor)
-        head = repo.commit('head')
+        blob = subprocess.run(
+            ['git', 'hash-object', '-w', '--stdin'], cwd=repo.root, env=repo.env,
+            input=b'head\n', capture_output=True, check=True).stdout.decode('ascii').strip()
+        subprocess.run(
+            [b'git', b'update-index', b'--add', b'--cacheinfo',
+             b'100644', blob.encode('ascii'), b'bad\xff-name'],
+            cwd=repo.root, env=repo.env, stdin=subprocess.DEVNULL,
+            capture_output=True, check=True)
+        head = repo.git('commit', '-q', '-m', 'head')
         self.refusal(repo, head, main)
 
 
