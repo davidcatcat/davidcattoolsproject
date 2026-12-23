@@ -139,6 +139,27 @@ def _prepare_standin_env(
     return env
 
 
+# The host script gives its sandbox probe at most ten seconds of real time. A
+# slow test machine can need longer to start the stand-in sandbox tool, so the
+# script started here gets a limit far above every run's own time limit, which
+# then alone ends a hanging test. The product's limit itself is pinned in
+# test_remote_sandbox_evidence_4139.py.
+_PRODUCT_PROBE_LIMIT_LINE = 'SANDBOX_PROBE_LIMIT = 10.0'
+_TEST_PROBE_LIMIT_LINE = 'SANDBOX_PROBE_LIMIT = 86400.0'
+
+
+def _with_test_probe_limit(script: str) -> str:
+    """Return the host script with only the sandbox probe's limit raised."""
+    found = script.count(f'\n{_PRODUCT_PROBE_LIMIT_LINE}\n')
+    if found != 1:
+        raise AssertionError(
+            f'the host script must hold the line {_PRODUCT_PROBE_LIMIT_LINE!r} exactly once, '
+            f'found {found}; the test helper cannot raise the sandbox probe limit'
+        )
+    return script.replace(
+        f'\n{_PRODUCT_PROBE_LIMIT_LINE}\n', f'\n{_TEST_PROBE_LIMIT_LINE}\n')
+
+
 def _local_script_transport(*, env_override: dict[str, str] | None = None,
                             observed_calls: list[tuple[tuple[str, ...], str, int | float]] | None = None,
                             setup_delay: float = 0.0,
@@ -147,6 +168,7 @@ def _local_script_transport(*, env_override: dict[str, str] | None = None,
     def transport(argv, script, timeout):
         if observed_calls is not None:
             observed_calls.append((tuple(argv), script, timeout))
+        started_script = _with_test_probe_limit(script)
         if setup_delay > 0:
             time.sleep(min(setup_delay, timeout))
             remaining = timeout - setup_delay
@@ -170,7 +192,7 @@ def _local_script_transport(*, env_override: dict[str, str] | None = None,
                 shell=False,
             )
             try:
-                out, err = proc.communicate(input=script.encode('utf-8'), timeout=remaining)
+                out, err = proc.communicate(input=started_script.encode('utf-8'), timeout=remaining)
                 return subprocess.CompletedProcess(
                     args=list(argv),
                     returncode=proc.returncode,
@@ -237,6 +259,48 @@ class RemoteRunProcessTests(unittest.TestCase):
             if k in expected_env or k not in platform_added
         }
         self.assertEqual(filtered_env, expected_env)
+
+    def test_local_transport_raises_only_the_probe_limit_or_fails(self):
+        calls = []
+        product_scripts = []
+        inner = _local_script_transport(observed_calls=calls)
+
+        def transport(argv, script, timeout):
+            product_scripts.append(script)
+            return inner(argv, script, timeout)
+
+        runner = rrp.build_remote_runner(
+            host='host.example',
+            user='runner',
+            remote_executable='/usr/bin/claude',
+            remote_dir='/srv/work',
+            expected_executable='/local/claude',
+            transport=transport,
+        )
+        # Nothing is started: the stand-in process only takes the script.
+        with mock.patch.object(subprocess, 'Popen') as popen:
+            popen.return_value.returncode = 1
+            popen.return_value.communicate.return_value = (b'', b'')
+            with self.assertRaises(routes_base.RouteError):
+                runner(['/local/claude'], '/local/d6', {}, 10)
+            popen.return_value.communicate.assert_called_once()
+            started = popen.return_value.communicate.call_args.kwargs['input'].decode('utf-8')
+
+            [product] = product_scripts
+            self.assertEqual([call[1] for call in calls], [product])
+            product_lines = product.split('\n')
+            started_lines = started.split('\n')
+            self.assertEqual(len(started_lines), len(product_lines))
+            self.assertEqual(
+                [pair for pair in zip(product_lines, started_lines) if pair[0] != pair[1]],
+                [('SANDBOX_PROBE_LIMIT = 10.0', 'SANDBOX_PROBE_LIMIT = 86400.0')],
+            )
+
+            popen.reset_mock()
+            without_limit = product.replace('SANDBOX_PROBE_LIMIT = 10.0\n', '')
+            with self.assertRaisesRegex(AssertionError, 'SANDBOX_PROBE_LIMIT = 10.0.*found 0'):
+                inner(('ssh',), without_limit, 10)
+            popen.assert_not_called()
 
     def test_success_returns_exact_bytes_and_integrates_with_run_route(self):
         with tempfile.TemporaryDirectory() as tmp:
