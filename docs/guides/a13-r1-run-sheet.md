@@ -358,11 +358,7 @@ and reason and is never `PASS`; automatic merge is refused with
 requires a formal review, the review comes first and the refusal follows its
 `PASS`. No separate validation command exists or is needed.
 
-**Waiting (not merged on `main`):** merging the pull request on GitHub by hand
-is not noticed yet: `task advance` (`task_advance.py`) does not notice a pull
-request that the user merged on GitHub by hand, which is what a project
-without checks (`checks: []`) asks for (not merged on `main`). The Task stays
-unfinished if advanced again after a hand merge.
+**Waiting (not merged on `main`):** `task advance` does not notice a pull request merged by hand on GitHub for a project without checks (`checks: []`), as listed on the [readiness page](../design/a13-7-readiness-on-main-2793.md#stops-now-2026-12-23) under R1.
 
 Record: time (UTC) ________ | exit status ____ | refusal code and answer ____
 
@@ -408,7 +404,7 @@ section 6 describes (`OWNER_PAUSED`), then run `llmtool doctor`.
 ```sh
 LLMTOOL_PROJECT=<project-key> llmtool task record-pm --stdin-json --issue <issue-number> --pm-session-id <pm-session-id> < <spec-file>
 git -C <project-checkout> fetch origin main
-python3 tools/llmtool/scripts/d6_worktree_lifecycle.py --project <project-key> --task-id <worktree-name> --agent-id claude --session-ref <worktree-name> --lease-ref <worktree-name> --branch <branch-name> --base-sha <main-commit-of-the-project>
+llmtool project worktree <project-key> --name <worktree-name> --route claude --branch <branch-name> --base-sha <main-commit-of-the-project>
 LLMTOOL_PROJECT=<project-key> llmtool task delegate <task-number> --provider claude --mode direct --pm-session <pm-session-id> --selection-source PM --executor-task <worktree-name> --read-path <path> --write-path <path> --acceptance <text> --egress-basis <text>
 LLMTOOL_PROJECT=<project-key> llmtool task advance <task-number> --plan
 LLMTOOL_PROJECT=<project-key> llmtool task advance <task-number>
@@ -424,16 +420,7 @@ advances through the pull request to step `PROJECT_MERGED` and next
 `PROJECT_MERGE_DONE` using only local checks, with same-AI review marked as
 such where required (Owner 2026-12-23 answer 1).
 
-**Waiting (not merged on `main`):** the worktree command above runs from the
-llmtool checkout. An installed `llmtool` has no command to create the worktree
-of a project Task (`cli.py`, not merged on `main`); the dedicated guide for
-one project from an Issue to a merge with an installed `llmtool` remains
-**open** and follows this piece. An installed `llmtool` without `llmtool`'s
-own trust file—which `trust init` makes only from a checkout of `llmtool`—
-refuses every Worker (`worker_dispatch.py` `_dispatch_repository` /
-`load_own_repository_trust`) and every project worktree (not merged on
-`main`). The commands above are the commands on `main` today; no run is
-claimed by this page.
+**Waiting (not merged on `main`):** the code that still stops Step 7 is listed on the [readiness page](../design/a13-7-readiness-on-main-2793.md#stops-now-2026-12-23) under R1.
 
 Record: time (UTC) ________ | exit status ____ | step and answer __________
 
