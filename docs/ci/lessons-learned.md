@@ -82,6 +82,13 @@
 - **處理：** 在一個 pull request 的 Mac run 進行中，不加 label、不向它 push；當 Mac check 顯示 cancelled，先查該 pull request 在那個時間點的 label 與 push 事件，再判斷是不是 capacity cancel；用正常的 advance step 重新啟動一個新的 Mac run。
 - **教訓：** cancelled 的 Mac check 不能直接讀成 capacity cancel；同一 pull request 自己的 label 變更或 push 就會取消進行中的 run，而加的 label 若不是 Mac 觸發的 label，取消之後也不會跟著新的 run；先核對該 pull request 當時的事件，再判斷取消原因。
 
+## L12 — Mac run 結束為 failed、job 都被取消且沒有 runner 也沒有 step：macos-15 沒有可用 runner，不是 code 的問題
+
+- **症狀：** 2026-12-23，pull request 4945 的 Mac run 51287347120 結束為 failed，它的兩個 job 都被取消；沒有加任何 label，開始之後也沒有任何 push。
+- **證據：** 兩個 job 都要求 machine type `macos-15`；`select` job 從 08:31:30 等到 08:50:18 UTC，`check (macOS 3.13)` job 從 08:50:19 等到 09:44:36 UTC；兩個 job 都沒有 runner 名稱、也沒有任何一個 step，GitHub 在兩個 job 上的訊息都是 `The job was not acquired by Runner of type hosted even after multiple attempts.`；同一小時內，要求 `macos-15-intel` 的其他 pull request 的 jobs 都取得了 runner。
+- **處理：** 先查看該 run 的 jobs；當 job 沒有 runner、沒有 step、且帶這條訊息時，表示沒有任何測試跑過，code 沒有需要修的東西；若其他都沒有改動，就把同一個 run 重新啟動。
+- **教訓：** 沒有 runner、沒有 step 的 cancelled Mac check 對 code 什麼都說不了；它不是 pass、也不是失敗的測試；靠這條訊息和該 pull request 的事件，把它與 L11 的情況區分開來。
+
 ## 已完成與待追蹤
 
 - **DONE：** Claude 修復、Codex 對新 HEAD 獨立 Review `APPROVE`、PR #100 合併 main `2cd337e...`，新 [main CI](https://github.com/davidcatcat/davidcattoolsproject/actions/runs/38082328745) `SUCCESS`。
