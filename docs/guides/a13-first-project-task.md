@@ -4,19 +4,12 @@ This guide takes one registered project from an open GitHub Issue to a merged pu
 
 For fixed refusal codes, see [Project refusal codes](./a13-project-refusals.md).
 
-## What does not work yet in an installed copy
+## What is shown and what is not in an installed copy
 
-Checked against the code of this Task's source:
-
-- **Developer start is still refused in an installed copy with no checkout of `llmtool`.** As long as Developer role cards and their delivery record come from `llmtool`'s own checkout (`own_repository_cards.py` `resolve_card_root()` and `read_card_main_sha()`, `skill_ledger.py` `pin_dispatch()` and `record_card_delivery()`), running `llmtool task delegate` with `LLMTOOL_PROJECT` set reaches `task_submission_cli.py` `_developer_card_prefix()` and is refused with:
-  - `TRUST_MISSING` (when `<home>/.config/llmtool/trust.json` is absent) or `TRUST_CANONICAL_ROOT_INVALID` (when `llmtool`'s own checkout is absent); or
-  - `CLAUDE_SKILL_PIN_FAILED`, `OPENCODE_SKILL_PIN_FAILED`, or `AGY_SKILL_PIN_FAILED` if `read_card_main_sha()` fails.
-- **Formal review rules also require `llmtool`'s own checkout when formal review is on.** `review_dispatch.py` `_review_rules()` refuses with `REVIEW_RULES_MAIN_UNREADABLE`, `REVIEW_RULES_CARD_MISSING`, `REVIEW_RULES_NOT_UTF8`, or `REVIEW_RULES_TOO_LARGE` when `llmtool`'s own checkout or `main` commit cannot be read (other internal `review_dispatch.py` behaviour is `UNKNOWN`).
-- **Creating the worktree (step 6) is refused in an installed copy with `TRUST_MISSING`.** The packed script `d6_worktree_lifecycle.py` does not find the modules of its own package; the repair is in work.
-- **Publishing (step 8) is refused in an installed copy with `PUBLISH_RESULT_RECORD_FAILED`.** The recording of the result in `task_advance.py` looks for the same script in the place of a checkout; this was read in the code and not run, and the repair is in work.
-- **No real run of these steps with an installed copy is recorded yet;** a walk with stand-in programs on a Linux host on 2026-12-23 went from the installation to the recorded Task (step 4) and stopped at the worktree (step 6).
-
-*(Remove this section once all the points in it are repaired.)*
+- **No step of this page is known to be refused in an installed copy for a missing checkout of `llmtool`.** The earlier blocks at Developer start, formal review rules, worktree creation, and result recording have been repaired.
+- **What has run so far:** walks with stand-ins for the AI and for GitHub came to the end of the Developer's run on a Linux host on 2026-12-23.
+- **What has not run yet:** push, pull request, review, and merge with an installed copy have not been run anywhere, and the first real run is still to come.
+- **Platform limit:** Claude as Developer on your own machine needs macOS (`write_boundary.py` `for_platform`).
 
 ---
 
@@ -24,7 +17,7 @@ Checked against the code of this Task's source:
 
 Before starting a Task, finish installation, setup, sign-in, project registration, and consent:
 
-1. **Install and set up `llmtool`** — see [Step 4: Run `llmtool doctor`](./a13-install-guide-draft.md#step-4-run-llmtool-doctor) and [Step 5: Run `llmtool setup`, or use the separate steps](./a13-install-guide-draft.md#step-5-run-llmtool-setup-or-use-the-separate-steps), and [Choose models and roles after setup](./a13-install-guide-draft.md#choose-models-and-roles-after-setup) so `developer-routes.json` is present. `llmtool setup` can write `worker-dispatch.json` (when absent, all paused), `developer-routes.json`, and optionally `single-ai-mode.json`, `reviewers.json`, `places.json`, `deployment.json`, `config.yaml` (only when absent and `codex_developer` is in the input, with the Codex Developer profile alone), and `formal-review.json` (`user_config_plan.py` `build_user_config_plan`, `user_config_codex_plan.py` `plan_codex_file`). For `claude-developer` on your own machine, macOS is required (`write_boundary.py` `for_platform`) and `config.yaml` must define a `claude` account, its `config_dir`, and `roles.claude-developer` by hand.
+1. **Install and set up `llmtool`** — see [Step 4: Run `llmtool doctor`](./a13-install-guide-draft.md#step-4-run-llmtool-doctor) and [Step 5: Run `llmtool setup`, or use the separate steps](./a13-install-guide-draft.md#step-5-run-llmtool-setup-or-use-the-separate-steps), and [Choose models and roles after setup](./a13-install-guide-draft.md#choose-models-and-roles-after-setup) so `developer-routes.json` is present. `llmtool setup` can write `worker-dispatch.json` (when absent, all paused), `developer-routes.json`, and optionally `single-ai-mode.json`, `reviewers.json`, `places.json`, `deployment.json`, `config.yaml` (only when absent, with the Codex Developer profile from `codex_developer` and the `claude` account and named roles from `claude_account` when present in the input; `user_config_plan.py` `build_user_config_plan`, `user_config_codex_plan.py` `plan_config_file`, `user_config_claude_plan.py` `planned_document`), and `formal-review.json`. For `claude_account`, make the folder and sign in to `claude` with it yourself first; a `config.yaml` that is already there is changed by hand. For `claude-developer` on your own machine, macOS is required (`write_boundary.py` `for_platform`), and `config.yaml` must define a `claude` account, its `config_dir`, and `roles.claude-developer`.
 2. **Sign in to the AI programs you will use** — see [AI program sign-in](./ai-program-sign-in.md).
 3. **Set up GitHub logins and AI `gh` sign-in** — see [Set up your GitHub logins and AI sign-in](./a13-install-guide-draft.md#set-up-your-github-logins-and-ai-sign-in) (`<home>/.config/llmtool/owner-anchors.json` and `GH_CONFIG_DIR="$HOME/.config/gh-ai" gh auth login`).
 4. **Register your project** — see [Step 6: Register a project](./a13-install-guide-draft.md#step-6-register-a-project). Confirm with `llmtool project list` that `<project-key>` shows `OK`. If `llmtool` will push, open a pull request, and merge, the project's registration must set `worktree_write`, `branch_push`, `pull_request_write`, and `merge` to `true` in `permissions` (and have at least one check in `checks` for automatic merge).
@@ -132,7 +125,7 @@ Repeat `--read-path`, `--write-path`, and `--acceptance` as needed. Every `--acc
 **On refusal:**
 
 - `BLOCKED_WRITE_ISOLATION` — `claude-developer` on the user's own machine needs macOS (`write_boundary.py` `for_platform`); on Linux it is refused.
-- `claude-developer config_dir is unavailable or invalid` — `config.yaml` is missing the `claude` account, its `config_dir`, or `roles.claude-developer` naming that account (`role_config.py` `resolve_role`, `_validate_account_dir`).
+- `CLAUDE_DEVELOPER_ACCOUNT_UNCONFIGURED` (`claude-developer config_dir is unavailable or invalid`) — `config.yaml` is missing the `claude` account, its `config_dir`, or `roles.claude-developer` naming that account (`task_submission_cli.py` `_claude_account_unconfigured`, `role_config.py` `resolve_role`, `_validate_account_dir`).
 - `OWNER_PAUSED`, `OWNER_ASSIGNMENT_REQUIRED`, `WORKER_POLICY_*` — check `worker-dispatch.json` (step 2) and [Section 6](./a13-project-refusals.md#6-starting-a-developer-for-the-project).
 - `PROJECT_MODE_MISMATCH` or `D6_PROJECT_TASK_MISMATCH` — ensure `LLMTOOL_PROJECT=<project-key>` matches both the Task and the worktree, and run from inside `<worktree-root>`.
 - `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` — a project Task cannot run on a remote Claude or OpenCode host; configure the route locally.
