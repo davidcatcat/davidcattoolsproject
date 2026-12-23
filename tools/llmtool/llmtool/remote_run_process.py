@@ -2233,6 +2233,30 @@ def _script_with_required_points(template: str) -> str:
     return template.replace(_PROBE_FRAME_LINE, _PROBE_FRAME_LINE + _REQUIRED_POINTS_CHECK, 1)
 
 
+# #4950: the two host script places that differ for a run directory prepared
+# with a practice repository: the probe step, and the digest's mark (the same
+# as remote_sandbox_evidence.evidence_digest adds). Only a run with the option
+# gets them, so every other run sends exactly the script main sends.
+_PRACTICE_SCRIPT_CHANGES = (
+    ('SANDBOX_PROBE_STEP = ' + repr(SANDBOX_PROBE_STEP) + '\n',
+     'SANDBOX_PROBE_STEP = '
+     + repr(remote_sandbox_evidence.SANDBOX_PRACTICE_PROBE_STEP) + '\n'),
+    ("        'sandbox_args': list(sandbox_args),\n",
+     "        'practice': True,\n        'sandbox_args': list(sandbox_args),\n"),
+)
+if any(_REMOTE_SCRIPT_TEMPLATE.count(old) != 1 for old, _new in _PRACTICE_SCRIPT_CHANGES):
+    raise RuntimeError('remote script has no single place for the practice probe')
+
+
+def _script_with_practice(template: str) -> str:
+    """The host script whose probe needs the practice repository."""
+    for old, new in _PRACTICE_SCRIPT_CHANGES:
+        if template.count(old) != 1:
+            raise RouteError(REMOTE_RUN_INVALID)
+        template = template.replace(old, new, 1)
+    return template
+
+
 def _has_control_or_dot_segment(value: str) -> bool:
     if any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in value):
         return True
@@ -3101,6 +3125,7 @@ def build_remote_runner(
     use_user_ssh_config: bool = False,
     requests: remote_run_test_request.Requests | None = None,
     required_points: Any = None,
+    practice: bool = False,
 ) -> Callable[[Sequence[str], Any, Mapping[str, str] | None, int | float], tuple[int, bytes, bytes]]:
     """Return a runner for ``run_route`` that executes the command on a remote host via SSH.
 
@@ -3203,7 +3228,17 @@ def build_remote_runner(
     ``REMOTE_BOUNDARY_UNPROVED``, ``NOT_LAUNCHED`` and the probe's evidence in
     ``runner.last_sandbox_evidence``. Without one, the payload, the script and
     every answer are as before.
+
+    #4950: ``practice`` (default False) says that the run directory was
+    prepared with a practice repository. The caller says it; the host never
+    finds it out. The probe's ``git`` point is then True only when that
+    repository is at the top of the run directory, as ``prepare`` makes it,
+    and no other Git data is found; the evidence digest is marked. A missing or changed one makes the point False, so a run that
+    requires the point ends with ``REMOTE_BOUNDARY_UNPROVED``. Anything but a
+    boolean is refused with ``REMOTE_RUN_INVALID`` before any connection.
     """
+    if type(practice) is not bool:
+        raise RouteError(REMOTE_RUN_INVALID)
     valid_required_points = validate_required_points(required_points)
     valid_host = _validate_host(host)
     valid_user = _validate_user(user)
@@ -3402,6 +3437,8 @@ def build_remote_runner(
             # comparison; every other run sends what main sends.
             payload['required_points'] = list(valid_required_points)
             template = _script_with_required_points(template)
+        if practice:
+            template = _script_with_practice(template)
         encoded_payload = base64.b64encode(
             json.dumps(payload, ensure_ascii=True, separators=(',', ':')).encode('ascii')
         ).decode('ascii')
