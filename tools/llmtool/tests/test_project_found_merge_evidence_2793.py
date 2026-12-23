@@ -58,7 +58,8 @@ class ProjectFoundMergeEvidenceTests(unittest.TestCase):
             published_pr={'pr': fixture.PR, 'head_sha': self.pr_head,
                           'recorded_at': STAMP})
         project = SimpleNamespace(
-            key=KEY, slug=SLUG, trust_digest='2' * 64, declared_checks=(),
+            key=KEY, slug=SLUG, trust_digest='2' * 64,
+            declared_checks=SimpleNamespace(checks=()),
             ci_trust=None, target_branch='main', permissions={})
         target = project_publish.ProjectTarget(
             root=str(self.root), common_dir=str(self.repo / '.git'),
@@ -131,7 +132,8 @@ class ProjectFoundMergeEvidenceTests(unittest.TestCase):
             'a dispute names another repository': {
                 'review_disputes': self._dispute(OTHER_SLUG)},
             'merge attempt unknown': {
-                'merge_attempt': dict(attempt, state='UNKNOWN')},
+                'merge_attempt': dict(attempt, state='UNKNOWN'),
+                'completion_events': [self._event()]},
             'merge attempt for another PR': {
                 'merge_attempt': dict(attempt, pr=fixture.OTHER_PR), 'published_pr': None},
             'merge attempt at another head': {
