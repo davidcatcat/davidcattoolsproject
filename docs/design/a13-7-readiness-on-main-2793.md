@@ -583,6 +583,22 @@ The dedicated single-project installed-tree end-to-end guide remains **open**.
 
 Where it differs from the text above, this section applies.
 
+## Remote checks on main, 2026-12-23
+
+Point 1 of the list of what is missing for R3 in [Stops now, 2026-12-23](#stops-now-2026-12-23) is merged in five pull requests:
+
+- Pull request 4899, merge `6f513ba2`: `remote_check_runner.py` `run_remote_check` runs one declared check at one exact commit on the user's SSH host through `remote_run_dir.py` (`prepare`, `remove`).
+- Pull request 4900, merge `76bb22e4`: `remote_check_setting.py` `read_remote_check_setting` reads the user's setting (`<home>/.config/llmtool/remote-checks.json` and `<home>/.config/llmtool/places.json` via `place_catalogue.py` `read_place_catalogue`) that names the host.
+- Pull request 4916, merge `fad8dc6b`: `project_merge_decision.py` `decide_project_task_merge` can use the stored results of remote checks alongside local check records.
+- Pull request 4955, merge `565168a7`: `project_remote_checks.py` `run_project_remote_checks` runs the declared remote checks at one commit in declaration order and keeps their results in `project_check_store.py`.
+- Pull request 4971, merge `39268bca`: `task_advance.py` `_advance_project_merge` runs them in the merge step (after verifying the open pull request at the published commit and before formal review and merge), and the merge (`project_merge_decision.py` `decide_project_task_merge`) asks for them.
+
+What remains open from that point: `setup` (`user_config_places_plan.py` `plan_extra_files`) does not write `remote-checks.json`, and `doctor` (`doctor.py` `collect_doctor_components`) does not report on `remote-checks.json`. The user writes `remote-checks.json` by hand with mode `0600`.
+
+Points 2 to 5 of the list of what is missing for R3 stay.
+
+Where it differs from the text above, this section applies.
+
 ## Questions only the Owner can answer
 
 Nothing here is decided on the Owner's behalf.
