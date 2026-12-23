@@ -564,9 +564,10 @@ refused with `claude-developer config_dir is unavailable or invalid`,
 (in a project, the direct answer after the Developer's run can end with exit
 code `1` and `PROJECT_TESTS_NOT_WIRED`, `task_submission_cli.py`
 `run_task_direct_result_event`; the Task goes on with `task advance`); when
-the project's `main` moved on GitHub during the Task, the publish step refuses
-with `PUBLISH_BINDING_UNAVAILABLE` (`task_advance.py` `_publish_base_commits`) —
-run `git -C <project-checkout> fetch origin main` and advance again; with a
+the project's `main` moved on GitHub during the Task, the first publish fetches
+that one commit itself and goes on (`task_advance.py` `_publish_base_commits`);
+only when that fetch fails does it refuse with `PUBLISH_BINDING_UNAVAILABLE` —
+then run `git -C <project-checkout> fetch origin main` and advance again; with a
 deliberately failing local check (the check in `project-fail-check.json` applied
 by Step 6's update) advance refuses with `PROJECT_CHECK_FAILED` and the stored
 decision is `DECISION_FAILED`; with local checks passing (the check in

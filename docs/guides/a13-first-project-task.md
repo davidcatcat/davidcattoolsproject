@@ -153,7 +153,7 @@ LLMTOOL_PROJECT=<project-key> llmtool task advance <task-id>
 **On refusal:**
 
 - `PROJECT_PERMISSION_DENIED` — the project's registered `permissions` does not allow `worktree_write`, `branch_push`, or `pull_request_write`. See [Section 7](./a13-project-refusals.md#7-publishing).
-- `PUBLISH_BINDING_UNAVAILABLE` — the project's `main` moved on GitHub during the Task (`task_advance.py` `_publish_base_commits`); fetch `main` in the project (`git -C <project-checkout> fetch origin main`) and run `llmtool task advance <task-id>` again.
+- `PUBLISH_BINDING_UNAVAILABLE` — llmtool has no published commit to compare the Task's work with. When the project's `main` moved on GitHub during the Task, the first publish fetches that one commit itself and goes on (`task_advance.py` `_publish_base_commits`), so normally you do nothing. The code appears when that fetch fails; nothing was committed or pushed. Then fetch `main` by hand (`git -C <project-checkout> fetch origin main`) and run `llmtool task advance <task-id>` again.
 - `PUBLISH_OUT_OF_SCOPE`, `PUBLISH_NO_NEW_COMMIT`, `PUBLISH_NON_FAST_FORWARD`, `DEVELOPER_OUTPUT_SENSITIVE`, `PUBLISH_PUSH_FAILED`, `PUBLISH_GITHUB_FAILED` — see [Section 7](./a13-project-refusals.md#7-publishing).
 - `PROJECT_CHECK_FAILED`, `PROJECT_CHECK_NOT_FINISHED`, `PROJECT_DECLARED_CHECKS_REFUSED` — fix the failing local check or update checks with `llmtool project update` (and re-grant consent). See [Section 8](./a13-project-refusals.md#8-the-local-and-the-github-checks).
 - `PROJECT_STEP_UNSUPPORTED` — do not pass `--merge`, `--pr`, `--integration-pr`, or `--executor-task` to `task advance` in project mode.
