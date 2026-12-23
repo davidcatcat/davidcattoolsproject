@@ -216,6 +216,16 @@ recommended (recorded on issue 2793, comment 7958670100):
 6. The open part of question 3 (the source of the sign-in settings for `opencode`
    and `agy`) is settled by the Advisor; see
    [a13-5-signin-sources-2793.md](a13-5-signin-sources-2793.md).
+7. The answer to question 1 is in the code by pull request 4894, merge
+   96c0c547: in single-AI mode the security review of a user's own registered
+   project may be done by the AI that wrote the change, when no allowed
+   Reviewer of another family exists, and the verdict carries the
+   same-family label. For llmtool's own repository a different AI stays
+   necessary, also when that repository is registered as a project. A missing
+   label, or any point that cannot be read, refuses as before. The question
+   is answered in `same_family_verdict.py`. Not done yet: project advance
+   does not start such a security review by itself. Automatic tests show this
+   point; no real run is recorded.
 
 Where it differs from the text above, this section applies.
 
