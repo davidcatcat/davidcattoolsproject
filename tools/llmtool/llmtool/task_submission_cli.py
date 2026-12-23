@@ -62,6 +62,7 @@ from . import gateway_profiles
 from . import repair_policy
 from . import formal_review_setting
 from .developer_output_normalize import _HUNK
+from . import card_source
 from . import own_repository_cards
 from .own_repository_trust import load_own_repository_trust
 from . import role_config
@@ -8948,6 +8949,87 @@ def _check_card_project_selection(task):
             PROJECT_SELECTION_MISMATCH)
 
 
+# #2793 (docs/design/a13-4-installed-receipt-design-2793.md, 5.3 and 5.6): the
+# ways out of a pin that names another package or the other kind of copy.
+_CARD_PIN_NEXT_STEPS = {
+    skill_ledger.CARD_PACKAGE_CHANGED:
+        '; next: record a new Task that continues this one, or put the pinned '
+        'package version back',
+    skill_ledger.CARD_SOURCE_CHANGED:
+        '; next: record a new Task that continues this one, or go back to the '
+        'copy of llmtool that pinned it',
+}
+
+
+def _skill_pin_error(label, code):
+    """Return the pre-launch <PROVIDER>_SKILL_PIN_FAILED error for one fixed code."""
+    return _prelaunch_error(
+        label + '_SKILL_PIN_FAILED: ' + code + _CARD_PIN_NEXT_STEPS.get(code, ''),
+        label + '_SKILL_PIN_FAILED')
+
+
+def _package_code(exc):
+    """Return the fixed code of a card_source refusal."""
+    return getattr(exc, 'completion_code', card_source.CARD_PACKAGE_UNVERIFIED)
+
+
+def _package_role_cards(task, route, label):
+    """Pin the installed package that runs and return its cards (#2793).
+
+    pin_dispatch() checks the package itself, and what it pinned is the only
+    package the cards may come from. Nothing here reads Git, GitHub or a
+    trust file.
+    """
+    try:
+        pinned = skill_ledger.pin_dispatch(task['task_id'], task['run_id'], route)
+    except Exception as exc:
+        raise _skill_pin_error(
+            label, getattr(exc, 'skill_ledger_code', 'LEDGER_UNREADABLE')) from None
+    if type(pinned) is not card_source.CardPackage:
+        raise _skill_pin_error(label, 'PIN_INVALID')
+    try:
+        built = card_source.build_package_cards(pinned, route)
+    except skill_manifest.SkillManifestError as exc:
+        if exc.code == skill_manifest.SKILL_MANIFEST_PATH_MISSING:
+            raise _prelaunch_error(label + '_ROLE_CARD_MISSING',
+                                   label + '_ROLE_CARD_MISSING') from None
+        raise _prelaunch_error(exc.code, exc.code) from None
+    except LLMToolError as exc:
+        # The package was changed or came into doubt after the pin.
+        raise _skill_pin_error(label, _package_code(exc)) from None
+    if (type(built) is not dict or built.get('route') != route or
+            built.get('package_version') != pinned.version or
+            built.get('package_digest') != pinned.digest or
+            type(built.get('cards')) is not list):
+        raise _prelaunch_error(label + '_ROLE_CARD_PIN_MISMATCH',
+                               label + '_ROLE_CARD_PIN_MISMATCH')
+    return built
+
+
+def _moved_package_pin_error(task, route, label):
+    """Return the CARD_SOURCE_CHANGED refusal of a run pinned to a package, or None.
+
+    Asked only when a source checkout cannot resolve its card root (#2793): an
+    installed copy needs no trust file, so a run moved from one must not be
+    refused for the missing file. Only a run that already has a pin goes to
+    pin_dispatch(), which then reads no main and appends nothing. No pin, a
+    commit pin and a ledger that cannot be read give None.
+    """
+    key = (task['task_id'], task['run_id'], route)
+    try:
+        status = skill_ledger.run_delivery_status(*key)
+        # A receipt, also a revoked one, is written only under its run's pin.
+        if (status['status'] != skill_ledger.STATUS_VERIFIED and
+                status['reason'] not in (skill_ledger.DELIVERY_RECEIPT_MISSING,
+                                         skill_ledger.DELIVERY_REVOKED)):
+            return None
+        skill_ledger.pin_dispatch(*key)
+    except Exception as exc:
+        if getattr(exc, 'skill_ledger_code', None) == skill_ledger.CARD_SOURCE_CHANGED:
+            return _skill_pin_error(label, skill_ledger.CARD_SOURCE_CHANGED)
+    return None
+
+
 def _developer_card_prefix(task, registration, provider):
     """Pin main for this run and return (prefix, prefix_sha256) of its cards.
 
@@ -8965,17 +9047,33 @@ def _developer_card_prefix(task, registration, provider):
     SKILL_MANIFEST_* code. The legacy whole-file manifest is not used.
     #4478: first of all, a project Task without exactly its own project
     selected is PROJECT_SELECTION_MISMATCH, before the pin or any Git.
+    #2793: in a verified installed copy the package is pinned in place of main
+    and the cards come from it (_package_role_cards()); a package in doubt is
+    <PROVIDER>_SKILL_PIN_FAILED with its fixed code. A run pinned to a package
+    and started again from a checkout is CARD_SOURCE_CHANGED, also when that
+    checkout's card root cannot be resolved (_moved_package_pin_error()).
     """
     _check_card_project_selection(task)
     route = _SKILL_CARD_ROUTES[provider]
     label = provider.upper()
-    cards_root = own_repository_cards.resolve_card_root(registration.root)
+    try:
+        package = card_source.running_source()
+    except LLMToolError as exc:
+        raise _skill_pin_error(label, _package_code(exc)) from None
+    if package is not None:
+        return _screened_card_prefix(_package_role_cards(task, route, label), label)
+    try:
+        cards_root = own_repository_cards.resolve_card_root(registration.root)
+    except Exception:
+        moved = _moved_package_pin_error(task, route, label)
+        if moved is not None:
+            raise moved from None
+        raise
     try:
         pinned = skill_ledger.pin_dispatch(task['task_id'], task['run_id'], route)
     except Exception as exc:
         code = getattr(exc, 'skill_ledger_code', 'LEDGER_UNREADABLE')
-        raise _prelaunch_error(label + '_SKILL_PIN_FAILED: ' + code,
-                               label + '_SKILL_PIN_FAILED') from None
+        raise _skill_pin_error(label, code) from None
     if type(pinned) is not str or re.fullmatch(r'[0-9a-f]{40}', pinned) is None:
         raise _prelaunch_error(label + '_SKILL_PIN_FAILED: PIN_INVALID',
                                label + '_SKILL_PIN_FAILED')
@@ -9027,6 +9125,11 @@ def _developer_card_prefix(task, registration, provider):
             built.get('route') != route or type(built.get('cards')) is not list):
         raise _prelaunch_error(label + '_ROLE_CARD_PIN_MISMATCH',
                                label + '_ROLE_CARD_PIN_MISMATCH')
+    return _screened_card_prefix(built, label)
+
+
+def _screened_card_prefix(built, label):
+    """Screen built cards and return (prefix, prefix_sha256) of their text."""
     for card in built['cards']:
         try:
             # Size is judged on the whole prefix, so it has its own refusal code.
@@ -9044,6 +9147,23 @@ def _developer_card_prefix(task, registration, provider):
     return prefix, hashlib.sha256(prefix.encode('utf-8')).hexdigest()
 
 
+def _receipt_card_root(registration):
+    """Return the root record_card_delivery() gets for a finished run's receipt.
+
+    An installed copy reads no root, so it gets the registered one (#2793). So
+    does a copy in doubt or a root that cannot be resolved: the ledger checks
+    the running copy and the pin itself, resolves the root again before it
+    reads a commit's cards, and so refuses with the code of the real cause
+    (CARD_SOURCE_CHANGED when the package's install metadata is gone).
+    """
+    try:
+        if card_source.running_source() is None:
+            return own_repository_cards.resolve_card_root(registration.root)
+    except Exception:
+        pass
+    return registration.root
+
+
 def _record_skill_delivery(task, registration, snapshot, provider, model,
                            prefix_sha256, result):
     """Record delivery evidence for a run the provider returned from.
@@ -9057,7 +9177,7 @@ def _record_skill_delivery(task, registration, snapshot, provider, model,
     finished run. The append can fail after its line persists: outcome unknown.
     """
     try:
-        cards_root = own_repository_cards.resolve_card_root(registration.root)
+        cards_root = _receipt_card_root(registration)
         skill_ledger.record_card_delivery({
             'task_id': task['task_id'], 'run_id': task['run_id'],
             'session_id': result.session_id,
