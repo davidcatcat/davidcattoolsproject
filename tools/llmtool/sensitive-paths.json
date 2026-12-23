@@ -32,6 +32,13 @@
     "tools/llmtool/llmtool/project_register_commit.py",
     "tools/llmtool/llmtool/project_settings_update.py",
     "tools/llmtool/llmtool/project_unregister.py",
+    "tools/llmtool/llmtool/project_check_store.py",
+    "tools/llmtool/llmtool/project_check_step.py",
+    "tools/llmtool/llmtool/project_remote_checks.py",
+    "tools/llmtool/llmtool/remote_check_setting.py",
+    "tools/llmtool/llmtool/project_merge_gate.py",
+    "tools/llmtool/llmtool/merge_gate_decision.py",
+    "tools/llmtool/llmtool/project_policy_gate.py",
     "tools/llmtool/llmtool/task_store.py",
     "tools/llmtool/llmtool/task_submission_cli.py",
     "tools/llmtool/llmtool/developer_diff_screen.py",
@@ -61,7 +68,13 @@
     "tools/llmtool/llmtool/log_safety.py",
     "tools/llmtool/llmtool/sensitive_paths.py",
     "tools/llmtool/llmtool/run_budget.py",
-    "tools/llmtool/llmtool/high_debug.py"
+    "tools/llmtool/llmtool/high_debug.py",
+    "tools/llmtool/llmtool/same_family_verdict.py",
+    "tools/llmtool/llmtool/single_ai_mode.py",
+    "tools/llmtool/llmtool/formal_review_setting.py",
+    "tools/llmtool/llmtool/reviewer_setting.py",
+    "tools/llmtool/llmtool/reviewer_families.py",
+    "tools/llmtool/llmtool/review_classify.py"
   ],
   "prefixes": [
     ".github/",
